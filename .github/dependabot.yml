@@ -17,7 +17,9 @@ updates:
     ignore:
       # HarfRust stays at 0.16.0 while #405 is open: with 0.16.2, a font whose layout
       # tables multiply glyphs takes far longer to shape. The entry goes when #405
-      # is fixed; until then it keeps security updates of HarfRust away too.
+      # is fixed. Until then a Skrifa update that needs a newer read-fonts than
+      # HarfRust 0.16.0 takes fails `cargo deny` (two versions of read-fonts) and
+      # waits too.
       - dependency-name: harfrust
         versions: [">0.16.0"]
     groups:
