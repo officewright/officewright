@@ -363,9 +363,29 @@ ir_struct! {
         /// How a computed number is written, from the field's `\*` switch; `None` takes the
         /// section's page number format.
         ref format: Option<NumberFormat> => with_format;
+        /// The case a computed value is written in, from the field's case switch.
+        copy case: FieldCase => with_case;
         /// The formatting of a computed value.
         copy style: RunStyleId => with_style;
     }
+}
+
+/// The case a field's general formatting switch gives the value the layout computes
+/// (ECMA-376 Part 1, §17.16.4.1): `\* Upper`, `\* Lower`, `\* FirstCap` or `\* Caps`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FieldCase {
+    /// As the number format writes it.
+    #[default]
+    AsWritten,
+    /// All in capitals (`\* Upper`).
+    Upper,
+    /// All in small letters (`\* Lower`).
+    Lower,
+    /// The first letter a capital (`\* FirstCap`).
+    FirstCap,
+    /// The first letter of each word a capital (`\* Caps`).
+    Caps,
 }
 
 impl Field {
@@ -375,6 +395,7 @@ impl Field {
             kind,
             result: Vec::new(),
             format: None,
+            case: FieldCase::AsWritten,
             style,
         }
     }
@@ -440,4 +461,4 @@ pub enum FieldKind {
     Other(String),
 }
 
-no_rules!(BreakKind, BreakClear, FieldKind);
+no_rules!(BreakKind, BreakClear, FieldKind, FieldCase);

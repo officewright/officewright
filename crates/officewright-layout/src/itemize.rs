@@ -15,8 +15,8 @@ use unicode_script::{Script, UnicodeScript};
 
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
-    BreakKind, Document, Field, FieldKind, Inline, LevelAlignment, LinkTarget, NoteId, NoteKind,
-    NumberFormat, RunFonts, RunStyle, RunStyleId, Suffix, VerticalPosition,
+    BreakKind, Document, Field, FieldCase, FieldKind, Inline, LevelAlignment, LinkTarget, NoteId,
+    NoteKind, NumberFormat, RunFonts, RunStyle, RunStyleId, Suffix, VerticalPosition,
 };
 use crate::lists::Label;
 use crate::notes::NoteNumbers;
@@ -930,12 +930,12 @@ impl Builder<'_, '_, '_> {
         }
         let start = self.out.text.len();
         match written(number, format, words) {
-            Written::Text(text) => self.text_in(&text, field.style(), &style),
+            Written::Text(text) => self.text_in(&cased(&text, field.case()), field.style(), &style),
             Written::Decimal(text) => {
                 self.unsupported(
                     "numbers in a format the layout does not write are written as decimal",
                 );
-                self.text_in(&text, field.style(), &style);
+                self.text_in(&cased(&text, field.case()), field.style(), &style);
             }
             // Word writes its error text in bold.
             Written::Unrepresentable => {
@@ -1313,6 +1313,37 @@ fn report_shaping(fonts: &mut Fonts<'_>, result: &ShapedRun, name: &str, locatio
                      missing-glyph shape is drawn instead"
             ),
         );
+    }
+}
+
+/// A computed field's text in the case its switch gives (ECMA-376 Part 1, §17.16.4.1).
+/// `\* Caps` makes a capital of every letter that follows no letter, as Word writes
+/// "Twenty-Seven" for `PAGE \* CardText \* Caps` (word-rules/E-number-formats-limits.docx,
+/// page 16, #700).
+fn cased(text: &str, case: FieldCase) -> String {
+    match case {
+        FieldCase::Upper => text.to_uppercase(),
+        FieldCase::Lower => text.to_lowercase(),
+        FieldCase::FirstCap => {
+            let mut chars = text.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_uppercase().chain(chars).collect()
+            })
+        }
+        FieldCase::Caps => {
+            let mut after_letter = false;
+            let mut out = String::with_capacity(text.len());
+            for ch in text.chars() {
+                if after_letter {
+                    out.push(ch);
+                } else {
+                    out.extend(ch.to_uppercase());
+                }
+                after_letter = ch.is_alphabetic();
+            }
+            out
+        }
+        _ => text.to_owned(),
     }
 }
 
