@@ -9606,6 +9606,22 @@ class InlineVmlBoxPlaces(unittest.TestCase):
         self.assertIsNotNone(shape.find(f"{VML}textbox/{W}txbxContent"), label)
         return shape
 
+    def order(self, p):
+        """The paragraph's runs in order: their text, a newline for a line break, and "BOX" for
+        a run that holds a drawing or a VML picture, at any depth (mc:AlternateContent), whose
+        own text is left out."""
+        out = []
+        for r in p.findall(f"{W}r"):
+            if any(e.tag in (f"{W}drawing", f"{W}pict") for e in r.iter()):
+                out.append("BOX")
+                continue
+            for child in r:
+                if child.tag == f"{W}t":
+                    out.append(child.text or "")
+                elif child.tag == f"{W}br":
+                    out.append("\n")
+        return out
+
     def spacing(self, p):
         spacing = p.find(f"{W}pPr/{W}spacing")
         return {} if spacing is None else {k[len(W):]: v for k, v in spacing.attrib.items()}
@@ -9637,12 +9653,19 @@ class InlineVmlBoxPlaces(unittest.TestCase):
                                  [(f"Case {n:02d}, the first line.", 0),
                                   (f"Case {n:02d}  after the box.", 1)], label)
                 self.assertIs(found[1][1][0], box)
+                # The box between the words of the second line.
+                self.assertEqual(self.order(holder), [
+                    f"Case {n:02d}, the first line.", "\n", f"Case {n:02d} ", "BOX",
+                    " after the box."], label)
             else:
                 self.assertIn("after words that fill the first line", label)
                 ((text, drawings),) = found
                 self.assertEqual(drawings, [box])
                 before_box, after_box = text.split("  ")
                 self.assertEqual(after_box, "after the box.")
+                # The box after all the words, between them and the text after it.
+                self.assertEqual(self.order(holder), [before_box + " ", "BOX", " after the box."],
+                                 label)
                 # First fit in Calibri 11 pt (Carlito's advances): the words before the box
                 # do not fit on one line, and the ones the first line leaves fit on the
                 # second with the box and the text after it.
@@ -9676,6 +9699,7 @@ class InlineVmlBoxPlaces(unittest.TestCase):
             # The box on the paragraph's first line, with 12 pt before.
             ((text, drawings),) = b14_lines(holder)
             self.assertEqual(drawings, [self.box(holder, label)])
+            self.assertEqual(self.order(holder), [f"Case {n:02d} ", "BOX", " after the box."])
             self.assertEqual(self.spacing(holder), {"before": "240"})
             for tag in ("keepLines", "keepNext"):
                 self.assertIsNotNone(holder.find(f"{W}pPr/{W}{tag}"), label)
@@ -9695,6 +9719,9 @@ class InlineVmlBoxPlaces(unittest.TestCase):
                 self.assertTrue(paragraphs[index - 2].find(f".//{W}br") is not None)
                 self.assertEqual(self.spacing(filler), {"line": "400", "lineRule": "exact"})
                 self.assertEqual(filler.find(f"{W}pPr/{W}widowControl").get(f"{W}val"), "0")
+                # Nothing keeps the filler with the case, which flows on its own.
+                for tag in ("keepNext", "keepLines"):
+                    self.assertIsNone(filler.find(f"{W}pPr/{W}{tag}"))
                 count = len(b14_lines(filler))
                 self.assertIn(f"under {count} lines of 20 pt", label)
                 self.assertLessEqual(count * 20, body_height)
