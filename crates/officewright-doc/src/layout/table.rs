@@ -39,41 +39,11 @@ impl<'a> Translator<'a> {
             });
             return None;
         }
-        // A table without rows is left out of those joined, as it is on its own, so that
-        // it gives the joined table no properties.
-        let kept: Vec<Table<'a>>;
-        let tables = match tables {
-            [_] => tables,
-            _ => {
-                kept = tables
-                    .iter()
-                    .copied()
-                    .filter(|&table| rows_of(table) > 0)
-                    .collect();
-                for _ in kept.len()..tables.len() {
-                    self.leave_out(ReportKind::FeatureUnsupported, || {
-                        "a table without rows is left out".into()
-                    });
-                }
-                &kept
-            }
-        };
         // What is built before and after the rows is built in functions of their own, so
         // that its temporaries take no room in this frame, which every nested table
         // repeats (#187).
-        let mut parts: Vec<Part> = tables.iter().map(|&table| self.part(table)).collect();
-        let grid = match parts.as_mut_slice() {
-            [only] => std::mem::take(&mut only.grid),
-            parts => joined_grid(parts),
-        };
-        let props = parts.first()?.props.clone();
-        if parts
-            .iter()
-            .skip(1)
-            .any(|part| !takes_the_props_of(&part.props, &props))
-        {
-            self.leave_out(ReportKind::FeatureUnsupported, || JOINED_PROPERTIES.into());
-        }
+        let (tables, parts, grid) = self.parts(tables);
+        let props = &parts.first()?.props;
         self.table_depth += 1;
         let mut rows = Vec::new();
         let count = parts.len();
@@ -100,7 +70,7 @@ impl<'a> Translator<'a> {
                 let join = (count > 1).then(|| Join {
                     edges: &part.edges,
                     own: (index > 0).then_some(&part.props),
-                    joined: &props,
+                    joined: props,
                     bottom: own_rows == last_rows,
                 });
                 self.path
@@ -112,6 +82,57 @@ impl<'a> Translator<'a> {
             }
         }
         self.table_depth -= 1;
+        self.finish_table(parts, grid, rows)
+    }
+
+    /// The tables to join, those without rows left out and listed when there are more
+    /// than one, with their parts and the grid of the table they make; the table
+    /// properties of a later table that the joined table does not keep are listed.
+    #[inline(never)]
+    fn parts(&mut self, tables: &[Table<'a>]) -> (Vec<Table<'a>>, Vec<Part>, Vec<Pt>) {
+        // A table without rows is left out of those joined, as it is on its own, so that
+        // it gives the joined table no properties.
+        let tables: Vec<Table<'a>> = match tables {
+            [_] => tables.to_vec(),
+            _ => {
+                let kept: Vec<Table<'a>> = tables
+                    .iter()
+                    .copied()
+                    .filter(|&table| rows_of(table) > 0)
+                    .collect();
+                for _ in kept.len()..tables.len() {
+                    self.leave_out(ReportKind::FeatureUnsupported, || {
+                        "a table without rows is left out".into()
+                    });
+                }
+                kept
+            }
+        };
+        let mut parts: Vec<Part> = tables.iter().map(|&table| self.part(table)).collect();
+        let grid = match parts.as_mut_slice() {
+            [only] => std::mem::take(&mut only.grid),
+            parts => joined_grid(parts),
+        };
+        let loses = parts.split_first().is_some_and(|(first, later)| {
+            later
+                .iter()
+                .any(|part| !takes_the_props_of(&part.props, &first.props))
+        });
+        if loses {
+            self.leave_out(ReportKind::FeatureUnsupported, || JOINED_PROPERTIES.into());
+        }
+        (tables, parts, grid)
+    }
+
+    /// The table of these rows, with the first part's properties, or none when it has no
+    /// rows; that is listed.
+    #[inline(never)]
+    fn finish_table(
+        &mut self,
+        parts: Vec<Part>,
+        grid: Vec<Pt>,
+        mut rows: Vec<ir::Row>,
+    ) -> Option<ir::Table> {
         // A vector keeps the room it grew to; a long table would keep it.
         rows.shrink_to_fit();
         if rows.is_empty() {
@@ -120,6 +141,7 @@ impl<'a> Translator<'a> {
             });
             return None;
         }
+        let props = parts.into_iter().next()?.props;
         Some(new_table(props, grid, rows))
     }
 
@@ -200,7 +222,9 @@ impl<'a> Translator<'a> {
             .with_bidi_visual(properties.right_to_left().unwrap_or(false))
     }
 
-    /// Whether a table floats here.
+    /// Whether a table floats here; built in a function of its own, so that the properties
+    /// it reads take no room in the frame of the blocks that nest tables (#187).
+    #[inline(never)]
     pub(super) fn table_floats(&mut self, table: Table<'a>) -> bool {
         let properties = self.formats.table_properties(table);
         self.floats_here(&properties)
@@ -280,13 +304,7 @@ impl<'a> Translator<'a> {
                     continue;
                 }
             }
-            if let Some(done) = open.take() {
-                let first = cells.is_empty();
-                cells.push(match join {
-                    Some(join) => join.cell(done, open_from, first, false),
-                    None => done,
-                });
-            }
+            close(&mut cells, &mut open, join, open_from, false);
             self.path
                 .extend([Step::Field("cells"), Step::Index(cells.len())]);
             open_from = column;
@@ -310,13 +328,7 @@ impl<'a> Translator<'a> {
             open = Some(built);
             self.path.truncate(self.path.len().saturating_sub(2));
         }
-        if let Some(done) = open {
-            let first = cells.is_empty();
-            cells.push(match join {
-                Some(join) => join.cell(done, open_from, first, true),
-                None => done,
-            });
-        }
+        close(&mut cells, &mut open, join, open_from, true);
         cells.shrink_to_fit();
         if cells.is_empty() {
             self.leave_out(ReportKind::FeatureUnsupported, || {
@@ -327,11 +339,7 @@ impl<'a> Translator<'a> {
         if gone {
             self.report_once(Once::DeletedRow, DELETED_ROW);
         }
-        let head = match join {
-            Some(join) => join.head(head, column),
-            None => head,
-        };
-        Some(head.with_cells(cells))
+        Some(finish_row(head, cells, join, column))
     }
 
     /// A row's properties as an IR row without its cells; what the IR has no place for
@@ -566,6 +574,40 @@ struct Part {
     grid: Vec<Pt>,
     starts: Vec<f64>,
     edges: Vec<usize>,
+}
+
+/// Moves the cell kept open, which starts at column `from` of its table's grid, to the
+/// row's `cells`, placed in the joined table when the row is joined; `last` says whether
+/// it is the row's last. A function of its own, so that the cell takes no room in the
+/// frame of [`Translator::row`], which every nested table repeats (#187).
+#[inline(never)]
+fn close(
+    cells: &mut Vec<ir::Cell>,
+    open: &mut Option<ir::Cell>,
+    join: Option<&Join<'_>>,
+    from: usize,
+    last: bool,
+) {
+    let Some(done) = open.take() else {
+        return;
+    };
+    let first = cells.is_empty();
+    cells.push(match join {
+        Some(join) => join.cell(done, from, first, last),
+        None => done,
+    });
+}
+
+/// A row's head with its cells, placed in the joined table when the row is joined; `end`
+/// is its table's column after the last cell. A function of its own for the reason
+/// [`close`] is.
+#[inline(never)]
+fn finish_row(head: ir::Row, cells: Vec<ir::Cell>, join: Option<&Join<'_>>, end: usize) -> ir::Row {
+    let head = match join {
+        Some(join) => join.head(head, end),
+        None => head,
+    };
+    head.with_cells(cells)
 }
 
 /// Where a row of a table joined into another goes there (#701).
