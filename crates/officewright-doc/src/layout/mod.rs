@@ -37,7 +37,7 @@ thread_local! {
     /// flags, table cells copied where a horizontal merge should move them, cells whose
     /// properties in effect were worked out, paragraph properties not shared, and bytes
     /// of link addresses looked up and of link targets made, and steps taken to find the
-/// widths of table cells.
+    /// widths of table cells.
     pub(crate) static WORK: std::cell::Cell<Work> = const { std::cell::Cell::new(Work {
         inlines: 0,
         compared: 0,

@@ -513,4 +513,40 @@ fn starts_the_cells_after_a_horizontal_merge_past_the_columns_it_covers() {
     };
     // The third column, 200 pt, less the default margins.
     assert!((shape(&last.inlines()[0]).1.width().0 - (200.0 - 10.8)).abs() < 1e-9);
+
+    // From the re-check of #668: the width of the rule in the last cell of a row of
+    // `cells` over a grid of these widths in twips.
+    let last_rule = |grid: &[u32], cells: &str| {
+        let columns: String = grid
+            .iter()
+            .map(|width| format!(r#"<w:gridCol w:w="{width}"/>"#))
+            .collect();
+        let body = format!(
+            r#"<w:tbl><w:tblGrid>{columns}</w:tblGrid><w:tr>{cells}</w:tr></w:tbl><w:p/>{SECTION}"#
+        );
+        let translation = translate(&open(&body));
+        let ir::Block::Table(table) = &translation.document().sections()[0].blocks()[0] else {
+            panic!("a table");
+        };
+        let cells = table.rows()[0].cells();
+        let ir::Block::Paragraph(last) = &cells[cells.len() - 1].blocks()[0] else {
+            panic!("a paragraph in the last cell");
+        };
+        shape(&last.inlines()[0]).1.width().0
+    };
+    // A continuing cell that spans two columns moves the next cell past both: the fourth
+    // column, 300 pt.
+    let width = last_rule(
+        &[1000, 2000, 4000, 6000],
+        &[
+            cell(r#"<w:hMerge w:val="restart"/>"#, ""),
+            cell(r#"<w:gridSpan w:val="2"/><w:hMerge/>"#, ""),
+            cell("", &full),
+        ]
+        .concat(),
+    );
+    assert!((width - (300.0 - 10.8)).abs() < 1e-9, "{width}");
+    // A cell that spans past the grid's last column ends with the grid: 150 pt.
+    let width = last_rule(&[1000, 2000], &cell(r#"<w:gridSpan w:val="5"/>"#, &full));
+    assert!((width - (150.0 - 10.8)).abs() < 1e-9, "{width}");
 }
