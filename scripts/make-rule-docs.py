@@ -1969,7 +1969,7 @@ def autofit_setting_cases(first: int) -> list[tuple[int, str, str]]:
     picture = vml_picture(
         "image1.png", "f1",
         "position:absolute;margin-left:0;margin-top:0;width:216pt;height:108pt;z-index:1;"
-        "mso-position-horizontal-relative:margin;mso-position-vertical-relative:paragraph",
+        "mso-position-horizontal-relative:margin;mso-position-vertical-relative:text",
         "square", first=True)
     return [
         (first, f"three cells each holding {AUTOFIT_WORD}, together wider than the text width",
@@ -2160,10 +2160,10 @@ def vml_pictures() -> Doc:
         ("a floating picture of 72 x 72 pt, 144 pt from the left margin and 6 pt below the "
          "paragraph's top, text wrapped square around it",
          para(vml_picture("image3.png", "p3", floating.format(
-             x=144, y=6, z=1, h="margin", v="paragraph"), "square") + run(words))),
+             x=144, y=6, z=1, h="margin", v="text"), "square") + run(words))),
         ("a floating picture behind the text (a negative z-index), no wrap",
          para(vml_picture("image3.png", "p4", floating.format(
-             x=36, y=0, z=-251658240, h="margin", v="paragraph"), "none") + run(words))),
+             x=36, y=0, z=-251658240, h="margin", v="text"), "none") + run(words))),
         ("on a page of its own, a floating picture placed from the page's top left corner, "
          "300 pt across and 150 pt down, text wrapped square",
          para(vml_picture("image3.png", "p5", floating.format(
@@ -4098,7 +4098,7 @@ def table_autofit_beside(mode: int, flag: str | None = None) -> Doc:
     picture = vml_picture(
         "image1.png", "f1",
         "position:absolute;margin-left:0;margin-top:0;width:216pt;height:108pt;z-index:1;"
-        "mso-position-horizontal-relative:margin;mso-position-vertical-relative:paragraph",
+        "mso-position-horizontal-relative:margin;mso-position-vertical-relative:text",
         "square", first=True)
     small = [[cell(para(run(f"Cell {r}{c}")), width(0, "auto")) for c in "abc"] for r in (1, 2)]
     fixed = [[cell(para(run(f"Cell {r}{c}")), width(1000, "dxa")) for c in "abc"]
@@ -4113,7 +4113,7 @@ def table_autofit_beside(mode: int, flag: str | None = None) -> Doc:
              "image1.png", "f2",
              "position:absolute;margin-left:0;margin-top:0;width:216pt;height:108pt;"
              "z-index:2;mso-position-horizontal-relative:margin;"
-             "mso-position-vertical-relative:paragraph", "square")
+             "mso-position-vertical-relative:text", "square")
               + run("The picture is anchored here."))
          + rule_table(fixed, [1000] * 3, tbl_w=(3000, "dxa"), fixed=True)),
     ]
@@ -6163,7 +6163,7 @@ def wrap_vml_doc() -> Doc:
     def floating(x: str, extra: str = "") -> str:
         return ("position:absolute;" + x + ";margin-top:0;width:108pt;height:108pt;z-index:1;"
                 "mso-position-horizontal-relative:margin;mso-position-vertical-relative:"
-                "paragraph" + extra)
+                "text" + extra)
 
     left = floating("margin-left:0")
     cases = [
@@ -6212,7 +6212,7 @@ def wrap_vml_textbox_doc() -> Doc:
     def floating(extra: str = "") -> str:
         return ("position:absolute;margin-left:0;margin-top:0;width:180pt;height:90pt;"
                 "z-index:1;mso-position-horizontal-relative:margin;"
-                "mso-position-vertical-relative:paragraph" + extra)
+                "mso-position-vertical-relative:text" + extra)
 
     fill = f"#{BOX_FILL}"
     cases = [
@@ -6880,7 +6880,7 @@ def drawing_line(width: float, dashed: bool) -> str:
 
 def vml_line(shape_id: str, dashed: bool, floating: bool) -> str:
     style = (' style="position:absolute;z-index:1;mso-position-horizontal-relative:margin;'
-             'mso-position-vertical-relative:paragraph"' if floating else "")
+             'mso-position-vertical-relative:text"' if floating else "")
     dash = '<v:stroke dashstyle="dash"/>' if dashed else ""
     wrap = '<w10:wrap type="none"/>' if floating else ""
     return (f'<w:r><w:pict><v:line id="{shape_id}"{style} from="0,6pt" to="432pt,6pt" '
@@ -9056,7 +9056,7 @@ BEHIND_Z = -251658240
 def vml_stack() -> Doc:
     def picture(n: int, name: str, at: int, z: int) -> str:
         return vml_floating(name, f"s{n}", ANCHOR_SIZE, z, ("margin", 100 + 48 * at),
-                            ("paragraph", 6 + 24 * at), first=n == 1)
+                            ("text", 6 + 24 * at), first=n == 1)
 
     dark, light = DARK_PICTURE[0], LIGHT_PICTURE[0]
     cases = [
@@ -9100,7 +9100,7 @@ def vml_crop_rotate() -> Doc:
     # turned by 90 degrees, which reaches 36 pt above and below its frame.
     def picture(n: int, extra: str = "", image_attrs: str = "") -> str:
         return vml_floating("image1.png", f"c{n}", PATTERN_SIZE, n, ("margin", 144),
-                            ("paragraph", 0), extra, first=n == 1, image_attrs=image_attrs)
+                            ("text", 0), extra, first=n == 1, image_attrs=image_attrs)
 
     cases = [
         ("not cropped, not turned (to compare)", picture(1)),
@@ -9285,7 +9285,7 @@ def hidden_drawings() -> Doc:
                for n, (label, kind, wrap, hidden) in enumerate(floating_cases, first)]
     vml_style = ("position:absolute;margin-left:0;margin-top:0;width:144pt;height:72pt;"
                  "z-index:1;visibility:hidden;mso-position-horizontal-relative:margin;"
-                 "mso-position-vertical-relative:paragraph")
+                 "mso-position-vertical-relative:text")
     objects.append(("a floating VML picture, visibility:hidden, wrapped square (to compare)",
                     vml_frame("image1.png", "h1", vml_style, wrap="square", first=True)))
     n = first + len(objects)
