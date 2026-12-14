@@ -1,0 +1,561 @@
+{
+"format": 1,
+"document": "word-rules/E-style-id-repeated.docx",
+"pdf_sha256": "45e99d2a3223ab6e58c850299eaf098819a1acf1fc84621830c93074707eadb1",
+"made_with": "pdftotext 26.11.0 -bbox-layout",
+"units": "points, origin at the top left of the page, y downwards",
+"page_count": 1,
+"fonts_not_embedded": [],
+"fonts_rasterized_with": [],
+"compat_flags_dropped": [],
+"compat_flags_added": [
+"useWord2013TrackBottomHyphenation=1"
+],
+"styles_changed": [
+"- : basedOn val=Normal",
+"- : pPr/spacing before=480",
+"- : rPr/strike",
+"- : rPr/u val=single",
+"- Twice: basedOn val=Normal",
+"- Twice: pPr/jc val=right",
+"- Twice: rPr/b",
+"- Twice: rPr/bCs",
+"- Twice: rPr/i",
+"- Twice: rPr/iCs",
+"- docDefaults: pPrDefault/pPr/spacing after=0",
+"- docDefaults: pPrDefault/pPr/spacing line=240",
+"- docDefaults: pPrDefault/pPr/spacing lineRule=auto",
+"- docDefaults: pPrDefault/pPr/widowControl"
+],
+"numbering_changed": [],
+"paragraph_styles_changed": [
+"paragraph 1: Twice -> Twicesecond",
+"paragraph 2: none -> none"
+],
+"page_breaks": [],
+"links": [],
+"destinations": [],
+"pages": [
+{
+"number": 1,
+"width": 595.32,
+"height": 841.92,
+"lines": [
+{
+"text": "Case 01: w:pStyle \"Twice\": the first style of that id is centred and bold, the second right-aligned and",
+"box": [
+82.104,
+74.16,
+523.463,
+85.2
+],
+"words": [
+{
+"text": "Case",
+"box": [
+82.104,
+74.16,
+103.08,
+85.2
+]
+},
+{
+"text": "01:",
+"box": [
+105.619,
+74.16,
+119.728,
+85.2
+]
+},
+{
+"text": "w:pStyle",
+"box": [
+122.146,
+74.16,
+160.091,
+85.2
+]
+},
+{
+"text": "\"Twice\":",
+"box": [
+162.453,
+74.16,
+199.735,
+85.2
+]
+},
+{
+"text": "the",
+"box": [
+202.164,
+74.16,
+216.814,
+85.2
+]
+},
+{
+"text": "first",
+"box": [
+219.309,
+74.16,
+236.918,
+85.2
+]
+},
+{
+"text": "style",
+"box": [
+239.446,
+74.16,
+260.124,
+85.2
+]
+},
+{
+"text": "of",
+"box": [
+262.619,
+74.16,
+271.65,
+85.2
+]
+},
+{
+"text": "that",
+"box": [
+274.034,
+74.16,
+292.736,
+85.2
+]
+},
+{
+"text": "id",
+"box": [
+295.264,
+74.16,
+303.478,
+85.2
+]
+},
+{
+"text": "is",
+"box": [
+305.918,
+74.16,
+312.752,
+85.2
+]
+},
+{
+"text": "centred",
+"box": [
+315.158,
+74.16,
+349.051,
+85.2
+]
+},
+{
+"text": "and",
+"box": [
+351.546,
+74.16,
+368.493,
+85.2
+]
+},
+{
+"text": "bold,",
+"box": [
+370.955,
+74.16,
+393.178,
+85.2
+]
+},
+{
+"text": "the",
+"box": [
+395.673,
+74.16,
+410.323,
+85.2
+]
+},
+{
+"text": "second",
+"box": [
+412.697,
+74.16,
+443.83,
+85.2
+]
+},
+{
+"text": "right-aligned",
+"box": [
+446.192,
+74.16,
+504.021,
+85.2
+]
+},
+{
+"text": "and",
+"box": [
+506.516,
+74.16,
+523.463,
+85.2
+]
+}
+]
+},
+{
+"text": "italic",
+"box": [
+501.94,
+87.62,
+523.468,
+98.66
+],
+"words": [
+{
+"text": "italic",
+"box": [
+501.94,
+87.62,
+523.468,
+98.66
+]
+}
+]
+},
+{
+"text": "Case 02: w:pStyle \"\": the first style of an empty id has 12 pt before and underlines, the second 24 pt",
+"box": [
+72.024,
+101.06,
+517.488,
+112.1
+],
+"words": [
+{
+"text": "Case",
+"box": [
+72.024,
+101.06,
+93.011,
+112.1
+]
+},
+{
+"text": "02:",
+"box": [
+95.429,
+101.06,
+109.538,
+112.1
+]
+},
+{
+"text": "w:pStyle",
+"box": [
+112.066,
+101.06,
+150.331,
+112.1
+]
+},
+{
+"text": "\"\":",
+"box": [
+152.859,
+101.06,
+164.572,
+112.1
+]
+},
+{
+"text": "the",
+"box": [
+167.1,
+101.06,
+181.971,
+112.1
+]
+},
+{
+"text": "first",
+"box": [
+184.5,
+101.06,
+202.119,
+112.1
+]
+},
+{
+"text": "style",
+"box": [
+204.659,
+101.06,
+225.646,
+112.1
+]
+},
+{
+"text": "of",
+"box": [
+228.052,
+101.06,
+237.293,
+112.1
+]
+},
+{
+"text": "an",
+"box": [
+239.788,
+101.06,
+250.872,
+112.1
+]
+},
+{
+"text": "empty",
+"box": [
+253.246,
+101.06,
+281.972,
+112.1
+]
+},
+{
+"text": "id",
+"box": [
+284.511,
+101.06,
+292.846,
+112.1
+]
+},
+{
+"text": "has",
+"box": [
+295.187,
+101.06,
+310.587,
+112.1
+]
+},
+{
+"text": "12",
+"box": [
+312.972,
+101.06,
+324.2,
+112.1
+]
+},
+{
+"text": "pt",
+"box": [
+326.728,
+101.06,
+336.222,
+112.1
+]
+},
+{
+"text": "before",
+"box": [
+338.607,
+101.06,
+368.371,
+112.1
+]
+},
+{
+"text": "and",
+"box": [
+370.888,
+101.06,
+387.724,
+112.1
+]
+},
+{
+"text": "underlines,",
+"box": [
+390.186,
+101.06,
+440.131,
+112.1
+]
+},
+{
+"text": "the",
+"box": [
+442.626,
+101.06,
+457.629,
+112.1
+]
+},
+{
+"text": "second",
+"box": [
+460.157,
+101.06,
+491.864,
+112.1
+]
+},
+{
+"text": "24",
+"box": [
+494.326,
+101.06,
+505.465,
+112.1
+]
+},
+{
+"text": "pt",
+"box": [
+507.994,
+101.06,
+517.488,
+112.1
+]
+}
+]
+},
+{
+"text": "before and strikes through",
+"box": [
+72.024,
+114.5,
+191.079,
+125.54
+],
+"words": [
+{
+"text": "before",
+"box": [
+72.024,
+114.5,
+101.887,
+125.54
+]
+},
+{
+"text": "and",
+"box": [
+104.272,
+114.5,
+121.152,
+125.54
+]
+},
+{
+"text": "strikes",
+"box": [
+123.592,
+114.5,
+152.748,
+125.54
+]
+},
+{
+"text": "through",
+"box": [
+155.177,
+114.5,
+191.079,
+125.54
+]
+}
+]
+},
+{
+"text": "Case 03: no w:pStyle (Normal, to compare)",
+"box": [
+72.024,
+127.82,
+263.698,
+138.86
+],
+"words": [
+{
+"text": "Case",
+"box": [
+72.024,
+127.82,
+93.011,
+138.86
+]
+},
+{
+"text": "03:",
+"box": [
+95.429,
+127.82,
+109.538,
+138.86
+]
+},
+{
+"text": "no",
+"box": [
+112.066,
+127.82,
+123.68,
+138.86
+]
+},
+{
+"text": "w:pStyle",
+"box": [
+126.14,
+127.82,
+164.526,
+138.86
+]
+},
+{
+"text": "(Normal,",
+"box": [
+166.9,
+127.82,
+206.401,
+138.86
+]
+},
+{
+"text": "to",
+"box": [
+208.774,
+127.82,
+218.291,
+138.86
+]
+},
+{
+"text": "compare)",
+"box": [
+220.764,
+127.82,
+263.698,
+138.86
+]
+}
+]
+}
+]
+}
+]
+}
