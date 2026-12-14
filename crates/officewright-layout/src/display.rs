@@ -1460,6 +1460,7 @@ impl Painting<'_, '_, '_> {
                 let Some(Block::Paragraph(paragraph)) = text_box.blocks().get(*block) else {
                     continue;
                 };
+                crate::tables::report_bar(paragraph, self.location, self.fonts);
                 let mut painting = Painting {
                     document: self.document,
                     paragraph,

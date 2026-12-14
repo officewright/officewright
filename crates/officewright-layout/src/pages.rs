@@ -2095,13 +2095,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         )?;
         let bottom = self.notes_top()?;
         let mut items = Vec::new();
-        if paragraph.props().borders().bar().is_some() {
-            self.fonts.report_once(
-                ReportKind::FeatureUnsupported,
-                &flowed.location,
-                "paragraph borders are not drawn yet beside the paragraph (w:bar)".to_owned(),
-            );
-        }
+        tables::report_bar(paragraph, &flowed.location, self.fonts);
         let origin = Point {
             x: left,
             y: Pt(top),
@@ -3279,6 +3273,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 match (laid.as_ref(), part.paragraph()) {
                     (FramePart::Paragraph(layout, _), Some(paragraph)) => {
                         self.frames_walked = self.frames_walked.saturating_add(walked);
+                        tables::report_bar(paragraph, &part.location, self.fonts);
                         // Its borders, as the frame keeps room for them: the bottom one only
                         // where all its lines are drawn (#597).
                         let part_at = |at: Option<usize>| {

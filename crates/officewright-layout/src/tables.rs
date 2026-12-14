@@ -1813,9 +1813,12 @@ struct Unit {
     /// The part it is of, and its line or band there.
     part: usize,
     index: usize,
-    /// Its top from the top of the content, and its height.
+    /// Its top from the top of the content, and its height, with the room of the borders
+    /// of its paragraph above its first line and below its last (#597).
     top: f64,
     height: f64,
+    /// Where its line is within it, from its top, and the line's own height.
+    text: (f64, f64),
     /// Whether a page may end above it: not inside a nested table's band, and not where
     /// the widow control of its paragraph keeps lines together.
     breaks: bool,
@@ -1932,7 +1935,7 @@ impl<'d> Stacked<'d> {
                 Part::Paragraph {
                     paragraph, layout, ..
                 } => {
-                    let top = frame.top + unit.top - start;
+                    let top = frame.top + unit.top + unit.text.0 - start;
                     Some(TrialLine {
                         paragraph,
                         layout,
@@ -1940,7 +1943,7 @@ impl<'d> Stacked<'d> {
                         cell: frame.cell,
                         part: unit.part,
                         top,
-                        bottom: top + unit.height,
+                        bottom: top + unit.text.1,
                         room: frame
                             .close
                             .map(|close| frame.top + self.extent(from, index + 1) + close),
@@ -2031,10 +2034,16 @@ impl<'d> Stacked<'d> {
                     let top_border = top_border.filter(|_| first.index == 0);
                     let bottom_border =
                         bottom_border.filter(|_| last.index + 1 >= layout.lines.len());
-                    let joined = if first.index == 0 { joined } else { 0.0 };
+                    // The side borders reach up through the space above only to a paragraph
+                    // of the same box that this piece holds too.
+                    let joined = if first.index == 0 && at > units.start {
+                        joined
+                    } else {
+                        0.0
+                    };
                     let origin = Point {
                         x: Pt(0.0),
-                        y: Pt(first.top - start),
+                        y: Pt(first.top + first.text.0 - start),
                     };
                     let mut painting = Painting {
                         document: context.document,
@@ -2157,7 +2166,10 @@ fn stack<'d>(
                 let (top_border, bottom_border, shares_above) =
                     paragraph::box_borders(above.map(Paragraph::props), props, below);
                 let joined = if shares_above { space } else { 0.0 };
-                height += top_border.map_or(0.0, paragraph::border_room);
+                let rooms = (
+                    top_border.map_or(0.0, paragraph::border_room),
+                    bottom_border.map_or(0.0, paragraph::border_room),
+                );
                 let layout = paragraph::lay_out_in_cell(
                     document,
                     (paragraph, label),
@@ -2166,6 +2178,7 @@ fn stack<'d>(
                     location,
                     context.values,
                 );
+                report_bar(paragraph, location, context.fonts);
                 let floating = layout
                     .itemized
                     .items
@@ -2186,19 +2199,26 @@ fn stack<'d>(
                 let widow = props.widow_control();
                 let together = props.keep_lines();
                 let count = layout.lines.len();
+                // The room of its borders goes with its first and last lines, so that a page
+                // that takes a line takes the room it needs above or below it.
+                if count == 0 {
+                    height += rooms.0 + rooms.1;
+                }
                 for (line, laid) in layout.lines.iter().enumerate() {
                     let breaks =
                         line == 0 || (!together && (!widow || (line >= 2 && count - line >= 2)));
+                    let above = if line == 0 { rooms.0 } else { 0.0 };
+                    let below = if line + 1 == count { rooms.1 } else { 0.0 };
                     stacked.units.push(Unit {
                         part: stacked.parts.len(),
                         index: line,
                         top: height,
-                        height: laid.advance(),
+                        height: above + laid.advance() + below,
+                        text: (above, laid.advance()),
                         breaks,
                     });
-                    height += laid.advance();
+                    height += above + laid.advance() + below;
                 }
-                height += bottom_border.map_or(0.0, paragraph::border_room);
                 stacked.parts.push(Part::Paragraph {
                     paragraph,
                     layout,
@@ -2224,6 +2244,7 @@ fn stack<'d>(
                         index: band,
                         top: height,
                         height: drawn.height.0,
+                        text: (0.0, drawn.height.0),
                         breaks: true,
                     });
                     height += drawn.height.0;
@@ -2554,6 +2575,18 @@ fn report_unsupported(table: &Table, location: &Location, fonts: &mut Fonts<'_>)
 
 /// Reports, once, that `paragraph`'s borders are not drawn where it stands: in a note (#597
 /// draws them in the body, table cells, headers, footers and text boxes).
+/// Reports, once, that `paragraph`'s border beside it (`w:bar`) is not drawn, wherever it
+/// stands.
+pub(crate) fn report_bar(paragraph: &Paragraph, location: &Location, fonts: &mut Fonts<'_>) {
+    if paragraph.props().borders().bar().is_some() {
+        fonts.report_once(
+            ReportKind::FeatureUnsupported,
+            location,
+            "paragraph borders are not drawn yet beside the paragraph (w:bar)".to_owned(),
+        );
+    }
+}
+
 pub(crate) fn report_borders(paragraph: &Paragraph, location: &Location, fonts: &mut Fonts<'_>) {
     let borders = paragraph.props().borders();
     let bordered = [
