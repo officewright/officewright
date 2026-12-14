@@ -432,7 +432,6 @@ fn paginate_wrapping<S: PageSink>(
 ) -> Result<Laid<S>> {
     let flow = flow(document, fonts)?;
     let mut notes = Arc::new(NoteNumbers::new(document));
-    report_note_numbers(&notes, fonts);
     // `NUMPAGES` and `SECTIONPAGES` depend on the layout they are part of: each pass lays
     // out with the counts the one before found, until they agree.
     let counted = counts_pages(document);
@@ -440,8 +439,15 @@ fn paginate_wrapping<S: PageSink>(
         pages: 1,
         sections: vec![1; document.sections().len()],
     };
+    // Only the last pass's pages are kept, and only what it reports: each pass reports
+    // from what the report held before the first (#607).
+    let before = fonts.mark();
     let mut pass = 1;
     loop {
+        if pass > 1 {
+            fonts.rewind(&before);
+        }
+        report_note_numbers(&notes, fonts);
         let mut pager = Pager {
             document,
             fonts: &mut *fonts,
@@ -15705,6 +15711,98 @@ mod tests {
         // Page 2: the reference, the rest of the long note under the continuation
         // separator, then the short note.
         assert_eq!(texts(&pages[1]), ["A1", "N", "N", "N", "1", "N"]);
+    }
+
+    #[test]
+    fn only_the_layout_pass_whose_pages_are_kept_is_reported() {
+        use crate::ir::{
+            Field, FieldKind, NoteKind, NotePosition, NoteProps, NoteRestart, NoteSeparators,
+            NumberFormat, VerticalPosition,
+        };
+        // Issue #607: a section that numbers its footnotes again on each page, two on page
+        // 1, which shows NUMPAGES, and one after a page break. The first layout pass numbers
+        // the notes through the section, 1 to 3, and counts 1 page; the second, whose pages
+        // are kept, numbers them on their pages, 1, 2 and 1, and counts 2. The report gives
+        // what the second does: in decimal, in the test font, which has no digits, only 1
+        // and 2 are drawn with the missing-glyph shape; in hexadecimal from FFFE, FFFE and
+        // FFFF are written, and 10000, which hexadecimal cannot represent for Word, is not.
+        let lay = |format: NumberFormat, start: u16| {
+            let mut document = Document::default();
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let mark = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0))
+                    .with_vertical(VerticalPosition::Superscript),
+            );
+            document.set_note_separators(
+                NoteKind::Footnote,
+                NoteSeparators::default()
+                    .with_separator([holding(style, vec![Inline::separator(style)])]),
+            );
+            let notes =
+                [(); 3].map(|()| footnote(&mut document, (style, mark), 1, spacing(0.0, 0.0)));
+            let count = Paragraph::new(style)
+                .with_props(spacing(0.0, 0.0))
+                .with_inlines([Inline::Field(Field::new(FieldKind::NumPages, style))]);
+            let blocks = vec![
+                referencing(style, (0, 0), &[notes[0], notes[1]], spacing(0.0, 0.0)),
+                count.into(),
+                referencing(
+                    style,
+                    (0, 0),
+                    &[notes[2]],
+                    spacing(0.0, 0.0).with_page_break_before(true),
+                ),
+            ];
+            let paged = NoteProps::footnotes()
+                .with_position(NotePosition::PageBottom)
+                .with_restart(NoteRestart::EachPage)
+                .with_format(format)
+                .with_start(start);
+            document.add_section(
+                Section::new(setup())
+                    .with_footnotes(paged)
+                    .with_blocks(blocks),
+            );
+            noted_pages(&document)
+        };
+        let (pages, reported) = lay(NumberFormat::Decimal, 1);
+        let texts = |page: &Separated| -> Vec<String> {
+            page.1.iter().map(|(text, _)| text.clone()).collect()
+        };
+        assert_eq!(pages.len(), 2);
+        assert_eq!(texts(&pages[0]), ["A1", "2", "2", "1", "N", "2", "N"]);
+        assert_eq!(texts(&pages[1]), ["A1", "1", "N"]);
+        let common: Vec<&String> = reported
+            .iter()
+            .filter(|m| m.contains("of the Common script"))
+            .collect();
+        assert_eq!(
+            common,
+            [
+                "no font has 2 characters of the Common script, such as U+0031 '1'; the \
+              missing-glyph shape is drawn"
+            ],
+            "{reported:?}"
+        );
+        let (_, reported) = lay(NumberFormat::Hex, 0xFFFE);
+        assert!(
+            !reported.iter().any(|m| m.contains("cannot represent")),
+            "{reported:?}"
+        );
+        // Nor are the digits of 10000 reported: the hexadecimal numbers are letters, and
+        // NUMPAGES writes 2.
+        assert!(
+            reported
+                .iter()
+                .any(|m| m.starts_with("no font has 1 character of the Common script")),
+            "{reported:?}"
+        );
     }
 
     #[test]

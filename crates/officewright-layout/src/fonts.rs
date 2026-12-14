@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use officewright_font::{FaceId, FontBook, FontRequest, FontResolver, GlyphId, ResolutionKind};
+use officewright_font::{
+    FaceId, FontBook, FontRequest, FontResolver, GlyphId, Resolution, ResolutionKind,
+};
 use unicode_script::UnicodeScript;
 
 use crate::report::{LayoutReport, Location, ReportKind};
@@ -47,7 +49,40 @@ pub(crate) struct Fonts<'a> {
     missing: BTreeMap<&'static str, (Location, BTreeSet<char>)>,
     /// What is reported once per layout run.
     reported: HashSet<String>,
+    /// The families, as the document names them, whose requests led to a substitution,
+    /// with the styles so requested ([`style_bit`]): the report gives the substitutions of
+    /// these requests, so that a layout pass given up takes its own out of the report.
+    substituted: HashMap<String, u8>,
     report: LayoutReport,
+}
+
+/// What the report of a layout run holds at a point, to go back to
+/// ([`Fonts::rewind`]).
+#[derive(Clone, Debug)]
+pub(crate) struct ReportMark {
+    fallbacks: HashSet<(String, String)>,
+    missing: BTreeMap<&'static str, (Location, BTreeSet<char>)>,
+    reported: HashSet<String>,
+    substituted: HashMap<String, u8>,
+    entries: usize,
+}
+
+/// The bit of a request's style, bold or not and italic or not, among the styles of a
+/// family whose requests led to a substitution.
+fn style_bit(bold: bool, italic: bool) -> u8 {
+    1 << (u8::from(bold) * 2 + u8::from(italic))
+}
+
+/// Whether `substituted`, the families whose requests led to a substitution with their
+/// styles, holds a request that led to `resolution`: one for its family without regard to
+/// case, as the resolver compares requests, in its style.
+fn requested(substituted: &HashMap<String, u8>, resolution: &Resolution) -> bool {
+    let request = resolution.request();
+    let family = request.family().trim().to_lowercase();
+    let bit = style_bit(request.is_bold(), request.is_italic());
+    substituted
+        .iter()
+        .any(|(name, styles)| styles & bit != 0 && name.trim().to_lowercase() == family)
 }
 
 impl<'a> Fonts<'a> {
@@ -59,14 +94,45 @@ impl<'a> Fonts<'a> {
             missing: BTreeMap::new(),
             fallbacks: HashSet::new(),
             reported: HashSet::new(),
+            substituted: HashMap::new(),
             report: LayoutReport::default(),
         }
+    }
+
+    /// What the report holds now, to go back to with [`rewind`](Self::rewind).
+    pub(crate) fn mark(&self) -> ReportMark {
+        ReportMark {
+            fallbacks: self.fallbacks.clone(),
+            missing: self.missing.clone(),
+            reported: self.reported.clone(),
+            substituted: self.substituted.clone(),
+            entries: self.report.len(),
+        }
+    }
+
+    /// Takes out of the report what was reported since `mark`, so that a layout pass whose
+    /// pages are dropped leaves nothing in it (#607). Only the report goes back: the faces
+    /// loaded and the fonts resolved stay, and what is reported again after this is
+    /// reported anew.
+    pub(crate) fn rewind(&mut self, mark: &ReportMark) {
+        self.fallbacks.clone_from(&mark.fallbacks);
+        self.missing.clone_from(&mark.missing);
+        self.reported.clone_from(&mark.reported);
+        self.substituted.clone_from(&mark.substituted);
+        self.report.truncate(mark.entries);
     }
 
     /// The face for `family` in bold and italic, as the resolver chooses it.
     pub(crate) fn choose(&mut self, family: &str, bold: bool, italic: bool) -> Choice {
         let request = FontRequest::new(family).bold(bold).italic(italic);
         let resolution = self.resolver.resolve(&request);
+        if resolution.is_substitution() {
+            let styles = match self.substituted.get_mut(family) {
+                Some(styles) => styles,
+                None => self.substituted.entry(family.to_owned()).or_default(),
+            };
+            *styles |= style_bit(bold, italic);
+        }
         Choice {
             face: resolution.face(),
             synthetic_bold: resolution.synthetic_bold(),
@@ -268,7 +334,7 @@ impl<'a> Fonts<'a> {
     }
 
     /// The report: what happened while choosing fonts, then every substitution the
-    /// resolver made.
+    /// resolver made for the requests the report keeps.
     pub(crate) fn into_report(self) -> LayoutReport {
         let mut report = self.report;
         for (script, (location, chars)) in self.missing {
@@ -293,6 +359,9 @@ impl<'a> Fonts<'a> {
             );
         }
         for resolution in self.resolver.substitutions() {
+            if !requested(&self.substituted, resolution) {
+                continue;
+            }
             report.push(
                 ReportKind::FontSubstituted,
                 Location::default(),
@@ -300,5 +369,65 @@ impl<'a> Fonts<'a> {
             );
         }
         report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{book, minimal};
+
+    /// The messages of `fonts`' report.
+    fn messages(fonts: Fonts<'_>) -> Vec<String> {
+        fonts
+            .into_report()
+            .iter()
+            .map(|entry| entry.message().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn rewinding_takes_out_of_the_report_what_was_reported_since_the_mark() {
+        // Issue #607: a layout pass whose pages are dropped leaves nothing in the report.
+        // Before the mark: a family the book lacks, a message, a character no font has;
+        // after it, another family, the first in bold, another message, characters of
+        // another script and of the first, and a fallback.
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let place = Location::default();
+        let test = fonts.choose("Officewright Test", false, false).face;
+        let test = test.expect("the test font");
+        let unsupported = ReportKind::FeatureUnsupported;
+        fonts.choose("Before", false, false);
+        fonts.report_once(unsupported, &place, "before".to_owned());
+        fonts.missing('\u{4E00}', &place);
+        let mark = fonts.mark();
+        fonts.choose("After", false, false);
+        fonts.choose("Before", true, false);
+        fonts.report_once(unsupported, &place, "after".to_owned());
+        fonts.missing('1', &place);
+        fonts.missing('\u{4E01}', &place);
+        fonts.report_fallback("Before", test, 'Z', &place);
+        fonts.rewind(&mark);
+        // After it, what was reported before the mark is not reported again, and what was
+        // reported since is reported anew when it happens again: a message, a fallback, and
+        // a family resolved since the mark.
+        fonts.report_once(unsupported, &place, "before".to_owned());
+        fonts.report_once(unsupported, &place, "after".to_owned());
+        fonts.report_fallback("Before", test, 'Z', &place);
+        fonts.choose("After", false, false);
+        let messages = messages(fonts);
+        assert_eq!(messages.len(), 6, "{messages:?}");
+        assert_eq!(messages[..2], ["before", "after"]);
+        assert!(
+            messages[2].starts_with("\"Before\" has no glyph for some characters, such as U+005A"),
+            "{messages:?}"
+        );
+        assert!(
+            messages[3].starts_with("no font has 1 character of the Han script"),
+            "{messages:?}"
+        );
+        assert!(messages[4].starts_with("\"Before\" → "), "{messages:?}");
+        assert!(messages[5].starts_with("\"After\" → "), "{messages:?}");
     }
 }
