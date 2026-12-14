@@ -11,9 +11,9 @@ use common::{TestResult, book, random_paragraph, word_lines};
 use officewright_core::{PageSize, Pt};
 use officewright_layout::fuzzing;
 use officewright_layout::ir::{
-    Block, Border, BorderSide, BreakClear, Cell, Document, Inline, LineSpacing, Margins, PageSetup,
-    Paragraph, ParagraphProps, PreferredWidth, Row, RunFonts, RunStyle, RunStyleId, Section,
-    Spacing, Table, TableBorders, TableLayout, TableProps,
+    Block, Border, BorderSide, BreakClear, Cell, CompatMode, Document, Inline, LineSpacing,
+    Margins, PageSetup, Paragraph, ParagraphProps, PreferredWidth, Row, RunFonts, RunStyle,
+    RunStyleId, Section, Spacing, Table, TableBorders, TableLayout, TableProps,
 };
 
 /// How far Word's lines may be from ours: the printer's grid of 600 dots per inch and
@@ -413,6 +413,179 @@ fn the_pages_of_line_multiple_keep_what_the_layout_relies_on() -> TestResult {
     let book = book()?;
     let (document, _) = line_multiple();
     fuzzing::check_pages(&book, &document, 10)?;
+    Ok(())
+}
+
+/// The cases of `E-line-multiple-foot` above a footnote, 05 to 08, in compatibility mode
+/// `mode`, as scripts/make-rule-docs.py writes them, each from the top of a page: a
+/// paragraph of exact 20 pt lines whose first references the case's note of one line, an
+/// empty paragraph of exact height, the case's two lines spaced 3 lines (05, 06) or 1.15
+/// lines (07, 08), the text of the second ending 1 pt above (05, 07) or below (06, 08) the
+/// note's line under its separator, and a paragraph after them; widow control off.
+fn line_multiple_foot(mode: CompatMode) -> Document {
+    use officewright_layout::ir::{
+        DocumentSettings, Note, NoteKind, NoteProps, NoteSeparators, VerticalPosition,
+    };
+    let mut document = Document::new(DocumentSettings::default().with_compat_mode(mode));
+    let font = |size: f64| {
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Calibri"))
+            .with_size(Pt(size))
+    };
+    let style = document.add_run_style(font(11.0));
+    let mark = document.add_run_style(font(11.0).with_vertical(VerticalPosition::Superscript));
+    let note_style = document.add_run_style(font(10.0));
+    let note_mark = document.add_run_style(font(10.0).with_vertical(VerticalPosition::Superscript));
+    let single = ParagraphProps::default()
+        .with_spacing(Spacing::default().with_line(LineSpacing::Multiple(1.0)));
+    let holding = |inline: Inline| paragraph(style, single.clone(), vec![inline]);
+    document.set_note_separators(
+        NoteKind::Footnote,
+        NoteSeparators::default()
+            .with_separator([holding(Inline::separator(style))])
+            .with_continuation_separator([holding(Inline::continuation_separator(style))]),
+    );
+    let exact = |height: f64| {
+        ParagraphProps::default()
+            .with_spacing(Spacing::default().with_line(LineSpacing::Exact(Pt(height))))
+            .with_widow_control(false)
+    };
+    // The filler lines and the twips of the empty paragraph that make-rule-docs.py's
+    // foot_case computes for each case.
+    let cases = [
+        ("spaced 3 lines (w:line 720)", 720.0, "above", 30, 351.0),
+        ("spaced 3 lines (w:line 720)", 720.0, "below", 30, 391.0),
+        ("spaced 1.15 lines (w:line 276)", 276.0, "above", 32, 48.0),
+        ("spaced 1.15 lines (w:line 276)", 276.0, "below", 32, 88.0),
+    ];
+    let mut blocks = Vec::new();
+    for (index, (label, line, side, count, room)) in cases.into_iter().enumerate() {
+        let n = index + 5;
+        let note = document.add_note(Note::new(
+            NoteKind::Footnote,
+            [paragraph(
+                note_style,
+                single.clone(),
+                vec![
+                    Inline::note_number(note_mark),
+                    Inline::text(format!(" Footnote {}, one line.", index + 1), note_style),
+                ],
+            )],
+        ));
+        let mut inlines = vec![
+            Inline::text(
+                format!("Case {n:02}: {label}; line 2's text ends 1 pt {side} the footnotes"),
+                style,
+            ),
+            Inline::note_reference(note, false, mark),
+        ];
+        for k in 1..count {
+            inlines.push(Inline::line_break(BreakClear::None, style));
+            inlines.push(Inline::text(format!("Case {n:02} filler line {k}"), style));
+        }
+        let first = exact(20.0).with_page_break_before(index > 0);
+        blocks.push(paragraph(style, first, inlines));
+        blocks.push(paragraph(style, exact(room / 20.0), Vec::new()));
+        let spaced = ParagraphProps::default()
+            .with_spacing(Spacing::default().with_line(LineSpacing::Multiple(line / 240.0)))
+            .with_widow_control(false);
+        let case = format!("Case {n:02} {label}");
+        blocks.push(paragraph(
+            style,
+            spaced,
+            vec![
+                Inline::text(format!("{case}, line 1"), style),
+                Inline::line_break(BreakClear::None, style),
+                Inline::text(format!("{case}, line 2"), style),
+            ],
+        ));
+        blocks.push(paragraph(
+            style,
+            exact(20.0),
+            vec![Inline::text(
+                format!("Case {n:02}: the paragraph after"),
+                style,
+            )],
+        ));
+    }
+    document.add_section(
+        Section::new(a4())
+            .with_footnotes(NoteProps::footnotes())
+            .with_blocks(blocks),
+    );
+    document
+}
+
+/// The baseline of the first glyph run on `page` whose text holds `word`, in points from
+/// the page's top.
+fn baseline_of(page: &fuzzing::PageDump, word: &str) -> Option<f64> {
+    page.text()
+        .lines()
+        .filter(|line| line.starts_with("glyphs ") && line.contains(word))
+        .find_map(|line| {
+            let at = line.split_whitespace().find(|word| word.starts_with('@'))?;
+            let (_, y) = at.trim_start_matches('@').split_once(',')?;
+            y.parse::<f64>().ok().map(|twips| twips / 20.0)
+        })
+}
+
+#[test]
+fn a_line_whose_spacing_reaches_over_the_footnotes_stays_or_moves_as_word_does() -> TestResult {
+    // #717: the second line of each case goes on the page of its note where Word puts it
+    // there (cases 05 and 07 before Word 2013, the room its spacing adds reaching over the
+    // note) and to the next page where Word moves it; and the notes stay at the bottom of
+    // the body, as all four of Word's do, at 759.9 pt in every mode.
+    let book = book()?;
+    let modes = [
+        (CompatMode::Word2003, "-11"),
+        (CompatMode::Word2007, "-12"),
+        (CompatMode::Word2010, "-14"),
+        (CompatMode::Word2013, ""),
+    ];
+    for (mode, suffix) in modes {
+        let laid = fuzzing::paginate(&book, &line_multiple_foot(mode), 20)?;
+        let word = word_lines(&format!("E-line-multiple-foot{suffix}"))?;
+        let page_of = |start: &str| {
+            word.iter()
+                .find(|line| line.text.starts_with(start))
+                .map(|line| line.page)
+                .ok_or(format!("no line {start:?} in Word's render"))
+        };
+        let mut notes = Vec::new();
+        for (index, n) in (5..=8).enumerate() {
+            let label = if n < 7 {
+                "spaced 3 lines (w:line 720)"
+            } else {
+                "spaced 1.15 lines (w:line 276)"
+            };
+            let moves = page_of(&format!("Case {n:02} {label}, line 2"))?
+                != page_of(&format!("Case {n:02}:"))?;
+            // The page of the case's note, and of its spaced paragraph's second line.
+            let spaced = 4 * index + 2;
+            let ours = |line: usize| {
+                laid.pages().iter().position(|page| {
+                    page.fragments().iter().any(|fragment| {
+                        fragment.paragraph() == spaced && fragment.lines().contains(&line)
+                    })
+                })
+            };
+            assert_eq!(
+                ours(1) != ours(0),
+                moves,
+                "{mode:?}, case {n:02}: Word moves line 2: {moves}"
+            );
+            let page = laid
+                .pages()
+                .get(ours(0).ok_or("no first line")?)
+                .ok_or("no page")?;
+            notes.push(baseline_of(page, "Footnote").ok_or("no footnote on the page")?);
+        }
+        let first = notes.first().copied().unwrap_or_default();
+        assert!(
+            notes.iter().all(|note| (note - first).abs() < GRID),
+            "{mode:?}: the notes of cases 05 to 08 at {notes:?}, where Word has them all at one height"
+        );
+    }
     Ok(())
 }
 
