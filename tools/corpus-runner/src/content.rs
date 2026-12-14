@@ -12,9 +12,13 @@
 //! hold, which the translation leaves out whole, are skipped. So is what Word hides, which
 //! the translation leaves out without an entry: the drawings, VML drawings and embedded
 //! objects of hidden runs, and a paragraph hidden whole, its mark and every run hidden, with
-//! all it holds but its section's properties. Hidden is text whose `w:vanish` is on, as the
-//! translation reads it from the run, its character style, its paragraph's style and the
-//! document defaults (not from a table style). Transitional and Strict names are read alike.
+//! all it holds but its section's properties (of such a paragraph the translation still names
+//! its first text frame and right-to-left text and every ruby, which the scan does not ask
+//! for). Hidden is text whose `w:vanish` is on, as the translation reads it from the run, its
+//! character style, its paragraph's style and the document defaults. A table style's value is
+//! not read, though the translation applies it in cells: text a table style alone hides is
+//! still counted, and a drawing whose hiding a table style turns off in a cell is not.
+//! Transitional and Strict names are read alike.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -2155,6 +2159,31 @@ pub(crate) mod tests {
 
     /// #675: hidden text in Strict names, with styles of Strict names in a styles part that
     /// Strict's relationship type names.
+    /// A `w:pStyle` that names a numbering style takes no `w:vanish` from it, as the reader
+    /// reads a numbering style as no paragraph style; the same style typed as a paragraph
+    /// style hides the object.
+    #[test]
+    fn a_numbering_style_named_as_a_paragraph_style_does_not_hide() {
+        let document = r#"<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:pPr><w:pStyle w:val="Hiding"/></w:pPr><w:r><w:t>x</w:t></w:r><w:r><w:object/></w:r></w:p>"#;
+        let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let scan = |kind: &str| {
+            let styles = format!(
+                r#"<w:style xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" w:type="{kind}" w:styleId="Hiding"><w:rPr><w:vanish/></w:rPr></w:style>"#
+            );
+            scan_bytes(package_with(
+                document,
+                ["", "", ""],
+                "",
+                &styles,
+                [&format!("{rel}/settings"), &format!("{rel}/styles")],
+            ))
+            .unwrap()
+            .kinds
+        };
+        assert_eq!(scan("numbering"), ["embedded object"]);
+        assert!(scan("paragraph").is_empty());
+    }
+
     #[test]
     fn hidden_text_is_read_in_strict_names_too() {
         let strict = r#"xmlns:sw="http://purl.oclc.org/ooxml/wordprocessingml/main""#;

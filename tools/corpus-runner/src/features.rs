@@ -242,7 +242,9 @@ pub const MESSAGES: [(&str, Option<&str>); 142] = [
     ("a cell that does not end with a paragraph", None),
     // Not required: fonts the layout cannot use or embed, which rows 3 and 11 look at.
     ("the layout tables of", None),
-    // Text shaped past the layout's budget of work and drawn nominally (#681).
+    // Not required: text shaped past the layout's budget of work (#681), a guard against
+    // pathological fonts and documents that no committed document reaches; the text is
+    // drawn, without kerning, ligatures or mark positioning.
     ("shaping text in", None),
     ("shaping the document's text", None),
     ("is not drawn: ", None),
