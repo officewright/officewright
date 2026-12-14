@@ -2054,14 +2054,14 @@
     "tests/corpus/word-rules/E-paragraph-units-grids.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9269,
-      "ssim_min": 0.9039,
+      "ssim_mean": 0.9314,
+      "ssim_min": 0.9098,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-paragraph-units-line-grid.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.8153,
-      "ssim_min": 0.8153,
+      "ssim_mean": 0.825,
+      "ssim_min": 0.825,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-paragraph-units-normal.docx": {
@@ -2072,8 +2072,8 @@
     },
     "tests/corpus/word-rules/E-paragraph-units-sizes.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.941,
-      "ssim_min": 0.941,
+      "ssim_mean": 0.9813,
+      "ssim_min": 0.9813,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-paragraph-units.docx": {
