@@ -48,8 +48,9 @@ pub(crate) struct Itemized {
     /// codes as the characters they stand for.
     pub(crate) text: String,
     /// The text the PDF gives for copying and searching: the document's, but for the
-    /// lower-case letters drawn as small capitals, which stand for those capitals, as in
-    /// Word's PDF (E-smallcaps-15's reference).
+    /// characters drawn as capitals (`w:caps`, and lower-case letters in small capitals),
+    /// which stand for the capitals drawn, as in Word's PDF (E-greek-caps's and
+    /// E-smallcaps-15's references).
     pub(crate) source: String,
     pub(crate) items: Vec<Item>,
     /// The bytes of the drawn text that each `PAGE` field the layout computes shows.
@@ -537,27 +538,18 @@ impl Builder<'_, '_, '_> {
         // Whether the letter before, past its other combining marks, was a small Greek
         // letter drawn as a capital: a combining tonos after it is left out, as one
         // composed with it is, and a combining dialytika with a tonos keeps the dialytika.
+        // The source of what capitals draw is what they draw (below), so the source leaves
+        // the tonos out too.
         let mut raised_greek = false;
-        let small_caps_only = style.small_caps() && !style.caps();
         for ch in text.chars() {
             if raised_greek && ch == '\u{344}' {
                 let source_start = self.out.source.len();
-                self.out
-                    .source
-                    .push(if small_caps_only { '\u{308}' } else { ch });
+                self.out.source.push('\u{308}');
                 let source = source_start..self.out.source.len();
                 self.character('\u{308}', source, id, style, false);
                 continue;
             }
             if raised_greek && ch == '\u{301}' {
-                // In small capitals the source is what is drawn; in capitals it keeps the
-                // tonos, with the letter before.
-                if !small_caps_only {
-                    self.out.source.push(ch);
-                    if let Some(previous) = self.pending.last_mut() {
-                        previous.source.end = self.out.source.len();
-                    }
-                }
                 continue;
             }
             let lowercase = ch.is_lowercase();
@@ -571,8 +563,16 @@ impl Builder<'_, '_, '_> {
                 vec![ch]
             };
             let small = style.small_caps() && !style.caps() && lowercase;
+            // A character capitals draw (`w:caps`, and a lower-case letter in small
+            // capitals) stands for the capitals drawn, other characters for themselves.
+            // Word's PDF text is what Word draws: in `E-greek-caps` Άλλες in `w:caps` reads
+            // ΆΛΛΕΣ (case 05), Μάιος in `w:caps` and `w:smallCaps` ΜΑΙΟΣ in Greek and
+            // ΜΆΙΟΣ in English, as drawn (cases 06, 07, 09 and 10), and ἄ, left small,
+            // ἄ (case 12); in `E-smallcaps-15` hamburg in small capitals reads HAMBURG.
+            // That Latin and Cyrillic in `w:caps` read so too is a hypothesis: no
+            // reference has lower case typed in `w:caps` in them (#768).
             let source_start = self.out.source.len();
-            if small {
+            if upper {
                 self.out.source.extend(&drawn);
             } else {
                 self.out.source.push(ch);
@@ -1021,7 +1021,7 @@ impl Builder<'_, '_, '_> {
             // clusters in the run's face: a mark, a joiner or the rest of an Indic
             // syllable stays with its base, which the next run would otherwise draw after
             // a dotted circle. Nor is it cut between the characters drawn for one
-            // character of the source (SS for ß). It ends after its last space that is
+            // character of the document (SS for ß). It ends after its last space that is
             // followed by such a start, else at the last such start. In a face HarfRust
             // cannot read, only marks and joiners stay with their base.
             if too_long {
@@ -1058,8 +1058,8 @@ impl Builder<'_, '_, '_> {
             let script = scripts.get(start).copied().unwrap_or(Script::Common);
             let placed = pending.get(start..end).unwrap_or(&[]);
             // Drawn characters that share a source character, or have none (a symbol
-            // whose code is no character), or stand for several (a Greek capital and the
-            // tonos it leaves out).
+            // whose code is no character), or stand for several (each of the capitals
+            // `SS` drawn for `ß` stands for both).
             let source = &self.out.source;
             let expanded = placed.iter().any(|placed| {
                 placed.source.is_empty()
@@ -1490,12 +1490,13 @@ mod tests {
     }
 
     #[test]
-    fn draws_capitals_and_small_capitals_and_small_capitals_stand_for_capitals() {
+    fn draws_capitals_and_small_capitals_which_stand_for_the_capitals_drawn() {
         let mut setup = Setup::new(vec![minimal()]);
         let caps = setup.style(plain(TEST).with_caps(true));
         let small = setup.style(plain(TEST).with_small_caps(true));
+        // Capitals stand for the capitals drawn in the PDF's text, as in Word's (#768).
         let (itemized, _, _) = setup.run(&[Inline::text("\u{E1}a", caps)]);
-        assert_eq!(runs(&itemized), [("\u{C1}A", "\u{E1}a", 10.0)]);
+        assert_eq!(runs(&itemized), [("\u{C1}A", "\u{C1}A", 10.0)]);
         // Small capitals: capitals stay, lowercase letters become smaller capitals, which
         // stand for those capitals in the PDF's text.
         let (itemized, _, _) = setup.run(&[Inline::text("Aa\u{E1}A", small)]);
@@ -1515,8 +1516,8 @@ mod tests {
         );
         let (itemized, _, _) = setup.run(&[Inline::text("i\u{DF}", turkish)]);
         assert_eq!(itemized.text, "\u{130}SS");
-        assert_eq!(itemized.source, "i\u{DF}");
-        // In small capitals they stand for those capitals.
+        assert_eq!(itemized.source, "\u{130}SS");
+        // In small capitals too.
         let turkish_small = setup.style(
             plain(TEST)
                 .with_small_caps(true)
@@ -1568,13 +1569,11 @@ mod tests {
             drawn(&mut setup, "\u{3BF}\u{301}a", small),
             both("\u{39F}A")
         );
-        // In capitals the source keeps the tonos, composed or not.
+        // In capitals too, composed or not, and the dialytika of a combining dialytika
+        // with a tonos is kept: the source is what is drawn (#768).
         assert_eq!(
-            drawn(&mut setup, "\u{3CC}\u{3BF}\u{301}", caps),
-            (
-                "\u{39F}\u{39F}".to_owned(),
-                "\u{3CC}\u{3BF}\u{301}".to_owned()
-            )
+            drawn(&mut setup, "\u{3CC}\u{3BF}\u{301}\u{3B9}\u{344}", caps),
+            both("\u{39F}\u{39F}\u{399}\u{308}")
         );
         // Small capitals leave capitals as they are, with their tonos; Latin keeps its
         // accents.
@@ -1582,10 +1581,7 @@ mod tests {
             drawn(&mut setup, "\u{38C}\u{39F}\u{301}", small),
             both("\u{38C}\u{39F}\u{301}")
         );
-        assert_eq!(
-            drawn(&mut setup, "e\u{301}", caps),
-            ("E\u{301}".to_owned(), "e\u{301}".to_owned())
-        );
+        assert_eq!(drawn(&mut setup, "e\u{301}", caps), both("E\u{301}"));
         // The same letters written otherwise are drawn the same: ΐ fully decomposed, and
         // with a combining dialytika and tonos, and ό with an oxia.
         assert_eq!(
@@ -1604,11 +1600,8 @@ mod tests {
         );
         let caps_and_small = setup.style(plain(TEST).with_caps(true).with_small_caps(true));
         assert_eq!(
-            drawn(&mut setup, "\u{3CC}\u{3BF}\u{301}", caps_and_small),
-            (
-                "\u{39F}\u{39F}".to_owned(),
-                "\u{3CC}\u{3BF}\u{301}".to_owned()
-            )
+            drawn(&mut setup, "\u{3CC}\u{3BF}\u{301}a", caps_and_small),
+            both("\u{39F}\u{39F}A")
         );
     }
 
@@ -2136,7 +2129,7 @@ mod tests {
             let Item::Text(run) = item else { continue };
             assert_eq!(run.source.start, end, "{run:?}");
             end = run.source.end;
-            // ß is two bytes, and so is SS: a run cut between two S would not match.
+            // Each S of one ß stands for both: a run cut between them would not match.
             assert_eq!(run.range.len(), run.source.len());
         }
         assert_eq!(end, itemized.source.len());
@@ -2507,7 +2500,7 @@ mod tests {
         let mut setup = Setup::new(vec![minimal()]);
         let both = setup.style(plain(TEST).with_caps(true).with_small_caps(true));
         let (itemized, _, _) = setup.run(&[Inline::text("a", both)]);
-        assert_eq!(runs(&itemized), [("A", "a", 10.0)]);
+        assert_eq!(runs(&itemized), [("A", "A", 10.0)]);
     }
 
     #[test]
@@ -2667,7 +2660,7 @@ mod tests {
             .with_hint(crate::ir::FontHint::EastAsia);
         let style = setup.style(RunStyle::default().with_fonts(fonts).with_caps(true));
         let (itemized, _, families) = setup.run(&[Inline::text("\u{149}", style)]);
-        assert_eq!(runs(&itemized), [("\u{2BC}N", "\u{149}", 10.0)]);
+        assert_eq!(runs(&itemized), [("\u{2BC}N", "\u{2BC}N", 10.0)]);
         assert_eq!(families, ["Officewright Zzzz"]);
     }
 

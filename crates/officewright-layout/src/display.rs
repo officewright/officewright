@@ -1694,7 +1694,7 @@ fn half_point(points: f64) -> f64 {
 
 /// The glyphs `placed` of `piece` in clusters, each with the text it stands for: the
 /// source characters of its drawn characters, each source character with the cluster
-/// that draws the first character drawn for it (`ß` in capitals, `SS`, goes with the
+/// that draws the first character drawn for it (`SS`, the capitals of `ß`, go with the
 /// first `S`). A cluster's text runs to the next cluster's start in the text, whichever
 /// order the glyphs are in (right-to-left text has them backwards). Soft hyphens and
 /// zero-width spaces stand for no text, and a cluster of nothing else is left out. `tables`
@@ -2983,10 +2983,11 @@ mod tests {
     }
 
     #[test]
-    fn small_capitals_stand_for_the_capitals_they_draw() {
-        // Word's PDF text of small capitals is the capitals it draws: "HAMBURG" for
-        // "hamburg" in E-smallcaps-15's reference. Other text stands for what the document
-        // has: capitals typed, `w:caps` (with or without `w:smallCaps`), and symbols.
+    fn capitals_and_small_capitals_stand_for_the_capitals_they_draw() {
+        // Word's PDF text of capitals and small capitals is the capitals it draws:
+        // "HAMBURG" for "hamburg" in small capitals in E-smallcaps-15's reference, "ΆΛΛΕΣ"
+        // for "Άλλες" in `w:caps` in E-greek-caps's (#768). Other text stands for what the
+        // document has: text in neither, and symbols.
         let text_of = |style: RunStyle, inlines: &dyn Fn(crate::ir::RunStyleId) -> Vec<Inline>| {
             let (items, _) = painted(&[style], |ids, _| {
                 (ParagraphProps::default(), inlines(ids[0]))
@@ -3001,13 +3002,11 @@ mod tests {
         let small = RunStyle::default().with_small_caps(true);
         assert_eq!(text_of(small.clone(), &text), "AASS\u{C9}A");
         assert_eq!(text_of(RunStyle::default(), &text), "aA\u{DF}\u{E9}a");
-        let both = RunStyle::default().with_caps(true).with_small_caps(true);
-        assert_eq!(text_of(both, &text), "aA\u{DF}\u{E9}a");
-        assert_eq!(
-            text_of(RunStyle::default().with_caps(true), &text),
-            "aA\u{DF}\u{E9}a"
-        );
-        // A symbol is not a letter small capitals change: it keeps its character.
+        let caps = RunStyle::default().with_caps(true);
+        let both = caps.clone().with_small_caps(true);
+        assert_eq!(text_of(both, &text), "AASS\u{C9}A");
+        assert_eq!(text_of(caps.clone(), &text), "AASS\u{C9}A");
+        // A symbol is not a letter capitals change: it keeps its character.
         let symbol = |id| {
             vec![
                 Inline::symbol("Officewright Test", 0x0062, id),
@@ -3015,8 +3014,9 @@ mod tests {
             ]
         };
         assert_eq!(text_of(small.clone(), &symbol), "bA");
-        // Greek in capitals draws ό and ο with a combining tonos as Ο, and its text keeps
-        // each character, also after the letter that stands for two (#517).
+        assert_eq!(text_of(caps.clone(), &symbol), "bA");
+        // Greek in capitals draws ό and ο with a combining tonos as Ο, and its text is
+        // what is drawn, the combining tonos left out too (#517).
         let greek = |id| {
             vec![Inline::text(
                 "\u{3CC}\u{3BF}\u{301}\u{3B1}\u{3B2} \u{3B3}",
@@ -3024,8 +3024,8 @@ mod tests {
             )]
         };
         assert_eq!(
-            text_of(RunStyle::default().with_caps(true), &greek),
-            "\u{3CC}\u{3BF}\u{301}\u{3B1}\u{3B2} \u{3B3}"
+            text_of(caps, &greek),
+            "\u{39F}\u{39F}\u{391}\u{392} \u{393}"
         );
         assert_eq!(
             text_of(small, &greek),
