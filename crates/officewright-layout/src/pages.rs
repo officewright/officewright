@@ -5853,6 +5853,136 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_from_its_character_is_placed_before_the_spaces_before_its_anchor() {
+        use crate::ir::VerticalReference as Y;
+        use crate::ir::{HorizontalPlacement, HorizontalReference, VerticalPlacement};
+        // Word's references of `E-anchor-column-character` (cases 01 to 05), an anchor after
+        // "…case 01, ", and `E-vml-anchor-relative` (case 02), one right after a letter: the
+        // character of the anchor is at the end of the text before it, before the spaces
+        // that end that text. Four paragraphs, each with a picture 0 pt from its character
+        // and its paragraph, then "B": after "A"; after "A "; after "A", a run of a space and
+        // a picture placed at x 250 of the page; and after "A ", such a picture and "A".
+        // The first three are at the end of the first "A", the fourth at the end of the
+        // second, where its "B" starts.
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let at = |document: &mut Document, across: (HorizontalReference, f64)| {
+            anchored_picture(
+                document,
+                (across.0, HorizontalPlacement::Offset(Pt(across.1))),
+                (Y::Paragraph, VerticalPlacement::Offset(Pt(0.0))),
+            )
+        };
+        let character = (HorizontalReference::Character, 0.0);
+        let page = (HorizontalReference::Page, 250.0);
+        let paragraphs = [
+            vec![Inline::text("A", style), at(&mut document, character)],
+            vec![Inline::text("A ", style), at(&mut document, character)],
+            vec![
+                Inline::text("A", style),
+                Inline::text(" ", style),
+                at(&mut document, page),
+                at(&mut document, character),
+            ],
+            vec![
+                Inline::text("A ", style),
+                at(&mut document, page),
+                Inline::text("A", style),
+                at(&mut document, character),
+            ],
+        ];
+        let blocks: Vec<Block> = paragraphs
+            .into_iter()
+            .map(|mut inlines| {
+                inlines.push(Inline::text("B", style));
+                Paragraph::new(style)
+                    .with_props(spacing(0.0, 0.0))
+                    .with_inlines(inlines)
+                    .into()
+            })
+            .collect();
+        document.add_section(Section::new(setup()).with_blocks(blocks));
+        let (laid, _) = laid(&document, 10);
+        let pages = laid.expect("pages").pages;
+        let places: Vec<f64> = picture_places(&pages[0])
+            .into_iter()
+            .map(|place| place.0)
+            .filter(|&x| (x - 250.0).abs() > 0.01)
+            .collect();
+        // Where each paragraph's "B" starts.
+        let b: Vec<f64> = pages[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyphs(run)
+                    if run.clusters.iter().any(|cluster| cluster.text == "B") =>
+                {
+                    Some(run.origin.x.0)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(places.len(), 4, "{places:?}");
+        assert_eq!(b.len(), 4, "{b:?}");
+        assert!(places[0] > 20.0, "{places:?}");
+        assert_eq!(places[..3], [places[0]; 3], "{places:?}");
+        assert_eq!(b[0], places[0], "{b:?} {places:?}");
+        // The "B" after the spaces starts further right.
+        assert!(b[1] > places[1] + 1.0, "{b:?} {places:?}");
+        assert!(b[2] > places[2] + 1.0, "{b:?} {places:?}");
+        assert_eq!(places[3], b[3], "{b:?} {places:?}");
+    }
+
+    #[test]
+    fn many_anchors_on_a_line_take_time_in_proportion() {
+        use crate::ir::VerticalReference as Y;
+        use crate::ir::{HorizontalPlacement, HorizontalReference, VerticalPlacement};
+        // "A", then 20,000 times a run of a space and a picture 0 pt from its character:
+        // laid out in a few seconds in a debug build, where finding the character of each
+        // anchor by going back over the spaces and anchors before it took minutes. Each is
+        // at the end of "A".
+        const COUNT: usize = 20_000;
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let mut inlines = vec![Inline::text("A", style)];
+        for _ in 0..COUNT {
+            inlines.push(Inline::text(" ", style));
+            inlines.push(anchored_picture(
+                &mut document,
+                (
+                    HorizontalReference::Character,
+                    HorizontalPlacement::Offset(Pt(0.0)),
+                ),
+                (Y::Paragraph, VerticalPlacement::Offset(Pt(0.0))),
+            ));
+        }
+        document.add_section(Section::new(setup()).with_blocks(vec![holding(style, inlines)]));
+        let started = std::time::Instant::now();
+        let (laid, _) = laid(&document, 10);
+        let elapsed = started.elapsed();
+        let pages = laid.expect("pages").pages;
+        let places = picture_places(&pages[0]);
+        assert_eq!(places.len(), COUNT);
+        assert!(
+            places.iter().all(|place| place.0 == places[0].0),
+            "{:?}",
+            places[0]
+        );
+        assert!(
+            elapsed < LINEAR_NOTES,
+            "{COUNT} anchors on a line took {elapsed:?}: placing them is no longer linear"
+        );
+    }
+
+    #[test]
     fn a_picture_from_a_paragraph_s_first_line_is_measured_from_above_its_space_before() {
         use crate::ir::VerticalReference as Y;
         use crate::ir::{HorizontalPlacement, HorizontalReference, VerticalPlacement};

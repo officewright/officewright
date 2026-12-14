@@ -1211,8 +1211,8 @@
     },
     "tests/corpus/word-rules/E-anchor-column-character.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9803,
-      "ssim_min": 0.9803,
+      "ssim_mean": 0.9859,
+      "ssim_min": 0.9859,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-anchor-effects.docx": {

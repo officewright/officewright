@@ -342,6 +342,55 @@ pub(crate) fn float_position(
     (across, down)
 }
 
+/// Where the object anchored by piece `index` of `pieces`, the pieces of its line, is
+/// anchored across, which an object positioned from its character is placed from, from the
+/// start edge of the column: before the spaces directly before it on its line. Word's
+/// reference of `E-anchor-column-character` (cases 01 to 05) puts the character of an
+/// anchor that follows "…case 01, " at the end of the comma, before the run's trailing
+/// space, and that of `E-vml-anchor-relative` (case 02) one right after a letter at the
+/// end of the letter. Pieces of no width between them, such as other anchors, are passed
+/// over. Hypotheses, as no reference shows them: several spaces, spaces of runs before
+/// the run before the anchor, and spaces after a tab or an inline object are passed over
+/// as one space is; a no-break space is not a space here.
+///
+/// `previous` is the piece of the anchor before this one on the line and where it is
+/// anchored, which this one shares when only spaces and pieces of no width come between
+/// them: so the pieces of a line are looked at once whatever number of anchors it holds.
+fn anchor_x(
+    itemized: &Itemized,
+    pieces: &[Piece],
+    index: usize,
+    previous: Option<(usize, f64)>,
+) -> f64 {
+    let Some(anchor) = pieces.get(index) else {
+        return 0.0;
+    };
+    let mut x = anchor.x.0;
+    let before = pieces.get(..index).unwrap_or(&[]);
+    for (at, piece) in before.iter().enumerate().rev() {
+        if let Some((_, anchored)) = previous.filter(|&(previous, _)| previous == at) {
+            return anchored;
+        }
+        match &piece.kind {
+            PieceKind::Object { height: None, .. } if piece.width.0 == 0.0 => {}
+            PieceKind::Text { .. } => {
+                for glyph in piece.glyphs(itemized).iter().rev() {
+                    let character = itemized
+                        .text
+                        .get(glyph.cluster..)
+                        .and_then(|text| text.chars().next());
+                    if character != Some(' ') {
+                        return x;
+                    }
+                    x = glyph.x.0;
+                }
+            }
+            _ => return x,
+        }
+    }
+    x
+}
+
 /// How a tab's leader is drawn: the family it asks for, its style, the size it is
 /// drawn at, its character scale and its colour.
 #[derive(Clone, Copy)]
@@ -496,7 +545,9 @@ impl Painting<'_, '_, '_> {
             top += line.above.0;
             let baseline = top + line.baseline.0;
             let bounds = (top, top + line.height.0);
-            for piece in &line.pieces {
+            // The last anchor of the line and where it is anchored across ([`anchor_x`]).
+            let mut anchored = None;
+            for (index, piece) in line.pieces.iter().enumerate() {
                 let x = origin.x.0 + piece.x.0;
                 match &piece.kind {
                     PieceKind::Text { item, .. } | PieceKind::Hyphen { item, .. } => {
@@ -547,10 +598,11 @@ impl Painting<'_, '_, '_> {
                         item,
                         height: Some(height),
                     } => self.object(*item, x, baseline - height.0, raise, &mut front),
-                    PieceKind::Object { item, height: None } => {
-                        if matches!(itemized.items.get(*item), Some(Item::Separator(..))) {
+                    PieceKind::Object { item, height: None } => match itemized.items.get(*item) {
+                        Some(Item::Separator(..)) => {
                             self.separator(*item, (x, piece.width), baseline, &mut front);
-                        } else {
+                        }
+                        Some(Item::Anchored(_)) => {
                             // The first line's box reaches up through the space before laid
                             // out above it: Word measures a picture positioned from the line
                             // of a paragraph's first line from the paragraph's top, level
@@ -563,9 +615,12 @@ impl Painting<'_, '_, '_> {
                             // within that box, and the box of a first line moved below a
                             // floating object reaches up from the line's top.
                             let line_box = (top - raise, top + line.height.0);
-                            self.float(*item, (x, line_box, paragraph_top));
+                            let across = anchor_x(itemized, &line.pieces, index, anchored);
+                            anchored = Some((index, across));
+                            self.float(*item, (origin.x.0 + across, line_box, paragraph_top));
                         }
-                    }
+                        _ => {}
+                    },
                     PieceKind::Break { .. } => {}
                 }
             }
