@@ -1720,20 +1720,21 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 if let Some(line) = left_out {
                     (fit, breaks) = (line - first, false);
                 }
-                // On a bare page, a first line whose text goes below the band of an object
-                // reaching past the page's bottom edge, so that it does not fit, would be drawn
-                // where no page shows it (#655): the
+                // On a bare page, a first line that does not fit, whose text goes below the band
+                // of an object reaching past the page's bottom edge, would be drawn where no page
+                // shows it (#655): the
                 // paragraph is laid out again without going around the objects of its lines from
                 // that line on, so that its text runs over or under them, which is reported.
                 // What Word does there is not known yet.
-                if bare && past_page.is_none() {
+                if bare && fit == 0 && past_page.is_none() {
                     let item = layout
                         .lines
                         .get(first)
                         .filter(|line| {
-                            // The bottom of its text, as `fitting` measures it: the room below
-                            // the text of a line of multiple spacing may pass the edge.
-                            let text_bottom = top + line.advance() - line.below_text.0;
+                            // The bottom of its glyphs: the room below the text of a line of
+                            // multiple spacing, or the box of a line of exact spacing, may pass
+                            // the edge while all its text is on the page.
+                            let text_bottom = top + line.above.0 + line.baseline.0 + line.descent.0;
                             line.above.0 > EPSILON
                                 && text_bottom > section.size().height().0 + EPSILON
                         })

@@ -1068,6 +1068,65 @@ fn a_line_whose_text_would_end_just_past_the_page_s_edge_runs_over_the_object() 
     );
 }
 
+/// A picture of 260 by `height` pt from the margin, wrapped top and bottom, at the start of a
+/// paragraph of 30 words in lines of exact `line` pt: the baselines of page 1's lines, and
+/// whether the report says that a line runs over an object it would go below past the page.
+fn below_a_picture(height: f64, line: f64) -> (Vec<f64>, bool) {
+    let document = document(|style, document| {
+        let wrapping = Wrapping {
+            wrap: Wrap::TopAndBottom,
+            side: WrapSide::BothSides,
+            distances: [0.0; 4],
+        };
+        let object = picture(
+            document,
+            (260.0, height),
+            at(0.0),
+            (VerticalReference::Margin, 0.0),
+            wrapping,
+        );
+        vec![
+            Paragraph::new(style)
+                .with_props(
+                    ParagraphProps::default().with_spacing(
+                        Spacing::default()
+                            .with_line(LineSpacing::Exact(Pt(line)))
+                            .with_before(Pt(0.0))
+                            .with_after(Pt(0.0)),
+                    ),
+                )
+                .with_inlines([object, words(30, style)])
+                .into(),
+        ]
+    });
+    let (laid, report) = lay(&document);
+    let baselines = lines(&laid.pages[0]).iter().map(|&(_, y)| y).collect();
+    let over = messages(&report)
+        .iter()
+        .any(|m| m.contains("going below it would take the line past the bottom"));
+    (baselines, over)
+}
+
+#[test]
+fn a_line_of_exact_spacing_whose_glyphs_end_on_the_page_goes_below_the_object() {
+    // From the re-check of #665: lines of exact 40 pt below a picture of 141 pt. The first
+    // line's box passes the page's edge, but its glyphs end at 195.5, on the page: it goes
+    // below the picture, at baseline 193, as on main.
+    let (baselines, over) = below_a_picture(141.0, 40.0);
+    assert_eq!(baselines.first(), Some(&193.0), "{baselines:?}");
+    assert!(!over);
+    // Lines of exact 20 pt, whose glyphs end 18.5 pt below their top: below a picture of
+    // 161 pt they end at 199.5, on the page, and the line goes below it, at baseline 197;
+    // below one of 163 pt they would end at 201.5, past the edge, and the lines run over
+    // the picture from the body's top instead.
+    let (baselines, over) = below_a_picture(161.0, 20.0);
+    assert_eq!(baselines.first(), Some(&197.0), "{baselines:?}");
+    assert!(!over);
+    let (baselines, over) = below_a_picture(163.0, 20.0);
+    assert_eq!(baselines.first(), Some(&36.0), "{baselines:?}");
+    assert!(over);
+}
+
 #[test]
 fn objects_a_page_runs_over_do_not_end_it_before_a_later_object() {
     // As in `a_line_that_going_below_an_object_would_take_past_the_page_s_edge_runs_over_it`,
