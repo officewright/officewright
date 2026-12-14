@@ -1560,6 +1560,46 @@ fn reads_invalid_property_values_as_not_set() {
 }
 
 #[test]
+fn reads_a_colour_with_a_hash_before_its_digits_as_word_does() {
+    // Word reads "#FF0000" as "FF0000" in the colour of text and of an underline and in
+    // the fill of run and paragraph shading (word-rules/E-color-hash.docx, #689).
+    let document = open(
+        r##"<w:p><w:pPr><w:shd w:val="clear" w:color="auto" w:fill="#BFBFBF"/></w:pPr><w:r><w:rPr><w:color w:val="#FF0000"/><w:u w:val="single" w:color="#00ff80"/><w:shd w:val="clear" w:color="auto" w:fill="#808080"/></w:rPr><w:t>x</w:t></w:r></w:p>"##,
+    );
+    assert!(messages(&document).is_empty(), "{:?}", messages(&document));
+    let run = first_run(&document).properties();
+    let read = [
+        run.color().and_then(Color::value),
+        run.underline()
+            .and_then(|underline| underline.color().value()),
+        run.shading().and_then(|shading| shading.fill().value()),
+        first_paragraph(&document)
+            .properties()
+            .shading()
+            .and_then(|shading| shading.fill().value()),
+    ];
+    assert_eq!(
+        read,
+        [
+            Some(ColorValue::Rgb(0xFF, 0, 0)),
+            Some(ColorValue::Rgb(0, 0xFF, 0x80)),
+            Some(ColorValue::Rgb(0x80, 0x80, 0x80)),
+            Some(ColorValue::Rgb(0xBF, 0xBF, 0xBF)),
+        ]
+    );
+    // One "#", before six digits, and nothing else.
+    for written in [
+        "##FF0000", "#F00", "#auto", "#FF00001", "FF0000#", "# FF0000",
+    ] {
+        let document = open(&format!(
+            r#"<w:p><w:r><w:rPr><w:color w:val="{written}"/></w:rPr><w:t>x</w:t></w:r></w:p>"#
+        ));
+        assert_eq!(first_run(&document).properties().color(), None, "{written}");
+        assert_eq!(messages(&document).len(), 1, "{written}");
+    }
+}
+
+#[test]
 fn reads_run_properties_through_the_fallback_of_alternate_content() {
     let document = open(
         r#"<w:p><w:r><w:rPr><mc:AlternateContent><mc:Choice Requires="w14"><w14:glow w14:rad="1"/></mc:Choice><mc:Fallback><w:b/></mc:Fallback></mc:AlternateContent><w:i/></w:rPr><w:t>x</w:t></w:r></w:p>"#,

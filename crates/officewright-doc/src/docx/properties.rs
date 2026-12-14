@@ -391,7 +391,7 @@ fn fonts(element: Element<'_>, names: &Names, report: Report<'_>) -> RunFonts {
 fn color(element: Element<'_>, names: &Names, attributes: [&str; 4], report: Report<'_>) -> Color {
     let [val, theme, tint, shade] = attributes;
     Color {
-        value: value(element, names, val, hex_color, report),
+        value: value(element, names, val, word_hex_color, report),
         theme: value(element, names, theme, ThemeColor::from_xml, report),
         tint: value(element, names, tint, hex_byte, report),
         shade: value(element, names, shade, hex_byte, report),
@@ -413,6 +413,18 @@ pub(super) fn shading(element: Element<'_>, names: &Names, report: Report<'_>) -
             ["fill", "themeFill", "themeFillTint", "themeFillShade"],
             report,
         ),
+    }
+}
+
+/// ST_HexColor as Word reads it: also six hexadecimal digits after one `#`, which the
+/// schema does not allow. Word reads `#FF0000` as `FF0000` in the colour of text, of an
+/// underline and in the fill of run and paragraph shading, and saves it without the `#`
+/// (`word-rules/E-color-hash.docx`, #689).
+fn word_hex_color(value: &str) -> Option<ColorValue> {
+    match value.strip_prefix('#') {
+        Some(digits) if digits.len() == 6 => hex_color(digits),
+        Some(_) => None,
+        None => hex_color(value),
     }
 }
 
