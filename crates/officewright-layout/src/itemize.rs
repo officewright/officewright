@@ -1636,6 +1636,20 @@ mod tests {
         let style = setup.style(plain("Officewright Dmgd"));
         let (_, _, families) = setup.run(&[Inline::text("\u{2011}", style)]);
         assert_eq!(families, ["Officewright Zzzz"]);
+        // A symbol font with a code 2D falls back too: its code 2D need not be a hyphen.
+        let mut setup = Setup::new(vec![
+            renamed(
+                crate::testing::with_non_breaking_hyphen(minimal()),
+                "Officewright Zzzz",
+            ),
+            renamed(
+                crate::testing::with_symbol_hyphen(minimal()),
+                "Officewright Symb",
+            ),
+        ]);
+        let style = setup.style(plain("Officewright Symb"));
+        let (_, _, families) = setup.run(&[Inline::text("\u{2011}", style)]);
+        assert_eq!(families, ["Officewright Zzzz"]);
     }
 
     #[test]

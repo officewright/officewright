@@ -571,7 +571,8 @@ fn place(
 /// 08; #719), where HarfRust would take the face's U+2010 or its missing-glyph shape; the
 /// text stays U+2011, which no line ends after. Only the first glyph of the hyphen's
 /// cluster is drawn so, a mark after it keeping its own; the offsets HarfRust gave stay.
-/// A symbol font is left as it is, as the itemizer leaves no U+2011 in one.
+/// A symbol font is left as it is: the itemizer leaves U+2011 in one only when no font
+/// has it, and reports that the missing-glyph shape is drawn, which it then is.
 fn hyphen_minus_for_non_breaking_hyphens(face: &FontFace, text: &str, glyphs: &mut [ShapedGlyph]) {
     if !text.contains(NON_BREAKING_HYPHEN)
         || face.glyph_id(NON_BREAKING_HYPHEN).is_some()
@@ -874,6 +875,18 @@ mod tests {
         let run = Shaper::new().shape(&marked, "\u{2011}\u{301}", &ShapeRequest::default());
         let glyphs: Vec<u16> = ids(&run).iter().map(|glyph| glyph.0).collect();
         assert_eq!(glyphs, [2, 4]);
+        // A symbol font with a code 2D keeps its missing-glyph shape for U+2011: its code 2D
+        // need not be a hyphen.
+        let symbol = ShapingFace::new(
+            FontFace::from_bytes(
+                crate::testing::with_symbol_hyphen(crate::testing::minimal()),
+                0,
+            )
+            .expect("the test font"),
+        );
+        assert!(symbol.face().is_symbol());
+        let run = Shaper::new().shape(&symbol, "\u{2011}", &ShapeRequest::default());
+        assert_eq!(ids(&run)[0].0, 0);
     }
 
     #[test]
