@@ -739,3 +739,88 @@ fn a_chain_that_moves_draws_its_leaders_once() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn a_paragraph_s_border_takes_its_width_and_space_as_word_draws_them() -> TestResult {
+    use officewright_layout::ir::{BorderStyle, ParagraphBorders};
+
+    // #597: Word's reference of `E-cut-lines-text`: between "Part A", a paragraph of a
+    // border 1 pt from its text, and "Part B", in Calibri 11 pt. The lines go as far apart
+    // as a line and the border's room: its width and its space, each at 0.96 of its size.
+    let book = book()?;
+    let word = word_lines("E-cut-lines-text")?;
+    let top = |text: &str| -> TestResult<f64> {
+        Ok(word
+            .iter()
+            .find(|line| line.text.starts_with(text))
+            .ok_or_else(|| format!("no line {text:?}"))?
+            .top)
+    };
+    let mut document = Document::default();
+    let style = document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Calibri"))
+            .with_size(Pt(11.0))
+            .with_size_complex_script(Pt(11.0)),
+    );
+    let border = |style: BorderStyle, width: f64| {
+        Border::default()
+            .with_style(style)
+            .with_width(Pt(width))
+            .with_space(Pt(1.0))
+    };
+    // The case, the line of Word's that the border follows or precedes, the next one, and
+    // the borders of the paragraph between.
+    let cases = [
+        (
+            "case 01",
+            ("Cut line single", "Part B of case 01"),
+            ParagraphBorders::default().with_bottom(Some(border(BorderStyle::Single, 0.5))),
+        ),
+        (
+            "case 02",
+            ("Cut line thick", "Part B of case 02"),
+            ParagraphBorders::default().with_bottom(Some(border(BorderStyle::Thick, 1.5))),
+        ),
+        (
+            "case 04",
+            ("Cut line dashed", "Part B of case 04"),
+            ParagraphBorders::default().with_bottom(Some(border(BorderStyle::Dashed, 0.5))),
+        ),
+        (
+            "case 07",
+            ("Part A of case 07", "Cut line on top"),
+            ParagraphBorders::default(),
+        ),
+    ];
+    for (case, (from, to), borders) in cases {
+        let pitch = top(to)? - top(from)?;
+        let bordered = ParagraphProps::default().with_borders(borders);
+        let on_top = ParagraphProps::default().with_borders(
+            ParagraphBorders::default().with_top(Some(border(BorderStyle::Single, 0.5))),
+        );
+        let (first, second) = if case == "case 07" {
+            (ParagraphProps::default(), on_top)
+        } else {
+            (bordered, ParagraphProps::default())
+        };
+        let blocks = vec![
+            paragraph(style, first, vec![Inline::text("Cut line", style)]),
+            paragraph(style, second, vec![Inline::text("Part B", style)]),
+        ];
+        let mut document = document.clone();
+        document.add_section(Section::new(a4()).with_blocks(blocks));
+        let laid = fuzzing::paginate(&book, &document, 10)?;
+        let page = laid.pages().first().ok_or("no page")?;
+        let tops: Vec<f64> = page.fragments().iter().map(|f| f.top()).collect();
+        let [a, b] = tops[..] else {
+            return Err(format!("{case}: fragments {tops:?}").into());
+        };
+        let ours = b - a;
+        assert!(
+            (ours - pitch).abs() <= GRID,
+            "{case}: {ours} pt, Word's {pitch} pt"
+        );
+    }
+    Ok(())
+}
