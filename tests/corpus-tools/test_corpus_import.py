@@ -4066,6 +4066,54 @@ class EmbeddedFonts(unittest.TestCase):
         self.assertIn(f"{written}/fontTable.xml: the embedRegular of 'Liberation Mono' is in "
                       f"{written}/Gone.bin, which the package does not have", self.check(parts)[0])
 
+    def test_a_font_table_is_found_by_its_relationship_and_its_entries_at_any_depth(self):
+        # Whatever the font table is named, and however deep its entry is, the font it leads
+        # to through a font relationship is checked: the test font found, a foreign one
+        # refused by its part.
+        foreign = rules.obfuscated(self.FOREIGN, self.key)
+        refused = ("word/media/f.bin, the embedRegular of 'Liberation Mono', is not one of the "
+                   f"OFL test fonts THIRD-PARTY-NOTICES.md names (SHA-256 {sha256(self.FOREIGN)})")
+        packages = re_check_packages(self.parts, self.parts[self.PART], self.key, "font")
+        for table, parts in packages.items():
+            with self.subTest(table):
+                self.assertEqual(self.check(parts), ([], [importer.EmbeddedFont(
+                    "word/media/f.bin", "Liberation Mono", self.MONO, self.MONO_SHA256)]))
+                parts = dict(parts)
+                parts["word/media/f.bin"] = foreign
+                self.assertEqual(self.check(parts), ([refused], []))
+        # A font table under the Strict relationship type.
+        rels = "word/_rels/document.xml.rels"
+        strict = dict(packages["word/fontTable.dat"])
+        strict[rels] = strict[rels].replace(
+            b"http://schemas.openxmlformats.org/officeDocument/2006/relationships/fontTable",
+            b"http://purl.oclc.org/ooxml/officeDocument/relationships/fontTable")
+        self.assertNotEqual(strict[rels], packages["word/fontTable.dat"][rels])
+        strict["word/media/f.bin"] = foreign
+        self.assertEqual(self.check(strict), ([refused], []))
+        # Every relationship of a font table, of any type, leads to a part that must be a
+        # font an entry names; the same relationship of another part does not.
+        picture = (b'<Relationship Id="rId9" Type="http://schemas.openxmlformats.org/'
+                   b'officeDocument/2006/relationships/image" Target="media/x.png"/>'
+                   b"</Relationships>")
+        extra = self.replaced("word/_rels/fontTable.xml.rels", b"</Relationships>", picture)
+        extra["word/media/x.png"] = b"\x89PNG\r\n\x1a\n" + bytes(64)
+        self.assertEqual(self.check(extra), (
+            ["word/media/x.png is an embedded font that no font table entry names"],
+            self.check()[1]))
+        other = self.replaced(rels, b"</Relationships>", picture)
+        other["word/media/x.png"] = extra["word/media/x.png"]
+        self.assertEqual(self.check(other), self.check())
+        # A target outside the package, or one it does not have, holds nothing to check.
+        nothing = self.replaced("word/_rels/fontTable.xml.rels", b"</Relationships>", (
+            b'<Relationship Id="rId8" Type="http://schemas.openxmlformats.org/officeDocument/'
+            b'2006/relationships/hyperlink" Target="https://example.com/" TargetMode="External"/>'
+        ) + picture)
+        self.assertEqual(self.check(nothing), self.check())
+        # An embedding element outside a font element is no entry, and is not read.
+        stray = self.replaced("word/fontTable.xml", b"</w:fonts>",
+                              b'<w:embedBold r:id="rId7"/></w:fonts>')
+        self.assertEqual(self.check(stray), self.check())
+
     def moved_font(self, target, entries, rels="word/_rels/fontTable.xml.rels"):
         """The rule document's parts with the font table's relationship (in the entry rels)
         going to target, and entries in place of the font part."""
@@ -4114,6 +4162,45 @@ def sfnt_of(postscript, count=9):
     return head + body
 
 
+def sfnt_tables(font):
+    """The (tag, bytes) of each table of a font's table directory, in its order."""
+    count = struct.unpack_from(">H", font, 4)[0]
+    return [(tag, font[offset : offset + length]) for tag, _, offset, length in (
+        struct.unpack_from(">4sIII", font, 12 + 16 * k) for k in range(count))]
+
+
+MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+
+def re_check_packages(parts, font, key, kind):
+    """E-embedded-font's parts made into the two packages of the PR's re-check, by the name
+    of the part that holds the font table's entry: word/fontTable.dat, the font table
+    renamed, and word/fontTable.xml, its embedRegular under mc:AlternateContent and
+    mc:Fallback. In each the entry has the w:fontKey key, and the font table's relationship,
+    of the given kind (font, image), leads to font in word/media/f.bin."""
+    relationship = f'relationships/{kind}" Target="media/f.bin"'.encode()
+    rels = parts["word/_rels/fontTable.xml.rels"].replace(
+        b'relationships/font" Target="fonts/font1.odttf"', relationship)
+    table = parts["word/fontTable.xml"].replace(rules.EMBEDDED_MONO.key.encode(), key.encode())
+    common = {n: d for n, d in parts.items() if n not in (
+        "word/fonts/font1.odttf", "word/fontTable.xml", "word/_rels/fontTable.xml.rels")}
+    common["word/media/f.bin"] = font
+    renamed = dict(common)
+    renamed["word/fontTable.dat"] = table
+    renamed["word/_rels/fontTable.dat.rels"] = rels
+    renamed["word/_rels/document.xml.rels"] = renamed["word/_rels/document.xml.rels"].replace(
+        b'Target="fontTable.xml"', b'Target="fontTable.dat"')
+    renamed["[Content_Types].xml"] = renamed["[Content_Types].xml"].replace(
+        b'"/word/fontTable.xml"', b'"/word/fontTable.dat"')
+    alternate = dict(common)
+    alternate["word/fontTable.xml"] = re.sub(
+        rb"(<w:embedRegular [^>]*/>)",
+        f'<mc:AlternateContent xmlns:mc="{MC}"><mc:Fallback>'.encode() + rb"\1"
+        + b"</mc:Fallback></mc:AlternateContent>", table)
+    alternate["word/_rels/fontTable.xml.rels"] = rels
+    return {"word/fontTable.dat": renamed, "word/fontTable.xml": alternate}
+
+
 def zipped(entries):
     """A ZIP package of the (name, bytes) entries."""
     out = io.BytesIO()
@@ -4149,6 +4236,10 @@ class FontContent(unittest.TestCase):
         eot[34:36] = b"\x4c\x50"
         self.assertTrue(importer.holds_font(bytes(eot)))
         eot[0:4] = (81).to_bytes(4, "little")
+        self.assertFalse(importer.holds_font(bytes(eot)))
+        # Its length without the magic number is not a font either.
+        eot[0:4] = (80).to_bytes(4, "little")
+        eot[34:36] = b"\x4c\x51"
         self.assertFalse(importer.holds_font(bytes(eot)))
         # As stored, obfuscated, and with its signature gone; the test font too.
         for font in (self.foreign, self.mono, sfnt_of("Five", 5)):
@@ -4212,37 +4303,70 @@ class FontContent(unittest.TestCase):
             parts[self.PART] = data
             self.assertEqual(self.check(parts), [f"{self.PART} {self.MESSAGE}"])
 
-    def test_the_re_check_s_packages_are_refused_by_content(self):
-        # A font a reader could take, which the checks by name, relationship and content type
-        # do not see: the font table named otherwise than .xml, and an embedRegular under
-        # mc:AlternateContent; each with an image relationship to the foreign font.
-        foreign = rules.obfuscated(self.foreign, self.key)
-        image = b"relationships/image\" Target=\"media/f.bin\""
-        renamed = {n: d for n, d in self.parts.items()
-                   if n not in (self.PART, "word/fontTable.xml", "word/_rels/fontTable.xml.rels")}
-        renamed["word/fontTable.dat"] = self.parts["word/fontTable.xml"]
-        renamed["word/_rels/fontTable.dat.rels"] = self.parts[
-            "word/_rels/fontTable.xml.rels"].replace(
-            b"relationships/font\" Target=\"fonts/font1.odttf\"", image)
-        renamed["word/_rels/document.xml.rels"] = renamed["word/_rels/document.xml.rels"].replace(
-            b'Target="fontTable.xml"', b'Target="fontTable.dat"')
-        renamed["word/media/f.bin"] = foreign
-        mc = "http://schemas.openxmlformats.org/markup-compatibility/2006"
-        alternate = {n: d for n, d in self.parts.items() if n != self.PART}
-        alternate["word/fontTable.xml"] = re.sub(
-            rb"(<w:embedRegular [^>]*/>)",
-            f'<mc:AlternateContent xmlns:mc="{mc}"><mc:Fallback>'.encode() + rb"\1"
-            + b"</mc:Fallback></mc:AlternateContent>", self.parts["word/fontTable.xml"])
-        alternate["word/_rels/fontTable.xml.rels"] = self.parts[
-            "word/_rels/fontTable.xml.rels"].replace(
-            b"relationships/font\" Target=\"fonts/font1.odttf\"", image)
-        alternate["word/media/f.bin"] = foreign
+    # A key whose first bytes turn a TrueType font's first bytes, 00 01 00 00, into a ZIP's
+    # signature, PK\x03\x04.
+    ZIP_KEY = "{8A2F6C41-3B7D-4E95-A0C8-5D1F04034A50}"
+
+    def crafted_forms(self):
+        """A foreign font in three forms, each with the w:fontKey that obfuscates it: behind a
+        ZIP's signature, with an empty ZIP's end record after it, so that the entry opens as
+        a package with no entries; a collection of one font whose table directory starts at
+        byte 2048; and a font with a table of no length at offset 0 after every second
+        record, its tags still sorted."""
+        behind_zip = rules.obfuscated(self.foreign, self.ZIP_KEY) + b"PK\x05\x06" + bytes(18)
+        self.assertEqual(behind_zip[:4], b"PK\x03\x04")
+        with zipfile.ZipFile(io.BytesIO(behind_zip)) as archive:
+            self.assertEqual(archive.infolist(), [])
+        tables = sfnt_tables(self.foreign)
+        head, body = directory(b"\x00\x01\x00\x00", tables, 2048 + 12 + 16 * len(tables))
+        header = b"ttcf" + struct.pack(">HHII", 1, 0, 1, 2048)
+        far = header + bytes(2048 - len(header)) + head + body
+        records = []
+        for index, (tag, data) in enumerate(tables):
+            records.append((tag, data))
+            if index % 2:
+                records.append((tag[:3] + bytes([tag[3] + 1]), None))
+        self.assertEqual([tag for tag, _ in records], sorted(tag for tag, _ in records))
+        start = 12 + 16 * len(records)
+        head = b"\x00\x01\x00\x00" + struct.pack(">HHHH", len(records), 16, 0, 0)
+        body = b""
+        for tag, data in records:
+            if data is None:
+                head += struct.pack(">4sIII", tag, 0, 0, 0)
+            else:
+                head += struct.pack(">4sIII", tag, 0, start + len(body), len(data))
+                body += data + bytes(-len(data) % 4)
+        return [("behind a ZIP's signature", behind_zip, self.ZIP_KEY),
+                ("a directory at byte 2048", rules.obfuscated(far, self.key), self.key),
+                ("empty tables between", rules.obfuscated(head + body, self.key), self.key)]
+
+    def test_the_re_check_s_packages_are_refused_by_name_and_by_content(self):
+        # A font the DOCX reader takes, which no check by name, relationship type or content
+        # type saw before: (a) the font table named otherwise than .xml, (b) its embedRegular
+        # under mc:AlternateContent; each with an image relationship of the font table to a
+        # foreign font in word/media/f.bin, in each crafted form.
         allowed = importer.ofl_test_fonts()
-        for parts in (renamed, alternate):
-            # The checks by name find nothing to refuse ...
-            self.assertEqual(importer.embedded_fonts(parts, allowed), ([], []))
-            # ... the content check does.
-            self.assertEqual(self.check(parts), [f"word/media/f.bin {self.MESSAGE}"])
+        for form, font, key in self.crafted_forms():
+            for table, parts in re_check_packages(self.parts, font, key, "image").items():
+                with self.subTest(form=form, table=table):
+                    self.assertEqual(importer.embedded_fonts(parts, allowed), ([
+                        f"{table}: the embedRegular of 'Liberation Mono' names no font "
+                        "relationship of its part",
+                        "word/media/f.bin is an embedded font that no font table entry names"],
+                        []))
+                    # The content check finds the font behind a ZIP's signature; the other
+                    # two forms are past its limits (holds_font).
+                    self.assertEqual(self.check(parts), [f"word/media/f.bin {self.MESSAGE}"]
+                                     if form == "behind a ZIP's signature" else [])
+        for form, font, _ in self.crafted_forms()[1:]:
+            self.assertFalse(importer.holds_font(font), form)
+        # A package's own bytes are measured against the fonts' lengths and tails like any
+        # entry's: were the font behind a ZIP's signature an allowed one, it would pass.
+        _, behind_zip, _ = self.crafted_forms()[0]
+        tails = {(len(behind_zip), hashlib.sha256(behind_zip[32:]).hexdigest())}
+        self.assertEqual(importer.foreign_fonts([("f.bin", behind_zip)], tails), [])
+        self.assertEqual(importer.foreign_fonts([("f.bin", behind_zip)], self.tails),
+                         [f"f.bin {self.MESSAGE}"])
 
     def test_a_font_in_a_nested_package_is_refused(self):
         foreign = rules.obfuscated(self.foreign, self.key)
@@ -4253,15 +4377,29 @@ class FontContent(unittest.TestCase):
                          [f"word/embeddings/doc.docx/word/fonts/f.odttf {self.MESSAGE}"])
         parts["word/embeddings/doc.docx"] = zipped([("word/fonts/f.odttf", self.parts[self.PART])])
         self.assertEqual(self.check(parts), [])
+        # Its data starts after the name and the extra field of its local header.
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as archive:
+            info = zipfile.ZipInfo("word/fonts/f.odttf")
+            info.extra = b"\xfe\xca\x00\x00"
+            archive.writestr(info, self.parts[self.PART])
+        parts["word/embeddings/doc.docx"] = out.getvalue()
+        self.assertTrue(importer.holds_font(out.getvalue()))
+        self.assertEqual(self.check(parts), [])
         # Deeper, and deeper than three packages, and one that cannot be read.
         deep = zipped([("f.bin", foreign)])
         for level in range(2):
             deep = zipped([(f"level{level}.docx", deep)])
         parts["word/embeddings/doc.docx"] = deep
+        # level1.docx stores level0.docx and with it the font, at a 4-aligned offset of its
+        # own bytes; only an entry that holds a font itself is left out of the bytes of the
+        # package that stores it, so level1.docx is taken for a font too.
         self.assertEqual(self.check(parts), [
+            f"word/embeddings/doc.docx/level1.docx {self.MESSAGE}",
             f"word/embeddings/doc.docx/level1.docx/level0.docx/f.bin {self.MESSAGE}"])
         parts["word/embeddings/doc.docx"] = zipped([("level2.docx", deep)])
         self.assertEqual(self.check(parts), [
+            f"word/embeddings/doc.docx/level2.docx/level1.docx {self.MESSAGE}",
             "word/embeddings/doc.docx/level2.docx/level1.docx/level0.docx is a package nested "
             "too deep to check for fonts"])
         parts["word/embeddings/doc.docx"] = b"PK\x03\x04" + bytes(100)

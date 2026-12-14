@@ -15,12 +15,16 @@ under WSL). For every <name>.json there the script checks that
   - the re-saved copy names no language and no number format the input did not have
     (they would say where Word ran), unless --allow-locale accepts them;
   - the re-saved copy holds no font but the OFL test fonts that THIRD-PARTY-NOTICES.md names
-    with their SHA-256 (#145): every entry, and every entry of a package nested in it, is
-    checked by what it holds, whatever names it, and one that holds a font (holds_font) must
-    have the length and the bytes after the first 32 of such a font (foreign_fonts); besides,
-    it names no part twice (its entry names read as OPC compares part names, part_key), and
-    every font part is reached by a font table entry and is such a font de-obfuscated with
-    the entry's key or as stored (embedded_fonts);
+    with their SHA-256 (#145), as far as two checks find: it names no part twice (its entry
+    names read as OPC compares part names, part_key), and every font part (under
+    word/fonts/, of a font content type, or the target of a font relationship or of any
+    relationship of a font table) is reached by a font table entry and is such a font
+    de-obfuscated with the entry's key or as stored, a font table being what a fontTable
+    relationship leads to, whatever its name, and its entries' embedding elements read at
+    any depth (embedded_fonts); besides, every entry, every entry of a package nested in it
+    and such a package's own bytes are checked by what they hold, whatever names them, and
+    what holds_font takes for a font, within the limits it names, must have the length and
+    the bytes after the first 32 of such a font (foreign_fonts);
   - Word kept the compatibility mode of the input, and pdfinfo and pdftotext count the pages
     Word counted.
 
@@ -132,6 +136,10 @@ FONT_FACES = ("embedRegular", "embedBold", "embedItalic", "embedBoldItalic")
 FONT_RELATIONSHIPS = (
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/font",
     "http://purl.oclc.org/ooxml/officeDocument/relationships/font",
+)
+FONT_TABLE_RELATIONSHIPS = (
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/fontTable",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/fontTable",
 )
 GUID = re.compile(r"\{[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}")
 OFL_NOTICE = "License: SIL Open Font License 1.1"
@@ -952,68 +960,89 @@ def font_typed_parts(parts: dict[str, bytes]) -> set[str]:
     return {name for name in parts if font_type(kind_of(name))}
 
 
+def face_elements(root: ElementTree.Element) -> list[tuple[str, ElementTree.Element]]:
+    """The elements that embed a font's face (FONT_FACES) at any depth under a font element,
+    wrappers such as mc:AlternateContent, mc:Choice and mc:Fallback included, in document
+    order, each with the w:name of the nearest font element above it ("" for none)."""
+    found = []
+    stack: list[tuple[ElementTree.Element, str | None]] = [(root, None)]
+    while stack:
+        element, family = stack.pop()
+        name = local_name(element.tag)
+        if name == "font":
+            family = next((v for k, v in element.attrib.items() if local_name(k) == "name"), "")
+        elif family is not None and name in FONT_FACES:
+            found.append((family, element))
+        stack.extend((child, family) for child in reversed(element))
+    return found
+
+
 def embedded_fonts(
     parts: dict[str, bytes], allowed: dict[str, str]
 ) -> tuple[list[str], list[EmbeddedFont]]:
     """The fonts a package embeds, checked against allowed (SHA-256 to file, as
     ofl_test_fonts() gives them): the problems, each naming its part, and the fonts that are
-    allowed. Every element that embeds a font (w:embedRegular and the others) must lead
-    through a font relationship of its part to a part of the package, and that part's bytes,
-    de-obfuscated with its w:fontKey (or as they are, for a part stored plain), must be an
-    allowed font. A part that holds a font otherwise (under word/fonts/, the target of a
-    font relationship, or of a font content type, its name read as part_key() reads it) that
-    no such element names is refused, since nothing says how to read it."""
+    allowed. Every element that embeds a font (w:embedRegular and the others), at any depth
+    under a font element of an XML part or of a font table, must lead through a font
+    relationship of its part to a part of the package, and that part's bytes, de-obfuscated
+    with its w:fontKey (or as they are, for a part stored plain), must be an allowed font. A
+    font table is what a fontTable relationship of any part leads to, whatever its name, as
+    officewright-doc finds the main part's. A part that holds a font otherwise (under
+    word/fonts/, the target of a font relationship, of any relationship of a font table, or
+    of a font content type, its name read as part_key() reads it) that no such element names
+    is refused, since nothing says how to read it."""
     problems: list[str] = []
     fonts: list[EmbeddedFont] = []
     relationships = package_relationships(parts)
     holding = {name for name in parts if part_key(name).startswith("word/fonts/")}
     holding |= font_typed_parts(parts)
+    tables = set()
     for entries in relationships.values():
         for kind, target in entries.values():
             if kind in FONT_RELATIONSHIPS and target in parts:
                 holding.add(target)
+            if kind in FONT_TABLE_RELATIONSHIPS and target in parts:
+                tables.add(target)
+    # officewright-doc takes a font table's relationship by its id, whatever its type.
+    for table in tables:
+        holding |= {target for _, target in relationships.get(part_key(table), {}).values()
+                    if target in parts}
     named = set()
     for name, data in parts.items():
-        if not part_key(name).endswith(".xml"):
+        if not (part_key(name).endswith(".xml") or name in tables):
             continue
-        for font in ElementTree.fromstring(data).iter():
-            if local_name(font.tag) != "font":
+        for family, element in face_elements(ElementTree.fromstring(data)):
+            face = local_name(element.tag)
+            what = f"{name}: the {face} of {family!r}"
+            attributes = {local_name(k): v for k, v in element.attrib.items()}
+            rel = relationships.get(part_key(name), {}).get(attributes.get("id", ""))
+            if rel is None or rel[0] not in FONT_RELATIONSHIPS:
+                problems.append(f"{what} names no font relationship of its part")
                 continue
-            family = next((v for k, v in font.attrib.items() if local_name(k) == "name"), "")
-            for element in font:
-                face = local_name(element.tag)
-                if face not in FONT_FACES:
+            part = rel[1]
+            if part is None or part not in parts:
+                problems.append(f"{what} is in {part or 'a file outside the package'}, "
+                                "which the package does not have")
+                continue
+            named.add(part)
+            candidates = [parts[part]]
+            if "fontKey" in attributes:
+                key = font_key(attributes["fontKey"])
+                if key is None:
+                    problems.append(f"{what} has a w:fontKey that is not a GUID")
                     continue
-                what = f"{name}: the {face} of {family!r}"
-                attributes = {local_name(k): v for k, v in element.attrib.items()}
-                rel = relationships.get(part_key(name), {}).get(attributes.get("id", ""))
-                if rel is None or rel[0] not in FONT_RELATIONSHIPS:
-                    problems.append(f"{what} names no font relationship of its part")
-                    continue
-                part = rel[1]
-                if part is None or part not in parts:
-                    problems.append(f"{what} is in {part or 'a file outside the package'}, "
-                                    "which the package does not have")
-                    continue
-                named.add(part)
-                candidates = [parts[part]]
-                if "fontKey" in attributes:
-                    key = font_key(attributes["fontKey"])
-                    if key is None:
-                        problems.append(f"{what} has a w:fontKey that is not a GUID")
-                        continue
-                    # A writer may store the font plain even with a key: either reading of
-                    # the bytes must be an allowed font.
-                    candidates.insert(0, font_program(parts[part], key))
-                digests = [hashlib.sha256(c).hexdigest() for c in candidates]
-                found = next((d for d in digests if d in allowed), None)
-                if found is None:
-                    problems.append(
-                        f"{part}, the {face} of {family!r}, is not one of the OFL test fonts "
-                        f"THIRD-PARTY-NOTICES.md names (SHA-256 {digests[0]})"
-                    )
-                    continue
-                fonts.append(EmbeddedFont(part, family, allowed[found], found))
+                # A writer may store the font plain even with a key: either reading of the
+                # bytes must be an allowed font.
+                candidates.insert(0, font_program(parts[part], key))
+            digests = [hashlib.sha256(c).hexdigest() for c in candidates]
+            found = next((d for d in digests if d in allowed), None)
+            if found is None:
+                problems.append(
+                    f"{part}, the {face} of {family!r}, is not one of the OFL test fonts "
+                    f"THIRD-PARTY-NOTICES.md names (SHA-256 {digests[0]})"
+                )
+                continue
+            fonts.append(EmbeddedFont(part, family, allowed[found], found))
     problems += [
         f"{part} is an embedded font that no font table entry names"
         for part in sorted(holding - named)
@@ -1038,10 +1067,10 @@ def table_records_at(data: bytes, start: int) -> bool:
     and length, 16 bytes each) start at start: each tag four printable ASCII characters, and
     each table after the three records and within the data. The order of the tags and the
     alignment of the tables, which OpenType asks for, are not required, so that a font that
-    breaks them is found too. Text cannot pass in a part under 512 MiB (four characters of
-    it read as an offset are at least 0x20202020), nor zeros (no tag), and random bytes, as
-    compressed data has, pass with a probability below 2**-80 per offset in a part of a
-    mebibyte."""
+    breaks them is found too. Text of characters from tab (0x09) up cannot pass in a part
+    under 289 MiB (an offset and a length read from it are each at least 0x09090909), nor
+    zeros (no tag), and random bytes, as compressed data has, pass with a probability below
+    2**-80 per offset in a part of a mebibyte."""
     if start + 48 > len(data):
         return False
     for k in range(3):
@@ -1059,7 +1088,10 @@ def holds_font(data: bytes) -> bool:
     byte 34), or hold three table records (table_records_at) at a 4-aligned offset from
     RECORDS_FROM to RECORDS_TO, as an sfnt does as stored and with its first 32 bytes
     obfuscated. Not found: an obfuscated sfnt of fewer than five tables (TrueType and CFF
-    fonts have at least nine), one whose records start past RECORDS_TO, and a font inside
+    fonts have at least nine), one whose records start past RECORDS_TO (a collection's
+    first font may be placed anywhere), one with a record that fails the test after every
+    second (such as one of an empty table at offset 0), so that no three in a row pass, a
+    font that starts at an offset of the data that is not a multiple of 4, and a font inside
     data compressed otherwise than in a nested package."""
     if data[:4] in FONT_SIGNATURES:
         return True
@@ -1070,14 +1102,37 @@ def holds_font(data: bytes) -> bool:
     return any(table_records_at(data, start) for start in range(RECORDS_FROM, RECORDS_TO + 1, 4))
 
 
+def sha256_after_key(data: bytes) -> str:
+    """The SHA-256 of the bytes after the first 32, which an embedded font keeps as stored."""
+    return hashlib.sha256(data[32:]).hexdigest()
+
+
 def font_tails(allowed: dict[str, str], root: Path = ROOT) -> set[tuple[int, str]]:
     """The length and the SHA-256 of the bytes after the first 32 of each allowed font file
     (ofl_test_fonts): what an embedded copy keeps of it, whatever key obfuscates the rest."""
     tails = set()
     for path in allowed.values():
         data = (root / path).read_bytes()
-        tails.add((len(data), hashlib.sha256(data[32:]).hexdigest()))
+        tails.add((len(data), sha256_after_key(data)))
     return tails
+
+
+def stored_fonts_hidden(data: bytes, nested: list[tuple[zipfile.ZipInfo, bytes]]) -> bytes:
+    """The bytes of a package with the data of each entry stored uncompressed that holds a
+    font (holds_font) set to zeros: those entries are checked as fonts of their own, so that
+    only the rest of the bytes is left to check as a font. An entry's data starts after its
+    local header, whose name and extra field lengths it gives (zipfile has read the header,
+    so it is there)."""
+    hidden = bytearray(data)
+    for info, content in nested:
+        if info.compress_type != zipfile.ZIP_STORED or not holds_font(content):
+            continue
+        header = info.header_offset
+        name_length, extra_length = struct.unpack_from("<HH", data, header + 26)
+        start = header + 30 + name_length + extra_length
+        if data[start : start + len(content)] == content:
+            hidden[start : start + len(content)] = bytes(len(content))
+    return bytes(hidden)
 
 
 def foreign_fonts(
@@ -1088,29 +1143,32 @@ def foreign_fonts(
     of them (tails); the first 32 bytes are the key's, and 32 bytes cannot carry a font. An
     entry that is a ZIP package (an embedded document) is looked into the same way, its
     entries named after it, and one that cannot be read, or is nested deeper than
-    NESTED_DEPTH, is refused, since its fonts cannot be checked."""
+    NESTED_DEPTH, is refused, since its fonts cannot be checked. Such a package is checked by
+    its own bytes as well, since a reader may take them for an obfuscated font whose key
+    turns its first bytes into a ZIP's signature: all but the data of the entries it stores
+    uncompressed that hold a font, which are checked as entries (stored_fonts_hidden)."""
     problems = []
+    message = "holds a font that is none of the OFL test fonts THIRD-PARTY-NOTICES.md names"
     for name, data in entries:
         where = f"{prefix}{name}"
         if data[:4] == b"PK\x03\x04":
-            # Its entries are checked, rather than the package itself, which holds the bytes
-            # of a font it stores uncompressed.
             if depth >= NESTED_DEPTH:
                 problems.append(f"{where} is a package nested too deep to check for fonts")
                 continue
             try:
                 with zipfile.ZipFile(io.BytesIO(data)) as archive:
-                    nested = [(info.filename, archive.read(info)) for info in archive.infolist()]
+                    nested = [(info, archive.read(info)) for info in archive.infolist()]
+                    rest = stored_fonts_hidden(data, nested)
             except (zipfile.BadZipFile, NotImplementedError, RuntimeError, ValueError,
                     EOFError, OSError, zlib.error) as error:
                 problems.append(f"{where} is a package that cannot be read: {error}")
                 continue
-            problems += foreign_fonts(nested, tails, f"{where}/", depth + 1)
-        elif holds_font(data) and (len(data), hashlib.sha256(data[32:]).hexdigest()) not in tails:
-            problems.append(
-                f"{where} holds a font that is none of the OFL test fonts THIRD-PARTY-NOTICES.md "
-                "names"
-            )
+            if holds_font(rest) and (len(data), sha256_after_key(data)) not in tails:
+                problems.append(f"{where} {message}")
+            problems += foreign_fonts([(info.filename, content) for info, content in nested],
+                                      tails, f"{where}/", depth + 1)
+        elif holds_font(data) and (len(data), sha256_after_key(data)) not in tails:
+            problems.append(f"{where} {message}")
     return problems
 
 
@@ -2903,7 +2961,8 @@ def check_result(
         allowed = ofl_test_fonts() if test_fonts is None else test_fonts
         font_problems, embedded = embedded_fonts(resaved_parts, allowed)
         problems += font_problems
-        # The guarantee: no entry holds a font but the test fonts, whatever names it.
+        # Besides, by content: every entry, whatever names it, that holds_font() takes for a
+        # font must be a test font, within the limits holds_font() names.
         tails = font_tails(allowed) if test_font_tails is None else test_font_tails
         problems += foreign_fonts(list(resaved_parts.items()), tails)
         # Accepted only by the maintainer's --allow-locale, and then named in SOURCES.md, so
