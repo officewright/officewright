@@ -172,7 +172,9 @@ jobs:
           mkdir -p "$prefix"
           for archive in dist/*; do
             case $archive in
-              *.zip) unzip -q "$archive" -d "$prefix" ;;
+              # Windows: the images do not all have unzip (actions/runner-images#15504), so
+              # Python's zipfile unpacks the archive, as scripts/package.sh packs it.
+              *.zip) python -m zipfile -e "$(cygpath -w "$archive")" "$(cygpath -w "$prefix")" ;;
               *) tar -xzf "$archive" -C "$prefix" ;;
             esac
           done
