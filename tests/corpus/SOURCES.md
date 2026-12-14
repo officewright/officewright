@@ -482,9 +482,12 @@ fonts Word embedded in it only when each is one of the OFL test fonts of `tests/
 or as stored); the Notes then name each after "fonts the re-saved copy embeds, OFL test
 fonts:", by its file and SHA-256. A copy that embeds any other font is not imported, with one
 exception: when its only other fonts are test fonts Word embedded again, their family,
-unique and full names renamed to `___WRD_EMBED_SUB_<n>` and `head`'s checkSumAdjustment
-computed again, every other byte the test font's, the reference is imported and the copy is
-not committed. The row then says "copy not committed", and its Notes give the copy's SHA-256
+unique and full names renamed to `___WRD_EMBED_SUB_<n>` (the unique name with `:Subset`
+after it), the tables after the name table moved by the change in its length, the table
+directory giving the name table its new checksum and length and the moved tables their new
+offsets, `head`'s checkSumAdjustment computed again, and every table but the name table byte
+for byte the test font's but for that checkSumAdjustment, the reference is imported and the
+copy is not committed. The row then says "copy not committed", and its Notes give the copy's SHA-256
 and, for each such font, the test font it was made from, by its file and SHA-256. The copy
 still gives the page breaks and body style ids; only the repository goes without it.
 
