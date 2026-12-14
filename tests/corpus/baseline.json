@@ -2057,15 +2057,15 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-paragraph-units-normal.docx": {
-      "line_agreement": 0.7,
-      "ssim_mean": 0.8206,
-      "ssim_min": 0.8206,
+      "line_agreement": 0.9,
+      "ssim_mean": 0.8314,
+      "ssim_min": 0.8314,
       "text_score": 0.9979
     },
     "tests/corpus/word-rules/E-paragraph-units-sizes.docx": {
       "line_agreement": 0.7308,
-      "ssim_mean": 0.8863,
-      "ssim_min": 0.8863,
+      "ssim_mean": 0.89,
+      "ssim_min": 0.89,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-paragraph-units.docx": {
