@@ -158,6 +158,23 @@ pub(crate) fn with_symbol_cmap(font: Vec<u8>) -> Vec<u8> {
     with_low_symbol_cmap(with_codes_raised(font))
 }
 
+/// `font` (the test font) as a symbol font, as [`with_symbol_cmap`] makes it, with its glyph
+/// of the acute mapped from U+F0AD, the code of a soft hyphen, instead.
+pub(crate) fn with_symbol_soft_hyphen(font: Vec<u8>) -> Vec<u8> {
+    let font = [
+        (0x20, 0xF020),
+        (0x41, 0xF041),
+        (0xB4, 0xF0AD),
+        (0xC1, 0xF0C1),
+    ]
+    .into_iter()
+    .enumerate()
+    .fold(font, |font, (index, (from, to))| {
+        remapped(font, index, from, to)
+    });
+    with_low_symbol_cmap(font)
+}
+
 /// `font` (the test font) as a symbol font that maps its codes at U+0020 to U+00FF:
 /// both subtables of its `cmap` are Windows symbol ones (platform 3, encoding 0), and map
 /// each of its glyphs from its character.
