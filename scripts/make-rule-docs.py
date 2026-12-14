@@ -10432,6 +10432,86 @@ def textbox_vml_inline_page_top() -> Doc:
     )
 
 
+# Batch 15. Where Word draws an inline VML text box in a paragraph with space before, in the
+# places #650 asks about. In the body Word draws the box from its paragraph's top, above the
+# space before (E-textbox-vml-inline); on a later line and at the top of a page it does not
+# (E-textbox-vml-inline-second-line, -page-top). These ask the same of a box in a table
+# cell and inside a link, and of one inside a text box, in a document of its own since Word
+# may refuse a text box in a text box. The boxes are 216 x 54 pt, as in batch 14.
+def textbox_vml_inline_contexts() -> Doc:
+    box_text = para(run("Box text"))
+
+    def holder(n: int, before: float, box: str) -> str:
+        return para(run(f"Case {n:02d} ") + box + run(" after the box."),
+                    space=spacing(before=before), keep_lines=True)
+
+    def linked(n: int, box: str) -> str:
+        # The whole line in a link to a bookmark on the last page, so that the link's
+        # annotation shows the area Word gives a line with a raised box.
+        return para(f'<w:hyperlink w:anchor="Target_{n:02d}" w:history="1">'
+                    + run(f"Case {n:02d} ") + box + run(" after the box.") + "</w:hyperlink>",
+                    space=spacing(before=12), keep_lines=True)
+
+    def vml(n: int) -> str:
+        return vml_box(f"t{n}", "width:216pt;height:54pt", box_text, first=n == 1)
+
+    cases = [
+        ("an inline VML text box in the body, in a paragraph with 12 pt space before (to "
+         "compare)", holder(1, 12, vml(1))),
+        ("an inline VML text box in a one-cell table, in the cell's paragraph with 12 pt space "
+         "before", table([holder(2, 12, vml(2))], [TEXT_W])),
+        ("the same inline VML text box in a one-cell table, with 0 pt space before (to "
+         "compare)",
+         table([holder(3, 0, vml(3))], [TEXT_W])),
+        ("an inline VML text box inside a link with the words around it, in a paragraph with "
+         "12 pt space before", linked(4, vml(4))),
+        ("an inline DrawingML text box of 216 x 54 pt inside a link with the words around it, "
+         "in a paragraph with 12 pt space before (to compare)",
+         linked(5, inline_box(1, 216, 54, box_text))),
+    ]
+    body = "".join(
+        para(run(f"Case {n:02d}: {label}"), keep_next=True) + content
+        + para(run(f"The paragraph after case {n:02d}."), space=spacing(after=12))
+        for n, (label, content) in enumerate(cases, 1)
+    )
+    targets = (para(bookmark(0, "Target_04") + run("Target of case 04's link."),
+                    page_break_before=True)
+               + para(bookmark(1, "Target_05") + run("Target of case 05's link.")))
+    return Doc(
+        "E-textbox-vml-inline-contexts",
+        "Where Word puts an inline VML text box of 216 x 54 pt in a paragraph with 12 pt space "
+        "before: in the body, in a one-cell table (and with 0 pt before), and inside a link "
+        "with the words around it, beside an inline DrawingML text box in a link; the links "
+        "go to bookmarks on the last page",
+        body + targets + para(run("End of the document.")),
+    )
+
+
+def textbox_vml_inline_in_box() -> Doc:
+    # A text box in a text box: Word may refuse or repair it, so it has a document of its own.
+    box_text = para(run("Box text"))
+    cases = [
+        ("an inline VML text box of 144 x 36 pt in a paragraph with 12 pt space before, inside "
+         "an inline DrawingML text box of 324 x 108 pt", 12),
+        ("an inline VML text box of 144 x 36 pt in a paragraph with 0 pt space before, inside "
+         "an inline DrawingML text box of 324 x 108 pt (to compare)", 0),
+    ]
+    body = ""
+    for n, (label, before) in enumerate(cases, 1):
+        inner = para(run(f"Case {n:02d} ")
+                     + vml_box(f"t{n}", "width:144pt;height:36pt", box_text, first=n == 1)
+                     + run(" after."), space=spacing(before=before))
+        body += (para(run(f"Case {n:02d}: {label}"), keep_next=True)
+                 + para(inline_box(n, 324, 108, inner), keep_lines=True)
+                 + para(run(f"The paragraph after case {n:02d}."), space=spacing(after=12)))
+    return Doc(
+        "E-textbox-vml-inline-in-box",
+        "Where Word puts an inline VML text box of 144 x 36 pt in a paragraph with 12 and 0 pt "
+        "space before inside an inline DrawingML text box of 324 x 108 pt",
+        body + para(run("End of the document.")),
+    )
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -10718,6 +10798,8 @@ def documents() -> list[Doc]:
         embedded_font(),
         textbox_vml_inline_second_line(),
         textbox_vml_inline_page_top(),
+        textbox_vml_inline_contexts(),
+        textbox_vml_inline_in_box(),
     ]
 
 
