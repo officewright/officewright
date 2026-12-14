@@ -691,24 +691,25 @@ const THEME_SCRIPTS: [&str; 50] = [
     "Sora", "Tale", "Talu", "Tfng",
 ];
 
-/// The primary language subtags of the language tags Word reads: those of the tags
-/// [MS-LCID] lists (section 2.2, revision 16.0 of 2024-04-23), sorted. Word drops a theme
-/// font language that is not one of them as it opens the document: its re-saved copies of
-/// `word-rules/E-theme-font-lang-jv`, `-nqo`, `-sat` and `-zgh` write `<w:themeFontLang/>`
-/// for `jv-ID`, `nqo`, `sat` and `zgh-Tfng`, none of which [MS-LCID] lists, and keep
-/// `my-MM` (0x0455) of `-my`.
-const WORD_LANGUAGES: [&str; 156] = [
+/// The primary language subtags of the language tags Word reads: those of the tags with
+/// an assigned LCID, the table of [MS-LCID] section 2.2 (revision 16.0 of 2024-04-23),
+/// sorted. Word drops a theme font language that is not one of them as it opens the
+/// document: its re-saved copies of `word-rules/E-theme-font-lang-jv`, `-nqo`, `-sat` and
+/// `-zgh` write `<w:themeFontLang/>` for `jv-ID`, `nqo`, `sat` and `zgh-Tfng`, none of
+/// which has an assigned LCID (section 2.2.1 lists `jv`, `nqo` and `zgh` with 0x1000, and
+/// `sat` not at all), and keep `my-MM` (0x0455) of `-my`.
+const WORD_LANGUAGES: [&str; 152] = [
     "af", "am", "ar", "arn", "as", "az", "ba", "be", "bg", "bin", "bn", "bo", "br", "bs", "ca",
     "chr", "co", "cs", "cy", "da", "de", "dsb", "dv", "dz", "el", "en", "es", "et", "eu", "fa",
     "ff", "fi", "fil", "fo", "fr", "fy", "ga", "gd", "gl", "gn", "gsw", "gu", "ha", "haw", "he",
     "hi", "hr", "hsb", "hu", "hy", "ibb", "id", "ig", "ii", "is", "it", "iu", "ja", "ka", "khb",
-    "kk", "kl", "km", "kn", "ko", "kok", "kr", "ks", "ku", "ky", "la", "lb", "lo", "loc", "lt",
-    "lv", "mi", "mk", "ml", "mn", "mni", "moh", "mr", "ms", "mt", "my", "nb", "ne", "nei", "nl",
-    "nn", "no", "nso", "oc", "om", "or", "pa", "pap", "pl", "plt", "prs", "ps", "pt", "qps", "quc",
-    "qut", "quz", "res", "rm", "ro", "ru", "rw", "sa", "sah", "sd", "se", "si", "sk", "sl", "sma",
-    "smj", "smn", "sms", "so", "sq", "sr", "st", "sv", "sw", "syr", "ta", "tdd", "te", "tg", "th",
-    "ti", "tk", "tmz", "tn", "tr", "ts", "tt", "tzm", "ug", "uk", "una", "ur", "uz", "ve", "vi",
-    "wo", "xh", "yi", "yo", "zh", "zu",
+    "kk", "kl", "km", "kn", "ko", "kok", "kr", "ks", "ku", "ky", "la", "lb", "lo", "lt", "lv",
+    "mi", "mk", "ml", "mn", "mni", "moh", "mr", "ms", "mt", "my", "nb", "ne", "nl", "nn", "no",
+    "nso", "oc", "om", "or", "pa", "pap", "pl", "plt", "prs", "ps", "pt", "qps", "quc", "qut",
+    "quz", "rm", "ro", "ru", "rw", "sa", "sah", "sd", "se", "si", "sk", "sl", "sma", "smj", "smn",
+    "sms", "so", "sq", "sr", "st", "sv", "sw", "syr", "ta", "tdd", "te", "tg", "th", "ti", "tk",
+    "tmz", "tn", "tr", "ts", "tt", "tzm", "ug", "uk", "ur", "uz", "ve", "vi", "wo", "xh", "yi",
+    "yo", "zh", "zu",
 ];
 
 /// Whether Word reads a language tag: one whose primary language subtag
@@ -917,6 +918,12 @@ mod tests {
     fn word_s_languages_are_sorted_lower_case_primary_subtags() {
         // word_reads looks them up by binary search.
         assert!(WORD_LANGUAGES.windows(2).all(|pair| pair[0] < pair[1]));
+        // From the review of #737: no first letters of the descriptive rows of section
+        // 2.2's table ("Locale without assigned LCID", "Neither defined nor reserved",
+        // "Reserved", "Unassigned LCID").
+        for not_a_language in ["loc", "nei", "res", "una"] {
+            assert!(!word_reads(not_a_language), "{not_a_language}");
+        }
         assert!(WORD_LANGUAGES.iter().all(|language| {
             (2..=3).contains(&language.len()) && language.bytes().all(|b| b.is_ascii_lowercase())
         }));
@@ -940,14 +947,14 @@ mod tests {
             // E-theme-font-lang-my: Burmese takes Mymr.
             ("my-MM", Some("Mymr")),
             ("my", Some("Mymr")),
-            // E-theme-font-lang-jv, -nqo, -sat, -zgh: languages [MS-LCID] does not list
+            // E-theme-font-lang-jv, -nqo, -sat, -zgh: languages without an assigned LCID
             // take no script, whatever their subtags.
             ("jv-ID", None),
             ("nqo", None),
             ("sat", None),
             ("zgh-Tfng", None),
             ("und-Mymr", None),
-            // A language [MS-LCID] lists with a script subtag takes that script.
+            // A language with an assigned LCID and a script subtag takes that script.
             ("tzm-Tfng-MA", Some("Tfng")),
             ("SR-cyrl", Some("Cyrl")),
             ("en-US", None),

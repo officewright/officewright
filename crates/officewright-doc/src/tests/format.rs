@@ -760,8 +760,10 @@ fn takes_the_latin_theme_font_for_the_script_of_the_theme_font_language() {
 fn takes_the_theme_fonts_word_takes_for_the_languages_it_reads() {
     // Issue #358, from Word's references of word-rules/E-theme-font-lang-*: Burmese takes
     // the theme's Mymr font for Latin, East Asian and complex script text; a language
-    // [MS-LCID] does not list takes no script, whatever its subtags; and a complex script
+    // without an assigned LCID takes no script, whatever its subtags; and a complex script
     // theme font with no bidi language Word reads gives Word's default, Times New Roman.
+    // The East Asian font such a language gives, the theme's ea font, is a hypothesis:
+    // the rule documents' theme has an empty one.
     let styles = defaults(
         r#"<w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi" w:eastAsiaTheme="minorEastAsia" w:cstheme="minorBidi"/>"#,
     );
