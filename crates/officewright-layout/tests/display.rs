@@ -1473,3 +1473,64 @@ fn a_superscript_underlined_alone_keeps_its_line_under_its_raised_text() -> Test
     );
     Ok(())
 }
+
+#[test]
+fn a_stretch_of_underlined_text_on_the_baseline_takes_its_superscripts_into_its_line() -> TestResult
+{
+    use officewright_layout::ir::VerticalPosition;
+
+    // Review of #769: Word draws one line along underlined text that holds text on the
+    // baseline (`E-underline`, "1st"). A superscript split over two runs joins that line
+    // whole, and so does one before the text; superscripts underlined beside each other
+    // with no text on the baseline keep their line under their raised text.
+    let book = book()?;
+    let mut document = Document::default();
+    let plain = document.add_run_style(base());
+    let underlined = || base().with_underline(Some(Underline::default()));
+    let on_baseline = document.add_run_style(underlined());
+    let superscript = || underlined().with_vertical(VerticalPosition::Superscript);
+    let (first, second) = (
+        document.add_run_style(superscript()),
+        document.add_run_style(superscript()),
+    );
+    // The height of every underline of a paragraph, in twips from the top.
+    let heights = |middle: Vec<Inline>| -> Vec<i64> {
+        let mut inlines = vec![Inline::text("base ", plain)];
+        inlines.extend(middle);
+        inlines.push(Inline::text(" base", plain));
+        let painted = paint(&book, &document, &[one_paragraph(plain, inlines)]);
+        items(&painted, "line")
+            .iter()
+            .map(|line| ends(line).0.1)
+            .collect()
+    };
+    let one_height =
+        |heights: &[i64]| heights.len() >= 2 && heights.iter().all(|y| *y == heights[0]);
+    let alone = heights(vec![Inline::text("st", first)]);
+    let beside = heights(vec![Inline::text("1", on_baseline)]);
+    let [raised] = alone.as_slice() else {
+        panic!("{alone:?}");
+    };
+    let [baseline] = beside.as_slice() else {
+        panic!("{beside:?}");
+    };
+    assert!(raised < &(baseline - 40), "{alone:?} {beside:?}");
+    // "1" on the baseline, then "s" and "t" in two runs of superscript: one line.
+    let split = heights(vec![
+        Inline::text("1", on_baseline),
+        Inline::text("s", first),
+        Inline::text("t", second),
+    ]);
+    assert!(one_height(&split) && split[0] == *baseline, "{split:?}");
+    // The superscript first, the text on the baseline after it: one line.
+    let before = heights(vec![
+        Inline::text("s", first),
+        Inline::text("t", second),
+        Inline::text("1", on_baseline),
+    ]);
+    assert!(one_height(&before) && before[0] == *baseline, "{before:?}");
+    // Two superscripts underlined beside each other and nothing on the baseline: raised.
+    let raised_only = heights(vec![Inline::text("s", first), Inline::text("t", second)]);
+    assert!(raised_only.iter().all(|y| y == raised), "{raised_only:?}");
+    Ok(())
+}

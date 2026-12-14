@@ -3098,15 +3098,21 @@ mod tests {
         for (index, (x, _)) in period.iter().enumerate() {
             assert!((x - index as f64 * 0.2).abs() < 1e-9, "{period:?}");
         }
-        // The control points of the first quarter, from the crest down to the middle: at
-        // the crest's height, then where the sine's slope at the middle puts them, π/6 of
-        // the swing above it.
-        let heights: Vec<f64> = period.iter().skip(1).take(2).map(|p| p.1).collect();
-        assert!((heights[0] - 80.36).abs() < 1e-9, "{heights:?}");
-        assert!(
-            (heights[1] - (80.0 + 0.36 * std::f64::consts::FRAC_PI_6)).abs() < 1e-9,
-            "{heights:?}"
-        );
+        // The control points of each quarter, in swings from the middle: level with the
+        // crest or trough at that end, and where the sine's slope at the middle puts them,
+        // π/6 of the swing from it, at the other.
+        let slope = std::f64::consts::FRAC_PI_6;
+        let controls: Vec<f64> = period
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| index % 3 != 0)
+            .map(|(_, point)| (point.1 - 80.0) / 0.36)
+            .collect();
+        let expected = [1.0, slope, -slope, -1.0, -1.0, -slope, slope, 1.0];
+        assert_eq!(controls.len(), expected.len(), "{controls:?}");
+        for (height, expected) in controls.iter().zip(expected) {
+            assert!((height - expected).abs() < 1e-9, "{controls:?}");
+        }
         // Nowhere past its crest and trough.
         assert!(period.iter().all(|(_, y)| (y - 80.0).abs() <= 0.36 + 1e-9));
         // Two runs, the second from 5.5 pt on: the second goes on where the first ends,
