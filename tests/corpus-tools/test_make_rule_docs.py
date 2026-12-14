@@ -11488,10 +11488,11 @@ class TabLineHeight(unittest.TestCase):
 
 class HeaderCutRoom(unittest.TestCase):
     """#548: headers that leave the body 15 to 19 pt, on A4, A5 and A3, with and without a
-    footer; each label read against its section, header and footer."""
+    footer, under a document grid of 18 pt and of 24 pt; each label read against its
+    section, header and footer."""
 
     LABEL = re.compile(r"Case (\d\d): (A[345]), header (\d+) at ([\d.]+) pt, "
-                       r"(?:footer (\d+)|no footer), (\d+) pt left")
+                       r"(?:footer (\d+)|no footer), (?:grid (\d+) pt, )?(\d+) pt left")
     # ISO 216 sizes in millimetres, in twips as Word writes them.
     MM = {"A3": (297, 420), "A4": (210, 297), "A5": (148, 210)}
 
@@ -11545,7 +11546,13 @@ class HeaderCutRoom(unittest.TestCase):
             self.assertIsNotNone(match, label)
             self.assertEqual(int(match[1]), n)
             page, count, distance = match[2], int(match[3]), float(match[4])
-            footer, room = int(match[5] or 0), int(match[6])
+            footer, room = int(match[5] or 0), int(match[7])
+            # The grid's pitch: 18 pt, which Word writes and the label leaves unsaid, or the
+            # label's.
+            (grid,) = sect.findall(f"{W}docGrid")
+            self.assertEqual(grid.attrib, {f"{W}linePitch": str(int(match[6] or 18) * 20)},
+                             label)
+            pitch = int(grid.get(f"{W}linePitch"))
             size, mar = sect.find(f"{W}pgSz"), sect.find(f"{W}pgMar")
             width, height = int(size.get(f"{W}w")), int(size.get(f"{W}h"))
             self.assertEqual((width, height),
@@ -11553,7 +11560,12 @@ class HeaderCutRoom(unittest.TestCase):
             top, bottom = int(mar.get(f"{W}top")), int(mar.get(f"{W}bottom"))
             self.assertEqual((top, bottom), (1440, 1440), label)
             self.assertEqual(int(mar.get(f"{W}header")), round(distance * 20), label)
+            # Every header 30 to 41 pt from the top edge, whatever its group.
+            self.assertTrue(30 <= distance <= 41, label)
             self.assertEqual(int(mar.get(f"{W}footer")), 708, label)
+            # The label one line of its section, with 12 pt to spare.
+            sides = int(mar.get(f"{W}left")) + int(mar.get(f"{W}right"))
+            self.assertLess(carlito_width(label) + 12, (width - sides) / 20, label)
             self.assertEqual(set(stories), {"header", "footer"} if footer else {"header"}, label)
             self.assertEqual(self.lines(stories["header"], "header"), count, label)
             if footer:
@@ -11567,18 +11579,24 @@ class HeaderCutRoom(unittest.TestCase):
                 self.assertLess(body_end, height - bottom, label)
             for lines_ in (count, footer) if footer else (count,):
                 self.assertGreater(240 * lines_, 0.4 * height, label)
-            groups.append(((page, count, footer), room))
+            groups.append(((page, count, footer, pitch), room))
         rooms = [15, 16, 17, 18, 19]
         self.assertEqual(groups, [(group, room) for group in [
-            ("A4", 32, 33), ("A4", 60, 0), ("A5", 39, 0), ("A5", 22, 20), ("A3", 89, 0)]
-            for room in rooms])
+            ("A4", 30, 33, 360), ("A4", 60, 0, 360), ("A5", 39, 0, 360), ("A5", 22, 20, 360),
+            ("A3", 89, 0, 360), ("A4", 60, 0, 480)] for room in rooms])
+        # A grid line of 18 pt lies among the rooms, one of 24 pt above them all, so that
+        # under it one grid line and a fixed amount give different switches.
+        self.assertTrue(20 * min(rooms) <= 360 <= 20 * max(rooms))
+        self.assertGreater(480, 20 * max(rooms))
 
     def test_purpose(self):
         purpose = self.doc.purpose
         for claim in ("15, 16, 17, 18 and 19 pt, set by the header's distance from the top "
-                      "edge", "on A4 under a footer of 33 lines and without a footer",
-                      "on A5 without a footer and under a footer of 20 lines",
-                      "on A3 without a footer", "exact 12 pt lines"):
+                      "edge, 30 to 41 pt", "on A4 under a footer of 33 lines and without a "
+                      "footer", "on A5 without a footer and under a footer of 20 lines",
+                      "on A3 without a footer, under a document grid of 18 pt (w:linePitch "
+                      "360)", "on A4 without a footer under a grid of 24 pt (w:linePitch 480)",
+                      "exact 12 pt lines", "a grid other than 18 pt"):
             self.assertIn(claim, purpose)
         self.assertEqual(compat(self.doc), ([], 15))
 
@@ -11633,7 +11651,7 @@ class NumberFormatsRoman(unittest.TestCase):
         return found
 
     def test_sections(self):
-        starts = []
+        starts, widths = [], []
         for n, (paragraphs, sect) in enumerate(self.sections(), 1):
             label, *fields = paragraphs
             match = self.LABEL.fullmatch(b14_text(label))
@@ -11643,15 +11661,32 @@ class NumberFormatsRoman(unittest.TestCase):
             self.assertEqual(len(roman_numeral(start)), letters, b14_text(label))
             numbers = sect.find(f"{W}pgNumType")
             self.assertEqual(numbers.attrib, {f"{W}start": str(start)})
+            # A3 in landscape, its text column 1046.6 pt wide.
+            width, height, left, right, _, _ = b14_geometry(sect)
+            self.assertEqual((width, height), (1190.55, 841.9))
+            column = width - left - right
+            self.assertAlmostEqual(column, 1046.55)
             self.assertEqual(len(fields), len(self.SWITCHES))
+            results = {"ROMAN": roman_numeral(start), "roman": roman_numeral(start).lower(),
+                       "Arabic": str(start)}
+            lines_ = [b14_text(label)]
             for p, switch in zip(fields, self.SWITCHES):
                 instr = f"PAGE \\* {switch}"
                 (simple,) = p.findall(f"{W}fldSimple")
                 self.assertEqual(simple.get(f"{W}instr"), f" {instr} ")
                 (before,) = p.findall(f"{W}r")
                 self.assertEqual(b14_text(before), f"{instr}: ")
+                lines_.append(f"{instr}: {results[switch]}")
+            # Every line, the numeral the field shows included, fits the column in Carlito,
+            # Calibri's twin, with 12 pt to spare, so that no numeral is broken.
+            for line in lines_:
+                self.assertLess(carlito_width(line) + 12, column, line)
+                widths.append((carlito_width(line), line))
             starts.append(start)
         self.assertEqual(starts, rules.ROMAN_STARTS)
+        # The comment's longest line: the 75 letters of 63888 in ROMAN.
+        self.assertEqual(max(widths)[1], f"PAGE \\* ROMAN: {roman_numeral(63888)}")
+        self.assertEqual(len(roman_numeral(63888)), 75)
 
     def test_cases_bisect_the_range(self):
         starts = rules.ROMAN_STARTS
@@ -11693,7 +11728,9 @@ class NumberFormatsRoman(unittest.TestCase):
                       "the powers of two 16384 and 32768 and the numbers below them",
                       "16383, 31888 and 63888, whose numerals are longer than those of 20000 "
                       "and 24000, of 32000 to 40000 and of 64000",
-                      "each label gives the numeral's length"):
+                      "each label gives the numeral's length",
+                      "A3 pages in landscape, whose text column holds every numeral on its "
+                      "line unbroken"):
             self.assertIn(claim, purpose)
         self.assertEqual(compat(self.doc), ([], 15))
 
@@ -11880,7 +11917,9 @@ class AnchorOpenCases(unittest.TestCase):
             label = b14_text(label_p)
             self.assertEqual(label_p.find(f"{W}pPr/{W}pageBreakBefore") is not None, n > 1)
             p = paragraphs[paragraphs.index(label_p) + 1]
-            self.assertEqual(len(b14_lines(p)), 5)
+            self.assertEqual([t for t, _ in b14_lines(p)],
+                             [f"Text of case {n:02d}, which the pictures lie over or under, "
+                              f"line {k}" for k in range(1, 6)])
             here = [b14_anchor(a) for a in label_p.iter(f"{WP}anchor")]
             below = [b14_anchor(a) for a in p.iter(f"{WP}anchor")]
             ids += [a.find(f"{WP}docPr").get("id") for q in (label_p, p)

@@ -8207,9 +8207,10 @@ def footnote_pages_section() -> Doc:
 # is a section of one page whose numbers start where its label says; PAGE fields show the
 # number in the formats the label names, with \* Arabic beside them.
 def number_cases(cases: list[tuple[int, str | None, list[str]]], first: int = 1,
-                 detail: Callable[[int], str] | None = None) -> list:
+                 detail: Callable[[int], str] | None = None,
+                 size: tuple[int, int] = (PAGE_W, PAGE_H)) -> list:
     """Sections for (page start, page number format, \\* switches of PAGE); detail gives
-    the text that follows a case's label for its start."""
+    the text that follows a case's label for its start; size, the page's, in twips."""
     sections = []
     for n, (start, page_format, switches) in enumerate(cases, first):
         what = "Chicago page numbers" if page_format else "page numbers"
@@ -8218,7 +8219,8 @@ def number_cases(cases: list[tuple[int, str | None, list[str]]], first: int = 1,
         for switch in switches:
             instr = f"PAGE \\* {switch}" if switch else "PAGE"
             contents.append(run(f"{instr}: ") + field(instr))
-        sections.append((contents, section(page_start=start, page_format=page_format)))
+        sections.append((contents, section(page_start=start, page_format=page_format,
+                                           size=size)))
     return sections
 
 
@@ -8247,7 +8249,8 @@ def number_formats_limits() -> Doc:
 # numerals are M alone; the powers of two 16384 and 32768 and the numbers below them; and
 # 16383, 31888 and 63888, whose numerals are longer than those of larger round thousands
 # (20000 and 24000, 32000 to 40000, 64000), so that a limit on the numeral's length and one
-# on the number differ.
+# on the number differ. The pages are A3 in landscape, whose text column, 1046.6 pt wide,
+# holds the longest line, the 75 letters of 63888 in ROMAN, unbroken.
 ROMAN_STARTS = [10001, 12000, 16000, 16383, 16384, 20000, 24000, 28000, 31888, 32000, 32767,
                 32768, 36000, 40000, 48000, 56000, 63888, 64000]
 
@@ -8269,7 +8272,7 @@ def number_formats_roman() -> Doc:
         return f", a numeral of {len(roman(start))} letters"
 
     sections = number_cases([(start, None, ["ROMAN", "roman", "Arabic"])
-                             for start in ROMAN_STARTS], detail=detail)
+                             for start in ROMAN_STARTS], detail=detail, size=(A3[1], A3[0]))
     return Doc(
         "E-number-formats-roman",
         "Up to which number Word writes Roman numerals: PAGE fields in ROMAN, roman and "
@@ -8277,7 +8280,8 @@ def number_formats_roman() -> Doc:
         "64999 it does not; round thousands, the powers of two 16384 and 32768 and the "
         "numbers below them, and 16383, 31888 and 63888, whose numerals are longer than "
         "those of 20000 and 24000, of 32000 to 40000 and of 64000; each label gives the "
-        "numeral's length",
+        "numeral's length; A3 pages in landscape, whose text column holds every numeral on "
+        "its line unbroken",
         sectioned(sections),
         last_section=sections[-1][1],
     )
@@ -11069,10 +11073,12 @@ def object_line_height(mode: int, no_leading: bool) -> Doc:
 # Word's reference of E-tab-leader-no-underscore keeps such a line as tall as Calibri's with
 # the tab in Officewright Test Symbol, whose only character map is a symbol one (U+F020 to
 # U+F0FF). Noto Sans, taller than Calibri, has Unicode character maps, but neither maps
-# U+0009, as no Windows character map of a test font does, so every tab here is in a font
-# without a character for it. Each case is a label line, then the case's line: Calibri text,
-# the tab to a left stop at 216 pt and more Calibri text; or the tab alone; or an x in the
-# tab's font and size in place of the tab, which gives that font's own line to compare.
+# U+0009, as no Windows character map of a test font does, so the tabs in these two fonts are
+# in a font without a character for them. Calibri is not a test font, and whether its
+# character map has U+0009 is not known here. Each case is a label line, then the case's
+# line: Calibri text, the tab to a left stop at 216 pt and more Calibri text; or the tab
+# alone; or an x in the tab's font and size in place of the tab, which gives that font's own
+# line to compare.
 TAB_HEIGHT_FONTS = (SYMBOL_FONT, "Noto Sans", "Calibri")
 TAB_HEIGHT_STOP = 4320
 
@@ -11123,44 +11129,51 @@ def tab_line_height() -> Doc:
 # (E-header-cut-distance case 01, A4, a header and a footer of 33 lines) and not with 19.9 pt
 # (E-header-cut-threshold case 16, A5, a header alone). Each group of sections leaves the
 # body 15 to 19 pt, a point more in each, by moving a header of lines of exact 12 pt away
-# from the top edge, so that a fixed amount, a share of the page's height and an effect of
-# the footer give different switches: on A4 under a footer of 33 lines and without one, on
-# A5 without a footer and under one of 20 lines, and on A3 without one. A footer stands
-# 35.4 pt from the bottom edge and reaches above the bottom margin; every header and footer
-# is taller than 0.4 of its page, so that a cut shows in both.
+# from the top edge, so that a fixed amount, a share of the page's height, an effect of the
+# footer and one line of the document grid give different switches: on A4 under a footer of
+# 33 lines and without one, on A5 without a footer and under one of 20 lines, and on A3
+# without one, under a grid of 18 pt (w:linePitch 360, which Word writes); and on A4 without
+# a footer under a grid of 24 pt, more than any of the rooms. A footer stands 35.4 pt from
+# the bottom edge and reaches above the bottom margin; every header and footer is taller than
+# 0.4 of its page, so that a cut shows in both; every header stands 30 to 41 pt from the top
+# edge, so that the groups differ in the page, the footer and the grid alone.
 HEADER_ROOM_GROUPS = [
-    # (page, its size in twips, header lines, footer lines or 0)
-    ("A4", (PAGE_W, PAGE_H), 32, 33),
-    ("A4", (PAGE_W, PAGE_H), 60, 0),
-    ("A5", A5, 39, 0),
-    ("A5", A5, 22, 20),
-    ("A3", A3, 89, 0),
+    # (page, its size in twips, header lines, footer lines or 0, the grid's pitch in twips)
+    ("A4", (PAGE_W, PAGE_H), 30, 33, 360),
+    ("A4", (PAGE_W, PAGE_H), 60, 0, 360),
+    ("A5", A5, 39, 0, 360),
+    ("A5", A5, 22, 20, 360),
+    ("A3", A3, 89, 0, 360),
+    ("A4", (PAGE_W, PAGE_H), 60, 0, 480),
 ]
 HEADER_ROOMS = (15, 16, 17, 18, 19)
 
 
 def header_cut_room() -> Doc:
     cases = []
-    for page, size, count, footer in HEADER_ROOM_GROUPS:
+    for page, size, count, footer, pitch in HEADER_ROOM_GROUPS:
         # The body ends at the bottom margin, or above a footer taller than it.
         bottom = size[1] - (708 + 240 * footer if footer else MARGIN)
         for room in HEADER_ROOMS:
             distance = bottom - 240 * count - twips(room)
             footer_label = f"footer {footer}" if footer else "no footer"
+            grid_label = "" if pitch == 360 else f"grid {pitch / 20:g} pt, "
             cases.append((f"{page}, header {count} at {distance / 20:g} pt, {footer_label}, "
-                          f"{room} pt left",
+                          f"{grid_label}{room} pt left",
                           exact_lines_para("header", count),
                           exact_lines_para("footer", footer) if footer else "",
-                          {"size": size, "header_distance": distance}))
+                          {"size": size, "header_distance": distance,
+                           "grid": f'<w:docGrid w:linePitch="{pitch}"/>'}))
     body, parts, last = cut_sections(cases)
     return Doc(
         "E-header-cut-room",
         "With how much room left to the body Word stops cutting a header: 15, 16, 17, 18 and "
-        "19 pt, set by the header's distance from the top edge, on A4 under a footer of 33 "
-        "lines and without a footer, on A5 without a footer and under a footer of 20 lines, "
-        "and on A3 without a footer; headers and footers of exact 12 pt lines, each label "
-        "giving the page, the header's lines and distance from the top edge, the footer's "
-        "lines and the room",
+        "19 pt, set by the header's distance from the top edge, 30 to 41 pt, on A4 under a "
+        "footer of 33 lines and without a footer, on A5 without a footer and under a footer "
+        "of 20 lines, and on A3 without a footer, under a document grid of 18 pt (w:linePitch "
+        "360); and on A4 without a footer under a grid of 24 pt (w:linePitch 480); headers "
+        "and footers of exact 12 pt lines, each label giving the page, the header's lines and "
+        "distance from the top edge, the footer's lines, a grid other than 18 pt and the room",
         body,
         headers=parts,
         last_section=last,
