@@ -3,8 +3,14 @@
 use crate::ir::NumberFormat;
 
 /// The marks of [`NumberFormat::Chicago`], in order; after the last they start again,
-/// doubled, then tripled.
+/// doubled, then tripled, up to [`CHICAGO_REPEATS`] times.
 const CHICAGO: [char; 4] = ['*', '\u{2020}', '\u{2021}', '\u{00A7}'];
+
+/// The most times a Chicago mark is repeated: after 120, thirty `§`, Word starts again at
+/// one `*`, so that 121 is `*`, 200 twenty `§`, 257 five `*` and 1000 ten `§`, as Word's
+/// reference `E-number-formats-limits` shows (#708). MS-OI29500 2.1.548 k says Word
+/// writes no sequence number past 116, but its references show the marks go on.
+const CHICAGO_REPEATS: u32 = 30;
 
 /// The longest a letter number is written: Word repeats one letter for each 26 past the
 /// first round, up to 30 letters (780 is `ZZZ…Z`, 781 cannot be represented, as Word's
@@ -15,12 +21,6 @@ const MAX_LETTERS: u32 = 30;
 /// long text. Word writes 10000 as ten `M` (`E-number-formats-letters`); where it stops
 /// is not known.
 const MAX_THOUSANDS: u32 = 64;
-
-/// The most times a Chicago mark is repeated, so that no number makes a long text. Word
-/// writes page 117 as thirty `*` (`E-number-formats`), so the marks go on past 116,
-/// although MS-OI29500 2.1.548 k says Word writes no sequence number past it; how far is
-/// not known.
-const MAX_MARKS: u32 = 64;
 
 /// The largest number written in words. A hypothesis from Microsoft's knowledge base
 /// article Q97591 (Word 97), whose limits for letters and Roman numerals Word's
@@ -229,13 +229,15 @@ fn ordinal(number: u32) -> String {
 }
 
 /// `number` in Chicago marks: *, †, ‡, §, then the same doubled, tripled, up to
-/// [`MAX_MARKS`] times; 0 as decimal.
+/// [`CHICAGO_REPEATS`] times, and from one `*` again after that; 0 as decimal.
 fn chicago(number: u32) -> String {
     if number == 0 {
         return number.to_string();
     }
-    let index = ((number - 1) % 4) as usize;
-    let repeats = ((number - 1) / 4 + 1).min(MAX_MARKS);
+    let cycle = CHICAGO.len() as u32 * CHICAGO_REPEATS;
+    let place = (number - 1) % cycle;
+    let index = (place % 4) as usize;
+    let repeats = place / 4 + 1;
     let mark = CHICAGO.get(index).copied().unwrap_or('*');
     std::iter::repeat_n(mark, repeats as usize).collect()
 }
@@ -608,9 +610,9 @@ mod tests {
 
     #[test]
     fn large_numbers_stay_short() {
-        // 64 thousands and 64 marks at most.
+        // 64 thousands and 30 marks at most: 4294967295 is the 15th place of the 120 marks.
         assert!(text(u32::MAX, NumberFormat::UpperRoman).len() < 100);
-        assert_eq!(text(u32::MAX, NumberFormat::Chicago), "\u{2021}".repeat(64));
+        assert_eq!(text(u32::MAX, NumberFormat::Chicago), "\u{2021}".repeat(4));
         assert_eq!(text(u32::MAX, NumberFormat::Hex), "FFFFFFFF");
         assert_eq!(
             written(u32::MAX, &NumberFormat::UpperLetter, Words::English),
@@ -705,6 +707,40 @@ mod tests {
             };
             assert_eq!(ours, word, "{number} in {format:?}");
         }
+    }
+
+    /// Chicago marks as Word writes them: 116 and 117 in its reference `E-number-formats`,
+    /// 118 to 1000 in `E-number-formats-limits`, pages 6 to 12 (#708); after 120, thirty
+    /// `§`, the marks start again at one `*`, and 240 ends the second round.
+    #[test]
+    fn chicago_marks_start_again_after_120() {
+        let cases: [(u32, char, usize); 13] = [
+            (1, '*', 1),
+            (4, '\u{a7}', 1),
+            (5, '*', 2),
+            (116, '\u{a7}', 29),
+            (117, '*', 30),
+            (118, '\u{2020}', 30),
+            (120, '\u{a7}', 30),
+            (121, '*', 1),
+            (200, '\u{a7}', 20),
+            (240, '\u{a7}', 30),
+            (256, '\u{a7}', 4),
+            (257, '*', 5),
+            (1000, '\u{a7}', 10),
+        ];
+        for (number, mark, repeats) in cases {
+            assert_eq!(
+                written(number, &NumberFormat::Chicago, Words::English),
+                Written::Text(mark.to_string().repeat(repeats)),
+                "{number}"
+            );
+        }
+        // A list label or a note in Chicago marks departs from nothing.
+        assert_eq!(
+            number_text(121, &NumberFormat::Chicago, None),
+            ("*".to_owned(), Departures::default())
+        );
     }
 
     #[test]
