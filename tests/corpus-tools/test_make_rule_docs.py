@@ -11573,10 +11573,21 @@ class HeaderCutRoom(unittest.TestCase):
             if footer:
                 self.assertEqual(self.lines(stories["footer"], "footer"), footer, label)
             else:
-                (empty,) = stories["footer"].findall(f"{W}p")
+                # The empty footer: one paragraph and nothing else, of one exact 12 pt line
+                # with no space or border around it, so that it ends within the bottom
+                # margin and leaves the body's room as the label gives it.
+                (empty,) = list(stories["footer"])
+                self.assertEqual(empty.tag, f"{W}p", label)
                 self.assertEqual(b14_text(empty), "", label)
-                self.assertEqual([e.tag for e in stories["footer"].iter()
+                self.assertEqual([e.tag for e in empty.iter()
                                   if e.tag in (f"{W}r", f"{W}drawing", f"{W}pict")], [], label)
+                spacing = empty.find(f"{W}pPr/{W}spacing")
+                self.assertEqual((spacing.get(f"{W}line"), spacing.get(f"{W}lineRule")),
+                                 ("240", "exact"), label)
+                self.assertEqual({spacing.get(f"{W}before"), spacing.get(f"{W}after")} - {"0"},
+                                 {None}, label)
+                self.assertIsNone(empty.find(f"{W}pPr/{W}pBdr"), label)
+                self.assertLessEqual(708 + 240, bottom, label)
             # The room: from the header's end to the footer's top, or to the bottom margin.
             body_end = height - (708 + 240 * footer if footer else bottom)
             self.assertEqual(body_end - round(distance * 20) - 240 * count, room * 20, label)
