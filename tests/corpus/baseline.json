@@ -1839,10 +1839,10 @@
     },
     "tests/corpus/word-rules/E-keepnext-last-lines.docx": {
       "line_agreement": 1.0,
-      "page_break_agreement": 0.6875,
-      "ssim_mean": 0.9043,
-      "ssim_min": 0.0,
-      "text_score": 0.6513
+      "page_break_agreement": 1.0,
+      "ssim_mean": 0.9953,
+      "ssim_min": 0.9896,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-line-at-least.docx": {
       "line_agreement": 1.0,

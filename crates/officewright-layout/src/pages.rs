@@ -962,10 +962,10 @@ struct Placed {
     last_page: usize,
 }
 
-/// The last lines of paragraph `index`, kept with the next one, that may go on to the
-/// page of the next one's first line: its lines from `from` were put last, from `piece`,
-/// placed with `keeps_space`; those from `cut` on start a page when they go. `back` once
-/// they went, to put them back if the next paragraph still does not start on their page.
+/// The last lines of paragraph `index`, kept with the next one, that go on to the page of
+/// the next one's first line where the chain kept with the next from them does not end on
+/// their page: its lines from `from` were put last, from `piece`, placed with
+/// `keeps_space`; those from `cut` on start a page when they go.
 #[derive(Clone, Copy)]
 struct KeptLines {
     index: usize,
@@ -973,7 +973,6 @@ struct KeptLines {
     from: usize,
     cut: usize,
     keeps_space: bool,
-    back: bool,
 }
 
 struct Pager<'d, 'f, 'b, S> {
@@ -1083,8 +1082,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // once, which are not moved again.
         let mut chain: Option<Checkpoint> = None;
         let mut moved: HashSet<usize> = HashSet::new();
-        // The last lines of the paragraph placed before, kept with the next one, that go
-        // on to the next one's page where its chain cannot move.
+        // The last lines of a paragraph of the chain, kept with the next one, from which
+        // the chain goes on: where it does not end on their page, they go on to the next,
+        // and the paragraphs of the chain after them with them.
         let mut kept_lines: Option<KeptLines> = None;
         // Whether the paragraph placed next starts after a page break of its own: a
         // section start, a page break, or a page break before it.
@@ -1143,9 +1143,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     }
                     // A table, piece by piece. It ends a chain kept with the next paragraph,
                     // which moves to the next page, once, when the table's first piece is
-                    // not on the page where the chain's last paragraph ends; and it is kept
-                    // with nothing itself yet.
+                    // not on the page where the chain's last paragraph ends: from the last
+                    // lines it goes on from, if any, as before a paragraph (Word's render of
+                    // `E-keepnext-last-lines.docx`, case 06: the last line of 56 goes on to
+                    // the page of a first row that may not split), else whole. The table is
+                    // kept with nothing itself yet.
                     let boundary = broke_page || section_here;
+                    let kept = kept_lines.filter(|kept| {
+                        !boundary && matches!(layouts.get(kept.index), Some(Some(_)))
+                    });
                     let ends = chain.filter(|_| !boundary).map(|start| {
                         let previous = index
                             .checked_sub(1)
@@ -1153,7 +1159,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             .map(|previous| previous.last_page);
                         (
                             start,
-                            !start.at_top && !moved.contains(&start.index),
+                            kept.is_some() || (!start.at_top && !moved.contains(&start.index)),
                             previous,
                         )
                     });
@@ -1164,6 +1170,22 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     ) {
                         (Some(table), _) => table,
                         (None, Some((start, ..))) => {
+                            if let Some((kept, Some(Some((before, laid_for))))) =
+                                kept.map(|kept| (kept, layouts.get_mut(kept.index)))
+                            {
+                                let last_page =
+                                    self.move_kept_lines(flow, kept, (before, *laid_for))?;
+                                if let Some(Some(before)) = placed.get_mut(kept.index) {
+                                    before.last_page = last_page;
+                                }
+                                // Moved once; the chain, which does not move whole from
+                                // where it goes on from last lines, starts at the top of
+                                // their page now.
+                                kept_lines = None;
+                                index = kept.index + 1;
+                                broke_page = false;
+                                continue;
+                            }
                             // The whole chain to the next page, once.
                             moved.insert(start.index);
                             self.restore(start);
@@ -1333,6 +1355,32 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .and_then(|i| placed.get(i).copied().flatten());
                 let apart = previous.is_some_and(|previous| previous.last_page != here.first_page);
                 if apart {
+                    // A chain that goes on from the last lines of a paragraph (see
+                    // `kept_lines` below) moves from them: they go on to the next page,
+                    // the rest of their paragraph stays, and the paragraphs after them are
+                    // placed again after them. Word's renders of
+                    // `E-keepnext-last-lines.docx`: in cases 02 and 03, of a paragraph of 6
+                    // lines kept with 3 lines kept together that start mid-page and do not
+                    // fit below it, 5 lines stay, or 4 with widow control; in case 07, 9
+                    // lines of 10 stay at the top of a page, and the last goes on with 54
+                    // one-line paragraphs kept with the next. Moved once, they stay on
+                    // their new page even when this paragraph does not start there either:
+                    // in case 05, the last line of 56 stays alone on its page, and the 58
+                    // lines kept together after it start the page after.
+                    let kept = kept_lines.take();
+                    if let Some((kept, Some(Some((before, laid_for))))) =
+                        kept.map(|kept| (kept, layouts.get_mut(kept.index)))
+                    {
+                        let last_page = self.move_kept_lines(flow, kept, (before, *laid_for))?;
+                        if let Some(Some(before)) = placed.get_mut(kept.index) {
+                            before.last_page = last_page;
+                        }
+                        // The chain, which does not move whole from where it goes on from
+                        // last lines, starts at the top of their page now.
+                        index = kept.index + 1;
+                        broke_page = false;
+                        continue;
+                    }
                     if !start.at_top && moved.insert(start.index) {
                         // The whole chain to the next page, once.
                         self.restore(start);
@@ -1345,29 +1393,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         self.new_page(section, &setup)?;
                         index = start.index;
                         broke_page = false;
-                        continue;
-                    }
-                    // A chain that cannot move gives this paragraph's page the last lines
-                    // of the paragraph before, and this paragraph is placed again after
-                    // them. Word's render of `E-keepnext-break.docx`: in case 02, the 56
-                    // lines after a page break in a paragraph kept with the next, and the
-                    // 3 lines kept together after it, do not fit on a page, and its last
-                    // line goes on to the page of the 3. Hypothesis until a Word render:
-                    // they go back when this paragraph still starts on a later page.
-                    let kept = kept_lines.take().filter(|kept| kept.index + 1 == index);
-                    if let Some((kept, Some(Some((before, laid_for))))) =
-                        kept.map(|kept| (kept, layouts.get_mut(kept.index)))
-                    {
-                        self.restore(kept.piece);
-                        let cut = (!kept.back).then_some(kept.cut);
-                        let before = (before, *laid_for);
-                        self.place(flow, kept.index, before, kept.keeps_space, (kept.from, cut))?;
-                        if let Some(Some(before)) = placed.get_mut(kept.index) {
-                            before.last_page = self.page_count().saturating_sub(1);
-                        }
-                        if !kept.back {
-                            kept_lines = Some(KeptLines { back: true, ..kept });
-                        }
                         continue;
                     }
                     self.report_split_chain(&flowed.location);
@@ -1385,18 +1410,26 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 Some(start) if !boundary => Some(start),
                 _ => Some(checkpoint),
             };
-            // The last lines of a paragraph kept with the next one whose chain cannot move,
-            // as many as widow control lets go on to another page while the rest of its
-            // last piece stays: one, or two with widow control. Not those of one kept
-            // together, nor of one that ends in a page break, nor of one with `PAGE`
-            // fields, which were laid out for the page it starts on. Word's render shows a
-            // chain that cannot move for a page break in its paragraph, without widow
-            // control (`E-keepnext-break.docx`, case 02); widow control, and chains that
-            // cannot move as they start at the top of a page, at a section's start or
-            // where they were moved once, are hypotheses until a Word render.
-            kept_lines = match (chain, self.last_piece.take()) {
-                (Some(start), Some((piece, from)))
-                    if start.at_top && !ends_with_break && !props.keep_lines() && !page_field =>
+            // Of a paragraph kept with the next one, only its last lines are: as many as
+            // widow control lets go on to another page while the rest of its last piece
+            // stays, one, or two with widow control. The chain goes on from them, wherever
+            // the paragraph starts, and a chain before it ends at its first line, which
+            // stays where it is. Word's renders: `E-keepnext-last-lines.docx`, the last
+            // line, or two with widow control, of a paragraph that starts mid-page (cases
+            // 02 and 03), from a page break before (cases 04, 06 and 07) or after a page
+            // break inside it (case 01 with widow control, `E-keepnext-break.docx` case 02
+            // without), and `E-keepnext-last-lines-section.docx`, of one that starts a
+            // section, without and with widow control. A paragraph that cannot leave
+            // lines behind moves whole with the chain: one kept together, one of a line,
+            // or one with fewer lines than widow control asks to stay, two where it
+            // starts in its last piece (a hypothesis until a Word render); and one with
+            // `PAGE` fields, which were laid out for the page it starts on (ours, not
+            // Word's). A paragraph that moves whole goes on the chain from the last lines
+            // before it, as the one-line paragraphs of case 07. One that ends in a page
+            // break keeps nothing with the next, which starts a page all the same.
+            let own = match (chain, self.last_piece.take()) {
+                (Some(_), Some((piece, from)))
+                    if !ends_with_break && !props.keep_lines() && !page_field =>
                 {
                     let (go, stay) = match (props.widow_control(), from) {
                         (true, 0) => (2, 2),
@@ -1412,10 +1445,21 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             from,
                             cut,
                             keeps_space,
-                            back: false,
                         })
                 }
                 _ => None,
+            };
+            let goes_on = chain.is_some() && !boundary && !inner_break;
+            kept_lines = match (own, kept_lines) {
+                (Some(own), _) => {
+                    // Not the whole chain: it goes on from these lines.
+                    chain = chain.map(|start| Checkpoint {
+                        at_top: true,
+                        ..start
+                    });
+                    Some(own)
+                }
+                (None, before) => before.filter(|_| goes_on),
             };
             // Only a chain that can still move goes back past the next paragraph's start:
             // one that does not start at the top of a page. A chain moved once starts again
@@ -1575,6 +1619,28 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 Ok(true)
             }
         }
+    }
+
+    /// Puts the last lines `kept` of a paragraph kept with the next one, laid out as
+    /// `layout` for the page numbered `laid_for`, on to the next page, where the chain that
+    /// goes on from them does not end on their page: goes back to the start of the
+    /// paragraph's last piece and places it again, its lines from `kept.cut` on starting a
+    /// page. Returns the paragraph's last page.
+    fn move_kept_lines(
+        &mut self,
+        flow: &[Flowed<'_>],
+        kept: KeptLines,
+        (layout, laid_for): (&mut ParagraphLayout, u32),
+    ) -> Result<usize> {
+        self.restore(kept.piece);
+        self.place(
+            flow,
+            kept.index,
+            (layout, laid_for),
+            kept.keeps_space,
+            (kept.from, Some(kept.cut)),
+        )?;
+        Ok(self.page_count().saturating_sub(1))
     }
 
     /// Places the lines of paragraph `index` of `flow`, laid out as `layout` for the page
@@ -6797,10 +6863,9 @@ mod tests {
                 })
                 .collect::<Vec<(usize, u32, Vec<usize>)>>()
         };
-        // A section on the next page: it starts page 2, numbered 10; the chain that
-        // starts there cannot move, so the last two lines of its first paragraph go on
-        // to page 3 with the three kept together (a hypothesis until a Word render, see
-        // `Pager::run`).
+        // A section on the next page: it starts page 2, numbered 10; the last two lines
+        // of the chain's first paragraph go on to page 3 with the three kept together, as
+        // in Word's render of `E-keepnext-last-lines-section.docx`, case 02.
         assert_eq!(
             summary(SectionStart::NextPage, false, Some(10)),
             [
@@ -6952,27 +7017,29 @@ mod tests {
         assert_eq!(laid[1], [(5, 1..6, 20.0)], "{laid:?}");
         assert_eq!(laid[2], [(5, 6..7, 20.0), (6, 0..3, 40.0)], "{laid:?}");
         assert!(!split(&word));
-        // With widow control, the last two, so that none is alone at the top of page 3:
-        // a hypothesis until a Word render.
+        // With widow control, the last two (`E-keepnext-last-lines.docx`, case 01).
         let widows = pages(&case(true, 3));
         assert_eq!(widows[1], [(5, 1..5, 20.0)], "{widows:?}");
         assert_eq!(widows[2], [(5, 5..7, 20.0), (6, 0..3, 60.0)], "{widows:?}");
-        // Eight lines kept together fill page 3 alone: below the last line they would go
-        // on to page 4 all the same, so the line stays on page 2, and the split is
-        // reported.
+        // Eight lines kept together fill a page alone, and below the last line they go on
+        // to page 4 all the same. The line stays alone on page 3, as Word leaves it
+        // (`E-keepnext-last-lines.docx`, case 05), and the split is reported.
         let full = case(false, 8);
         let laid = pages(&full);
-        assert_eq!(laid.len(), 3, "{laid:?}");
-        assert_eq!(laid[1], [(5, 1..7, 20.0)], "{laid:?}");
-        assert_eq!(laid[2], [(6, 0..8, 20.0)], "{laid:?}");
+        assert_eq!(laid.len(), 4, "{laid:?}");
+        assert_eq!(laid[1], [(5, 1..6, 20.0)], "{laid:?}");
+        assert_eq!(laid[2], [(5, 6..7, 20.0)], "{laid:?}");
+        assert_eq!(laid[3], [(6, 0..8, 20.0)], "{laid:?}");
         assert!(split(&full));
     }
 
     #[test]
     fn a_chain_at_the_top_of_a_page_leaves_its_paragraph_what_its_keep_rules_ask() {
-        // A chain that cannot move as it starts the document, a hypothesis until a Word
-        // render (see `Pager::run`): a paragraph kept with the next, with widow control,
-        // and lines kept together after it, more than the body's eight lines in all.
+        // A chain that cannot move as it starts the document (see `Pager::run`): a
+        // paragraph kept with the next, with widow control, and lines kept together after
+        // it, more than the body's eight lines in all. Word's render of
+        // `E-keepnext-last-lines-section.docx`, case 02, shows the first; the other two are
+        // hypotheses until a Word render.
         let case = |kept: usize, keep_lines: bool, together: usize| {
             document(|style| {
                 let props = || spacing(0.0, 0.0).with_widow_control(true);
@@ -7011,6 +7078,212 @@ mod tests {
         assert_eq!(laid[0], [(0, 0..4, 20.0)], "{laid:?}");
         assert_eq!(laid[1], [(1, 0..5, 20.0)], "{laid:?}");
         assert!(split(&whole));
+    }
+
+    /// Every page as the paragraphs and lines of its fragments, without their tops.
+    fn page_lines(document: &Document) -> Vec<Vec<(usize, Range<usize>)>> {
+        pages(document)
+            .into_iter()
+            .map(|page| page.into_iter().map(|(p, lines, _)| (p, lines)).collect())
+            .collect()
+    }
+
+    /// Whether laying out `document` reports a chain kept with the next one split.
+    fn reports_split_chain(document: &Document) -> bool {
+        let (_, report) = laid(document, 100);
+        messages(&report)
+            .iter()
+            .any(|message| message.starts_with("paragraphs kept with the next one"))
+    }
+
+    #[test]
+    fn a_paragraph_kept_with_the_next_moves_only_its_last_lines() {
+        // Word's renders of `E-keepnext-last-lines.docx`, cases 02 and 03: a paragraph kept
+        // with the next that starts mid-page, followed by lines kept together that do not
+        // fit below it, leaves all its lines but the last one, or two with widow control,
+        // on its page. Here `before` one-line paragraphs, the kept paragraph of `kept`
+        // lines and three lines kept together: eight lines to a page.
+        let case = |before: usize, kept: usize, widow: bool| {
+            document(|style| {
+                let props = || spacing(0.0, 0.0).with_widow_control(widow);
+                let mut blocks: Vec<Block> =
+                    (0..before).map(|_| lines(style, 1, props())).collect();
+                blocks.push(lines(style, kept, props().with_keep_next(true)));
+                blocks.push(lines(style, 3, props().with_keep_lines(true)));
+                one_section(blocks)
+            })
+        };
+        let off = case(3, 4, false);
+        let laid = pages(&off);
+        assert_eq!(laid.len(), 2, "{laid:?}");
+        assert_eq!(laid[0].last(), Some(&(3, 0..3, 80.0)), "{laid:?}");
+        assert_eq!(laid[1], [(3, 3..4, 20.0), (4, 0..3, 40.0)], "{laid:?}");
+        assert!(!reports_split_chain(&off));
+        let on = case(3, 4, true);
+        let laid = pages(&on);
+        assert_eq!(laid[0].last(), Some(&(3, 0..2, 80.0)), "{laid:?}");
+        assert_eq!(laid[1], [(3, 2..4, 20.0), (4, 0..3, 60.0)], "{laid:?}");
+        assert!(!reports_split_chain(&on));
+        // Two lines without widow control: the first stays. A hypothesis until a Word
+        // render.
+        let laid = page_lines(&case(4, 2, false));
+        assert_eq!(laid[0].last(), Some(&(4, 0..1)), "{laid:?}");
+        assert_eq!(laid[1], [(4, 1..2), (5, 0..3)], "{laid:?}");
+        // Three lines with widow control: two would have to stay and two go, so the
+        // paragraph moves whole with the three. A hypothesis until a Word render.
+        let laid = page_lines(&case(3, 3, true));
+        assert_eq!(laid[0], [(0, 0..1), (1, 0..1), (2, 0..1)], "{laid:?}");
+        assert_eq!(laid[1], [(3, 0..3), (4, 0..3)], "{laid:?}");
+        // A chain before the kept paragraph ends at its first line, which stays: the
+        // one-line paragraph kept with it stays on page 1 too.
+        let before = document(|style| {
+            let props = || spacing(0.0, 0.0).with_widow_control(false);
+            let mut blocks: Vec<Block> = (0..2).map(|_| lines(style, 1, props())).collect();
+            blocks.push(lines(style, 1, props().with_keep_next(true)));
+            blocks.push(lines(style, 4, props().with_keep_next(true)));
+            blocks.push(lines(style, 3, props().with_keep_lines(true)));
+            one_section(blocks)
+        });
+        let laid = page_lines(&before);
+        assert_eq!(
+            laid[0],
+            [(0, 0..1), (1, 0..1), (2, 0..1), (3, 0..3)],
+            "{laid:?}"
+        );
+        assert_eq!(laid[1], [(3, 3..4), (4, 0..3)], "{laid:?}");
+    }
+
+    #[test]
+    fn a_chain_of_one_line_paragraphs_goes_on_from_the_last_lines_before_it() {
+        // Word's render of `E-keepnext-last-lines.docx`, case 07: from the top of a page, a
+        // paragraph of 10 lines kept with the next, then 54 one-line paragraphs kept with
+        // the next and one more; 9 lines stay, and the last goes on with the 55. Here 4
+        // lines, 5 one-line paragraphs kept with the next and two more: the fifth does not
+        // fit on page 1, so the last of the 4 lines goes on to page 2 with all of them.
+        let document = document(|style| {
+            let props = || spacing(0.0, 0.0).with_widow_control(false);
+            let mut blocks = vec![lines(style, 4, props().with_keep_next(true))];
+            blocks.extend((0..5).map(|_| lines(style, 1, props().with_keep_next(true))));
+            blocks.extend((0..2).map(|_| lines(style, 1, props())));
+            one_section(blocks)
+        });
+        let laid = page_lines(&document);
+        assert_eq!(laid.len(), 2, "{laid:?}");
+        assert_eq!(laid[0], [(0, 0..3)], "{laid:?}");
+        let rest: Vec<_> = (1..8).map(|p| (p, 0..1)).collect();
+        assert_eq!(laid[1].first(), Some(&(0, 3..4)), "{laid:?}");
+        assert_eq!(laid[1].get(1..), Some(&rest[..]), "{laid:?}");
+        assert!(!reports_split_chain(&document));
+    }
+
+    #[test]
+    fn last_lines_kept_with_the_next_stay_where_they_went() {
+        // Word's render of `E-keepnext-last-lines.docx`, case 05: the last line of a
+        // paragraph kept with the next goes on to the next page, and stays there alone
+        // when the 58 lines kept together after it, a page's worth, do not fit below it
+        // either. Here eight lines kept together, from the top of the document and from
+        // mid-page.
+        let case = |before: usize| {
+            document(|style| {
+                let props = || spacing(0.0, 0.0).with_widow_control(false);
+                let mut blocks: Vec<Block> =
+                    (0..before).map(|_| lines(style, 1, props())).collect();
+                blocks.push(lines(style, 4, props().with_keep_next(true)));
+                blocks.push(lines(style, 8, props().with_keep_lines(true)));
+                one_section(blocks)
+            })
+        };
+        let top = case(0);
+        assert_eq!(
+            page_lines(&top),
+            [vec![(0, 0..3)], vec![(0, 3..4)], vec![(1, 0..8)]]
+        );
+        assert!(reports_split_chain(&top));
+        let mid = case(2);
+        let laid = page_lines(&mid);
+        assert_eq!(laid.len(), 3, "{laid:?}");
+        assert_eq!(laid[0].last(), Some(&(2, 0..3)), "{laid:?}");
+        assert_eq!(laid[1], [(2, 3..4)], "{laid:?}");
+        assert_eq!(laid[2], [(3, 0..8)], "{laid:?}");
+        assert!(reports_split_chain(&mid));
+    }
+
+    #[test]
+    fn last_lines_kept_with_the_next_do_not_reach_past_a_page_break() {
+        // A chain ends at a page break before a paragraph, and at one inside it, after
+        // which its lines start a page whatever comes before them: the last lines of the
+        // paragraph kept with the next before the break stay where they are. Four lines
+        // kept with the next, a one-line paragraph kept with the next after a page break
+        // before, or "A", a page break and "A", and eight lines kept together that do not
+        // fit below it.
+        let case = |inner: bool| {
+            document(|style| {
+                let props = || spacing(0.0, 0.0).with_widow_control(false);
+                let broken: Block = if inner {
+                    Paragraph::new(style)
+                        .with_props(props().with_keep_next(true))
+                        .with_inlines([
+                            Inline::text("A", style),
+                            Inline::page_break(style),
+                            Inline::text("A", style),
+                        ])
+                        .into()
+                } else {
+                    lines(
+                        style,
+                        1,
+                        props().with_keep_next(true).with_page_break_before(true),
+                    )
+                };
+                one_section(vec![
+                    lines(style, 4, props().with_keep_next(true)),
+                    broken,
+                    lines(style, 8, props().with_keep_lines(true)),
+                ])
+            })
+        };
+        assert_eq!(
+            page_lines(&case(false)),
+            [vec![(0, 0..4)], vec![(1, 0..1)], vec![(2, 0..8)]]
+        );
+        assert_eq!(
+            page_lines(&case(true)),
+            [vec![(0, 0..4), (1, 0..1)], vec![(1, 1..2)], vec![(2, 0..8)]]
+        );
+    }
+
+    #[test]
+    fn last_lines_kept_with_a_table_go_on_to_its_first_row_s_page() {
+        // Word's render of `E-keepnext-last-lines.docx`, case 06: 56 lines kept with the
+        // next from the top of a page, then a table whose first row of 3 lines may not
+        // split; the last line goes on to the page of the row. Here 7 lines and a row of
+        // 2 lines, its one piece, without and with widow control (a hypothesis until a
+        // Word render).
+        let case = |widow: bool| {
+            document(|style| {
+                let props = || spacing(0.0, 0.0).with_widow_control(widow);
+                let cell = Cell::default().with_blocks([lines(style, 2, props())]);
+                one_section(vec![
+                    lines(style, 7, props().with_keep_next(true)),
+                    Table::default()
+                        .with_grid([Pt(100.0)])
+                        .with_rows(vec![
+                            Row::default().with_cant_split(true).with_cells(vec![cell]),
+                        ])
+                        .into(),
+                    lines(style, 1, props()),
+                ])
+            })
+        };
+        let off = case(false);
+        let laid = page_lines(&off);
+        assert_eq!(laid.len(), 2, "{laid:?}");
+        assert_eq!(laid[0], [(0, 0..6)], "{laid:?}");
+        assert_eq!(laid[1], [(0, 6..7), (1, 0..1), (2, 0..1)], "{laid:?}");
+        assert!(!reports_split_chain(&off));
+        let laid = page_lines(&case(true));
+        assert_eq!(laid[0], [(0, 0..5)], "{laid:?}");
+        assert_eq!(laid[1], [(0, 5..7), (1, 0..1), (2, 0..1)], "{laid:?}");
     }
 
     #[test]
