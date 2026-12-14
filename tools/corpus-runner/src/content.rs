@@ -953,11 +953,14 @@ fn end(element: Open, found: &mut BTreeSet<&'static str>) {
             before,
             ..
         } => *found = before,
+        // A hidden shape in the line shows nothing and the translation keeps its room with no
+        // entry; a hidden chart, SmartArt, group or canvas keeps its kinds, as the
+        // translation keeps its entry.
         Open::Inline {
             hidden: true,
             drawn: false,
             before,
-        } => *found = before,
+        } if found.difference(&before).all(|kind| *kind == "shape") => *found = before,
         Open::Anchor {
             wraps: true,
             drawn: false,
@@ -1391,11 +1394,8 @@ mod tests {
         assert_eq!(kinds(&both), ["chart", "columns"]);
     }
 
-    /// Text wrapped around a floating object is found where the layout does not lay it out:
-    /// in a header, a table cell or a text box, tight or through, and around an object the
-    /// translation leaves out; not around a picture or a text box of the body.
     #[test]
-    fn a_floating_drawing_marked_hidden_is_not_found() {
+    fn a_drawing_marked_hidden_that_shows_nothing_is_not_found() {
         // #592: Word shows nothing of a floating drawing whose wp:docPr is hidden, and the
         // translation leaves it out with no entry: a shape that the text wraps around, a
         // chart, an object in a text box.
@@ -1446,6 +1446,10 @@ mod tests {
             )
         };
         assert!(kinds(&hidden_inline(shape(""))).is_empty());
+        // From the review of #738: a hidden chart in the line is still found, as the
+        // translation still lists it; no reference shows what Word does with it.
+        let chart = graphic("http://schemas.openxmlformats.org/drawingml/2006/chart", "");
+        assert_eq!(kinds(&hidden_inline(chart)), ["chart"]);
         assert_eq!(
             kinds(&hidden_inline(shape(&format!(
                 r#"<wps:spPr><a:xfrm rot="5400000"/></wps:spPr>{TEXT}"#
@@ -1459,6 +1463,9 @@ mod tests {
         );
     }
 
+    /// Text wrapped around a floating object is found where the layout does not lay it out:
+    /// in a header, a table cell or a text box, tight or through, and around an object the
+    /// translation leaves out; not around a picture or a text box of the body.
     #[test]
     fn text_wrapping_is_found_where_the_layout_does_not_lay_it_out() {
         let square = anchored("<wp:wrapSquare/>");
