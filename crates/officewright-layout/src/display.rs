@@ -828,6 +828,9 @@ impl Painting<'_, '_, '_> {
         let Some(face) = run.face.and_then(|id| self.fonts.face(id)) else {
             return;
         };
+        // The underline at the run's formatted size, on its baseline moved by its own
+        // position only; the strikethrough with the text as drawn.
+        let underline_at = (run.formatted_size, baseline - style.position().0);
         let baseline = baseline - rise(run, style, Some(&face));
         // The piece's glyphs are placed from the column's start edge, `x` from the page's.
         let to_page = x - piece.x.0;
@@ -843,37 +846,37 @@ impl Painting<'_, '_, '_> {
         let full = (x, x + piece.width.0);
         decorations(
             face.face(),
-            run.size,
+            ((run.size, baseline), underline_at),
             style,
-            &spans,
-            full,
-            baseline,
+            (&spans, full),
             color,
             out,
         );
     }
 }
 
-/// The underline over `spans` and the strikethrough over `full` (start and end) of text
-/// in `style` drawn in `face` at `size` on `baseline`: at the places and in the
-/// thickness the face gives, at the size the text is drawn and raised with it, in the
-/// underline's colour or the text's `color`. Hypothesis until a Word reference
-/// (`E-underline.docx`): that placing and sizing each piece's underline by its own
-/// drawn size makes a step under small capitals and superscripts, where Word may draw
-/// one line.
-#[allow(clippy::too_many_arguments)] // reason: the text's face, look, place and colour
+/// The underline over `spans.0` and the strikethrough over `spans.1` (start and end) of
+/// text in `style` drawn in `face`, at the places and in the thickness the face gives, in
+/// the underline's colour or the text's `color`. The strikethrough goes through the text at
+/// the size it is drawn at and on its baseline (`at.0`); the underline goes under the run
+/// at the size its formatting gives and on its baseline moved by its position (`w:position`)
+/// only (`at.1`), so that small capitals and a superscript get one continuous line at the
+/// run's size and place, with no step, as Word's reference of `E-underline.docx` shows them
+/// (#309).
 fn decorations(
     face: &FontFace,
-    size: Pt,
+    at: ((Pt, f64), (Pt, f64)),
     style: &RunStyle,
-    spans: &[(f64, f64)],
-    full: (f64, f64),
-    baseline: f64,
+    (spans, full): (&[(f64, f64)], (f64, f64)),
     color: Color,
     out: &mut Vec<DisplayItem>,
 ) {
-    let scale = size.0 / f64::from(face.units_per_em().max(1));
+    let ((size, baseline), (underline_size, underline_baseline)) = at;
+    let units = f64::from(face.units_per_em().max(1));
+    let scale = size.0 / units;
     if let Some(underline) = style.underline() {
+        let scale = underline_size.0 / units;
+        let baseline = underline_baseline;
         let line_color = match underline.color() {
             ColorValue::Rgb(color) => color,
             ColorValue::Auto => color,
@@ -959,6 +962,7 @@ impl Painting<'_, '_, '_> {
         let choice = self.fonts.choose(&family, bold, italic);
         let face = choice.face.and_then(|id| self.fonts.face(id));
         let raised = baseline - rise_at(&style, formatted, face.as_deref());
+        let underline_at = (formatted, baseline - style.position().0);
         let reach = self.reach(face.as_deref(), formatted, &style);
         let background = self.background_of(&style, behind, span, (baseline, reach), bounds);
         let color = text_color(style.color(), background);
@@ -979,11 +983,9 @@ impl Painting<'_, '_, '_> {
             let full = (x, x + width.0);
             decorations(
                 face.face(),
-                size,
+                ((size, raised), underline_at),
                 &style,
-                &spans,
-                full,
-                raised,
+                (&spans, full),
                 color,
                 front,
             );
