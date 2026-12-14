@@ -7286,15 +7286,16 @@ mod tests {
 
     #[test]
     fn links_that_a_row_of_exact_height_cuts_off_are_reported() {
-        use crate::ir::{Alignment, Indent, LinkTarget, RowHeight};
+        use crate::ir::{Alignment, CellMargins, Indent, LinkTarget, RowHeight};
         const CUT: &str =
             "links of text and pictures that a table row of exact height cuts off are left out";
         // A row of an exact `height` holding two 20 pt lines, the link over `linked`, spaced
         // by `letters`, between two `A` on line `on`, its paragraph with `props`: reported
         // where the row leaves none of the link, below it or beside it, as an overflow; not
         // where it is inside the row, nor where the row cuts it only in part, nor where the
-        // link is too small to be one anywhere.
-        let reported = |height: f64, on: usize, props: ParagraphProps, (linked, letters)| {
+        // link is too small to be one anywhere. `margined` gives its cell a bottom margin
+        // `bottom` pt, `reported` none.
+        let margined = |(height, bottom), on: usize, props: ParagraphProps, (linked, letters)| {
             let mut document = Document::default();
             let font = RunStyle::default()
                 .with_fonts(RunFonts::new("Officewright Test"))
@@ -7319,10 +7320,12 @@ mod tests {
             }
             let row = Row::default()
                 .with_height(RowHeight::Exact(Pt(height)))
-                .with_cells([Cell::default().with_blocks([Paragraph::new(style)
-                    .with_props(props)
-                    .with_inlines(inlines)
-                    .into()])]);
+                .with_cells([Cell::default()
+                    .with_margins(Some(CellMargins::default().with_bottom(Pt(bottom))))
+                    .with_blocks([Paragraph::new(style)
+                        .with_props(props)
+                        .with_inlines(inlines)
+                        .into()])]);
             document.add_section(
                 Section::new(setup()).with_blocks(vec![table_with(vec![row], 0.0).into()]),
             );
@@ -7334,10 +7337,22 @@ mod tests {
                 .find(|entry| entry.message() == CUT)
                 .map(crate::report::ReportEntry::kind)
         };
+        let reported =
+            |height: f64, on: usize, props: ParagraphProps, linked: (&'static str, f64)| {
+                margined((height, 0.0), on, props, linked)
+            };
         let plain = || spacing(0.0, 0.0);
         let a = ("A", 0.0);
         assert_eq!(reported(20.0, 2, plain(), a), Some(ReportKind::Overflow));
         assert_eq!(reported(20.0, 1, plain(), a), None);
+        // Line 2, from 20 to 40, in a row of 20 whose cell's bottom margin of 20 pt makes it
+        // 40 pt tall: in the margin, where the row cuts the text off (Word's renders of
+        // `E-table-row-exact-margins.docx`).
+        assert_eq!(
+            margined((20.0, 20.0), 2, plain(), a),
+            Some(ReportKind::Overflow)
+        );
+        assert_eq!(margined((20.0, 20.0), 1, plain(), a), None);
         // Line 2, from 20 to 40, in a row of 30: cut in part, and kept as far as the row.
         assert_eq!(reported(30.0, 2, plain(), a), None);
         // Line 1 inside a row of 30, but 60 pt left of the cell, which the row clips to,

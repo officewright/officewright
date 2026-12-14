@@ -1119,13 +1119,22 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 shift(&mut content, x, content_top + down);
                 if drawn.height.0 > room + EPSILON {
                     // Taller than its row of exact height: its text is cut off at the cell's
-                    // box, from below the row's top border to the top of the next row's, and
-                    // its pictures are drawn whole, over what follows (Word's render of
-                    // `E-table-row-exact-height.docx`, whose cells have no top or bottom
-                    // margin). Hypotheses until a Word render: the box takes in the cell's
-                    // bottom margin, it is cut across at the cell's grid lines, and the
-                    // pictures of a nested table are drawn whole too.
+                    // box, from below the row's top border to the top of the cell's bottom
+                    // margin, and its pictures are drawn whole, over what follows. Word's
+                    // render of `E-table-row-exact-height.docx`, whose cells have no top or
+                    // bottom margin, cuts the text at the top of the next row's border, as
+                    // does `E-table-row-exact-margins.docx` with a top margin alone (case
+                    // 02); with a bottom margin of 10 pt, the cell's own or the table's,
+                    // that render (cases 03 and 04) and `E-table-row-exact-cut.docx` (case
+                    // 01) cut it 10 pt higher, at the top of the margin: of a row of 40 pt,
+                    // 50 pt tall with that margin, Word shows the lines that end within
+                    // 40 pt of the row's top. Hypotheses until a Word render: a cell whose
+                    // bottom margin is smaller than another's of its row is cut at the top
+                    // of its own (in those renders the cut cell has the row's largest), the
+                    // box is cut across at the cell's grid lines, and the pictures of a
+                    // nested table are drawn whole too.
                     let clip_top = top + self.thickness(row);
+                    let clip_bottom = content_top + room;
                     let (pictures, rest): (Vec<_>, Vec<_>) = content
                         .into_iter()
                         .partition(|item| matches!(item, DisplayItem::Image(_)));
@@ -1135,7 +1144,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                             y: Pt(clip_top),
                         },
                         width: Pt(right - left),
-                        height: Pt((below - clip_top).max(0.0)),
+                        height: Pt((clip_bottom - clip_top).max(0.0)),
                     });
                     // A link of what the row cuts off goes with it: of text, which is not
                     // drawn, and of a picture, which is drawn whole while its link, the box
@@ -1148,7 +1157,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                             at, width, height, ..
                         } => {
                             let across = (at.x.0 + width.0).min(right) - at.x.0.max(left);
-                            let down = (at.y.0 + height.0).min(below) - at.y.0.max(clip_top);
+                            let down = (at.y.0 + height.0).min(clip_bottom) - at.y.0.max(clip_top);
                             width.0.min(height.0) >= crate::links::MIN_LINK
                                 && across.min(down) < crate::links::MIN_LINK
                         }
@@ -1160,8 +1169,9 @@ impl<'d, 'l> Prepared<'d, 'l> {
                     context.fonts.report_once(
                         ReportKind::Overflow,
                         &self.location,
-                        "text taller than its table row of exact height is cut off at the \
-                         row's bottom, as Word cuts it, and pictures there are drawn whole"
+                        "text taller than its table row of exact height is cut off at the top \
+                         of its cell's bottom margin, as Word cuts it, and pictures there are \
+                         drawn whole"
                             .to_owned(),
                     );
                     if cut_off {
@@ -3594,6 +3604,67 @@ mod tests {
         );
         // Where the content fits, nothing is clipped.
         assert!(clipped(200.0).iter().all(|(_, clip)| clip.is_none()));
+    }
+
+    #[test]
+    fn text_taller_than_its_row_of_exact_height_is_cut_off_at_the_top_of_its_bottom_margin() {
+        // Word's renders of `E-table-row-exact-margins.docx` (cases 02 to 04) and
+        // `E-table-row-exact-cut.docx` (case 01): a row of an exact 40 pt whose first cell
+        // holds six lines is 50 pt tall with a bottom margin of 10 pt, the cell's own or
+        // the table's, and the cell's text is cut off 40 pt below the row's top, at the
+        // top of that margin; with a top margin alone, the row is 40 pt tall and its text
+        // is cut off at its bottom.
+        let (document, style) = document(CompatMode::Word2013);
+        let ten = Pt(10.0);
+        let table = |own: Option<CellMargins>, of_table: CellMargins| {
+            Table::default()
+                .with_grid([Pt(100.0), Pt(100.0)])
+                .with_props(
+                    fixed_props()
+                        .with_borders(borders(1.5))
+                        .with_cell_margins(of_table),
+                )
+                .with_rows(vec![
+                    row(vec![
+                        cell(vec![lines(style, 1, "A")]),
+                        cell(vec![lines(style, 1, "B")]),
+                    ]),
+                    row(vec![
+                        cell(vec![lines(style, 6, "C")]).with_margins(own),
+                        cell(vec![lines(style, 1, "D")]),
+                    ])
+                    .with_height(RowHeight::Exact(Pt(40.0))),
+                ])
+        };
+        // The height of the row's band, its bottom border included, and the clip of each
+        // cell that is cut.
+        let cut = |table: &Table| {
+            let (_, bands) = laid(&document, table, (400.0, &[]));
+            let clips: Vec<_> = bands[1]
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    DisplayItem::PushClip { at, width, height } => {
+                        Some((at.x.0, at.y.0, width.0, height.0))
+                    }
+                    _ => None,
+                })
+                .collect();
+            (bands[1].height.0, clips)
+        };
+        let none = CellMargins::default();
+        // Below the row's top border, 1.5 pt, to 40 pt from the row's top.
+        let forty = vec![(0.75, 1.5, 100.0, 38.5)];
+        // The cell's own bottom margin (case 03), with its top margin (case 01 of
+        // `E-table-row-exact-cut`), and the table's (case 04, where the other cells'
+        // single lines fit below their top margins).
+        let bottom = none.with_bottom(ten);
+        assert_eq!(cut(&table(Some(bottom), none)), (51.5, forty.clone()));
+        let both = bottom.with_top(ten);
+        assert_eq!(cut(&table(Some(both), none)), (51.5, forty.clone()));
+        assert_eq!(cut(&table(None, both)), (51.5, forty.clone()));
+        // A top margin alone (case 02): the row's bottom is 40 pt from its top.
+        assert_eq!(cut(&table(Some(none.with_top(ten)), none)), (41.5, forty));
     }
 
     #[test]
