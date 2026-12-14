@@ -1822,8 +1822,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 PieceKind::Object { item, height } => {
                     if let Some(height) = height {
                         object = true;
-                        extent.ascent = extent.ascent.max(height.0);
-                        extent.empty = false;
+                        extent.raise(height.0);
                     } else if let Some(style) = item_style(self.itemized, *item) {
                         let metrics = self.style_metrics(style);
                         extent.add(metrics, Pt(0.0));
@@ -1856,9 +1855,12 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 extent.add(metrics, Pt(0.0));
             }
         }
-        let leading = if no_leading { 0.0 } else { extent.leading };
-        let natural = extent.ascent + extent.descent + leading;
-        let top = leading + extent.ascent;
+        let top = if no_leading {
+            extent.ascent
+        } else {
+            extent.top
+        };
+        let natural = top + extent.descent;
         let (height, baseline, below_text) = match self.line_spacing() {
             // The room multiple lines add goes below the text, and at the foot of a page
             // it may reach past the bottom of the body: Word keeps the last of the four
@@ -1996,12 +1998,18 @@ enum DecimalChar {
     Other,
 }
 
-/// The height a line's text reaches above and below its baseline, and the leading.
+/// The height a line's text reaches above and below its baseline, and the room its
+/// leading takes above that.
 #[derive(Clone, Copy, Debug)]
 struct Extent {
     ascent: f64,
     descent: f64,
-    leading: f64,
+    /// The highest of each run's ascent with its own leading on top: the leading of a
+    /// run in a font of short ascent adds nothing to a line that a taller font sets
+    /// (`E-symbol-font`: Liberation Sans 11 pt beside the symbol font, which has Noto
+    /// Sans's metrics and no leading, takes the symbol font's 14.98 pt, as Word's lines
+    /// 15.00 pt apart show; #657).
+    top: f64,
     empty: bool,
 }
 
@@ -2010,7 +2018,7 @@ impl Default for Extent {
         Self {
             ascent: 0.0,
             descent: 0.0,
-            leading: 0.0,
+            top: 0.0,
             empty: true,
         }
     }
@@ -2021,7 +2029,14 @@ impl Extent {
     fn add(&mut self, metrics: LineMetrics, shift: Pt) {
         self.ascent = self.ascent.max(metrics.ascent.0 + shift.0);
         self.descent = self.descent.max(metrics.descent.0 - shift.0);
-        self.leading = self.leading.max(metrics.leading.0);
+        self.top = self.top.max(metrics.ascent.0 + shift.0 + metrics.leading.0);
+        self.empty = false;
+    }
+
+    /// Adds something `height` tall that stands on the baseline, with no leading.
+    fn raise(&mut self, height: f64) {
+        self.ascent = self.ascent.max(height);
+        self.top = self.top.max(height);
         self.empty = false;
     }
 }
@@ -2827,6 +2842,56 @@ mod tests {
         let width = 41.0 + hyphen - 0.5;
         let (layout, _) = lay_in_mode(minimal(), CompatMode::Word2013, hyphenated, both, width);
         assert_eq!(widths(&layout), [width, 24.0]);
+    }
+
+    #[test]
+    fn each_run_s_leading_stands_on_its_own_ascent() {
+        use crate::metrics::{TypoRule, line_metrics};
+        use crate::testing::{face, renamed, with_typo_metrics};
+        // #657: a line's top is the highest of each run's ascent with its own leading on
+        // top, as Word's lines of mixed fonts in `E-symbol-font` show. Two copies of the
+        // test font at 10 pt, one with its Windows metrics and no leading, the other with
+        // its typographic metrics, a shorter ascent and a leading: the line takes the
+        // taller ascent, and the other run's leading adds nothing above it.
+        let windows = minimal();
+        let typo = renamed(with_typo_metrics(minimal()), "Officewright Typo");
+        let size = Pt(10.0);
+        let a = line_metrics(&face(windows.clone()), size, TypoRule::default());
+        let b = line_metrics(&face(typo.clone()), size, TypoRule::default());
+        // The case the rule is about: the taller run has the smaller leading.
+        assert!(
+            a.ascent.0 > b.ascent.0 + b.leading.0 && a.leading.0 < b.leading.0,
+            "{a:?} {b:?}"
+        );
+        let book = book(vec![windows, typo]);
+        let mut document = Document::default();
+        let style = |family: &str, document: &mut Document| {
+            document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new(family))
+                    .with_size(size),
+            )
+        };
+        let tall = style("Officewright Test", &mut document);
+        let gapped = style("Officewright Typo", &mut document);
+        let paragraph = Paragraph::new(tall)
+            .with_inlines([Inline::text("A ", tall), Inline::text("A", gapped)]);
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let location = Location::default();
+        let layout = lay_out(
+            &document,
+            &paragraph,
+            Pt(100.0),
+            &mut fonts,
+            &mut shaper,
+            &location,
+        );
+        let line = layout.lines.first().expect("a line");
+        let top = (a.ascent.0 + a.leading.0).max(b.ascent.0 + b.leading.0);
+        let bottom = a.descent.0.max(b.descent.0);
+        assert!((line.height.0 - (top + bottom)).abs() < 1e-9, "{line:?}");
+        assert!((line.baseline.0 - top).abs() < 1e-9, "{line:?}");
     }
 
     #[test]
