@@ -1125,11 +1125,12 @@ impl Painting<'_, '_, '_> {
 /// underline as [`underline_lines`] draws its kind, in the underline's colour or the
 /// text's `color`. The strikethrough goes through the text at the size it is drawn at and
 /// on its baseline (`at.0`); the underline goes at the size and on the baseline
-/// [`Painting::underline_place`] gives (`at.1`): for small capitals, and a superscript
-/// beside underlined text on the baseline, the run's formatted size on its baseline, one
-/// continuous line with no step, as Word's reference of `E-underline.docx` shows them
-/// (#309), moved by its position (`w:position`); for a superscript underlined with no such
-/// text, its drawn size on its raised baseline (`E-underline-24`, case 19).
+/// [`Painting::underline_place`] gives (`at.1`): for small capitals, and a superscript in
+/// a stretch of underlined text that holds text on the baseline, the run's formatted size
+/// on its baseline, one continuous line with no step, as Word's reference of
+/// `E-underline.docx` shows them (#309), moved by its position (`w:position`); for a
+/// superscript in a stretch with no such text, its drawn size on its raised baseline
+/// (`E-underline-24`, case 19).
 fn decorations(
     face: &FontFace,
     at: ((Pt, f64), (Pt, f64)),
