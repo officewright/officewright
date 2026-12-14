@@ -602,9 +602,10 @@ fn superscripts_are_raised_and_pictures_sit_on_the_baseline() -> TestResult {
     let (Some(x), Some(two)) = (runs.first(), runs.get(1)) else {
         return Err("runs".into());
     };
-    // A third of 11 pt up, 73 twips, and drawn at 65 %: 7.15 pt, 143 twips.
+    // A third of 11 pt up, 73 twips, and drawn at 65 % rounded to a half point: 7 pt, 140
+    // twips (`E-superscript-sizes`).
     assert_eq!(at(x).1 - at(two).1, 73);
-    assert!(two.contains(" 143 "), "{two}");
+    assert!(two.contains(" 140 "), "{two}");
     let picture = items(&painted, "image")
         .first()
         .copied()
@@ -652,15 +653,15 @@ fn a_subscript_drops_as_far_as_the_bottom_of_the_text_beside_it() -> TestResult 
         return Err(painted.text().into());
     };
     // Carlito's descent (usWinDescent 550 of 2048) at 24 pt less its descent at the
-    // 15.6 pt the subscript is drawn at: 2.26 pt, 45 twips.
+    // 15.5 pt the subscript is drawn at: 2.28 pt, 46 twips.
     assert_eq!(
         at(large_subscript).1 - at(large).1,
-        45,
+        46,
         "{}",
         painted.text()
     );
-    assert!(large_subscript.contains(" 312 "), "{large_subscript}");
-    // Liberation Sans's (434 of 2048) at 11 pt less that at 7.15 pt: 0.82 pt, 16.3 twips
+    assert!(large_subscript.contains(" 310 "), "{large_subscript}");
+    // Liberation Sans's (434 of 2048) at 11 pt less that at 7 pt: 0.85 pt, 17 twips
     // between places that the dump rounds to twips.
     let drop = at(subscript).1 - at(plain).1;
     assert!((16..=17).contains(&drop), "{}", painted.text());
