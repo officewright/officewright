@@ -967,8 +967,8 @@ fn start(
                 .rev()
                 .find(|e| matches!(e, Open::Vml { .. }))
             {
-                // Lines and horizontal rules go around their frame: the translation passes
-                // no polygon for them.
+                // Lines go around their frame: the translation passes no polygon for them
+                // (horizontal rules do not float).
                 Some(Open::Vml {
                     wraps,
                     polygon,

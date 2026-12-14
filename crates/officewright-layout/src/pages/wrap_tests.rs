@@ -2792,8 +2792,9 @@ fn the_outline_points_of_a_page_are_spent_across_its_paragraphs() {
     use crate::ir::WrapPoint;
 
     // A first paragraph anchors an outline of 1020 points at the page's top, 10 pt high,
-    // above the paragraphs after it, which leaves the page 4 of `MAX_PAGE_OUTLINE_POINTS`; a second anchors a U wrapped through,
-    // its outline of 9 points, from 80 to 188 pt across, its opening from 93.5 to 174.5.
+    // above the paragraphs after it, which leaves the page 4 of `MAX_PAGE_OUTLINE_POINTS`;
+    // a second anchors a U wrapped through, its outline of 9 points, from 80 to 188 pt
+    // across, its opening from 93.5 to 174.5.
     // The U goes around its frame, so the lines of a third paragraph beside it take no
     // part in its opening, and nor do those of the U's own paragraph, laid out around its
     // own objects with the points the page has left, when it holds the lines itself.
