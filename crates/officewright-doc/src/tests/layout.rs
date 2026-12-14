@@ -250,13 +250,29 @@ fn measures_start_and_end_indents_in_characters_of_normal_s_size() {
         ),
         (16.0, 0.0, 0.0)
     );
-    // A hanging indent in characters takes the mark's size: 16 pt under a mark of 16 pt.
+    // A hanging indent in characters takes the mark's size, 16 pt under a mark of 16 pt,
+    // and starts the first line at the start indent in characters: the others start that
+    // far past it. Beside a start indent in points, the hanging keeps that start indent.
     assert_eq!(
         indent(
             "",
             r#"<w:ind w:leftChars="200" w:hangingChars="100"/><w:rPr><w:sz w:val="32"/></w:rPr>"#
         ),
-        (22.0, 0.0, -16.0)
+        (38.0, 0.0, -16.0)
+    );
+    assert_eq!(
+        indent(
+            "",
+            r#"<w:ind w:leftChars="200" w:firstLineChars="100"/><w:rPr><w:sz w:val="32"/></w:rPr>"#
+        ),
+        (22.0, 0.0, 16.0)
+    );
+    assert_eq!(
+        indent(
+            "",
+            r#"<w:ind w:left="720" w:hangingChars="100"/><w:rPr><w:sz w:val="32"/></w:rPr>"#
+        ),
+        (36.0, 0.0, -16.0)
     );
 }
 #[test]

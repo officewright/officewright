@@ -208,11 +208,12 @@ fn fingerprint(props: &ir::ParagraphProps) -> u64 {
 /// render of E-paragraph-units-normal.docx shows Normal's 16 pt over defaults of 11 pt,
 /// whatever the size of the paragraph's mark and text, Latin or East Asian, 11 or 20 pt
 /// (cases 01 to 05, #696), and that of E-paragraph-units-sizes.docx Normal's 11 pt in a
-/// paragraph style of 14 pt (cases 01 and 04). A first-line or hanging indent takes
-/// characters of the paragraph mark's size, where Word takes the text's and starts the
-/// first line at the start indent; Word's renders on document grids show what a line and
-/// a character are there, where spacing in line units keeps its value in points, and that
-/// is listed (#761).
+/// paragraph style of 14 pt (cases 01 and 04). There a hanging indent in characters
+/// starts the first line at the start indent in characters, and the other lines as far
+/// past it as it hangs (cases 01 to 04). A first-line or hanging indent takes characters
+/// of the paragraph mark's size, where Word takes the text's; Word's renders on document
+/// grids show what a line and a character are there, where spacing in line units keeps
+/// its value in points, and that is listed (#761).
 fn props(t: &mut Translator<'_>, format: &ParagraphFormat, mark_size: Pt) -> ir::ParagraphProps {
     // As far as lengths in points go (`units::measure`); hundredths come from the file.
     let bound = f64::from(i32::MAX) / 20.0;
@@ -259,22 +260,33 @@ fn props(t: &mut Translator<'_>, format: &ParagraphFormat, mark_size: Pt) -> ir:
             ir::Alignment::Both
         }
     };
+    let start = in_chars(
+        format.start_indent_chars(),
+        format.start_indent(),
+        normal_size,
+    );
+    let first_line = in_chars(
+        format.first_line_indent_chars(),
+        format.first_line_indent(),
+        mark_size,
+    );
+    // A hanging indent in characters beside a start indent in characters starts the first
+    // line at that start indent, and the other lines as far past it as it hangs.
+    let start = match (
+        format.start_indent_chars(),
+        format.first_line_indent_chars(),
+    ) {
+        (Some(_), Some(chars)) if chars < 0 => Pt((start.0 - first_line.0).clamp(-bound, bound)),
+        _ => start,
+    };
     let indent = ir::Indent::default()
-        .with_start(in_chars(
-            format.start_indent_chars(),
-            format.start_indent(),
-            normal_size,
-        ))
+        .with_start(start)
         .with_end(in_chars(
             format.end_indent_chars(),
             format.end_indent(),
             normal_size,
         ))
-        .with_first_line(in_chars(
-            format.first_line_indent_chars(),
-            format.first_line_indent(),
-            mark_size,
-        ));
+        .with_first_line(first_line);
     let line = match format.line_spacing() {
         LineSpacing::Multiple(factor) => ir::LineSpacing::Multiple(factor),
         LineSpacing::Exact(height) => ir::LineSpacing::Exact(height),
