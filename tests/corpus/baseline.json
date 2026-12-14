@@ -1601,11 +1601,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-footnote-space-after.docx": {
-      "line_agreement": 0.8182,
-      "page_break_agreement": 0.6667,
-      "ssim_mean": 0.9926,
-      "ssim_min": 0.9814,
-      "text_score": 0.7189
+      "line_agreement": 1.0,
+      "page_break_agreement": 1.0,
+      "ssim_mean": 0.9988,
+      "ssim_min": 0.9974,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-footnote-start-continuous.docx": {
       "line_agreement": 1.0,

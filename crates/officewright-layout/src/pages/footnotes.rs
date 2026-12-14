@@ -6,11 +6,13 @@
 //! stacked as the paragraphs of a header are, with the space between them and the space
 //! after the last, as Word's render of `E-footnote-two-notes.docx` shows (case 03: two
 //! notes of 6 pt before and after end 6 pt above the bottom of the body, 6 pt apart and 6
-//! pt under the separator). The space after the last note is kept only as far as the text
-//! leaves room for it: like the space after the last paragraph of a page's text, it never
-//! moves a line to the next page, and where the text takes it the notes end at the bottom
-//! of the body. That, and that the space before the separator is not counted, are
-//! hypotheses until a Word render.
+//! pt under the separator). The space after the last note is part of their room: a note
+//! fits below its line only with it, and the text after stays above it, as Word's render of
+//! `E-footnote-space-after.docx` shows (case 01: a note of one line with 12 pt after, whose
+//! line leaves room for the separator and the note's line but not for that space, moves
+//! with its line to the next page, where it ends 12 pt above the bottom of the body). That
+//! a note is cut as though that space were part of its last line, and that the space
+//! before the separator is not counted, are hypotheses until a Word render.
 //!
 //! A footnote that does not fit whole below its line is cut, as Word's renders of
 //! `E-footnote-long.docx` and `E-footnote-no-room.docx` show: what fits stays under the
@@ -82,8 +84,9 @@ const ROOM_STEPS: usize = 32;
 const SNAP: f64 = 1e-3;
 
 /// How a piece of a table goes on its page with its footnotes ([`Pager::table_room`]):
-/// the notes it references, the bottom of the page's notes with them from the top of
-/// their room, the least room that puts it (`None` for a piece that puts nothing), and
+/// the notes it references, the end of the room of the page's notes with them, the space
+/// after the last included, from the top of that room, the least room that puts it
+/// (`None` for a piece that puts nothing), and
 /// whether one of its notes is cut.
 struct TableFit {
     notes: Vec<NoteId>,
@@ -234,15 +237,19 @@ impl<'d> NoteLayout<'d> {
         }
     }
 
-    /// How far the content goes from `from` in `room`: to its end where the rest fits, else
-    /// to before the first table or line that does not, or, where `widow` keeps the widow
-    /// control of the paragraph cut, never leaving fewer than two of its lines on either
-    /// side, or than one on this side where the paragraph goes on from before `from`, as the
-    /// lines of the text are kept. `from` where nothing fits.
-    fn cut(&self, from: At, room: f64, widow: bool) -> At {
+    /// How far the content goes from `from` in `room`: to its end where the rest fits with
+    /// `after`, the space after its last part where that is a paragraph, else to before the
+    /// first table or line that does not, the last with that space, or, where `widow` keeps
+    /// the widow control of the
+    /// paragraph cut, never leaving fewer than two of its lines on either side, or than one
+    /// on this side where the paragraph goes on from before `from`, as the lines of the text
+    /// are kept. `from` where nothing fits.
+    fn cut(&self, from: At, room: f64, widow: bool, after: f64) -> At {
         let start = self.top(from);
+        let count = self.parts.len();
         for (index, (part, laid, top)) in self.parts.iter().enumerate().skip(from.part) {
             let first = if index == from.part { from.line } else { 0 };
+            let last = index + 1 == count;
             match laid {
                 FramePart::Table(drawn) => {
                     if top + drawn.height.0 - start > room + EPSILON {
@@ -259,8 +266,13 @@ impl<'d> NoteLayout<'d> {
                     }) - start;
                     let rest = layout.lines.len().saturating_sub(first);
                     let mut fit = 0;
-                    for line in layout.lines.iter().skip(first) {
-                        if y + line.advance() > room + EPSILON {
+                    for (at, line) in layout.lines.iter().enumerate().skip(first) {
+                        let below = if last && at + 1 == layout.lines.len() {
+                            after
+                        } else {
+                            0.0
+                        };
+                        if y + line.advance() + below > room + EPSILON {
                             break;
                         }
                         y += line.advance();
@@ -344,14 +356,6 @@ impl<'d> PageNotes<'d> {
         }
     }
 
-    /// The room the notes need: their room without the space after the last.
-    pub(super) fn needed(&self) -> f64 {
-        match &self.notice {
-            Some((notice, top, _)) => top + notice.height,
-            None => self.last_drawn().map_or(0.0, |note| note.bottom),
-        }
-    }
-
     /// Whether the page takes no more paragraphs: a note on it goes on to the next page.
     pub(super) fn closed(&self) -> bool {
         self.notes.iter().any(|note| !note.ends())
@@ -416,6 +420,7 @@ impl<'d> PageNotes<'d> {
             layout: Rc::clone(&note.layout),
             to: note.to,
             bottom: note.bottom,
+            after: note.after,
         })
     }
 }
@@ -430,13 +435,22 @@ pub(super) struct Waiting<'d> {
     continued: bool,
 }
 
-/// The last note drawn in a page's notes: its layout, where what is drawn of it ends, and
-/// its bottom from the top of the notes' room.
+/// The last note drawn in a page's notes: its layout, where what is drawn of it ends, its
+/// bottom from the top of the notes' room, and the space after it, which ends the room
+/// where it ends there.
 #[derive(Clone)]
 struct Tail<'d> {
     layout: Rc<NoteLayout<'d>>,
     to: At,
     bottom: f64,
+    after: f64,
+}
+
+impl Tail<'_> {
+    /// The end of the notes' room with it last, from the top of that room.
+    fn end(&self) -> f64 {
+        self.bottom + self.after
+    }
 }
 
 /// What of footnotes goes on a page: the notes, the separator above them where they are
@@ -515,11 +529,11 @@ fn references_footnote(document: &crate::ir::Document, inlines: &[Inline], resul
 
 impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// The bottom of what the body text of the current page may take: its body's bottom,
-    /// less the room its footnotes need, without the space after the last, and no lower
+    /// less the room its footnotes take, the space after the last included, and no lower
     /// than its text where a note on it goes on to the next page.
     pub(super) fn text_bottom(&self) -> Result<f64> {
         let notes = self.footnotes.last();
-        let bottom = self.body()?.bottom.0 - notes.map_or(0.0, PageNotes::needed);
+        let bottom = self.body()?.bottom.0 - notes.map_or(0.0, PageNotes::room);
         Ok(if notes.is_some_and(PageNotes::closed) {
             bottom.min(self.cursor)
         } else {
@@ -655,10 +669,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 // `-14` keep a line whose text ends 1 pt above the notes, spaced 3 lines (case
                 // 05) and 1.15 lines (case 07), and Word 2013 and later move it to the next
                 // page (`E-line-multiple-foot`, mode 15), as its whole height does not fit
-                // above them (#717). The notes of the line itself go below its text, and
-                // before Word 2013 may reach up into its room by as much as the space after
-                // the last note: a hypothesis until a Word render has both.
-                let end = tail.as_ref().map_or(0.0, |tail| tail.bottom);
+                // above them (#717). The notes of the line itself go below all of it: a
+                // hypothesis until a Word render has both. The notes' room ends with the
+                // space after the last (`E-footnote-space-after`, #726).
+                let end = tail.as_ref().map_or(0.0, Tail::end);
                 let reach = if defer || tail.is_none() {
                     line.below_text.0
                 } else {
@@ -692,6 +706,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                                 layout: Rc::clone(&placed.layout),
                                 to: placed.to,
                                 bottom: placed.bottom,
+                                after: placed.after,
                             });
                         }
                     }
@@ -781,16 +796,26 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             };
             let end = layout.end();
             let mut to = end;
-            if top + layout.between(from, end) > room + EPSILON {
+            // The space after the note's last part ends the notes' room where it ends there,
+            // as the space after the notice does under a part cut (#726).
+            let trailing = layout
+                .last()
+                .map_or(0.0, |last| trailing_space(self.document, last));
+            if top + layout.between(from, end) + trailing > room + EPSILON {
                 let notice = self.special_layout(Special::ContinuationNotice, section)?;
                 let before = notice
                     .first()
                     .map_or(0.0, |first| stack_space(self.document, None, first));
-                let notice_room = notice.first().map_or(0.0, |_| before + notice.height);
+                let after = notice
+                    .last()
+                    .map_or(0.0, |last| trailing_space(self.document, last));
+                let notice_room = notice
+                    .first()
+                    .map_or(0.0, |_| before + notice.height + after);
                 let left = room - top - notice_room;
-                to = layout.cut(from, left, true);
+                to = layout.cut(from, left, true, trailing);
                 if to == from && rules.force && tail.is_none() {
-                    to = layout.cut(from, left, false);
+                    to = layout.cut(from, left, false, trailing);
                     if to == from {
                         to = layout.step(from);
                     }
@@ -806,9 +831,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     if bottom + notice_room > room + EPSILON {
                         self.report_notice_left_out(note);
                     } else {
-                        let after = notice
-                            .last()
-                            .map_or(0.0, |last| trailing_space(self.document, last));
                         plan.notice = Some((notice, bottom + before, after));
                     }
                 }
@@ -828,15 +850,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 continue;
             }
             let bottom = top + layout.between(from, to);
-            let after = match layout.last() {
-                Some(last) if to == end => trailing_space(self.document, last),
-                _ => 0.0,
-            };
+            let after = if to == end { trailing } else { 0.0 };
             plan.separator = plan.separator.or(separator);
             tail = Some(Tail {
                 layout: Rc::clone(&layout),
                 to,
                 bottom,
+                after,
             });
             plan.notes.push(PageNote {
                 note,
@@ -1081,12 +1101,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .collect()
     }
 
-    /// The bottom of the notes the current page holds, from the top of their room.
+    /// The end of the room of the notes the current page holds, the space after the last
+    /// included, from the top of that room.
     fn notes_end(&self) -> f64 {
         self.footnotes
             .last()
             .and_then(PageNotes::tail)
-            .map_or(0.0, |tail| tail.bottom)
+            .map_or(0.0, |tail| tail.end())
     }
 
     /// How the piece of `laid` that `room` below `top` takes goes on the current page with
@@ -1195,7 +1216,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let cut = plan.notes.iter().any(|placed| !placed.ends());
         Ok(Some(TableFit {
             notes,
-            end: plan.tail.map_or(end, |tail| tail.bottom),
+            end: plan.tail.map_or(end, |tail| tail.end()),
             room: Some(trial.room()),
             cut,
         }))
@@ -1403,17 +1424,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // which stay where they are: footnote 1 of `E-line-multiple-foot-11`, `-12` and
         // `-14` at 759.9 pt under the line of case 05, whose room reaches 25.9 pt below
         // their top (#717). Word 2013 and later move such a line to the next page
-        // (`fitting_with_notes`), and push the notes down where the room reaches only the
-        // space after the last, as the text does: a hypothesis until a Word render.
-        // Beneath the text the notes go below that room where it leaves them room in the
-        // body, and else end at its bottom, the room reaching over them as over the notes
-        // at the bottom of the page before Word 2013, and the text staying above them, as
-        // the pager keeps it above their room: a hypothesis until a Word render (#753).
+        // (`fitting_with_notes`), as they do one that reaches into the space after the last
+        // note (#726); where text reaches into their room all the same, the notes go down
+        // under it. Beneath the text the notes go below that room where it leaves them room
+        // in the body, and else where they would be at the bottom of the page, the room
+        // reaching over them, and the text staying above them, as the pager keeps it above
+        // their room: a hypothesis until a Word render (#753).
         let older = self.document.settings().compat_mode() < CompatMode::Word2013;
         let top = match position {
-            NotePosition::BeneathText => {
-                text_bottom(false).min(page.body.bottom.0 - notes.needed())
-            }
+            NotePosition::BeneathText => text_bottom(false).min(page.body.bottom.0 - notes.room()),
             _ => (page.body.bottom.0 - notes.room()).max(text_bottom(older)),
         };
         let setup = section.map_or_else(PageSetup::default, |section| *section.page());
