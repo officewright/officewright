@@ -1170,6 +1170,302 @@ fn reads_the_side_text_wraps_on_around_a_floating_picture() {
     );
 }
 
+/// A wrapping polygon as the readers give it: its points, and whether it was edited.
+pub(super) type PolygonRead = Option<(Vec<(i64, i64)>, bool)>;
+
+/// A `wp:wrapPolygon` with this `edited` (as written, none when empty) of these points,
+/// the first being its `wp:start`.
+fn wrap_polygon_xml(edited: &str, points: &[(&str, &str)]) -> String {
+    let edited = if edited.is_empty() {
+        String::new()
+    } else {
+        format!(r#" edited="{edited}""#)
+    };
+    let ((x, y), rest) = points.split_first().unwrap();
+    let rest: String = rest
+        .iter()
+        .map(|(x, y)| format!(r#"<wp:lineTo x="{x}" y="{y}"/>"#))
+        .collect();
+    format!(r#"<wp:wrapPolygon{edited}><wp:start x="{x}" y="{y}"/>{rest}</wp:wrapPolygon>"#)
+}
+
+/// The wrapping polygon of the first drawing of a paragraph with the picture
+/// [`wrapped_picture`] writes around `wrap`, as its points and `edited`, with what the
+/// document reports as it opens.
+fn read_wrap_polygon(wrap: &str) -> (PolygonRead, Vec<String>) {
+    let document = with_images(&format!("<w:p>{}</w:p>", wrapped_picture("rIdPng", wrap)));
+    let polygon = drawings(&document)[0]
+        .wrap_polygon()
+        .map(|polygon| (polygon.points().to_vec(), polygon.edited()));
+    (polygon, reported(&document))
+}
+
+const TRIANGLE: [(&str, &str); 4] = [("0", "0"), ("0", "21600"), ("21600", "10800"), ("0", "0")];
+
+#[test]
+fn reads_the_wrapping_polygon_of_a_floating_picture_wrapped_tight_or_through() {
+    let points = vec![(0, 0), (0, 21_600), (21_600, 10_800), (0, 0)];
+    for element in ["wrapTight", "wrapThrough"] {
+        for (edited, expected) in [("1", true), ("true", true), ("0", false), ("", false)] {
+            let wrap = format!(
+                r#"<wp:{element} wrapText="bothSides">{}</wp:{element}>"#,
+                wrap_polygon_xml(edited, &TRIANGLE)
+            );
+            assert_eq!(
+                read_wrap_polygon(&wrap),
+                (Some((points.clone(), expected)), Vec::new()),
+                "{wrap}"
+            );
+        }
+    }
+    // Points may lie outside the frame, as Word writes them for a picture, and keep their
+    // order; the start is first whatever the order of the elements.
+    let outside = [
+        ("-21", "0"),
+        ("-21", "21600"),
+        ("21621", "21600"),
+        ("21621", "0"),
+    ];
+    let wrap = format!(
+        r#"<wp:wrapTight wrapText="bothSides">{}</wp:wrapTight>"#,
+        wrap_polygon_xml("0", &outside)
+    );
+    assert_eq!(
+        read_wrap_polygon(&wrap),
+        (
+            Some((
+                vec![(-21, 0), (-21, 21_600), (21_621, 21_600), (21_621, 0)],
+                false
+            )),
+            Vec::new()
+        )
+    );
+    let late_start = r#"<wp:wrapTight wrapText="bothSides"><wp:wrapPolygon edited="1"><wp:lineTo x="1" y="2"/><wp:start x="3" y="4"/><wp:lineTo x="5" y="6"/></wp:wrapPolygon></wp:wrapTight>"#;
+    assert_eq!(
+        read_wrap_polygon(late_start),
+        (Some((vec![(3, 4), (1, 2), (5, 6)], true)), Vec::new())
+    );
+}
+
+#[test]
+fn reads_no_wrapping_polygon_of_a_picture_not_wrapped_tight_or_through() {
+    let polygon = wrap_polygon_xml("1", &TRIANGLE);
+    // Only the wrap element that decides how text wraps counts: the last.
+    for wrap in [
+        format!(r#"<wp:wrapSquare wrapText="bothSides">{polygon}</wp:wrapSquare>"#),
+        format!(r#"<wp:wrapNone>{polygon}</wp:wrapNone>"#),
+        format!(r#"<wp:wrapTopAndBottom>{polygon}</wp:wrapTopAndBottom>"#),
+        format!(
+            r#"<wp:wrapTight wrapText="bothSides">{polygon}</wp:wrapTight><wp:wrapSquare wrapText="bothSides"/>"#
+        ),
+        // Tight without a polygon, and a polygon without a start.
+        r#"<wp:wrapTight wrapText="bothSides"/>"#.to_owned(),
+        r#"<wp:wrapTight wrapText="bothSides"><wp:wrapPolygon edited="1"><wp:lineTo x="0" y="0"/><wp:lineTo x="1" y="1"/><wp:lineTo x="2" y="0"/></wp:wrapPolygon></wp:wrapTight>"#.to_owned(),
+        String::new(),
+    ] {
+        assert_eq!(read_wrap_polygon(&wrap), (None, Vec::new()), "{wrap}");
+    }
+    let wrap = format!(
+        r#"<wp:wrapSquare wrapText="bothSides"/><wp:wrapThrough wrapText="bothSides">{polygon}</wp:wrapThrough>"#
+    );
+    assert_eq!(
+        read_wrap_polygon(&wrap).0.map(|polygon| polygon.1),
+        Some(true)
+    );
+    // A picture in the line has none, wherever a polygon is written.
+    let document = with_images(&format!(
+        "<w:p>{}</w:p>",
+        inline_picture("rIdPng").replace(
+            "<wp:docPr",
+            &format!("<wp:wrapTight>{polygon}</wp:wrapTight><wp:docPr")
+        )
+    ));
+    assert!(drawings(&document)[0].wrap_polygon().is_none());
+    let document = with_images(&format!("<w:p>{}</w:p>", floating_picture("rIdPng")));
+    assert!(drawings(&document)[0].wrap_polygon().is_none());
+}
+
+#[test]
+fn reads_no_wrapping_polygon_of_fewer_than_three_points() {
+    let wrap = |points: &[(&str, &str)]| {
+        format!(
+            r#"<wp:wrapTight wrapText="bothSides">{}</wp:wrapTight>"#,
+            wrap_polygon_xml("1", points)
+        )
+    };
+    assert_eq!(read_wrap_polygon(&wrap(&[("0", "0")])), (None, Vec::new()));
+    assert_eq!(
+        read_wrap_polygon(&wrap(&[("0", "0"), ("5", "5")])),
+        (None, Vec::new())
+    );
+    assert_eq!(
+        read_wrap_polygon(&wrap(&[("0", "0"), ("5", "5"), ("0", "5")])).0,
+        Some((vec![(0, 0), (5, 5), (0, 5)], true))
+    );
+}
+
+#[test]
+fn reports_each_value_of_a_wrapping_polygon_not_taken_and_reads_no_polygon() {
+    let wrap = |points: &[(&str, &str)]| {
+        format!(
+            r#"<wp:wrapTight wrapText="bothSides">{}</wp:wrapTight>"#,
+            wrap_polygon_xml("1", points)
+        )
+    };
+    // A coordinate that is not a whole number, one with a unit or with whitespace around
+    // it, and one beyond ST_Coordinate's range: each is reported once, and leaves no
+    // polygon, which would else go round another outline. Every point is read, so that
+    // every bad value is reported.
+    assert_eq!(
+        read_wrap_polygon(&wrap(&[
+            ("0", "0"),
+            ("1.5", "21600"),
+            ("21600", "abc"),
+            ("1in", " 3"),
+            ("27273042316901", "0"),
+        ])),
+        (
+            None,
+            vec![
+                r#"wp:lineTo x="1.5" is not valid; it is ignored"#.to_owned(),
+                r#"wp:lineTo y="abc" is not valid; it is ignored"#.to_owned(),
+                r#"wp:lineTo x="1in" is not valid; it is ignored"#.to_owned(),
+                r#"wp:lineTo y=" 3" is not valid; it is ignored"#.to_owned(),
+                r#"wp:lineTo x="27273042316901" is not valid; it is ignored"#.to_owned(),
+            ]
+        )
+    );
+    // One bad point among valid ones leaves no polygon either: the others would go round
+    // an outline the file does not draw.
+    assert_eq!(
+        read_wrap_polygon(&wrap(&[
+            ("0", "0"),
+            ("0", "21600"),
+            ("x", "5"),
+            ("21600", "10800"),
+            ("0", "0"),
+        ])),
+        (
+            None,
+            vec![r#"wp:lineTo x="x" is not valid; it is ignored"#.to_owned()]
+        )
+    );
+    // A bad start counts as a bad point, and the largest coordinate in range is taken.
+    assert_eq!(
+        read_wrap_polygon(&wrap(&[("", "0"), ("1", "1"), ("2", "0")])),
+        (
+            None,
+            vec![r#"wp:start x="" is not valid; it is ignored"#.to_owned()]
+        )
+    );
+    assert_eq!(
+        read_wrap_polygon(&wrap(&[
+            ("27273042316900", "-27273042329600"),
+            ("1", "1"),
+            ("2", "0")
+        ]))
+        .0,
+        Some((
+            vec![(27_273_042_316_900, -27_273_042_329_600), (1, 1), (2, 0)],
+            true
+        ))
+    );
+    // A coordinate not written is no value to report, but leaves no polygon either; a
+    // value of `edited` that is not a boolean is reported and the polygon read as not
+    // edited.
+    let missing = r#"<wp:wrapTight wrapText="bothSides"><wp:wrapPolygon edited="1"><wp:start x="0" y="0"/><wp:lineTo x="1"/><wp:lineTo x="2" y="0"/><wp:lineTo x="3" y="3"/></wp:wrapPolygon></wp:wrapTight>"#;
+    assert_eq!(read_wrap_polygon(missing), (None, Vec::new()));
+    let odd = format!(
+        r#"<wp:wrapTight wrapText="bothSides">{}</wp:wrapTight>"#,
+        wrap_polygon_xml("maybe", &TRIANGLE)
+    );
+    assert_eq!(
+        read_wrap_polygon(&odd),
+        (
+            Some((vec![(0, 0), (0, 21_600), (21_600, 10_800), (0, 0)], false)),
+            vec![r#"wp:wrapPolygon edited="maybe" is not valid; it is ignored"#.to_owned()]
+        )
+    );
+}
+
+#[test]
+fn reads_no_wrapping_polygon_of_more_than_4096_points_and_reports_it_once() {
+    let points = |n: usize| -> Vec<(String, String)> {
+        (0..n)
+            .map(|k| (k.to_string(), (k % 7).to_string()))
+            .collect()
+    };
+    let wrap = |points: &[(String, String)]| {
+        let borrowed: Vec<(&str, &str)> = points
+            .iter()
+            .map(|(x, y)| (x.as_str(), y.as_str()))
+            .collect();
+        format!(
+            r#"<wp:wrapTight wrapText="bothSides">{}</wp:wrapTight>"#,
+            wrap_polygon_xml("1", &borrowed)
+        )
+    };
+    // 4096 points, the start and 4095 lines, are taken; one more is not.
+    let (polygon, reports) = read_wrap_polygon(&wrap(&points(4096)));
+    assert_eq!(polygon.map(|polygon| polygon.0.len()), Some(4096));
+    assert!(reports.is_empty());
+    assert_eq!(
+        read_wrap_polygon(&wrap(&points(4097))),
+        (
+            None,
+            vec![
+                r#"wp:wrapPolygon points="more than 4096" is not valid; it is ignored"#.to_owned()
+            ]
+        )
+    );
+    // The elements are counted, not the points taken: a bad one among them does not hide
+    // the excess, and its value is reported too.
+    let mut bad = points(4097);
+    bad[1].0 = "x".to_owned();
+    assert_eq!(
+        read_wrap_polygon(&wrap(&bad)),
+        (
+            None,
+            vec![
+                r#"wp:lineTo x="x" is not valid; it is ignored"#.to_owned(),
+                r#"wp:wrapPolygon points="more than 4096" is not valid; it is ignored"#.to_owned(),
+            ]
+        )
+    );
+}
+
+#[test]
+fn reads_no_more_than_4097_points_of_a_wrapping_polygon_however_long_it_is() {
+    let points = r#"<wp:lineTo x="1" y="2"/>"#.repeat(20_000);
+    let wrap = format!(
+        r#"<wp:wrapTight wrapText="bothSides"><wp:wrapPolygon edited="1"><wp:start x="0" y="0"/>{points}</wp:wrapPolygon></wp:wrapTight>"#
+    );
+    let document = with_images(&format!("<w:p>{}</w:p>", wrapped_picture("rIdPng", &wrap)));
+    let drawing = drawings(&document)[0];
+    crate::model::drawing::VALUE_BYTES.set(0);
+    assert!(drawing.wrap_polygon().is_none());
+    let read = crate::model::drawing::VALUE_BYTES.get();
+    // The values `edited` and 4097 points of two one-digit coordinates, not 20,001.
+    assert!(read <= 1 + 2 * 4097, "{read} bytes of values read");
+}
+
+#[test]
+fn reads_the_wrapping_polygon_through_markup_compatibility() {
+    // wp14 is not a namespace the reader implements: its choices are skipped, the
+    // fallbacks read, at the wrap element and at the polygon in it.
+    let wrap = format!(
+        r#"<mc:AlternateContent xmlns:wp14="http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing"><mc:Choice Requires="wp14"><wp:wrapSquare wrapText="bothSides"/></mc:Choice><mc:Fallback><wp:wrapTight wrapText="bothSides"><mc:AlternateContent><mc:Choice Requires="wp14"><wp:wrapPolygon edited="0"><wp:start x="9" y="9"/><wp:lineTo x="9" y="10"/><wp:lineTo x="10" y="9"/></wp:wrapPolygon></mc:Choice><mc:Fallback>{}</mc:Fallback></mc:AlternateContent></wp:wrapTight></mc:Fallback></mc:AlternateContent>"#,
+        wrap_polygon_xml("1", &TRIANGLE)
+    );
+    assert_eq!(
+        read_wrap_polygon(&wrap),
+        (
+            Some((vec![(0, 0), (0, 21_600), (21_600, 10_800), (0, 0)], true)),
+            Vec::new()
+        )
+    );
+}
+
 #[test]
 fn reads_whether_a_drawing_is_hidden() {
     // #592: wp:docPr's hidden (ECMA-376 Part 1, §20.4.2.5); a value Word does not take is

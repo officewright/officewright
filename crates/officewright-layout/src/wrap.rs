@@ -58,13 +58,28 @@
 //! left to right; a side narrower than [`LEAST_ROOM`] takes no text, and a line with no wider
 //! room goes below the band that ends first, as below an object wrapped top and bottom; the
 //! paragraph's indents still hold beside an object, the object's edge narrowing a line only
-//! where it is past the indent; tight and through wrapping keep text from the frame, as
-//! square wrapping does (the polygon of a whole picture gives the same lines,
-//! `E-wrap-tight` case 01 and `E-wrap-textbox` case 03, but other polygons do not, which is
-//! reported); and the effects an object draws beyond its frame at the left and right keep
-//! text out as far as they reach, as those above and below do.
+//! where it is past the indent; and the effects an object draws beyond its frame at the
+//! left and right keep text out as far as they reach, as those above and below do.
+//!
+//! Text wrapped tight or through goes around the object's wrap polygon ([`Outline`]), the
+//! points Office reads in a space of 21600 by 21600 over the frame: a line keeps out of it,
+//! over the line's height, from its leftmost point to its rightmost (tight) or out of each
+//! of its parts apart (through, so that text goes into its openings), with the distances at
+//! the left and right; the distances above and below keep the line from the polygon's top
+//! and bottom. In `E-wrap-tight`, the lines beside a triangle pointing right (case 03) start
+//! where the triangle reaches furthest within them, its distance past it, within 0.3 pt of
+//! Word's; the middle half of a picture (case 05) keeps out only the lines that reach it;
+//! 18 pt above and below the whole picture (case 06) keep the line above it and the line
+//! below it beside it; and through a U open at the top (case 08), each line beside its arms
+//! has a part in the opening, its distance from each arm, but the line that reaches its
+//! bottom bar. Case 05 leaves the 18 pt left of the polygon empty, and case 08 fills an
+//! opening of 63 pt, which bound [`LEAST_ROOM`]. Hypotheses: text goes into an opening only
+//! where the object lets it go on both sides; effects do not widen a polygon; and a line
+//! with no room beside a polygon goes below the polygon's band, as beside a frame.
 
 use officewright_core::Pt;
+
+use std::sync::Arc;
 
 use crate::ir::{AnchoredObject, Wrap, WrapSide};
 
@@ -86,9 +101,10 @@ pub(crate) struct Around<'a> {
     pub(crate) estimate: f64,
 }
 
-/// The narrowest room beside a floating object that takes text. A hypothesis, as no Word
-/// render has a narrower side than 111 pt (`E-wrap-square` case 04).
-pub(crate) const LEAST_ROOM: f64 = 18.0;
+/// The narrowest room beside a floating object that takes text. Word leaves the 18 pt left
+/// of the outline of `E-wrap-tight` case 05 empty and fills the opening of 63 pt between
+/// the arms of case 08; the value between is a hypothesis.
+pub(crate) const LEAST_ROOM: f64 = 36.0;
 
 /// The most floating objects of a page that text goes around; it runs over or under the
 /// others, which is reported. Beside the objects a line meets, [`room`] keeps at most one
@@ -100,8 +116,8 @@ pub(crate) const MAX_EXCLUSIONS: usize = 32;
 /// band down the page from the top of its frame less its effects and its distance above to
 /// the bottom of its frame, its effects and its distance below, and across it the frame with
 /// its effects and its distances at the left and right. Its sides never cross: `top` is at
-/// most `bottom`, and `left` at most `right` (`Exclusion::of`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// most `bottom`, and `left` at most `right` (`Exclusion::within`).
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Exclusion {
     pub(crate) top: f64,
     pub(crate) bottom: f64,
@@ -109,11 +125,132 @@ pub(crate) struct Exclusion {
     pub(crate) right: f64,
     /// The sides text may go on; `None` for neither, as text wrapped top and bottom.
     pub(crate) side: Option<WrapSide>,
+    /// The outline text wrapped tight or through goes around, where the object has one;
+    /// the band's sides are then those of the outline with the distances.
+    pub(crate) outline: Option<Arc<Outline>>,
+}
+
+/// The most points of an outline that text goes around: a line beside an object takes
+/// time in proportion to them, so that an outline of more is left out, the object's frame
+/// taking its place, which is reported.
+pub(crate) const MAX_OUTLINE_POINTS: usize = 1024;
+
+/// The most outline points the objects of a page go around in all. Each line beside them
+/// takes time in proportion to the points of the outlines it meets, so that a page of
+/// many lines beside many outlines would take time out of proportion to the document:
+/// past this bound, an object goes around its frame in place of its outline, in the order
+/// the page lays its objects out, which is reported.
+pub(crate) const MAX_PAGE_OUTLINE_POINTS: usize = MAX_OUTLINE_POINTS;
+
+/// The outline of a floating object that text wrapped tight or through goes around, in
+/// points from the page's top left corner, and the distances the object keeps from text.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Outline {
+    /// The corners in order, the last joined to the first.
+    pub(crate) points: Vec<(f64, f64)>,
+    /// Whether text may go into the outline's openings (wrapped through), or stays out of
+    /// all of it from its leftmost to its rightmost point (wrapped tight).
+    pub(crate) through: bool,
+    /// The distances at the left, top, right and bottom (`distL` and the others).
+    pub(crate) distances: (f64, f64, f64, f64),
+}
+
+impl Outline {
+    /// The parts across the page that a line from `top` to `bottom` down it may not take,
+    /// from left to right, apart: where the outline is within the distance above and below
+    /// the line, with the distances at its left and right. Wrapped tight, one part, from the
+    /// leftmost of them to the rightmost.
+    fn kept_out(&self, top: f64, bottom: f64) -> Vec<(f64, f64)> {
+        let (left, above, right, below) = self.distances;
+        // The outline keeps its distance above (`distT`) from the text above it and its
+        // distance below (`distB`) from the text below it.
+        let (from, to) = (top - below, bottom + above);
+        let mut spans = across(&self.points, from, to);
+        if !self.through {
+            spans = match (spans.first(), spans.last()) {
+                (Some(first), Some(last)) => vec![(first.0, last.1)],
+                _ => Vec::new(),
+            };
+        }
+        let mut out: Vec<(f64, f64)> = Vec::with_capacity(spans.len());
+        for (start, end) in spans {
+            let (start, end) = (start - left, end + right);
+            match out.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => out.push((start, end)),
+            }
+        }
+        out
+    }
+}
+
+/// Where across the page the polygon of `points` is, from `top` to `bottom` down it: its
+/// parts, from left to right, apart. A part of the polygon within the band reaches across
+/// as far as its edges in the band, or the polygon's inside at the band's top or bottom,
+/// so that the edges cut to the band and the inside along the band's two lines give every
+/// part.
+fn across(points: &[(f64, f64)], top: f64, bottom: f64) -> Vec<(f64, f64)> {
+    let mut spans: Vec<(f64, f64)> = Vec::new();
+    let edges = points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .take(points.len());
+    for (&(x0, y0), &(x1, y1)) in edges {
+        if (y0 < top && y1 < top) || (y0 > bottom && y1 > bottom) {
+            continue;
+        }
+        let at = |y: f64| {
+            if (y1 - y0).abs() < EPSILON {
+                x0
+            } else {
+                x0 + (x1 - x0) * (y - y0) / (y1 - y0)
+            }
+        };
+        let (low, high) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+        let (a, b) = (at(low.max(top)), at(high.min(bottom)));
+        let (a, b) = if (y1 - y0).abs() < EPSILON {
+            (x0, x1)
+        } else {
+            (a, b)
+        };
+        spans.push((a.min(b), a.max(b)));
+    }
+    for y in [top, bottom] {
+        let mut crossings: Vec<f64> = points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .take(points.len())
+            .filter(|&(&(_, y0), &(_, y1))| (y0 <= y) != (y1 <= y))
+            .map(|(&(x0, y0), &(x1, y1))| x0 + (x1 - x0) * (y - y0) / (y1 - y0))
+            .collect();
+        crossings.sort_by(f64::total_cmp);
+        spans.extend(crossings.chunks_exact(2).filter_map(|pair| match pair {
+            [start, end] => Some((*start, *end)),
+            _ => None,
+        }));
+    }
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 + EPSILON => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
 }
 
 impl Exclusion {
+    /// What `object` keeps text out of, as [`Exclusion::within`] with any outline.
+    #[cfg(test)]
+    pub(crate) fn of(object: &AnchoredObject, at: (f64, f64)) -> Option<Self> {
+        Self::within(object, at, MAX_OUTLINE_POINTS)
+    }
+
     /// What `object`, the top left corner of its frame at `at`, keeps text out of: nothing
-    /// when text does not wrap around it.
+    /// when text does not wrap around it. Its outline is one of at most `points` points,
+    /// those the page has left of [`MAX_PAGE_OUTLINE_POINTS`]: an object whose outline
+    /// has more goes around its frame.
     ///
     /// Effects may be negative (`wp:effectExtent` is an ST_Coordinate), and those at two
     /// opposite sides can take more than the frame and the distances there give, so that
@@ -121,7 +258,11 @@ impl Exclusion {
     /// middle of the frame: a hypothesis, as no Word render has such an object. A line that
     /// reaches past that middle still goes beside it or below it, as beside a frame of no
     /// width, and the parts of a line beside the band never overlap (`Exclusion::beside`).
-    pub(crate) fn of(object: &AnchoredObject, (x, y): (f64, f64)) -> Option<Self> {
+    pub(crate) fn within(
+        object: &AnchoredObject,
+        (x, y): (f64, f64),
+        points: usize,
+    ) -> Option<Self> {
         let side = match object.wrap() {
             Wrap::None => return None,
             Wrap::TopAndBottom => None,
@@ -130,6 +271,29 @@ impl Exclusion {
         let (size, effects, distances) =
             (object.size(), object.effect_extent(), object.distances());
         let (width, height) = (size.width().0, size.height().0);
+        if let Some(outline) =
+            outline(object, (x, y)).filter(|outline| outline.points.len() <= points)
+        {
+            let (left, above, right, below) = outline.distances;
+            let (mut top, mut bottom, mut start, mut end) = (
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            );
+            for &(px, py) in &outline.points {
+                (top, bottom) = (top.min(py), bottom.max(py));
+                (start, end) = (start.min(px), end.max(px));
+            }
+            return Some(Self {
+                top: top - above,
+                bottom: bottom + below,
+                left: start - left,
+                right: end + right,
+                side,
+                outline: Some(Arc::new(outline)),
+            });
+        }
         let (top, bottom) = band(
             y - effects.top().0 - distances.top().0,
             y + height + effects.bottom().0 + distances.bottom().0,
@@ -146,7 +310,15 @@ impl Exclusion {
             left,
             right,
             side,
+            outline: None,
         })
+    }
+
+    /// How many outline points the object goes around (`MAX_PAGE_OUTLINE_POINTS`).
+    pub(crate) fn outline_points(&self) -> usize {
+        self.outline
+            .as_ref()
+            .map_or(0, |outline| outline.points.len())
     }
 
     /// Whether a line from `top` to `bottom` down the page meets the band.
@@ -154,16 +326,43 @@ impl Exclusion {
         top < self.bottom - EPSILON && bottom > self.top + EPSILON
     }
 
+    /// The parts across the page that the object keeps a line from `top` to `bottom` down
+    /// the page out of, from left to right, apart: its band's sides, or where its outline
+    /// is (`Outline::kept_out`). It is worked out once for each line and object, as it
+    /// takes time in proportion to the outline's points.
+    fn kept_out(&self, (top, bottom): (f64, f64)) -> Vec<(f64, f64)> {
+        match &self.outline {
+            Some(outline) => outline.kept_out(top, bottom),
+            None => vec![(self.left, self.right)],
+        }
+    }
+
     /// The parts of `span`, from the start of a line to its end across the page, where text
     /// may go beside the object, from left to right, given the line's `edges`, by which the
-    /// larger side is measured.
-    fn beside(&self, span: (f64, f64), (start, end): (f64, f64), out: &mut Vec<(f64, f64)>) {
+    /// larger side is measured, and the parts the object keeps the line out of (`kept`,
+    /// from [`Exclusion::kept_out`]).
+    fn beside(
+        &self,
+        span: (f64, f64),
+        (start, end): (f64, f64),
+        kept: &[(f64, f64)],
+        out: &mut Vec<(f64, f64)>,
+    ) {
+        let (Some(&(first, _)), Some(&(_, last))) = (kept.first(), kept.last()) else {
+            // The line passes the outline's band without meeting the outline.
+            out.push(span);
+            return;
+        };
         let (left, right) = match self.side {
             None => (false, false),
             Some(WrapSide::Left) => (true, false),
             Some(WrapSide::Right) => (false, true),
+            // The larger side is measured beside the outline where the line meets it, so
+            // that a line may take the other side than the line above it beside an
+            // outline that leans: a hypothesis, as no Word render has an outline wrapped
+            // on the larger side only.
             Some(WrapSide::Largest) => {
-                let more_left = self.left - start >= end - self.right;
+                let more_left = first - start >= end - last;
                 (more_left, !more_left)
             }
             Some(WrapSide::BothSides) => (true, true),
@@ -171,11 +370,25 @@ impl Exclusion {
         let (from, to) = span;
         // The part right of the band starts no earlier than the part left of it ends, even
         // for a band whose sides cross, so that the two never overlap: a band splits at most
-        // one of a line's parts, which keeps them one more than the bands at most.
-        let left_end = to.min(self.left);
-        let right_start = from.max(self.right).max(left_end);
+        // one of a line's parts, which keeps them one more than the bands at most, but for
+        // the openings of an outline wrapped through, each a part of its own.
+        let left_end = to.min(first);
+        let right_start = from.max(last).max(left_end);
         if left && left_end > from {
             out.push((from, left_end));
+        }
+        // Text goes into the openings of an outline only where it may go on both sides of
+        // it: a hypothesis, as Word's renders have no opening in an object wrapped on one
+        // side only.
+        if left && right {
+            for pair in kept.windows(2) {
+                if let [(_, opening), (closing, _)] = pair {
+                    let (gap_start, gap_end) = (opening.max(from), closing.min(to));
+                    if gap_end > gap_start {
+                        out.push((gap_start, gap_end));
+                    }
+                }
+            }
         }
         if right && to > right_start {
             out.push((right_start, to));
@@ -183,8 +396,38 @@ impl Exclusion {
     }
 }
 
+/// The outline of `object`, the top left corner of its frame at `at`, that text goes
+/// around: its wrap polygon over its frame, for an object wrapped tight or through whose
+/// polygon has three points at least and [`MAX_OUTLINE_POINTS`] at most.
+pub(crate) fn outline(object: &AnchoredObject, (x, y): (f64, f64)) -> Option<Outline> {
+    let through = match object.wrap() {
+        Wrap::Tight => false,
+        Wrap::Through => true,
+        _ => return None,
+    };
+    let polygon = object.wrap_polygon();
+    if polygon.len() < 3 || polygon.len() > MAX_OUTLINE_POINTS {
+        return None;
+    }
+    let (width, height) = (object.size().width().0, object.size().height().0);
+    let distances = object.distances();
+    Some(Outline {
+        points: polygon
+            .iter()
+            .map(|point| (x + point.x() * width, y + point.y() * height))
+            .collect(),
+        through,
+        distances: (
+            distances.left().0,
+            distances.top().0,
+            distances.right().0,
+            distances.bottom().0,
+        ),
+    })
+}
+
 /// From `start` to `end`, down or across the page; where `end` is before `start`, an empty
-/// band at `middle` (see `Exclusion::of`).
+/// band at `middle` (see `Exclusion::within`).
 fn band(start: f64, end: f64, middle: f64) -> (f64, f64) {
     if start <= end {
         (start, end)
@@ -194,14 +437,20 @@ fn band(start: f64, end: f64, middle: f64) -> (f64, f64) {
 }
 
 /// The parts of a line between `edges`, its start and end across the page, that the
-/// objects of `met` leave it, from left to right, however narrow.
-fn parts(met: &[&Exclusion], edges: (f64, f64)) -> Vec<(f64, f64)> {
+/// objects of `met` leave it, from left to right, at least [`LEAST_ROOM`] wide. Each part
+/// an object leaves lies within the part it was cut from, so a part narrower than that
+/// is dropped as soon as an object makes it, and later objects do not cut it further:
+/// a line has no more parts than its width holds parts of that room, however many
+/// openings the objects' outlines have.
+fn parts(met: &[&Exclusion], edges: (f64, f64), line: (f64, f64)) -> Vec<(f64, f64)> {
     let mut spans = vec![edges];
     for exclusion in met {
+        let kept = exclusion.kept_out(line);
         let mut next = Vec::with_capacity(spans.len() + 1);
         for &span in &spans {
-            exclusion.beside(span, edges, &mut next);
+            exclusion.beside(span, edges, &kept, &mut next);
         }
+        next.retain(|&(from, to)| to - from >= LEAST_ROOM);
         spans = next;
     }
     spans
@@ -232,8 +481,7 @@ pub(crate) fn room(exclusions: &[Exclusion], y: f64, height: f64, edges: (f64, f
         if met.is_empty() {
             break;
         }
-        let mut spans = parts(&met, edges);
-        spans.retain(|&(from, to)| to - from >= LEAST_ROOM);
+        let mut spans = parts(&met, edges, (top, top + height));
         if !spans.is_empty() {
             if spans == [edges] {
                 spans.clear();
@@ -271,6 +519,7 @@ mod tests {
             left,
             right,
             side: Some(side),
+            outline: None,
         }
     }
 
@@ -310,6 +559,7 @@ mod tests {
                 left: 89.0,
                 right: 233.0,
                 side: Some(WrapSide::BothSides),
+                outline: None,
             })
         );
         let top_and_bottom = object.with_wrap(Wrap::TopAndBottom);
@@ -376,7 +626,10 @@ mod tests {
         let crossed = square(WrapSide::BothSides, (220.0, 190.0), (0.0, 100.0));
         let met = vec![&crossed; 20];
         let edges = (72.0, 523.0);
-        assert_eq!(parts(&met, edges), [(72.0, 220.0), (220.0, 523.0)]);
+        assert_eq!(
+            parts(&met, edges, (0.0, 13.0)),
+            [(72.0, 220.0), (220.0, 523.0)]
+        );
         // Bands of every kind, crossed or not, in any order: the parts stay apart and in
         // order, one more than the bands at most.
         let bands: Vec<Exclusion> = (0..20)
@@ -397,7 +650,7 @@ mod tests {
             })
             .collect();
         let met: Vec<&Exclusion> = bands.iter().rev().collect();
-        let spans = parts(&met, edges);
+        let spans = parts(&met, edges, (0.0, 13.0));
         assert!(spans.len() <= met.len() + 1, "{spans:?}");
         assert!(
             spans.windows(2).all(|pair| match pair {
@@ -411,6 +664,240 @@ mod tests {
         assert_eq!(
             room(&crossed, 10.0, 12.0, edges),
             beside(&[(72.0, 220.0), (220.0, 523.0)])
+        );
+    }
+
+    /// A comb wrapped through, from 50 to 250 across the page and from 0 to 600 down it:
+    /// a bar along its top and teeth hanging from it, in `points` corners, its openings
+    /// between the teeth.
+    fn comb(points: usize) -> Exclusion {
+        comb_at(points, 50.0, 200.0)
+    }
+
+    /// A comb as [`comb`] from `left` across the page, `width` wide.
+    fn comb_at(points: usize, left: f64, width: f64) -> Exclusion {
+        let teeth = (points - 3) / 4;
+        let step = width / (2 * teeth) as f64;
+        let mut corners = vec![(left, 0.0)];
+        for tooth in 0..teeth {
+            let (x0, x1) = (
+                left + (2 * tooth) as f64 * step,
+                left + (2 * tooth + 1) as f64 * step,
+            );
+            corners.extend([(x0, 600.0), (x1, 600.0), (x1, 30.0)]);
+            if tooth + 1 < teeth {
+                corners.push((left + (2 * tooth + 2) as f64 * step, 30.0));
+            }
+        }
+        corners.extend([(left + width, 30.0), (left + width, 0.0)]);
+        corners.truncate(points);
+        Exclusion {
+            top: 0.0,
+            bottom: 600.0,
+            left,
+            right: left + width,
+            side: Some(WrapSide::BothSides),
+            outline: Some(Arc::new(Outline {
+                points: corners,
+                through: true,
+                distances: (0.0, 0.0, 0.0, 0.0),
+            })),
+        }
+    }
+
+    #[test]
+    fn a_line_beside_outlines_side_by_side_keeps_no_part_too_narrow_for_text() {
+        // From the re-check of #678: 32 combs of 1023 points side by side, 12 pt wide each,
+        // wrapped through. Each opening is a part of 0.02 pt; dropped as soon as a comb
+        // makes it, they do not pile up for the next combs to cut, which took seconds a
+        // line. The line has its parts left and right of the combs.
+        let combs: Vec<Exclusion> = (0..32)
+            .map(|n| comb_at(1023, 50.0 + 12.0 * f64::from(n), 12.0))
+            .collect();
+        let started = std::time::Instant::now();
+        let mut lines = Vec::new();
+        for n in 0..20 {
+            lines.push(room(&combs, 40.0 + 13.0 * f64::from(n), 12.0, (0.0, 500.0)));
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs_f64() < 5.0, "{elapsed:?}");
+        assert!(
+            lines.iter().all(|line| match line.spans.as_slice() {
+                [(a, b), (c, d)] =>
+                    (*a, *b, *d) == (0.0, 50.0, 500.0) && (433.9..434.0).contains(c),
+                _ => false,
+            }),
+            "{:?}",
+            lines.first()
+        );
+    }
+
+    #[test]
+    fn an_outline_is_worked_out_once_for_a_line_however_many_parts_it_has() {
+        // From the re-check of #678: 10 frames 2 pt wide, 40 pt apart, cut each line into
+        // 11 parts of 38 pt, and a comb of 1023 points wrapped through spans them all.
+        // Worked out for each part, the comb's outline took 11 times as long; it is worked
+        // out once for each line. 2000 lines.
+        let mut objects: Vec<Exclusion> = (1..=10)
+            .map(|n| {
+                let at = 40.0 * f64::from(n);
+                square(WrapSide::BothSides, (at, at + 2.0), (0.0, 600.0))
+            })
+            .collect();
+        objects.push(comb_at(1023, 0.0, 480.0));
+        let started = std::time::Instant::now();
+        for n in 0..2000 {
+            let line = room(&objects, 40.0 + 0.25 * f64::from(n), 0.25, (0.0, 500.0));
+            assert!(line.spans.iter().all(|&(from, to)| to - from >= LEAST_ROOM));
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs_f64() < 5.0, "{elapsed:?}");
+    }
+
+    #[test]
+    fn a_line_beside_many_outlines_with_many_openings_takes_time_in_proportion_to_them() {
+        // From the review of #678: 32 combs of 1023 points stacked, wrapped through. Each
+        // opening became a part of the line, and every part worked the outline of every
+        // object out again, which took minutes a line; the outline is worked out once for
+        // each line and object, and the openings, narrower than the least room, take no
+        // text. The line goes beside the combs, its parts left of them and right of their
+        // last tooth, at 249.6.
+        let combs = vec![comb(1023); 32];
+        let started = std::time::Instant::now();
+        let mut lines = Vec::new();
+        for n in 0..20 {
+            lines.push(room(&combs, 40.0 + 13.0 * f64::from(n), 12.0, (0.0, 500.0)));
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs_f64() < 5.0, "{elapsed:?}");
+        assert!(
+            lines.iter().all(|line| match line.spans.as_slice() {
+                [(a, b), (c, d)] => {
+                    line.above == 0.0
+                        && (*a, *b, *d) == (0.0, 50.0, 500.0)
+                        && (249.6..249.7).contains(c)
+                }
+                _ => false,
+            }),
+            "{:?}",
+            lines.first()
+        );
+    }
+
+    /// A picture 108 pt square with `polygon` (shares of the frame), wrapped `wrap`, 9 pt
+    /// from the text at its left and right, its frame's top left corner at `at`.
+    fn polygon_at(wrap: Wrap, polygon: &[(f64, f64)], at: (f64, f64)) -> Exclusion {
+        use crate::ir::{
+            Document, HorizontalAnchor, ImageData, ImageFormat, Insets, ObjectContent, Picture,
+            Size, VerticalAnchor, WrapPoint,
+        };
+        let mut document = Document::default();
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let object = AnchoredObject::new(
+            ObjectContent::Picture(Picture::new(image)),
+            Size::new(Pt(108.0), Pt(108.0)),
+            HorizontalAnchor::default(),
+            VerticalAnchor::default(),
+        )
+        .with_wrap(wrap)
+        .with_wrap_polygon(
+            polygon
+                .iter()
+                .map(|&(x, y)| WrapPoint::default().with_x(x).with_y(y)),
+        )
+        .with_distances(Insets::default().with_left(Pt(9.0)).with_right(Pt(9.0)));
+        Exclusion::of(&object, at).expect("wraps")
+    }
+
+    #[test]
+    fn a_line_below_a_band_is_measured_beside_the_outline_where_it_goes() {
+        // From the review of #678: an object across the column from 0 to 20 pt and a
+        // triangle pointing right, wrapped tight, at the margin from 0 to 108 pt. A line of
+        // 13.44 pt at 0 has no room, goes below the band to 20 pt, and is measured beside
+        // the triangle there: from 20 to 33.44 pt it reaches 72 + 108 × 33.44 / 54 = 138.88,
+        // and the line starts 9 pt right of that, not beside the triangle at 0 to 13.44.
+        let across = Exclusion {
+            top: 0.0,
+            bottom: 20.0,
+            left: 60.0,
+            right: 530.0,
+            side: Some(WrapSide::BothSides),
+            outline: None,
+        };
+        let triangle = polygon_at(
+            Wrap::Tight,
+            &[(0.0, 0.0), (0.0, 1.0), (1.0, 0.5), (0.0, 0.0)],
+            (72.0, 0.0),
+        );
+        let room = room(&[across, triangle], 0.0, 13.44, (72.0, 523.3));
+        assert_eq!(room.above, 20.0);
+        assert!(
+            matches!(room.spans.as_slice(), [(start, end)]
+                if (start - 147.88).abs() < 0.01 && *end == 523.3),
+            "{room:?}"
+        );
+    }
+
+    #[test]
+    fn an_opening_takes_only_the_room_another_object_leaves_in_it() {
+        // From the review of #678: an object wrapped square from 280 to 300 pt inside the
+        // opening of a U wrapped through (its frame from 243.65 to 351.65 pt, the opening
+        // from 266.15 to 329.15 pt): the opening's parts are those beside that object, each
+        // within its part of the line, in order and apart.
+        const U: [(f64, f64); 9] = [
+            (0.0, 0.0),
+            (0.0, 1.0),
+            (1.0, 1.0),
+            (1.0, 0.0),
+            (0.875, 0.0),
+            (0.875, 0.875),
+            (0.125, 0.875),
+            (0.125, 0.0),
+            (0.0, 0.0),
+        ];
+        let inside = Exclusion {
+            top: 0.0,
+            bottom: 50.0,
+            left: 280.0,
+            right: 300.0,
+            side: Some(WrapSide::BothSides),
+            outline: None,
+        };
+        let through = polygon_at(Wrap::Through, &U, (243.65, 0.0));
+        let spans = room(&[inside, through], 0.0, 13.44, (72.0, 523.3)).spans;
+        assert!(
+            spans.windows(2).all(|pair| match pair {
+                [(_, end), (start, _)] => end <= start,
+                _ => true,
+            }),
+            "parts overlap: {spans:?}"
+        );
+        assert!(
+            spans.iter().all(|&(from, to)| to <= 280.0 || from >= 300.0),
+            "a part over the object in the opening: {spans:?}"
+        );
+    }
+
+    #[test]
+    fn a_flat_outline_across_a_line_has_no_opening() {
+        // An outline wrapped through that is a bar 1 pt high from 100 to 300 pt, within a
+        // line from 35 to 48 pt: its edges along the bar keep the line out of all of it, so
+        // that the line has parts left and right of it, and none over it.
+        let bar = Exclusion {
+            top: 40.0,
+            bottom: 41.0,
+            left: 100.0,
+            right: 300.0,
+            side: Some(WrapSide::BothSides),
+            outline: Some(Arc::new(Outline {
+                points: vec![(100.0, 40.0), (300.0, 40.0), (300.0, 41.0), (100.0, 41.0)],
+                through: true,
+                distances: (0.0, 0.0, 0.0, 0.0),
+            })),
+        };
+        assert_eq!(
+            room(&[bar], 35.0, 13.0, (0.0, 500.0)),
+            beside(&[(0.0, 100.0), (300.0, 500.0)])
         );
     }
 
@@ -491,7 +978,7 @@ mod tests {
         let first = square(WrapSide::BothSides, (150.0, 200.0), (0.0, 100.0));
         let second = square(WrapSide::BothSides, (300.0, 350.0), (0.0, 100.0));
         assert_eq!(
-            room(&[second, first], 10.0, 12.0, edges),
+            room(&[second, first.clone()], 10.0, 12.0, edges),
             beside(&[(72.0, 150.0), (200.0, 300.0), (350.0, 523.3)])
         );
         let left_only = square(WrapSide::Left, (300.0, 350.0), (0.0, 100.0));
@@ -532,12 +1019,15 @@ mod tests {
             (72.0 + LEAST_ROOM - 1.0, 523.0 - LEAST_ROOM + 1.0),
             (0.0, 30.0),
         );
-        assert_eq!(room(&[wide], 0.0, 13.0, edges).above, 30.0);
+        assert_eq!(
+            room(std::slice::from_ref(&wide), 0.0, 13.0, edges).above,
+            30.0
+        );
         // A line that meets two bands at once with room beside neither goes below the one
         // that ends first, and there takes the room beside the other.
         let beside_it = square(WrapSide::BothSides, (72.0, 200.0), (0.0, 60.0));
         assert_eq!(
-            room(&[beside_it, wide], 0.0, 13.0, edges),
+            room(&[beside_it, wide.clone()], 0.0, 13.0, edges),
             Room {
                 above: 30.0,
                 spans: vec![(200.0, 523.0)],
@@ -551,6 +1041,254 @@ mod tests {
                 above: 30.0,
                 spans: vec![(200.0, 523.0)],
             }
+        );
+    }
+
+    /// A picture of 108 by 108 pt whose frame's top left corner is at `(x, 0)`, wrapped
+    /// tight or `through` around the polygon of `points` (in Office's space of 21600 by
+    /// 21600), 9 pt from text at the left and right and `above` and `below` it, as the
+    /// pictures of `E-wrap-tight`.
+    fn wrapped(x: f64, points: &[(f64, f64)], through: bool, distances: (f64, f64)) -> Exclusion {
+        wrapped_on(WrapSide::BothSides, x, points, through, distances)
+    }
+
+    /// As [`wrapped`], text going on `side` only.
+    fn wrapped_on(
+        side: WrapSide,
+        x: f64,
+        points: &[(f64, f64)],
+        through: bool,
+        (above, below): (f64, f64),
+    ) -> Exclusion {
+        use crate::ir::{
+            Document, HorizontalAnchor, ImageData, ImageFormat, Insets, ObjectContent, Picture,
+            Size, VerticalAnchor, WrapPoint,
+        };
+
+        let mut document = Document::default();
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let object = AnchoredObject::new(
+            ObjectContent::Picture(Picture::new(image)),
+            Size::new(Pt(108.0), Pt(108.0)),
+            HorizontalAnchor::default(),
+            VerticalAnchor::default(),
+        )
+        .with_wrap(if through { Wrap::Through } else { Wrap::Tight })
+        .with_wrap_side(side)
+        .with_wrap_polygon(points.iter().map(|&(px, py)| {
+            WrapPoint::default()
+                .with_x(px / 21600.0)
+                .with_y(py / 21600.0)
+        }))
+        .with_distances(
+            Insets::default()
+                .with_left(Pt(9.0))
+                .with_top(Pt(above))
+                .with_right(Pt(9.0))
+                .with_bottom(Pt(below)),
+        );
+        Exclusion::of(&object, (x, 0.0)).unwrap()
+    }
+
+    /// The parts of the column from 72 to 523.3 pt that a line of 13.44 pt, the `n`th of
+    /// a paragraph whose top is the picture's, takes beside `exclusion`.
+    fn line(exclusion: &Exclusion, n: u32) -> Vec<(f64, f64)> {
+        let top = 13.44 * f64::from(n);
+        room(std::slice::from_ref(exclusion), top, 13.44, (72.0, 523.3)).spans
+    }
+
+    fn close(found: &[(f64, f64)], expected: &[(f64, f64)]) -> bool {
+        found.len() == expected.len()
+            && found
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| (a.0 - b.0).abs() < 0.3 && (a.1 - b.1).abs() < 0.3)
+    }
+
+    #[test]
+    fn text_wrapped_tight_goes_around_the_outline_from_its_leftmost_to_its_rightmost_point() {
+        // E-wrap-tight case 03: a triangle pointing right, from the picture's left edge to
+        // the middle of its right edge, at the left margin. Word starts each line beside it
+        // its distance (9 pt) past the outline where the line reaches furthest: the bottom
+        // of the lines in the upper half, the top of those in the lower half.
+        let triangle = wrapped(
+            72.0,
+            &[(0.0, 0.0), (0.0, 21600.0), (21600.0, 10800.0), (0.0, 0.0)],
+            false,
+            (0.0, 0.0),
+        );
+        let word = [
+            107.90, 134.78, 161.54, 188.45, 189.05, 162.74, 135.86, 108.98, 82.22,
+        ];
+        for (n, start) in (0..).zip(word) {
+            let found = line(&triangle, n);
+            assert!(close(&found, &[(start, 523.3)]), "line {n}: {found:?}");
+        }
+        // The tenth line is below the triangle and takes the whole column.
+        assert_eq!(line(&triangle, 9), []);
+        // E-wrap-tight case 05: the middle half of the picture keeps out only the lines that
+        // reach from 27 to 81 pt down it, its distance past its right edge (162 pt).
+        let middle = wrapped(
+            72.0,
+            &[
+                (5400.0, 5400.0),
+                (5400.0, 16200.0),
+                (16200.0, 16200.0),
+                (16200.0, 5400.0),
+                (5400.0, 5400.0),
+            ],
+            false,
+            (0.0, 0.0),
+        );
+        let taken: Vec<Vec<(f64, f64)>> = (0..8).map(|n| line(&middle, n)).collect();
+        assert_eq!(taken[..2], [vec![], vec![]]);
+        for (n, found) in taken.iter().enumerate().take(7).skip(2) {
+            assert!(close(found, &[(162.0, 523.3)]), "line {n}: {found:?}");
+        }
+        assert_eq!(taken[7], []);
+    }
+
+    #[test]
+    fn text_wrapped_through_goes_into_the_openings_of_the_outline() {
+        // E-wrap-tight cases 07 and 08: a U open at the top, its arms an eighth of the
+        // picture wide, centred in the column (the frame from 243.65 to 351.65). Tight, a
+        // line beside it takes the parts left and right of the whole U; through, also the
+        // opening between the arms, its distance from each.
+        let u = [
+            (0.0, 0.0),
+            (0.0, 21600.0),
+            (21600.0, 21600.0),
+            (21600.0, 0.0),
+            (18900.0, 0.0),
+            (18900.0, 18900.0),
+            (2700.0, 18900.0),
+            (2700.0, 0.0),
+            (0.0, 0.0),
+        ];
+        let tight = wrapped(243.65, &u, false, (0.0, 0.0));
+        let through = wrapped(243.65, &u, true, (0.0, 0.0));
+        let outside = [(72.0, 234.65), (360.65, 523.3)];
+        let opening = (266.15, 329.15);
+        for n in 0..6 {
+            assert!(close(&line(&tight, n), &outside), "line {n}");
+            let found = line(&through, n);
+            assert!(
+                close(&found, &[outside[0], opening, outside[1]]),
+                "line {n}: {found:?}"
+            );
+        }
+        // A line that reaches the U's bottom bar has no opening to go into.
+        assert!(close(&line(&through, 7), &outside));
+    }
+
+    #[test]
+    fn an_outline_keeps_its_distances_above_and_below() {
+        // E-wrap-tight case 06: the whole picture with 18 pt above and below. Word wraps
+        // the line that ends within 18 pt above the picture, and the line that starts
+        // within 18 pt below it.
+        let whole = [
+            (0.0, 0.0),
+            (0.0, 21600.0),
+            (21600.0, 21600.0),
+            (21600.0, 0.0),
+            (0.0, 0.0),
+        ];
+        let distant = wrapped(72.0, &whole, false, (18.0, 18.0));
+        let beside = [(189.0, 523.3)];
+        let at = |top: f64| room(std::slice::from_ref(&distant), top, 13.44, (72.0, 523.3)).spans;
+        assert!(close(&at(-13.44), &beside));
+        assert_eq!(at(-13.44 - 18.0), []);
+        assert!(close(&at(108.0 + 17.0), &beside));
+        assert_eq!(at(108.0 + 18.0), []);
+    }
+
+    const WHOLE: [(f64, f64); 5] = [
+        (0.0, 0.0),
+        (0.0, 21600.0),
+        (21600.0, 21600.0),
+        (21600.0, 0.0),
+        (0.0, 0.0),
+    ];
+
+    #[test]
+    fn the_distance_above_an_outline_keeps_the_text_above_it_and_the_distance_below_the_text_below()
+    {
+        // 18 pt above the whole picture and none below: the line ending within 18 pt above
+        // it goes beside it, the line starting 5 pt below it does not; and the other way.
+        let beside = [(189.0, 523.3)];
+        let at = |exclusion: &Exclusion, top: f64| {
+            room(std::slice::from_ref(exclusion), top, 13.44, (72.0, 523.3)).spans
+        };
+        let above = wrapped(72.0, &WHOLE, false, (18.0, 0.0));
+        assert!(close(&at(&above, -13.44 - 10.0), &beside));
+        assert_eq!(at(&above, 113.0), []);
+        let below = wrapped(72.0, &WHOLE, false, (0.0, 18.0));
+        assert_eq!(at(&below, -13.44 - 10.0), []);
+        assert!(close(&at(&below, 113.0), &beside));
+    }
+
+    #[test]
+    fn text_wrapped_through_a_polygon_without_openings_goes_beside_it_only() {
+        // The whole picture wrapped through has no opening: a line beside it takes the part
+        // right of it only, not one between its left and right edges.
+        let whole = wrapped(72.0, &WHOLE, true, (0.0, 0.0));
+        for n in 0..8 {
+            assert!(close(&line(&whole, n), &[(189.0, 523.3)]), "line {n}");
+        }
+    }
+
+    #[test]
+    fn text_goes_into_an_opening_only_where_the_object_lets_it_go_on_both_sides() {
+        // The U of case 08 wrapped through, but with text on its left only: no opening.
+        let u = [
+            (0.0, 0.0),
+            (0.0, 21600.0),
+            (21600.0, 21600.0),
+            (21600.0, 0.0),
+            (18900.0, 0.0),
+            (18900.0, 18900.0),
+            (2700.0, 18900.0),
+            (2700.0, 0.0),
+            (0.0, 0.0),
+        ];
+        let left = wrapped_on(WrapSide::Left, 243.65, &u, true, (0.0, 0.0));
+        assert!(close(&line(&left, 0), &[(72.0, 234.65)]));
+    }
+
+    #[test]
+    fn an_object_goes_around_its_frame_without_an_outline_of_three_to_the_most_points() {
+        // Two points make no outline; nor do more than the most, which an outline of as
+        // many as the most still is.
+        assert!(
+            wrapped(72.0, &WHOLE[..2], false, (0.0, 0.0))
+                .outline
+                .is_none()
+        );
+        assert!(
+            wrapped(72.0, &WHOLE[..3], false, (0.0, 0.0))
+                .outline
+                .is_some()
+        );
+        let many = |count: usize| -> Vec<(f64, f64)> {
+            let mut points = vec![(0.0, 0.0), (0.0, 21600.0), (21600.0, 21600.0)];
+            let along = count - points.len();
+            points.extend((0..along).map(|k| {
+                let x = 21600.0 * (1.0 - k as f64 / along as f64);
+                (x, 0.0)
+            }));
+            points
+        };
+        let most = wrapped(72.0, &many(MAX_OUTLINE_POINTS), false, (0.0, 0.0));
+        assert_eq!(
+            most.outline.map(|outline| outline.points.len()),
+            Some(MAX_OUTLINE_POINTS)
+        );
+        let more = wrapped(72.0, &many(MAX_OUTLINE_POINTS + 1), false, (0.0, 0.0));
+        assert!(more.outline.is_none());
+        // Around the frame, with its distances (9 pt at the left and right).
+        assert_eq!(
+            (more.left, more.right, more.top, more.bottom),
+            (63.0, 189.0, 0.0, 108.0)
         );
     }
 }

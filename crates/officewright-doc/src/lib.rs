@@ -73,7 +73,7 @@ pub use model::{
     TableRow, TableRowProperties, TableStyleCondition, TableWidth, TextBox, TextBoxAnchor,
     TextBoxDirection, TextDirection, Theme, ThemeColor, ThemeFont, Underline, UnderlineStyle,
     VerticalAlignment, VerticalJustification, VerticalPosition, VerticalReference, VmlDrawing,
-    VmlPicture, WrapKind, WrapSide,
+    VmlPicture, WrapKind, WrapPolygon, WrapSide,
 };
 // What `Document::save_pdf` and the like report, the options they take, and how the
 // streams of the PDF are compressed (`RenderOptions::with_compression`).

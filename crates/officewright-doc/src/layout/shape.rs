@@ -70,7 +70,9 @@ impl<'a> Translator<'a> {
         let effect_extent = insets(line.effect_extent());
         Some(match anchor {
             Some(anchor) => ir::Inline::anchored(
-                anchored(content, size, &anchor).with_effect_extent(effect_extent),
+                // A line's wrap polygon is not read: wrapped tight or through, the text goes
+                // around its frame, which the layout reports.
+                anchored(content, size, &anchor, None).with_effect_extent(effect_extent),
             ),
             None => ir::InlineObject::new(content, size)
                 .with_effect_extent(effect_extent)

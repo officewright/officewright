@@ -3010,10 +3010,10 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-wrap-tight.docx": {
-      "line_agreement": 0.5321,
+      "line_agreement": 0.9872,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.8521,
-      "ssim_min": 0.7542,
+      "ssim_mean": 0.969,
+      "ssim_min": 0.9565,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-wrap-top-bottom.docx": {
@@ -3031,10 +3031,10 @@
       "text_score": 0.9684
     },
     "tests/corpus/word-rules/E-wrap-vml.docx": {
-      "line_agreement": 0.7215,
+      "line_agreement": 0.9557,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9257,
-      "ssim_min": 0.8083,
+      "ssim_mean": 0.9446,
+      "ssim_min": 0.8185,
       "text_score": 1.0
     }
   }

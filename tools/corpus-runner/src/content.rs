@@ -57,9 +57,10 @@ pub const KINDS: [(&str, &[&str]); 21] = [
     ),
     ("vertical alignment", &["whatever its vertical alignment"]),
     // Text wrapping the layout does not lay out: around the floating objects of headers,
-    // footers, notes, table cells and text boxes, tight or through, and around a floating
-    // object the translation leaves out. An entry may say instead that the object is not
-    // drawn at all.
+    // footers, notes, table cells and text boxes, tight or through without a wrapping
+    // polygon the layout goes around (`OUTLINE_POINTS`), and around a floating object the
+    // translation leaves out. An entry may say instead that the object is not drawn at
+    // all.
     (
         "text wrapping",
         &[
@@ -411,21 +412,35 @@ enum Open {
         turned: bool,
         /// Its `id` and `o:spid`, which a box that is in no chain names as its next.
         names: [Option<String>; 2],
-        /// Whether the body's text wraps around it square or top and bottom, which the
-        /// layout lays out where it draws the shape.
+        /// Whether the body's text wraps around it square or top and bottom, or tight or
+        /// through around the polygon of its `wrapcoords`, which the layout lays out where
+        /// it draws the shape.
         wraps: bool,
+        /// Whether it has a wrapping polygon the layout goes around (`wrapcoords`,
+        /// [`usable_wrapcoords`]).
+        polygon: bool,
         /// Whether it is a line or a horizontal rule (a `v:rect` with `o:hr`), which the
         /// layout draws.
         drawn: bool,
     },
     /// A floating DrawingML object: whether the body's text wraps around it square or top
-    /// and bottom, which the layout lays out where it draws the object, and whether it does:
-    /// a picture or a text box. Marked hidden by its `wp:docPr`, it shows nothing in Word
-    /// and the translation leaves it out with no entry, so the kinds found from its start
-    /// are taken back: `before` holds those found until then.
+    /// and bottom, which the layout lays out where it draws the object, and whether it
+    /// does: a picture or a text box; whether it wraps tight or through, which the layout
+    /// lays out around its `wp:wrapPolygon` where that is one it goes around
+    /// ([`OUTLINE_POINTS`]); the polygon's points so far, none while there is no polygon
+    /// or once one of its points is not one the reader takes; and whether it is a line,
+    /// whose polygon the translation does not pass, so that text goes around its frame.
+    /// Marked hidden by its `wp:docPr`, it shows nothing in Word and the translation leaves
+    /// it out with no entry, so the kinds found from its start are taken back: `before`
+    /// holds those found until then.
     Anchor {
         wraps: bool,
         drawn: bool,
+        outline: bool,
+        polygon: Option<Polygon>,
+        line: bool,
+        /// Whether the last wrap element's polygon has been read.
+        polygons: bool,
         hidden: bool,
         before: BTreeSet<&'static str>,
     },
@@ -454,6 +469,46 @@ enum Open {
     PageBorders,
     /// Anything else.
     Other,
+}
+
+/// The points of a `wp:wrapPolygon` so far: how many, and whether one is its `wp:start`.
+/// As the reader, only the first polygon of the wrap element and its first `wp:start`
+/// count.
+#[derive(Clone, Copy, Debug, Default)]
+struct Polygon {
+    points: usize,
+    start: bool,
+}
+
+/// How many points a wrapping polygon the layout goes around has: from 3 to the bound of
+/// `officewright-layout` (`MAX_OUTLINE_POINTS`, not public), past which it goes around the
+/// frame and says so.
+const OUTLINE_POINTS: std::ops::RangeInclusive<usize> = 3..=1024;
+
+/// The range of ST_Coordinate, in EMUs, as `officewright-doc` reads a polygon's
+/// coordinates (whole numbers within it, in Office's space of 21600 by 21600).
+const COORDINATES: std::ops::RangeInclusive<f64> = -27_273_042_329_600.0..=27_273_042_316_900.0;
+
+/// Whether `value` is a coordinate of a wrapping polygon the reader takes: a whole number
+/// within ST_Coordinate's range.
+fn wrap_coordinate(value: &str) -> bool {
+    value
+        .parse::<i64>()
+        .is_ok_and(|coordinate| COORDINATES.contains(&(coordinate as f64)))
+}
+
+/// Whether a VML `wrapcoords` list is a polygon the layout goes around: whole numbers in
+/// pairs, separated by spaces or commas, as the reader takes them, of [`OUTLINE_POINTS`]
+/// points.
+fn usable_wrapcoords(list: &str) -> bool {
+    let values: Vec<&str> = list
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|value| !value.is_empty())
+        .take(2 * OUTLINE_POINTS.end() + 1)
+        .collect();
+    values.len() % 2 == 0
+        && OUTLINE_POINTS.contains(&(values.len() / 2))
+        && values.iter().all(|value| wrap_coordinate(value))
 }
 
 /// What a start tag tells the scan to do.
@@ -742,6 +797,13 @@ fn start(
                 {
                     *line = true;
                     drawn(open);
+                    if let Some(Open::Anchor { line, .. }) = open
+                        .iter_mut()
+                        .rev()
+                        .find(|e| matches!(e, Open::Anchor { .. }))
+                    {
+                        *line = true;
+                    }
                 }
             }
             "xfrm" if tag.attribute(None, "rot").is_some_and(turns) => {
@@ -796,16 +858,67 @@ fn start(
     } else if in_any(&name, &names.wp) {
         match local {
             "wrapSquare" | "wrapTight" | "wrapThrough" | "wrapTopAndBottom" => {
-                let laid_out = wrap_laid_out && matches!(local, "wrapSquare" | "wrapTopAndBottom");
+                // Tight or through, the layout lays the wrapping out around the polygon that
+                // follows (`wrapPolygon`); without one, the anchor's end finds it.
+                let around_outline = matches!(local, "wrapTight" | "wrapThrough");
+                let laid_out = wrap_laid_out
+                    && (around_outline || matches!(local, "wrapSquare" | "wrapTopAndBottom"));
                 match open
                     .iter_mut()
                     .rev()
                     .find(|e| matches!(e, Open::Anchor { .. }))
                 {
-                    Some(Open::Anchor { wraps, .. }) if laid_out => *wraps = true,
+                    Some(Open::Anchor {
+                        wraps,
+                        outline,
+                        polygon,
+                        polygons,
+                        ..
+                    }) if laid_out => {
+                        // The last wrap element decides, as the reader reads it.
+                        (*wraps, *outline, *polygon, *polygons) =
+                            (!around_outline, around_outline, None, false);
+                    }
                     _ => {
                         found.insert("text wrapping");
                     }
+                }
+            }
+            "wrapPolygon" => {
+                if let Some(Open::Anchor {
+                    outline: true,
+                    polygon,
+                    polygons,
+                    ..
+                }) = open
+                    .iter_mut()
+                    .rev()
+                    .find(|e| matches!(e, Open::Anchor { .. }))
+                {
+                    if *polygons {
+                        // The reader takes the first polygon only.
+                        return Step::Skip;
+                    }
+                    (*polygon, *polygons) = (Some(Polygon::default()), true);
+                }
+            }
+            "start" | "lineTo" => {
+                if let Some(Open::Anchor { polygon, .. }) = open
+                    .iter_mut()
+                    .rev()
+                    .find(|e| matches!(e, Open::Anchor { .. }))
+                {
+                    // The reader takes the first `wp:start` only.
+                    if local == "start" && polygon.is_some_and(|polygon| polygon.start) {
+                        return Step::Skip;
+                    }
+                    let point = ["x", "y"]
+                        .iter()
+                        .all(|axis| tag.attribute(None, axis).is_some_and(wrap_coordinate));
+                    *polygon = polygon.filter(|_| point).map(|polygon| Polygon {
+                        points: polygon.points + 1,
+                        start: polygon.start || local == "start",
+                    });
                 }
             }
             "anchor" => {
@@ -816,6 +929,10 @@ fn start(
                 return Step::Open(Open::Anchor {
                     wraps: false,
                     drawn: false,
+                    outline: false,
+                    polygon: None,
+                    line: false,
+                    polygons: false,
                     hidden: false,
                     before,
                 });
@@ -843,13 +960,23 @@ fn start(
     } else if name.is(names.w10, "wrap") {
         let kind = tag.attribute(None, "type");
         if matches!(kind, Some("square" | "tight" | "through" | "topAndBottom")) {
-            let laid_out = wrap_laid_out && matches!(kind, Some("square" | "topAndBottom"));
+            let around_outline = matches!(kind, Some("tight" | "through"));
+            let laid_out = wrap_laid_out;
             match open
                 .iter_mut()
                 .rev()
                 .find(|e| matches!(e, Open::Vml { .. }))
             {
-                Some(Open::Vml { wraps, .. }) if laid_out => *wraps = true,
+                // Lines go around their frame: the translation passes no polygon for them
+                // (horizontal rules do not float).
+                Some(Open::Vml {
+                    wraps,
+                    polygon,
+                    drawn,
+                    ..
+                }) if laid_out && ((*polygon && !*drawn) || !around_outline) => {
+                    *wraps = true;
+                }
                 _ => {
                     found.insert("text wrapping");
                 }
@@ -877,6 +1004,9 @@ fn start(
                     tag.attribute(Some(names.o), "spid").map(str::to_owned),
                 ],
                 wraps: false,
+                polygon: tag
+                    .attribute(None, "wrapcoords")
+                    .is_some_and(usable_wrapcoords),
                 drawn: local == "line"
                     || (local == "rect"
                         && matches!(tag.attribute(Some(names.o), "hr"), Some("t" | "true"))),
@@ -973,11 +1103,23 @@ fn end(element: Open, found: &mut BTreeSet<&'static str>) {
             before,
         } if found.difference(&before).all(|kind| *kind == "shape") => *found = before,
         Open::Anchor {
-            wraps: true,
-            drawn: false,
+            wraps,
+            drawn,
+            outline,
+            polygon,
+            line,
             ..
         } => {
-            found.insert("text wrapping");
+            // Tight or through without a polygon the layout goes around, the text goes
+            // around the frame, which the layout reports; around an object it does not
+            // draw, the text does not go at all.
+            let around = !line
+                && polygon.is_some_and(|polygon| {
+                    polygon.start && OUTLINE_POINTS.contains(&polygon.points)
+                });
+            if (outline && !around) || ((wraps || outline) && !drawn) {
+                found.insert("text wrapping");
+            }
         }
         Open::Object { preview, drawing } => {
             if drawing || !preview {
@@ -1190,6 +1332,24 @@ pub(crate) mod tests {
         format!("<w:p><w:r><w:pict>{content}</w:pict></w:r></w:p>")
     }
 
+    /// A `wp:wrapTight` or `wp:wrapThrough` (`wrap`) with a polygon of `points` points.
+    fn polygon(wrap: &str, points: usize) -> String {
+        let mut corners = String::from(r#"<wp:start x="0" y="0"/><wp:lineTo x="0" y="21600"/>"#);
+        for n in 2..points {
+            corners.push_str(&format!(r#"<wp:lineTo x="{}" y="0"/>"#, n * 10));
+        }
+        format!(
+            r#"<wp:{wrap} wrapText="bothSides"><wp:wrapPolygon>{corners}</wp:wrapPolygon></wp:{wrap}>"#
+        )
+    }
+
+    /// A floating VML picture wrapped `wrap` (`tight` or `through`) with `wrapcoords`.
+    fn wrapcoords(wrap: &str, list: &str) -> String {
+        format!(
+            r#"<v:shape style="position:absolute" wrapcoords="{list}"><v:imagedata r:id="rId2"/><w10:wrap type="{wrap}"/></v:shape>"#
+        )
+    }
+
     /// Each kind, from the smallest markup that holds it.
     #[test]
     fn every_kind_is_found() {
@@ -1252,6 +1412,51 @@ pub(crate) mod tests {
             (anchored("<wp:wrapTight/>"), "text wrapping"),
             (anchored("<wp:wrapThrough/>"), "text wrapping"),
             (pict(r#"<v:rect><v:textbox/><w10:wrap type="tight"/></v:rect>"#), "text wrapping"),
+            // Tight or through around a polygon the layout does not go around: none, fewer
+            // than 3 points, a coordinate that is not a whole number, a polygon without its
+            // start, more points than the layout's bound; and the wrapping of a later wrap
+            // element, which decides.
+            (anchored(r#"<wp:wrapThrough wrapText="bothSides"><wp:wrapPolygon/></wp:wrapThrough>"#), "text wrapping"),
+            (anchored(&polygon("wrapTight", 2)), "text wrapping"),
+            (
+                anchored(&polygon("wrapTight", 3).replace(r#"x="0" y="21600""#, r#"x="0.5" y="21600""#)),
+                "text wrapping",
+            ),
+            (anchored(&polygon("wrapTight", 3).replace("wp:start", "wp:lineTo")), "text wrapping"),
+            (anchored(&polygon("wrapThrough", 1025)), "text wrapping"),
+            (anchored(&format!("{}<wp:wrapTight/>", polygon("wrapTight", 3))), "text wrapping"),
+            // Schema-invalid markup the reader takes in part: a second start is left out,
+            // so that 3 elements are 2 points; a second polygon is left out.
+            (
+                anchored(&polygon("wrapTight", 3).replace(
+                    r#"<wp:lineTo x="0" y="21600"/>"#,
+                    r#"<wp:start x="0" y="21600"/>"#,
+                )),
+                "text wrapping",
+            ),
+            (
+                anchored(&polygon("wrapTight", 2).replace(
+                    "</wp:wrapPolygon>",
+                    r#"</wp:wrapPolygon><wp:wrapPolygon><wp:start x="0" y="0"/><wp:lineTo x="0" y="1"/><wp:lineTo x="1" y="0"/></wp:wrapPolygon>"#,
+                )),
+                "text wrapping",
+            ),
+            (pict(&wrapcoords("tight", "0 0 0 21600 21600 0 0")), "text wrapping"),
+            (pict(&wrapcoords("tight", "0 0 0 21600")), "text wrapping"),
+            (pict(&wrapcoords("through", "0 0 0 21600 21600 x")), "text wrapping"),
+            (pict(&wrapcoords("through", &vec!["0 0"; 1025].join(" "))), "text wrapping"),
+            // A line goes around its frame whatever its polygon.
+            (
+                format!(
+                    r#"<w:p><w:r><w:drawing><wp:anchor>{}<a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr><a:prstGeom prst="line"/></wps:spPr></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>"#,
+                    polygon("wrapTight", 3)
+                ),
+                "text wrapping",
+            ),
+            (
+                pict(r#"<v:line style="position:absolute" from="0,0" to="10pt,0" wrapcoords="0 0 0 21600 21600 0 0 0"><w10:wrap type="tight"/></v:line>"#),
+                "text wrapping",
+            ),
             (
                 format!("<w:tbl><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>", anchored("<wp:wrapSquare/>")),
                 "text wrapping",
@@ -1334,6 +1539,14 @@ pub(crate) mod tests {
             anchored_text_box("<wp:wrapSquare/>"),
             pict(r#"<v:rect><v:textbox/><w10:wrap type="square"/></v:rect>"#),
             pict(r#"<v:shape><v:imagedata r:id="rId2"/><w10:wrap type="topAndBottom"/></v:shape>"#),
+            // Tight or through, around a wrapping polygon of 3 to 1024 points, in commas too.
+            anchored(r#"<wp:wrapTight wrapText="bothSides"><wp:wrapPolygon edited="0"><wp:start x="0" y="0"/><wp:lineTo x="0" y="21600"/><wp:lineTo x="21600" y="0"/><wp:lineTo x="0" y="0"/></wp:wrapPolygon></wp:wrapTight>"#),
+            anchored(&polygon("wrapThrough", 3)),
+            anchored(&polygon("wrapThrough", 1024)),
+            pict(r#"<v:shape wrapcoords="0 0 0 21600 21600 0 0 0"><v:imagedata r:id="rId2"/><w10:wrap type="tight"/></v:shape>"#),
+            pict(r#"<v:rect wrapcoords="0 0 0 21600 21600 0 0 0"><v:textbox/><w10:wrap type="through"/></v:rect>"#),
+            pict(&wrapcoords("through", "0,0,0,21600,21600,0")),
+            pict(&wrapcoords("tight", &vec!["0 0"; 1024].join(" "))),
             shape(TEXT),
             shape(&format!(r#"<wps:bodyPr vert="horz"/><wps:spPr><a:xfrm rot="0"/></wps:spPr>{TEXT}"#)),
             pict(r#"<v:rect style="rotation:0"><v:textbox style="layout-flow:horizontal"/></v:rect>"#),

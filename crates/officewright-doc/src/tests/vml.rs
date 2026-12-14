@@ -1005,3 +1005,185 @@ fn reads_the_side_text_wraps_on_around_a_floating_vml_picture() {
         )
     );
 }
+
+/// The wrapping polygon of the picture of a paragraph with a VML picture of this `style`
+/// whose shape has these further attributes and whose `v:shape` has these children, as
+/// its points, with what the document reports as it opens.
+fn read_vml_wrap_polygon(
+    style: &str,
+    shape: &str,
+    wrap: &str,
+) -> (Option<Vec<(i64, i64)>>, Vec<String>) {
+    let document = with_images(&format!(
+        "<w:p>{}</w:p>",
+        vml_picture("rIdPng", style, shape, "", wrap)
+    ));
+    let polygon = vml_drawings(&document)[0]
+        .picture()
+        .unwrap()
+        .wrap_polygon()
+        .map(|polygon| {
+            assert!(!polygon.edited());
+            polygon.points().to_vec()
+        });
+    (polygon, reported(&document))
+}
+
+const FLOATING: &str = "position:absolute;width:1pt;height:1pt";
+
+#[test]
+fn reads_the_wrapping_polygon_of_a_floating_vml_picture_wrapped_tight_or_through() {
+    let triangle = vec![(0, 0), (0, 21_600), (21_600, 10_800), (0, 0)];
+    for kind in ["tight", "through"] {
+        let wrap = format!(r#"<w10:wrap type="{kind}"/>"#);
+        // Pairs separated by spaces, by commas, by both, and with space around the list;
+        // coordinates outside the frame, as Word writes them for a picture.
+        for list in [
+            "0 0 0 21600 21600 10800 0 0",
+            "0,0,0,21600,21600,10800,0,0",
+            "0, 0, 0, 21600, 21600, 10800, 0, 0",
+            "0 0,0 21600,21600 10800,0 0",
+            "  0 0   0 21600\t21600 10800 0 0  ",
+        ] {
+            assert_eq!(
+                read_vml_wrap_polygon(FLOATING, &format!(r#"wrapcoords="{list}""#), &wrap),
+                (Some(triangle.clone()), Vec::new()),
+                "{kind}: {list}"
+            );
+        }
+    }
+    assert_eq!(
+        read_vml_wrap_polygon(
+            FLOATING,
+            r#"wrapcoords="-21 0 -21 21600 21621 21600 21621 0 -21 0""#,
+            r#"<w10:wrap type="tight"/>"#
+        ),
+        (
+            Some(vec![
+                (-21, 0),
+                (-21, 21_600),
+                (21_621, 21_600),
+                (21_621, 0),
+                (-21, 0)
+            ]),
+            Vec::new()
+        )
+    );
+}
+
+#[test]
+fn reads_no_wrapping_polygon_of_a_vml_picture_not_wrapped_tight_or_through_or_not_floating() {
+    let list = r#"wrapcoords="0 0 0 21600 21600 10800 0 0""#;
+    for wrap in [
+        r#"<w10:wrap type="square"/>"#,
+        r#"<w10:wrap type="topAndBottom"/>"#,
+        r#"<w10:wrap type="none"/>"#,
+        r#"<w10:wrap/>"#,
+        "",
+    ] {
+        assert_eq!(
+            read_vml_wrap_polygon(FLOATING, list, wrap),
+            (None, Vec::new()),
+            "{wrap}"
+        );
+    }
+    // In the line, a picture has none wherever one is written, and none is read, so that
+    // none is reported.
+    assert_eq!(
+        read_vml_wrap_polygon(
+            "width:1pt;height:1pt",
+            r#"wrapcoords="0 0 oops""#,
+            r#"<w10:wrap type="tight"/>"#
+        ),
+        (None, Vec::new())
+    );
+    // Tight without wrapcoords, with an empty list, with fewer than 3 points (not a
+    // mistake, so not reported).
+    for list in [
+        String::new(),
+        r#"wrapcoords="""#.to_owned(),
+        r#"wrapcoords="  ""#.to_owned(),
+        r#"wrapcoords="0 0""#.to_owned(),
+        r#"wrapcoords="0 0 5 5""#.to_owned(),
+    ] {
+        assert_eq!(
+            read_vml_wrap_polygon(FLOATING, &list, r#"<w10:wrap type="tight"/>"#),
+            (None, Vec::new()),
+            "{list}"
+        );
+    }
+    assert_eq!(
+        read_vml_wrap_polygon(
+            FLOATING,
+            r#"wrapcoords="0 0 5 5 0 5""#,
+            r#"<w10:wrap type="tight"/>"#
+        )
+        .0,
+        Some(vec![(0, 0), (5, 5), (0, 5)])
+    );
+}
+
+#[test]
+fn reports_a_wrapcoords_list_not_taken_and_reads_no_polygon() {
+    let wrap = r#"<w10:wrap type="tight"/>"#;
+    // A value that is not a whole number, one beyond ST_Coordinate's range, an odd number
+    // of values, a separator that is not one: the list as a whole is reported, once, and
+    // leaves no polygon.
+    for list in [
+        "0 0 0 21600 21600.5 10800",
+        "0 0 0 21600 abc 10800",
+        "0 0 0 21600 27273042316901 10800",
+        "0 0 0 21600 21600 10800 7",
+        "0;0;0;21600;21600;10800",
+        "0 0 0 21600 1e3 10800",
+    ] {
+        assert_eq!(
+            read_vml_wrap_polygon(FLOATING, &format!(r#"wrapcoords="{list}""#), wrap),
+            (
+                None,
+                vec![format!(
+                    r#"v:shape wrapcoords="{list}" is not valid; it is ignored"#
+                )]
+            ),
+            "{list}"
+        );
+    }
+    // Read whatever the wrapping, so that a list is reported on a picture that does not
+    // use it.
+    assert_eq!(
+        read_vml_wrap_polygon(
+            FLOATING,
+            r#"wrapcoords="0 0 1""#,
+            r#"<w10:wrap type="square"/>"#
+        ),
+        (
+            None,
+            vec![r#"v:shape wrapcoords="0 0 1" is not valid; it is ignored"#.to_owned()]
+        )
+    );
+}
+
+#[test]
+fn reads_no_wrapcoords_of_more_than_4096_points_and_reports_it_once() {
+    let wrap = r#"<w10:wrap type="tight"/>"#;
+    let list = |n: usize| -> String {
+        (0..n)
+            .map(|k| format!("{k} {}", k % 7))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let (polygon, reports) =
+        read_vml_wrap_polygon(FLOATING, &format!(r#"wrapcoords="{}""#, list(4096)), wrap);
+    assert_eq!(polygon.map(|points| points.len()), Some(4096));
+    assert!(reports.is_empty());
+    let (polygon, reports) =
+        read_vml_wrap_polygon(FLOATING, &format!(r#"wrapcoords="{}""#, list(4097)), wrap);
+    assert_eq!(polygon, None);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(
+        reports[0].starts_with(r#"v:shape wrapcoords="0 0 1 1 2 2 "#)
+            && reports[0].ends_with(r#" is not valid; it is ignored"#),
+        "{}",
+        reports[0]
+    );
+}
