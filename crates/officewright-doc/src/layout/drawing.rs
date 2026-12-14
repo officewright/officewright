@@ -29,6 +29,15 @@ fn wraps(anchor: Option<Anchor>) -> bool {
     anchor.is_some_and(|anchor| anchor.wrap().is_some_and(WrapKind::wraps))
 }
 
+/// The room an inline VML text box takes in its line beyond its frame, below and right:
+/// its frame's bottom stands this far above the baseline, and the text after it starts
+/// this far past its right edge. Word's reference of `word-rules/E-textbox-vml-inline.docx`
+/// (#521) shows 1.48 to 1.50 pt below and 1.60 to 1.64 pt at the right of a 216 by 90 pt
+/// box in a line of Calibri 11 pt, where an inline VML picture and an inline DrawingML
+/// text box take none. That it is the same for other fonts, sizes and boxes is a
+/// hypothesis until Word renders `E-textbox-vml-inline-shapes`.
+const VML_INLINE_TEXT_BOX_ROOM: (Pt, Pt) = (Pt(1.5), Pt(1.6));
+
 /// The PNG file signature.
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// The start of a JPEG file: a start of image marker and the next marker's 0xFF.
@@ -169,7 +178,22 @@ impl<'a> Translator<'a> {
                 self.report_once(Once::WrapLeftOut, WRAP_LEFT_OUT);
             }
         }
-        self.text_box_object(text_box, Offsets::default(), place)
+        // In the line, Word gives the box room below and right of its frame, and draws it
+        // from its paragraph's top, above the space before (#521).
+        Some(
+            match self.text_box_object(text_box, Offsets::default(), place)? {
+                ir::Inline::Object(object) => {
+                    let (bottom, right) = VML_INLINE_TEXT_BOX_ROOM;
+                    object
+                        .with_effect_extent(
+                            ir::Insets::default().with_bottom(bottom).with_right(right),
+                        )
+                        .with_raised_by_space_before(true)
+                        .into()
+                }
+                floating => floating,
+            },
+        )
     }
 
     /// A text box as an IR object in the line or anchored there, its frame taking

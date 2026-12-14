@@ -144,6 +144,7 @@ fn translates_text_boxes_with_their_frame_insets_anchoring_fill_and_outline() {
     };
     assert_eq!(object.size(), ir::Size::new(Pt(100.0), Pt(50.0)));
     assert_eq!(object.effect_extent(), insets(1.0, 0.0, 0.0, 0.0));
+    assert!(!object.raised_by_space_before());
     let boxed = text_box(&inlines[0]);
     assert_eq!(texts(boxed.blocks()), ["Inline"]);
     // The text starts inside the line: the insets count from its inner edge, half the
@@ -183,7 +184,11 @@ fn translates_text_boxes_with_their_frame_insets_anchoring_fill_and_outline() {
         panic!("a VML text box in the line");
     };
     assert_eq!(object.size(), ir::Size::new(Pt(20.0), Pt(10.0)));
-    assert_eq!(object.effect_extent(), ir::Insets::default());
+    // In the line, a VML text box takes room below and right of its frame, and is drawn
+    // above its paragraph's space before, as Word's render of E-textbox-vml-inline shows
+    // (#521).
+    assert_eq!(object.effect_extent(), insets(0.0, 0.0, 1.6, 1.5));
+    assert!(object.raised_by_space_before());
     let boxed = text_box(&inlines[2]);
     assert_eq!(texts(boxed.blocks()), ["VML"]);
     // Half the 2 pt line, as in DrawingML.
@@ -211,6 +216,8 @@ fn translates_text_boxes_with_their_frame_insets_anchoring_fill_and_outline() {
         )
     );
     assert_eq!(floating.z_order(), 7);
+    // Floating, it takes no more room than its frame.
+    assert_eq!(floating.effect_extent(), ir::Insets::default());
     let boxed = text_box(&inlines[3]);
     assert_eq!(texts(boxed.blocks()), ["Floating VML"]);
     assert_eq!(boxed.insets(), insets(7.575, 3.975, 7.575, 3.975));

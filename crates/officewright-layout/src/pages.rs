@@ -5851,6 +5851,89 @@ mod tests {
     }
 
     #[test]
+    fn an_object_raised_by_its_paragraph_s_space_before_is_drawn_above_it_on_its_first_line() {
+        use crate::ir::{ImageData, ImageFormat, InlineObject, ObjectContent, Picture, Size};
+        // Word's render of `E-textbox-vml-inline` (#521): an inline VML text box in a
+        // paragraph with 12 pt before is drawn from the paragraph's top, above that space,
+        // while its line keeps it. Each line holds a raised picture and then one that is
+        // not; exact 20 pt lines, the body's top at 20:
+        // - 1: "A", nothing before;
+        // - 2: 12 pt before: the line's top at 52, the raised picture 12 pt higher;
+        // - 3: 12 pt before, the pictures on its second line, which has no space above;
+        // - 4: 12 pt before, at the top of the next page after a page break, which drops
+        //   the space.
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let picture = |raised: bool| {
+            Inline::Object(
+                InlineObject::new(
+                    ObjectContent::Picture(Picture::new(image)),
+                    Size::new(Pt(30.0), Pt(10.0)),
+                )
+                .with_raised_by_space_before(raised),
+            )
+        };
+        let pair = || [picture(true), picture(false)];
+        let paragraph = |props: ParagraphProps, inlines: Vec<Inline>| -> Block {
+            Paragraph::new(style)
+                .with_props(props)
+                .with_inlines(inlines)
+                .into()
+        };
+        let [r2, n2] = pair();
+        let [r3, n3] = pair();
+        let [r4, n4] = pair();
+        let blocks = vec![
+            lines(style, 1, spacing(0.0, 0.0)),
+            paragraph(spacing(12.0, 0.0), vec![Inline::text("B", style), r2, n2]),
+            paragraph(
+                spacing(12.0, 0.0),
+                vec![
+                    Inline::text("C", style),
+                    Inline::line_break(BreakClear::None, style),
+                    r3,
+                    n3,
+                ],
+            ),
+            paragraph(
+                spacing(12.0, 0.0).with_page_break_before(true),
+                vec![r4, n4],
+            ),
+        ];
+        document.add_section(Section::new(setup()).with_blocks(blocks));
+        let (result, _) = laid(&document, 10);
+        let pages = result.expect("pages").pages;
+        assert_eq!(pages.len(), 2);
+        // How far above the picture that is not raised each raised one is drawn, by line.
+        let raised: Vec<f64> = pages
+            .iter()
+            .flat_map(|page| {
+                picture_places(page)
+                    .chunks(2)
+                    .map(|pair| match pair {
+                        [raised, other] => other.1 - raised.1,
+                        _ => f64::NAN,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(raised, [12.0, 0.0, 0.0]);
+        // The line keeps its space: its pictures are where they are without the flag.
+        let tops: Vec<f64> = pages
+            .iter()
+            .flat_map(|page| picture_places(page).into_iter().skip(1).step_by(2))
+            .map(|place| place.1)
+            .collect();
+        assert_eq!(tops.len(), 3);
+        assert!(tops[0] > 52.0 && tops[0] < 72.0, "{tops:?}");
+    }
+
+    #[test]
     fn a_floating_object_from_its_paragraph_is_placed_below_the_space_after_above_it() {
         use crate::ir::{Note, NoteKind, NotePosition};
         // Word's renders of `E-textbox-from-paragraph`, `E-textbox-vml` and
