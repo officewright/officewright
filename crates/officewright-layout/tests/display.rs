@@ -1284,3 +1284,54 @@ fn the_leader_bound_is_shared_by_the_paragraphs_of_a_document() -> TestResult {
     assert!(together <= 1 << 18, "{together}");
     Ok(())
 }
+
+#[test]
+fn small_capitals_and_a_superscript_get_one_continuous_underline() -> TestResult {
+    use officewright_layout::ir::VerticalPosition;
+
+    // Word's reference of `E-underline.docx` (#309): small capitals and a superscript
+    // ("1st") get one continuous line at the run's formatted size and place, with no step:
+    // every piece's underline at the same height and of the same thickness as the plain
+    // text's.
+    let book = book()?;
+    let mut document = Document::default();
+    let underline = || Some(Underline::default());
+    let plain = document.add_run_style(base().with_underline(underline()));
+    let superscript = document.add_run_style(
+        base()
+            .with_underline(underline())
+            .with_vertical(VerticalPosition::Superscript),
+    );
+    let small = document.add_run_style(base().with_underline(underline()).with_small_caps(true));
+    let painted = paint(
+        &book,
+        &document,
+        &[one_paragraph(
+            plain,
+            vec![
+                Inline::text("1", plain),
+                Inline::text("st", superscript),
+                Inline::text(" Small Caps", small),
+            ],
+        )],
+    );
+    let lines = items(&painted, "line");
+    assert!(lines.len() >= 3, "{}", painted.text());
+    let ys: Vec<i64> = lines.iter().map(|line| ends(line).0.1).collect();
+    assert!(
+        ys.iter().all(|y| Some(y) == ys.first()),
+        "{}",
+        painted.text()
+    );
+    // The thickness, the fourth field of `line x1,y1 x2,y2 thickness style colour`.
+    let thicknesses: Vec<&str> = lines
+        .iter()
+        .map(|line| line.split_whitespace().nth(3).unwrap_or_default())
+        .collect();
+    assert!(
+        thicknesses.iter().all(|t| Some(t) == thicknesses.first()),
+        "{}",
+        painted.text()
+    );
+    Ok(())
+}
