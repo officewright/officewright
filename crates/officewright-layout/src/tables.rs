@@ -1790,6 +1790,10 @@ enum Part<'d> {
         layout: ParagraphLayout,
         location: Location,
         page_field: bool,
+        /// Its top border where it starts its box, its bottom border or the border between
+        /// it and the next paragraph of its box, and the space above it through which its
+        /// side borders reach where the paragraph above shares its box (#597).
+        borders: (Option<Border>, Option<Border>, f64),
     },
     /// A nested table: what each of its bands draws, and the line below each, which
     /// closes it where a page ends under it; with whether it has a `PAGE` field.
@@ -2017,9 +2021,16 @@ impl<'d> Stacked<'d> {
                     paragraph,
                     layout,
                     location,
+                    borders: (top_border, bottom_border, joined),
                     ..
                 }) => {
                     let lines = first.index..last.index + 1;
+                    // The borders of the lines this piece of the row holds: the top border
+                    // with its first line, the bottom one with its last.
+                    let top_border = top_border.filter(|_| first.index == 0);
+                    let bottom_border =
+                        bottom_border.filter(|_| last.index + 1 >= layout.lines.len());
+                    let joined = if first.index == 0 { *joined } else { 0.0 };
                     let origin = Point {
                         x: Pt(0.0),
                         y: Pt(first.top - start),
@@ -2040,7 +2051,18 @@ impl<'d> Stacked<'d> {
                         // only through the lines.
                         bar_reach: (0.0, 0.0),
                     };
-                    painting.paint_shading(lines.clone(), origin, (None, None), &mut items);
+                    painting.paint_shading(
+                        lines.clone(),
+                        origin,
+                        (top_border, bottom_border),
+                        &mut items,
+                    );
+                    painting.paint_borders(
+                        lines.clone(),
+                        origin,
+                        (top_border, bottom_border, joined),
+                        &mut items,
+                    );
                     painting.paint(lines, origin, &mut items);
                 }
                 Some(Part::Table {
@@ -2118,10 +2140,31 @@ fn stack<'d>(
                     continue;
                 }
                 let props = paragraph.props();
-                height += match above {
+                let space = match above {
                     Some(above) => paragraph::space_between(document, above.props(), props).0,
                     None => paragraph::space_before(document, props).0,
                 };
+                height += space;
+                // Its borders, as in the body (`Pager::place` and `Pager::put`): the room of
+                // its top border above its first line, unless the paragraph above in the cell
+                // shares its box, and of its bottom border, or the one between it and the
+                // next paragraph of its box, below its last (#597).
+                let shares_above =
+                    above.is_some_and(|above| paragraph::same_border_box(above.props(), props));
+                let below = match blocks.get(index + 1) {
+                    Some(Block::Paragraph(below)) => Some(below.props()),
+                    _ => None,
+                };
+                let borders = props.borders();
+                let top_border = borders.top().filter(|_| !shares_above);
+                let bottom_border =
+                    if below.is_some_and(|below| paragraph::same_border_box(props, below)) {
+                        borders.between()
+                    } else {
+                        borders.bottom()
+                    };
+                let joined = if shares_above { space } else { 0.0 };
+                height += top_border.map_or(0.0, paragraph::border_room);
                 let layout = paragraph::lay_out_in_cell(
                     document,
                     (paragraph, label),
@@ -2130,7 +2173,6 @@ fn stack<'d>(
                     location,
                     context.values,
                 );
-                report_borders(paragraph, location, context.fonts);
                 let floating = layout
                     .itemized
                     .items
@@ -2163,11 +2205,13 @@ fn stack<'d>(
                     });
                     height += laid.advance();
                 }
+                height += bottom_border.map_or(0.0, paragraph::border_room);
                 stacked.parts.push(Part::Paragraph {
                     paragraph,
                     layout,
                     location: location.clone(),
                     page_field: has_page_field(blocks.get(index..=index).unwrap_or(&[])),
+                    borders: (top_border, bottom_border, joined),
                 });
                 above = Some(paragraph);
             }
@@ -2515,8 +2559,8 @@ fn report_unsupported(table: &Table, location: &Location, fonts: &mut Fonts<'_>)
     }
 }
 
-/// Reports, once, that `paragraph`'s borders are not drawn where it stands: in a table
-/// cell, a text box, a header, a footer or a note (#597 draws them in the body).
+/// Reports, once, that `paragraph`'s borders are not drawn where it stands: in a text box,
+/// a header, a footer or a note (#597 draws them in the body and in table cells).
 pub(crate) fn report_borders(paragraph: &Paragraph, location: &Location, fonts: &mut Fonts<'_>) {
     let borders = paragraph.props().borders();
     let bordered = [
@@ -2533,8 +2577,7 @@ pub(crate) fn report_borders(paragraph: &Paragraph, location: &Location, fonts: 
         fonts.report_once(
             ReportKind::FeatureUnsupported,
             location,
-            "paragraph borders are not drawn yet in table cells, text boxes, headers, footers \
-             and notes"
+            "paragraph borders are not drawn yet in text boxes, headers, footers and notes"
                 .to_owned(),
         );
     }
@@ -3522,6 +3565,68 @@ mod tests {
         );
         // Where the content fits, nothing is clipped.
         assert!(clipped(200.0).iter().all(|(_, clip)| clip.is_none()));
+    }
+
+    #[test]
+    fn a_paragraph_in_a_cell_draws_its_borders_and_keeps_their_room() {
+        use crate::ir::ParagraphBorders;
+        // #597: a paragraph of one exact line of 20 pt in a cell, with a top and a bottom
+        // border of 0.5 pt 1 pt from its text: the row is 2 * (0.48 + 0.96) pt taller than
+        // without them, and the borders are drawn as two filled rectangles 0.48 pt high, the
+        // bottom one 0.96 pt below the line; nothing is reported.
+        let (document, style) = document(CompatMode::Word2013);
+        let red = Color::rgb(255, 0, 0);
+        let border = Border::default()
+            .with_width(Pt(0.5))
+            .with_space(Pt(1.0))
+            .with_color(ColorValue::Rgb(red));
+        let bordered = |with: bool| -> Block {
+            let Block::Paragraph(paragraph) = lines(style, 1, "A") else {
+                unreachable!("lines makes a paragraph");
+            };
+            let borders = ParagraphBorders::default()
+                .with_top(Some(border))
+                .with_bottom(Some(border));
+            let props = paragraph.props().clone();
+            Paragraph::new(style)
+                .with_props(if with {
+                    props.with_borders(borders)
+                } else {
+                    props
+                })
+                .with_inlines(paragraph.inlines().to_vec())
+                .into()
+        };
+        let table = |with: bool| {
+            Table::default()
+                .with_grid([Pt(100.0)])
+                .with_props(fixed_props())
+                .with_rows(vec![row(vec![cell(vec![bordered(with)])])])
+        };
+        let (_, plain) = laid(&document, &table(false), (400.0, &[]));
+        let (_, with) = laid(&document, &table(true), (400.0, &[]));
+        let height = |bands: &[Drawn]| -> f64 { bands.iter().map(|band| band.height.0).sum() };
+        assert!((height(&with) - height(&plain) - 2.0 * 1.44).abs() < 1e-9);
+        let rects: Vec<(f64, f64)> = with
+            .iter()
+            .flat_map(|band| &band.items)
+            .filter_map(|item| match item {
+                DisplayItem::Rect {
+                    at, height, color, ..
+                } if *color == red => Some((at.y.0, height.0)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rects.len(), 2, "{rects:?}");
+        assert!(
+            (rects[1].0 - rects[0].0 - (1.44 + 20.0 + 0.96)).abs() < 1e-9,
+            "{rects:?}"
+        );
+        assert!(
+            rects.iter().all(|(_, h)| (h - 0.48).abs() < 1e-9),
+            "{rects:?}"
+        );
+        assert!(reported(&document, &table(true), 400.0).is_empty());
     }
 
     #[test]
