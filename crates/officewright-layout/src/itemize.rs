@@ -30,8 +30,8 @@ use crate::symbol::SymbolFont;
 /// reference shows it (`E-smallcaps.docx`).
 pub(crate) const SMALL_CAPS_SCALE: f64 = 0.8;
 
-/// The size of superscripts and subscripts, as a fraction of the run's size. Hypothesis
-/// until a Word reference shows it (`E-superscript.docx`).
+/// The size of superscripts and subscripts, as a fraction of the run's size, before it is
+/// rounded to a half point ([`drawn_size`]).
 pub(crate) const SUPERSCRIPT_SCALE: f64 = 0.65;
 
 /// The most bytes of text a run has: a longer one is cut where a cluster starts, after a
@@ -1075,14 +1075,21 @@ impl Builder<'_, '_, '_> {
 
 /// The size text of `style` is drawn at, from the size its formatting gives: smaller
 /// for the lowercase letters of small capitals (`small`), and for superscripts and
-/// subscripts.
+/// subscripts. Word draws superscripts and subscripts at [`SUPERSCRIPT_SCALE`] of the size
+/// rounded to the nearest half point: 5 pt at 8, 6 at 9, 6.5 at 10, 7 at 11, 8 at 12, 10.5
+/// at 16, 13 at 20, 15.5 at 24, 23.5 at 36 and 31 at 48 (`E-superscript.docx` and
+/// `E-superscript-sizes.docx`; #309). A size that rounds to nothing keeps its fraction.
+/// That small capitals in a superscript are rounded the same way, after both scales, is a
+/// hypothesis until a Word render.
 pub(crate) fn drawn_size(style: &RunStyle, formatted: Pt, small: bool) -> Pt {
     let mut size = formatted.0;
     if small {
         size *= SMALL_CAPS_SCALE;
     }
     if style.vertical() != VerticalPosition::Baseline {
-        size *= SUPERSCRIPT_SCALE;
+        let scaled = size * SUPERSCRIPT_SCALE;
+        let rounded = (scaled * 2.0).round() / 2.0;
+        size = if rounded > 0.0 { rounded } else { scaled };
     }
     Pt(size)
 }
@@ -1674,6 +1681,42 @@ mod tests {
             )),
             "{kinds:?}"
         );
+    }
+
+    #[test]
+    fn superscripts_and_subscripts_are_drawn_at_65_percent_rounded_to_a_half_point() {
+        // Word's references of `E-superscript-sizes.docx` and `E-superscript.docx` draw them
+        // at these sizes, written to its PDFs on its grid of 0.12 pt: 5.04, 6.0, 6.48, 6.96,
+        // 8.04, 10.56, 12.96, 15.48, 23.52 and 30.96 (#309).
+        use crate::ir::VerticalPosition;
+        let cases = [
+            (8.0, 5.0),
+            (9.0, 6.0),
+            (10.0, 6.5),
+            (11.0, 7.0),
+            (12.0, 8.0),
+            (16.0, 10.5),
+            (20.0, 13.0),
+            (24.0, 15.5),
+            (36.0, 23.5),
+            (48.0, 31.0),
+        ];
+        for vertical in [VerticalPosition::Superscript, VerticalPosition::Subscript] {
+            let style = RunStyle::default().with_vertical(vertical);
+            for (size, drawn) in cases {
+                assert_eq!(
+                    drawn_size(&style, Pt(size), false),
+                    Pt(drawn),
+                    "{vertical:?} {size}"
+                );
+            }
+            // A size that rounds to nothing keeps its fraction.
+            assert_eq!(
+                drawn_size(&style, Pt(0.2), false),
+                Pt(0.2 * SUPERSCRIPT_SCALE)
+            );
+        }
+        assert_eq!(drawn_size(&RunStyle::default(), Pt(11.0), false), Pt(11.0));
     }
 
     #[test]
