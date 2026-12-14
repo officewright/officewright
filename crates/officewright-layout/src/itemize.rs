@@ -786,10 +786,12 @@ impl Builder<'_, '_, '_> {
         // U+F020 to U+F0FF, where it has a glyph there, and Word reads it as that code: a
         // space in a run of a symbol font is no place to end a line, as for a symbol
         // (`w:sym`, #509). Word's reference of `E-symbol-font.docx` keeps such a run whole
-        // on its line (cases 01 and 07, #720).
+        // on its line (cases 01 and 07, #720). A soft hyphen stays one, a place to end a
+        // line with a hyphen, as no reference shows one in a symbol font.
         let ch = match choice.face.filter(|_| choice.installed) {
             Some(face)
                 if ('\u{20}'..='\u{FF}').contains(&ch)
+                    && ch != '\u{AD}'
                     && self
                         .fonts
                         .face(face)
