@@ -2014,8 +2014,7 @@ struct Extent {
     /// The largest leading of the line's runs.
     leading: f64,
     /// The tallest inline object, which stands on the baseline under the line's largest
-    /// leading, as it did before runs kept their own leading: a hypothesis until a Word
-    /// render.
+    /// leading: a hypothesis until a Word render.
     objects: f64,
     empty: bool,
 }
@@ -2907,6 +2906,47 @@ mod tests {
         let bottom = a.descent.0.max(b.descent.0);
         assert!((line.height.0 - (top + bottom)).abs() < 1e-9, "{line:?}");
         assert!((line.baseline.0 - top).abs() < 1e-9, "{line:?}");
+    }
+
+    #[test]
+    fn an_inline_object_sets_the_top_of_a_line_without_leading() {
+        use crate::ir::{
+            CompatFlag, DocumentSettings, ImageData, ImageFormat, InlineObject, ObjectContent,
+            Picture, Size,
+        };
+        // Review of #670: with `noLeading` the line's top is its largest ascent, and an inline
+        // picture 30 pt high beside 10 pt text of the test font sets it: the baseline 30 pt
+        // below the top, and the line as tall as the picture and the text's descent.
+        let book = book(vec![minimal()]);
+        let mut document =
+            Document::new(DocumentSettings::default().with_compat_flags([CompatFlag::NoLeading]));
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let paragraph = Paragraph::new(style).with_inlines([
+            Inline::text("A", style),
+            Inline::Object(InlineObject::new(
+                ObjectContent::Picture(Picture::new(image)),
+                Size::new(Pt(40.0), Pt(30.0)),
+            )),
+        ]);
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let location = Location::default();
+        let layout = lay_out(
+            &document,
+            &paragraph,
+            Pt(200.0),
+            &mut fonts,
+            &mut shaper,
+            &location,
+        );
+        let line = layout.lines.first().expect("a line");
+        assert_eq!(line.baseline, Pt(30.0));
+        assert!(line.height.0 > 30.0 && line.height.0 < 35.0, "{line:?}");
     }
 
     #[test]
