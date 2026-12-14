@@ -26,6 +26,11 @@ pub(crate) struct Choice {
     /// The face is the family itself (or the font Windows takes for its name), not a
     /// substitute or a fallback.
     pub(crate) installed: bool,
+    /// The face stands in for a font whose PDF Word writes with its typographic ascent
+    /// (Carlito for Calibri), so its text is drawn with a PDF font that gives the face's
+    /// own typographic ascent
+    /// ([`Resolution::typographic_ascent`](officewright_font::Resolution::typographic_ascent)).
+    pub(crate) typographic_ascent: bool,
 }
 
 /// The fonts of a layout run.
@@ -72,6 +77,7 @@ impl<'a> Fonts<'a> {
                 resolution.kind(),
                 ResolutionKind::Exact | ResolutionKind::Alias
             ),
+            typographic_ascent: resolution.typographic_ascent(),
         }
     }
 
@@ -209,6 +215,7 @@ impl<'a> Fonts<'a> {
             synthetic_bold: bold && weight < 600,
             synthetic_italic: italic && !is_italic,
             installed: false,
+            typographic_ascent: false,
         })
     }
 

@@ -463,6 +463,7 @@ pub fn check_paragraph(
                 && before.formatted_size == run.formatted_size
                 && before.synthetic_bold == run.synthetic_bold
                 && before.synthetic_italic == run.synthetic_italic
+                && before.typographic_ascent == run.typographic_ascent
                 && before.script == run.script
                 && before.language == run.language;
             if cut {

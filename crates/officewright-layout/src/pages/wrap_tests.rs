@@ -182,6 +182,60 @@ fn words_per_line(page: &Page) -> Vec<usize> {
     lines.into_iter().map(|(_, count)| count).collect()
 }
 
+/// The parts of the lines of the body of `page`, top to bottom and from left to right:
+/// where each starts across, its baseline, and its text. A part ends where the next glyph
+/// on its baseline is more than 20 pt further on, as no glyph and space of the test font
+/// are.
+fn parts(page: &Page) -> Vec<(f64, f64, String)> {
+    let mut clusters: Vec<(f64, f64, &str)> = Vec::new();
+    for item in page.items.iter().skip(page.frame_items) {
+        let DisplayItem::Glyphs(run) = item else {
+            continue;
+        };
+        for cluster in &run.clusters {
+            let x = run.origin.x.0 + cluster.glyphs.first().map_or(0.0, |glyph| glyph.x.0);
+            clusters.push((run.origin.y.0, x, &cluster.text));
+        }
+    }
+    clusters.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut parts: Vec<(f64, f64, String)> = Vec::new();
+    let mut last_x = f64::NEG_INFINITY;
+    for (y, x, text) in clusters {
+        match parts.last_mut() {
+            Some(part) if (part.1 - y).abs() < 1e-9 && x - last_x <= 20.0 => part.2.push_str(text),
+            _ => parts.push((x, y, text.to_owned())),
+        }
+        last_x = x;
+    }
+    for part in &mut parts {
+        part.2 = part.2.trim().to_owned();
+    }
+    parts
+}
+
+/// The words of each of `parts`.
+fn words_per_part(parts: &[(f64, f64, String)]) -> Vec<usize> {
+    parts
+        .iter()
+        .map(|part| part.2.split_whitespace().count())
+        .collect()
+}
+
+/// A picture 60 by 50 centred between the margins, from 120 to 180, at its paragraph's
+/// top, 10 pt from the text on its left and right: the room beside it is from 20 to 110
+/// and from 190 to 280, 90 pt each, which takes 3 words.
+fn centred(document: &mut Document) -> Inline {
+    let center = HorizontalPlacement::Align(AnchorHorizontalAlign::Center);
+    let wrapping = Wrapping::square([10.0, 0.0, 10.0, 0.0]);
+    picture(
+        document,
+        (60.0, 50.0),
+        center,
+        from_paragraph(0.0),
+        wrapping,
+    )
+}
+
 #[test]
 fn lines_beside_an_object_wrapped_square_start_its_distance_past_it() {
     // E-wrap-square case 01: a picture at the margin, at its paragraph's top, 9 pt from the
@@ -236,8 +290,7 @@ fn lines_beside_an_object_wrapped_square_start_its_distance_past_it() {
 fn text_goes_on_the_side_of_an_object_that_its_wrap_side_allows() {
     // A picture 40 wide 100 pt from the margin, from 120 to 160, with no distances: 100 pt
     // on its left (3 words), 120 on its right (4 words). E-wrap-square cases 04 (largest),
-    // 05 (left) and 06 (right); on both sides, text goes on the larger side only, and that
-    // is reported.
+    // 05 (left) and 06 (right); on both sides, a line takes both, as in case 03.
     let case = |side: WrapSide| {
         let document = document(|style, document| {
             let wrapping = Wrapping {
@@ -255,35 +308,18 @@ fn text_goes_on_the_side_of_an_object_that_its_wrap_side_allows() {
         });
         let (laid, report) = lay(&document);
         let page = &laid.pages[0];
-        (lines(page), words_per_line(page), messages(&report))
+        assert!(messages(&report).is_empty(), "{:?}", messages(&report));
+        let parts = parts(page);
+        let starts: Vec<(f64, f64)> = parts.iter().map(|part| (part.0, part.1)).collect();
+        (starts, words_per_part(&parts))
     };
     let left = [(20.0, 36.0), (20.0, 56.0), (20.0, 76.0), (20.0, 96.0)];
     let right = [(160.0, 36.0), (160.0, 56.0), (160.0, 76.0)];
-    let none: Vec<String> = Vec::new();
-    assert_eq!(
-        case(WrapSide::Left),
-        (left.to_vec(), vec![3, 3, 3, 3], none.clone())
-    );
-    assert_eq!(
-        case(WrapSide::Right),
-        (right.to_vec(), vec![4, 4, 4], none.clone())
-    );
-    assert_eq!(
-        case(WrapSide::Largest),
-        (right.to_vec(), vec![4, 4, 4], none)
-    );
-    assert_eq!(
-        case(WrapSide::BothSides),
-        (
-            right.to_vec(),
-            vec![4, 4, 4],
-            vec![
-                "text with room on both sides of a floating object goes on the side with more \
-                 room only"
-                    .to_owned()
-            ]
-        )
-    );
+    assert_eq!(case(WrapSide::Left), (left.to_vec(), vec![3, 3, 3, 3]));
+    assert_eq!(case(WrapSide::Right), (right.to_vec(), vec![4, 4, 4]));
+    assert_eq!(case(WrapSide::Largest), (right.to_vec(), vec![4, 4, 4]));
+    let both = [(20.0, 36.0), (160.0, 36.0), (20.0, 56.0), (160.0, 56.0)];
+    assert_eq!(case(WrapSide::BothSides), (both.to_vec(), vec![3, 4, 3, 2]));
 }
 
 #[test]
@@ -735,14 +771,396 @@ fn links_and_bookmarks_on_a_line_below_an_object_are_where_its_text_is() {
 }
 
 #[test]
+fn a_line_beside_an_object_with_room_on_both_sides_takes_both() {
+    // E-wrap-square case 03: a picture centred between the margins, at its paragraph's
+    // top; each line beside it has a part on its left, from the margin, and one on its
+    // right, its distance past it, at the same height. The text fills the left part, goes
+    // on in the right one and on to the next line's left part: the fourth and seventh
+    // words, `ÁÁÁÁ`, start the first line's right part and the second line's left part.
+    // Three lines from 20, 40 and 60 meet the picture's band, to 70; the 7 words left
+    // take the line from 80, and the next paragraph starts below it.
+    let document = document(|style, document| {
+        let object = centred(document);
+        let words: Vec<&str> = (1..=25)
+            .map(|word| {
+                if word == 4 || word == 7 {
+                    "ÁÁÁÁ"
+                } else {
+                    "AAAA"
+                }
+            })
+            .collect();
+        let text = Inline::text(words.join(" "), style);
+        vec![
+            Paragraph::new(style)
+                .with_props(exact())
+                .with_inlines([object, text])
+                .into(),
+            paragraph(style, Vec::new(), 1),
+        ]
+    });
+    let (laid, report) = lay(&document);
+    let page = &laid.pages[0];
+    let three = |first: &str| format!("{first} AAAA AAAA");
+    assert_eq!(
+        parts(page),
+        [
+            (20.0, 36.0, three("AAAA")),
+            (190.0, 36.0, three("ÁÁÁÁ")),
+            (20.0, 56.0, three("ÁÁÁÁ")),
+            (190.0, 56.0, three("AAAA")),
+            (20.0, 76.0, three("AAAA")),
+            (190.0, 76.0, three("AAAA")),
+            (20.0, 96.0, ["AAAA"; 7].join(" ")),
+            (20.0, 116.0, "AAAA".to_owned()),
+        ]
+    );
+    // The three lines in parts and the one after them, then the next paragraph.
+    let fragments: Vec<(usize, f64, f64)> = page
+        .fragments
+        .iter()
+        .map(|fragment| (fragment.lines.len(), fragment.top.0, fragment.height.0))
+        .collect();
+    assert_eq!(fragments, [(4, 20.0, 80.0), (1, 100.0, 20.0)]);
+    assert!(messages(&report).is_empty(), "{:?}", messages(&report));
+}
+
+#[test]
+fn a_line_beside_an_object_ends_in_the_part_its_paragraph_or_a_break_ends_in() {
+    // The paragraph's end in the left part of a line beside the centred picture leaves its
+    // right part empty: the next paragraph starts on the line below, in its left part.
+    let document = document(|style, document| {
+        let object = centred(document);
+        vec![
+            paragraph(style, vec![object], 2),
+            paragraph(style, Vec::new(), 4),
+        ]
+    });
+    let (laid, _) = lay(&document);
+    let page = &laid.pages[0];
+    let starts = |parts: &[(f64, f64, String)]| -> Vec<(f64, f64)> {
+        parts.iter().map(|part| (part.0, part.1)).collect()
+    };
+    let parts = parts(page);
+    assert_eq!(starts(&parts), [(20.0, 36.0), (20.0, 56.0), (190.0, 56.0)]);
+    assert_eq!(words_per_part(&parts), [2, 3, 1]);
+
+    // So does a line break: the text after it starts the next line.
+    let document = self::document(|style, document| {
+        let object = centred(document);
+        vec![
+            Paragraph::new(style)
+                .with_props(exact())
+                .with_inlines([
+                    object,
+                    words(1, style),
+                    Inline::line_break(crate::ir::BreakClear::None, style),
+                    words(4, style),
+                ])
+                .into(),
+        ]
+    });
+    let (laid, _) = lay(&document);
+    let parts = self::parts(&laid.pages[0]);
+    assert_eq!(starts(&parts), [(20.0, 36.0), (20.0, 56.0), (190.0, 56.0)]);
+    assert_eq!(words_per_part(&parts), [1, 3, 1]);
+}
+
+#[test]
+fn a_line_with_room_on_one_side_only_is_laid_out_as_in_that_room() {
+    // E-wrap-square case 01: a picture taller than the paragraph at the margin, 10 pt
+    // from the text, leaves its lines room on their right only, from 130: they are drawn
+    // as those of the paragraph without it, indented by 110 pt, in single lines too.
+    let glyphs = |with_picture: bool| {
+        let document = document(|style, document| {
+            let mut inlines = Vec::new();
+            let mut props = ParagraphProps::default()
+                .with_spacing(Spacing::default().with_before(Pt(0.0)).with_after(Pt(0.0)));
+            if with_picture {
+                let wrapping = Wrapping::square([10.0, 0.0, 10.0, 0.0]);
+                inlines.push(picture(
+                    document,
+                    (100.0, 150.0),
+                    at(0.0),
+                    from_paragraph(0.0),
+                    wrapping,
+                ));
+            } else {
+                props = props.with_indent(crate::ir::Indent::default().with_start(Pt(110.0)));
+            }
+            inlines.push(words(20, style));
+            vec![
+                Paragraph::new(style)
+                    .with_props(props)
+                    .with_inlines(inlines)
+                    .into(),
+            ]
+        });
+        let (laid, _) = lay(&document);
+        let page = &laid.pages[0];
+        let glyphs: Vec<DisplayItem> = page
+            .items
+            .iter()
+            .filter(|item| matches!(item, DisplayItem::Glyphs(_)))
+            .cloned()
+            .collect();
+        let heights: Vec<f64> = page.fragments.iter().map(|f| f.height.0).collect();
+        (glyphs, heights, words_per_line(page))
+    };
+    let (beside, indented) = (glyphs(true), glyphs(false));
+    assert_eq!(beside.2, [5, 5, 5, 5]);
+    assert_eq!(beside, indented);
+}
+
+#[test]
+fn widow_control_counts_a_line_in_parts_as_one_line() {
+    // Four lines fill page 1 down to 100; the next paragraph anchors the centred picture,
+    // 200 pt tall, at its top: its four lines there take 3 words on each side, and its
+    // fifth, 2 words, does not fit. Widow control moves the fourth line, both its parts,
+    // on with it; on page 2, where nothing is beside them, the 8 words left take one line.
+    let document = document(|style, document| {
+        let mut blocks: Vec<Block> = (0..4).map(|_| paragraph(style, Vec::new(), 1)).collect();
+        let center = HorizontalPlacement::Align(AnchorHorizontalAlign::Center);
+        let wrapping = Wrapping::square([10.0, 0.0, 10.0, 0.0]);
+        let object = picture(
+            document,
+            (60.0, 200.0),
+            center,
+            from_paragraph(0.0),
+            wrapping,
+        );
+        blocks.push(paragraph(style, vec![object], 26));
+        blocks
+    });
+    let (laid, _) = lay(&document);
+    let pages = &laid.pages;
+    assert_eq!(pages.len(), 2);
+    let first = parts(&pages[0]);
+    let starts: Vec<(f64, f64)> = first.iter().map(|part| (part.0, part.1)).collect();
+    assert_eq!(
+        starts,
+        [
+            (20.0, 36.0),
+            (20.0, 56.0),
+            (20.0, 76.0),
+            (20.0, 96.0),
+            (20.0, 116.0),
+            (190.0, 116.0),
+            (20.0, 136.0),
+            (190.0, 136.0),
+            (20.0, 156.0),
+            (190.0, 156.0)
+        ]
+    );
+    assert_eq!(words_per_part(&first), [1, 1, 1, 1, 3, 3, 3, 3, 3, 3]);
+    assert_eq!(words_per_line(&pages[1]), [8]);
+    let last = pages[1]
+        .fragments
+        .first()
+        .expect("the paragraph's last line");
+    assert_eq!((last.paragraph, last.lines.clone()), (4, 3..4));
+}
+
+#[test]
+fn a_link_takes_a_box_on_each_part_of_a_line_it_spans() {
+    use crate::ir::LinkTarget;
+
+    // The third and fourth words of a paragraph beside the centred picture are a link:
+    // the third ends the first line's left part, at 73 to 97, the fourth starts its right
+    // part, at 190 to 214; the link takes a box on each, the line's height, and none over
+    // the picture between them.
+    let document = document(|style, document| {
+        let object = centred(document);
+        vec![
+            Paragraph::new(style)
+                .with_props(exact())
+                .with_inlines([
+                    object,
+                    Inline::text("AAAA AAAA ", style),
+                    Inline::link_start(LinkTarget::Uri("https://example.com/".into())),
+                    words(2, style),
+                    Inline::link_end(),
+                    Inline::text(" AAAA", style),
+                ])
+                .into(),
+        ]
+    });
+    let (laid, _) = lay(&document);
+    let page = &laid.pages[0];
+    let parts = parts(page);
+    assert_eq!(words_per_part(&parts), [3, 2]);
+    let links: Vec<(f64, f64, f64, f64)> = page
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Link {
+                at, width, height, ..
+            } => Some((at.x.0, at.y.0, width.0, height.0)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(links, [(73.0, 20.0, 24.0, 20.0), (190.0, 20.0, 24.0, 20.0)]);
+}
+
+#[test]
+fn a_line_beside_several_objects_takes_every_part_they_leave_it() {
+    // Two pictures 30 wide, from 90 to 120 and from 180 to 210, with no distances, leave
+    // the lines beside them three parts, from 20, 120 and 210, of 70, 60 and 70 pt: 2 words
+    // each, filled from left to right.
+    let document = document(|style, document| {
+        let wrapping = Wrapping::square([0.0; 4]);
+        let first = picture(
+            document,
+            (30.0, 50.0),
+            at(70.0),
+            from_paragraph(0.0),
+            wrapping,
+        );
+        let second = picture(
+            document,
+            (30.0, 50.0),
+            at(160.0),
+            from_paragraph(0.0),
+            wrapping,
+        );
+        vec![paragraph(style, vec![first, second], 12)]
+    });
+    let (laid, report) = lay(&document);
+    let parts = parts(&laid.pages[0]);
+    let starts: Vec<(f64, f64)> = parts.iter().map(|part| (part.0, part.1)).collect();
+    assert_eq!(
+        starts,
+        [
+            (20.0, 36.0),
+            (120.0, 36.0),
+            (210.0, 36.0),
+            (20.0, 56.0),
+            (120.0, 56.0),
+            (210.0, 56.0)
+        ]
+    );
+    assert_eq!(words_per_part(&parts), [2; 6]);
+    assert!(messages(&report).is_empty(), "{:?}", messages(&report));
+}
+
+#[test]
+fn a_part_too_narrow_for_the_word_or_object_that_would_start_it_stays_empty() {
+    use crate::ir::InlineObject;
+
+    // The review of #656: a picture 60 by 160 at 20 pt from the margin, from 40 to 100
+    // across, with no distances, leaves the lines beside it a part of 20 pt on its left and
+    // one of 180 on its right. The left part holds neither the word `AAAA`, 24 pt, nor an
+    // inline picture 50 wide: it stays empty, and the word, or the picture, starts the
+    // right part whole, at 100, not over the floating picture, with nothing reported. The
+    // picture first in the second paragraph, or after the anchor in the first, is drawn
+    // there alike: the anchor, which takes no room, does not keep the picture in the left
+    // part. The right part takes the picture and 5 words, up to 280; the sixth word goes on
+    // the next line's right part.
+    let inline = |document: &mut Document| {
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        Inline::Object(InlineObject::new(
+            ObjectContent::Picture(Picture::new(image)),
+            Size::new(Pt(50.0), Pt(10.0)),
+        ))
+    };
+    let floating = |document: &mut Document| {
+        picture(
+            document,
+            (60.0, 160.0),
+            at(20.0),
+            from_paragraph(0.0),
+            Wrapping::square([0.0; 4]),
+        )
+    };
+    let after_a_word = document(|style, document| {
+        let object = floating(document);
+        let picture = inline(document);
+        vec![
+            paragraph(style, vec![object], 1),
+            paragraph(style, vec![picture], 6),
+        ]
+    });
+    let after_the_anchor = document(|style, document| {
+        let object = floating(document);
+        let picture = inline(document);
+        vec![paragraph(style, vec![object, picture], 6)]
+    });
+    let images = |page: &Page| -> Vec<(f64, f64, f64)> {
+        page.items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Image(image) => Some((image.at.x.0, image.at.y.0, image.width.0)),
+                _ => None,
+            })
+            .collect()
+    };
+    let five = ["AAAA"; 5].join(" ");
+    for (document, parts_drawn, picture_at) in [
+        (
+            after_a_word,
+            vec![
+                (100.0, 36.0, "AAAA".to_owned()),
+                (150.0, 56.0, five.clone()),
+                (100.0, 76.0, "AAAA".to_owned()),
+            ],
+            46.0,
+        ),
+        (
+            after_the_anchor,
+            vec![
+                (150.0, 36.0, five.clone()),
+                (100.0, 56.0, "AAAA".to_owned()),
+            ],
+            26.0,
+        ),
+    ] {
+        let (laid, report) = lay(&document);
+        let page = &laid.pages[0];
+        assert_eq!(parts(page), parts_drawn);
+        let mut images = images(page);
+        images.sort_by(|a, b| a.2.total_cmp(&b.2));
+        // The inline picture standing on its line's baseline, then the floating one.
+        assert_eq!(images, [(100.0, picture_at, 50.0), (40.0, 20.0, 60.0)]);
+        assert!(messages(&report).is_empty(), "{:?}", messages(&report));
+    }
+}
+
+#[test]
+fn automatic_hyphenation_is_reported_where_a_line_wraps_from_part_to_part() {
+    use crate::ir::{DocumentSettings, Hyphenation};
+
+    // Five words fit on one line of the column, but beside the centred picture the line
+    // wraps from its left part, 3 words, to its right part, where the paragraph ends: a
+    // document that turns automatic hyphenation on gets the report.
+    let settings =
+        DocumentSettings::default().with_hyphenation(Hyphenation::default().with_auto(true));
+    let mut document = Document::new(settings);
+    let style = document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Officewright Test"))
+            .with_size(Pt(10.0)),
+    );
+    let object = centred(&mut document);
+    let block = paragraph(style, vec![object], 5);
+    document.add_section(Section::new(setup()).with_blocks(vec![block]));
+    let (laid, report) = lay(&document);
+    assert_eq!(words_per_part(&parts(&laid.pages[0])), [3, 2]);
+    assert_eq!(
+        messages(&report),
+        ["automatic hyphenation is not done: words are not hyphenated at the ends of lines"]
+    );
+}
+
+#[test]
 fn objects_whose_effects_take_more_than_their_frames_keep_the_room_beside_them_small() {
     use crate::wrap::MAX_EXCLUSIONS;
 
     // As many pictures as a page wraps around, each 10 pt wide at 100 pt from the margin,
     // from 120 to 130, 50 high, with effects of -20 pt at the left and right, which take
     // more than its frame: each keeps text out of an empty band at its middle, 125. The
-    // lines beside them go on the larger side, from 125 to 280, 5 words each, and the
-    // room beside them stays two parts, not one for each way of taking a side of each.
+    // lines beside them take both sides of it, 4 words from the margin and 5 from 125, 9 as
+    // in the column, and the room beside them stays two parts, not one for each way of
+    // taking a side of each.
     let document = document(|style, document| {
         let objects = (0..MAX_EXCLUSIONS)
             .map(|_| {
@@ -775,11 +1193,34 @@ fn objects_whose_effects_take_more_than_their_frames_keep_the_room_beside_them_s
             .iter()
             .all(|exclusion| (exclusion.left, exclusion.right) == (125.0, 125.0))
     );
+    // The parts of a line touch at the band, so they show in where its words start: the
+    // fifth at 125, where the part right of the band starts, not at 126.
+    let mut clusters: Vec<(f64, &str)> = Vec::new();
+    for item in page.items.iter().skip(page.frame_items) {
+        let DisplayItem::Glyphs(run) = item else {
+            continue;
+        };
+        if (run.origin.y.0 - 36.0).abs() < 1e-9 {
+            for cluster in &run.clusters {
+                let x = run.origin.x.0 + cluster.glyphs.first().map_or(0.0, |glyph| glyph.x.0);
+                clusters.push((x, &cluster.text));
+            }
+        }
+    }
+    clusters.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let starts: Vec<f64> = clusters
+        .iter()
+        .enumerate()
+        .filter(|&(index, &(_, text))| {
+            text != " " && (index == 0 || clusters.get(index - 1).is_some_and(|c| c.1 == " "))
+        })
+        .map(|(_, &(x, _))| x)
+        .collect();
     assert_eq!(
-        lines(page).get(..4),
-        Some(&[(125.0, 36.0), (125.0, 56.0), (125.0, 76.0), (20.0, 96.0)][..])
+        starts,
+        [20.0, 46.5, 73.0, 99.5, 125.0, 151.5, 178.0, 204.5, 231.0]
     );
-    assert_eq!(words_per_line(page).get(..4), Some(&[5, 5, 5, 9][..]));
+    assert_eq!(words_per_line(page).get(..4), Some(&[9, 9, 9, 9][..]));
 }
 
 #[test]
@@ -893,6 +1334,355 @@ fn a_line_whose_object_takes_the_whole_body_goes_below_it_on_the_page_that_draws
         messages
             .iter()
             .any(|m| m == "a line is taller than the body of its page"),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn a_line_that_going_below_an_object_would_take_past_the_page_s_edge_runs_over_it() {
+    // #655: a picture 100 by 300 at the margin, 10 pt below the top of the paragraph that
+    // anchors it, wrapped top and bottom, reaches past the bottom of the page (200 pt). On
+    // the page that draws it, a bare page, its paragraph's first line would go below it, to
+    // a top of 330 pt, where no page shows it. The paragraph is laid out again without going
+    // around it: its lines run over it from the body's top, on the page, which is reported.
+    let document = document(|style, document| {
+        let wrapping = Wrapping {
+            wrap: Wrap::TopAndBottom,
+            side: WrapSide::BothSides,
+            distances: [0.0; 4],
+        };
+        let object = picture(
+            document,
+            (100.0, 300.0),
+            at(0.0),
+            from_paragraph(10.0),
+            wrapping,
+        );
+        vec![paragraph(style, vec![object], 20)]
+    });
+    let (laid, report) = lay(&document);
+    let pages = &laid.pages;
+    let drawn: Vec<usize> = pages
+        .iter()
+        .map(|page| {
+            page.items
+                .iter()
+                .filter(|item| matches!(item, DisplayItem::Image(_)))
+                .count()
+        })
+        .collect();
+    assert_eq!(drawn.first(), Some(&1));
+    // Every line on a page, its baseline within the page's height.
+    for (n, page) in pages.iter().enumerate() {
+        for (x, baseline) in lines(page) {
+            assert!(baseline <= 200.0, "page {n}: a line at ({x}, {baseline})");
+        }
+    }
+    assert_eq!(lines(&pages[0]).first(), Some(&(20.0, 36.0)));
+    let messages = messages(&report);
+    assert!(
+        messages.iter().any(|m| m
+            == "a line does not go around a floating object it holds where going below it \
+                would take the line past the bottom of its page: it runs over or under it"),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn a_paragraph_whose_object_would_take_its_line_past_the_page_goes_to_a_bare_page_first() {
+    // As above, after a paragraph of one line: on page 1, which holds that line, the
+    // second paragraph's first line, below the picture, does not fit, so the paragraph goes
+    // to page 2 with its picture, and only there, on a bare page, its lines run over it.
+    let document = document(|style, document| {
+        let wrapping = Wrapping {
+            wrap: Wrap::TopAndBottom,
+            side: WrapSide::BothSides,
+            distances: [0.0; 4],
+        };
+        let object = picture(
+            document,
+            (100.0, 300.0),
+            at(0.0),
+            from_paragraph(10.0),
+            wrapping,
+        );
+        vec![
+            paragraph(style, Vec::new(), 1),
+            paragraph(style, vec![object], 20),
+        ]
+    });
+    let (laid, _) = lay(&document);
+    let pages = &laid.pages;
+    let drawn: Vec<usize> = pages
+        .iter()
+        .map(|page| {
+            page.items
+                .iter()
+                .filter(|item| matches!(item, DisplayItem::Image(_)))
+                .count()
+        })
+        .collect();
+    assert_eq!(drawn.get(..2), Some(&[0, 1][..]));
+    assert_eq!(lines(&pages[0]), [(20.0, 36.0)]);
+    assert_eq!(lines(&pages[1]).first(), Some(&(20.0, 36.0)));
+}
+
+#[test]
+fn a_line_whose_text_ends_on_the_page_goes_below_the_object_whatever_its_spacing_below() {
+    // From the review of #665: triple spacing, a picture of 260 by 146 pt from the margin,
+    // wrapped top and bottom. The first line's text goes below the picture and ends on the
+    // page, though the room below it in its spacing passes the page's edge: the line goes
+    // below the picture, its baseline at 175, and nothing is said of going over it.
+    let document = document(|style, document| {
+        let wrapping = Wrapping {
+            wrap: Wrap::TopAndBottom,
+            side: WrapSide::BothSides,
+            distances: [0.0; 4],
+        };
+        let object = picture(
+            document,
+            (260.0, 146.0),
+            at(0.0),
+            (VerticalReference::Margin, 0.0),
+            wrapping,
+        );
+        vec![
+            Paragraph::new(style)
+                .with_props(
+                    ParagraphProps::default().with_spacing(
+                        Spacing::default()
+                            .with_line(LineSpacing::Multiple(3.0))
+                            .with_before(Pt(0.0))
+                            .with_after(Pt(0.0)),
+                    ),
+                )
+                .with_inlines([object, words(30, style)])
+                .into(),
+        ]
+    });
+    let (laid, report) = lay(&document);
+    let first = lines(&laid.pages[0]);
+    assert!(
+        first
+            .first()
+            .is_some_and(|&(_, baseline)| (baseline - 175.0).abs() < 0.01),
+        "{first:?}"
+    );
+    let messages = messages(&report);
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.contains("going below it would take the line past the bottom")),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn a_line_whose_text_would_end_just_past_the_page_s_edge_runs_over_the_object() {
+    // A picture of 260 by 165 pt from the margin, wrapped top and bottom: below it, the first
+    // line of exact 20 pt would end at 205, 5 pt past the page's edge at 200. It runs over the
+    // picture instead, on the page.
+    let document = document(|style, document| {
+        let wrapping = Wrapping {
+            wrap: Wrap::TopAndBottom,
+            side: WrapSide::BothSides,
+            distances: [0.0; 4],
+        };
+        let object = picture(
+            document,
+            (260.0, 165.0),
+            at(0.0),
+            (VerticalReference::Margin, 0.0),
+            wrapping,
+        );
+        vec![paragraph(style, vec![object], 20)]
+    });
+    let (laid, report) = lay(&document);
+    let first = lines(&laid.pages[0]);
+    assert_eq!(first.first(), Some(&(20.0, 36.0)), "{first:?}");
+    let messages = messages(&report);
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("going below it would take the line past the bottom")),
+        "{messages:?}"
+    );
+}
+
+/// A picture of 260 by `height` pt from the margin, wrapped top and bottom, at the start of a
+/// paragraph of 30 words in lines of exact `line` pt: the baselines of page 1's lines, and
+/// whether the report says that a line runs over an object it would go below past the page.
+fn below_a_picture(height: f64, line: f64) -> (Vec<f64>, bool) {
+    let document = document(|style, document| {
+        let wrapping = Wrapping {
+            wrap: Wrap::TopAndBottom,
+            side: WrapSide::BothSides,
+            distances: [0.0; 4],
+        };
+        let object = picture(
+            document,
+            (260.0, height),
+            at(0.0),
+            (VerticalReference::Margin, 0.0),
+            wrapping,
+        );
+        vec![
+            Paragraph::new(style)
+                .with_props(
+                    ParagraphProps::default().with_spacing(
+                        Spacing::default()
+                            .with_line(LineSpacing::Exact(Pt(line)))
+                            .with_before(Pt(0.0))
+                            .with_after(Pt(0.0)),
+                    ),
+                )
+                .with_inlines([object, words(30, style)])
+                .into(),
+        ]
+    });
+    let (laid, report) = lay(&document);
+    let baselines = lines(&laid.pages[0]).iter().map(|&(_, y)| y).collect();
+    let over = messages(&report)
+        .iter()
+        .any(|m| m.contains("going below it would take the line past the bottom"));
+    (baselines, over)
+}
+
+#[test]
+fn a_line_of_exact_spacing_whose_glyphs_end_on_the_page_goes_below_the_object() {
+    // From the re-check of #665: lines of exact 40 pt below a picture of 141 pt. The first
+    // line's box passes the page's edge, but its glyphs end at 195.5, on the page: it goes
+    // below the picture, at baseline 193, as on main.
+    let (baselines, over) = below_a_picture(141.0, 40.0);
+    assert_eq!(baselines.first(), Some(&193.0), "{baselines:?}");
+    assert!(!over);
+    // Lines of exact 20 pt, whose glyphs end 18.5 pt below their top: below a picture of
+    // 161 pt they end at 199.5, on the page, and the line goes below it, at baseline 197;
+    // below one of 163 pt they would end at 201.5, past the edge, and the lines run over
+    // the picture from the body's top instead.
+    let (baselines, over) = below_a_picture(161.0, 20.0);
+    assert_eq!(baselines.first(), Some(&197.0), "{baselines:?}");
+    assert!(!over);
+    let (baselines, over) = below_a_picture(163.0, 20.0);
+    assert_eq!(baselines.first(), Some(&36.0), "{baselines:?}");
+    assert!(over);
+}
+
+#[test]
+fn a_line_that_fits_keeps_its_place_below_the_object_whatever_its_glyphs() {
+    // From the second re-check of #665: lines of exact 20 pt whose text is lowered 30 pt,
+    // below a picture of 136 pt from the margin. The first line's box ends on the body,
+    // so the line fits, and it goes below the picture as on main, though its lowered
+    // glyphs end at 204.5, past the page's edge: only a line that does not fit runs over
+    // the object, and nothing is said of it here.
+    let document = document(|_, document| {
+        let lowered = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0))
+                .with_position(Pt(-30.0)),
+        );
+        let wrapping = Wrapping {
+            wrap: Wrap::TopAndBottom,
+            side: WrapSide::BothSides,
+            distances: [0.0; 4],
+        };
+        let object = picture(
+            document,
+            (260.0, 136.0),
+            at(0.0),
+            (VerticalReference::Margin, 0.0),
+            wrapping,
+        );
+        vec![
+            Paragraph::new(lowered)
+                .with_props(exact())
+                .with_inlines([object, words(30, lowered)])
+                .into(),
+        ]
+    });
+    let (laid, report) = lay(&document);
+    let first = lines(&laid.pages[0]);
+    assert!(
+        first.first().is_some_and(|&(_, baseline)| baseline > 156.0),
+        "{first:?}"
+    );
+    let messages = messages(&report);
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.contains("going below it would take the line past the bottom")),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn objects_a_page_runs_over_do_not_end_it_before_a_later_object() {
+    // As in `a_line_that_going_below_an_object_would_take_past_the_page_s_edge_runs_over_it`,
+    // with a second picture, 40 by 20 and wrapped square, in the paragraph's third line:
+    // page 1 runs over both and takes every line that fits, eight.
+    let document = document(|style, document| {
+        let tall = Wrapping {
+            wrap: Wrap::TopAndBottom,
+            side: WrapSide::BothSides,
+            distances: [0.0; 4],
+        };
+        let object = picture(
+            document,
+            (100.0, 300.0),
+            at(0.0),
+            from_paragraph(10.0),
+            tall,
+        );
+        let small = picture(
+            document,
+            (40.0, 20.0),
+            at(200.0),
+            from_paragraph(60.0),
+            Wrapping::square([0.0; 4]),
+        );
+        vec![
+            Paragraph::new(style)
+                .with_props(exact())
+                .with_inlines([object, words(20, style), small, words(100, style)])
+                .into(),
+        ]
+    });
+    let (laid, _) = lay(&document);
+    let first = lines(&laid.pages[0]);
+    assert_eq!(first.len(), 8, "{first:?}");
+    assert!(
+        first.iter().all(|&(_, baseline)| baseline <= 200.0),
+        "{first:?}"
+    );
+}
+
+#[test]
+fn a_line_taller_than_the_page_without_an_object_is_reported_as_taller_than_the_body() {
+    // A line of exact 300 pt on a page 200 pt high, with no object to go around: it is
+    // taller than the body, and nothing is said of an object.
+    let document = document(|style, _| {
+        vec![
+            Paragraph::new(style)
+                .with_props(
+                    ParagraphProps::default()
+                        .with_spacing(Spacing::default().with_line(LineSpacing::Exact(Pt(300.0)))),
+                )
+                .with_inlines([words(3, style)])
+                .into(),
+        ]
+    });
+    let messages = messages(&lay(&document).1);
+    assert!(
+        messages
+            .iter()
+            .any(|m| m == "a line is taller than the body of its page"),
+        "{messages:?}"
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.starts_with("a line does not go around a floating object")),
         "{messages:?}"
     );
 }

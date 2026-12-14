@@ -145,7 +145,11 @@ impl<'a> Prepared<'a> {
         let base_font = if font.whole {
             font.name.clone()
         } else {
-            format!("{}+{}", subset_tag(&font.name, subset.data()), font.name)
+            format!(
+                "{}+{}",
+                subset_tag(&font.name, subset.data(), font.typographic_ascent),
+                font.name
+            )
         };
         Ok(Self {
             font,
@@ -246,14 +250,44 @@ impl<'a> Prepared<'a> {
     }
 
     /// The font descriptor's entries from the font's metrics (ISO 32000-1, 9.8).
+    ///
+    /// The ascent, descent and cap height are those Word writes, as the word boxes of
+    /// its references show, which text extractors make from the ascent and descent:
+    /// - the ascent is the typographic one (`sTypoAscender`) when the font sets
+    ///   `USE_TYPO_METRICS` or stands in for a font that does
+    ///   ([`Embedded::typographic_ascent`]), else the `hhea` ascent, which is the Windows
+    ///   ascent Word gives in the fonts of the corpus;
+    /// - the descent is the typographic one, the font's own in Carlito too (the `-open`
+    ///   twins in `tests/corpus/reference/generated/`, whose word boxes are as tall as
+    ///   Carlito's Windows ascent and typographic descent);
+    /// - the cap height is the typographic ascent, as in Word's descriptors.
+    ///
+    /// A font without an `OS/2` table, or with typographic metrics left at zero, has
+    /// `hhea`'s ascent and descent, and its cap height is its `OS/2` cap height or its
+    /// ascent.
     fn metrics(&self) -> String {
         let face = &self.font.face;
         let bbox = face.bounding_box();
-        let hhea = face.metrics().hhea();
-        let ascent = self.scale(f64::from(hhea.ascender()));
-        let cap_height = face
-            .cap_height()
-            .map_or(ascent, |height| self.scale(f64::from(height)));
+        let metrics = face.metrics();
+        let hhea = metrics.hhea();
+        // A font that leaves its typographic metrics at zero has none to give.
+        let typo = metrics.typo().filter(|typo| typo.ascender() > 0);
+        let ascender = match typo {
+            Some(typo) if self.font.typographic_ascent || metrics.use_typo_metrics() => {
+                typo.ascender()
+            }
+            _ => hhea.ascender(),
+        };
+        let ascent = self.scale(f64::from(ascender));
+        let descent = self.scale(f64::from(
+            typo.map_or(hhea.descender(), |typo| typo.descender()),
+        ));
+        let cap_height = match typo {
+            Some(typo) => self.scale(f64::from(typo.ascender())),
+            None => face
+                .cap_height()
+                .map_or(ascent, |height| self.scale(f64::from(height))),
+        };
         // Flags (Table 123): the glyphs are addressed by CID, not by a standard Latin
         // encoding, so the font is symbolic.
         let mut flags = 4;
@@ -276,7 +310,7 @@ impl<'a> Prepared<'a> {
             number(self.scale(f64::from(bbox.y_max()))),
             number(face.italic_angle().unwrap_or(0.0)),
             number(ascent),
-            number(self.scale(f64::from(hhea.descender()))),
+            number(descent),
             number(cap_height),
             number(stem_v)
         )
@@ -499,12 +533,19 @@ pub(crate) fn fit_font_name(name: &str, whole: bool, cff: bool) -> String {
 }
 
 /// Six capital letters that tell this subset from others (ISO 32000-1, 9.6.4): a hash of
-/// the font's name and the subset's data, so different fonts or glyphs give different
+/// the font's name, of its role when it stands in for a font Word writes with its
+/// typographic ascent (`typographic_ascent`, so that a face embedded in both roles has
+/// two names), and of the subset's data, so different fonts or glyphs give different
 /// tags, and equal documents give equal files.
-fn subset_tag(name: &str, data: &[u8]) -> String {
+fn subset_tag(name: &str, data: &[u8], typographic_ascent: bool) -> String {
+    let role: &[u8] = if typographic_ascent {
+        b"/typographic-ascent"
+    } else {
+        b""
+    };
     // 64-bit FNV-1a.
     let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
-    for &byte in name.as_bytes().iter().chain(data) {
+    for &byte in name.as_bytes().iter().chain(role).chain(data) {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
     }
@@ -600,11 +641,16 @@ mod tests {
 
     #[test]
     fn subset_tags_are_six_capitals_and_depend_on_the_font_and_its_data() {
-        let tag = subset_tag("Font", b"glyphs");
+        let tag = subset_tag("Font", b"glyphs", false);
+        // The tag a font in no role of its own has always had: no PDF renames its subsets.
+        assert_eq!(tag, "HZOLDQ");
         assert_eq!(tag.len(), 6);
         assert!(tag.bytes().all(|b| b.is_ascii_uppercase()), "{tag}");
-        assert_eq!(tag, subset_tag("Font", b"glyphs"));
-        assert_ne!(tag, subset_tag("Font", b"glyphz"));
-        assert_ne!(tag, subset_tag("Other", b"glyphs"));
+        assert_eq!(tag, subset_tag("Font", b"glyphs", false));
+        assert_ne!(tag, subset_tag("Font", b"glyphz", false));
+        assert_ne!(tag, subset_tag("Other", b"glyphs", false));
+        // The same face as the substitute of a font Word writes with its typographic
+        // ascent is another font, with another name.
+        assert_ne!(tag, subset_tag("Font", b"glyphs", true));
     }
 }
