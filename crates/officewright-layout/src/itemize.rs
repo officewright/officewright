@@ -534,9 +534,17 @@ impl Builder<'_, '_, '_> {
             .language()
             .latin()
             .is_some_and(|tag| crate::slot::language_is(tag, &["tr", "az"]));
+        // Greek capitals lose their tonos in text whose language is Greek, and keep it in
+        // any other ([`uppercase`]).
+        let greek = style
+            .language()
+            .latin()
+            .is_some_and(|tag| crate::slot::language_is(tag, &["el"]));
         // Whether the letter before, past its other combining marks, was a small Greek
-        // letter drawn as a capital: a combining tonos after it is left out, as one
-        // composed with it is, and a combining dialytika with a tonos keeps the dialytika.
+        // letter drawn as a capital in Greek: a combining tonos after it is left out, as
+        // one composed with it is, and a combining dialytika with a tonos keeps the
+        // dialytika. Hypothesis until a Word render: no case of `E-greek-caps` has a
+        // combining tonos in Greek; in English Word keeps it (cases 03 and 04).
         let mut raised_greek = false;
         let small_caps_only = style.small_caps() && !style.caps();
         for ch in text.chars() {
@@ -563,10 +571,10 @@ impl Builder<'_, '_, '_> {
             let lowercase = ch.is_lowercase();
             let upper = style.caps() || (style.small_caps() && lowercase);
             if !('\u{300}'..='\u{36F}').contains(&ch) {
-                raised_greek = upper && lowercase && is_greek(ch);
+                raised_greek = greek && upper && lowercase && is_greek(ch);
             }
             let drawn: Vec<char> = if upper {
-                uppercase(ch, turkic)
+                uppercase(ch, turkic, greek)
             } else {
                 vec![ch]
             };
@@ -1186,23 +1194,41 @@ fn inline_style(inline: &Inline) -> Option<RunStyleId> {
     }
 }
 
-/// The uppercase of `ch`, the Turkic way for i in Turkish and Azerbaijani, and Greek
-/// without its tonos ([`greek_capital_without_tonos`]).
-fn uppercase(ch: char, turkic: bool) -> Vec<char> {
+/// The uppercase of `ch`, the Turkic way for i in Turkish and Azerbaijani, and Greek as
+/// Word draws it ([`greek_capital`]) where it is `greek`.
+fn uppercase(ch: char, turkic: bool, greek: bool) -> Vec<char> {
     if turkic && ch == 'i' {
         return vec!['\u{0130}'];
     }
-    if let Some(capital) = greek_capital_without_tonos(ch) {
+    if let Some(capital) = greek_capital(ch, greek) {
         return vec![capital];
     }
     ch.to_uppercase().collect()
 }
 
-/// The capital of a Greek small letter with a tonos, without it, as Word draws Greek in
-/// small capitals (`business/form-ec-state-aid-notification-el`, whose "Νομικό καθεστώς"
-/// Word draws as "ΝΟΜΙΚΟ ΚΑΘΕΣΤΩΣ"), keeping a dialytika; in capitals too, and by the
-/// characters whatever the run's language, hypotheses until a rule document (#555).
-fn greek_capital_without_tonos(ch: char) -> Option<char> {
+/// The capital Word draws for a Greek small letter with a tonos where Unicode's differs,
+/// in capitals and small capitals alike (`E-greek-caps`, #732):
+/// - ΐ and ΰ become Ϊ and Ϋ, without the tonos, in every language (cases 01, 02, 06, 07,
+///   09 and 10), where Unicode adds a combining tonos;
+/// - in text whose language is Greek, the other letters lose their tonos and keep a
+///   dialytika: Μάιος becomes ΜΑΙΟΣ (cases 06 and 07, `w:lang el-GR`), as
+///   `business/form-ec-state-aid-notification-el` shows "Νομικό καθεστώς" in small
+///   capitals as "ΝΟΜΙΚΟ ΚΑΘΕΣΤΩΣ";
+/// - in any other language they keep it, as Unicode's capitals do: ΜΆΙΟΣ (cases 01 to 04
+///   with the document's en-US, 09 and 10 with `w:lang en-US`). That text without a
+///   language keeps it too is a hypothesis.
+///
+/// That the letters with an oxia, which Unicode takes for the tonos, are drawn as those
+/// with the tonos is a hypothesis.
+fn greek_capital(ch: char, greek: bool) -> Option<char> {
+    match ch {
+        '\u{390}' | '\u{1FD3}' => return Some('\u{3AA}'),
+        '\u{3B0}' | '\u{1FE3}' => return Some('\u{3AB}'),
+        _ => {}
+    }
+    if !greek {
+        return None;
+    }
     Some(match ch {
         '\u{3AC}' => '\u{391}',
         '\u{3AD}' => '\u{395}',
@@ -1211,8 +1237,6 @@ fn greek_capital_without_tonos(ch: char) -> Option<char> {
         '\u{3CC}' => '\u{39F}',
         '\u{3CD}' => '\u{3A5}',
         '\u{3CE}' => '\u{3A9}',
-        '\u{390}' => '\u{3AA}',
-        '\u{3B0}' => '\u{3AB}',
         // The same letters with an oxia, which Unicode takes for the tonos.
         '\u{1F71}' => '\u{391}',
         '\u{1F73}' => '\u{395}',
@@ -1221,8 +1245,6 @@ fn greek_capital_without_tonos(ch: char) -> Option<char> {
         '\u{1F79}' => '\u{39F}',
         '\u{1F7B}' => '\u{3A5}',
         '\u{1F7D}' => '\u{3A9}',
-        '\u{1FD3}' => '\u{3AA}',
-        '\u{1FE3}' => '\u{3AB}',
         _ => return None,
     })
 }
@@ -1534,13 +1556,19 @@ mod tests {
         assert_eq!(itemized.source, "AB");
     }
 
+    /// `style` in the language `tag`.
+    fn tagged(style: RunStyle, tag: &str) -> RunStyle {
+        style.with_language(Language::default().with_latin(Some(tag.into())))
+    }
+
     #[test]
-    fn greek_in_capitals_and_small_capitals_drops_its_tonos() {
+    fn greek_in_capitals_and_small_capitals_drops_its_tonos_in_greek() {
         // Issue #517: Word draws "Νομικό καθεστώς" in small capitals as "ΝΟΜΙΚΟ ΚΑΘΕΣΤΩΣ"
-        // (business/form-ec-state-aid-notification-el), its text too.
+        // (business/form-ec-state-aid-notification-el, in el-GR), its text too; and
+        // Μάιος as ΜΑΙΟΣ with w:lang el-GR (E-greek-caps, cases 06 and 07; #732).
         let mut setup = Setup::new(vec![minimal()]);
-        let caps = setup.style(plain(TEST).with_caps(true));
-        let small = setup.style(plain(TEST).with_small_caps(true));
+        let caps = setup.style(tagged(plain(TEST).with_caps(true), "el-GR"));
+        let small = setup.style(tagged(plain(TEST).with_small_caps(true), "el-GR"));
         let drawn = |setup: &mut Setup, text: &str, style| {
             let (itemized, _, _) = setup.run(&[Inline::text(text, style)]);
             (itemized.text, itemized.source)
@@ -1602,7 +1630,10 @@ mod tests {
             drawn(&mut setup, "\u{386}\u{391}\u{301}", caps),
             both("\u{386}\u{391}\u{301}")
         );
-        let caps_and_small = setup.style(plain(TEST).with_caps(true).with_small_caps(true));
+        let caps_and_small = setup.style(tagged(
+            plain(TEST).with_caps(true).with_small_caps(true),
+            "el",
+        ));
         assert_eq!(
             drawn(&mut setup, "\u{3CC}\u{3BF}\u{301}", caps_and_small),
             (
@@ -1610,6 +1641,57 @@ mod tests {
                 "\u{3CC}\u{3BF}\u{301}".to_owned()
             )
         );
+    }
+
+    #[test]
+    fn greek_in_capitals_and_small_capitals_keeps_its_tonos_in_other_languages() {
+        // #732: with en-US, Word draws άέήίόύώ ΐΰ ϊϋ Μάιος in capitals and small capitals as
+        // ΆΈΉΊΌΎΏ ΪΫ ΪΫ ΜΆΙΟΣ, the tonos kept but on ΐ and ΰ (E-greek-caps, cases 01, 02, 09
+        // and 10), and keeps a combining tonos (cases 03 and 04). Text without a language
+        // is drawn so too.
+        let mut setup = Setup::new(vec![minimal()]);
+        let drawn = |setup: &mut Setup, text: &str, style| {
+            let (itemized, _, _) = setup.run(&[Inline::text(text, style)]);
+            (itemized.text, itemized.source)
+        };
+        let typed = "\u{3AC}\u{3AD}\u{3AE}\u{3AF}\u{3CC}\u{3CD}\u{3CE}\u{390}\u{3B0}\u{3CA}\u{3CB}";
+        let capitals =
+            "\u{386}\u{388}\u{389}\u{38A}\u{38C}\u{38E}\u{38F}\u{3AA}\u{3AB}\u{3AA}\u{3AB}";
+        for language in [Some("en-US"), Some("fr"), None] {
+            let style = |style: RunStyle| match language {
+                Some(tag) => tagged(style, tag),
+                None => style,
+            };
+            let caps = setup.style(style(plain(TEST).with_caps(true)));
+            let small = setup.style(style(plain(TEST).with_small_caps(true)));
+            // In capitals the source is what is typed; in small capitals what is drawn.
+            assert_eq!(
+                drawn(&mut setup, typed, caps),
+                (capitals.to_owned(), typed.to_owned()),
+                "{language:?}"
+            );
+            assert_eq!(
+                drawn(&mut setup, typed, small),
+                (capitals.to_owned(), capitals.to_owned()),
+                "{language:?}"
+            );
+            assert_eq!(
+                drawn(&mut setup, "\u{3B1}\u{301}\u{3B9}", caps),
+                (
+                    "\u{391}\u{301}\u{399}".to_owned(),
+                    "\u{3B1}\u{301}\u{3B9}".to_owned()
+                ),
+                "{language:?}"
+            );
+            assert_eq!(
+                drawn(&mut setup, "\u{3B1}\u{301}\u{3B9}", small),
+                (
+                    "\u{391}\u{301}\u{399}".to_owned(),
+                    "\u{391}\u{301}\u{399}".to_owned()
+                ),
+                "{language:?}"
+            );
+        }
     }
 
     #[test]
