@@ -1733,7 +1733,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         .filter(|line| {
                             // The bottom of its glyphs: the room below the text of a line of
                             // multiple spacing, or the box of a line of exact spacing, may pass
-                            // the edge while all its text is on the page.
+                            // the edge while all its text is on the page. A line's descent is
+                            // never below its baseline, so a line whose every run is raised
+                            // is measured down to its baseline, lower than its glyphs (#676).
                             let text_bottom = top + line.above.0 + line.baseline.0 + line.descent.0;
                             line.above.0 > EPSILON
                                 && text_bottom > section.size().height().0 + EPSILON

@@ -1128,6 +1128,54 @@ fn a_line_of_exact_spacing_whose_glyphs_end_on_the_page_goes_below_the_object() 
 }
 
 #[test]
+fn a_line_that_fits_keeps_its_place_below_the_object_whatever_its_glyphs() {
+    // From the second re-check of #665: lines of exact 20 pt whose text is lowered 30 pt,
+    // below a picture of 136 pt from the margin. The first line's box ends on the body,
+    // so the line fits, and it goes below the picture as on main, though its lowered
+    // glyphs end at 204.5, past the page's edge: only a line that does not fit runs over
+    // the object, and nothing is said of it here.
+    let document = document(|_, document| {
+        let lowered = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0))
+                .with_position(Pt(-30.0)),
+        );
+        let wrapping = Wrapping {
+            wrap: Wrap::TopAndBottom,
+            side: WrapSide::BothSides,
+            distances: [0.0; 4],
+        };
+        let object = picture(
+            document,
+            (260.0, 136.0),
+            at(0.0),
+            (VerticalReference::Margin, 0.0),
+            wrapping,
+        );
+        vec![
+            Paragraph::new(lowered)
+                .with_props(exact())
+                .with_inlines([object, words(30, lowered)])
+                .into(),
+        ]
+    });
+    let (laid, report) = lay(&document);
+    let first = lines(&laid.pages[0]);
+    assert!(
+        first.first().is_some_and(|&(_, baseline)| baseline > 156.0),
+        "{first:?}"
+    );
+    let messages = messages(&report);
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.contains("going below it would take the line past the bottom")),
+        "{messages:?}"
+    );
+}
+
+#[test]
 fn objects_a_page_runs_over_do_not_end_it_before_a_later_object() {
     // As in `a_line_that_going_below_an_object_would_take_past_the_page_s_edge_runs_over_it`,
     // with a second picture, 40 by 20 and wrapped square, in the paragraph's third line:
