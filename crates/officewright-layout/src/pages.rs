@@ -7253,6 +7253,34 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_that_starts_a_continuous_section_at_a_split_paragraph_stays() {
+        // From the re-check of #745: as
+        // `a_chain_that_starts_at_a_paragraph_split_without_last_lines_stays`, B starting a
+        // continuous section after the six one-line paragraphs: the chain stays where it
+        // starts all the same, 3 pages.
+        let document = document(|style| {
+            let props = || spacing(0.0, 0.0).with_widow_control(false);
+            let first: Vec<Block> = (0..6).map(|_| lines(style, 1, props())).collect();
+            let second = vec![
+                lines(style, 3, props().with_keep_next(true)),
+                lines(style, 1, props().with_keep_next(true)),
+                lines(style, 8, props().with_keep_lines(true)),
+            ];
+            vec![
+                Section::new(setup()).with_blocks(first),
+                Section::new(setup())
+                    .with_start(SectionStart::Continuous)
+                    .with_blocks(second),
+            ]
+        });
+        let laid = page_lines(&document);
+        assert_eq!(laid.len(), 3, "{laid:?}");
+        assert_eq!(laid[0].last(), Some(&(6, 0..2)), "{laid:?}");
+        assert_eq!(laid[1], [(6, 2..3), (7, 0..1)], "{laid:?}");
+        assert_eq!(laid[2], [(8, 0..8)], "{laid:?}");
+    }
+
+    #[test]
     fn a_chain_that_starts_at_a_split_paragraph_with_a_page_field_moves_whole() {
         // As `a_chain_that_starts_at_a_paragraph_split_without_last_lines_stays`, B holding a
         // `PAGE` field in its last line: laid out for the page it starts on, it moves whole,
