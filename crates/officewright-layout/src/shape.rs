@@ -206,7 +206,8 @@ const RUN_WORK_FLOOR: u64 = 1 << 16;
 
 /// The work a layout may take beyond [`WORK_PER_CHARACTER`] for each character HarfRust
 /// has shaped: past it, every later run is shaped nominally, and that is reported, so
-/// that many faces, or many runs each under their own floor, cannot add up to more.
+/// that many faces, or many runs each under their own floor, cannot add up to more work
+/// than the count sees.
 const DOCUMENT_WORK_FLOOR: u64 = 1 << 22;
 
 /// The work `characters` characters may take, with `floor` on top.
