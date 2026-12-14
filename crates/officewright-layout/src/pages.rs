@@ -775,11 +775,17 @@ const MAX_FRAME_LAID: usize = 1 << 20;
 const MAX_WRAP_LAID: usize = 1 << 20;
 
 /// The room under which the header and footer of a page leave its body no room, and are
-/// cut to [`FRAME_CUT_SHARE`] of the page's height. Word cut them with 7.9 pt of room left
-/// (`E-header-cut.docx`, A5) and with none (`E-header-no-room.docx`,
-/// `E-header-taller-than-page.docx`), but not with 204 pt or more: a hypothesis of one
-/// line of the 12 pt its body text has there, until the rule documents of #548.
-const LEAST_BODY_ROOM: f64 = 12.0;
+/// cut to [`FRAME_CUT_SHARE`] of the page's height. Word cut them with 14.5 pt of room left
+/// (case 01 of `E-header-cut-distance.docx`, A4, a header and a footer of 33 lines), with
+/// 7.9 pt (case 17 of `E-header-cut-threshold.docx` and case 5 of `E-header-cut.docx`,
+/// A5) and with none (`E-header-no-room.docx`, `E-header-taller-than-page.docx`), but not
+/// with 19.9 pt (case 16 of `E-header-cut-threshold.docx`, A5, a header alone), under body
+/// lines of 12 pt and of 24 pt alike (`E-header-cut-threshold-24.docx`), so not with one
+/// line of the body. Where between 14.5 and 19.9 pt it lies, and whether it is a fixed
+/// amount, a share of the page's height or depends on the footer, is a hypothesis until
+/// Word's render of `E-header-cut-room.docx`: 18 pt, the line pitch of the document grid
+/// Word writes by default (`w:linePitch` 360, #723).
+const LEAST_BODY_ROOM: f64 = 18.0;
 
 /// How much of the page's height a header and a footer that leave the body no room are
 /// each drawn down to, in whole lines: 28 lines of 12 pt on A4 and 19 on A5 in Word's
@@ -2734,11 +2740,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         .to_owned(),
                 );
             }
-            // Where they leave the body less room than a line, Word draws each only down to
-            // a share of the page's height, in whole lines, a cut footer ending at its
-            // distance from the bottom; the body stays where the uncut header puts it
+            // Where they leave the body less than `LEAST_BODY_ROOM`, Word draws each only
+            // down to a share of the page's height, in whole lines, a cut footer ending at
+            // its distance from the bottom; the body stays where the uncut header puts it
             // (`E-header-no-room.docx`, `E-header-taller-than-page.docx`, case 5 of
-            // `E-header-cut.docx`).
+            // `E-header-cut.docx`, case 01 of `E-header-cut-distance.docx`).
             let (header_cut, footer_cut) = if body.bottom.0 - body.top.0 < LEAST_BODY_ROOM {
                 (header.cut, footer.cut)
             } else {
@@ -8742,7 +8748,7 @@ mod tests {
     }
 
     #[test]
-    fn a_header_is_cut_only_where_it_leaves_the_body_less_room_than_a_line() {
+    fn a_header_is_cut_only_where_it_leaves_the_body_little_room() {
         // From 10 pt, 7 lines of 20 pt end at 150 and leave the body 30 pt down to 180:
         // drawn whole. 8 end at 170 and leave 10 pt: cut to 4 lines, as Word cut a header
         // that left 7.9 pt (case 5 of `E-header-cut.docx`) but not one that left 204 pt.
@@ -8773,6 +8779,30 @@ mod tests {
     fn exact(height: f64) -> ParagraphProps {
         ParagraphProps::default()
             .with_spacing(Spacing::default().with_line(LineSpacing::Exact(Pt(height))))
+    }
+
+    #[test]
+    fn a_header_that_leaves_the_body_15_pt_is_cut_and_one_that_leaves_20_is_not() {
+        // Issue #723: from 10 pt, 10 lines of exact 15.5 pt end at 165 and leave the body
+        // 15 pt down to 180: cut to the 5 lines within 80 pt, as Word cut a header and a
+        // footer that left 14.5 pt (case 01 of `E-header-cut-distance.docx`). Lines of
+        // exact 15.01 pt end at 160.1 and leave 19.9 pt: drawn whole, as Word drew a header
+        // that left 19.9 pt (case 16 of `E-header-cut-threshold.docx`).
+        let drawn = |height: f64| {
+            runs_drawn(|style| {
+                vec![
+                    Section::new(close_frames())
+                        .with_headers(HeaderFooterSet::default().with_primary(vec![lines(
+                            style,
+                            10,
+                            exact(height),
+                        )]))
+                        .with_blocks(vec![lines(style, 1, spacing(0.0, 0.0))]),
+                ]
+            }) - 1
+        };
+        assert_eq!(drawn(15.5), 5);
+        assert_eq!(drawn(15.01), 10);
     }
 
     /// The number of glyph runs of the first page of `sections`.

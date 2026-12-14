@@ -1644,9 +1644,9 @@
     "tests/corpus/word-rules/E-header-cut-distance.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9851,
-      "ssim_min": 0.9738,
-      "text_score": 0.9522
+      "ssim_mean": 0.9908,
+      "ssim_min": 0.9907,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-header-cut-first-line.docx": {
       "line_agreement": 1.0,
