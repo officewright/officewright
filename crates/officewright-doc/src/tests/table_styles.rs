@@ -1791,7 +1791,8 @@ fn lets_a_style_based_on_the_default_style_give_way_as_the_default_style_does() 
         )
     };
     let table_wins = (14.0, 14.0, Justification::Center);
-    // Normal itself, and the style that inherits Normal's values, one level up or two.
+    // Normal itself, and the style that inherits Normal's values, one level up or two. The
+    // centring is our choice: here Normal's left is its own, as in no reference.
     assert_eq!(case("", "Normal"), table_wins);
     assert_eq!(case("", "Inherit"), table_wins);
     assert_eq!(case("", "Deep"), table_wins);
@@ -1814,6 +1815,44 @@ fn lets_a_style_based_on_the_default_style_give_way_as_the_default_style_does() 
     let on = r#"<w:compatSetting w:name="overrideTableStyleFontSizeAndJustification" w:uri="http://schemas.microsoft.com/office/word" w:val="1"/>"#;
     assert_eq!(case(on, "Inherit"), (12.0, 12.0, Justification::Left));
     assert_eq!(case(on, "Own"), (12.0, 12.0, Justification::Left));
+}
+
+#[test]
+fn reads_back_what_a_cell_s_paragraphs_take_from_the_default_style() {
+    // From the review of #755: paragraphs of one cell, resolved with one set of formats,
+    // read back what earlier ones worked out. A style not based on Normal keeps its values,
+    // and so does one based on it; one that inherits Normal's gives way, the second time
+    // as the first.
+    let styles = r#"<w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:jc w:val="right"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:jc w:val="left"/></w:pPr><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:style><w:style w:type="table" w:styleId="Big"><w:name w:val="Big"/><w:pPr><w:jc w:val="center"/></w:pPr><w:rPr><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Apart"><w:name w:val="Apart"/><w:pPr><w:jc w:val="left"/></w:pPr><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Kid"><w:name w:val="Kid"/><w:basedOn w:val="Apart"/></w:style><w:style w:type="paragraph" w:styleId="Inherit"><w:name w:val="Inherit"/><w:basedOn w:val="Normal"/></w:style>"#;
+    let settings = r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="14"/></w:compat>"#;
+    let paragraph = |id: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="{id}"/></w:pPr></w:p>"#);
+    let body = format!(
+        r#"<w:tbl><w:tblPr><w:tblStyle w:val="Big"/></w:tblPr><w:tblGrid/><w:tr><w:tc>{}{}{}{}</w:tc></w:tr></w:tbl><w:p/>"#,
+        paragraph("Apart"),
+        paragraph("Kid"),
+        paragraph("Inherit"),
+        paragraph("Inherit"),
+    );
+    let document = open_text(styles, settings, "", &body);
+    let mut formats = document.formats();
+    let got: Vec<(f64, Justification)> = cell_paragraphs(&document)
+        .into_iter()
+        .map(|paragraph| {
+            (
+                formats.paragraph_mark(paragraph).size().0,
+                formats.paragraph(paragraph).justification(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (12.0, Justification::Left),
+            (12.0, Justification::Left),
+            (14.0, Justification::Center),
+            (14.0, Justification::Center),
+        ]
+    );
 }
 
 #[test]
