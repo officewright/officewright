@@ -570,9 +570,13 @@ fn place(
 /// hyphen-minus, at its advance, as Word does (E-justify-nbsp-14 and -15, cases 02, 05 and
 /// 08; #719), where HarfRust would take the face's U+2010 or its missing-glyph shape; the
 /// text stays U+2011, which no line ends after. Only the first glyph of the hyphen's
-/// cluster is drawn so, a mark after it keeping its own.
+/// cluster is drawn so, a mark after it keeping its own; the offsets HarfRust gave stay.
+/// A symbol font is left as it is, as the itemizer leaves no U+2011 in one.
 fn hyphen_minus_for_non_breaking_hyphens(face: &FontFace, text: &str, glyphs: &mut [ShapedGlyph]) {
-    if !text.contains(NON_BREAKING_HYPHEN) || face.glyph_id(NON_BREAKING_HYPHEN).is_some() {
+    if !text.contains(NON_BREAKING_HYPHEN)
+        || face.glyph_id(NON_BREAKING_HYPHEN).is_some()
+        || face.is_symbol()
+    {
         return;
     }
     let Some(hyphen) = face.glyph_id('-') else {
@@ -589,8 +593,6 @@ fn hyphen_minus_for_non_breaking_hyphens(face: &FontFace, text: &str, glyphs: &m
         if first && at_hyphen {
             glyph.glyph = hyphen;
             glyph.x_advance = advance;
-            glyph.x_offset = 0;
-            glyph.y_offset = 0;
         }
     }
 }
@@ -859,6 +861,19 @@ mod tests {
             &ShapeRequest::default(),
         );
         assert_eq!(ids(&run)[0].0, 0);
+        // A mark after the hyphen keeps its own glyph (`Á`, glyph 4, mapped from U+0301).
+        let marked = ShapingFace::new(
+            FontFace::from_bytes(
+                crate::testing::with_combining_acute(crate::testing::with_hyphen(
+                    crate::testing::minimal(),
+                )),
+                0,
+            )
+            .expect("the test font"),
+        );
+        let run = Shaper::new().shape(&marked, "\u{2011}\u{301}", &ShapeRequest::default());
+        let glyphs: Vec<u16> = ids(&run).iter().map(|glyph| glyph.0).collect();
+        assert_eq!(glyphs, [2, 4]);
     }
 
     #[test]

@@ -841,8 +841,16 @@ impl Builder<'_, '_, '_> {
         }
         // Word draws a non-breaking hyphen of a font that has none with the font's
         // hyphen-minus, in the run's font (E-justify-nbsp-14 and -15, cases 02, 05 and 08;
-        // #719); the shaper draws that glyph for it.
-        if ch == NON_BREAKING_HYPHEN && self.fonts.has_glyph(face, '-') {
+        // #719); the shaper draws that glyph for it. A font that maps U+2011 to a glyph it
+        // cannot embed falls back as for any other character (#217), and so does a symbol
+        // font, whose code 2D need not be a hyphen.
+        let lacks = |loaded: &ShapingFace| {
+            loaded.face().glyph_id(NON_BREAKING_HYPHEN).is_none() && !loaded.face().is_symbol()
+        };
+        if ch == NON_BREAKING_HYPHEN
+            && self.fonts.face(face).is_some_and(|loaded| lacks(&loaded))
+            && self.fonts.has_glyph(face, '-')
+        {
             return choice;
         }
         if let Some(other) = self.fallback(ch, style, bold, italic, family) {
@@ -1612,6 +1620,22 @@ mod tests {
         let (_, report, families) = setup.run(&[Inline::text("\u{2011}", test)]);
         assert_eq!(families, ["Officewright Zzzz"]);
         assert_eq!(report.len(), 1, "{report:?}");
+        // A font that has U+2011, and a hyphen-minus, but cannot embed its U+2011 falls back
+        // to a font that can, as for any character (#217), not to its hyphen-minus.
+        let damaged = crate::testing::with_damaged_glyph(
+            crate::testing::with_hyphen(crate::testing::with_non_breaking_hyphen(minimal())),
+            4,
+        );
+        let mut setup = Setup::new(vec![
+            renamed(
+                crate::testing::with_non_breaking_hyphen(minimal()),
+                "Officewright Zzzz",
+            ),
+            renamed(damaged, "Officewright Dmgd"),
+        ]);
+        let style = setup.style(plain("Officewright Dmgd"));
+        let (_, _, families) = setup.run(&[Inline::text("\u{2011}", style)]);
+        assert_eq!(families, ["Officewright Zzzz"]);
     }
 
     #[test]
