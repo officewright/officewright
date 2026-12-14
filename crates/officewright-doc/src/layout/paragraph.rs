@@ -42,6 +42,7 @@ pub(super) fn paragraph<'a>(
         None => {}
     }
     let mark = t.formats.paragraph_mark(paragraph);
+    let mark_size = mark.size();
     let mark = t.run_style(&mark);
     let list = format.list().and_then(|list| {
         let instance = t.list_instance(list.instance())?;
@@ -58,7 +59,7 @@ pub(super) fn paragraph<'a>(
         let level = u8::try_from(list.level_number()).ok()?;
         Some(ir::ListItem::new(instance, level, label))
     });
-    let props = props(t, &format).with_style_key(t.style_key(paragraph));
+    let props = props(t, &format, mark_size).with_style_key(t.style_key(paragraph));
     let props = t.shared_props(props);
     let indent = props.indent();
     let width = Pt(t.text_width.0 - indent.start().0 - indent.end().0);
@@ -200,34 +201,32 @@ fn fingerprint(props: &ir::ParagraphProps) -> u64 {
     hasher.finish()
 }
 
-/// The paragraph's properties in the IR. Indents in character units are hundredths of
-/// Normal's font size, and spacing in line units hundredths of 12 pt without a document
-/// grid. Word's render of word-rules/E-paragraph-units.docx shows a character of 11 pt and
-/// a line of 12 pt for 11 pt text, and that of E-paragraph-units-normal.docx a character
-/// of Normal's 16 pt over defaults of 11 pt, whatever the size of the paragraph's mark and
-/// text, Latin or East Asian, 11 or 20 pt (cases 01 to 05, #696). A paragraph of another
-/// style than Normal takes Normal's size too: no render shows it yet. What a line is on a
-/// document grid no render shows either (#452): on a grid, spacing in line units keeps its
-/// value in points, and that is listed.
-fn props(t: &mut Translator<'_>, format: &ParagraphFormat) -> ir::ParagraphProps {
+/// The paragraph's properties in the IR. Indents in character units are hundredths of a
+/// character, and spacing in line units hundredths of 12 pt without a document grid: Word's
+/// render of word-rules/E-paragraph-units.docx shows a character of 11 pt and a line of
+/// 12 pt for 11 pt text. A start or end indent takes characters of Normal's font size: Word's
+/// render of E-paragraph-units-normal.docx shows Normal's 16 pt over defaults of 11 pt,
+/// whatever the size of the paragraph's mark and text, Latin or East Asian, 11 or 20 pt
+/// (cases 01 to 05, #696), and that of E-paragraph-units-sizes.docx Normal's 11 pt in a
+/// paragraph style of 14 pt (cases 01 and 04). A first-line or hanging indent takes
+/// characters of the paragraph mark's size, where Word takes the text's and starts the
+/// first line at the start indent; Word's renders on document grids show what a line and
+/// a character are there, where spacing in line units keeps its value in points, and that
+/// is listed (#761).
+fn props(t: &mut Translator<'_>, format: &ParagraphFormat, mark_size: Pt) -> ir::ParagraphProps {
     // As far as lengths in points go (`units::measure`); hundredths come from the file.
     let bound = f64::from(i32::MAX) / 20.0;
-    // Normal's size, worked out only for a paragraph that has an indent in characters.
-    let char_size = if [
-        format.start_indent_chars(),
-        format.end_indent_chars(),
-        format.first_line_indent_chars(),
-    ]
-    .iter()
-    .any(Option::is_some)
-    {
-        t.formats.default_mark().size()
-    } else {
-        Pt(0.0)
-    };
-    let in_chars = |chars: Option<i64>, points: Pt| {
+    // Normal's size, worked out only for a paragraph that has a start or end indent in
+    // characters.
+    let normal_size =
+        if format.start_indent_chars().is_some() || format.end_indent_chars().is_some() {
+            t.formats.default_mark().size()
+        } else {
+            Pt(0.0)
+        };
+    let in_chars = |chars: Option<i64>, points: Pt, size: Pt| {
         chars.map_or(points, |chars| {
-            Pt((chars as f64 / 100.0 * char_size.0).clamp(-bound, bound))
+            Pt((chars as f64 / 100.0 * size.0).clamp(-bound, bound))
         })
     };
     let line_unit = t.line_unit;
@@ -261,11 +260,20 @@ fn props(t: &mut Translator<'_>, format: &ParagraphFormat) -> ir::ParagraphProps
         }
     };
     let indent = ir::Indent::default()
-        .with_start(in_chars(format.start_indent_chars(), format.start_indent()))
-        .with_end(in_chars(format.end_indent_chars(), format.end_indent()))
+        .with_start(in_chars(
+            format.start_indent_chars(),
+            format.start_indent(),
+            normal_size,
+        ))
+        .with_end(in_chars(
+            format.end_indent_chars(),
+            format.end_indent(),
+            normal_size,
+        ))
         .with_first_line(in_chars(
             format.first_line_indent_chars(),
             format.first_line_indent(),
+            mark_size,
         ));
     let line = match format.line_spacing() {
         LineSpacing::Multiple(factor) => ir::LineSpacing::Multiple(factor),

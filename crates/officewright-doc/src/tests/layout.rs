@@ -151,15 +151,14 @@ fn keeps_line_units_in_points_on_a_document_grid_and_bounds_units() {
     assert!(props.spacing().after().0 <= bound);
     assert!(props.indent().start().0 <= bound);
     assert!(props.indent().first_line().0 >= -bound);
-    // A character is Normal's size, not the paragraph mark's (#696, Word's render of
-    // word-rules/E-paragraph-units-normal.docx): two under a 16 pt mark are 22 pt with
-    // Normal's 11 pt. The Chinese paragraphs of contract-zh and notice-zh, whose marks
-    // have Normal's size, show the same either way. The grid Word writes into every
-    // document, of the default type, is no grid: a line is 12 pt there.
+    // A character of a first-line indent is the paragraph mark's size: two of a 16 pt mark
+    // are 32 pt, the first line of a Chinese paragraph (contract-zh and notice-zh). The grid
+    // Word writes into every document, of the default type, is no grid: a line is 12 pt
+    // there.
     let body = r#"<w:p><w:pPr><w:spacing w:beforeLines="100"/><w:ind w:firstLineChars="200"/><w:rPr><w:sz w:val="32"/></w:rPr></w:pPr></w:p><w:sectPr><w:docGrid w:linePitch="360"/></w:sectPr>"#;
     let translation = translate(&with_parts(body, &[]));
     let props = paragraphs(&translation)[0].props();
-    assert_eq!(props.indent().first_line(), Pt(22.0));
+    assert_eq!(props.indent().first_line(), Pt(32.0));
     assert_eq!(props.spacing().before(), Pt(12.0));
     let typed = body.replace(r#"<w:docGrid "#, r#"<w:docGrid w:type="default" "#);
     let translation = translate(&with_parts(&typed, &[]));
@@ -206,6 +205,60 @@ fn style_of(inline: &ir::Inline) -> ir::RunStyleId {
     }
 }
 
+#[test]
+fn measures_start_and_end_indents_in_characters_of_normal_s_size() {
+    // Word's render of word-rules/E-paragraph-units-sizes.docx: w:leftChars 300 starts the
+    // first line at 33 pt, three characters of Normal's 11 pt, in a paragraph style of
+    // 14 pt (cases 01 and 04) as in Normal, whatever the mark's size (#696). A first-line
+    // or hanging indent in characters takes the paragraph mark's size here, where Word
+    // takes the text's (#761).
+    let styles = |normal: &str| {
+        format!(
+            r#"<w:styles xmlns:w="{W}"><w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/>{normal}</w:style><w:style w:type="paragraph" w:styleId="Size14"><w:name w:val="Size14"/><w:basedOn w:val="Normal"/><w:rPr><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr></w:style></w:styles>"#
+        )
+    };
+    let indent = |normal: &str, paragraph: &str| {
+        let body = format!("<w:p><w:pPr>{paragraph}</w:pPr></w:p>");
+        let translation = translate(&with_parts(
+            &body,
+            &[("styles", "styles.xml", styles(normal))],
+        ));
+        let indent = paragraphs(&translation)[0].props().indent();
+        (indent.start().0, indent.end().0, indent.first_line().0)
+    };
+    // In the style of 14 pt, and under a mark of 16 pt: characters of Normal's 11 pt.
+    assert_eq!(
+        indent(
+            "",
+            r#"<w:pStyle w:val="Size14"/><w:ind w:leftChars="300" w:rightChars="100"/>"#
+        ),
+        (33.0, 11.0, 0.0)
+    );
+    assert_eq!(
+        indent(
+            "",
+            r#"<w:ind w:leftChars="300"/><w:rPr><w:sz w:val="32"/></w:rPr>"#
+        ),
+        (33.0, 0.0, 0.0)
+    );
+    // Normal's size is its w:sz, not its w:szCs: no render tells them apart, and this is
+    // our choice.
+    assert_eq!(
+        indent(
+            r#"<w:rPr><w:sz w:val="32"/><w:szCs w:val="40"/></w:rPr>"#,
+            r#"<w:ind w:leftChars="100"/>"#
+        ),
+        (16.0, 0.0, 0.0)
+    );
+    // A hanging indent in characters takes the mark's size: 16 pt under a mark of 16 pt.
+    assert_eq!(
+        indent(
+            "",
+            r#"<w:ind w:leftChars="200" w:hangingChars="100"/><w:rPr><w:sz w:val="32"/></w:rPr>"#
+        ),
+        (22.0, 0.0, -16.0)
+    );
+}
 #[test]
 fn translates_text_tabs_breaks_symbols_and_hyphens() {
     let document = open(
