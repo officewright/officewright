@@ -214,6 +214,12 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+# The name Word gave Liberation Mono when it embedded the font again in E-embedded-font's
+# re-saved copy (Word 16.0.17932), and a key for a copy that Word obfuscates with a new one.
+WORD_NAME = "___WRD_EMBED_SUB_1349"
+NEW_KEY = "{0F1E2D3C-4B5A-4978-8695-A4B3C2D1E0F9}"
+
+
 def rewrite(path, changes):
     """Rewrite a package, replacing bytes in the named parts."""
     with zipfile.ZipFile(path) as archive:
@@ -544,8 +550,7 @@ class Import(unittest.TestCase):
     def test_the_checks_of_committed_references_read_what_the_import_writes(self):
         # A row or geometry.json the importer writes must pass test_corpus_references, or
         # the next import fails check.sh. A document with changed styles and an extra
-        # paragraph in the copy gives every note its numbers. Two checks need what this
-        # harness does not make: rasters of the page's size, and the business documents.
+        # paragraph in the copy gives every note its numbers.
         doc = next(d for d in rules.documents() if d.name == "E-list-label-format")
         record = self.add_result(doc)
         self.change_resaved(record, {
@@ -554,18 +559,7 @@ class Import(unittest.TestCase):
             "word/document.xml": [(b"</w:body>", b"<w:p/></w:body>")],
         })
         self.run_import()
-        checks = load_checks()
-        unfit = {"test_each_folder_holds_its_document_pages_and_geometry",
-                 "test_every_business_document_has_a_reference_or_says_why_not"}
-        names = [name for name in unittest.TestLoader().getTestCaseNames(checks.References)
-                 if name not in unfit]
-        self.assertGreater(len(names), 10)
-        result = unittest.TestResult()
-        with unittest.mock.patch.object(checks, "CORPUS", self.corpus), \
-                unittest.mock.patch.object(checks, "REFERENCE", self.corpus / "reference"):
-            unittest.TestSuite(checks.References(name) for name in names).run(result)
-        self.assertEqual([f"{test}: {trace}" for test, trace in result.failures + result.errors],
-                         [])
+        self.assertEqual(self.reference_check_failures(), [])
         geometry = json.loads((self.corpus / "reference" / "word-rules" / doc.name /
                                "geometry.json").read_text(encoding="utf-8"))
         self.assertEqual(geometry["styles_changed"], ["- Normal: default"])
@@ -1027,6 +1021,205 @@ class Import(unittest.TestCase):
                     self.assertIn(f"{doc.name}.docx: cannot read a package: {resaved.name} "
                                   f"names the entry {first} twice{also}", message)
                     self.assertFalse((self.corpus / "resaved").exists())
+
+    MONO = "tests/fonts/liberation/LiberationMono-Regular.ttf"
+    MONO_SHA256 = "f2b83c763e8afd21709333370bed4774337fae82267937e2b5aea7e2fbd922c1"
+
+    def word_reembedded_result(self, key=NEW_KEY, font=None):
+        """E-embedded-font's result whose re-saved copy holds Liberation Mono as Word embeds it
+        again (as_word_embeds with Word's names), or font, obfuscated with key, which the font
+        table gives (None: stored plain, without a key)."""
+        doc, record = self.embedded_font_result()
+        mono = rules.EMBEDDED_MONO.data()
+        if font is None:
+            font = as_word_embeds(mono, name_table_of(renamed_records(font_table(mono, b"name"))))
+        old = rules.EMBEDDED_MONO.key
+        stored = rules.obfuscated(mono, old)
+        if key is None:
+            self.change_resaved(record, {
+                "word/fontTable.xml": [(f' w:fontKey="{old}"'.encode(), b"")],
+                "word/fonts/font1.odttf": [(stored, font)]})
+        else:
+            self.change_resaved(record, {
+                "word/fontTable.xml": [(old.encode(), key.encode())],
+                "word/fonts/font1.odttf": [(stored, rules.obfuscated(font, key))]})
+        return doc, record, font
+
+    def reference_check_failures(self, unfit=()):
+        """The failures of test_corpus_references over the corpus the import wrote, but for
+        the checks this harness cannot pass (rasters of the page's size, the business
+        documents) and those of unfit."""
+        checks = load_checks()
+        unfit = {"test_each_folder_holds_its_document_pages_and_geometry",
+                 "test_every_business_document_has_a_reference_or_says_why_not", *unfit}
+        names = [name for name in unittest.TestLoader().getTestCaseNames(checks.References)
+                 if name not in unfit]
+        self.assertGreater(len(names), 10)
+        result = unittest.TestResult()
+        with unittest.mock.patch.object(checks, "CORPUS", self.corpus), \
+                unittest.mock.patch.object(checks, "REFERENCE", self.corpus / "reference"):
+            unittest.TestSuite(checks.References(name) for name in names).run(result)
+        return [f"{test}: {trace}" for test, trace in result.failures + result.errors]
+
+    def test_imports_without_its_copy_a_reference_whose_copy_holds_a_font_word_embedded_again(
+            self):
+        # Word embedded Liberation Mono again with a new key, its family, unique and full
+        # names renamed: the copy is refused, the reference imported without it, and an
+        # earlier import's copy removed.
+        doc, record, _ = self.word_reembedded_result()
+        earlier = self.corpus / "resaved" / "word-rules" / f"{doc.name}.docx"
+        earlier.parent.mkdir(parents=True)
+        earlier.write_bytes(b"an earlier import's copy")
+        lines = importer.summary(self.run_import(dry_run=True), "would import")
+        self.assertIn("  note: the re-saved copy is not committed: Word embedded "
+                      f"{self.MONO} again as {WORD_NAME}", lines)
+        self.assertFalse((self.corpus / "reference").exists())
+        self.assertTrue(earlier.exists())
+        checked = self.run_import()
+        self.assertEqual([len(item.reembedded) for item in checked], [1, 0, 0])
+        reference = self.corpus / "reference" / "word-rules"
+        self.assertEqual(sorted(p.name for p in (reference / doc.name).iterdir()),
+                         ["geometry.json", "page-001.png", "page-002.png", "page-003.png"])
+        geometry = json.loads((reference / doc.name / "geometry.json").read_text(encoding="utf-8"))
+        self.assertEqual(geometry["document"], f"word-rules/{doc.name}.docx")
+        self.assertEqual(sorted(p.name for p in (self.corpus / "resaved" / "word-rules").iterdir()),
+                         ["E-line-exact.docx", "E-line-fonts.docx"])
+        rows = (self.corpus / "SOURCES.md").read_text(encoding="utf-8").splitlines()
+        (row,) = [r for r in rows if r.startswith(f"| reference/word-rules/{doc.name}/ ")]
+        self.assertTrue(row.startswith(
+            f"| reference/word-rules/{doc.name}/ | word-rules/{doc.name}.docx, re-saved by Word, "
+            "copy not committed | Microsoft Word 16.0, build 16.0.1, "), row)
+        self.assertTrue(row.endswith(
+            f"; re-saved copy not committed (SHA-256 {record['resaved_sha256']}), as it holds "
+            "OFL test fonts that Word embedded again under names of its own; font Word embedded "
+            f"again in the re-saved copy: {self.MONO} (SHA-256 {self.MONO_SHA256}), with a new "
+            "w:fontKey, its family, unique and full names (name IDs 1, 3 and 4) renamed to "
+            f"{WORD_NAME} (ID 3 with :Subset) and head's checkSumAdjustment recomputed, every "
+            "other table byte for byte the test font's |"), row)
+        self.assertNotIn("fonts the re-saved copy embeds", row)
+        (other,) = [r for r in rows if r.startswith("| reference/word-rules/E-line-fonts/ ")]
+        self.assertIn("re-saved by Word as resaved/word-rules/E-line-fonts.docx |", other)
+        self.assertNotIn("copy not committed", other)
+        # The checks of committed references read the row, and fail on a copy that is there
+        # after all, on a note that names no test font, and on a row that says nothing of
+        # the copy.
+        self.assertEqual(self.reference_check_failures(), [])
+        sources = (self.corpus / "SOURCES.md").read_text(encoding="utf-8")
+        for what, change in (
+            ("a copy", lambda: earlier.write_bytes(rules.package(doc))),
+            ("another font", lambda: (self.corpus / "SOURCES.md").write_text(
+                sources.replace(f"{self.MONO} (SHA-256 {self.MONO_SHA256}), with",
+                                f"{self.MONO} (SHA-256 {'0' * 64}), with"), encoding="utf-8")),
+            ("no note", lambda: (self.corpus / "SOURCES.md").write_text(
+                sources.replace("; re-saved copy not committed (", "; re-saved copy (", 1),
+                encoding="utf-8")),
+            ("a cell that names the copy", lambda: (self.corpus / "SOURCES.md").write_text(
+                sources.replace("re-saved by Word, copy not committed |",
+                                f"re-saved by Word as resaved/word-rules/{doc.name}.docx |"),
+                encoding="utf-8")),
+            ("no note of the font", lambda: (self.corpus / "SOURCES.md").write_text(
+                sources.replace("; font Word embedded again in the re-saved copy: ",
+                                "; font: "), encoding="utf-8")),
+            ("no SHA-256 of the copy", lambda: (self.corpus / "SOURCES.md").write_text(
+                sources.replace(f"(SHA-256 {record['resaved_sha256']})", "(SHA-256 none)"),
+                encoding="utf-8")),
+        ):
+            with self.subTest(what=what):
+                change()
+                self.assertNotEqual(self.reference_check_failures(), [])
+                earlier.unlink(missing_ok=True)
+                (self.corpus / "SOURCES.md").write_text(sources, encoding="utf-8")
+                self.assertEqual(self.reference_check_failures(), [])
+
+    def test_the_row_says_which_key_the_font_word_embedded_again_has(self):
+        old = rules.EMBEDDED_MONO.key
+        for key, lower, said in ((old, False, "with the input's w:fontKey"),
+                                 (old, True, "with the input's w:fontKey"),
+                                 (None, False, "stored plain"),
+                                 (NEW_KEY, False, "with a new w:fontKey")):
+            with self.subTest(key=key, lower=lower):
+                doc, record, _ = self.word_reembedded_result(key)
+                if lower:
+                    # The input's key, its digits written in lower case.
+                    self.change_resaved(record, {"word/fontTable.xml": [
+                        (old.encode(), old.lower().encode())]})
+                self.run_import()
+                rows = (self.corpus / "SOURCES.md").read_text(encoding="utf-8").splitlines()
+                (row,) = [r for r in rows if r.startswith(f"| reference/word-rules/{doc.name}/ ")]
+                self.assertIn(f"{self.MONO} (SHA-256 {self.MONO_SHA256}), {said}, its family",
+                              row)
+                self.assertFalse((self.corpus / "resaved" / "word-rules" / f"{doc.name}.docx")
+                                 .exists())
+                if key == old and not lower:
+                    # The checks of committed references take the input's key only from an
+                    # input that has one.
+                    self.assertEqual(self.reference_check_failures(), [])
+                    rewrite(self.corpus / "word-rules" / f"{doc.name}.docx",
+                            {"word/fontTable.xml": [(f' w:fontKey="{old}"'.encode(), b"")]})
+                    self.assertTrue(any("the input embeds no font with a key" in failure
+                                        for failure in self.reference_check_failures()))
+
+    def test_a_font_word_embedded_again_with_any_other_problem_is_refused_as_before(self):
+        mono = rules.EMBEDDED_MONO.data()
+        names = font_table(mono, b"name")
+        changed = bytearray(mono)
+        changed[5000] ^= 1
+        foreign = rules.obfuscated(sfnt_of("ForeignSans"), NEW_KEY)
+
+        def add(record, name, data):
+            resaved = self.results / record["resaved_file"]
+            with zipfile.ZipFile(resaved, "a") as archive:
+                archive.writestr(name, data)
+            record["resaved_sha256"] = sha256(resaved.read_bytes())
+            self.save_record(record)
+
+        for what, font, problem, message in (
+            ("a name in the copy", None, lambda r: self.change_resaved(r, {"docProps/core.xml": [
+                (b"<dc:creator>Officewright", b"<dc:creator>John Doe")]}),
+             "docProps/core.xml: creator is 'John Doe'"),
+            ("a language Word added", None, lambda r: self.change_resaved(r, {
+                "word/settings.xml": [(b'<w:themeFontLang w:val="en-US"',
+                                       b'<w:themeFontLang w:val="xx-YY"')]}),
+             "the re-saved copy names the language xx-YY"),
+            ("a foreign font as a picture", None,
+             lambda r: add(r, "word/media/image9.png", foreign),
+             "word/media/image9.png holds a font that is none of the OFL test fonts"),
+            ("a font part no entry names", None,
+             lambda r: add(r, "word/fonts/font2.odttf", b"font"),
+             "word/fonts/font2.odttf is an embedded font that no font table entry names"),
+            ("an author in the PDF", None,
+             lambda r: setattr(self, "info", "Author:          Jane Roe\nPages:           3\n"),
+             "PDF Author is 'Jane Roe'"),
+            ("the font changed in another table too",
+             as_word_embeds(bytes(changed), name_table_of(renamed_records(names))),
+             lambda r: None, ""),
+            ("names Word does not give", as_word_embeds(mono, name_table_of(renamed_records(
+                names, {1: "Other", 3: "Other", 4: "Other"}))), lambda r: None, ""),
+        ):
+            with self.subTest(what=what):
+                self.info = "Producer:        Microsoft Word\nAuthor:          \nPages:           3\n"
+                doc, record, font = self.word_reembedded_result(font=font)
+                problem(record)
+                refused = self.refused()
+                self.assertIn(message, refused)
+                # The copy's own font refusals, as for any font that is no test font.
+                self.assertIn(f"{doc.name}.docx: ", refused)
+                self.assertIn(
+                    "word/fonts/font1.odttf, the embedRegular of 'Liberation Mono', is not one of "
+                    f"the OFL test fonts THIRD-PARTY-NOTICES.md names (SHA-256 {sha256(font)})",
+                    refused)
+                self.assertIn("word/fonts/font1.odttf holds a font that is none of the OFL test "
+                              "fonts THIRD-PARTY-NOTICES.md names", refused)
+                self.assertFalse((self.corpus / "resaved").exists())
+
+    def test_a_copy_with_the_test_font_as_it_is_and_another_problem_is_refused(self):
+        doc, record = self.embedded_font_result()
+        self.change_resaved(record, {"docProps/core.xml": [
+            (b"<dc:creator>Officewright", b"<dc:creator>John Doe")]})
+        refused = self.refused()
+        self.assertIn(f"{doc.name}.docx: docProps/core.xml: creator is 'John Doe'", refused)
+        self.assertNotIn("OFL test fonts", refused)
+        self.assertFalse((self.corpus / "resaved").exists())
 
     def test_refuses_a_page_count_pdftotext_does_not_find(self):
         self.bbox = BBOX.replace('<page width="595.320000" height="841.920000"></page>', "", 1)
@@ -4234,6 +4427,88 @@ def zipped(entries):
     return out.getvalue()
 
 
+def checksum(data):
+    """The OpenType checksum: the sum of the big-endian 32-bit words, zero-padded."""
+    data = bytes(data) + bytes(-len(data) % 4)
+    return sum(struct.unpack(f">{len(data) // 4}I", data)) & 0xFFFFFFFF
+
+
+def font_table(font, tag):
+    """The bytes of a font's table."""
+    return dict(sfnt_tables(font))[tag]
+
+
+def name_records_of(table):
+    """The records of a name table of format 0, in their order: (platform, encoding,
+    language, name ID) and the string's bytes."""
+    _, count, storage = struct.unpack_from(">HHH", table)
+    out = []
+    for k in range(count):
+        *ids, length, offset = struct.unpack_from(">HHHHHH", table, 6 + 12 * k)
+        out.append((tuple(ids), table[storage + offset : storage + offset + length]))
+    return out
+
+
+def name_table_of(records, shared=False, gap=b"", tail=b""):
+    """A name table of format 0 of the records, their strings after them in their order, or,
+    shared, a string found in those before it stored only there, as Word stores them; gap
+    goes between the records and the strings, tail after the strings."""
+    head, strings = b"", b""
+    for ids, text in records:
+        at = strings.find(text) if shared else -1
+        if at < 0:
+            at = len(strings)
+            strings += text
+        head += struct.pack(">HHHHHH", *ids, len(text), at)
+    return struct.pack(">HHH", 0, len(records), 6 + len(head) + len(gap)) + head + gap + (
+        strings + tail)
+
+
+def renamed_records(table, names=None, codecs=None):
+    """The records of a name table with the strings of the name IDs that names maps to a text
+    replaced, by default the family, unique and full names (IDs 1, 3 and 4) as Word renames
+    them, in the text of each platform (codecs maps a platform to another)."""
+    names = {1: WORD_NAME, 3: f"{WORD_NAME}:Subset", 4: WORD_NAME} if names is None else names
+    codecs = {0: "utf-16-be", 1: "ascii", 3: "utf-16-be", **(codecs or {})}
+    return [(ids, names[ids[3]].encode(codecs[ids[0]]) if ids[3] in names else text)
+            for ids, text in name_records_of(table)]
+
+
+def with_adjustment(font, head=None):
+    """The font with head's checkSumAdjustment computed again for all of it (OpenType), head
+    being the offset of the head table."""
+    if head is None:
+        head = next(offset for tag, _, offset, _ in (
+            struct.unpack_from(">4sIII", font, 12 + 16 * k)
+            for k in range(struct.unpack_from(">H", font, 4)[0])) if tag == b"head")
+    out = bytearray(font)
+    out[head + 8 : head + 12] = bytes(4)
+    out[head + 8 : head + 12] = struct.pack(">I", (0xB1B0AFBA - checksum(out)) & 0xFFFFFFFF)
+    return bytes(out)
+
+
+def as_word_embeds(font, name_table, order=None):
+    """The font as Word embeds it again with name_table for its name table: every table laid
+    out again after the table directory in the order of their offsets (or of the tags of
+    order), each padded to four bytes, the name table's record given its checksum and length
+    while the others keep theirs, and head's checkSumAdjustment computed again. Given Word's
+    name table, this is byte for byte the font of E-embedded-font's re-saved copy."""
+    count = struct.unpack_from(">H", font, 4)[0]
+    records = [struct.unpack_from(">4sIII", font, 12 + 16 * k) for k in range(count)]
+    tables = {tag: font[offset : offset + length] for tag, _, offset, length in records}
+    tables[b"name"] = name_table
+    layout = order or [tag for tag, _, _, _ in sorted(records, key=lambda record: record[2])]
+    offsets, body = {}, b""
+    for tag in layout:
+        offsets[tag] = 12 + 16 * count + len(body)
+        body += tables[tag] + bytes(-len(tables[tag]) % 4)
+    directory = font[:12]
+    for tag, sum_, _, _ in records:
+        sum_ = checksum(name_table) if tag == b"name" else sum_
+        directory += struct.pack(">4sIII", tag, sum_, offsets[tag], len(tables[tag]))
+    return with_adjustment(directory + body, offsets[b"head"])
+
+
 class FontContent(unittest.TestCase):
     """foreign_fonts(): every entry of a re-saved copy is checked by what it holds, whatever
     its name, relationships and content type say (#145)."""
@@ -4430,6 +4705,406 @@ class FontContent(unittest.TestCase):
         (problem,) = self.check(parts)
         self.assertTrue(problem.startswith(
             "word/embeddings/doc.docx is a package that cannot be read: "), problem)
+
+
+class WordReembedding(unittest.TestCase):
+    """word_reembedding() and the fonts it lets through: a test font that Word embedded again
+    in a copy it saved, with its family, unique and full names renamed to
+    ___WRD_EMBED_SUB_<n> and head's checkSumAdjustment computed again, and nothing else
+    changed. Built from Liberation Mono, as E-embedded-font's re-saved copy holds it."""
+
+    MONO = "tests/fonts/liberation/LiberationMono-Regular.ttf"
+    MONO_SHA256 = "f2b83c763e8afd21709333370bed4774337fae82267937e2b5aea7e2fbd922c1"
+    PART = "word/fonts/font1.odttf"
+
+    def setUp(self):
+        self.mono = rules.EMBEDDED_MONO.data()
+        self.names = font_table(self.mono, b"name")
+        self.word = as_word_embeds(self.mono, name_table_of(renamed_records(self.names)))
+        self.doc = next(d for d in rules.documents() if d.name == "E-embedded-font")
+        self.parts = dict(rules.parts(self.doc))
+        self.allowed = importer.ofl_test_fonts()
+        self.tails = importer.font_tails(self.allowed)
+
+    def renamed(self, font=None, **arguments):
+        """word_reembedding() of Liberation Mono embedded again with a name table of the
+        records renamed_records() gives for the arguments (font: the font it is made from)."""
+        names = name_table_of(renamed_records(self.names, **arguments))
+        return importer.word_reembedding(as_word_embeds(font or self.mono, names), self.mono)
+
+    def reembedded_parts(self, font=None, key=NEW_KEY):
+        """E-embedded-font's parts with its font replaced by font (Word's re-embedding),
+        obfuscated with key, the font table's key, or stored plain without one (key None)."""
+        parts = dict(self.parts)
+        table = parts["word/fontTable.xml"]
+        old = rules.EMBEDDED_MONO.key
+        if key is None:
+            parts["word/fontTable.xml"] = table.replace(f' w:fontKey="{old}"'.encode(), b"")
+            parts[self.PART] = font or self.word
+        else:
+            parts["word/fontTable.xml"] = table.replace(old.encode(), key.encode())
+            parts[self.PART] = rules.obfuscated(font or self.word, key)
+        return parts
+
+    def test_word_s_renaming_is_found(self):
+        self.assertEqual(importer.word_reembedding(self.word, self.mono), WORD_NAME)
+        # The builder lays the test font out as it is, and the test font is not taken for
+        # Word's renaming of itself.
+        self.assertEqual(as_word_embeds(self.mono, self.names), self.mono)
+        self.assertIsNone(importer.word_reembedding(self.mono, self.mono))
+        # Records may share their strings, as Word's do, and any number of up to ten digits.
+        shared = name_table_of(renamed_records(self.names), shared=True)
+        self.assertLess(len(shared), len(name_table_of(renamed_records(self.names))))
+        self.assertEqual(importer.word_reembedding(as_word_embeds(self.mono, shared), self.mono),
+                         WORD_NAME)
+        for name in ("___WRD_EMBED_SUB_0", "___WRD_EMBED_SUB_1234567890"):
+            with self.subTest(name=name):
+                self.assertEqual(self.renamed(names={1: name, 3: f"{name}:Subset", 4: name}),
+                                 name)
+        # A test font Word did not embed is no match.
+        carlito = (importer.ROOT / "tests/fonts/carlito/Carlito-Regular.ttf").read_bytes()
+        self.assertIsNone(importer.word_reembedding(self.word, carlito))
+
+    def test_a_change_of_any_other_table_is_refused(self):
+        records = [struct.unpack_from(">4sIII", self.mono, 12 + 16 * k)
+                   for k in range(struct.unpack_from(">H", self.mono, 4)[0])]
+        self.assertGreater(len(records), 10)
+        for tag, _, offset, length in records:
+            if tag == b"name":
+                continue
+            # The first and the last byte of each table, and every byte of head but its
+            # checkSumAdjustment.
+            spots = [0, length - 1]
+            if tag == b"head":
+                spots = [n for n in range(length) if n not in range(8, 12)]
+            for spot in spots:
+                with self.subTest(table=tag, byte=spot):
+                    changed = bytearray(self.mono)
+                    changed[offset + spot] ^= 1
+                    self.assertIsNone(self.renamed(bytes(changed)))
+
+    def test_the_layout_and_every_byte_outside_the_tables_are_the_test_font_s(self):
+        tags = [tag for tag, _ in sfnt_tables(self.mono)]
+        names = name_table_of(renamed_records(self.names))
+        for order in (sorted(tags), [t for t in tags if t != b"name"] + [b"name"]):
+            with self.subTest(order=order):
+                self.assertIsNone(importer.word_reembedding(
+                    as_word_embeds(self.mono, names, order), self.mono))
+        name_record = 12 + 16 * tags.index(b"name")
+        head_record = 12 + 16 * tags.index(b"head")
+        (name_offset,) = struct.unpack_from(">I", self.word, name_record + 8)
+        (head_offset,) = struct.unpack_from(">I", self.word, head_record + 8)
+        padded = next(offset + length for tag, _, offset, length in (
+            struct.unpack_from(">4sIII", self.word, 12 + 16 * k) for k in range(len(tags)))
+            if length % 4)
+
+        def changed(at, value):
+            font = bytearray(self.word)
+            font[at] = value
+            return with_adjustment(bytes(font))
+
+        for what, font in (
+            ("bytes after the last table", with_adjustment(self.word + bytes(4))),
+            ("a padding byte between tables", changed(padded, 1)),
+            ("the offset table's searchRange", changed(7, self.word[7] ^ 1)),
+            ("another table's checksum", changed(head_record + 4, self.word[head_record + 4] ^ 1)),
+            ("the name table's checksum", changed(name_record + 4, self.word[name_record + 4] ^ 1)),
+            ("head's checkSumAdjustment kept", self.word[: head_offset + 8]
+             + self.mono[head_offset + 8 : head_offset + 12] + self.word[head_offset + 12 :]),
+            ("head's checkSumAdjustment off by one", self.word[: head_offset + 11]
+             + bytes([self.word[head_offset + 11] ^ 1]) + self.word[head_offset + 12 :]),
+            ("the name table's place", with_adjustment(
+                self.word[:name_record + 8] + struct.pack(">I", name_offset + 4)
+                + self.word[name_record + 12 :])),
+        ):
+            with self.subTest(what=what):
+                self.assertNotEqual(font, self.word)
+                self.assertIsNone(importer.word_reembedding(font, self.mono))
+
+    def test_names_word_does_not_give_are_refused(self):
+        def word(name):
+            return {1: name, 3: f"{name}:Subset", 4: name}
+
+        for what, arguments in (
+            ("no digits", {"names": word("___WRD_EMBED_SUB_")}),
+            ("not digits", {"names": word("___WRD_EMBED_SUB_12a")}),
+            ("eleven digits", {"names": word("___WRD_EMBED_SUB_12345678901")}),
+            ("two underscores", {"names": word("__WRD_EMBED_SUB_1349")}),
+            ("another prefix", {"names": word("___WRD_EMBED_1349")}),
+            ("the test font's names", {"names": {}}),
+            ("the unique name without :Subset", {"names": {1: WORD_NAME, 3: WORD_NAME,
+                                                           4: WORD_NAME}}),
+            ("the unique name with -Subset", {"names": {1: WORD_NAME, 3: f"{WORD_NAME}-Subset",
+                                                        4: WORD_NAME}}),
+            ("the family with :Subset", {"names": {1: f"{WORD_NAME}:Subset",
+                                                   3: f"{WORD_NAME}:Subset", 4: WORD_NAME}}),
+            ("two numbers", {"names": {1: WORD_NAME, 3: f"{WORD_NAME}:Subset",
+                                       4: "___WRD_EMBED_SUB_1350"}}),
+            ("the unique name kept", {"names": {1: WORD_NAME, 4: WORD_NAME}}),
+            ("the family kept", {"names": {3: f"{WORD_NAME}:Subset", 4: WORD_NAME}}),
+            ("the full name kept", {"names": {1: WORD_NAME, 3: f"{WORD_NAME}:Subset"}}),
+            ("the subfamily renamed too", {"names": {**word(WORD_NAME), 2: WORD_NAME}}),
+            ("the PostScript name renamed too", {"names": {**word(WORD_NAME), 6: WORD_NAME}}),
+            ("another record changed", {"names": {**word(WORD_NAME), 5: "Version 2.1.6"}}),
+            ("Windows names in one byte", {"codecs": {3: "ascii"}}),
+            ("Macintosh names in two bytes", {"codecs": {1: "utf-16-be"}}),
+        ):
+            with self.subTest(what=what):
+                self.assertIsNone(self.renamed(**arguments))
+
+    def test_a_name_table_that_holds_anything_else_is_refused(self):
+        records = renamed_records(self.names)
+        mac = [(ids, text) for ids, text in records if ids[0] == 1]
+        swapped = [records[1], records[0], *records[2:]]
+        for what, table in (
+            ("a byte no record names", name_table_of(records, tail=b"\x00")),
+            ("bytes between the records and the strings", name_table_of(records, gap=bytes(2))),
+            ("a record less", name_table_of(records[:-1])),
+            ("records in another order", name_table_of(swapped)),
+            ("a record of another language", name_table_of(
+                [((*ids[:2], ids[2] + 1, ids[3]), text) if ids[3] == 0 else (ids, text)
+                 for ids, text in records])),
+            ("a record of another platform", name_table_of(
+                [((2, *ids[1:]), text) if ids[3] in (1, 3, 4) else (ids, text)
+                 for ids, text in records])),
+            ("only the Macintosh records", name_table_of(mac)),
+            ("format 1", struct.pack(">H", 1) + name_table_of(records)[2:]),
+            ("a string past the end", name_table_of(records)[:-1]),
+            ("records past the end", name_table_of(records)[:20]),
+            ("no header", b"\x00\x00"),
+        ):
+            with self.subTest(what=what):
+                self.assertIsNone(importer.renamed_by_word(table, self.names))
+                self.assertIsNone(importer.word_reembedding(
+                    as_word_embeds(self.mono, table), self.mono))
+        self.assertEqual(importer.renamed_by_word(name_table_of(records), self.names), WORD_NAME)
+        # A string past the end of both tables, and tables without the three names.
+        original = name_table_of(name_records_of(self.names))
+        self.assertIsNone(importer.renamed_by_word(name_table_of(records)[:-1], original[:-1]))
+        others = name_table_of([r for r in name_records_of(self.names) if r[0][3] not in (1, 3, 4)])
+        self.assertIsNone(importer.renamed_by_word(others, others))
+        # A family name of a platform whose text Word's name has no form in, even where the
+        # test font has that record; on the Macintosh platform, the same passes.
+        for platform, expected in ((2, None), (1, WORD_NAME)):
+            with self.subTest(platform=platform):
+                record = (platform, 0, 0, 1)
+                original = name_table_of([(record, b"Liberation Mono"),
+                                          *name_records_of(self.names)])
+                table = name_table_of([(record, WORD_NAME.encode()), *records])
+                self.assertEqual(importer.renamed_by_word(table, original), expected)
+
+    def test_damaged_fonts_are_no_match_and_raise_nothing(self):
+        fonts = [self.word[:size] for size in (0, 3, 4, 5, 6, 11, 12, 100, 299, 300, 4000,
+                                               len(self.word) - 1)]
+        fonts += [bytes(1000), b"\x00\x01\x00\x00" + bytes(100), b"OTTO\xff\xff" + bytes(100),
+                  random.Random(1349).randbytes(5000)]
+        # A table that reaches past the end of the font.
+        tags = [tag for tag, _ in sfnt_tables(self.word)]
+        record = 12 + 16 * tags.index(b"glyf")
+        fonts.append(self.word[: record + 12] + struct.pack(">I", 1 << 30)
+                     + self.word[record + 16 :])
+        # head past the end, which a check of the copy against such a test font would write.
+        record = 12 + 16 * tags.index(b"head")
+        fonts.append(self.word[: record + 8] + struct.pack(">I", len(self.word))
+                     + self.word[record + 12 :])
+        for k, font in enumerate(fonts):
+            with self.subTest(font=k):
+                self.assertIsNone(importer.word_reembedding(font, self.mono))
+                self.assertIsNone(importer.word_reembedding(self.word, font))
+
+    def test_a_test_font_whose_tables_share_the_name_table_s_bytes_is_no_match(self):
+        # A font of head, name and post whose family name is as long as Word's, so that
+        # Word's name table has the length of the font's and replaces it in place; with post
+        # inside the name table's strings, the copy's post is no longer the font's.
+        family = "ABCDEFGHIJKLMNOPQRSTU"
+        self.assertEqual(len(family), len(WORD_NAME))
+
+        def names(name):
+            return name_table_of([((3, 1, 0x409, 1), name.encode("utf-16-be")),
+                                  ((3, 1, 0x409, 3), f"{name}:Subset".encode("utf-16-be")),
+                                  ((3, 1, 0x409, 4), name.encode("utf-16-be"))])
+
+        head = struct.pack(">IIII", 0x00010000, 0x00010000, 0, 0x5F0F3CF5) + bytes(38)
+        top, body = directory(b"\x00\x01\x00\x00", [(b"head", head), (b"name", names(family)),
+                                                     (b"post", bytes(32))], 12 + 16 * 3)
+        head_at, name_at = 12 + 16 * 3, 12 + 16 * 3 + 56
+        for inside, expected in ((False, WORD_NAME), (True, None)):
+            with self.subTest(post_inside_the_name_table=inside):
+                font = bytearray(top + body)
+                if inside:
+                    struct.pack_into(">I", font, 12 + 16 * 2 + 8, name_at + 6 + 36)
+                original = with_adjustment(bytes(font), head_at)
+                copy = bytearray(original)
+                copy[name_at : name_at + len(names(WORD_NAME))] = names(WORD_NAME)
+                struct.pack_into(">I", copy, 12 + 16 + 4, checksum(names(WORD_NAME)))
+                copy = with_adjustment(bytes(copy), head_at)
+                self.assertNotEqual(copy, original)
+                self.assertEqual(importer.word_reembedding(copy, original), expected)
+
+    FAMILY = "ABCDEFGHIJKLMNOPQRSTU"  # as long as Word's name
+
+    def tiny_names(self, name):
+        """A name table of the family, unique and full names of name, on Windows."""
+        return name_table_of([((3, 1, 0x409, 1), name.encode("utf-16-be")),
+                              ((3, 1, 0x409, 3), f"{name}:Subset".encode("utf-16-be")),
+                              ((3, 1, 0x409, 4), name.encode("utf-16-be"))])
+
+    def tiny(self, tables):
+        """A TrueType font of the (tag, bytes) tables, its records sorted by tag (a tag may
+        repeat), the tables laid out in the order given, each padded to four bytes; and the
+        offsets of its tables, in the order given, and of their records, sorted."""
+        records = sorted(range(len(tables)), key=lambda k: tables[k][0])
+        offsets, body = [], b""
+        for _, data in tables:
+            offsets.append(12 + 16 * len(tables) + len(body))
+            body += data + bytes(-len(data) % 4)
+        top = b"\x00\x01\x00\x00" + struct.pack(">HHHH", len(tables), 0, 0, 0)
+        for k in records:
+            top += struct.pack(">4sIII", tables[k][0], 0, offsets[k], len(tables[k][1]))
+        return top + body, offsets, [12 + 16 * records.index(k) for k in range(len(tables))]
+
+    def renamed_in_place(self, font, at, records):
+        """The tiny font with Word's names over the table of the family's at at, the records
+        at records given its checksum, without head's checkSumAdjustment."""
+        copy = bytearray(font)
+        copy[at : at + len(self.tiny_names(WORD_NAME))] = self.tiny_names(WORD_NAME)
+        for record in records:
+            struct.pack_into(">I", copy, record + 4, checksum(self.tiny_names(WORD_NAME)))
+        return copy
+
+    def test_a_test_font_whose_head_is_too_short_is_no_match(self):
+        # A font of name, post and, last, a head of 8 bytes, which has no checkSumAdjustment;
+        # a copy with Word's names in place and 4 bytes after head is not Word's renaming.
+        original, offsets, records = self.tiny([(b"name", self.tiny_names(self.FAMILY)),
+                                                (b"post", bytes(32)), (b"head", bytes(8))])
+        copy = self.renamed_in_place(original, offsets[0], records[:1])
+        copy += struct.pack(">I", (0xB1B0AFBA - checksum(copy + bytes(4))) & 0xFFFFFFFF)
+        self.assertIsNone(importer.word_reembedding(bytes(copy), original))
+
+    def test_a_test_font_without_one_name_and_one_head_table_is_no_match(self):
+        # Without head, a copy with Word's names in place and a checksum where the offset
+        # table has its last four bytes; with two name tables, the first renamed and both
+        # records given its checksum, the head of 54 bytes first.
+        head = struct.pack(">IIII", 0x00010000, 0x00010000, 0, 0x5F0F3CF5) + bytes(38)
+        original, offsets, records = self.tiny([(b"name", self.tiny_names(self.FAMILY)),
+                                                (b"post", bytes(32))])
+        copy = self.renamed_in_place(original, offsets[0], records[:1])
+        copy[8:12] = bytes(4)
+        copy[8:12] = struct.pack(">I", (0xB1B0AFBA - checksum(copy)) & 0xFFFFFFFF)
+        self.assertIsNone(importer.word_reembedding(bytes(copy), original))
+        original, offsets, records = self.tiny([(b"head", head),
+                                                (b"name", self.tiny_names(self.FAMILY)),
+                                                (b"name", self.tiny_names(self.FAMILY))])
+        copy = self.renamed_in_place(original, offsets[1], records[1:])
+        copy = with_adjustment(bytes(copy), offsets[0])
+        self.assertIsNone(importer.word_reembedding(copy, original))
+        # One name table, renamed so, is Word's.
+        original, offsets, records = self.tiny([(b"head", head),
+                                                (b"name", self.tiny_names(self.FAMILY))])
+        copy = with_adjustment(bytes(self.renamed_in_place(original, offsets[1], records[1:])),
+                               offsets[0])
+        self.assertEqual(importer.word_reembedding(copy, original), WORD_NAME)
+
+    def test_a_test_font_with_a_table_in_the_name_table_s_padding_is_no_match(self):
+        # A font of head, name and a post of 2 bytes that starts in the 2 bytes of padding
+        # after the name table; a copy with Word's names in place keeps those bytes, but its
+        # post is no longer a table of its own.
+        head = struct.pack(">IIII", 0x00010000, 0x00010000, 0, 0x5F0F3CF5) + bytes(38)
+        names = self.tiny_names(self.FAMILY)
+        self.assertEqual(len(names) % 4, 2)
+        original, offsets, records = self.tiny([(b"head", head), (b"name", names),
+                                                (b"post", bytes(2))])
+        font = bytearray(original)
+        struct.pack_into(">I", font, records[2] + 8, offsets[1] + len(names))
+        original = with_adjustment(bytes(font), offsets[0])
+        copy = with_adjustment(bytes(self.renamed_in_place(original, offsets[1], records[1:2])),
+                               offsets[0])
+        self.assertNotEqual(copy, original)
+        self.assertIsNone(importer.word_reembedding(copy, original))
+
+    def test_a_test_font_with_head_after_the_name_table_is_found(self):
+        # Word's name table is longer than the font's, so head, laid out after it, moves,
+        # and Word's checkSumAdjustment is computed where head is in the copy.
+        head = struct.pack(">IIII", 0x00010000, 0x00010000, 0, 0x5F0F3CF5) + bytes(38)
+        original, offsets, _ = self.tiny([(b"name", self.tiny_names("Short")), (b"head", head)])
+        original = with_adjustment(original, offsets[1])
+        copy = as_word_embeds(original, self.tiny_names(WORD_NAME))
+        self.assertGreater(len(copy), len(original))
+        self.assertEqual(checksum(copy), 0xB1B0AFBA)
+        self.assertEqual(importer.word_reembedding(copy, original), WORD_NAME)
+
+    def test_embedded_fonts_takes_word_s_font_into_the_list_only_when_given_one(self):
+        expected = importer.ReembeddedFont(self.PART, "Liberation Mono", NEW_KEY, self.MONO,
+                                           self.MONO_SHA256, WORD_NAME)
+        parts = self.reembedded_parts()
+        # Without a list, the font is refused as any other.
+        self.assertEqual(importer.embedded_fonts(parts, self.allowed), ([
+            f"{self.PART}, the embedRegular of 'Liberation Mono', is not one of the OFL test "
+            f"fonts THIRD-PARTY-NOTICES.md names (SHA-256 {sha256(self.word)})"], []))
+        self.assertEqual(importer.foreign_fonts(list(parts.items()), self.tails), [
+            f"{self.PART} holds a font that is none of the OFL test fonts THIRD-PARTY-NOTICES.md "
+            "names"])
+        found = []
+        self.assertEqual(importer.embedded_fonts(parts, self.allowed, found), ([], []))
+        self.assertEqual(found, [expected])
+        self.assertEqual(importer.word_reembedded_fonts(parts, self.allowed, self.tails),
+                         [expected])
+        # Stored plain, with the key or without one.
+        plain = dict(parts)
+        plain[self.PART] = self.word
+        self.assertEqual(importer.word_reembedded_fonts(plain, self.allowed, self.tails),
+                         [dataclasses.replace(expected, key="")])
+        self.assertEqual(importer.word_reembedded_fonts(
+            self.reembedded_parts(key=None), self.allowed, self.tails),
+            [dataclasses.replace(expected, key="")])
+        # The test font as it is is allowed, and not on the list.
+        found = []
+        self.assertEqual(importer.embedded_fonts(self.parts, self.allowed, found)[0], [])
+        self.assertEqual(found, [])
+
+    def test_word_s_fonts_pass_only_when_nothing_else_fails(self):
+        self.assertIsNone(importer.word_reembedded_fonts(self.parts, self.allowed, self.tails))
+        parts = self.reembedded_parts()
+        foreign = rules.obfuscated(sfnt_of("ForeignSans"), NEW_KEY)
+        changed = bytearray(self.mono)
+        changed[5000] ^= 1
+        named = self.reembedded_parts()
+        named["word/fontTable.xml"] = named["word/fontTable.xml"].replace(
+            b"</w:fonts>", b'<w:font w:name="Other"><w:embedBold r:id="rId9" '
+            b'w:fontKey="' + NEW_KEY.encode() + b'"/></w:font></w:fonts>')
+        for what, other in (
+            ("a foreign font as a picture", {**parts, "word/media/image9.png": foreign}),
+            ("a font part no entry names", {**parts, "word/fonts/font2.odttf": b"font"}),
+            ("a test font changed in another table", self.reembedded_parts(as_word_embeds(
+                bytes(changed), name_table_of(renamed_records(self.names))))),
+            ("an entry that names no font relationship", named),
+            ("a font of a key that is no GUID", {
+                **parts, "word/fontTable.xml": parts["word/fontTable.xml"].replace(
+                    NEW_KEY.encode(), b"{0}")}),
+            ("only a foreign font", {**self.parts, self.PART: foreign}),
+        ):
+            with self.subTest(what=what):
+                self.assertIsNone(importer.word_reembedded_fonts(other, self.allowed, self.tails))
+
+    def test_a_font_word_embedded_again_in_two_parts_is_named_once(self):
+        font = importer.ReembeddedFont(self.PART, "Liberation Mono", NEW_KEY, self.MONO,
+                                       self.MONO_SHA256, WORD_NAME)
+        other = dataclasses.replace(font, part="word/fonts/font2.odttf")
+        record = {"resaved_sha256": "0" * 64}
+        notes = importer.reembedded_notes(record, [font, other], set())
+        self.assertEqual(len(notes), 2)
+        self.assertEqual(notes, importer.reembedded_notes(record, [font], set()))
+        self.assertTrue(notes[0].startswith(f"re-saved copy not committed (SHA-256 {'0' * 64})"))
+
+    def test_the_input_s_keys_are_read_from_its_font_table(self):
+        self.assertEqual(importer.font_keys(self.parts), {rules.EMBEDDED_MONO.key.upper()})
+        self.assertEqual(importer.font_keys(self.reembedded_parts()), {NEW_KEY.upper()})
+        self.assertEqual(importer.font_keys(self.reembedded_parts(key=None)), set())
+        lower = self.reembedded_parts()
+        lower["word/fontTable.xml"] = lower["word/fontTable.xml"].replace(
+            NEW_KEY.encode(), NEW_KEY.lower().encode())
+        self.assertEqual(importer.font_keys(lower), {NEW_KEY.upper()})
+        self.assertEqual(importer.font_keys(dict(rules.parts(rules.documents()[0]))), set())
 
 
 if __name__ == "__main__":

@@ -2762,3 +2762,39 @@ fn a_list_label_s_leading_counts_as_word_s_lines_show() -> TestResult {
     assert!((ours - span).abs() <= 0.06, "{ours} pt, Word's {span} pt");
     Ok(())
 }
+
+#[test]
+fn a_line_of_two_fonts_puts_each_one_s_leading_on_its_own_ascent() -> TestResult {
+    // #657: Word's reference of `E-bold-italic-missing`, cases 09 to 12: a label in Calibri
+    // 11 pt and a sample in Liberation Sans 11 pt on one line, 13.44 pt apart. Calibri has
+    // the taller ascent and no leading; Liberation Sans's leading on its own shorter ascent
+    // adds nothing: 10.474 + 2.954 = 13.428 pt. The largest leading above the largest
+    // ascent would make 13.788 pt.
+    let book = book()?;
+    let word = word_lines("E-bold-italic-missing")?;
+    let top = |case: &str| -> TestResult<f64> {
+        Ok(word
+            .iter()
+            .find(|line| line.text.starts_with(case))
+            .ok_or("no such line")?
+            .top)
+    };
+    let pitch = top("Case 11")? - top("Case 10")?;
+    let (mut document, calibri) = calibri(11.0);
+    let liberation = document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Liberation Sans"))
+            .with_size(Pt(11.0)),
+    );
+    let paragraph = Paragraph::new(calibri).with_inlines([
+        Inline::text("Case 10: Liberation Sans 11 pt italic: ", calibri),
+        Inline::text("Hamburgefonts gjpqy", liberation),
+    ]);
+    let laid = lay_out(&book, &document, &paragraph);
+    let height = laid.lines().first().ok_or("no line")?.height();
+    assert!(
+        (height - pitch).abs() <= GRID,
+        "{height} pt, Word's {pitch} pt"
+    );
+    Ok(())
+}

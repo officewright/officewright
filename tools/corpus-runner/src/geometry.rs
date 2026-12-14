@@ -8,8 +8,13 @@ use serde::Deserialize;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Word {
     pub text: String,
+    /// The left edge of its box.
     pub x_min: f64,
-    pub y_min: f64,
+    /// The bottom of its box. pdftotext puts the bottom at the baseline less the font's
+    /// descent, and the top at the baseline less its ascent, both as the PDF describes the
+    /// font; Word describes the same font with other ascents when it embeds it and when it
+    /// does not, while the descents nearly agree (#491).
+    pub y_max: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -72,7 +77,7 @@ impl Geometry {
                             .map(|word| Word {
                                 text: word.text,
                                 x_min: word.bounds[0],
-                                y_min: word.bounds[1],
+                                y_max: word.bounds[3],
                             })
                             .collect(),
                     })
@@ -112,7 +117,7 @@ impl Geometry {
                     let word = Word {
                         text,
                         x_min: attribute(tag, "xMin")?,
-                        y_min: attribute(tag, "yMin")?,
+                        y_max: attribute(tag, "yMax")?,
                     };
                     geometry
                         .pages
@@ -216,20 +221,23 @@ mod tests {
             Word {
                 text: "Case".into(),
                 x_min: 72.024,
-                y_min: 103.82
+                y_max: 114.86
             }
         );
         assert_eq!(words[1].text, "A&B <1> AB");
-        assert_eq!((words[1].x_min, words[1].y_min), (95.429, 103.82));
+        assert_eq!((words[1].x_min, words[1].y_max), (95.429, 114.86));
         assert_eq!(geometry.pages[1].lines[0].words[0].text, "Two");
     }
 
     #[test]
     fn broken_output_is_an_error() {
-        assert!(Geometry::from_bbox("<page><line><word xMin=\"1\" yMin=\"2\">x").is_err());
-        assert!(Geometry::from_bbox("<page><word xMin=\"1\" yMin=\"2\">x</word>").is_err());
-        assert!(Geometry::from_bbox("<page><line><word yMin=\"2\">x</word>").is_err());
-        assert!(Geometry::from_bbox("<page><line><word xMin=\"a\" yMin=\"2\">x</word>").is_err());
+        assert!(Geometry::from_bbox("<page><line><word xMin=\"1\" yMax=\"2\">x").is_err());
+        assert!(Geometry::from_bbox("<page><word xMin=\"1\" yMax=\"2\">x</word>").is_err());
+        assert!(Geometry::from_bbox("<page><line><word yMax=\"2\">x</word>").is_err());
+        assert!(Geometry::from_bbox("<page><line><word xMin=\"a\" yMax=\"2\">x</word>").is_err());
+        assert!(Geometry::from_bbox("<page><line><word xMin=\"1\" yMin=\"2\">x</word>").is_err());
+        // The same words with both attributes are read.
+        assert!(Geometry::from_bbox("<page><line><word xMin=\"1\" yMax=\"2\">x</word>").is_ok());
         assert_eq!(Geometry::from_bbox("no tags").unwrap(), Geometry::default());
     }
 
@@ -251,7 +259,7 @@ mod tests {
             Word {
                 text: "1".into(),
                 x_min: 97.5,
-                y_min: 100.0
+                y_max: 111.0
             }
         );
         assert!(Geometry::from_reference(&json.replace("\"format\": 1", "\"format\": 2")).is_err());

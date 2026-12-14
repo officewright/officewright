@@ -111,8 +111,8 @@ enum PastEnd {
     Wrap,
     /// Before mode 15: a start stop of the paragraph's own past the end is taken.
     Take,
-    /// Before mode 15, in a table cell or a text box, and a list label's tab in every
-    /// mode: the tab reaches the end.
+    /// Before mode 15, in a table cell or a text box, or in a part of a line that ends at
+    /// a floating object, and a list label's tab in every mode: the tab reaches the end.
     Reach,
 }
 
@@ -1397,15 +1397,27 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
 
     /// What a tab to a stop past the end of a line of the paragraph does. That table cells
     /// and text boxes follow the rule of mode 15 as the body does is a hypothesis until a
-    /// Word render: the renders show body paragraphs only.
+    /// Word render: the renders show body paragraphs only. Before mode 15, the stop Word
+    /// takes past the end is past the margin (`E-tab-margin-alone-12`); a part of a line
+    /// that ends at a floating object, short of the end the column and the paragraph's end
+    /// indent give the line ([`Breaker::ends_at_object`]), takes no stop past it,
+    /// and the tab reaches its end, so that the text after it goes on in the next part
+    /// instead of over the object (#663): a hypothesis until Word renders it (#662).
     fn past_end(&self) -> PastEnd {
         if self.document.settings().compat_mode() >= CompatMode::Word2013 {
             PastEnd::Wrap
-        } else if self.cell || self.in_box {
+        } else if self.cell || self.in_box || self.ends_at_object() {
             PastEnd::Reach
         } else {
             PastEnd::Take
         }
+    }
+
+    /// Whether the line's current part ends at a floating object, short of the end the
+    /// column and the paragraph's end indent give the line.
+    fn ends_at_object(&self) -> bool {
+        let end = self.width.0 - self.paragraph.props().indent().end().0;
+        self.room.is_some_and(|(_, to)| to.0 < end - EPSILON)
     }
 
     /// Whether a tab at `x` goes to a start stop past `end`, the end of the line.
@@ -1979,8 +1991,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 PieceKind::Object { item, height } => {
                     if let Some(height) = height {
                         object = true;
-                        extent.ascent = extent.ascent.max(height.0);
-                        extent.empty = false;
+                        extent.raise(height.0);
                     } else if let Some(style) = item_style(self.itemized, *item) {
                         let metrics = self.style_metrics(style);
                         extent.add(metrics, Pt(0.0));
@@ -2012,10 +2023,30 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 let metrics = self.style_metrics(self.paragraph.mark());
                 extent.add(metrics, Pt(0.0));
             }
+        } else if object && !text && last {
+            // The last line of a paragraph of inline objects alone is as tall as the taller
+            // of them and of the mark's line: Word's reference of
+            // `word-rules/E-cut-lines-shapes.docx` lays out a line of 0 pt and a horizontal
+            // rule of 1.5 pt, each alone in a paragraph of Calibri 11 pt, in a line as tall
+            // as an empty one, the line and the rule on the mark's baseline, while taller
+            // pictures and text boxes take only their own height (above). An object taller
+            // than the mark's ascent stands on a baseline as low as its height, the descent
+            // below it shrinking to what the mark's line leaves: a hypothesis between the
+            // two, which keeps a taller object's line no lower than a shorter one's.
+            let metrics = self.style_metrics(self.paragraph.mark());
+            let line = metrics.ascent.0 + metrics.descent.0 + metrics.leading.0;
+            if extent.ascent <= metrics.ascent.0 {
+                extent.add(metrics, Pt(0.0));
+            } else if extent.ascent < line {
+                extent.descent = extent.descent.max(line - extent.ascent);
+            }
         }
-        let leading = if no_leading { 0.0 } else { extent.leading };
-        let natural = extent.ascent + extent.descent + leading;
-        let top = leading + extent.ascent;
+        let top = if no_leading {
+            extent.ascent
+        } else {
+            extent.top()
+        };
+        let natural = top + extent.descent;
         let (height, baseline, below_text) = match self.line_spacing() {
             // The room multiple lines add goes below the text, and at the foot of a page
             // it may reach past the bottom of the body: Word keeps the last of the four
@@ -2153,12 +2184,24 @@ enum DecimalChar {
     Other,
 }
 
-/// The height a line's text reaches above and below its baseline, and the leading.
+/// The height a line's text reaches above and below its baseline, and the room its
+/// leading takes above that.
 #[derive(Clone, Copy, Debug)]
 struct Extent {
     ascent: f64,
     descent: f64,
+    /// The highest of each run's ascent with its own leading on top: the leading of a
+    /// run in a font of short ascent adds nothing to a line that a taller font sets
+    /// (`E-bold-italic-missing`: Calibri 11 pt beside Liberation Sans 11 pt makes lines of
+    /// 13.43 pt, Word's 13.44, where the largest leading above the largest ascent makes
+    /// 13.79; `E-symbol-font`: Liberation Sans beside the symbol font, which has Noto
+    /// Sans's metrics, 14.98 pt, Word's 15.00; #657).
+    top: f64,
+    /// The largest leading of the line's runs.
     leading: f64,
+    /// The tallest inline object, which stands on the baseline under the line's largest
+    /// leading: a hypothesis until a Word render.
+    objects: f64,
     empty: bool,
 }
 
@@ -2167,7 +2210,9 @@ impl Default for Extent {
         Self {
             ascent: 0.0,
             descent: 0.0,
+            top: 0.0,
             leading: 0.0,
+            objects: 0.0,
             empty: true,
         }
     }
@@ -2178,8 +2223,21 @@ impl Extent {
     fn add(&mut self, metrics: LineMetrics, shift: Pt) {
         self.ascent = self.ascent.max(metrics.ascent.0 + shift.0);
         self.descent = self.descent.max(metrics.descent.0 - shift.0);
+        self.top = self.top.max(metrics.ascent.0 + shift.0 + metrics.leading.0);
         self.leading = self.leading.max(metrics.leading.0);
         self.empty = false;
+    }
+
+    /// Adds an object `height` tall that stands on the baseline.
+    fn raise(&mut self, height: f64) {
+        self.ascent = self.ascent.max(height);
+        self.objects = self.objects.max(height);
+        self.empty = false;
+    }
+
+    /// How far above the baseline the line reaches, its leading included.
+    fn top(&self) -> f64 {
+        self.top.max(self.objects + self.leading)
     }
 }
 
@@ -2357,7 +2415,9 @@ impl Cursor {
     ///   past the edge of the page. Hypotheses until a Word render: that the automatic
     ///   stops past the end are not taken; that mode 11 takes the paragraph's own as
     ///   modes 12 and 14 do; and that in table cells and text boxes, which the renders do
-    ///   not show and where the text would run past the cell or the box, none is taken.
+    ///   not show and where the text would run past the cell or the box, none is taken;
+    ///   and that none is taken past the end of a part of a line that ends at a floating
+    ///   object, where the text would be drawn over the object (#663).
     ///
     /// A stop at the end itself is within the line: Word's render of `cv-en-compact.docx`
     /// ends the text of an end tab at the right margin.
@@ -2993,6 +3053,97 @@ mod tests {
         let width = 41.0 + hyphen - 0.5;
         let (layout, _) = lay_in_mode(minimal(), CompatMode::Word2013, hyphenated, both, width);
         assert_eq!(widths(&layout), [width, 24.0]);
+    }
+
+    #[test]
+    fn each_run_s_leading_stands_on_its_own_ascent() {
+        use crate::metrics::{TypoRule, line_metrics};
+        use crate::testing::{face, renamed, with_typo_metrics};
+        // #657: a line's top is the highest of each run's ascent with its own leading on
+        // top, as Word's lines of mixed fonts in `E-symbol-font` show. Two copies of the
+        // test font at 10 pt, one with its Windows metrics and no leading, the other with
+        // its typographic metrics, a shorter ascent and a leading: the line takes the
+        // taller ascent, and the other run's leading adds nothing above it.
+        let windows = minimal();
+        let typo = renamed(with_typo_metrics(minimal()), "Officewright Typo");
+        let size = Pt(10.0);
+        let a = line_metrics(&face(windows.clone()), size, TypoRule::default());
+        let b = line_metrics(&face(typo.clone()), size, TypoRule::default());
+        // The case the rule is about: the taller run has the smaller leading.
+        assert!(
+            a.ascent.0 > b.ascent.0 + b.leading.0 && a.leading.0 < b.leading.0,
+            "{a:?} {b:?}"
+        );
+        let book = book(vec![windows, typo]);
+        let mut document = Document::default();
+        let style = |family: &str, document: &mut Document| {
+            document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new(family))
+                    .with_size(size),
+            )
+        };
+        let tall = style("Officewright Test", &mut document);
+        let gapped = style("Officewright Typo", &mut document);
+        let paragraph = Paragraph::new(tall)
+            .with_inlines([Inline::text("A ", tall), Inline::text("A", gapped)]);
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let location = Location::default();
+        let layout = lay_out(
+            &document,
+            &paragraph,
+            Pt(100.0),
+            &mut fonts,
+            &mut shaper,
+            &location,
+        );
+        let line = layout.lines.first().expect("a line");
+        let top = (a.ascent.0 + a.leading.0).max(b.ascent.0 + b.leading.0);
+        let bottom = a.descent.0.max(b.descent.0);
+        assert!((line.height.0 - (top + bottom)).abs() < 1e-9, "{line:?}");
+        assert!((line.baseline.0 - top).abs() < 1e-9, "{line:?}");
+    }
+
+    #[test]
+    fn an_inline_object_sets_the_top_of_a_line_without_leading() {
+        use crate::ir::{
+            CompatFlag, DocumentSettings, ImageData, ImageFormat, InlineObject, ObjectContent,
+            Picture, Size,
+        };
+        // Review of #670: with `noLeading` the line's top is its largest ascent, and an inline
+        // picture 30 pt high beside 10 pt text of the test font sets it: the baseline 30 pt
+        // below the top, and the line as tall as the picture and the text's descent.
+        let book = book(vec![minimal()]);
+        let mut document =
+            Document::new(DocumentSettings::default().with_compat_flags([CompatFlag::NoLeading]));
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let paragraph = Paragraph::new(style).with_inlines([
+            Inline::text("A", style),
+            Inline::Object(InlineObject::new(
+                ObjectContent::Picture(Picture::new(image)),
+                Size::new(Pt(40.0), Pt(30.0)),
+            )),
+        ]);
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let location = Location::default();
+        let layout = lay_out(
+            &document,
+            &paragraph,
+            Pt(200.0),
+            &mut fonts,
+            &mut shaper,
+            &location,
+        );
+        let line = layout.lines.first().expect("a line");
+        assert_eq!(line.baseline, Pt(30.0));
+        assert!(line.height.0 > 30.0 && line.height.0 < 35.0, "{line:?}");
     }
 
     #[test]

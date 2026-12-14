@@ -4113,7 +4113,7 @@ fn translates_vml_pictures_as_pictures_are() {
         bare_floating_vml_picture("rIdPng"),
         inline_picture("rIdPng"),
         vml_picture("rIdGone", "width:1pt;height:1pt", "", "", ""),
-        pict(r#"<v:line from="0,0" to="10pt,0"/>"#),
+        pict(r#"<v:oval style="width:10pt;height:10pt"/>"#),
         vml_picture("rIdPng", "height:1pt", "", "", ""),
         vml_picture(
             "rIdPng",
@@ -4137,7 +4137,7 @@ fn translates_vml_pictures_as_pictures_are() {
         }
     };
     let inlines = paragraphs(&translation)[0].inlines();
-    // The line, the picture without a width and the hidden one are left out.
+    // The oval, the picture without a width and the hidden one are left out.
     assert_eq!(inlines.len(), 5);
 
     let ir::Inline::Object(object) = &inlines[0] else {

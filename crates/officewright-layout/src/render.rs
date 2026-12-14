@@ -1080,6 +1080,7 @@ fn line_path(line: &LineItem, flip: impl Fn(Pt) -> Pt) -> (pdf::GraphicsPath, pd
         LineStyle::LongDashed => &[8.0, 3.0],
         LineStyle::DotDash => &[4.0, 2.0, 1.0, 2.0],
         LineStyle::DotDotDash => &[4.0, 2.0, 1.0, 2.0, 1.0, 2.0],
+        LineStyle::Shape(dash) => dash.pattern(),
         LineStyle::Solid | LineStyle::Wave => &[],
     };
     let stroke = if dashes.is_empty() || width <= 0.0 {
@@ -1124,6 +1125,7 @@ impl From<pdf::Error> for Error {
 mod tests {
     use super::*;
     use crate::display::Cluster;
+    use crate::ir::LineDash;
 
     #[test]
     fn a_layout_pass_that_numpages_makes_necessary_paints_a_pdf_of_its_own() {
@@ -1710,7 +1712,7 @@ mod tests {
         ));
         let bordered = ParagraphProps::default()
             .with_page_break_before(true)
-            .with_borders(ParagraphBorders::default().with_top(Some(Border::default())));
+            .with_borders(ParagraphBorders::default().with_bar(Some(Border::default())));
         document.add_section(
             Section::new(PageSetup::new(PageSize::A4)).with_blocks([
                 Block::from(Paragraph::new(style).with_inlines([picture])),
@@ -2797,6 +2799,13 @@ mod tests {
             dashes(LineStyle::DotDotDash),
             [2.0, 1.0, 0.5, 1.0, 0.5, 1.0]
         );
+        // A shape's line takes the preset's lengths in widths of the line (0.5 pt here).
+        assert_eq!(dashes(LineStyle::Shape(LineDash::Dash)), [2.0, 1.5]);
+        assert_eq!(
+            dashes(LineStyle::Shape(LineDash::SystemDashDot)),
+            [1.5, 0.5, 0.5, 0.5]
+        );
+        assert_eq!(dashes(LineStyle::Shape(LineDash::Solid)), Vec::<f64>::new());
         // A wave of 50 pt in half-waves of 1 pt: one path, no dashes.
         let (wave, stroke) = line_path(&line(LineStyle::Wave, (10.0, 20.0), (60.0, 20.0)), flip);
         assert!(stroke.dash().is_empty());

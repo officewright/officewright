@@ -613,7 +613,8 @@ impl Layer for CharacterLevel {
 /// The typeface a theme font stands for (ECMA-376 §17.15.1.88): with `w:themeFontLang`,
 /// the theme's font for the script of the language it gives for the slot (`w:val` for
 /// ascii and hAnsi, `w:eastAsia`, `w:bidi`); else, or when the theme has no font for
-/// that script, the theme's latin, ea or cs font. A document without a theme part has
+/// that script, the theme's latin, ea or cs font; none for a complex script slot whose
+/// language Word does not read or that has none. A document without a theme part has
 /// Word's default theme ([`OFFICE_THEME_LATIN`], [`OFFICE_THEME_SCRIPTS`]).
 fn theme_font(document: &Document, font: ThemeFont) -> Option<String> {
     let (major, slot) = match font {
@@ -630,6 +631,15 @@ fn theme_font(document: &Document, font: ThemeFont) -> Option<String> {
         Slot::EastAsia => languages.and_then(|l| l.east_asia()),
         Slot::ComplexScript => languages.and_then(|l| l.bidi()),
     };
+    // A complex script theme font stands for no typeface when the theme font languages
+    // give none Word reads for it: Word then draws its default, Times New Roman, not the
+    // theme's cs font, as its renders of `word-rules/E-theme-font-lang-jv`, `-nqo`, `-sat`
+    // and `-zgh` show (their re-saved copies write `<w:themeFontLang/>`). Without
+    // `w:themeFontLang` at all, the theme's cs font is taken: a hypothesis until a Word
+    // render shows such a document.
+    if slot == Slot::ComplexScript && languages.is_some() && !language.is_some_and(word_reads) {
+        return None;
+    }
     let script = language.and_then(script_of);
     let not_empty = |typeface: &&str| !typeface.is_empty();
     let Some(theme) = document.theme.as_ref() else {
@@ -663,7 +673,7 @@ fn theme_font(document: &Document, font: ThemeFont) -> Option<String> {
     by_language.or(by_slot.filter(not_empty)).map(Into::into)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Slot {
     Latin,
     EastAsia,
@@ -681,10 +691,46 @@ const THEME_SCRIPTS: [&str; 50] = [
     "Sora", "Tale", "Talu", "Tfng",
 ];
 
+/// The primary language subtags of the language tags Word reads: those of the tags with
+/// an assigned LCID, the table of [MS-LCID] section 2.2 (revision 16.0 of 2024-04-23),
+/// sorted. Word drops a theme font language that is not one of them as it opens the
+/// document: its re-saved copies of `word-rules/E-theme-font-lang-jv`, `-nqo`, `-sat` and
+/// `-zgh` write `<w:themeFontLang/>` for `jv-ID`, `nqo`, `sat` and `zgh-Tfng`, none of
+/// which has an assigned LCID (section 2.2.1 lists `jv`, `nqo` and `zgh` with 0x1000, and
+/// `sat` not at all), and keep `my-MM` (0x0455) of `-my`.
+const WORD_LANGUAGES: [&str; 152] = [
+    "af", "am", "ar", "arn", "as", "az", "ba", "be", "bg", "bin", "bn", "bo", "br", "bs", "ca",
+    "chr", "co", "cs", "cy", "da", "de", "dsb", "dv", "dz", "el", "en", "es", "et", "eu", "fa",
+    "ff", "fi", "fil", "fo", "fr", "fy", "ga", "gd", "gl", "gn", "gsw", "gu", "ha", "haw", "he",
+    "hi", "hr", "hsb", "hu", "hy", "ibb", "id", "ig", "ii", "is", "it", "iu", "ja", "ka", "khb",
+    "kk", "kl", "km", "kn", "ko", "kok", "kr", "ks", "ku", "ky", "la", "lb", "lo", "lt", "lv",
+    "mi", "mk", "ml", "mn", "mni", "moh", "mr", "ms", "mt", "my", "nb", "ne", "nl", "nn", "no",
+    "nso", "oc", "om", "or", "pa", "pap", "pl", "plt", "prs", "ps", "pt", "qps", "quc", "qut",
+    "quz", "rm", "ro", "ru", "rw", "sa", "sah", "sd", "se", "si", "sk", "sl", "sma", "smj", "smn",
+    "sms", "so", "sq", "sr", "st", "sv", "sw", "syr", "ta", "tdd", "te", "tg", "th", "ti", "tk",
+    "tmz", "tn", "tr", "ts", "tt", "tzm", "ug", "uk", "ur", "uz", "ve", "vi", "wo", "xh", "yi",
+    "yo", "zh", "zu",
+];
+
+/// Whether Word reads a language tag: one whose primary language subtag
+/// [`WORD_LANGUAGES`] holds.
+fn word_reads(language: &str) -> bool {
+    let primary = language.split(['-', '_']).next().unwrap_or_default();
+    WORD_LANGUAGES
+        .binary_search(&primary.to_ascii_lowercase().as_str())
+        .is_ok()
+}
+
 /// The ISO 15924 code of the script of a language tag, as themes name scripts for their
 /// fonts (`Jpan`, `Arab`…): the tag's script subtag when it has one (`zh-Hant`,
-/// `mn-Mong-CN`), else the usual script of the language.
+/// `mn-Mong-CN`), else the usual script of the language. None for a tag Word does not
+/// read ([`WORD_LANGUAGES`]), whatever its subtags: Word draws the Latin text of
+/// `word-rules/E-theme-font-lang-zgh` (`zgh-Tfng`) in the theme's Latin font, not its
+/// Tfng font.
 fn script_of(language: &str) -> Option<&'static str> {
+    if !word_reads(language) {
+        return None;
+    }
     let mut parts = language.split(['-', '_']);
     let primary = parts.next()?.to_ascii_lowercase();
     let mut region = String::new();
@@ -726,6 +772,9 @@ fn script_of(language: &str) -> Option<&'static str> {
         "ml" => "Mlym",
         "lo" => "Laoo",
         "si" => "Sinh",
+        // Word draws the Latin and complex script text of
+        // `word-rules/E-theme-font-lang-my` (`my-MM`) in the theme's Mymr font.
+        "my" => "Mymr",
         // Mongolian is written in the Mongolian script in China, in Cyrillic elsewhere.
         "mn" if region == "CN" => "Mong",
         "ru" | "uk" | "be" | "bg" | "mk" | "kk" | "ky" | "tg" | "mn" => "Cyrl",
@@ -866,6 +915,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn word_s_languages_are_sorted_lower_case_primary_subtags() {
+        // word_reads looks them up by binary search.
+        assert!(WORD_LANGUAGES.windows(2).all(|pair| pair[0] < pair[1]));
+        // From the review of #737: no first letters of the descriptive rows of section
+        // 2.2's table ("Locale without assigned LCID", "Neither defined nor reserved",
+        // "Reserved", "Unassigned LCID").
+        for not_a_language in ["loc", "nei", "res", "una"] {
+            assert!(!word_reads(not_a_language), "{not_a_language}");
+        }
+        assert!(WORD_LANGUAGES.iter().all(|language| {
+            (2..=3).contains(&language.len()) && language.bytes().all(|b| b.is_ascii_lowercase())
+        }));
+        assert!(
+            word_reads("MY-mm") && word_reads("en_US") && !word_reads("") && !word_reads("zgh")
+        );
+    }
+
+    #[test]
     fn finds_the_script_of_a_language_tag() {
         let cases = [
             ("ja-JP", Some("Jpan")),
@@ -877,6 +944,19 @@ mod tests {
             ("mn-Mong-CN", Some("Mong")),
             ("sr-Latn-RS", Some("Latn")),
             ("ar_SA", Some("Arab")),
+            // E-theme-font-lang-my: Burmese takes Mymr.
+            ("my-MM", Some("Mymr")),
+            ("my", Some("Mymr")),
+            // E-theme-font-lang-jv, -nqo, -sat, -zgh: languages without an assigned LCID
+            // take no script, whatever their subtags.
+            ("jv-ID", None),
+            ("nqo", None),
+            ("sat", None),
+            ("zgh-Tfng", None),
+            ("und-Mymr", None),
+            // A language with an assigned LCID and a script subtag takes that script.
+            ("tzm-Tfng-MA", Some("Tfng")),
+            ("SR-cyrl", Some("Cyrl")),
             ("en-US", None),
             ("", None),
         ];
