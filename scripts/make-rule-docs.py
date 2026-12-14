@@ -10958,6 +10958,62 @@ def rule_hmerge() -> Doc:
     )
 
 
+# The line of a paragraph that holds only an inline picture (#684). Word's reference of
+# E-cut-lines-shapes lays out a 0 pt line and a 1.5 pt rule, each alone in a paragraph of
+# Calibri 11 pt, in a line as tall as an empty one; these documents go on from there to
+# pictures taller than the empty line. In Liberation Sans 11 pt the paragraph mark's ascent
+# is 9.96 pt and its line 12.65 pt, of which 0.36 pt is the font's line gap (hhea lineGap),
+# which the legacy w:compat option noLeading leaves out: 12.29 pt. The pictures, 72 pt wide,
+# are as tall as OBJECT_LINE_SIZES, below the mark's ascent, between it and the line without
+# and with the gap, and above. In each case a label, the paragraph of the picture and a
+# paragraph of text follow one another without space between them; an empty paragraph in
+# the place of the picture's, first and last, gives the lines to compare.
+OBJECT_LINE_SIZES = (1, 8, 9, 10, 11, 12, 12.3, 12.6, 13, 14, 20)
+OBJECT_LINE_PICTURE = ("image1.png", grey_png(96, 16))
+
+
+def object_line_height(mode: int, no_leading: bool) -> Doc:
+    def case(n: int, label: str, middle: str) -> str:
+        return (para(run(f"Case {n:02d}: {label}"), keep_next=True)
+                + middle + para(run(f"The paragraph after case {n:02d}.")))
+
+    empty = "the next paragraph is empty (to compare)"
+    sizes = OBJECT_LINE_SIZES
+    body = case(1, empty, para(keep_next=True))
+    for n, size in enumerate(sizes, 2):
+        picture = picture_run(inline_drawing(n, 72, size,
+                                             drawing_picture("image1.png", 72, size)))
+        body += case(n, "the next paragraph holds only an inline picture 72 pt wide and "
+                     f"{size:g} pt tall", para(picture, keep_next=True))
+    body += case(len(sizes) + 2, empty, para(keep_next=True))
+    name = "E-object-line-height" + ("-noleading" if no_leading else "")
+    flag = ""
+    if no_leading and mode == 15:
+        flag = (", with the w:compat option noLeading in mode 15, whose re-saved copy shows "
+                "whether Word keeps the option there")
+    elif no_leading:
+        flag = (f", with the w:compat option noLeading in compatibility mode {mode}, where "
+                "Word keeps and applies legacy w:compat options it drops in mode 15, such as "
+                "doNotUseIndentAsNumberingTabStop")
+    elif mode != 15:
+        flag = f", in compatibility mode {mode}"
+    if mode != 15:
+        name += f"-{mode}"
+    listed = ", ".join(f"{size:g}" for size in sizes[:-1]) + f" or {sizes[-1]:g}"
+    return Doc(
+        name,
+        "How tall Word makes the line of a paragraph that holds only an inline picture 72 pt "
+        f"wide and {listed} pt tall, between a label and a paragraph of text, beside empty "
+        "paragraphs; Liberation Sans 11 pt, its ascent 9.96 pt and its line 12.65 pt with its "
+        f"line gap of 0.36 pt, 12.29 pt without{flag}",
+        body + para(run("End of the document.")),
+        mode=mode,
+        compat_flags=("noLeading",) if no_leading else (),
+        run_default_fonts=LIBERATION_DEFAULTS,
+        media=(OBJECT_LINE_PICTURE,),
+    )
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -11254,6 +11310,10 @@ def documents() -> list[Doc]:
         solidus_break(14),
         *(space_before_top(mode) for mode in (14, 12, 11)),
         rule_hmerge(),
+        object_line_height(15, False),
+        object_line_height(15, True),
+        object_line_height(14, False),
+        object_line_height(14, True),
     ]
 
 

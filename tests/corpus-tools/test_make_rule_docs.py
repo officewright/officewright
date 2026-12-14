@@ -418,6 +418,8 @@ class Packages(unittest.TestCase):
                 "E-table-autofit-grow-15": {"growAutofit"},
                 "E-underline-trailspace-indent": {"ulTrailSpace"},
                 "E-whitespace-compat": {"doNotUseIndentAsNumberingTabStop"},
+                "E-object-line-height-noleading": {"noLeading"},
+                "E-object-line-height-noleading-14": {"noLeading"},
             }.get(doc.name, set())
             self.assertEqual(flags, expected, doc.name)
             # The documents about a setting name its value; every other document in mode 15
@@ -11128,6 +11130,147 @@ class RuleHMerge(unittest.TestCase):
     def test_refuses_another_merge(self):
         with self.assertRaisesRegex(ValueError, "vMerge is not a way to merge cells"):
             rules.merge_table(1, (1, 2), "vMerge", rules.MERGE_GRID)
+
+
+class ObjectLineHeight(unittest.TestCase):
+    """#684: inline pictures 1 to 20 pt tall alone in a paragraph, with and without the
+    compat option noLeading, in modes 15 and 14; each label read against its markup."""
+
+    NAMES = {("E-object-line-height", 15, False), ("E-object-line-height-noleading", 15, True),
+             ("E-object-line-height-14", 14, False),
+             ("E-object-line-height-noleading-14", 14, True)}
+    PICTURE = re.compile(r"the next paragraph holds only an inline picture (\d+) pt wide and "
+                         r"([\d.]+) pt tall")
+    EMPTY = "the next paragraph is empty (to compare)"
+    LIBERATION = CARLITO.parents[1] / "liberation" / "LiberationSans-Regular.ttf"
+
+    def docs(self):
+        found = [doc for doc in rules.documents() if doc.name.startswith("E-object-line-")]
+        self.assertEqual({(doc.name, doc.mode, "noLeading" in doc.compat_flags)
+                          for doc in found}, self.NAMES)
+        return found
+
+    def metrics(self):
+        """Liberation Sans 11 pt: its ascent, its line without the line gap, the gap."""
+        ascent, descent = win_metrics(self.LIBERATION, 11)
+        tables = font_tables(self.LIBERATION)
+        (units,) = struct.unpack(">H", tables[b"head"][18:20])
+        hhea_ascent, hhea_descent, gap = struct.unpack(">hhh", tables[b"hhea"][4:10])
+        # The hhea line is the Windows one and the gap: the gap is all Word's leading.
+        self.assertEqual((hhea_ascent * 11 / units, -hhea_descent * 11 / units),
+                         (ascent, descent))
+        return ascent, ascent + descent, gap * 11 / units
+
+    def cases(self, doc):
+        """Each case of a document: its label and the paragraph between the label and the
+        paragraph after it."""
+        body = doc_part(doc, "word/document.xml").find(f"{W}body")
+        paragraphs = body.findall(f"{W}p")
+        self.assertEqual(len(paragraphs) % 3, 1)
+        self.assertEqual(b14_text(paragraphs[-1]), "End of the document.")
+        self.assertEqual([e.tag for e in body][-1], f"{W}sectPr")
+        self.assertEqual(len(list(body)), len(paragraphs) + 1)
+        out = []
+        for n, k in enumerate(range(0, len(paragraphs) - 1, 3), 1):
+            label, middle, after = paragraphs[k:k + 3]
+            self.assertTrue(b14_text(label).startswith(f"Case {n:02d}: "))
+            self.assertEqual(b14_text(after), f"The paragraph after case {n:02d}.")
+            for p in (label, middle):
+                self.assertEqual([e.tag for e in p.find(f"{W}pPr")], [f"{W}keepNext"])
+            self.assertIsNone(after.find(f"{W}pPr"))
+            out.append((b14_text(label)[len(f"Case {n:02d}: "):], middle))
+        return out
+
+    def test_cases(self):
+        for doc in self.docs():
+            sizes, ids = [], []
+            cases = self.cases(doc)
+            embeds = {rel.get("Id"): rel.get("Target") for rel in doc_part(
+                doc, "word/_rels/document.xml.rels")}
+            for label, middle in cases:
+                if label == self.EMPTY:
+                    self.assertEqual(list(middle)[1:], [], doc.name)
+                    sizes.append(None)
+                    continue
+                match = self.PICTURE.fullmatch(label)
+                self.assertIsNotNone(match, label)
+                runs = middle.findall(f"{W}r")
+                self.assertEqual(len(runs), 1, label)
+                self.assertEqual([e.tag for e in runs[0]], [f"{W}drawing"], label)
+                self.assertEqual(b14_text(middle), "", label)
+                (inline,) = middle.iter(f"{WP}inline")
+                size = (int(match[1]) * EMU_PT, round(float(match[2]) * EMU_PT))
+                extent = inline.find(f"{WP}extent")
+                self.assertEqual((int(extent.get("cx")), int(extent.get("cy"))), size, label)
+                ext = inline.find(f".//{PIC}spPr/{DML}xfrm/{DML}ext")
+                self.assertEqual((int(ext.get("cx")), int(ext.get("cy"))), size, label)
+                for side in "TBLR":
+                    self.assertEqual(inline.get(f"dist{side}"), "0", label)
+                blip = inline.find(f".//{DML}blip")
+                self.assertEqual(embeds[blip.get(f"{REL_ID}embed")], "media/image1.png")
+                ids.append(inline.find(f"{WP}docPr").get("id"))
+                sizes.append(float(match[2]))
+            # Empty paragraphs first and last, the pictures between them in growing order.
+            self.assertEqual(sizes, [None, *rules.OBJECT_LINE_SIZES, None], doc.name)
+            self.assertEqual(len(ids), len(set(ids)))
+            self.assertEqual([name for name, _ in doc.media], ["image1.png"])
+
+    def test_lines_meet(self):
+        # The document defaults give single lines with no space between paragraphs, and no
+        # paragraph or run sets its own font, size or spacing.
+        for doc in self.docs():
+            default = doc_part(doc, "word/styles.xml").find(
+                f"{W}docDefaults/{W}pPrDefault/{W}pPr/{W}spacing")
+            self.assertEqual({k[len(W):]: v for k, v in default.attrib.items()},
+                             {"after": "0", "line": "240", "lineRule": "auto"})
+            body = doc_part(doc, "word/document.xml").find(f"{W}body")
+            self.assertEqual([e.tag for e in body.iter() if e.tag in (
+                f"{W}rPr", f"{W}spacing", f"{W}pStyle", f"{W}rStyle")], [], doc.name)
+            self.assertEqual(run_defaults(doc), ({"Liberation Sans"}, 11))
+
+    def test_settings_and_purpose(self):
+        ascent, line, gap = self.metrics()
+        for doc in self.docs():
+            flags, mode = compat(doc)
+            no_leading = "-noleading" in doc.name
+            self.assertEqual(flags, ["noLeading"] if no_leading else [], doc.name)
+            self.assertEqual(mode, 14 if doc.name.endswith("-14") else 15, doc.name)
+            purpose = doc.purpose
+            self.assertIn(f"Liberation Sans 11 pt, its ascent {ascent:.2f} pt and its line "
+                          f"{line + gap:.2f} pt with its line gap of {gap:.2f} pt, "
+                          f"{line:.2f} pt without", purpose)
+            listed = ", ".join(f"{s:g}" for s in rules.OBJECT_LINE_SIZES[:-1])
+            self.assertIn(f"72 pt wide and {listed} or {rules.OBJECT_LINE_SIZES[-1]:g} pt tall",
+                          purpose)
+            self.assertEqual("noLeading" in purpose, no_leading, doc.name)
+            self.assertEqual(f"compatibility mode {mode}" in purpose, mode != 15, doc.name)
+            self.assertEqual("re-saved copy shows whether Word keeps the option" in purpose,
+                             no_leading and mode == 15, doc.name)
+
+    def test_sizes_lie_around_the_marks_line(self):
+        # Below the mark's ascent, between it and its line without the gap, between that and
+        # the line with it, and above.
+        ascent, line, gap = self.metrics()
+        sizes = rules.OBJECT_LINE_SIZES
+        self.assertEqual(sorted(sizes), list(sizes))
+        for low, high in ((0, ascent), (ascent, line), (line, line + gap),
+                          (line + gap, float("inf"))):
+            self.assertGreaterEqual(len([s for s in sizes if low < s < high]), 2, (low, high))
+
+    def test_mode_14_keeps_the_option_word_drops_in_mode_15(self):
+        # What the mode 14 document's purpose says, from Word's re-saved copies.
+        def flags(name):
+            path = SCRIPTS.parent / f"tests/corpus/resaved/word-rules/{name}.docx"
+            with zipfile.ZipFile(path) as archive:
+                settings = ElementTree.fromstring(archive.read("word/settings.xml"))
+            return [c.tag[len(W):] for c in settings.find(f"{W}compat")
+                    if c.tag != f"{W}compatSetting"]
+
+        self.assertEqual(flags("E-tab-hanging-noindenttab-14"),
+                         ["doNotUseIndentAsNumberingTabStop"])
+        self.assertEqual(flags("E-tab-hanging-noindenttab"), [])
+        doc = doc_named("E-object-line-height-noleading-14")
+        self.assertIn("such as doNotUseIndentAsNumberingTabStop", doc.purpose)
 
 
 if __name__ == "__main__":
