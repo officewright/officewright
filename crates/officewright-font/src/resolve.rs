@@ -930,14 +930,13 @@ mod tests {
         let book = book(&[
             system(TestFont::new("Carlito")),
             system(TestFont::new("Liberation Sans")),
-            system(TestFont::new("Calibri Light")),
         ]);
         // Carlito for Calibri, by the reference of `E-spacing-condensed`.
         let calibri = book.resolve(&FontRequest::new("Calibri").bold(true));
         assert_eq!(calibri.kind(), ResolutionKind::MetricCompatible);
         assert!(calibri.typographic_ascent());
         // Carlito as itself, another pair's substitute, and a family that only starts
-        // like Calibri do not.
+        // like Calibri (not in the book, so a fallback) do not.
         assert!(
             !book
                 .resolve(&FontRequest::new("Carlito"))

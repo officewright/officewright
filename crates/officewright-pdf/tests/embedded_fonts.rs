@@ -549,16 +549,7 @@ fn descriptor_metrics(font: &Font) -> TestResult<String> {
 
 /// `font` with `USE_TYPO_METRICS` (bit 7 of `fsSelection` in `OS/2`) set.
 fn with_use_typo_metrics(mut font: Vec<u8>) -> TestResult<Vec<u8>> {
-    let tables = usize::from(u16::from_be_bytes(
-        font.get(4..6).ok_or("short")?.try_into()?,
-    ));
-    let os2 = (0..tables)
-        .map(|i| 12 + 16 * i)
-        .find(|&at| font.get(at..at + 4) == Some(b"OS/2"))
-        .ok_or("no OS/2")?;
-    let offset = usize::try_from(u32::from_be_bytes(
-        font.get(os2 + 8..os2 + 12).ok_or("short")?.try_into()?,
-    ))?;
+    let offset = table(&font, b"OS/2").ok_or("no OS/2")?;
     let selection = font.get_mut(offset + 62..offset + 64).ok_or("short OS/2")?;
     let value = u16::from_be_bytes(selection.try_into()?) | 0x80;
     selection.copy_from_slice(&value.to_be_bytes());
@@ -604,6 +595,37 @@ fn the_descriptor_gives_the_ascent_word_gives() -> TestResult {
         descriptor_metrics(&Font::from_bytes(flagged, 0)?)?,
         "/Ascent 728.0273 /Descent -210.4492 /CapHeight 728.0273"
     );
+    // A font whose typographic metrics are left at zero has its hhea descent and OS/2
+    // cap height (Liberation Sans: -434 and 1409).
+    let mut unset = liberation_sans()?;
+    let offset = table(&unset, b"OS/2").ok_or("no OS/2")?;
+    unset
+        .get_mut(offset + 68..offset + 74)
+        .ok_or("short OS/2")?
+        .fill(0);
+    assert_eq!(
+        descriptor_metrics(&Font::from_bytes(unset, 0)?)?,
+        "/Ascent 905.2734 /Descent -211.9141 /CapHeight 687.9883"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_face_as_itself_and_as_a_substitute_are_two_fonts() -> TestResult {
+    // Carlito drawn as itself and for Calibri in one document: two PDF fonts, each with
+    // its own descriptor, not one with the descriptor of whichever came first.
+    let face = FontFace::from_bytes(read("tests/fonts/carlito/Carlito-Regular.ttf")?, 0)?;
+    let itself = Font::from_face(face.clone())?;
+    let substitute = Font::from_face_with_typographic_ascent(face)?;
+    assert_ne!(itself, substitute);
+    let mut doc = Document::new();
+    for font in [&itself, &substitute] {
+        doc.add_page(PageSize::A4)?
+            .add_text(Pt(72.0), Pt(700.0), font, Pt(12.0), "Ab")?;
+    }
+    let pdf = pdf_text(&doc)?;
+    assert!(pdf.contains("/Ascent 952.1484"), "{pdf}");
+    assert!(pdf.contains("/Ascent 750"), "{pdf}");
     Ok(())
 }
 

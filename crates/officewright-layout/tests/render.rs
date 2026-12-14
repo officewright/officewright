@@ -761,24 +761,49 @@ fn carlito_drawn_for_calibri_has_the_ascent_word_gives_calibri() -> TestResult {
     // Issue #649: Word writes Calibri's descriptor with its typographic ascent, and text
     // extractors put the tops of its words by the ascent. Carlito, which stands in for it,
     // takes its own typographic ascent there; as itself, its Windows ascent, as Word
-    // writes it in the `-open` references.
-    let ascent = |family: &str| -> TestResult<String> {
+    // writes it in the `-open` references. A document with both has two PDF fonts of
+    // Carlito, whichever comes first.
+    let ascents = |paragraphs: &[(&str, &str)]| -> TestResult<Vec<String>> {
         let mut document = Document::default();
-        let style = document.add_run_style(
-            RunStyle::default()
-                .with_fonts(RunFonts::new(family))
-                .with_size(Pt(11.0)),
-        );
-        document.add_section(Section::new(PageSetup::new(PageSize::A4)).with_blocks(vec![
-            Paragraph::new(style).with_inlines([Inline::text("Ab", style)]).into(),
-        ]));
+        let mut blocks = Vec::new();
+        for &(mark, text) in paragraphs {
+            let style = |document: &mut Document, family: &str| {
+                document.add_run_style(
+                    RunStyle::default()
+                        .with_fonts(RunFonts::new(family))
+                        .with_size(Pt(11.0)),
+                )
+            };
+            let (mark, text) = (style(&mut document, mark), style(&mut document, text));
+            blocks.push(
+                Paragraph::new(mark)
+                    .with_inlines([Inline::text("Ab", text)])
+                    .into(),
+            );
+        }
+        document.add_section(Section::new(PageSetup::new(PageSize::A4)).with_blocks(blocks));
         let rendered = render_pdf(&document, &book()?, &plain())?;
         let pdf = text(rendered.pdf())?;
-        let (_, rest) = pdf.split_once("/Ascent ").ok_or("no /Ascent")?;
-        let (value, _) = rest.split_once(' ').ok_or("no end")?;
-        Ok(value.to_owned())
+        let mut found: Vec<String> = pdf
+            .split("/Ascent ")
+            .skip(1)
+            .filter_map(|rest| rest.split(' ').next().map(str::to_owned))
+            .collect();
+        found.sort();
+        Ok(found)
     };
-    assert_eq!(ascent("Calibri")?, "750");
-    assert_eq!(ascent("Carlito")?, "952.1484");
+    assert_eq!(ascents(&[("Calibri", "Calibri")])?, ["750"]);
+    assert_eq!(ascents(&[("Carlito", "Carlito")])?, ["952.1484"]);
+    assert_eq!(
+        ascents(&[("Carlito", "Carlito"), ("Calibri", "Calibri")])?,
+        ["750", "952.1484"]
+    );
+    assert_eq!(
+        ascents(&[("Calibri", "Calibri"), ("Carlito", "Carlito")])?,
+        ["750", "952.1484"]
+    );
+    // Calibri in a paragraph mark alone, which draws nothing, leaves the text in Carlito
+    // with Carlito's ascent (the document defaults of `word-rules/E-smallcaps-12`).
+    assert_eq!(ascents(&[("Calibri", "Carlito")])?, ["952.1484"]);
     Ok(())
 }

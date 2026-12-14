@@ -258,14 +258,16 @@ impl<'a> Prepared<'a> {
     ///   Carlito's Windows ascent and typographic descent);
     /// - the cap height is the typographic ascent, as in Word's descriptors.
     ///
-    /// A font without an `OS/2` table has `hhea`'s ascent and descent, and its cap height
-    /// is its ascent.
+    /// A font without an `OS/2` table, or with typographic metrics left at zero, has
+    /// `hhea`'s ascent and descent, and its cap height is its `OS/2` cap height or its
+    /// ascent.
     fn metrics(&self) -> String {
         let face = &self.font.face;
         let bbox = face.bounding_box();
         let metrics = face.metrics();
         let hhea = metrics.hhea();
-        let typo = metrics.typo();
+        // A font that leaves its typographic metrics at zero has none to give.
+        let typo = metrics.typo().filter(|typo| typo.ascender() > 0);
         let ascender = match typo {
             Some(typo) if self.font.typographic_ascent || metrics.use_typo_metrics() => {
                 typo.ascender()
@@ -276,7 +278,12 @@ impl<'a> Prepared<'a> {
         let descent = self.scale(f64::from(
             typo.map_or(hhea.descender(), |typo| typo.descender()),
         ));
-        let cap_height = typo.map_or(ascent, |typo| self.scale(f64::from(typo.ascender())));
+        let cap_height = match typo {
+            Some(typo) => self.scale(f64::from(typo.ascender())),
+            None => face
+                .cap_height()
+                .map_or(ascent, |height| self.scale(f64::from(height))),
+        };
         // Flags (Table 123): the glyphs are addressed by CID, not by a standard Latin
         // encoding, so the font is symbolic.
         let mut flags = 4;

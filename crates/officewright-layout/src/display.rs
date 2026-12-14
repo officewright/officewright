@@ -123,6 +123,9 @@ pub(crate) struct GlyphItem {
     pub(crate) synthetic_bold: bool,
     /// Italic the face lacks, drawn by slanting the glyphs.
     pub(crate) synthetic_italic: bool,
+    /// The face stands in for a font whose PDF Word writes with its typographic ascent
+    /// (Carlito for Calibri): the PDF draws the run with a font that gives the face's own.
+    pub(crate) typographic_ascent: bool,
     /// Where the run starts, on its baseline.
     pub(crate) origin: Point,
     pub(crate) clusters: Vec<Cluster>,
@@ -789,6 +792,7 @@ impl Painting<'_, '_, '_> {
             h_scale: f64::from(style.scale()) / 100.0,
             synthetic_bold: run.synthetic_bold,
             synthetic_italic: run.synthetic_italic,
+            typographic_ascent: run.typographic_ascent,
             origin,
             clusters: clusters
                 .into_iter()
@@ -1157,6 +1161,7 @@ impl Painting<'_, '_, '_> {
             h_scale: look.scale,
             synthetic_bold: choice.synthetic_bold,
             synthetic_italic: choice.synthetic_italic,
+            typographic_ascent: choice.typographic_ascent,
             origin: Point {
                 x: Pt(first * pitch),
                 y: Pt(baseline),

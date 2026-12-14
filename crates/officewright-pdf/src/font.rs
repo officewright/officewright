@@ -28,9 +28,11 @@ const PROBE_BUDGET: u64 = 1 << 16;
 ///   [`Page::add_text`](crate::Page::add_text) lists them.
 ///
 /// Cloning is cheap: the font data is shared. Two fonts are equal if they are the same
-/// standard font or the same face of the same font data, whatever synthetic styles
-/// [`Font::resolve`] gave them, and a document embeds each font once however many pages
-/// use it. A `Font` is `Send` and `Sync`.
+/// standard font or the same face of the same font data with the same ascent, whatever
+/// synthetic styles [`Font::resolve`] gave them, and a document embeds each font once
+/// however many pages use it. A face resolved as the substitute of a font Word writes with
+/// its typographic ascent (`Font::from_face_with_typographic_ascent`) is another font
+/// than the face itself. A `Font` is `Send` and `Sync`.
 #[derive(Clone, Debug)]
 pub struct Font {
     kind: Kind,
@@ -87,7 +89,9 @@ impl PartialEq for Kind {
             (Self::Standard(a), Self::Standard(b)) => a == b,
             (Self::Embedded(a), Self::Embedded(b)) => {
                 Arc::ptr_eq(a, b)
-                    || (a.face.index() == b.face.index() && a.face.data() == b.face.data())
+                    || (a.face.index() == b.face.index()
+                        && a.face.data() == b.face.data()
+                        && a.typographic_ascent == b.typographic_ascent)
             }
             _ => false,
         }
@@ -269,7 +273,10 @@ impl Font {
     /// license restricts. A style the face lacks is reported as synthetic bold or italic,
     /// and [`Page::add_text`](crate::Page::add_text) draws it on top of the face, as the
     /// layout engine does: italic slanted by a third about the baseline, bold filled and
-    /// stroked with a stroke a thirtieth of the size wide.
+    /// stroked with a stroke a thirtieth of the size wide. A metric-compatible substitute
+    /// of a font whose PDF Word writes with its typographic ascent (Carlito for Calibri,
+    /// [`Resolution::typographic_ascent`](officewright_font::Resolution::typographic_ascent))
+    /// gives its own typographic ascent in the font descriptor, as Word gives the font's.
     ///
     /// ```no_run
     /// use officewright_font::{FontBook, FontRequest, FontResolver};
