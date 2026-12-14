@@ -1059,11 +1059,14 @@ impl<'d, 'l> Prepared<'d, 'l> {
             heights.push(height);
         }
         // A merged cell taller than its rows makes the last of them taller (design 8.3),
-        // of an exact height too: a hypothesis until a Word render
-        // (`E-table-merged-exact.docx`). It needs its top margin and its content: its
-        // bottom margin counts in its first row only, and the content's last line ends
-        // on the border below the merge (Word's render of `E-table-vmerge-heights.docx`,
-        // case 07, where row 4's border runs under the merge's last line).
+        // unless that row's height is exact: the row keeps it, and the merge's text is cut
+        // off at the bottom of its span (Word's render of `E-table-vmerge-heights.docx`,
+        // case 15, a merge of five lines over two rows of exactly 20 pt; in case 13, whose
+        // first row is exact and its last not, the last grows). That no other row of the
+        // span grows in its stead is a hypothesis: in case 15 every row of the span is
+        // exact. The merge needs its top margin and its content: its bottom margin counts
+        // in its first row only, and the content's last line ends on the border below the
+        // merge (case 07, where row 4's border runs under the merge's last line).
         for (offset, row) in rows.clone().enumerate() {
             let row_cells = self.rows.get(row).into_iter().flatten();
             for (placed, laid) in row_cells.zip(laid.cells.get(offset).into_iter().flatten()) {
@@ -1072,6 +1075,14 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 };
                 let needed = laid.height() - laid.margins.bottom().0;
                 let spanned = offset..(offset + count).min(heights.len());
+                let exact = spanned
+                    .clone()
+                    .last()
+                    .and_then(|last| self.table.rows().get(rows.start + last))
+                    .is_some_and(|last| matches!(last.height(), RowHeight::Exact(_)));
+                if exact {
+                    continue;
+                }
                 let available: f64 = heights
                     .get(spanned.clone())
                     .unwrap_or(&[])
@@ -3613,6 +3624,60 @@ mod tests {
             .map(|(_, y0, _, _, _)| y0)
             .collect();
         assert!(across.iter().all(|y| *y < 1.0), "{across:?} {grid:?}");
+    }
+
+    #[test]
+    fn rows_of_exact_height_keep_it_under_a_taller_merge_which_is_cut_off() {
+        // `E-table-vmerge-heights.docx`, case 15: a merge of five lines over two rows of
+        // exactly 30 pt, each with a line of its own beside it. Word keeps the rows at
+        // their height and cuts the merge's text off at the bottom of the second.
+        let (document, style) = document(CompatMode::Word2013);
+        let merged = |merge, count| cell(vec![lines(style, count, "C")]).with_vertical_merge(merge);
+        let table = |last: RowHeight| {
+            Table::default()
+                .with_grid([Pt(100.0), Pt(100.0)])
+                .with_rows(vec![
+                    row(vec![
+                        merged(VerticalMerge::Restart, 5),
+                        cell(vec![lines(style, 1, "D")]),
+                    ])
+                    .with_height(RowHeight::Exact(Pt(30.0))),
+                    row(vec![
+                        merged(VerticalMerge::Continue, 1),
+                        cell(vec![lines(style, 1, "E")]),
+                    ])
+                    .with_height(last),
+                ])
+        };
+        let cut = table(RowHeight::Exact(Pt(30.0)));
+        let (_, bands) = laid(&document, &cut, (400.0, &[]));
+        let heights: Vec<f64> = bands.iter().map(|band| band.height.0).collect();
+        assert_eq!(heights, [60.0]);
+        let clips: Vec<(f64, f64)> = bands[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::PushClip { at, height, .. } => Some((at.y.0, height.0)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clips, [(0.0, 60.0)]);
+        let notes = reported(&document, &cut, 400.0);
+        assert!(
+            notes.iter().any(|note| note.contains("cut off")),
+            "{notes:?}"
+        );
+        // Under a last row of no exact height the merge makes that row taller, as in
+        // case 13, and nothing is cut off.
+        let grown = table(RowHeight::Auto);
+        let (_, bands) = laid(&document, &grown, (400.0, &[]));
+        let heights: Vec<f64> = bands.iter().map(|band| band.height.0).collect();
+        assert_eq!(heights, [100.0]);
+        let clipped = bands[0]
+            .items
+            .iter()
+            .any(|item| matches!(item, DisplayItem::PushClip { .. }));
+        assert!(!clipped);
     }
 
     #[test]
