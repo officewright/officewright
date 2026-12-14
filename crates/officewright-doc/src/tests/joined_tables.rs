@@ -469,7 +469,9 @@ fn ends_a_joined_table_with_the_bottom_of_its_last_row_with_cells() {
 #[test]
 fn gives_a_cell_over_a_column_of_no_width_a_column_of_the_joined_grid() {
     // The second table's middle column has no width: its edges are one edge of the joined
-    // grid, and the cell over it still spans a column, as a cell spans at least one.
+    // grid, and the cell over it still spans a column, as a cell spans at least one. So the
+    // cells after it lie a column further on, the last past the joined grid, where the table
+    // on its own keeps its column of no width; no reference shows what Word does.
     let first = table("", &[1000, 1000], 1, "a");
     let second = table("", &[1000, 0, 1000], 1, "b");
     let translation = translate(&open(&format!("{first}{second}<w:p/>")));
@@ -495,4 +497,39 @@ fn gives_the_cells_past_a_narrower_table_s_grid_the_joined_grid_s_next_columns()
     assert_eq!(placed(&rows[0]), (0, vec![1], 0));
     assert_eq!(placed(&rows[1]), (0, vec![1, 1], 0));
     assert_eq!(placed(&rows[2]), (0, vec![1, 1, 1], 0));
+}
+
+#[test]
+fn leaves_a_table_without_rows_out_on_its_own_and_lists_it() {
+    let empty = r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="500"/></w:tblGrid></w:tbl>"#;
+    let translation = translate(&open(&format!("{empty}<w:p/>")));
+    assert!(
+        matches!(blocks(&translation), [ir::Block::Paragraph(_)]),
+        "{:?}",
+        blocks(&translation)
+    );
+    let messages: Vec<&str> = translation
+        .left_out()
+        .iter()
+        .map(|entry| entry.message())
+        .collect();
+    assert_eq!(messages, ["a table without rows is left out"]);
+}
+
+#[test]
+fn counts_the_columns_after_a_row_s_cells_from_where_its_last_cell_ends() {
+    // The first table's columns are 50 and 25 pt, the second's three of 25 pt: the joined
+    // grid has three columns of 25 pt. The first table's row has one cell over its first
+    // column and its second column after it: two columns of the joined grid, then one.
+    let row = r#"<w:tr><w:trPr><w:gridAfter w:val="1"/></w:trPr><w:tc><w:p/></w:tc></w:tr>"#;
+    let first = table("", &[1000, 500], 0, "a").replace("</w:tbl>", &format!("{row}</w:tbl>"));
+    let second = table("", &[500, 500, 500], 1, "b");
+    let translation = translate(&open(&format!("{first}{second}<w:p/>")));
+    let table = joined(&translation);
+    assert_eq!(grid(table), [25.0, 25.0, 25.0]);
+    let row = &table.rows()[0];
+    assert_eq!(
+        (row.grid_before(), spans(row), row.grid_after()),
+        (0, vec![2], 1)
+    );
 }
