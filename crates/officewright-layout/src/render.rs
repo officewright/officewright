@@ -11,7 +11,9 @@ use officewright_core::{Color, PageSize, Pt};
 use officewright_font::{FaceId, FontBook, FontOrigin, GlyphId};
 use officewright_pdf as pdf;
 
-use crate::display::{DisplayItem, DrawnGlyph, GlyphItem, ImageItem, LineItem, LineStyle, Point};
+use crate::display::{
+    DisplayItem, DrawnGlyph, GlyphItem, ImageItem, LineItem, LineStyle, Point, UnderlineDashes,
+};
 use crate::error::{Error, Result};
 use crate::fonts::Fonts;
 use crate::ir::{Document, ImageFormat, ImageId, LinkTarget};
@@ -34,6 +36,11 @@ const SYNTHETIC_ITALIC_SKEW: f64 = 1.0 / 3.0;
 /// no line makes a path without bound.
 const MAX_HALF_WAVES: f64 = 4096.0;
 
+/// The period of the wave of a wavy underline, in points whatever the size, as Word's
+/// references of `E-underline.docx` (11 pt) and `E-underline-24.docx` (24 pt) show it
+/// (#309).
+const WAVE_PERIOD: f64 = 2.4;
+
 /// The grey of the box drawn for a picture whose format cannot be drawn.
 const PLACEHOLDER: Color = Color::rgb(0xC0, 0xC0, 0xC0);
 
@@ -43,9 +50,10 @@ const PLACEHOLDER: Color = Color::rgb(0xC0, 0xC0, 0xC0);
 /// painter keeps within it.
 const PDF_LIMIT: f64 = 32767.0;
 
-/// The thickest line drawn: the longest dash of a pattern is eight times the width, so
-/// that every dash stays within [`PDF_LIMIT`]. Only a font with broken metrics asks for
-/// more, and that is reported.
+/// The thickest line drawn: the longest dash of a pattern, a shape's long dash, is eight
+/// times the width, and a line is cut to a margin of four widths around the page, so that
+/// every dash and the margin stay within [`PDF_LIMIT`]. Only a font with broken metrics
+/// asks for more, and that is reported.
 const MAX_LINE_WIDTH: f64 = PDF_LIMIT / 8.0;
 
 /// The smallest side of a page a PDF holds (PDF Reference 1.4, Appendix C), which
@@ -609,8 +617,8 @@ impl Painter<'_, '_, '_> {
                 }
                 DisplayItem::Line(line) => {
                     let line = self.thin_enough(line);
-                    if let Some(line) = on_page(&line, page) {
-                        let (path, stroke) = line_path(&line, flip);
+                    if let Some((line, cut)) = on_page(&line, page) {
+                        let (path, stroke) = line_path(&line, cut, flip);
                         drawn.push(Drawn::Stroke(path, stroke));
                     }
                 }
@@ -996,10 +1004,15 @@ impl Area {
 }
 
 /// The part of `line` on the page and a margin around it, as wide as a wave reaches,
-/// so that every point of its path is within what a PDF holds; `None` when no part of
-/// it is there. A wave cut at the page's edge may start its curves elsewhere along it.
-fn on_page(line: &LineItem, page: Area) -> Option<LineItem> {
-    let margin = 4.0 * line.width.0.max(0.0) + 1.0;
+/// so that every point of its path is within what a PDF holds, and how long the part cut
+/// off its start is; `None` when no part of it is there. A wave of half-waves
+/// ([`LineStyle::Wave`]) cut at the page's edge may start its curves elsewhere along it.
+fn on_page(line: &LineItem, page: Area) -> Option<(LineItem, f64)> {
+    let swing = match line.style {
+        LineStyle::Wavy(swing) => swing.0.max(0.0),
+        _ => 0.0,
+    };
+    let margin = 4.0 * line.width.0.max(0.0) + 1.0 + swing;
     let (x0, y0) = (line.from.x.0, line.from.y.0);
     let (dx, dy) = (line.to.x.0 - x0, line.to.y.0 - y0);
     // Liang and Barsky's clipping: the stretch of the segment, from 0 to 1, inside each
@@ -1032,11 +1045,12 @@ fn on_page(line: &LineItem, page: Area) -> Option<LineItem> {
         x: Pt(x0 + t * dx),
         y: Pt(y0 + t * dy),
     };
-    Some(LineItem {
+    let cut = LineItem {
         from: point(start),
         to: point(end),
         ..*line
-    })
+    };
+    Some((cut, start * dx.hypot(dy)))
 }
 
 /// A PDF glyph run being made. It starts where its first glyph is drawn, so that every
@@ -1065,35 +1079,56 @@ fn holds(start: (f64, f64), offset: (f64, f64)) -> bool {
     within(offset.0) && within(offset.1) && within(start.0 + offset.0) && within(start.1 + offset.1)
 }
 
-/// The path and stroke of `line`: dashes as a pattern of the stroke, a wave as one path
-/// of curves, each a half-wave of twice the line's width up or down, so that a dotted
-/// or wavy line is one stroke whatever its length. Hypothesis until a Word reference
-/// (`E-underline.docx`): the lengths of dashes, dots and waves.
-fn line_path(line: &LineItem, flip: impl Fn(Pt) -> Pt) -> (pdf::GraphicsPath, pdf::Stroke) {
+/// The path and stroke of `line`, of which the first `cut` points were cut off: dashes
+/// as a pattern of the stroke, a wave as one path of curves, so that a dotted or wavy
+/// line is one stroke whatever its length. The dashes of an underline
+/// ([`LineStyle::Dashes`]) are as long as Word draws them ([`dash_lengths`]) and start
+/// at the line's start, as Word starts them at each run's left edge, and its wave
+/// ([`LineStyle::Wavy`]) is [`underline_wave`]. A shape's line has its preset's dashes
+/// in widths of the line ([`LineStyle::Shape`]). Those of other lines, dashes in
+/// proportion to the line's width and a wave of half-waves twice its width long that
+/// swing as far as it is wide, are hypotheses until a Word render.
+fn line_path(
+    line: &LineItem,
+    cut: f64,
+    flip: impl Fn(Pt) -> Pt,
+) -> (pdf::GraphicsPath, pdf::Stroke) {
     let width = line.width.0.max(0.0);
     let (x0, y0) = (line.from.x.0, flip(line.from.y).0);
     let (x1, y1) = (line.to.x.0, flip(line.to.y).0);
     let stroke = pdf::Stroke::new(line.width, line.color);
-    let dashes: &[f64] = match line.style {
+    let shares: &[f64] = match line.style {
         LineStyle::Dotted => &[1.0, 1.0],
         LineStyle::Dashed => &[4.0, 2.0],
-        LineStyle::LongDashed => &[8.0, 3.0],
         LineStyle::DotDash => &[4.0, 2.0, 1.0, 2.0],
         LineStyle::DotDotDash => &[4.0, 2.0, 1.0, 2.0, 1.0, 2.0],
         LineStyle::Shape(dash) => dash.pattern(),
-        LineStyle::Solid | LineStyle::Wave => &[],
+        LineStyle::Solid | LineStyle::Wave | LineStyle::Dashes(_) | LineStyle::Wavy(_) => &[],
     };
-    let stroke = if dashes.is_empty() || width <= 0.0 {
+    let stroke = if let LineStyle::Dashes(pattern) = line.style {
+        // The pattern goes on where the cut left it, a few points at most into it.
+        let lengths = dash_lengths(pattern);
+        let period: f64 = lengths.iter().sum();
+        let phase = if cut > 0.0 { cut % period } else { 0.0 };
+        let lengths: Vec<Pt> = lengths.iter().copied().map(Pt).collect();
+        stroke.with_dash(&lengths, Pt(phase))
+    } else if shares.is_empty() || width <= 0.0 {
         stroke
     } else {
-        let lengths: Vec<Pt> = dashes.iter().map(|share| Pt(share * width)).collect();
+        let lengths: Vec<Pt> = shares.iter().map(|share| Pt(share * width)).collect();
         stroke.with_dash(&lengths, Pt(0.0))
     };
+    let length = x1 - x0;
+    let level = (y0 - y1).abs() < 1e-9;
+    if let LineStyle::Wavy(swing) = line.style {
+        let halves = length / (WAVE_PERIOD / 2.0);
+        if level && halves > 0.0 && halves <= MAX_HALF_WAVES {
+            return (underline_wave((x0, x1), y0, swing.0), stroke);
+        }
+    }
     let mut path = pdf::GraphicsPath::new(Pt(x0), Pt(y0));
     let half = (2.0 * width).max(0.5);
-    let length = x1 - x0;
     let halves = (length.abs() / half).floor();
-    let level = (y0 - y1).abs() < 1e-9;
     if line.style == LineStyle::Wave && level && (1.0..=MAX_HALF_WAVES).contains(&halves) {
         let step = length / halves;
         let mut x = x0;
@@ -1113,6 +1148,96 @@ fn line_path(line: &LineItem, flip: impl Fn(Pt) -> Pt) -> (pdf::GraphicsPath, pd
         path.line_to(Pt(x1), Pt(y1));
     }
     (path, stroke)
+}
+
+/// The lengths of the dashes and gaps of an underline of `pattern`, in turn from a dash,
+/// in points: the same at every size and for the heavy kinds, as Word's references of
+/// `E-underline.docx` (11 pt) and `E-underline-24.docx` (24 pt) show them (#309).
+fn dash_lengths(pattern: UnderlineDashes) -> &'static [f64] {
+    match pattern {
+        UnderlineDashes::Dotted => &[1.44, 1.44],
+        UnderlineDashes::Dash => &[3.96, 1.92],
+        UnderlineDashes::DashLong => &[7.92, 3.96],
+        UnderlineDashes::DotDash => &[3.0, 0.96, 0.96, 0.96],
+        UnderlineDashes::DotDotDash => &[2.16, 0.72, 0.72, 0.72, 0.72, 0.72],
+    }
+}
+
+/// The wave of a wavy underline from `start` to `end` along `y` (up the page), swinging
+/// `swing` above and below it: a sine of period [`WAVE_PERIOD`] in step with the page's
+/// left edge, so that it does not start again at each run, as Word's references of
+/// `E-underline.docx` and `E-underline-24.docx` show it (#309). Each quarter of a period
+/// is a curve that meets the sine and its slope at both ends, and a quarter cut by an end
+/// of the line is that part of its curve. At the page's left edge the wave is at its
+/// crest, as Word's rasters of `E-underline` and `E-underline-24` (cases 15 and 16) show
+/// it to within a few hundredths of a period (review of #769). How far it swings, which
+/// the caller gives, is a hypothesis: those rasters suggest about 0.85 of it.
+fn underline_wave((start, end): (f64, f64), y: f64, swing: f64) -> pdf::GraphicsPath {
+    use std::f64::consts::FRAC_PI_6;
+
+    // The heights of the control points of each quarter's curve, in swings: the slope of
+    // the sine at a quarter's ends, a third of a quarter into it.
+    const QUARTERS: [[f64; 4]; 4] = [
+        [0.0, FRAC_PI_6, 1.0, 1.0],
+        [1.0, 1.0, FRAC_PI_6, 0.0],
+        [0.0, -FRAC_PI_6, -1.0, -1.0],
+        [-1.0, -1.0, -FRAC_PI_6, 0.0],
+    ];
+    let quarter = WAVE_PERIOD / 4.0;
+    let mut path: Option<pdf::GraphicsPath> = None;
+    let mut index = (start / quarter).floor();
+    let mut x = start;
+    // One curve a quarter: the caller keeps the line within MAX_HALF_WAVES half-waves.
+    let quarters = ((end - start) / quarter).ceil().max(0.0) as usize + 1;
+    for _ in 0..=quarters {
+        if x >= end {
+            break;
+        }
+        let from = index * quarter;
+        let next = (from + quarter).min(end);
+        // A quarter later than the sine's: the page's left edge on a crest.
+        let shape = QUARTERS
+            .get((index + 1.0).rem_euclid(4.0) as usize)
+            .copied()
+            .unwrap_or_default();
+        index += 1.0;
+        if next <= x {
+            continue;
+        }
+        let [first, second, third, last] =
+            part(shape, (x - from) / quarter, (next - from) / quarter).map(|h| y + h * swing);
+        let step = (next - x) / 3.0;
+        path.get_or_insert_with(|| pdf::GraphicsPath::new(Pt(x), Pt(first)))
+            .curve_to(
+                Pt(x + step),
+                Pt(second),
+                Pt(next - step),
+                Pt(third),
+                Pt(next),
+                Pt(last),
+            );
+        x = next;
+    }
+    path.unwrap_or_else(|| pdf::GraphicsPath::new(Pt(start), Pt(y)))
+}
+
+/// The control values of the part from `t0` to `t1` of the cubic Bézier curve of control
+/// values `curve`: its blossom at (t0, t0, t0), (t0, t0, t1), (t0, t1, t1) and
+/// (t1, t1, t1).
+fn part(curve: [f64; 4], t0: f64, t1: f64) -> [f64; 4] {
+    let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+    // De Casteljau's steps, each at a parameter of its own.
+    let blossom = |u: f64, v: f64, w: f64| {
+        let [a, b, c, d] = curve;
+        let (ab, bc, cd) = (lerp(a, b, u), lerp(b, c, u), lerp(c, d, u));
+        lerp(lerp(ab, bc, v), lerp(bc, cd, v), w)
+    };
+    [
+        blossom(t0, t0, t0),
+        blossom(t0, t0, t1),
+        blossom(t0, t1, t1),
+        blossom(t1, t1, t1),
+    ]
 }
 
 impl From<pdf::Error> for Error {
@@ -2568,10 +2693,11 @@ mod tests {
             },
             ..level
         };
-        // Thicker than any dash pattern of it could be drawn: as thick as allowed.
+        // Thicker than any dash pattern of it could be drawn, in the longest pattern of
+        // all, a shape's long dash of eight widths: as thick as allowed.
         let thick = LineItem {
             width: Pt(10_000.0),
-            style: LineStyle::LongDashed,
+            style: LineStyle::Shape(crate::ir::LineDash::LongDash),
             ..level
         };
         let (drawn, report) = painted(
@@ -2609,9 +2735,10 @@ mod tests {
             width: 100.0,
             height: 200.0,
         };
-        let cut = on_page(&thinned, page).expect("on the page");
+        let (cut, length) = on_page(&thinned, page).expect("on the page");
         assert!((cut.from.x.0 + 16_384.5).abs() < 1e-6, "{:?}", cut.from);
-        let (cut_path, _) = line_path(&cut, |y| Pt(200.0 - y.0));
+        assert!((length - (40_000.0 - 16_384.5)).abs() < 1e-6, "{length}");
+        let (cut_path, _) = line_path(&cut, length, |y| Pt(200.0 - y.0));
         assert_eq!(*thick_path, &cut_path);
         assert_eq!(thick_stroke.width(), Pt(MAX_LINE_WIDTH));
         assert!(
@@ -2783,7 +2910,7 @@ mod tests {
     #[test]
     fn dashes_are_patterns_of_the_stroke_and_waves_one_path() {
         let dashes = |style| {
-            let (_, stroke) = line_path(&line(style, (10.0, 20.0), (60.0, 20.0)), flip);
+            let (_, stroke) = line_path(&line(style, (10.0, 20.0), (60.0, 20.0)), 0.0, flip);
             stroke
                 .dash()
                 .iter()
@@ -2793,7 +2920,6 @@ mod tests {
         assert_eq!(dashes(LineStyle::Solid), Vec::<f64>::new());
         assert_eq!(dashes(LineStyle::Dotted), [0.5, 0.5]);
         assert_eq!(dashes(LineStyle::Dashed), [2.0, 1.0]);
-        assert_eq!(dashes(LineStyle::LongDashed), [4.0, 1.5]);
         assert_eq!(dashes(LineStyle::DotDash), [2.0, 1.0, 0.5, 1.0]);
         assert_eq!(
             dashes(LineStyle::DotDotDash),
@@ -2807,30 +2933,214 @@ mod tests {
         );
         assert_eq!(dashes(LineStyle::Shape(LineDash::Solid)), Vec::<f64>::new());
         // A wave of 50 pt in half-waves of 1 pt: one path, no dashes.
-        let (wave, stroke) = line_path(&line(LineStyle::Wave, (10.0, 20.0), (60.0, 20.0)), flip);
+        let (wave, stroke) = line_path(
+            &line(LineStyle::Wave, (10.0, 20.0), (60.0, 20.0)),
+            0.0,
+            flip,
+        );
         assert!(stroke.dash().is_empty());
         assert_ne!(
             wave,
-            line_path(&line(LineStyle::Solid, (10.0, 20.0), (60.0, 20.0)), flip).0
+            line_path(
+                &line(LineStyle::Solid, (10.0, 20.0), (60.0, 20.0)),
+                0.0,
+                flip
+            )
+            .0
         );
     }
 
     #[test]
     fn lines_are_flipped_and_waves_past_the_bound_drawn_straight() {
         // From the top 20 pt down to 80 pt up from the bottom of a page 100 pt high.
-        let (path, _) = line_path(&line(LineStyle::Solid, (10.0, 20.0), (60.0, 30.0)), flip);
+        let (path, _) = line_path(
+            &line(LineStyle::Solid, (10.0, 20.0), (60.0, 30.0)),
+            0.0,
+            flip,
+        );
         let mut expected = pdf::GraphicsPath::new(Pt(10.0), Pt(80.0));
         expected.line_to(Pt(60.0), Pt(70.0));
         assert_eq!(path, expected);
         // A wave of one half-wave past the bound (of 1 pt each, at a width of 0.5 pt): a
-        // straight line; at the bound, a wave.
-        let straight_at = |length: f64| {
-            let (path, _) = line_path(&line(LineStyle::Wave, (0.0, 20.0), (length, 20.0)), flip);
+        // straight line; at the bound, a wave. An underline's wave has half-waves of
+        // 1.2 pt.
+        let straight_at = |style: LineStyle, length: f64| {
+            let (path, _) = line_path(&line(style, (0.0, 20.0), (length, 20.0)), 0.0, flip);
             let mut straight = pdf::GraphicsPath::new(Pt(0.0), Pt(80.0));
             straight.line_to(Pt(length), Pt(80.0));
             path == straight
         };
-        assert!(straight_at(MAX_HALF_WAVES + 1.0));
-        assert!(!straight_at(MAX_HALF_WAVES));
+        assert!(straight_at(LineStyle::Wave, MAX_HALF_WAVES + 1.0));
+        assert!(!straight_at(LineStyle::Wave, MAX_HALF_WAVES));
+        let wavy = LineStyle::Wavy(Pt(0.36));
+        assert!(straight_at(wavy, (MAX_HALF_WAVES + 1.0) * 1.2));
+        assert!(!straight_at(wavy, MAX_HALF_WAVES * 1.2));
+    }
+
+    /// The points of `path` in order, the control points of its curves among them, from
+    /// its debug form.
+    fn points(path: &pdf::GraphicsPath) -> Vec<(f64, f64)> {
+        let text = format!("{path:?}");
+        let numbers: Vec<f64> = text
+            .split("Pt(")
+            .skip(1)
+            .filter_map(|part| part.split(')').next()?.parse().ok())
+            .collect();
+        numbers
+            .chunks(2)
+            .map(|pair| (pair[0], pair.get(1).copied().unwrap_or(f64::NAN)))
+            .collect()
+    }
+
+    #[test]
+    fn an_underline_s_dashes_are_as_long_as_word_s_whatever_its_width() {
+        // Issue #309: Word's references of `E-underline.docx` (11 pt) and
+        // `E-underline-24.docx` (24 pt) draw each pattern with the same lengths at both
+        // sizes and for the heavy kinds, from the run's left edge.
+        let cases: [(UnderlineDashes, &[f64]); 5] = [
+            (UnderlineDashes::Dotted, &[1.44, 1.44]),
+            (UnderlineDashes::Dash, &[3.96, 1.92]),
+            (UnderlineDashes::DashLong, &[7.92, 3.96]),
+            (UnderlineDashes::DotDash, &[3.0, 0.96, 0.96, 0.96]),
+            (
+                UnderlineDashes::DotDotDash,
+                &[2.16, 0.72, 0.72, 0.72, 0.72, 0.72],
+            ),
+        ];
+        for (pattern, lengths) in cases {
+            // 0.72 pt, Calibri's single underline at 11 pt; 1.56 pt at 24 pt; 3 pt heavy.
+            for width in [0.72, 1.56, 3.0] {
+                let underline = LineItem {
+                    width: Pt(width),
+                    ..line(LineStyle::Dashes(pattern), (10.0, 20.0), (60.0, 20.0))
+                };
+                let (path, stroke) = line_path(&underline, 0.0, flip);
+                let drawn: Vec<f64> = stroke.dash().iter().map(|length| length.0).collect();
+                assert_eq!(drawn, lengths, "{pattern:?} at {width}");
+                // From the line's start: no phase, and the path starts there.
+                assert_eq!(stroke.dash_phase(), Pt(0.0), "{pattern:?}");
+                assert_eq!(points(&path), [(10.0, 80.0), (60.0, 80.0)]);
+            }
+        }
+    }
+
+    #[test]
+    fn an_underline_cut_at_the_page_s_edge_keeps_its_dashes_where_they_were() {
+        // A dotted underline 0.72 pt thick from 50 pt left of the page: cut to the margin
+        // of four widths and a point, 3.88 pt, 46.12 pt of it are gone, sixteen periods of
+        // 2.88 pt and 0.04 pt, so the pattern goes on 0.04 pt into a dot.
+        let underline = LineItem {
+            width: Pt(0.72),
+            ..line(
+                LineStyle::Dashes(UnderlineDashes::Dotted),
+                (-50.0, 50.0),
+                (50.0, 50.0),
+            )
+        };
+        let (drawn, _) = painted(
+            &Document::default(),
+            crate::testing::minimal(),
+            &[DisplayItem::Line(underline)],
+        );
+        let strokes: Vec<(&pdf::GraphicsPath, &pdf::Stroke)> = drawn
+            .iter()
+            .filter_map(|item| match item {
+                Drawn::Stroke(path, stroke) => Some((path, stroke)),
+                _ => None,
+            })
+            .collect();
+        let [(path, stroke)] = strokes.as_slice() else {
+            panic!("one line: {}", strokes.len());
+        };
+        let start = points(path).first().map_or(f64::NAN, |point| point.0);
+        assert!((start + 3.88).abs() < 1e-9, "{start}");
+        assert!(
+            (stroke.dash_phase().0 - 0.04).abs() < 1e-9,
+            "{:?}",
+            stroke.dash_phase()
+        );
+    }
+
+    #[test]
+    fn an_underline_s_wave_has_word_s_period_in_step_with_the_page() {
+        // Issue #309: Word's wave has a period of 2.4 pt whatever the size, and its phase
+        // follows the page's x, not the start of each run, with a crest at the page's
+        // left edge (review of #769). Its middle 20 pt down a page 100 pt high, swinging
+        // 0.36 pt, from the page's left edge over one period: a crest, then the middle, a
+        // trough, the middle and a crest, every quarter of 0.6 pt, the control points a
+        // third of a quarter apart.
+        let wave = |from: f64, to: f64| {
+            let (path, stroke) = line_path(
+                &LineItem {
+                    width: Pt(0.24),
+                    ..line(LineStyle::Wavy(Pt(0.36)), (from, 20.0), (to, 20.0))
+                },
+                0.0,
+                flip,
+            );
+            assert!(stroke.dash().is_empty());
+            assert_eq!(stroke.width(), Pt(0.24));
+            points(&path)
+        };
+        let period = wave(0.0, 2.4);
+        assert_eq!(period.len(), 1 + 3 * 4, "{period:?}");
+        let ends: Vec<(f64, f64)> = period.iter().step_by(3).copied().collect();
+        let expected = [
+            (0.0, 80.36),
+            (0.6, 80.0),
+            (1.2, 79.64),
+            (1.8, 80.0),
+            (2.4, 80.36),
+        ];
+        for ((x, y), (ex, ey)) in ends.iter().zip(expected) {
+            assert!((x - ex).abs() < 1e-9 && (y - ey).abs() < 1e-9, "{ends:?}");
+        }
+        for (index, (x, _)) in period.iter().enumerate() {
+            assert!((x - index as f64 * 0.2).abs() < 1e-9, "{period:?}");
+        }
+        // The control points of each quarter, in swings from the middle: level with the
+        // crest or trough at that end, and where the sine's slope at the middle puts them,
+        // π/6 of the swing from it, at the other.
+        let slope = std::f64::consts::FRAC_PI_6;
+        let controls: Vec<f64> = period
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| index % 3 != 0)
+            .map(|(_, point)| (point.1 - 80.0) / 0.36)
+            .collect();
+        let expected = [1.0, slope, -slope, -1.0, -1.0, -slope, slope, 1.0];
+        assert_eq!(controls.len(), expected.len(), "{controls:?}");
+        for (height, expected) in controls.iter().zip(expected) {
+            assert!((height - expected).abs() < 1e-9, "{controls:?}");
+        }
+        // Nowhere past its crest and trough.
+        assert!(period.iter().all(|(_, y)| (y - 80.0).abs() <= 0.36 + 1e-9));
+        // Two runs, the second from 5.5 pt on: the second goes on where the first ends,
+        // and its crest is where the page's period puts it (at 7.2 pt, three periods
+        // in), whatever the run's start; a run from 0.7 pt starts on the curve of the
+        // second quarter of the period, falling from the middle to the trough.
+        let first = wave(0.0, 5.5);
+        let second = wave(5.5, 9.0);
+        let (end, start) = (first.last().copied(), second.first().copied());
+        let (Some(end), Some(start)) = (end, start) else {
+            panic!("{first:?} {second:?}");
+        };
+        assert!((end.0 - start.0).abs() < 1e-9 && (end.1 - start.1).abs() < 1e-9);
+        let crests: Vec<f64> = second
+            .iter()
+            .step_by(3)
+            .filter(|(_, y)| (y - 80.36).abs() < 1e-9)
+            .map(|(x, _)| *x)
+            .collect();
+        assert_eq!(crests.len(), 1, "{second:?}");
+        assert!((crests[0] - 7.2).abs() < 1e-9, "{crests:?}");
+        let late = wave(0.7, 2.4);
+        let falling = late.first().map_or(f64::NAN, |point| point.1);
+        assert!(falling < 80.0 && falling > 79.64, "{late:?}");
+        let late_ends: Vec<(f64, f64)> = late.iter().skip(3).step_by(3).copied().collect();
+        assert_eq!(late_ends.len(), 3, "{late:?}");
+        for ((x, y), (ex, ey)) in late_ends.iter().zip(&ends[2..]) {
+            assert!((x - ex).abs() < 1e-9 && (y - ey).abs() < 1e-9, "{late:?}");
+        }
     }
 }

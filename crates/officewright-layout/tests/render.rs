@@ -142,6 +142,55 @@ fn shading_underlines_leaders_and_pictures_are_painted() -> TestResult {
 }
 
 #[test]
+fn underline_dashes_and_waves_are_as_long_as_word_s_at_every_size() -> TestResult {
+    // Issue #309: Word's references of `E-underline.docx` (11 pt) and
+    // `E-underline-24.docx` (24 pt) draw the dashes of each pattern with the same lengths
+    // at both sizes, each run's from its left edge, and waves with a pen of 0.24 pt, a
+    // heavy one 0.96 pt.
+    let book = book()?;
+    for size in [11.0, 24.0] {
+        let kinds = [
+            UnderlineKind::Dotted,
+            UnderlineKind::Dash,
+            UnderlineKind::DashLong,
+            UnderlineKind::DotDash,
+            UnderlineKind::DotDotDash,
+            UnderlineKind::Wave,
+            UnderlineKind::WavyHeavy,
+        ];
+        let document = document(|document, style| {
+            let inlines: Vec<Inline> = kinds
+                .iter()
+                .map(|kind| {
+                    let underlined = document.add_run_style(
+                        RunStyle::default()
+                            .with_fonts(RunFonts::new("Liberation Sans"))
+                            .with_size(Pt(size))
+                            .with_underline(Some(Underline::default().with_kind(*kind))),
+                    );
+                    Inline::text(format!("{kind:?} "), underlined)
+                })
+                .collect();
+            vec![Paragraph::new(style).with_inlines(inlines)]
+        });
+        let rendered = render_pdf(&document, &book, &plain())?;
+        let pdf = text(rendered.pdf())?;
+        for pattern in [
+            "[1.44 1.44] 0 d",
+            "[3.96 1.92] 0 d",
+            "[7.92 3.96] 0 d",
+            "[3 0.96 0.96 0.96] 0 d",
+            "[2.16 0.72 0.72 0.72 0.72 0.72] 0 d",
+            "0.24 w",
+            "0.96 w",
+        ] {
+            assert!(pdf.contains(pattern), "{size} pt: no {pattern}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn rendering_stops_at_the_page_limit_and_refuses_a_broken_document() -> TestResult {
     let book = book()?;
     let long = document(|_, style| {
