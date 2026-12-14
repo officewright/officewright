@@ -1413,6 +1413,12 @@
       "ssim_min": 0.9977,
       "text_score": 1.0
     },
+    "tests/corpus/word-rules/E-embedded-font.docx": {
+      "line_agreement": 1.0,
+      "ssim_mean": 0.9879,
+      "ssim_min": 0.9879,
+      "text_score": 1.0
+    },
     "tests/corpus/word-rules/E-endnote-doc-end-full.docx": {
       "line_agreement": 0.9355,
       "page_break_agreement": 0.0,
