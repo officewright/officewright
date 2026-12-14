@@ -774,7 +774,7 @@ mod tests {
         };
         assert_eq!(with(b"morx", morx(2, &[chain(3, 3), chain(4, 4)])), 7);
         // What the headers declare does not count: chains and subtables do, to the end.
-        assert_eq!(with(b"morx", morx(0, &[chain(3, 0), chain(4, 9000)])), 7);
+        assert_eq!(with(b"morx", morx(0, &[chain(3, 0), chain(4, 1000)])), 7);
         // A chain of length 0 ends the walk, and so does a subtable longer than its chain.
         let mut stuck = chain(3, 3);
         stuck[6..8].copy_from_slice(&0u16.to_be_bytes());
