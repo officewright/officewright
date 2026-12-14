@@ -74,9 +74,8 @@ const EPSILON: f64 = 1e-6;
 
 /// What the lines of a paragraph go around: the floating objects of its page.
 pub(crate) struct Around<'a> {
-    /// The first lines as laid out before, which stay as they are: the room above each,
-    /// and the parts of the column it had (`Line::above`, `Line::parts`).
-    pub(crate) kept: Vec<(Pt, Vec<(Pt, Pt)>)>,
+    /// The first lines as laid out before, which stay as they are.
+    pub(crate) kept: Vec<Kept>,
     /// What the floating objects keep text out of.
     pub(crate) exclusions: &'a [Exclusion],
     /// Where the column's start edge is across the page, and the top of the first line
@@ -84,6 +83,17 @@ pub(crate) struct Around<'a> {
     pub(crate) origin: (f64, f64),
     /// The height of that line as laid out before, which fitting it starts from.
     pub(crate) estimate: f64,
+}
+
+/// A line as laid out before, which stays as it is (`Around::kept`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Kept {
+    /// The room above it (`Line::above`).
+    pub(crate) above: Pt,
+    /// The parts of the column it had (`Line::parts`).
+    pub(crate) rooms: Vec<(Pt, Pt)>,
+    /// The objects it met past its end (`Line::objects`).
+    pub(crate) objects: Vec<(Pt, Pt)>,
 }
 
 /// The narrowest room beside a floating object that takes text. A hypothesis, as no Word
