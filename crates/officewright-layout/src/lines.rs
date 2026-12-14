@@ -1858,7 +1858,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         let top = if no_leading {
             extent.ascent
         } else {
-            extent.top
+            extent.top()
         };
         let natural = top + extent.descent;
         let (height, baseline, below_text) = match self.line_spacing() {
@@ -2006,10 +2006,17 @@ struct Extent {
     descent: f64,
     /// The highest of each run's ascent with its own leading on top: the leading of a
     /// run in a font of short ascent adds nothing to a line that a taller font sets
-    /// (`E-symbol-font`: Liberation Sans 11 pt beside the symbol font, which has Noto
-    /// Sans's metrics and no leading, takes the symbol font's 14.98 pt, as Word's lines
-    /// 15.00 pt apart show; #657).
+    /// (`E-bold-italic-missing`: Calibri 11 pt beside Liberation Sans 11 pt makes lines of
+    /// 13.43 pt, Word's 13.44, where the largest leading above the largest ascent makes
+    /// 13.79; `E-symbol-font`: Liberation Sans beside the symbol font, which has Noto
+    /// Sans's metrics, 14.98 pt, Word's 15.00; #657).
     top: f64,
+    /// The largest leading of the line's runs.
+    leading: f64,
+    /// The tallest inline object, which stands on the baseline under the line's largest
+    /// leading, as it did before runs kept their own leading: a hypothesis until a Word
+    /// render.
+    objects: f64,
     empty: bool,
 }
 
@@ -2019,6 +2026,8 @@ impl Default for Extent {
             ascent: 0.0,
             descent: 0.0,
             top: 0.0,
+            leading: 0.0,
+            objects: 0.0,
             empty: true,
         }
     }
@@ -2030,14 +2039,20 @@ impl Extent {
         self.ascent = self.ascent.max(metrics.ascent.0 + shift.0);
         self.descent = self.descent.max(metrics.descent.0 - shift.0);
         self.top = self.top.max(metrics.ascent.0 + shift.0 + metrics.leading.0);
+        self.leading = self.leading.max(metrics.leading.0);
         self.empty = false;
     }
 
-    /// Adds something `height` tall that stands on the baseline, with no leading.
+    /// Adds an object `height` tall that stands on the baseline.
     fn raise(&mut self, height: f64) {
         self.ascent = self.ascent.max(height);
-        self.top = self.top.max(height);
+        self.objects = self.objects.max(height);
         self.empty = false;
+    }
+
+    /// How far above the baseline the line reaches, its leading included.
+    fn top(&self) -> f64 {
+        self.top.max(self.objects + self.leading)
     }
 }
 
