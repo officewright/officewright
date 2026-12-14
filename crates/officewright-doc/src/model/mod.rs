@@ -27,7 +27,7 @@ use officewright_core::Pt;
 
 pub use drawing::{
     Anchor, AnchorHorizontalAlign, AnchorVerticalAlign, Crop, Drawing, HorizontalReference, Image,
-    Offsets, Picture, VerticalReference, WrapKind, WrapSide,
+    Offsets, Picture, VerticalReference, WrapKind, WrapPolygon, WrapSide,
 };
 pub use field::{FieldInstruction, FieldToken, HyperlinkField};
 pub use fonts::{

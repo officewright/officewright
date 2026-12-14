@@ -10,10 +10,10 @@
 use officewright_core::Pt;
 
 use super::drawing::{
-    Anchor, AnchorHorizontalAlign, AnchorVerticalAlign, Crop, HorizontalReference, Image, Offsets,
-    VerticalReference, WrapKind, WrapSide,
+    Anchor, AnchorHorizontalAlign, AnchorVerticalAlign, Crop, HorizontalReference, Image,
+    MAX_WRAP_POINTS, Offsets, VerticalReference, WrapKind, WrapPolygon, WrapSide,
 };
-use super::drawing::{attribute, value};
+use super::drawing::{attribute, value, wrap_coordinate};
 use super::text_box::TextBox;
 use super::xml::{Element, Span};
 use super::{Document, Names};
@@ -450,6 +450,17 @@ impl<'a> VmlPicture<'a> {
     pub fn anchor(self) -> Option<Anchor> {
         anchor(self.shape, &self.document.names, &mut |_, _, _| {})
     }
+
+    /// The outline text goes around when the picture floats wrapped tight or through
+    /// (`w10:wrap`'s `type`): the `wrapcoords` of its shape, the pairs of whole numbers
+    /// of its list, separated by spaces or commas, in the space of 21600 by 21600 of
+    /// DrawingML's polygon ([`WrapPolygon`]; [`edited`](WrapPolygon::edited) is false).
+    /// None for a picture in the line, wrapped any other way, or without a polygon Word
+    /// would take: no `wrapcoords`, fewer than 3 points, more than 4096, an odd number of
+    /// values, or a value that is not a whole number or is beyond ST_Coordinate's range.
+    pub fn wrap_polygon(self) -> Option<WrapPolygon> {
+        wrap_polygon(self.shape, &self.document.names, &mut |_, _, _| {})
+    }
 }
 
 /// Reports the values of a VML drawing's picture (`w:pict`) that its readers do not take,
@@ -471,6 +482,7 @@ pub(crate) fn check(pict: Element<'_>, names: &Names, report: Report<'_>) {
     has_color_adjustments(shape, names, report);
     has_shadow(shape, names, report);
     anchor(shape, names, report);
+    wrap_polygon(shape, names, report);
 }
 
 /// The declarations of a shape's `style`.
@@ -689,6 +701,48 @@ pub(super) fn anchor(shape: Element<'_>, names: &Names, report: Report<'_>) -> O
         z_order: z_order(z_index),
         distances,
     })
+}
+
+/// The polygon of a floating shape wrapped tight or through
+/// ([`VmlPicture::wrap_polygon`]): its `wrapcoords`, read whatever the wrapping, so that
+/// each value not taken is reported, and given only for `tight` and `through`.
+pub(super) fn wrap_polygon(
+    shape: Element<'_>,
+    names: &Names,
+    report: Report<'_>,
+) -> Option<WrapPolygon> {
+    if shape_style(shape).get("position") != Some("absolute") {
+        return None;
+    }
+    let polygon = value(shape, names, "wrapcoords", wrap_coordinates, report).flatten();
+    // As `anchor` reads the type, which it reports.
+    let wrap = shape
+        .children_through_alternates(names.mc)
+        .find(|child| child.is(&names.w10, "wrap"))
+        .and_then(|wrap| value(wrap, names, "type", WrapKind::from_vml, &mut |_, _, _| {}));
+    polygon.filter(|_| matches!(wrap, Some(WrapKind::Tight | WrapKind::Through)))
+}
+
+/// The points of a `wrapcoords` list: whole numbers in pairs, `x` then `y`, separated by
+/// spaces or commas. The outer none is a list that is not valid: a value that is not a
+/// whole number (or is out of range), an odd number of them, or more points than a
+/// polygon has ([`MAX_WRAP_POINTS`]); the inner one is a list that gives fewer than 3
+/// points, which is no polygon but not a mistake.
+fn wrap_coordinates(list: &str) -> Option<Option<WrapPolygon>> {
+    let mut values = list
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|value| !value.is_empty());
+    let mut points = Vec::new();
+    // One past the most points, to know that there are more.
+    while points.len() <= MAX_WRAP_POINTS {
+        let Some(x) = values.next() else {
+            return Some(WrapPolygon::new(points, false));
+        };
+        let x = wrap_coordinate(x)?;
+        let y = wrap_coordinate(values.next()?)?;
+        points.push((x, y));
+    }
+    None
 }
 
 /// Whether a shape is hidden (`visibility:hidden` in its `style`), which Word does not

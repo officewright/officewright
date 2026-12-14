@@ -134,6 +134,18 @@ impl<'a> Drawing<'a> {
         Some(anchor(frame, names, &mut |_, _, _| {}))
     }
 
+    /// The outline text goes around when the drawing floats wrapped tight or through
+    /// ([`WrapKind::Tight`], [`WrapKind::Through`]): the `wp:wrapPolygon` of its
+    /// `wp:wrapTight` or `wp:wrapThrough`. None for a drawing in the line, wrapped any
+    /// other way (a `wp:wrapPolygon` elsewhere is not read), or without a polygon Word
+    /// would take: no `wp:start`, fewer than 3 points in all, more than 4096, or a
+    /// coordinate that is missing, not a whole number or beyond ST_Coordinate's range.
+    pub fn wrap_polygon(self) -> Option<WrapPolygon> {
+        let names = &self.document.names;
+        let frame = self.frame().filter(|frame| frame.is(&names.wp, "anchor"))?;
+        wrap_polygon(frame, names, &mut |_, _, _| {})
+    }
+
     /// The text box it shows (`wps:wsp` with `wps:txbx` or `wps:linkedTxbx` in its
     /// `a:graphicData`), if it shows one; none for one in a text box or a note, which
     /// Word allows nowhere there and the document leaves out as it opens.
@@ -538,6 +550,81 @@ xml_enum! {
     }
 }
 
+/// The most points of a wrapping polygon the readers take, the start included. Word's
+/// own polygons have a few dozen, and the layout's work on each line of wrapping text
+/// grows with the points of every polygon it goes around, so a polygon of more is read
+/// as not written, which wraps text around the frame.
+pub(super) const MAX_WRAP_POINTS: usize = 4096;
+
+/// The outline that text wrapped tight or through goes around: the points of a closed
+/// polygon, in order, the first being where it starts (`wp:wrapPolygon` with its
+/// `wp:start` and `wp:lineTo`s, ECMA-376 Part 1, §20.4.2.16, §20.4.2.14 and §20.4.2.9; of
+/// VML, the `wrapcoords` of the shape, which Office writes as the same pairs).
+///
+/// ECMA-376 gives the coordinates in EMUs; Office reads them in a fixed space of 21600 by
+/// 21600 over the frame instead (MS-OI29500's notes on §20.4.2.9 and §20.4.2.14), whose
+/// origin is the frame's top left corner, so that `x / 21600` and `y / 21600` are shares of
+/// its width and height. A point may lie outside the frame. A polygon has at least 3
+/// points and at most 4096.
+///
+/// ```
+/// # fn main() -> officewright_doc::Result<()> {
+/// use officewright_doc::{Block, Document, RunContent};
+///
+/// let document = Document::open("tests/data/wrap-polygon.docx")?;
+/// let mut polygons = Vec::new();
+/// for section in document.sections() {
+///     for block in section.blocks() {
+///         let Block::Paragraph(paragraph) = block else {
+///             continue;
+///         };
+///         for item in paragraph.runs().flat_map(|run| run.content()) {
+///             let RunContent::Drawing(drawing) = item else {
+///                 continue;
+///             };
+///             polygons.extend(drawing.wrap_polygon());
+///         }
+///     }
+/// }
+/// assert_eq!(polygons.len(), 1);
+/// // A triangle pointing right, closed on its start, as Word edits it.
+/// assert_eq!(
+///     polygons[0].points(),
+///     [(0, 0), (0, 21600), (21600, 10800), (0, 0)]
+/// );
+/// assert!(polygons[0].edited());
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct WrapPolygon {
+    points: Vec<(i64, i64)>,
+    edited: bool,
+}
+
+impl WrapPolygon {
+    /// A polygon of these points, in order; none for fewer than 3. The readers take no
+    /// more than [`MAX_WRAP_POINTS`] before they get here.
+    pub(super) fn new(points: Vec<(i64, i64)>, edited: bool) -> Option<Self> {
+        (points.len() >= 3).then_some(Self { points, edited })
+    }
+
+    /// Its points as `(x, y)`, the one it starts at first, in Office's space of 21600 by
+    /// 21600 from the frame's top left corner: `x / 21600` is the share of the frame's
+    /// width across and `y / 21600` that of its height down.
+    pub fn points(&self) -> &[(i64, i64)] {
+        &self.points
+    }
+
+    /// Whether the polygon was edited, which `wp:wrapPolygon`'s `edited` says; Word
+    /// writes it off for the rectangle it makes of a picture on its own and on once the
+    /// user has changed the outline. A VML `wrapcoords` has no such mark: it is false.
+    pub fn edited(&self) -> bool {
+        self.edited
+    }
+}
+
 impl WrapKind {
     /// Whether text flows around the drawing: every kind but [`None`](Self::None).
     // reason: only the translation into the layout IR asks for it.
@@ -602,6 +689,7 @@ pub(crate) fn check(drawing: Element<'_>, names: &Names, report: Report<'_>) {
     effect_extent(frame, names, report);
     if frame.is(&names.wp, "anchor") {
         anchor(frame, names, report);
+        wrap_polygon(frame, names, report);
     }
     if let Some(picture) = picture(drawing, names) {
         crop(picture, names, report);
@@ -822,6 +910,76 @@ pub(super) fn anchor(frame: Element<'_>, names: &Names, report: Report<'_>) -> A
 /// when not written or not taken.
 fn wrap_text(wrap: Element<'_>, names: &Names, report: Report<'_>) -> Option<WrapSide> {
     value(wrap, names, "wrapText", WrapSide::from_xml, report)
+}
+
+/// The polygon of a floating frame (`wp:anchor`) wrapped tight or through
+/// ([`Drawing::wrap_polygon`]): the one in the wrap element that decides how text wraps,
+/// the last of the frame's, as [`anchor`] reads it. Each coordinate is read, so that each
+/// one not taken is reported, however many points are bad, and one bad point leaves no
+/// polygon: leaving it out would change the outline the text goes around.
+pub(super) fn wrap_polygon(
+    frame: Element<'_>,
+    names: &Names,
+    report: Report<'_>,
+) -> Option<WrapPolygon> {
+    let wrap = frame
+        .children_through_alternates(names.mc)
+        .filter(|child| {
+            matches!(
+                child.local_in(&names.wp),
+                Some("wrapNone" | "wrapSquare" | "wrapTight" | "wrapThrough" | "wrapTopAndBottom")
+            )
+        })
+        .last()
+        .filter(|wrap| wrap.is(&names.wp, "wrapTight") || wrap.is(&names.wp, "wrapThrough"))?;
+    let polygon = child(wrap, names, &names.wp, "wrapPolygon")?;
+    let edited = value(polygon, names, "edited", boolean, report).unwrap_or(false);
+    // The start comes first, whatever the order of the elements (the standard puts it
+    // first, and the points that follow are the `wp:lineTo`s).
+    let start = child(polygon, names, &names.wp, "start")?;
+    let line_tos = polygon
+        .children_through_alternates(names.mc)
+        .filter(|child| child.is(&names.wp, "lineTo"));
+    let mut points = Vec::new();
+    let mut elements = 0;
+    let mut valid = true;
+    // One past the most points, to know that there are more.
+    for point in std::iter::once(start)
+        .chain(line_tos)
+        .take(MAX_WRAP_POINTS + 1)
+    {
+        elements += 1;
+        let x = value(point, names, "x", wrap_coordinate, report);
+        let y = value(point, names, "y", wrap_coordinate, report);
+        match (x, y) {
+            (Some(x), Some(y)) => points.push((x, y)),
+            _ => valid = false,
+        }
+    }
+    if elements > MAX_WRAP_POINTS {
+        report(
+            &qualified_name(polygon, names),
+            "points",
+            &format!("more than {MAX_WRAP_POINTS}"),
+        );
+        return None;
+    }
+    if valid {
+        WrapPolygon::new(points, edited)
+    } else {
+        None
+    }
+}
+
+/// A coordinate of a wrapping polygon (`wp:start`'s and `wp:lineTo`'s `x` and `y`): a
+/// whole number within ST_Coordinate's range, in the space of 21600 by 21600 Office reads
+/// them in ([`WrapPolygon`]). One with a unit, which Strict allows, is not a whole number
+/// and is not taken.
+pub(super) fn wrap_coordinate(value: &str) -> Option<i64> {
+    let coordinate = value.parse::<i64>().ok()?;
+    COORDINATES
+        .contains(&(coordinate as f64))
+        .then_some(coordinate)
 }
 
 /// A distance a floating frame keeps from wrapping text (`distL` and the others); none
