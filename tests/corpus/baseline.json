@@ -2204,14 +2204,14 @@
     },
     "tests/corpus/word-rules/E-style-id-missing.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9872,
-      "ssim_min": 0.9872,
+      "ssim_mean": 0.9945,
+      "ssim_min": 0.9945,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-style-id-repeated.docx": {
-      "line_agreement": 0.6,
-      "ssim_mean": 0.9856,
-      "ssim_min": 0.9856,
+      "line_agreement": 1.0,
+      "ssim_mean": 0.9918,
+      "ssim_min": 0.9918,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-style-toggles-defaults.docx": {
