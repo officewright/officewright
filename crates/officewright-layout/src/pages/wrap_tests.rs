@@ -3240,6 +3240,8 @@ fn a_line_at_the_page_s_edge_is_measured_by_the_glyphs_it_draws() {
     // paragraph there, whose mark is as deep, draws nothing: nothing is said of either.
     // Nor of a paragraph there that only anchors a picture, which is drawn elsewhere, or
     // that only holds the mark of a note's reference: neither draws on its line.
+    // Nor of the lower-case letters of small capitals, drawn at 8 pt, whose glyphs are 2 pt
+    // deep and end at 200, on the edge; the capitals beside them end past it (#767).
     let run = || {
         RunStyle::default()
             .with_fonts(RunFonts::new("Officewright Test"))
@@ -3294,6 +3296,9 @@ fn a_line_at_the_page_s_edge_is_measured_by_the_glyphs_it_draws() {
         vec![Inline::note_reference(note, true, style)]
     };
     assert_eq!(holding(&mark, run()), (1, Vec::new()));
+    let small = || run().with_small_caps(true);
+    assert_eq!(to_the_edge("aaaa", small()), (1, Vec::new()));
+    assert_eq!(to_the_edge("Aaaa", small()), past);
 }
 
 #[test]
