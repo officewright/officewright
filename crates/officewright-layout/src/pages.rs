@@ -8147,6 +8147,120 @@ mod tests {
         );
     }
 
+    /// The tops of the fragments of the first page of `document`, and the bands (rectangles
+    /// wider than 100 pt) it draws in `color`, as (y, height) from the top.
+    fn tops_and_bands(
+        document: &Document,
+        color: officewright_core::Color,
+    ) -> (Vec<f64>, Vec<(f64, f64)>) {
+        let (laid, _) = laid(document, 10);
+        let laid = laid.expect("pages");
+        let page = laid.pages.first().expect("a page");
+        let tops = page.fragments.iter().map(|f| f.top.0).collect();
+        let mut bands: Vec<(f64, f64)> = rects_of(page, color)
+            .iter()
+            .filter(|r| r.2 > 100.0)
+            .map(|r| (r.1, r.3))
+            .collect();
+        bands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        (tops, bands)
+    }
+
+    fn all_close(got: &[f64], want: &[f64]) -> bool {
+        got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9)
+    }
+
+    #[test]
+    fn the_border_between_paragraphs_of_one_box_is_drawn_and_takes_room_as_its_own() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #673: two paragraphs of one line, 6 pt apart, with red top and bottom
+        // borders of 0.5 pt and a blue thick border of 1.5 pt between them, each 1 pt from the
+        // text. The border between is drawn below the first, 1.44 pt high, and keeps its own
+        // room, 1.44 + 0.96 pt; the top and bottom borders are red and 0.48 pt high.
+        let (red, blue) = (
+            officewright_core::Color::rgb(255, 0, 0),
+            officewright_core::Color::rgb(0, 0, 255),
+        );
+        let between = red_border(BorderStyle::Thick)
+            .with_width(Pt(1.5))
+            .with_color(crate::ir::ColorValue::Rgb(blue));
+        let borders = ParagraphBorders::default()
+            .with_top(Some(red_border(BorderStyle::Single)))
+            .with_bottom(Some(red_border(BorderStyle::Single)))
+            .with_between(Some(between));
+        let document = document(|style| {
+            one_section(vec![
+                lines(style, 1, spacing(0.0, 6.0).with_borders(borders)),
+                lines(style, 1, spacing(0.0, 0.0).with_borders(borders)),
+            ])
+        });
+        let (tops, reds) = tops_and_bands(&document, red);
+        let second = 21.44 + 20.0 + 2.40 + 6.0;
+        assert!(all_close(&tops, &[21.44, second]), "{tops:?}");
+        let (_, blues) = tops_and_bands(&document, blue);
+        assert_eq!(blues.len(), 1, "{blues:?}");
+        assert!(
+            all_close(&[blues[0].0, blues[0].1], &[42.40, 1.44]),
+            "{blues:?}"
+        );
+        let reds: Vec<f64> = reds.iter().map(|band| band.0).collect();
+        assert!(all_close(&reds, &[20.0, second + 20.0 + 0.96]), "{reds:?}");
+    }
+
+    #[test]
+    fn paragraphs_of_one_box_without_a_border_between_keep_no_room_between() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #673: the same two paragraphs with a top and a bottom border and none
+        // between: one box, its top border above the first and its bottom border below the
+        // second, and nothing between them but the 6 pt of spacing.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let borders = ParagraphBorders::default()
+            .with_top(Some(red_border(BorderStyle::Single)))
+            .with_bottom(Some(red_border(BorderStyle::Single)));
+        let document = document(|style| {
+            one_section(vec![
+                lines(style, 1, spacing(0.0, 6.0).with_borders(borders)),
+                lines(style, 1, spacing(0.0, 0.0).with_borders(borders)),
+            ])
+        });
+        let (tops, bands) = tops_and_bands(&document, red);
+        let second = 21.44 + 20.0 + 6.0;
+        assert!(all_close(&tops, &[21.44, second]), "{tops:?}");
+        let ys: Vec<f64> = bands.iter().map(|band| band.0).collect();
+        assert!(all_close(&ys, &[20.0, second + 20.0 + 0.96]), "{ys:?}");
+    }
+
+    #[test]
+    fn paragraphs_with_the_same_borders_and_other_indents_have_a_box_each() {
+        use crate::ir::{BorderStyle, Indent, ParagraphBorders};
+        // Review of #673: the same two paragraphs, the second indented 10 pt: two boxes, each
+        // with its top and its bottom border and their room.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let borders = ParagraphBorders::default()
+            .with_top(Some(red_border(BorderStyle::Single)))
+            .with_bottom(Some(red_border(BorderStyle::Single)));
+        let document = document(|style| {
+            one_section(vec![
+                lines(style, 1, spacing(0.0, 6.0).with_borders(borders)),
+                lines(
+                    style,
+                    1,
+                    spacing(0.0, 0.0)
+                        .with_borders(borders)
+                        .with_indent(Indent::default().with_start(Pt(10.0))),
+                ),
+            ])
+        });
+        let (tops, bands) = tops_and_bands(&document, red);
+        let second = 21.44 + 20.0 + 1.44 + 6.0 + 1.44;
+        assert!(all_close(&tops, &[21.44, second]), "{tops:?}");
+        let ys: Vec<f64> = bands.iter().map(|band| band.0).collect();
+        assert!(
+            all_close(&ys, &[20.0, 42.40, second - 1.44, second + 20.0 + 0.96]),
+            "{ys:?}"
+        );
+    }
+
     #[test]
     fn a_floating_object_of_a_bordered_paragraph_is_drawn_where_the_text_goes_around_it() {
         use crate::ir::{
