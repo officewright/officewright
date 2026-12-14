@@ -11,7 +11,8 @@
 //! Markup Compatibility, and what groups of shapes, canvases and objects shown by a drawing
 //! hold, which the translation leaves out whole, are skipped. So is what Word hides, which
 //! the translation leaves out without an entry: the drawings, VML drawings and embedded
-//! objects of hidden runs, and a paragraph hidden whole, its mark and every run hidden, with
+//! objects of hidden runs and their right-to-left text, which the layout skips before it
+//! reports it, and a paragraph hidden whole, its mark and every run hidden, with
 //! all it holds but its section's properties (of such a paragraph the translation still names
 //! its first text frame and right-to-left text and every ruby, which the scan does not ask
 //! for). Hidden is text whose `w:vanish` is on, as the translation reads it from the run, its
@@ -2019,6 +2020,9 @@ pub(crate) mod tests {
             let body = run(properties);
             assert_eq!(kinds(&body), ["right-to-left text"], "{body}");
         }
+        // A paragraph mark's w:rtl is counted as before, with no run of its own.
+        let mark = format!("<w:p><w:pPr><w:rPr><w:rtl/></w:rPr></w:pPr>{shown}</w:p>");
+        assert_eq!(kinds(&mark), ["right-to-left text"], "{mark}");
         // Hidden by its character style.
         let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
         let w = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
