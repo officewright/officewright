@@ -10986,8 +10986,13 @@ class RuleHMerge(unittest.TestCase):
                 self.assertIsNotNone(child.find(f"{W}pPr/{W}keepNext"), label)
                 self.assertEqual(children[i + 1].tag, f"{W}tbl", label)
                 self.assertEqual(b14_text(children[i + 2]), f"The paragraph after case {n:02d}.")
+                # 12 pt after the case, so that the next label does not touch its table.
+                self.assertEqual(children[i + 2].find(f"{W}pPr/{W}spacing").get(f"{W}after"),
+                                 "240")
                 page = child.find(f"{W}pPr/{W}pageBreakBefore") is not None
                 out.append((label[len(f"Case {n:02d}: "):], children[i + 1], page))
+        paragraphs = [child for child in children if child.tag == f"{W}p"]
+        self.assertEqual(b14_text(paragraphs[-1]), "End of the document.")
         return out
 
     def rule(self, p, pct):
