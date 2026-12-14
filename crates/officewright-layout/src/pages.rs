@@ -1211,7 +1211,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let props = paragraph.props();
             // A page break before a paragraph that already starts a page makes no page.
             // Hypothesis until a Word render (`E-page-break-before-top.docx`).
-            if props.page_break_before() && !self.page_is_empty() {
+            let break_before_made = props.page_break_before() && !self.page_is_empty();
+            if break_before_made {
                 self.new_page(flowed.section, section.page())?;
                 broke_page = true;
             }
@@ -1246,7 +1247,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
                 None => break,
             };
-            let keeps_space = kept_top || index == 0;
+            // Before Word 2013, a paragraph whose page break before starts a new page keeps
+            // its space above there; Word 2013 and later drop it, as at the top of any other
+            // page (`E-table-vmerge-heights-14.docx`, mode 14, against `-heights.docx`, mode
+            // 15: pages 2 and 3, each after a table, #714). Modes 11 and 12 as mode 14, and a
+            // page break before that makes no new page (at a section's start, or after a page
+            // break) dropping the space as before: hypotheses until Word renders them.
+            let break_kept =
+                break_before_made && self.document.settings().compat_mode() < CompatMode::Word2013;
+            let keeps_space = kept_top || index == 0 || break_kept;
             let (mut first_page, mut ends_with_break) = self.place(
                 flow,
                 index,
@@ -5971,8 +5980,10 @@ mod tests {
         // - 2: 12 pt before: the line's top at 52, the raised picture 12 pt higher;
         // - 3: 12 pt before, the pictures on its second line, which has no space above;
         // - 4: 12 pt before, at the top of the next page after a page break, which drops
-        //   the space.
-        let mut document = Document::default();
+        //   the space in mode 15, the mode of Word's render.
+        let mut document = Document::new(
+            crate::ir::DocumentSettings::default().with_compat_mode(CompatMode::Word2013),
+        );
         let style = document.add_run_style(
             RunStyle::default()
                 .with_fonts(RunFonts::new("Officewright Test"))
@@ -6659,16 +6670,20 @@ mod tests {
     }
 
     #[test]
-    fn space_above_is_kept_at_the_top_of_a_page_only_where_a_document_or_section_starts() {
+    fn space_above_at_the_top_of_a_page_is_kept_by_the_mode_and_what_starts_the_page() {
         // Word's render of `E-space-before-top.docx` (mode 15): kept at the start of the
         // document and of a section on a new page; dropped after flowing, after a page
         // break, and for a page break before. Before mode 15 it is dropped at the start of
-        // a section too (contract-ec-data-processing-clauses-el, mode 14).
+        // a section too (contract-ec-data-processing-clauses-el, mode 14), and kept for a
+        // page break before that starts a new page, here after a table as in
+        // `E-table-vmerge-heights-14.docx` (mode 14, #714). A page break before that makes
+        // no new page, after a page break or at a section's start, drops it as before.
         let sections = |style| {
             let mut first = vec![lines(style, 1, spacing(24.0, 0.0))];
             first.extend((0..7).map(|_| lines(style, 1, spacing(0.0, 0.0))));
-            // Flows to page 2.
+            // Flows to page 2, with a table after it.
             first.push(lines(style, 1, spacing(24.0, 0.0)));
+            first.push(table_with(vec![row_of(style, &[1], false)], 0.0).into());
             // A page break before.
             first.push(lines(
                 style,
@@ -6682,17 +6697,27 @@ mod tests {
                     .with_inlines([Inline::text("A", style), Inline::page_break(style)])
                     .into(),
             );
-            first.push(lines(style, 1, spacing(24.0, 0.0)));
+            // A page break before on the paragraph that the page break puts at the top of a
+            // page, and on the first paragraph of the next section: neither makes a page.
+            first.push(lines(
+                style,
+                1,
+                spacing(24.0, 0.0).with_page_break_before(true),
+            ));
             vec![
                 Section::new(setup()).with_blocks(first),
-                Section::new(setup()).with_blocks(vec![lines(style, 1, spacing(24.0, 0.0))]),
+                Section::new(setup()).with_blocks(vec![lines(
+                    style,
+                    1,
+                    spacing(24.0, 0.0).with_page_break_before(true),
+                )]),
             ]
         };
-        for (mode, section_top) in [
-            (CompatMode::Word2003, 20.0),
-            (CompatMode::Word2007, 20.0),
-            (CompatMode::Word2010, 20.0),
-            (CompatMode::Word2013, 44.0),
+        for (mode, break_top, section_top) in [
+            (CompatMode::Word2003, 44.0, 20.0),
+            (CompatMode::Word2007, 44.0, 20.0),
+            (CompatMode::Word2010, 44.0, 20.0),
+            (CompatMode::Word2013, 20.0, 44.0),
         ] {
             let mut document =
                 Document::new(crate::ir::DocumentSettings::default().with_compat_mode(mode));
@@ -6708,11 +6733,11 @@ mod tests {
             let tops: Vec<f64> = laid.iter().map(|page| page[0].2).collect();
             assert_eq!(
                 tops,
-                [44.0, 20.0, 20.0, 20.0, section_top],
+                [44.0, 20.0, break_top, 20.0, section_top],
                 "{mode:?}: {laid:?}"
             );
             // The paragraph that ends in a page break shares page 3 with the one before it.
-            assert_eq!(laid[2].iter().map(|f| f.0).collect::<Vec<_>>(), [9, 10]);
+            assert_eq!(laid[2].iter().map(|f| f.0).collect::<Vec<_>>(), [10, 11]);
         }
     }
 

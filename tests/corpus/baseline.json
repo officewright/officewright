@@ -2749,8 +2749,8 @@
     "tests/corpus/word-rules/E-table-vmerge-heights-14.docx": {
       "line_agreement": 0.9194,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.7957,
-      "ssim_min": 0.687,
+      "ssim_mean": 0.8971,
+      "ssim_min": 0.763,
       "text_score": 0.9622
     },
     "tests/corpus/word-rules/E-table-vmerge-heights.docx": {
