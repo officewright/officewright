@@ -23,7 +23,8 @@ use crate::notes::NoteNumbers;
 use crate::numbers::{UNREPRESENTABLE, Words, Written, in_language, written};
 use crate::report::{Location, ReportKind};
 use crate::shape::{
-    Features, NON_BREAKING_HYPHEN, ShapeRequest, ShapedRun, Shaper, ShapingFace, combining_class,
+    Features, NON_BREAKING_HYPHEN, Nominal, ShapeRequest, ShapedRun, Shaper, ShapingFace,
+    combining_class,
 };
 use crate::slot::{Slot, slot};
 use crate::symbol::SymbolFont;
@@ -202,23 +203,32 @@ impl Eq for FieldValues {}
 
 /// Itemizes `inlines` of a paragraph of `document`. Fonts are chosen through `fonts`,
 /// which also collects what to report; `location` is the paragraph's. Every field shows
-/// the result the document stores.
+/// the result the document stores. Text cut for its length is shaped with a shaper of its
+/// own, whose work counts toward no layout.
 pub(crate) fn itemize(
     document: &Document,
     inlines: &[Inline],
     fonts: &mut Fonts<'_>,
     location: &Location,
 ) -> Itemized {
-    itemize_with(document, (None, inlines), fonts, location, None)
+    let mut shaper = Shaper::with_capacity(0);
+    itemize_with(
+        document,
+        (None, inlines),
+        (fonts, &mut shaper),
+        location,
+        None,
+    )
 }
 
 /// [`itemize`], the paragraph starting with `label` when it is a list item, and with
 /// `fields` the values of the fields the layout computes: `PAGE`, `NUMPAGES` and
-/// `SECTIONPAGES` show them, written in their format.
+/// `SECTIONPAGES` show them, written in their format. Text cut for its length is shaped
+/// with the layout's `shaper`, whose work it counts toward (#405).
 pub(crate) fn itemize_with(
     document: &Document,
     (label, inlines): (Option<&Label>, &[Inline]),
-    fonts: &mut Fonts<'_>,
+    (fonts, shaper): (&mut Fonts<'_>, &mut Shaper),
     location: &Location,
     fields: Option<&FieldValues>,
 ) -> Itemized {
@@ -231,7 +241,7 @@ pub(crate) fn itemize_with(
         pending: Vec::new(),
         path: Vec::new(),
         languages: Vec::new(),
-        shaper: Shaper::with_capacity(0),
+        shaper,
         link: None,
     };
     if let Some(label) = label {
@@ -256,8 +266,9 @@ struct Builder<'d, 'f, 'a> {
     path: InlinePath,
     /// The languages seen, shared by the looks that have them.
     languages: Vec<Arc<str>>,
-    /// Shapes the text of a run cut for its length, to find where its clusters start.
-    shaper: Shaper,
+    /// Shapes the text of a run cut for its length, to find where its clusters start: the
+    /// layout's, so that the work counts toward the layout's (#405).
+    shaper: &'f mut Shaper,
     /// The link open, where it started.
     link: Option<(Mark, Arc<LinkTarget>)>,
 }
@@ -1294,15 +1305,23 @@ pub(crate) fn report_shaped(
 /// Reports, once per face, a run shaped without the face's layout tables or with glyphs
 /// the tables name but the face lacks.
 fn report_shaping(fonts: &mut Fonts<'_>, result: &ShapedRun, name: &str, location: &Location) {
-    if result.is_nominal() {
-        fonts.report_once(
-            ReportKind::FeatureUnsupported,
-            location,
-            format!(
-                "the layout tables of \"{name}\" cannot be used; its text is drawn \
-                     without kerning, ligatures or mark positioning"
-            ),
-        );
+    let without = "drawn without kerning, ligatures or mark positioning";
+    let message = match result.nominal() {
+        Some(Nominal::Tables) => Some(format!(
+            "the layout tables of \"{name}\" cannot be used; its text is {without}"
+        )),
+        Some(Nominal::FaceWork) => Some(format!(
+            "shaping text in \"{name}\" takes more work than the layout allows for the \
+             length of the text; its text is {without}"
+        )),
+        Some(Nominal::DocumentWork) => Some(format!(
+            "shaping the document's text has taken more work than the layout allows for its \
+             length; the text in \"{name}\" after that point is {without}"
+        )),
+        None => None,
+    };
+    if let Some(message) = message {
+        fonts.report_once(ReportKind::FeatureUnsupported, location, message);
     }
     if result.replaced_glyphs() > 0 {
         fonts.report_once(
@@ -2334,7 +2353,7 @@ mod tests {
             itemize_with(
                 &setup.document,
                 (Some(label), &inlines),
-                &mut fonts,
+                (&mut fonts, &mut Shaper::new()),
                 &Location::default(),
                 None,
             )
@@ -2488,9 +2507,21 @@ mod tests {
         let book = book(vec![minimal()]);
         let mut fonts = Fonts::new(&book);
         let location = Location::default();
-        report_shaping(&mut fonts, &ShapedRun::for_tests(false, 0), "F", &location);
-        report_shaping(&mut fonts, &ShapedRun::for_tests(true, 0), "F", &location);
-        report_shaping(&mut fonts, &ShapedRun::for_tests(true, 2), "F", &location);
+        let tables = Some(Nominal::Tables);
+        report_shaping(&mut fonts, &ShapedRun::for_tests(None, 0), "F", &location);
+        report_shaping(&mut fonts, &ShapedRun::for_tests(tables, 0), "F", &location);
+        report_shaping(&mut fonts, &ShapedRun::for_tests(tables, 2), "F", &location);
+        // Issue #405: a face, or the whole document, whose shaping took more work than
+        // the layout allows for the length of its text.
+        let face = Some(Nominal::FaceWork);
+        report_shaping(&mut fonts, &ShapedRun::for_tests(face, 0), "G", &location);
+        let document = Some(Nominal::DocumentWork);
+        report_shaping(
+            &mut fonts,
+            &ShapedRun::for_tests(document, 0),
+            "H",
+            &location,
+        );
         let report = fonts.into_report();
         assert_eq!(
             messages(&report),
@@ -2504,6 +2535,18 @@ mod tests {
                     ReportKind::GlyphMissing,
                     "the layout tables of \"F\" name glyphs it does not have; the \
                      missing-glyph shape is drawn instead"
+                ),
+                (
+                    ReportKind::FeatureUnsupported,
+                    "shaping text in \"G\" takes more work than the layout allows for the \
+                     length of the text; its text is drawn without kerning, ligatures or mark \
+                     positioning"
+                ),
+                (
+                    ReportKind::FeatureUnsupported,
+                    "shaping the document's text has taken more work than the layout allows \
+                     for its length; the text in \"H\" after that point is drawn without \
+                     kerning, ligatures or mark positioning"
                 ),
             ]
         );
