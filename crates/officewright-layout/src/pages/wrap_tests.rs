@@ -897,6 +897,125 @@ fn a_line_whose_object_takes_the_whole_body_goes_below_it_on_the_page_that_draws
     );
 }
 
+#[test]
+fn a_line_that_going_below_an_object_would_take_past_the_page_s_edge_runs_over_it() {
+    // #655: a picture 100 by 300 at the margin, 10 pt below the top of the paragraph that
+    // anchors it, wrapped top and bottom, reaches past the bottom of the page (200 pt). On
+    // the page that draws it, a bare page, its paragraph's first line would go below it, to
+    // a top of 330 pt, where no page shows it. The paragraph is laid out again without going
+    // around it: its lines run over it from the body's top, on the page, which is reported.
+    let document = document(|style, document| {
+        let wrapping = Wrapping {
+            wrap: Wrap::TopAndBottom,
+            side: WrapSide::BothSides,
+            distances: [0.0; 4],
+        };
+        let object = picture(
+            document,
+            (100.0, 300.0),
+            at(0.0),
+            from_paragraph(10.0),
+            wrapping,
+        );
+        vec![paragraph(style, vec![object], 20)]
+    });
+    let (laid, report) = lay(&document);
+    let pages = &laid.pages;
+    let drawn: Vec<usize> = pages
+        .iter()
+        .map(|page| {
+            page.items
+                .iter()
+                .filter(|item| matches!(item, DisplayItem::Image(_)))
+                .count()
+        })
+        .collect();
+    assert_eq!(drawn.first(), Some(&1));
+    // Every line on a page, its baseline within the page's height.
+    for (n, page) in pages.iter().enumerate() {
+        for (x, baseline) in lines(page) {
+            assert!(baseline <= 200.0, "page {n}: a line at ({x}, {baseline})");
+        }
+    }
+    assert_eq!(lines(&pages[0]).first(), Some(&(20.0, 36.0)));
+    let messages = messages(&report);
+    assert!(
+        messages.iter().any(|m| m
+            == "a line does not go around a floating object it holds where going below it \
+                would take the line past the bottom of its page: it runs over or under it"),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn a_paragraph_whose_object_would_take_its_line_past_the_page_goes_to_a_bare_page_first() {
+    // As above, after a paragraph of one line: on page 1, which holds that line, the
+    // second paragraph's first line, below the picture, does not fit, so the paragraph goes
+    // to page 2 with its picture, and only there, on a bare page, its lines run over it.
+    let document = document(|style, document| {
+        let wrapping = Wrapping {
+            wrap: Wrap::TopAndBottom,
+            side: WrapSide::BothSides,
+            distances: [0.0; 4],
+        };
+        let object = picture(
+            document,
+            (100.0, 300.0),
+            at(0.0),
+            from_paragraph(10.0),
+            wrapping,
+        );
+        vec![
+            paragraph(style, Vec::new(), 1),
+            paragraph(style, vec![object], 20),
+        ]
+    });
+    let (laid, _) = lay(&document);
+    let pages = &laid.pages;
+    let drawn: Vec<usize> = pages
+        .iter()
+        .map(|page| {
+            page.items
+                .iter()
+                .filter(|item| matches!(item, DisplayItem::Image(_)))
+                .count()
+        })
+        .collect();
+    assert_eq!(drawn.get(..2), Some(&[0, 1][..]));
+    assert_eq!(lines(&pages[0]), [(20.0, 36.0)]);
+    assert_eq!(lines(&pages[1]).first(), Some(&(20.0, 36.0)));
+}
+
+#[test]
+fn a_line_taller_than_the_page_without_an_object_is_reported_as_taller_than_the_body() {
+    // A line of exact 300 pt on a page 200 pt high, with no object to go around: it is
+    // taller than the body, and nothing is said of an object.
+    let document = document(|style, _| {
+        vec![
+            Paragraph::new(style)
+                .with_props(
+                    ParagraphProps::default()
+                        .with_spacing(Spacing::default().with_line(LineSpacing::Exact(Pt(300.0)))),
+                )
+                .with_inlines([words(3, style)])
+                .into(),
+        ]
+    });
+    let messages = messages(&lay(&document).1);
+    assert!(
+        messages
+            .iter()
+            .any(|m| m == "a line is taller than the body of its page"),
+        "{messages:?}"
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.starts_with("a line does not go around a floating object")),
+        "{messages:?}"
+    );
+}
+
 /// A picture 60 by 40 at the margin, 25 pt below its paragraph's top, wrapped top and
 /// bottom 5 pt above and below it: its band is from 40 to 90.
 fn below_the_first_line(document: &mut Document) -> Inline {
