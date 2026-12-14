@@ -991,8 +991,8 @@ struct Pager<'d, 'f, 'b, S> {
     flow_sections: Vec<usize>,
     /// The first page that going back to a checkpoint could still change: where a chain
     /// of paragraphs kept with the next one starts while the chain can still move (it
-    /// does not start at the top of a page), where the last piece of the paragraph before
-    /// starts while its last lines may still go on to the next page, or where the
+    /// does not start at the top of a page), where the last piece of an earlier paragraph
+    /// of the chain starts while its last lines may still go on to the next page, or where the
     /// paragraph being placed starts when its `PAGE` fields may lay it out again or it may
     /// start such a chain. The pages before it, and before the last, can go to the sink.
     keep_from: usize,
@@ -1449,7 +1449,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
                 _ => None,
             };
-            let goes_on = chain.is_some() && !boundary && !inner_break;
+            // Last lines go on past a paragraph of the chain only while it is on one page:
+            // past one that split over pages, moving them could not bring the next
+            // paragraph onto its last page (from the review of #745; a hypothesis until a
+            // Word render).
+            let goes_on =
+                chain.is_some() && !boundary && !inner_break && here.first_page == here.last_page;
             kept_lines = match (own, kept_lines) {
                 (Some(own), _) => {
                     // Not the whole chain: it goes on from these lines.
@@ -7174,6 +7179,94 @@ mod tests {
         assert_eq!(laid[1].first(), Some(&(0, 3..4)), "{laid:?}");
         assert_eq!(laid[1].get(1..), Some(&rest[..]), "{laid:?}");
         assert!(!reports_split_chain(&document));
+    }
+
+    #[test]
+    fn last_lines_do_not_go_on_past_a_later_paragraph_of_the_chain_that_split() {
+        // From the review of #745: three one-line paragraphs, A of 3 lines kept with the
+        // next, B of 3 lines kept with the next, which splits over pages 1 and 2 with no
+        // last lines of its own (its last piece is one line), C of 1 line kept with the
+        // next, and 8 lines kept together that do not fit after C. A stays whole on page 1:
+        // moving its last lines could not help the next paragraph start on C's page.
+        let document = document(|style| {
+            let props = || spacing(0.0, 0.0).with_widow_control(false);
+            let mut blocks: Vec<Block> = (0..3).map(|_| lines(style, 1, props())).collect();
+            blocks.push(lines(style, 3, props().with_keep_next(true)));
+            blocks.push(lines(style, 3, props().with_keep_next(true)));
+            blocks.push(lines(style, 1, props().with_keep_next(true)));
+            blocks.push(lines(style, 8, props().with_keep_lines(true)));
+            one_section(blocks)
+        });
+        let laid = page_lines(&document);
+        assert_eq!(laid.len(), 3, "{laid:?}");
+        assert_eq!(
+            laid[0].get(3..),
+            Some(&[(3, 0..3), (4, 0..2)][..]),
+            "{laid:?}"
+        );
+        assert_eq!(laid[1], [(4, 2..3), (5, 0..1)], "{laid:?}");
+        assert_eq!(laid[2], [(6, 0..8)], "{laid:?}");
+    }
+
+    #[test]
+    fn a_later_piece_with_widow_control_keeps_one_line_and_moves_two() {
+        // A paragraph of 6 lines kept with the next, with widow control, split 3 and 3 over
+        // pages 1 and 2, then 6 lines kept together that do not fit below it: of its last
+        // piece, one line stays on page 2 and the last two go on to page 3 with the 6
+        // (a hypothesis until a Word render: the renders show a first piece only).
+        let document = document(|style| {
+            let props = || spacing(0.0, 0.0).with_widow_control(true);
+            one_section(vec![
+                lines(style, 5, props()),
+                lines(style, 6, props().with_keep_next(true)),
+                lines(style, 6, props().with_keep_lines(true)),
+            ])
+        });
+        let laid = page_lines(&document);
+        assert_eq!(
+            laid,
+            [
+                vec![(0, 0..5), (1, 0..3)],
+                vec![(1, 3..4)],
+                vec![(1, 4..6), (2, 0..6)]
+            ],
+            "{laid:?}"
+        );
+    }
+
+    #[test]
+    fn a_paragraph_kept_with_the_next_with_a_page_field_moves_whole() {
+        // A paragraph laid out for the page it starts on, by its `PAGE` field, leaves no
+        // lines behind (ours, not Word's): two one-line paragraphs, then 4 lines kept with
+        // the next whose last holds a `PAGE` field, then 8 lines kept together. The 4 lines
+        // go to page 2 whole, and the 8 to page 3.
+        let document = document(|style| {
+            let props = || spacing(0.0, 0.0).with_widow_control(false);
+            let mut blocks: Vec<Block> = (0..2).map(|_| lines(style, 1, props())).collect();
+            let mut inlines = Vec::new();
+            for _ in 0..3 {
+                inlines.push(Inline::text("A", style));
+                inlines.push(Inline::line_break(BreakClear::None, style));
+            }
+            inlines.push(Inline::Field(crate::ir::Field::new(
+                crate::ir::FieldKind::Page,
+                style,
+            )));
+            blocks.push(
+                Paragraph::new(style)
+                    .with_props(props().with_keep_next(true))
+                    .with_inlines(inlines)
+                    .into(),
+            );
+            blocks.push(lines(style, 8, props().with_keep_lines(true)));
+            one_section(blocks)
+        });
+        let laid = page_lines(&document);
+        assert_eq!(
+            laid,
+            [vec![(0, 0..1), (1, 0..1)], vec![(2, 0..4)], vec![(3, 0..8)]],
+            "{laid:?}"
+        );
     }
 
     #[test]
