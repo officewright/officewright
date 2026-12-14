@@ -188,6 +188,14 @@ pub(crate) fn with_low_symbol_cmap(mut font: Vec<u8>) -> Vec<u8> {
 }
 
 /// `font` (the test font) as a symbol font, as [`with_symbol_cmap`] makes it, with its
+/// glyph of `A` at code F061, the code of `a`, and none at F041: a symbol font with a
+/// lower-case letter.
+pub(crate) fn with_symbol_small_a(font: Vec<u8>) -> Vec<u8> {
+    // The second segment is F041 alone once the codes are raised.
+    with_low_symbol_cmap(remapped(with_codes_raised(font), 1, 0xF041, 0xF061))
+}
+
+/// `font` (the test font) as a symbol font, as [`with_symbol_cmap`] makes it, with its
 /// glyph of `A` at code F02D: a symbol font with a code 2D and no U+2011.
 pub(crate) fn with_symbol_hyphen(font: Vec<u8>) -> Vec<u8> {
     // The second segment is F041 alone once the codes are raised.

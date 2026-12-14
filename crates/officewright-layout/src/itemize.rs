@@ -561,7 +561,11 @@ impl Builder<'_, '_, '_> {
                 continue;
             }
             let lowercase = ch.is_lowercase();
-            let upper = style.caps() || (style.small_caps() && lowercase);
+            // Word does not capitalize text in an installed symbol font: it draws "abc" in
+            // w:caps as typed, and in w:smallCaps as smaller lower case, at the size of
+            // small capitals (`E-symbol-font`, cases 13 and 14; #772).
+            let upper =
+                (style.caps() || (style.small_caps() && lowercase)) && !self.symbol_code(ch, style);
             if !('\u{300}'..='\u{36F}').contains(&ch) {
                 raised_greek = upper && lowercase && is_greek(ch);
             }
@@ -741,6 +745,31 @@ impl Builder<'_, '_, '_> {
             typographic_ascent: choice.typographic_ascent,
             language,
         }
+    }
+
+    /// Whether `ch` of a run in `style` is a code of an installed symbol font: a character
+    /// of U+0020 to U+00FF whose font, by Word's rule, is a symbol font, which maps its codes
+    /// there or at U+F020 to U+F0FF. That a character outside that range is none, and is
+    /// capitalized, is a hypothesis: no reference has one in capitals.
+    fn symbol_code(&mut self, ch: char, style: &RunStyle) -> bool {
+        if !('\u{20}'..='\u{FF}').contains(&ch) {
+            return false;
+        }
+        let slot = slot(ch, style);
+        let (bold, italic) = if slot == Slot::ComplexScript {
+            (style.bold_complex_script(), style.italic_complex_script())
+        } else {
+            (style.bold(), style.italic())
+        };
+        let choice = self.fonts.choose(slot.family(style.fonts()), bold, italic);
+        choice
+            .face
+            .filter(|_| choice.installed)
+            .is_some_and(|face| {
+                self.fonts
+                    .face(face)
+                    .is_some_and(|shaping| shaping.face().is_symbol())
+            })
     }
 
     /// Adds `ch`, chosen a face by Word's rule, falling back to faces that have it.
@@ -2282,6 +2311,53 @@ mod tests {
         assert_eq!(runs(&itemized), [("A A", "A A", 10.0)]);
         let breaks = BreakMap::new(&itemized.text, true);
         assert_eq!(breaks.all().first(), Some(&(2, Opportunity::Allowed)));
+    }
+
+    #[test]
+    fn text_in_a_symbol_font_is_not_capitalized() {
+        use crate::testing::{with_low_symbol_cmap, with_symbol_small_a};
+        // #772: Word draws "abc" in an installed symbol font in w:caps as typed, and in
+        // w:smallCaps as smaller lower case (`E-symbol-font.docx`, cases 13 and 14). Syma
+        // has its glyph of `A` at the code of `a`, U+F061, and none at U+F041.
+        let sym = renamed(with_symbol_small_a(minimal()), "Officewright Syma");
+        let mut setup = Setup::new(vec![minimal(), sym]);
+        let caps = setup.style(plain("Officewright Syma").with_caps(true));
+        let small = setup.style(plain("Officewright Syma").with_small_caps(true));
+        let (itemized, report, families) = setup.run(&[Inline::text("a", caps)]);
+        assert_eq!(runs(&itemized), [("\u{F061}", "a", 10.0)]);
+        assert_eq!(families, ["Officewright Syma"]);
+        assert!(report.is_empty(), "{report:?}");
+        let (itemized, _, families) = setup.run(&[Inline::text("a", small)]);
+        assert_eq!(runs(&itemized), [("\u{F061}", "a", 8.0)]);
+        assert_eq!(families, ["Officewright Syma"]);
+        // A character outside U+0020 to U+00FF is no code of the symbol font, and is
+        // capitalized: a hypothesis, as no reference has one in capitals.
+        let (itemized, _, _) = setup.run(&[Inline::text("\u{3B1}", caps)]);
+        assert_eq!(itemized.text, "\u{391}");
+        // Symbol is not installed, and its letters stand for the Greek capitals of the
+        // letters typed, even where the font drawn in its place is a symbol font.
+        let sym = renamed(with_symbol_small_a(minimal()), "Officewright Syma");
+        let mut setup = Setup::new(vec![sym]);
+        let caps = setup.style(plain("Symbol").with_caps(true));
+        let (itemized, _, _) = setup.run(&[Inline::text("ab", caps)]);
+        assert_eq!(itemized.text, "\u{391}\u{392}");
+        // Nor is a symbol font found by its PostScript name installed, as Word does not
+        // find fonts by it: its text is capitalized as typed.
+        let postscript = setup.style(plain("OfficewrightTest-Regular").with_caps(true));
+        let (itemized, _, _) = setup.run(&[Inline::text("a", postscript)]);
+        assert_eq!(itemized.text, "A");
+        // A symbol font that maps its codes at U+0020 to U+00FF: its letters are not
+        // capitalized either.
+        let low = renamed(with_low_symbol_cmap(minimal()), "Officewright Symc");
+        let mut setup = Setup::new(vec![minimal(), low]);
+        let caps = setup.style(plain("Officewright Symc").with_caps(true));
+        let (itemized, _, _) = setup.run(&[Inline::text("\u{E1}", caps)]);
+        assert_eq!(itemized.text, "\u{E1}");
+        // A font that is no symbol font still draws them as capitals.
+        let mut setup = Setup::new(vec![minimal()]);
+        let caps = setup.style(plain(TEST).with_caps(true));
+        let (itemized, _, _) = setup.run(&[Inline::text("\u{E1}", caps)]);
+        assert_eq!(itemized.text, "\u{C1}");
     }
 
     #[test]
