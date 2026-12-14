@@ -1246,7 +1246,14 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
                 None => break,
             };
-            let keeps_space = kept_top || index == 0;
+            // Before Word 2013, a paragraph that a page break before starts on a page keeps
+            // its space above there; Word 2013 and later drop it, as at the top of any other
+            // page (`E-table-vmerge-heights-14.docx`, mode 14, against `-heights.docx`, mode
+            // 15: pages 2 and 3, #714). Modes 11 and 12 as mode 14: a hypothesis until Word
+            // renders them.
+            let break_kept = props.page_break_before()
+                && self.document.settings().compat_mode() < CompatMode::Word2013;
+            let keeps_space = kept_top || index == 0 || break_kept;
             let (mut first_page, mut ends_with_break) = self.place(
                 flow,
                 index,
@@ -5902,8 +5909,10 @@ mod tests {
         // - 2: 12 pt before: the line's top at 52, the raised picture 12 pt higher;
         // - 3: 12 pt before, the pictures on its second line, which has no space above;
         // - 4: 12 pt before, at the top of the next page after a page break, which drops
-        //   the space.
-        let mut document = Document::default();
+        //   the space in mode 15, the mode of Word's render.
+        let mut document = Document::new(
+            crate::ir::DocumentSettings::default().with_compat_mode(CompatMode::Word2013),
+        );
         let style = document.add_run_style(
             RunStyle::default()
                 .with_fonts(RunFonts::new("Officewright Test"))
@@ -6594,7 +6603,8 @@ mod tests {
         // Word's render of `E-space-before-top.docx` (mode 15): kept at the start of the
         // document and of a section on a new page; dropped after flowing, after a page
         // break, and for a page break before. Before mode 15 it is dropped at the start of
-        // a section too (contract-ec-data-processing-clauses-el, mode 14).
+        // a section too (contract-ec-data-processing-clauses-el, mode 14), and kept for a
+        // page break before (`E-table-vmerge-heights-14.docx`, mode 14, #714).
         let sections = |style| {
             let mut first = vec![lines(style, 1, spacing(24.0, 0.0))];
             first.extend((0..7).map(|_| lines(style, 1, spacing(0.0, 0.0))));
@@ -6619,11 +6629,11 @@ mod tests {
                 Section::new(setup()).with_blocks(vec![lines(style, 1, spacing(24.0, 0.0))]),
             ]
         };
-        for (mode, section_top) in [
-            (CompatMode::Word2003, 20.0),
-            (CompatMode::Word2007, 20.0),
-            (CompatMode::Word2010, 20.0),
-            (CompatMode::Word2013, 44.0),
+        for (mode, break_top, section_top) in [
+            (CompatMode::Word2003, 44.0, 20.0),
+            (CompatMode::Word2007, 44.0, 20.0),
+            (CompatMode::Word2010, 44.0, 20.0),
+            (CompatMode::Word2013, 20.0, 44.0),
         ] {
             let mut document =
                 Document::new(crate::ir::DocumentSettings::default().with_compat_mode(mode));
@@ -6639,7 +6649,7 @@ mod tests {
             let tops: Vec<f64> = laid.iter().map(|page| page[0].2).collect();
             assert_eq!(
                 tops,
-                [44.0, 20.0, 20.0, 20.0, section_top],
+                [44.0, 20.0, break_top, 20.0, section_top],
                 "{mode:?}: {laid:?}"
             );
             // The paragraph that ends in a page break shares page 3 with the one before it.
