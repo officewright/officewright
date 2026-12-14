@@ -1651,9 +1651,9 @@
     "tests/corpus/word-rules/E-header-cut-first-line.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9735,
-      "ssim_min": 0.9508,
-      "text_score": 0.8514
+      "ssim_mean": 0.9882,
+      "ssim_min": 0.9801,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-header-cut-first-picture.docx": {
       "line_agreement": 1.0,
@@ -1683,10 +1683,10 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-header-cut-table.docx": {
-      "line_agreement": 0.7049,
-      "ssim_mean": 0.8645,
-      "ssim_min": 0.8645,
-      "text_score": 0.7204
+      "line_agreement": 1.0,
+      "ssim_mean": 0.9887,
+      "ssim_min": 0.9887,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-header-cut-threshold-24.docx": {
       "line_agreement": 1.0,

@@ -27,7 +27,7 @@ use crate::notes::NoteNumbers;
 use crate::paragraph::{self, ParagraphLayout};
 use crate::report::{Location, ReportKind, Step};
 use crate::shape::Shaper;
-use crate::tables::{self, Context, Drawn, Prepared};
+use crate::tables::{self, BandEnd, Context, Drawn, Prepared};
 use crate::wrap::{Around, Exclusion, MAX_EXCLUSIONS};
 
 mod footnotes;
@@ -815,15 +815,16 @@ struct Frame<'d> {
 }
 
 /// A paragraph of a header or footer laid out, with the pieces painting it walks (one for
-/// each line that has none), or a table of it drawn.
+/// each line that has none), or a table of it drawn, with where each of its bands ends.
 enum FramePart {
     Paragraph(ParagraphLayout, usize),
-    Table(Drawn),
+    Table(Drawn, Vec<BandEnd>),
 }
 
 /// Where a header or footer cut at a height ends: the parts drawn whole, by their place in
 /// the frame's parts, then the first lines of the next part when it is a paragraph that
-/// crosses the height, and the bottom of what is drawn.
+/// crosses the height, or its first bands when it is a table, and the bottom of what is
+/// drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FrameCut {
     whole: usize,
@@ -842,7 +843,7 @@ impl FramePart {
     fn height(&self) -> f64 {
         match self {
             Self::Paragraph(layout, _) => layout.height().0,
-            Self::Table(drawn) => drawn.height.0,
+            Self::Table(drawn, _) => drawn.height.0,
         }
     }
 }
@@ -3159,10 +3160,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         })
     }
 
-    /// Where the frame of `parts` ends cut at `limit` below its top, in whole lines, or
-    /// `None` when all of it is within it. A table crossing the limit is left out whole. Its
-    /// first line, or its first table, is kept however tall: no reference shows Word cutting
-    /// a frame whose first line alone passes the limit (#548).
+    /// Where the frame of `parts` ends cut at `limit` below its top, in whole lines and
+    /// table rows, or `None` when all of it is within it. Its first line, or its first
+    /// table's first row, is kept however tall, and nothing after it where it passes the
+    /// limit: Word drew only the first line of exact 400 pt of a header and a footer, and
+    /// only the first row of exact 400 pt of a table there (`E-header-cut-first-line.docx`),
+    /// and the whole first line of a picture 400 pt tall (`E-header-cut-first-picture.docx`).
     fn frame_cut(&mut self, parts: &[(usize, Rc<FramePart>, f64)], limit: f64) -> Option<FrameCut> {
         self.frames_cut += 1;
         let mut bottom = 0.0;
@@ -3191,12 +3194,32 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     }
                     bottom = end;
                 }
-                FramePart::Table(drawn) => {
-                    if top + drawn.height.0 > limit + EPSILON && !first {
+                FramePart::Table(drawn, ends) => {
+                    // Its rows are kept while the line closing the last of them ends within
+                    // the limit, and that line is drawn below the last: Word kept 18 of 30
+                    // rows of exact 12 pt below 10 lines of a header, with a border below the
+                    // 18th (`E-header-cut-table.docx`, #724), and a cut footer's table ended
+                    // with that border at the footer's distance (case 02 of
+                    // `E-header-cut-first-line.docx`). Hypotheses until a Word render:
+                    // the border below a row counts in fitting it, as where a page ends
+                    // below it (`E-table-header-repeat.docx`), rows that a vertically merged
+                    // cell ties are kept or left out together, and a row is not cut between
+                    // its lines.
+                    let mut end = bottom;
+                    let mut bands = 0;
+                    for band in ends {
+                        let below = top + band.bottom + band.closing.height.0;
+                        if below > limit + EPSILON && !(first && bands == 0) {
+                            break;
+                        }
+                        end = below;
+                        bands += 1;
+                    }
+                    if bands < ends.len() {
                         return Some(FrameCut {
                             whole,
-                            lines: 0,
-                            bottom,
+                            lines: bands,
+                            bottom: end,
                         });
                     }
                     bottom = top + drawn.height.0;
@@ -3229,7 +3252,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     measured: &mut measured,
                 };
                 let prepared = Prepared::new(table, labels, width, &part.location, &mut context);
-                FramePart::Table(prepared.whole(&mut context))
+                let (drawn, ends) = prepared.whole(&mut context);
+                FramePart::Table(drawn, ends)
             }
         }
     }
@@ -3246,7 +3270,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         (page, cut): (PageBox, Option<FrameCut>),
     ) {
         for (at_part, (index, laid, top)) in frame.parts.iter().enumerate() {
-            // The lines of a paragraph drawn: all, or the first of the one the cut crosses.
+            // The lines of a paragraph, or the bands of a table, drawn: all, or the first of
+            // the one the cut crosses.
             let drawn_lines = match cut {
                 Some(cut) if at_part > cut.whole || (at_part == cut.whole && cut.lines == 0) => {
                     break;
@@ -3271,7 +3296,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             };
             let walked = match laid.as_ref() {
                 FramePart::Paragraph(_, walked) => *walked,
-                FramePart::Table(_) => 0,
+                FramePart::Table(..) => 0,
             };
             if self.frame_budget > 0 {
                 let start = items.len();
@@ -3307,8 +3332,23 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         painting.paint_with_space_before(lines, at, space, items);
                         anchored = painting.floats;
                     }
-                    (FramePart::Table(drawn), _) => {
-                        let mut table = drawn.items.clone();
+                    (FramePart::Table(drawn, ends), _) => {
+                        // The bands of a table the cut crosses, closed by the line below the
+                        // last.
+                        let last = drawn_lines
+                            .and_then(|bands| bands.checked_sub(1))
+                            .and_then(|last| ends.get(last));
+                        let mut table = match last {
+                            Some(last) => {
+                                let mut table =
+                                    drawn.items.get(..last.items).unwrap_or_default().to_vec();
+                                let mut closing = last.closing.items.clone();
+                                tables::shift(&mut closing, 0.0, last.bottom);
+                                table.extend(closing);
+                                table
+                            }
+                            None => drawn.items.clone(),
+                        };
                         tables::shift(&mut table, at.x.0, at.y.0);
                         items.extend(table);
                     }
@@ -8872,7 +8912,7 @@ mod tests {
     }
 
     #[test]
-    fn a_table_of_a_cut_frame_is_drawn_whole_or_left_out() {
+    fn a_table_of_a_cut_frame_keeps_its_rows_within_the_cut() {
         // Headers of 160 pt from 10 pt leave the body 10 pt: each is drawn down to 80 pt.
         let header = |style: RunStyleId, blocks: Vec<Block>| {
             vec![
@@ -8898,8 +8938,8 @@ mod tests {
             )
         });
         assert_eq!(within, 2 + 1 + 1 + 1);
-        // Three lines, then a table of two lines from 60 to 100, which crosses 80: left
-        // out, with what follows it.
+        // Three lines, then a table of a row of two lines from 60 to 100, which crosses 80:
+        // left out, with what follows it, as a row is not cut between its lines.
         let crossing = runs_drawn(|style| {
             header(
                 style,
@@ -8911,6 +8951,54 @@ mod tests {
             )
         });
         assert_eq!(crossing, 3 + 1);
+        // Issue #724: two lines, then a table of three rows of a line, from 40 to 60, 60
+        // to 80 and 80 to 100, then 4 lines: its first two rows are drawn, and nothing
+        // after them, as Word drew 18 of 30 rows (`E-header-cut-table.docx`).
+        let rows = runs_drawn(|style| {
+            header(
+                style,
+                vec![
+                    lines(style, 2, spacing(0.0, 0.0)),
+                    table_with((0..3).map(|_| row_of(style, &[1], false)).collect(), 0.0).into(),
+                    lines(style, 4, spacing(0.0, 0.0)),
+                ],
+            )
+        });
+        assert_eq!(rows, 2 + 2 + 1);
+    }
+
+    #[test]
+    fn a_table_cut_in_a_frame_is_closed_by_the_border_below_its_last_row() {
+        // Issue #724: a header and a footer each of a table of 4 rows of a line and 6 pt
+        // borders, 26 pt a row with the border above, 110 pt in all, leave no room. Of each,
+        // two rows and the border below them, 58 pt, are within 80 pt, where three would
+        // be only without that border: the header's from 10, its borders at 13, 39 and 65,
+        // the footer's ending with that border at its distance, at 190, from 132.
+        let document = document(|style| {
+            let table = || -> Vec<Block> {
+                vec![table_with((0..4).map(|_| row_of(style, &[1], false)).collect(), 6.0).into()]
+            };
+            vec![
+                Section::new(close_frames())
+                    .with_headers(HeaderFooterSet::default().with_primary(table()))
+                    .with_footers(HeaderFooterSet::default().with_primary(table()))
+                    .with_blocks(vec![lines(style, 1, spacing(0.0, 0.0))]),
+            ]
+        });
+        let (laid, _) = laid(&document, 100);
+        let page = &laid.expect("pages").pages[0];
+        let mut horizontal: Vec<f64> = page
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Line(line) if line.from.y == line.to.y => Some(line.from.y.0),
+                _ => None,
+            })
+            .collect();
+        horizontal.sort_by(f64::total_cmp);
+        assert_eq!(horizontal, [13.0, 39.0, 65.0, 135.0, 161.0, 187.0]);
+        // Two rows of each, and the body's line.
+        assert_eq!(run_baselines(page).len(), 2 + 2 + 1);
     }
 
     #[test]
@@ -8965,14 +9053,20 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_frame_keeps_its_first_table_however_tall() {
-        // A header of a table of one cell of 5 lines, from 0 to 100 past 80, then 4
-        // lines leaves the body no room: the table is kept whole, nothing after it.
+    fn a_cut_frame_keeps_the_first_row_of_its_first_table_however_tall() {
+        // A header of a table of a row of one cell of 5 lines, from 0 to 100 past 80, and
+        // a row of a line, then 4 lines, leaves the body no room: the first row is kept
+        // whole, nothing after it, as Word kept a row of exact 400 pt alone (case 02 of
+        // `E-header-cut-first-line.docx`, #724).
         let drawn = runs_drawn(|style| {
             vec![
                 Section::new(close_frames())
                     .with_headers(HeaderFooterSet::default().with_primary(vec![
-                        table_with(vec![row_of(style, &[5], false)], 0.0).into(),
+                        table_with(
+                            vec![row_of(style, &[5], false), row_of(style, &[1], false)],
+                            0.0,
+                        )
+                        .into(),
                         lines(style, 4, spacing(0.0, 0.0)),
                     ]))
                     .with_blocks(vec![lines(style, 1, spacing(0.0, 0.0))]),

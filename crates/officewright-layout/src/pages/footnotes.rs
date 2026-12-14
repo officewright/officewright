@@ -138,7 +138,7 @@ impl<'d> NoteLayout<'d> {
                     .sum();
                 top + above
             }
-            Some((_, FramePart::Table(_), top)) => *top,
+            Some((_, FramePart::Table(..), top)) => *top,
             None => self.height,
         }
     }
@@ -244,7 +244,7 @@ impl<'d> NoteLayout<'d> {
         for (index, (part, laid, top)) in self.parts.iter().enumerate().skip(from.part) {
             let first = if index == from.part { from.line } else { 0 };
             match laid {
-                FramePart::Table(drawn) => {
+                FramePart::Table(drawn, _) => {
                     if top + drawn.height.0 - start > room + EPSILON {
                         return At {
                             part: index,
@@ -1528,7 +1528,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     painting.paint_with_space_before(lines, at, space, items);
                     floats.extend(painting.floats);
                 }
-                (FramePart::Table(drawn), _) => {
+                (FramePart::Table(drawn, _), _) => {
                     let mut table = drawn.items.clone();
                     tables::shift(&mut table, at.x.0, at.y.0);
                     items.extend(table);
