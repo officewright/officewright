@@ -63,6 +63,19 @@ impl<'a> Translator<'a> {
                 // outline (case 03); a hidden picture it draws whole (case 02).
                 return self.text_box_object(text_box, drawing.effect_extent(), place, !hidden);
             }
+            // In the line, Word draws nothing of a hidden drawing that shows neither a
+            // picture nor a text box, but keeps its frame's room (case 04): an empty box
+            // without fill or outline, and nothing is left out. A hidden line too.
+            if let (true, Some(width), Some(height)) = (hidden, drawing.width(), drawing.height()) {
+                return Some(
+                    ir::InlineObject::new(
+                        ir::ObjectContent::text_box(ir::TextBox::new()),
+                        ir::Size::new(width, height),
+                    )
+                    .with_effect_extent(insets(drawing.effect_extent()))
+                    .into(),
+                );
+            }
             if let Some(line) = drawing.line() {
                 return self.line(line);
             }
