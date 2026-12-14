@@ -363,3 +363,34 @@ fn leaves_out_a_paragraph_of_hidden_text_tabs_breaks_symbols_hyphens_and_fields(
     assert_eq!(kept.len(), 2 * contents.len() + 1, "{:?}", texts(blocks));
     assert_eq!(blocks.len(), kept.len() + 1, "{:?}", texts(blocks));
 }
+
+#[test]
+fn keeps_the_entry_of_a_hidden_chart_in_the_line() {
+    // From the review of #738: Word keeps the room of a hidden shape in the line and draws
+    // nothing of it; what it does with a hidden chart is not shown, so the chart is left
+    // out and listed, as one not hidden is, and gets no room.
+    let body = r#"<w:p><w:r><w:t>Before </w:t></w:r><w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="457200"/><wp:docPr id="1" name="c" hidden="1"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"/></a:graphic></wp:inline></w:drawing></w:r></w:p>"#;
+    let translation = translate(&super::open(body));
+    let ir::Block::Paragraph(paragraph) = &translation.document().sections()[0].blocks()[0] else {
+        panic!("a paragraph");
+    };
+    assert!(
+        !paragraph
+            .inlines()
+            .iter()
+            .any(|inline| matches!(inline, ir::Inline::Object(_))),
+        "{:?}",
+        paragraph.inlines()
+    );
+    let listed: Vec<String> = translation
+        .left_out()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        listed
+            .iter()
+            .any(|entry| entry.contains("a drawing that shows no picture")),
+        "{listed:?}"
+    );
+}

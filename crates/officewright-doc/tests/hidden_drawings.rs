@@ -95,6 +95,14 @@ fn shows_hidden_drawings_as_word_does() {
         panic!("a text box");
     };
     assert_eq!((text_box.fill(), text_box.outline()), (None, None));
+    // Its text keeps the room of its 0.5 pt line, half of it inside the frame, though the
+    // line is not drawn (from the review of #738: Word's "Box" starts at 215.45 pt, 220.22
+    // pt): 7.2 and 3.6 pt of insets and 0.25 pt more.
+    let insets = text_box.insets();
+    assert_eq!(
+        (insets.left(), insets.top()),
+        (officewright_core::Pt(7.45), officewright_core::Pt(3.85))
+    );
     // Nothing is left out: Word draws nothing of a hidden drawing that is no picture or
     // text box, and no text wraps around a hidden floating one.
     assert!(translation.left_out().is_empty());
