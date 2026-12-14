@@ -403,6 +403,8 @@ impl Plans {
 thread_local! {
     /// How many runs this thread has given HarfRust to shape, for the tests.
     pub(crate) static HARFRUST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many of them HarfRust stopped for want of room or work, for the tests.
+    pub(crate) static HARFRUST_STOPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Shapes without the cache of runs: nominally for a face that is refused, and refusing a
@@ -450,6 +452,8 @@ fn shape(face: &ShapingFace, text: &str, request: &ShapeRequest, plans: &mut Pla
         return shape_nominal(&face.face, text);
     }
     if !buffer.allocation_successful() {
+        #[cfg(test)]
+        HARFRUST_STOPPED.with(|stopped| stopped.set(stopped.get() + 1));
         // The font made HarfRust run out of room: more than 256 glyphs per character or
         // more than 4096 lookup steps per character (at least 65536 of each). The buffer
         // then holds a half-substituted state, so the run is shaped nominally.
@@ -766,6 +770,28 @@ mod tests {
         assert!(!shaper.shape(&face, spaces, &request).is_nominal());
         assert!(shaper.shape(&face, "A", &request).is_nominal());
         assert!(shaper.shape(&face, spaces, &request).is_nominal());
+    }
+
+    #[test]
+    fn harfrust_stops_a_run_whose_glyphs_every_lookup_takes_in_turn() {
+        // Issue #405: `A` turns into 240 glyphs, which 2,000 lookups then substitute in
+        // turn. HarfRust 0.16.0 stops the run once it has spent its work budget, so the
+        // run costs a bounded time; 0.16.2 grants more work for each character and
+        // applies every lookup to every glyph, which takes 80 s for a run of 4,096 `A`s.
+        // The layout refuses the run either way, as it holds more glyphs than it keeps,
+        // so this asks HarfRust's own verdict.
+        let data =
+            crate::testing::with_multiplied_a_and_swaps(crate::testing::minimal(), 240, 2_000);
+        let face = ShapingFace::new(FontFace::from_bytes(data, 0).expect("the test font"));
+        let before = HARFRUST_STOPPED.with(std::cell::Cell::get);
+        let run = shape(
+            &face,
+            &"A".repeat(40),
+            &ShapeRequest::default(),
+            &mut Plans::default(),
+        );
+        assert!(run.is_nominal());
+        assert_eq!(HARFRUST_STOPPED.with(std::cell::Cell::get), before + 1);
     }
 
     #[test]

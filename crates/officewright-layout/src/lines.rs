@@ -1763,8 +1763,27 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             .has_compat_flag(&CompatFlag::NoLeading);
         let mut extent = Extent::default();
         let mut text = false;
+        let mut label = false;
         let mut object = false;
         let mut breaks = Vec::new();
+        // The list label and its suffix add no descent to the line: a 20 pt label on 11 pt
+        // text makes a line of 21.96 pt, the ascent of 20 pt Calibri and the descent of
+        // 11 pt, whether the label takes its size from its level (`E-list-label-height`,
+        // cases 1 and 2) or from the paragraph mark (case 3; #309), and a bullet of the
+        // symbol font (Noto Sans's metrics) over Liberation Sans text keeps the text's
+        // descent (`E-symbol-font`, cases 21 and 22). Its leading counts: a 10 pt bullet of
+        // Liberation Sans over 9 pt text in it makes lines of 11.287 pt, which Word's lines
+        // 11.28 pt apart in `cv-en-sidebar` round to (without the leading, 11.254 pt), as the
+        // rule that puts each run's leading on its own ascent gives too (#657). The label is
+        // not the line's text, so a line of a label alone takes the height an empty line
+        // takes, its break's or else the paragraph mark's; a line of a label and an inline
+        // picture or text box takes what a line of the picture alone takes, or the label's
+        // ascent and leading where that is more: hypotheses until a Word render.
+        let label_end = self.label_end();
+        let no_descent = |metrics: LineMetrics| LineMetrics {
+            descent: Pt(0.0),
+            ..metrics
+        };
         for piece in &line.pieces {
             match &piece.kind {
                 // Soft hyphens of a run of another size make the line no taller, nor
@@ -1773,6 +1792,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 // letters' run draws its hyphen as tall as they are.
                 PieceKind::Hyphen { .. } => {}
                 PieceKind::Text { text: drawn, .. } if self.soft_hyphens_only(drawn) => {}
+                PieceKind::Text { item, .. } if *item < label_end => {
+                    label = true;
+                    let metrics = self.text_metrics(*item);
+                    extent.add(no_descent(metrics), self.position(*item));
+                }
                 PieceKind::Text { item, .. } => {
                     text = true;
                     let metrics = self.text_metrics(*item);
@@ -1781,7 +1805,12 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 PieceKind::Tab { item, .. } => {
                     if let Some(style) = item_style(self.itemized, *item) {
                         let metrics = self.style_metrics(style);
-                        extent.add(metrics, Pt(0.0));
+                        if *item < label_end {
+                            label = true;
+                            extent.add(no_descent(metrics), Pt(0.0));
+                        } else {
+                            extent.add(metrics, Pt(0.0));
+                        }
                     }
                 }
                 // A break counts only on a line without text (below).
@@ -1818,10 +1847,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // form-gsa-reseller-form and form-gsa-pacs-series-form sit 1.3 pt lower than ours:
         // a hypothesis until E-cell-mark-height-picture has a render.
         if !(text || object) || (self.cell && !text) {
+            let broken = !breaks.is_empty();
             for metrics in breaks {
                 extent.add(metrics, Pt(0.0));
             }
-            if last || extent.empty {
+            if last || extent.empty || (label && !broken && !object) {
                 let metrics = self.style_metrics(self.paragraph.mark());
                 extent.add(metrics, Pt(0.0));
             }

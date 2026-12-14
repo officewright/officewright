@@ -237,6 +237,60 @@ pub(crate) fn with_multiplied_a(font: Vec<u8>, copies: u16) -> Vec<u8> {
     with_table(font, b"GSUB", &gsub)
 }
 
+/// `font` (the test font) with a `GSUB` table whose `ccmp` feature turns `A` (glyph 2)
+/// into `copies` glyphs 3, then applies `swaps` single substitutions, which turn glyph 3
+/// into glyph 4 and back by turns: the font of the reproduction of #405, which makes
+/// HarfRust apply every lookup to every glyph it multiplied.
+pub(crate) fn with_multiplied_a_and_swaps(font: Vec<u8>, copies: u16, swaps: u16) -> Vec<u8> {
+    let be = |values: &[u16]| -> Vec<u8> { values.iter().flat_map(|v| v.to_be_bytes()).collect() };
+    let lookups = swaps + 1;
+    let mut gsub = be(&[1, 0, 10, 0, 0]);
+    // Script list: DFLT, whose default language system has feature 0 alone.
+    gsub.extend(be(&[1]));
+    gsub.extend(b"DFLT");
+    gsub.extend(be(&[8, 4, 0, 0, 0xFFFF, 1, 0]));
+    let feature_list = u16::try_from(gsub.len()).expect("small");
+    // Feature list: ccmp, with every lookup in order.
+    gsub.extend(be(&[1]));
+    gsub.extend(b"ccmp");
+    gsub.extend(be(&[8, 0, lookups]));
+    gsub.extend(be(&(0..lookups).collect::<Vec<u16>>()));
+    let lookup_list = u16::try_from(gsub.len()).expect("small");
+    // Lookup list: the offsets, then each lookup with its subtable and coverage.
+    let multiple = be(&[2, 0, 1, 8, 1, 8 + 2 + 2 * copies, 1, 8, copies])
+        .into_iter()
+        .chain(be(&vec![3; usize::from(copies)]))
+        .chain(be(&[1, 1, 2]))
+        .collect::<Vec<u8>>();
+    let single = |from: u16, delta: i16| -> Vec<u8> {
+        let mut lookup = be(&[1, 0, 1, 8, 1, 6]);
+        lookup.extend(delta.to_be_bytes());
+        lookup.extend(be(&[1, 1, from]));
+        lookup
+    };
+    let mut bodies = vec![multiple];
+    for swap in 0..swaps {
+        bodies.push(if swap % 2 == 0 {
+            single(3, 1)
+        } else {
+            single(4, -1)
+        });
+    }
+    let mut offset = 2 + 2 * lookups;
+    let mut list = be(&[lookups]);
+    for body in &bodies {
+        list.extend(be(&[offset]));
+        offset += u16::try_from(body.len()).expect("small");
+    }
+    gsub.extend(list);
+    for body in bodies {
+        gsub.extend(body);
+    }
+    gsub[6..8].copy_from_slice(&feature_list.to_be_bytes());
+    gsub[8..10].copy_from_slice(&lookup_list.to_be_bytes());
+    with_table(font, b"GSUB", &gsub)
+}
+
 /// `font` (the test font) with a `GPOS` table whose `kern` feature moves an `A` (glyph 2)
 /// after a space (glyph 1) `value` design units closer, by one pair adjustment: a script
 /// list of `DFLT`, a feature list of `kern`, and one lookup of type 2. HarfRust marks the
