@@ -3115,6 +3115,8 @@ mod tests {
         let alone = text.ascent.0 + text.leading.0 + text.descent.0;
         assert!((height("Officewright Symb") - alone).abs() < 1e-9);
         assert!(height("Officewright Test") > alone + 1.0);
+        // Review of #760: Wingdings, a symbol font that is not installed here, alike.
+        assert!((height("Wingdings") - alone).abs() < 1e-9);
     }
 
     #[test]
