@@ -1628,17 +1628,22 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         let mut label = false;
         let mut object = false;
         let mut breaks = Vec::new();
-        // The list label and its suffix raise the line by their ascent only: a 20 pt label
-        // on 11 pt text makes a line of 21.96 pt, the ascent of 20 pt Calibri and the
-        // descent of 11 pt, whether the label takes its size from its level or from the
-        // paragraph mark (`E-list-label-height`, cases 1 to 3; #309). That the label adds
-        // no leading either is a hypothesis until a Word render: Calibri has none. The
-        // label is not the line's text, so a line of a label alone takes the paragraph
-        // mark's height as an empty line does, a hypothesis until a Word render.
+        // The list label and its suffix add no descent to the line: a 20 pt label on 11 pt
+        // text makes a line of 21.96 pt, the ascent of 20 pt Calibri and the descent of
+        // 11 pt, whether the label takes its size from its level (`E-list-label-height`,
+        // cases 1 and 2) or from the paragraph mark (case 3; #309), and a bullet of the
+        // symbol font (Noto Sans's metrics) over Liberation Sans text keeps the text's
+        // descent (`E-symbol-font`, cases 21 and 22). That the label's leading counts is a
+        // hypothesis: no reference has a label with leading, and the lines of mixed fonts
+        // of `E-symbol-font` fit a rule that puts each run's leading on its own ascent
+        // (#657). The label is not the line's text, so a line of a label alone takes the
+        // height an empty line takes, its break's or else the paragraph mark's; in a table
+        // cell a line of a label and an inline picture or text box takes them as a line of
+        // the picture alone does, and in the body it is as tall as the picture and the
+        // label's ascent: hypotheses until a Word render.
         let label_end = self.label_end();
-        let ascent_only = |metrics: LineMetrics| LineMetrics {
+        let no_descent = |metrics: LineMetrics| LineMetrics {
             descent: Pt(0.0),
-            leading: Pt(0.0),
             ..metrics
         };
         for piece in &line.pieces {
@@ -1652,7 +1657,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 PieceKind::Text { item, .. } if *item < label_end => {
                     label = true;
                     let metrics = self.text_metrics(*item);
-                    extent.add(ascent_only(metrics), self.position(*item));
+                    extent.add(no_descent(metrics), self.position(*item));
                 }
                 PieceKind::Text { item, .. } => {
                     text = true;
@@ -1663,7 +1668,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     if let Some(style) = item_style(self.itemized, *item) {
                         let metrics = self.style_metrics(style);
                         if *item < label_end {
-                            extent.add(ascent_only(metrics), Pt(0.0));
+                            label = true;
+                            extent.add(no_descent(metrics), Pt(0.0));
                         } else {
                             extent.add(metrics, Pt(0.0));
                         }
@@ -1703,10 +1709,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // form-gsa-reseller-form and form-gsa-pacs-series-form sit 1.3 pt lower than ours:
         // a hypothesis until E-cell-mark-height-picture has a render.
         if !(text || object) || (self.cell && !text) {
+            let broken = !breaks.is_empty();
             for metrics in breaks {
                 extent.add(metrics, Pt(0.0));
             }
-            if last || extent.empty || label {
+            if last || extent.empty || (label && !broken) {
                 let metrics = self.style_metrics(self.paragraph.mark());
                 extent.add(metrics, Pt(0.0));
             }

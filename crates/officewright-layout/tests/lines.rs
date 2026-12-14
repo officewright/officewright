@@ -2581,9 +2581,79 @@ fn a_list_label_larger_than_its_text_raises_the_line_by_its_ascent_only() -> Tes
     let first = lines.first().ok_or("no line")?;
     assert!(
         (first.height() - pitches[0]).abs() <= GRID,
-        "{} pt, Word's {} pt",
+        "{} pt, case 01's pitch in Word {} pt",
         first.height(),
         pitches[0]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_line_of_a_list_label_without_text_is_as_tall_as_an_empty_line() -> TestResult {
+    use officewright_layout::ir::{ListDefinition, ListInstance, ListItem, Suffix};
+
+    // Review of #648: a line that holds a list label and no text takes the height an empty
+    // line takes, a hypothesis until a Word render. A label of no text (`w:lvlText` empty)
+    // and its tab, the word after it too wide for the rest of the line and going to the
+    // next: the line of the tab takes the paragraph mark's height. A label "1." and a line
+    // break, the paragraph mark 20 pt: the line takes the break's height, as an empty line
+    // ended by a break does, not the mark's.
+    let book = book()?;
+    let (mut document, text) = calibri(11.0);
+    let large = document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Calibri"))
+            .with_size(Pt(20.0))
+            .with_size_complex_script(Pt(20.0)),
+    );
+    let item = |document: &mut Document, label: &str, mark, inlines: Vec<Inline>| {
+        let level = officewright_layout::ir::Level::default()
+            .with_text(
+                (!label.is_empty())
+                    .then(|| officewright_layout::ir::LevelTextPart::Literal(label.into())),
+            )
+            .with_suffix(Suffix::Tab);
+        let list = document.add_list(ListDefinition::default().with_levels([level]));
+        let instance = document.add_list_instance(ListInstance::new(list));
+        Paragraph::new(mark)
+            .with_list(Some(ListItem::new(instance, 0, text)))
+            .with_inlines(inlines)
+    };
+    let empty = Paragraph::new(text).with_inlines([Inline::text("", text)]);
+    let empty_height = lay_out(&book, &document, &empty)
+        .lines()
+        .first()
+        .ok_or("no line")?
+        .height();
+    let tabbed = item(
+        &mut document,
+        "",
+        text,
+        vec![Inline::text("Characteristically", text)],
+    );
+    let laid = fuzzing::lay_out(&book, &document, &tabbed, 100.0);
+    let texts: Vec<&str> = laid.lines().iter().map(|line| line.text()).collect();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(!texts.first().ok_or("no line")?.contains('C'), "{texts:?}");
+    let first = laid.lines().first().ok_or("no line")?.height();
+    assert!(
+        (first - empty_height).abs() < 1e-9,
+        "{first} pt, {empty_height} pt"
+    );
+    let broken = item(
+        &mut document,
+        "1.",
+        large,
+        vec![
+            Inline::line_break(Default::default(), text),
+            Inline::text("Word", text),
+        ],
+    );
+    let laid = lay_out(&book, &document, &broken);
+    let first = laid.lines().first().ok_or("no line")?.height();
+    assert!(
+        (first - empty_height).abs() < 1e-9,
+        "{first} pt, {empty_height} pt"
     );
     Ok(())
 }
