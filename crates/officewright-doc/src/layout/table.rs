@@ -48,10 +48,11 @@ impl<'a> Translator<'a> {
         let mut rows = Vec::new();
         let count = parts.len();
         for (index, (&table, part)) in tables.iter().zip(&parts).enumerate() {
-            // The rows of the last table, so that the joined table's last row ends with its
-            // table's bottom border; counted only where a later table's rows are joined.
-            let last_rows = if count > 1 && index + 1 == count {
-                rows_of(table)
+            // The place of the last table's last row with cells, so that the joined table's
+            // last row ends with its table's bottom border; found only where a later
+            // table's rows are joined.
+            let last_row = if count > 1 && index + 1 == count {
+                last_row_with_cells(table)
             } else {
                 0
             };
@@ -71,7 +72,7 @@ impl<'a> Translator<'a> {
                     edges: &part.edges,
                     own: (index > 0).then_some(&part.props),
                     joined: props,
-                    bottom: own_rows == last_rows,
+                    bottom: own_rows == last_row,
                 });
                 self.path
                     .extend([Step::Field("rows"), Step::Index(rows.len())]);
@@ -626,7 +627,8 @@ struct Join<'j> {
 
 impl Join<'_> {
     /// The joined grid's edge at edge `own` of the row's own grid; past its end, as far
-    /// past the joined grid's end.
+    /// past the joined grid's edge at its end: the cells a row has past its own grid take
+    /// the joined grid's next columns, and lie past its end where it has no more.
     fn edge(&self, own: usize) -> usize {
         let last = self.edges.len().saturating_sub(1);
         match self.edges.get(own) {
@@ -740,6 +742,25 @@ fn rows_of(table: Table<'_>) -> usize {
         .content()
         .filter(|content| matches!(content, TableContent::Row(_)))
         .count()
+}
+
+/// The place among a table's rows, from 1, of its last row with a cell, or 0: a row
+/// without cells is left out ([`Translator::row`]).
+fn last_row_with_cells(table: Table<'_>) -> usize {
+    let rows = table.content().filter_map(|content| match content {
+        TableContent::Row(row) => Some(row),
+        _ => None,
+    });
+    let mut last = 0;
+    for (place, row) in rows.enumerate() {
+        if row
+            .content()
+            .any(|content| matches!(content, RowContent::Cell(_)))
+        {
+            last = place + 1;
+        }
+    }
+    last
 }
 
 /// Whether the rows of a table of properties `own` lose nothing by taking those of the

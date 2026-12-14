@@ -197,9 +197,10 @@ fn keeps_tables_apart_that_a_paragraph_separates() {
 fn joins_three_tables_and_ends_the_last_with_its_bottom() {
     // The middle table's last row is inside the joined table: its bottom is its insideH;
     // only the last table's last row takes its bottom. A border a table does not write is
-    // none, not the joined table's.
+    // none, not the joined table's. A row's only cell is its first and last: it takes its
+    // table's left and right borders, not the insideV.
     let first = table(&borders([8; 6]), &[2000], 1, "a");
-    let middle = table(&borders([4, 4, 24, 4, 12, 4]), &[2000], 2, "b");
+    let middle = table(&borders([4, 20, 24, 28, 12, 4]), &[2000], 2, "b");
     let last = table(&borders([0, 0, 16, 0, 0, 0]), &[2000], 2, "c");
     let translation = translate(&open(&format!("{first}{middle}{last}<w:p/>")));
     let table = joined(&translation);
@@ -211,6 +212,8 @@ fn joins_three_tables_and_ends_the_last_with_its_bottom() {
         .map(|row| side(row.cells()[0].borders().bottom()))
         .collect();
     assert_eq!(bottoms, ["inherit", "1.5", "1.5", "none", "2"]);
+    assert_eq!(sides(&rows[1].cells()[0]), ["1.5", "2.5", "1.5", "3.5"]);
+    assert_eq!(sides(&rows[2].cells()[0]), ["1.5", "2.5", "1.5", "3.5"]);
     assert_eq!(sides(&rows[3].cells()[0]), ["none", "none", "none", "none"]);
 }
 
@@ -440,4 +443,56 @@ fn keeps_a_floating_table_apart_from_the_tables_beside_it() {
         table("<w:tblpPr/>", &[3000], 1, "b")
     );
     assert_eq!(joined(&translate(&open(&body))).rows().len(), 2);
+}
+
+#[test]
+fn ends_a_joined_table_with_the_bottom_of_its_last_row_with_cells() {
+    // A row without cells is left out (Word reports it as damaged, MS-OI29500 2.1.178 a):
+    // the row before it is the joined table's last and takes the bottom border, 3 pt, not
+    // the insideH of 0.5 pt.
+    let first = table(&borders([8; 6]), &[2000], 1, "a");
+    let last = table(&borders([0, 0, 24, 0, 4, 0]), &[2000], 1, "b")
+        .replace("</w:tbl>", "<w:tr/></w:tbl>");
+    let translation = translate(&open(&format!("{first}{last}<w:p/>")));
+    let table = joined(&translation);
+    let rows = table.rows();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(side(rows[1].cells()[0].borders().bottom()), "3");
+    let messages: Vec<&str> = translation
+        .left_out()
+        .iter()
+        .map(|entry| entry.message())
+        .collect();
+    assert_eq!(messages, ["a row without cells is left out"]);
+}
+
+#[test]
+fn gives_a_cell_over_a_column_of_no_width_a_column_of_the_joined_grid() {
+    // The second table's middle column has no width: its edges are one edge of the joined
+    // grid, and the cell over it still spans a column, as a cell spans at least one.
+    let first = table("", &[1000, 1000], 1, "a");
+    let second = table("", &[1000, 0, 1000], 1, "b");
+    let translation = translate(&open(&format!("{first}{second}<w:p/>")));
+    let table = joined(&translation);
+    assert_eq!(grid(table), [50.0, 50.0]);
+    assert_eq!(spans(&table.rows()[0]), [1, 1]);
+    assert_eq!(spans(&table.rows()[1]), [1, 1, 1]);
+}
+
+#[test]
+fn gives_the_cells_past_a_narrower_table_s_grid_the_joined_grid_s_next_columns() {
+    // The first table's grid is one column of 50 pt, the second's three: a cell of the first
+    // past its own grid takes the joined grid's next column, as far past its own grid's
+    // end as it lies.
+    let row = "<w:tr><w:tc><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr>";
+    let first = table("", &[1000], 1, "a").replace("</w:tbl>", &format!("{row}</w:tbl>"));
+    let second = table("", &[1000, 1000, 1000], 1, "b");
+    let translation = translate(&open(&format!("{first}{second}<w:p/>")));
+    let table = joined(&translation);
+    assert_eq!(grid(table), [50.0, 50.0, 50.0]);
+    let rows = table.rows();
+    let placed = |row: &ir::Row| (row.grid_before(), spans(row), row.grid_after());
+    assert_eq!(placed(&rows[0]), (0, vec![1], 0));
+    assert_eq!(placed(&rows[1]), (0, vec![1, 1], 0));
+    assert_eq!(placed(&rows[2]), (0, vec![1, 1, 1], 0));
 }
