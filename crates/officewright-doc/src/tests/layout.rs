@@ -4101,6 +4101,74 @@ fn translates_the_side_text_wraps_on_around_a_floating_object() {
 }
 
 #[test]
+fn translates_the_wrapping_polygon_of_a_floating_object_as_shares_of_its_frame() {
+    use super::drawing::{with_images, wrapped_picture};
+    use super::text_box::{SHAPES, p, txbx};
+    use super::vml::vml_picture;
+    // A diamond in the fixed space of 21600 by 21600, which Office reads the points in.
+    let diamond = r#"<wp:wrapPolygon edited="1"><wp:start x="10800" y="0"/><wp:lineTo x="0" y="10800"/><wp:lineTo x="10800" y="21600"/><wp:lineTo x="21600" y="10800"/><wp:lineTo x="10800" y="0"/></wp:wrapPolygon>"#;
+    let text_box = format!(
+        r#"<w:r><w:drawing {SHAPES}><wp:anchor simplePos="0" relativeHeight="3" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="margin"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="25400" cy="38100"/><wp:wrapThrough wrapText="bothSides">{diamond}</wp:wrapThrough><wp:docPr id="1" name="Text Box 1"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp>{}<wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>"#,
+        txbx(&p("Box"))
+    );
+    let vml = |wrap: &str, coords: &str| {
+        vml_picture(
+            "rIdPng",
+            "position:absolute;width:1pt;height:1pt",
+            coords,
+            "",
+            wrap,
+        )
+    };
+    let body = format!(
+        "<w:p>{}{}{}{}{}{text_box}</w:p>",
+        wrapped_picture(
+            "rIdPng",
+            &format!(r#"<wp:wrapTight wrapText="bothSides">{diamond}</wp:wrapTight>"#)
+        ),
+        // Wrapped square, a polygon is not passed on; tight without one has none either.
+        wrapped_picture(
+            "rIdPng",
+            &format!(r#"<wp:wrapSquare wrapText="bothSides">{diamond}</wp:wrapSquare>"#)
+        ),
+        wrapped_picture("rIdPng", r#"<wp:wrapTight wrapText="bothSides"/>"#),
+        vml(
+            r#"<w10:wrap type="through"/>"#,
+            r#"wrapcoords="5400 5400, 5400 16200, 16200 16200, 16200 5400""#
+        ),
+        vml(
+            r#"<w10:wrap type="square"/>"#,
+            r#"wrapcoords="0 0 0 21600 21600 0""#
+        ),
+    );
+    let translation = translate(&with_images(&body));
+    let polygons: Vec<Vec<(f64, f64)>> = paragraphs(&translation)[0]
+        .inlines()
+        .iter()
+        .map(|inline| match inline {
+            ir::Inline::Anchored(object) => object
+                .wrap_polygon()
+                .iter()
+                .map(|point| (point.x(), point.y()))
+                .collect(),
+            other => panic!("not a floating object: {other:?}"),
+        })
+        .collect();
+    let diamond = vec![(0.5, 0.0), (0.0, 0.5), (0.5, 1.0), (1.0, 0.5), (0.5, 0.0)];
+    assert_eq!(
+        polygons,
+        [
+            diamond.clone(),
+            Vec::new(),
+            Vec::new(),
+            vec![(0.25, 0.25), (0.25, 0.75), (0.75, 0.75), (0.75, 0.25)],
+            Vec::new(),
+            diamond,
+        ]
+    );
+}
+
+#[test]
 fn translates_vml_pictures_as_pictures_are() {
     use super::drawing::{inline_picture, with_images};
     use super::vml::{

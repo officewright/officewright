@@ -17,6 +17,7 @@ exclude = [
   "tests/table_cell_margins_style.rs",
   "tests/table_style_override_off.rs",
   "tests/text_box_lines.rs",
+  "tests/wrap_polygon.rs",
   "tests/wrap_side.rs",
 ]
 
