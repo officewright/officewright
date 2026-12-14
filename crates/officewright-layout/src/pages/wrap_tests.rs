@@ -726,6 +726,51 @@ fn a_line_laid_out_as_before_once_the_budget_is_spent_is_drawn_on_its_page() {
 }
 
 #[test]
+fn a_line_laid_out_as_before_once_the_budget_is_spent_keeps_its_room_while_its_text_is_on_the_page()
+{
+    use super::{MAX_FRAME_DRAWN, MAX_FRAME_LAID, paginate_wrapping};
+    use crate::tables::MAX_TABLE_REDRAWN;
+
+    // #667, by the bottom of the glyphs: a picture `height` tall, 30 pt below the top of the
+    // paragraph that anchors it, wrapped top and bottom, with a wrap budget that lays the
+    // paragraph out once. Page 2's first line keeps the room above it from page 1 while
+    // its glyphs end on the page: below a picture of 151 pt it is drawn at 197, its glyphs
+    // ending at 199.5; of 153 pt they would end at 201.5, and it starts at the page's top.
+    let second_page = |height| {
+        let document = document(|style, document| {
+            let wrapping = Wrapping {
+                wrap: Wrap::TopAndBottom,
+                side: WrapSide::BothSides,
+                distances: [0.0; 4],
+            };
+            let object = picture(
+                document,
+                (100.0, height),
+                at(0.0),
+                from_paragraph(30.0),
+                wrapping,
+            );
+            vec![paragraph(style, vec![object], 40)]
+        });
+        let cost = match document.sections().first().and_then(|s| s.blocks().first()) {
+            Some(Block::Paragraph(paragraph)) => super::paragraph_cost(&document, paragraph, true),
+            _ => panic!("a paragraph"),
+        };
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let budgets = ((MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN), cost);
+        let laid = paginate_wrapping(&document, (&mut fonts, &mut shaper), 100, budgets, Vec::new)
+            .expect("pages");
+        laid.sink
+            .get(1)
+            .and_then(|page| lines(page).first().map(|&(_, baseline)| baseline))
+    };
+    assert_eq!(second_page(151.0), Some(197.0));
+    assert_eq!(second_page(153.0), Some(36.0));
+}
+
+#[test]
 fn text_wraps_around_the_first_objects_of_a_page_only() {
     use crate::wrap::MAX_EXCLUSIONS;
 
