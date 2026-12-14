@@ -210,8 +210,8 @@ fn measures_start_and_end_indents_in_characters_of_normal_s_size() {
     // Word's render of word-rules/E-paragraph-units-sizes.docx: w:leftChars 300 starts the
     // first line at 33 pt, three characters of Normal's 11 pt, in a paragraph style of
     // 14 pt (cases 01 and 04) as in Normal, whatever the mark's size (#696). A first-line
-    // or hanging indent in characters takes the paragraph mark's size here, where Word
-    // takes the text's (#761).
+    // or hanging indent in characters takes the paragraph mark's size here: Word hangs by
+    // the text's size, and no render shows a first-line indent in characters (#761).
     let styles = |normal: &str| {
         format!(
             r#"<w:styles xmlns:w="{W}"><w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/>{normal}</w:style><w:style w:type="paragraph" w:styleId="Size14"><w:name w:val="Size14"/><w:basedOn w:val="Normal"/><w:rPr><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr></w:style></w:styles>"#
@@ -252,7 +252,8 @@ fn measures_start_and_end_indents_in_characters_of_normal_s_size() {
     );
     // A hanging indent in characters takes the mark's size, 16 pt under a mark of 16 pt,
     // and starts the first line at the start indent in characters: the others start that
-    // far past it. Beside a start indent in points, the hanging keeps that start indent.
+    // far past it. Beside a start indent in points, the hanging keeps that start indent:
+    // our choice off a document grid, where on a character grid Word drops it (#761).
     assert_eq!(
         indent(
             "",

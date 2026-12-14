@@ -211,9 +211,12 @@ fn fingerprint(props: &ir::ParagraphProps) -> u64 {
 /// paragraph style of 14 pt (cases 01 and 04). There a hanging indent in characters
 /// starts the first line at the start indent in characters, and the other lines as far
 /// past it as it hangs (cases 01 to 04). A first-line or hanging indent takes characters
-/// of the paragraph mark's size, where Word takes the text's; Word's renders on document
-/// grids show what a line and a character are there, where spacing in line units keeps
-/// its value in points, and that is listed (#761).
+/// of the paragraph mark's size: Word hangs by the text's size, and no render shows a
+/// first-line indent in characters. Off a document grid, a hanging indent in characters
+/// beside a start indent in points keeps that start indent, our choice, where Word drops it
+/// on a character grid. Word's renders on document grids show what a line and a character
+/// are there, where spacing in line units keeps its value in points, and that is listed
+/// (#761).
 fn props(t: &mut Translator<'_>, format: &ParagraphFormat, mark_size: Pt) -> ir::ParagraphProps {
     // As far as lengths in points go (`units::measure`); hundredths come from the file.
     let bound = f64::from(i32::MAX) / 20.0;

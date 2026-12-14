@@ -1,6 +1,7 @@
-//! Indents in character units and spacing in line units, as Word's render of
-//! `word-rules/E-paragraph-units.docx` places its eight cases. It reads `tests/corpus` at
-//! the root of the repository, so it is left out of the published crate.
+//! Indents in character units and spacing in line units, as Word's renders of
+//! `word-rules/E-paragraph-units.docx`, `E-paragraph-units-normal.docx` and
+//! `E-paragraph-units-sizes.docx` place them. It reads `tests/corpus` at the root of the
+//! repository, so it is left out of the published crate.
 #![cfg(feature = "pdf")]
 
 use std::path::Path;
