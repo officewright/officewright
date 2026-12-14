@@ -1914,7 +1914,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
                 guessed |= object.horizontal().relative_to() == HorizontalReference::Character
                     || object.vertical().relative_to() == VerticalReference::Line;
-                let anchor = (body.left.0, (top, top + height), top - space);
+                // The first line's box reaches up through the space laid out above it, as
+                // where the page draws the object (`Painting::paint_with_space_before`).
+                let anchor = (body.left.0, (top - space, top + height), top - space);
                 let at = display::float_position(object, &page_box, anchor);
                 if let Some(exclusion) = Exclusion::of(object, at) {
                     if exclusions.len() < MAX_EXCLUSIONS {
@@ -6054,6 +6056,70 @@ mod tests {
         assert_eq!(y(140.0), y(100.0), "{places:?}");
         assert_eq!(y(180.0), y(100.0) + 12.0 + 20.0, "{places:?}");
         assert_eq!(y(240.0), y(200.0), "{places:?}");
+    }
+
+    #[test]
+    fn the_lines_of_a_paragraph_go_around_a_picture_from_its_first_line_where_it_is_drawn() {
+        use crate::ir::{
+            AnchoredObject, HorizontalAnchor, HorizontalPlacement, HorizontalReference, ImageData,
+            ImageFormat, ObjectContent, Picture, Size, VerticalAnchor, VerticalPlacement,
+            VerticalReference, Wrap,
+        };
+        // Under a paragraph of one exact 20 pt line at the body's top (20), a paragraph with
+        // 12 pt before anchors a picture 30 x 10, wrapped square, at the margin and 0 pt down
+        // from its first line: at the paragraph's top (40), within its space before, where
+        // its lines are laid out as they go around it. Its line, from 52, meets it nowhere
+        // and starts at the margin, and the report says nothing of a guess.
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let picture = Inline::anchored(
+            AnchoredObject::new(
+                ObjectContent::Picture(Picture::new(image)),
+                Size::new(Pt(30.0), Pt(10.0)),
+                HorizontalAnchor::default()
+                    .with_relative_to(HorizontalReference::Margin)
+                    .with_placement(HorizontalPlacement::Offset(Pt(0.0))),
+                VerticalAnchor::default()
+                    .with_relative_to(VerticalReference::Line)
+                    .with_placement(VerticalPlacement::Offset(Pt(0.0))),
+            )
+            .with_wrap(Wrap::Square),
+        );
+        let anchoring = Paragraph::new(style)
+            .with_props(spacing(12.0, 0.0))
+            .with_inlines([picture, Inline::text("B", style)]);
+        document.add_section(Section::new(setup()).with_blocks(vec![
+            text_paragraph(style, "W", spacing(0.0, 0.0)),
+            anchoring.into(),
+        ]));
+        let (laid, report) = laid(&document, 10);
+        let pages = laid.expect("pages").pages;
+        assert_eq!(picture_places(&pages[0]), [(20.0, 40.0)]);
+        let b = pages[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Glyphs(run)
+                    if run.clusters.iter().any(|cluster| cluster.text == "B") =>
+                {
+                    Some(run.origin.x.0)
+                }
+                _ => None,
+            })
+            .expect("the run of B");
+        assert_eq!(b, 20.0);
+        let messages = messages(&report);
+        assert!(
+            !messages
+                .iter()
+                .any(|m| m.contains("as if it were positioned")),
+            "{messages:?}"
+        );
     }
 
     /// Two pictures for case `n`, in a paragraph of one exact 20 pt line: one 0 pt down
