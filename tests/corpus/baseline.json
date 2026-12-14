@@ -1960,11 +1960,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-number-formats-languages.docx": {
-      "line_agreement": 0.859,
+      "line_agreement": 0.9231,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9977,
+      "ssim_mean": 0.9981,
       "ssim_min": 0.9934,
-      "text_score": 0.9856
+      "text_score": 0.9927
     },
     "tests/corpus/word-rules/E-number-formats-letters.docx": {
       "line_agreement": 1.0,

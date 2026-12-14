@@ -403,9 +403,13 @@ fn german_inner(number: u32) -> &'static str {
 }
 
 /// `number` in German words as one word with a capital, as Word writes them
-/// (`Siebenundzwanzig`, `Siebenundzwanzigste`). Word's references show only 27; the
-/// forms of hundreds and thousands (`einhundert`, `eintausend`) and the ordinals of 1 to
-/// 19 follow German grammar, a hypothesis until a reference shows Word's.
+/// (`Siebenundzwanzig`, `Siebenundzwanzigste`). Word's references show 0, 1, 3, 7, 8, 16,
+/// 17, 21, 27, 100, 101, 1000, 1001, 1665 and 999,999 (`E-number-formats` and
+/// `E-number-formats-languages`): one hundred is `Hundert`, with no `ein`, one thousand
+/// `Eintausend`, and the seventh `Siebente`. That one hundred is `hundert` inside a
+/// longer number too (`Hunderttausend`, `Eintausendhundert`), that every ordinal ending
+/// in 7 takes `siebente` and that the other ordinals of 1 to 19 follow German grammar,
+/// such as `Elfte`, are hypotheses until a reference shows Word's.
 fn german(number: u32, ordinal: bool) -> String {
     fn below_hundred(number: u32, text: &mut String) {
         if number < 20 {
@@ -426,8 +430,10 @@ fn german(number: u32, ordinal: bool) -> String {
     }
     fn below_thousand(number: u32, text: &mut String) {
         let (hundreds, rest) = (number / 100, number % 100);
-        if hundreds > 0 {
+        if hundreds > 1 {
             below_hundred(hundreds, text);
+        }
+        if hundreds > 0 {
             text.push_str("hundert");
         }
         if rest > 0 {
@@ -455,7 +461,7 @@ fn german(number: u32, ordinal: bool) -> String {
                 match last {
                     1 => text.push_str("erste"),
                     3 => text.push_str("dritte"),
-                    7 => text.push_str("siebte"),
+                    7 => text.push_str("siebente"),
                     8 => text.push_str("achte"),
                     _ => {
                         text.push_str(one);
@@ -803,8 +809,13 @@ mod tests {
 
     #[test]
     fn german_words_follow_german_grammar() {
+        // Each number of Word's reference `E-number-formats-languages`, cases 01 to 14, in
+        // CardText and OrdText, then numbers no reference shows, as German grammar writes
+        // them: 11, 20, 30 and 200, and 107, 1100 and 100,000, whose `hundert` without
+        // `ein` and `siebente` follow Word's 100 and 7.
         let words: Vec<(String, String)> = [
-            0, 1, 3, 7, 8, 11, 16, 17, 20, 21, 30, 100, 101, 1000, 1665, 999_999,
+            0, 1, 3, 7, 8, 16, 17, 21, 100, 101, 1000, 1001, 1665, 999_999, 11, 20, 30, 200, 107,
+            1100, 100_000,
         ]
         .into_iter()
         .map(|n| (german(n, false), german(n, true)))
@@ -813,17 +824,15 @@ mod tests {
             ("Null", "Nullte"),
             ("Eins", "Erste"),
             ("Drei", "Dritte"),
-            ("Sieben", "Siebte"),
+            ("Sieben", "Siebente"),
             ("Acht", "Achte"),
-            ("Elf", "Elfte"),
             ("Sechzehn", "Sechzehnte"),
             ("Siebzehn", "Siebzehnte"),
-            ("Zwanzig", "Zwanzigste"),
             ("Einundzwanzig", "Einundzwanzigste"),
-            ("Dreißig", "Dreißigste"),
-            ("Einhundert", "Einhundertste"),
-            ("Einhunderteins", "Einhunderterste"),
+            ("Hundert", "Hundertste"),
+            ("Hunderteins", "Hunderterste"),
             ("Eintausend", "Eintausendste"),
+            ("Eintausendeins", "Eintausenderste"),
             (
                 "Eintausendsechshundertfünfundsechzig",
                 "Eintausendsechshundertfünfundsechzigste",
@@ -832,6 +841,13 @@ mod tests {
                 "Neunhundertneunundneunzigtausendneunhundertneunundneunzig",
                 "Neunhundertneunundneunzigtausendneunhundertneunundneunzigste",
             ),
+            ("Elf", "Elfte"),
+            ("Zwanzig", "Zwanzigste"),
+            ("Dreißig", "Dreißigste"),
+            ("Zweihundert", "Zweihundertste"),
+            ("Hundertsieben", "Hundertsiebente"),
+            ("Eintausendhundert", "Eintausendhundertste"),
+            ("Hunderttausend", "Hunderttausendste"),
         ];
         let expected: Vec<(String, String)> = expected
             .into_iter()
