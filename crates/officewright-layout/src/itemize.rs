@@ -782,6 +782,25 @@ impl Builder<'_, '_, '_> {
             }
             None => ch,
         };
+        // A symbol font that is installed draws a character of U+0020 to U+00FF as its code
+        // U+F020 to U+F0FF, where it has a glyph there, and Word reads it as that code: a
+        // space in a run of a symbol font is no place to end a line, as for a symbol
+        // (`w:sym`, #509). Word's reference of `E-symbol-font.docx` keeps such a run whole
+        // on its line (cases 01 and 07, #720).
+        let ch = match choice.face.filter(|_| choice.installed) {
+            Some(face)
+                if ('\u{20}'..='\u{FF}').contains(&ch)
+                    && self
+                        .fonts
+                        .face(face)
+                        .is_some_and(|shaping| shaping.face().is_symbol()) =>
+            {
+                char::from_u32(0xF000 | u32::from(ch))
+                    .filter(|&code| self.fonts.has_glyph(face, code))
+                    .unwrap_or(ch)
+            }
+            _ => ch,
+        };
         let face = self.face_for(ch, choice, style, bold, italic, &family);
         let look = self.look(id, style, face, size, formatted_size, slot);
         self.push(ch, source, look);
@@ -2095,6 +2114,36 @@ mod tests {
             setup.run(&[Inline::symbol("Officewright Hyph", 0x0041, style)]);
         assert_eq!(runs(&itemized), [("A", "A", 10.0)]);
         assert!(report.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn text_in_a_symbol_font_is_drawn_as_its_codes_and_its_spaces_end_no_line() {
+        use crate::breaks::{BreakMap, Opportunity};
+        use crate::testing::{with_low_symbol_cmap, with_symbol_cmap};
+        // #720: Symb is a symbol font with its glyphs at U+F020 to U+F0FF. Text in it is
+        // drawn as those codes, its space as U+F020, so a line ends after the run only, as
+        // Word keeps a run of a symbol font whole (`E-symbol-font.docx`, cases 01 and 07).
+        let sym = renamed(with_symbol_cmap(minimal()), "Officewright Symb");
+        let mut setup = Setup::new(vec![minimal(), sym]);
+        let style = setup.style(plain("Officewright Symb"));
+        let (itemized, report, families) = setup.run(&[Inline::text("A A", style)]);
+        assert_eq!(runs(&itemized), [("\u{F041}\u{F020}\u{F041}", "A A", 10.0)]);
+        assert_eq!(families, ["Officewright Symb"]);
+        assert!(report.is_empty(), "{report:?}");
+        let breaks = BreakMap::new(&itemized.text, true);
+        assert_eq!(
+            breaks.all(),
+            [(itemized.text.len(), Opportunity::Mandatory)]
+        );
+        // Symc maps its codes at U+0020 to U+00FF and has no glyphs at U+F0xx: its text is
+        // drawn as written, and a line may end after its space.
+        let low = renamed(with_low_symbol_cmap(minimal()), "Officewright Symc");
+        let mut setup = Setup::new(vec![minimal(), low]);
+        let style = setup.style(plain("Officewright Symc"));
+        let (itemized, _, _) = setup.run(&[Inline::text("A A", style)]);
+        assert_eq!(runs(&itemized), [("A A", "A A", 10.0)]);
+        let breaks = BreakMap::new(&itemized.text, true);
+        assert_eq!(breaks.all().first(), Some(&(2, Opportunity::Allowed)));
     }
 
     #[test]
