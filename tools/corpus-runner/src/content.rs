@@ -432,10 +432,12 @@ enum Open {
     /// A DrawingML object in the line: whether it is a picture or a text box, which the
     /// layout draws. Marked hidden by its `wp:docPr` and neither, it shows nothing in Word
     /// and the translation keeps its room, empty, with no entry, so the kinds found from
-    /// its start are taken back: `before` holds those found until then.
+    /// its start are taken back: `before` holds those found until then. Not when it holds
+    /// a group or a canvas (`group`), which the translation lists hidden or not.
     Inline {
         drawn: bool,
         hidden: bool,
+        group: bool,
         before: BTreeSet<&'static str>,
     },
     /// An embedded object: whether it shows a VML preview picture or a drawing.
@@ -783,6 +785,13 @@ fn start(
     } else if name.is(names.wpg, "wgp") || name.is(names.wpc, "wpc") {
         // The translation leaves a group or a canvas out whole, with what it holds.
         found.insert("shape");
+        if let Some(Open::Inline { group, .. }) = open
+            .iter_mut()
+            .rev()
+            .find(|e| matches!(e, Open::Inline { .. }))
+        {
+            *group = true;
+        }
         return Step::Skip;
     } else if in_any(&name, &names.wp) {
         match local {
@@ -815,6 +824,7 @@ fn start(
                 return Step::Open(Open::Inline {
                     drawn: false,
                     hidden: false,
+                    group: false,
                     before: found.clone(),
                 });
             }
@@ -959,6 +969,7 @@ fn end(element: Open, found: &mut BTreeSet<&'static str>) {
         Open::Inline {
             hidden: true,
             drawn: false,
+            group: false,
             before,
         } if found.difference(&before).all(|kind| *kind == "shape") => *found = before,
         Open::Anchor {
@@ -1450,6 +1461,13 @@ mod tests {
         // translation still lists it; no reference shows what Word does with it.
         let chart = graphic("http://schemas.openxmlformats.org/drawingml/2006/chart", "");
         assert_eq!(kinds(&hidden_inline(chart)), ["chart"]);
+        // A hidden group in the line too (from the re-check of #738): the translation lists
+        // it, hidden or not.
+        let group = graphic(
+            "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
+            r#"<wpg:wgp xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"/>"#,
+        );
+        assert_eq!(kinds(&hidden_inline(group)), ["shape"]);
         assert_eq!(
             kinds(&hidden_inline(shape(&format!(
                 r#"<wps:spPr><a:xfrm rot="5400000"/></wps:spPr>{TEXT}"#
