@@ -2853,32 +2853,32 @@
     },
     "tests/corpus/word-rules/E-theme-font-lang-jv.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9479,
-      "ssim_min": 0.9479,
+      "ssim_mean": 0.9489,
+      "ssim_min": 0.9489,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-theme-font-lang-my.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9439,
-      "ssim_min": 0.9439,
+      "ssim_mean": 0.9458,
+      "ssim_min": 0.9458,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-theme-font-lang-nqo.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9482,
-      "ssim_min": 0.9482,
+      "ssim_mean": 0.9492,
+      "ssim_min": 0.9492,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-theme-font-lang-sat.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9485,
-      "ssim_min": 0.9485,
+      "ssim_mean": 0.9495,
+      "ssim_min": 0.9495,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-theme-font-lang-zgh.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9351,
-      "ssim_min": 0.9351,
+      "ssim_mean": 0.9475,
+      "ssim_min": 0.9475,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-theme-fonts.docx": {
