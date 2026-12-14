@@ -140,67 +140,210 @@ fn keeps_a_paragraph_that_shows_something_or_counts_in_a_list() {
     );
 }
 
+/// The message of a paragraph mark deleted as a tracked change.
+const DELETED_MARK: &str = "a paragraph mark deleted or moved away as a tracked change (w:del or w:moveFrom) is kept, so the paragraph is not joined to the next as in Word's PDF of the document without markup, here and wherever else the document has one";
+
+/// The entries of the translation of a document with this body.
+fn entries(body: &str) -> Vec<String> {
+    translate(&super::open(body))
+        .left_out()
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
 #[test]
-fn takes_back_what_a_paragraph_left_out_listed() {
-    // A text frame is listed once, where it is first laid out: not at a paragraph hidden
-    // whole that is left out, whose place the next block takes.
+fn keeps_a_hidden_paragraph_that_lists_what_it_leaves_out() {
+    // From the review of #672: what the translation leaves out has no inline that shows
+    // whether Word hides it, so a paragraph that lists something is kept with its entries:
+    // a text frame, an equation, an absolute position tab.
     let frame = r#"<w:framePr w:w="2000" w:hAnchor="page"/>"#;
+    let hidden_mark = |content: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr><w:r><w:rPr><w:vanish/></w:rPr><w:t>{content}</w:t></w:r></w:p>"#
+        )
+    };
     let body = [
         paragraph("Hidden framed", true, true, frame),
+        hidden_mark("Hidden equation").replace(
+            "</w:p>",
+            r#"<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"/></w:p>"#,
+        ),
+        hidden_mark("Hidden tab").replace(
+            "</w:t></w:r>",
+            r#"</w:t><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/></w:r>"#,
+        ),
         paragraph("Plain", false, false, ""),
-        paragraph("Framed", false, false, frame),
     ]
     .concat();
     let translation = translate(&super::open(&body));
+    assert_eq!(
+        texts(translation.document().sections()[0].blocks()),
+        ["Hidden framed", "Hidden equation", "Hidden tab", "Plain"]
+    );
     let entries: Vec<String> = translation
         .left_out()
         .iter()
         .map(ToString::to_string)
         .collect();
-    assert_eq!(entries.len(), 1, "{entries:?}");
-    assert!(
-        entries[0].contains("sections[0].blocks[1]") && entries[0].contains("a text frame"),
-        "{entries:?}"
+    assert_eq!(entries.len(), 3, "{entries:?}");
+    for (entry, (at, what)) in entries.iter().zip([
+        ("sections[0].blocks[0]", "a text frame"),
+        ("sections[0].blocks[1].inlines", "an equation is left out"),
+        ("sections[0].blocks[2].inlines", "an absolute position tab"),
+    ]) {
+        assert!(
+            entry.starts_with(&format!("{at}: ")) && entry.contains(what),
+            "{entries:?}"
+        );
+    }
+}
+
+#[test]
+fn leaves_out_a_paragraph_hidden_whole_and_keeps_what_others_list() {
+    // From the review of #672: what is listed after a paragraph left out, before the next
+    // block, stays listed, at the place the paragraph would have had.
+    let chunk = [
+        paragraph("Hidden", true, true, ""),
+        r#"<w:altChunk r:id="rId9"/>"#.to_owned(),
+        paragraph("Plain", false, false, ""),
+    ]
+    .concat();
+    assert_eq!(
+        entries(&chunk),
+        ["sections[0].blocks[0]: a block-level w:altChunk is left out"]
     );
-    // A table that follows one takes its place, and keeps what it lists.
+    // So is what the table that follows one lists.
     let table = [
-        paragraph("Hidden framed", true, true, frame),
+        paragraph("Hidden", true, true, ""),
         r#"<w:tbl><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcFitText/></w:tcPr><w:p/></w:tc></w:tr></w:tbl>"#.to_owned(),
         paragraph("Plain", false, false, ""),
     ]
     .concat();
-    let translation = translate(&super::open(&table));
-    let entries: Vec<String> = translation
-        .left_out()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    assert_eq!(entries.len(), 1, "{entries:?}");
+    let listed = entries(&table);
+    assert_eq!(listed.len(), 1, "{listed:?}");
     assert!(
-        entries[0].contains("sections[0].blocks[0]") && entries[0].contains("text fitting"),
-        "{entries:?}"
+        listed[0].starts_with("sections[0].blocks[0]") && listed[0].contains("text fitting"),
+        "{listed:?}"
     );
-    // Its mark deleted as a tracked change too, it is left out, joined to nothing.
-    let deleted = [
-        r#"<w:p><w:pPr><w:rPr><w:vanish/><w:del w:id="1" w:author="a" w:date="2026-01-01T00:00:00Z"/></w:rPr></w:pPr><w:r><w:rPr><w:vanish/></w:rPr><w:t>Hidden, mark deleted</w:t></w:r></w:p>"#.to_owned(),
+    // The mark before one, deleted as a tracked change, is listed, and the paragraph is
+    // still left out.
+    let deleted = |properties: &str, hidden: bool| {
+        let vanish = if hidden { "<w:vanish/>" } else { "" };
+        format!(
+            r#"<w:p><w:pPr><w:rPr>{vanish}<w:del w:id="1" w:author="a" w:date="2026-01-01T00:00:00Z"/></w:rPr>{properties}</w:pPr><w:r><w:rPr>{vanish}</w:rPr><w:t>Mark deleted</w:t></w:r></w:p>"#
+        )
+    };
+    let before = [
+        deleted("", false),
+        paragraph("Hidden", true, true, ""),
         paragraph("Plain", false, false, ""),
     ]
     .concat();
-    let translation = translate(&super::open(&deleted));
+    let translation = translate(&super::open(&before));
+    assert_eq!(
+        texts(translation.document().sections()[0].blocks()),
+        ["Mark deleted", "Plain"]
+    );
+    assert_eq!(
+        entries(&before),
+        [format!("sections[0].blocks[0]: {DELETED_MARK}")]
+    );
+    // Its own mark deleted too, it is left out, joined to nothing.
+    let own = [deleted("", true), paragraph("Plain", false, false, "")].concat();
+    let translation = translate(&super::open(&own));
     assert_eq!(
         texts(translation.document().sections()[0].blocks()),
         ["Plain"]
     );
-    assert!(
-        translation.left_out().is_empty(),
-        "{:?}",
-        translation.left_out()
+    assert!(entries(&own).is_empty());
+    // The last of its blocks, it is kept with its deleted mark, which the next section
+    // lists.
+    let last = [deleted("<w:sectPr/>", true), "<w:p/>".to_owned()].concat();
+    assert_eq!(
+        entries(&last),
+        [format!("sections[0].blocks[0]: {DELETED_MARK}")]
     );
-    // Hidden whole and left out, it lists nothing.
-    let alone = [
-        paragraph("Hidden framed", true, true, frame),
-        paragraph("Plain", false, false, ""),
-    ]
-    .concat();
-    assert!(translate(&super::open(&alone)).left_out().is_empty());
+}
+
+#[test]
+fn leaves_out_a_paragraph_of_hidden_text_tabs_breaks_symbols_hyphens_and_fields() {
+    // A paragraph hidden whole may hold anything that stands in a line of text, and
+    // fields whose results do.
+    let run = |hidden: bool, content: &str| {
+        let vanish = if hidden {
+            "<w:rPr><w:vanish/></w:rPr>"
+        } else {
+            ""
+        };
+        format!("<w:r>{vanish}{content}</w:r>")
+    };
+    let field = |begin: bool, result: &str| {
+        [
+            run(begin, r#"<w:fldChar w:fldCharType="begin"/>"#),
+            run(true, "<w:instrText> PAGE </w:instrText>"),
+            run(true, r#"<w:fldChar w:fldCharType="separate"/>"#),
+            result.to_owned(),
+            run(true, r#"<w:fldChar w:fldCharType="end"/>"#),
+        ]
+        .concat()
+    };
+    let contents = [
+        "<w:t>Text</w:t>",
+        "<w:tab/>",
+        "<w:br/>",
+        r#"<w:sym w:font="Symbol" w:char="F061"/>"#,
+        "<w:softHyphen/>",
+        "<w:noBreakHyphen/>",
+    ];
+    let hidden_paragraph =
+        |runs: &str| format!(r#"<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr>{runs}</w:p>"#);
+    let all_hidden: String = contents.iter().map(|content| run(true, content)).collect();
+    let hidden_result = field(
+        true,
+        &[run(true, "<w:t>1</w:t>"), run(true, "<w:tab/>")].concat(),
+    );
+    let mut body = vec![
+        hidden_paragraph(&all_hidden),
+        hidden_paragraph(&hidden_result),
+    ];
+    // Any of them shown keeps the paragraph, with the text "Kept".
+    for shown in contents {
+        let runs: String = contents
+            .iter()
+            .map(|content| run(*content != shown, content))
+            .collect();
+        body.push(hidden_paragraph(&format!(
+            "{}{runs}",
+            run(true, "<w:t>Kept</w:t>")
+        )));
+    }
+    // A field with a result shown, or begun in a shown run with no result: it takes the
+    // style of its result's first inline, else that of its beginning, and the layout shows
+    // the page number in its place.
+    body.push(hidden_paragraph(&format!(
+        "{}{}",
+        run(true, "<w:t>Kept</w:t>"),
+        field(false, "")
+    )));
+    for shown in contents {
+        body.push(hidden_paragraph(&format!(
+            "{}{}",
+            run(true, "<w:t>Kept</w:t>"),
+            // The result's first inline hidden, which gives the field its style.
+            field(
+                true,
+                &[run(true, "<w:t>1</w:t>"), run(false, shown)].concat()
+            )
+        )));
+    }
+    body.push(paragraph("End", false, false, ""));
+    let translation = translate(&super::open(&body.concat()));
+    let blocks = translation.document().sections()[0].blocks();
+    let kept: Vec<String> = texts(blocks)
+        .into_iter()
+        .filter(|text| text.starts_with("Kept"))
+        .collect();
+    assert_eq!(kept.len(), 2 * contents.len() + 1, "{:?}", texts(blocks));
+    assert_eq!(blocks.len(), kept.len() + 1, "{:?}", texts(blocks));
 }

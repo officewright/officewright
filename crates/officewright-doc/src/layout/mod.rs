@@ -295,6 +295,7 @@ enum PendingMark {
 }
 
 /// How much had been listed at a point of the translation.
+#[derive(PartialEq, Eq)]
 struct Listed {
     entries: usize,
     omitted: usize,
@@ -481,9 +482,9 @@ impl<'a> Translator<'a> {
         };
         let mut out = Vec::new();
         let mut ends_deleted = false;
-        // A paragraph hidden whole, held out of `out` until a block follows it, what was
-        // listed before it was translated, and whether its mark is deleted.
-        let mut held: Option<(ir::Block, Listed, bool)> = None;
+        // A paragraph hidden whole, held out of `out` until a block follows it, and whether
+        // its mark is deleted.
+        let mut held: Option<(ir::Block, bool)> = None;
         let steps = if field.is_some() { 2 } else { 1 };
         // Content controls nest: walked with a stack of their blocks, never recursively.
         let mut pending: Vec<Box<dyn Iterator<Item = Block<'a>> + 'a>> = vec![Box::new(blocks)];
@@ -498,14 +499,16 @@ impl<'a> Translator<'a> {
             self.path.push(Step::Index(out.len()));
             match block {
                 Block::Paragraph(paragraph) => {
-                    self.drop_held(&mut held);
+                    held = None;
                     self.joined();
                     let listed = self.listed();
                     let (block, deleted) = self.paragraph_block(paragraph);
                     ends_deleted = deleted;
-                    // Left out, it is joined to nothing, whatever its mark.
-                    if self.hidden_whole(&block) {
-                        held = Some((block, listed, deleted));
+                    // Left out, it is joined to nothing, whatever its mark. One that
+                    // listed what it leaves out is kept with its entries: what it holds
+                    // has no inline that shows whether Word hides it.
+                    if self.listed() == listed && self.hidden_whole(&block) {
+                        held = Some((block, deleted));
                     } else {
                         if deleted && !self.reported(Once::DeletedMark) {
                             self.deleted_mark = Some(PendingMark::At(out.len()));
@@ -515,7 +518,7 @@ impl<'a> Translator<'a> {
                 }
                 Block::ContentControl(control) => pending.push(Box::new(control.blocks())),
                 Block::Table(table) => {
-                    self.drop_held(&mut held);
+                    held = None;
                     self.joined();
                     ends_deleted = false;
                     if let Some(table) = self.table(table) {
@@ -538,7 +541,7 @@ impl<'a> Translator<'a> {
         }
         // The last block of these blocks is kept, hidden or not: a cell, a note or a story
         // ends with a paragraph.
-        if let Some((block, _, deleted)) = held {
+        if let Some((block, deleted)) = held {
             if deleted && !self.reported(Once::DeletedMark) {
                 self.deleted_mark = Some(PendingMark::At(out.len()));
             }
@@ -587,8 +590,6 @@ impl<'a> Translator<'a> {
         }
     }
 
-    /// Lists the paragraph whose deleted mark was pending, now that a block follows it,
-    /// at the place of the block in [`Translator::blocks_in`].
     /// Whether `block` is a paragraph hidden whole: its mark hidden (`w:vanish`), and all it
     /// holds hidden too, which Word lays out with no room at all. Word's reference of
     /// `word-rules/E-hidden-pictures.docx`, case 06, puts the line after such a paragraph
@@ -601,27 +602,28 @@ impl<'a> Translator<'a> {
         };
         let hidden =
             |style: ir::RunStyleId| self.ir.run_style(style).is_some_and(ir::RunStyle::hidden);
+        // Text and what stands in a line of text, hidden: a field's result holds these too,
+        // and fields nested in it keep the paragraph.
+        let text = |inline: &ir::Inline| match inline {
+            ir::Inline::Text { style, .. }
+            | ir::Inline::Tab { style, .. }
+            | ir::Inline::Break { style, .. }
+            | ir::Inline::Symbol { style, .. }
+            | ir::Inline::SoftHyphen { style, .. }
+            | ir::Inline::NoBreakHyphen { style, .. } => hidden(*style),
+            _ => false,
+        };
         hidden(paragraph.mark())
             && paragraph.list().is_none()
             && paragraph.inlines().iter().all(|inline| match inline {
-                ir::Inline::Text { style, .. }
-                | ir::Inline::Tab { style, .. }
-                | ir::Inline::Break { style, .. }
-                | ir::Inline::Symbol { style, .. }
-                | ir::Inline::SoftHyphen { style, .. }
-                | ir::Inline::NoBreakHyphen { style, .. } => hidden(*style),
                 ir::Inline::Field(field) => {
-                    hidden(field.style())
-                        && field.result().iter().all(|inline| match inline {
-                            ir::Inline::Text { style, .. } => hidden(*style),
-                            _ => false,
-                        })
+                    hidden(field.style()) && field.result().iter().all(text)
                 }
-                _ => false,
+                inline => text(inline),
             })
     }
 
-    /// What has been listed so far: a paragraph left out takes back what it listed.
+    /// What has been listed so far.
     fn listed(&self) -> Listed {
         Listed {
             entries: self.left_out.len(),
@@ -630,16 +632,8 @@ impl<'a> Translator<'a> {
         }
     }
 
-    /// Leaves out the paragraph hidden whole that `held` holds, a block following it, and
-    /// takes back what it listed: its place is the next block's now.
-    fn drop_held(&mut self, held: &mut Option<(ir::Block, Listed, bool)>) {
-        if let Some((_, listed, _)) = held.take() {
-            self.left_out.truncate(listed.entries);
-            self.omitted = listed.omitted;
-            self.reported = listed.reported;
-        }
-    }
-
+    /// Lists the paragraph whose deleted mark was pending, now that a block follows it,
+    /// at the place of the block in [`Translator::blocks_in`].
     fn joined(&mut self) {
         let at = match self.deleted_mark.take() {
             None => return,
