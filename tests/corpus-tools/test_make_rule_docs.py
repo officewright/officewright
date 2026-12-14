@@ -3046,7 +3046,7 @@ class Packages(unittest.TestCase):
                 self.assertEqual((style["margin-left"], style["margin-top"], style["width"],
                                   style["height"], style["mso-position-horizontal-relative"],
                                   style["mso-position-vertical-relative"]),
-                                 ("0", "0", "216pt", "108pt", "margin", "paragraph"))
+                                 ("0", "0", "216pt", "108pt", "margin", "text"))
                 # The table must be narrowed to fit beside the picture: its content, the
                 # widest text of each column with 5.4 pt cell margins on each side, is wider
                 # than the room the picture leaves, and its longest words are not.
@@ -3146,7 +3146,7 @@ class Packages(unittest.TestCase):
         self.assertEqual([(s["width"], s["height"]) for s in styles],
                          [("72pt", "36pt"), ("36pt", "48pt")] + [("72pt", "72pt")] * 3)
         self.assertEqual([s.get("mso-position-vertical-relative") for s in styles[2:]],
-                         ["paragraph", "paragraph", "page"])
+                         ["text", "text", "page"])
         self.assertEqual([s.get("mso-position-horizontal-relative") for s in styles[2:]],
                          ["margin", "margin", "page"])
         self.assertEqual([(s.get("margin-left"), s.get("margin-top")) for s in styles[2:]],
@@ -10900,6 +10900,32 @@ class SpaceBeforeTopTwins(unittest.TestCase):
                                      ElementTree.tostring(children15[0].find(f"{W}pPr/{W}shd")))
                     self.assertEqual(case.find(f"{W}pPr/{W}spacing").attrib,
                                      children15[0].find(f"{W}pPr/{W}spacing").attrib)
+
+
+class VmlRelativeValues(unittest.TestCase):
+    """Every VML shape positions itself from a value Word takes (#433): [MS-OI29500] lists
+    them for Part 4, 19.1.2.1: (j) across and (m) down. Word drops any other value from its
+    re-saved copy, as it dropped "paragraph" from every rule document that wrote it."""
+
+    TAKEN = {
+        "horizontal": {"margin", "page", "text", "char", "left-margin-area",
+                       "right-margin-area", "inner-margin-area", "outer-margin-area"},
+        "vertical": {"margin", "page", "text", "line", "top-margin-area",
+                     "bottom-margin-area", "inner-margin-area", "outer-margin-area"},
+    }
+
+    def test_every_relative_position_is_one_word_takes(self):
+        written = {"horizontal": set(), "vertical": set()}
+        declaration = re.compile(rb"mso-position-(horizontal|vertical)-relative\s*:\s*([^;\"]*)")
+        for doc in rules.documents():
+            for name, data in rules.parts(doc):
+                for axis, value in declaration.findall(data):
+                    axis, value = axis.decode(), value.decode()
+                    with self.subTest(doc=doc.name, part=name, axis=axis):
+                        self.assertIn(value, self.TAKEN[axis])
+                    written[axis].add(value)
+        # Every value Word takes is written somewhere, so the scan reads what is written.
+        self.assertEqual(written, self.TAKEN)
 
 
 if __name__ == "__main__":
