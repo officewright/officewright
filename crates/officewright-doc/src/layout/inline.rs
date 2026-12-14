@@ -191,7 +191,12 @@ impl<'a> Translator<'a> {
                     content.push(ir::Inline::continuation_separator(style));
                 }
                 // An object in a field's instruction shows nothing, so it is not translated:
-                // a text box's content would list what it leaves out.
+                // a text box's content would list what it leaves out. Nor is one of a hidden
+                // run: Word's reference of `word-rules/E-hidden-pictures.docx` draws no picture
+                // of a hidden run, DrawingML or VML, in the line or floating, and gives it no
+                // room (#447). An embedded object shows a VML picture, left out alike.
+                RunContent::Drawing(_) | RunContent::VmlDrawing(_) | RunContent::Object(_)
+                    if format.hidden() => {}
                 RunContent::Drawing(drawing) => {
                     let Some(place) = content.place() else {
                         continue;

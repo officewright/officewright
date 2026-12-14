@@ -294,6 +294,14 @@ enum PendingMark {
     Carried(Location),
 }
 
+/// How much had been listed at a point of the translation.
+#[derive(PartialEq, Eq)]
+struct Listed {
+    entries: usize,
+    omitted: usize,
+    reported: u64,
+}
+
 /// The entry of a paragraph mark deleted as a tracked change.
 const DELETED_MARK: &str = "a paragraph mark deleted or moved away as a tracked change (w:del or w:moveFrom) is kept, so the paragraph is not joined to the next as in Word's PDF of the document without markup, here and wherever else the document has one";
 
@@ -474,6 +482,9 @@ impl<'a> Translator<'a> {
         };
         let mut out = Vec::new();
         let mut ends_deleted = false;
+        // A paragraph hidden whole, held out of `out` until a block follows it, and whether
+        // its mark is deleted.
+        let mut held: Option<(ir::Block, bool)> = None;
         let steps = if field.is_some() { 2 } else { 1 };
         // Content controls nest: walked with a stack of their blocks, never recursively.
         let mut pending: Vec<Box<dyn Iterator<Item = Block<'a>> + 'a>> = vec![Box::new(blocks)];
@@ -488,16 +499,26 @@ impl<'a> Translator<'a> {
             self.path.push(Step::Index(out.len()));
             match block {
                 Block::Paragraph(paragraph) => {
+                    held = None;
                     self.joined();
+                    let listed = self.listed();
                     let (block, deleted) = self.paragraph_block(paragraph);
-                    if deleted && !self.reported(Once::DeletedMark) {
-                        self.deleted_mark = Some(PendingMark::At(out.len()));
-                    }
                     ends_deleted = deleted;
-                    out.push(block);
+                    // Left out, it is joined to nothing, whatever its mark. One that
+                    // listed what it leaves out is kept with its entries: what it holds
+                    // has no inline that shows whether Word hides it.
+                    if self.listed() == listed && self.hidden_whole(&block) {
+                        held = Some((block, deleted));
+                    } else {
+                        if deleted && !self.reported(Once::DeletedMark) {
+                            self.deleted_mark = Some(PendingMark::At(out.len()));
+                        }
+                        out.push(block);
+                    }
                 }
                 Block::ContentControl(control) => pending.push(Box::new(control.blocks())),
                 Block::Table(table) => {
+                    held = None;
                     self.joined();
                     ends_deleted = false;
                     if let Some(table) = self.table(table) {
@@ -517,6 +538,14 @@ impl<'a> Translator<'a> {
                 }
             }
             self.path.truncate(self.path.len().saturating_sub(steps));
+        }
+        // The last block of these blocks is kept, hidden or not: a cell, a note or a story
+        // ends with a paragraph.
+        if let Some((block, deleted)) = held {
+            if deleted && !self.reported(Once::DeletedMark) {
+                self.deleted_mark = Some(PendingMark::At(out.len()));
+            }
+            out.push(block);
         }
         if continues {
             if let Some(PendingMark::At(index)) = self.deleted_mark {
@@ -558,6 +587,48 @@ impl<'a> Translator<'a> {
             let mut inlines = paragraph.inlines().to_vec();
             inlines.extend(self.pending_bookmarks.drain(..).map(ir::Inline::bookmark));
             blocks.insert(at, paragraph.with_inlines(inlines).into());
+        }
+    }
+
+    /// Whether `block` is a paragraph hidden whole: its mark hidden (`w:vanish`), and all it
+    /// holds hidden too, which Word lays out with no room at all. Word's reference of
+    /// `word-rules/E-hidden-pictures.docx`, case 06, puts the line after such a paragraph
+    /// right below the line before it (#666). A list item is kept: whether Word counts it
+    /// in its list is not known. So is a paragraph that holds what has no run style, a
+    /// bookmark, a link or an object, which may show or be linked to.
+    fn hidden_whole(&self, block: &ir::Block) -> bool {
+        let ir::Block::Paragraph(paragraph) = block else {
+            return false;
+        };
+        let hidden =
+            |style: ir::RunStyleId| self.ir.run_style(style).is_some_and(ir::RunStyle::hidden);
+        // Text and what stands in a line of text, hidden: a field's result holds these too,
+        // and fields nested in it keep the paragraph.
+        let text = |inline: &ir::Inline| match inline {
+            ir::Inline::Text { style, .. }
+            | ir::Inline::Tab { style, .. }
+            | ir::Inline::Break { style, .. }
+            | ir::Inline::Symbol { style, .. }
+            | ir::Inline::SoftHyphen { style, .. }
+            | ir::Inline::NoBreakHyphen { style, .. } => hidden(*style),
+            _ => false,
+        };
+        hidden(paragraph.mark())
+            && paragraph.list().is_none()
+            && paragraph.inlines().iter().all(|inline| match inline {
+                ir::Inline::Field(field) => {
+                    hidden(field.style()) && field.result().iter().all(text)
+                }
+                inline => text(inline),
+            })
+    }
+
+    /// What has been listed so far.
+    fn listed(&self) -> Listed {
+        Listed {
+            entries: self.left_out.len(),
+            omitted: self.omitted,
+            reported: self.reported,
         }
     }
 

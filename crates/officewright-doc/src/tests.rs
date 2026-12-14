@@ -4374,6 +4374,8 @@ mod embedded_fonts;
 mod field;
 mod format;
 #[cfg(feature = "pdf")]
+mod hidden_layout;
+#[cfg(feature = "pdf")]
 mod layout;
 #[cfg(feature = "pdf")]
 mod links;

@@ -1731,9 +1731,9 @@
       "text_score": 0.9978
     },
     "tests/corpus/word-rules/E-hidden-pictures.docx": {
-      "line_agreement": 0.8571,
-      "ssim_mean": 0.8881,
-      "ssim_min": 0.8881,
+      "line_agreement": 1.0,
+      "ssim_mean": 0.9933,
+      "ssim_min": 0.9933,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-highlight-tall.docx": {
@@ -2062,11 +2062,11 @@
       "text_score": 0.9907
     },
     "tests/corpus/word-rules/E-row-break-hidden.docx": {
-      "line_agreement": 0.9495,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9889,
-      "ssim_min": 0.9723,
-      "text_score": 0.9851
+      "ssim_mean": 0.9936,
+      "ssim_min": 0.9889,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-row-break-numbers.docx": {
       "line_agreement": 1.0,
