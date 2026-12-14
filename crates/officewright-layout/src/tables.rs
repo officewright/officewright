@@ -995,11 +995,12 @@ impl<'d, 'l> Prepared<'d, 'l> {
                     .fold(0.0, f64::max)
             };
             // A row with no cell of its own is as tall as the first line of the merged
-            // cells that start in it, and what is left of them makes the last of their
-            // rows taller below. Word's render of generated/invoice-ru shows a row of only
-            // merged cells a line of their one-line text high, the next row only as tall
-            // as its own text; that it is the first line, not all of a taller merged cell,
-            // is a hypothesis until a Word render shows a taller one (#582).
+            // cells that start in it, with their margins, and what is left of them makes
+            // the last of their rows taller below. Word's renders of generated/invoice-ru
+            // and `E-table-vmerge-heights.docx` show such a row a line high under merges
+            // of one to three lines, cases 01 to 06, a line and the merge's top and bottom
+            // margins high, case 07, and a line high when the merge's text has space before
+            // it, which moves the text down but not the row's end, case 08.
             let own = cells().any(|(placed, _)| placed.merge == Merge::Single);
             let content = if own {
                 tallest(|merge| merge == Merge::Single, LaidCell::height)
@@ -1698,10 +1699,12 @@ impl LaidCell<'_> {
         self.content.units.len() - self.next.min(self.content.units.len())
     }
 
-    /// The height of its first unit, with its margins: a paragraph's first line with the
-    /// space before it, or the first band of a table and the border below it.
+    /// The height of its first unit, with its margins but not the space above it: a
+    /// paragraph's first line without the space before the paragraph, or the first band
+    /// of a table and the border below it.
     fn first_line(&self) -> f64 {
-        let first = self.content.extent(0, self.content.units.len().min(1));
+        let above = self.content.units.first().map_or(0.0, |unit| unit.top);
+        let first = self.content.extent(0, self.content.units.len().min(1)) - above;
         self.margins.top().0 + first + self.margins.bottom().0
     }
 }
@@ -3431,6 +3434,66 @@ mod tests {
             !notes.iter().any(|note| note.contains("cut off")),
             "{notes:?}"
         );
+    }
+
+    #[test]
+    fn space_before_a_merge_moves_its_text_down_but_does_not_make_its_first_row_taller() {
+        // `E-table-vmerge-heights.docx`, case 08: a merge of two lines whose paragraph has
+        // 6 pt of space before it starts in a row of only merged cells. Word gives that
+        // row the merge's first line, 20 pt, without the space; the merge's text starts
+        // 6 pt down, and the 46 pt it needs make the next row, of one line of its own,
+        // 6 pt taller.
+        let (document, style) = document(CompatMode::Word2013);
+        let merged = |merge, text| cell(vec![lines(style, 1, text)]).with_vertical_merge(merge);
+        let spaced = |merge| {
+            let spacing = Spacing::default()
+                .with_before(Pt(6.0))
+                .with_line(LineSpacing::Exact(Pt(20.0)));
+            let paragraph = Paragraph::new(style)
+                .with_props(ParagraphProps::default().with_spacing(spacing))
+                .with_inlines(vec![
+                    Inline::text("C", style),
+                    Inline::line_break(BreakClear::None, style),
+                    Inline::text("C", style),
+                ]);
+            cell(vec![paragraph.into()]).with_vertical_merge(merge)
+        };
+        let table = Table::default()
+            .with_grid([Pt(100.0), Pt(100.0)])
+            .with_rows(vec![
+                row(vec![
+                    merged(VerticalMerge::Restart, "A"),
+                    cell(vec![lines(style, 1, "B")]),
+                ]),
+                row(vec![
+                    merged(VerticalMerge::Continue, ""),
+                    spaced(VerticalMerge::Restart),
+                ]),
+                row(vec![
+                    cell(vec![lines(style, 1, "D")]),
+                    spaced(VerticalMerge::Continue),
+                ]),
+            ]);
+        let (_, bands) = laid(&document, &table, (400.0, &[]));
+        let heights: Vec<f64> = bands.iter().map(|band| band.height.0).collect();
+        assert_eq!(heights, [66.0]);
+        let ys = |text: &str| -> Vec<f64> {
+            glyphs(&bands[0])
+                .into_iter()
+                .filter(|(_, _, drawn)| drawn == text)
+                .map(|(_, y, _)| y)
+                .collect()
+        };
+        let (b, c, d) = (ys("B"), ys("C"), ys("D"));
+        assert_eq!(
+            (b.len(), c.len(), d.len()),
+            (1, 2, 1),
+            "{:?}",
+            glyphs(&bands[0])
+        );
+        // The third row starts 20 pt under the second, whose merge starts 6 pt down.
+        assert!((d[0] - b[0] - 40.0).abs() < 1e-9, "{b:?} {d:?}");
+        assert!((c[0] - b[0] - 26.0).abs() < 1e-9, "{b:?} {c:?}");
     }
 
     #[test]
