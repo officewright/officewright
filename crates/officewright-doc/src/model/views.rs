@@ -8,9 +8,10 @@ use super::vml::{EmbeddedObject, VmlDrawing};
 use super::xml::Element;
 use super::xml::Span;
 use super::{
-    ControlLevel, Document, HeaderFooterKind, HyperlinkData, Kind, Node, NoteType, ParagraphId,
-    ParagraphProperties, RevisionData, RunItem, RunProperties, SectionData, SectionProperties,
-    StoryData, StoryKind, TableCellProperties, TableId, TableProperties, TableRowProperties, text,
+    CellMerge, ControlLevel, Document, HeaderFooterKind, HyperlinkData, Kind, Node, NoteType,
+    ParagraphId, ParagraphProperties, RevisionData, RunItem, RunProperties, SectionData,
+    SectionProperties, StoryData, StoryKind, TableCellProperties, TableId, TableProperties,
+    TableRowProperties, text,
 };
 
 /// A section of a document: its page setup and the blocks laid out with it.
@@ -490,6 +491,16 @@ impl<'a> TableCell<'a> {
                 )
             },
         )
+    }
+
+    /// The span and the part in a horizontal merge written on the cell (`w:gridSpan` and
+    /// `w:hMerge` of its `w:tcPr`), as [`properties`](Self::properties) gives them,
+    /// without reading its other properties. A table style gives neither
+    /// ([`TableCellProperties::of_table_style`]), so these are also the cell's in effect.
+    pub(crate) fn span_and_merge(self) -> (Option<i64>, Option<CellMerge>) {
+        property_element(self.document, self.node, "tcPr").map_or((None, None), |tc_pr| {
+            crate::docx::table_properties::cell_span_and_merge(tc_pr, &self.document.names)
+        })
     }
 
     /// The paragraphs, tables and other blocks in the cell.

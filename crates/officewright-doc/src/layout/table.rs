@@ -151,6 +151,8 @@ impl<'a> Translator<'a> {
         // In tests, where the last cell's blocks were built.
         #[cfg(test)]
         let mut built_at = 0;
+        // The columns each cell built covers, with those of the cells that continue it.
+        let mut covers = merged_spans(row).into_iter();
         for content in row.content() {
             // A bookmark between cells starts at the next paragraph, the next cell's first.
             let cell = match content {
@@ -170,9 +172,8 @@ impl<'a> Translator<'a> {
                 if let Some(last) = open.take() {
                     let widened = last.grid_span().saturating_add(span);
                     open = Some(last.with_grid_span(widened));
-                    // The cells after it start past the columns it covers. The text width
-                    // of the cell it widens is that of its own columns: its blocks are
-                    // translated before the cells that widen it are read.
+                    // The cells after it start past the columns it covers. The cell it
+                    // widens was built with the text width of all of them.
                     column = column.saturating_add(usize::from(span));
                     #[cfg(test)]
                     if open
@@ -203,7 +204,12 @@ impl<'a> Translator<'a> {
                     .copied()
                     .unwrap_or_default()
             };
-            let width = at(end) - at(column);
+            // The cell's text is as wide as all the columns it covers once the cells that
+            // continue its horizontal merge widen it: the layout lays it out so, and what
+            // the translation sizes from the text's width, such as a horizontal rule, has
+            // to be as wide (#683).
+            let covered = covers.next().unwrap_or(span);
+            let width = at(column.saturating_add(usize::from(covered))) - at(column);
             #[cfg(test)]
             super::work(|work| work.cell_widths += 1);
             column = end;
@@ -405,11 +411,8 @@ impl<'a> Translator<'a> {
     #[inline(never)]
     fn merge(&mut self, cell: TableCell<'a>) -> (u16, bool, Box<TableCellProperties>) {
         let properties = Box::new(self.formats.cell_properties(cell));
-        let span = properties
-            .grid_span()
-            .and_then(|span| u16::try_from(span.max(1)).ok())
-            .unwrap_or(1);
-        let continues = properties.horizontal_merge() == Some(CellMerge::Continue);
+        let (span, continues) =
+            span_and_continues(properties.grid_span(), properties.horizontal_merge());
         (span, continues, properties)
     }
 
@@ -442,6 +445,40 @@ impl<'a> Translator<'a> {
             Some(_) => border(self, written).map_or(ir::BorderSide::None, ir::BorderSide::Line),
         }
     }
+}
+
+/// A cell's span, 1 for none or one out of range, and whether it continues a horizontal
+/// merge, from its `w:gridSpan` and `w:hMerge`.
+fn span_and_continues(grid_span: Option<i64>, merge: Option<CellMerge>) -> (u16, bool) {
+    let span = grid_span
+        .and_then(|span| u16::try_from(span.max(1)).ok())
+        .unwrap_or(1);
+    (span, merge == Some(CellMerge::Continue))
+}
+
+/// The columns each cell of a row that the row's translation builds covers: its own span
+/// with those of the cells after it that continue its horizontal merge (`w:hMerge`), which
+/// widen it, in the order of the cells. The row's cells are read ahead once, for their
+/// `w:gridSpan` and `w:hMerge` only, which a table style does not give, so that a cell
+/// knows the cells that widen it before its blocks are translated. Built here, so that
+/// its temporaries take no room in the frame of [`Translator::row`], which recurses.
+#[inline(never)]
+fn merged_spans(row: TableRow<'_>) -> Vec<u16> {
+    let mut spans: Vec<u16> = Vec::new();
+    for content in row.content() {
+        let RowContent::Cell(cell) = content else {
+            continue;
+        };
+        let (grid_span, merge) = cell.span_and_merge();
+        let (span, continues) = span_and_continues(grid_span, merge);
+        // As the translation of the row does, a cell that continues a merge widens the
+        // cell before it, and a first cell that continues one starts a cell of its own.
+        match spans.last_mut() {
+            Some(last) if continues => *last = last.saturating_add(span),
+            _ => spans.push(span),
+        }
+    }
+    spans
 }
 
 /// The entry of a table row deleted or moved away as a tracked change.
