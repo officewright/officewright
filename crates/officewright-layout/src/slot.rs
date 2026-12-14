@@ -183,9 +183,13 @@ pub(crate) fn slot(ch: char, style: &RunStyle) -> Slot {
         return Slot::ComplexScript;
     }
     // Times New Roman for East Asian text means none was chosen, and when the two Latin
-    // fonts agree, everything takes the ASCII one.
+    // fonts agree, everything takes the ASCII one; but not in a run hinted East Asian,
+    // whose Greek and Cyrillic Word still draws in the East Asian slot, though that font
+    // is Times New Roman (`E-theme-font-lang-jv`, `-nqo`, `-sat` and `-zgh`, cases 02 and
+    // 05, #688).
     if same_family(fonts.east_asia(), "Times New Roman")
         && same_family(fonts.ascii(), fonts.high_ansi())
+        && fonts.hint() != FontHint::EastAsia
     {
         return Slot::Ascii;
     }
@@ -410,6 +414,26 @@ mod tests {
         let japanese =
             hinted().with_language(Language::default().with_east_asia(Some("ja-JP".into())));
         assert_eq!(at(0x0100, &japanese), H);
+    }
+
+    #[test]
+    fn a_run_hinted_east_asian_keeps_its_east_asian_slot_though_that_font_is_times_new_roman() {
+        // #688: Word draws the Greek and Cyrillic of a run with `w:hint="eastAsia"` in its
+        // East Asian slot, though its East Asian font is Times New Roman and its two Latin
+        // fonts agree (`E-theme-font-lang-jv`, cases 02 and 05). Without the hint, the run
+        // takes its ASCII font throughout.
+        let fonts = RunFonts::default()
+            .with_ascii("Calibri")
+            .with_high_ansi("Calibri")
+            .with_east_asia("Times New Roman")
+            .with_complex_script("Calibri");
+        let hinted = RunStyle::default().with_fonts(fonts.clone().with_hint(FontHint::EastAsia));
+        let plain = RunStyle::default().with_fonts(fonts);
+        for code in [0x0395, 0x03BB, 0x041A, 0x0438] {
+            assert_eq!(at(code, &hinted), E, "{code:04X}");
+            assert_eq!(at(code, &plain), A, "{code:04X}");
+        }
+        assert_eq!(at(0x41, &hinted), A);
     }
 
     #[test]
