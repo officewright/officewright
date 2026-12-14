@@ -161,11 +161,16 @@ impl<'a> Drawing<'a> {
         LineShape::in_drawing(self.document, self.document.element(self.element))
     }
 
-    /// Whether it shows a DrawingML shape (`wps:wsp`), with text or without.
+    /// Whether it shows a DrawingML shape without text (`wps:wsp` without `wps:txbx` or
+    /// `wps:linkedTxbx`).
     // reason: only the translation into the layout IR asks for it.
     #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
     pub(crate) fn is_shape(self) -> bool {
-        shape(self.document.element(self.element), &self.document.names).is_some()
+        let names = &self.document.names;
+        shape(self.document.element(self.element), names).is_some_and(|shape| {
+            child(shape, names, &[names.wps], "txbx").is_none()
+                && child(shape, names, &[names.wps], "linkedTxbx").is_none()
+        })
     }
 }
 

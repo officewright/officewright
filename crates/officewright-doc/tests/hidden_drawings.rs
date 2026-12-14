@@ -55,7 +55,7 @@ fn shows_hidden_drawings_as_word_does() {
             (1, vec!["picture"]),
             (3, vec!["picture"]),
             (5, vec!["text box"]),
-            (7, vec!["text box"]),
+            (7, vec!["other"]),
             (9, vec!["floating picture"]),
             (25, vec!["floating picture"]),
         ]
@@ -71,11 +71,10 @@ fn shows_hidden_drawings_as_word_does() {
     else {
         panic!("case 04's room");
     };
-    let ir::ObjectContent::TextBox(room) = object.content() else {
-        panic!("an empty box");
+    let ir::ObjectContent::Shape(room) = object.content() else {
+        panic!("an unpainted shape");
     };
-    assert!(room.blocks().is_empty());
-    assert_eq!((room.fill(), room.outline()), (None, None));
+    assert_eq!((room.fill(), room.line()), (None, None));
     assert_eq!(
         (object.size().width(), object.size().height()),
         (officewright_core::Pt(72.0), officewright_core::Pt(36.0))

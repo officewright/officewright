@@ -77,8 +77,10 @@ impl<'a> Translator<'a> {
                 drawing.height(),
             ) {
                 return Some(
+                    // An unpainted rectangle, which a text box may hold too (from the
+                    // re-check of #738: an empty text box inside a text box is refused).
                     ir::InlineObject::new(
-                        ir::ObjectContent::text_box(ir::TextBox::new()),
+                        ir::ObjectContent::Shape(ir::Shape::new(ir::ShapeGeometry::Rectangle)),
                         ir::Size::new(width, height),
                     )
                     .with_effect_extent(insets(drawing.effect_extent()))

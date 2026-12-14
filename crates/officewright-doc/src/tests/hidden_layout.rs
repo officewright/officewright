@@ -394,3 +394,47 @@ fn keeps_the_entry_of_a_hidden_chart_in_the_line() {
         "{listed:?}"
     );
 }
+
+#[test]
+fn renders_a_hidden_shape_in_the_line_of_a_text_box() {
+    // From the re-check of #738: the room of a hidden shape in the line is an unpainted
+    // shape, which a text box may hold; an empty text box there failed the rendering. A
+    // hidden text box in it, which the model does not read, keeps its entry.
+    let wps = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
+    let drawing = |id: u32, size: &str, hidden: &str, content: &str| {
+        format!(
+            r#"<w:r><w:drawing><wp:inline><wp:extent {size}/><wp:docPr id="{id}" name="d"{hidden}/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="{wps}"><wps:wsp xmlns:wps="{wps}">{content}<wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+        )
+    };
+    let small = r#"cx="457200" cy="228600""#;
+    let hidden = r#" hidden="1""#;
+    let inner = [
+        drawing(2, small, hidden, "<wps:spPr/>"),
+        drawing(
+            3,
+            small,
+            hidden,
+            "<wps:spPr/><wps:txbx><w:txbxContent><w:p/></w:txbxContent></wps:txbx>",
+        ),
+    ]
+    .concat();
+    let outer = drawing(
+        1,
+        r#"cx="1828800" cy="914400""#,
+        "",
+        &format!(
+            "<wps:spPr/><wps:txbx><w:txbxContent><w:p>{inner}</w:p></w:txbxContent></wps:txbx>"
+        ),
+    );
+    let document = super::open(&format!("<w:p>{outer}</w:p>"));
+    let (_, report) = document
+        .save_pdf_bytes(&officewright_layout::RenderOptions::new().with_system_fonts(false))
+        .unwrap();
+    let listed: Vec<String> = report.iter().map(ToString::to_string).collect();
+    assert!(
+        listed
+            .iter()
+            .any(|entry| entry.contains("a drawing that shows no picture")),
+        "{listed:?}"
+    );
+}
