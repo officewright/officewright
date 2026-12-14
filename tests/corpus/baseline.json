@@ -1043,14 +1043,14 @@
     },
     "tests/corpus/generated/cv-en-sidebar-open.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.8736,
-      "ssim_min": 0.8736,
+      "ssim_mean": 0.9492,
+      "ssim_min": 0.9492,
       "text_score": 1.0
     },
     "tests/corpus/generated/cv-en-sidebar.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.8724,
-      "ssim_min": 0.8724,
+      "ssim_mean": 0.9455,
+      "ssim_min": 0.9455,
       "text_score": 1.0
     },
     "tests/corpus/generated/invoice-de-open.docx": {
@@ -1117,14 +1117,14 @@
     },
     "tests/corpus/generated/invoice-en-standard-open.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.8547,
-      "ssim_min": 0.8547,
+      "ssim_mean": 0.9845,
+      "ssim_min": 0.9845,
       "text_score": 1.0
     },
     "tests/corpus/generated/invoice-en-standard.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.8538,
-      "ssim_min": 0.8538,
+      "ssim_mean": 0.9777,
+      "ssim_min": 0.9777,
       "text_score": 1.0
     },
     "tests/corpus/generated/invoice-ru-open.docx": {

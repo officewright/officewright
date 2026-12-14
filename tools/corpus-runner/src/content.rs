@@ -1004,7 +1004,7 @@ fn drawn(open: &mut [Open]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn crc32(data: &[u8]) -> u32 {
@@ -1023,7 +1023,7 @@ mod tests {
     }
 
     /// A ZIP archive of `files`, stored without compression.
-    fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(crate) fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut central = Vec::new();
         for (name, data) in files {
@@ -1859,10 +1859,6 @@ mod tests {
             ("text wrapping", "paragraph borders are not drawn yet"),
             // What the layout reports where the body's text goes around an object as Word's
             // does not: the scan does not find that content, so these name none.
-            (
-                "text wrapping",
-                "text with room on both sides of a floating object goes on the side with more room only",
-            ),
             (
                 "text wrapping",
                 "text above the paragraph that anchors a floating object does not wrap around it yet: it runs over or under it",
