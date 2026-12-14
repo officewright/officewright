@@ -7928,6 +7928,75 @@ mod tests {
     }
 
     #[test]
+    fn paragraph_borders_are_drawn_around_the_lines_with_their_room() {
+        use crate::ir::{Border, ColorValue, ParagraphBorders};
+        // #597: a top and a bottom border, single 0.5 pt, 1 pt from the text, around a
+        // paragraph of two lines of 20 pt at the top of the body (20 pt down, 20 pt in, 260
+        // pt wide): drawn as filled rectangles 0.48 pt high, 1.5 pt past the column on each
+        // side, the top one at the top of the body and the first line 1.44 pt below it, the
+        // bottom one 0.96 pt below the last line; the next paragraph starts 1.44 pt below
+        // the last line.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let border = Border::default()
+            .with_width(Pt(0.5))
+            .with_space(Pt(1.0))
+            .with_color(ColorValue::Rgb(red));
+        let document = document(|style| {
+            let bordered = spacing(0.0, 0.0).with_borders(
+                ParagraphBorders::default()
+                    .with_top(Some(border))
+                    .with_bottom(Some(border)),
+            );
+            one_section(vec![
+                lines(style, 2, bordered),
+                lines(style, 1, spacing(0.0, 0.0)),
+            ])
+        });
+        let (laid, report) = laid(&document, 10);
+        let laid = laid.expect("pages");
+        let page = laid.pages.first().expect("a page");
+        let rects: Vec<(Point, Pt, Pt)> = page
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Rect {
+                    at,
+                    width,
+                    height,
+                    color,
+                } if *color == red => Some((*at, *width, *height)),
+                _ => None,
+            })
+            .collect();
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let [(top, top_width, top_height), (bottom, _, bottom_height)] = rects[..] else {
+            panic!("{rects:?}");
+        };
+        assert!(
+            close(top.x.0, 18.5) && close(top_width.0, 263.0),
+            "{rects:?}"
+        );
+        assert!(
+            close(top.y.0, 20.0) && close(top_height.0, 0.48),
+            "{rects:?}"
+        );
+        assert!(close(bottom.y.0, 20.0 + 1.44 + 40.0 + 0.96), "{rects:?}");
+        assert!(close(bottom_height.0, 0.48), "{rects:?}");
+        let tops: Vec<f64> = page.fragments.iter().map(|f| f.top.0).collect();
+        assert!(
+            close(tops[0], 21.44) && close(tops[1], 21.44 + 40.0 + 1.44),
+            "{tops:?}"
+        );
+        assert!(
+            !report
+                .entries()
+                .iter()
+                .any(|entry| entry.message().contains("borders")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
     fn paragraph_shading_is_behind_each_page_s_lines_from_the_outermost_indent() {
         use crate::ir::{Border, ColorValue, Indent, ParagraphBorders, Shading};
         let grey = officewright_core::Color::rgb(200, 200, 200);
