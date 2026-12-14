@@ -623,10 +623,10 @@ enum TableStyleWins {
 /// mostly use a few.
 const MAX_COMBINATIONS: usize = 1024;
 
-/// The index of the style with this id when it is of `kind` and among the styles the
+/// The index of the last style of `kind` with this id, when it is among the styles the
 /// resolver uses.
 fn style_index(document: &Document, id: &str, kind: StyleKind) -> Option<usize> {
-    let index = *document.styles.by_id.get(id)?;
+    let index = document.styles.by_id.get(id)?.of_kind(kind)?;
     let style = document.styles.styles.get(index)?;
     (style.kind == kind && index < MAX_STYLES).then_some(index)
 }

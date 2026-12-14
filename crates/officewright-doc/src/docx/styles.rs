@@ -163,16 +163,21 @@ fn style(c: &mut Capture<'_, '_, '_>, names: &Names, span: Span, offset: usize) 
     };
     let styles = &mut c.document.styles;
     let index = styles.styles.len();
-    if styles.by_id.contains_key(&*data.id) {
+    // Of several styles of a kind with one id, the last is the one the id names, as in
+    // Word, where ECMA-376 Part 1, §17.7.4.17 keeps the id for the first (`ById`, #690).
+    let repeated = styles
+        .by_id
+        .entry(Box::from(&*data.id))
+        .or_default()
+        .add(data.kind, index);
+    if repeated {
         let id = data.id.clone();
         c.diagnose(offset, DiagnosticKind::UnexpectedContent, || {
             format!(
-                "a second style with id {} is ignored where styles are looked up by id",
+                "the style id {} is repeated; a reference takes the last style with it of the kind it names",
                 shorten(&id)
             )
         });
-    } else {
-        styles.by_id.insert(Box::from(&*data.id), index);
     }
     c.document.styles.styles.push(data);
     for (local, which) in [

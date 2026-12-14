@@ -12,13 +12,55 @@ use super::xml::{Element, Span};
 #[derive(Debug, Default)]
 pub(crate) struct StyleTable {
     pub(crate) styles: Vec<StyleData>,
-    /// Index into `styles` by style id; the first style with an id wins.
-    pub(crate) by_id: HashMap<Box<str>, usize>,
+    /// The styles with each style id, the last of each kind.
+    pub(crate) by_id: HashMap<Box<str>, ById>,
     /// `w:docDefaults`.
     pub(crate) defaults: Option<Span>,
     /// `w:latentStyles`, kept for writing; it describes styles Word offers in its user
     /// interface, not formatting.
     pub(crate) latent: Option<Span>,
+}
+
+/// The styles with one id, as indexes into [`StyleTable::styles`]: the last of each kind.
+/// Of several styles with an id, Word takes the last, where ECMA-376 Part 1, §17.7.4.17
+/// keeps the id for the first: it gives the paragraph of
+/// word-rules/E-style-id-repeated.docx, case 01, the second of its two paragraph styles
+/// Twice (#690). Each kind keeps its own last, so that a reference that names a style of
+/// one kind, such as a `w:pStyle`, finds it whatever styles of other kinds come after it
+/// with the id, as WordPad takes the last of the same kind ([MS-WPE376] 2.1.243).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ById([Option<usize>; 4]);
+
+impl ById {
+    /// The place of a kind's style.
+    fn slot(kind: StyleKind) -> usize {
+        match kind {
+            StyleKind::Paragraph => 0,
+            StyleKind::Character => 1,
+            StyleKind::Table => 2,
+            StyleKind::Numbering => 3,
+        }
+    }
+
+    /// The last style of `kind` with the id.
+    pub(crate) fn of_kind(self, kind: StyleKind) -> Option<usize> {
+        self.0.get(Self::slot(kind)).copied().flatten()
+    }
+
+    /// The last style with the id, of any kind.
+    pub(crate) fn last(self) -> Option<usize> {
+        self.0.iter().flatten().max().copied()
+    }
+
+    /// Makes the style at `index` the last of `kind` with the id; whether a style with
+    /// the id came before it, of any kind.
+    pub(crate) fn add(&mut self, kind: StyleKind, index: usize) -> bool {
+        let repeated = self.last().is_some();
+        if let Some(slot) = self.0.get_mut(Self::slot(kind)) {
+            *slot = Some(index);
+        }
+        repeated
+    }
 }
 
 #[derive(Debug)]
@@ -71,9 +113,13 @@ impl<'a> Styles<'a> {
             .map(move |data| Style { document, data })
     }
 
-    /// The style with this id (`w:styleId`, compared exactly).
+    /// The style with this id (`w:styleId`, compared exactly). Of several styles with the
+    /// id, the last, which Word takes, though ECMA-376 Part 1, §17.7.4.17 keeps the id for
+    /// the first (word-rules/E-style-id-repeated.docx, #690). Paragraphs, runs, tables and
+    /// other styles that name an id take the last style of the kind they name, which is
+    /// this one unless a style of another kind with the id comes after it.
     pub fn get(self, id: &str) -> Option<Style<'a>> {
-        let index = *self.document.styles.by_id.get(id)?;
+        let index = self.document.styles.by_id.get(id)?.last()?;
         let data = self.document.styles.styles.get(index)?;
         Some(Style {
             document: self.document,
