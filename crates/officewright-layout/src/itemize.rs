@@ -2149,6 +2149,42 @@ mod tests {
     }
 
     #[test]
+    fn a_soft_hyphen_in_a_symbol_font_stays_one_and_only_symbol_fonts_draw_text_as_codes() {
+        use crate::breaks::{BreakMap, Opportunity};
+        use crate::testing::{with_codes_raised, with_symbol_soft_hyphen};
+        // Review of #757: a soft hyphen in a run of its own style in a symbol font that has
+        // a glyph at U+F0AD stays a soft hyphen, a place to end a line, not that code.
+        let sym = renamed(with_symbol_soft_hyphen(minimal()), "Officewright Symb");
+        let mut setup = Setup::new(vec![minimal(), sym]);
+        let style = setup.style(plain("Officewright Symb"));
+        let other = setup.style(plain("Officewright Symb").with_bold(true));
+        let (itemized, _, _) = setup.run(&[
+            Inline::text("A", style),
+            Inline::text("\u{AD}", other),
+            Inline::text("A", style),
+        ]);
+        assert!(itemized.text.contains('\u{AD}'), "{:?}", itemized.text);
+        let after = itemized
+            .text
+            .find('\u{AD}')
+            .map(|at| at + '\u{AD}'.len_utf8());
+        let breaks = BreakMap::new(&itemized.text, true);
+        assert_eq!(
+            after.and_then(|at| breaks.at(at)),
+            Some(Opportunity::Allowed),
+            "{:?}",
+            itemized.text
+        );
+        // Rais is no symbol font and has its glyph of `A` at U+F041 only: text in it is not
+        // drawn as that code, but as written, from a font that has it.
+        let raised = renamed(with_codes_raised(minimal()), "Officewright Rais");
+        let mut setup = Setup::new(vec![minimal(), raised]);
+        let style = setup.style(plain("Officewright Rais"));
+        let (itemized, _, _) = setup.run(&[Inline::text("A", style)]);
+        assert_eq!(itemized.text, "A");
+    }
+
+    #[test]
     fn a_symbol_font_draws_a_symbol_s_code_and_its_low_byte_alike() {
         use crate::testing::{with_low_symbol_cmap, with_symbol_cmap};
         // Symb is a symbol font: its codes F041 and 0041 are both its glyph at U+F041.
