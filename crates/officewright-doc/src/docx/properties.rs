@@ -682,7 +682,10 @@ fn indentation(element: Element<'_>, names: &Names, report: Report<'_>) -> Inden
         start: length(&["start", "left"], true, report),
         end: length(&["end", "right"], true, report),
         first_line: length(&["firstLine"], false, report),
-        hanging: length(&["hanging"], false, report),
+        // ST_TwipsMeasure has no negative values, but Word reads a negative hanging
+        // indent as a first line indent of its size and saves it so
+        // (`word-rules/E-value-hanging-negative.docx`, #692).
+        hanging: length(&["hanging"], true, report),
         start_chars: chars(&["startChars", "leftChars"], report),
         end_chars: chars(&["endChars", "rightChars"], report),
         first_line_chars: chars(&["firstLineChars"], report),

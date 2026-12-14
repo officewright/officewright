@@ -2044,7 +2044,7 @@ fn reads_line_spacing_rules_and_strict_indentation() {
 #[test]
 fn reads_invalid_paragraph_values_as_not_set() {
     let document = open(
-        r#"<w:p><w:pPr><w:jc w:val="middle"/><w:spacing w:before="much" w:line="240" w:lineRule="often"/><w:ind w:hanging="-5"/><w:outlineLvl w:val="twelve"/><w:tabs><w:tab w:val="left" w:pos="far"/><w:tab w:val="sideways" w:pos="10"/></w:tabs><w:pBdr><w:top w:val="zigzag" w:sz="-1"/></w:pBdr><w:keepNext w:val="maybe"/></w:pPr></w:p>"#,
+        r#"<w:p><w:pPr><w:jc w:val="middle"/><w:spacing w:before="much" w:line="240" w:lineRule="often"/><w:ind w:hanging="far"/><w:outlineLvl w:val="twelve"/><w:tabs><w:tab w:val="left" w:pos="far"/><w:tab w:val="sideways" w:pos="10"/></w:tabs><w:pBdr><w:top w:val="zigzag" w:sz="-1"/></w:pBdr><w:keepNext w:val="maybe"/></w:pPr></w:p>"#,
     );
     let properties = first_paragraph(&document).properties();
     assert_eq!(properties.justification(), None);
@@ -2065,6 +2065,33 @@ fn reads_invalid_paragraph_values_as_not_set() {
         .collect();
     assert_eq!(messages.len(), 10, "{messages:?}");
     assert!(messages[0].ends_with(r#": w:jc w:val="middle" is not valid; it is ignored"#));
+}
+
+#[test]
+fn reads_a_negative_hanging_indent_as_a_first_line_indent_as_word_does() {
+    // Word lays out w:left 1440 with w:hanging -360 as with w:firstLine 360: the first
+    // line starts 18 pt further in, and it saves it so
+    // (word-rules/E-value-hanging-negative.docx, #692).
+    let document = open(
+        r#"<w:p><w:pPr><w:ind w:left="1440" w:hanging="-360"/></w:pPr></w:p><w:p><w:pPr><w:ind w:left="1440" w:hanging="-0.25in"/></w:pPr></w:p>"#,
+    );
+    assert!(messages(&document).is_empty(), "{:?}", messages(&document));
+    let mut formats = document.formats();
+    let first_lines: Vec<(Option<Pt>, Pt)> = document
+        .sections()
+        .flat_map(|section| section.blocks())
+        .map(|block| {
+            let Block::Paragraph(paragraph) = block else {
+                panic!("not a paragraph");
+            };
+            let written = paragraph.properties().indentation().unwrap().hanging();
+            (written, formats.paragraph(paragraph).first_line_indent())
+        })
+        .collect();
+    assert_eq!(
+        first_lines,
+        [(Some(Pt(-18.0)), Pt(18.0)), (Some(Pt(-18.0)), Pt(18.0))]
+    );
 }
 
 #[test]

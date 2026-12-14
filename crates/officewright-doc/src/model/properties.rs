@@ -1077,7 +1077,8 @@ impl Indentation {
         self.first_line
     }
 
-    /// How much less far in the first line starts (`w:hanging`).
+    /// How much less far in the first line starts (`w:hanging`); negative when it
+    /// starts further in, as Word reads a negative value.
     pub fn hanging(&self) -> Option<Pt> {
         self.hanging
     }
