@@ -442,6 +442,7 @@ enum Frame {
     Result {
         kind: ir::FieldKind,
         format: Option<ir::NumberFormat>,
+        case: ir::FieldCase,
         start: usize,
         style: ir::RunStyleId,
         link: bool,
@@ -567,6 +568,7 @@ impl Content {
             return Separated::Other;
         };
         let (kind, format) = parse(text);
+        let case = case_of(text);
         let separated = match FieldInstruction::parse(text).hyperlink() {
             Some(_) if *cut => Separated::CutLink,
             Some(link) => Separated::Link(link),
@@ -578,6 +580,7 @@ impl Content {
             *top = Frame::Result {
                 kind,
                 format,
+                case,
                 start,
                 style,
                 link: false,
@@ -598,17 +601,18 @@ impl Content {
 
     fn end(&mut self) {
         let at = self.fields.len().saturating_sub(1);
-        let (kind, format, start, style) = match self.fields.pop() {
+        let (kind, format, case, start, style) = match self.fields.pop() {
             // An end without a beginning is stray.
             None => return,
             Some(Frame::Instruction { text, style, .. }) => {
                 self.instructions.pop();
                 let (kind, format) = parse(&text);
-                (kind, format, None, style)
+                (kind, format, case_of(&text), None, style)
             }
             Some(Frame::Result {
                 kind,
                 format,
+                case,
                 start,
                 style,
                 link,
@@ -620,7 +624,7 @@ impl Content {
                 if link {
                     self.results.push(ir::Inline::link_end());
                 }
-                (kind, format, Some(start), style)
+                (kind, format, case, Some(start), style)
             }
         };
         match self.fields.last() {
@@ -649,7 +653,8 @@ impl Content {
                 self.out.push(ir::Inline::Field(
                     ir::Field::new(kind, style)
                         .with_result(result)
-                        .with_format(format),
+                        .with_format(format)
+                        .with_case(case),
                 ));
                 self.out.extend(marks);
             }
@@ -705,6 +710,31 @@ fn style_of(inline: &ir::Inline) -> Option<ir::RunStyleId> {
 /// the layout), then switches. Of the format switches, the case of `ROMAN` and
 /// `ALPHABETIC` gives the case of the result; MERGEFORMAT, CHARFORMAT and the case
 /// switches are not number formats.
+/// The case a field's general formatting switches give the value the layout computes:
+/// the first of `\* Upper`, `\* Lower`, `\* FirstCap` and `\* Caps`, before or
+/// after the number format (ECMA-376 Part 1, §17.16.4.1). Word writes "Twenty-Seven" for
+/// `PAGE \* CardText \* Caps` and "TWENTY-SEVENTH" for `PAGE \* OrdText \* Upper`
+/// (word-rules/E-number-formats-limits.docx, page 16, #700).
+fn case_of(instruction: &str) -> ir::FieldCase {
+    let mut words = instruction.split_whitespace().skip(1);
+    while let Some(word) = words.next() {
+        if word != "\\*" {
+            continue;
+        }
+        let Some(argument) = words.next() else {
+            break;
+        };
+        match argument.to_ascii_lowercase().as_str() {
+            "upper" => return ir::FieldCase::Upper,
+            "lower" => return ir::FieldCase::Lower,
+            "firstcap" => return ir::FieldCase::FirstCap,
+            "caps" => return ir::FieldCase::Caps,
+            _ => {}
+        }
+    }
+    ir::FieldCase::AsWritten
+}
+
 fn parse(instruction: &str) -> (ir::FieldKind, Option<ir::NumberFormat>) {
     let mut words = instruction.split_whitespace();
     let name = words.next().unwrap_or_default();
@@ -818,6 +848,25 @@ mod tests {
         ];
         for (instruction, kind, format) in cases {
             assert_eq!(parse(instruction), (kind, format), "{instruction}");
+        }
+    }
+
+    #[test]
+    fn reads_the_case_switch_of_a_field_before_or_after_its_number_format() {
+        // #700: E-number-formats-limits.docx writes the case after the number format.
+        let cases = [
+            ("PAGE \\* CardText \\* Caps", ir::FieldCase::Caps),
+            ("PAGE \\* OrdText \\* Upper", ir::FieldCase::Upper),
+            ("PAGE \\* Lower \\* ROMAN", ir::FieldCase::Lower),
+            ("PAGE \\* FIRSTCAP \\* MERGEFORMAT", ir::FieldCase::FirstCap),
+            ("PAGE \\* Upper \\* Lower", ir::FieldCase::Upper),
+            ("PAGE \\* Arabic \\* MERGEFORMAT", ir::FieldCase::AsWritten),
+            ("Caps \\* Arabic", ir::FieldCase::AsWritten),
+            ("PAGE \\*", ir::FieldCase::AsWritten),
+            ("", ir::FieldCase::AsWritten),
+        ];
+        for (instruction, case) in cases {
+            assert_eq!(case_of(instruction), case, "{instruction}");
         }
     }
 }

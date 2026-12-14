@@ -4811,3 +4811,29 @@ fn lists_a_picture_or_object_in_the_line_of_a_raised_or_lowered_run() {
     );
     assert!(listed(&[hidden]).is_empty());
 }
+
+#[test]
+fn gives_a_page_field_the_case_of_its_switch() {
+    // #700: a complex PAGE field whose case switch follows its number format.
+    let run = |content: &str| format!("<w:r>{content}</w:r>");
+    let body = format!(
+        "<w:p>{}{}{}{}{}</w:p>",
+        run(r#"<w:fldChar w:fldCharType="begin"/>"#),
+        run(r#"<w:instrText xml:space="preserve"> PAGE \* CardText \* Caps </w:instrText>"#),
+        run(r#"<w:fldChar w:fldCharType="separate"/>"#),
+        run("<w:t>One</w:t>"),
+        run(r#"<w:fldChar w:fldCharType="end"/>"#),
+    );
+    let translation = translate(&open(&body));
+    let field = paragraphs(&translation)[0]
+        .inlines()
+        .iter()
+        .find_map(|inline| match inline {
+            ir::Inline::Field(field) => Some(field),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(field.kind(), &ir::FieldKind::Page);
+    assert_eq!(field.format(), &Some(ir::NumberFormat::CardinalText));
+    assert_eq!(field.case(), ir::FieldCase::Caps);
+}
