@@ -831,7 +831,35 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 break;
             }
         }
+        self.report_drawn(&lines);
         lines
+    }
+
+    /// Reports what could not be shaped as its face asks in the text that `lines` draw
+    /// shaped apart from its run: the hyphen of a soft hyphen a line ends at, and a piece
+    /// shaped again at the cut a line ends at (`Breaker::settle`). Such text has fewer
+    /// characters than its run, so the bound on the glyphs of a character can refuse it
+    /// although the run was kept. Only the text a line draws is reported: `fit` measures
+    /// the hyphen at every soft hyphen it passes, and a piece shaped again may be undone
+    /// (#408). The pieces of the runs themselves were reported where they were shaped,
+    /// which this repeats to no effect.
+    fn report_drawn(&mut self, lines: &[Line]) {
+        for piece in lines.iter().flat_map(|line| &line.pieces) {
+            let (PieceKind::Text { item, run, .. } | PieceKind::Hyphen { item, run, .. }) =
+                &piece.kind
+            else {
+                continue;
+            };
+            if run.nominal().is_none() && run.replaced_glyphs() == 0 {
+                continue;
+            }
+            let Some(Item::Text(text_run)) = self.itemized.items.get(*item) else {
+                continue;
+            };
+            if let Some(face) = text_run.face.and_then(|id| self.fonts.face(id)) {
+                report_shaped(self.fonts, &face, run, self.location);
+            }
+        }
     }
 
     /// The line from unit `start`, the paragraph's `first` or not, fitted, aligned and of
@@ -1458,10 +1486,10 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         Some((item, self.shape_alone(run, hyphen)?))
     }
 
-    /// `text` shaped on its own in the face and style of `run`, with what could not be
-    /// shaped as the face asks reported: text shaped apart from its run has fewer
-    /// characters, so the bound on the glyphs of a character can refuse it although the
-    /// run was kept.
+    /// `text` shaped on its own in the face and style of `run`. What could not be shaped
+    /// as the face asks is reported where a line draws it ([`report_drawn`]).
+    ///
+    /// [`report_drawn`]: Self::report_drawn
     fn shape_alone(&mut self, run: &TextRun, text: &str) -> Option<Arc<ShapedRun>> {
         let face = self.fonts.face(run.face?)?;
         let style = self
@@ -1469,9 +1497,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             .run_style(run.style)
             .cloned()
             .unwrap_or_default();
-        let shaped = self.shaper.shape(&face, text, &request(run, &style));
-        report_shaped(self.fonts, &face, &shaped, self.location);
-        Some(shaped)
+        Some(self.shaper.shape(&face, text, &request(run, &style)))
     }
 
     /// The width of all of `run`, shaped text of item `item` that is one cluster (the
@@ -2837,6 +2863,99 @@ mod tests {
                  without kerning, ligatures or mark positioning"
             ]
         );
+    }
+
+    #[test]
+    fn a_hyphen_measured_but_not_drawn_is_not_reported() {
+        use crate::testing::{with_hyphen, with_multiplied_a, with_soft_hyphen};
+        // Issue #408: the hyphen of `a_hyphen_shaped_nominally_on_its_own_is_reported`,
+        // which its face's layout tables cannot shape, is measured at the soft hyphen
+        // between `ÁÁ` and `ÁÁ`, here on one line of 100 pt and in the widths of a table
+        // cell's content, but drawn nowhere: nothing is reported.
+        let font = with_multiplied_a(with_soft_hyphen(with_hyphen(minimal())), 33);
+        let make = |style| {
+            vec![
+                Inline::text("ÁÁ", style),
+                Inline::soft_hyphen(style),
+                Inline::text("ÁÁ", style),
+            ]
+        };
+        let (layout, messages) = lay_in(font.clone(), make, ParagraphProps::default(), 100.0);
+        assert_eq!(widths(&layout), [24.0]);
+        assert!(messages.is_empty(), "{messages:?}");
+        let book = book(vec![font]);
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let paragraph = Paragraph::new(style).with_inlines(make(style));
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let (min, max) = crate::paragraph::content_widths(
+            &document,
+            (&paragraph, None),
+            (&mut fonts, &mut shaper),
+            &Location::default(),
+            None,
+        );
+        // The narrowest is `ÁÁ` and its hyphen, which was measured.
+        assert_eq!((min, max), (Pt(18.0), Pt(24.0)));
+        assert!(fonts.into_report().is_empty());
+    }
+
+    #[test]
+    fn a_piece_shaped_again_and_undone_is_not_reported() {
+        use crate::testing::{with_multiplied_a, with_table};
+        // Issue #408: the `A` of `a_piece_shaped_nominally_again_at_a_break_is_reported`
+        // shaped again at a cut after the space, which its face's layout tables cannot
+        // shape on its own, and the cut undone, as `Breaker::refit` undoes one a line gives
+        // up: the line drawn holds the run as first shaped, and nothing is reported. As
+        // first shaped, the `A` is 33 glyphs of 6 pt kerned 1 pt closer to the space: the
+        // run is 259.5 pt wide, and fits in 300.
+        let kern: Vec<u8> = [0u16, 1, 0, 20, 1, 1, 6, 0, 0, 1, 2, 0xFF9C]
+            .iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect();
+        let font = with_table(with_multiplied_a(minimal(), 33), b"kern", &kern);
+        let book = book(vec![font]);
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0))
+                .with_kern_min(Some(Pt(1.0))),
+        );
+        let paragraph = Paragraph::new(style).with_inlines([Inline::text("ÁÁÁÁÁÁÁÁÁÁ A", style)]);
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let location = Location::default();
+        let itemized =
+            crate::itemize::itemize(&document, paragraph.inlines(), &mut fonts, &location);
+        let shaped =
+            crate::itemize::shape_runs(&document, &itemized, &mut fonts, &mut shaper, &location);
+        let input = Input {
+            document: &document,
+            paragraph: &paragraph,
+            width: Pt(300.0),
+            location: &location,
+            cell: false,
+            around: None,
+            in_box: false,
+        };
+        let mut breaker = Breaker::new(input, &itemized, &shaped, &mut fonts, &mut shaper);
+        // Ten units of `Á`, the space and the `A`: the cut before the `A` shapes it again.
+        assert_eq!(breaker.units.len(), 12);
+        assert_eq!(breaker.settle(0, 11, LineEnd::Wrap), 11);
+        let splice = breaker.splice.take().expect("the cut shaped again");
+        breaker.undo(splice, 11);
+        let lines = breaker.lines();
+        assert_eq!(
+            lines.iter().map(|line| line.width.0).collect::<Vec<_>>(),
+            [259.5]
+        );
+        assert!(fonts.into_report().is_empty());
     }
 
     fn text(text: &'static str) -> impl Fn(RunStyleId) -> Vec<Inline> {
