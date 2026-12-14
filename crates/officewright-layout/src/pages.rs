@@ -11335,6 +11335,87 @@ mod tests {
     }
 
     #[test]
+    fn the_room_multiple_spacing_adds_reaches_over_the_notes_only_before_word_2013() {
+        use crate::ir::NotePosition;
+        // A line referencing a note of one line (20 to 40), whose separator and line take the
+        // body's last 40 pt (140 to 180), an exact line of 53 pt, and a paragraph of two lines
+        // spaced 3 lines, 34.5 pt each for 11.5 pt of text, without widow control, then a
+        // line: the text of the second spaced line (127.5 to 162) ends 1 pt above the notes,
+        // and the room its spacing adds reaches 22 pt over them, as in case 05 of
+        // `E-line-multiple-foot` (#717). Word 2010 keeps the line, and the notes where they
+        // are, the separator 13.75 pt down their room; Word 2013 and later move the line to
+        // the next page. Without the note, the paragraph 40 pt lower, the text of its second
+        // line ending 1 pt above the bottom of the body, stays in every mode, the room
+        // reaching past the body.
+        let exact = |height: f64| {
+            ParagraphProps::default()
+                .with_spacing(Spacing::default().with_line(LineSpacing::Exact(Pt(height))))
+        };
+        let spaced = ParagraphProps::default()
+            .with_spacing(Spacing::default().with_line(LineSpacing::Multiple(3.0)))
+            .with_widow_control(false);
+        let lay = |mode: CompatMode, noted: bool| {
+            let document = with_notes_in(
+                mode,
+                setup(),
+                NotePosition::PageBottom,
+                Inline::separator,
+                |document, style, mark| {
+                    let (first, filler) = if noted {
+                        let note = footnote(document, (style, mark), 1, spacing(0.0, 0.0));
+                        let first = referencing(style, (0, 0), &[note], spacing(0.0, 0.0));
+                        (first, 53.0)
+                    } else {
+                        (lines(style, 1, spacing(0.0, 0.0)), 93.0)
+                    };
+                    vec![
+                        first,
+                        lines(style, 1, exact(filler)),
+                        lines(style, 2, spaced.clone()),
+                        lines(style, 1, spacing(0.0, 0.0)),
+                    ]
+                },
+            );
+            let (laid, _) = laid(&document, 10);
+            laid.expect("pages")
+                .pages
+                .iter()
+                .map(|page| {
+                    let fragments: Vec<_> = page
+                        .fragments
+                        .iter()
+                        .map(|fragment| (fragment.paragraph, fragment.lines.clone()))
+                        .collect();
+                    (fragments, separators_and_texts(page))
+                })
+                .collect::<Vec<_>>()
+        };
+        let note = |page: &(Vec<(usize, Range<usize>)>, Separated)| {
+            let (separators, texts) = &page.1;
+            let line = texts.iter().find(|(text, _)| text == "N").map(|at| at.1);
+            (separators.clone(), line)
+        };
+        let fragments = |page: &(Vec<(usize, Range<usize>)>, Separated)| page.0.clone();
+        let kept = vec![(0, 0..1), (1, 0..1), (2, 0..2)];
+        let older = lay(CompatMode::Word2010, true);
+        assert_eq!(older.len(), 2);
+        assert_eq!(fragments(&older[0]), kept);
+        assert_eq!(note(&older[0]), (vec![153.75], Some(176.0)));
+        assert_eq!(fragments(&older[1]), [(3, 0..1)]);
+        let newer = lay(CompatMode::Word2013, true);
+        assert_eq!(newer.len(), 2);
+        assert_eq!(fragments(&newer[0]), [(0, 0..1), (1, 0..1), (2, 0..1)]);
+        assert_eq!(note(&newer[0]), (vec![153.75], Some(176.0)));
+        assert_eq!(fragments(&newer[1]), [(2, 1..2), (3, 0..1)]);
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
+            let pages = lay(mode, false);
+            assert_eq!(pages.len(), 2, "{mode:?}");
+            assert_eq!(fragments(&pages[0]), kept, "{mode:?}");
+            assert_eq!(fragments(&pages[1]), [(3, 0..1)], "{mode:?}");
+        }
+    }
+
+    #[test]
     fn footnotes_stack_in_the_order_of_their_references_once_each() {
         use crate::ir::NotePosition;
         // A line references a note of one line with 10 pt of space before it, then one of
