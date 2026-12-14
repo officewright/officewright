@@ -655,8 +655,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 // `-14` keep a line whose text ends 1 pt above the notes, spaced 3 lines (case
                 // 05) and 1.15 lines (case 07), and Word 2013 and later move it to the next
                 // page (`E-line-multiple-foot`, mode 15), as its whole height does not fit
-                // above them (#717). The notes of the line itself go below all of it: a
-                // hypothesis until a Word render has both.
+                // above them (#717). The notes of the line itself go below its text, and
+                // before Word 2013 may reach up into its room by as much as the space after
+                // the last note: a hypothesis until a Word render has both.
                 let end = tail.as_ref().map_or(0.0, |tail| tail.bottom);
                 let reach = if defer || tail.is_none() {
                     line.below_text.0
