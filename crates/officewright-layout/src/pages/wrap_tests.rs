@@ -2791,11 +2791,12 @@ fn many_short_lines_beside_many_outlines_take_time_in_proportion_to_the_page() {
 fn the_outline_points_of_a_page_are_spent_across_its_paragraphs() {
     use crate::ir::WrapPoint;
 
-    // A first paragraph anchors an outline of 1020 points near the page's foot, which
-    // leaves the page 4 of `MAX_PAGE_OUTLINE_POINTS`; a second anchors a U wrapped through,
+    // A first paragraph anchors an outline of 1020 points at the page's top, 10 pt high,
+    // above the paragraphs after it, which leaves the page 4 of `MAX_PAGE_OUTLINE_POINTS`; a second anchors a U wrapped through,
     // its outline of 9 points, from 80 to 188 pt across, its opening from 93.5 to 174.5.
     // The U goes around its frame, so the lines of a third paragraph beside it take no
-    // part in its opening, as those of the second would not.
+    // part in its opening, and nor do those of the U's own paragraph, laid out around its
+    // own objects with the points the page has left, when it holds the lines itself.
     let through = |document: &mut Document, points: Vec<(f64, f64)>, at_x, at_y, size| {
         let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
         Inline::anchored(
@@ -2817,41 +2818,50 @@ fn the_outline_points_of_a_page_are_spent_across_its_paragraphs() {
             ),
         )
     };
-    let document = document(|style, document| {
-        let many = (0..1020)
-            .map(|n| (f64::from(n) / 1019.0, f64::from(n % 2)))
+    for own in [false, true] {
+        let document = document(|style, document| {
+            let many = (0..1020)
+                .map(|n| (f64::from(n) / 1019.0, f64::from(n % 2)))
+                .collect();
+            let u = vec![
+                (0.0, 0.0),
+                (0.0, 1.0),
+                (1.0, 1.0),
+                (1.0, 0.0),
+                (0.875, 0.0),
+                (0.875, 0.875),
+                (0.125, 0.875),
+                (0.125, 0.0),
+                (0.0, 0.0),
+            ];
+            let far = through(document, many, 0.0, 0.0, 10.0);
+            let u = through(document, u, 60.0, 0.0, 108.0);
+            if own {
+                vec![
+                    paragraph(style, vec![far], 1),
+                    paragraph(style, vec![u], 40),
+                ]
+            } else {
+                vec![
+                    paragraph(style, vec![far], 1),
+                    paragraph(style, vec![u], 1),
+                    paragraph(style, Vec::new(), 40),
+                ]
+            }
+        });
+        let (laid, _) = lay(&document);
+        let in_opening: Vec<(f64, f64)> = laid.pages[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyphs(run) => Some((run.origin.x.0, run.origin.y.0)),
+                _ => None,
+            })
+            .filter(|&(x, y)| x > 90.0 && x < 175.0 && y < 128.0)
             .collect();
-        let u = vec![
-            (0.0, 0.0),
-            (0.0, 1.0),
-            (1.0, 1.0),
-            (1.0, 0.0),
-            (0.875, 0.0),
-            (0.875, 0.875),
-            (0.125, 0.875),
-            (0.125, 0.0),
-            (0.0, 0.0),
-        ];
-        let far = through(document, many, 0.0, 150.0, 10.0);
-        let u = through(document, u, 60.0, 0.0, 108.0);
-        vec![
-            paragraph(style, vec![far], 1),
-            paragraph(style, vec![u], 1),
-            paragraph(style, Vec::new(), 40),
-        ]
-    });
-    let (laid, _) = lay(&document);
-    let in_opening: Vec<(f64, f64)> = laid.pages[0]
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            DisplayItem::Glyphs(run) => Some((run.origin.x.0, run.origin.y.0)),
-            _ => None,
-        })
-        .filter(|&(x, y)| x > 90.0 && x < 175.0 && y < 128.0)
-        .collect();
-    assert!(
-        in_opening.is_empty(),
-        "text in the U's opening at {in_opening:?}"
-    );
+        assert!(
+            in_opening.is_empty(),
+            "own {own}: text in the U's opening at {in_opening:?}"
+        );
+    }
 }

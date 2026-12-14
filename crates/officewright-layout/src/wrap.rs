@@ -116,7 +116,7 @@ pub(crate) const MAX_EXCLUSIONS: usize = 32;
 /// band down the page from the top of its frame less its effects and its distance above to
 /// the bottom of its frame, its effects and its distance below, and across it the frame with
 /// its effects and its distances at the left and right. Its sides never cross: `top` is at
-/// most `bottom`, and `left` at most `right` (`Exclusion::of`).
+/// most `bottom`, and `left` at most `right` (`Exclusion::within`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Exclusion {
     pub(crate) top: f64,
@@ -427,7 +427,7 @@ pub(crate) fn outline(object: &AnchoredObject, (x, y): (f64, f64)) -> Option<Out
 }
 
 /// From `start` to `end`, down or across the page; where `end` is before `start`, an empty
-/// band at `middle` (see `Exclusion::of`).
+/// band at `middle` (see `Exclusion::within`).
 fn band(start: f64, end: f64, middle: f64) -> (f64, f64) {
     if start <= end {
         (start, end)
@@ -730,6 +730,28 @@ mod tests {
             "{:?}",
             lines.first()
         );
+    }
+
+    #[test]
+    fn an_outline_is_worked_out_once_for_a_line_however_many_parts_it_has() {
+        // From the re-check of #678: 10 frames 2 pt wide, 40 pt apart, cut each line into
+        // 11 parts of 38 pt, and a comb of 1023 points wrapped through spans them all.
+        // Worked out for each part, the comb's outline took 11 times as long; it is worked
+        // out once for each line. 2000 lines.
+        let mut objects: Vec<Exclusion> = (1..=10)
+            .map(|n| {
+                let at = 40.0 * f64::from(n);
+                square(WrapSide::BothSides, (at, at + 2.0), (0.0, 600.0))
+            })
+            .collect();
+        objects.push(comb_at(1023, 0.0, 480.0));
+        let started = std::time::Instant::now();
+        for n in 0..2000 {
+            let line = room(&objects, 40.0 + 0.25 * f64::from(n), 0.25, (0.0, 500.0));
+            assert!(line.spans.iter().all(|&(from, to)| to - from >= LEAST_ROOM));
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs_f64() < 5.0, "{elapsed:?}");
     }
 
     #[test]
