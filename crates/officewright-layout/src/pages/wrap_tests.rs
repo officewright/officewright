@@ -987,6 +987,129 @@ fn a_paragraph_whose_object_would_take_its_line_past_the_page_goes_to_a_bare_pag
 }
 
 #[test]
+fn a_line_whose_text_ends_on_the_page_goes_below_the_object_whatever_its_spacing_below() {
+    // From the review of #665: triple spacing, a picture of 260 by 146 pt from the margin,
+    // wrapped top and bottom. The first line's text goes below the picture and ends on the
+    // page, though the room below it in its spacing passes the page's edge: the line goes
+    // below the picture, its baseline at 175, and nothing is said of going over it.
+    let document = document(|style, document| {
+        let wrapping = Wrapping {
+            wrap: Wrap::TopAndBottom,
+            side: WrapSide::BothSides,
+            distances: [0.0; 4],
+        };
+        let object = picture(
+            document,
+            (260.0, 146.0),
+            at(0.0),
+            (VerticalReference::Margin, 0.0),
+            wrapping,
+        );
+        vec![
+            Paragraph::new(style)
+                .with_props(
+                    ParagraphProps::default().with_spacing(
+                        Spacing::default()
+                            .with_line(LineSpacing::Multiple(3.0))
+                            .with_before(Pt(0.0))
+                            .with_after(Pt(0.0)),
+                    ),
+                )
+                .with_inlines([object, words(30, style)])
+                .into(),
+        ]
+    });
+    let (laid, report) = lay(&document);
+    let first = lines(&laid.pages[0]);
+    assert!(
+        first
+            .first()
+            .is_some_and(|&(_, baseline)| (baseline - 175.0).abs() < 0.01),
+        "{first:?}"
+    );
+    let messages = messages(&report);
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.contains("going below it would take the line past the bottom")),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn a_line_whose_text_would_end_just_past_the_page_s_edge_runs_over_the_object() {
+    // A picture of 260 by 165 pt from the margin, wrapped top and bottom: below it, the first
+    // line of exact 20 pt would end at 205, 5 pt past the page's edge at 200. It runs over the
+    // picture instead, on the page.
+    let document = document(|style, document| {
+        let wrapping = Wrapping {
+            wrap: Wrap::TopAndBottom,
+            side: WrapSide::BothSides,
+            distances: [0.0; 4],
+        };
+        let object = picture(
+            document,
+            (260.0, 165.0),
+            at(0.0),
+            (VerticalReference::Margin, 0.0),
+            wrapping,
+        );
+        vec![paragraph(style, vec![object], 20)]
+    });
+    let (laid, report) = lay(&document);
+    let first = lines(&laid.pages[0]);
+    assert_eq!(first.first(), Some(&(20.0, 36.0)), "{first:?}");
+    let messages = messages(&report);
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("going below it would take the line past the bottom")),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn objects_a_page_runs_over_do_not_end_it_before_a_later_object() {
+    // As in `a_line_that_going_below_an_object_would_take_past_the_page_s_edge_runs_over_it`,
+    // with a second picture, 40 by 20 and wrapped square, in the paragraph's third line:
+    // page 1 runs over both and takes every line that fits, eight.
+    let document = document(|style, document| {
+        let tall = Wrapping {
+            wrap: Wrap::TopAndBottom,
+            side: WrapSide::BothSides,
+            distances: [0.0; 4],
+        };
+        let object = picture(
+            document,
+            (100.0, 300.0),
+            at(0.0),
+            from_paragraph(10.0),
+            tall,
+        );
+        let small = picture(
+            document,
+            (40.0, 20.0),
+            at(200.0),
+            from_paragraph(60.0),
+            Wrapping::square([0.0; 4]),
+        );
+        vec![
+            Paragraph::new(style)
+                .with_props(exact())
+                .with_inlines([object, words(20, style), small, words(100, style)])
+                .into(),
+        ]
+    });
+    let (laid, _) = lay(&document);
+    let first = lines(&laid.pages[0]);
+    assert_eq!(first.len(), 8, "{first:?}");
+    assert!(
+        first.iter().all(|&(_, baseline)| baseline <= 200.0),
+        "{first:?}"
+    );
+}
+
+#[test]
 fn a_line_taller_than_the_page_without_an_object_is_reported_as_taller_than_the_body() {
     // A line of exact 300 pt on a page 200 pt high, with no object to go around: it is
     // taller than the body, and nothing is said of an object.
