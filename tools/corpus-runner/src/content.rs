@@ -57,8 +57,8 @@ pub const KINDS: [(&str, &[&str]); 21] = [
     ),
     ("vertical alignment", &["whatever its vertical alignment"]),
     // Text wrapping the layout does not lay out: around the floating objects of headers,
-    // footers, notes, table cells and text boxes, tight or through, and around a floating
-    // object the translation leaves out. An entry may say instead that the object is not
+    // footers, notes, table cells and text boxes, tight or through without a wrapping
+    // polygon, and around a floating object the translation leaves out. An entry may say instead that the object is not
     // drawn at all.
     (
         "text wrapping",
@@ -406,14 +406,22 @@ enum Open {
         turned: bool,
         /// Its `id` and `o:spid`, which a box that is in no chain names as its next.
         names: [Option<String>; 2],
-        /// Whether the body's text wraps around it square or top and bottom, which the
-        /// layout lays out where it draws the shape.
+        /// Whether the body's text wraps around it square or top and bottom, or tight or
+        /// through around the polygon of its `wrapcoords`, which the layout lays out where
+        /// it draws the shape.
         wraps: bool,
+        /// Whether it has a wrapping polygon (`wrapcoords`).
+        polygon: bool,
     },
     /// A floating DrawingML object: whether the body's text wraps around it square or top
-    /// and bottom, which the layout lays out where it draws the object, and whether it does:
-    /// a picture or a text box.
-    Anchor { wraps: bool, drawn: bool },
+    /// and bottom, or tight or through around its `wp:wrapPolygon`, which the layout lays
+    /// out where it draws the object, and whether it does: a picture or a text box; and
+    /// whether it wraps tight or through with no polygon read yet.
+    Anchor {
+        wraps: bool,
+        drawn: bool,
+        outline: bool,
+    },
     /// An embedded object: whether it shows a VML preview picture or a drawing.
     Object { preview: bool, drawing: bool },
     /// The paragraphs of a text box.
@@ -746,15 +754,33 @@ fn start(
     } else if in_any(&name, &names.wp) {
         match local {
             "wrapSquare" | "wrapTight" | "wrapThrough" | "wrapTopAndBottom" => {
-                let laid_out = wrap_laid_out && matches!(local, "wrapSquare" | "wrapTopAndBottom");
+                // Tight or through, the layout lays the wrapping out around the polygon that
+                // follows (`wrapPolygon`); without one, the anchor's end finds it.
+                let around_outline = matches!(local, "wrapTight" | "wrapThrough");
+                let laid_out = wrap_laid_out
+                    && (around_outline || matches!(local, "wrapSquare" | "wrapTopAndBottom"));
                 match open
                     .iter_mut()
                     .rev()
                     .find(|e| matches!(e, Open::Anchor { .. }))
                 {
+                    Some(Open::Anchor { outline, .. }) if laid_out && around_outline => {
+                        *outline = true;
+                    }
                     Some(Open::Anchor { wraps, .. }) if laid_out => *wraps = true,
                     _ => {
                         found.insert("text wrapping");
+                    }
+                }
+            }
+            "wrapPolygon" => {
+                if let Some(Open::Anchor { wraps, outline, .. }) = open
+                    .iter_mut()
+                    .rev()
+                    .find(|e| matches!(e, Open::Anchor { .. }))
+                {
+                    if *outline {
+                        (*wraps, *outline) = (true, false);
                     }
                 }
             }
@@ -765,6 +791,7 @@ fn start(
                 return Step::Open(Open::Anchor {
                     wraps: false,
                     drawn: false,
+                    outline: false,
                 });
             }
             _ => {}
@@ -772,13 +799,18 @@ fn start(
     } else if name.is(names.w10, "wrap") {
         let kind = tag.attribute(None, "type");
         if matches!(kind, Some("square" | "tight" | "through" | "topAndBottom")) {
-            let laid_out = wrap_laid_out && matches!(kind, Some("square" | "topAndBottom"));
+            let around_outline = matches!(kind, Some("tight" | "through"));
+            let laid_out = wrap_laid_out;
             match open
                 .iter_mut()
                 .rev()
                 .find(|e| matches!(e, Open::Vml { .. }))
             {
-                Some(Open::Vml { wraps, .. }) if laid_out => *wraps = true,
+                Some(Open::Vml { wraps, polygon, .. })
+                    if laid_out && (*polygon || !around_outline) =>
+                {
+                    *wraps = true;
+                }
                 _ => {
                     found.insert("text wrapping");
                 }
@@ -806,6 +838,7 @@ fn start(
                     tag.attribute(Some(names.o), "spid").map(str::to_owned),
                 ],
                 wraps: false,
+                polygon: tag.attribute(None, "wrapcoords").is_some(),
             });
         } else if local == "textbox" {
             let style = tag.attribute(None, "style").unwrap_or_default();
@@ -886,7 +919,9 @@ fn end(element: Open, found: &mut BTreeSet<&'static str>) {
         Open::Anchor {
             wraps: true,
             drawn: false,
-        } => {
+            ..
+        }
+        | Open::Anchor { outline: true, .. } => {
             found.insert("text wrapping");
         }
         Open::Object { preview, drawing } => {
@@ -1242,6 +1277,11 @@ mod tests {
             anchored_text_box("<wp:wrapSquare/>"),
             pict(r#"<v:rect><v:textbox/><w10:wrap type="square"/></v:rect>"#),
             pict(r#"<v:shape><v:imagedata r:id="rId2"/><w10:wrap type="topAndBottom"/></v:shape>"#),
+            // Tight or through, around a wrapping polygon.
+            anchored(r#"<wp:wrapTight wrapText="bothSides"><wp:wrapPolygon edited="0"><wp:start x="0" y="0"/><wp:lineTo x="0" y="21600"/><wp:lineTo x="21600" y="0"/><wp:lineTo x="0" y="0"/></wp:wrapPolygon></wp:wrapTight>"#),
+            anchored(r#"<wp:wrapThrough wrapText="bothSides"><wp:wrapPolygon/></wp:wrapThrough>"#),
+            pict(r#"<v:shape wrapcoords="0 0 0 21600 21600 0 0 0"><v:imagedata r:id="rId2"/><w10:wrap type="tight"/></v:shape>"#),
+            pict(r#"<v:rect wrapcoords="0 0 0 21600 21600 0 0 0"><v:textbox/><w10:wrap type="through"/></v:rect>"#),
             shape(TEXT),
             shape(&format!(r#"<wps:bodyPr vert="horz"/><wps:spPr><a:xfrm rot="0"/></wps:spPr>{TEXT}"#)),
             pict(r#"<v:rect style="rotation:0"><v:textbox style="layout-flow:horizontal"/></v:rect>"#),
