@@ -581,6 +581,20 @@ impl ListLayer {
     }
 }
 
+/// Line spacing as Word reads it: `w:line` with its sign, as [MS-DOC]'s LSPD keeps it.
+/// A negative value is a height of its size, exactly that for `auto` and `atLeast` and at
+/// least that for `exact`; Word saves the last two so, with the rules swapped
+/// (`word-rules/E-value-line-negative.docx`, #693).
+fn as_word_reads(line: LineSpacing) -> LineSpacing {
+    match line {
+        // A multiple counts 240 twips, 12 pt, to a line.
+        LineSpacing::Multiple(factor) if factor < 0.0 => LineSpacing::Exact(Pt(-factor * 12.0)),
+        LineSpacing::Exact(height) if height.0 < 0.0 => LineSpacing::AtLeast(Pt(-height.0)),
+        LineSpacing::AtLeast(height) if height.0 < 0.0 => LineSpacing::Exact(Pt(-height.0)),
+        line => line,
+    }
+}
+
 /// The indentation one level gives.
 #[derive(Clone, Copy, Debug, Default)]
 struct Indentation {
@@ -774,7 +788,10 @@ impl ParagraphLevel {
             after_spacing_lines: units(self.after_lines),
             before_auto_spacing: self.before_auto.unwrap_or(false),
             after_auto_spacing: self.after_auto.unwrap_or(false),
-            line_spacing: self.line.unwrap_or(LineSpacing::Multiple(1.0)),
+            line_spacing: self
+                .line
+                .map(as_word_reads)
+                .unwrap_or(LineSpacing::Multiple(1.0)),
             flags,
             borders: ParagraphBorders {
                 top,

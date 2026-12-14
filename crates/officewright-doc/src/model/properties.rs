@@ -983,8 +983,9 @@ impl TabStop {
 #[non_exhaustive]
 ///
 /// The value is kept as written, sign included: `w:line` may be negative by the schema,
-/// and some documents have it so (LibreOffice's `tdf125469_singleSpacing.docx`). What
-/// Word makes of a negative value is to be measured.
+/// and some documents have it so (LibreOffice's `tdf125469_singleSpacing.docx`). The
+/// spacing in effect ([`ParagraphFormat::line_spacing`](crate::ParagraphFormat::line_spacing))
+/// reads a negative value as Word does.
 pub enum LineSpacing {
     /// A multiple of the line height the fonts ask for: 1.0 is single.
     Multiple(f64),
