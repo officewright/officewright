@@ -1793,7 +1793,7 @@ enum Part<'d> {
         /// Its top border where it starts its box, its bottom border or the border between
         /// it and the next paragraph of its box, and the space above it through which its
         /// side borders reach where the paragraph above shares its box (#597).
-        borders: (Option<Border>, Option<Border>, f64),
+        borders: Box<(Option<Border>, Option<Border>, f64)>,
     },
     /// A nested table: what each of its bands draws, and the line below each, which
     /// closes it where a page ends under it; with whether it has a `PAGE` field.
@@ -2021,16 +2021,17 @@ impl<'d> Stacked<'d> {
                     paragraph,
                     layout,
                     location,
-                    borders: (top_border, bottom_border, joined),
+                    borders,
                     ..
                 }) => {
+                    let (top_border, bottom_border, joined) = **borders;
                     let lines = first.index..last.index + 1;
                     // The borders of the lines this piece of the row holds: the top border
                     // with its first line, the bottom one with its last.
                     let top_border = top_border.filter(|_| first.index == 0);
                     let bottom_border =
                         bottom_border.filter(|_| last.index + 1 >= layout.lines.len());
-                    let joined = if first.index == 0 { *joined } else { 0.0 };
+                    let joined = if first.index == 0 { joined } else { 0.0 };
                     let origin = Point {
                         x: Pt(0.0),
                         y: Pt(first.top - start),
@@ -2203,7 +2204,7 @@ fn stack<'d>(
                     layout,
                     location: location.clone(),
                     page_field: has_page_field(blocks.get(index..=index).unwrap_or(&[])),
-                    borders: (top_border, bottom_border, joined),
+                    borders: Box::new((top_border, bottom_border, joined)),
                 });
                 above = Some(paragraph);
             }
