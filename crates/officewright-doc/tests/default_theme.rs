@@ -21,8 +21,10 @@ fn a_document_without_a_theme_takes_the_script_fonts_of_words_default_theme() {
     ] {
         assert_eq!(collection.scripts().len(), 47);
         for (script, typeface) in collection.scripts() {
-            // A language of that script, by its script subtag.
-            let document = without_theme(&format!("und-{script}"), theme_font).unwrap();
+            // A language of that script, by its script subtag on a language Word reads
+            // (#358: Word drops a theme font language [MS-LCID] does not list, such as
+            // `und`).
+            let document = without_theme(&format!("en-{script}"), theme_font).unwrap();
             let run = document
                 .sections()
                 .next()

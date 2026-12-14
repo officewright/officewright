@@ -757,6 +757,67 @@ fn takes_the_latin_theme_font_for_the_script_of_the_theme_font_language() {
 }
 
 #[test]
+fn takes_the_theme_fonts_word_takes_for_the_languages_it_reads() {
+    // Issue #358, from Word's references of word-rules/E-theme-font-lang-*: Burmese takes
+    // the theme's Mymr font for Latin, East Asian and complex script text; a language
+    // [MS-LCID] does not list takes no script, whatever its subtags; and a complex script
+    // theme font with no bidi language Word reads gives Word's default, Times New Roman.
+    let styles = defaults(
+        r#"<w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi" w:eastAsiaTheme="minorEastAsia" w:cstheme="minorBidi"/>"#,
+    );
+    let theme = theme().replace(
+        r#"<a:minorFont><a:latin typeface="Minor Latin"/><a:ea typeface="Minor EA"/><a:cs typeface=""/>"#,
+        r#"<a:minorFont><a:latin typeface="Minor Latin"/><a:ea typeface="Minor EA"/><a:cs typeface="Minor CS"/><a:font script="Mymr" typeface="Minor Mymr"/><a:font script="Tfng" typeface="Minor Tfng"/>"#,
+    );
+    let fonts = |languages: Option<&str>| {
+        let document = build(&paragraph("", &[""]), &styles, languages, Some(&theme));
+        let fonts = first_run(&document).format().fonts().clone();
+        [
+            fonts.ascii().to_owned(),
+            fonts.east_asia().to_owned(),
+            fonts.complex_script().to_owned(),
+        ]
+    };
+    assert_eq!(
+        fonts(Some(
+            r#"<w:themeFontLang w:val="my-MM" w:eastAsia="my-MM" w:bidi="my-MM"/>"#
+        )),
+        ["Minor Mymr", "Minor Mymr", "Minor Mymr"]
+    );
+    for unread in ["jv-ID", "nqo", "sat", "zgh-Tfng"] {
+        let languages = format!(
+            r#"<w:themeFontLang w:val="{unread}" w:eastAsia="{unread}" w:bidi="{unread}"/>"#
+        );
+        assert_eq!(
+            fonts(Some(&languages)),
+            ["Minor Latin", "Minor EA", "Times New Roman"],
+            "{unread}"
+        );
+    }
+    // No bidi language at all, as Word writes the element once it drops them.
+    assert_eq!(
+        fonts(Some("<w:themeFontLang/>")),
+        ["Minor Latin", "Minor EA", "Times New Roman"]
+    );
+    assert_eq!(
+        fonts(Some(r#"<w:themeFontLang w:val="en-US"/>"#))[2],
+        "Times New Roman"
+    );
+    // A bidi language Word reads without a script of its own takes the theme's cs font,
+    // and one of a script the theme names takes that script's; without w:themeFontLang,
+    // the theme's cs font too.
+    assert_eq!(
+        fonts(Some(r#"<w:themeFontLang w:bidi="en-US"/>"#))[2],
+        "Minor CS"
+    );
+    assert_eq!(
+        fonts(Some(r#"<w:themeFontLang w:bidi="tzm-Tfng-MA"/>"#))[2],
+        "Minor Tfng"
+    );
+    assert_eq!(fonts(None)[2], "Minor CS");
+}
+
+#[test]
 fn resolves_theme_colours_with_tints_and_shades() {
     let colors = [
         r#"<w:color w:val="123456"/>"#,
