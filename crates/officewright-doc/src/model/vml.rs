@@ -14,6 +14,7 @@ use super::drawing::{
     MAX_WRAP_POINTS, Offsets, VerticalReference, WrapKind, WrapPolygon, WrapSide,
 };
 use super::drawing::{attribute, value, wrap_coordinate};
+use super::shape::{HorizontalRule, LineShape};
 use super::text_box::TextBox;
 use super::xml::{Element, Span};
 use super::{Document, Names};
@@ -117,6 +118,17 @@ impl<'a> VmlDrawing<'a> {
             shape,
             image: self.image,
         })
+    }
+
+    /// The straight line it shows: its first own `v:line`, not one of a group's, if it has
+    /// one.
+    pub fn line(self) -> Option<LineShape<'a>> {
+        LineShape::in_vml(self.document, self.document.element(self.element))
+    }
+
+    /// The horizontal rule it shows: its first own `v:rect` with `o:hr` on, if it has one.
+    pub fn horizontal_rule(self) -> Option<HorizontalRule<'a>> {
+        HorizontalRule::in_vml(self.document, self.document.element(self.element))
     }
 
     /// Whether it has more than one VML shape: besides the picture or the text box the
@@ -774,7 +786,7 @@ const BEHIND_TEXT_Z_SHIFT: i64 = 503_316_480;
 /// corpus, 15 in front and 18 behind, and all but 3 of the 483 pairs of corpus-ext, which
 /// LibreOffice wrote). So the order is taken back the same way, and VML pictures and
 /// DrawingML objects stack together; an index below that shift is at the back.
-fn z_order(z_index: i32) -> u32 {
+pub(super) fn z_order(z_index: i32) -> u32 {
     let height = if z_index >= 0 {
         i64::from(z_index)
     } else {

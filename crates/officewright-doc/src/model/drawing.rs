@@ -6,6 +6,7 @@ use std::sync::Arc;
 use officewright_core::Pt;
 
 use super::properties::xml_enum;
+use super::shape::LineShape;
 use super::text_box::TextBox;
 use super::xml::{Element, Span};
 use super::{Document, ImageData, Names};
@@ -154,6 +155,12 @@ impl<'a> Drawing<'a> {
             return None;
         }
         TextBox::in_drawing(self.document, self.document.element(self.element))
+    }
+
+    /// The straight line it shows (`wps:wsp` whose `a:prstGeom` is `line` or
+    /// `straightConnector1`, and which holds no text), if it shows one.
+    pub fn line(self) -> Option<LineShape<'a>> {
+        LineShape::in_drawing(self.document, self.document.element(self.element))
     }
 }
 
@@ -798,7 +805,7 @@ pub(super) fn extent(
 
 /// How far effects reach beyond a frame on each side (`wp:effectExtent`); 0 on each side
 /// not written.
-fn effect_extent(frame: Element<'_>, names: &Names, report: Report<'_>) -> Offsets {
+pub(super) fn effect_extent(frame: Element<'_>, names: &Names, report: Report<'_>) -> Offsets {
     let Some(element) = child(frame, names, &names.wp, "effectExtent") else {
         return Offsets::default();
     };

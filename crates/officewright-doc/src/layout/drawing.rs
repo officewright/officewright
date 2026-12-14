@@ -1,7 +1,8 @@
 //! Drawings, DrawingML (`w:drawing`) and VML (`w:pict`), and the previews of embedded
 //! objects (`w:object`) as IR objects: a picture or a text box in the line or floating,
-//! with a picture's image added to the IR once however many pictures show it. Drawings
-//! that show neither (shapes, charts, groups) and objects without a preview are listed.
+//! with a picture's image added to the IR once however many pictures show it, or a line or
+//! horizontal rule (`shape`). Drawings that show none of these (other shapes, charts,
+//! groups) and objects without a preview are listed.
 
 use officewright_core::{Color, Pt};
 use officewright_layout::ReportKind;
@@ -22,7 +23,7 @@ type Feature<'a> = (Once, fn(TextBox<'a>) -> bool, &'static str);
 
 /// The entry for floating drawings left out that Word moves the text around: the layout
 /// writes the same words for those it draws, which the text does not move around either.
-const WRAP_LEFT_OUT: &str = "text does not wrap around floating objects yet: where a shape or drawing that is left out floats with text wrapping around it, the text stands as if it were not there, here and wherever else the document has one";
+pub(super) const WRAP_LEFT_OUT: &str = "text does not wrap around floating objects yet: where a shape or drawing that is left out floats with text wrapping around it, the text stands as if it were not there, here and wherever else the document has one";
 
 /// Whether a drawing anchored as `anchor` floats with text wrapping around it.
 fn wraps(anchor: Option<Anchor>) -> bool {
@@ -56,6 +57,9 @@ impl<'a> Translator<'a> {
         let Some(picture) = drawing.picture() else {
             if let Some(text_box) = drawing.text_box() {
                 return self.text_box_object(text_box, drawing.effect_extent(), place);
+            }
+            if let Some(line) = drawing.line() {
+                return self.line(line);
             }
             self.leave_out(ReportKind::FeatureUnsupported, || {
                 "a drawing that shows no picture (a shape, chart or group) is left out".into()
@@ -159,6 +163,9 @@ impl<'a> Translator<'a> {
             .text_boxes()
             .find(|text_box| !text_box.is_in_group())
         else {
+            if let Some(shown) = self.vml_line_or_rule(drawing) {
+                return shown;
+            }
             if drawing.text_boxes().next().is_some() {
                 self.leave_out(ReportKind::FeatureUnsupported, || {
                     "a group of VML shapes is left out, with the text boxes in it (w:pict)".into()
@@ -293,7 +300,10 @@ impl<'a> Translator<'a> {
             TextBoxAnchor::Bottom => ir::TextBoxAnchor::Bottom,
         };
         let in_text_box = std::mem::replace(&mut self.in_text_box, true);
+        let inside = text_box.width().unwrap_or_default().0 - insets.left().0 - insets.right().0;
+        let outer = std::mem::replace(&mut self.text_width, Pt(inside.max(0.0)));
         let blocks = self.blocks(text_box.blocks());
+        self.text_width = outer;
         self.in_text_box = in_text_box;
         self.path.truncate(depth);
         ir::ObjectContent::text_box(
@@ -643,7 +653,7 @@ fn crop(crop: Crop) -> ir::Crop {
 
 /// A floating object placed by its anchor, with the polygon text wrapped tight or through
 /// goes around, if it has one.
-fn anchored(
+pub(super) fn anchored(
     content: ir::ObjectContent,
     size: ir::Size,
     anchor: &Anchor,
@@ -669,7 +679,7 @@ fn anchored(
         .with_distances(insets(anchor.distances()))
 }
 
-fn insets(offsets: Offsets) -> ir::Insets {
+pub(super) fn insets(offsets: Offsets) -> ir::Insets {
     ir::Insets::default()
         .with_left(offsets.left())
         .with_top(offsets.top())

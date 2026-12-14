@@ -1,0 +1,685 @@
+{
+"format": 1,
+"document": "word-rules/E-style-id-case.docx",
+"pdf_sha256": "46b61c46e75e3aff7c3f0c4c00719c47fe656d7e9f0750d2f487659b9b2a36d9",
+"made_with": "pdftotext 26.11.0 -bbox-layout",
+"units": "points, origin at the top left of the page, y downwards",
+"page_count": 1,
+"fonts_not_embedded": [],
+"fonts_rasterized_with": [],
+"compat_flags_dropped": [],
+"compat_flags_added": [
+"useWord2013TrackBottomHyphenation=1"
+],
+"styles_changed": [
+"- BasedOnLower: basedOn val=mixedcase",
+"- BasedOnLower: rPr/i",
+"- BasedOnLower: rPr/iCs",
+"- LinkedChar: link val=linkedpara",
+"- LinkedChar: rPr/u val=single",
+"- LinkedPara: basedOn val=Normal",
+"- LinkedPara: link val=linkedchar",
+"- LinkedPara: pPr/jc val=right",
+"- MixedCase: basedOn val=Normal",
+"- MixedCase: pPr/jc val=center",
+"- MixedCase: rPr/b",
+"- MixedCase: rPr/bCs",
+"- docDefaults: pPrDefault/pPr/spacing after=0",
+"- docDefaults: pPrDefault/pPr/spacing line=240",
+"- docDefaults: pPrDefault/pPr/spacing lineRule=auto",
+"- docDefaults: pPrDefault/pPr/widowControl"
+],
+"numbering_changed": [],
+"paragraph_styles_changed": [
+"paragraph 1: mixedcase -> none",
+"paragraph 2: MIXEDCASE -> none",
+"paragraph 3: MixedCase -> CaseTestStyle",
+"paragraph 4: BasedOnLower -> ItalicBasedStyle",
+"paragraph 6: LinkedPara -> RightLinkedStyle"
+],
+"page_breaks": [],
+"links": [],
+"destinations": [],
+"pages": [
+{
+"number": 1,
+"width": 595.32,
+"height": 841.92,
+"lines": [
+{
+"text": "Case 01: w:pStyle \"mixedcase\", the id MixedCase (centred, bold) in lower case",
+"box": [
+72.024,
+74.16,
+420.789,
+85.2
+],
+"words": [
+{
+"text": "Case",
+"box": [
+72.024,
+74.16,
+93.011,
+85.2
+]
+},
+{
+"text": "01:",
+"box": [
+95.429,
+74.16,
+109.538,
+85.2
+]
+},
+{
+"text": "w:pStyle",
+"box": [
+112.066,
+74.16,
+150.331,
+85.2
+]
+},
+{
+"text": "\"mixedcase\",",
+"box": [
+152.859,
+74.16,
+211.382,
+85.2
+]
+},
+{
+"text": "the",
+"box": [
+213.877,
+74.16,
+228.748,
+85.2
+]
+},
+{
+"text": "id",
+"box": [
+231.276,
+74.16,
+239.611,
+85.2
+]
+},
+{
+"text": "MixedCase",
+"box": [
+241.952,
+74.16,
+290.881,
+85.2
+]
+},
+{
+"text": "(centred,",
+"box": [
+293.409,
+74.16,
+334.114,
+85.2
+]
+},
+{
+"text": "bold)",
+"box": [
+336.609,
+74.16,
+359.87,
+85.2
+]
+},
+{
+"text": "in",
+"box": [
+362.398,
+74.16,
+370.733,
+85.2
+]
+},
+{
+"text": "lower",
+"box": [
+373.052,
+74.16,
+398.631,
+85.2
+]
+},
+{
+"text": "case",
+"box": [
+401.016,
+74.16,
+420.789,
+85.2
+]
+}
+]
+},
+{
+"text": "Case 02: w:pStyle \"MIXEDCASE\", the id MixedCase in capitals",
+"box": [
+72.024,
+87.62,
+343.895,
+98.66
+],
+"words": [
+{
+"text": "Case",
+"box": [
+72.024,
+87.62,
+93.011,
+98.66
+]
+},
+{
+"text": "02:",
+"box": [
+95.429,
+87.62,
+109.538,
+98.66
+]
+},
+{
+"text": "w:pStyle",
+"box": [
+112.066,
+87.62,
+150.331,
+98.66
+]
+},
+{
+"text": "\"MIXEDCASE\",",
+"box": [
+152.859,
+87.62,
+217.023,
+98.66
+]
+},
+{
+"text": "the",
+"box": [
+219.563,
+87.62,
+234.555,
+98.66
+]
+},
+{
+"text": "id",
+"box": [
+236.94,
+87.62,
+245.275,
+98.66
+]
+},
+{
+"text": "MixedCase",
+"box": [
+247.77,
+87.62,
+296.71,
+98.66
+]
+},
+{
+"text": "in",
+"box": [
+299.084,
+87.62,
+307.419,
+98.66
+]
+},
+{
+"text": "capitals",
+"box": [
+309.914,
+87.62,
+343.895,
+98.66
+]
+}
+]
+},
+{
+"text": "Case 03: w:pStyle \"MixedCase\", the id as written (to compare)",
+"box": [
+155.54,
+101.06,
+439.732,
+112.1
+],
+"words": [
+{
+"text": "Case",
+"box": [
+155.54,
+101.06,
+176.792,
+112.1
+]
+},
+{
+"text": "03:",
+"box": [
+179.254,
+101.06,
+193.473,
+112.1
+]
+},
+{
+"text": "w:pStyle",
+"box": [
+195.825,
+101.06,
+235.536,
+112.1
+]
+},
+{
+"text": "\"MixedCase\",",
+"box": [
+237.998,
+101.06,
+300.385,
+112.1
+]
+},
+{
+"text": "the",
+"box": [
+302.924,
+101.06,
+318.192,
+112.1
+]
+},
+{
+"text": "id",
+"box": [
+320.654,
+101.06,
+329.354,
+112.1
+]
+},
+{
+"text": "as",
+"box": [
+331.805,
+101.06,
+341.663,
+112.1
+]
+},
+{
+"text": "written",
+"box": [
+344.048,
+101.06,
+377.963,
+112.1
+]
+},
+{
+"text": "(to",
+"box": [
+380.381,
+101.06,
+393.64,
+112.1
+]
+},
+{
+"text": "compare)",
+"box": [
+395.98,
+101.06,
+439.732,
+112.1
+]
+}
+]
+},
+{
+"text": "Case 04: w:pStyle \"BasedOnLower\" (italic), whose w:basedOn is \"mixedcase\"",
+"box": [
+72.024,
+114.5,
+412.583,
+125.54
+],
+"words": [
+{
+"text": "Case",
+"box": [
+72.024,
+114.5,
+93.0,
+125.54
+]
+},
+{
+"text": "04:",
+"box": [
+95.539,
+114.5,
+109.648,
+125.54
+]
+},
+{
+"text": "w:pStyle",
+"box": [
+112.066,
+114.5,
+150.011,
+125.54
+]
+},
+{
+"text": "\"BasedOnLower\"",
+"box": [
+152.373,
+114.5,
+228.063,
+125.54
+]
+},
+{
+"text": "(italic),",
+"box": [
+230.58,
+114.5,
+261.437,
+125.54
+]
+},
+{
+"text": "whose",
+"box": [
+263.932,
+114.5,
+292.603,
+125.54
+]
+},
+{
+"text": "w:basedOn",
+"box": [
+295.25,
+114.5,
+345.35,
+125.54
+]
+},
+{
+"text": "is",
+"box": [
+347.778,
+114.5,
+354.612,
+125.54
+]
+},
+{
+"text": "\"mixedcase\"",
+"box": [
+357.151,
+114.5,
+412.583,
+125.54
+]
+}
+]
+},
+{
+"text": "Case 05: a run of w:rStyle \"linkedchar\", the id LinkedChar (underlined) in lower case",
+"box": [
+72.024,
+127.82,
+445.706,
+138.86
+],
+"words": [
+{
+"text": "Case",
+"box": [
+72.024,
+127.82,
+93.011,
+138.86
+]
+},
+{
+"text": "05:",
+"box": [
+95.429,
+127.82,
+109.538,
+138.86
+]
+},
+{
+"text": "a",
+"box": [
+112.066,
+127.82,
+117.354,
+138.86
+]
+},
+{
+"text": "run",
+"box": [
+119.882,
+127.82,
+135.283,
+138.86
+]
+},
+{
+"text": "of",
+"box": [
+137.646,
+127.82,
+146.886,
+138.86
+]
+},
+{
+"text": "w:rStyle",
+"box": [
+149.282,
+127.82,
+185.736,
+138.86
+]
+},
+{
+"text": "\"linkedchar\",",
+"box": [
+188.143,
+127.82,
+246.346,
+138.86
+]
+},
+{
+"text": "the",
+"box": [
+248.841,
+127.82,
+263.712,
+138.86
+]
+},
+{
+"text": "id",
+"box": [
+266.24,
+127.82,
+274.575,
+138.86
+]
+},
+{
+"text": "LinkedChar",
+"box": [
+277.015,
+127.82,
+326.849,
+138.86
+]
+},
+{
+"text": "(underlined)",
+"box": [
+329.344,
+127.82,
+384.787,
+138.86
+]
+},
+{
+"text": "in",
+"box": [
+387.282,
+127.82,
+395.617,
+138.86
+]
+},
+{
+"text": "lower",
+"box": [
+398.112,
+127.82,
+423.659,
+138.86
+]
+},
+{
+"text": "case",
+"box": [
+426.022,
+127.82,
+445.706,
+138.86
+]
+}
+]
+},
+{
+"text": "Case 06: w:pStyle \"LinkedPara\" (right-aligned), whose w:link is \"linkedchar\"",
+"box": [
+187.73,
+141.26,
+523.457,
+152.3
+],
+"words": [
+{
+"text": "Case",
+"box": [
+187.73,
+141.26,
+208.717,
+152.3
+]
+},
+{
+"text": "06:",
+"box": [
+211.135,
+141.26,
+225.244,
+152.3
+]
+},
+{
+"text": "w:pStyle",
+"box": [
+227.772,
+141.26,
+266.037,
+152.3
+]
+},
+{
+"text": "\"LinkedPara\"",
+"box": [
+268.565,
+141.26,
+326.525,
+152.3
+]
+},
+{
+"text": "(right-aligned),",
+"box": [
+329.02,
+141.26,
+395.47,
+152.3
+]
+},
+{
+"text": "whose",
+"box": [
+397.866,
+141.26,
+427.111,
+152.3
+]
+},
+{
+"text": "w:link",
+"box": [
+429.528,
+141.26,
+456.267,
+152.3
+]
+},
+{
+"text": "is",
+"box": [
+458.795,
+141.26,
+465.651,
+152.3
+]
+},
+{
+"text": "\"linkedchar\"",
+"box": [
+468.014,
+141.26,
+523.457,
+152.3
+]
+}
+]
+}
+]
+}
+]
+}

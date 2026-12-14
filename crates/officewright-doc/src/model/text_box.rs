@@ -1253,7 +1253,7 @@ fn drawing_fill(
     }
 }
 
-fn drawing_outline(
+pub(super) fn drawing_outline(
     shape: Element<'_>,
     names: &Names,
     document: Option<&Document>,
@@ -1421,7 +1421,7 @@ fn vml_value<T>(
     from_part.or(from_shape).or(inherited)
 }
 
-fn vml_fill(
+pub(super) fn vml_fill(
     shape: Element<'_>,
     shape_type: Option<ShapeTypeValues>,
     names: &Names,
@@ -1482,7 +1482,7 @@ fn vml_fill(
     })
 }
 
-fn vml_outline(
+pub(super) fn vml_outline(
     shape: Element<'_>,
     shape_type: Option<ShapeTypeValues>,
     names: &Names,

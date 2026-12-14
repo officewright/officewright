@@ -6,7 +6,7 @@ use officewright_core::Pt;
 use officewright_font::{FontBook, FontFace};
 
 use crate::fonts::Fonts;
-use crate::ir::{Document, Inline, Ligatures, RunStyle};
+use crate::ir::{Document, Inline, Ligatures, LineDash, RunStyle};
 use crate::itemize::{Item, TextRun, itemize, shape_runs};
 use crate::metrics::{self, TypoRule};
 use crate::report::{LayoutReport, Location};
@@ -1132,6 +1132,19 @@ fn display_text(items: &[crate::display::DisplayItem], fonts: &mut Fonts<'_>) ->
                     LineStyle::DotDash => "dot-dash",
                     LineStyle::DotDotDash => "dot-dot-dash",
                     LineStyle::Wave => "wave",
+                    LineStyle::Shape(dash) => match dash {
+                        LineDash::Dot => "shape-dot",
+                        LineDash::Dash => "shape-dash",
+                        LineDash::LongDash => "shape-long-dash",
+                        LineDash::DashDot => "shape-dash-dot",
+                        LineDash::LongDashDot => "shape-long-dash-dot",
+                        LineDash::LongDashDotDot => "shape-long-dash-dot-dot",
+                        LineDash::SystemDash => "shape-system-dash",
+                        LineDash::SystemDot => "shape-system-dot",
+                        LineDash::SystemDashDot => "shape-system-dash-dot",
+                        LineDash::SystemDashDotDot => "shape-system-dash-dot-dot",
+                        _ => "shape-solid",
+                    },
                 };
                 writeln!(
                     text,

@@ -397,8 +397,13 @@ fn attribute<'t>(tag: &'t StartTag, namespaces: &[NsId], local: &str) -> Option<
 
 /// An open element the scan keeps: what the kinds that depend on its content need.
 enum Open {
-    /// A DrawingML shape: whether it holds a text box, and whether it is turned.
-    Shape { text: bool, turned: bool },
+    /// A DrawingML shape: whether it holds a text box, whether it is turned, and whether it
+    /// is a straight line, which the layout draws.
+    Shape {
+        text: bool,
+        turned: bool,
+        line: bool,
+    },
     /// A VML shape outside an embedded object: whether it holds a text box or a picture,
     /// and whether its style turns it.
     Vml {
@@ -414,6 +419,9 @@ enum Open {
         /// Whether it has a wrapping polygon the layout goes around (`wrapcoords`,
         /// [`usable_wrapcoords`]).
         polygon: bool,
+        /// Whether it is a line or a horizontal rule (a `v:rect` with `o:hr`), which the
+        /// layout draws.
+        drawn: bool,
     },
     /// A floating DrawingML object: whether the body's text wraps around it square or top
     /// and bottom, which the layout lays out where it draws the object, and whether it
@@ -753,6 +761,22 @@ fn start(
                     found.insert("picture format");
                 }
             }
+            // The layout draws a straight line, and the text that wraps around it.
+            "prstGeom"
+                if matches!(
+                    tag.attribute(None, "prst"),
+                    Some("line" | "straightConnector1")
+                ) =>
+            {
+                if let Some(Open::Shape { line, .. }) = open
+                    .iter_mut()
+                    .rev()
+                    .find(|e| matches!(e, Open::Shape { .. }))
+                {
+                    *line = true;
+                    drawn(open);
+                }
+            }
             "xfrm" if tag.attribute(None, "rot").is_some_and(turns) => {
                 if let Some(Open::Shape { turned, .. }) = open
                     .iter_mut()
@@ -770,6 +794,7 @@ fn start(
                 return Step::Open(Open::Shape {
                     text: false,
                     turned: false,
+                    line: false,
                 });
             }
             "txbx" | "linkedTxbx" => {
@@ -907,6 +932,9 @@ fn start(
                 polygon: tag
                     .attribute(None, "wrapcoords")
                     .is_some_and(usable_wrapcoords),
+                drawn: local == "line"
+                    || (local == "rect"
+                        && matches!(tag.attribute(Some(names.o), "hr"), Some("t" | "true"))),
             });
         } else if local == "textbox" {
             let style = tag.attribute(None, "style").unwrap_or_default();
@@ -960,10 +988,10 @@ fn start(
 /// What an element shows once its content is read.
 fn end(element: Open, found: &mut BTreeSet<&'static str>) {
     match element {
-        Open::Shape { text, turned } => {
-            if !text {
+        Open::Shape { text, turned, line } => {
+            if !text && !line {
                 found.insert("shape");
-            } else if turned {
+            } else if text && turned {
                 found.insert("rotated text box");
             }
         }
@@ -972,11 +1000,12 @@ fn end(element: Open, found: &mut BTreeSet<&'static str>) {
             picture,
             turned,
             wraps,
+            drawn,
             ..
         } => {
             if text && turned {
                 found.insert("rotated text box");
-            } else if !text && !picture {
+            } else if !text && !picture && !drawn {
                 found.insert("shape");
                 // The translation leaves the shape out, so the text does not go around it.
                 if wraps {
@@ -1249,7 +1278,8 @@ mod tests {
                 "shape",
             ),
             (pict(r#"<v:rect style="width:10pt"/>"#), "shape"),
-            (pict(r#"<v:line from="0,0" to="10,0"/>"#), "shape"),
+            (pict(r#"<v:oval style="width:10pt"/>"#), "shape"),
+            (shape(r#"<wps:spPr><a:prstGeom prst="rect"/></wps:spPr>"#), "shape"),
             (pict("<v:group><v:shape/></v:group>"), "shape"),
             ("<w:p><w:r><w:object/></w:r></w:p>".to_owned(), "embedded object"),
             (
@@ -1410,6 +1440,15 @@ mod tests {
                 r##"<v:rect o:spid="_x0000_s2050"><v:textbox style="mso-next-textbox:#_x0000_s2050"/></v:rect>"##,
             ),
             pict(r##"<v:rect><v:textbox style="mso-next-textbox:"/></v:rect>"##),
+            // Lines of DrawingML and VML, with text wrapped around them, and horizontal rules.
+            shape(r#"<wps:spPr><a:prstGeom prst="line"/></wps:spPr>"#),
+            shape(r#"<wps:spPr><a:prstGeom prst="straightConnector1"/></wps:spPr>"#),
+            r#"<w:p><w:r><w:drawing><wp:anchor><wp:wrapSquare/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr><a:prstGeom prst="line"/></wps:spPr></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>"#.to_owned(),
+            pict(r#"<v:line from="0,0" to="10pt,0"><w10:wrap type="topAndBottom"/></v:line>"#),
+            pict(r#"<v:rect style="width:0;height:1.5pt" o:hr="t"/>"#),
+            // A turned line is no turned text box (from the review of #668): the
+            // translation reports its turn, which no kind of content names.
+            shape(r#"<wps:spPr><a:xfrm rot="5400000"/><a:prstGeom prst="line"/></wps:spPr>"#),
             // One column, the default grid and line numbering off, page borders of none.
             section(r#"<w:cols w:num="1" w:space="720"/><w:docGrid w:type="default"/><w:lnNumType w:countBy="0"/><w:pgBorders><w:top w:val="none"/><w:left w:val="nil"/></w:pgBorders><w:vAlign w:val="top"/>"#),
             section(r#"<w:cols><w:col w:w="10"/></w:cols>"#),

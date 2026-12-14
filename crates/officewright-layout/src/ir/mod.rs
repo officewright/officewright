@@ -24,6 +24,7 @@ mod paragraph;
 mod rules;
 mod section;
 mod settings;
+mod shape;
 mod style;
 mod table;
 pub(crate) mod walk;
@@ -54,6 +55,7 @@ pub use section::{
     PageVerticalAlign, Section, SectionStart,
 };
 pub use settings::{CompatFlag, CompatMode, DocumentSettings, Hyphenation};
+pub use shape::{Bevel, LineDash, Shape, ShapeGeometry, ShapeLine};
 pub use style::{
     ColorValue, EastAsiaCharset, FontHint, Language, Ligatures, RunFonts, RunStyle, Underline,
     UnderlineKind, VerticalPosition,

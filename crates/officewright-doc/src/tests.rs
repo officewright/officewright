@@ -4374,12 +4374,17 @@ mod embedded_fonts;
 mod field;
 mod format;
 #[cfg(feature = "pdf")]
+mod hidden_layout;
+#[cfg(feature = "pdf")]
 mod layout;
 #[cfg(feature = "pdf")]
 mod links;
 mod paragraph_format;
 #[cfg(feature = "pdf")]
 mod render;
+mod shapes;
+#[cfg(feature = "pdf")]
+mod shapes_layout;
 mod table_styles;
 mod text_box;
 #[cfg(feature = "pdf")]

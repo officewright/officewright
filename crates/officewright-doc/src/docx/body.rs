@@ -27,6 +27,7 @@ use super::{
 use crate::diagnostic::{DiagnosticKind, Diagnostics};
 use crate::model::Names;
 use crate::model::drawing;
+use crate::model::shape;
 use crate::model::text_box;
 use crate::model::vml;
 use crate::model::xml::{Span, Sym};
@@ -1429,11 +1430,13 @@ impl Reading<'_, '_, '_> {
                 ShapeKind::Drawing => {
                     drawing::check(element, names, report);
                     text_box::check(element, names, report);
+                    shape::check(element, names, report);
                 }
                 ShapeKind::Vml(VmlKind::Drawing) => {
                     vml::check(element, names, report);
                     text_box::check(element, names, report);
                     text_box::check_shape_types(element, names, report);
+                    shape::check(element, names, report);
                 }
                 ShapeKind::Vml(VmlKind::Object) => {
                     vml::check(element, names, report);

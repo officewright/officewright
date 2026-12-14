@@ -237,10 +237,11 @@ fn describe(ir: &ir::Document, inline: &ir::Inline) -> String {
     }
 }
 
-/// What an object shows: a picture or a text box.
+/// What an object shows: a picture, a text box or a shape.
 fn object_kind(content: &ir::ObjectContent) -> &'static str {
     match content {
         ir::ObjectContent::TextBox(_) => "text box",
+        ir::ObjectContent::Shape(_) => "shape",
         _ => "picture",
     }
 }
@@ -262,6 +263,17 @@ fn object_text(ir: &ir::Document, content: &ir::ObjectContent, size: ir::Size) -
                 text_box.anchor(),
                 text_box.fill(),
                 text_box.outline()
+            );
+        }
+        ir::ObjectContent::Shape(shape) => {
+            return format!(
+                "{:?}, {:.1}x{:.1}pt, fill {:?}, bevel {:?}, line {:?}",
+                shape.geometry(),
+                size.width().0,
+                size.height().0,
+                shape.fill(),
+                shape.bevel(),
+                shape.line()
             );
         }
         _ => None,

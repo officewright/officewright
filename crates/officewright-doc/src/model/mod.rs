@@ -11,6 +11,7 @@ pub(crate) mod properties;
 mod resolve;
 pub(crate) mod section;
 pub(crate) mod settings;
+pub(crate) mod shape;
 pub(crate) mod styles;
 pub(crate) mod table_properties;
 mod text;
@@ -57,6 +58,7 @@ pub use settings::{
     ColorSchemeIndex, ColorSchemeMapping, CompatibilityMode, CompatibilityOption,
     CompatibilitySetting, Settings,
 };
+pub use shape::{HorizontalRule, LineShape};
 pub use styles::{ConditionalFormat, Style, StyleKind, Styles, TableStyleCondition};
 pub use table_properties::{
     CellBorders, CellMargins, CellMerge, HeightRule, HorizontalAlignment, PositionAnchor,

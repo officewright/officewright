@@ -1,0 +1,380 @@
+{
+"format": 1,
+"document": "word-rules/E-style-id-missing.docx",
+"pdf_sha256": "68cd72116e02cdaef544ce1d017c90b2b8873f398fc560f5b5ce399206ae108d",
+"made_with": "pdftotext 26.11.0 -bbox-layout",
+"units": "points, origin at the top left of the page, y downwards",
+"page_count": 1,
+"fonts_not_embedded": [],
+"fonts_rasterized_with": [],
+"compat_flags_dropped": [],
+"compat_flags_added": [
+"useWord2013TrackBottomHyphenation=1"
+],
+"styles_changed": [
+"- : basedOn val=Normal",
+"- : pPr/jc val=center",
+"- : rPr/b",
+"- : rPr/bCs",
+"- docDefaults: pPrDefault/pPr/spacing after=0",
+"- docDefaults: pPrDefault/pPr/spacing line=240",
+"- docDefaults: pPrDefault/pPr/spacing lineRule=auto",
+"- docDefaults: pPrDefault/pPr/widowControl"
+],
+"numbering_changed": [],
+"paragraph_styles_changed": [
+"paragraph 1: NoIdStyle -> none",
+"paragraph 2: No Id Style -> NoIdStyle"
+],
+"page_breaks": [],
+"links": [],
+"destinations": [],
+"pages": [
+{
+"number": 1,
+"width": 595.32,
+"height": 841.92,
+"lines": [
+{
+"text": "Case 01: w:pStyle \"NoIdStyle\", the name of the style without an id (centred, bold) without its spaces",
+"box": [
+72.024,
+74.16,
+519.1,
+85.2
+],
+"words": [
+{
+"text": "Case",
+"box": [
+72.024,
+74.16,
+93.011,
+85.2
+]
+},
+{
+"text": "01:",
+"box": [
+95.429,
+74.16,
+109.538,
+85.2
+]
+},
+{
+"text": "w:pStyle",
+"box": [
+112.066,
+74.16,
+150.331,
+85.2
+]
+},
+{
+"text": "\"NoIdStyle\",",
+"box": [
+152.859,
+74.16,
+207.562,
+85.2
+]
+},
+{
+"text": "the",
+"box": [
+210.09,
+74.16,
+224.95,
+85.2
+]
+},
+{
+"text": "name",
+"box": [
+227.478,
+74.16,
+252.782,
+85.2
+]
+},
+{
+"text": "of",
+"box": [
+255.2,
+74.16,
+264.44,
+85.2
+]
+},
+{
+"text": "the",
+"box": [
+266.935,
+74.16,
+281.806,
+85.2
+]
+},
+{
+"text": "style",
+"box": [
+284.334,
+74.16,
+305.321,
+85.2
+]
+},
+{
+"text": "without",
+"box": [
+307.728,
+74.16,
+342.979,
+85.2
+]
+},
+{
+"text": "an",
+"box": [
+345.374,
+74.16,
+356.459,
+85.2
+]
+},
+{
+"text": "id",
+"box": [
+358.954,
+74.16,
+367.289,
+85.2
+]
+},
+{
+"text": "(centred,",
+"box": [
+369.74,
+74.16,
+410.577,
+85.2
+]
+},
+{
+"text": "bold)",
+"box": [
+412.928,
+74.16,
+436.09,
+85.2
+]
+},
+{
+"text": "without",
+"box": [
+438.618,
+74.16,
+473.748,
+85.2
+]
+},
+{
+"text": "its",
+"box": [
+476.276,
+74.16,
+486.83,
+85.2
+]
+},
+{
+"text": "spaces",
+"box": [
+489.215,
+74.16,
+519.1,
+85.2
+]
+}
+]
+},
+{
+"text": "Case 02: w:pStyle \"No Id Style\", its name as written",
+"box": [
+180.26,
+87.62,
+414.882,
+98.66
+],
+"words": [
+{
+"text": "Case",
+"box": [
+180.26,
+87.62,
+201.512,
+98.66
+]
+},
+{
+"text": "02:",
+"box": [
+203.974,
+87.62,
+218.193,
+98.66
+]
+},
+{
+"text": "w:pStyle",
+"box": [
+220.545,
+87.62,
+260.256,
+98.66
+]
+},
+{
+"text": "\"No",
+"box": [
+262.718,
+87.62,
+280.669,
+98.66
+]
+},
+{
+"text": "Id",
+"box": [
+283.109,
+87.62,
+292.051,
+98.66
+]
+},
+{
+"text": "Style\",",
+"box": [
+294.403,
+87.62,
+324.586,
+98.66
+]
+},
+{
+"text": "its",
+"box": [
+326.993,
+87.62,
+337.889,
+98.66
+]
+},
+{
+"text": "name",
+"box": [
+340.406,
+87.62,
+366.24,
+98.66
+]
+},
+{
+"text": "as",
+"box": [
+368.735,
+87.62,
+378.56,
+98.66
+]
+},
+{
+"text": "written",
+"box": [
+380.967,
+87.62,
+414.882,
+98.66
+]
+}
+]
+},
+{
+"text": "Case 03: no w:pStyle (Normal, to compare)",
+"box": [
+72.024,
+101.06,
+263.689,
+112.1
+],
+"words": [
+{
+"text": "Case",
+"box": [
+72.024,
+101.06,
+93.011,
+112.1
+]
+},
+{
+"text": "03:",
+"box": [
+95.429,
+101.06,
+109.538,
+112.1
+]
+},
+{
+"text": "no",
+"box": [
+112.066,
+101.06,
+123.68,
+112.1
+]
+},
+{
+"text": "w:pStyle",
+"box": [
+126.109,
+101.06,
+164.517,
+112.1
+]
+},
+{
+"text": "(Normal,",
+"box": [
+166.891,
+101.06,
+206.392,
+112.1
+]
+},
+{
+"text": "to",
+"box": [
+208.765,
+101.06,
+218.282,
+112.1
+]
+},
+{
+"text": "compare)",
+"box": [
+220.755,
+101.06,
+263.689,
+112.1
+]
+}
+]
+}
+]
+}
+]
+}

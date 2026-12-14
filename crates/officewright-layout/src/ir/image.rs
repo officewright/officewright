@@ -8,7 +8,7 @@ use officewright_core::{Color, Pt};
 use super::macros::{ir_struct, no_rules};
 use super::rules;
 use super::walk::{Check, Checker, Clamp, Clamper};
-use super::{Block, Border, ImageId};
+use super::{Block, Border, ImageId, Shape};
 use crate::Result;
 
 ir_struct! {
@@ -180,6 +180,8 @@ pub enum ObjectContent {
     Picture(Picture),
     /// A text box, boxed so that it makes no inline larger ([`ObjectContent::text_box`]).
     TextBox(Box<TextBox>),
+    /// A shape: a rectangle or a line.
+    Shape(Shape),
 }
 
 impl ObjectContent {
@@ -199,6 +201,7 @@ impl Check for ObjectContent {
                 checker.leave_text_box();
                 Ok(())
             }
+            Self::Shape(shape) => shape.check(checker),
         }
     }
 }
@@ -213,6 +216,7 @@ impl Clamp for ObjectContent {
                     clamper.leave_text_box();
                 }
             }
+            Self::Shape(shape) => shape.clamp(clamper),
         }
     }
 }
