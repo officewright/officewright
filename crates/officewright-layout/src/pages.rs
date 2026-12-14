@@ -4789,8 +4789,9 @@ mod tests {
     fn header_rows_tied_to_a_body_row_are_not_repeated() {
         // A header row merged vertically with the row below, which is no header row, makes
         // a band that is not all header rows: Word repeats only header rows, so nothing is
-        // repeated on page 2. The merged cell's line, then ten rows: eight on page 1, three
-        // on page 2.
+        // repeated on page 2. The merged cell's line and a line for the row that holds
+        // only its rest (Word's render of `E-table-vmerge-heights.docx`, case 10), then ten
+        // rows: the band and six rows on page 1, four rows on page 2.
         let document = document(|style| {
             let cell = |merge| {
                 Cell::default()
@@ -4807,7 +4808,7 @@ mod tests {
             one_section(vec![table_with(rows, 0.0).into()])
         });
         let counts: Vec<usize> = pages(&document).iter().map(Vec::len).collect();
-        assert_eq!(counts, [8, 3]);
+        assert_eq!(counts, [7, 4]);
     }
 
     #[test]

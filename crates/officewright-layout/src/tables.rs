@@ -510,47 +510,19 @@ impl<'d, 'l> Prepared<'d, 'l> {
             next: self.row_labels.get(rows.start).copied().unwrap_or(0),
         };
         let mut cells = Vec::new();
+        let mut continued = Vec::new();
         for row in rows.clone() {
             let mut laid = Vec::new();
-            for placed in self.rows.get(row).into_iter().flatten() {
+            let placed_cells = self.rows.get(row).into_iter().flatten();
+            let own = placed_cells
+                .clone()
+                .any(|placed| placed.merge == Merge::Single);
+            let mut line: f64 = 0.0;
+            for placed in placed_cells {
                 let cell = self.cell(row, placed.cell);
                 laid.push(match (cell, placed.merge) {
                     (Some(cell), Merge::Single | Merge::Spans(_)) => {
-                        let margins = self.margins(cell);
-                        let width = self.content_width(placed, &margins);
-                        let mut location = self.location.clone();
-                        for step in [
-                            Step::Field("rows"),
-                            Step::Index(row),
-                            Step::Field("cells"),
-                            Step::Index(placed.cell),
-                            Step::Field("blocks"),
-                        ] {
-                            location.push(step);
-                        }
-                        let background = cell
-                            .shading()
-                            .and_then(|shading| {
-                                display::fill_color(&shading, context.fonts, &location)
-                            })
-                            .or_else(|| self.table_background(context.fonts));
-                        let content = if hidden_mark(cell) {
-                            skip_labels(cell.blocks(), &mut labels);
-                            Stacked::default()
-                        } else {
-                            stack(
-                                cell.blocks(),
-                                (width, background),
-                                &mut labels,
-                                &mut location,
-                                context,
-                            )
-                        };
-                        Some(LaidCell {
-                            content,
-                            margins,
-                            next: 0,
-                        })
+                        Some(self.lay_out_cell((row, placed, cell), true, &mut labels, context))
                     }
                     (Some(cell), Merge::Continues) => {
                         // A cell merged into the one above draws nothing of its own, but
@@ -566,18 +538,76 @@ impl<'d, 'l> Prepared<'d, 'l> {
                                     .to_owned(),
                             );
                         }
-                        skip_labels(cell.blocks(), &mut labels);
+                        if own {
+                            skip_labels(cell.blocks(), &mut labels);
+                        } else {
+                            // In a row with no cell of its own it is measured all the
+                            // same: its first line counts in the row's height.
+                            let measured =
+                                self.lay_out_cell((row, placed, cell), false, &mut labels, context);
+                            line = line.max(measured.first_line());
+                        }
                         None
                     }
                     (None, _) => None,
                 });
             }
             cells.push(laid);
+            continued.push(line);
         }
         LaidBand {
             rows,
             cells,
+            continued,
             put: None,
+        }
+    }
+
+    /// Lays out the content of `cell`, `placed` in row `row`, at its width, with its
+    /// margins; its text's automatic colour decided by its shading or the table's where
+    /// `drawn`, and else as on white, for a cell measured only.
+    fn lay_out_cell(
+        &self,
+        (row, placed, cell): (usize, &Placed, &'d Cell),
+        drawn: bool,
+        labels: &mut Labels<'_>,
+        context: &mut Context<'d, '_, '_>,
+    ) -> LaidCell<'d> {
+        let margins = self.margins(cell);
+        let width = self.content_width(placed, &margins);
+        let mut location = self.location.clone();
+        for step in [
+            Step::Field("rows"),
+            Step::Index(row),
+            Step::Field("cells"),
+            Step::Index(placed.cell),
+            Step::Field("blocks"),
+        ] {
+            location.push(step);
+        }
+        let background = if drawn {
+            cell.shading()
+                .and_then(|shading| display::fill_color(&shading, context.fonts, &location))
+                .or_else(|| self.table_background(context.fonts))
+        } else {
+            None
+        };
+        let content = if hidden_mark(cell) {
+            skip_labels(cell.blocks(), labels);
+            Stacked::default()
+        } else {
+            stack(
+                cell.blocks(),
+                (width, background),
+                labels,
+                &mut location,
+                context,
+            )
+        };
+        LaidCell {
+            content,
+            margins,
+            next: 0,
         }
     }
 
@@ -973,9 +1003,9 @@ impl<'d, 'l> Prepared<'d, 'l> {
     }
 
     /// The height of each row of `laid` laid out whole, below its top border: its tallest
-    /// cell of its own, or for a row with none the first line of the merged cells that
-    /// start in it, as its height rule says, and a merged cell taller than its rows making
-    /// the last of them taller.
+    /// cell of its own, or for a row with none the first line of each of its cells, as its
+    /// height rule says, and a merged cell taller than its rows making the last of them
+    /// taller.
     fn heights(&self, laid: &LaidBand<'d>) -> Vec<f64> {
         let rows = laid.rows.clone();
         let mut heights: Vec<f64> = Vec::new();
@@ -1000,7 +1030,12 @@ impl<'d, 'l> Prepared<'d, 'l> {
             // and `E-table-vmerge-heights.docx` show such a row a line high under merges
             // of one to three lines, cases 01 to 06, a line and the merge's top and bottom
             // margins high, case 07, and a line high when the merge's text has space before
-            // it, which moves the text down but not the row's end, case 08.
+            // it, which moves the text down but not the row's end, case 08. A row of only
+            // cells that go on merges from above is a line high too, case 10: the first
+            // line of those cells' own content, which is not drawn. Which line Word takes
+            // there, that of their own paragraph or of the merges they go on, and that it
+            // takes that line in a row where merges start too, are hypotheses: in case
+            // 10 both lines are of one font, and they are in cases 01 to 08 too.
             let own = cells().any(|(placed, _)| placed.merge == Merge::Single);
             let content = if own {
                 tallest(|merge| merge == Merge::Single, LaidCell::height)
@@ -1009,6 +1044,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                     |merge| matches!(merge, Merge::Spans(_)),
                     LaidCell::first_line,
                 )
+                .max(laid.continued.get(offset).copied().unwrap_or(0.0))
             };
             let height = match self.table.rows().get(row).map(Row::height) {
                 Some(RowHeight::AtLeast(least)) => content.max(least.0),
@@ -1512,6 +1548,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 .collect()
         };
         let mut horizontal = Vec::with_capacity(count + 1);
+        let mut thickness = Vec::with_capacity(count + 1);
         let mut previous = Vec::new();
         for line in 0..=count {
             let current = if line < count {
@@ -1519,21 +1556,15 @@ impl<'d, 'l> Prepared<'d, 'l> {
             } else {
                 Vec::new()
             };
-            horizontal.push(horizontal_line(&previous, &current, &table));
+            let (segments, room) = horizontal_line(&previous, &current, &table);
+            horizontal.push(segments);
+            thickness.push(room);
             previous = current;
         }
         let vertical = (0..count)
             .map(|row| vertical_lines(&covering(row), &table))
             .collect();
-        self.thickness = horizontal
-            .iter()
-            .map(|segments: &Vec<Segment>| {
-                segments
-                    .iter()
-                    .map(|segment| segment.border.width().0)
-                    .fold(0.0, f64::max)
-            })
-            .collect();
+        self.thickness = thickness;
         self.horizontal = horizontal;
         self.vertical = vertical;
     }
@@ -1541,12 +1572,17 @@ impl<'d, 'l> Prepared<'d, 'l> {
 
 /// The borders along the grid line between the cells `above` and the cells `below`,
 /// each in order: one segment wherever the cells on either side change, sides of the
-/// same border joined.
+/// same border joined; and the room the line takes, that of its thickest border, those
+/// inside merged cells included, which are not drawn. A row of only cells that go on
+/// merges from above has the room of its top border all the same (Word's render of
+/// `E-table-vmerge-heights.docx`, case 10, where the two rows of three merges are each
+/// a border and a line high); that a border inside a merged cell counts where it is
+/// thicker than those drawn beside it is a hypothesis.
 fn horizontal_line(
     above: &[(&Placed, &Cell)],
     below: &[(&Placed, &Cell)],
     table: &TableBorders,
-) -> Vec<Segment> {
+) -> (Vec<Segment>, f64) {
     let mut cuts: Vec<usize> = above
         .iter()
         .chain(below)
@@ -1569,14 +1605,12 @@ fn horizontal_line(
     };
     let (mut next_above, mut next_below) = (0, 0);
     let mut segments: Vec<Segment> = Vec::new();
+    let mut room: f64 = 0.0;
     for pair in cuts.windows(2) {
         let [from, to] = [pair.first(), pair.last()].map(|cut| cut.copied().unwrap_or(0));
         let upper = over(above, &mut next_above, from).and_then(|index| above.get(index));
         let lower = over(below, &mut next_below, from).and_then(|index| below.get(index));
-        // No line inside a merged cell.
-        if lower.is_some_and(|(placed, _)| placed.merge == Merge::Continues) {
-            continue;
-        }
+        let merged = lower.is_some_and(|(placed, _)| placed.merge == Merge::Continues);
         let upper_side = upper.map(|(_, cell)| {
             inherit(
                 cell.borders().bottom(),
@@ -1596,6 +1630,11 @@ fn horizontal_line(
         let Some(border) = conflict(upper_side, lower_side) else {
             continue;
         };
+        room = room.max(border.width().0);
+        // No line inside a merged cell.
+        if merged {
+            continue;
+        }
         // Columns side by side with the same border are one line.
         match segments.last_mut() {
             Some(last) if last.columns.end == from && last.border == border => {
@@ -1607,7 +1646,7 @@ fn horizontal_line(
             }),
         }
     }
-    segments
+    (segments, room)
 }
 
 /// The borders beside the cells of a row, in order: on the grid line where each cell
@@ -1668,6 +1707,10 @@ pub(crate) struct LaidBand<'d> {
     /// Each cell's content, by row and place in the row: `None` for a cell merged into
     /// the one above, and for a place without a cell.
     cells: Vec<Vec<Option<LaidCell<'d>>>>,
+    /// For each row with no cell of its own, the tallest first line of its cells merged
+    /// into the cells above, of their own content with their margins, which is not
+    /// drawn; 0 for other rows.
+    continued: Vec<f64>,
     /// The height of the pieces of its row already put on pages, below their top
     /// borders; `None` while none is.
     put: Option<f64>,
@@ -3494,6 +3537,82 @@ mod tests {
         // The third row starts 20 pt under the second, whose merge starts 6 pt down.
         assert!((d[0] - b[0] - 40.0).abs() < 1e-9, "{b:?} {d:?}");
         assert!((c[0] - b[0] - 26.0).abs() < 1e-9, "{b:?} {c:?}");
+    }
+
+    #[test]
+    fn a_row_of_only_cells_going_on_merges_from_above_is_a_line_high() {
+        // `E-table-vmerge-heights.docx`, case 10: the first row starts two merges of one
+        // line, and the second holds only their rest, cells of an empty paragraph whose
+        // line is 20 pt. Word gives the second row that line, so the third row starts
+        // 40 pt under the first.
+        let (document, style) = document(CompatMode::Word2013);
+        let merged = |merge, text| cell(vec![lines(style, 1, text)]).with_vertical_merge(merge);
+        let empty = || {
+            let spacing = Spacing::default().with_line(LineSpacing::Exact(Pt(20.0)));
+            let paragraph =
+                Paragraph::new(style).with_props(ParagraphProps::default().with_spacing(spacing));
+            cell(vec![paragraph.into()]).with_vertical_merge(VerticalMerge::Continue)
+        };
+        let table = Table::default()
+            .with_grid([Pt(100.0), Pt(100.0)])
+            .with_rows(vec![
+                row(vec![
+                    merged(VerticalMerge::Restart, "A"),
+                    merged(VerticalMerge::Restart, "B"),
+                ]),
+                row(vec![empty(), empty()]),
+                row(vec![
+                    cell(vec![lines(style, 1, "D")]),
+                    cell(vec![lines(style, 1, "E")]),
+                ]),
+            ]);
+        let (_, bands) = laid(&document, &table, (400.0, &[]));
+        let heights: Vec<f64> = bands.iter().map(|band| band.height.0).collect();
+        assert_eq!(heights, [40.0, 20.0]);
+        // The cells going on the merges draw nothing of their own.
+        assert_eq!(glyphs(&bands[0]).len(), 2);
+        // Two rows of only such cells are a line high each.
+        let table = Table::default()
+            .with_grid([Pt(100.0), Pt(100.0)])
+            .with_rows(vec![
+                row(vec![
+                    merged(VerticalMerge::Restart, "A"),
+                    merged(VerticalMerge::Restart, "B"),
+                ]),
+                row(vec![empty(), empty()]),
+                row(vec![empty(), empty()]),
+            ]);
+        let (_, bands) = laid(&document, &table, (400.0, &[]));
+        let heights: Vec<f64> = bands.iter().map(|band| band.height.0).collect();
+        assert_eq!(heights, [60.0]);
+        // With borders of 1 pt, the row of only such cells keeps the room of its top
+        // border, which is not drawn: the two rows are each a border and a line high, as
+        // in Word's render of case 10. The second band has its border above and the
+        // table's below.
+        let bordered = Table::default()
+            .with_grid([Pt(100.0), Pt(100.0)])
+            .with_props(TableProps::default().with_borders(borders(1.0)))
+            .with_rows(vec![
+                row(vec![
+                    merged(VerticalMerge::Restart, "A"),
+                    merged(VerticalMerge::Restart, "B"),
+                ]),
+                row(vec![empty(), empty()]),
+                row(vec![
+                    cell(vec![lines(style, 1, "D")]),
+                    cell(vec![lines(style, 1, "E")]),
+                ]),
+            ]);
+        let (grid, bands) = laid(&document, &bordered, (400.0, &[]));
+        let heights: Vec<f64> = bands.iter().map(|band| band.height.0).collect();
+        assert_eq!(heights, [42.0, 22.0]);
+        // No line is drawn across the merges between the first two rows.
+        let across: Vec<f64> = drawn_lines(&bands[0])
+            .into_iter()
+            .filter(|(x0, y0, x1, y1, _)| (y0 - y1).abs() < 1e-9 && (x1 - x0).abs() > 1e-9)
+            .map(|(_, y0, _, _, _)| y0)
+            .collect();
+        assert!(across.iter().all(|y| *y < 1.0), "{across:?} {grid:?}");
     }
 
     #[test]

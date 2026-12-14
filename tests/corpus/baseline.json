@@ -2756,8 +2756,8 @@
     "tests/corpus/word-rules/E-table-vmerge-heights.docx": {
       "line_agreement": 0.9384,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9432,
-      "ssim_min": 0.9049,
+      "ssim_mean": 0.9614,
+      "ssim_min": 0.9453,
       "text_score": 0.9708
     },
     "tests/corpus/word-rules/E-textbox-anchor.docx": {
