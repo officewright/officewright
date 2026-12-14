@@ -121,9 +121,10 @@ impl<'a> Fonts<'a> {
         self.embeddable(id, &face, glyph)
     }
 
-    /// Whether face `id` can go into the PDF at all: whether subsetting it takes its
-    /// `.notdef`, which every subset of it holds ([`embeddable`]). A face that cannot be
-    /// read cannot.
+    /// Whether the outlines of face `id` can be subset at all: whether subsetting it takes
+    /// its `.notdef`, which every subset of it holds ([`embeddable`]). A face that cannot be
+    /// read cannot. It does not say that the PDF embeds the face: the PDF font is still
+    /// refused for what only it checks, such as a license that forbids embedding.
     ///
     /// [`embeddable`]: Self::embeddable
     pub(crate) fn embeds(&mut self, id: FaceId) -> bool {
