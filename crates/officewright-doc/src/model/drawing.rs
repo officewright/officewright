@@ -98,6 +98,16 @@ impl<'a> Drawing<'a> {
             .is_some_and(|frame| frame.is(&self.document.names.wp, "inline"))
     }
 
+    /// Whether it is hidden (`wp:docPr`'s `hidden`, ECMA-376 Part 1, §20.4.2.5). Word's
+    /// reference of `word-rules/E-hidden-drawings.docx` shows no floating drawing so
+    /// marked, and moves no text around one; in the line it still draws a picture, and a
+    /// text box's text without its fill and outline, and gives a shape its room. The
+    /// frame's own `hidden` (on `wp:anchor`) changes nothing there.
+    pub fn is_hidden(self) -> bool {
+        self.frame()
+            .is_some_and(|frame| hidden(frame, &self.document.names, &mut |_, _, _| {}))
+    }
+
     /// The width of its frame (`wp:extent`'s `cx`).
     pub fn width(self) -> Option<Pt> {
         extent(self.frame()?, &self.document.names, "cx", &mut |_, _, _| {})
@@ -607,6 +617,7 @@ pub(crate) fn check(drawing: Element<'_>, names: &Names, report: Report<'_>) {
     extent(frame, names, "cx", report);
     extent(frame, names, "cy", report);
     effect_extent(frame, names, report);
+    hidden(frame, names, report);
     if frame.is(&names.wp, "anchor") {
         anchor(frame, names, report);
     }
@@ -696,6 +707,14 @@ pub(super) fn qualified_name(element: Element<'_>, names: &Names) -> String {
     .find_map(|(prefix, namespaces)| element.local_in(namespaces).map(|_| prefix))
     .unwrap_or_default();
     format!("{prefix}{}", element.local_name())
+}
+
+/// Whether a frame's drawing is hidden ([`Drawing::is_hidden`]): its `wp:docPr`'s
+/// `hidden`.
+fn hidden(frame: Element<'_>, names: &Names, report: Report<'_>) -> bool {
+    child(frame, names, &names.wp, "docPr")
+        .and_then(|properties| value(properties, names, "hidden", boolean, report))
+        .unwrap_or(false)
 }
 
 /// A side of a frame (`wp:extent`'s `cx` or `cy`), which is not negative.

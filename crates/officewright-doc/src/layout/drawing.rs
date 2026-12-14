@@ -50,9 +50,18 @@ impl<'a> Translator<'a> {
     /// size; both are listed. A picture whose image the package does not have keeps its
     /// frame, empty, and is listed.
     pub(super) fn drawing(&mut self, drawing: Drawing<'a>, place: Place) -> Option<ir::Inline> {
+        // Word shows no floating drawing marked hidden and moves no text around it
+        // (`word-rules/E-hidden-drawings.docx`, cases 06 to 11), so nothing of it is left
+        // out of the PDF, and nothing is listed.
+        let hidden = drawing.is_hidden();
+        if hidden && drawing.anchor().is_some() {
+            return None;
+        }
         let Some(picture) = drawing.picture() else {
             if let Some(text_box) = drawing.text_box() {
-                return self.text_box_object(text_box, drawing.effect_extent(), place);
+                // In the line, Word draws a hidden text box's text, not its fill and
+                // outline (case 03); a hidden picture it draws whole (case 02).
+                return self.text_box_object(text_box, drawing.effect_extent(), place, !hidden);
             }
             if let Some(line) = drawing.line() {
                 return self.line(line);
@@ -188,7 +197,7 @@ impl<'a> Translator<'a> {
         // In the line, Word gives the box room below and right of its frame, and draws it
         // from its paragraph's top, above the space before (#521).
         Some(
-            match self.text_box_object(text_box, Offsets::default(), place)? {
+            match self.text_box_object(text_box, Offsets::default(), place, true)? {
                 ir::Inline::Object(object) => {
                     let (bottom, right) = VML_INLINE_TEXT_BOX_ROOM;
                     object
@@ -211,6 +220,7 @@ impl<'a> Translator<'a> {
         text_box: TextBox<'a>,
         effect_extent: Offsets,
         place: Place,
+        painted: bool,
     ) -> Option<ir::Inline> {
         if text_box.is_hidden() {
             return None;
@@ -222,7 +232,7 @@ impl<'a> Translator<'a> {
             self.report_wrap_left_out(text_box.anchor());
             return None;
         };
-        let content = self.text_box(text_box, place);
+        let content = self.text_box(text_box, place, painted);
         let size = ir::Size::new(width, height);
         let effect_extent = insets(effect_extent);
         Some(match text_box.anchor() {
@@ -241,7 +251,12 @@ impl<'a> Translator<'a> {
     /// document leaves out the content of such a box as it opens), so that no IR text box
     /// holds one, which `Document::validate` refuses.
     #[inline(never)]
-    fn text_box(&mut self, text_box: TextBox<'a>, place: Place) -> ir::ObjectContent {
+    fn text_box(
+        &mut self,
+        text_box: TextBox<'a>,
+        place: Place,
+        painted: bool,
+    ) -> ir::ObjectContent {
         let depth = self.path.len();
         self.path.push(Step::Index(place.index));
         if let Some(index) = place.in_result {
@@ -250,8 +265,12 @@ impl<'a> Translator<'a> {
         }
         self.path.push(Step::Field("content"));
         self.list_text_box_features(text_box);
-        let fill = self.text_box_fill(text_box.fill());
-        let line = text_box.outline();
+        let (fill, line) = if painted {
+            (text_box.fill(), text_box.outline())
+        } else {
+            (None, None)
+        };
+        let fill = self.text_box_fill(fill);
         let outline = self.text_box_outline(line);
         // Word starts a box's text inside its line: the insets count from the line's inner
         // edge, half a centred line's width and all of a line inside the frame within it, on
