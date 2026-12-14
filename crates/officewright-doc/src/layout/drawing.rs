@@ -29,13 +29,13 @@ fn wraps(anchor: Option<Anchor>) -> bool {
     anchor.is_some_and(|anchor| anchor.wrap().is_some_and(WrapKind::wraps))
 }
 
-/// The room an inline VML text box takes in its line beyond its frame: below it, so that
-/// its frame's bottom stands this far above the baseline, and at its right, before the
-/// text after it. Word's reference of `word-rules/E-textbox-vml-inline.docx` (#521) shows
-/// 1.48 to 1.50 pt below and 1.60 to 1.64 pt at the right of a 216 by 90 pt box in a line
-/// of Calibri 11 pt, where an inline VML picture and an inline DrawingML text box take
-/// none. That it is the same for other fonts, sizes and boxes is a hypothesis until
-/// Word renders `E-textbox-vml-inline-shapes`.
+/// The room an inline VML text box takes in its line beyond its frame, below and right:
+/// its frame's bottom stands this far above the baseline, and the text after it starts
+/// this far past its right edge. Word's reference of `word-rules/E-textbox-vml-inline.docx`
+/// (#521) shows 1.48 to 1.50 pt below and 1.60 to 1.64 pt at the right of a 216 by 90 pt
+/// box in a line of Calibri 11 pt, where an inline VML picture and an inline DrawingML
+/// text box take none. That it is the same for other fonts, sizes and boxes is a
+/// hypothesis until Word renders `E-textbox-vml-inline-shapes`.
 const VML_INLINE_TEXT_BOX_ROOM: (Pt, Pt) = (Pt(1.5), Pt(1.6));
 
 /// The PNG file signature.
@@ -51,8 +51,7 @@ impl<'a> Translator<'a> {
     pub(super) fn drawing(&mut self, drawing: Drawing<'a>, place: Place) -> Option<ir::Inline> {
         let Some(picture) = drawing.picture() else {
             if let Some(text_box) = drawing.text_box() {
-                let effect_extent = insets(drawing.effect_extent());
-                return self.text_box_object(text_box, effect_extent, place);
+                return self.text_box_object(text_box, drawing.effect_extent(), place);
             }
             self.leave_out(ReportKind::FeatureUnsupported, || {
                 "a drawing that shows no picture (a shape, chart or group) is left out".into()
@@ -179,12 +178,22 @@ impl<'a> Translator<'a> {
                 self.report_once(Once::WrapLeftOut, WRAP_LEFT_OUT);
             }
         }
-        let (bottom, right) = VML_INLINE_TEXT_BOX_ROOM;
-        let room = match text_box.anchor() {
-            Some(_) => ir::Insets::default(),
-            None => ir::Insets::default().with_bottom(bottom).with_right(right),
-        };
-        self.text_box_object(text_box, room, place)
+        // In the line, Word gives the box room below and right of its frame, and draws it
+        // from its paragraph's top, above the space before (#521).
+        Some(
+            match self.text_box_object(text_box, Offsets::default(), place)? {
+                ir::Inline::Object(object) => {
+                    let (bottom, right) = VML_INLINE_TEXT_BOX_ROOM;
+                    object
+                        .with_effect_extent(
+                            ir::Insets::default().with_bottom(bottom).with_right(right),
+                        )
+                        .with_raised_by_space_before(true)
+                        .into()
+                }
+                floating => floating,
+            },
+        )
     }
 
     /// A text box as an IR object in the line or anchored there, its frame taking
@@ -193,7 +202,7 @@ impl<'a> Translator<'a> {
     fn text_box_object(
         &mut self,
         text_box: TextBox<'a>,
-        effect_extent: ir::Insets,
+        effect_extent: Offsets,
         place: Place,
     ) -> Option<ir::Inline> {
         if text_box.is_hidden() {
@@ -208,6 +217,7 @@ impl<'a> Translator<'a> {
         };
         let content = self.text_box(text_box, place);
         let size = ir::Size::new(width, height);
+        let effect_extent = insets(effect_extent);
         Some(match text_box.anchor() {
             Some(anchor) => ir::Inline::anchored(
                 anchored(content, size, &anchor).with_effect_extent(effect_extent),

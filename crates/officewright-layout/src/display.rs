@@ -449,6 +449,9 @@ impl Painting<'_, '_, '_> {
         out: &mut Vec<DisplayItem>,
     ) {
         let paragraph_top = origin.y.0 - space_before;
+        // An object of the first of `lines` raised by the space laid out above it is drawn
+        // that much higher.
+        let mut raise = space_before;
         let mut behind = Vec::new();
         let mut front = Vec::new();
         let mut top = origin.y.0;
@@ -521,7 +524,7 @@ impl Painting<'_, '_, '_> {
                     PieceKind::Object {
                         item,
                         height: Some(height),
-                    } => self.object(*item, x, baseline - height.0, &mut front),
+                    } => self.object(*item, x, baseline - height.0, raise, &mut front),
                     PieceKind::Object { item, height: None } => {
                         if matches!(itemized.items.get(*item), Some(Item::Separator(..))) {
                             self.separator(*item, (x, piece.width), baseline, &mut front);
@@ -533,6 +536,7 @@ impl Painting<'_, '_, '_> {
                 }
             }
             top += line.height.0;
+            raise = 0.0;
         }
         out.extend(behind);
         out.extend(front);
@@ -1194,8 +1198,10 @@ impl Painting<'_, '_, '_> {
     }
 
     /// Adds to `out` what the inline object of item `item` shows, its box's top left
-    /// corner at `x`, `top`: inside the room its effects take.
-    fn object(&mut self, item: usize, x: f64, top: f64, out: &mut Vec<DisplayItem>) {
+    /// corner at `x`, `top`: inside the room its effects take, and `raise` higher if the
+    /// object is [raised by the space before](crate::ir::InlineObject::raised_by_space_before) laid
+    /// out above its line, which is `raise`.
+    fn object(&mut self, item: usize, x: f64, top: f64, raise: f64, out: &mut Vec<DisplayItem>) {
         let Some(Item::Object(path)) = self.layout.itemized.items.get(item) else {
             return;
         };
@@ -1203,9 +1209,14 @@ impl Painting<'_, '_, '_> {
             return;
         };
         let extent = object.effect_extent();
+        let raise = if object.raised_by_space_before() {
+            raise
+        } else {
+            0.0
+        };
         let at = Point {
             x: Pt(x + extent.left().0),
-            y: Pt(top + extent.top().0),
+            y: Pt(top + extent.top().0 - raise),
         };
         self.content(item, object.content(), (at, object.size()), out);
     }

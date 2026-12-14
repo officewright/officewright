@@ -231,16 +231,26 @@ ir_struct! {
         /// adds `l`, `r` and `t` at the left, right and top, where the standard says
         /// bottom (MS-OI29500 2.1.1352 a).
         copy effect_extent: Insets => with_effect_extent;
+        /// Whether, in its paragraph's first line, the object is drawn as much higher as
+        /// the paragraph's space before laid out above that line, which the line keeps:
+        /// Word draws an inline VML text box from the paragraph's top, above its space
+        /// before, as its render of `word-rules/E-textbox-vml-inline.docx` shows (#521).
+        /// Where a page or column break drops the space, or no space is laid out above the
+        /// paragraph, as in a table cell or a text box, the object is drawn where it would
+        /// be without it.
+        copy raised_by_space_before: bool => with_raised_by_space_before;
     }
 }
 
 impl InlineObject {
-    /// An object showing this content in a frame of this size, without effects.
+    /// An object showing this content in a frame of this size, without effects, drawn
+    /// in its line.
     pub fn new(content: ObjectContent, size: Size) -> Self {
         Self {
             content,
             size,
             effect_extent: Insets::default(),
+            raised_by_space_before: false,
         }
     }
 }
