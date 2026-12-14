@@ -1,0 +1,512 @@
+{
+"format": 1,
+"document": "word-rules/E-table-style-no-defaults.docx",
+"pdf_sha256": "c2d7b17a72f4ba4199bf880be4ad3403039f5fa32c140faa2efc56f4a670d097",
+"made_with": "pdftotext 26.11.0 -bbox-layout",
+"units": "points, origin at the top left of the page, y downwards",
+"page_count": 1,
+"fonts_not_embedded": [],
+"fonts_rasterized_with": [],
+"compat_flags_dropped": [],
+"compat_flags_added": [
+"useFELayout",
+"useWord2013TrackBottomHyphenation=1"
+],
+"styles_changed": [
+"- Normal: rPr/sz val=22",
+"- Normal: rPr/szCs val=22",
+"- docDefaults: pPrDefault/pPr/spacing after=0",
+"- docDefaults: pPrDefault/pPr/spacing line=240",
+"- docDefaults: pPrDefault/pPr/spacing lineRule=auto",
+"- docDefaults: pPrDefault/pPr/widowControl",
+"+ docDefaults: rPrDefault/rPr/kern val=2",
+"+ docDefaults: rPrDefault/rPr/lang bidi=ar-SA",
+"+ docDefaults: rPrDefault/rPr/lang eastAsia=en-US",
+"+ docDefaults: rPrDefault/rPr/lang val=en-US",
+"+ docDefaults: rPrDefault/rPr/ligatures",
+"+ docDefaults: rPrDefault/rPr/rFonts asciiTheme=minorHAnsi",
+"+ docDefaults: rPrDefault/rPr/rFonts cstheme=minorBidi",
+"+ docDefaults: rPrDefault/rPr/rFonts eastAsiaTheme=minorEastAsia",
+"+ docDefaults: rPrDefault/rPr/rFonts hAnsiTheme=minorHAnsi",
+"+ docDefaults: rPrDefault/rPr/sz val=22",
+"+ docDefaults: rPrDefault/rPr/szCs val=22"
+],
+"numbering_changed": [],
+"paragraph_styles_changed": [],
+"page_breaks": [],
+"links": [],
+"destinations": [],
+"pages": [
+{
+"number": 1,
+"width": 595.32,
+"height": 841.92,
+"lines": [
+{
+"text": "Case 01: a table in the style Big (14 pt, centred); no run properties in the document defaults, Normal",
+"box": [
+72.024,
+74.16,
+518.813,
+85.2
+],
+"words": [
+{
+"text": "Case",
+"box": [
+72.024,
+74.16,
+93.011,
+85.2
+]
+},
+{
+"text": "01:",
+"box": [
+95.429,
+74.16,
+109.538,
+85.2
+]
+},
+{
+"text": "a",
+"box": [
+112.066,
+74.16,
+117.354,
+85.2
+]
+},
+{
+"text": "table",
+"box": [
+119.772,
+74.16,
+142.448,
+85.2
+]
+},
+{
+"text": "in",
+"box": [
+144.943,
+74.16,
+153.278,
+85.2
+]
+},
+{
+"text": "the",
+"box": [
+155.652,
+74.16,
+170.644,
+85.2
+]
+},
+{
+"text": "style",
+"box": [
+173.139,
+74.16,
+194.038,
+85.2
+]
+},
+{
+"text": "Big",
+"box": [
+196.412,
+74.16,
+210.156,
+85.2
+]
+},
+{
+"text": "(14",
+"box": [
+212.607,
+74.16,
+227.103,
+85.2
+]
+},
+{
+"text": "pt,",
+"box": [
+229.631,
+74.16,
+241.753,
+85.2
+]
+},
+{
+"text": "centred);",
+"box": [
+244.281,
+74.16,
+284.919,
+85.2
+]
+},
+{
+"text": "no",
+"box": [
+287.448,
+74.16,
+299.062,
+85.2
+]
+},
+{
+"text": "run",
+"box": [
+301.49,
+74.16,
+316.792,
+85.2
+]
+},
+{
+"text": "properties",
+"box": [
+319.254,
+74.16,
+365.567,
+85.2
+]
+},
+{
+"text": "in",
+"box": [
+368.106,
+74.16,
+376.441,
+85.2
+]
+},
+{
+"text": "the",
+"box": [
+378.881,
+74.16,
+393.752,
+85.2
+]
+},
+{
+"text": "document",
+"box": [
+396.28,
+74.16,
+441.743,
+85.2
+]
+},
+{
+"text": "defaults,",
+"box": [
+444.271,
+74.16,
+482.911,
+85.2
+]
+},
+{
+"text": "Normal",
+"box": [
+485.406,
+74.16,
+518.813,
+85.2
+]
+}
+]
+},
+{
+"text": "w:sz 22 (11 pt, the size Word gives text without them)",
+"box": [
+72.024,
+87.62,
+311.89,
+98.66
+],
+"words": [
+{
+"text": "w:sz",
+"box": [
+72.024,
+87.62,
+91.488,
+98.66
+]
+},
+{
+"text": "22",
+"box": [
+93.938,
+87.62,
+105.078,
+98.66
+]
+},
+{
+"text": "(11",
+"box": [
+107.507,
+87.62,
+121.98,
+98.66
+]
+},
+{
+"text": "pt,",
+"box": [
+124.508,
+87.62,
+136.652,
+98.66
+]
+},
+{
+"text": "the",
+"box": [
+139.147,
+87.62,
+154.14,
+98.66
+]
+},
+{
+"text": "size",
+"box": [
+156.535,
+87.62,
+172.974,
+98.66
+]
+},
+{
+"text": "Word",
+"box": [
+175.502,
+87.62,
+200.011,
+98.66
+]
+},
+{
+"text": "gives",
+"box": [
+202.473,
+87.62,
+224.917,
+98.66
+]
+},
+{
+"text": "text",
+"box": [
+227.456,
+87.62,
+244.712,
+98.66
+]
+},
+{
+"text": "without",
+"box": [
+247.24,
+87.62,
+282.369,
+98.66
+]
+},
+{
+"text": "them)",
+"box": [
+284.787,
+87.62,
+311.89,
+98.66
+]
+}
+]
+},
+{
+"text": "r1c1",
+"box": [
+172.58,
+102.17,
+197.585,
+116.21
+],
+"words": [
+{
+"text": "r1c1",
+"box": [
+172.58,
+102.17,
+197.585,
+116.21
+]
+}
+]
+},
+{
+"text": "r2c1",
+"box": [
+172.58,
+119.81,
+197.585,
+133.85
+],
+"words": [
+{
+"text": "r2c1",
+"box": [
+172.58,
+119.81,
+197.585,
+133.85
+]
+}
+]
+},
+{
+"text": "Case 02: a paragraph after the table, in Normal",
+"box": [
+72.024,
+150.14,
+280.934,
+161.18
+],
+"words": [
+{
+"text": "Case",
+"box": [
+72.024,
+150.14,
+93.011,
+161.18
+]
+},
+{
+"text": "02:",
+"box": [
+95.429,
+150.14,
+109.538,
+161.18
+]
+},
+{
+"text": "a",
+"box": [
+112.066,
+150.14,
+117.354,
+161.18
+]
+},
+{
+"text": "paragraph",
+"box": [
+119.882,
+150.14,
+165.4,
+161.18
+]
+},
+{
+"text": "after",
+"box": [
+167.763,
+150.14,
+189.015,
+161.18
+]
+},
+{
+"text": "the",
+"box": [
+191.4,
+150.14,
+206.392,
+161.18
+]
+},
+{
+"text": "table,",
+"box": [
+208.887,
+150.14,
+234.235,
+161.18
+]
+},
+{
+"text": "in",
+"box": [
+236.73,
+150.14,
+245.065,
+161.18
+]
+},
+{
+"text": "Normal",
+"box": [
+247.56,
+150.14,
+280.934,
+161.18
+]
+}
+]
+},
+{
+"text": "r1c2",
+"box": [
+398.23,
+102.17,
+423.235,
+116.21
+],
+"words": [
+{
+"text": "r1c2",
+"box": [
+398.23,
+102.17,
+423.235,
+116.21
+]
+}
+]
+},
+{
+"text": "r2c2",
+"box": [
+398.23,
+119.81,
+423.235,
+133.85
+],
+"words": [
+{
+"text": "r2c2",
+"box": [
+398.23,
+119.81,
+423.235,
+133.85
+]
+}
+]
+}
+]
+}
+]
+}
