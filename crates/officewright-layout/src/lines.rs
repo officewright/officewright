@@ -1640,7 +1640,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // not the line's text, so a line of a label alone takes the height an empty line
         // takes, its break's or else the paragraph mark's; a line of a label and an inline
         // picture or text box takes what a line of the picture alone takes, or the label's
-        // ascent where that is more: hypotheses until a Word render.
+        // ascent and leading where that is more: hypotheses until a Word render.
         let label_end = self.label_end();
         let no_descent = |metrics: LineMetrics| LineMetrics {
             descent: Pt(0.0),

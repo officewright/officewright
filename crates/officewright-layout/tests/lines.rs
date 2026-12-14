@@ -2676,8 +2676,10 @@ fn a_list_label_s_leading_counts_as_word_s_lines_show() -> TestResult {
     // Liberation Sans 9 pt whose bullet takes the paragraph mark's 10 pt, 45.12 pt from the
     // first to the last. With the label's ascent and its leading, 0.327 + 9.053, over the
     // text's descent, 1.907, the lines are 11.287 pt and the four 45.15 pt; without the
-    // leading 45.02. Word rounds positions to 1/600 in, so a right height lands within half
-    // of that, 0.06 pt.
+    // leading 45.02. Word rounds each position to 1/600 in, so the span between two may be a
+    // step off; the leading's lines reproduce Word's positions for about three starting
+    // offsets in four, those without it for about one in seven. The test takes 0.06 pt,
+    // which keeps the first and refuses the second.
     let book = book()?;
     let word = word_lines_in("generated", "cv-en-sidebar-open")?;
     let bullets: Vec<f64> = word
