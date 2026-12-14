@@ -48,6 +48,13 @@ pub(super) fn bare_floating_picture(id: &str) -> String {
     )
 }
 
+/// A run with a floating picture of the image of relationship `id`, as
+/// [`bare_floating_picture`] writes it, around which text wraps as `wrap`, a `wp:wrap*`
+/// element, says.
+pub(super) fn wrapped_picture(id: &str, wrap: &str) -> String {
+    bare_floating_picture(id).replace("<wp:docPr", &format!("{wrap}<wp:docPr"))
+}
+
 /// A run with a picture in the line whose width is negative.
 pub(super) fn picture_of_negative_width(id: &str) -> String {
     format!(
@@ -305,7 +312,7 @@ fn reads_what_a_floating_picture_leaves_out_and_a_negative_size() {
         (anchor.vertical_reference(), anchor.vertical_offset()),
         (None, Some(Pt(2.0)))
     );
-    assert_eq!(anchor.wrap(), None);
+    assert_eq!((anchor.wrap(), anchor.wrap_side()), (None, None));
     // ECMA-376 Part 1, §20.4.2.3 requires layoutInCell and allowOverlap; missing, they
     // are taken as on, our choice, and the others as off.
     assert!(anchor.layout_in_cell() && anchor.allow_overlap());
@@ -1099,4 +1106,66 @@ fn lists_a_border_around_a_picture_in_the_line_only() {
         ["borders around text (w:bdr) are not drawn, here and wherever else the document has them"]
     );
     assert!(entries(floating_picture("rIdPng")).is_empty());
+}
+
+#[test]
+fn reads_the_side_text_wraps_on_around_a_floating_picture() {
+    let sides = [
+        ("bothSides", WrapSide::BothSides),
+        ("left", WrapSide::Left),
+        ("right", WrapSide::Right),
+        ("largest", WrapSide::Largest),
+    ];
+    let kinds = [
+        ("wrapSquare", WrapKind::Square),
+        ("wrapTight", WrapKind::Tight),
+        ("wrapThrough", WrapKind::Through),
+    ];
+    let read = |wrap: &str| {
+        let document = with_images(&format!("<w:p>{}</w:p>", wrapped_picture("rIdPng", wrap)));
+        let anchor = drawings(&document)[0].anchor().unwrap();
+        ((anchor.wrap(), anchor.wrap_side()), reported(&document))
+    };
+    for (element, kind) in kinds {
+        for (value, side) in sides {
+            let wrap = format!(r#"<wp:{element} wrapText="{value}"/>"#);
+            assert_eq!(
+                read(&wrap),
+                ((Some(kind), Some(side)), Vec::new()),
+                "{wrap}"
+            );
+        }
+        // Not written, though ECMA-376 requires it, the side is not known; a value that is
+        // not one of ST_WrapText, such as VML's `both`, is reported and read as not written.
+        let bare = format!("<wp:{element}/>");
+        assert_eq!(read(&bare), ((Some(kind), None), Vec::new()), "{bare}");
+        let odd = format!(r#"<wp:{element} wrapText="both"/>"#);
+        assert_eq!(
+            read(&odd),
+            (
+                (Some(kind), None),
+                vec![format!(
+                    r#"wp:{element} wrapText="both" is not valid; it is ignored"#
+                )]
+            )
+        );
+    }
+    // Wrapping without sides has none, and of two wrap elements the last counts, its side
+    // with it.
+    assert_eq!(
+        read("<wp:wrapTopAndBottom/>"),
+        ((Some(WrapKind::TopAndBottom), None), Vec::new())
+    );
+    assert_eq!(
+        read(r#"<wp:wrapSquare wrapText="left"/><wp:wrapNone/>"#),
+        ((Some(WrapKind::None), None), Vec::new())
+    );
+    assert_eq!(
+        read(r#"<wp:wrapSquare wrapText="left"/><wp:wrapTopAndBottom/>"#),
+        ((Some(WrapKind::TopAndBottom), None), Vec::new())
+    );
+    assert_eq!(
+        read(r#"<wp:wrapTopAndBottom/><wp:wrapTight wrapText="right"/>"#),
+        ((Some(WrapKind::Tight), Some(WrapSide::Right)), Vec::new())
+    );
 }
