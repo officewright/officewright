@@ -1034,7 +1034,7 @@ mod tests {
     /// A face in which `A` makes `copies` glyphs, of `lookups` lookups, all but one of
     /// which HarfRust skips for text of `A`s alone: its work counts far more than it takes.
     /// Past the 16,384 lookups of `GSUB` that the check of the layout tables lets a test
-    /// font have, the rest are subtables a `kerx` table declares and does not hold.
+    /// font have, the rest are subtables of a `kerx` table, which kern nothing.
     fn counted_face(copies: u16, lookups: u64) -> ShapingFace {
         let kerx = lookups.saturating_sub(16_384);
         let unused = u16::try_from(lookups - kerx - 1).expect("fewer lookups");
@@ -1044,9 +1044,12 @@ mod tests {
             unused,
         );
         if kerx > 0 {
-            let declared = u16::try_from(kerx).expect("at most 1,024");
-            let mut table = vec![0, 2, 0, 0, 0, 0];
-            table.extend(declared.to_be_bytes());
+            // A `kerx` table of `kerx` subtables of format 0 without pairs, 28 bytes each.
+            let mut table = vec![0, 2, 0, 0, 0, 0, 0, 0];
+            for _ in 0..kerx {
+                table.extend(28u32.to_be_bytes());
+                table.extend([0; 24]);
+            }
             data = crate::testing::with_table(data, b"kerx", &table);
         }
         let face = ShapingFace::new(FontFace::from_bytes(data, 0).expect("the test font"));
@@ -1072,7 +1075,8 @@ mod tests {
             );
             assert_eq!(run.nominal(), None);
         }
-        // Ten times the floor's worth of work, and the layout is not past its allowance.
+        // Almost four times the floor's worth of work, and the layout is not past its
+        // allowance.
         assert!(work.done > 3 * DOCUMENT_WORK_FLOOR, "{work:?}");
         assert!(!work.over, "{work:?}");
         assert_eq!(face.refused(), None);

@@ -113,10 +113,11 @@ pub(crate) fn within_budget(data: &[u8], index: u32) -> bool {
 /// The lookups of the `GSUB` and `GPOS` tables of face `index` of the font file `data`,
 /// and the subtables of its `morx`, `mort`, `kerx` and `kern` tables, which HarfRust
 /// applies in their place when a face has them: the most of them HarfRust may apply to
-/// each glyph of a run, which the shaper counts its work by (#405). It reads each table's
-/// counts alone, so it takes the same short time whatever the face. A table the file does
-/// not hold, or whose lookup list lies outside it, counts none, as HarfRust applies none
-/// of it.
+/// each glyph of a run, which the shaper counts its work by (#405). It reads the lookup
+/// counts of `GSUB` and `GPOS` alone and walks the AAT tables' subtables by their lengths
+/// ([`aat_subtables`]), so it takes time in proportion to those tables at most. A table the
+/// file does not hold, or whose lookup list lies outside it, counts none, as HarfRust
+/// applies none of it.
 pub(crate) fn lookups(data: &[u8], index: u32) -> u64 {
     let Some(directory) = table_directory(data, index) else {
         return 0;
@@ -139,7 +140,13 @@ pub(crate) fn lookups(data: &[u8], index: u32) -> u64 {
                 .filter(|&list| list != 0)
                 .and_then(|list| u16_at(data, table.checked_add(usize::from(list))?))
                 .map(u64::from),
-            b"morx" | b"mort" | b"kerx" | b"kern" => Some(aat_subtables(data, table, tag)),
+            b"morx" | b"mort" | b"kerx" | b"kern" => {
+                let end = u32_at(data, record.saturating_add(12))
+                    .and_then(|length| usize::try_from(length).ok())
+                    .and_then(|length| table.checked_add(length))
+                    .map_or(data.len(), |end| end.min(data.len()));
+                Some(aat_subtables(data, (table, end), tag))
+            }
             _ => None,
         };
         count += found.unwrap_or(0);
@@ -147,65 +154,129 @@ pub(crate) fn lookups(data: &[u8], index: u32) -> u64 {
     count
 }
 
-/// The most subtables HarfRust applies of a `morx`, `mort`, `kerx` or `kern` table: it
-/// ignores a table that declares more (`MAX_SUBTABLES` in its `aat` module, as
-/// HarfBuzz's `HB_AAT_MAX_SUBTABLES`).
-const MAX_AAT_SUBTABLES: u64 = 1024;
-
-/// The subtables of the AAT table `tag` at `table` in `data`: those of every chain of a
-/// `morx` or `mort` table, or a `kerx` or `kern` table's own, at most
-/// [`MAX_AAT_SUBTABLES`]; none for a table cut short. A chain is at least as long as its
-/// header, so the chains read are at most the table's length over that.
-fn aat_subtables(data: &[u8], table: usize, tag: &[u8]) -> u64 {
-    let count = |at: usize| u32_at(data, table.checked_add(at)?).map(u64::from);
-    let subtables = match tag {
+/// The subtables HarfRust applies of the AAT table `tag` at `table` in `data`, which ends
+/// at `end`: those of every chain of a `morx` or `mort` table, those of a `kerx` table, and
+/// those of a `kern` table up to its count. HarfRust reads them through read-fonts, which
+/// walks the chains and their subtables by the length each gives, to the end of the table
+/// or chain, whatever count a header declares, so they are counted the same way ([`walk`]);
+/// a header's count does not bound them, nor does HarfRust's limit of 1,024 subtables,
+/// which reads the counts. Each subtable takes a byte at least, so the walk takes time in
+/// proportion to the table's length.
+fn aat_subtables(data: &[u8], (table, end): (usize, usize), tag: &[u8]) -> u64 {
+    let mut count = 0u64;
+    match tag {
         b"morx" | b"mort" => {
-            // `morx`: a 32-bit chain count, then chains of 16-byte headers whose last
-            // field is a 32-bit subtable count; `mort`: chains of 12-byte headers whose
-            // last field is a 16-bit one. Each header gives its chain's length.
-            let (header, wide) = if tag == b"morx" {
-                (16, true)
-            } else {
-                (12, false)
+            // `morx`: chains of 16-byte headers with a 32-bit feature count at 8 and
+            // subtables with a 32-bit length; `mort`: 12-byte headers with a 16-bit feature
+            // count at 8 and subtables with a 16-bit length. Each chain gives its length at
+            // 4, and each feature entry takes 12 bytes.
+            let wide = tag == b"morx";
+            let chain_length = |at: usize| {
+                u32_at(data, at.checked_add(4)?).and_then(|length| usize::try_from(length).ok())
             };
-            let chains = count(4).unwrap_or(0);
-            let mut at = table.saturating_add(8);
-            let mut total = 0u64;
-            for _ in 0..chains {
-                let subtables = if wide {
-                    at.checked_add(12)
-                        .and_then(|field| u32_at(data, field))
-                        .map(u64::from)
-                } else {
-                    at.checked_add(10)
-                        .and_then(|field| u16_at(data, field))
-                        .map(u64::from)
-                };
-                let length = at
-                    .checked_add(4)
-                    .and_then(|field| u32_at(data, field))
-                    .and_then(|length| usize::try_from(length).ok());
-                let (Some(subtables), Some(length)) = (subtables, length) else {
-                    break;
-                };
-                total = total.saturating_add(subtables);
-                if total >= MAX_AAT_SUBTABLES || length < header {
-                    break;
-                }
-                at = at.saturating_add(length);
-            }
-            total
+            walk(
+                (table.saturating_add(8), end),
+                chain_length,
+                |chain, chain_end| {
+                    let features = if wide {
+                        chain
+                            .checked_add(8)
+                            .and_then(|at| u32_at(data, at))
+                            .and_then(|count| usize::try_from(count).ok())
+                    } else {
+                        chain
+                            .checked_add(8)
+                            .and_then(|at| u16_at(data, at))
+                            .map(usize::from)
+                    };
+                    let header = if wide { 16 } else { 12 };
+                    let Some(first) = features
+                        .and_then(|features| features.checked_mul(12))
+                        .and_then(|bytes| bytes.checked_add(header))
+                        .and_then(|bytes| chain.checked_add(bytes))
+                    else {
+                        return;
+                    };
+                    let subtable_length = |at: usize| {
+                        if wide {
+                            u32_at(data, at).and_then(|length| usize::try_from(length).ok())
+                        } else {
+                            u16_at(data, at).map(usize::from)
+                        }
+                    };
+                    walk((first, chain_end), subtable_length, |_, _| count += 1);
+                },
+            );
         }
-        b"kerx" => count(4).unwrap_or(0),
-        // `kern`: version 0 (OpenType) with a 16-bit table count, or version 1.0 (Apple)
-        // with a 32-bit one.
-        _ => match u16_at(data, table) {
-            Some(0) => u16_at(data, table.saturating_add(2)).map_or(0, u64::from),
-            Some(1) => count(4).unwrap_or(0),
-            _ => 0,
-        },
-    };
-    subtables.min(MAX_AAT_SUBTABLES)
+        b"kerx" => {
+            let length =
+                |at: usize| u32_at(data, at).and_then(|length| usize::try_from(length).ok());
+            walk((table.saturating_add(8), end), length, |_, _| count += 1);
+        }
+        // `kern`: version 0 (OpenType), a 16-bit count and subtables whose 16-bit length is
+        // at 2, the last one running to the end of the table; any other version (Apple's),
+        // a 32-bit count and subtables whose 32-bit length is at 0. read-fonts stops at the
+        // count.
+        _ => {
+            let open_type = u16_at(data, table) == Some(0);
+            let (mut left, mut at) = if open_type {
+                (
+                    u16_at(data, table.saturating_add(2)).map_or(0, u32::from),
+                    table.saturating_add(4),
+                )
+            } else {
+                (
+                    u32_at(data, table.saturating_add(4)).unwrap_or(0),
+                    table.saturating_add(8),
+                )
+            };
+            while left > 0 && at < end {
+                left -= 1;
+                let length = if !open_type {
+                    u32_at(data, at).and_then(|length| usize::try_from(length).ok())
+                } else if left == 0 {
+                    Some(end - at)
+                } else {
+                    at.checked_add(2)
+                        .and_then(|field| u16_at(data, field))
+                        .map(usize::from)
+                };
+                let Some(next) = length
+                    .filter(|&length| length > 0)
+                    .and_then(|length| at.checked_add(length))
+                    .filter(|&next| next <= end)
+                else {
+                    break;
+                };
+                count += 1;
+                at = next;
+            }
+        }
+    }
+    count
+}
+
+/// Walks the items that lie one after another in the bytes `from..to`, each `length(at)`
+/// bytes long, as read-fonts walks its arrays of items of their own lengths: to `to`, and
+/// no further than an item of length 0 or one that would end past `to`; calls `item` with
+/// the bytes of each.
+fn walk(
+    (from, to): (usize, usize),
+    length: impl Fn(usize) -> Option<usize>,
+    mut item: impl FnMut(usize, usize),
+) {
+    let mut at = from;
+    while at < to {
+        let Some(next) = length(at)
+            .filter(|&length| length > 0)
+            .and_then(|length| at.checked_add(length))
+            .filter(|&next| next <= to)
+        else {
+            break;
+        };
+        item(at, next);
+        at = next;
+    }
 }
 
 /// Where the table directory of face `index` of the font file `data` starts; `None` for a
@@ -681,39 +752,73 @@ mod tests {
     #[test]
     fn counts_the_subtables_of_the_aat_tables_harfrust_applies() {
         // Issue #405: HarfRust applies `morx` or `mort` in place of `GSUB`, and `kerx` or
-        // `kern` where `GPOS` does not kern; each subtable walks the whole buffer.
+        // `kern` where `GPOS` does not kern; each subtable walks the whole buffer. It reads
+        // them through read-fonts, which walks chains and subtables by their lengths to the
+        // end of the table, whatever count a header declares.
         let with = |tag: &[u8; 4], table: Vec<u8>| lookups(&with_table(minimal(), tag, &table), 0);
-        // Two `morx` chains, of 3 and 4 subtables, each of a header alone.
-        let chain = |subtables: u16| be(&[0, 1, 0, 16, 0, 0, 0, subtables]);
-        let morx = |chains: &[Vec<u8>]| {
-            let count = u16::try_from(chains.len()).expect("few");
-            let mut table = be(&[2, 0, 0, count]);
+        // A `morx` subtable of its 12-byte header alone, and a chain of a 16-byte header,
+        // no features and `held` such subtables, which declares `declared`.
+        let subtable = be(&[0, 12, 0, 0, 0, 0]);
+        let chain = |held: u16, declared: u16| {
+            let length = 16 + 12 * held;
+            let mut chain = be(&[0, 1, 0, length, 0, 0, 0, declared]);
+            for _ in 0..held {
+                chain.extend(&subtable);
+            }
+            chain
+        };
+        let morx = |declared: u16, chains: &[Vec<u8>]| {
+            let mut table = be(&[2, 0, 0, declared]);
             table.extend(chains.concat());
             table
         };
-        assert_eq!(with(b"morx", morx(&[chain(3), chain(4)])), 7);
-        // At most 1,024, which HarfRust applies at most; a chain no longer than its header
-        // ends the count, which reads no chain twice.
-        assert_eq!(with(b"morx", morx(&[chain(1000), chain(1000)])), 1024);
-        let mut stuck = chain(3);
-        stuck[7] = 0;
-        assert_eq!(with(b"morx", morx(&[stuck, chain(4)])), 3);
-        // Chains the table does not hold count none.
-        let mut short = morx(&[chain(3)]);
-        short[7] = 5;
-        assert_eq!(with(b"morx", short), 3);
-        // A `mort` chain: a 12-byte header with a 16-bit subtable count.
-        assert_eq!(with(b"mort", be(&[1, 0, 0, 1, 0, 1, 0, 12, 0, 5])), 5);
-        assert_eq!(with(b"kerx", be(&[2, 0, 0, 6])), 6);
-        // `kern` of version 0 (OpenType) and of version 1.0 (Apple).
-        assert_eq!(with(b"kern", be(&[0, 2])), 2);
-        assert_eq!(with(b"kern", be(&[1, 0, 0, 3])), 3);
-        assert_eq!(with(b"kern", be(&[1, 0, 0xFFFF, 0xFFFF])), 1024);
+        assert_eq!(with(b"morx", morx(2, &[chain(3, 3), chain(4, 4)])), 7);
+        // What the headers declare does not count: chains and subtables do, to the end.
+        assert_eq!(with(b"morx", morx(0, &[chain(3, 0), chain(4, 9000)])), 7);
+        // A chain of length 0 ends the walk, and so does a subtable longer than its chain.
+        let mut stuck = chain(3, 3);
+        stuck[6..8].copy_from_slice(&0u16.to_be_bytes());
+        assert_eq!(
+            with(b"morx", morx(2, &[chain(2, 2), stuck, chain(4, 4)])),
+            2
+        );
+        let mut long = chain(3, 3);
+        long[16..20].copy_from_slice(&100u32.to_be_bytes());
+        assert_eq!(with(b"morx", morx(1, &[long])), 0);
+        // A `mort` chain: a 12-byte header, subtables with a 16-bit length (8 bytes each).
+        let mut mort = be(&[1, 0, 0, 1, 0, 1, 0, 12 + 8 * 5, 0, 0]);
+        for _ in 0..5 {
+            mort.extend(be(&[8, 0, 0, 0]));
+        }
+        assert_eq!(with(b"mort", mort), 5);
+        // `kerx`: subtables with a 32-bit length, to the end, the count read nowhere.
+        let mut kerx = be(&[2, 0, 0, 0]);
+        for _ in 0..6 {
+            kerx.extend(be(&[0, 12, 0, 0, 0, 0]));
+        }
+        assert_eq!(with(b"kerx", kerx.clone()), 6);
+        // `kern` of version 0 (OpenType): its count bounds the walk, and its last subtable
+        // runs to the end of the table.
+        let mut open_type = be(&[0, 2]);
+        open_type.extend(be(&[0, 6, 0]));
+        open_type.extend(be(&[0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(with(b"kern", open_type), 2);
+        // Any other version is Apple's: a 32-bit count and subtables with a 32-bit length;
+        // version 2.0 too, which read-fonts reads as Apple's.
+        let apple = |version: u16| {
+            let mut table = be(&[version, 0, 0, 3]);
+            for _ in 0..3 {
+                table.extend(be(&[0, 8, 0, 0]));
+            }
+            table
+        };
+        assert_eq!(with(b"kern", apple(1)), 3);
+        assert_eq!(with(b"kern", apple(2)), 3);
         // With the lookups of `GSUB`.
         let both = with_table(
             with_table(minimal(), b"GSUB", &shared(1, 300, 1, &coverage(1))),
             b"kerx",
-            &be(&[2, 0, 0, 6]),
+            &kerx,
         );
         assert_eq!(lookups(&both, 0), 306);
     }
