@@ -1956,6 +1956,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }
         let cost = paragraph_cost(self.document, paragraph, true);
         if cost > self.wrap_budget {
+            // A first line that keeps, from where it was laid out before, room above it that
+            // would put its glyphs past the page's bottom edge, starts at the page's top
+            // instead, over or under the objects, so that its text is on the page (#667).
+            if let Some(line) = layout.lines.get_mut(first) {
+                let text_bottom = top + line.above.0 + line.baseline.0 + line.descent.0;
+                if line.above.0 > EPSILON && text_bottom > setup.size().height().0 + EPSILON {
+                    line.above = Pt(0.0);
+                }
+            }
             self.fonts.report_once(
                 ReportKind::Overflow,
                 &flowed.location,

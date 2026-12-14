@@ -678,6 +678,54 @@ fn laying_paragraphs_out_again_around_objects_is_bounded() {
 }
 
 #[test]
+fn a_line_laid_out_as_before_once_the_budget_is_spent_is_drawn_on_its_page() {
+    use super::{MAX_FRAME_DRAWN, MAX_FRAME_LAID, paginate_wrapping};
+    use crate::tables::MAX_TABLE_REDRAWN;
+
+    // #667: a picture of 100 by 300 pt, 30 pt below the top of the paragraph that anchors
+    // it, wrapped top and bottom, reaches past the bottom of the page (200 pt). With a wrap
+    // budget that lays the paragraph out again once but not twice, a later page's first
+    // line kept the room above it from the page before, and was drawn at baseline 346, past
+    // the page's edge. It starts at the page's top instead, and every line of every page
+    // is on it.
+    let document = document(|style, document| {
+        let wrapping = Wrapping {
+            wrap: Wrap::TopAndBottom,
+            side: WrapSide::BothSides,
+            distances: [0.0; 4],
+        };
+        let object = picture(
+            document,
+            (100.0, 300.0),
+            at(0.0),
+            from_paragraph(30.0),
+            wrapping,
+        );
+        vec![paragraph(style, vec![object], 40)]
+    });
+    let cost = match document.sections().first().and_then(|s| s.blocks().first()) {
+        Some(Block::Paragraph(paragraph)) => super::paragraph_cost(&document, paragraph, true),
+        _ => panic!("a paragraph"),
+    };
+    for budget in [cost, 2 * cost - 1] {
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let budgets = ((MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN), budget);
+        let laid = paginate_wrapping(&document, (&mut fonts, &mut shaper), 100, budgets, Vec::new)
+            .expect("pages");
+        for (n, page) in laid.sink.iter().enumerate() {
+            for (x, baseline) in lines(page) {
+                assert!(
+                    baseline <= 200.0,
+                    "budget {budget}, page {n}: a line at ({x}, {baseline})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn text_wraps_around_the_first_objects_of_a_page_only() {
     use crate::wrap::MAX_EXCLUSIONS;
 
