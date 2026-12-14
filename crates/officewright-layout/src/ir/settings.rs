@@ -24,10 +24,12 @@ ir_struct! {
         /// Whether even pages have headers and footers of their own.
         copy even_and_odd_headers: bool = false => with_even_and_odd_headers;
         /// Whether the left and right margins of facing pages mirror each other. Not laid
-        /// out yet.
+        /// out yet: even pages take the margins of odd pages, and a document whose even
+        /// pages they would move is reported.
         copy mirror_margins: bool = false => with_mirror_margins;
         /// Whether the gutter is at the top of the page instead of the left. Not laid out
-        /// yet.
+        /// yet: the gutter is laid out on the left, and a document with a gutter is
+        /// reported.
         copy gutter_at_top: bool = false => with_gutter_at_top;
         /// Automatic hyphenation.
         copy hyphenation: Hyphenation = Hyphenation::default() => with_hyphenation;

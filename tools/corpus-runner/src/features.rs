@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 142] = [
+pub const MESSAGES: [(&str, Option<&str>); 144] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -126,6 +126,8 @@ pub const MESSAGES: [(&str, Option<&str>); 142] = [
     ("go around a floating object it positions from a line", None),
     ("a line does not go around a floating object it holds", None),
     ("text in columns is laid out in one column", None),
+    ("mirrored margins are not laid out", None),
+    ("a gutter at the top of the page", None),
     ("a continuous section with another page size", None),
     ("the document grid", None),
     ("spacing in line units on a document grid", None),
@@ -317,6 +319,16 @@ mod tests {
             ),
             (
                 "text does not wrap around floating objects yet: it runs over or under them",
+                Class::NotRequired,
+            ),
+            // The layout's words, `Pager::report_margins` in officewright-layout's pages.rs.
+            (
+                "mirrored margins are not laid out: even pages take the left and right margins \
+                 of odd pages",
+                Class::NotRequired,
+            ),
+            (
+                "a gutter at the top of the page is laid out on its left",
                 Class::NotRequired,
             ),
             // The layout's words, `report_shaping` in officewright-layout's itemize.rs.

@@ -2679,6 +2679,39 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         self.add_page(section, setup, false)
     }
 
+    /// Reports, once, the margins of page `number` of section `section` with `setup` that
+    /// the layout does not lay out: every page takes the left and right margins of an odd
+    /// page, with the gutter on its left (#376). So mirrored margins are reported on an
+    /// even page whose margins they would move, and a gutter at the top where there is a
+    /// gutter.
+    fn report_margins(&mut self, section: usize, setup: &PageSetup, number: u32) {
+        let settings = self.document.settings();
+        let margins = setup.margins();
+        let gutter = margins.gutter().0;
+        let mut location = Location::default();
+        location.push(Step::Field("sections"));
+        location.push(Step::Index(section));
+        if settings.mirror_margins()
+            && number % 2 == 0
+            && margins.left().0 + gutter != margins.right().0
+        {
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                &location,
+                "mirrored margins are not laid out: even pages take the left and right \
+                 margins of odd pages"
+                    .to_owned(),
+            );
+        }
+        if settings.gutter_at_top() && gutter != 0.0 {
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                &location,
+                "a gutter at the top of the page is laid out on its left".to_owned(),
+            );
+        }
+    }
+
     /// Adds a page of section `section` with `setup`, `blank` or with the header and
     /// footer it has, and moves the cursor to the top of its body: below the header and
     /// above the footer where they reach past the margins, unless a margin is negative,
@@ -2695,6 +2728,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let mut body = body(setup);
         let mut items = Vec::new();
         let mut floats = Vec::new();
+        if !blank {
+            self.report_margins(section, setup, number);
+        }
         if let Some(ir) = self.document.sections().get(section).filter(|_| !blank) {
             // The section's first page is the one it starts on, also when it is continuous
             // and starts on a page that keeps the header of the section before: Word's
@@ -5333,6 +5369,97 @@ mod tests {
             ["sections[0].blocks[1]"]
         );
         assert_eq!(laid_with(false, [(wraps, false); 3]), [""; 0]);
+    }
+
+    #[test]
+    fn mirrored_margins_and_a_gutter_at_the_top_are_reported_where_they_move_a_page() {
+        use crate::ir::DocumentSettings;
+
+        // Issue #376: every page takes an odd page's margins with the gutter on its left.
+        // Mirrored margins are reported for an even page whose margins they would move,
+        // and a gutter at the top where there is one, at the section's location.
+        let mirrored = "mirrored margins are not laid out";
+        let at_top = "a gutter at the top of the page";
+        let reported = |settings: DocumentSettings, margins: Margins, pages: usize| {
+            let mut document = Document::new(settings);
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let mut inlines = vec![Inline::text("A", style)];
+            for _ in 1..pages {
+                inlines.push(Inline::page_break(style));
+                inlines.push(Inline::text("A", style));
+            }
+            document.add_section(
+                Section::new(setup().with_margins(margins))
+                    .with_blocks(vec![Paragraph::new(style).with_inlines(inlines).into()]),
+            );
+            let (laid, report) = laid(&document, 100);
+            assert_eq!(laid.expect("pages").pages.len(), pages);
+            (
+                entries_at(&report, ReportKind::FeatureUnsupported, mirrored),
+                entries_at(&report, ReportKind::FeatureUnsupported, at_top),
+            )
+        };
+        let mirror = DocumentSettings::default().with_mirror_margins(true);
+        let top = DocumentSettings::default().with_gutter_at_top(true);
+        let margins = setup().margins();
+        let wide = margins.with_left(Pt(40.0));
+        let gutter = margins.with_gutter(Pt(5.0));
+        let none: Vec<String> = Vec::new();
+        let section = vec!["sections[0]".to_owned()];
+        // Margins that mirroring moves, on an even page: reported, by a margin or a gutter.
+        assert_eq!(
+            reported(mirror.clone(), wide, 2),
+            (section.clone(), none.clone())
+        );
+        assert_eq!(
+            reported(mirror.clone(), gutter, 2),
+            (section.clone(), none.clone())
+        );
+        // No even page, or margins that mirror into themselves: nothing moves.
+        assert_eq!(
+            reported(mirror.clone(), wide, 1),
+            (none.clone(), none.clone())
+        );
+        assert_eq!(reported(mirror, margins, 2), (none.clone(), none.clone()));
+        // A gutter at the top, on any page; none without a gutter.
+        assert_eq!(reported(top.clone(), gutter, 1), (none.clone(), section));
+        assert_eq!(reported(top, margins, 1), (none.clone(), none.clone()));
+        // Neither setting: nothing.
+        assert_eq!(
+            reported(DocumentSettings::default(), gutter, 2),
+            (none.clone(), none.clone())
+        );
+        // A blank even page, which an odd start puts before the section's first page, shows
+        // nothing that mirroring would move: nothing.
+        let mut document = Document::new(DocumentSettings::default().with_mirror_margins(true));
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        for start in [SectionStart::NextPage, SectionStart::OddPage] {
+            document.add_section(
+                Section::new(setup().with_margins(wide))
+                    .with_start(start)
+                    .with_blocks(vec![lines(style, 1, spacing(0.0, 0.0))]),
+            );
+        }
+        let (laid, report) = laid(&document, 100);
+        let numbers: Vec<u32> = laid
+            .expect("pages")
+            .pages
+            .iter()
+            .map(|p| p.number)
+            .collect();
+        assert_eq!(numbers, [1, 2, 3]);
+        assert_eq!(
+            entries_at(&report, ReportKind::FeatureUnsupported, mirrored),
+            none
+        );
     }
 
     #[test]
