@@ -23,7 +23,7 @@ use crate::ir::{
 use crate::itemize::{Item, Itemized, TextRun, drawn_size};
 use crate::lines::{EPSILON, Piece, PieceKind, PlacedGlyph, inline_at, no_font};
 use crate::metrics::{TypoRule, line_metrics};
-use crate::paragraph::{ParagraphLayout, border_measure, border_room};
+use crate::paragraph::{ParagraphLayout, border_lines, border_measure, border_room};
 use crate::report::{Location, ReportKind};
 use crate::shape::ShapingFace;
 use crate::tables::border_line;
@@ -578,14 +578,23 @@ impl Painting<'_, '_, '_> {
         let space =
             |border: Option<Border>| border.map_or(0.0, |border| border_measure(border.space().0));
         let borders = props.borders();
+        // The fill reaches the side borders where the paragraph has both, as Word's
+        // references show it for a box border and for left and right borders; beside a left
+        // border alone it keeps its extent without borders (`E-para-shading-borders` case
+        // 03, `E-para-shading-borders-sides` case 01, #597). A right border alone as a left
+        // one: a hypothesis until a Word render.
+        let (start_space, end_space) = match (borders.start(), borders.end()) {
+            (Some(start), Some(end)) => (space(Some(start)), space(Some(end))),
+            _ => (0.0, 0.0),
+        };
         let indent = props.indent();
         let start = indent
             .start()
             .0
             .min(indent.start().0 + indent.first_line().0)
             - SHADING_OUTSET
-            - space(borders.start());
-        let end = self.layout.width.0 - indent.end().0 + SHADING_OUTSET + space(borders.end());
+            - start_space;
+        let end = self.layout.width.0 - indent.end().0 + SHADING_OUTSET + end_space;
         // The room above a line that a floating object takes is shaded too: a hypothesis
         // until a Word render.
         let lines_height: f64 = self
@@ -651,10 +660,12 @@ impl Painting<'_, '_, '_> {
         let above = top.map_or(0.0, border_room);
         let below = bottom.map_or(0.0, border_room);
         let (box_top, box_bottom) = (origin.y.0 - above, origin.y.0 + height + below);
-        // How far each side border reaches out from the box: its space and its width.
+        // How far each side border reaches out from the box: its space and the widths of
+        // its lines, three for a double border, as its room counts them.
         let reach = |border: Option<Border>| {
             border.map_or(0.0, |border| {
-                border_measure(border.space().0) + border_measure(border.width().0)
+                border_measure(border.space().0)
+                    + border_measure(border.width().0) * border_lines(border.style())
             })
         };
         let span = (start - reach(borders.start()), end + reach(borders.end()));
