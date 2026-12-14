@@ -41,13 +41,19 @@
 //! with one top, baseline and height, those of all their text (Word's references have text
 //! of one size only), and widow and orphan control count it as one; each part is aligned
 //! and justified as a line of its own, the paragraph's last part not justified, the first
-//! line's indent and list label going in its first part, and tab stops measured from the
-//! column's start edge as on any line; a part is filled by first fit as a line is, so that
-//! a word wider than it is cut between its characters and goes on in the next part, and a
-//! character wider than it reaches past its end, which is reported; a break of any kind or
-//! the paragraph's end ends the line in the part it is in, and the parts after it stay
-//! empty; where several objects meet a line, it takes every part they leave it, from left
-//! to right; a side narrower than [`LEAST_ROOM`] takes no text, and a line with no wider
+//! line's indent and list label going in the first part that holds its text, and tab stops
+//! measured from the column's start edge as on any line; a part is filled by first fit as a
+//! line is, but one that a later part of the line follows ends only where a line may end:
+//! where the word or the inline object that would start it does not fit in it, it stays
+//! empty, without what takes no room before that (an anchor, a note's mark), and the line
+//! goes on in the next part, so that a word is not cut across the parts and an inline
+//! object is not drawn over the object beside a part narrower than it; the line's last part
+//! is filled as any line, a word wider than it cut between its characters and an object or
+//! a character wider than it reaching past its end, which is reported (no Word render shows
+//! a part too narrow for what would start it; #662 asks for rule documents); a break of any
+//! kind or the paragraph's end ends the line in the part it is in, and the parts after it
+//! stay empty; where several objects meet a line, it takes every part they leave it, from
+//! left to right; a side narrower than [`LEAST_ROOM`] takes no text, and a line with no wider
 //! room goes below the band that ends first, as below an object wrapped top and bottom; the
 //! paragraph's indents still hold beside an object, the object's edge narrowing a line only
 //! where it is past the indent; tight and through wrapping keep text from the frame, as

@@ -123,8 +123,8 @@ pub(crate) struct Line {
     /// The bytes of the break text the line holds.
     pub(crate) range: Range<usize>,
     /// Where the line may start and end, from the start edge of the column: the
-    /// paragraph's indents; in parts, the start of the first and the end of the last that
-    /// holds pieces.
+    /// paragraph's indents; in parts, the start of the first part that holds pieces and the
+    /// end of the last.
     pub(crate) start: Pt,
     pub(crate) end_edge: Pt,
     /// The width of what is on the line, without the spaces that hang at its end: in
@@ -455,6 +455,9 @@ pub(crate) struct Breaker<'p, 'f, 'b> {
     /// The part of the column floating objects leave the line being fitted, which narrows
     /// its edges.
     room: Option<(Pt, Pt)>,
+    /// Whether a later part of the same line follows the part being fitted, which then
+    /// stays empty where what starts it does not fit (`Breaker::fit`).
+    part_follows: bool,
     /// Whether the paragraph is in a text box.
     in_box: bool,
 }
@@ -502,6 +505,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             cell,
             around,
             room: None,
+            part_follows: false,
             in_box,
         };
         breaker.scales = breaker.measure_items();
@@ -914,11 +918,14 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// The line from unit `start`, the paragraph's `first` or not, as `make` fits it in
     /// `rooms`, the parts of the column floating objects leave it from left to right, or
     /// between its edges where there are none. Its text fills the parts in turn, going on
-    /// to the next where a part wraps; a part after one that ends otherwise, or after the
-    /// paragraph's end, stays empty. The parts make one line, whose height is that of all
-    /// their text (see [`Line`]). The cut each part ends at that is shaped again goes into
-    /// `splices`, in order. Returns the unit after the line's last, the line, and whether it
-    /// is the paragraph's last.
+    /// to the next where a part wraps, or where what would start a part that is not the
+    /// last does not fit in it, which leaves that part empty (`Breaker::fit`); a part after
+    /// one that ends otherwise, or after the paragraph's end, stays empty. While no part
+    /// holds any of the line's text, the next is fitted as the line is, the paragraph's
+    /// first or not. The parts make one line, whose height is that of all their text (see
+    /// [`Line`]). The cut each part ends at that is shaped again goes into `splices`, in
+    /// order. Returns the unit after the line's last, the line, and whether it is the
+    /// paragraph's last.
     fn row(
         &mut self,
         rooms: &[(Pt, Pt)],
@@ -926,8 +933,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         splices: &mut Vec<Splice>,
         make: &mut impl FnMut(&mut Self, usize, bool) -> (usize, Line, bool),
     ) -> (usize, Line, bool) {
-        let mut parts = rooms.iter();
+        let mut parts = rooms.iter().peekable();
         self.room = parts.next().copied();
+        self.part_follows = parts.peek().is_some();
         let (mut end, mut line, mut last) = make(self, start, first);
         splices.extend(self.splice.take());
         if let Some(room) = self.room {
@@ -937,12 +945,17 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             });
         }
         let mut joined = false;
-        for &room in parts {
+        while let Some(&room) = parts.next() {
             let from = line.pieces.len();
             if !last && line.end == LineEnd::Wrap {
                 self.room = Some(room);
-                let (next, part, next_last) = make(self, end, false);
+                self.part_follows = parts.peek().is_some();
+                let (next, part, next_last) = make(self, end, first && end == start);
                 splices.extend(self.splice.take());
+                // The line starts where its first part that holds pieces does.
+                if line.pieces.is_empty() {
+                    line.start = part.start;
+                }
                 line.pieces.extend(part.pieces);
                 line.range.end = line.range.end.max(part.range.end);
                 line.end_edge = part.end_edge;
@@ -960,6 +973,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             self.set_height(&mut line, last);
         }
         self.room = None;
+        self.part_follows = false;
         (end, line, last)
     }
 
@@ -975,8 +989,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         fit.end = self.settle(start, fit.end, fit.end_kind);
         let mut splice = self.splice.take();
         loop {
-            // Every line takes at least one unit, so that breaking ends.
-            if fit.end <= start && start < self.units.len() {
+            // Every line takes at least one unit, so that breaking ends; a part of a line
+            // that a later part follows may stay empty, as the last part takes one.
+            if fit.end <= start && start < self.units.len() && !self.part_follows {
                 fit.end = start + 1;
             }
             let mut line = self.place(start, fit, first);
@@ -994,7 +1009,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             // its hyphen (`rank`), so the loop ends: first fit over the units as they
             // are now shaped, if it gives such a line; else the line drops its hyphen;
             // else it gives up its last unit that takes room, with what follows it; a
-            // single one stays, reported.
+            // single one stays, reported. In a part that a later part follows, first fit
+            // over the units as they are now shaped leaves the part empty before that.
             let rank = |fit: &Fit| (fit.end, fit.hyphen);
             let last_wide = (start + 1..fit.end)
                 .rev()
@@ -1224,6 +1240,16 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                         // not fit stays there, reported.
                         if let Some((end, hyphen, squeeze)) = candidate {
                             return wrap(end, hyphen, overflow, hanging_tab, beyond, squeeze);
+                        }
+                        // A part of a line beside floating objects that a later part
+                        // follows, with no place to end before what does not fit, which is
+                        // then the word or the inline object that would start it, stays
+                        // empty, without what takes no room before that, such as an anchor:
+                        // the line goes on in the next part, so that a word is not cut
+                        // across the parts and an object is not drawn over the floating
+                        // one beside the part (a hypothesis until a Word render, #662).
+                        if self.part_follows {
+                            return wrap(start, false, false, None, None, 0.0);
                         }
                         if cursor.has_content {
                             return wrap(
@@ -3256,20 +3282,146 @@ mod tests {
     }
 
     #[test]
-    fn a_word_wider_than_a_part_is_cut_as_on_a_line_and_goes_on_in_the_next() {
-        // A part of 25 pt left of the object takes four letters of a word of six, as a line
-        // too narrow for a word takes what fits of it; the rest of the word starts the part
-        // right of the object.
+    fn a_word_wider_than_a_part_goes_whole_to_a_later_part_and_is_cut_only_in_the_last() {
+        // A part of 25 pt left of the object does not hold a word of six letters, 36 pt: it
+        // stays empty, and the word starts the part right of the object whole, with the
+        // two words after it, where the line starts.
         let object = [crate::wrap::Exclusion {
             left: 25.0,
             ..object_in_the_middle()[0]
         }];
         let make = |small, _| vec![Inline::text("AAAAAA ".to_owned() + &words(2), small)];
         let (layout, messages) = lay_around(make, &object, Vec::new());
-        let first = layout.lines.first().expect("a line");
-        assert_eq!(part_extents(first), [(0.0, 24.0), (160.0, 225.0)]);
-        assert_eq!(layout.lines.len(), 1);
+        let [line] = layout.lines.as_slice() else {
+            panic!("one line: {:?}", layout.lines);
+        };
+        assert_eq!(line.rooms(), [(Pt(0.0), Pt(25.0)), (Pt(160.0), Pt(260.0))]);
+        assert_eq!(part_extents(line), [(160.0, 249.0)]);
+        assert!(
+            line.parts
+                .first()
+                .is_some_and(|part| part.pieces.is_empty())
+        );
+        assert_eq!((line.start, line.width), (Pt(160.0), Pt(89.0)));
+        assert!(!line.wraps());
         assert!(messages.is_empty(), "{messages:?}");
+        // A word of twenty letters, 120 pt, is wider than both parts: the left part stays
+        // empty, and the right one, the line's last, takes what fits of it, 16 letters up
+        // to 256, as a line too narrow for a word does, with nothing reported; the 4 letters
+        // left fill the next line's left part.
+        let make = |small, _| vec![Inline::text("A".repeat(20), small)];
+        let (layout, messages) = lay_around(make, &object, Vec::new());
+        let extents: Vec<_> = layout.lines.iter().map(part_extents).collect();
+        assert_eq!(extents, [vec![(160.0, 256.0)], vec![(0.0, 24.0)]]);
+        assert!(messages.is_empty(), "{messages:?}");
+        // Two objects, from 100 to 120 and from 140 to 160, leave a part of 20 pt between
+        // them: after 3 words in the left part, the fourth does not fit there, and goes
+        // whole to the right part, the middle one empty.
+        let band = |left: f64| crate::wrap::Exclusion {
+            left,
+            right: left + 20.0,
+            ..object_in_the_middle()[0]
+        };
+        let make = |small, _| vec![Inline::text(words(7), small)];
+        let (layout, messages) = lay_around(make, &[band(100.0), band(140.0)], Vec::new());
+        let first = layout.lines.first().expect("a line");
+        assert_eq!(first.rooms().get(1), Some(&(Pt(120.0), Pt(140.0))));
+        assert!(
+            first
+                .parts
+                .get(1)
+                .is_some_and(|part| part.pieces.is_empty())
+        );
+        let extents: Vec<_> = layout.lines.iter().map(part_extents).collect();
+        assert_eq!(
+            extents,
+            [vec![(0.0, 77.0), (160.0, 237.0)], vec![(0.0, 24.0)]]
+        );
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+
+    #[test]
+    fn what_takes_no_room_at_the_start_of_a_part_goes_on_with_what_does_not_fit_there() {
+        use crate::ir::{
+            AnchoredObject, HorizontalAnchor, ImageData, ImageFormat, InlineObject, ObjectContent,
+            Picture, Size, VerticalAnchor,
+        };
+
+        // An anchor, which takes no room, then an inline picture 50 wide, which the part of
+        // 25 pt left of the object does not hold: the part stays empty, without the anchor,
+        // and both start the part right of the object, at 160, the picture whole, with
+        // nothing reported; the second line's left part takes the next word. With a hanging
+        // indent of 170, the right part is still fitted as the paragraph's first line, which
+        // starts at 0, and starts at its room, 160; the second line is between the indents,
+        // past the object.
+        let make = |small, _, document: &mut Document| {
+            let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+            let content = || ObjectContent::Picture(Picture::new(image));
+            let anchor = AnchoredObject::new(
+                content(),
+                Size::new(Pt(60.0), Pt(100.0)),
+                HorizontalAnchor::default(),
+                VerticalAnchor::default(),
+            );
+            let picture = InlineObject::new(content(), Size::new(Pt(50.0), Pt(10.0)));
+            vec![
+                Inline::anchored(anchor),
+                Inline::Object(picture),
+                Inline::text(" ".to_owned() + &words(5), small),
+            ]
+        };
+        let object = [crate::wrap::Exclusion {
+            left: 25.0,
+            ..object_in_the_middle()[0]
+        }];
+        // The first two pieces of each part: where each starts, how wide it is, and what it
+        // is.
+        let pieces = |line: &Line| -> Vec<Vec<(f64, f64, &str)>> {
+            line.part_pieces()
+                .map(|pieces| {
+                    pieces
+                        .iter()
+                        .take(2)
+                        .map(|piece| {
+                            let kind = match piece.kind {
+                                PieceKind::Object { height: None, .. } => "anchor",
+                                PieceKind::Object { .. } => "picture",
+                                _ => "other",
+                            };
+                            (piece.x.0, piece.width.0, kind)
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let hanging = crate::ir::Indent::default()
+            .with_start(Pt(170.0))
+            .with_first_line(Pt(-170.0));
+        for (indent, next) in [
+            (crate::ir::Indent::default(), (0.0, 24.0)),
+            (hanging, (170.0, 247.0)),
+        ] {
+            let start = 160.0;
+            let props = ParagraphProps::default().with_indent(indent);
+            let paragraph = (minimal(), props, make);
+            let (layout, messages) = lay_around_full(paragraph, &object, Vec::new());
+            let (Some(first), Some(second)) = (layout.lines.first(), layout.lines.get(1)) else {
+                panic!("two lines: {:?}", layout.lines);
+            };
+            // The anchor and the picture, then a space and a word.
+            assert_eq!(
+                pieces(first),
+                [
+                    vec![],
+                    vec![(start, 0.0, "anchor"), (start, 50.0, "picture")]
+                ]
+            );
+            assert_eq!(part_extents(first), [(start, start + 76.5)]);
+            assert_eq!(first.start, Pt(start));
+            assert!(!first.overflow);
+            assert_eq!(part_extents(second).first(), Some(&next));
+            assert!(messages.is_empty(), "{messages:?}");
+        }
     }
 
     #[test]

@@ -1044,6 +1044,88 @@ fn a_line_beside_several_objects_takes_every_part_they_leave_it() {
 }
 
 #[test]
+fn a_part_too_narrow_for_the_word_or_object_that_would_start_it_stays_empty() {
+    use crate::ir::InlineObject;
+
+    // The review of #656: a picture 60 by 160 at 20 pt from the margin, from 40 to 100
+    // across, with no distances, leaves the lines beside it a part of 20 pt on its left and
+    // one of 180 on its right. The left part holds neither the word `AAAA`, 24 pt, nor an
+    // inline picture 50 wide: it stays empty, and the word, or the picture, starts the
+    // right part whole, at 100, not over the floating picture, with nothing reported. The
+    // picture first in the second paragraph, or after the anchor in the first, is drawn
+    // there alike: the anchor, which takes no room, does not keep the picture in the left
+    // part. The right part takes the picture and 5 words, up to 280; the sixth word goes on
+    // the next line's right part.
+    let inline = |document: &mut Document| {
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        Inline::Object(InlineObject::new(
+            ObjectContent::Picture(Picture::new(image)),
+            Size::new(Pt(50.0), Pt(10.0)),
+        ))
+    };
+    let floating = |document: &mut Document| {
+        picture(
+            document,
+            (60.0, 160.0),
+            at(20.0),
+            from_paragraph(0.0),
+            Wrapping::square([0.0; 4]),
+        )
+    };
+    let after_a_word = document(|style, document| {
+        let object = floating(document);
+        let picture = inline(document);
+        vec![
+            paragraph(style, vec![object], 1),
+            paragraph(style, vec![picture], 6),
+        ]
+    });
+    let after_the_anchor = document(|style, document| {
+        let object = floating(document);
+        let picture = inline(document);
+        vec![paragraph(style, vec![object, picture], 6)]
+    });
+    let images = |page: &Page| -> Vec<(f64, f64, f64)> {
+        page.items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Image(image) => Some((image.at.x.0, image.at.y.0, image.width.0)),
+                _ => None,
+            })
+            .collect()
+    };
+    let five = ["AAAA"; 5].join(" ");
+    for (document, parts_drawn, picture_at) in [
+        (
+            after_a_word,
+            vec![
+                (100.0, 36.0, "AAAA".to_owned()),
+                (150.0, 56.0, five.clone()),
+                (100.0, 76.0, "AAAA".to_owned()),
+            ],
+            46.0,
+        ),
+        (
+            after_the_anchor,
+            vec![
+                (150.0, 36.0, five.clone()),
+                (100.0, 56.0, "AAAA".to_owned()),
+            ],
+            26.0,
+        ),
+    ] {
+        let (laid, report) = lay(&document);
+        let page = &laid.pages[0];
+        assert_eq!(parts(page), parts_drawn);
+        let mut images = images(page);
+        images.sort_by(|a, b| a.2.total_cmp(&b.2));
+        // The inline picture standing on its line's baseline, then the floating one.
+        assert_eq!(images, [(100.0, picture_at, 50.0), (40.0, 20.0, 60.0)]);
+        assert!(messages(&report).is_empty(), "{:?}", messages(&report));
+    }
+}
+
+#[test]
 fn automatic_hyphenation_is_reported_where_a_line_wraps_from_part_to_part() {
     use crate::ir::{DocumentSettings, Hyphenation};
 
