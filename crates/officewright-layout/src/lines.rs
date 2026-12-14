@@ -3266,12 +3266,20 @@ mod tests {
         // last, is not justified. Centred, each part is centred in its room.
         let justified = ParagraphProps::default().with_alignment(Alignment::Both);
         let make = |small, _| vec![Inline::text(words(7), small)];
-        let (layout, _) = lay_around_with(justified, make, &object_in_the_middle(), Vec::new());
+        let (layout, _) =
+            lay_around_with(justified.clone(), make, &object_in_the_middle(), Vec::new());
         let extents: Vec<_> = layout.lines.iter().map(part_extents).collect();
         assert_eq!(
             extents,
             [vec![(0.0, 100.0), (160.0, 260.0)], vec![(0.0, 24.0)]]
         );
+        // With 5 words, the first line's right part is the paragraph's last part: its 2
+        // words keep their space, 50.5 pt, though the left part's are justified.
+        let make = |small, _| vec![Inline::text(words(5), small)];
+        let (layout, _) = lay_around_with(justified, make, &object_in_the_middle(), Vec::new());
+        let extents: Vec<_> = layout.lines.iter().map(part_extents).collect();
+        assert_eq!(extents, [vec![(0.0, 100.0), (160.0, 210.5)]]);
+        let make = |small, _| vec![Inline::text(words(7), small)];
         let centred = ParagraphProps::default().with_alignment(Alignment::Center);
         let (layout, _) = lay_around_with(centred, make, &object_in_the_middle(), Vec::new());
         let extents: Vec<_> = layout.lines.iter().map(part_extents).collect();
