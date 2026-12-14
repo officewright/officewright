@@ -23,7 +23,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-26.04, macos-latest, windows-latest]
+        # macOS runs in nightly.yml, while GitHub's hosted macOS runners are often not
+        # assigned (#771, #778).
+        os: [ubuntu-26.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,10 +55,6 @@ jobs:
               file=actionlint_1.7.12_linux_amd64.tar.gz
               sha256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
               ;;
-            macOS)
-              file=actionlint_1.7.12_darwin_arm64.tar.gz
-              sha256=aba9ced2dee8d27fecca3dc7feb1a7f9a52caefa1eb46f3271ea66b6e0e6953f
-              ;;
             Windows)
               file=actionlint_1.7.12_windows_amd64.zip
               sha256=6e7241b51e6817ea6a047693d8e6fed13b31819c9a0dd6c5a726e1592d22f6e9
@@ -73,17 +71,14 @@ jobs:
             *) tar -xzf "$file" -C "$tools" ;;
           esac
           echo "$tools" >> "$GITHUB_PATH"
-      # check.sh validates generated PDFs with them on Linux and macOS.
+      # check.sh validates generated PDFs with them on Linux (Windows has no official
+      # poppler build).
       - name: Install qpdf and poppler
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         shell: bash
         run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends qpdf poppler-utils
-          else
-            brew install qpdf poppler
-          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qpdf poppler-utils
           # Not pinned (see CLAUDE.md), so the log records which versions ran. No pipe:
           # under pipefail, `| head` can kill the command with SIGPIPE and fail the step.
           qpdf --version
