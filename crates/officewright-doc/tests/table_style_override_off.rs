@@ -13,8 +13,9 @@ fn takes_a_setting_written_off_as_off_in_every_mode() {
     // The table style Big gives 14 pt and centring; Normal gives its own size and left,
     // over document defaults a point larger and right-aligned. With the setting off,
     // Normal's 11 pt stays, its 12 pt gives way, and its left justification gives way. In
-    // mode 14, -11pt-14, Word's render shows it (#595). In mode 15, -11pt and -12pt, no
-    // render shows it: Word left the 0 out of the copies it saved, which its renders are
+    // mode 14, -11pt-14, Word's render shows it (#595). In mode 15, -11pt and -12pt, Word
+    // shows it when it opens them as written (Office 16.0.17932.21216, on 2026-12-14,
+    // #595). Its renders cannot: Word left the 0 out of the copies it saved, which they are
     // exported from, and those copies read as on.
     for (name, size, justification) in [
         (

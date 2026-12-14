@@ -23,6 +23,7 @@ use crate::metrics::{LineMetrics, TypoRule, line_metrics};
 use crate::report::{Location, ReportKind};
 use crate::shape::{ShapedRun, Shaper, ShapingFace};
 use crate::tabs::{Stop, TabStops};
+use crate::wrap::{self, Around};
 
 /// Where the baseline of a line of exact height is, as a share of the height from its
 /// top: Word's renders of `E-line-exact.docx` (Calibri 11 in lines of 8, 12, 20 and 30
@@ -61,6 +62,12 @@ const SPACE_SHRINK: f64 = 0.2;
 /// a letter may change. It takes a word of more than this many clusters without a place
 /// safe to break.
 const RESHAPE_WINDOW: usize = 64;
+
+/// The most times a line beside floating objects is fitted to the room the height it took
+/// leaves it before it is fitted once more to the room of the tallest it took, and reported.
+/// A line takes the room the height of the line before gives it, so a line of the same
+/// height as the one before is fitted once.
+const WRAP_ROUNDS: usize = 4;
 
 /// Where first fit ends a line.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -132,6 +139,19 @@ pub(crate) struct Line {
     /// Whether the line holds a piece too wide for any line, which reaches past its
     /// end and is reported.
     pub(crate) overflow: bool,
+    /// The room above the line that a floating object it goes below takes: the line's top
+    /// is that far below the bottom of the line before, or the paragraph's top.
+    pub(crate) above: Pt,
+    /// The part of the column, from its start edge, that floating objects beside the line
+    /// leave it, which narrows its edges; `None` where none is beside it.
+    pub(crate) room: Option<(Pt, Pt)>,
+}
+
+impl Line {
+    /// How far down the page the line takes room: its height, and the room above it.
+    pub(crate) fn advance(&self) -> f64 {
+        self.above.0 + self.height.0
+    }
 }
 
 /// Why a line ends.
@@ -354,6 +374,8 @@ pub(crate) struct Input<'p> {
     /// Whether the paragraph is in a table cell, where its paragraph mark and breaks count
     /// in the height of a line of an inline picture or text box alone (see `set_height`).
     pub(crate) cell: bool,
+    /// The floating objects its lines go around, if any.
+    pub(crate) around: Option<&'p Around<'p>>,
     /// Whether the paragraph is in a text box.
     pub(crate) in_box: bool,
 }
@@ -384,6 +406,11 @@ pub(crate) struct Breaker<'p, 'f, 'b> {
     label_shift: Pt,
     /// Whether the paragraph is in a table cell.
     cell: bool,
+    /// The floating objects its lines go around, if any.
+    around: Option<&'p Around<'p>>,
+    /// The part of the column floating objects leave the line being fitted, which narrows
+    /// its edges.
+    room: Option<(Pt, Pt)>,
     /// Whether the paragraph is in a text box.
     in_box: bool,
 }
@@ -404,6 +431,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             width,
             location,
             cell,
+            around,
             in_box,
         } = input;
         let (text, starts) = break_text(itemized);
@@ -428,6 +456,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             splice: None,
             label_shift: Pt(0.0),
             cell,
+            around,
+            room: None,
             in_box,
         };
         breaker.scales = breaker.measure_items();
@@ -706,19 +736,18 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         Pt(widest)
     }
 
-    /// Breaks the paragraph into lines.
+    /// Breaks the paragraph into lines, around the floating objects it goes around.
     pub(crate) fn lines(mut self) -> Vec<Line> {
-        let mut lines = Vec::new();
+        let mut lines: Vec<Line> = Vec::new();
         let mut start = 0;
+        // Where the next line would start down the page, among floating objects.
+        let mut y = self.around.map(|around| around.origin.1);
         loop {
             let first = lines.is_empty();
-            let fit = self.fit(start, first);
-            let (end, mut line) = self.refit(start, fit, first);
-            let line_end = line.end;
-            let last =
-                end >= self.units.len() && !(line_end == LineEnd::Break && end == self.units.len());
-            self.align(&mut line, last);
-            self.set_height(&mut line, last);
+            let before = lines.last().map(|line| line.height.0);
+            let (end, line, last) = self.around(lines.len(), (first, before), &mut y, |breaker| {
+                breaker.next_line(start, first)
+            });
             lines.push(line);
             if last {
                 break;
@@ -727,22 +756,118 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             if end >= self.units.len() {
                 // A line break at the very end: an empty line follows, with the
                 // paragraph mark.
-                let fit = Fit {
-                    end,
-                    end_kind: LineEnd::Paragraph,
-                    hyphen: false,
-                    overflow: false,
-                    hanging_tab: None,
-                    beyond: false,
-                    squeeze: 0.0,
-                };
-                let mut line = self.place(end, fit, false);
-                self.set_height(&mut line, true);
+                let before = lines.last().map(|line| line.height.0);
+                let (_, line, _) = self.around(lines.len(), (false, before), &mut y, |breaker| {
+                    let fit = Fit {
+                        end,
+                        end_kind: LineEnd::Paragraph,
+                        hyphen: false,
+                        overflow: false,
+                        hanging_tab: None,
+                        beyond: false,
+                        squeeze: 0.0,
+                    };
+                    let mut line = breaker.place(end, fit, false);
+                    breaker.set_height(&mut line, true);
+                    (end, line, true)
+                });
                 lines.push(line);
                 break;
             }
         }
         lines
+    }
+
+    /// The line from unit `start`, the paragraph's `first` or not, fitted, aligned and of
+    /// its height; with the unit after its last, and whether it is the paragraph's last.
+    fn next_line(&mut self, start: usize, first: bool) -> (usize, Line, bool) {
+        let fit = self.fit(start, first);
+        let (end, mut line) = self.refit(start, fit, first);
+        let line_end = line.end;
+        let last =
+            end >= self.units.len() && !(line_end == LineEnd::Break && end == self.units.len());
+        self.align(&mut line, last);
+        self.set_height(&mut line, last);
+        (end, line, last)
+    }
+
+    /// Line `index` of the paragraph, the `first` or not, as `make` fits it in the room the
+    /// floating objects the paragraph goes around leave it, if any; `before` is the height
+    /// of the line before. A line laid out before that stays takes the room it had. Any
+    /// other is fitted in the room a line as high as the one before has from `y`, its top
+    /// down the page; where the height it then takes leaves it other room, it is fitted
+    /// again in that, up to [`WRAP_ROUNDS`] times. `y` moves on below it.
+    fn around(
+        &mut self,
+        index: usize,
+        (first, before): (bool, Option<f64>),
+        y: &mut Option<f64>,
+        mut make: impl FnMut(&mut Self) -> (usize, Line, bool),
+    ) -> (usize, Line, bool) {
+        self.room = None;
+        let Some(around) = self.around else {
+            return make(self);
+        };
+        if let Some(&(above, room)) = around.kept.get(index) {
+            self.room = room;
+            let (end, mut line, last) = make(self);
+            line.above = above;
+            line.room = room;
+            self.room = None;
+            return (end, line, last);
+        }
+        let (column, top) = (around.origin.0, y.unwrap_or(around.origin.1));
+        let (start, end) = self.edges(first);
+        let edges = (column + start.0, column + end.0);
+        let mut height = before.unwrap_or(around.estimate);
+        let mut tallest: f64 = 0.0;
+        // The cut that shaped the units at the end of the line again: that of the line
+        // before stays, that of a round given up is undone.
+        self.splice = None;
+        let mut round = 0;
+        loop {
+            let room = wrap::room(around.exclusions, top, height, edges);
+            if let Some(splice) = self.splice.take() {
+                self.undo(splice, 0);
+            }
+            self.room = room
+                .span
+                .map(|(from, to)| (Pt(from - column), Pt(to - column)));
+            let (end, mut line, last) = make(self);
+            line.above = Pt(room.above);
+            line.room = self.room;
+            tallest = tallest.max(line.height.0);
+            let settled = wrap::room(around.exclusions, top, line.height.0, edges) == room;
+            round += 1;
+            if settled || round > WRAP_ROUNDS {
+                if !settled {
+                    self.fonts.report_once(
+                        ReportKind::FeatureUnsupported,
+                        self.location,
+                        "a line beside a floating object whose room changes its height is \
+                         fitted to the room of the tallest it took"
+                            .to_owned(),
+                    );
+                }
+                if room.sides {
+                    self.fonts.report_once(
+                        ReportKind::FeatureUnsupported,
+                        self.location,
+                        "text with room on both sides of a floating object goes on the side \
+                         with more room only"
+                            .to_owned(),
+                    );
+                }
+                *y = Some(top + line.advance());
+                self.room = None;
+                return (end, line, last);
+            }
+            height = if round == WRAP_ROUNDS {
+                tallest
+            } else {
+                line.height.0
+            };
+        }
     }
 
     /// The line from unit `start` that first fit chose, placed: after shaping again the
@@ -766,6 +891,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             let room = (right.0 - line.start.0).max(0.0);
             let fits = line.width.0 <= room + EPSILON + fit.squeeze || fit.beyond;
             if fits || fit.end_kind != LineEnd::Wrap || line.overflow {
+                // The cut the line ends at stays shaped again, unless the line is fitted
+                // again (`Breaker::around`).
+                self.splice = splice;
                 return (fit.end, line);
             }
             let again = self.fit(start, first);
@@ -797,6 +925,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     self.report_overflow(&kind);
                 }
                 line.overflow = true;
+                self.splice = splice;
                 return (fit.end, line);
             };
             // The cut given up keeps nothing of its shaping: the text around it is as
@@ -841,7 +970,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         }
     }
 
-    /// The edges of a line, from the start edge of the column.
+    /// The edges of a line, from the start edge of the column: the paragraph's indents,
+    /// narrowed to the room floating objects leave the line where they are past them.
     fn edges(&self, first: bool) -> (Pt, Pt) {
         let indent = self.paragraph.props().indent();
         let start = indent.start().0
@@ -850,7 +980,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             } else {
                 0.0
             };
-        (Pt(start), Pt(self.width.0 - indent.end().0))
+        let end = self.width.0 - indent.end().0;
+        match self.room {
+            Some((from, to)) => (Pt(start.max(from.0)), Pt(end.min(to.0))),
+            None => (Pt(start), Pt(end)),
+        }
     }
 
     /// Where the line that starts at unit `start` ends, by first fit.
@@ -986,8 +1120,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     let what = self.decimal_char(kind);
                     let x = cursor.peek(unit.width, what);
                     // What does not show fits wherever the line has got to; characters
-                    // condensed to no width show, and must start before the end.
-                    let over = shows(&unit)
+                    // condensed to no width and drawn characters with no advance show,
+                    // and must start before the end.
+                    let over = shows(self.itemized, &unit)
                         && x.0 > right.0 + EPSILON + squeeze(&cursor)
                         && beyond.is_none();
                     if over {
@@ -1011,7 +1146,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                         self.report_overflow(kind);
                         overflow = true;
                     }
-                    shown |= shows(&unit) && unit.kind.item() >= label_end;
+                    shown |= shows(self.itemized, &unit) && unit.kind.item() >= label_end;
                     cursor.add(unit.width, what);
                 }
             }
@@ -1359,8 +1494,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // The spaces after the last piece of content hang past the end of the line, in
         // pieces of their own: those before the break that ends the line, and those
         // before what takes no room, such as soft hyphens, too. Characters that letter
-        // spacing condenses to no width are content still: they are drawn, so the
-        // spaces before them do not hang, and the hyphen comes after them.
+        // spacing condenses to no width, and drawn characters with no advance, are
+        // content still: they are drawn, so the spaces before them do not hang, and the
+        // hyphen comes after them.
         // A tab that starts past the end hangs too.
         let hanging_tab = fit.hanging_tab.and_then(|tab| tab.checked_sub(start));
         let last_content = units
@@ -1368,8 +1504,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             .enumerate()
             .rposition(|(index, unit)| match unit.kind {
                 UnitKind::Tab { .. } => hanging_tab.is_none_or(|tab| index < tab),
-                UnitKind::Object { .. } => shows(unit),
-                UnitKind::Glyphs { .. } => shows(unit) && !self.is_space_unit(unit),
+                UnitKind::Object { .. } => shows(self.itemized, unit),
+                UnitKind::Glyphs { .. } => shows(self.itemized, unit) && !self.is_space_unit(unit),
                 UnitKind::Break { .. } | UnitKind::Zero { .. } => false,
             })
             .map_or(0, |index| index + 1);
@@ -1467,6 +1603,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             below_text: Pt(0.0),
             end: fit.end_kind,
             overflow: fit.overflow,
+            above: Pt(0.0),
+            room: None,
         }
     }
 
@@ -2240,14 +2378,50 @@ fn stretches(ch: char) -> bool {
     ch == ' '
 }
 
-/// Whether `unit` shows on its line: it takes room, or it is glyphs with an advance of
-/// their own that letter spacing (`w:spacing`) condenses to no width, which are drawn
-/// all the same. A soft hyphen, a joiner and an object of no size do not show. What
-/// Word does with such characters is a hypothesis until a Word render
-/// (`E-spacing-condensed.docx`).
-fn shows(unit: &Unit) -> bool {
+/// Whether `unit` shows on its line: it takes room, or it is glyphs that are drawn all
+/// the same. Those are glyphs with an advance of their own that letter spacing
+/// (`w:spacing`) condenses to no width, and glyphs of a character that is not default
+/// ignorable but has no advance in its font, such as a combining mark on its own or a
+/// letter of a damaged font (#406). A soft hyphen, a joiner and an object of no size do
+/// not show. What Word does with condensed characters is a hypothesis until a Word render
+/// (`E-spacing-condensed.docx`); that it starts a character with no advance before the
+/// end of the line, as it does one with an advance, is a hypothesis until a Word render
+/// too.
+fn shows(itemized: &Itemized, unit: &Unit) -> bool {
     unit.width.0 > 0.0
-        || matches!(&unit.kind, UnitKind::Glyphs { run, glyphs, .. } if design_advance(run, glyphs) > 0)
+        || matches!(&unit.kind, UnitKind::Glyphs { run, glyphs, text, .. }
+            if design_advance(run, glyphs) > 0
+                || itemized
+                    .text
+                    .get(text.clone())
+                    .is_some_and(|text| text.chars().any(|ch| !default_ignorable(ch))))
+}
+
+/// Whether `ch` is default ignorable, a character that is not drawn unless a font has a
+/// glyph for it on purpose: the `Default_Ignorable_Code_Point` property of Unicode's
+/// DerivedCoreProperties.txt (Unicode 18.0). Soft hyphens, joiners, bidirectional controls,
+/// variation selectors and tags are among them.
+fn default_ignorable(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
 }
 
 /// The advance of glyphs `glyphs` of `run` in design units, before letter spacing.
@@ -2639,6 +2813,122 @@ mod tests {
         assert_eq!(widths(&layout), [18.0, 18.0, 18.0, 6.0]);
     }
 
+    /// The test font with its glyph of `A` given no advance.
+    fn with_a_of_no_width() -> Vec<u8> {
+        // `hmtx` holds an advance and a side bearing for each glyph; `A` is glyph 2.
+        crate::testing::patched(minimal(), b"hmtx", 8, &[0, 0])
+    }
+
+    /// The text of each line of `layout`.
+    fn line_texts(layout: &ParagraphLayout) -> Vec<String> {
+        let (text, _) = break_text(&layout.itemized);
+        layout
+            .lines
+            .iter()
+            .map(|line| text.get(line.range.clone()).unwrap_or("?").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn words_of_no_width_wrap_at_the_spaces_between_them() {
+        use crate::ir::Alignment;
+        // Issue #406: in a font that gives `A` no advance, a word must start before the
+        // end of its line as a word of any width does, so the spaces between the words
+        // wrap the lines. In 50 pt the 21st word starts at the end, after 20 spaces of
+        // 2.5 pt, and the 22nd past it: 21 words to the first line, 19 to the second.
+        // Nothing reaches past the end, so nothing is reported.
+        let words = "AAAA ".repeat(40);
+        for alignment in [Alignment::Start, Alignment::End] {
+            let props = ParagraphProps::default().with_alignment(alignment);
+            let make = |style| vec![Inline::text(words.as_str(), style)];
+            let (layout, report) = lay_in(with_a_of_no_width(), make, props, 50.0);
+            assert_eq!(
+                line_texts(&layout),
+                [words.get(..105).unwrap(), words.get(105..).unwrap()],
+                "{alignment:?}"
+            );
+            assert_eq!(widths(&layout), [50.0, 45.0], "{alignment:?}");
+            assert!(report.is_empty(), "{alignment:?}: {report:?}");
+            // Every word is drawn within the column; only spaces hang past its end.
+            for line in &layout.lines {
+                for piece in &line.pieces {
+                    let text = match &piece.kind {
+                        PieceKind::Text { text, .. } => layout.itemized.text.get(text.clone()),
+                        _ => None,
+                    };
+                    if text.is_some_and(|text| text.contains('A')) {
+                        assert!(!piece.hanging, "{alignment:?}: {piece:?}");
+                        assert!(piece.x.0 <= 50.0 + EPSILON, "{alignment:?}: {piece:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn characters_not_drawn_fit_after_spaces_that_hang() {
+        // A word joiner and a zero width no-break space are not drawn, whatever their
+        // font: after "AA" and spaces that hang past the end of the line, they stay on
+        // the line, as a soft hyphen does, and the word after them, which no line may end
+        // before, goes to the next. A character of no advance that is drawn starts the
+        // next line instead (#406). 30 spaces are 75 pt; the column is 50 pt.
+        let spaces = " ".repeat(30);
+        for ch in ['\u{2060}', '\u{FEFF}'] {
+            for font in [minimal(), with_a_of_no_width()] {
+                let text = format!("AA{spaces}{ch}AA");
+                let make = |style| vec![Inline::text(text.as_str(), style)];
+                let (layout, _) = lay_in(font, make, ParagraphProps::default(), 50.0);
+                let first = format!("AA{spaces}{ch}");
+                assert_eq!(
+                    line_texts(&layout),
+                    [first.as_str(), "AA"],
+                    "{:04X}",
+                    u32::from(ch)
+                );
+            }
+        }
+        // `A` of no advance where the joiner was: it does not fit after the spaces.
+        let text = format!("AA{spaces}AAA");
+        let make = |style| vec![Inline::text(text.as_str(), style)];
+        let (layout, _) = lay_in(with_a_of_no_width(), make, ParagraphProps::default(), 50.0);
+        let first = format!("AA{spaces}");
+        assert_eq!(line_texts(&layout), [first.as_str(), "AAA"]);
+        // A cluster of a drawn character and a default ignorable one, `A` of no advance and
+        // the variation selector U+FE0F, is drawn: it does not fit after the spaces either.
+        let text = format!("AA{spaces}A\u{FE0F}");
+        let make = |style| vec![Inline::text(text.as_str(), style)];
+        let (layout, _) = lay_in(with_a_of_no_width(), make, ParagraphProps::default(), 50.0);
+        assert_eq!(line_texts(&layout), [first.as_str(), "A\u{FE0F}"]);
+    }
+
+    #[test]
+    fn a_word_of_no_width_is_text_before_a_tab_past_the_end() {
+        use crate::ir::TabStop;
+        // In Word 2013's mode a line ends before a tab to a start stop past its end once it
+        // holds text that shows (`E-tab-margin`). A word of no advance is such text, as a
+        // word of any width is: "AA", a tab to a stop at 30 pt and "AA" in 20 pt end their
+        // first line before the tab in the test font and in the font that gives `A` no
+        // advance. The tab reaches the end of the next line: the 12 pt word after it goes on
+        // to a third line, the word of no advance starts at the end and stays.
+        let props =
+            ParagraphProps::default().with_tabs([TabStop::default().with_position(Pt(30.0))]);
+        let cases = [
+            (minimal(), &["AA", "\t", "AA"][..]),
+            (with_a_of_no_width(), &["AA", "\tAA"][..]),
+        ];
+        for (font, lines) in cases {
+            let make = |style| {
+                vec![
+                    Inline::text("AA", style),
+                    Inline::tab(style),
+                    Inline::text("AA", style),
+                ]
+            };
+            let (layout, _) = lay_in_mode(font, CompatMode::Word2013, make, props.clone(), 20.0);
+            assert_eq!(line_texts(&layout), lines);
+        }
+    }
+
     #[test]
     fn before_mode_15_a_stop_past_the_end_is_taken_only_outside_cells_and_boxes() {
         use crate::ir::{CompatMode, DocumentSettings, TabStop};
@@ -2677,6 +2967,7 @@ mod tests {
                 width: Pt(30.0),
                 location: &location,
                 cell,
+                around: None,
                 in_box,
             };
             let laid = Breaker::new(input, &itemized, &shaped, &mut fonts, &mut shaper).lines();
@@ -2708,6 +2999,7 @@ mod tests {
             width: Pt(100.0),
             location: &location,
             cell: false,
+            around: None,
             in_box: false,
         };
         let starts = |breaker: &Breaker<'_, '_, '_>| -> Vec<usize> {
@@ -2736,6 +3028,288 @@ mod tests {
             assert_eq!(breaker.undo(splice, end), mapped, "end {end}");
             assert_eq!(starts(&breaker), [0, 1, 2, 3]);
         }
+    }
+
+    /// Lays out the inlines `make` gives for two run styles of the test font, at 10 and
+    /// 30 pt (lines of 11.5 and 34.5 pt), in a column 260 wide whose start edge is at 0
+    /// across the page, its first line at 0 down it, around `around`'s objects, with the
+    /// lines `around` keeps. Returns the layout and the report's messages.
+    fn lay_around(
+        make: impl Fn(RunStyleId, RunStyleId) -> Vec<Inline>,
+        exclusions: &[crate::wrap::Exclusion],
+        kept: Vec<(Pt, Option<(Pt, Pt)>)>,
+    ) -> (ParagraphLayout, Vec<String>) {
+        let make = |small, big, _: &mut Document| make(small, big);
+        let paragraph = (minimal(), ParagraphProps::default(), make);
+        lay_around_full(paragraph, exclusions, kept)
+    }
+
+    /// [`lay_around`] in `font`, a copy of the test font, with the paragraph's `props`,
+    /// `make` adding what its inlines need to the document.
+    fn lay_around_full(
+        (font, props, make): (
+            Vec<u8>,
+            ParagraphProps,
+            impl FnOnce(RunStyleId, RunStyleId, &mut Document) -> Vec<Inline>,
+        ),
+        exclusions: &[crate::wrap::Exclusion],
+        kept: Vec<(Pt, Option<(Pt, Pt)>)>,
+    ) -> (ParagraphLayout, Vec<String>) {
+        let book = book(vec![font]);
+        let mut document = Document::default();
+        let [small, big] = [10.0, 30.0].map(|size| {
+            document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(size)),
+            )
+        });
+        let inlines = make(small, big, &mut document);
+        let paragraph = Paragraph::new(small)
+            .with_props(props)
+            .with_inlines(inlines);
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let location = Location::default();
+        let around = Around {
+            kept,
+            exclusions,
+            origin: (0.0, 0.0),
+            estimate: 11.5,
+        };
+        let layout = crate::paragraph::lay_out_around(
+            &document,
+            (&paragraph, None),
+            Pt(260.0),
+            (&mut fonts, &mut shaper),
+            (&location, None),
+            &around,
+        );
+        let report = fonts.into_report();
+        let messages = report
+            .iter()
+            .map(|entry| entry.message().to_owned())
+            .collect();
+        (layout, messages)
+    }
+
+    /// An object at the column's start, 110 wide with its distances, from 30 to 100 down
+    /// the page, wrapped square: the room beside it is from 110 to 260, 150 pt, which takes
+    /// 4 words of 10 pt after `AA` of 30 pt (36 pt), where the column takes 9.
+    fn object_from_30() -> [crate::wrap::Exclusion; 1] {
+        [crate::wrap::Exclusion {
+            top: 30.0,
+            bottom: 100.0,
+            left: 0.0,
+            right: 110.0,
+            side: Some(crate::ir::WrapSide::BothSides),
+        }]
+    }
+
+    fn words(count: usize) -> String {
+        vec!["AAAA"; count].join(" ")
+    }
+
+    #[test]
+    fn a_line_is_fitted_again_where_the_height_it_takes_meets_an_object() {
+        // The second line, from 11.5 down, is fitted first as high as the first, which
+        // meets nothing: but it starts with 30 pt text, which makes it reach down to 46,
+        // past the object's top, so it is fitted again beside the object, where it is as
+        // high, and the cut shaped again is undone.
+        let (layout, messages) = lay_around(
+            |small, big| {
+                vec![
+                    Inline::text(words(9) + " ", small),
+                    Inline::text("AA", big),
+                    Inline::text(" ".to_owned() + &words(9), small),
+                ]
+            },
+            &object_from_30(),
+            Vec::new(),
+        );
+        let rooms: Vec<_> = layout
+            .lines
+            .iter()
+            .map(|line| (line.start.0, line.room, line.height.0))
+            .collect();
+        assert_eq!(
+            rooms,
+            [
+                (0.0, None, 11.5),
+                (110.0, Some((Pt(110.0), Pt(260.0))), 34.5),
+                (110.0, Some((Pt(110.0), Pt(260.0))), 11.5),
+            ]
+        );
+        assert_eq!(widths(&layout), [236.0, 142.0, 130.0]);
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+
+    #[test]
+    fn a_line_whose_room_changes_its_height_is_fitted_to_the_tallest_it_took() {
+        // The second line ends with 30 pt text where it has the whole column, which makes
+        // it reach the object; beside the object it holds 10 pt text only, which does not.
+        // After the rounds it keeps the room of its tallest, beside the object, reported.
+        let (layout, messages) = lay_around(
+            |small, big| {
+                vec![
+                    Inline::text(words(9) + " " + &words(7) + " ", small),
+                    Inline::text("AA", big),
+                ]
+            },
+            &object_from_30(),
+            Vec::new(),
+        );
+        let second = layout.lines.get(1).expect("a second line");
+        assert_eq!(second.room, Some((Pt(110.0), Pt(260.0))));
+        assert_eq!(second.height, Pt(11.5));
+        assert_eq!(
+            messages,
+            [
+                "a line beside a floating object whose room changes its height is fitted to the \
+              room of the tallest it took"
+            ]
+        );
+    }
+
+    #[test]
+    fn lines_laid_out_before_stay_as_they_were() {
+        // Thirty words: two lines of 9 above the object, then three beside it, of 5, 5 and
+        // 2. Laid out again with its first three lines kept and nothing to go around, the
+        // paragraph keeps them as they were, the third beside the object, and lays out the
+        // 7 words left on one line of the whole column.
+        let make = |small, _| vec![Inline::text(words(30), small)];
+        let (before, _) = lay_around(make, &object_from_30(), Vec::new());
+        assert_eq!(widths(&before), [236.0, 236.0, 130.0, 130.0, 50.5]);
+        let kept: Vec<_> = before
+            .lines
+            .iter()
+            .take(3)
+            .map(|line| (line.above, line.room))
+            .collect();
+        let (again, _) = lay_around(make, &[], kept);
+        assert_eq!(again.lines.get(..3), before.lines.get(..3));
+        let rooms: Vec<_> = again.lines.iter().map(|line| line.room).collect();
+        assert_eq!(rooms, [None, None, Some((Pt(110.0), Pt(260.0))), None]);
+        assert_eq!(widths(&again), [236.0, 236.0, 130.0, 183.0]);
+    }
+
+    #[test]
+    fn a_line_is_fitted_again_until_its_room_settles() {
+        // Two objects at different depths: the second line, from 11.5 down, fitted first
+        // in the whole column as high as the first, ends with `AA` of 30 pt and reaches the
+        // first object, from 26.5; beside it, from 60 to 180, it holds 15 pt text only and
+        // reaches 28.75, past the first object's top but not the second's, from 41.5; so it
+        // is fitted again in the room beside the first object alone, from 60 to 260, where
+        // it is as high and settles, with no report: three rounds.
+        let make = |small, big, document: &mut Document| {
+            let middle = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(15.0)),
+            );
+            vec![
+                Inline::text(words(9) + " ", small),
+                Inline::text("AAAA", middle),
+                Inline::text(" ".to_owned() + &words(6) + " ", small),
+                Inline::text("AA", big),
+                Inline::text(" ".to_owned() + &words(9), small),
+            ]
+        };
+        let band = |(top, left, right): (f64, f64, f64)| crate::wrap::Exclusion {
+            top,
+            bottom: 100.0,
+            left,
+            right,
+            side: Some(crate::ir::WrapSide::BothSides),
+        };
+        let objects = [band((26.5, 0.0, 60.0)), band((41.5, 180.0, 260.0))];
+        let paragraph = (minimal(), ParagraphProps::default(), make);
+        let (layout, messages) = lay_around_full(paragraph, &objects, Vec::new());
+        let second = layout.lines.get(1).expect("a second line");
+        assert_eq!(second.room, Some((Pt(60.0), Pt(260.0))));
+        assert_eq!(second.height, Pt(17.25));
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+
+    #[test]
+    fn the_cut_a_line_given_up_was_shaped_again_at_is_put_back() {
+        // In the test font with a space kerned 1 pt closer to the `A` after it, the second
+        // line is fitted first in the whole column: `AA` of 30 pt and 8 words, its end at
+        // the space before the ninth, where the run is shaped again on each side. Too high
+        // for the room it took, it is fitted again beside the object, `AA` and 4 words, and
+        // the cut after the eighth word is put back: the third line, beside the object too,
+        // holds the 5 words left with each of their 4 spaces kerned, 126 pt, as a line that
+        // never met that cut (127 with the space before the ninth word shaped apart).
+        let make = |_, _, document: &mut Document| {
+            let [small, big] = [10.0, 30.0].map(|size| {
+                document.add_run_style(
+                    RunStyle::default()
+                        .with_fonts(RunFonts::new("Officewright Test"))
+                        .with_size(Pt(size))
+                        .with_kern_min(Some(Pt(1.0))),
+                )
+            });
+            vec![
+                Inline::text(words(9) + " ", small),
+                Inline::text("AA", big),
+                Inline::text(" ".to_owned() + &words(9), small),
+            ]
+        };
+        let font = crate::testing::with_kerned_space(minimal(), -100);
+        let paragraph = (font, ParagraphProps::default(), make);
+        let (layout, messages) = lay_around_full(paragraph, &object_from_30(), Vec::new());
+        // 9 words with 8 kerned spaces; `AA` and 4 words, each after a kerned space; and 5
+        // words with 4.
+        assert_eq!(widths(&layout), [228.0, 138.0, 126.0]);
+        let third = layout.lines.get(2).map(|line| (line.room, line.start));
+        assert_eq!(third, Some((Some((Pt(110.0), Pt(260.0))), Pt(110.0))));
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+
+    #[test]
+    fn the_indents_hold_beside_an_object_where_they_are_past_its_room() {
+        // Indents of 120 at the start and 30 at the end: beside the object, whose room is
+        // from 110 to 260, the lines go from 120 to 230, and take 4 words, not the 5 the
+        // room would.
+        let indented = ParagraphProps::default().with_indent(
+            crate::ir::Indent::default()
+                .with_start(Pt(120.0))
+                .with_end(Pt(30.0)),
+        );
+        let make = |small, _, _: &mut Document| vec![Inline::text(words(12), small)];
+        let paragraph = (minimal(), indented, make);
+        let (layout, _) = lay_around_full(paragraph, &object_from_30(), Vec::new());
+        let lines: Vec<(f64, f64, f64)> = layout
+            .lines
+            .iter()
+            .map(|line| (line.start.0, line.end_edge.0, line.width.0))
+            .collect();
+        assert_eq!(lines, [(120.0, 230.0, 103.5); 3]);
+    }
+
+    #[test]
+    fn the_room_above_a_line_counts_in_the_paragraph_and_stays_with_a_kept_line() {
+        // An object wrapped top and bottom from 30 to 100: the third line, from 23, meets
+        // it and goes below it, 77 pt lower. The paragraph's height counts that room, and
+        // laid out again with its first three lines kept, the third keeps it.
+        let below = [crate::wrap::Exclusion {
+            side: None,
+            ..object_from_30()[0]
+        }];
+        let make = |small, _| vec![Inline::text(words(30), small)];
+        let (layout, _) = lay_around(make, &below, Vec::new());
+        let above: Vec<f64> = layout.lines.iter().map(|line| line.above.0).collect();
+        assert_eq!(above, [0.0, 0.0, 77.0, 0.0]);
+        assert_eq!(layout.height(), Pt(4.0 * 11.5 + 77.0));
+        let kept = layout
+            .lines
+            .iter()
+            .take(3)
+            .map(|line| (line.above, line.room))
+            .collect();
+        let (again, _) = lay_around(make, &[], kept);
+        assert_eq!(again.lines.get(2).map(|line| line.above), Some(Pt(77.0)));
+        assert_eq!(again.height(), layout.height());
     }
 
     #[test]

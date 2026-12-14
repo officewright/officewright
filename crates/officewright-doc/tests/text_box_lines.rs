@@ -1,5 +1,7 @@
 //! The room a text box's line takes from its text, as Word's renders of
-//! `word-rules/E-textbox-fill-outline.docx` and `E-textbox-vml.docx` place the text. It reads
+//! `word-rules/E-textbox-fill-outline.docx` and `E-textbox-vml.docx` place the text, and the
+//! room an inline VML text box takes in its line and where it is drawn
+//! (`E-textbox-vml-inline.docx`). It reads
 //! `tests/corpus` at the root of the repository, so it is left out of the published crate.
 #![cfg(feature = "pdf")]
 
@@ -107,5 +109,50 @@ fn moves_a_vml_text_box_s_text_inside_its_line_as_word_does() {
             (0.25, 0.25),
             (7.45, 3.85),
         ],
+    );
+}
+
+/// The room beyond its frame that each object in the line of the paragraphs takes, in
+/// order, as (right, bottom), and whether it is raised by its paragraph's space before.
+fn rooms(translation: &officewright_doc::Translation) -> Vec<(f64, f64, bool)> {
+    translation
+        .document()
+        .sections()
+        .iter()
+        .flat_map(|section| section.blocks())
+        .filter_map(|block| match block {
+            ir::Block::Paragraph(paragraph) => Some(paragraph.inlines()),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|inline| match inline {
+            ir::Inline::Object(object) => Some((
+                object.effect_extent().right().0,
+                object.effect_extent().bottom().0,
+                object.raised_by_space_before(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn gives_an_inline_vml_text_box_the_room_and_place_word_gives_it_in_its_line() {
+    // From the reference's geometry.json (#521): in cases 01 and 02 the line of the VML box
+    // of 216 by 90 pt is 1.5 pt taller above its baseline than in ours without room, the
+    // box's frame ending 1.5 pt above the baseline, and the text after the box starts 1.6
+    // pt further right. In case 02 the box is drawn 12 pt higher, from its paragraph's top
+    // above the space before, which its line keeps. The inline VML picture of case 03 and
+    // the inline DrawingML box of case 04, both with 12 pt before, take no room beyond
+    // their frames and are drawn in their lines, as ours are.
+    let rooms = rooms(&open("E-textbox-vml-inline.docx").unwrap().to_layout_ir());
+    assert_eq!(
+        rooms,
+        [
+            (1.6, 1.5, true),
+            (1.6, 1.5, true),
+            (0.0, 0.0, false),
+            (0.0, 0.0, false)
+        ]
     );
 }

@@ -27,7 +27,7 @@ use officewright_core::Pt;
 
 pub use drawing::{
     Anchor, AnchorHorizontalAlign, AnchorVerticalAlign, Crop, Drawing, HorizontalReference, Image,
-    Offsets, Picture, VerticalReference, WrapKind,
+    Offsets, Picture, VerticalReference, WrapKind, WrapSide,
 };
 pub use field::{FieldInstruction, FieldToken, HyperlinkField};
 pub use fonts::{
@@ -437,6 +437,17 @@ impl Document {
 
     pub(crate) fn node(&self, index: u32) -> Option<&Node> {
         self.nodes.get(index as usize)
+    }
+
+    /// Every bookmark start of the document, of every story, in the order they were
+    /// read: the main document's first.
+    // reason: only the translation into the layout IR asks for it.
+    #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+    pub(crate) fn bookmark_starts(&self) -> impl Iterator<Item = BookmarkStart<'_>> {
+        self.nodes.iter().filter_map(|node| match node.kind {
+            Kind::BookmarkStart(span) => Some(BookmarkStart::new(self, span)),
+            _ => None,
+        })
     }
 
     pub(crate) fn element(&self, span: Span) -> Element<'_> {
