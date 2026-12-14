@@ -32,15 +32,20 @@
 //! Hypotheses until a Word render: in Word 2010 and later the later lines of the paragraph
 //! without notes go on the page too; keep rules other than widow control do not hold inside
 //! notes; the notice follows the part cut with its own space before only, and is left out,
-//! and reported, where only the part fits on a page that holds nothing else; the rest of a note
-//! on the next page is cut again only where it does not fit that page's whole body, its
-//! text taking what is left; a blank page that an odd or even section start puts in takes
-//! none of it; on a page of another width it is laid out again at that width, going on
-//! from the start of the line its cut falls in, which repeats part of that line where it
-//! starts elsewhere there, and is reported; and a page that holds only the rests of notes
-//! is not the top of a page for the text: a line, a table's row, a paragraph kept together
-//! or a chain kept with the next that does not fit beside them moves to the next page, as
-//! from a page with text, and may leave the page with no text at all.
+//! and reported, where only the part fits on a page that holds nothing else; the rest of a
+//! note on the next page is cut again only where it does not fit that page's whole body,
+//! its text taking what is left; a blank page that an odd or even section start puts in
+//! takes none of it; on a page of another width it is laid out again at that width, going
+//! on from the start of the line its cut falls in, which repeats part of that line where it
+//! starts elsewhere there, and is reported; and a line or a table's row that does not fit
+//! beside the rests of notes moves to the next page, as from a page with text.
+//!
+//! A page that holds the rests of notes is not the top of a page for the text: a paragraph
+//! kept together, or a chain kept with the next, that does not fit beside them moves to the
+//! next page, as from a page with text, and may leave the page with no text at all, as
+//! Word's render of `E-footnote-rest-beside-text.docx` shows (case 01: twelve lines kept
+//! together, case 02: six lines kept with six more, both beside the rest of a note of fifty
+//! lines, #728).
 //!
 //! A line whose note cannot start on the page, where not even its first part fits, moves
 //! to the next page with its notes in Word 2010 and later (`E-footnote-no-room.docx`, mode

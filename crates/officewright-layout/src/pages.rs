@@ -1216,6 +1216,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 self.new_page(flowed.section, section.page())?;
                 broke_page = true;
             }
+            // A page that a footnote goes on from takes no more paragraphs
+            // (`fitting_with_notes`): the paragraph starts on the next, under the rest of the
+            // note, where its checkpoint is taken, so that a chain it starts and that does not
+            // fit beside the rest moves past that page, as from a page with text. Word's render
+            // of `E-footnote-rest-beside-text.docx` (case 02, #728) moves six lines kept with
+            // six more kept together from beside the rest of a note cut on the page before.
+            while self.footnotes.last().is_some_and(PageNotes::closed) {
+                self.new_page(flowed.section, section.page())?;
+            }
             let checkpoint = self.checkpoint(index);
             // Placing goes back here when the paragraph's `PAGE` fields land on another page
             // than the one they were laid out for, and moving a chain it starts goes back
@@ -12731,42 +12740,67 @@ mod tests {
     }
 
     #[test]
-    fn going_back_to_a_checkpoint_after_a_cut_footnote_takes_its_rest_again() {
+    fn a_keep_chain_beside_the_rest_of_a_cut_footnote_moves_past_its_page() {
         use crate::ir::NotePosition;
         // Three lines (20 to 80), then a line (80 to 100) referencing a note of nine lines,
         // three of which fit below it; then a paragraph kept with the next, which goes to
         // the next page, under the six other lines, and the next, which does not fit there.
-        // The two move to the next page once, going back to before the first: the rest of
-        // the note goes on that page again.
-        let document = with_notes(
-            setup(),
-            NotePosition::PageBottom,
-            Inline::separator,
-            |document, style, mark| {
-                let note = footnote(document, (style, mark), 9, spacing(0.0, 0.0));
-                vec![
-                    lines(style, 3, spacing(0.0, 0.0)),
-                    referencing(style, (0, 0), &[note], spacing(0.0, 0.0)),
-                    lines(style, 1, spacing(0.0, 0.0).with_keep_next(true)),
-                    lines(style, 1, spacing(0.0, 0.0)),
-                ]
-            },
-        );
-        let (pages, _) = noted_pages(&document);
+        // The two move on to the page after, together, as from a page with text, leaving
+        // the rest of the note alone on its page, as Word's render of
+        // `E-footnote-rest-beside-text.docx` does in case 02 (#728). So they do past a page
+        // that holds only the middle of a note of nineteen lines from the line alone: six of
+        // its lines on page 1, seven on page 2 and six on page 3, beside which the second
+        // paragraph does not fit.
+        let lay = |filler: usize, count: usize| {
+            let document = with_notes(
+                setup(),
+                NotePosition::PageBottom,
+                Inline::separator,
+                |document, style, mark| {
+                    let note = footnote(document, (style, mark), count, spacing(0.0, 0.0));
+                    let mut blocks = Vec::new();
+                    if filler > 0 {
+                        blocks.push(lines(style, filler, spacing(0.0, 0.0)));
+                    }
+                    blocks.extend([
+                        referencing(style, (0, 0), &[note], spacing(0.0, 0.0)),
+                        lines(style, 1, spacing(0.0, 0.0).with_keep_next(true)),
+                        lines(style, 1, spacing(0.0, 0.0)),
+                    ]);
+                    blocks
+                },
+            );
+            noted_pages(&document)
+        };
         let notes = |page: &Separated| page.1.iter().filter(|(t, _)| t == "N").count();
+        let texts = |page: &Separated| page.1.iter().filter(|(t, _)| t == "A").count();
+        let chain = (vec![], vec![at("A", 36.0), at("A", 56.0)]);
+        let (pages, messages) = lay(3, 9);
         assert_eq!(pages.len(), 3);
         assert_eq!((pages[0].0.clone(), notes(&pages[0])), (vec![113.75], 3));
         assert_eq!((pages[1].0.clone(), notes(&pages[1])), (vec![53.75], 6));
-        assert_eq!(pages[1].1.first(), Some(&at("A", 36.0)));
-        assert_eq!(pages[2], (vec![], vec![at("A", 36.0)]));
+        assert_eq!(texts(&pages[1]), 0, "{pages:?}");
+        assert_eq!(pages[2], chain);
+        assert!(
+            !messages.iter().any(|m| m.contains("split")),
+            "{messages:?}"
+        );
+        let (pages, messages) = lay(0, 19);
+        assert_eq!(pages.iter().map(notes).collect::<Vec<_>>(), [6, 7, 6, 0]);
+        assert_eq!(pages.iter().map(texts).collect::<Vec<_>>(), [0, 0, 0, 2]);
+        assert_eq!(pages.get(3), Some(&chain));
+        assert!(
+            !messages.iter().any(|m| m.contains("split")),
+            "{messages:?}"
+        );
     }
 
     #[test]
     fn a_note_that_goes_on_stays_placed_when_the_page_of_its_rest_is_dropped() {
         use crate::ir::NotePosition;
-        // As above, with the last paragraph referencing the cut note again: when the pages
-        // of the rest of the note are dropped, going back, the note stays on page 1, so
-        // that the second reference brings no note of its own on page 3.
+        // As above, with the last paragraph referencing the cut note again: when the chain
+        // goes back to move to page 3, the note stays on page 1, its rest on page 2, so that
+        // the second reference brings no note of its own on page 3.
         let document = with_notes(
             setup(),
             NotePosition::PageBottom,
