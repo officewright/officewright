@@ -4376,6 +4376,8 @@ mod format;
 #[cfg(feature = "pdf")]
 mod hidden_layout;
 #[cfg(feature = "pdf")]
+mod joined_tables;
+#[cfg(feature = "pdf")]
 mod layout;
 #[cfg(feature = "pdf")]
 mod links;

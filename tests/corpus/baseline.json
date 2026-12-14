@@ -2442,11 +2442,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-table-header-repeat-off.docx": {
-      "line_agreement": 0.9949,
-      "page_break_agreement": 0.9091,
-      "ssim_mean": 0.8134,
+      "line_agreement": 0.9987,
+      "page_break_agreement": 0.9545,
+      "ssim_mean": 0.8127,
       "ssim_min": 0.0,
-      "text_score": 0.4986
+      "text_score": 0.493
     },
     "tests/corpus/word-rules/E-table-header-repeat-single-tall.docx": {
       "line_agreement": 1.0,
