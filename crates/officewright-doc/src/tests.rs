@@ -1531,7 +1531,7 @@ fn reads_the_properties_written_on_a_run() {
 #[test]
 fn reads_invalid_property_values_as_not_set() {
     let document = open(
-        r#"<w:p><w:r><w:rPr><w:b w:val="yes"/><w:sz w:val="big"/><w:color w:val="red" w:themeTint="1"/><w:u w:val="squiggly"/><w:w w:val="601"/><w:rFonts w:asciiTheme="majorLatin"/><w:i/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+        r#"<w:p><w:r><w:rPr><w:b w:val="yes"/><w:sz w:val="big"/><w:color w:val="red" w:themeTint="100"/><w:u w:val="squiggly"/><w:w w:val="601"/><w:rFonts w:asciiTheme="majorLatin"/><w:i/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
     );
     let properties = first_run(&document).properties();
     assert_eq!(properties.bold(), None);
@@ -1596,6 +1596,33 @@ fn reads_a_colour_with_a_hash_before_its_digits_as_word_does() {
         ));
         assert_eq!(first_run(&document).properties().color(), None, "{written}");
         assert_eq!(messages(&document).len(), 1, "{written}");
+    }
+}
+
+#[test]
+fn reads_a_theme_tint_or_shade_of_one_digit_as_word_does() {
+    // Word reads w:themeTint "4" as "04" and w:themeShade "8" as "08", in w:color and in
+    // w:shd, and saves them with two digits (word-rules/E-value-theme-tint-short.docx,
+    // #695).
+    let document = open(
+        r#"<w:p><w:r><w:rPr><w:color w:val="000000" w:themeColor="accent1" w:themeTint="4" w:themeShade="F"/><w:shd w:val="clear" w:color="auto" w:fill="000000" w:themeFill="accent1" w:themeFillTint="a" w:themeFillShade="8"/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+    );
+    assert!(messages(&document).is_empty(), "{:?}", messages(&document));
+    let run = first_run(&document).properties();
+    let color = run.color().unwrap();
+    let fill = run.shading().unwrap().fill();
+    assert_eq!(
+        [color.tint(), color.shade(), fill.tint(), fill.shade()],
+        [Some(0x04), Some(0x0F), Some(0x0A), Some(0x08)]
+    );
+    // One or two hexadecimal digits, and nothing else.
+    for written in ["", "040", "100", "-1", "+4", " 4", "4 ", "g"] {
+        let document = open(&format!(
+            r#"<w:p><w:r><w:rPr><w:color w:val="000000" w:themeColor="accent1" w:themeTint="{written}"/></w:rPr><w:t>x</w:t></w:r></w:p>"#
+        ));
+        let tint = first_run(&document).properties().color().unwrap().tint();
+        assert_eq!(tint, None, "{written:?}");
+        assert_eq!(messages(&document).len(), 1, "{written:?}");
     }
 }
 

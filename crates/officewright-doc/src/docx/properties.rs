@@ -440,9 +440,11 @@ fn hex_color(value: &str) -> Option<ColorValue> {
     Some(ColorValue::Rgb(byte(0)?, byte(2)?, byte(4)?))
 }
 
-/// ST_UcharHexNumber: one byte in two hexadecimal digits.
+/// ST_UcharHexNumber: one byte in two hexadecimal digits, or in one, which the schema
+/// does not allow: Word reads a theme tint or shade of "4" as "04" and saves it so
+/// (`word-rules/E-value-theme-tint-short.docx`, #695).
 fn hex_byte(value: &str) -> Option<u8> {
-    let digits = value.len() == 2 && value.bytes().all(|b| b.is_ascii_hexdigit());
+    let digits = matches!(value.len(), 1 | 2) && value.bytes().all(|b| b.is_ascii_hexdigit());
     digits.then(|| u8::from_str_radix(value, 16).ok())?
 }
 
