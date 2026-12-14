@@ -67,8 +67,14 @@ fn text_is_drawn_in_its_embedded_font_on_pages_of_its_size() -> TestResult {
         pdf.contains("LiberationSans"),
         "no embedded Liberation Sans"
     );
-    // A4, in points.
-    assert!(pdf.contains("595.2"), "no A4 media box");
+    // A4 on whole dots of Word's printer, 4,961 by 7,016, as Word writes it, and the 11 pt
+    // text at 11.04 pt, 92 dots (#500).
+    assert!(
+        pdf.contains("595.32 841.92"),
+        "no A4 media box of whole dots"
+    );
+    assert!(pdf.contains("11.04 Tf"), "the size is not on whole dots");
+    assert!(!pdf.contains(" 11 Tf"), "a size off the dots");
     // Glyphs shown with positions.
     assert!(pdf.contains("TJ") || pdf.contains("Tj"));
     assert!(rendered.report().is_empty(), "{:?}", rendered.report());
