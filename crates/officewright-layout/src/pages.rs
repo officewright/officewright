@@ -8749,6 +8749,27 @@ mod tests {
             !messages(&report).iter().any(|m| m.contains("language")),
             "{report:?}"
         );
+        // Hex past 65535 is Word's error text too (E-number-formats-limits, #707), which is
+        // what Word writes, so the report says nothing of it.
+        let mut document = Document::default();
+        let english = document.add_run_style(in_language("en-US"));
+        document.add_section(
+            Section::new(setup())
+                .with_page_numbering(PageNumbering::default().with_start(Some(65536)))
+                .with_blocks(vec![paragraph(english, FieldKind::Page, NumberFormat::Hex)]),
+        );
+        let (result, report) = laid(&document, 100);
+        let pages: Vec<String> = result
+            .expect("pages")
+            .pages
+            .iter()
+            .map(|page| texts(page).concat().replace(' ', ""))
+            .collect();
+        assert_eq!(pages, ["Error!Numbercannotberepresentedinspecifiedformat."]);
+        assert!(
+            !messages(&report).iter().any(|m| m.contains("represent")),
+            "{report:?}"
+        );
     }
 
     /// A paragraph of the fields `kinds`, in the test font.

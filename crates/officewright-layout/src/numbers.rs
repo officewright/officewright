@@ -18,9 +18,16 @@ const CHICAGO_REPEATS: u32 = 30;
 const MAX_LETTERS: u32 = 30;
 
 /// The most thousands a Roman numeral writes, as repeated `M`, so that no number makes a
-/// long text. Word writes 10000 as ten `M` (`E-number-formats-letters`); where it stops
-/// is not known.
+/// long text. Word writes 10000 as ten `M` (`E-number-formats-letters`) and 64999, 65000
+/// and 100000 as its error text (`E-number-formats-limits`, #707); where between 10001
+/// and 64999 it stops no reference shows yet, so the layout writes every number as a
+/// numeral, cut at this many thousands.
 const MAX_THOUSANDS: u32 = 64;
+
+/// The largest number written in hex. Word writes 32768 as `8000` and 65536 as its error
+/// text (`E-number-formats-limits`, #707); that it stops after `FFFF`, the largest number
+/// of four hex digits, is a hypothesis until a reference shows a number between them.
+const MAX_HEX: u32 = 0xFFFF;
 
 /// The largest number written in words. A hypothesis from Microsoft's knowledge base
 /// article Q97591 (Word 97), whose limits for letters and Roman numerals Word's
@@ -159,8 +166,7 @@ pub(crate) fn written(number: u32, format: &NumberFormat, words: Words) -> Writt
             };
             format!("{} {and} 00/100", in_words(number, false, words))
         }
-        // Word 97 wrote no hex number past 32,767 (Q97591); whether Word still stops there
-        // is not known.
+        NumberFormat::Hex if number > MAX_HEX => return Written::Unrepresentable,
         NumberFormat::Hex => format!("{number:X}"),
         NumberFormat::Chicago => chicago(number),
         NumberFormat::Bullet | NumberFormat::None => String::new(),
@@ -623,7 +629,10 @@ mod tests {
         // 64 thousands and 30 marks at most: 4294967295 is the 15th place of the 120 marks.
         assert!(text(u32::MAX, NumberFormat::UpperRoman).len() < 100);
         assert_eq!(text(u32::MAX, NumberFormat::Chicago), "\u{2021}".repeat(4));
-        assert_eq!(text(u32::MAX, NumberFormat::Hex), "FFFFFFFF");
+        assert_eq!(
+            written(u32::MAX, &NumberFormat::Hex, Words::English),
+            Written::Unrepresentable
+        );
         assert_eq!(
             written(u32::MAX, &NumberFormat::UpperLetter, Words::English),
             Written::Unrepresentable
@@ -717,6 +726,28 @@ mod tests {
             };
             assert_eq!(ours, word, "{number} in {format:?}");
         }
+    }
+
+    /// Hex as Word's reference `E-number-formats-limits` writes it, cases 03 to 05 (#707):
+    /// a number up to 65535 in hex digits, 65536 and above not at all.
+    #[test]
+    fn hex_stops_after_four_digits() {
+        let hex = |number| written(number, &NumberFormat::Hex, Words::English);
+        assert_eq!(hex(32767), Written::Text("7FFF".to_owned()));
+        assert_eq!(hex(32768), Written::Text("8000".to_owned()));
+        assert_eq!(hex(65535), Written::Text("FFFF".to_owned()));
+        assert_eq!(hex(65536), Written::Unrepresentable);
+        // A list label or a note writes such a number in decimal and says so.
+        assert_eq!(
+            number_text(65536, &NumberFormat::Hex, None),
+            (
+                "65536".to_owned(),
+                Departures {
+                    unrepresentable: true,
+                    ..Departures::default()
+                }
+            )
+        );
     }
 
     /// Chicago marks as Word writes them: 116 and 117 in its reference `E-number-formats`,
