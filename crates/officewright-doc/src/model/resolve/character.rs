@@ -266,14 +266,10 @@ impl Formats<'_> {
     /// properties.
     fn run_defaults(&mut self) -> Arc<CharacterLevel> {
         let document = self.document;
-        Arc::clone(self.character_defaults.get_or_insert_with(|| {
-            let styles = crate::model::Styles::new(document);
-            Arc::new(if styles.has_default_run_properties() {
-                CharacterLevel::of(&styles.default_run_properties())
-            } else {
-                word_run_defaults()
-            })
-        }))
+        Arc::clone(
+            self.character_defaults
+                .get_or_insert_with(|| Arc::new(run_defaults(document))),
+        )
     }
 
     /// The font families of a level, theme fonts resolved through the document's theme,
@@ -308,6 +304,17 @@ impl Formats<'_> {
             .entry(font)
             .or_insert_with(|| theme_font(document, font).map(Into::into))
             .clone()
+    }
+}
+
+/// What the document defaults give to runs: their run properties, or Word's own when
+/// they give none.
+fn run_defaults(document: &Document) -> CharacterLevel {
+    let styles = crate::model::Styles::new(document);
+    if styles.has_default_run_properties() {
+        CharacterLevel::of(&styles.default_run_properties())
+    } else {
+        word_run_defaults()
     }
 }
 
@@ -565,7 +572,11 @@ impl Layer for CharacterLevel {
         if (level.size.is_some() || level.size_complex_script.is_some())
             && super::drops_values_equal_to_defaults(document, index)
         {
-            let defaults = crate::model::Styles::new(document).default_run_properties();
+            // Word's own defaults when the document's give no run properties: Word saves
+            // word-rules/E-table-style-no-defaults.docx with its 11 pt written into them
+            // and Normal's w:sz 22 left out, and draws its cells in the table style's
+            // 14 pt (#698).
+            let defaults = run_defaults(document);
             if level.size == defaults.size {
                 level.size = None;
             }

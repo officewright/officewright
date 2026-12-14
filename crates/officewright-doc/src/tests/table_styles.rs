@@ -1681,6 +1681,49 @@ fn drops_only_the_default_paragraph_style_s_values_equal_to_the_defaults() {
 }
 
 #[test]
+fn drops_the_default_style_s_size_equal_to_word_s_own_defaults() {
+    // word-rules/E-table-style-no-defaults.docx (#698): the document defaults give no run
+    // properties, so text takes Word's own 11 pt (word-rules/E-defaults-empty.docx).
+    // Normal's w:sz 22 equals it, and Word draws the cells in the table style's 14 pt
+    // with the setting on: it saves the document with w:sz 22 in the defaults and none in
+    // Normal. Outside the table the size is the same.
+    let case = |normal: &str| {
+        let styles = format!(
+            r#"<w:docDefaults><w:pPrDefault><w:pPr><w:spacing w:after="0"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr>{normal}</w:rPr></w:style><w:style w:type="table" w:styleId="Big"><w:name w:val="Big"/><w:pPr><w:jc w:val="center"/></w:pPr><w:rPr><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr></w:style>"#
+        );
+        let settings = r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/><w:compatSetting w:name="overrideTableStyleFontSizeAndJustification" w:uri="http://schemas.microsoft.com/office/word" w:val="1"/></w:compat>"#;
+        let body = r#"<w:tbl><w:tblPr><w:tblStyle w:val="Big"/></w:tblPr><w:tblGrid/><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/>"#;
+        let document = open_text(&styles, settings, "", body);
+        let mut formats = document.formats();
+        let inside = formats.paragraph_mark(cell_paragraphs(&document)[0]);
+        let outside = document
+            .sections()
+            .next()
+            .unwrap()
+            .blocks()
+            .find_map(|block| match block {
+                Block::Paragraph(paragraph) => Some(paragraph),
+                _ => None,
+            })
+            .unwrap();
+        let outside = formats.paragraph_mark(outside);
+        (
+            inside.size().0,
+            inside.size_complex_script().0,
+            outside.size().0,
+            outside.size_complex_script().0,
+        )
+    };
+    let size = |size: u32, complex_script: u32| {
+        format!(r#"<w:sz w:val="{size}"/><w:szCs w:val="{complex_script}"/>"#)
+    };
+    assert_eq!(case(&size(22, 22)), (14.0, 14.0, 11.0, 11.0));
+    // Each size on its own; a size other than Word's own is Normal's.
+    assert_eq!(case(&size(22, 24)), (14.0, 12.0, 11.0, 12.0));
+    assert_eq!(case(&size(24, 22)), (12.0, 14.0, 12.0, 11.0));
+}
+
+#[test]
 fn keeps_at_most_4096_style_chains_laid_over_table_texts() {
     // 250 tables in styles of their own, each cell with a paragraph in each of 17 styles:
     // 4,250 chains laid over table texts, of which at most 4,096 are kept.

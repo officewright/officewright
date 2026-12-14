@@ -334,8 +334,9 @@ fn default_paragraph_style(document: &Document) -> Option<usize> {
 /// saves, and draws the cells of word-rules/E-table-style-size-*.docx as if the style did
 /// not give them, in the table style's size and justification whatever the setting
 /// `overrideTableStyleFontSizeAndJustification` says (Normal's `w:sz` equal to the
-/// defaults' and its `w:jc left`, #297). Outside tables nothing changes: the defaults give
-/// the same value.
+/// defaults' and its `w:jc left`, #297). Defaults without run properties stand for
+/// Word's own, so Normal's 11 pt equals them (word-rules/E-table-style-no-defaults.docx,
+/// #698). Outside tables nothing changes: the defaults give the same value.
 fn drops_values_equal_to_defaults(document: &Document, index: usize) -> bool {
     document
         .styles
