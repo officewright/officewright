@@ -14,16 +14,16 @@ use officewright_font::{FaceId, FontFace, GlyphId};
 
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
-    AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Block, ColorValue, CompatFlag,
-    Crop, Document, HorizontalPlacement, HorizontalReference, Inline, LineDash, LinkTarget,
-    ObjectContent, Paragraph, RunStyle, Shading, ShadingPattern, Shape, ShapeGeometry, Size,
-    TabKind, TabLeader, TextBox, TextBoxAnchor, UnderlineKind, VerticalPlacement, VerticalPosition,
-    VerticalReference, Wrap,
+    AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Block, Border, BorderStyle,
+    ColorValue, CompatFlag, Crop, Document, HorizontalPlacement, HorizontalReference, Inline,
+    LineDash, LinkTarget, ObjectContent, Paragraph, RunStyle, Shading, ShadingPattern, Shape,
+    ShapeGeometry, Size, TabKind, TabLeader, TextBox, TextBoxAnchor, UnderlineKind,
+    VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
 };
 use crate::itemize::{Item, Itemized, TextRun, drawn_size};
 use crate::lines::{EPSILON, Piece, PieceKind, PlacedGlyph, inline_at, no_font};
 use crate::metrics::{TypoRule, line_metrics};
-use crate::paragraph::ParagraphLayout;
+use crate::paragraph::{ParagraphLayout, border_lines, border_measure, border_room};
 use crate::report::{Location, ReportKind};
 use crate::shape::ShapingFace;
 use crate::tables::border_line;
@@ -557,13 +557,16 @@ impl Painting<'_, '_, '_> {
     /// `origin.y`, in a column whose start edge is at `origin.x`: from
     /// [`SHADING_OUTSET`] before its start indent, or its first line's where that hangs
     /// further out, to as far past its end indent, over the lines only, as Word's
-    /// reference of `E-para-shading.docx` shows it. Open until Word renders
-    /// `E-para-shading-borders.docx`: whether two shaded paragraphs with space between them
-    /// are joined across it, and how shading meets the paragraph's borders.
+    /// reference of `E-para-shading.docx` shows it. Where the paragraph has borders, the fill
+    /// reaches them: up and down through the space of the `top` and `bottom` borders it
+    /// draws, and out through the space of its side borders, as Word's references of
+    /// `E-para-shading-borders` and `-sides` show (#597). Open until a Word render: whether
+    /// two shaded paragraphs with space between them are joined across it.
     pub(crate) fn paint_shading(
         &mut self,
         lines: Range<usize>,
         origin: Point,
+        (top, bottom): (Option<Border>, Option<Border>),
         out: &mut Vec<DisplayItem>,
     ) {
         let props = self.paragraph.props();
@@ -573,15 +576,80 @@ impl Painting<'_, '_, '_> {
         let Some(color) = self.shading_color(&shading) else {
             return;
         };
+        let space =
+            |border: Option<Border>| border.map_or(0.0, |border| border_measure(border.space().0));
+        let borders = props.borders();
+        // The fill reaches the side borders where the paragraph has both, as Word's
+        // references show it for a box border and for left and right borders; beside a left
+        // border alone it keeps its extent without borders (`E-para-shading-borders` case
+        // 03, `E-para-shading-borders-sides` case 01, #597). A right border alone as a left
+        // one: a hypothesis until a Word render.
+        let (start_space, end_space) = match (borders.start(), borders.end()) {
+            (Some(start), Some(end)) => (space(Some(start)), space(Some(end))),
+            _ => (0.0, 0.0),
+        };
         let indent = props.indent();
         let start = indent
             .start()
             .0
             .min(indent.start().0 + indent.first_line().0)
-            - SHADING_OUTSET;
-        let end = self.layout.width.0 - indent.end().0 + SHADING_OUTSET;
+            - SHADING_OUTSET
+            - start_space;
+        let end = self.layout.width.0 - indent.end().0 + SHADING_OUTSET + end_space;
         // The room above a line that a floating object takes is shaded too: a hypothesis
         // until a Word render.
+        let lines_height: f64 = self
+            .layout
+            .lines
+            .get(lines)
+            .unwrap_or(&[])
+            .iter()
+            .map(crate::lines::Line::advance)
+            .sum();
+        let (above, below) = (space(top), space(bottom));
+        let height = above + lines_height + below;
+        if end > start && lines_height > 0.0 {
+            out.push(DisplayItem::Rect {
+                at: Point {
+                    x: Pt(origin.x.0 + start),
+                    y: Pt(origin.y.0 - above),
+                },
+                width: Pt(end - start),
+                height: Pt(height),
+                color,
+            });
+        }
+    }
+
+    /// The paragraph's borders around `lines` of it, the first with its top at `origin.y`,
+    /// in a column whose start edge is at `origin.x`, across the shading's box: the top
+    /// border above them, its space between it and the first line, where `top` says the part
+    /// starts the paragraph's box; the bottom border, or the one between it and the next
+    /// paragraph of its box, below them where `bottom` gives that border; and the side
+    /// borders beside the lines, the room of those two and `joined` above them, the space
+    /// between it and the paragraph above in the same box. The top and bottom borders reach
+    /// the outer edges of the side borders, which close the corners, as Word's references of
+    /// `E-para-shading-borders` and `-sides` show. Word draws single, thick and double
+    /// borders as filled rectangles of their width as it lays them out ([`border_measure`];
+    /// `E-cut-lines-text`); the other styles are drawn as a line of their kind and reported
+    /// (#597).
+    pub(crate) fn paint_borders(
+        &mut self,
+        lines: Range<usize>,
+        origin: Point,
+        (top, bottom, joined): (Option<Border>, Option<Border>, f64),
+        out: &mut Vec<DisplayItem>,
+    ) {
+        let props = self.paragraph.props();
+        let borders = props.borders();
+        let indent = props.indent();
+        let start = origin.x.0
+            + indent
+                .start()
+                .0
+                .min(indent.start().0 + indent.first_line().0)
+            - SHADING_OUTSET;
+        let end = origin.x.0 + self.layout.width.0 - indent.end().0 + SHADING_OUTSET;
         let height: f64 = self
             .layout
             .lines
@@ -590,17 +658,90 @@ impl Painting<'_, '_, '_> {
             .iter()
             .map(crate::lines::Line::advance)
             .sum();
-        if end > start && height > 0.0 {
-            out.push(DisplayItem::Rect {
-                at: Point {
-                    x: Pt(origin.x.0 + start),
-                    y: origin.y,
-                },
-                width: Pt(end - start),
-                height: Pt(height),
-                color,
-            });
+        let above = top.map_or(0.0, border_room);
+        let below = bottom.map_or(0.0, border_room);
+        let (box_top, box_bottom) = (origin.y.0 - above, origin.y.0 + height + below);
+        // How far each side border reaches out from the box: its space and the widths of
+        // its lines, three for a double border, as its room counts them.
+        let reach = |border: Option<Border>| {
+            border.map_or(0.0, |border| {
+                border_measure(border.space().0)
+                    + border_measure(border.width().0) * border_lines(border.style())
+            })
+        };
+        let span = (start - reach(borders.start()), end + reach(borders.end()));
+        if let Some(border) = top {
+            self.band(&border, span, box_top, out);
         }
+        if let Some(border) = bottom {
+            let y = origin.y.0 + height + border_measure(border.space().0);
+            self.band(&border, span, y, out);
+        }
+        let sides = (box_top - joined, box_bottom);
+        if let Some(border) = borders.start() {
+            self.side(&border, span.0, sides, out);
+        }
+        if let Some(border) = borders.end() {
+            let x = end + border_measure(border.space().0);
+            self.side(&border, x, sides, out);
+        }
+    }
+
+    /// One border across `span` with its top at `y`.
+    fn band(&mut self, border: &Border, span: (f64, f64), y: f64, out: &mut Vec<DisplayItem>) {
+        let width = border_measure(border.width().0);
+        let strokes: &[f64] = match border.style() {
+            BorderStyle::Single | BorderStyle::Thick => &[0.0],
+            BorderStyle::Double => &[0.0, 2.0],
+            _ => {
+                self.report_border_style();
+                let middle = y + width / 2.0;
+                let laid = border.with_width(Pt(width));
+                border_line(&laid, (span.0, middle), (span.1, middle), out);
+                return;
+            }
+        };
+        for &at in strokes {
+            if let Some(item) =
+                border_rect(border, (span.0, y + at * width), (span.1 - span.0, width))
+            {
+                out.push(item);
+            }
+        }
+    }
+
+    /// One side border with its outer edge at `x`, from `span.0` down to `span.1`.
+    fn side(&mut self, border: &Border, x: f64, span: (f64, f64), out: &mut Vec<DisplayItem>) {
+        let width = border_measure(border.width().0);
+        let strokes: &[f64] = match border.style() {
+            BorderStyle::Single | BorderStyle::Thick => &[0.0],
+            BorderStyle::Double => &[0.0, 2.0],
+            _ => {
+                self.report_border_style();
+                let middle = x + width / 2.0;
+                let laid = border.with_width(Pt(width));
+                border_line(&laid, (middle, span.0), (middle, span.1), out);
+                return;
+            }
+        };
+        for &at in strokes {
+            if let Some(item) =
+                border_rect(border, (x + at * width, span.0), (width, span.1 - span.0))
+            {
+                out.push(item);
+            }
+        }
+    }
+
+    /// Reports, once, a paragraph border of a style drawn as a plain line of its kind.
+    fn report_border_style(&mut self) {
+        self.fonts.report_once(
+            ReportKind::FeatureUnsupported,
+            self.location,
+            "paragraph borders are not drawn yet in styles other than single, thick and double: \
+             such a border is drawn as a plain line of its kind"
+                .to_owned(),
+        );
     }
 
     /// The background of a piece of text or a tab in `style`, `span` its start and width,
@@ -1341,8 +1482,9 @@ impl Painting<'_, '_, '_> {
                     y: Pt(start + offset),
                 };
                 let lines = 0..inner.lines.len();
-                painting.paint_shading(lines.clone(), origin, out);
+                painting.paint_shading(lines.clone(), origin, (None, None), out);
                 painting.paint(lines, origin, out);
+                crate::tables::report_borders(paragraph, self.location, self.fonts);
             }
         }
         if let Some(outline) = text_box.outline() {
@@ -1855,6 +1997,22 @@ fn pattern_share(pattern: ShadingPattern) -> Share {
         | P::ThinDiagonalStripe => Share::Approximate(0.25),
         _ => Share::Approximate(0.5),
     }
+}
+
+/// A filled rectangle of `border`'s colour at `at`, `size` wide and high; none of no size.
+fn border_rect(border: &Border, at: (f64, f64), size: (f64, f64)) -> Option<DisplayItem> {
+    (size.0 > 0.0 && size.1 > 0.0).then(|| DisplayItem::Rect {
+        at: Point {
+            x: Pt(at.0),
+            y: Pt(at.1),
+        },
+        width: Pt(size.0),
+        height: Pt(size.1),
+        color: match border.color() {
+            ColorValue::Rgb(color) => color,
+            ColorValue::Auto => Color::BLACK,
+        },
+    })
 }
 
 #[cfg(test)]

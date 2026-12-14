@@ -11278,5 +11278,741 @@ class ObjectLineHeight(unittest.TestCase):
         self.assertIn("such as doNotUseIndentAsNumberingTabStop", doc.purpose)
 
 
+
+def cmap_codes(path, platform, encoding):
+    """The characters a font's cmap subtable of format 4 or 12 maps to a glyph other than 0,
+    or None when the font has no such subtable."""
+    cmap = font_tables(path)[b"cmap"]
+    (subtables,) = struct.unpack(">H", cmap[2:4])
+    for i in range(subtables):
+        found = struct.unpack(">HHI", cmap[4 + 8 * i: 12 + 8 * i])
+        if found[:2] == (platform, encoding):
+            sub = cmap[found[2]:]
+            break
+    else:
+        return None
+    (fmt,) = struct.unpack(">H", sub[0:2])
+    codes = set()
+    if fmt == 12:
+        (groups,) = struct.unpack(">I", sub[12:16])
+        for g in range(groups):
+            first, last, glyph = struct.unpack(">III", sub[16 + 12 * g: 28 + 12 * g])
+            codes.update(code for code in range(first, last + 1) if glyph + code - first)
+        return codes
+    if fmt != 4:
+        raise AssertionError(f"cmap subtable of format {fmt}")
+    segments = struct.unpack(">H", sub[6:8])[0] // 2
+    ends = struct.unpack(f">{segments}H", sub[14: 14 + 2 * segments])
+    at = 16 + 2 * segments
+    starts = struct.unpack(f">{segments}H", sub[at: at + 2 * segments])
+    deltas = struct.unpack(f">{segments}h", sub[at + 2 * segments: at + 4 * segments])
+    ranges_at = at + 4 * segments
+    ranges = struct.unpack(f">{segments}H", sub[ranges_at: ranges_at + 2 * segments])
+    for k in range(segments):
+        for code in range(starts[k], ends[k] + 1):
+            if ranges[k] == 0:
+                glyph = (code + deltas[k]) & 0xFFFF
+            else:
+                place = ranges_at + 2 * k + ranges[k] + 2 * (code - starts[k])
+                (glyph,) = struct.unpack(">H", sub[place: place + 2])
+                glyph = (glyph + deltas[k]) & 0xFFFF if glyph else 0
+            if glyph and code != 0xFFFF:
+                codes.add(code)
+    return codes
+
+
+def cmap_subtables(path):
+    """The (platform, encoding) of every cmap subtable of a font."""
+    cmap = font_tables(path)[b"cmap"]
+    (subtables,) = struct.unpack(">H", cmap[2:4])
+    return [struct.unpack(">HH", cmap[4 + 8 * i: 8 + 8 * i]) for i in range(subtables)]
+
+
+def paragraph_runs(p):
+    """Each run of a paragraph: its w:rPr's fonts of the four slots and size in points (None
+    for a run without w:rPr), its text and whether it holds a w:tab."""
+    found = []
+    for r in p.findall(f"{W}r"):
+        r_pr = r.find(f"{W}rPr")
+        props = None
+        if r_pr is not None:
+            fonts = r_pr.find(f"{W}rFonts")
+            sizes = {r_pr.find(f"{W}{tag}").get(f"{W}val") for tag in ("sz", "szCs")}
+            (size,) = sizes
+            props = ({fonts.get(f"{W}{slot}") for slot in ("ascii", "hAnsi", "eastAsia", "cs")},
+                     int(size) / 2)
+        found.append((props, "".join(t.text or "" for t in r.iter(f"{W}t")),
+                      r.find(f"{W}tab") is not None))
+    return found
+
+
+class TabLineHeight(unittest.TestCase):
+    """#687: tabs in Officewright Test Symbol, Noto Sans and Calibri at 11 and 20 pt in lines
+    of Calibri 11 pt text, alone on their lines, and an x in each font and size in place of
+    the tab; each label read against its markup and the fonts' character maps."""
+
+    TAB = re.compile(r"tab in (.+) (\d+) pt, (no|dot) leader( \(to compare\))?")
+    ALONE = re.compile(r"only a tab in (.+) (\d+) pt, no leader")
+    X = re.compile(r"an x in (.+) (\d+) pt(, the symbol code F078)? \(to compare\)")
+    SYMBOL = CARLITO.parents[2] / "fonts-word/test-symbol/OfficewrightTestSymbol-Regular.ttf"
+
+    def setUp(self):
+        self.doc = doc_named("E-tab-line-height")
+        self.body = doc_part(self.doc, "word/document.xml").find(f"{W}body")
+
+    def cases(self):
+        """Each case's label without its number, its line's paragraph and whether its label
+        starts a page."""
+        paragraphs = self.body.findall(f"{W}p")
+        self.assertEqual(b14_text(paragraphs[-1]), "End of the document.")
+        self.assertEqual(len(paragraphs) % 2, 1)
+        out = []
+        for n, k in enumerate(range(0, len(paragraphs) - 1, 2), 1):
+            label, line = paragraphs[k:k + 2]
+            text_ = b14_text(label)
+            self.assertTrue(text_.startswith(f"Case {n:02d}: "), text_)
+            self.assertEqual([r[0] for r in paragraph_runs(label)], [None], text_)
+            page = label.find(f"{W}pPr/{W}pageBreakBefore") is not None
+            out.append((text_[len(f"Case {n:02d}: "):], line, page))
+        return out
+
+    def stop(self, line):
+        (stop,) = line.find(f"{W}pPr/{W}tabs")
+        self.assertEqual((stop.get(f"{W}val"), stop.get(f"{W}pos")), ("left", "4320"))
+        return stop.get(f"{W}leader")
+
+    def test_cases(self):
+        found = []
+        for label, line, page in self.cases():
+            runs = paragraph_runs(line)
+            leader = self.stop(line)
+            if match := self.TAB.fullmatch(label):
+                font, size = match[1], int(match[2])
+                self.assertEqual(leader, None if match[3] == "no" else "dot", label)
+                self.assertEqual(runs, [(None, "Text before the tab", False),
+                                        (({font}, size), "", True),
+                                        (None, "text after the tab", False)], label)
+                self.assertEqual(match[4] is not None, (font, size) == ("Calibri", 11), label)
+                found.append(("tab", font, size, leader))
+            elif match := self.ALONE.fullmatch(label):
+                font, size = match[1], int(match[2])
+                self.assertIsNone(leader, label)
+                self.assertEqual(runs, [(({font}, size), "", True)], label)
+                found.append(("alone", font, size, leader))
+            else:
+                match = self.X.fullmatch(label)
+                self.assertIsNotNone(match, label)
+                font, size = match[1], int(match[2])
+                self.assertIsNone(leader, label)
+                symbol = font == rules.SYMBOL_FONT
+                self.assertEqual(match[3] is not None, symbol, label)
+                self.assertEqual(runs, [(None, "Text before the x ", False),
+                                        (({font}, size), "" if symbol else "x", False),
+                                        (None, " text after", False)], label)
+                found.append(("x", font, size, leader))
+            self.assertEqual(page, found[-1][0] != "tab" and found[-2][0] == "tab", label)
+        fonts = ("Officewright Test Symbol", "Noto Sans", "Calibri")
+        self.assertEqual(found, [("tab", f, s, leader) for f in fonts for s in (11, 20)
+                                 for leader in (None, "dot")]
+                         + [("alone", f, 20, None) for f in fonts]
+                         + [("x", f, s, None) for f in fonts for s in (11, 20)
+                            if (f, s) != ("Calibri", 11)])
+
+    def test_fonts_have_no_tab_character(self):
+        # Test Symbol: one character map, a symbol one, without U+0009 or the code F009, but
+        # with F078 for its x.
+        self.assertEqual(cmap_subtables(self.SYMBOL), [(3, 0)])
+        symbol = cmap_codes(self.SYMBOL, 3, 0)
+        self.assertTrue({9, 0xF009}.isdisjoint(symbol))
+        self.assertIn(0xF078, symbol)
+        # Noto Sans, the TrueType build Word has: Unicode character maps without U+0009.
+        for encoding in (1, 10):
+            codes = cmap_codes(NOTO_TRUETYPE, 3, encoding)
+            self.assertIn(ord("x"), codes)
+            self.assertNotIn(9, codes)
+        # No Windows character map of a test font maps U+0009.
+        root = CARLITO.parents[2]
+        fonts = sorted([*root.glob("fonts/*/*.ttf"), *root.glob("fonts/*/*.otf"),
+                        *root.glob("fonts-word/*/*.ttf")])
+        self.assertGreater(len(fonts), 20)
+        for path in fonts:
+            for platform, encoding in cmap_subtables(path):
+                if platform == 3:
+                    self.assertNotIn(9, cmap_codes(path, platform, encoding), path.name)
+
+    def test_noto_sans_is_taller_than_calibri(self):
+        # The comment's claim: a line of Noto Sans, and of Test Symbol, made from it, is
+        # taller than one of Calibri (Carlito, its twin) at the same size.
+        for font in (NOTO_TRUETYPE, self.SYMBOL):
+            for size in (11, 20):
+                self.assertGreater(sum(win_metrics(font, size)), carlito_line_height(size))
+
+    def test_pages_hold_their_cases(self):
+        # Every case on the page it starts on, even if Word gives each case's line the height
+        # of the tallest font on it; the label lines and the last one in Calibri 11 pt.
+        def line(font, size):
+            path = {"Calibri": CARLITO, "Noto Sans": NOTO_TRUETYPE,
+                    rules.SYMBOL_FONT: self.SYMBOL}[font]
+            return max(carlito_line_height(11), sum(win_metrics(path, size)))
+
+        pages = [[], []]
+        for label, line_p, page in self.cases():
+            pages[pages[1] != [] or page].append(label)
+        heights = []
+        for labels in pages:
+            total = 0
+            for label in labels:
+                match = (self.TAB.fullmatch(label) or self.ALONE.fullmatch(label)
+                         or self.X.fullmatch(label))
+                total += carlito_line_height(11) + line(match[1], int(match[2]))
+            heights.append(total)
+        heights[1] += carlito_line_height(11)
+        self.assertEqual([len(labels) for labels in pages], [12, 8])
+        for total in heights:
+            self.assertLess(total, (rules.PAGE_H - 2 * rules.MARGIN) / 20)
+
+    def test_purpose_and_settings(self):
+        self.assertEqual(run_defaults(self.doc), ({"Calibri"}, 11))
+        self.assertEqual(compat(self.doc), ([], 15))
+        purpose = self.doc.purpose
+        for claim in ("a tab in Officewright Test Symbol, whose only character map is a "
+                      "symbol one", "in Noto Sans, whose Unicode character maps have no "
+                      "U+0009 either", "at 11 and 20 pt, without and with a dot leader to a "
+                      "left stop at 216 pt", "lines holding only such a tab at 20 pt",
+                      "from a new page", "which has the stop too"):
+            self.assertIn(claim, purpose)
+        for label, _, _ in self.cases():
+            self.assertLess(carlito_width(f"Case 00: {label}") + 12, rules.TEXT_W / 20, label)
+
+
+
+class HeaderCutRoom(unittest.TestCase):
+    """#548: headers that leave the body 15 to 19 pt, on A4, A5 and A3, with and without a
+    footer, under a document grid of 18 pt and of 24 pt; each label read against its
+    section, header and footer."""
+
+    LABEL = re.compile(r"Case (\d\d): (A[345]), header (\d+) at ([\d.]+) pt, "
+                       r"(?:footer (\d+)|no footer), (?:grid (\d+) pt, )?(\d+) pt left")
+    # ISO 216 sizes in millimetres, in twips as Word writes them.
+    MM = {"A3": (297, 420), "A4": (210, 297), "A5": (148, 210)}
+
+    def setUp(self):
+        self.doc = doc_named("E-header-cut-room")
+        self.parts = dict(rules.parts(self.doc))
+        self.body = ElementTree.fromstring(self.parts["word/document.xml"]).find(f"{W}body")
+
+    def sections(self):
+        """Each section's label, w:sectPr and header and footer parts by kind."""
+        targets = {r.get("Id"): r.get("Target") for r in ElementTree.fromstring(
+            self.parts["word/_rels/document.xml.rels"])}
+        paragraphs = self.body.findall(f"{W}p")
+        found = []
+        for k, p in enumerate(paragraphs):
+            sect = p.find(f"{W}pPr/{W}sectPr")
+            if k == len(paragraphs) - 1:
+                self.assertIsNone(sect)
+                sect = self.body.find(f"{W}sectPr")
+            # One paragraph to a section: its label, one line of exact 12 pt.
+            self.assertIsNotNone(sect, b14_text(p))
+            spacing = p.find(f"{W}pPr/{W}spacing")
+            self.assertEqual((spacing.get(f"{W}line"), spacing.get(f"{W}lineRule")),
+                             ("240", "exact"))
+            stories = {}
+            for ref in sect:
+                if ref.tag in (f"{W}headerReference", f"{W}footerReference"):
+                    self.assertEqual(ref.get(f"{W}type"), "default")
+                    stories[ref.tag[len(W):-len("Reference")]] = ElementTree.fromstring(
+                        self.parts["word/" + targets[ref.get(f"{REL_ID}id")]])
+            found.append((b14_text(p), sect, stories))
+        return found
+
+    def lines(self, story, kind):
+        """The number of lines of a header or footer: one paragraph of exact 12 pt lines,
+        <kind> line 1 to n."""
+        (p,) = list(story)
+        self.assertEqual(p.tag, f"{W}p")
+        spacing = p.find(f"{W}pPr/{W}spacing")
+        self.assertEqual((spacing.get(f"{W}line"), spacing.get(f"{W}lineRule")),
+                         ("240", "exact"))
+        found = b14_lines(p)
+        self.assertEqual([t for t, _ in found],
+                         [f"{kind} line {k}" for k in range(1, len(found) + 1)])
+        return len(found)
+
+    def test_sections(self):
+        groups = []
+        for n, (label, sect, stories) in enumerate(self.sections(), 1):
+            match = self.LABEL.fullmatch(label)
+            self.assertIsNotNone(match, label)
+            self.assertEqual(int(match[1]), n)
+            page, count, distance = match[2], int(match[3]), float(match[4])
+            footer, room = int(match[5] or 0), int(match[7])
+            # The grid's pitch: 18 pt, which Word writes and the label leaves unsaid, or the
+            # label's.
+            (grid,) = sect.findall(f"{W}docGrid")
+            self.assertEqual(grid.attrib, {f"{W}linePitch": str(int(match[6] or 18) * 20)},
+                             label)
+            pitch = int(grid.get(f"{W}linePitch"))
+            size, mar = sect.find(f"{W}pgSz"), sect.find(f"{W}pgMar")
+            width, height = int(size.get(f"{W}w")), int(size.get(f"{W}h"))
+            self.assertEqual((width, height),
+                             tuple(round(mm * 1440 / 25.4) for mm in self.MM[page]), label)
+            top, bottom = int(mar.get(f"{W}top")), int(mar.get(f"{W}bottom"))
+            self.assertEqual((top, bottom), (1440, 1440), label)
+            self.assertEqual(int(mar.get(f"{W}header")), round(distance * 20), label)
+            # Every header 30 to 41 pt from the top edge, whatever its group.
+            self.assertTrue(30 <= distance <= 41, label)
+            self.assertEqual(int(mar.get(f"{W}footer")), 708, label)
+            # The label one line of its section, with 12 pt to spare.
+            sides = int(mar.get(f"{W}left")) + int(mar.get(f"{W}right"))
+            self.assertLess(carlito_width(label) + 12, (width - sides) / 20, label)
+            self.assertEqual(set(stories), {"header", "footer"} if footer else {"header"}, label)
+            self.assertEqual(self.lines(stories["header"], "header"), count, label)
+            if footer:
+                self.assertEqual(self.lines(stories["footer"], "footer"), footer, label)
+            # The room: from the header's end to the footer's top, or to the bottom margin.
+            body_end = height - (708 + 240 * footer if footer else bottom)
+            self.assertEqual(body_end - round(distance * 20) - 240 * count, room * 20, label)
+            # A footer reaches above the bottom margin; every header and footer is taller
+            # than 0.4 of its page.
+            if footer:
+                self.assertLess(body_end, height - bottom, label)
+            for lines_ in (count, footer) if footer else (count,):
+                self.assertGreater(240 * lines_, 0.4 * height, label)
+            groups.append(((page, count, footer, pitch), room))
+        rooms = [15, 16, 17, 18, 19]
+        self.assertEqual(groups, [(group, room) for group in [
+            ("A4", 30, 33, 360), ("A4", 60, 0, 360), ("A5", 39, 0, 360), ("A5", 22, 20, 360),
+            ("A3", 89, 0, 360), ("A4", 60, 0, 480)] for room in rooms])
+        # A grid line of 18 pt lies among the rooms, one of 24 pt above them all, so that
+        # under it one grid line and a fixed amount give different switches.
+        self.assertTrue(20 * min(rooms) <= 360 <= 20 * max(rooms))
+        self.assertGreater(480, 20 * max(rooms))
+
+    def test_purpose(self):
+        purpose = self.doc.purpose
+        for claim in ("15, 16, 17, 18 and 19 pt, set by the header's distance from the top "
+                      "edge, 30 to 41 pt", "on A4 under a footer of 33 lines and without a "
+                      "footer", "on A5 without a footer and under a footer of 20 lines",
+                      "on A3 without a footer, under a document grid of 18 pt (w:linePitch "
+                      "360)", "on A4 without a footer under a grid of 24 pt (w:linePitch 480)",
+                      "exact 12 pt lines", "a grid other than 18 pt"):
+            self.assertIn(claim, purpose)
+        self.assertEqual(compat(self.doc), ([], 15))
+
+
+
+def reference_lines(name):
+    """The text of every line of a word-rules document's Word reference, page by page."""
+    path = SCRIPTS.parent / f"tests/corpus/reference/word-rules/{name}/geometry.json"
+    pages = json.loads(path.read_text(encoding="utf-8"))["pages"]
+    return [" ".join(w["text"] for w in line["words"]) for page in pages
+            for line in page.get("lines", [])]
+
+
+def roman_numeral(number):
+    """Word's Roman numeral of a number: an M for every thousand, then subtractive pairs."""
+    out = "M" * (number // 1000)
+    number %= 1000
+    for value, letters in ((900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"),
+                           (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"),
+                           (1, "I")):
+        while number >= value:
+            out += letters
+            number -= value
+    return out
+
+
+class NumberFormatsRoman(unittest.TestCase):
+    """#546: page numbers in ROMAN, roman and Arabic from 10001 to 64000; each label read
+    against its section and fields, and the comment's bounds against Word's references."""
+
+    LABEL = re.compile(r"Case (\d\d): page numbers restarted at (\d+), a numeral of (\d+) "
+                       r"letters")
+    SWITCHES = ("ROMAN", "roman", "Arabic")
+
+    def setUp(self):
+        self.doc = doc_named("E-number-formats-roman")
+        self.body = doc_part(self.doc, "word/document.xml").find(f"{W}body")
+
+    def sections(self):
+        """Each section's paragraphs and its w:sectPr."""
+        found, current = [], []
+        paragraphs = self.body.findall(f"{W}p")
+        for k, p in enumerate(paragraphs):
+            current.append(p)
+            sect = p.find(f"{W}pPr/{W}sectPr")
+            if k == len(paragraphs) - 1:
+                self.assertIsNone(sect)
+                sect = self.body.find(f"{W}sectPr")
+            if sect is not None:
+                found.append((current, sect))
+                current = []
+        return found
+
+    def test_sections(self):
+        starts, widths = [], []
+        for n, (paragraphs, sect) in enumerate(self.sections(), 1):
+            label, *fields = paragraphs
+            match = self.LABEL.fullmatch(b14_text(label))
+            self.assertIsNotNone(match, b14_text(label))
+            self.assertEqual(int(match[1]), n)
+            start, letters = int(match[2]), int(match[3])
+            self.assertEqual(len(roman_numeral(start)), letters, b14_text(label))
+            numbers = sect.find(f"{W}pgNumType")
+            self.assertEqual(numbers.attrib, {f"{W}start": str(start)})
+            # A3 in landscape, its text column 1046.6 pt wide.
+            width, height, left, right, _, _ = b14_geometry(sect)
+            self.assertEqual((width, height), (1190.55, 841.9))
+            column = width - left - right
+            self.assertAlmostEqual(column, 1046.55)
+            self.assertEqual(len(fields), len(self.SWITCHES))
+            results = {"ROMAN": roman_numeral(start), "roman": roman_numeral(start).lower(),
+                       "Arabic": str(start)}
+            lines_ = [b14_text(label)]
+            for p, switch in zip(fields, self.SWITCHES):
+                instr = f"PAGE \\* {switch}"
+                (simple,) = p.findall(f"{W}fldSimple")
+                self.assertEqual(simple.get(f"{W}instr"), f" {instr} ")
+                (before,) = p.findall(f"{W}r")
+                self.assertEqual(b14_text(before), f"{instr}: ")
+                lines_.append(f"{instr}: {results[switch]}")
+            # Every line, the numeral the field shows included, fits the column in Carlito,
+            # Calibri's twin, with 12 pt to spare, so that no numeral is broken.
+            for line in lines_:
+                self.assertLess(carlito_width(line) + 12, column, line)
+                widths.append((carlito_width(line), line))
+            starts.append(start)
+        self.assertEqual(starts, rules.ROMAN_STARTS)
+        # The comment's longest line: the 75 letters of 63888 in ROMAN.
+        self.assertEqual(max(widths)[1], f"PAGE \\* ROMAN: {roman_numeral(63888)}")
+        self.assertEqual(len(roman_numeral(63888)), 75)
+
+    def test_cases_bisect_the_range(self):
+        starts = rules.ROMAN_STARTS
+        self.assertEqual(starts, sorted(set(starts)))
+        # Between the 10000 Word writes and the 64999 it does not, as its references show.
+        lines = reference_lines("E-number-formats-letters")
+        self.assertIn("Case 08: page numbers restarted at 10000", lines)
+        self.assertIn(f"PAGE \\* ROMAN: {'M' * 10}", lines)
+        self.assertIn(f"PAGE \\* ROMAN: {roman_numeral(1664)}", lines)
+        lines = reference_lines("E-number-formats-limits")
+        at = lines.index("Case 13: page numbers restarted at 64999")
+        self.assertEqual(lines[at + 1], "PAGE \\* ROMAN: Error! Number cannot be represented "
+                                        "in specified format.")
+        self.assertEqual((starts[0], starts[-1]), (10001, 64000))
+        self.assertTrue(all(10000 < s < 64999 for s in starts))
+        # Round thousands at least every 8000; 16384 and 32768, powers of two, and the
+        # numbers below them.
+        thousands = [s for s in starts if s % 1000 == 0]
+        self.assertTrue(all(b - a <= 8000 for a, b in zip(thousands, thousands[1:])))
+        for power in (14, 15):
+            self.assertIn(2 ** power, starts)
+            self.assertIn(2 ** power - 1, starts)
+        # Numerals longer than those of larger round thousands: a limit on the length and
+        # one on the number give different switches.
+        longer = {16383: (20000, 24000), 31888: (32000, 36000, 40000), 63888: (64000,)}
+        for number, larger in longer.items():
+            self.assertIn(number, starts)
+            for other in larger:
+                self.assertIn(other, thousands)
+                self.assertGreater(other, number)
+                self.assertGreater(len(roman_numeral(number)), len(roman_numeral(other)))
+        self.assertEqual([s for s in starts if s % 1000 and s not in (16384, 32768, 32767)],
+                         [10001, 16383, 31888, 63888])
+
+    def test_purpose(self):
+        purpose = self.doc.purpose
+        for claim in ("PAGE fields in ROMAN, roman and Arabic at page numbers from 10001 to "
+                      "64000", "between the 10000 Word writes and the 64999 it does not",
+                      "the powers of two 16384 and 32768 and the numbers below them",
+                      "16383, 31888 and 63888, whose numerals are longer than those of 20000 "
+                      "and 24000, of 32000 to 40000 and of 64000",
+                      "each label gives the numeral's length",
+                      "A3 pages in landscape, whose text column holds every numeral on its "
+                      "line unbroken"):
+            self.assertIn(claim, purpose)
+        self.assertEqual(compat(self.doc), ([], 15))
+
+    def test_roman(self):
+        # The generator's numerals are Word's, as the references show them and as the test's
+        # own reckoning gives them.
+        lines = reference_lines("E-number-formats-letters")
+        for start in (520, 780, 781, 1040, 1300, 1664, 5000, 10000):
+            self.assertIn(f"PAGE \\* ROMAN: {rules.roman(start)}", lines)
+        for number in list(range(1, 4000)) + rules.ROMAN_STARTS:
+            self.assertEqual(rules.roman(number), roman_numeral(number), number)
+
+
+
+def png_level(png):
+    """The grey level of the first pixel of a stored PNG the generator wrote."""
+    at = png.index(b"IDAT")
+    (size,) = struct.unpack(">I", png[at - 4:at])
+    return zlib.decompress(png[at + 4:at + 4 + size])[1]
+
+
+class AnchorOpenCases(unittest.TestCase):
+    """#314's open cases: an anchor right after a letter, a picture centred on or aligned to
+    the bottom of its paragraph, pictures of one relativeHeight and the margin areas with a
+    gutter; every label against its markup."""
+
+    # The helpers of the documents of batch 14 part B.
+    setUp = FloatingObjectDocuments.setUp
+    parts = FloatingObjectDocuments.parts
+    body = FloatingObjectDocuments.body
+    cases = FloatingObjectDocuments.cases
+    check_paged = FloatingObjectDocuments.check_paged
+
+    NAMES = ("E-anchor-character-letter", "E-anchor-paragraph-align", "E-anchor-stack-equal",
+             "E-anchor-inside-strip", "E-anchor-inside-strip-mirror")
+
+    def test_labels_are_one_line(self):
+        # Each label fits one line of its section in Carlito, Calibri's twin, with 12 pt to
+        # spare; each document has one section.
+        for name in self.NAMES:
+            width, _, left, right, _, _ = b14_geometry(self.body(name).find(f"{W}sectPr"))
+            for _, p in self.cases(name).values():
+                self.assertLess(carlito_width(b14_text(p)) + 12, width - left - right,
+                                f"{name}: {b14_text(p)}")
+        self.assertEqual([doc.name for doc in rules.documents()][-len(self.NAMES):],
+                         list(self.NAMES))
+
+    def anchored_after(self, name, label_p):
+        """The first paragraph after a label's that holds a floating picture."""
+        paragraphs = self.body(name).findall(f"{W}p")
+        return next(q for q in paragraphs[paragraphs.index(label_p) + 1:]
+                    if list(q.iter(f"{WP}anchor")))
+
+    def test_anchor_character_letter(self):
+        name = "E-anchor-character-letter"
+        line = carlito_line_height(11)
+        found = []
+        for n, (page, label_p) in self.cases(name).items():
+            label = b14_text(label_p)
+            self.assertIsNotNone(label_p.find(f"{W}pPr/{W}keepNext"))
+            p = self.anchored_after(name, label_p)
+            (anchor,) = p.iter(f"{WP}anchor")
+            facts = b14_anchor(anchor)
+            relative, value = facts["across"]
+            self.assertEqual(relative, "character")
+            if isinstance(value, str):
+                words = {"left": "aligned left against", "center": "centred on",
+                         "right": "aligned right against"}[value]
+                self.assertTrue(label.startswith(f"Case {n:02d}: {words} the character of "
+                                                 "the anchor, "), label)
+            else:
+                self.assertTrue(label.startswith(f"Case {n:02d}: {value:g} pt from the "
+                                                 "character of the anchor, "), label)
+            self.assertEqual((facts["down"], facts["size"], facts["wrap"], facts["behind"]),
+                             (("paragraph", 18), (96, 48), "wrapNone", False))
+            # What comes before the anchor's run.
+            runs = p.findall(f"{W}r")
+            at = next(k for k, r in enumerate(runs) if r.find(f".//{WP}anchor") is not None)
+            before = "".join(b14_text(r) for r in runs[:at])
+            after = "".join(b14_text(r) for r in runs[at + 1:])
+            self.assertTrue(after.startswith("MMM"), label)
+            if at == 0:
+                kind = "first in its paragraph"
+            elif before.endswith("M"):
+                kind = "right after the letter M"
+            elif before.endswith(",  "):
+                kind = "after two spaces"
+            else:
+                self.assertTrue(before.endswith(", "), label)
+                kind = "after a space"
+            self.assertTrue(label.endswith(kind), label)
+            found.append((value, kind))
+            # One line, the picture below it and within the paragraph's 60 pt after.
+            self.assertLess(carlito_width(b14_text(p)) + 12, rules.TEXT_W / 20)
+            after_pt = int(p.find(f"{W}pPr/{W}spacing").get(f"{W}after")) / 20
+            self.assertEqual(after_pt, 60)
+            self.assertGreater(18, line)
+            self.assertLessEqual(18 + 48, line + after_pt)
+        letter = "right after the letter M"
+        self.assertEqual(found, [(0, letter), ("left", letter), ("center", letter),
+                                 ("right", letter), (0, "after a space"),
+                                 (0, "after two spaces"), (0, "first in its paragraph")])
+        # The comment's numbers: M is 9.4 pt wide, almost four spaces.
+        m, space = carlito_width("M"), carlito_width(" ")
+        self.assertAlmostEqual(m, 9.4, places=1)
+        self.assertTrue(3.5 < m / space < 4)
+        purpose = self.docs[name].purpose
+        for claim in ("follows a letter directly (an offset of 0 pt, aligned left, centred and "
+                      "right), one space or two, or nothing, first in its paragraph",
+                      "18 pt below its paragraph's top"):
+            self.assertIn(claim, purpose)
+
+    def test_anchor_paragraph_align(self):
+        name = "E-anchor-paragraph-align"
+        paragraphs = self.body(name).findall(f"{W}p")
+        h = carlito_line_height(11)
+        found = []
+        for n, (page, label_p) in self.cases(name).items():
+            label = b14_text(label_p)
+            at = paragraphs.index(label_p)
+            spacer, p = paragraphs[at + 1], paragraphs[at + 2]
+            spacing = spacer.find(f"{W}pPr/{W}spacing")
+            self.assertEqual((b14_text(spacer), spacing.get(f"{W}line"),
+                              spacing.get(f"{W}lineRule")), ("", "720", "exact"))
+            for kept in (label_p, spacer):
+                self.assertIsNotNone(kept.find(f"{W}pPr/{W}keepNext"))
+            self.assertIsNotNone(p.find(f"{W}pPr/{W}keepLines"))
+            after = int(p.find(f"{W}pPr/{W}spacing").get(f"{W}after")) / 20
+            self.assertEqual(after, 36)
+            lines_ = b14_lines(p)
+            count = len(lines_)
+            (holder,) = [k for k, (_, drawings) in enumerate(lines_, 1) if drawings]
+            self.assertEqual([t for t, _ in lines_],
+                             [f"Case {n:02d} line {k}" + (" holds the anchor" if k == holder
+                                                          else "")
+                              for k in range(1, count + 1)])
+            (facts,) = [b14_anchor(a) for a in lines_[holder - 1][1]]
+            relative, align = facts["down"]
+            self.assertEqual(relative, "paragraph")
+            self.assertEqual((facts["across"], facts["size"], facts["wrap"]),
+                             (("margin", rules.FIRST_ACROSS), (96, 48), "wrapNone"))
+            words = {"center": "centred on", "bottom": "aligned bottom against",
+                     "top": "aligned top against"}[align]
+            if count == 1:
+                what = "its paragraph of one line"
+                # Shorter than the picture, which the label says but for the top's case.
+                self.assertLess(h, facts["size"][1])
+                if align != "top":
+                    what += ", shorter than the picture"
+            else:
+                self.assertEqual(count, 5)
+                what = f"its paragraph of five lines, anchored in line {holder}"
+            compare = " (to compare)" if align == "top" else ""
+            self.assertEqual(label, f"Case {n:02d}: {words} {what}{compare}")
+            found.append((count, holder, align))
+            # The lines lie left of the picture; a picture that reaches above or below its
+            # paragraph by its height less the paragraph's stays within the empty line above
+            # and the space after.
+            for text_line, _ in lines_:
+                self.assertLess(carlito_width(text_line), rules.FIRST_ACROSS)
+            self.assertLessEqual(facts["size"][1] - count * h, 36)
+        self.assertEqual(found, [(5, 3, "center"), (5, 3, "bottom"), (5, 3, "top"),
+                                 (5, 5, "center"), (5, 5, "bottom"), (1, 1, "center"),
+                                 (1, 1, "bottom"), (1, 1, "top")])
+        self.assertIn("a paragraph of five lines anchored in line 3 and in line 5, and a "
+                      "paragraph of one line, shorter than the picture",
+                      self.docs[name].purpose)
+
+    def test_anchor_stack_equal(self):
+        name = "E-anchor-stack-equal"
+        parts = self.parts(name)
+        rels = {r.get("Id"): r.get("Target")
+                for r in ElementTree.fromstring(parts["word/_rels/document.xml.rels"])}
+
+        def shade(facts):
+            level = png_level(parts["word/" + rels[facts["picture"]]])
+            return {64: "dark", 208: "light"}[level]
+
+        paragraphs = self.body(name).findall(f"{W}p")
+        cases = self.cases(name)
+        self.assertEqual([page for page, _ in cases.values()], [1, 2, 3, 4, 5, 6])
+        found, heights, ids = [], [], []
+        for n, (page, label_p) in cases.items():
+            label = b14_text(label_p)
+            self.assertEqual(label_p.find(f"{W}pPr/{W}pageBreakBefore") is not None, n > 1)
+            p = paragraphs[paragraphs.index(label_p) + 1]
+            self.assertEqual([t for t, _ in b14_lines(p)],
+                             [f"Text of case {n:02d}, which the pictures lie over or under, "
+                              f"line {k}" for k in range(1, 6)])
+            here = [b14_anchor(a) for a in label_p.iter(f"{WP}anchor")]
+            below = [b14_anchor(a) for a in p.iter(f"{WP}anchor")]
+            ids += [a.find(f"{WP}docPr").get("id") for q in (label_p, p)
+                    for a in q.iter(f"{WP}anchor")]
+            every = here + below
+            self.assertEqual(sorted(shade(f) for f in every), ["dark", "light"], label)
+            self.assertEqual(len({f["height"] for f in every}), 1, label)
+            heights.append(every[0]["height"])
+            layers = {f["behind"] for f in every}
+            self.assertEqual(len(layers), 1, label)
+            layer = "both behind the text" if layers == {True} else "both in front"
+            self.assertTrue(label.startswith(f"Case {n:02d}: {layer}, one relativeHeight, "),
+                            label)
+            if here:
+                ((first,), (second,)) = here, below
+                self.assertTrue(label.endswith(f"{shade(first)} anchored here, "
+                                               f"{shade(second)} below"), label)
+                order = ("split", shade(first))
+            else:
+                self.assertTrue(label.endswith(f"{shade(every[0])} written first"), label)
+                order = ("written", shade(every[0]))
+            found.append((layer, *order))
+            # The light one 48 pt right of and 24 pt below the dark one, overlapping it by a
+            # quarter, both from the margins, under the label's line.
+            dark, light = sorted(every, key=lambda f: shade(f))
+            self.assertEqual((dark["across"], dark["down"]), (("margin", 100), ("margin", 30)))
+            self.assertEqual((light["across"], light["down"]), (("margin", 148), ("margin", 54)))
+            self.assertGreater(30, carlito_line_height(11))
+            for f in every:
+                self.assertEqual((f["size"], f["wrap"]), ((96, 48), "wrapNone"))
+        self.assertEqual(found, [("both in front", "written", "dark"),
+                                 ("both in front", "written", "light"),
+                                 ("both behind the text", "written", "dark"),
+                                 ("both behind the text", "written", "light"),
+                                 ("both in front", "split", "dark"),
+                                 ("both in front", "split", "light")])
+        self.assertEqual(len(set(heights)), len(heights))
+        self.assertEqual(sorted(int(i) for i in ids), list(range(1, 13)))
+
+    def test_anchor_inside_strip(self):
+        placements = [("aligned right", "insideMargin", "right"),
+                      ("centred", "insideMargin", "center"),
+                      ("aligned left", "outsideMargin", "left"),
+                      ("centred", "outsideMargin", "center"),
+                      ("aligned right", "leftMargin", "right"),
+                      ("aligned left", "rightMargin", "left")]
+        documents = {}
+        for name, mirrored in (("E-anchor-inside-strip", False),
+                               ("E-anchor-inside-strip-mirror", True)):
+            parts = self.parts(name)
+            settings = ElementTree.fromstring(parts["word/settings.xml"])
+            self.assertEqual(settings.find(f"{W}mirrorMargins") is not None, mirrored)
+            documents[name] = parts["word/document.xml"]
+            body = self.body(name)
+            self.assertEqual([p for p in body.findall(f"{W}p")
+                              if p.find(f"{W}pPr/{W}sectPr") is not None], [], "one section")
+            cases = self.check_paged(name, list(range(1, 13)))
+            found = []
+            for n, (page, p, sect) in cases.items():
+                label = b14_text(p)
+                match = re.fullmatch(r"Case (\d\d): (aligned right|centred|aligned left) in "
+                                     r"(\w+); page (\d+), (odd|even)", label)
+                self.assertIsNotNone(match, label)
+                self.assertEqual((int(match[4]), match[5]),
+                                 (page, "odd" if page % 2 else "even"), label)
+                (anchor,) = p.iter(f"{WP}anchor")
+                facts = b14_anchor(anchor)
+                self.assertEqual((facts["size"], facts["down"], facts["wrap"]),
+                                 ((48, 24), ("page", 400), "wrapNone"))
+                area, align = facts["across"]
+                self.assertEqual((match[3], {"right": "aligned right", "center": "centred",
+                                             "left": "aligned left"}[align]),
+                                 (area, match[2]), label)
+                found.append((match[2], area, align, match[5]))
+                # A gutter of 36 pt on the margins of 72 and 144 pt; the picture fits the
+                # narrowest margin area and lies below the label's line.
+                width, height, left, right, top, bottom = b14_geometry(sect)
+                self.assertEqual(sect.find(f"{W}pgMar").get(f"{W}gutter"), "720")
+                self.assertEqual((width, height, left, right, top, bottom),
+                                 (595.3, 841.9, 108, 144, 72, 144))
+                self.assertLessEqual(facts["size"][0], min(left - 36, right) - 24)
+                self.assertGreater(facts["down"][1], top + 100 + carlito_line_height(11))
+            self.assertEqual(found, [(*placement, parity) for placement in placements
+                                     for parity in ("odd", "even")])
+            purpose = self.docs[name].purpose
+            self.assertIn("with a gutter of 36 pt", purpose)
+            self.assertIn(("with" if mirrored else "without") + " mirrored margins", purpose)
+            self.assertIn("aligned right and centred in insideMargin, aligned left and centred "
+                          "in outsideMargin, aligned right in leftMargin and left in "
+                          "rightMargin, each on an odd and an even page", purpose)
+        # The two documents differ only in their settings.
+        self.assertEqual(*documents.values())
+
+
 if __name__ == "__main__":
     unittest.main()

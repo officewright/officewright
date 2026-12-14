@@ -145,6 +145,30 @@ impl DecorationMetrics {
     }
 }
 
+/// The size and vertical offset a font recommends for subscripts or superscripts, in font
+/// design units, as the font stores them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ScriptMetrics {
+    size: i16,
+    offset: i16,
+}
+
+impl ScriptMetrics {
+    /// The height of the scripts' em, in design units: `ySubscriptYSize` or
+    /// `ySuperscriptYSize`; over the face's units per em, the fraction of the text's size
+    /// the font recommends drawing scripts at.
+    pub fn size(self) -> i16 {
+        self.size
+    }
+
+    /// How far the scripts' baseline moves from the text's: `ySubscriptYOffset`, down for
+    /// a positive value, or `ySuperscriptYOffset`, up for a positive value.
+    pub fn offset(self) -> i16 {
+        self.offset
+    }
+}
+
 /// The vertical metrics a font declares, each set as the font has it.
 ///
 /// Fonts carry three sets, and applications disagree on which one to use: Word on
@@ -224,6 +248,8 @@ struct Face {
     x_height: Option<i16>,
     underline: Option<DecorationMetrics>,
     strikeout: Option<DecorationMetrics>,
+    subscript: Option<ScriptMetrics>,
+    superscript: Option<ScriptMetrics>,
     has_char_map: bool,
     symbol: bool,
 }
@@ -417,6 +443,20 @@ impl FontFace {
     pub fn strikeout_metrics(&self) -> Option<DecorationMetrics> {
         self.0.face.strikeout
     }
+
+    /// The size and offset the font recommends for subscripts: `ySubscriptYSize` and
+    /// `ySubscriptYOffset` from the `OS/2` table, `None` without one. The values are as
+    /// stored: a size of 0 or a negative offset is returned as it is.
+    pub fn subscript_metrics(&self) -> Option<ScriptMetrics> {
+        self.0.face.subscript
+    }
+
+    /// The size and offset the font recommends for superscripts: `ySuperscriptYSize` and
+    /// `ySuperscriptYOffset` from the `OS/2` table, `None` without one. The values are as
+    /// stored.
+    pub fn superscript_metrics(&self) -> Option<ScriptMetrics> {
+        self.0.face.superscript
+    }
 }
 
 impl fmt::Debug for FontFace {
@@ -552,6 +592,14 @@ impl Face {
             strikeout: os2.as_ref().map(|os2| DecorationMetrics {
                 position: os2.y_strikeout_position(),
                 thickness: os2.y_strikeout_size(),
+            }),
+            subscript: os2.as_ref().map(|os2| ScriptMetrics {
+                size: os2.y_subscript_y_size(),
+                offset: os2.y_subscript_y_offset(),
+            }),
+            superscript: os2.as_ref().map(|os2| ScriptMetrics {
+                size: os2.y_superscript_y_size(),
+                offset: os2.y_superscript_y_offset(),
             }),
             has_char_map: charmap.has_map(),
             symbol: charmap.is_symbol(),
@@ -1027,6 +1075,42 @@ mod tests {
         let win = metrics.win().unwrap();
         assert_eq!((win.ascent(), win.descent()), (900, 250));
         assert!(!metrics.use_typo_metrics());
+    }
+
+    #[test]
+    fn reads_the_script_metrics_as_stored() {
+        // Issue #722: the test font's OS/2 table: subscripts 600 units high, 75 below the
+        // baseline; superscripts 600 high, 350 above it.
+        let font = load(&TestFont::new("Test Sans")).unwrap();
+        let subscript = font.subscript_metrics().unwrap();
+        assert_eq!((subscript.size(), subscript.offset()), (600, 75));
+        let superscript = font.superscript_metrics().unwrap();
+        assert_eq!((superscript.size(), superscript.offset()), (600, 350));
+        // Each value from its own field: the test font's OS/2 table with ySubscriptYSize
+        // 610, ySubscriptYOffset -20, ySuperscriptYSize 590 and ySuperscriptYOffset 330.
+        let data = TestFont::new("Test Sans").build();
+        let tables = usize::from(u16::from_be_bytes([data[4], data[5]]));
+        let record = (0..tables)
+            .map(|i| 12 + 16 * i)
+            .find(|&at| &data[at..at + 4] == b"OS/2")
+            .unwrap();
+        let at = |field: usize| {
+            u32::from_be_bytes(data[record + field..record + field + 4].try_into().unwrap())
+                as usize
+        };
+        let mut os2 = data[at(8)..at(8) + at(12)].to_vec();
+        for (offset, value) in [(12, 610i16), (16, -20), (20, 590), (24, 330)] {
+            os2[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
+        }
+        let font = load(&TestFont::new("Test Sans").with_table(b"OS/2", os2)).unwrap();
+        let subscript = font.subscript_metrics().unwrap();
+        assert_eq!((subscript.size(), subscript.offset()), (610, -20));
+        let superscript = font.superscript_metrics().unwrap();
+        assert_eq!((superscript.size(), superscript.offset()), (590, 330));
+        // Without an OS/2 table there are none.
+        let without_os2 = load(&TestFont::new("Test Sans").without_table(b"OS/2")).unwrap();
+        assert_eq!(without_os2.subscript_metrics(), None);
+        assert_eq!(without_os2.superscript_metrics(), None);
     }
 
     #[test]
