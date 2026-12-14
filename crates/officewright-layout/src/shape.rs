@@ -39,8 +39,9 @@ pub(crate) struct ShapingFace {
     /// else a [`Nominal`]). The face is loaded once for a layout and its copies share the
     /// mark, so every shaper of the layout sees it.
     refused: Arc<AtomicU8>,
-    /// The lookups of its `GSUB` and `GPOS` tables, by which the shaper counts the work
-    /// HarfRust does for its runs ([`crate::layout_tables::lookups`]).
+    /// The lookups of its `GSUB` and `GPOS` tables and the subtables of its AAT tables,
+    /// by which the shaper counts the work HarfRust does for its runs
+    /// ([`crate::layout_tables::lookups`]).
     lookups: u64,
 }
 
@@ -182,18 +183,22 @@ const MAX_GLYPHS_PER_CHARACTER: usize = 32;
 
 /// The most work the layout lets HarfRust do for each character of a run, the work
 /// counted as the glyphs it shapes the run into times the lookups of the face's `GSUB`
-/// and `GPOS` ([`Work`]); a run that takes more is kept, but the face's later runs are
-/// shaped nominally, and that is reported, so that a font whose lookups each apply to
-/// glyphs it multiplies costs its time once (#405).
+/// and `GPOS` and the subtables of its AAT tables ([`Work`],
+/// [`lookups`](crate::layout_tables::lookups)); a run that takes more is kept, but the
+/// face's later runs are shaped nominally, and that is reported, so that a font whose
+/// lookups each apply to glyphs it multiplies costs its time once (#405). The count is of
+/// the glyphs HarfRust returns: a font that multiplies glyphs and joins them again before
+/// the run ends takes more than it counts, bounded only by HarfRust's own limits (#405).
 ///
-/// Real text takes far less, measured with HarfRust 0.16.0 (2026-12-14): in sample texts
-/// of 37 scripts shaped in every face of 954 font files that covers them (`tests/fonts`,
-/// `tests/fonts-word`, a Linux installation), at most 1,043 a character (Noto Serif Tibetan,
-/// 1,214 lookups); in the committed corpus at most 64 a character in a run and 53 in a
-/// document; in the Word documents of `corpus-ext/`, at most 64 in either. This is 7.8
-/// times the largest. HarfRust 0.16.0 gives up on Noto Sans Duployan before this counts
-/// its work (#481).
-const WORK_PER_CHARACTER: u64 = 8_192;
+/// Real text takes far less, measured with HarfRust 0.16.0 (2026-12-14) in every face of
+/// 954 font files (`tests/fonts`, `tests/fonts-word`, a Linux installation): sample texts
+/// of 37 scripts at most 1,043 a character (Noto Serif Tibetan, 1,214 lookups); the marks
+/// of each of those scripts without a base, and each mark repeated 50 times, at most 3,666
+/// (U+0F77 or U+0F79 in Noto Serif Tibetan); the committed corpus at most 64 a character
+/// in a run and 53 in a document; the Word documents of `corpus-ext/` at most 64 in
+/// either. This is 4.47 times the largest. HarfRust 0.16.0 gives up on Noto Sans Duployan
+/// before this counts its work (#481).
+const WORK_PER_CHARACTER: u64 = 16_384;
 
 /// The work any run may take however short it is, so that a short run in a face of many
 /// lookups, whose glyphs a character are not yet averaged out, is not refused.
@@ -326,7 +331,8 @@ pub(crate) struct Shaper {
 }
 
 /// The work HarfRust has done for a layout, counted as the glyphs of each run it shaped
-/// times the lookups of the run's face, and the characters of those runs (#405).
+/// times the lookups of the run's face, and the characters of those runs (#405): of every
+/// run, those the itemizer gives it to find where clusters start among them.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Work {
     done: u64,
@@ -559,7 +565,7 @@ fn shape(
         // a plan for another script); shaping nominally keeps the text all the same.
         return shape_nominal(&face.face, text, Nominal::Tables);
     }
-    // The work HarfRust did: each of its glyphs, which each lookup may have visited.
+    // The work HarfRust did: each glyph it returns, which each lookup may have visited.
     let done = u64::try_from(buffer.len())
         .unwrap_or(u64::MAX)
         .saturating_mul(face.lookups);
@@ -1023,6 +1029,84 @@ mod tests {
         assert_eq!(run.nominal(), Some(Nominal::DocumentWork));
         // The face itself is not refused: another layout shapes it.
         assert_eq!(face.refused(), None);
+    }
+
+    /// A face in which `A` makes `copies` glyphs, of `lookups` lookups, all but one of
+    /// which HarfRust skips for text of `A`s alone: its work counts far more than it takes.
+    /// Past the 16,384 lookups of `GSUB` that the check of the layout tables lets a test
+    /// font have, the rest are subtables a `kerx` table declares and does not hold.
+    fn counted_face(copies: u16, lookups: u64) -> ShapingFace {
+        let kerx = lookups.saturating_sub(16_384);
+        let unused = u16::try_from(lookups - kerx - 1).expect("fewer lookups");
+        let mut data = crate::testing::with_multiplied_a_and_unused_lookups(
+            crate::testing::minimal(),
+            copies,
+            unused,
+        );
+        if kerx > 0 {
+            let declared = u16::try_from(kerx).expect("at most 1,024");
+            let mut table = vec![0, 2, 0, 0, 0, 0];
+            table.extend(declared.to_be_bytes());
+            data = crate::testing::with_table(data, b"kerx", &table);
+        }
+        let face = ShapingFace::new(FontFace::from_bytes(data, 0).expect("the test font"));
+        assert_eq!((face.lookups, face.refused()), (lookups, None));
+        face
+    }
+
+    #[test]
+    fn the_layout_s_allowance_grows_with_the_characters_it_shapes() {
+        // Issue #405: runs that each take just under their characters' allowance never
+        // take the layout past its own, however many there are, as a document of long
+        // text in a face of many lookups does.
+        let face = counted_face(1, WORK_PER_CHARACTER - 1);
+        let text = "A".repeat(100);
+        let mut work = Work::default();
+        for _ in 0..10 {
+            let run = shape(
+                &face,
+                &text,
+                &ShapeRequest::default(),
+                &mut Plans::default(),
+                &mut work,
+            );
+            assert_eq!(run.nominal(), None);
+        }
+        // Ten times the floor's worth of work, and the layout is not past its allowance.
+        assert!(work.done > 3 * DOCUMENT_WORK_FLOOR, "{work:?}");
+        assert!(!work.over, "{work:?}");
+        assert_eq!(face.refused(), None);
+    }
+
+    #[test]
+    fn a_run_that_takes_exactly_its_allowance_keeps_its_face() {
+        // Issue #405: 64 `A`s in a face of as many lookups as make their work exactly
+        // their allowance are shaped, before and after HarfRust runs; one more `A` passes
+        // it before HarfRust runs.
+        let lookups = WORK_PER_CHARACTER + RUN_WORK_FLOOR / 64;
+        let face = counted_face(1, lookups);
+        let request = ShapeRequest::default();
+        let mut work = Work::default();
+        let run = shape(
+            &face,
+            &"A".repeat(64),
+            &request,
+            &mut Plans::default(),
+            &mut work,
+        );
+        assert_eq!(run.nominal(), None);
+        assert_eq!(work.done, allowance(64, RUN_WORK_FLOOR));
+        assert_eq!(face.refused(), None);
+        let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
+        let run = shape(
+            &face,
+            &"A".repeat(65),
+            &request,
+            &mut Plans::default(),
+            &mut work,
+        );
+        assert_eq!(run.nominal(), Some(Nominal::FaceWork));
+        assert_eq!(HARFRUST_CALLS.with(std::cell::Cell::get), calls);
     }
 
     #[test]

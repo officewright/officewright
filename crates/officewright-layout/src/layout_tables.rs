@@ -110,11 +110,13 @@ pub(crate) fn within_budget(data: &[u8], index: u32) -> bool {
     true
 }
 
-/// The lookups of the `GSUB` and `GPOS` tables of face `index` of the font file `data`:
-/// the most lookups HarfRust may apply to each glyph of a run, which the shaper counts
-/// its work by (#405). It reads each table's lookup count alone, so it takes the same
-/// short time whatever the face. A table the file does not hold, or whose lookup list
-/// lies outside it, counts none, as HarfRust applies none of it.
+/// The lookups of the `GSUB` and `GPOS` tables of face `index` of the font file `data`,
+/// and the subtables of its `morx`, `mort`, `kerx` and `kern` tables, which HarfRust
+/// applies in their place when a face has them: the most of them HarfRust may apply to
+/// each glyph of a run, which the shaper counts its work by (#405). It reads each table's
+/// counts alone, so it takes the same short time whatever the face. A table the file does
+/// not hold, or whose lookup list lies outside it, counts none, as HarfRust applies none
+/// of it.
 pub(crate) fn lookups(data: &[u8], index: u32) -> u64 {
     let Some(directory) = table_directory(data, index) else {
         return 0;
@@ -126,20 +128,84 @@ pub(crate) fn lookups(data: &[u8], index: u32) -> u64 {
         let Some(tag) = data.get(record..record.saturating_add(4)) else {
             break;
         };
-        if tag != b"GSUB" && tag != b"GPOS" {
+        let Some(table) =
+            u32_at(data, record.saturating_add(8)).and_then(|offset| usize::try_from(offset).ok())
+        else {
             continue;
-        }
-        let lookups = u32_at(data, record.saturating_add(8))
-            .and_then(|offset| usize::try_from(offset).ok())
-            .and_then(|table| {
+        };
+        let found = match tag {
+            b"GSUB" | b"GPOS" => u16_at(data, table.saturating_add(8))
                 // Offset 0: no lookup list.
-                let list = usize::from(u16_at(data, table.checked_add(8)?)?);
-                (list != 0).then_some(())?;
-                u16_at(data, table.checked_add(list)?)
-            });
-        count += u64::from(lookups.unwrap_or(0));
+                .filter(|&list| list != 0)
+                .and_then(|list| u16_at(data, table.checked_add(usize::from(list))?))
+                .map(u64::from),
+            b"morx" | b"mort" | b"kerx" | b"kern" => Some(aat_subtables(data, table, tag)),
+            _ => None,
+        };
+        count += found.unwrap_or(0);
     }
     count
+}
+
+/// The most subtables HarfRust applies of a `morx`, `mort`, `kerx` or `kern` table: it
+/// ignores a table that declares more (`MAX_SUBTABLES` in its `aat` module, as
+/// HarfBuzz's `HB_AAT_MAX_SUBTABLES`).
+const MAX_AAT_SUBTABLES: u64 = 1024;
+
+/// The subtables of the AAT table `tag` at `table` in `data`: those of every chain of a
+/// `morx` or `mort` table, or a `kerx` or `kern` table's own, at most
+/// [`MAX_AAT_SUBTABLES`]; none for a table cut short. A chain is at least as long as its
+/// header, so the chains read are at most the table's length over that.
+fn aat_subtables(data: &[u8], table: usize, tag: &[u8]) -> u64 {
+    let count = |at: usize| u32_at(data, table.checked_add(at)?).map(u64::from);
+    let subtables = match tag {
+        b"morx" | b"mort" => {
+            // `morx`: a 32-bit chain count, then chains of 16-byte headers whose last
+            // field is a 32-bit subtable count; `mort`: chains of 12-byte headers whose
+            // last field is a 16-bit one. Each header gives its chain's length.
+            let (header, wide) = if tag == b"morx" {
+                (16, true)
+            } else {
+                (12, false)
+            };
+            let chains = count(4).unwrap_or(0);
+            let mut at = table.saturating_add(8);
+            let mut total = 0u64;
+            for _ in 0..chains {
+                let subtables = if wide {
+                    at.checked_add(12)
+                        .and_then(|field| u32_at(data, field))
+                        .map(u64::from)
+                } else {
+                    at.checked_add(10)
+                        .and_then(|field| u16_at(data, field))
+                        .map(u64::from)
+                };
+                let length = at
+                    .checked_add(4)
+                    .and_then(|field| u32_at(data, field))
+                    .and_then(|length| usize::try_from(length).ok());
+                let (Some(subtables), Some(length)) = (subtables, length) else {
+                    break;
+                };
+                total = total.saturating_add(subtables);
+                if total >= MAX_AAT_SUBTABLES || length < header {
+                    break;
+                }
+                at = at.saturating_add(length);
+            }
+            total
+        }
+        b"kerx" => count(4).unwrap_or(0),
+        // `kern`: version 0 (OpenType) with a 16-bit table count, or version 1.0 (Apple)
+        // with a 32-bit one.
+        _ => match u16_at(data, table) {
+            Some(0) => u16_at(data, table.saturating_add(2)).map_or(0, u64::from),
+            Some(1) => count(4).unwrap_or(0),
+            _ => 0,
+        },
+    };
+    subtables.min(MAX_AAT_SUBTABLES)
 }
 
 /// Where the table directory of face `index` of the font file `data` starts; `None` for a
@@ -610,6 +676,46 @@ mod tests {
         assert_eq!(lookups(&none, 0), 0);
         let past = with_table(minimal(), b"GSUB", &be(&[1, 0, 10, 12, 0xFFF0, 0, 0]));
         assert_eq!(lookups(&past, 0), 0);
+    }
+
+    #[test]
+    fn counts_the_subtables_of_the_aat_tables_harfrust_applies() {
+        // Issue #405: HarfRust applies `morx` or `mort` in place of `GSUB`, and `kerx` or
+        // `kern` where `GPOS` does not kern; each subtable walks the whole buffer.
+        let with = |tag: &[u8; 4], table: Vec<u8>| lookups(&with_table(minimal(), tag, &table), 0);
+        // Two `morx` chains, of 3 and 4 subtables, each of a header alone.
+        let chain = |subtables: u16| be(&[0, 1, 0, 16, 0, 0, 0, subtables]);
+        let morx = |chains: &[Vec<u8>]| {
+            let count = u16::try_from(chains.len()).expect("few");
+            let mut table = be(&[2, 0, 0, count]);
+            table.extend(chains.concat());
+            table
+        };
+        assert_eq!(with(b"morx", morx(&[chain(3), chain(4)])), 7);
+        // At most 1,024, which HarfRust applies at most; a chain no longer than its header
+        // ends the count, which reads no chain twice.
+        assert_eq!(with(b"morx", morx(&[chain(1000), chain(1000)])), 1024);
+        let mut stuck = chain(3);
+        stuck[7] = 0;
+        assert_eq!(with(b"morx", morx(&[stuck, chain(4)])), 3);
+        // Chains the table does not hold count none.
+        let mut short = morx(&[chain(3)]);
+        short[7] = 5;
+        assert_eq!(with(b"morx", short), 3);
+        // A `mort` chain: a 12-byte header with a 16-bit subtable count.
+        assert_eq!(with(b"mort", be(&[1, 0, 0, 1, 0, 1, 0, 12, 0, 5])), 5);
+        assert_eq!(with(b"kerx", be(&[2, 0, 0, 6])), 6);
+        // `kern` of version 0 (OpenType) and of version 1.0 (Apple).
+        assert_eq!(with(b"kern", be(&[0, 2])), 2);
+        assert_eq!(with(b"kern", be(&[1, 0, 0, 3])), 3);
+        assert_eq!(with(b"kern", be(&[1, 0, 0xFFFF, 0xFFFF])), 1024);
+        // With the lookups of `GSUB`.
+        let both = with_table(
+            with_table(minimal(), b"GSUB", &shared(1, 300, 1, &coverage(1))),
+            b"kerx",
+            &be(&[2, 0, 0, 6]),
+        );
+        assert_eq!(lookups(&both, 0), 306);
     }
 
     /// A coverage of glyphs 0 to `glyphs` − 1, as a list.

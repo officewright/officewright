@@ -165,7 +165,7 @@ fn lay_out_paragraph(
     let itemized = itemize_with(
         document,
         (label, paragraph.inlines()),
-        fonts,
+        (fonts, shaper),
         location,
         fields,
     );
@@ -350,7 +350,7 @@ pub(crate) fn content_widths(
     let itemized = itemize_with(
         document,
         (label, paragraph.inlines()),
-        fonts,
+        (fonts, shaper),
         location,
         fields,
     );
@@ -503,6 +503,62 @@ mod tests {
         let long = " ".repeat(5000);
         assert!(lay_out_text("A") > 0);
         assert_eq!(lay_out_text(&long), 0);
+    }
+
+    #[test]
+    fn text_the_itemizer_cuts_for_its_length_counts_toward_the_layout_s_work() {
+        use crate::ir::{RunFonts, RunStyle};
+        use crate::report::ReportKind;
+        // Issue #405: a paragraph longer than the itemizer cuts runs at (4,096 bytes) in a
+        // face whose `A` makes two glyphs of thousands of lookups: HarfRust finds where its
+        // clusters start, and that work takes the layout past its allowance, so the next
+        // paragraph's text, in another face, is drawn nominally, and that is reported.
+        let many = crate::testing::renamed(
+            crate::testing::with_multiplied_a_and_unused_lookups(
+                crate::testing::minimal(),
+                2,
+                16_383,
+            ),
+            "Officewright Many",
+        );
+        let book = crate::testing::book(vec![many, crate::testing::minimal()]);
+        let mut document = Document::default();
+        let mut style = |family: &str| {
+            document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new(family))
+                    .with_size(Pt(10.0)),
+            )
+        };
+        let (many, plain) = (style("Officewright Many"), style("Officewright Test"));
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let location = Location::default();
+        for (style, text) in [(many, "A".repeat(4_100)), (plain, "A".to_owned())] {
+            let paragraph = Paragraph::new(style).with_inlines([Inline::text(text, style)]);
+            lay_out(
+                &document,
+                &paragraph,
+                Pt(400.0),
+                &mut fonts,
+                &mut shaper,
+                &location,
+            );
+        }
+        let report = fonts.into_report();
+        let messages: Vec<&str> = report
+            .entries()
+            .iter()
+            .filter(|entry| entry.kind() == ReportKind::FeatureUnsupported)
+            .map(|entry| entry.message())
+            .collect();
+        assert!(
+            messages.iter().any(|message| message.starts_with(
+                "shaping the document's text has taken more work than the layout allows for \
+                 its length; the text in \"Officewright Test\""
+            )),
+            "{messages:?}"
+        );
     }
 
     #[test]

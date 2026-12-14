@@ -198,23 +198,32 @@ impl Eq for FieldValues {}
 
 /// Itemizes `inlines` of a paragraph of `document`. Fonts are chosen through `fonts`,
 /// which also collects what to report; `location` is the paragraph's. Every field shows
-/// the result the document stores.
+/// the result the document stores. Text cut for its length is shaped with a shaper of its
+/// own, whose work counts toward no layout.
 pub(crate) fn itemize(
     document: &Document,
     inlines: &[Inline],
     fonts: &mut Fonts<'_>,
     location: &Location,
 ) -> Itemized {
-    itemize_with(document, (None, inlines), fonts, location, None)
+    let mut shaper = Shaper::with_capacity(0);
+    itemize_with(
+        document,
+        (None, inlines),
+        (fonts, &mut shaper),
+        location,
+        None,
+    )
 }
 
 /// [`itemize`], the paragraph starting with `label` when it is a list item, and with
 /// `fields` the values of the fields the layout computes: `PAGE`, `NUMPAGES` and
-/// `SECTIONPAGES` show them, written in their format.
+/// `SECTIONPAGES` show them, written in their format. Text cut for its length is shaped
+/// with the layout's `shaper`, whose work it counts toward (#405).
 pub(crate) fn itemize_with(
     document: &Document,
     (label, inlines): (Option<&Label>, &[Inline]),
-    fonts: &mut Fonts<'_>,
+    (fonts, shaper): (&mut Fonts<'_>, &mut Shaper),
     location: &Location,
     fields: Option<&FieldValues>,
 ) -> Itemized {
@@ -227,7 +236,7 @@ pub(crate) fn itemize_with(
         pending: Vec::new(),
         path: Vec::new(),
         languages: Vec::new(),
-        shaper: Shaper::with_capacity(0),
+        shaper,
         link: None,
     };
     if let Some(label) = label {
@@ -252,8 +261,9 @@ struct Builder<'d, 'f, 'a> {
     path: InlinePath,
     /// The languages seen, shared by the looks that have them.
     languages: Vec<Arc<str>>,
-    /// Shapes the text of a run cut for its length, to find where its clusters start.
-    shaper: Shaper,
+    /// Shapes the text of a run cut for its length, to find where its clusters start: the
+    /// layout's, so that the work counts toward the layout's (#405).
+    shaper: &'f mut Shaper,
     /// The link open, where it started.
     link: Option<(Mark, Arc<LinkTarget>)>,
 }
@@ -2221,7 +2231,7 @@ mod tests {
             itemize_with(
                 &setup.document,
                 (Some(label), &inlines),
-                &mut fonts,
+                (&mut fonts, &mut Shaper::new()),
                 &Location::default(),
                 None,
             )
