@@ -8569,16 +8569,21 @@ def anchor_column_character() -> Doc:
     )
 
 
-def five_lines(n: int, anchor_line: int, objects: str, **props) -> str:
-    """A paragraph of five lines broken by w:br, Case NN line 1 to 5, with the objects' runs at
-    the end of line anchor_line."""
+def case_lines(n: int, count: int, anchor_line: int, objects: str, **props) -> str:
+    """A paragraph of count lines broken by w:br, Case NN line 1 to count, with the objects'
+    runs at the end of line anchor_line."""
     content = ""
-    for k in range(1, 6):
+    for k in range(1, count + 1):
         held = k == anchor_line
         content += (line_break_run() if k > 1 else "") + run(
             f"Case {n:02d} line {k}" + (" holds the anchor" if held else ""))
         content += objects if held else ""
     return para(content, **props)
+
+
+def five_lines(n: int, anchor_line: int, objects: str, **props) -> str:
+    """A paragraph of five lines broken by w:br (case_lines())."""
+    return case_lines(n, 5, anchor_line, objects, **props)
 
 
 # Where the pictures of E-anchor-paragraph-line lie across: to the right of the lines, the
@@ -11162,6 +11167,178 @@ def header_cut_room() -> Doc:
     )
 
 
+# The rest of #314's open cases, from Word's references of batch 14.
+#
+# E-anchor-character-letter: Word put the anchor of E-anchor-column-character's "…01, " at
+# the end of "01,", before the space ahead of the anchor's run, not at the next word. Here
+# the anchor follows a letter M, 9.4 pt wide in Calibri 11 pt, almost four times a space, so
+# that the left and right edges of the letter before it lie far apart; one space and two;
+# and nothing, first in its paragraph.
+# Each picture lies 18 pt below its paragraph's top, within its 60 pt after, as there.
+def anchor_character_letter() -> Doc:
+    def anchored(n: int, across: tuple[str, float | str], before: str | None) -> str:
+        picture = floating_picture(n, ANCHOR_SIZE, across, ("paragraph", 18))
+        head = "" if before is None else run(f"Words before the anchor of case {n:02d},{before}")
+        return para(head + picture + run("MMM and words after it."), space=spacing(after=60))
+
+    letter, space, spaces = " MMM", " ", "  "
+    cases = [
+        ("0 pt from the character of the anchor, right after the letter M",
+         anchored(1, ("character", 0), letter)),
+        ("aligned left against the character of the anchor, right after the letter M",
+         anchored(2, ("character", "left"), letter)),
+        ("centred on the character of the anchor, right after the letter M",
+         anchored(3, ("character", "center"), letter)),
+        ("aligned right against the character of the anchor, right after the letter M",
+         anchored(4, ("character", "right"), letter)),
+        ("0 pt from the character of the anchor, after a space", anchored(5, ("character", 0),
+                                                                        space)),
+        ("0 pt from the character of the anchor, after two spaces",
+         anchored(6, ("character", 0), spaces)),
+        ("0 pt from the character of the anchor, first in its paragraph",
+         anchored(7, ("character", 0), None)),
+    ]
+    body = "".join(para(run(f"Case {n:02d}: {label}"), keep_next=True) + content
+                   for n, (label, content) in enumerate(cases, 1))
+    return Doc(
+        "E-anchor-character-letter",
+        "Where Word puts a floating picture of 96 x 48 pt placed across from the character of "
+        "its anchor when the anchor follows a letter directly (an offset of 0 pt, aligned "
+        "left, centred and right), one space or two, or nothing, first in its paragraph; the "
+        "anchor's line Calibri 11 pt, the picture 18 pt below its paragraph's top, no wrapping",
+        body + para(run("End of the document.")),
+        media=(ANCHOR_PICTURE,),
+    )
+
+
+# E-anchor-paragraph-align: Word put a picture centred on or aligned to the bottom of its
+# paragraph of five lines, anchored in line 1, where it put one aligned to the top. These move
+# the anchor to line 3 and line 5, and make the paragraph one line, shorter than the picture.
+# As in E-anchor-paragraph-line, an empty line of exact 36 pt above each paragraph and its 36
+# pt after keep the label and the next case clear of a picture that reaches past it.
+def anchor_paragraph_align() -> Doc:
+    def picture(n: int, align: str) -> str:
+        return floating_picture(n, ANCHOR_SIZE, ("margin", FIRST_ACROSS), ("paragraph", align))
+
+    words = {"center": "centred on", "bottom": "aligned bottom against",
+             "top": "aligned top against"}
+    cases = []
+    for count, line, aligns in ((5, 3, ("center", "bottom", "top")), (5, 5, ("center", "bottom")),
+                                (1, 1, ("center", "bottom", "top"))):
+        for align in aligns:
+            n = len(cases) + 1
+            compare = " (to compare)" if align == "top" else ""
+            if count == 1:
+                what = ("its paragraph of one line" if align == "top"
+                        else "its paragraph of one line, shorter than the picture")
+            else:
+                what = f"its paragraph of five lines, anchored in line {line}"
+            cases.append((f"{words[align]} {what}{compare}",
+                          case_lines(n, count, line, picture(n, align),
+                                     space=spacing(after=36), keep_lines=True)))
+    body = "".join(
+        para(run(f"Case {n:02d}: {label}"), keep_next=True)
+        + para("", space=spacing(line=("exact", 36)), keep_next=True) + content
+        for n, (label, content) in enumerate(cases, 1))
+    return Doc(
+        "E-anchor-paragraph-align",
+        "Where Word puts a floating picture of 96 x 48 pt centred on, aligned to the bottom of "
+        "and aligned to the top of its paragraph: a paragraph of five lines anchored in line 3 "
+        "and in line 5, and a paragraph of one line, shorter than the picture; the lines "
+        "Calibri 11 pt, no wrapping",
+        body + para(run("End of the document.")),
+        media=(ANCHOR_PICTURE,),
+    )
+
+
+# E-anchor-stack-equal: Word stacks floating pictures by relativeHeight whatever the order they
+# are written in. These give two overlapping pictures one relativeHeight, in front of the text
+# and behind it, each order written, and anchored in two paragraphs. The pictures are placed
+# from the margins, the dark one 30 pt down and the light one 48 pt right of it and 24 pt
+# below, under the label's line at the top of each page.
+def anchor_stack_equal() -> Doc:
+    def picture(n: int, name: str, at: int, height: int, behind: bool) -> str:
+        return floating_picture(n, ANCHOR_SIZE, ("margin", 100 + 48 * at),
+                                ("margin", 30 + 24 * at), name, behind=behind,
+                                relative_height=height)
+
+    dark, light = DARK_PICTURE[0], LIGHT_PICTURE[0]
+    cases = [
+        # (label, the objects of the label's paragraph, the objects of the text's)
+        ("both in front, one relativeHeight, dark written first", False, "", "dark light"),
+        ("both in front, one relativeHeight, light written first", False, "", "light dark"),
+        ("both behind the text, one relativeHeight, dark written first", True, "",
+         "dark light"),
+        ("both behind the text, one relativeHeight, light written first", True, "",
+         "light dark"),
+        ("both in front, one relativeHeight, dark anchored here, light below", False, "dark",
+         "light"),
+        ("both in front, one relativeHeight, light anchored here, dark below", False, "light",
+         "dark"),
+    ]
+    body = ""
+    ids = iter(range(1, 2 * len(cases) + 1))
+    for n, (label, behind, here, below) in enumerate(cases, 1):
+        height = 251659264 + 2048 * (n - 1)
+
+        def objects(names: str) -> str:
+            return "".join(picture(next(ids), {"dark": dark, "light": light}[name],
+                                   int(name == "light"), height, behind)
+                           for name in names.split())
+
+        body += (para(objects(here) + run(f"Case {n:02d}: {label}"), page_break_before=n > 1)
+                 + para(objects(below) + stack_text(n)))
+    return Doc(
+        "E-anchor-stack-equal",
+        "In which order Word stacks two overlapping floating pictures of 96 x 48 pt, dark and "
+        "light grey, of one relativeHeight: in front of the text and behind it (behindDoc), "
+        "the dark one written first and the light one, and in front of the text anchored in "
+        "two paragraphs, the label's and the next; placed from the margins, one case to a "
+        "page, no wrapping",
+        body + para(run("End of the document.")),
+        media=(DARK_PICTURE, LIGHT_PICTURE),
+    )
+
+
+# E-anchor-inside-strip: with a gutter, E-anchor-inside-outside shows where the inside and
+# outside margin areas start; aligned right, centred and aligned left in them, these
+# pictures show where they end, so how wide the inside one is, beside the left and right
+# margin areas. Each placement on an odd and the next, even page, a gutter of 36 pt on every
+# page, the picture 400 pt below the page's top, under the label.
+INSIDE_STRIP = (
+    ("aligned right in insideMargin", ("insideMargin", "right")),
+    ("centred in insideMargin", ("insideMargin", "center")),
+    ("aligned left in outsideMargin", ("outsideMargin", "left")),
+    ("centred in outsideMargin", ("outsideMargin", "center")),
+    ("aligned right in leftMargin", ("leftMargin", "right")),
+    ("aligned left in rightMargin", ("rightMargin", "left")),
+)
+
+
+def anchor_inside_strip(mirror: bool) -> Doc:
+    cases, n = [], 1
+    for label, across in INSIDE_STRIP:
+        for parity in ("odd", "even"):
+            cases.append((f"{label}; page {n}, {parity}",
+                          floating_picture(n, MARGIN_SIZE, across, ("page", 400))))
+            n += 1
+    suffix = "-mirror" if mirror else ""
+    settings = "with" if mirror else "without"
+    return Doc(
+        f"E-anchor-inside-strip{suffix}",
+        "How wide Word makes the inside and outside margin areas with a gutter of 36 pt: a "
+        "floating picture of 48 x 24 pt aligned right and centred in insideMargin, aligned "
+        "left and centred in outsideMargin, aligned right in leftMargin and left in "
+        "rightMargin, each on an odd and an even page; "
+        f"{settings} mirrored margins (w:mirrorMargins), the margins 72 pt on the left and "
+        "top and 144 pt on the right and bottom, no wrapping",
+        paged_cases(cases) + para(run("End of the document.")),
+        media=(ANCHOR_PICTURE,),
+        last_section=wide_margins(gutter=GUTTER),
+        mirror_margins=mirror,
+    )
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -11465,6 +11642,11 @@ def documents() -> list[Doc]:
         tab_line_height(),
         header_cut_room(),
         number_formats_roman(),
+        anchor_character_letter(),
+        anchor_paragraph_align(),
+        anchor_stack_equal(),
+        anchor_inside_strip(False),
+        anchor_inside_strip(True),
     ]
 
 

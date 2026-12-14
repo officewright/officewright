@@ -11707,5 +11707,273 @@ class NumberFormatsRoman(unittest.TestCase):
             self.assertEqual(rules.roman(number), roman_numeral(number), number)
 
 
+
+def png_level(png):
+    """The grey level of the first pixel of a stored PNG the generator wrote."""
+    at = png.index(b"IDAT")
+    (size,) = struct.unpack(">I", png[at - 4:at])
+    return zlib.decompress(png[at + 4:at + 4 + size])[1]
+
+
+class AnchorOpenCases(unittest.TestCase):
+    """#314's open cases: an anchor right after a letter, a picture centred on or aligned to
+    the bottom of its paragraph, pictures of one relativeHeight and the margin areas with a
+    gutter; every label against its markup."""
+
+    # The helpers of the documents of batch 14 part B.
+    setUp = FloatingObjectDocuments.setUp
+    parts = FloatingObjectDocuments.parts
+    body = FloatingObjectDocuments.body
+    cases = FloatingObjectDocuments.cases
+    check_paged = FloatingObjectDocuments.check_paged
+
+    NAMES = ("E-anchor-character-letter", "E-anchor-paragraph-align", "E-anchor-stack-equal",
+             "E-anchor-inside-strip", "E-anchor-inside-strip-mirror")
+
+    def test_labels_are_one_line(self):
+        # Each label fits one line of its section in Carlito, Calibri's twin, with 12 pt to
+        # spare; each document has one section.
+        for name in self.NAMES:
+            width, _, left, right, _, _ = b14_geometry(self.body(name).find(f"{W}sectPr"))
+            for _, p in self.cases(name).values():
+                self.assertLess(carlito_width(b14_text(p)) + 12, width - left - right,
+                                f"{name}: {b14_text(p)}")
+        self.assertEqual([doc.name for doc in rules.documents()][-len(self.NAMES):],
+                         list(self.NAMES))
+
+    def anchored_after(self, name, label_p):
+        """The first paragraph after a label's that holds a floating picture."""
+        paragraphs = self.body(name).findall(f"{W}p")
+        return next(q for q in paragraphs[paragraphs.index(label_p) + 1:]
+                    if list(q.iter(f"{WP}anchor")))
+
+    def test_anchor_character_letter(self):
+        name = "E-anchor-character-letter"
+        line = carlito_line_height(11)
+        found = []
+        for n, (page, label_p) in self.cases(name).items():
+            label = b14_text(label_p)
+            self.assertIsNotNone(label_p.find(f"{W}pPr/{W}keepNext"))
+            p = self.anchored_after(name, label_p)
+            (anchor,) = p.iter(f"{WP}anchor")
+            facts = b14_anchor(anchor)
+            relative, value = facts["across"]
+            self.assertEqual(relative, "character")
+            if isinstance(value, str):
+                words = {"left": "aligned left against", "center": "centred on",
+                         "right": "aligned right against"}[value]
+                self.assertTrue(label.startswith(f"Case {n:02d}: {words} the character of "
+                                                 "the anchor, "), label)
+            else:
+                self.assertTrue(label.startswith(f"Case {n:02d}: {value:g} pt from the "
+                                                 "character of the anchor, "), label)
+            self.assertEqual((facts["down"], facts["size"], facts["wrap"], facts["behind"]),
+                             (("paragraph", 18), (96, 48), "wrapNone", False))
+            # What comes before the anchor's run.
+            runs = p.findall(f"{W}r")
+            at = next(k for k, r in enumerate(runs) if r.find(f".//{WP}anchor") is not None)
+            before = "".join(b14_text(r) for r in runs[:at])
+            after = "".join(b14_text(r) for r in runs[at + 1:])
+            self.assertTrue(after.startswith("MMM"), label)
+            if at == 0:
+                kind = "first in its paragraph"
+            elif before.endswith("M"):
+                kind = "right after the letter M"
+            elif before.endswith(",  "):
+                kind = "after two spaces"
+            else:
+                self.assertTrue(before.endswith(", "), label)
+                kind = "after a space"
+            self.assertTrue(label.endswith(kind), label)
+            found.append((value, kind))
+            # One line, the picture below it and within the paragraph's 60 pt after.
+            self.assertLess(carlito_width(b14_text(p)) + 12, rules.TEXT_W / 20)
+            after_pt = int(p.find(f"{W}pPr/{W}spacing").get(f"{W}after")) / 20
+            self.assertEqual(after_pt, 60)
+            self.assertGreater(18, line)
+            self.assertLessEqual(18 + 48, line + after_pt)
+        letter = "right after the letter M"
+        self.assertEqual(found, [(0, letter), ("left", letter), ("center", letter),
+                                 ("right", letter), (0, "after a space"),
+                                 (0, "after two spaces"), (0, "first in its paragraph")])
+        # The comment's numbers: M is 9.4 pt wide, almost four spaces.
+        m, space = carlito_width("M"), carlito_width(" ")
+        self.assertAlmostEqual(m, 9.4, places=1)
+        self.assertTrue(3.5 < m / space < 4)
+        purpose = self.docs[name].purpose
+        for claim in ("follows a letter directly (an offset of 0 pt, aligned left, centred and "
+                      "right), one space or two, or nothing, first in its paragraph",
+                      "18 pt below its paragraph's top"):
+            self.assertIn(claim, purpose)
+
+    def test_anchor_paragraph_align(self):
+        name = "E-anchor-paragraph-align"
+        paragraphs = self.body(name).findall(f"{W}p")
+        h = carlito_line_height(11)
+        found = []
+        for n, (page, label_p) in self.cases(name).items():
+            label = b14_text(label_p)
+            at = paragraphs.index(label_p)
+            spacer, p = paragraphs[at + 1], paragraphs[at + 2]
+            spacing = spacer.find(f"{W}pPr/{W}spacing")
+            self.assertEqual((b14_text(spacer), spacing.get(f"{W}line"),
+                              spacing.get(f"{W}lineRule")), ("", "720", "exact"))
+            for kept in (label_p, spacer):
+                self.assertIsNotNone(kept.find(f"{W}pPr/{W}keepNext"))
+            self.assertIsNotNone(p.find(f"{W}pPr/{W}keepLines"))
+            after = int(p.find(f"{W}pPr/{W}spacing").get(f"{W}after")) / 20
+            self.assertEqual(after, 36)
+            lines_ = b14_lines(p)
+            count = len(lines_)
+            (holder,) = [k for k, (_, drawings) in enumerate(lines_, 1) if drawings]
+            self.assertEqual([t for t, _ in lines_],
+                             [f"Case {n:02d} line {k}" + (" holds the anchor" if k == holder
+                                                          else "")
+                              for k in range(1, count + 1)])
+            (facts,) = [b14_anchor(a) for a in lines_[holder - 1][1]]
+            relative, align = facts["down"]
+            self.assertEqual(relative, "paragraph")
+            self.assertEqual((facts["across"], facts["size"], facts["wrap"]),
+                             (("margin", rules.FIRST_ACROSS), (96, 48), "wrapNone"))
+            words = {"center": "centred on", "bottom": "aligned bottom against",
+                     "top": "aligned top against"}[align]
+            if count == 1:
+                what = "its paragraph of one line"
+                # Shorter than the picture, which the label says but for the top's case.
+                self.assertLess(h, facts["size"][1])
+                if align != "top":
+                    what += ", shorter than the picture"
+            else:
+                self.assertEqual(count, 5)
+                what = f"its paragraph of five lines, anchored in line {holder}"
+            compare = " (to compare)" if align == "top" else ""
+            self.assertEqual(label, f"Case {n:02d}: {words} {what}{compare}")
+            found.append((count, holder, align))
+            # The lines lie left of the picture; a picture that reaches above or below its
+            # paragraph by its height less the paragraph's stays within the empty line above
+            # and the space after.
+            for text_line, _ in lines_:
+                self.assertLess(carlito_width(text_line), rules.FIRST_ACROSS)
+            self.assertLessEqual(facts["size"][1] - count * h, 36)
+        self.assertEqual(found, [(5, 3, "center"), (5, 3, "bottom"), (5, 3, "top"),
+                                 (5, 5, "center"), (5, 5, "bottom"), (1, 1, "center"),
+                                 (1, 1, "bottom"), (1, 1, "top")])
+        self.assertIn("a paragraph of five lines anchored in line 3 and in line 5, and a "
+                      "paragraph of one line, shorter than the picture",
+                      self.docs[name].purpose)
+
+    def test_anchor_stack_equal(self):
+        name = "E-anchor-stack-equal"
+        parts = self.parts(name)
+        rels = {r.get("Id"): r.get("Target")
+                for r in ElementTree.fromstring(parts["word/_rels/document.xml.rels"])}
+
+        def shade(facts):
+            level = png_level(parts["word/" + rels[facts["picture"]]])
+            return {64: "dark", 208: "light"}[level]
+
+        paragraphs = self.body(name).findall(f"{W}p")
+        cases = self.cases(name)
+        self.assertEqual([page for page, _ in cases.values()], [1, 2, 3, 4, 5, 6])
+        found, heights, ids = [], [], []
+        for n, (page, label_p) in cases.items():
+            label = b14_text(label_p)
+            self.assertEqual(label_p.find(f"{W}pPr/{W}pageBreakBefore") is not None, n > 1)
+            p = paragraphs[paragraphs.index(label_p) + 1]
+            self.assertEqual(len(b14_lines(p)), 5)
+            here = [b14_anchor(a) for a in label_p.iter(f"{WP}anchor")]
+            below = [b14_anchor(a) for a in p.iter(f"{WP}anchor")]
+            ids += [a.find(f"{WP}docPr").get("id") for q in (label_p, p)
+                    for a in q.iter(f"{WP}anchor")]
+            every = here + below
+            self.assertEqual(sorted(shade(f) for f in every), ["dark", "light"], label)
+            self.assertEqual(len({f["height"] for f in every}), 1, label)
+            heights.append(every[0]["height"])
+            layers = {f["behind"] for f in every}
+            self.assertEqual(len(layers), 1, label)
+            layer = "both behind the text" if layers == {True} else "both in front"
+            self.assertTrue(label.startswith(f"Case {n:02d}: {layer}, one relativeHeight, "),
+                            label)
+            if here:
+                ((first,), (second,)) = here, below
+                self.assertTrue(label.endswith(f"{shade(first)} anchored here, "
+                                               f"{shade(second)} below"), label)
+                order = ("split", shade(first))
+            else:
+                self.assertTrue(label.endswith(f"{shade(every[0])} written first"), label)
+                order = ("written", shade(every[0]))
+            found.append((layer, *order))
+            # The light one 48 pt right of and 24 pt below the dark one, overlapping it by a
+            # quarter, both from the margins, under the label's line.
+            dark, light = sorted(every, key=lambda f: shade(f))
+            self.assertEqual((dark["across"], dark["down"]), (("margin", 100), ("margin", 30)))
+            self.assertEqual((light["across"], light["down"]), (("margin", 148), ("margin", 54)))
+            self.assertGreater(30, carlito_line_height(11))
+            for f in every:
+                self.assertEqual((f["size"], f["wrap"]), ((96, 48), "wrapNone"))
+        self.assertEqual(found, [("both in front", "written", "dark"),
+                                 ("both in front", "written", "light"),
+                                 ("both behind the text", "written", "dark"),
+                                 ("both behind the text", "written", "light"),
+                                 ("both in front", "split", "dark"),
+                                 ("both in front", "split", "light")])
+        self.assertEqual(len(set(heights)), len(heights))
+        self.assertEqual(sorted(int(i) for i in ids), list(range(1, 13)))
+
+    def test_anchor_inside_strip(self):
+        placements = [("aligned right", "insideMargin", "right"),
+                      ("centred", "insideMargin", "center"),
+                      ("aligned left", "outsideMargin", "left"),
+                      ("centred", "outsideMargin", "center"),
+                      ("aligned right", "leftMargin", "right"),
+                      ("aligned left", "rightMargin", "left")]
+        documents = {}
+        for name, mirrored in (("E-anchor-inside-strip", False),
+                               ("E-anchor-inside-strip-mirror", True)):
+            parts = self.parts(name)
+            settings = ElementTree.fromstring(parts["word/settings.xml"])
+            self.assertEqual(settings.find(f"{W}mirrorMargins") is not None, mirrored)
+            documents[name] = parts["word/document.xml"]
+            body = self.body(name)
+            self.assertEqual([p for p in body.findall(f"{W}p")
+                              if p.find(f"{W}pPr/{W}sectPr") is not None], [], "one section")
+            cases = self.check_paged(name, list(range(1, 13)))
+            found = []
+            for n, (page, p, sect) in cases.items():
+                label = b14_text(p)
+                match = re.fullmatch(r"Case (\d\d): (aligned right|centred|aligned left) in "
+                                     r"(\w+); page (\d+), (odd|even)", label)
+                self.assertIsNotNone(match, label)
+                self.assertEqual((int(match[4]), match[5]),
+                                 (page, "odd" if page % 2 else "even"), label)
+                (anchor,) = p.iter(f"{WP}anchor")
+                facts = b14_anchor(anchor)
+                self.assertEqual((facts["size"], facts["down"], facts["wrap"]),
+                                 ((48, 24), ("page", 400), "wrapNone"))
+                area, align = facts["across"]
+                self.assertEqual((match[3], {"right": "aligned right", "center": "centred",
+                                             "left": "aligned left"}[align]),
+                                 (area, match[2]), label)
+                found.append((match[2], area, align, match[5]))
+                # A gutter of 36 pt on the margins of 72 and 144 pt; the picture fits the
+                # narrowest margin area and lies below the label's line.
+                width, height, left, right, top, bottom = b14_geometry(sect)
+                self.assertEqual(sect.find(f"{W}pgMar").get(f"{W}gutter"), "720")
+                self.assertEqual((width, height, left, right, top, bottom),
+                                 (595.3, 841.9, 108, 144, 72, 144))
+                self.assertLessEqual(facts["size"][0], min(left - 36, right) - 24)
+                self.assertGreater(facts["down"][1], top + 100 + carlito_line_height(11))
+            self.assertEqual(found, [(*placement, parity) for placement in placements
+                                     for parity in ("odd", "even")])
+            purpose = self.docs[name].purpose
+            self.assertIn("with a gutter of 36 pt", purpose)
+            self.assertIn(("with" if mirrored else "without") + " mirrored margins", purpose)
+            self.assertIn("aligned right and centred in insideMargin, aligned left and centred "
+                          "in outsideMargin, aligned right in leftMargin and left in "
+                          "rightMargin, each on an odd and an even page", purpose)
+        # The two documents differ only in their settings.
+        self.assertEqual(*documents.values())
+
+
 if __name__ == "__main__":
     unittest.main()
