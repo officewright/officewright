@@ -10854,6 +10854,110 @@ def solidus_break(mode: int) -> Doc:
     )
 
 
+# A horizontal rule in a table cell merged across grid columns by the legacy w:hMerge
+# (ECMA-376 Part 1, §17.4.22: a cell that restarts the merge, then cells that continue it),
+# beside the same merge written with w:gridSpan (#683): the width Word gives the rule and the
+# text of the merged cell. The grid's columns are 75, 125 and 175 pt, of a table with a fixed
+# layout, so that the columns are the grid's. Every cell but one that continues a merge holds
+# two rules 1.5 pt tall, the first at 100 % of the text's width (o:hrpct 1000), the second as
+# Word inserts it from Borders (width 0, no o:hrpct), and then its text: in a merged cell
+# words enough to wrap, in any other its column's number and width. Liberation Sans 11 pt.
+MERGE_GRID = [1500, 2500, 3500]
+MERGE_TEXT = ("Text of the cell, with words enough to run onto more lines than one, so that "
+              "where its lines end shows the width Word gives the text of the cell.")
+LIBERATION_DEFAULTS = " ".join(f'w:{slot}="{CELL_FONT}"'
+                               for slot in ("ascii", "hAnsi", "eastAsia", "cs"))
+
+
+def merge_rules(shape: str) -> str:
+    """The two rules of a cell, of the shape ids <shape>a and <shape>b."""
+    return (para(vml_rule(f"{shape}a", "width:0;height:1.5pt", ' o:hrpct="1000"'))
+            + para(vml_rule(f"{shape}b", "width:0;height:1.5pt")))
+
+
+def merge_columns(first: int, last: int) -> str:
+    """How a label names the grid columns first to last, counted from 1."""
+    joined = " and " if last == first + 1 else " to "
+    return f"{first}{joined}{last}"
+
+
+def merge_table(n: int, merged: tuple[int, int], kind: str, grid: list[int]) -> str:
+    """Case n's table over grid: its first row merges the columns merged (first and last,
+    counted from 1) by kind, hMerge or gridSpan, the other columns cells of their own, and
+    with more than one column a second row has a cell in every column."""
+    first, last = merged
+
+    def own(row: int, k: int) -> tuple[str, str]:
+        content = merge_rules(f"c{n:02d}r{row}k{k}") + para(
+            run(f"Column {k}, {grid[k - 1] / 20:g} pt"))
+        return cell(content, width(grid[k - 1], "dxa"))
+
+    rules_and_text = merge_rules(f"c{n:02d}r1k{first}") + para(run(MERGE_TEXT))
+    row = [own(1, k) for k in range(1, first)]
+    if kind == "hMerge":
+        row.append(cell(rules_and_text,
+                        width(grid[first - 1], "dxa") + '<w:hMerge w:val="restart"/>'))
+        row += [cell(para(), width(grid[k - 1], "dxa") + "<w:hMerge/>")
+                for k in range(first + 1, last + 1)]
+    elif kind == "gridSpan":
+        span = last - first + 1
+        tc_pr = width(sum(grid[first - 1:last]), "dxa")
+        if span > 1:
+            tc_pr += f'<w:gridSpan w:val="{span}"/>'
+        row.append(cell(rules_and_text, tc_pr))
+    else:
+        raise ValueError(f"{kind} is not a way to merge cells")
+    row += [own(1, k) for k in range(last + 1, len(grid) + 1)]
+    rows = [row]
+    if len(grid) > 1:
+        rows.append([own(2, k) for k in range(1, len(grid) + 1)])
+    return rule_table(rows, grid, tbl_w=(sum(grid), "dxa"), fixed=True)
+
+
+def rule_hmerge() -> Doc:
+    def pt(twips_value: int) -> str:
+        return f"{twips_value / 20:g} pt"
+
+    cases = []
+    for first, last in ((1, 2), (2, 3), (1, 3)):
+        columns = merge_columns(first, last)
+        widths = ", ".join(pt(w) for w in MERGE_GRID[first - 1:last])
+        together = pt(sum(MERGE_GRID[first - 1:last]))
+        others = "".join(f"; its column {k} ({pt(MERGE_GRID[k - 1])}) is a cell of its own"
+                         for k in range(1, len(MERGE_GRID) + 1) if not first <= k <= last)
+        merged = f"row 1 merges grid columns {columns} ({widths}; {together} together)"
+        rest = f"{others}; row 2 has a cell in each column"
+        continuing = {1: "one cell that continues it", 2: "two cells that continue it"}
+        cases.append((f"{merged} with w:hMerge, one cell that restarts the merge and "
+                      f"{continuing[last - first]}{rest}",
+                      (first, last), "hMerge", MERGE_GRID))
+        cases.append((f"{merged} with w:gridSpan {last - first + 1} in one cell (to compare)"
+                      f"{rest}", (first, last), "gridSpan", MERGE_GRID))
+    for first, last in ((1, 2), (2, 3), (1, 3)):
+        together = sum(MERGE_GRID[first - 1:last])
+        cases.append((f"a table of one column of {pt(together)}, as wide as grid columns "
+                      f"{merge_columns(first, last)} together, its one cell unmerged (to "
+                      "compare)", (1, 1), "gridSpan", [together]))
+    body = ""
+    for n, (label, merged, kind, grid) in enumerate(cases, 1):
+        # Two cases on each page, the hMerge case beside its gridSpan case, and the three
+        # one-column tables on the last page.
+        body += (para(run(f"Case {n:02d}: {label}"), keep_next=True,
+                      page_break_before=n in (3, 5, 7))
+                 + merge_table(n, merged, kind, grid)
+                 + para(run(f"The paragraph after case {n:02d}."), space=spacing(after=12)))
+    return Doc(
+        "E-rule-hmerge",
+        "The width Word gives a horizontal rule (VML o:hr, 1.5 pt tall, at 100 % with o:hrpct "
+        "1000 and as Word inserts it from Borders) and the text in a table cell merged across "
+        "two and three grid columns by the legacy w:hMerge, beside the same merges written "
+        "with w:gridSpan, rules in unmerged cells of each column, and one-column tables as "
+        "wide as each merged cell; fixed layout, columns of 75, 125 and 175 pt, Liberation Sans",
+        body + para(run("End of the document.")),
+        run_default_fonts=LIBERATION_DEFAULTS,
+    )
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -11149,6 +11253,7 @@ def documents() -> list[Doc]:
         solidus_break(15),
         solidus_break(14),
         *(space_before_top(mode) for mode in (14, 12, 11)),
+        rule_hmerge(),
     ]
 
 

@@ -589,6 +589,7 @@
     "tests/corpus/word-rules/E-row-break-hidden.docx": "opened",
     "tests/corpus/word-rules/E-row-break-numbers.docx": "opened",
     "tests/corpus/word-rules/E-row-break-revisions.docx": "opened",
+    "tests/corpus/word-rules/E-rule-hmerge.docx": "opened",
     "tests/corpus/word-rules/E-section-continuous-headers.docx": "opened",
     "tests/corpus/word-rules/E-section-continuous-title.docx": "opened",
     "tests/corpus/word-rules/E-section-next-column.docx": "opened",

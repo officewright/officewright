@@ -10928,5 +10928,207 @@ class VmlRelativeValues(unittest.TestCase):
         self.assertEqual(written, self.TAKEN)
 
 
+OFFICE = "{urn:schemas-microsoft-com:office:office}"
+
+
+def doc_named(name):
+    return next(doc for doc in rules.documents() if doc.name == name)
+
+
+def doc_part(doc, name):
+    return ElementTree.fromstring(dict(rules.parts(doc))[name])
+
+
+def run_defaults(doc):
+    """The fonts and size in points of a document's default run properties."""
+    r_pr = doc_part(doc, "word/styles.xml").find(f"{W}docDefaults/{W}rPrDefault/{W}rPr")
+    fonts = r_pr.find(f"{W}rFonts")
+    return ({fonts.get(f"{W}{slot}") for slot in ("ascii", "hAnsi", "eastAsia", "cs")},
+            int(r_pr.find(f"{W}sz").get(f"{W}val")) / 2)
+
+
+def compat(doc):
+    """The legacy w:compat options of a document's settings and its compatibility mode."""
+    element = doc_part(doc, "word/settings.xml").find(f"{W}compat")
+    flags = [child.tag[len(W):] for child in element if child.tag != f"{W}compatSetting"]
+    (mode,) = [s.get(f"{W}val") for s in element.findall(f"{W}compatSetting")
+               if s.get(f"{W}name") == "compatibilityMode"]
+    return flags, int(mode)
+
+
+class RuleHMerge(unittest.TestCase):
+    """#683: a horizontal rule in a table cell merged by w:hMerge over two and three grid
+    columns, beside the same merge written with w:gridSpan; each label read against its
+    table."""
+
+    MERGE = re.compile(
+        r"row 1 merges grid columns (\d) (and|to) (\d) \(([\d pt,]+); (\d+) pt together\) "
+        r"with w:(hMerge|gridSpan)(.*?); row 2 has a cell in each column$")
+    OWN = re.compile(r"; its column (\d) \((\d+) pt\) is a cell of its own")
+    SINGLE = re.compile(r"a table of one column of (\d+) pt, as wide as grid columns (\d) "
+                        r"(and|to) (\d) together, its one cell unmerged \(to compare\)$")
+
+    def setUp(self):
+        self.doc = doc_named("E-rule-hmerge")
+        self.body = doc_part(self.doc, "word/document.xml").find(f"{W}body")
+
+    def cases(self):
+        """Each case's label, its table and whether its label starts a page."""
+        children = list(self.body)
+        out = []
+        for i, child in enumerate(children):
+            if child.tag == f"{W}p" and b14_text(child).startswith("Case "):
+                n = len(out) + 1
+                label = b14_text(child)
+                self.assertTrue(label.startswith(f"Case {n:02d}: "), label)
+                self.assertIsNotNone(child.find(f"{W}pPr/{W}keepNext"), label)
+                self.assertEqual(children[i + 1].tag, f"{W}tbl", label)
+                self.assertEqual(b14_text(children[i + 2]), f"The paragraph after case {n:02d}.")
+                page = child.find(f"{W}pPr/{W}pageBreakBefore") is not None
+                out.append((label[len(f"Case {n:02d}: "):], children[i + 1], page))
+        return out
+
+    def rule(self, p, pct):
+        """p holds only a rule as Word inserts it, with o:hrpct pct (None for none)."""
+        self.assertEqual(b14_text(p), "")
+        (rect,) = p.iter(f"{VML}rect")
+        self.assertEqual([e.tag for e in p.iter() if e.tag in (f"{W}r", f"{VML}rect")],
+                         [f"{W}r", f"{VML}rect"])
+        self.assertEqual(b14_css(rect), {"width": "0", "height": "1.5pt"})
+        self.assertEqual(rect.get(f"{OFFICE}hr"), "t")
+        self.assertEqual(rect.get(f"{OFFICE}hrstd"), "t")
+        self.assertEqual(rect.get(f"{OFFICE}hralign"), "center")
+        self.assertEqual(rect.get(f"{OFFICE}hrpct"), pct)
+        return rect.get("id")
+
+    def holds(self, tc, text):
+        """tc holds the two rules, at 100 % and as Word inserts them, then text."""
+        paragraphs = tc.findall(f"{W}p")
+        self.assertEqual(len(paragraphs), 3, text)
+        ids = [self.rule(paragraphs[0], "1000"), self.rule(paragraphs[1], None)]
+        self.assertEqual(b14_text(paragraphs[2]), text)
+        return ids
+
+    def grid(self, tbl):
+        widths = [int(c.get(f"{W}w")) for c in tbl.findall(f"{W}tblGrid/{W}gridCol")]
+        self.assertEqual(tbl.find(f"{W}tblPr/{W}tblLayout").get(f"{W}type"), "fixed")
+        tbl_w = tbl.find(f"{W}tblPr/{W}tblW")
+        self.assertEqual((tbl_w.get(f"{W}w"), tbl_w.get(f"{W}type")),
+                         (str(sum(widths)), "dxa"))
+        return widths
+
+    def cells(self, tr):
+        """Each cell of a row: (first column, columns spanned, w:tcW, w:hMerge value or None
+        when not written, the cell)."""
+        out, column = [], 1
+        for tc in tr.findall(f"{W}tc"):
+            span = tc.find(f"{W}tcPr/{W}gridSpan")
+            span = 1 if span is None else int(span.get(f"{W}val"))
+            tc_w = tc.find(f"{W}tcPr/{W}tcW")
+            self.assertEqual(tc_w.get(f"{W}type"), "dxa")
+            merge = tc.find(f"{W}tcPr/{W}hMerge")
+            value = None if merge is None else merge.get(f"{W}val", "continue")
+            out.append((column, span, int(tc_w.get(f"{W}w")), value, tc))
+            column += span
+        return out
+
+    def own_cell(self, cell, grid):
+        column, span, tc_w, merge, tc = cell
+        self.assertEqual((span, merge, tc_w), (1, None, grid[column - 1]))
+        return self.holds(tc, f"Column {column}, {grid[column - 1] / 20:g} pt")
+
+    def test_cases(self):
+        cases = self.cases()
+        self.assertEqual(len(cases), 9)
+        self.assertEqual([n for n, (_, _, page) in enumerate(cases, 1) if page], [3, 5, 7])
+        ids, merges, grids = [], [], []
+        for label, tbl, _ in cases[:6]:
+            grid = self.grid(tbl)
+            grids.append(grid)
+            match = self.MERGE.fullmatch(label)
+            self.assertIsNotNone(match, label)
+            first, joined, last = int(match[1]), match[2], int(match[3])
+            self.assertEqual(joined, "and" if last == first + 1 else "to", label)
+            merged = grid[first - 1:last]
+            self.assertEqual(match[4], ", ".join(f"{w / 20:g} pt" for w in merged), label)
+            self.assertEqual(int(match[5]) * 20, sum(merged), label)
+            kind, rest = match[6], match[7]
+            own = [(int(k), int(w)) for k, w in self.OWN.findall(rest)]
+            self.assertEqual(own, [(k, grid[k - 1] // 20) for k in range(1, len(grid) + 1)
+                                   if not first <= k <= last], label)
+            self.assertEqual(self.OWN.sub("", rest), {
+                "hMerge": ", one cell that restarts the merge and "
+                + {1: "one cell that continues it", 2: "two cells that continue it"}[
+                    last - first],
+                "gridSpan": f" {last - first + 1} in one cell (to compare)"}[kind], label)
+            rows = tbl.findall(f"{W}tr")
+            self.assertEqual(len(rows), 2, label)
+            row = self.cells(rows[0])
+            for cell in row:
+                column, span, tc_w, merge, tc = cell
+                if column == first:
+                    # The merged cell: rules and the text that wraps.
+                    ids += self.holds(tc, rules.MERGE_TEXT)
+                    if kind == "hMerge":
+                        self.assertEqual((span, merge, tc_w), (1, "restart", grid[column - 1]))
+                    else:
+                        self.assertEqual((span, merge, tc_w), (last - first + 1, None,
+                                                               sum(merged)), label)
+                elif first < column <= last:
+                    # A cell that continues the merge: one empty paragraph.
+                    self.assertEqual(kind, "hMerge", label)
+                    self.assertEqual((span, merge, tc_w), (1, "continue", grid[column - 1]))
+                    (p,) = tc.findall(f"{W}p")
+                    self.assertEqual(list(p), [], label)
+                else:
+                    ids += self.own_cell(cell, grid)
+            # The row covers the grid: the merged columns once, every other column once.
+            self.assertEqual([c[0] for c in row if not first < c[0] <= last],
+                             [k for k in range(1, len(grid) + 1) if not first < k <= last])
+            self.assertEqual(sum(c[1] for c in row), len(grid), label)
+            second = self.cells(rows[1])
+            self.assertEqual([c[0] for c in second], list(range(1, len(grid) + 1)), label)
+            for cell in second:
+                ids += self.own_cell(cell, grid)
+            merges.append((first, last, kind))
+        # Each merge in both ways, the hMerge case first.
+        self.assertEqual(merges, [(1, 2, "hMerge"), (1, 2, "gridSpan"), (2, 3, "hMerge"),
+                                  (2, 3, "gridSpan"), (1, 3, "hMerge"), (1, 3, "gridSpan")])
+        self.assertEqual(grids, [rules.MERGE_GRID] * 6)
+        singles = []
+        for label, tbl, _ in cases[6:]:
+            match = self.SINGLE.fullmatch(label)
+            self.assertIsNotNone(match, label)
+            first, joined, last = int(match[2]), match[3], int(match[4])
+            self.assertEqual(joined, "and" if last == first + 1 else "to", label)
+            grid = self.grid(tbl)
+            self.assertEqual(grid, [int(match[1]) * 20], label)
+            self.assertEqual(grid, [sum(rules.MERGE_GRID[first - 1:last])], label)
+            (row,) = tbl.findall(f"{W}tr")
+            ((column, span, tc_w, merge, tc),) = self.cells(row)
+            self.assertEqual((column, span, tc_w, merge), (1, 1, grid[0], None), label)
+            ids += self.holds(tc, rules.MERGE_TEXT)
+            singles.append((first, last))
+        # A one-column table as wide as each merged cell.
+        self.assertEqual(singles, [m[:2] for m in merges[::2]])
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_purpose_and_settings(self):
+        purpose = self.doc.purpose
+        self.assertIn("columns of " + ", ".join(f"{w / 20:g}" for w in rules.MERGE_GRID[:-1])
+                      + f" and {rules.MERGE_GRID[-1] / 20:g} pt", purpose)
+        self.assertIn("1.5 pt tall, at 100 % with o:hrpct 1000", purpose)
+        self.assertIn("merged across two and three grid columns", purpose)
+        self.assertEqual(run_defaults(self.doc), ({"Liberation Sans"}, 11))
+        self.assertTrue(purpose.endswith("Liberation Sans"))
+        self.assertEqual(compat(self.doc), ([], 15))
+        # No run or paragraph mark sets a font or size of its own.
+        self.assertEqual([e for e in self.body.iter() if e.tag in (f"{W}rPr", f"{W}sz")], [])
+
+    def test_refuses_another_merge(self):
+        with self.assertRaisesRegex(ValueError, "vMerge is not a way to merge cells"):
+            rules.merge_table(1, (1, 2), "vMerge", rules.MERGE_GRID)
+
+
 if __name__ == "__main__":
     unittest.main()
