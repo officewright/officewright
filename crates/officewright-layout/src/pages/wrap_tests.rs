@@ -630,6 +630,44 @@ fn what_text_does_not_wrap_around_yet_is_reported() {
 }
 
 #[test]
+fn text_wrapped_tight_around_a_wrap_polygon_is_not_reported() {
+    use crate::ir::WrapPoint;
+
+    // A picture wrapped tight around a triangle pointing right: the text goes around the
+    // triangle, so the report says nothing of the frame; without the polygon it does.
+    let lay_tight = |polygon: &[(f64, f64)]| {
+        let document = document(|style, document| {
+            let tight = Wrapping {
+                wrap: Wrap::Tight,
+                ..Wrapping::square([9.0, 0.0, 9.0, 0.0])
+            };
+            let Inline::Anchored(object) = picture(
+                document,
+                (100.0, 100.0),
+                at(0.0),
+                from_paragraph(0.0),
+                tight,
+            ) else {
+                panic!("a floating picture");
+            };
+            let object = (*object).with_wrap_polygon(
+                polygon
+                    .iter()
+                    .map(|&(x, y)| WrapPoint::default().with_x(x).with_y(y)),
+            );
+            vec![paragraph(style, vec![Inline::anchored(object)], 20)]
+        });
+        messages(&lay(&document).1)
+    };
+    let frame = "text wrapped tight or through a floating object goes around its frame, not its \
+                 outline";
+    let triangle = lay_tight(&[(0.0, 0.0), (0.0, 1.0), (1.0, 0.5), (0.0, 0.0)]);
+    assert!(!triangle.iter().any(|m| m == frame), "{triangle:?}");
+    let without = lay_tight(&[]);
+    assert!(without.iter().any(|m| m == frame), "{without:?}");
+}
+
+#[test]
 fn laying_paragraphs_out_again_around_objects_is_bounded() {
     use super::{MAX_FRAME_DRAWN, MAX_FRAME_LAID, paginate_wrapping};
     use crate::tables::MAX_TABLE_REDRAWN;

@@ -1837,7 +1837,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .exclusions
             .iter()
             .filter(|exclusion| exclusion.bottom > top + EPSILON)
-            .copied()
+            .cloned()
             .collect();
         let setup = self
             .document
