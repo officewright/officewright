@@ -187,11 +187,14 @@ fn compat(settings: &mut Settings, element: Element<'_>, names: &Names, report: 
         };
         let uri = child.attribute(w, "uri");
         if name == "compatibilityMode" && uri == Some(WORD_SETTINGS) {
+            // A mode with whitespace around it is no mode ([MS-OI29500] 2.1.1 a): Word lays
+            // out `word-rules/E-whitespace-compat`, whose mode is written " 15 ", in mode 12,
+            // the mode of a document without one, and writes 12 when it saves it (#243).
             settings.compatibility_mode = value(
                 child,
                 names,
                 "val",
-                |v| v.trim().parse().ok().map(CompatibilityMode::new),
+                |v| v.parse().ok().map(CompatibilityMode::new),
                 report,
             );
         }

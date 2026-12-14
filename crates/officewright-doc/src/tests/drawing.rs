@@ -451,7 +451,7 @@ fn reads_lengths_in_every_unit_and_within_a_coordinate_s_range() {
 fn places_a_picture_by_its_simple_position_when_the_anchor_says_so() {
     let children = |x: &str| {
         format!(
-            r#"<wp:simplePos x="{x}" y="1in"/><wp:positionH relativeFrom="column"><wp:align> center </wp:align></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>12700</wp:posOffset></wp:positionV><wp:extent cx="12700" cy="12700"/><wp:wrapNone/>"#
+            r#"<wp:simplePos x="{x}" y="1in"/><wp:positionH relativeFrom="column"><wp:align>center</wp:align></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>12700</wp:posOffset></wp:positionV><wp:extent cx="12700" cy="12700"/><wp:wrapNone/>"#
         )
     };
     let document = with_images(&format!(
@@ -471,8 +471,7 @@ fn places_a_picture_by_its_simple_position_when_the_anchor_says_so() {
     assert!((on.horizontal_offset().unwrap().0 - 100.0 * 72.0 / 25.4).abs() < 1e-9);
     assert_eq!(on.vertical_reference(), Some(VerticalReference::Page));
     assert_eq!(on.vertical_offset(), Some(Pt(72.0)));
-    // Off, or a simple position that is not one: wp:positionH and wp:positionV, whose
-    // alignment is read without the spaces around it.
+    // Off, or a simple position that is not one: wp:positionH and wp:positionV.
     for anchor in [anchors[1], anchors[2]] {
         assert_eq!(
             anchor.horizontal_reference(),
@@ -548,17 +547,35 @@ fn refuses_a_picture_s_shares_and_angles_with_whitespace_around_them_as_word_doe
 }
 
 #[test]
-fn reads_a_position_offset_with_whitespace_around_it_until_word_shows_otherwise() {
-    // Element text keeps its trim: LibreOffice's tdf123163-1.docx writes a line feed
-    // before its offsets, and what Word does with them is not known yet (#243).
-    let children = "<wp:simplePos x=\"0\" y=\"0\"/><wp:positionH relativeFrom=\"page\"><wp:posOffset>\n12700 </wp:posOffset></wp:positionH><wp:positionV relativeFrom=\"page\"><wp:posOffset>25400</wp:posOffset></wp:positionV><wp:extent cx=\"12700\" cy=\"12700\"/><wp:wrapNone/>";
+fn refuses_a_position_offset_or_alignment_with_whitespace_around_it_as_word_does() {
+    // #243: Word does not open word-rules/E-whitespace-pos-offset or E-whitespace-align,
+    // whose element text has whitespace around its value ([MS-OI29500] 2.1.1 a). Such a
+    // value is reported and read as not written.
+    let children = "<wp:simplePos x=\"0\" y=\"0\"/><wp:positionH relativeFrom=\"page\"><wp:posOffset>\n12700 </wp:posOffset></wp:positionH><wp:positionV relativeFrom=\"page\"><wp:align> top</wp:align></wp:positionV><wp:extent cx=\"12700\" cy=\"12700\"/><wp:wrapNone/>";
     let document = with_images(&format!(
         "<w:p>{}</w:p>",
         anchored("rIdPng", r#"simplePos="0""#, children)
     ));
     let anchor = drawings(&document)[0].anchor().unwrap();
+    assert_eq!(anchor.horizontal_offset(), None);
+    assert_eq!(anchor.vertical_align(), None);
+    assert_eq!(
+        reported(&document),
+        [
+            "the text \"\n12700 \" of wp:posOffset is not valid; it is ignored",
+            r#"the text " top" of wp:align is not valid; it is ignored"#,
+        ]
+    );
+    // Without the whitespace, both are read.
+    let children = children.replace("\n12700 ", "12700").replace(" top", "top");
+    let document = with_images(&format!(
+        "<w:p>{}</w:p>",
+        anchored("rIdPng", r#"simplePos="0""#, &children)
+    ));
+    let anchor = drawings(&document)[0].anchor().unwrap();
     assert_eq!(anchor.horizontal_offset(), Some(Pt(1.0)));
-    assert_eq!(anchor.vertical_offset(), Some(Pt(2.0)));
+    assert!(anchor.vertical_align().is_some());
+    assert!(reported(&document).is_empty());
 }
 
 /// The diagnostics of a document, without the place each names.
@@ -609,7 +626,7 @@ fn reports_each_value_of_a_picture_that_its_readers_do_not_take() {
             r#"wp:anchor simplePos="maybe" is not valid; it is ignored"#,
             r#"wp:positionH relativeFrom="leftEdge" is not valid; it is ignored"#,
             r#"the text "middle" of wp:align is not valid; it is ignored"#,
-            r#"the text "12 700" of wp:posOffset is not valid; it is ignored"#,
+            "the text \"\n12 700\" of wp:posOffset is not valid; it is ignored",
             r#"wp:simplePos x="wide" is not valid; it is ignored"#,
             r#"a:srcRect l="10.5" is not valid; it is ignored"#,
             r#"a:lum bright="half" is not valid; it is ignored"#,

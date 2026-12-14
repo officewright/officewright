@@ -2987,6 +2987,23 @@ fn takes_word_2007_as_the_mode_of_a_document_without_one() {
         Some(CompatibilityMode::new(16))
     );
     assert!(CompatibilityMode::new(16) > CompatibilityMode::WORD_2013);
+    // A mode with whitespace around it is none (#243): Word lays out
+    // word-rules/E-whitespace-compat, whose mode is " 15 ", in mode 12 ([MS-OI29500]
+    // 2.1.1 a), and so does the translation; the value is reported.
+    let spaced = with_settings(&format!(
+        r#"<w:settings xmlns:w="{W}"><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val=" 15 "/></w:compat></w:settings>"#
+    ));
+    assert_eq!(spaced.settings().compatibility_mode(), None);
+    assert_eq!(
+        spaced.settings().effective_compatibility_mode(),
+        CompatibilityMode::WORD_2007
+    );
+    let messages = messages(&spaced);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(
+        messages[0].ends_with(r#"w:compatSetting w:val=" 15 " is not valid; it is ignored"#),
+        "{messages:?}"
+    );
 }
 
 #[test]
