@@ -28,7 +28,7 @@ use crate::paragraph::{self, ParagraphLayout};
 use crate::report::{Location, ReportKind, Step};
 use crate::shape::Shaper;
 use crate::tables::{self, Context, Drawn, Prepared};
-use crate::wrap::{Around, Exclusion, MAX_EXCLUSIONS};
+use crate::wrap::{Around, Exclusion, MAX_EXCLUSIONS, MAX_PAGE_OUTLINE_POINTS};
 
 mod footnotes;
 #[cfg(test)]
@@ -1882,6 +1882,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .filter(|exclusion| exclusion.bottom > top + EPSILON)
             .cloned()
             .collect();
+        // The outline points the page has left, spent on the paragraph's objects in the
+        // order it lays them out, as painting spends them (`Painting::float`).
+        let mut points = outline_points_left(&page.exclusions);
         let setup = self
             .document
             .sections()
@@ -1916,8 +1919,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     || object.vertical().relative_to() == VerticalReference::Line;
                 let anchor = (body.left.0, (top, top + height), top - space);
                 let at = display::float_position(object, &page_box, anchor);
-                if let Some(exclusion) = Exclusion::of(object, at) {
+                if let Some(exclusion) = Exclusion::within(object, at, points) {
                     if exclusions.len() < MAX_EXCLUSIONS {
+                        points = points.saturating_sub(exclusion.outline_points());
                         exclusions.push(exclusion);
                     } else {
                         left_out = true;
@@ -2108,7 +2112,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             leaders: &mut self.leaders,
             page,
             floats: Vec::new(),
-            exclusions: Some(Vec::new()),
+            exclusions: Some((
+                Vec::new(),
+                self.pages.last().map_or(MAX_PAGE_OUTLINE_POINTS, |page| {
+                    outline_points_left(&page.exclusions)
+                }),
+            )),
             bar_reach: (above, below),
         };
         painting.paint_shading(lines.clone(), origin, &mut items);
@@ -2117,7 +2126,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let space = space_laid_above(self.document, neighbours.0, props, top - self.cursor);
         painting.paint_with_space_before(lines.clone(), origin, space, &mut items);
         let floats = painting.floats;
-        let exclusions = painting.exclusions.unwrap_or_default();
+        let exclusions = painting
+            .exclusions
+            .map(|(exclusions, _)| exclusions)
+            .unwrap_or_default();
         // The lines above the paragraph on its page stay as they were placed, where the band
         // of an object reaches up to them: Word moves them aside or below it
         // (`E-wrap-square` case 08 and `E-wrap-top-bottom` case 02, whose distance above
@@ -3525,6 +3537,11 @@ fn line_from(layout: &ParagraphLayout, from: usize, item: usize) -> usize {
 
 /// Whether `line` starts at item `item` or after it, so that every floating object in it
 /// and after it has an item from `item` on.
+/// The outline points a page with `exclusions` has left of [`MAX_PAGE_OUTLINE_POINTS`].
+fn outline_points_left(exclusions: &[Exclusion]) -> usize {
+    MAX_PAGE_OUTLINE_POINTS.saturating_sub(exclusions.iter().map(Exclusion::outline_points).sum())
+}
+
 fn starts_from(line: &crate::lines::Line, item: usize) -> bool {
     line.pieces
         .first()

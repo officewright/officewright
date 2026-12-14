@@ -133,6 +133,13 @@ pub(crate) struct Exclusion {
 /// taking its place, which is reported.
 pub(crate) const MAX_OUTLINE_POINTS: usize = 1024;
 
+/// The most outline points the objects of a page go around in all. Each line beside them
+/// takes time in proportion to the points of the outlines it meets, so that a page of
+/// many lines beside many outlines would take time out of proportion to the document:
+/// past this bound, an object goes around its frame in place of its outline, in the order
+/// the page lays its objects out, which is reported.
+pub(crate) const MAX_PAGE_OUTLINE_POINTS: usize = MAX_OUTLINE_POINTS;
+
 /// The outline of a floating object that text wrapped tight or through goes around, in
 /// points from the page's top left corner, and the distances the object keeps from text.
 #[derive(Clone, Debug, PartialEq)]
@@ -232,8 +239,16 @@ fn across(points: &[(f64, f64)], top: f64, bottom: f64) -> Vec<(f64, f64)> {
 }
 
 impl Exclusion {
+    /// What `object` keeps text out of, as [`Exclusion::within`] with any outline.
+    #[cfg(test)]
+    pub(crate) fn of(object: &AnchoredObject, at: (f64, f64)) -> Option<Self> {
+        Self::within(object, at, MAX_OUTLINE_POINTS)
+    }
+
     /// What `object`, the top left corner of its frame at `at`, keeps text out of: nothing
-    /// when text does not wrap around it.
+    /// when text does not wrap around it. Its outline is one of at most `points` points,
+    /// those the page has left of [`MAX_PAGE_OUTLINE_POINTS`]: an object whose outline
+    /// has more goes around its frame.
     ///
     /// Effects may be negative (`wp:effectExtent` is an ST_Coordinate), and those at two
     /// opposite sides can take more than the frame and the distances there give, so that
@@ -241,7 +256,11 @@ impl Exclusion {
     /// middle of the frame: a hypothesis, as no Word render has such an object. A line that
     /// reaches past that middle still goes beside it or below it, as beside a frame of no
     /// width, and the parts of a line beside the band never overlap (`Exclusion::beside`).
-    pub(crate) fn of(object: &AnchoredObject, (x, y): (f64, f64)) -> Option<Self> {
+    pub(crate) fn within(
+        object: &AnchoredObject,
+        (x, y): (f64, f64),
+        points: usize,
+    ) -> Option<Self> {
         let side = match object.wrap() {
             Wrap::None => return None,
             Wrap::TopAndBottom => None,
@@ -250,7 +269,9 @@ impl Exclusion {
         let (size, effects, distances) =
             (object.size(), object.effect_extent(), object.distances());
         let (width, height) = (size.width().0, size.height().0);
-        if let Some(outline) = outline(object, (x, y)) {
+        if let Some(outline) =
+            outline(object, (x, y)).filter(|outline| outline.points.len() <= points)
+        {
             let (left, above, right, below) = outline.distances;
             let (mut top, mut bottom, mut start, mut end) = (
                 f64::INFINITY,
@@ -289,6 +310,13 @@ impl Exclusion {
             side,
             outline: None,
         })
+    }
+
+    /// How many outline points the object goes around (`MAX_PAGE_OUTLINE_POINTS`).
+    pub(crate) fn outline_points(&self) -> usize {
+        self.outline
+            .as_ref()
+            .map_or(0, |outline| outline.points.len())
     }
 
     /// Whether a line from `top` to `bottom` down the page meets the band.

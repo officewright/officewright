@@ -431,9 +431,10 @@ pub(crate) struct Painting<'a, 'f, 'b> {
     /// The floating objects the painted lines anchor, for the page to stack.
     pub(crate) floats: Vec<Float>,
     /// What the floating objects the painted lines anchor keep the body's text out of,
-    /// where the paragraph is the body's; `None` elsewhere, where text does not wrap
+    /// where the paragraph is the body's, and the outline points the page has left for
+    /// them (`wrap::MAX_PAGE_OUTLINE_POINTS`); `None` elsewhere, where text does not wrap
     /// around them, which is reported.
-    pub(crate) exclusions: Option<Vec<Exclusion>>,
+    pub(crate) exclusions: Option<(Vec<Exclusion>, usize)>,
     /// How far bar tabs reach above the first line painted and below the last: through
     /// the paragraph's space before and after, as far as its page lays them out.
     pub(crate) bar_reach: (f64, f64),
@@ -1187,12 +1188,17 @@ impl Painting<'_, '_, '_> {
             return;
         };
         let (x, y) = float_position(object, &page, anchor);
-        match (&mut self.exclusions, Exclusion::of(object, (x, y))) {
+        let points = self.exclusions.as_ref().map_or(0, |(_, points)| *points);
+        match (
+            &mut self.exclusions,
+            Exclusion::within(object, (x, y), points),
+        ) {
             (_, None) => {}
-            (Some(exclusions), Some(exclusion)) => {
+            (Some((exclusions, points)), Some(exclusion)) => {
                 // Without a wrap polygon of three points at least and
-                // `MAX_OUTLINE_POINTS` at most, text wrapped tight or through goes around
-                // the frame.
+                // `MAX_OUTLINE_POINTS` at most, or past the points the page has left of
+                // `MAX_PAGE_OUTLINE_POINTS`, text wrapped tight or through goes around the
+                // frame.
                 if matches!(object.wrap(), Wrap::Tight | Wrap::Through)
                     && exclusion.outline.is_none()
                 {
@@ -1204,6 +1210,7 @@ impl Painting<'_, '_, '_> {
                             .to_owned(),
                     );
                 }
+                *points = points.saturating_sub(exclusion.outline_points());
                 exclusions.push(exclusion);
             }
             (None, Some(_)) => self.fonts.report_once(

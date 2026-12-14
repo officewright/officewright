@@ -2594,3 +2594,181 @@ fn a_page_goes_around_an_object_at_the_first_item_it_left_out() {
         Some((&vec![5, 4, 5], 1))
     );
 }
+
+#[test]
+fn many_short_lines_beside_many_outlines_take_time_in_proportion_to_the_page() {
+    use crate::ir::WrapPoint;
+
+    // From the re-check of #678: 32 pictures stacked 30 pt from the margin, 100 pt wide,
+    // each wrapped through around a comb of 1023 points (a bar along its top and 255
+    // teeth), beside 3200 lines of exact spacing of 0.05 pt, each in the part right of the
+    // combs. Each line went around every point of every comb, which took a minute; the
+    // page goes around at most `MAX_PAGE_OUTLINE_POINTS` points in all, the first comb's,
+    // and the other combs go around their frames, which is reported.
+    let comb: Vec<WrapPoint> = {
+        let teeth = 255;
+        let step = 1.0 / (2 * teeth) as f64;
+        let mut corners = vec![(0.0, 0.0)];
+        for tooth in 0..teeth {
+            let (x0, x1) = ((2 * tooth) as f64 * step, (2 * tooth + 1) as f64 * step);
+            corners.extend([(x0, 1.0), (x1, 1.0), (x1, 0.05)]);
+            if tooth + 1 < teeth {
+                corners.push(((2 * tooth + 2) as f64 * step, 0.05));
+            }
+        }
+        corners.extend([(1.0, 0.05), (1.0, 0.0)]);
+        corners.truncate(1023);
+        corners
+            .into_iter()
+            .map(|(x, y)| WrapPoint::default().with_x(x).with_y(y))
+            .collect()
+    };
+    // The lines in paragraphs of their own after the combs' paragraph (`own` false), or in
+    // that paragraph, after line breaks (`own` true), which lays its lines out around its
+    // own objects.
+    let laid_out = |own: bool| {
+        let document = document(|style, document| {
+            let combs: Vec<Inline> = (0..32)
+                .map(|_| {
+                    let image =
+                        document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+                    Inline::anchored(
+                        AnchoredObject::new(
+                            ObjectContent::Picture(Picture::new(image)),
+                            Size::new(Pt(100.0), Pt(160.0)),
+                            HorizontalAnchor::default()
+                                .with_relative_to(HorizontalReference::Margin)
+                                .with_placement(at(30.0)),
+                            VerticalAnchor::default()
+                                .with_relative_to(VerticalReference::Margin)
+                                .with_placement(VerticalPlacement::Offset(Pt(0.0))),
+                        )
+                        .with_wrap(Wrap::Through)
+                        .with_wrap_polygon(comb.iter().copied()),
+                    )
+                })
+                .collect();
+            let short = ParagraphProps::default().with_spacing(
+                Spacing::default()
+                    .with_line(LineSpacing::Exact(Pt(0.05)))
+                    .with_before(Pt(0.0))
+                    .with_after(Pt(0.0)),
+            );
+            if own {
+                let mut inlines = combs;
+                for _ in 0..3200 {
+                    inlines.push(Inline::text("A", style));
+                    inlines.push(Inline::line_break(crate::ir::BreakClear::None, style));
+                }
+                return vec![
+                    Paragraph::new(style)
+                        .with_props(short)
+                        .with_inlines(inlines)
+                        .into(),
+                ];
+            }
+            let mut blocks = vec![
+                Paragraph::new(style)
+                    .with_props(short.clone())
+                    .with_inlines(combs)
+                    .into(),
+            ];
+            blocks.extend((0..3200).map(|_| {
+                Block::from(
+                    Paragraph::new(style)
+                        .with_props(short.clone())
+                        .with_inlines([Inline::text("A", style)]),
+                )
+            }));
+            blocks
+        });
+        let started = std::time::Instant::now();
+        let (laid, report) = lay(&document);
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs_f64() < 20.0, "{elapsed:?}");
+        // The lines go beside the combs, right of them, on the first page.
+        let beside = lines(&laid.pages[0])
+            .iter()
+            .filter(|&&(x, _)| x >= 150.0)
+            .count();
+        assert!(beside > 3000, "{beside} lines beside the combs");
+        let messages = messages(&report);
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("goes around its frame, not its outline")),
+            "{messages:?}"
+        );
+    };
+    laid_out(false);
+    laid_out(true);
+}
+
+#[test]
+fn the_outline_points_of_a_page_are_spent_across_its_paragraphs() {
+    use crate::ir::WrapPoint;
+
+    // A first paragraph anchors an outline of 1020 points near the page's foot, which
+    // leaves the page 4 of `MAX_PAGE_OUTLINE_POINTS`; a second anchors a U wrapped through,
+    // its outline of 9 points, from 80 to 188 pt across, its opening from 93.5 to 174.5.
+    // The U goes around its frame, so the lines of a third paragraph beside it take no
+    // part in its opening, as those of the second would not.
+    let through = |document: &mut Document, points: Vec<(f64, f64)>, at_x, at_y, size| {
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        Inline::anchored(
+            AnchoredObject::new(
+                ObjectContent::Picture(Picture::new(image)),
+                Size::new(Pt(size), Pt(size)),
+                HorizontalAnchor::default()
+                    .with_relative_to(HorizontalReference::Margin)
+                    .with_placement(at(at_x)),
+                VerticalAnchor::default()
+                    .with_relative_to(VerticalReference::Margin)
+                    .with_placement(VerticalPlacement::Offset(Pt(at_y))),
+            )
+            .with_wrap(Wrap::Through)
+            .with_wrap_polygon(
+                points
+                    .into_iter()
+                    .map(|(x, y)| WrapPoint::default().with_x(x).with_y(y)),
+            ),
+        )
+    };
+    let document = document(|style, document| {
+        let many = (0..1020)
+            .map(|n| (f64::from(n) / 1019.0, f64::from(n % 2)))
+            .collect();
+        let u = vec![
+            (0.0, 0.0),
+            (0.0, 1.0),
+            (1.0, 1.0),
+            (1.0, 0.0),
+            (0.875, 0.0),
+            (0.875, 0.875),
+            (0.125, 0.875),
+            (0.125, 0.0),
+            (0.0, 0.0),
+        ];
+        let far = through(document, many, 0.0, 150.0, 10.0);
+        let u = through(document, u, 60.0, 0.0, 108.0);
+        vec![
+            paragraph(style, vec![far], 1),
+            paragraph(style, vec![u], 1),
+            paragraph(style, Vec::new(), 40),
+        ]
+    });
+    let (laid, _) = lay(&document);
+    let in_opening: Vec<(f64, f64)> = laid.pages[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Glyphs(run) => Some((run.origin.x.0, run.origin.y.0)),
+            _ => None,
+        })
+        .filter(|&(x, y)| x > 90.0 && x < 175.0 && y < 128.0)
+        .collect();
+    assert!(
+        in_opening.is_empty(),
+        "text in the U's opening at {in_opening:?}"
+    );
+}
