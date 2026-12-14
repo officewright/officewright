@@ -7596,6 +7596,83 @@ mod tests {
     }
 
     #[test]
+    fn a_bordered_line_of_a_cell_that_fits_only_without_its_room_goes_to_the_next_page() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Re-check of #756: after seven lines (to 160 pt of a body ending at 180), a cell of
+        // a line with a bottom border and two plain lines. The line and its border's room,
+        // 20 + 1.44 pt, do not fit in the 20 pt left, so the row goes to page 2, its border
+        // there at 20 + 20 + 0.96 pt; no border is drawn below the body's bottom.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let document = document(|style| {
+            let mut blocks: Vec<Block> =
+                (0..7).map(|_| lines(style, 1, spacing(0.0, 0.0))).collect();
+            let cell = Cell::default().with_blocks([
+                lines(
+                    style,
+                    1,
+                    spacing(0.0, 0.0).with_borders(
+                        ParagraphBorders::default()
+                            .with_bottom(Some(red_border(BorderStyle::Single))),
+                    ),
+                ),
+                lines(style, 2, spacing(0.0, 0.0)),
+            ]);
+            blocks.push(table_with(vec![Row::default().with_cells([cell])], 0.0).into());
+            one_section(blocks)
+        });
+        let (laid, _) = laid(&document, 100);
+        let laid = laid.expect("pages");
+        let rects: Vec<Vec<(f64, f64, f64, f64)>> =
+            laid.pages.iter().map(|page| rects_of(page, red)).collect();
+        assert!(
+            rects.iter().flatten().all(|r| r.1 + r.3 <= 180.0 + 1e-9),
+            "{rects:?}"
+        );
+        assert_eq!(rects.get(1).map(Vec::len), Some(1), "{rects:?}");
+        assert!((rects[1][0].1 - 40.96).abs() < 1e-9, "{rects:?}");
+    }
+
+    #[test]
+    fn a_top_border_in_a_header_or_a_text_box_moves_its_first_line_down_by_its_room() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Re-check of #756: in a header and in a text box, a top border of 0.5 pt 1 pt from
+        // the text moves the first line 0.48 + 0.96 pt down from where it is without one.
+        let first = |bordered: bool, in_box: bool| -> f64 {
+            let props = if bordered {
+                spacing(0.0, 0.0).with_borders(
+                    ParagraphBorders::default().with_top(Some(red_border(BorderStyle::Single))),
+                )
+            } else {
+                spacing(0.0, 0.0)
+            };
+            let document = document(|style| {
+                let paragraph = lines(style, 1, props.clone());
+                if in_box {
+                    let in_box = text_box(vec![paragraph]);
+                    vec![Section::new(setup()).with_blocks(vec![holding(
+                        style,
+                        vec![floating_box(in_box, (100.0, 100.0), (150.0, 40.0))],
+                    )])]
+                } else {
+                    vec![
+                        Section::new(close_frames())
+                            .with_headers(HeaderFooterSet::default().with_primary(vec![paragraph]))
+                            .with_blocks(vec![]),
+                    ]
+                }
+            });
+            baselines_of(&document).first().copied().unwrap_or(f64::NAN)
+        };
+        for in_box in [false, true] {
+            let moved = first(true, in_box) - first(false, in_box);
+            assert!(
+                (moved - 1.44).abs() < 1e-9,
+                "in a box: {in_box}, moved {moved}"
+            );
+        }
+    }
+
+    #[test]
     fn a_border_beside_a_paragraph_is_reported_in_cells_headers_and_text_boxes() {
         use crate::ir::{BorderStyle, ParagraphBorders};
         // Review of #756: a border beside a paragraph (`w:bar`) is not drawn yet, in a table
