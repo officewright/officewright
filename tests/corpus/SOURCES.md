@@ -509,7 +509,8 @@ f3961a9cde016d41a4879aecda1474d3a36d6bf54fa0e4643de029cc2248b0e8), `NotoSans-Bol
 line heights.
 
 Each row gives the build of Word as Word reports it. The references come from three builds of
-Word 16.0: 16.0.17932 for those rendered from 2026-10-13 to 2026-10-20, 16.0.14334 for those of
+Word 16.0: 16.0.17932 for those rendered from 2026-10-13 to 2026-10-20 and on 2026-12-14
+(Office 16.0.17932.21216), 16.0.14334 for those of
 2026-11-02, and 16.0.20527 for those of 2026-11-09 and 2026-11-16, which is Office 16.0.20527.20150.
 
 | File | Rendered from | Application and version | Date | Notes |
