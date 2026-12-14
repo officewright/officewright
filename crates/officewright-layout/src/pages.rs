@@ -375,7 +375,7 @@ fn report_note_numbers(notes: &NoteNumbers, fonts: &mut Fonts<'_>) {
     let departures = [
         (
             notes.departures.unsupported,
-            "numbers in a format the layout does not write are written as decimal",
+            "note numbers in a format the layout does not write are written as decimal",
         ),
         (
             notes.departures.unrepresentable,
@@ -5620,7 +5620,7 @@ mod tests {
             InlineObject, Note, NoteKind, NoteProps, NoteRestart, NumberFormat, ObjectContent, Size,
         };
         const DECIMAL: &str =
-            "numbers in a format the layout does not write are written as decimal";
+            "note numbers in a format the layout does not write are written as decimal";
         // A section whose footnotes are numbered in a format the layout does not write and
         // start again on each page, with its one footnote referenced nowhere, in the
         // body, in a text box of the body, in a field's result in that box, in the header,
@@ -9549,7 +9549,7 @@ mod tests {
                 "list numbers that their format cannot represent are written in decimal",
                 "list numbers in words and ordinals in languages other than English and German \
                  are written in English",
-                "numbers in a format the layout does not write are written as decimal",
+                "note numbers in a format the layout does not write are written as decimal",
                 "note numbers that their format cannot represent are written as decimal",
                 "note numbers in words and ordinals in languages other than English and German \
                  are written in English",
@@ -9568,7 +9568,7 @@ mod tests {
                     unsupported: true,
                     ..none
                 },
-                "numbers in a format the layout does not write are written as decimal",
+                "note numbers in a format the layout does not write are written as decimal",
             ),
             (
                 Departures {
@@ -9593,6 +9593,48 @@ mod tests {
             report_note_numbers(&notes, &mut fonts);
             assert_eq!(messages(&fonts.into_report()), [message]);
         }
+    }
+
+    #[test]
+    fn note_numbers_and_fields_in_a_format_the_layout_does_not_write_are_reported_apart() {
+        use crate::ir::{Field, FieldKind, NoteKind, NoteProps, NumberFormat};
+        const NOTES: &str =
+            "note numbers in a format the layout does not write are written as decimal";
+        const FIELDS: &str = "numbers in a format the layout does not write are written as decimal";
+        // A paragraph with a footnote's reference, a PAGE field, or both, in a section that
+        // numbers its footnotes, and a field that writes the page number, in Hebrew letters
+        // (`hebrew1`), which the layout writes in decimal (#556).
+        let report = |note: bool, field: bool| {
+            let mut document = Document::default();
+            let style = document
+                .add_run_style(RunStyle::default().with_fonts(RunFonts::new("Officewright Test")));
+            let hebrew = || NumberFormat::Other("hebrew1".into());
+            let mut inlines = vec![Inline::text("A", style)];
+            if note {
+                let note = document.add_note(crate::ir::Note::new(NoteKind::Footnote, []));
+                inlines.push(Inline::note_reference(note, false, style));
+            }
+            if field {
+                inlines.push(Inline::Field(
+                    Field::new(FieldKind::Page, style).with_format(Some(hebrew())),
+                ));
+            }
+            let paragraph = Paragraph::new(style).with_inlines(inlines);
+            document.add_section(
+                Section::new(setup())
+                    .with_footnotes(NoteProps::footnotes().with_format(hebrew()))
+                    .with_blocks([paragraph.into()]),
+            );
+            let (_, report) = laid(&document, 10);
+            let mut decimal = messages(&report);
+            decimal.retain(|message| message.contains("decimal"));
+            decimal
+        };
+        // Each gets its own entry, which names notes for the notes.
+        assert_eq!(report(true, true), [NOTES, FIELDS]);
+        assert_eq!(report(true, false), [NOTES]);
+        assert_eq!(report(false, true), [FIELDS]);
+        assert!(report(false, false).is_empty());
     }
 
     #[test]
