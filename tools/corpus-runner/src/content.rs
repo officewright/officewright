@@ -420,8 +420,26 @@ enum Open {
     },
     /// A floating DrawingML object: whether the body's text wraps around it square or top
     /// and bottom, which the layout lays out where it draws the object, and whether it does:
-    /// a picture or a text box.
-    Anchor { wraps: bool, drawn: bool },
+    /// a picture or a text box. Marked hidden by its `wp:docPr`, it shows nothing in Word
+    /// and the translation leaves it out with no entry, so the kinds found from its start
+    /// are taken back: `before` holds those found until then.
+    Anchor {
+        wraps: bool,
+        drawn: bool,
+        hidden: bool,
+        before: BTreeSet<&'static str>,
+    },
+    /// A DrawingML object in the line: whether it is a picture or a text box, which the
+    /// layout draws. Marked hidden by its `wp:docPr` and neither, it shows nothing in Word
+    /// and the translation keeps its room, empty, with no entry, so the kinds found from
+    /// its start are taken back: `before` holds those found until then. Not when it holds
+    /// a group or a canvas (`group`), which the translation lists hidden or not.
+    Inline {
+        drawn: bool,
+        hidden: bool,
+        group: bool,
+        before: BTreeSet<&'static str>,
+    },
     /// An embedded object: whether it shows a VML preview picture or a drawing.
     Object { preview: bool, drawing: bool },
     /// The paragraphs of a text box.
@@ -767,6 +785,13 @@ fn start(
     } else if name.is(names.wpg, "wgp") || name.is(names.wpc, "wpc") {
         // The translation leaves a group or a canvas out whole, with what it holds.
         found.insert("shape");
+        if let Some(Open::Inline { group, .. }) = open
+            .iter_mut()
+            .rev()
+            .find(|e| matches!(e, Open::Inline { .. }))
+        {
+            *group = true;
+        }
         return Step::Skip;
     } else if in_any(&name, &names.wp) {
         match local {
@@ -784,13 +809,34 @@ fn start(
                 }
             }
             "anchor" => {
+                let before = found.clone();
                 if in_text_box {
                     found.insert("text box content");
                 }
                 return Step::Open(Open::Anchor {
                     wraps: false,
                     drawn: false,
+                    hidden: false,
+                    before,
                 });
+            }
+            "inline" => {
+                return Step::Open(Open::Inline {
+                    drawn: false,
+                    hidden: false,
+                    group: false,
+                    before: found.clone(),
+                });
+            }
+            // Word shows no floating drawing whose wp:docPr is hidden (ECMA-376 Part 1,
+            // §20.4.2.5; word-rules/E-hidden-drawings, cases 06 to 11), nor one in the line
+            // that is neither a picture nor a text box (case 04).
+            "docPr" => {
+                if let Some(Open::Anchor { hidden, .. } | Open::Inline { hidden, .. }) =
+                    open.last_mut()
+                {
+                    *hidden = matches!(tag.attribute(None, "hidden"), Some("1" | "true"));
+                }
             }
             _ => {}
         }
@@ -913,8 +959,23 @@ fn end(element: Open, found: &mut BTreeSet<&'static str>) {
             }
         }
         Open::Anchor {
+            hidden: true,
+            before,
+            ..
+        } => *found = before,
+        // A hidden shape in the line shows nothing and the translation keeps its room with no
+        // entry; a hidden chart, SmartArt, group or canvas keeps its kinds, as the
+        // translation keeps its entry.
+        Open::Inline {
+            hidden: true,
+            drawn: false,
+            group: false,
+            before,
+        } if found.difference(&before).all(|kind| *kind == "shape") => *found = before,
+        Open::Anchor {
             wraps: true,
             drawn: false,
+            ..
         } => {
             found.insert("text wrapping");
         }
@@ -930,12 +991,13 @@ fn end(element: Open, found: &mut BTreeSet<&'static str>) {
     }
 }
 
-/// Marks the floating DrawingML object being read, if any, as one the layout draws.
+/// Marks the DrawingML object being read, floating or in the line, if any, as one the
+/// layout draws.
 fn drawn(open: &mut [Open]) {
-    if let Some(Open::Anchor { drawn, .. }) = open
+    if let Some(Open::Anchor { drawn, .. } | Open::Inline { drawn, .. }) = open
         .iter_mut()
         .rev()
-        .find(|e| matches!(e, Open::Anchor { .. }))
+        .find(|e| matches!(e, Open::Anchor { .. } | Open::Inline { .. }))
     {
         *drawn = true;
     }
@@ -1341,6 +1403,82 @@ mod tests {
         // Kinds come in the order of KINDS, each once.
         let both = format!("{}{}{}", section(r#"<w:cols w:num="3"/>"#), chart, chart);
         assert_eq!(kinds(&both), ["chart", "columns"]);
+    }
+
+    #[test]
+    fn a_drawing_marked_hidden_that_shows_nothing_is_not_found() {
+        // #592: Word shows nothing of a floating drawing whose wp:docPr is hidden, and the
+        // translation leaves it out with no entry: a shape that the text wraps around, a
+        // chart, an object in a text box.
+        let hidden = |anchor: &str| {
+            anchor.replace(
+                "<a:graphic>",
+                r#"<wp:docPr id="1" name="d" hidden="1"/><a:graphic>"#,
+            )
+        };
+        let chart = r#"<w:p><w:r><w:drawing><wp:anchor><wp:wrapSquare/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"/></a:graphic></wp:anchor></w:drawing></w:r></w:p>"#;
+        let wsp = r#"<w:p><w:r><w:drawing><wp:anchor><wp:wrapSquare/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp/></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>"#;
+        let tight = anchored("<wp:wrapTight/>");
+        let in_box = shape(&format!(
+            "<wps:txbx><w:txbxContent>{}</w:txbxContent></wps:txbx>",
+            hidden(&anchored("<wp:wrapSquare/>"))
+        ));
+        assert_eq!(kinds(wsp), ["shape", "text wrapping"]);
+        for body in [hidden(chart), hidden(wsp), hidden(&tight), in_box] {
+            assert!(kinds(&body).is_empty(), "{body}");
+        }
+        // What was found before it stays found, and so does what is found after it.
+        assert_eq!(
+            kinds(&format!("{chart}{}", hidden(wsp))),
+            ["chart", "text wrapping"]
+        );
+        assert_eq!(
+            kinds(&format!("{}{wsp}", hidden(chart))),
+            ["shape", "text wrapping"]
+        );
+        // hidden="true" too; hidden="0", hidden on wp:anchor itself, and a drawing in the
+        // line, which Word lays out, are found as before.
+        assert!(kinds(&hidden(wsp).replace(r#""1""#, r#""true""#)).is_empty());
+        assert_eq!(
+            kinds(&hidden(wsp).replace(r#"hidden="1""#, r#"hidden="0""#)),
+            ["shape", "text wrapping"]
+        );
+        assert_eq!(
+            kinds(&wsp.replace("<wp:anchor>", r#"<wp:anchor hidden="1">"#)),
+            ["shape", "text wrapping"]
+        );
+        // In the line, a hidden shape is not found either (case 04): the translation keeps
+        // its room, empty, as Word does; a hidden text box whose box is turned still is,
+        // since its text is drawn, and so is a shape that is not hidden.
+        let hidden_inline = |drawing: String| {
+            drawing.replace(
+                "<a:graphic>",
+                r#"<wp:docPr id="1" name="d" hidden="1"/><a:graphic>"#,
+            )
+        };
+        assert!(kinds(&hidden_inline(shape(""))).is_empty());
+        // From the review of #738: a hidden chart in the line is still found, as the
+        // translation still lists it; no reference shows what Word does with it.
+        let chart = graphic("http://schemas.openxmlformats.org/drawingml/2006/chart", "");
+        assert_eq!(kinds(&hidden_inline(chart)), ["chart"]);
+        // A hidden group in the line too (from the re-check of #738): the translation lists
+        // it, hidden or not.
+        let group = graphic(
+            "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup",
+            r#"<wpg:wgp xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"/>"#,
+        );
+        assert_eq!(kinds(&hidden_inline(group)), ["shape"]);
+        assert_eq!(
+            kinds(&hidden_inline(shape(&format!(
+                r#"<wps:spPr><a:xfrm rot="5400000"/></wps:spPr>{TEXT}"#
+            )))),
+            ["rotated text box"]
+        );
+        assert_eq!(kinds(&shape("")), ["shape"]);
+        assert_eq!(
+            kinds(&format!("{}{}", shape(""), hidden_inline(shape("")))),
+            ["shape"]
+        );
     }
 
     /// Text wrapped around a floating object is found where the layout does not lay it out:

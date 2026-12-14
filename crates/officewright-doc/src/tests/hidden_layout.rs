@@ -363,3 +363,114 @@ fn leaves_out_a_paragraph_of_hidden_text_tabs_breaks_symbols_hyphens_and_fields(
     assert_eq!(kept.len(), 2 * contents.len() + 1, "{:?}", texts(blocks));
     assert_eq!(blocks.len(), kept.len() + 1, "{:?}", texts(blocks));
 }
+
+#[test]
+fn keeps_the_entry_of_a_hidden_chart_in_the_line() {
+    // From the review of #738: Word keeps the room of a hidden shape in the line and draws
+    // nothing of it; what it does with a hidden chart is not shown, so the chart is left
+    // out and listed, as one not hidden is, and gets no room.
+    let body = r#"<w:p><w:r><w:t>Before </w:t></w:r><w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="457200"/><wp:docPr id="1" name="c" hidden="1"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"/></a:graphic></wp:inline></w:drawing></w:r></w:p>"#;
+    let translation = translate(&super::open(body));
+    let ir::Block::Paragraph(paragraph) = &translation.document().sections()[0].blocks()[0] else {
+        panic!("a paragraph");
+    };
+    assert!(
+        !paragraph
+            .inlines()
+            .iter()
+            .any(|inline| matches!(inline, ir::Inline::Object(_))),
+        "{:?}",
+        paragraph.inlines()
+    );
+    let listed: Vec<String> = translation
+        .left_out()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        listed
+            .iter()
+            .any(|entry| entry.contains("a drawing that shows no picture")),
+        "{listed:?}"
+    );
+}
+
+#[test]
+fn renders_a_hidden_shape_in_the_line_of_a_text_box() {
+    // From the re-check of #738: the room of a hidden shape in the line is an unpainted
+    // shape, which a text box may hold; an empty text box there failed the rendering. A
+    // hidden text box in it, which the model does not read, keeps its entry.
+    let wps = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
+    let drawing = |id: u32, size: &str, hidden: &str, content: &str| {
+        format!(
+            r#"<w:r><w:drawing><wp:inline><wp:extent {size}/><wp:docPr id="{id}" name="d"{hidden}/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="{wps}"><wps:wsp xmlns:wps="{wps}">{content}<wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+        )
+    };
+    let small = r#"cx="457200" cy="228600""#;
+    let hidden = r#" hidden="1""#;
+    let inner = [
+        drawing(2, small, hidden, "<wps:spPr/>"),
+        drawing(
+            3,
+            small,
+            hidden,
+            "<wps:spPr/><wps:txbx><w:txbxContent><w:p/></w:txbxContent></wps:txbx>",
+        ),
+        // A linked one too (from the re-check of #738).
+        drawing(
+            4,
+            small,
+            hidden,
+            r#"<wps:spPr/><wps:linkedTxbx id="1" seq="1"/>"#,
+        ),
+    ]
+    .concat();
+    let outer = drawing(
+        1,
+        r#"cx="1828800" cy="914400""#,
+        "",
+        &format!(
+            "<wps:spPr/><wps:txbx><w:txbxContent><w:p>{inner}</w:p></w:txbxContent></wps:txbx>"
+        ),
+    );
+    let document = super::open(&format!("<w:p>{outer}</w:p>"));
+    let (_, report) = document
+        .save_pdf_bytes(&officewright_layout::RenderOptions::new().with_system_fonts(false))
+        .unwrap();
+    let listed: Vec<String> = report.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        listed
+            .iter()
+            .filter(|entry| entry.contains("a drawing that shows no picture"))
+            .count(),
+        2,
+        "{listed:?}"
+    );
+}
+
+#[test]
+fn keeps_the_room_of_a_hidden_text_box_s_line_only_when_the_line_shows() {
+    // From the re-check of #738: a hidden text box keeps its line's room in its insets
+    // though the line is not drawn; a line that is fully transparent takes none.
+    let wps = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
+    let insets = |alpha: &str| {
+        let body = format!(
+            r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="457200"/><wp:docPr id="1" name="b" hidden="1"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="{wps}"><wps:wsp xmlns:wps="{wps}"><wps:cNvSpPr txBox="1"/><wps:spPr><a:ln w="12700"><a:solidFill><a:srgbClr val="000000">{alpha}</a:srgbClr></a:solidFill></a:ln></wps:spPr><wps:txbx><w:txbxContent><w:p/></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#
+        );
+        let translation = translate(&super::open(&body));
+        let ir::Block::Paragraph(paragraph) = &translation.document().sections()[0].blocks()[0]
+        else {
+            panic!("a paragraph");
+        };
+        let Some(ir::Inline::Object(object)) = paragraph.inlines().first() else {
+            panic!("the box: {:?}", paragraph.inlines());
+        };
+        let ir::ObjectContent::TextBox(text_box) = object.content() else {
+            panic!("a text box");
+        };
+        text_box.insets().left().0
+    };
+    // A 1 pt line: half of it inside the frame, on top of the default 7.2 pt.
+    assert!((insets("") - 7.7).abs() < 1e-9, "{}", insets(""));
+    assert!((insets(r#"<a:alpha val="0"/>"#) - 7.2).abs() < 1e-9);
+}
