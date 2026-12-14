@@ -2902,8 +2902,8 @@
     },
     "tests/corpus/word-rules/E-underline-24.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9573,
-      "ssim_min": 0.9573,
+      "ssim_mean": 0.9584,
+      "ssim_min": 0.9584,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-underline-trailspace-indent.docx": {
@@ -2926,8 +2926,8 @@
     },
     "tests/corpus/word-rules/E-underline.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9582,
-      "ssim_min": 0.9582,
+      "ssim_mean": 0.9584,
+      "ssim_min": 0.9584,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-value-hanging-negative.docx": {
