@@ -308,8 +308,8 @@ fn lists_the_table_properties_a_joined_table_loses() {
 
 #[test]
 fn places_the_rows_of_joined_tables_on_the_joined_grid() {
-    // Grids of 50 and 50 pt, and of 25, 25 and 50 pt: edges at 0, 25, 50 and 100 pt, the
-    // shared ones once.
+    // Grids of 50 and 50 pt, and of four columns of 25 pt: edges at 0, 25, 50, 75 and
+    // 100 pt, the shared ones once.
     // The first table's rows: two cells; a column before one cell; one cell and a column
     // after it.
     let first_rows = concat!(
@@ -318,24 +318,25 @@ fn places_the_rows_of_joined_tables_on_the_joined_grid() {
     );
     let first =
         table("", &[1000, 1000], 1, "a").replace("</w:tbl>", &format!("{first_rows}</w:tbl>"));
-    let second = table("", &[500, 500, 1000], 0, "b");
+    let second = table("", &[500, 500, 500, 500], 0, "b");
     let rows = concat!(
         // Columns before and after its cell.
         r#"<w:tr><w:trPr><w:gridBefore w:val="1"/><w:gridAfter w:val="1"/></w:trPr><w:tc><w:p/></w:tc></w:tr>"#,
         // A cell merged over the first two columns by w:hMerge, then one spanning three
-        // columns where the grid has one more.
+        // columns where the grid has two more.
         r#"<w:tr><w:tc><w:tcPr><w:hMerge w:val="restart"/></w:tcPr><w:p/></w:tc><w:tc><w:tcPr><w:hMerge/></w:tcPr><w:p/></w:tc><w:tc><w:tcPr><w:gridSpan w:val="3"/></w:tcPr><w:p/></w:tc></w:tr>"#,
     );
     let second = second.replace("</w:tbl>", &format!("{rows}</w:tbl>"));
     let translation = translate(&open(&format!("{first}{second}<w:p/>")));
     let table = joined(&translation);
-    assert_eq!(grid(table), [25.0, 25.0, 50.0]);
+    assert_eq!(grid(table), [25.0, 25.0, 25.0, 25.0]);
     let rows = table.rows();
     let placed = |row: &ir::Row| (row.grid_before(), spans(row), row.grid_after());
-    // A column of 50 pt of the first grid is two of the joined grid.
-    assert_eq!(placed(&rows[0]), (0, vec![2, 1], 0));
-    assert_eq!(placed(&rows[1]), (2, vec![1], 0));
-    assert_eq!(placed(&rows[2]), (0, vec![2], 1));
+    // A column of 50 pt of the first grid is two of the joined grid, before, in and after
+    // the cells.
+    assert_eq!(placed(&rows[0]), (0, vec![2, 2], 0));
+    assert_eq!(placed(&rows[1]), (2, vec![2], 0));
+    assert_eq!(placed(&rows[2]), (0, vec![2], 2));
     assert_eq!(placed(&rows[3]), (1, vec![1], 1));
     // Past the joined grid's end, as far past as past its own.
     assert_eq!(placed(&rows[4]), (0, vec![2, 3], 0));
