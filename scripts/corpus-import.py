@@ -391,7 +391,11 @@ def settings_root(parts: dict[str, bytes]) -> ElementTree.Element | None:
 
 
 def compatibility_mode(parts: dict[str, bytes]) -> int:
-    """The compatibility mode a package asks for; 12 when it names none ([MS-DOCX] 2.3.5)."""
+    """The compatibility mode a package asks for, as Word reads it; 12 when it names none
+    ([MS-DOCX] 2.3.5). Word takes a value written with white space around its digits as no
+    setting ([MS-OI29500] 2.1.1 a: Office accepts only atomic values with their white space
+    normalised; Word's reference of word-rules/E-whitespace-compat, whose " 15 " Word reports
+    as mode 12). Any other value that is not digits raises ValueError."""
     root = settings_root(parts)
     if root is not None:
         for setting in root.iter(f"{W}compatSetting"):
@@ -399,7 +403,12 @@ def compatibility_mode(parts: dict[str, bytes]) -> int:
                 setting.get(f"{W}name") == "compatibilityMode"
                 and setting.get(f"{W}uri") == WORD_URI
             ):
-                return int(setting.get(f"{W}val", "12"))
+                value = setting.get(f"{W}val", "12")
+                if re.fullmatch(r"[0-9]+", value):
+                    return int(value)
+                if re.fullmatch(r"[ \t\r\n]*[0-9]+[ \t\r\n]*", value):
+                    return 12
+                raise ValueError(f"compatibilityMode {value!r} is not a number")
     return 12
 
 

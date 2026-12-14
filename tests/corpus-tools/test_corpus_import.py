@@ -1497,6 +1497,48 @@ class Import(unittest.TestCase):
                 self.assertIn("file must be the name of a .docx file", self.refused())
 
 
+class CompatibilityMode(unittest.TestCase):
+    """compatibility_mode() reads the mode as Word does: digits as written, digits with white
+    space around them as no setting (Word's reference of E-whitespace-compat), anything else
+    refused."""
+
+    URI = "http://schemas.microsoft.com/office/word"
+
+    def parts(self, value=None):
+        setting = ("" if value is None else
+                   f'<w:compatSetting w:name="compatibilityMode" w:uri="{self.URI}" '
+                   f'w:val="{value}"/>')
+        settings = (f'<w:settings xmlns:w="{rules.W_NS}"><w:compat>{setting}</w:compat>'
+                    "</w:settings>").encode()
+        doc = next(d for d in rules.documents() if d.name == "E-whitespace-compat")
+        parts = dict(rules.parts(doc))
+        parts["word/settings.xml"] = settings
+        return parts
+
+    def test_digits_are_the_mode(self):
+        for value, mode in (("15", 15), ("14", 14), ("12", 12), ("11", 11)):
+            with self.subTest(value):
+                self.assertEqual(importer.compatibility_mode(self.parts(value)), mode)
+
+    def test_no_setting_is_mode_12(self):
+        self.assertEqual(importer.compatibility_mode(self.parts()), 12)
+
+    def test_digits_with_white_space_around_them_are_no_setting(self):
+        for value in (" 15 ", "15 ", " 14", "&#9;15&#10;", "&#13;11"):
+            with self.subTest(value):
+                self.assertEqual(importer.compatibility_mode(self.parts(value)), 12)
+
+    def test_the_rule_document_asks_for_mode_12_as_word_reads_it(self):
+        doc = next(d for d in rules.documents() if d.name == "E-whitespace-compat")
+        self.assertEqual(importer.compatibility_mode(dict(rules.parts(doc))), 12)
+
+    def test_other_values_are_refused(self):
+        for value in ("fifteen", "+15", "1 5", "15.0", "", "\u0661\u0665"):
+            with self.subTest(value):
+                with self.assertRaises(ValueError):
+                    importer.compatibility_mode(self.parts(value))
+
+
 class RenderedPageBreaks(unittest.TestCase):
     """Within a table row each page counts once among Word's page breaks (#410). The first
     tests give the marks of Word's re-saved copies of E-table-row-split,
