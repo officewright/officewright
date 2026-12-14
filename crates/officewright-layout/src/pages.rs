@@ -16,7 +16,7 @@ use crate::display::{self, DisplayItem, Float, LeaderBudget, PageBox, Painting, 
 use crate::error::{Error, Result};
 use crate::fonts::Fonts;
 use crate::ir::{
-    Block, CompatFlag, CompatMode, Document, FieldKind, HorizontalReference, Inline,
+    Block, Border, CompatFlag, CompatMode, Document, FieldKind, HorizontalReference, Inline,
     MAX_TABLE_DEPTH, PageSetup, PageVerticalAlign, Paragraph, ParagraphProps, Row, Section,
     SectionStart, Table, VerticalReference, Wrap,
 };
@@ -869,6 +869,23 @@ fn stack_space(document: &Document, above: Option<&Flowed<'_>>, below: &Flowed<'
         (Some(above), None) => paragraph::space_after(document, above.props()).0,
         (None, None) => 0.0,
     }
+}
+
+/// The borders of `part` of a stack of a header or footer, between `above` and `below` in
+/// it ([`paragraph::box_borders`]).
+fn stack_borders(
+    above: Option<&Flowed<'_>>,
+    part: &Flowed<'_>,
+    below: Option<&Flowed<'_>>,
+) -> (Option<Border>, Option<Border>, bool) {
+    let Some(paragraph) = part.paragraph() else {
+        return (None, None, false);
+    };
+    paragraph::box_borders(
+        above.and_then(Flowed::paragraph).map(Paragraph::props),
+        paragraph.props(),
+        below.and_then(Flowed::paragraph).map(Paragraph::props),
+    )
 }
 
 /// How far above its first line the top of a paragraph with `props` is, which the objects
@@ -2087,13 +2104,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         )?;
         let bottom = self.notes_top()?;
         let mut items = Vec::new();
-        if paragraph.props().borders().bar().is_some() {
-            self.fonts.report_once(
-                ReportKind::FeatureUnsupported,
-                &flowed.location,
-                "paragraph borders are not drawn yet beside the paragraph (w:bar)".to_owned(),
-            );
-        }
+        tables::report_bar(paragraph, &flowed.location, self.fonts);
         let origin = Point {
             x: left,
             y: Pt(top),
@@ -3119,13 +3130,24 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let mut parts = Vec::new();
         let mut height = 0.0;
         let mut above: Option<&Flowed<'d>> = None;
-        for (index, laid) in kept {
+        let nexts: Vec<Option<usize>> = kept
+            .iter()
+            .skip(1)
+            .map(|(index, _)| Some(*index))
+            .chain([None])
+            .collect();
+        for ((index, laid), next) in kept.into_iter().zip(nexts) {
             let Some((part, _)) = candidates.parts.get(index) else {
                 continue;
             };
+            let below = next
+                .and_then(|next| candidates.parts.get(next))
+                .map(|(below, _)| below);
+            let (top_border, bottom_border, _) = stack_borders(above, part, below);
             height += stack_space(document, above, part);
+            height += top_border.map_or(0.0, paragraph::border_room);
             let top = height;
-            height += laid.height();
+            height += laid.height() + bottom_border.map_or(0.0, paragraph::border_room);
             above = Some(part);
             parts.push((index, laid, top));
         }
@@ -3240,18 +3262,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let Some((part, _)) = frame.candidates.parts.get(*index) else {
                 continue;
             };
-            // The part above it, and where that ends, for the space laid out between them.
-            let (above, bottom) = match at_part.checked_sub(1).and_then(|at| frame.parts.get(at)) {
-                Some((above, laid, top)) => (
-                    frame
-                        .candidates
-                        .parts
-                        .get(*above)
-                        .and_then(|(above, _)| above.paragraph()),
-                    top + laid.height(),
-                ),
-                None => (None, 0.0),
-            };
+            // The paragraph above it, for the space laid out between them.
+            let above = at_part
+                .checked_sub(1)
+                .and_then(|at| frame.parts.get(at))
+                .and_then(|(above, _, _)| frame.candidates.parts.get(*above))
+                .and_then(|(above, _)| above.paragraph());
             let walked = match laid.as_ref() {
                 FramePart::Paragraph(_, walked) => *walked,
                 FramePart::Table(_) => 0,
@@ -3266,7 +3282,20 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 match (laid.as_ref(), part.paragraph()) {
                     (FramePart::Paragraph(layout, _), Some(paragraph)) => {
                         self.frames_walked = self.frames_walked.saturating_add(walked);
-                        tables::report_borders(paragraph, &part.location, self.fonts);
+                        tables::report_bar(paragraph, &part.location, self.fonts);
+                        // Its borders, as the frame keeps room for them: the bottom one only
+                        // where all its lines are drawn (#597).
+                        let part_at = |at: Option<usize>| {
+                            at.and_then(|at| frame.parts.get(at))
+                                .and_then(|(index, _, _)| frame.candidates.parts.get(*index))
+                                .map(|(part, _)| part)
+                        };
+                        let above_part = part_at(at_part.checked_sub(1));
+                        let (top_border, bottom_border, shares_above) =
+                            stack_borders(above_part, part, part_at(Some(at_part + 1)));
+                        let bottom_border = bottom_border.filter(|_| drawn_lines.is_none());
+                        let gap = stack_space(self.document, above_part, part);
+                        let joined = if shares_above { gap } else { 0.0 };
                         let mut painting = Painting {
                             document: self.document,
                             paragraph,
@@ -3284,9 +3313,21 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         };
                         let lines = 0..drawn_lines.unwrap_or(layout.lines.len());
                         let above = above.map(Paragraph::props);
+                        let border = top_border.map_or(0.0, paragraph::border_room);
                         let space =
-                            space_laid_above(self.document, above, paragraph.props(), top - bottom);
-                        painting.paint_shading(lines.clone(), at, (None, None), items);
+                            space_laid_above(self.document, above, paragraph.props(), gap) + border;
+                        painting.paint_shading(
+                            lines.clone(),
+                            at,
+                            (top_border, bottom_border),
+                            items,
+                        );
+                        painting.paint_borders(
+                            lines.clone(),
+                            at,
+                            (top_border, bottom_border, joined),
+                            items,
+                        );
                         painting.paint_with_space_before(lines, at, space, items);
                         anchored = painting.floats;
                     }
@@ -7448,6 +7489,304 @@ mod tests {
     }
 
     #[test]
+    fn a_bordered_paragraph_of_a_cut_row_has_its_top_border_on_the_first_page_and_its_bottom_on_the_last()
+     {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // #597: after five lines, a row of one cell whose paragraph of five lines has a top and
+        // a bottom border: two of its lines on page 1, below its top border, and three on
+        // page 2, above its bottom border; each page draws one of them.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let border = red_border(BorderStyle::Single);
+        let document = document(|style| {
+            let mut blocks: Vec<Block> =
+                (0..5).map(|_| lines(style, 1, spacing(0.0, 0.0))).collect();
+            let cell = Cell::default().with_blocks([lines(
+                style,
+                5,
+                spacing(0.0, 0.0).with_borders(
+                    ParagraphBorders::default()
+                        .with_top(Some(border))
+                        .with_bottom(Some(border)),
+                ),
+            )]);
+            blocks.push(table_with(vec![Row::default().with_cells([cell])], 0.0).into());
+            one_section(blocks)
+        });
+        let (laid, _) = laid(&document, 100);
+        let laid = laid.expect("pages");
+        assert_eq!(laid.pages.len(), 2);
+        let bands = |page: &Page| -> Vec<f64> {
+            rects_of(page, red)
+                .iter()
+                .filter(|r| (r.3 - 0.48).abs() < 1e-9)
+                .map(|r| r.1)
+                .collect()
+        };
+        let (first, second) = (bands(&laid.pages[0]), bands(&laid.pages[1]));
+        assert_eq!((first.len(), second.len()), (1, 1), "{first:?} {second:?}");
+        // The top border below the five lines' 100 pt, from the body's top at 20 pt; the
+        // bottom border 0.96 pt below the three lines at the top of page 2.
+        assert!((first[0] - 120.0).abs() < 1e-9, "{first:?}");
+        assert!(
+            (second[0] - (20.0 + 60.0 + 0.96)).abs() < 1e-9,
+            "{second:?}"
+        );
+    }
+
+    /// The baselines of the glyph runs of the first page of `document`, from the top,
+    /// each once, in order.
+    fn baselines_of(document: &Document) -> Vec<f64> {
+        let (laid, _) = laid(document, 10);
+        let laid = laid.expect("pages");
+        let mut ys: Vec<f64> = Vec::new();
+        for item in &laid.pages.first().expect("a page").items {
+            if let DisplayItem::Glyphs(run) = item {
+                let y = run.origin.y.0;
+                if !ys.iter().any(|seen| (seen - y).abs() < 1e-6) {
+                    ys.push(y);
+                }
+            }
+        }
+        ys.sort_by(f64::total_cmp);
+        ys
+    }
+
+    #[test]
+    fn paragraphs_of_one_box_in_a_cell_share_it() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #756: two paragraphs with the same top and bottom borders in a table
+        // cell share one box, as in the body: a top border above the first and a bottom
+        // border below the second, two bands, not four.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let border = red_border(BorderStyle::Single);
+        let borders = ParagraphBorders::default()
+            .with_top(Some(border))
+            .with_bottom(Some(border));
+        let document = document(|style| {
+            let cell = Cell::default().with_blocks([
+                lines(style, 1, spacing(0.0, 0.0).with_borders(borders)),
+                lines(style, 1, spacing(0.0, 0.0).with_borders(borders)),
+            ]);
+            one_section(vec![
+                table_with(vec![Row::default().with_cells([cell])], 0.0).into(),
+            ])
+        });
+        let (laid, _) = laid(&document, 10);
+        let laid = laid.expect("pages");
+        let bands: Vec<f64> = rects_of(laid.pages.first().expect("a page"), red)
+            .iter()
+            .filter(|r| r.2 > 1.0)
+            .map(|r| r.1)
+            .collect();
+        assert_eq!(bands.len(), 2, "{bands:?}");
+    }
+
+    #[test]
+    fn a_bottom_border_in_a_header_or_a_text_box_moves_the_next_paragraph_down() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #756: in a header and in a text box, a paragraph of one exact line of
+        // 20 pt with a bottom border of 0.5 pt 1 pt from its text keeps its room: the
+        // next paragraph's baseline is 20 + 0.48 + 0.96 pt below the first's.
+        let borders =
+            ParagraphBorders::default().with_bottom(Some(red_border(BorderStyle::Single)));
+        let two = |style| {
+            vec![
+                lines(style, 1, spacing(0.0, 0.0).with_borders(borders)),
+                lines(style, 1, spacing(0.0, 0.0)),
+            ]
+        };
+        let in_header = document(|style| {
+            vec![
+                Section::new(close_frames())
+                    .with_headers(HeaderFooterSet::default().with_primary(two(style)))
+                    .with_blocks(vec![]),
+            ]
+        });
+        let in_box = document(|style| {
+            let in_box = text_box(two(style));
+            vec![Section::new(setup()).with_blocks(vec![holding(
+                style,
+                vec![floating_box(in_box, (100.0, 100.0), (150.0, 80.0))],
+            )])]
+        });
+        for document in [in_header, in_box] {
+            let ys = baselines_of(&document);
+            assert!(ys.len() >= 2, "{ys:?}");
+            let gaps: Vec<f64> = ys.windows(2).map(|w| w[1] - w[0]).collect();
+            assert!(
+                gaps.iter().any(|gap| (gap - (20.0 + 1.44)).abs() < 1e-9),
+                "{ys:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bordered_line_of_a_cell_that_fits_only_without_its_room_goes_to_the_next_page() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Re-check of #756: after seven lines (to 160 pt of a body ending at 180), a cell of
+        // a line with a bottom border and two plain lines. The line and its border's room,
+        // 20 + 1.44 pt, do not fit in the 20 pt left, so the row goes to page 2, its border
+        // there at 20 + 20 + 0.96 pt; no border is drawn below the body's bottom.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let document = document(|style| {
+            let mut blocks: Vec<Block> =
+                (0..7).map(|_| lines(style, 1, spacing(0.0, 0.0))).collect();
+            let cell = Cell::default().with_blocks([
+                lines(
+                    style,
+                    1,
+                    spacing(0.0, 0.0).with_borders(
+                        ParagraphBorders::default()
+                            .with_bottom(Some(red_border(BorderStyle::Single))),
+                    ),
+                ),
+                lines(style, 2, spacing(0.0, 0.0)),
+            ]);
+            blocks.push(table_with(vec![Row::default().with_cells([cell])], 0.0).into());
+            one_section(blocks)
+        });
+        let (laid, _) = laid(&document, 100);
+        let laid = laid.expect("pages");
+        let rects: Vec<Vec<(f64, f64, f64, f64)>> =
+            laid.pages.iter().map(|page| rects_of(page, red)).collect();
+        assert!(
+            rects.iter().flatten().all(|r| r.1 + r.3 <= 180.0 + 1e-9),
+            "{rects:?}"
+        );
+        assert_eq!(rects.get(1).map(Vec::len), Some(1), "{rects:?}");
+        assert!((rects[1][0].1 - 40.96).abs() < 1e-9, "{rects:?}");
+    }
+
+    #[test]
+    fn a_top_border_in_a_header_or_a_text_box_moves_its_first_line_down_by_its_room() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Re-check of #756: in a header and in a text box, a top border of 0.5 pt 1 pt from
+        // the text moves the first line 0.48 + 0.96 pt down from where it is without one.
+        let first = |bordered: bool, in_box: bool| -> f64 {
+            let props = if bordered {
+                spacing(0.0, 0.0).with_borders(
+                    ParagraphBorders::default().with_top(Some(red_border(BorderStyle::Single))),
+                )
+            } else {
+                spacing(0.0, 0.0)
+            };
+            let document = document(|style| {
+                let paragraph = lines(style, 1, props.clone());
+                if in_box {
+                    let in_box = text_box(vec![paragraph]);
+                    vec![Section::new(setup()).with_blocks(vec![holding(
+                        style,
+                        vec![floating_box(in_box, (100.0, 100.0), (150.0, 40.0))],
+                    )])]
+                } else {
+                    vec![
+                        Section::new(close_frames())
+                            .with_headers(HeaderFooterSet::default().with_primary(vec![paragraph]))
+                            .with_blocks(vec![]),
+                    ]
+                }
+            });
+            baselines_of(&document).first().copied().unwrap_or(f64::NAN)
+        };
+        for in_box in [false, true] {
+            let moved = first(true, in_box) - first(false, in_box);
+            assert!(
+                (moved - 1.44).abs() < 1e-9,
+                "in a box: {in_box}, moved {moved}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_border_beside_a_paragraph_is_reported_in_cells_headers_and_text_boxes() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #756: a border beside a paragraph (`w:bar`) is not drawn yet, in a table
+        // cell, a header and a text box as in the body, and is reported there too.
+        let barred = |style| {
+            lines(
+                style,
+                1,
+                spacing(0.0, 0.0).with_borders(
+                    ParagraphBorders::default().with_bar(Some(red_border(BorderStyle::Single))),
+                ),
+            )
+        };
+        let in_cell = document(|style| {
+            let cell = Cell::default().with_blocks([barred(style)]);
+            one_section(vec![
+                table_with(vec![Row::default().with_cells([cell])], 0.0).into(),
+            ])
+        });
+        let in_header = document(|style| {
+            vec![
+                Section::new(close_frames())
+                    .with_headers(HeaderFooterSet::default().with_primary(vec![barred(style)]))
+                    .with_blocks(vec![lines(style, 1, spacing(0.0, 0.0))]),
+            ]
+        });
+        let in_box = document(|style| {
+            let in_box = text_box(vec![barred(style)]);
+            vec![Section::new(setup()).with_blocks(vec![holding(
+                style,
+                vec![floating_box(in_box, (100.0, 100.0), (150.0, 40.0))],
+            )])]
+        });
+        for document in [in_cell, in_header, in_box] {
+            let (_, report) = laid(&document, 10);
+            let messages = messages(&report);
+            assert!(
+                messages.contains(
+                    &"paragraph borders are not drawn yet beside the paragraph (w:bar)".to_owned()
+                ),
+                "{messages:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_cut_between_two_bordered_paragraphs_keeps_their_borders_on_their_pages() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #756: after five lines, a cell of a paragraph A of two lines and a
+        // paragraph B of three, cut between them, B going whole to page 2.
+        // - A with a bottom border, B with a top one: A's border below its lines on page 1,
+        //   B's at the top of page 2's body (20 pt), its room above B's first line.
+        // - A and B in one box with a left border, 10 pt apart: B's side border on page 2
+        //   starts at the body's top, not up through the space left on page 1.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let border = red_border(BorderStyle::Single);
+        let cut = |a: ParagraphBorders, b: ParagraphBorders| {
+            let document = document(|style| {
+                let mut blocks: Vec<Block> =
+                    (0..5).map(|_| lines(style, 1, spacing(0.0, 0.0))).collect();
+                let cell = Cell::default().with_blocks([
+                    lines(style, 2, spacing(0.0, 10.0).with_borders(a)),
+                    lines(style, 3, spacing(0.0, 0.0).with_borders(b)),
+                ]);
+                blocks.push(table_with(vec![Row::default().with_cells([cell])], 0.0).into());
+                one_section(blocks)
+            });
+            let (laid, _) = laid(&document, 100);
+            let laid = laid.expect("pages");
+            assert_eq!(laid.pages.len(), 2);
+            (rects_of(&laid.pages[0], red), rects_of(&laid.pages[1], red))
+        };
+        let (first, second) = cut(
+            ParagraphBorders::default().with_bottom(Some(border)),
+            ParagraphBorders::default().with_top(Some(border)),
+        );
+        assert_eq!((first.len(), second.len()), (1, 1), "{first:?} {second:?}");
+        assert!(
+            (first[0].1 - (120.0 + 40.0 + 0.96)).abs() < 1e-9,
+            "{first:?}"
+        );
+        assert!((second[0].1 - 20.0).abs() < 1e-9, "{second:?}");
+        let side = ParagraphBorders::default().with_start(Some(border));
+        let (_, second) = cut(side, side);
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert!((second[0].1 - 20.0).abs() < 1e-9, "{second:?}");
+    }
+
+    #[test]
     fn a_row_is_cut_between_the_lines_of_its_cells_where_a_page_ends() {
         // Word's render of `E-table-row-split.docx`: a row that does not fit is split
         // between lines, each cell where its own lines end; the rest goes on at the top
@@ -9595,6 +9934,47 @@ mod tests {
     }
 
     #[test]
+    fn a_header_s_paragraph_draws_its_borders_and_keeps_their_room() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // #597: a header paragraph of one line of 20 pt with a top and a bottom border of
+        // 0.5 pt, 1 pt from its text: two rectangles 0.48 pt high, the bottom one 1.44 + 20 +
+        // 0.96 pt below the top one, and nothing reported.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let border = red_border(BorderStyle::Single);
+        let document = document(|style| {
+            let bordered = lines(
+                style,
+                1,
+                spacing(0.0, 0.0).with_borders(
+                    ParagraphBorders::default()
+                        .with_top(Some(border))
+                        .with_bottom(Some(border)),
+                ),
+            );
+            vec![
+                Section::new(close_frames())
+                    .with_headers(HeaderFooterSet::default().with_primary(vec![bordered]))
+                    .with_blocks(vec![lines(style, 1, spacing(0.0, 0.0))]),
+            ]
+        });
+        let (laid, report) = laid(&document, 10);
+        let laid = laid.expect("pages");
+        let page = laid.pages.first().expect("a page");
+        let mut ys: Vec<(f64, f64)> = rects_of(page, red).iter().map(|r| (r.1, r.3)).collect();
+        ys.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(ys.len(), 2, "{ys:?}");
+        assert!(
+            (ys[1].0 - ys[0].0 - (1.44 + 20.0 + 0.96)).abs() < 1e-9,
+            "{ys:?}"
+        );
+        assert!(ys.iter().all(|(_, h)| (h - 0.48).abs() < 1e-9), "{ys:?}");
+        assert!(
+            !messages(&report).iter().any(|m| m.contains("borders")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
     fn what_frames_and_page_numbers_leave_out_is_reported() {
         use crate::ir::{Border, FieldKind, NumberFormat, PageNumbering, ParagraphBorders};
         let document = document(|style| {
@@ -9625,12 +10005,14 @@ mod tests {
         });
         let (_, report) = laid(&document, 100);
         let all = messages(&report);
-        for expected in ["borders", "table cells", "decimal", "chapter"] {
+        for expected in ["table cells", "decimal", "chapter"] {
             assert!(
                 all.iter().any(|m| m.contains(expected)),
                 "{expected}: {all:?}"
             );
         }
+        // The header's paragraph borders are drawn, and not reported (#597).
+        assert!(!all.iter().any(|m| m.contains("borders")), "{all:?}");
     }
 
     #[test]
@@ -11540,31 +11922,43 @@ mod tests {
     }
 
     #[test]
-    fn a_text_box_s_paragraph_borders_are_reported() {
-        use crate::ir::{Border, ParagraphBorders};
-        // Review of #673: the borders of a paragraph in a text box are not drawn yet, and
-        // that is reported, in the words row 12 of the gate counts.
+    fn a_text_box_s_paragraph_draws_its_borders_and_keeps_their_room() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // #597: a paragraph of one line of 20 pt in a text box, with a top and a bottom border
+        // of 0.5 pt, 1 pt from its text: two rectangles 0.48 pt high, the bottom one 1.44 + 20
+        // + 0.96 pt below the top one, and nothing reported.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let border = red_border(BorderStyle::Single);
         let document = document(|style| {
-            let bordered = text_paragraph(
+            let bordered = lines(
                 style,
-                "B",
-                spacing(0.0, 0.0)
-                    .with_borders(ParagraphBorders::default().with_top(Some(Border::default()))),
+                1,
+                spacing(0.0, 0.0).with_borders(
+                    ParagraphBorders::default()
+                        .with_top(Some(border))
+                        .with_bottom(Some(border)),
+                ),
             );
             let in_box = text_box(vec![bordered]);
             vec![Section::new(setup()).with_blocks(vec![holding(
                 style,
-                vec![floating_box(in_box, (100.0, 100.0), (150.0, 20.0))],
+                vec![floating_box(in_box, (100.0, 100.0), (150.0, 40.0))],
             )])]
         });
         let (laid, report) = laid(&document, 10);
-        assert!(laid.is_ok());
+        let laid = laid.expect("pages");
+        let page = laid.pages.first().expect("a page");
+        let mut ys: Vec<(f64, f64)> = rects_of(page, red).iter().map(|r| (r.1, r.3)).collect();
+        ys.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(ys.len(), 2, "{ys:?}");
+        assert!(
+            (ys[1].0 - ys[0].0 - (1.44 + 20.0 + 0.96)).abs() < 1e-9,
+            "{ys:?}"
+        );
+        assert!(ys.iter().all(|(_, h)| (h - 0.48).abs() < 1e-9), "{ys:?}");
         let messages = messages(&report);
         assert!(
-            messages
-                .iter()
-                .any(|m| m.starts_with("paragraph borders are not drawn yet")
-                    && m.contains("text boxes")),
+            !messages.iter().any(|m| m.contains("borders")),
             "{messages:?}"
         );
     }

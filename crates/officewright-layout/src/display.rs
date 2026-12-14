@@ -1460,6 +1460,7 @@ impl Painting<'_, '_, '_> {
                 let Some(Block::Paragraph(paragraph)) = text_box.blocks().get(*block) else {
                     continue;
                 };
+                crate::tables::report_bar(paragraph, self.location, self.fonts);
                 let mut painting = Painting {
                     document: self.document,
                     paragraph,
@@ -1482,9 +1483,27 @@ impl Painting<'_, '_, '_> {
                     y: Pt(start + offset),
                 };
                 let lines = 0..inner.lines.len();
-                painting.paint_shading(lines.clone(), origin, (None, None), out);
+                // Its borders, as the box keeps room for them (#597).
+                let above = crate::paragraph::box_neighbour(text_box, block.checked_sub(1));
+                let (top_border, bottom_border, shares_above) = crate::paragraph::box_borders(
+                    above,
+                    paragraph.props(),
+                    crate::paragraph::box_neighbour(text_box, block.checked_add(1)),
+                );
+                let joined = match above.filter(|_| shares_above) {
+                    Some(above) => {
+                        crate::paragraph::space_between(self.document, above, paragraph.props()).0
+                    }
+                    None => 0.0,
+                };
+                painting.paint_shading(lines.clone(), origin, (top_border, bottom_border), out);
+                painting.paint_borders(
+                    lines.clone(),
+                    origin,
+                    (top_border, bottom_border, joined),
+                    out,
+                );
                 painting.paint(lines, origin, out);
-                crate::tables::report_borders(paragraph, self.location, self.fonts);
             }
         }
         if let Some(outline) = text_box.outline() {
