@@ -15,6 +15,7 @@ mod notes;
 mod paragraph;
 mod render;
 mod section;
+mod shape;
 mod style;
 mod table;
 
@@ -35,7 +36,8 @@ thread_local! {
     /// styles, run styles built, places tried to cut names, comparisons of compatibility
     /// flags, table cells copied where a horizontal merge should move them, cells whose
     /// properties in effect were worked out, paragraph properties not shared, and bytes
-    /// of link addresses looked up and of link targets made.
+    /// of link addresses looked up and of link targets made, and steps taken to find the
+    /// widths of table cells.
     pub(crate) static WORK: std::cell::Cell<Work> = const { std::cell::Cell::new(Work {
         inlines: 0,
         compared: 0,
@@ -49,6 +51,7 @@ thread_local! {
         props_compared: 0,
         link_key_bytes: 0,
         link_target_bytes: 0,
+        cell_widths: 0,
     }) };
 }
 
@@ -77,6 +80,9 @@ pub(crate) struct Work {
     pub(crate) link_key_bytes: usize,
     /// Bytes of the link targets made.
     pub(crate) link_target_bytes: usize,
+    /// Steps taken to find the widths of table cells in the grid: one for each column of a
+    /// table's grid, and one for each cell.
+    pub(crate) cell_widths: usize,
 }
 
 /// Counts work for [`WORK`].
@@ -278,6 +284,17 @@ struct Translator<'a> {
     /// The bytes of the targets in [`link_targets`](Self::link_targets), at most
     /// [`MAX_LINK_BYTES`].
     link_bytes: usize,
+    /// The width of the text the blocks being translated stand in: a column of their
+    /// section's, a table cell's inside its margins, or a text box's inside its insets.
+    /// That of a cell is its columns' in the table's grid, which Word may widen or narrow
+    /// as it fits the table.
+    text_width: Pt,
+    /// The width of the text of the section being translated: [`text_width`](Self::text_width)
+    /// in its body, and that of its notes, wherever their references are.
+    section_width: Pt,
+    /// The width of the lines of the paragraph being translated: [`text_width`](Self::text_width)
+    /// less its indents at the start and the end.
+    paragraph_width: Pt,
 }
 
 /// The most bytes of distinct link targets the translation makes: one target in the
@@ -365,6 +382,13 @@ enum Once {
     WrapLeftOut = 1 << 50,
     LinkBytes = 1 << 51,
     LongLinkField = 1 << 52,
+    LineTurned = 1 << 53,
+    LineArrowheads = 1 << 54,
+    LineTransparency = 1 << 55,
+    LineColor = 1 << 56,
+    LineCompound = 1 << 57,
+    LineDash = 1 << 58,
+    RuleFill = 1 << 59,
 }
 
 impl<'a> Translator<'a> {
@@ -398,6 +422,9 @@ impl<'a> Translator<'a> {
             pending_bookmarks: Vec::new(),
             last_body: false,
             link_keys: HashMap::new(),
+            text_width: Pt(0.0),
+            section_width: Pt(0.0),
+            paragraph_width: Pt(0.0),
             link_targets: HashSet::new(),
             link_bytes: 0,
         }

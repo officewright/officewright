@@ -1973,6 +1973,23 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 let metrics = self.style_metrics(self.paragraph.mark());
                 extent.add(metrics, Pt(0.0));
             }
+        } else if object && !text && last {
+            // The last line of a paragraph of inline objects alone is as tall as the taller
+            // of them and of the mark's line: Word's reference of
+            // `word-rules/E-cut-lines-shapes.docx` lays out a line of 0 pt and a horizontal
+            // rule of 1.5 pt, each alone in a paragraph of Calibri 11 pt, in a line as tall
+            // as an empty one, the line and the rule on the mark's baseline, while taller
+            // pictures and text boxes take only their own height (above). An object taller
+            // than the mark's ascent stands on a baseline as low as its height, the descent
+            // below it shrinking to what the mark's line leaves: a hypothesis between the
+            // two, which keeps a taller object's line no lower than a shorter one's.
+            let metrics = self.style_metrics(self.paragraph.mark());
+            let line = metrics.ascent.0 + metrics.descent.0 + metrics.leading.0;
+            if extent.ascent <= metrics.ascent.0 {
+                extent.add(metrics, Pt(0.0));
+            } else if extent.ascent < line {
+                extent.descent = extent.descent.max(line - extent.ascent);
+            }
         }
         let top = if no_leading {
             extent.ascent
