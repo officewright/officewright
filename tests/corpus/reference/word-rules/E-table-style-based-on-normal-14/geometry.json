@@ -1,0 +1,510 @@
+{
+"format": 1,
+"document": "word-rules/E-table-style-based-on-normal-14.docx",
+"pdf_sha256": "745bd2054336787d107b4cc55637b148b43731f564ffc36ba1338ffb27c427bd",
+"made_with": "pdftotext 26.11.0 -bbox-layout",
+"units": "points, origin at the top left of the page, y downwards",
+"page_count": 1,
+"fonts_not_embedded": [],
+"fonts_rasterized_with": [],
+"compat_flags_dropped": [],
+"compat_flags_added": [
+"useWord2013TrackBottomHyphenation=1"
+],
+"styles_changed": [
+"- BasedOwn: rPr/sz val=24",
+"- BasedOwn: rPr/szCs val=24",
+"- Normal: pPr/jc val=left",
+"- docDefaults: pPrDefault/pPr/spacing after=0",
+"- docDefaults: pPrDefault/pPr/spacing line=240",
+"- docDefaults: pPrDefault/pPr/spacing lineRule=auto",
+"- docDefaults: pPrDefault/pPr/widowControl"
+],
+"numbering_changed": [],
+"paragraph_styles_changed": [],
+"page_breaks": [],
+"links": [],
+"destinations": [],
+"pages": [
+{
+"number": 1,
+"width": 595.32,
+"height": 841.92,
+"lines": [
+{
+"text": "Case 01: a table in the style Big (14 pt, centred); Normal 12 pt, left; BasedInherit inherits",
+"box": [
+72.024,
+74.4,
+500.988,
+86.4
+],
+"words": [
+{
+"text": "Case",
+"box": [
+72.024,
+74.4,
+94.8,
+86.4
+]
+},
+{
+"text": "01:",
+"box": [
+97.572,
+74.4,
+113.016,
+86.4
+]
+},
+{
+"text": "a",
+"box": [
+115.668,
+74.4,
+121.416,
+86.4
+]
+},
+{
+"text": "table",
+"box": [
+124.068,
+74.4,
+148.98,
+86.4
+]
+},
+{
+"text": "in",
+"box": [
+151.632,
+74.4,
+160.692,
+86.4
+]
+},
+{
+"text": "the",
+"box": [
+163.38,
+74.4,
+179.664,
+86.4
+]
+},
+{
+"text": "style",
+"box": [
+182.436,
+74.4,
+205.092,
+86.4
+]
+},
+{
+"text": "Big",
+"box": [
+207.864,
+74.4,
+222.756,
+86.4
+]
+},
+{
+"text": "(14",
+"box": [
+225.492,
+74.4,
+241.296,
+86.4
+]
+},
+{
+"text": "pt,",
+"box": [
+243.972,
+74.4,
+257.388,
+86.4
+]
+},
+{
+"text": "centred);",
+"box": [
+260.136,
+74.4,
+304.752,
+86.4
+]
+},
+{
+"text": "Normal",
+"box": [
+307.26,
+74.4,
+343.692,
+86.4
+]
+},
+{
+"text": "12",
+"box": [
+346.356,
+74.4,
+358.524,
+86.4
+]
+},
+{
+"text": "pt,",
+"box": [
+361.224,
+74.4,
+374.532,
+86.4
+]
+},
+{
+"text": "left;",
+"box": [
+377.28,
+74.4,
+396.912,
+86.4
+]
+},
+{
+"text": "BasedInherit",
+"box": [
+399.564,
+74.4,
+461.268,
+86.4
+]
+},
+{
+"text": "inherits",
+"box": [
+464.064,
+74.4,
+500.988,
+86.4
+]
+}
+]
+},
+{
+"text": "Normal's 12 pt, BasedOwn gives 12 pt of its own",
+"box": [
+72.024,
+89.06,
+307.176,
+101.06
+],
+"words": [
+{
+"text": "Normal's",
+"box": [
+72.024,
+89.06,
+115.8,
+101.06
+]
+},
+{
+"text": "12",
+"box": [
+118.44,
+89.06,
+130.608,
+101.06
+]
+},
+{
+"text": "pt,",
+"box": [
+133.308,
+89.06,
+146.724,
+101.06
+]
+},
+{
+"text": "BasedOwn",
+"box": [
+149.352,
+89.06,
+201.348,
+101.06
+]
+},
+{
+"text": "gives",
+"box": [
+204.144,
+89.06,
+228.612,
+101.06
+]
+},
+{
+"text": "12",
+"box": [
+231.252,
+89.06,
+243.42,
+101.06
+]
+},
+{
+"text": "pt",
+"box": [
+246.12,
+89.06,
+256.38,
+101.06
+]
+},
+{
+"text": "of",
+"box": [
+259.176,
+89.06,
+269.076,
+101.06
+]
+},
+{
+"text": "its",
+"box": [
+271.872,
+89.06,
+283.272,
+101.06
+]
+},
+{
+"text": "own",
+"box": [
+286.008,
+89.06,
+307.176,
+101.06
+]
+}
+]
+},
+{
+"text": "r1c1: Normal",
+"box": [
+142.22,
+104.57,
+216.576,
+118.61
+],
+"words": [
+{
+"text": "r1c1:",
+"box": [
+142.22,
+104.57,
+171.086,
+118.61
+]
+},
+{
+"text": "Normal",
+"box": [
+174.119,
+104.57,
+216.576,
+118.61
+]
+}
+]
+},
+{
+"text": "r2c1: BasedOwn",
+"box": [
+133.1,
+122.21,
+225.736,
+136.25
+],
+"words": [
+{
+"text": "r2c1:",
+"box": [
+133.1,
+122.21,
+161.966,
+136.25
+]
+},
+{
+"text": "BasedOwn",
+"box": [
+164.999,
+122.21,
+225.736,
+136.25
+]
+}
+]
+},
+{
+"text": "Case 02: a paragraph after the table, in Normal",
+"box": [
+72.024,
+154.1,
+301.094,
+166.1
+],
+"words": [
+{
+"text": "Case",
+"box": [
+72.024,
+154.1,
+94.8,
+166.1
+]
+},
+{
+"text": "02:",
+"box": [
+97.572,
+154.1,
+113.016,
+166.1
+]
+},
+{
+"text": "a",
+"box": [
+115.668,
+154.1,
+121.416,
+166.1
+]
+},
+{
+"text": "paragraph",
+"box": [
+124.176,
+154.1,
+174.264,
+166.1
+]
+},
+{
+"text": "after",
+"box": [
+177.06,
+154.1,
+200.532,
+166.1
+]
+},
+{
+"text": "the",
+"box": [
+203.304,
+154.1,
+219.588,
+166.1
+]
+},
+{
+"text": "table,",
+"box": [
+222.252,
+154.1,
+250.044,
+166.1
+]
+},
+{
+"text": "in",
+"box": [
+252.816,
+154.1,
+261.756,
+166.1
+]
+},
+{
+"text": "Normal",
+"box": [
+264.77,
+154.1,
+301.094,
+166.1
+]
+}
+]
+},
+{
+"text": "r1c2: BasedInherit",
+"box": [
+352.99,
+104.57,
+457.111,
+118.61
+],
+"words": [
+{
+"text": "r1c2:",
+"box": [
+352.99,
+104.57,
+381.856,
+118.61
+]
+},
+{
+"text": "BasedInherit",
+"box": [
+384.889,
+104.57,
+457.111,
+118.61
+]
+}
+]
+},
+{
+"text": "r2c2: Normal",
+"box": [
+367.87,
+122.21,
+442.226,
+136.25
+],
+"words": [
+{
+"text": "r2c2:",
+"box": [
+367.87,
+122.21,
+396.736,
+136.25
+]
+},
+{
+"text": "Normal",
+"box": [
+399.769,
+122.21,
+442.226,
+136.25
+]
+}
+]
+}
+]
+}
+]
+}

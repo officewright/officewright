@@ -24,7 +24,10 @@ under WSL). For every <name>.json there the script checks that
     any depth (embedded_fonts); besides, every entry, every entry of a package nested in it
     and such a package's own bytes are checked by what they hold, whatever names them, and
     what holds_font takes for a font, within the limits it names, must have the length and
-    the bytes after the first 32 of such a font (foreign_fonts);
+    the bytes after the first 32 of such a font (foreign_fonts); a copy refused only for
+    fonts Word embedded again from such fonts, renamed as Word renames them and otherwise
+    byte for byte the same (word_reembedded_fonts), still gives the reference, but is not
+    committed;
   - Word kept the compatibility mode of the input, and pdfinfo and pdftotext count the pages
     Word counted.
 
@@ -63,10 +66,11 @@ version and SHA-256, never with its path. The script cannot tell which build of 
 had (#224): if a font was replaced after Word's render, pass a folder with the file Word
 used instead.
 
-The re-saved DOCX goes to tests/corpus/resaved/<group>/<name>.docx, and the document's row to
-the "Reference renders" table of tests/corpus/SOURCES.md. Nothing is written unless every
-document passes. Needs pdfinfo, pdffonts, pdftoppm and pdftotext (poppler-utils) and qpdf 11
-or later, which reads every PDF's links and embeds the fonts a PDF does not embed.
+The re-saved DOCX goes to tests/corpus/resaved/<group>/<name>.docx (but for a copy that is not
+committed, whose SHA-256 the row gives), and the document's row to the "Reference renders"
+table of tests/corpus/SOURCES.md. Nothing is written unless every document passes. Needs
+pdfinfo, pdffonts, pdftoppm and pdftotext (poppler-utils) and qpdf 11 or later, which reads
+every PDF's links and embeds the fonts a PDF does not embed.
 """
 
 from __future__ import annotations
@@ -387,7 +391,11 @@ def settings_root(parts: dict[str, bytes]) -> ElementTree.Element | None:
 
 
 def compatibility_mode(parts: dict[str, bytes]) -> int:
-    """The compatibility mode a package asks for; 12 when it names none ([MS-DOCX] 2.3.5)."""
+    """The compatibility mode a package asks for, as Word reads it; 12 when it names none
+    ([MS-DOCX] 2.3.5). Word takes a value written with white space around its digits as no
+    setting: given word-rules/E-whitespace-compat, whose value is " 15 ", Word 16.0.17932
+    reported mode 12 and wrote w:val="12" into its re-saved copy (#243). Any other value that
+    is not digits raises ValueError."""
     root = settings_root(parts)
     if root is not None:
         for setting in root.iter(f"{W}compatSetting"):
@@ -395,7 +403,12 @@ def compatibility_mode(parts: dict[str, bytes]) -> int:
                 setting.get(f"{W}name") == "compatibilityMode"
                 and setting.get(f"{W}uri") == WORD_URI
             ):
-                return int(setting.get(f"{W}val", "12"))
+                value = setting.get(f"{W}val", "12")
+                if re.fullmatch(r"[0-9]+", value):
+                    return int(value)
+                if re.fullmatch(r"[ \t\r\n]*[0-9]+[ \t\r\n]*", value):
+                    return 12
+                raise ValueError(f"compatibilityMode {value!r} is not a number")
     return 12
 
 
@@ -871,6 +884,21 @@ class EmbeddedFont:
     sha256: str
 
 
+@dataclass(frozen=True)
+class ReembeddedFont:
+    """A font a package embeds that is one of the OFL test fonts as Word embeds it again
+    (word_reembedding): its part, the w:name of the font table entry that embeds it, the
+    w:fontKey that obfuscates it ("" for a part stored plain), the test font it was made from,
+    by path and SHA-256, and the name Word gave it."""
+
+    part: str
+    font: str
+    key: str
+    file: str
+    sha256: str
+    renamed: str
+
+
 def font_key(value: str) -> bytes | None:
     """The 16 bytes of a w:fontKey, a GUID in braces: the pairs of its hexadecimal digits
     read from the last to the first (ECMA-376 Part 1, §17.8.1); None for another value."""
@@ -1001,7 +1029,9 @@ def face_elements(root: ElementTree.Element) -> list[tuple[str, ElementTree.Elem
 
 
 def embedded_fonts(
-    parts: dict[str, bytes], allowed: dict[str, str]
+    parts: dict[str, bytes],
+    allowed: dict[str, str],
+    reembedded: list[ReembeddedFont] | None = None,
 ) -> tuple[list[str], list[EmbeddedFont]]:
     """The fonts a package embeds, checked against allowed (SHA-256 to file, as
     ofl_test_fonts() gives them): the problems, each naming its part, and the fonts that are
@@ -1014,7 +1044,9 @@ def embedded_fonts(
     word/fonts/, the target of a font relationship, of any relationship of a font table, or
     of a font content type, its name read as part_key() reads it) that no such element names
     is refused, since nothing says how to read it. So is a relationships part with a relationship
-    without an Id or with one Id given twice (relationship_id_problems())."""
+    without an Id or with one Id given twice (relationship_id_problems()). Given a list
+    reembedded, a part whose font is an allowed one as Word embeds it again (word_reembedding)
+    goes into that list instead of the problems."""
     problems: list[str] = relationship_id_problems(parts)
     fonts: list[EmbeddedFont] = []
     relationships = package_relationships(parts)
@@ -1049,7 +1081,8 @@ def embedded_fonts(
                                 "which the package does not have")
                 continue
             named.add(part)
-            candidates = [parts[part]]
+            # Each reading of the bytes with the w:fontKey it takes ("" for none).
+            candidates = [(parts[part], "")]
             if "fontKey" in attributes:
                 key = font_key(attributes["fontKey"])
                 if key is None:
@@ -1057,9 +1090,16 @@ def embedded_fonts(
                     continue
                 # A writer may store the font plain even with a key: either reading of the
                 # bytes must be an allowed font.
-                candidates.insert(0, font_program(parts[part], key))
-            digests = [hashlib.sha256(c).hexdigest() for c in candidates]
+                candidates.insert(0, (font_program(parts[part], key), attributes["fontKey"]))
+            digests = [hashlib.sha256(c).hexdigest() for c, _ in candidates]
             found = next((d for d in digests if d in allowed), None)
+            if found is None and reembedded is not None:
+                again = next((ReembeddedFont(part, family, used, *match)
+                              for font, used in candidates
+                              if (match := reembedding_of(font, allowed)) is not None), None)
+                if again is not None:
+                    reembedded.append(again)
+                    continue
             if found is None:
                 problems.append(
                     f"{part}, the {face} of {family!r}, is not one of the OFL test fonts "
@@ -1194,6 +1234,165 @@ def foreign_fonts(
         elif holds_font(data) and (len(data), sha256_after_key(data)) not in tails:
             problems.append(f"{where} {message}")
     return problems
+
+
+# How Word renames a font it embeds again in a copy it saves (word_reembedding): the records
+# of the family, unique and full names (name IDs 1, 3 and 4) become ___WRD_EMBED_SUB_<n>, the
+# unique name with ":Subset" after it, in the text of each record's platform (Unicode,
+# Macintosh Roman, whose ASCII bytes are those of this name, and Windows).
+WORD_EMBED_NAME = re.compile(r"___WRD_EMBED_SUB_[0-9]{1,10}")
+RENAMED_NAME_IDS = {1: "", 3: ":Subset", 4: ""}
+NAME_CODECS = {0: "utf-16-be", 1: "ascii", 3: "utf-16-be"}
+
+
+def sfnt_records(data: bytes) -> list[tuple[bytes, int, int, int]]:
+    """The table records of a single TrueType or OpenType font (SFNT_VERSIONS), in the order
+    of its table directory: tag, checksum, offset and length. ValueError for other data and
+    for a table past its end, struct.error for records past its end."""
+    if data[:4] not in SFNT_VERSIONS:
+        raise ValueError("not a TrueType or OpenType font")
+    (count,) = struct.unpack_from(">H", data, 4)
+    records = [struct.unpack_from(">4sIII", data, 12 + 16 * k) for k in range(count)]
+    if any(offset + length > len(data) for _, _, offset, length in records):
+        raise ValueError("a table past the end of the font")
+    return records
+
+
+def name_records(table: bytes) -> tuple[int, list[tuple[tuple[int, int, int, int], int, int]]]:
+    """A name table of format 0: the offset of its strings, and its records in their order,
+    each (platform, encoding, language, name ID) with the start and end of its string in the
+    table. ValueError for another format and for a string past its end, struct.error for
+    records past its end."""
+    version, count, storage = struct.unpack_from(">HHH", table)
+    if version != 0:
+        raise ValueError(f"name table of format {version}")
+    records = []
+    for k in range(count):
+        platform, encoding, language, name_id, length, offset = struct.unpack_from(
+            ">HHHHHH", table, 6 + 12 * k)
+        start = storage + offset
+        if start + length > len(table):
+            raise ValueError("a name past the end of the table")
+        records.append(((platform, encoding, language, name_id), start, start + length))
+    return storage, records
+
+
+def renamed_by_word(table: bytes, original: bytes) -> str | None:
+    """The name Word gives a font it embeds again, ___WRD_EMBED_SUB_<n> (WORD_EMBED_NAME), when
+    the name table is the original's as Word writes it then: both of format 0, the same
+    records in the same order, every record of the family, unique and full names (name IDs 1,
+    3 and 4) that name, the unique name with ":Subset" after it, as text of the record's
+    platform (NAME_CODECS), one <n> for all, and every other record's string the original's.
+    Its strings start right after its records, and every byte of them is part of a string
+    (Word writes a string once for records that share it or a part of it), so the table holds
+    nothing else. None otherwise, and when no record was renamed."""
+    try:
+        storage, records = name_records(table)
+        _, originals = name_records(original)
+    except (ValueError, struct.error):
+        return None
+    if storage != 6 + 12 * len(records) or len(records) != len(originals):
+        return None
+    used = bytearray(len(table) - storage)
+    names = set()
+    for (ids, start, end), (original_ids, original_start, original_end) in zip(records, originals):
+        if ids != original_ids:
+            return None
+        used[start - storage : end - storage] = bytes([1]) * (end - start)
+        text = table[start:end]
+        suffix = RENAMED_NAME_IDS.get(ids[3])
+        if suffix is None:
+            if text != original[original_start:original_end]:
+                return None
+            continue
+        codec = NAME_CODECS.get(ids[0])
+        if codec is None:
+            return None
+        try:
+            name = text.decode(codec)
+        except UnicodeDecodeError:
+            return None
+        base = name[: len(name) - len(suffix)]
+        if not (name.endswith(suffix) and WORD_EMBED_NAME.fullmatch(base)):
+            return None
+        names.add(base)
+    if 0 in used or len(names) != 1:
+        return None
+    return names.pop()
+
+
+def word_reembedding(font: bytes, original: bytes) -> str | None:
+    """The name Word gave the font (renamed_by_word) when the font is the original as Word
+    embeds a font again in a copy it saves (Word 16.0.17932 in E-embedded-font's re-saved
+    copy, which the reference's SOURCES.md row describes):
+    the original with its name table replaced by one that renamed_by_word() accepts, laid out
+    where the original's was, padded to four bytes, the record of that table given its checksum
+    and length, the tables after it moved by the change in its padded length, and head's
+    checkSumAdjustment computed again for the whole font (OpenType); every other byte the
+    original's: the offset table, the other records in their order, the other tables, and the
+    bytes between and after the tables. None for any other font, and for the original itself."""
+    try:
+        records, originals = sfnt_records(font), sfnt_records(original)
+    except (ValueError, struct.error):
+        return None
+    tags = [tag for tag, _, _, _ in originals]
+    if tags.count(b"name") != 1 or tags.count(b"head") != 1 or len(records) != len(originals):
+        return None
+    _, _, offset, length = originals[tags.index(b"name")]
+    end = offset + length + (-length % 4)
+    for tag, _, start, size in originals:
+        if tag != b"name" and start < end and start + size > offset:
+            return None  # a table that shares bytes with the name table
+    _, _, new_offset, new_length = records[tags.index(b"name")]
+    table = font[new_offset : new_offset + new_length]
+    renamed = renamed_by_word(table, original[offset : offset + length])
+    if renamed is None:
+        return None
+    padded = table + bytes(-len(table) % 4)
+    shift = len(padded) - (end - offset)
+    expected = bytearray(original[:offset] + padded + original[end:])
+    head = 0
+    for k, (tag, checksum, start, size) in enumerate(originals):
+        if tag == b"name":
+            checksum, size = checksum32(table), len(table)
+        elif start >= end:
+            start += shift
+        if tag == b"head":
+            if size < 12:
+                return None
+            head = start
+        struct.pack_into(">4sIII", expected, 12 + 16 * k, tag, checksum, start, size)
+    expected[head + 8 : head + 12] = bytes(4)
+    struct.pack_into(">I", expected, head + 8, (0xB1B0AFBA - checksum32(expected)) & 0xFFFFFFFF)
+    return renamed if expected == font else None
+
+
+def reembedding_of(
+    font: bytes, allowed: dict[str, str], root: Path = ROOT
+) -> tuple[str, str, str] | None:
+    """The allowed font (SHA-256 to file, as ofl_test_fonts() gives them) that font is as Word
+    embeds it again (word_reembedding): its file and SHA-256, and the name Word gave it. None
+    when font is none of them so."""
+    for digest, path in sorted(allowed.items(), key=lambda item: item[1]):
+        renamed = word_reembedding(font, (root / path).read_bytes())
+        if renamed is not None:
+            return path, digest, renamed
+    return None
+
+
+def word_reembedded_fonts(
+    parts: dict[str, bytes], allowed: dict[str, str], tails: set[tuple[int, str]]
+) -> list[ReembeddedFont] | None:
+    """The fonts Word embedded again from OFL test fonts (word_reembedding) in a package, when
+    they are all that fails embedded_fonts() and foreign_fonts(): with each such part taken
+    as the test font it was made from, neither finds a problem. None otherwise, and for a
+    package without such a font. Such a font is not a file of the repository, so the package
+    is not committed."""
+    reembedded: list[ReembeddedFont] = []
+    problems, _ = embedded_fonts(parts, allowed, reembedded)
+    renamed = {font.part for font in reembedded}
+    problems += foreign_fonts([(n, d) for n, d in parts.items() if n not in renamed], tails)
+    return reembedded if reembedded and not problems else None
 
 
 def png_from_pgm(data: bytes) -> bytes:
@@ -2869,6 +3068,50 @@ def embedded_note(embedded: list[EmbeddedFont]) -> str:
     )
 
 
+# The start of the SOURCES.md note of a reference whose re-saved copy is not committed.
+NOT_COMMITTED = "re-saved copy not committed"
+
+
+def font_keys(parts: dict[str, bytes]) -> set[str]:
+    """The w:fontKey of every element that embeds a font in the XML parts of a package
+    (face_elements), in upper case."""
+    keys = set()
+    for name, data in parts.items():
+        if part_key(name).endswith(".xml"):
+            for _, element in face_elements(ElementTree.fromstring(data)):
+                keys |= {v.upper() for k, v in element.attrib.items() if local_name(k) == "fontKey"}
+    return keys
+
+
+def reembedded_notes(
+    record: dict, reembedded: list[ReembeddedFont], input_keys: set[str]
+) -> list[str]:
+    """The SOURCES.md notes of a reference whose re-saved copy holds fonts Word embedded again
+    from OFL test fonts (word_reembedded_fonts): that the copy, by its SHA-256, is not
+    committed, and for each such font the test font it was made from, by the file and SHA-256
+    that ofl_test_fonts() took from THIRD-PARTY-NOTICES.md, the key that obfuscates it, a new
+    one or one of the input's (input_keys, as font_keys() gives them), and what Word changed.
+    Of what Word wrote, only the name it gave the font, in the form renamed_by_word() accepts,
+    reaches the row."""
+    notes = [
+        f"{NOT_COMMITTED} (SHA-256 {record['resaved_sha256']}), as it holds OFL test fonts that "
+        "Word embedded again under names of its own"
+    ]
+    for font in reembedded:
+        key = "with a new w:fontKey"
+        if not font.key:
+            key = "stored plain"
+        elif font.key.upper() in input_keys:
+            key = "with the input's w:fontKey"
+        notes.append(
+            f"font Word embedded again in the re-saved copy: {font.file} (SHA-256 {font.sha256}), "
+            f"{key}, its family, unique and full names (name IDs 1, 3 and 4) renamed to "
+            f"{font.renamed} (ID 3 with :Subset) and head's checkSumAdjustment recomputed, "
+            "every other table byte for byte the test font's"
+        )
+    return list(dict.fromkeys(notes))
+
+
 def reference_row(
     group: str,
     record: dict,
@@ -2879,7 +3122,12 @@ def reference_row(
     locale_accepted: list[str] | None = None,
     styles: list[str] | None = None,
     embedded: list[EmbeddedFont] | None = None,
+    reembedded: list[ReembeddedFont] | None = None,
+    input_keys: set[str] | None = None,
 ) -> str:
+    """The document's row of the SOURCES.md table of reference renders. A reference whose
+    re-saved copy holds fonts Word embedded again from test fonts (reembedded) names the copy
+    as not committed, with reembedded_notes()."""
     base = Path(record["file"]).stem
     windows = record["windows_version"]
     display = record.get("windows_display_version") or ""
@@ -2904,6 +3152,10 @@ def reference_row(
         notes.append(locale_note(locale_accepted))
     if embedded:
         notes.append(embedded_note(embedded))
+    copy = f" as resaved/{group}/{base}.docx"
+    if reembedded:
+        notes += reembedded_notes(record, reembedded, input_keys or set())
+        copy = ", copy not committed"
     if formatting_note:
         notes.append(formatting_note)
     # tests/corpus-tools reads the notes back by splitting the cell at "; ".
@@ -2912,7 +3164,7 @@ def reference_row(
             raise Refused(f"{record['file']}: the SOURCES.md note {note!r} would read as two notes")
     return (
         f"| reference/{group}/{base}/ "
-        f"| {group}/{record['file']}, re-saved by Word as resaved/{group}/{base}.docx "
+        f"| {group}/{record['file']}, re-saved by Word{copy} "
         f"| Microsoft Word {record['word_version']}, build {record['word_build']}, "
         f"Windows {windows} "
         f"| {record['rendered']} "
@@ -2951,6 +3203,9 @@ class Checked:
     formatting_note: str = ""
     # The OFL test fonts the re-saved copy embeds.
     embedded: tuple[EmbeddedFont, ...] = ()
+    # The fonts Word embedded again from OFL test fonts (word_reembedded_fonts); a copy that
+    # holds such fonts is not committed.
+    reembedded: tuple[ReembeddedFont, ...] = ()
 
 
 def check_result(
@@ -2984,11 +3239,17 @@ def check_result(
         problems = docx_privacy_problems(resaved)
         allowed = ofl_test_fonts() if test_fonts is None else test_fonts
         font_problems, embedded = embedded_fonts(resaved_parts, allowed)
-        problems += font_problems
         # Besides, by content: every entry, whatever names it, that holds_font() takes for a
         # font must be a test font, within the limits holds_font() names.
         tails = font_tails(allowed) if test_font_tails is None else test_font_tails
-        problems += foreign_fonts(list(resaved_parts.items()), tails)
+        font_problems += foreign_fonts(list(resaved_parts.items()), tails)
+        problems += font_problems
+        # Fonts that Word embedded again from test fonts, renamed, refuse the copy, but if
+        # nothing else does, the reference is imported without it (word_reembedded_fonts).
+        reembedded = None
+        if font_problems:
+            reembedded = word_reembedded_fonts(resaved_parts, allowed, tails)
+        input_keys = font_keys(original_parts) if reembedded else set()
         # Accepted only by the maintainer's --allow-locale, and then named in SOURCES.md, so
         # that tests/corpus-tools can tell an accepted trace from a later change.
         accepted = locale_problems(original_parts, resaved_parts)
@@ -3016,6 +3277,8 @@ def check_result(
     except (zipfile.BadZipFile, ElementTree.ParseError, ValueError, KeyError) as error:
         raise Refused(f"{record['file']}: cannot read a package: {error}") from error
     problems += pdf_privacy_problems(info, tools.xmp(pdf), pdf.read_bytes())
+    if reembedded is not None and len(problems) == len(font_problems):
+        problems = []
     if problems:
         raise Refused(f"{record['file']}: {'; '.join(problems)}")
     for source, value in (
@@ -3078,10 +3341,11 @@ def check_result(
         formatting, formatting_note = checked_formatting(record, results, resaved_parts, group)
     row = reference_row(
         group, record, drawn, poppler, dropped, formatting_note, accepted, style_notes(geometry),
-        embedded,
+        embedded, reembedded, input_keys,
     )
     return Checked(
-        record, pdf, resaved, row, geometry, drawn, formatting, formatting_note, tuple(embedded)
+        record, pdf, resaved, row, geometry, drawn, formatting, formatting_note, tuple(embedded),
+        tuple(reembedded or ()),
     )
 
 
@@ -3194,8 +3458,12 @@ def import_results(
         if item.formatting is not None:
             (reference / "formatting.json").write_bytes(item.formatting)
         resaved = corpus / "resaved" / group / f"{base}.docx"
-        resaved.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(item.resaved, resaved)
+        if item.reembedded:
+            # Not committed (word_reembedded_fonts), nor left from an earlier import.
+            resaved.unlink(missing_ok=True)
+        else:
+            resaved.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(item.resaved, resaved)
         sources = upsert_reference_row(sources, item.row)
     sources_path.write_text(sources, encoding="utf-8")
     return checked
@@ -3258,6 +3526,11 @@ def summary(checked: list[Checked], verb: str) -> list[str]:
                 lines.append(f"  note: {entry}")
         if item.formatting_note:
             lines.append(f"  {item.formatting_note}")
+        for font in item.reembedded:
+            lines.append(
+                f"  note: the re-saved copy is not committed: Word embedded {font.file} again "
+                f"as {font.renamed}"
+            )
         for font in item.drawn:
             substitute = ""
             if font.substitute:

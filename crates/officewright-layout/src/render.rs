@@ -282,7 +282,7 @@ fn render(
 /// page to page.
 struct PdfPages<'a> {
     document: &'a Document,
-    pdf_fonts: HashMap<FaceId, Option<pdf::Font>>,
+    pdf_fonts: HashMap<(FaceId, bool), Option<pdf::Font>>,
     images: HashMap<ImageId, Option<pdf::Image>>,
     pdf: pdf::Document,
     /// What painting reported, for the report of the layout pass whose PDF this is.
@@ -447,8 +447,10 @@ impl PageSink for PdfPages<'_> {
 struct Painter<'a, 'f, 'b> {
     document: &'a Document,
     fonts: &'f mut Fonts<'b>,
-    /// The PDF font of every face drawn so far; `None` for one that cannot be embedded.
-    pdf_fonts: HashMap<FaceId, Option<pdf::Font>>,
+    /// The PDF font of every face drawn so far, apart for a face drawn as itself and as
+    /// the substitute of a font Word writes with its typographic ascent (`true`); `None`
+    /// for one that cannot be embedded.
+    pdf_fonts: HashMap<(FaceId, bool), Option<pdf::Font>>,
     /// The PDF image of every picture drawn so far; `None` for one that cannot be drawn.
     images: HashMap<ImageId, Option<pdf::Image>>,
     pdf: pdf::Document,
@@ -711,7 +713,7 @@ impl Painter<'_, '_, '_> {
             }
             // A face that cannot be embedded at all is reported as such, once.
             if font.is_none() {
-                match self.font(run.face) {
+                match self.font(run.face, run.typographic_ascent) {
                     Some(made) => font = Some(made),
                     None => return Vec::new(),
                 }
@@ -792,15 +794,23 @@ impl Painter<'_, '_, '_> {
     }
 
     /// The PDF font of face `id`, made once, with what its license or format restricts
-    /// reported; `None`, reported once, when it cannot be embedded.
-    fn font(&mut self, id: FaceId) -> Option<pdf::Font> {
-        if let Some(font) = self.pdf_fonts.get(&id) {
+    /// reported; `None`, reported once, when it cannot be embedded. Where the face stands
+    /// in for a font whose PDF Word writes with its typographic ascent (`typographic`,
+    /// Carlito for Calibri), a PDF font of its own gives the face's typographic ascent, so
+    /// that the face's text as itself keeps the font Word writes for it.
+    fn font(&mut self, id: FaceId, typographic: bool) -> Option<pdf::Font> {
+        if let Some(font) = self.pdf_fonts.get(&(id, typographic)) {
             return font.clone();
         }
         let face = self.fonts.face(id);
         let font = face.and_then(|face| {
             let name = face.face().names().family().unwrap_or("a font").to_owned();
-            match pdf::Font::from_face(face.face().clone()) {
+            let font = if typographic {
+                pdf::Font::from_face_with_typographic_ascent(face.face().clone())
+            } else {
+                pdf::Font::from_face(face.face().clone())
+            };
+            match font {
                 Ok(font) => {
                     for note in font.embedding_notes() {
                         self.note(
@@ -828,7 +838,7 @@ impl Painter<'_, '_, '_> {
                 }
             }
         });
-        self.pdf_fonts.insert(id, font.clone());
+        self.pdf_fonts.insert((id, typographic), font.clone());
         font
     }
 
@@ -1070,6 +1080,7 @@ fn line_path(line: &LineItem, flip: impl Fn(Pt) -> Pt) -> (pdf::GraphicsPath, pd
         LineStyle::LongDashed => &[8.0, 3.0],
         LineStyle::DotDash => &[4.0, 2.0, 1.0, 2.0],
         LineStyle::DotDotDash => &[4.0, 2.0, 1.0, 2.0, 1.0, 2.0],
+        LineStyle::Shape(dash) => dash.pattern(),
         LineStyle::Solid | LineStyle::Wave => &[],
     };
     let stroke = if dashes.is_empty() || width <= 0.0 {
@@ -1114,6 +1125,7 @@ impl From<pdf::Error> for Error {
 mod tests {
     use super::*;
     use crate::display::Cluster;
+    use crate::ir::LineDash;
 
     #[test]
     fn a_layout_pass_that_numpages_makes_necessary_paints_a_pdf_of_its_own() {
@@ -1700,7 +1712,7 @@ mod tests {
         ));
         let bordered = ParagraphProps::default()
             .with_page_break_before(true)
-            .with_borders(ParagraphBorders::default().with_top(Some(Border::default())));
+            .with_borders(ParagraphBorders::default().with_bar(Some(Border::default())));
         document.add_section(
             Section::new(PageSetup::new(PageSize::A4)).with_blocks([
                 Block::from(Paragraph::new(style).with_inlines([picture])),
@@ -1797,6 +1809,7 @@ mod tests {
             h_scale: 1.0,
             synthetic_bold: false,
             synthetic_italic: false,
+            typographic_ascent: false,
             origin: Point { x: Pt(x), y: Pt(y) },
             clusters: offsets
                 .iter()
@@ -2786,6 +2799,13 @@ mod tests {
             dashes(LineStyle::DotDotDash),
             [2.0, 1.0, 0.5, 1.0, 0.5, 1.0]
         );
+        // A shape's line takes the preset's lengths in widths of the line (0.5 pt here).
+        assert_eq!(dashes(LineStyle::Shape(LineDash::Dash)), [2.0, 1.5]);
+        assert_eq!(
+            dashes(LineStyle::Shape(LineDash::SystemDashDot)),
+            [1.5, 0.5, 0.5, 0.5]
+        );
+        assert_eq!(dashes(LineStyle::Shape(LineDash::Solid)), Vec::<f64>::new());
         // A wave of 50 pt in half-waves of 1 pt: one path, no dashes.
         let (wave, stroke) = line_path(&line(LineStyle::Wave, (10.0, 20.0), (60.0, 20.0)), flip);
         assert!(stroke.dash().is_empty());

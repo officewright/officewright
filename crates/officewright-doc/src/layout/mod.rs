@@ -15,6 +15,7 @@ mod notes;
 mod paragraph;
 mod render;
 mod section;
+mod shape;
 mod style;
 mod table;
 
@@ -35,7 +36,8 @@ thread_local! {
     /// styles, run styles built, places tried to cut names, comparisons of compatibility
     /// flags, table cells copied where a horizontal merge should move them, cells whose
     /// properties in effect were worked out, paragraph properties not shared, and bytes
-    /// of link addresses looked up and of link targets made.
+    /// of link addresses looked up and of link targets made, and steps taken to find the
+    /// widths of table cells.
     pub(crate) static WORK: std::cell::Cell<Work> = const { std::cell::Cell::new(Work {
         inlines: 0,
         compared: 0,
@@ -49,6 +51,7 @@ thread_local! {
         props_compared: 0,
         link_key_bytes: 0,
         link_target_bytes: 0,
+        cell_widths: 0,
     }) };
 }
 
@@ -77,6 +80,9 @@ pub(crate) struct Work {
     pub(crate) link_key_bytes: usize,
     /// Bytes of the link targets made.
     pub(crate) link_target_bytes: usize,
+    /// Steps taken to find the widths of table cells in the grid: one for each column of a
+    /// table's grid, and one for each cell.
+    pub(crate) cell_widths: usize,
 }
 
 /// Counts work for [`WORK`].
@@ -278,6 +284,17 @@ struct Translator<'a> {
     /// The bytes of the targets in [`link_targets`](Self::link_targets), at most
     /// [`MAX_LINK_BYTES`].
     link_bytes: usize,
+    /// The width of the text the blocks being translated stand in: a column of their
+    /// section's, a table cell's inside its margins, or a text box's inside its insets.
+    /// That of a cell is its columns' in the table's grid, which Word may widen or narrow
+    /// as it fits the table.
+    text_width: Pt,
+    /// The width of the text of the section being translated: [`text_width`](Self::text_width)
+    /// in its body, and that of its notes, wherever their references are.
+    section_width: Pt,
+    /// The width of the lines of the paragraph being translated: [`text_width`](Self::text_width)
+    /// less its indents at the start and the end.
+    paragraph_width: Pt,
 }
 
 /// The most bytes of distinct link targets the translation makes: one target in the
@@ -292,6 +309,14 @@ enum PendingMark {
     At(usize),
     /// The last paragraph of a section's body, at this place, carried into the next.
     Carried(Location),
+}
+
+/// How much had been listed at a point of the translation.
+#[derive(PartialEq, Eq)]
+struct Listed {
+    entries: usize,
+    omitted: usize,
+    reported: u64,
 }
 
 /// The entry of a paragraph mark deleted as a tracked change.
@@ -357,6 +382,13 @@ enum Once {
     WrapLeftOut = 1 << 50,
     LinkBytes = 1 << 51,
     LongLinkField = 1 << 52,
+    LineTurned = 1 << 53,
+    LineArrowheads = 1 << 54,
+    LineTransparency = 1 << 55,
+    LineColor = 1 << 56,
+    LineCompound = 1 << 57,
+    LineDash = 1 << 58,
+    RuleFill = 1 << 59,
 }
 
 impl<'a> Translator<'a> {
@@ -390,6 +422,9 @@ impl<'a> Translator<'a> {
             pending_bookmarks: Vec::new(),
             last_body: false,
             link_keys: HashMap::new(),
+            text_width: Pt(0.0),
+            section_width: Pt(0.0),
+            paragraph_width: Pt(0.0),
             link_targets: HashSet::new(),
             link_bytes: 0,
         }
@@ -474,6 +509,9 @@ impl<'a> Translator<'a> {
         };
         let mut out = Vec::new();
         let mut ends_deleted = false;
+        // A paragraph hidden whole, held out of `out` until a block follows it, and whether
+        // its mark is deleted.
+        let mut held: Option<(ir::Block, bool)> = None;
         let steps = if field.is_some() { 2 } else { 1 };
         // Content controls nest: walked with a stack of their blocks, never recursively.
         let mut pending: Vec<Box<dyn Iterator<Item = Block<'a>> + 'a>> = vec![Box::new(blocks)];
@@ -488,16 +526,26 @@ impl<'a> Translator<'a> {
             self.path.push(Step::Index(out.len()));
             match block {
                 Block::Paragraph(paragraph) => {
+                    held = None;
                     self.joined();
+                    let listed = self.listed();
                     let (block, deleted) = self.paragraph_block(paragraph);
-                    if deleted && !self.reported(Once::DeletedMark) {
-                        self.deleted_mark = Some(PendingMark::At(out.len()));
-                    }
                     ends_deleted = deleted;
-                    out.push(block);
+                    // Left out, it is joined to nothing, whatever its mark. One that
+                    // listed what it leaves out is kept with its entries: what it holds
+                    // has no inline that shows whether Word hides it.
+                    if self.listed() == listed && self.hidden_whole(&block) {
+                        held = Some((block, deleted));
+                    } else {
+                        if deleted && !self.reported(Once::DeletedMark) {
+                            self.deleted_mark = Some(PendingMark::At(out.len()));
+                        }
+                        out.push(block);
+                    }
                 }
                 Block::ContentControl(control) => pending.push(Box::new(control.blocks())),
                 Block::Table(table) => {
+                    held = None;
                     self.joined();
                     ends_deleted = false;
                     if let Some(table) = self.table(table) {
@@ -517,6 +565,14 @@ impl<'a> Translator<'a> {
                 }
             }
             self.path.truncate(self.path.len().saturating_sub(steps));
+        }
+        // The last block of these blocks is kept, hidden or not: a cell, a note or a story
+        // ends with a paragraph.
+        if let Some((block, deleted)) = held {
+            if deleted && !self.reported(Once::DeletedMark) {
+                self.deleted_mark = Some(PendingMark::At(out.len()));
+            }
+            out.push(block);
         }
         if continues {
             if let Some(PendingMark::At(index)) = self.deleted_mark {
@@ -558,6 +614,48 @@ impl<'a> Translator<'a> {
             let mut inlines = paragraph.inlines().to_vec();
             inlines.extend(self.pending_bookmarks.drain(..).map(ir::Inline::bookmark));
             blocks.insert(at, paragraph.with_inlines(inlines).into());
+        }
+    }
+
+    /// Whether `block` is a paragraph hidden whole: its mark hidden (`w:vanish`), and all it
+    /// holds hidden too, which Word lays out with no room at all. Word's reference of
+    /// `word-rules/E-hidden-pictures.docx`, case 06, puts the line after such a paragraph
+    /// right below the line before it (#666). A list item is kept: whether Word counts it
+    /// in its list is not known. So is a paragraph that holds what has no run style, a
+    /// bookmark, a link or an object, which may show or be linked to.
+    fn hidden_whole(&self, block: &ir::Block) -> bool {
+        let ir::Block::Paragraph(paragraph) = block else {
+            return false;
+        };
+        let hidden =
+            |style: ir::RunStyleId| self.ir.run_style(style).is_some_and(ir::RunStyle::hidden);
+        // Text and what stands in a line of text, hidden: a field's result holds these too,
+        // and fields nested in it keep the paragraph.
+        let text = |inline: &ir::Inline| match inline {
+            ir::Inline::Text { style, .. }
+            | ir::Inline::Tab { style, .. }
+            | ir::Inline::Break { style, .. }
+            | ir::Inline::Symbol { style, .. }
+            | ir::Inline::SoftHyphen { style, .. }
+            | ir::Inline::NoBreakHyphen { style, .. } => hidden(*style),
+            _ => false,
+        };
+        hidden(paragraph.mark())
+            && paragraph.list().is_none()
+            && paragraph.inlines().iter().all(|inline| match inline {
+                ir::Inline::Field(field) => {
+                    hidden(field.style()) && field.result().iter().all(text)
+                }
+                inline => text(inline),
+            })
+    }
+
+    /// What has been listed so far.
+    fn listed(&self) -> Listed {
+        Listed {
+            entries: self.left_out.len(),
+            omitted: self.omitted,
+            reported: self.reported,
         }
     }
 

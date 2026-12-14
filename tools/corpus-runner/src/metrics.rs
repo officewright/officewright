@@ -36,7 +36,9 @@ pub struct Scores {
     /// Reference words, and those matched to ours in order by their text.
     pub words: usize,
     pub words_matched: usize,
-    /// Differences of the matched words' left and top edges, in points.
+    /// Differences of the matched words' left edges (dx) and bottoms (dy), in points. The
+    /// bottom is the descent's side for text set upright only; turned text, which the layout
+    /// reports as unsupported, has its bottom on another side.
     pub dx_median: Option<f64>,
     pub dx_p95: Option<f64>,
     pub dy_median: Option<f64>,
@@ -237,7 +239,8 @@ fn placed(pages: &[Page]) -> Vec<Placed> {
                     first: index == 0,
                     last: index + 1 == count,
                     x: word.x_min,
-                    y: word.y_min,
+                    // The bottom: the top moves with the ascent the PDF gives the font (#491).
+                    y: word.y_max,
                     text: text::normalise(&word.text),
                 });
                 first_on_page = false;
@@ -602,7 +605,7 @@ mod tests {
                                 .map(|&(text, x, y)| Word {
                                     text: text.to_owned(),
                                     x_min: x,
-                                    y_min: y,
+                                    y_max: y,
                                 })
                                 .collect(),
                         })
@@ -649,6 +652,57 @@ mod tests {
             (scores.ssim.clone(), scores.ssim_mean, scores.ssim_min),
             (vec![1.0, 1.0], 1.0, 1.0)
         );
+    }
+
+    /// Word's reference draws a font it did not embed, which pdftotext gives a standard
+    /// font's ascent; our PDF draws the same text 1 pt lower in an embedded font whose
+    /// ascent is 2.3 pt taller at its size (#491). The tops of the words differ by 1.3 pt,
+    /// the bottoms by the shift.
+    #[test]
+    fn a_shift_of_1_pt_measures_1_pt_whatever_ascent_the_pdfs_give_the_font() {
+        let word = Geometry::from_reference(
+            r#"{"format": 1, "pages": [{"number": 1, "lines": [
+                {"text": "Lorem ipsum", "box": [72.0, 92.5, 130.0, 103.0], "words": [
+                    {"text": "Lorem", "box": [72.0, 92.5, 100.0, 103.0]},
+                    {"text": "ipsum", "box": [104.0, 92.5, 130.0, 103.0]}]}]}]}"#,
+        )
+        .unwrap();
+        let ours = Geometry::from_bbox(
+            r#"<page><line>
+                <word xMin="72" yMin="91.2" xMax="100" yMax="104">Lorem</word>
+                <word xMin="104" yMin="91.2" xMax="130" yMax="104">ipsum</word>
+            </line></page>"#,
+        )
+        .unwrap();
+        let page = |geometry| Rendering {
+            rasters: vec![Grey {
+                width: 20,
+                height: 20,
+                pixels: vec![255; 400],
+            }],
+            geometry,
+        };
+        let scores = score(&page(ours), &page(word));
+        assert_eq!(scores.words_matched, 2);
+        assert_eq!((scores.dy_median, scores.dy_p95), (Some(1.0), Some(1.0)));
+        assert_eq!(scores.dx_median, Some(0.0));
+        // Our text 1 pt higher measures 1 pt too.
+        let higher = Geometry::from_bbox(
+            r#"<page><line>
+                <word xMin="72" yMin="89.2" xMax="100" yMax="102">Lorem</word>
+                <word xMin="104" yMin="89.2" xMax="130" yMax="102">ipsum</word>
+            </line></page>"#,
+        )
+        .unwrap();
+        let word = Geometry::from_reference(
+            r#"{"format": 1, "pages": [{"number": 1, "lines": [
+                {"text": "Lorem ipsum", "box": [72.0, 92.5, 130.0, 103.0], "words": [
+                    {"text": "Lorem", "box": [72.0, 92.5, 100.0, 103.0]},
+                    {"text": "ipsum", "box": [104.0, 92.5, 130.0, 103.0]}]}]}]}"#,
+        )
+        .unwrap();
+        let scores = score(&page(higher), &page(word));
+        assert_eq!((scores.dy_median, scores.dy_p95), (Some(1.0), Some(1.0)));
     }
 
     #[test]
@@ -783,7 +837,7 @@ mod tests {
                         let words: Vec<serde_json::Value> = line
                             .words
                             .iter()
-                            .map(|w| serde_json::json!({"text": w.text, "box": [w.x_min, w.y_min, w.x_min + 1.0, w.y_min + 1.0]}))
+                            .map(|w| serde_json::json!({"text": w.text, "box": [w.x_min, w.y_max - 1.0, w.x_min + 1.0, w.y_max]}))
                             .collect();
                         serde_json::json!({"text": "", "box": [0, 0, 0, 0], "words": words})
                     })
@@ -862,6 +916,11 @@ mod tests {
         let shifted = score(&Rendering::pdf(&ours_pdf).unwrap(), &reference);
         assert_eq!((shifted.text_score, shifted.line_agreement), (1.0, 1.0));
         assert_eq!((shifted.dy_median, shifted.dx_p95), (Some(3.0), Some(0.0)));
+        // A shift of 1 pt measures 1 pt.
+        let one_pdf = scratch.path.join("one.pdf");
+        pdf(&one_pdf, 1.0);
+        let one = score(&Rendering::pdf(&one_pdf).unwrap(), &reference);
+        assert_eq!((one.dy_median, one.dy_p95), (Some(1.0), Some(1.0)));
         // Two lines on a white page: a shift of 3 pt costs SSIM little; positions show it.
         assert!(shifted.ssim_min < 0.999, "{:?}", shifted.ssim);
 

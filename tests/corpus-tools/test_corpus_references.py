@@ -2,7 +2,12 @@
 
 For every folder tests/corpus/reference/<group>/<name>/: geometry.json describes the
 committed document, there is one valid grey PNG per page at 110 dpi, the re-saved copy
-exists, and the SOURCES.md row names the folder, the page count and the PDF's SHA-256.
+exists, and the SOURCES.md row names the folder, the page count and the PDF's SHA-256. A row
+may say instead that the copy is not committed, as corpus-import.py writes it when the copy
+holds fonts Word embedded again from OFL test fonts (word_reembedded_fonts): then no copy
+exists, and the row names the copy's SHA-256 and each such font's test font, which must be one
+of the OFL test fonts; the checks that need the copy are made against what the row and
+geometry.json say.
 
 The checks scripts/corpus-import.py makes at import time are made again over what is
 committed, so a later change cannot slip past them: no person's name or profile path in a
@@ -53,6 +58,17 @@ def load_importer():
 importer = load_importer()
 
 
+# The note of a font Word embedded again in a re-saved copy that is not committed
+# (corpus-import.py's reembedded_notes): the test font's file and SHA-256, the key, and the
+# name Word gave the font.
+REEMBEDDED = re.compile(
+    r"font Word embedded again in the re-saved copy: (\S+) \(SHA-256 ([0-9a-f]{64})\), "
+    r"(with a new w:fontKey|with the input's w:fontKey|stored plain), its family, unique and "
+    r"full names \(name IDs 1, 3 and 4\) renamed to ___WRD_EMBED_SUB_[0-9]{1,10} \(ID 3 with "
+    r":Subset\) and head's checkSumAdjustment recomputed, every other table byte for byte the "
+    r"test font's")
+
+
 def folders():
     return sorted(path for path in REFERENCE.glob("*/*") if path.is_dir())
 
@@ -76,7 +92,6 @@ class References(unittest.TestCase):
                 self.assertEqual(geometry["format"], 1)
                 self.assertEqual(geometry["document"], f"{group}/{name}.docx")
                 self.assertTrue((CORPUS / group / f"{name}.docx").is_file())
-                self.assertTrue((CORPUS / "resaved" / group / f"{name}.docx").is_file())
                 count = geometry["page_count"]
                 self.assertEqual(len(geometry["pages"]), count)
                 pngs = sorted(p.name for p in folder.glob("*.png"))
@@ -110,6 +125,13 @@ class References(unittest.TestCase):
                     self.assertEqual(height, math.ceil(page["height"] * DPI / 72))
                     self.assertEqual(per_metre, (PER_METRE, PER_METRE, 1))
 
+    def test_each_re_saved_copy_is_there_unless_the_row_says_it_is_not_committed(self):
+        for folder in folders():
+            group, name = folder.parent.name, folder.name
+            with self.subTest(document=f"{group}/{name}"):
+                self.assertEqual((CORPUS / "resaved" / group / f"{name}.docx").is_file(),
+                                 not self.uncommitted(folder))
+
     def test_every_font_word_did_not_embed_is_drawn_with_a_named_file(self):
         for folder in folders():
             with self.subTest(document=f"{folder.parent.name}/{folder.name}"):
@@ -128,6 +150,10 @@ class References(unittest.TestCase):
                 key = f"| reference/{group}/{name}/ |"
                 rows = [r for r in self.sources.splitlines() if r.startswith(key)]
                 self.assertEqual(len(rows), 1)
+                copy = (", copy not committed" if self.uncommitted(folder)
+                        else f" as resaved/{group}/{name}.docx")
+                self.assertTrue(rows[0].startswith(
+                    f"{key} {group}/{name}.docx, re-saved by Word{copy} | "), rows[0])
                 for font in geometry["fonts_rasterized_with"]:
                     substitute = ""
                     if "windows_substitute" in font:
@@ -142,15 +168,54 @@ class References(unittest.TestCase):
                 self.assertRegex(geometry["pdf_sha256"], r"^[0-9a-f]{64}$")
 
     def resaved(self, folder):
+        """The re-saved copy and the input of the folder's document; the copy is None when
+        the row says that it is not committed (and then there is no such file, as
+        test_each_re_saved_copy_is_there_unless_the_row_says_it_is_not_committed checks)."""
         group, name = folder.parent.name, folder.name
-        return CORPUS / "resaved" / group / f"{name}.docx", CORPUS / group / f"{name}.docx"
+        original = CORPUS / group / f"{name}.docx"
+        if self.uncommitted(folder):
+            return None, original
+        return CORPUS / "resaved" / group / f"{name}.docx", original
+
+    def uncommitted(self, folder):
+        """Whether the row says that the re-saved copy is not committed."""
+        return any(note.startswith(importer.NOT_COMMITTED) for note in self.notes(folder))
+
+    def check_uncommitted_notes(self, folder, allowed, original):
+        """The notes of a row whose re-saved copy is not committed: the copy's SHA-256, once,
+        and for each font Word embedded again the test font it was made from, which must be
+        one of the OFL test fonts, and the name Word gave it. Every test font a note names as
+        embedded is one too."""
+        notes = self.notes(folder)
+        said = [note for note in notes if note.startswith(importer.NOT_COMMITTED)]
+        self.assertEqual(len(said), 1, said)
+        self.assertRegex(said[0], rf"^{importer.NOT_COMMITTED} \(SHA-256 [0-9a-f]{{64}}\), as it "
+                                  "holds OFL test fonts that Word embedded again under names of "
+                                  "its own$")
+        fonts = [note for note in notes if note.startswith("font Word embedded again ")]
+        self.assertTrue(fonts)
+        keys = importer.font_keys(importer.read_parts(original))
+        for note in fonts:
+            match = REEMBEDDED.fullmatch(note)
+            self.assertIsNotNone(match, note)
+            file, digest, key = match.group(1, 2, 3)
+            self.assertEqual(allowed.get(digest), file, note)
+            if key == "with the input's w:fontKey":
+                self.assertTrue(keys, "the input embeds no font with a key")
+        for note in notes:
+            if note.startswith("fonts the re-saved copy embeds"):
+                for file, digest in re.findall(r"(\S+) \(SHA-256 ([0-9a-f]{64})\)", note):
+                    self.assertEqual(allowed.get(digest), file, note)
 
     def test_re_saved_copies_carry_no_personal_data_and_embed_only_test_fonts(self):
         allowed = importer.ofl_test_fonts()
         tails = importer.font_tails(allowed)
         for folder in folders():
-            resaved, _ = self.resaved(folder)
+            resaved, original = self.resaved(folder)
             with self.subTest(document=f"{folder.parent.name}/{folder.name}"):
+                if resaved is None:
+                    self.check_uncommitted_notes(folder, allowed, original)
+                    continue
                 problems = importer.docx_privacy_problems(resaved)
                 parts = importer.read_parts(resaved)
                 font_problems, embedded = importer.embedded_fonts(parts, allowed)
@@ -196,6 +261,8 @@ class References(unittest.TestCase):
     def test_locale_traces_are_only_those_sources_md_names_as_accepted(self):
         for folder in folders():
             resaved, original = self.resaved(folder)
+            if resaved is None:
+                continue  # without the copy, there is nothing to compare a locale note with
             with self.subTest(document=f"{folder.parent.name}/{folder.name}"):
                 added = importer.locale_problems(
                     importer.read_parts(original), importer.read_parts(resaved)
@@ -224,17 +291,22 @@ class References(unittest.TestCase):
         for folder in folders():
             resaved, original = self.resaved(folder)
             with self.subTest(document=f"{folder.parent.name}/{folder.name}"):
-                resaved_parts = importer.read_parts(resaved)
                 original_parts = importer.read_parts(original)
                 notes = self.notes(folder)
-                mode = importer.compatibility_mode(resaved_parts)
+                # The importer refuses a copy saved in another mode than the input's.
+                mode = importer.compatibility_mode(original_parts)
+                if resaved is None:
+                    # What geometry.json says the copy dropped, as the import read it.
+                    geometry = json.loads((folder / "geometry.json").read_text(encoding="utf-8"))
+                    dropped = geometry["compat_flags_dropped"]
+                else:
+                    resaved_parts = importer.read_parts(resaved)
+                    self.assertEqual(importer.compatibility_mode(resaved_parts), mode)
+                    dropped = sorted(
+                        importer.compat_flags(original_parts) - importer.compat_flags(resaved_parts)
+                    )
                 said = [note for note in notes if note.startswith("compatibility mode ")]
                 self.assertEqual(said, [f"compatibility mode {mode}"])
-                # The importer refuses a copy saved in another mode than the input's.
-                self.assertEqual(mode, importer.compatibility_mode(original_parts))
-                dropped = sorted(
-                    importer.compat_flags(original_parts) - importer.compat_flags(resaved_parts)
-                )
                 said = [note for note in notes if note.startswith("w:compat settings ")]
                 self.assertEqual(
                     said,
@@ -250,7 +322,13 @@ class References(unittest.TestCase):
             with self.subTest(document=f"{folder.parent.name}/{folder.name}"):
                 geometry = json.loads((folder / "geometry.json").read_text(encoding="utf-8"))
                 before = importer.compat_flags(importer.read_parts(original))
-                after = importer.compat_flags(importer.read_parts(resaved))
+                if resaved is None:
+                    # Only what the input's settings allow: the copy dropped settings the input
+                    # has, and added others.
+                    after = (before - set(geometry["compat_flags_dropped"])
+                             | set(geometry["compat_flags_added"]))
+                else:
+                    after = importer.compat_flags(importer.read_parts(resaved))
                 self.assertEqual(geometry["compat_flags_dropped"], sorted(before - after))
                 self.assertEqual(geometry["compat_flags_added"], sorted(after - before))
 
@@ -269,6 +347,9 @@ class References(unittest.TestCase):
                     self.assertEqual(said, [])
                     continue
                 self.assertTrue(all(present))
+                self.assertEqual(said, importer.style_notes(geometry))
+                if resaved is None:
+                    continue  # the lists cannot be made again without the copy
                 before = importer.read_parts(original)
                 after = importer.read_parts(resaved)
                 self.assertEqual(geometry["styles_changed"], importer.style_changes(before, after))
@@ -276,7 +357,6 @@ class References(unittest.TestCase):
                                  importer.numbering_changes(before, after))
                 self.assertEqual(geometry["paragraph_styles_changed"],
                                  importer.paragraph_style_changes(before, after))
-                self.assertEqual(said, importer.style_notes(geometry))
 
     def test_the_notes_name_exactly_the_fonts_the_rasters_draw_with(self):
         for folder in folders():
@@ -309,6 +389,8 @@ class References(unittest.TestCase):
                 if not formatting["styles_from_resaved_copy"]:
                     continue
                 self.assertEqual(len(main), 1)
+                if resaved is None:
+                    continue  # the style ids cannot be read again without the copy
                 expected = importer.body_paragraph_styles(importer.read_parts(resaved))
                 paragraphs = main[0]["paragraphs"]
                 self.assertEqual(len(paragraphs), len(expected))
@@ -329,6 +411,8 @@ class References(unittest.TestCase):
     def test_word_s_page_breaks_are_those_of_the_re_saved_copy(self):
         for folder in folders():
             resaved, _ = self.resaved(folder)
+            if resaved is None:
+                continue  # the page breaks cannot be read again without the copy
             with self.subTest(document=f"{folder.parent.name}/{folder.name}"):
                 geometry = json.loads((folder / "geometry.json").read_text(encoding="utf-8"))
                 parts = importer.read_parts(resaved)

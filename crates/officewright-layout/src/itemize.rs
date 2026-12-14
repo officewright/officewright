@@ -23,7 +23,8 @@ use crate::notes::NoteNumbers;
 use crate::numbers::{UNREPRESENTABLE, Words, Written, in_language, written};
 use crate::report::{Location, ReportKind};
 use crate::shape::{
-    Features, Nominal, ShapeRequest, ShapedRun, Shaper, ShapingFace, combining_class,
+    Features, NON_BREAKING_HYPHEN, Nominal, ShapeRequest, ShapedRun, Shaper, ShapingFace,
+    combining_class,
 };
 use crate::slot::{Slot, slot};
 use crate::symbol::SymbolFont;
@@ -32,8 +33,8 @@ use crate::symbol::SymbolFont;
 /// reference shows it (`E-smallcaps.docx`).
 pub(crate) const SMALL_CAPS_SCALE: f64 = 0.8;
 
-/// The size of superscripts and subscripts, as a fraction of the run's size. Hypothesis
-/// until a Word reference shows it (`E-superscript.docx`).
+/// The size of superscripts and subscripts, as a fraction of the run's size, before it is
+/// rounded to a half point ([`drawn_size`]).
 pub(crate) const SUPERSCRIPT_SCALE: f64 = 0.65;
 
 /// The most bytes of text a run has: a longer one is cut where a cluster starts, after a
@@ -133,6 +134,9 @@ pub(crate) struct TextRun {
     pub(crate) formatted_size: Pt,
     pub(crate) synthetic_bold: bool,
     pub(crate) synthetic_italic: bool,
+    /// The face stands in for a font whose PDF Word writes with its typographic ascent
+    /// (`Choice::typographic_ascent`).
+    pub(crate) typographic_ascent: bool,
     /// The script, as an ISO 15924 code such as `Latn`; `Zyyy` for text that only has
     /// characters common to scripts.
     pub(crate) script: [u8; 4],
@@ -150,6 +154,7 @@ struct Look {
     formatted_size: Pt,
     synthetic_bold: bool,
     synthetic_italic: bool,
+    typographic_ascent: bool,
     /// Shared between the characters of a language, as each character has a look.
     language: Option<Arc<str>>,
 }
@@ -733,6 +738,7 @@ impl Builder<'_, '_, '_> {
             formatted_size,
             synthetic_bold: choice.synthetic_bold,
             synthetic_italic: choice.synthetic_italic,
+            typographic_ascent: choice.typographic_ascent,
             language,
         }
     }
@@ -842,6 +848,20 @@ impl Builder<'_, '_, '_> {
             return other;
         }
         if self.fonts.has_glyph(face, ch) {
+            return choice;
+        }
+        // Word draws a non-breaking hyphen of a font that has none with the font's
+        // hyphen-minus, in the run's font (E-justify-nbsp-14 and -15, cases 02, 05 and 08;
+        // #719); the shaper draws that glyph for it. A font that maps U+2011 to a glyph it
+        // cannot embed falls back as for any other character (#217), and so does a symbol
+        // font, whose code 2D need not be a hyphen.
+        let lacks = |loaded: &ShapingFace| {
+            loaded.face().glyph_id(NON_BREAKING_HYPHEN).is_none() && !loaded.face().is_symbol()
+        };
+        if ch == NON_BREAKING_HYPHEN
+            && self.fonts.face(face).is_some_and(|loaded| lacks(&loaded))
+            && self.fonts.has_glyph(face, '-')
+        {
             return choice;
         }
         if let Some(other) = self.fallback(ch, style, bold, italic, family) {
@@ -1045,6 +1065,7 @@ impl Builder<'_, '_, '_> {
                 size: first.look.size,
                 synthetic_bold: first.look.synthetic_bold,
                 synthetic_italic: first.look.synthetic_italic,
+                typographic_ascent: first.look.typographic_ascent,
                 script: iso15924(script),
                 formatted_size: first.look.formatted_size,
                 language: first.look.language.as_deref().map(str::to_owned),
@@ -1081,14 +1102,25 @@ impl Builder<'_, '_, '_> {
 
 /// The size text of `style` is drawn at, from the size its formatting gives: smaller
 /// for the lowercase letters of small capitals (`small`), and for superscripts and
-/// subscripts.
+/// subscripts. Word draws superscripts and subscripts at [`SUPERSCRIPT_SCALE`] of the size
+/// rounded to the nearest half point: 5 pt at 8, 6 at 9, 6.5 at 10, 7 at 11, 8 at 12, 10.5
+/// at 16, 13 at 20, 15.5 at 24, 23.5 at 36 and 31 at 48 (`E-superscript.docx` and
+/// `E-superscript-sizes.docx`; #309). A size that rounds to nothing keeps its fraction.
+/// That small capitals in a superscript are rounded the same way, after both scales, is a
+/// hypothesis until a Word render. Known misses: at the ties 25 and 35 pt (16.25 and 22.75)
+/// Word draws 16 and 22.5 pt where this gives 16.5 and 23, though at 45 pt (29.25) it
+/// draws 29.5 (`E-subscript-drop.docx`, cases 07, 17, 27, 38, 48 and 58); and fonts whose
+/// OS/2 script size is not 0.65, such as Noto Sans at 0.60, Word draws at their own size
+/// (#715, which waits for #722).
 pub(crate) fn drawn_size(style: &RunStyle, formatted: Pt, small: bool) -> Pt {
     let mut size = formatted.0;
     if small {
         size *= SMALL_CAPS_SCALE;
     }
     if style.vertical() != VerticalPosition::Baseline {
-        size *= SUPERSCRIPT_SCALE;
+        let scaled = size * SUPERSCRIPT_SCALE;
+        let rounded = (scaled * 2.0).round() / 2.0;
+        size = if rounded > 0.0 { rounded } else { scaled };
     }
     Pt(size)
 }
@@ -1597,6 +1629,60 @@ mod tests {
     }
 
     #[test]
+    fn a_non_breaking_hyphen_stays_in_a_font_that_has_a_hyphen_minus() {
+        // Issue #719: Word draws U+2011 of a font without it with the font's hyphen-minus,
+        // in the run's font. Zzzz has U+2011 and comes first in the book; Dash has U+002D
+        // only; Test has neither, so its U+2011 falls back to Zzzz.
+        let mut setup = Setup::new(vec![
+            renamed(
+                crate::testing::with_non_breaking_hyphen(minimal()),
+                "Officewright Zzzz",
+            ),
+            renamed(crate::testing::with_hyphen(minimal()), "Officewright Dash"),
+            minimal(),
+        ]);
+        let dash = setup.style(plain("Officewright Dash"));
+        let (itemized, report, families) = setup.run(&[Inline::text("\u{2011}", dash)]);
+        assert_eq!(runs(&itemized), [("\u{2011}", "\u{2011}", 10.0)]);
+        assert_eq!(families, ["Officewright Dash"]);
+        assert!(report.is_empty(), "{report:?}");
+        let test = setup.style(plain(TEST));
+        let (_, report, families) = setup.run(&[Inline::text("\u{2011}", test)]);
+        assert_eq!(families, ["Officewright Zzzz"]);
+        assert_eq!(report.len(), 1, "{report:?}");
+        // A font that has U+2011, and a hyphen-minus, but cannot embed its U+2011 falls back
+        // to a font that can, as for any character (#217), not to its hyphen-minus.
+        let damaged = crate::testing::with_damaged_glyph(
+            crate::testing::with_hyphen(crate::testing::with_non_breaking_hyphen(minimal())),
+            4,
+        );
+        let mut setup = Setup::new(vec![
+            renamed(
+                crate::testing::with_non_breaking_hyphen(minimal()),
+                "Officewright Zzzz",
+            ),
+            renamed(damaged, "Officewright Dmgd"),
+        ]);
+        let style = setup.style(plain("Officewright Dmgd"));
+        let (_, _, families) = setup.run(&[Inline::text("\u{2011}", style)]);
+        assert_eq!(families, ["Officewright Zzzz"]);
+        // A symbol font with a code 2D falls back too: its code 2D need not be a hyphen.
+        let mut setup = Setup::new(vec![
+            renamed(
+                crate::testing::with_non_breaking_hyphen(minimal()),
+                "Officewright Zzzz",
+            ),
+            renamed(
+                crate::testing::with_symbol_hyphen(minimal()),
+                "Officewright Symb",
+            ),
+        ]);
+        let style = setup.style(plain("Officewright Symb"));
+        let (_, _, families) = setup.run(&[Inline::text("\u{2011}", style)]);
+        assert_eq!(families, ["Officewright Zzzz"]);
+    }
+
+    #[test]
     fn prefers_a_fallback_of_the_same_style() {
         // Zzzz comes first in the book, but Bold is bold, as the text asks.
         let weight = 700u16.to_be_bytes();
@@ -1688,6 +1774,42 @@ mod tests {
             )),
             "{kinds:?}"
         );
+    }
+
+    #[test]
+    fn superscripts_and_subscripts_are_drawn_at_65_percent_rounded_to_a_half_point() {
+        // Word's references of `E-superscript-sizes.docx` and `E-superscript.docx` draw them
+        // at these sizes, written to its PDFs on its grid of 0.12 pt: 5.04, 6.0, 6.48, 6.96,
+        // 8.04, 10.56, 12.96, 15.48, 23.52 and 30.96 (#309).
+        use crate::ir::VerticalPosition;
+        let cases = [
+            (8.0, 5.0),
+            (9.0, 6.0),
+            (10.0, 6.5),
+            (11.0, 7.0),
+            (12.0, 8.0),
+            (16.0, 10.5),
+            (20.0, 13.0),
+            (24.0, 15.5),
+            (36.0, 23.5),
+            (48.0, 31.0),
+        ];
+        for vertical in [VerticalPosition::Superscript, VerticalPosition::Subscript] {
+            let style = RunStyle::default().with_vertical(vertical);
+            for (size, drawn) in cases {
+                assert_eq!(
+                    drawn_size(&style, Pt(size), false),
+                    Pt(drawn),
+                    "{vertical:?} {size}"
+                );
+            }
+            // A size that rounds to nothing keeps its fraction.
+            assert_eq!(
+                drawn_size(&style, Pt(0.2), false),
+                Pt(0.2 * SUPERSCRIPT_SCALE)
+            );
+        }
+        assert_eq!(drawn_size(&RunStyle::default(), Pt(11.0), false), Pt(11.0));
     }
 
     #[test]

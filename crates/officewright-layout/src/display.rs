@@ -14,24 +14,24 @@ use officewright_font::{FaceId, FontFace, GlyphId};
 
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
-    AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Block, ColorValue, CompatFlag,
-    Crop, Document, HorizontalPlacement, HorizontalReference, Inline, LinkTarget, ObjectContent,
-    Paragraph, RunStyle, Shading, ShadingPattern, Size, TabKind, TabLeader, TextBox, TextBoxAnchor,
-    UnderlineKind, VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
+    AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Block, Border, BorderStyle,
+    ColorValue, CompatFlag, Crop, Document, HorizontalPlacement, HorizontalReference, Inline,
+    LineDash, LinkTarget, ObjectContent, Paragraph, RunStyle, Shading, ShadingPattern, Shape,
+    ShapeGeometry, Size, TabKind, TabLeader, TextBox, TextBoxAnchor, UnderlineKind,
+    VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
 };
 use crate::itemize::{Item, Itemized, TextRun, drawn_size};
 use crate::lines::{EPSILON, Piece, PieceKind, PlacedGlyph, inline_at, no_font};
 use crate::metrics::{TypoRule, line_metrics};
-use crate::paragraph::ParagraphLayout;
+use crate::paragraph::{ParagraphLayout, border_lines, border_measure, border_room};
 use crate::report::{Location, ReportKind};
 use crate::shape::ShapingFace;
 use crate::tables::border_line;
 use crate::wrap::Exclusion;
 
-/// How far the baseline of a superscript rises, as a fraction of the size its
-/// formatting gives. Hypothesis, like the size superscripts are drawn at, until a Word
-/// reference shows it (`E-superscript.docx`).
-const SUPERSCRIPT_RISE: f64 = 1.0 / 3.0;
+/// A dot of the 600 dpi printer Word lays out for, in points: Word measures a face in
+/// whole dots to shift superscripts and subscripts ([`rise_at`]).
+const DOT: f64 = 72.0 / 600.0;
 
 /// The width of the line a bar tab draws, as Word's reference of `E-bar-tab.docx` shows
 /// it (#309).
@@ -123,6 +123,9 @@ pub(crate) struct GlyphItem {
     pub(crate) synthetic_bold: bool,
     /// Italic the face lacks, drawn by slanting the glyphs.
     pub(crate) synthetic_italic: bool,
+    /// The face stands in for a font whose PDF Word writes with its typographic ascent
+    /// (Carlito for Calibri): the PDF draws the run with a font that gives the face's own.
+    pub(crate) typographic_ascent: bool,
     /// Where the run starts, on its baseline.
     pub(crate) origin: Point,
     pub(crate) clusters: Vec<Cluster>,
@@ -167,6 +170,8 @@ pub(crate) enum LineStyle {
     DotDash,
     DotDotDash,
     Wave,
+    /// The dashes of a shape's line, in widths of the line.
+    Shape(LineDash),
 }
 
 /// A picture, in a box.
@@ -552,13 +557,16 @@ impl Painting<'_, '_, '_> {
     /// `origin.y`, in a column whose start edge is at `origin.x`: from
     /// [`SHADING_OUTSET`] before its start indent, or its first line's where that hangs
     /// further out, to as far past its end indent, over the lines only, as Word's
-    /// reference of `E-para-shading.docx` shows it. Open until Word renders
-    /// `E-para-shading-borders.docx`: whether two shaded paragraphs with space between them
-    /// are joined across it, and how shading meets the paragraph's borders.
+    /// reference of `E-para-shading.docx` shows it. Where the paragraph has borders, the fill
+    /// reaches them: up and down through the space of the `top` and `bottom` borders it
+    /// draws, and out through the space of its side borders, as Word's references of
+    /// `E-para-shading-borders` and `-sides` show (#597). Open until a Word render: whether
+    /// two shaded paragraphs with space between them are joined across it.
     pub(crate) fn paint_shading(
         &mut self,
         lines: Range<usize>,
         origin: Point,
+        (top, bottom): (Option<Border>, Option<Border>),
         out: &mut Vec<DisplayItem>,
     ) {
         let props = self.paragraph.props();
@@ -568,15 +576,80 @@ impl Painting<'_, '_, '_> {
         let Some(color) = self.shading_color(&shading) else {
             return;
         };
+        let space =
+            |border: Option<Border>| border.map_or(0.0, |border| border_measure(border.space().0));
+        let borders = props.borders();
+        // The fill reaches the side borders where the paragraph has both, as Word's
+        // references show it for a box border and for left and right borders; beside a left
+        // border alone it keeps its extent without borders (`E-para-shading-borders` case
+        // 03, `E-para-shading-borders-sides` case 01, #597). A right border alone as a left
+        // one: a hypothesis until a Word render.
+        let (start_space, end_space) = match (borders.start(), borders.end()) {
+            (Some(start), Some(end)) => (space(Some(start)), space(Some(end))),
+            _ => (0.0, 0.0),
+        };
         let indent = props.indent();
         let start = indent
             .start()
             .0
             .min(indent.start().0 + indent.first_line().0)
-            - SHADING_OUTSET;
-        let end = self.layout.width.0 - indent.end().0 + SHADING_OUTSET;
+            - SHADING_OUTSET
+            - start_space;
+        let end = self.layout.width.0 - indent.end().0 + SHADING_OUTSET + end_space;
         // The room above a line that a floating object takes is shaded too: a hypothesis
         // until a Word render.
+        let lines_height: f64 = self
+            .layout
+            .lines
+            .get(lines)
+            .unwrap_or(&[])
+            .iter()
+            .map(crate::lines::Line::advance)
+            .sum();
+        let (above, below) = (space(top), space(bottom));
+        let height = above + lines_height + below;
+        if end > start && lines_height > 0.0 {
+            out.push(DisplayItem::Rect {
+                at: Point {
+                    x: Pt(origin.x.0 + start),
+                    y: Pt(origin.y.0 - above),
+                },
+                width: Pt(end - start),
+                height: Pt(height),
+                color,
+            });
+        }
+    }
+
+    /// The paragraph's borders around `lines` of it, the first with its top at `origin.y`,
+    /// in a column whose start edge is at `origin.x`, across the shading's box: the top
+    /// border above them, its space between it and the first line, where `top` says the part
+    /// starts the paragraph's box; the bottom border, or the one between it and the next
+    /// paragraph of its box, below them where `bottom` gives that border; and the side
+    /// borders beside the lines, the room of those two and `joined` above them, the space
+    /// between it and the paragraph above in the same box. The top and bottom borders reach
+    /// the outer edges of the side borders, which close the corners, as Word's references of
+    /// `E-para-shading-borders` and `-sides` show. Word draws single, thick and double
+    /// borders as filled rectangles of their width as it lays them out ([`border_measure`];
+    /// `E-cut-lines-text`); the other styles are drawn as a line of their kind and reported
+    /// (#597).
+    pub(crate) fn paint_borders(
+        &mut self,
+        lines: Range<usize>,
+        origin: Point,
+        (top, bottom, joined): (Option<Border>, Option<Border>, f64),
+        out: &mut Vec<DisplayItem>,
+    ) {
+        let props = self.paragraph.props();
+        let borders = props.borders();
+        let indent = props.indent();
+        let start = origin.x.0
+            + indent
+                .start()
+                .0
+                .min(indent.start().0 + indent.first_line().0)
+            - SHADING_OUTSET;
+        let end = origin.x.0 + self.layout.width.0 - indent.end().0 + SHADING_OUTSET;
         let height: f64 = self
             .layout
             .lines
@@ -585,17 +658,90 @@ impl Painting<'_, '_, '_> {
             .iter()
             .map(crate::lines::Line::advance)
             .sum();
-        if end > start && height > 0.0 {
-            out.push(DisplayItem::Rect {
-                at: Point {
-                    x: Pt(origin.x.0 + start),
-                    y: origin.y,
-                },
-                width: Pt(end - start),
-                height: Pt(height),
-                color,
-            });
+        let above = top.map_or(0.0, border_room);
+        let below = bottom.map_or(0.0, border_room);
+        let (box_top, box_bottom) = (origin.y.0 - above, origin.y.0 + height + below);
+        // How far each side border reaches out from the box: its space and the widths of
+        // its lines, three for a double border, as its room counts them.
+        let reach = |border: Option<Border>| {
+            border.map_or(0.0, |border| {
+                border_measure(border.space().0)
+                    + border_measure(border.width().0) * border_lines(border.style())
+            })
+        };
+        let span = (start - reach(borders.start()), end + reach(borders.end()));
+        if let Some(border) = top {
+            self.band(&border, span, box_top, out);
         }
+        if let Some(border) = bottom {
+            let y = origin.y.0 + height + border_measure(border.space().0);
+            self.band(&border, span, y, out);
+        }
+        let sides = (box_top - joined, box_bottom);
+        if let Some(border) = borders.start() {
+            self.side(&border, span.0, sides, out);
+        }
+        if let Some(border) = borders.end() {
+            let x = end + border_measure(border.space().0);
+            self.side(&border, x, sides, out);
+        }
+    }
+
+    /// One border across `span` with its top at `y`.
+    fn band(&mut self, border: &Border, span: (f64, f64), y: f64, out: &mut Vec<DisplayItem>) {
+        let width = border_measure(border.width().0);
+        let strokes: &[f64] = match border.style() {
+            BorderStyle::Single | BorderStyle::Thick => &[0.0],
+            BorderStyle::Double => &[0.0, 2.0],
+            _ => {
+                self.report_border_style();
+                let middle = y + width / 2.0;
+                let laid = border.with_width(Pt(width));
+                border_line(&laid, (span.0, middle), (span.1, middle), out);
+                return;
+            }
+        };
+        for &at in strokes {
+            if let Some(item) =
+                border_rect(border, (span.0, y + at * width), (span.1 - span.0, width))
+            {
+                out.push(item);
+            }
+        }
+    }
+
+    /// One side border with its outer edge at `x`, from `span.0` down to `span.1`.
+    fn side(&mut self, border: &Border, x: f64, span: (f64, f64), out: &mut Vec<DisplayItem>) {
+        let width = border_measure(border.width().0);
+        let strokes: &[f64] = match border.style() {
+            BorderStyle::Single | BorderStyle::Thick => &[0.0],
+            BorderStyle::Double => &[0.0, 2.0],
+            _ => {
+                self.report_border_style();
+                let middle = x + width / 2.0;
+                let laid = border.with_width(Pt(width));
+                border_line(&laid, (middle, span.0), (middle, span.1), out);
+                return;
+            }
+        };
+        for &at in strokes {
+            if let Some(item) =
+                border_rect(border, (x + at * width, span.0), (width, span.1 - span.0))
+            {
+                out.push(item);
+            }
+        }
+    }
+
+    /// Reports, once, a paragraph border of a style drawn as a plain line of its kind.
+    fn report_border_style(&mut self) {
+        self.fonts.report_once(
+            ReportKind::FeatureUnsupported,
+            self.location,
+            "paragraph borders are not drawn yet in styles other than single, thick and double: \
+             such a border is drawn as a plain line of its kind"
+                .to_owned(),
+        );
     }
 
     /// The background of a piece of text or a tab in `style`, `span` its start and width,
@@ -789,6 +935,7 @@ impl Painting<'_, '_, '_> {
             h_scale: f64::from(style.scale()) / 100.0,
             synthetic_bold: run.synthetic_bold,
             synthetic_italic: run.synthetic_italic,
+            typographic_ascent: run.typographic_ascent,
             origin,
             clusters: clusters
                 .into_iter()
@@ -1157,6 +1304,7 @@ impl Painting<'_, '_, '_> {
             h_scale: look.scale,
             synthetic_bold: choice.synthetic_bold,
             synthetic_italic: choice.synthetic_italic,
+            typographic_ascent: choice.typographic_ascent,
             origin: Point {
                 x: Pt(first * pitch),
                 y: Pt(baseline),
@@ -1266,6 +1414,7 @@ impl Painting<'_, '_, '_> {
                 flip_vertical: picture.flip_vertical(),
             })),
             ObjectContent::TextBox(text_box) => self.text_box(item, text_box, (at, size), out),
+            ObjectContent::Shape(shape) => paint_shape(shape, (at, size), out),
         }
     }
 
@@ -1333,8 +1482,9 @@ impl Painting<'_, '_, '_> {
                     y: Pt(start + offset),
                 };
                 let lines = 0..inner.lines.len();
-                painting.paint_shading(lines.clone(), origin, out);
+                painting.paint_shading(lines.clone(), origin, (None, None), out);
                 painting.paint(lines, origin, out);
+                crate::tables::report_borders(paragraph, self.location, self.fonts);
             }
         }
         if let Some(outline) = text_box.outline() {
@@ -1355,6 +1505,83 @@ impl Painting<'_, '_, '_> {
     }
 }
 
+/// Adds to `out` what `shape` draws in a frame whose top left corner is at `at`: a
+/// rectangle's fill, then its bevel, then the line along its geometry.
+fn paint_shape(shape: &Shape, (at, size): (Point, Size), out: &mut Vec<DisplayItem>) {
+    let (left, top) = (at.x.0, at.y.0);
+    let (width, height) = (size.width().0, size.height().0);
+    let (right, bottom) = (left + width, top + height);
+    let rect = |x: f64, y: f64, width: f64, height: f64, color: Color| DisplayItem::Rect {
+        at: Point { x: Pt(x), y: Pt(y) },
+        width: Pt(width),
+        height: Pt(height),
+        color,
+    };
+    if shape.geometry() == ShapeGeometry::Rectangle {
+        if let Some(color) = shape.fill() {
+            out.push(rect(left, top, width, height, color));
+        }
+        if let Some(bevel) = shape.bevel().filter(|bevel| bevel.width().0 > 0.0) {
+            // The bands across take the corners; those down stand between them.
+            let across = bevel.width().0.min(height / 2.0);
+            let down = bevel.width().0.min(width / 2.0);
+            let between = height - 2.0 * across;
+            out.push(rect(left, top, width, across, bevel.top_left()));
+            if between > 0.0 {
+                out.push(rect(left, top + across, down, between, bevel.top_left()));
+                out.push(rect(
+                    right - down,
+                    top + across,
+                    down,
+                    between,
+                    bevel.bottom_right(),
+                ));
+            }
+            out.push(rect(
+                left,
+                bottom - across,
+                width,
+                across,
+                bevel.bottom_right(),
+            ));
+        }
+    }
+    let Some(line) = shape.line() else {
+        return;
+    };
+    let mut push = |from: (f64, f64), to: (f64, f64)| {
+        if from == to {
+            return;
+        }
+        out.push(DisplayItem::Line(LineItem {
+            from: Point {
+                x: Pt(from.0),
+                y: Pt(from.1),
+            },
+            to: Point {
+                x: Pt(to.0),
+                y: Pt(to.1),
+            },
+            width: line.width(),
+            style: LineStyle::Shape(line.dash()),
+            color: line.color(),
+        }));
+    };
+    match shape.geometry() {
+        ShapeGeometry::LineDown => push((left, top), (right, bottom)),
+        ShapeGeometry::LineUp => push((left, bottom), (right, top)),
+        // The sides across reach over the ends of those down, so that the corners are
+        // closed.
+        _ => {
+            let reach = line.width().0 / 2.0;
+            push((left - reach, top), (right + reach, top));
+            push((left - reach, bottom), (right + reach, bottom));
+            push((left, top), (left, bottom));
+            push((right, top), (right, bottom));
+        }
+    }
+}
+
 /// How far the baseline of `run` in `style` and `face` is raised: superscripts up,
 /// subscripts down.
 fn rise(run: &TextRun, style: &RunStyle, face: Option<&ShapingFace>) -> f64 {
@@ -1362,31 +1589,88 @@ fn rise(run: &TextRun, style: &RunStyle, face: Option<&ShapingFace>) -> f64 {
 }
 
 /// How far the baseline of text in `style` and `face` is raised, at `size`, the size its
-/// formatting gives. A subscript drops by as much as the face's descent at that size
-/// exceeds its descent at the size the subscript is drawn at, so that its text ends
-/// where the text beside it does: 2.26 pt in Carlito (Calibri's metrics) at 24 pt.
-/// Word drops subscripts by whole half points, within half a point of that in Calibri
-/// and less in Liberation Sans, whose descent is shallower, at 8 to 48 pt: see
-/// `tests/corpus/word-rules/E-superscript.docx` (2.5 pt at 24 pt, 1 pt at 11 pt),
-/// `E-superscript-sizes.docx` and `E-superscript-steps.docx`. How Word comes to its
-/// half points is open.
+/// formatting gives: by its position, and a superscript up until its top meets the top
+/// of the text beside it, a subscript down until its bottom meets that text's bottom, so
+/// that neither makes its line taller.
+///
+/// Word measures the face for this as GDI gives it at the 600 dpi of its printer, each
+/// length in whole dots, then to the nearest half point ([`Reach`]). A superscript rises
+/// by the top of the face at `size`, its ascent with its leading, less its ascent at the
+/// size the superscript is drawn at, 65 % of `size` to the nearest half point; a
+/// subscript drops by the descent at `size` less the descent at that size. A superscript
+/// in Calibri at 11 pt rises 10.5 − 6.5 = 4 pt and a subscript drops 3 − 2 = 1 pt; the
+/// leading of Liberation Sans, 67 units of 2048, lifts most of its superscripts half a
+/// point higher than its ascent alone would (4 pt at 11 pt, not 3.5).
+///
+/// This gives every shift of Word's references: superscripts and subscripts in Calibri
+/// at every half point from 8 to 14 pt and at 16, 20, 24, 36 and 48 pt, and in Liberation
+/// Sans from 8 to 14 pt (`tests/corpus/word-rules/E-superscript.docx`,
+/// `E-superscript-sizes.docx`, `E-superscript-steps.docx`), and subscripts at 12 pt,
+/// every point from 20 to 48 pt and 72 pt in Calibri and Liberation Sans
+/// (`E-subscript-drop.docx`). In Noto Sans, Libre Barcode 128 and the two fonts derived
+/// from Noto Sans, Word applies the rule at the size it draws them, their own OS/2 script
+/// size (0.60), which the layout does not read yet (#722): their drops can be off either
+/// way until then. Word writes its PDFs on its grid of dots, so a
+/// shift of 4.5 pt shows there as 4.56.
+///
+/// Word drops a subscript no further than the face's OS/2 `ySubscriptYOffset` at `size`,
+/// to the nearest half point (#586), which the layout does not read: in Noto Sans and
+/// Libre Barcode 128, whose offset is the smaller at every size the references have,
+/// Word's subscripts drop less than the layout's. No reference shows whether
+/// `ySuperscriptYOffset` holds a superscript down likewise: in Calibri and Liberation
+/// Sans it is larger than every rise.
 fn rise_at(style: &RunStyle, size: Pt, face: Option<&ShapingFace>) -> f64 {
-    let vertical = match style.vertical() {
-        VerticalPosition::Superscript => size.0 * SUPERSCRIPT_RISE,
-        VerticalPosition::Subscript => {
-            let descent = |size| {
-                face.map_or_else(
-                    || no_font(size),
-                    |face| line_metrics(face.face(), size, TypoRule::default()),
-                )
-                .descent
-                .0
-            };
-            descent(drawn_size(style, size, false)) - descent(size)
+    let vertical = style.vertical();
+    let shift = match vertical {
+        VerticalPosition::Superscript | VerticalPosition::Subscript => {
+            let drawn = Pt(half_point(drawn_size(style, size, false).0));
+            let (beside, script) = (Reach::of(face, size), Reach::of(face, drawn));
+            if vertical == VerticalPosition::Superscript {
+                beside.top - script.ascent
+            } else {
+                script.descent - beside.descent
+            }
         }
         _ => 0.0,
     };
-    style.position().0 + vertical
+    style.position().0 + shift
+}
+
+/// How far a face reaches above and below the baseline as Word measures it to shift
+/// superscripts and subscripts ([`rise_at`]), in points: the size in whole dots
+/// ([`DOT`]), the face's ascent, descent and leading at that size each in whole dots, as
+/// GDI gives them, and the ascent, the descent and the ascent with the leading each to
+/// the nearest half point.
+struct Reach {
+    /// The ascent with the leading on it.
+    top: f64,
+    ascent: f64,
+    descent: f64,
+}
+
+impl Reach {
+    fn of(face: Option<&ShapingFace>, size: Pt) -> Self {
+        // The size times 600 / 72 is exact for a size of whole half points, so 10.5 pt,
+        // 87.5 dots, rounds up as Word rounds it: Word's PDF draws 10.5 pt text 88 dots,
+        // 10.56 pt, high (`E-superscript-sizes.docx`).
+        let em = Pt((size.0 * 600.0 / 72.0).round());
+        let metrics = face.map_or_else(
+            || no_font(em),
+            |face| line_metrics(face.face(), em, TypoRule::default()),
+        );
+        let ascent = metrics.ascent.0.round();
+        let points = |dots: f64| half_point(dots * DOT);
+        Reach {
+            top: points(ascent + metrics.leading.0.round()),
+            ascent: points(ascent),
+            descent: points(metrics.descent.0.round()),
+        }
+    }
+}
+
+/// `points` to the nearest half point.
+fn half_point(points: f64) -> f64 {
+    (points * 2.0).round() / 2.0
 }
 
 /// The glyphs `placed` of `piece` in clusters, each with the text it stands for: the
@@ -1713,6 +1997,22 @@ fn pattern_share(pattern: ShadingPattern) -> Share {
         | P::ThinDiagonalStripe => Share::Approximate(0.25),
         _ => Share::Approximate(0.5),
     }
+}
+
+/// A filled rectangle of `border`'s colour at `at`, `size` wide and high; none of no size.
+fn border_rect(border: &Border, at: (f64, f64), size: (f64, f64)) -> Option<DisplayItem> {
+    (size.0 > 0.0 && size.1 > 0.0).then(|| DisplayItem::Rect {
+        at: Point {
+            x: Pt(at.0),
+            y: Pt(at.1),
+        },
+        width: Pt(size.0),
+        height: Pt(size.1),
+        color: match border.color() {
+            ColorValue::Rgb(color) => color,
+            ColorValue::Auto => Color::BLACK,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -2199,9 +2499,10 @@ mod tests {
         let (Some(text), Some(leader)) = (runs.first(), runs.get(1)) else {
             panic!("{items:?}");
         };
-        // At 65 % of 10 pt, a third of 10 pt above the baseline.
+        // At 65 % of 10 pt, and 3 pt above the baseline, the rise of the test font's
+        // superscripts at 10 pt.
         assert_eq!(leader.size, Pt(6.5));
-        assert!((text.origin.y.0 - leader.origin.y.0 - 10.0 / 3.0).abs() < 1e-9);
+        assert!((text.origin.y.0 - leader.origin.y.0 - 3.0).abs() < 1e-9);
     }
 
     #[test]
@@ -2275,7 +2576,8 @@ mod tests {
             panic!("runs");
         };
         assert!((low.origin.y.0 - 31.0).abs() < 1e-9, "{runs:?}");
-        assert!((low.origin.y.0 - high.origin.y.0 - (2.0 + 10.0 / 3.0)).abs() < 1e-9);
+        // Raised 2 pt by its position and 3 pt as a superscript.
+        assert!((low.origin.y.0 - high.origin.y.0 - 5.0).abs() < 1e-9);
     }
 
     #[test]
@@ -2435,9 +2737,10 @@ mod tests {
         let [plain, lowered, narrow] = runs.as_slice() else {
             panic!("{items:?}");
         };
-        // A subscript drops by the test font's descent at 10 pt, 2.5, less its descent at
-        // the 6.5 pt it is drawn at, 1.625.
-        assert!((lowered.origin.y.0 - plain.origin.y.0 - 0.875).abs() < 1e-9);
+        // A subscript drops by the test font's descent at 10 pt less its descent at the
+        // 6.5 pt it is drawn at, as Word measures them: 21 dots, 2.5 pt, and 14 dots,
+        // 1.5 pt.
+        assert!((lowered.origin.y.0 - plain.origin.y.0 - 1.0).abs() < 1e-9);
         assert_eq!((plain.h_scale, narrow.h_scale), (1.0, 0.5));
         // The picture's frame, 8 by 5, inside the room its effects take: 3 to its left,
         // 2 above and 1 below, the room's bottom on the baseline.
@@ -2841,11 +3144,12 @@ mod tests {
                 _ => None,
             })
             .collect();
-        // The superscript is a third of 10 pt higher, at 6.5 pt.
+        // The superscript is 3 pt higher, at 6.5 pt: the test font's ascent at 10 pt less
+        // its ascent at 6.5 pt, as Word measures them (75 dots, 9 pt, and 49 dots, 6 pt).
         let (Some(first), Some(raised)) = (glyph_runs.first(), glyph_runs.get(1)) else {
             panic!("{items:?}");
         };
-        assert!((first.origin.y.0 - raised.origin.y.0 - 10.0 / 3.0).abs() < 1e-9);
+        assert!((first.origin.y.0 - raised.origin.y.0 - 3.0).abs() < 1e-9);
         assert_eq!(raised.size, Pt(6.5));
         // The test font has no period: no leader is drawn.
         assert_eq!(glyph_runs.len(), 2);

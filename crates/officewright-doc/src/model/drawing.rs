@@ -6,6 +6,7 @@ use std::sync::Arc;
 use officewright_core::Pt;
 
 use super::properties::xml_enum;
+use super::shape::LineShape;
 use super::text_box::TextBox;
 use super::xml::{Element, Span};
 use super::{Document, ImageData, Names};
@@ -97,6 +98,16 @@ impl<'a> Drawing<'a> {
             .is_some_and(|frame| frame.is(&self.document.names.wp, "inline"))
     }
 
+    /// Whether it is hidden (`wp:docPr`'s `hidden`, ECMA-376 Part 1, §20.4.2.5). Word's
+    /// reference of `word-rules/E-hidden-drawings.docx` shows no floating drawing so
+    /// marked, and moves no text around one; in the line it still draws a picture, and a
+    /// text box's text without its fill and outline, and gives a shape its room. The
+    /// frame's own `hidden` (on `wp:anchor`) changes nothing there.
+    pub fn is_hidden(self) -> bool {
+        self.frame()
+            .is_some_and(|frame| hidden(frame, &self.document.names, &mut |_, _, _| {}))
+    }
+
     /// The width of its frame (`wp:extent`'s `cx`).
     pub fn width(self) -> Option<Pt> {
         extent(self.frame()?, &self.document.names, "cx", &mut |_, _, _| {})
@@ -142,6 +153,24 @@ impl<'a> Drawing<'a> {
             return None;
         }
         TextBox::in_drawing(self.document, self.document.element(self.element))
+    }
+
+    /// The straight line it shows (`wps:wsp` whose `a:prstGeom` is `line` or
+    /// `straightConnector1`, and which holds no text), if it shows one.
+    pub fn line(self) -> Option<LineShape<'a>> {
+        LineShape::in_drawing(self.document, self.document.element(self.element))
+    }
+
+    /// Whether it shows a DrawingML shape without text (`wps:wsp` without `wps:txbx` or
+    /// `wps:linkedTxbx`).
+    // reason: only the translation into the layout IR asks for it.
+    #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+    pub(crate) fn is_shape(self) -> bool {
+        let names = &self.document.names;
+        shape(self.document.element(self.element), names).is_some_and(|shape| {
+            child(shape, names, &[names.wps], "txbx").is_none()
+                && child(shape, names, &[names.wps], "linkedTxbx").is_none()
+        })
     }
 }
 
@@ -600,6 +629,7 @@ pub(crate) fn check(drawing: Element<'_>, names: &Names, report: Report<'_>) {
     extent(frame, names, "cx", report);
     extent(frame, names, "cy", report);
     effect_extent(frame, names, report);
+    hidden(frame, names, report);
     if frame.is(&names.wp, "anchor") {
         anchor(frame, names, report);
     }
@@ -691,6 +721,14 @@ pub(super) fn qualified_name(element: Element<'_>, names: &Names) -> String {
     format!("{prefix}{}", element.local_name())
 }
 
+/// Whether a frame's drawing is hidden ([`Drawing::is_hidden`]): its `wp:docPr`'s
+/// `hidden`.
+fn hidden(frame: Element<'_>, names: &Names, report: Report<'_>) -> bool {
+    child(frame, names, &names.wp, "docPr")
+        .and_then(|properties| value(properties, names, "hidden", boolean, report))
+        .unwrap_or(false)
+}
+
 /// A side of a frame (`wp:extent`'s `cx` or `cy`), which is not negative.
 pub(super) fn extent(
     frame: Element<'_>,
@@ -710,7 +748,7 @@ pub(super) fn extent(
 
 /// How far effects reach beyond a frame on each side (`wp:effectExtent`); 0 on each side
 /// not written.
-fn effect_extent(frame: Element<'_>, names: &Names, report: Report<'_>) -> Offsets {
+pub(super) fn effect_extent(frame: Element<'_>, names: &Names, report: Report<'_>) -> Offsets {
     let Some(element) = child(frame, names, &names.wp, "effectExtent") else {
         return Offsets::default();
     };

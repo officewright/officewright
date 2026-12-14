@@ -788,7 +788,9 @@ enum OwStatus ow_font_resolver_new(const struct OwFontBook *book,
 /**
  * Chooses a font by family name, the way Word names fonts (without regard to case),
  * and returns it in `*out_font`, a new handle for `ow_pdf_font_free`, to embed like a
- * font from `ow_pdf_font_open_path`.
+ * font from `ow_pdf_font_open_path`; a metric-compatible substitute of a font whose PDF
+ * Word writes with its typographic ascent (Carlito for Calibri) gives its own
+ * typographic ascent in the PDF's font descriptor, as Word gives the font's.
  *
  * `bold` and `italic` are 0 or 1. When the family is not in the book, the resolver
  * takes its metric-compatible substitute (Carlito for Calibri, Liberation for Arial,

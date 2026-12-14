@@ -216,6 +216,10 @@ fn allowance(characters: u64, floor: u64) -> u64 {
         .saturating_add(floor)
 }
 
+/// The non-breaking hyphen, U+2011, which a font that has no glyph for it draws with its
+/// hyphen-minus, as Word does ([`hyphen_minus_for_non_breaking_hyphens`]).
+pub(crate) const NON_BREAKING_HYPHEN: char = '\u{2011}';
+
 /// The scripts in which kerning and the optional ligatures follow the run: those that
 /// Microsoft's "standard" shaping covers (Latin, Greek, Cyrillic, Armenian, Georgian,
 /// Runic and Ogham, "Developing OpenType Fonts for Standard Scripts"), and characters
@@ -615,7 +619,8 @@ fn shape(
             y_offset: position.y_offset,
             unsafe_to_break: info.unsafe_to_break(),
         });
-    let (glyphs, replaced) = place(raw, face.face.glyph_count(), text.len());
+    let (mut glyphs, replaced) = place(raw, face.face.glyph_count(), text.len());
+    hyphen_minus_for_non_breaking_hyphens(&face.face, text, &mut glyphs);
     ShapedRun {
         glyphs,
         nominal: None,
@@ -689,11 +694,43 @@ fn place(
     (glyphs, replaced)
 }
 
+/// Draws each non-breaking hyphen of `text` that `face` has no glyph for with the face's
+/// hyphen-minus, at its advance, as Word does (E-justify-nbsp-14 and -15, cases 02, 05 and
+/// 08; #719), where HarfRust would take the face's U+2010 or its missing-glyph shape; the
+/// text stays U+2011, which no line ends after. Only the first glyph of the hyphen's
+/// cluster is drawn so, a mark after it keeping its own; the offsets HarfRust gave stay.
+/// A symbol font is left as it is: the itemizer leaves U+2011 in one only when no font
+/// has it, and reports that the missing-glyph shape is drawn, which it then is.
+fn hyphen_minus_for_non_breaking_hyphens(face: &FontFace, text: &str, glyphs: &mut [ShapedGlyph]) {
+    if !text.contains(NON_BREAKING_HYPHEN)
+        || face.glyph_id(NON_BREAKING_HYPHEN).is_some()
+        || face.is_symbol()
+    {
+        return;
+    }
+    let Some(hyphen) = face.glyph_id('-') else {
+        return;
+    };
+    let advance = face.advance_width(hyphen).map_or(0, i32::from);
+    let mut previous = None;
+    for glyph in glyphs {
+        let first = previous != Some(glyph.cluster);
+        previous = Some(glyph.cluster);
+        let at_hyphen = text
+            .get(glyph.cluster..)
+            .is_some_and(|rest| rest.starts_with(NON_BREAKING_HYPHEN));
+        if first && at_hyphen {
+            glyph.glyph = hyphen;
+            glyph.x_advance = advance;
+        }
+    }
+}
+
 /// Shapes from the character map and the advances alone: one glyph per character, the
 /// missing-glyph shape for a character the face does not map.
 fn shape_nominal(face: &FontFace, text: &str, why: Nominal) -> ShapedRun {
     let map = face.char_map();
-    let glyphs = text
+    let mut glyphs: Vec<ShapedGlyph> = text
         .char_indices()
         .map(|(cluster, ch)| {
             let glyph = map.map(ch).unwrap_or(GlyphId::NOTDEF);
@@ -707,6 +744,7 @@ fn shape_nominal(face: &FontFace, text: &str, why: Nominal) -> ShapedRun {
             }
         })
         .collect();
+    hyphen_minus_for_non_breaking_hyphens(face, text, &mut glyphs);
     ShapedRun {
         glyphs,
         nominal: Some(why),
@@ -1111,6 +1149,66 @@ mod tests {
         );
         assert_eq!(run.nominal(), Some(Nominal::FaceWork));
         assert_eq!(HARFRUST_CALLS.with(std::cell::Cell::get), calls);
+    }
+
+    #[test]
+    fn a_non_breaking_hyphen_a_face_lacks_takes_its_hyphen_minus() {
+        // Issue #719: Word draws U+2011 of a font without it with the font's hyphen-minus.
+        // The test font with its `A` (600 units) mapped from U+002D instead.
+        let dash = FontFace::from_bytes(crate::testing::with_hyphen(crate::testing::minimal()), 0)
+            .expect("the test font");
+        let face = ShapingFace::new(dash.clone());
+        let run = Shaper::new().shape(&face, "\u{2011}\u{2011}", &ShapeRequest::default());
+        assert_eq!(ids(&run), [(2, 0, 600), (2, 3, 600)]);
+        // Shaped nominally too.
+        assert_eq!(
+            ids(&shape_nominal(&dash, "\u{2011}", Nominal::Tables)),
+            [(2, 0, 600)]
+        );
+        // A face with a glyph of its own for U+2011 keeps it, though it has a hyphen-minus
+        // (its `A`), and one with neither draws its missing-glyph shape.
+        let own = ShapingFace::new(
+            FontFace::from_bytes(
+                crate::testing::with_hyphen(crate::testing::with_non_breaking_hyphen(
+                    crate::testing::minimal(),
+                )),
+                0,
+            )
+            .expect("the test font"),
+        );
+        let run = Shaper::new().shape(&own, "\u{2011}", &ShapeRequest::default());
+        assert_eq!(ids(&run), [(4, 0, 600)]);
+        let run = Shaper::new().shape(
+            &ShapingFace::new(minimal()),
+            "\u{2011}",
+            &ShapeRequest::default(),
+        );
+        assert_eq!(ids(&run)[0].0, 0);
+        // A mark after the hyphen keeps its own glyph (`Á`, glyph 4, mapped from U+0301).
+        let marked = ShapingFace::new(
+            FontFace::from_bytes(
+                crate::testing::with_combining_acute(crate::testing::with_hyphen(
+                    crate::testing::minimal(),
+                )),
+                0,
+            )
+            .expect("the test font"),
+        );
+        let run = Shaper::new().shape(&marked, "\u{2011}\u{301}", &ShapeRequest::default());
+        let glyphs: Vec<u16> = ids(&run).iter().map(|glyph| glyph.0).collect();
+        assert_eq!(glyphs, [2, 4]);
+        // A symbol font with a code 2D keeps its missing-glyph shape for U+2011: its code 2D
+        // need not be a hyphen.
+        let symbol = ShapingFace::new(
+            FontFace::from_bytes(
+                crate::testing::with_symbol_hyphen(crate::testing::minimal()),
+                0,
+            )
+            .expect("the test font"),
+        );
+        assert!(symbol.face().is_symbol());
+        let run = Shaper::new().shape(&symbol, "\u{2011}", &ShapeRequest::default());
+        assert_eq!(ids(&run)[0].0, 0);
     }
 
     #[test]

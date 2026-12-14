@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 132] = [
+pub const MESSAGES: [(&str, Option<&str>); 141] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -136,6 +136,17 @@ pub const MESSAGES: [(&str, Option<&str>); 132] = [
     ("a chart is left out", None),
     ("a vml drawing", None),
     ("a group of vml shapes", None),
+    // Not required: lines and horizontal rules, shapes the plan leaves for later, drawn
+    // without what these name.
+    ("a line without a size", None),
+    ("a turned line", None),
+    ("a line's arrowheads", None),
+    ("a line's partly transparent colour", None),
+    ("a line in a gradient, a pattern", None),
+    ("a line of two or three strokes", None),
+    ("a line of dashes of the document's own lengths", None),
+    ("a horizontal rule without a height", None),
+    ("a horizontal rule's partly transparent", None),
     ("an embedded object", None),
     ("an equation is left out", None),
     ("a text box shaped other than as a rectangle", None),
@@ -412,6 +423,54 @@ mod tests {
             (
                 "right-to-left text is laid out from left to right, its characters in the \
                  order they are stored",
+                Class::NotRequired,
+            ),
+            // Lines and horizontal rules, which are not required.
+            ("a line without a size is left out", Class::NotRequired),
+            (
+                "a turned line (a:xfrm rot, or rotation in VML) is drawn unturned, here and \
+                 wherever else the document has one",
+                Class::NotRequired,
+            ),
+            (
+                "a line's arrowheads (a:headEnd and a:tailEnd, or startarrow and endarrow in \
+                 VML) are not drawn, here and wherever else the document has them",
+                Class::NotRequired,
+            ),
+            (
+                "a line's partly transparent colour (a:alpha, or opacity in VML) is drawn \
+                 opaque, here and wherever else the document has one",
+                Class::NotRequired,
+            ),
+            (
+                "a line in a gradient, a pattern or a colour the document does not define is \
+                 drawn black, here and wherever else the document has one",
+                Class::NotRequired,
+            ),
+            (
+                "a line of two or three strokes (cmpd, or linestyle in VML) is drawn as one, \
+                 here and wherever else the document has one",
+                Class::NotRequired,
+            ),
+            (
+                "a line of dashes of the document's own lengths (a:custDash, or numbers in \
+                 dashstyle) is drawn with plain dashes, here and wherever else the document \
+                 has one",
+                Class::NotRequired,
+            ),
+            (
+                "a horizontal rule without a height is left out",
+                Class::NotRequired,
+            ),
+            (
+                "a horizontal rule's partly transparent, gradient, pattern or picture fill is \
+                 drawn in one opaque colour, or not at all, here and wherever else the \
+                 document has one",
+                Class::NotRequired,
+            ),
+            (
+                "a VML drawing's shapes other than its first line or horizontal rule are left \
+                 out (w:pict)",
                 Class::NotRequired,
             ),
             // Markup the translation does not know: possibly text that is lost.

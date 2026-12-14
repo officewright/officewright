@@ -12,8 +12,8 @@ use std::collections::HashSet;
 
 use libfuzzer_sys::fuzz_target;
 use officewright_doc::{
-    Block, BookmarkEnd, BookmarkStart, FieldInstruction, HeaderFooterKind, Inline, Limits,
-    LoadOptions, RowContent, RunContent, TableContent, TextBox,
+    Block, BookmarkEnd, BookmarkStart, FieldInstruction, HeaderFooterKind, HorizontalRule, Inline,
+    Limits, LineShape, LoadOptions, RowContent, RunContent, TableContent, TextBox,
 };
 use officewright_opc::xml::Input;
 
@@ -149,9 +149,18 @@ fuzz_target!(|data: &[u8]| {
                                             read_text_box(text_box);
                                             blocks.extend(text_box.blocks());
                                         }
+                                        if let Some(line) = drawing.line() {
+                                            read_line(line);
+                                        }
                                     }
                                     RunContent::VmlDrawing(drawing) => {
                                         write_back.check(|| drawing.to_xml());
+                                        if let Some(line) = drawing.line() {
+                                            read_line(line);
+                                        }
+                                        if let Some(rule) = drawing.horizontal_rule() {
+                                            read_rule(rule);
+                                        }
                                         for text_box in drawing.text_boxes() {
                                             read_text_box(text_box);
                                             blocks.extend(text_box.blocks());
@@ -325,6 +334,19 @@ fn read_text_box(text_box: TextBox<'_>) {
     let _ = (text_box.fill(), text_box.outline());
     let _ = (text_box.width(), text_box.height(), text_box.anchor());
     let _ = (text_box.is_in_group(), text_box.is_hidden());
+}
+
+/// Reads every property of a line.
+fn read_line(line: LineShape<'_>) {
+    let _ = (line.width(), line.height(), line.rises(), line.rotation());
+    let _ = (line.outline(), line.anchor(), line.effect_extent());
+    let _ = line.is_hidden();
+}
+
+/// Reads every property of a horizontal rule.
+fn read_rule(rule: HorizontalRule<'_>) {
+    let _ = (rule.width(), rule.height(), rule.share(), rule.align());
+    let _ = (rule.is_shaded(), rule.fill(), rule.is_hidden());
 }
 
 /// Reads a bookmark's start, whose XML must read back.

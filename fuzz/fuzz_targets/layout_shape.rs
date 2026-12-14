@@ -7,7 +7,8 @@
 //! not wrapped or wrapped in any way on any side, with distances and with effects that may
 //! be negative; a box holds a paragraph of the piece's text, with insets and an anchor down
 //! the box the piece gives), symbols, the starts and ends of links (to a URI or a bookmark) and
-//! bookmarks, named by the piece's text, tabs,
+//! bookmarks, named by the piece's text, shapes (a line across the frame either way, or a
+//! filled rectangle with a bevel and an outline, in any dashes), tabs,
 //! soft hyphens, and page and column breaks in those styles. The paragraph must keep what
 //! the layout relies on (`check_paragraph`), and break into lines that hold its text in
 //! order, in a column, with
@@ -28,18 +29,19 @@ use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
 use officewright_core::PageSize;
-use officewright_core::Pt;
+use officewright_core::{Color, Pt};
 use officewright_font::{FontBook, FontOrigin};
 use officewright_layout::fuzzing::{check_lines, check_pages, check_paragraph};
 use officewright_layout::ir::{
-    Alignment, AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Border, BorderSide,
-    Cell, CompatMode, Document, DocumentSettings, Field, FieldKind, FontHint, HeaderFooterSet,
-    HorizontalAnchor, HorizontalPlacement, HorizontalReference, ImageData, ImageFormat, ImageId,
-    Indent, Inline, Insets, Level, LevelAlignment, LevelTextPart, LineSpacing, LinkTarget,
-    ListDefinition, ListInstance, ListItem, Margins, NumberFormat, ObjectContent, PageSetup,
-    Paragraph, ParagraphProps, Picture, Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart,
-    Size, Spacing, Suffix, TabKind, TabStop, Table, TableBorders, TableProps, TextBox,
-    TextBoxAnchor, VerticalAnchor, VerticalPlacement, VerticalReference, Wrap, WrapSide,
+    Alignment, AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Bevel, Border,
+    BorderSide, Cell, CompatMode, Document, DocumentSettings, Field, FieldKind, FontHint,
+    HeaderFooterSet, HorizontalAnchor, HorizontalPlacement, HorizontalReference, ImageData,
+    ImageFormat, ImageId, Indent, Inline, Insets, Level, LevelAlignment, LevelTextPart, LineDash,
+    LineSpacing, LinkTarget, ListDefinition, ListInstance, ListItem, Margins, NumberFormat,
+    ObjectContent, PageSetup, Paragraph, ParagraphProps, Picture, Row, RunFonts, RunStyle,
+    RunStyleId, Section, SectionStart, Shape, ShapeGeometry, ShapeLine, Size, Spacing, Suffix,
+    TabKind, TabStop, Table, TableBorders, TableProps, TextBox, TextBoxAnchor, VerticalAnchor,
+    VerticalPlacement, VerticalReference, Wrap, WrapSide,
 };
 
 const FAMILIES: [&str; 8] = [
@@ -156,6 +158,32 @@ fn floating(image: ImageId, bytes: &[u8], style: RunStyleId) -> Inline {
                         TextBoxAnchor::Bottom,
                     ][usize::from(byte(6) >> 5) % 3],
                 ),
+        )
+    } else if byte(6) & 32 != 0 {
+        // A line across the frame, or a filled rectangle with a bevel and an outline.
+        let line = ShapeLine::default()
+            .with_width(Pt(f64::from(byte(10)) / 8.0))
+            .with_dash(
+                [
+                    LineDash::Solid,
+                    LineDash::Dot,
+                    LineDash::Dash,
+                    LineDash::LongDashDotDot,
+                    LineDash::SystemDashDot,
+                ][usize::from(byte(11)) % 5],
+            );
+        let geometry = [
+            ShapeGeometry::Rectangle,
+            ShapeGeometry::LineDown,
+            ShapeGeometry::LineUp,
+        ][usize::from(byte(6) >> 6) % 3];
+        ObjectContent::Shape(
+            Shape::new(geometry)
+                .with_fill(Some(Color::BLACK))
+                .with_bevel(Some(
+                    Bevel::default().with_width(Pt(f64::from(byte(11) >> 4) / 4.0)),
+                ))
+                .with_line(Some(line)),
         )
     } else {
         ObjectContent::Picture(Picture::new(image))

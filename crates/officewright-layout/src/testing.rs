@@ -170,6 +170,34 @@ pub(crate) fn with_low_symbol_cmap(mut font: Vec<u8>) -> Vec<u8> {
     font
 }
 
+/// `font` (the test font) as a symbol font, as [`with_symbol_cmap`] makes it, with its
+/// glyph of `A` at code F02D: a symbol font with a code 2D and no U+2011.
+pub(crate) fn with_symbol_hyphen(font: Vec<u8>) -> Vec<u8> {
+    // The second segment is F041 alone once the codes are raised.
+    with_low_symbol_cmap(remapped(with_codes_raised(font), 1, 0xF041, 0xF02D))
+}
+
+/// `font` (the test font) with its glyph of `Á` mapped from the non-breaking hyphen
+/// (U+2011) instead, as [`with_period`] does: a font with a glyph of its own for it.
+pub(crate) fn with_non_breaking_hyphen(font: Vec<u8>) -> Vec<u8> {
+    // The fourth segment is `Á` alone.
+    remapped(font, 3, 0xC1, 0x2011)
+}
+
+/// `font` (the test font) with its glyph of `Á` mapped from the combining acute (U+0301)
+/// instead, as [`with_period`] does: a font with a mark.
+pub(crate) fn with_combining_acute(font: Vec<u8>) -> Vec<u8> {
+    // The fourth segment is `Á` alone.
+    remapped(font, 3, 0xC1, 0x301)
+}
+
+/// `font`, a TrueType font with long `loca` offsets such as the test font, with glyph
+/// `glyph` damaged: its `loca` entry starts it past the end of `glyf`, so that it, and the
+/// glyph before it, which ends there, cannot be subset (#217).
+pub(crate) fn with_damaged_glyph(font: Vec<u8>, glyph: usize) -> Vec<u8> {
+    patched(font, b"loca", 4 * glyph, &0x0100_0000_u32.to_be_bytes())
+}
+
 /// `font` (the test font) with its glyph of `A` mapped from the hyphen-minus instead, as
 /// [`with_period`] does: a font whose hyphen [`with_multiplied_a`] multiplies.
 pub(crate) fn with_hyphen(font: Vec<u8>) -> Vec<u8> {

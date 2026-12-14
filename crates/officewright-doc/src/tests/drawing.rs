@@ -1169,3 +1169,33 @@ fn reads_the_side_text_wraps_on_around_a_floating_picture() {
         ((Some(WrapKind::Tight), Some(WrapSide::Right)), Vec::new())
     );
 }
+
+#[test]
+fn reads_whether_a_drawing_is_hidden() {
+    // #592: wp:docPr's hidden (ECMA-376 Part 1, §20.4.2.5); a value Word does not take is
+    // reported and read as not written.
+    let with = |hidden: &str| {
+        inline_picture("rIdPng").replace(
+            r#"name="Picture 1""#,
+            &format!(r#"name="Picture 1"{hidden}"#),
+        )
+    };
+    let body = format!(
+        "<w:p>{}{}{}{}{}</w:p>",
+        with(r#" hidden="1""#),
+        with(r#" hidden="true""#),
+        with(r#" hidden="0""#),
+        with(""),
+        with(r#" hidden="maybe""#),
+    );
+    let document = with_images(&body);
+    let hidden: Vec<bool> = drawings(&document)
+        .iter()
+        .map(|drawing| drawing.is_hidden())
+        .collect();
+    assert_eq!(hidden, [true, true, false, false, false]);
+    assert_eq!(
+        reported(&document),
+        [r#"wp:docPr hidden="maybe" is not valid; it is ignored"#]
+    );
+}
