@@ -10,6 +10,7 @@ repository.workspace = true
 # Read the committed corpus at the root of the repository, which is not part of the
 # crate.
 exclude = [
+  "tests/cut_lines.rs",
   "tests/default_theme.rs",
   "tests/footnote_numbering.rs",
   "tests/layout_corpus.rs",

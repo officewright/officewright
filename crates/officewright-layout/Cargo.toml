@@ -20,6 +20,7 @@ exclude = [
   "tests/display.rs",
   "tests/snapshots",
   "tests/symbol_table.rs",
+  "tests/shapes.rs",
   "data",
 ]
 
