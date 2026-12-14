@@ -8170,6 +8170,101 @@ mod tests {
         got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9)
     }
 
+    /// The rectangles of the first page of a document of one paragraph of one exact line of
+    /// 20 pt, shaded grey, with `borders`, in `color`, as (x, y, width, height).
+    fn shaded_with(
+        borders: crate::ir::ParagraphBorders,
+        color: officewright_core::Color,
+    ) -> Vec<(f64, f64, f64, f64)> {
+        use crate::ir::{ColorValue, Shading};
+        let grey = officewright_core::Color::rgb(200, 200, 200);
+        let document = document(|style| {
+            one_section(vec![lines(
+                style,
+                1,
+                spacing(0.0, 0.0)
+                    .with_borders(borders)
+                    .with_shading(Some(Shading::default().with_fill(ColorValue::Rgb(grey)))),
+            )])
+        });
+        let (laid, _) = laid(&document, 10);
+        let laid = laid.expect("pages");
+        rects_of(laid.pages.first().expect("a page"), color)
+    }
+
+    #[test]
+    fn the_fill_reaches_side_borders_only_where_a_paragraph_has_both() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #673: Word's fill reaches the side borders of a paragraph with left and
+        // right borders (`E-para-shading-borders-sides` case 01) and keeps its extent without
+        // borders beside a left border alone (`E-para-shading-borders` case 03). Borders of
+        // 0.5 pt 4 pt from the text in a column from 20 to 280 pt.
+        let grey = officewright_core::Color::rgb(200, 200, 200);
+        let border = red_border(BorderStyle::Single).with_space(Pt(4.0));
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let left = shaded_with(ParagraphBorders::default().with_start(Some(border)), grey);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(
+            close(left[0].0, 18.5) && close(left[0].0 + left[0].2, 281.5),
+            "{left:?}"
+        );
+        let both = shaded_with(
+            ParagraphBorders::default()
+                .with_start(Some(border))
+                .with_end(Some(border)),
+            grey,
+        );
+        assert_eq!(both.len(), 1, "{both:?}");
+        assert!(
+            close(both[0].0, 18.5 - 3.96) && close(both[0].0 + both[0].2, 281.5 + 3.96),
+            "{both:?}"
+        );
+    }
+
+    #[test]
+    fn the_fill_reaches_through_the_spaces_of_the_top_and_bottom_borders() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #673: with a top and a bottom border 4 pt from the text the fill runs from
+        // just under the top border to the bottom one (`E-para-shading-borders-sides` case
+        // 02): the line's top at 20 + 0.48 + 3.96, the fill 3.96 pt above it and below it.
+        let grey = officewright_core::Color::rgb(200, 200, 200);
+        let border = red_border(BorderStyle::Single).with_space(Pt(4.0));
+        let fill = shaded_with(
+            ParagraphBorders::default()
+                .with_top(Some(border))
+                .with_bottom(Some(border)),
+            grey,
+        );
+        assert_eq!(fill.len(), 1, "{fill:?}");
+        assert!((fill[0].1 - 20.48).abs() < 1e-9, "{fill:?}");
+        assert!((fill[0].3 - (3.96 + 20.0 + 3.96)).abs() < 1e-9, "{fill:?}");
+    }
+
+    #[test]
+    fn a_double_side_border_draws_both_its_lines_outside_the_box() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #673: a double border of 0.5 pt 1 pt from the text on both sides takes
+        // three widths and its space outside the box: at the start its lines from
+        // 20 - 1.5 - 0.96 - 1.44 = 16.10 pt and 0.96 pt further in, the inner one ending at
+        // 17.54, its space short of the box; at the end from 280 + 1.5 + 0.96 = 282.46 pt and
+        // 0.96 pt further out.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let border = red_border(BorderStyle::Double);
+        let rects = shaded_with(
+            ParagraphBorders::default()
+                .with_start(Some(border))
+                .with_end(Some(border)),
+            red,
+        );
+        let mut xs: Vec<f64> = rects.iter().map(|r| r.0).collect();
+        xs.sort_by(f64::total_cmp);
+        assert_eq!(xs.len(), 4, "{rects:?}");
+        for (x, want) in xs.iter().zip([16.1, 17.06, 282.46, 283.42]) {
+            assert!((x - want).abs() < 1e-9, "{xs:?}");
+        }
+        assert!(rects.iter().all(|r| (r.2 - 0.48).abs() < 1e-9), "{rects:?}");
+    }
+
     #[test]
     fn the_border_between_paragraphs_of_one_box_is_drawn_and_takes_room_as_its_own() {
         use crate::ir::{BorderStyle, ParagraphBorders};

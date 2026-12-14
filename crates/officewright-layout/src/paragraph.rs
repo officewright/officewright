@@ -544,6 +544,22 @@ mod tests {
     }
 
     #[test]
+    fn border_measures_are_rounded_down_to_word_s_grid() {
+        // Review of #673: Word lays a border's width and space out on its grid of 1/600 in,
+        // rounded down: 0.5 pt is 0.48, 0.75 is 0.72, 1.5 is 1.44, a space of 1 pt is 0.96
+        // and of 4 pt 3.96 (`E-cut-lines-text`, `E-para-shading-borders-sides`).
+        for (points, laid) in [
+            (0.5, 0.48),
+            (0.75, 0.72),
+            (1.5, 1.44),
+            (1.0, 0.96),
+            (4.0, 3.96),
+        ] {
+            assert!((border_measure(points) - laid).abs() < 1e-9, "{points}");
+        }
+    }
+
+    #[test]
     fn no_paragraph_gives_harfrust_a_run_of_a_face_refused_before() {
         use crate::ir::{RunFonts, RunStyle};
         use crate::shape::HARFRUST_CALLS;
