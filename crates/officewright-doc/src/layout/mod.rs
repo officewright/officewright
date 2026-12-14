@@ -549,12 +549,20 @@ impl<'a> Translator<'a> {
                     self.joined();
                     ends_deleted = false;
                     // Word joins the tables that follow with nothing between them into one
-                    // (#701).
+                    // (#701), but not a table that floats: its re-saved copies of
+                    // business/form-gsa-reseller-form.docx and form-gsa-pacs-series-form.docx
+                    // keep a table and the floating table after it apart. A floating table
+                    // is kept apart from the table after it too, which no reference shows
+                    // yet.
                     let mut run = vec![table];
-                    while let Some(Block::Table(next)) =
-                        top.next_if(|block| matches!(block, Block::Table(_)))
-                    {
-                        run.push(next);
+                    if matches!(top.peek(), Some(Block::Table(_))) && !self.table_floats(table) {
+                        while let Some(&Block::Table(next)) = top.peek() {
+                            if self.table_floats(next) {
+                                break;
+                            }
+                            top.next();
+                            run.push(next);
+                        }
                     }
                     if let Some(table) = self.tables(&run) {
                         out.push(table.into());

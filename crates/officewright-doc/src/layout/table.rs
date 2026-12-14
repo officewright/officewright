@@ -13,7 +13,7 @@ use super::{Once, Step, Translator};
 use crate::model::{
     Block, Border, BorderStyle, CellMerge, HeightRule, PositionAnchor, RowContent, Table,
     TableBorders, TableCell, TableCellProperties, TableContent, TableJustification, TableLayout,
-    TablePosition, TableRow, TableWidth, TextDirection, VerticalJustification,
+    TablePosition, TableProperties, TableRow, TableWidth, TextDirection, VerticalJustification,
 };
 
 impl<'a> Translator<'a> {
@@ -27,7 +27,8 @@ impl<'a> Translator<'a> {
     /// table's properties; its grid has a column between each two edges of the tables'
     /// grids; and the rows of each later table keep that table's borders, cell margins
     /// and shading, which Word's copy writes as their row exceptions (`w:tblPrEx`). Other
-    /// table properties of a later table that differ from the first's are listed.
+    /// table properties of a later table that differ from the first's are listed. The
+    /// caller passes no table that floats: Word keeps one apart.
     pub(super) fn tables(&mut self, tables: &[Table<'a>]) -> Option<ir::Table> {
         if self.table_depth >= ir::MAX_TABLE_DEPTH {
             self.leave_out(ReportKind::FeatureUnsupported, || {
@@ -195,9 +196,20 @@ impl<'a> Translator<'a> {
                     .shading()
                     .and_then(|shading| self.shading(shading)),
             )
-            // Word ignores a w:tblpPr in a note (MS-OI29500 §17.4.57(b)).
-            .with_floating(!self.in_note && floats(properties.position()))
+            .with_floating(self.floats_here(&properties))
             .with_bidi_visual(properties.right_to_left().unwrap_or(false))
+    }
+
+    /// Whether a table floats here.
+    pub(super) fn table_floats(&mut self, table: Table<'a>) -> bool {
+        let properties = self.formats.table_properties(table);
+        self.floats_here(&properties)
+    }
+
+    /// Whether a table of these properties floats here: Word ignores a `w:tblpPr` in a
+    /// note (MS-OI29500 §17.4.57(b)).
+    fn floats_here(&self, properties: &TableProperties) -> bool {
+        !self.in_note && floats(properties.position())
     }
 
     /// A row, or none when it has no cells; that is listed. `starts` are where the columns
@@ -542,7 +554,7 @@ const DELETED_ROW: &str = "a table row deleted or moved away as a tracked change
 /// The entry of the table properties a table joined to the one before it does not keep
 /// (#701): its rows take the joined table's, where Word keeps the table's own as their
 /// row exceptions (`w:tblPrEx`).
-const JOINED_PROPERTIES: &str = "the row's table property exceptions are not applied: the rows of a table that follows another with nothing between them take that table's width, layout, indent, alignment, cell spacing and position, and its shading where they have none";
+const JOINED_PROPERTIES: &str = "the row's table property exceptions are not applied: the rows of a table that follows another with nothing between them take that table's width, layout, indent, alignment, cell spacing and right-to-left order, and its shading where they have none";
 
 /// Two edges of joined grids nearer than this, in points, are one edge.
 const SAME_EDGE: f64 = 1e-6;
@@ -697,7 +709,6 @@ fn takes_the_props_of(own: &ir::TableProps, joined: &ir::TableProps) -> bool {
         && own.indent() == joined.indent()
         && own.alignment() == joined.alignment()
         && own.cell_spacing() == joined.cell_spacing()
-        && own.floating() == joined.floating()
         && own.bidi_visual() == joined.bidi_visual()
         && (own.shading().is_some() || joined.shading().is_none())
 }

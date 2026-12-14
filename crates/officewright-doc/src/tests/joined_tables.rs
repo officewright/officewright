@@ -264,9 +264,9 @@ fn gives_the_rows_of_a_joined_table_its_cell_margins_and_shading() {
 
 #[test]
 fn lists_the_table_properties_a_joined_table_loses() {
-    // A later table's indent, width, alignment, layout, cell spacing or position, or no
-    // shading under a first table that has one, which its rows cannot keep, is listed
-    // once; borders, margins and shading are not.
+    // A later table's indent, width, alignment, layout, cell spacing or right-to-left
+    // order, or no shading under a first table that has one, which its rows cannot keep,
+    // is listed once; borders, margins and shading are not.
     let entries = |first: &str, second: &str| -> Vec<String> {
         let body = format!(
             "{}{}<w:p/>",
@@ -406,4 +406,37 @@ fn leaves_a_table_without_rows_out_of_those_it_joins() {
         .map(|entry| entry.message())
         .collect();
     assert_eq!(messages, ["a table without rows is left out"]);
+}
+
+#[test]
+fn keeps_a_floating_table_apart_from_the_tables_beside_it() {
+    // Word's re-saved copies of business/form-gsa-reseller-form.docx and
+    // form-gsa-pacs-series-form.docx keep a table and the floating table after it apart.
+    let floating = r#"<w:tblpPr w:leftFromText="180" w:rightFromText="180" w:vertAnchor="text" w:horzAnchor="margin" w:tblpY="475"/>"#;
+    let body = format!(
+        "{}{}{}<w:p/>",
+        table("", &[3000], 1, "a"),
+        table(floating, &[3000], 1, "b"),
+        table("", &[3000], 1, "c"),
+    );
+    let translation = translate(&open(&body));
+    // Whether each block is a table that floats, and how many rows it has.
+    let tables: Vec<Option<(bool, usize)>> = blocks(&translation)
+        .iter()
+        .map(|block| match block {
+            ir::Block::Table(table) => Some((table.props().floating(), table.rows().len())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tables,
+        [Some((false, 1)), Some((true, 1)), Some((false, 1)), None]
+    );
+    // A w:tblpPr that Word ignores leaves the table in the text: it is joined.
+    let body = format!(
+        "{}{}<w:p/>",
+        table("", &[3000], 1, "a"),
+        table("<w:tblpPr/>", &[3000], 1, "b")
+    );
+    assert_eq!(joined(&translate(&open(&body))).rows().len(), 2);
 }
