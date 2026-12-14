@@ -2078,6 +2078,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let setup = section.map_or_else(PageSetup::default, |section| *section.page());
             page_box(&setup, page.number)
         });
+        if let Some(page) = page {
+            let placed = layout.lines.get(lines.clone()).unwrap_or(&[]);
+            report_glyphs_past_edge(self.fonts, &flowed.location, placed, (top, page.height));
+        }
         // Bar tabs run through the paragraph's own space before and after, as far as the page
         // lays them out: above, within the gap its lines are placed under, which is none for
         // those that go on after a page; below, within the body, after its last line; neither
@@ -3209,8 +3213,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         let space =
                             space_laid_above(self.document, above, paragraph.props(), top - bottom);
                         painting.paint_shading(lines.clone(), at, items);
-                        painting.paint_with_space_before(lines, at, space, items);
+                        painting.paint_with_space_before(lines.clone(), at, space, items);
                         anchored = painting.floats;
+                        let drawn = layout.lines.get(lines).unwrap_or(&[]);
+                        report_glyphs_past_edge(
+                            self.fonts,
+                            &part.location,
+                            drawn,
+                            (at.y.0, page.height),
+                        );
                     }
                     (FramePart::Table(drawn), _) => {
                         let mut table = drawn.items.clone();
@@ -3604,6 +3615,46 @@ fn fitting(lines: &[crate::lines::Line], first: usize, top: f64, bottom: f64) ->
         }
     }
     (count, false)
+}
+
+/// Reports, once, a line of `lines`, the first with its top at `top`, whose glyphs reach
+/// below `edge`, the bottom edge of its page, where no page shows them: the layout keeps
+/// such a line where it is until a Word render shows what Word does with it (#677). The
+/// lowest glyph of a line is its room above, its baseline and the depth of its glyphs
+/// (`Line::glyph_descent`) below its top, so a line counts even where its box ends within
+/// the body, as one of exact spacing whose text is lowered does. Lines that draw nothing,
+/// such as that of an empty paragraph, whose depth is its mark's, are not measured.
+///
+/// The body's lines are measured (`Pager::put`), and those of the paragraphs of headers,
+/// footers and notes (`Pager::paint_frame`, `Pager::paint_note`); not yet those of table
+/// cells and text boxes, which are drawn from the top of their row or box, where the page
+/// is not known.
+fn report_glyphs_past_edge(
+    fonts: &mut Fonts<'_>,
+    location: &Location,
+    lines: &[crate::lines::Line],
+    (top, edge): (f64, f64),
+) {
+    let mut line_top = top;
+    let past = lines.iter().any(|line| {
+        let glyphs_bottom = line_top + line.above.0 + line.baseline.0 + line.glyph_descent.0;
+        line_top += line.advance();
+        let draws = line.pieces.iter().any(|piece| {
+            matches!(
+                piece.kind,
+                PieceKind::Text { .. } | PieceKind::Hyphen { .. } | PieceKind::Object { .. }
+            )
+        });
+        draws && glyphs_bottom > edge + EPSILON
+    });
+    if past {
+        fonts.report_once(
+            ReportKind::Overflow,
+            location,
+            "a line's text is drawn past the bottom edge of its page, where no page shows it"
+                .to_owned(),
+        );
+    }
 }
 
 #[cfg(test)]

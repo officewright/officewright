@@ -1,4 +1,5 @@
-//! Text wrapped around floating objects on pages (`Pager::wrap`, `crate::wrap`): pages of
+//! Text wrapped around floating objects on pages (`Pager::wrap`, `crate::wrap`), and lines
+//! whose glyphs reach past the bottom edge of their page (`report_glyphs_past_edge`): pages of
 //! 300 by 200 pt with margins of 20, so a body from 20 to 280 across and from 20 to 180
 //! down, and exact lines of 20 pt of the test font at 10 pt, whose `A` is 6 pt and space
 //! 2.5 pt: a word `AAAA` is 24 pt, `k` words are `26.5 k - 2.5`, so 9 fit the column's
@@ -14,7 +15,7 @@ use crate::ir::{
     HorizontalAnchor, HorizontalPlacement, HorizontalReference, ImageData, ImageFormat, Inline,
     Insets, LineSpacing, Margins, ObjectContent, PageSetup, Paragraph, ParagraphProps, Picture,
     Row, RunFonts, RunStyle, RunStyleId, Section, Size, Spacing, Table, VerticalAnchor,
-    VerticalPlacement, VerticalReference, Wrap, WrapSide,
+    VerticalPlacement, VerticalPosition, VerticalReference, Wrap, WrapSide,
 };
 use crate::report::LayoutReport;
 use crate::shape::Shaper;
@@ -1512,6 +1513,8 @@ fn a_line_whose_text_would_end_just_past_the_page_s_edge_runs_over_the_object() 
 /// A picture of 260 by `height` pt from the margin, wrapped top and bottom, at the start of a
 /// paragraph of 30 words in lines of exact `line` pt: the baselines of page 1's lines, and
 /// whether the report says that a line runs over an object it would go below past the page.
+/// Each line's text ends on the page, below the picture or over it, and the report says
+/// nothing of text past the page's edge (#677).
 fn below_a_picture(height: f64, line: f64) -> (Vec<f64>, bool) {
     let document = document(|style, document| {
         let wrapping = Wrapping {
@@ -1545,13 +1548,16 @@ fn below_a_picture(height: f64, line: f64) -> (Vec<f64>, bool) {
     let over = messages(&report)
         .iter()
         .any(|m| m.contains("going below it would take the line past the bottom"));
+    assert_eq!(text_past_page(&report), Vec::<String>::new(), "{height}");
     (baselines, over)
 }
 
 /// The baseline of the first line of 30 words in `run` below a picture `height` tall and as
 /// wide as the column, from the margin's top, with `spacing`, and whether the line was
 /// moved over the picture because going below it would take it past the page. With
-/// `inline`, the words follow an inline picture 5 pt square.
+/// `inline`, the words follow an inline picture 5 pt square. Each line's text ends on the
+/// page, below the picture or over it, and the report says nothing of text past the page's
+/// edge (#677).
 fn styled_below_a_picture(
     height: f64,
     spacing: LineSpacing,
@@ -1601,6 +1607,7 @@ fn styled_below_a_picture(
     let over = messages(&report)
         .iter()
         .any(|m| m.contains("going below it would take the line past the bottom"));
+    assert_eq!(text_past_page(&report), Vec::<String>::new(), "{height}");
     (first, over)
 }
 
@@ -1664,7 +1671,8 @@ fn a_line_that_fits_keeps_its_place_below_the_object_whatever_its_glyphs() {
     // below a picture of 136 pt from the margin. The first line's box ends on the body,
     // so the line fits, and it goes below the picture as on main, though its lowered
     // glyphs end at 204.5, past the page's edge: only a line that does not fit runs over
-    // the object, and nothing is said of it here.
+    // the object, and nothing is said of the object here. That the text is drawn past the
+    // page's edge is reported (#677).
     let document = document(|_, document| {
         let lowered = document.add_run_style(
             RunStyle::default()
@@ -1697,6 +1705,7 @@ fn a_line_that_fits_keeps_its_place_below_the_object_whatever_its_glyphs() {
         first.first().is_some_and(|&(_, baseline)| baseline > 156.0),
         "{first:?}"
     );
+    assert_eq!(text_past_page(&report), ["sections[0].blocks[0]"]);
     let messages = messages(&report);
     assert!(
         !messages
@@ -2645,4 +2654,168 @@ fn a_page_goes_around_an_object_at_the_first_item_it_left_out() {
         pages.get(1).map(|page| (&page.1, page.2)),
         Some((&vec![5, 4, 5], 1))
     );
+}
+
+/// The message of a line whose glyphs reach past the bottom edge of its page (#677).
+const TEXT_PAST_PAGE: &str =
+    "a line's text is drawn past the bottom edge of its page, where no page shows it";
+
+/// Where the entries of `report` say that a line's text is drawn past the bottom edge of
+/// its page, each of the kind `overflow`.
+fn text_past_page(report: &LayoutReport) -> Vec<String> {
+    report
+        .entries()
+        .iter()
+        .filter(|entry| entry.message() == TEXT_PAST_PAGE)
+        .inspect(|entry| assert_eq!(entry.kind(), crate::ReportKind::Overflow))
+        .map(|entry| entry.location().to_string())
+        .collect()
+}
+
+/// The test font at 10 pt raised `position` pt, lowered where it is negative.
+fn positioned(document: &mut Document, position: f64) -> RunStyleId {
+    document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Officewright Test"))
+            .with_size(Pt(10.0))
+            .with_position(Pt(position)),
+    )
+}
+
+/// The input of #677: one paragraph of 120 words raised `position` pt, in lines of exact
+/// 20 pt, laid out. Page 1 holds eight lines of nine words, the last from 160 to 180, its
+/// baseline at 176 and its glyphs, 2.5 pt deep, ending at 178.5 less `position`.
+fn positioned_paragraph(position: f64) -> (Paginated, LayoutReport) {
+    let document = document(|_, document| {
+        let style = positioned(document, position);
+        vec![paragraph(style, Vec::new(), 120)]
+    });
+    lay(&document)
+}
+
+#[test]
+fn a_line_whose_lowered_text_ends_past_the_page_s_edge_is_reported() {
+    // #677: text lowered 30 pt in lines of exact 20 pt. The eighth line's box ends at the
+    // bottom of the body, 180, so it fits on page 1, but its glyphs are drawn on a baseline
+    // at 206 and end at 208.5, past the page's edge at 200: the layout keeps the line there
+    // and reports it, once, at its paragraph.
+    let (laid, report) = positioned_paragraph(-30.0);
+    let first = lines(&laid.pages[0]);
+    assert_eq!(first.len(), 8, "{first:?}");
+    assert_eq!(first.last(), Some(&(20.0, 206.0)));
+    assert_eq!(text_past_page(&report), ["sections[0].blocks[0]"]);
+    // Lowered 22 pt, its glyphs end at 200.5, just past the edge.
+    let (laid, report) = positioned_paragraph(-22.0);
+    assert_eq!(lines(&laid.pages[0]).last(), Some(&(20.0, 198.0)));
+    assert_eq!(text_past_page(&report), ["sections[0].blocks[0]"]);
+}
+
+#[test]
+fn a_line_whose_text_ends_on_the_page_is_not_reported() {
+    // Lowered 21.5 pt, the eighth line's glyphs end at 200, on the page's edge; lowered
+    // 10 pt, at 188.5; not lowered, at 178.5: nothing is said, and page 1 holds the same
+    // lines as with text lowered further.
+    for position in [-21.5, -10.0, 0.0] {
+        let (laid, report) = positioned_paragraph(position);
+        let first = lines(&laid.pages[0]);
+        assert_eq!(first.len(), 8, "{position}: {first:?}");
+        assert_eq!(first.last(), Some(&(20.0, 176.0 - position)), "{position}");
+        assert!(text_past_page(&report).is_empty(), "{position}");
+    }
+    // Raised 30 pt, the glyphs of every line end above its box: nothing is said.
+    let (laid, report) = positioned_paragraph(30.0);
+    assert_eq!(lines(&laid.pages[0]).last(), Some(&(20.0, 146.0)));
+    assert!(text_past_page(&report).is_empty());
+}
+
+#[test]
+fn a_line_at_the_page_s_edge_is_measured_by_the_glyphs_it_draws() {
+    // A body that reaches the page's bottom edge, in lines of exact 10 pt: a line's box
+    // ends 2 pt below its baseline, the glyphs of the test font at 10 pt 2.5 pt below it.
+    // The eighteenth line, from 190 to 200, is the last on page 1: its text ends at 200.5,
+    // past the edge, and is reported. Superscripts there, drawn smaller and higher, end
+    // above the edge, though the line's descent is that of their full size; an empty
+    // paragraph there, whose mark is as deep, draws nothing: nothing is said of either.
+    let to_the_edge = |words_at_the_edge: usize, vertical: VerticalPosition| {
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0))
+                .with_vertical(vertical),
+        );
+        let props = ParagraphProps::default().with_spacing(
+            Spacing::default()
+                .with_line(LineSpacing::Exact(Pt(10.0)))
+                .with_before(Pt(0.0))
+                .with_after(Pt(0.0)),
+        );
+        let blocks: Vec<Block> = (0..18)
+            .map(|n| {
+                let count = if n == 17 { words_at_the_edge } else { 1 };
+                Paragraph::new(style)
+                    .with_props(props.clone())
+                    .with_inlines((count > 0).then(|| words(count, style)))
+                    .into()
+            })
+            .collect();
+        let setup = setup().with_margins(setup().margins().with_bottom(Pt(0.0)));
+        document.add_section(Section::new(setup).with_blocks(blocks));
+        let (laid, report) = lay(&document);
+        (laid.pages.len(), text_past_page(&report))
+    };
+    let text = to_the_edge(1, VerticalPosition::Baseline);
+    assert_eq!(text, (1, vec!["sections[0].blocks[17]".to_owned()]));
+    assert_eq!(
+        to_the_edge(1, VerticalPosition::Superscript),
+        (1, Vec::new())
+    );
+    assert_eq!(to_the_edge(0, VerticalPosition::Baseline), (1, Vec::new()));
+}
+
+#[test]
+fn lowered_text_of_a_footer_and_of_a_footnote_past_the_page_s_edge_is_reported() {
+    // A footer of one line of exact 20 pt ending 10 pt above the page's bottom edge, from
+    // 170 to 190, its text lowered 30 pt: its glyphs end at 218.5. A footnote of such a
+    // line at the bottom of the body, from 160 to 180: at 208.5. Each is reported at its
+    // paragraph; not lowered, their glyphs end at 188.5 and 178.5, and nothing is said.
+    let laid = |in_footer: bool, position: f64| {
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let lowered = positioned(&mut document, position);
+        let line = paragraph(lowered, Vec::new(), 1);
+        let setup = setup().with_margins(setup().margins().with_footer(Pt(10.0)));
+        let mut section = Section::new(setup);
+        let mut text = vec![words(1, style)];
+        if in_footer {
+            section = section.with_footers(HeaderFooterSet::default().with_primary([line]));
+        } else {
+            let note = crate::ir::Note::new(crate::ir::NoteKind::Footnote, [line]);
+            let note = document.add_note(note);
+            text.push(Inline::note_reference(note, false, style));
+        }
+        let body = Paragraph::new(style).with_props(exact()).with_inlines(text);
+        document.add_section(section.with_blocks(vec![body.into()]));
+        let (laid, report) = lay(&document);
+        // The lowest baseline of the page, the footer's or the note's.
+        let lowest = laid.pages[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyphs(run) => Some(run.origin.y.0),
+                _ => None,
+            })
+            .fold(f64::NEG_INFINITY, f64::max);
+        (laid.pages.len(), lowest, text_past_page(&report))
+    };
+    let footer = vec!["sections[0].footers.primary[0]".to_owned()];
+    assert_eq!(laid(true, -30.0), (1, 216.0, footer));
+    assert_eq!(laid(true, 0.0), (1, 186.0, Vec::new()));
+    let note = vec!["notes[0].blocks[0]".to_owned()];
+    assert_eq!(laid(false, -30.0), (1, 206.0, note));
+    assert_eq!(laid(false, 0.0), (1, 176.0, Vec::new()));
 }
