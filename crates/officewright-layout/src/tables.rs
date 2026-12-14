@@ -2149,20 +2149,12 @@ fn stack<'d>(
                 // its top border above its first line, unless the paragraph above in the cell
                 // shares its box, and of its bottom border, or the one between it and the
                 // next paragraph of its box, below its last (#597).
-                let shares_above =
-                    above.is_some_and(|above| paragraph::same_border_box(above.props(), props));
                 let below = match blocks.get(index + 1) {
                     Some(Block::Paragraph(below)) => Some(below.props()),
                     _ => None,
                 };
-                let borders = props.borders();
-                let top_border = borders.top().filter(|_| !shares_above);
-                let bottom_border =
-                    if below.is_some_and(|below| paragraph::same_border_box(props, below)) {
-                        borders.between()
-                    } else {
-                        borders.bottom()
-                    };
+                let (top_border, bottom_border, shares_above) =
+                    paragraph::box_borders(above.map(Paragraph::props), props, below);
                 let joined = if shares_above { space } else { 0.0 };
                 height += top_border.map_or(0.0, paragraph::border_room);
                 let layout = paragraph::lay_out_in_cell(
@@ -2559,8 +2551,8 @@ fn report_unsupported(table: &Table, location: &Location, fonts: &mut Fonts<'_>)
     }
 }
 
-/// Reports, once, that `paragraph`'s borders are not drawn where it stands: in a text box or
-/// a note (#597 draws them in the body, table cells, headers and footers).
+/// Reports, once, that `paragraph`'s borders are not drawn where it stands: in a note (#597
+/// draws them in the body, table cells, headers, footers and text boxes).
 pub(crate) fn report_borders(paragraph: &Paragraph, location: &Location, fonts: &mut Fonts<'_>) {
     let borders = paragraph.props().borders();
     let bordered = [
@@ -2577,7 +2569,7 @@ pub(crate) fn report_borders(paragraph: &Paragraph, location: &Location, fonts: 
         fonts.report_once(
             ReportKind::FeatureUnsupported,
             location,
-            "paragraph borders are not drawn yet in text boxes and notes".to_owned(),
+            "paragraph borders are not drawn yet in notes".to_owned(),
         );
     }
 }

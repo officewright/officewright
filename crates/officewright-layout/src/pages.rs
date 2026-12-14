@@ -871,10 +871,8 @@ fn stack_space(document: &Document, above: Option<&Flowed<'_>>, below: &Flowed<'
     }
 }
 
-/// The borders of `part` of a stack of a header, footer or note, between `above` and
-/// `below` in it, as in the body (`Pager::place`, `Pager::put`): its top border unless the
-/// paragraph above shares its box, its bottom border or the one between it and the next
-/// paragraph of its box, and whether the paragraph above shares its box (#597).
+/// The borders of `part` of a stack of a header or footer, between `above` and `below` in
+/// it ([`paragraph::box_borders`]).
 fn stack_borders(
     above: Option<&Flowed<'_>>,
     part: &Flowed<'_>,
@@ -883,25 +881,11 @@ fn stack_borders(
     let Some(paragraph) = part.paragraph() else {
         return (None, None, false);
     };
-    let props = paragraph.props();
-    let borders = props.borders();
-    let shares = |a: Option<&Flowed<'_>>, b: &ParagraphProps, upper: bool| {
-        a.and_then(Flowed::paragraph).is_some_and(|other| {
-            if upper {
-                paragraph::same_border_box(other.props(), b)
-            } else {
-                paragraph::same_border_box(b, other.props())
-            }
-        })
-    };
-    let shares_above = shares(above, props, true);
-    let top = borders.top().filter(|_| !shares_above);
-    let bottom = if shares(below, props, false) {
-        borders.between()
-    } else {
-        borders.bottom()
-    };
-    (top, bottom, shares_above)
+    paragraph::box_borders(
+        above.and_then(Flowed::paragraph).map(Paragraph::props),
+        paragraph.props(),
+        below.and_then(Flowed::paragraph).map(Paragraph::props),
+    )
 }
 
 /// How far above its first line the top of a paragraph with `props` is, which the objects
@@ -11620,31 +11604,43 @@ mod tests {
     }
 
     #[test]
-    fn a_text_box_s_paragraph_borders_are_reported() {
-        use crate::ir::{Border, ParagraphBorders};
-        // Review of #673: the borders of a paragraph in a text box are not drawn yet, and
-        // that is reported, in the words row 12 of the gate counts.
+    fn a_text_box_s_paragraph_draws_its_borders_and_keeps_their_room() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // #597: a paragraph of one line of 20 pt in a text box, with a top and a bottom border
+        // of 0.5 pt, 1 pt from its text: two rectangles 0.48 pt high, the bottom one 1.44 + 20
+        // + 0.96 pt below the top one, and nothing reported.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let border = red_border(BorderStyle::Single);
         let document = document(|style| {
-            let bordered = text_paragraph(
+            let bordered = lines(
                 style,
-                "B",
-                spacing(0.0, 0.0)
-                    .with_borders(ParagraphBorders::default().with_top(Some(Border::default()))),
+                1,
+                spacing(0.0, 0.0).with_borders(
+                    ParagraphBorders::default()
+                        .with_top(Some(border))
+                        .with_bottom(Some(border)),
+                ),
             );
             let in_box = text_box(vec![bordered]);
             vec![Section::new(setup()).with_blocks(vec![holding(
                 style,
-                vec![floating_box(in_box, (100.0, 100.0), (150.0, 20.0))],
+                vec![floating_box(in_box, (100.0, 100.0), (150.0, 40.0))],
             )])]
         });
         let (laid, report) = laid(&document, 10);
-        assert!(laid.is_ok());
+        let laid = laid.expect("pages");
+        let page = laid.pages.first().expect("a page");
+        let mut ys: Vec<(f64, f64)> = rects_of(page, red).iter().map(|r| (r.1, r.3)).collect();
+        ys.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(ys.len(), 2, "{ys:?}");
+        assert!(
+            (ys[1].0 - ys[0].0 - (1.44 + 20.0 + 0.96)).abs() < 1e-9,
+            "{ys:?}"
+        );
+        assert!(ys.iter().all(|(_, h)| (h - 0.48).abs() < 1e-9), "{ys:?}");
         let messages = messages(&report);
         assert!(
-            messages
-                .iter()
-                .any(|m| m.starts_with("paragraph borders are not drawn yet")
-                    && m.contains("text boxes")),
+            !messages.iter().any(|m| m.contains("borders")),
             "{messages:?}"
         );
     }

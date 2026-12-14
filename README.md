@@ -95,7 +95,7 @@ The main things not laid out yet:
   WordArt, columns in a box, shadows and other effects, gradient and pattern fills (drawn
   in their first colour) and picture fills;
 - text in several columns (laid out in one column), page borders, paragraph borders in
-  text boxes and notes and beside a paragraph (`w:bar`), and line numbers;
+  notes and beside a paragraph (`w:bar`), and line numbers;
 - the document grid, which sets the line height of many Chinese and Japanese documents;
 - frames and drop caps, and character borders and effects such as emboss, outline,
   shadow, glow, reflection and emphasis marks;
