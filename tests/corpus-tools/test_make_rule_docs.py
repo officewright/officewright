@@ -10691,7 +10691,7 @@ class SolidusBreak(unittest.TestCase):
         self.assertEqual(b14_text(paragraphs[-1]), "End of the document.")
         pairs = list(zip(paragraphs[:-1:2], paragraphs[1:-1:2]))
         self.assertEqual(len(pairs) * 2 + 1, len(paragraphs))
-        whats, words = [], []
+        whats, words, scripts = [], [], []
         for n, (label_p, case_p) in enumerate(pairs, 1):
             label = b14_text(label_p)
             with self.subTest(label=label):
@@ -10702,6 +10702,13 @@ class SolidusBreak(unittest.TestCase):
                 whats.append(what)
                 words.append(word)
                 font, lang = self.FONTS[fonts]
+                # Each script in its own font: Hangul in Malgun Gothic, Chinese in SimSun.
+                if any("\uac00" <= c <= "\ud7a3" for c in word):
+                    self.assertEqual((font, lang), ("Malgun Gothic", "ko-KR"))
+                    scripts.append("Hangul")
+                elif any("\u4e00" <= c <= "\u9fff" for c in word):
+                    self.assertEqual((font, lang), ("SimSun", "zh-CN"))
+                    scripts.append("Chinese")
                 # The run properties of every run of the case and of its label.
                 for r in [*label_p.findall(f"{W}r"), *case_p.findall(f"{W}r")]:
                     if r.find(f".//{WP}inline") is not None:
@@ -10804,6 +10811,7 @@ class SolidusBreak(unittest.TestCase):
                      "a solidus before an em dash",
                      "Latin words joined by a solidus in a paragraph with w:wordWrap off"):
             self.assertIn(what, whats)
+        self.assertEqual(scripts, ["Chinese"] * 5 + ["Hangul"])
 
 
 class SpaceBeforeTopTwins(unittest.TestCase):
