@@ -694,7 +694,7 @@ def advance_rounding(mode: int) -> Doc:
     )
 
 
-def space_before_top() -> Doc:
+def space_before_top(mode: int = 15) -> Doc:
     exact = ("exact", 20)
 
     def case(label: str, before: float = 24, **props) -> str:
@@ -705,12 +705,15 @@ def space_before_top() -> Doc:
 
     # Cases 2, 6 and 7 rely on mode 15 keeping the paragraph mark that follows a page break
     # on the page of the break; in earlier modes (w:splitPgBreakAndParaMark) an empty
-    # paragraph would start the next page. A variant in another mode must say so.
+    # paragraph may start the next page, which their labels say in those modes. Those
+    # documents also hold sections that start on an odd and on an even page (#616).
+    older = mode != 15
+    mark = " (in this mode the paragraph mark after the break may start this page)" if older else ""
     filler = [f"Filler line {n}" for n in range(1, 34)]
     body = [
         case("Case 1: first paragraph of the document, space before 24 pt"),
         para(page_break_run()),
-        case("Case 2: after a paragraph that holds only a page break"),
+        case("Case 2: after a paragraph that holds only a page break" + mark),
         case("Case 3: page break before, space before 24 pt", page_break_before=True),
         case("Control: page break before, space before 0", before=0, page_break_before=True),
         # 33 lines of 20 pt leave 17.9 pt of the body: case 4 cannot fit and flows.
@@ -718,19 +721,35 @@ def space_before_top() -> Doc:
         case("Case 4: flowed to a new page; the last paragraph of section 1", sect=sect_pr()),
         case("Case 5: first paragraph of section 2, which starts on a new page"),
         para(run("A paragraph with text that ends in a page break.") + page_break_run()),
-        case("Case 6: after a page break that ends a paragraph with text"),
+        case("Case 6: after a page break that ends a paragraph with text" + mark),
         para(page_break_run()),
-        case_in_table("Case 7: first paragraph of a table cell at the top of a page"),
+        case_in_table("Case 7: first paragraph of a table cell at the top of a page" + mark),
         para(run("Reference paragraph between the two tables, single line spacing.")),
         case_in_table("Case 8: first paragraph of a table cell in the middle of a page"),
-        para(run("End of the document.")),
     ]
+    last = ""
+    if older:
+        body += [
+            para(run("The last paragraph of section 2."), sect=sect_pr()),
+            case("Case 9: first paragraph of section 3, which starts on an odd page "
+                 "(w:type oddPage)"),
+            para(run("The last paragraph of section 3."), sect=section(kind="oddPage")),
+            case("Case 10: first paragraph of section 4, which starts on an even page "
+                 "(w:type evenPage)"),
+        ]
+        last = section(kind="evenPage")
+    body.append(para(run("End of the document.")))
+    suffix = "" if mode == 15 else f"-{mode}"
+    sections = ("; sections that start on an odd and on an even page; in compatibility mode "
+                f"{mode}") if older else ""
     return Doc(
-        "E-space-before-top",
+        f"E-space-before-top{suffix}",
         "Space before (24 pt) of a paragraph at the top of a page: document start, after "
         "page breaks, page break before, flowed, section start, in table cells; shaded "
-        "20 pt exact lines mark the paragraph boxes",
+        f"20 pt exact lines mark the paragraph boxes{sections}",
         "".join(body),
+        mode=mode,
+        last_section=last,
     )
 
 
@@ -10513,6 +10532,328 @@ def textbox_vml_inline_in_box() -> Doc:
     )
 
 
+# A paragraph whose first line would go below a floating picture that reaches past the
+# bottom of the page (#659, for #655). On a Letter page with 1 inch margins (a column of
+# 468 pt and a body of 648 pt), each case on a page of its own: the picture at the left
+# margin, wrapped top and bottom with no distances, anchored at the start of a paragraph of
+# 20 sentences, which starts with the case's label.
+PAST_PAGE_SENTENCES = 20
+
+
+def past_page_case(n: int, label: str, size: tuple[float, float], wrap: str,
+                   down: tuple[str, float], before: bool) -> str:
+    """The case's paragraph, its picture and its label first, then 20 sentences; before it,
+    on the same page, a paragraph of one line when before is set."""
+    first = (para(run(f"The paragraph before case {n:02d}, one line."), page_break_before=n > 1)
+             if before else "")
+    picture = wrapped_picture(n, ("margin", 0), wrap, down=down, size=size,
+                              dist=(0, 0, 0, 0))
+    return first + para(
+        picture + run(f"Case {n:02d}: {label}. " + wrap_text(n, PAST_PAGE_SENTENCES)),
+        page_break_before=n > 1 and not before,
+    )
+
+
+def wrap_past_page() -> Doc:
+    column = (LETTER[0] - 2 * MARGIN) / 20
+    body_height = (LETTER[1] - 2 * MARGIN) / 20
+    tall = (108, 800)
+    cases = [
+        ("a picture of 108 x 800 pt at the left margin, 10 pt below the top of its paragraph "
+         "(from paragraph), wrapped top and bottom, no distances, reaching past the page's "
+         "bottom; the paragraph first on its page", tall, TOP_AND_BOTTOM, 10, False),
+        ("the same picture of 108 x 800 pt, 10 pt below the top of its paragraph, wrapped top "
+         "and bottom; the paragraph after a paragraph of one line on the same page", tall,
+         TOP_AND_BOTTOM, 10, True),
+        (f"a picture as wide as the column, {column:g} x 800 pt, 10 pt below the top of its "
+         "paragraph, wrapped square on both sides, no distances, so that no line has room "
+         "beside it; the paragraph first on its page", (column, 800), wrap_square(), 10,
+         False),
+        (f"a picture of 108 x {body_height + 10:g} pt, the body's height and 10 pt, 10 pt below "
+         "the top of its paragraph, wrapped top and bottom, ending 20 pt into the bottom "
+         "margin, so that the first line would go below it into the margin; the paragraph "
+         "first on its page", (108, body_height + 10), TOP_AND_BOTTOM, 10, False),
+        ("the picture of 108 x 800 pt placed from the page's top edge (from page, offset 0), "
+         "wrapped top and bottom, reaching 8 pt past the page's bottom; the paragraph second "
+         "on its page, after a paragraph of one line", tall, TOP_AND_BOTTOM, "page", True),
+    ]
+    body = "".join(
+        past_page_case(n, label, size, wrap,
+                       ("page", 0) if down == "page" else ("paragraph", down), before)
+        for n, (label, size, wrap, down, before) in enumerate(cases, 1)
+    )
+    return Doc(
+        "E-wrap-past-page",
+        "Where Word puts the first lines of a paragraph that would go below a floating picture "
+        "reaching past the page's bottom, on a Letter page, each case on a page of its own: a "
+        "picture of 108 x 800 pt at the left margin, 10 pt below the top of its paragraph, "
+        "wrapped top and bottom, with the paragraph first on its page and after a paragraph of "
+        "one line; a picture as wide as the column wrapped square on both sides; a picture "
+        "ending 20 pt into the bottom margin; and a picture placed from the page's top, with "
+        "the paragraph second on its page",
+        body + para(run("End of the document.")),
+        media=(WRAP_PICTURE,),
+        last_section=section(size=LETTER),
+    )
+
+
+# Lines in parts beside floating pictures (#662, for #511): how Word fills a line that a
+# picture wrapped square on both sides cuts into parts. Each picture is 60 x 160 pt, placed
+# from the left margin and from its paragraph's top, with no distances; each case's label is
+# kept with the paragraph after it, which starts with the case's pictures and holds text long
+# enough to run beside them and on below them; two cases to a page.
+PART_SIZE = (60, 160)
+PART_SENTENCES = 36
+# The inline picture of the narrow side's cases: 50 x 10 pt, a darker grey than the floating
+# pictures (WRAP_PICTURE).
+PART_INLINE = ("image2.png", grey_png(100, 20, 96))
+# A word of about 24 pt in Calibri 11 pt, and one of about 29 pt.
+PART_WORD = "Front"
+PART_LIST_WORD = "Opens"
+
+
+def part_picture(n: int, across: float | str) -> str:
+    """A picture of PART_SIZE across pt from the left margin (or aligned so), wrapped square on
+    both sides at the top of its paragraph, with no distances; n is its docPr id."""
+    return wrapped_picture(n, ("margin", across), wrap_square(), size=PART_SIZE,
+                           dist=(0, 0, 0, 0))
+
+
+def part_text(case: int, first: int = 1, count: int = PART_SENTENCES) -> str:
+    return " ".join(f"Text {k:02d} of case {case:02d} wraps around the object."
+                    for k in range(first, first + count))
+
+
+def part_cases(cases: list[tuple[str, str]]) -> str:
+    """Each case's label, kept with the paragraphs after it (given whole); two cases to a
+    page."""
+    return "".join(
+        para(run(f"Case {n:02d}: {label}"), space=spacing(before=12), keep_next=True,
+             page_break_before=n > 1 and n % 2 == 1)
+        + paragraphs
+        for n, (label, paragraphs) in enumerate(cases, 1)
+    )
+
+
+def wrap_parts() -> Doc:
+    after = spacing(after=12)
+
+    def inline(n: int) -> str:
+        return picture_run(inline_drawing(200 + n, 50, 10,
+                                          drawing_picture(PART_INLINE[0], 50, 10)))
+
+    narrow = [
+        (f"the picture {side} pt from the left margin, so that the left side is {side} pt; the "
+         f"paragraph starts with the word \"{PART_WORD}\" (24.2 pt), then an inline picture of "
+         "50 x 10 pt, then text", side)
+        for side in (20, 30, 40, 60)
+    ]
+    cases = [
+        (label, para(part_picture(n, side) + run(f"{PART_WORD} ") + inline(n)
+                     + run(" " + part_text(n)), space=after))
+        for n, (label, side) in enumerate(narrow, 1)
+    ]
+    cases.append((
+        "two pictures, 120 and 260 pt from the left margin, 80 pt apart, so that a line has "
+        "three parts, of 120, 80 and 131.3 pt",
+        para(part_picture(5, 120) + part_picture(105, 260) + run(part_text(5)), space=after)))
+    for n, (jc, name) in ((6, ("both", "justified (w:jc both)")),
+                          (7, ("center", "centred (w:jc center)"))):
+        cases.append((
+            f"{name}, the picture 180 pt from the left margin: parts of 180 and 211.3 pt; the "
+            "paragraph's 7 sentences end on a line beside the picture with words in both of "
+            "its parts (by Calibri's advances), and the next paragraph, aligned the same, runs "
+            "on beside the picture and below it",
+            para(part_picture(n, 180) + run(part_text(n, 1, 7)), jc=jc)
+            + para(run(part_text(n, 8, PART_SENTENCES - 7)), jc=jc, space=after)))
+    cases.append((
+        "text of 10 pt with a run of 20 pt in the left part of its first line, the picture "
+        "200 pt from the left margin: parts of 200 and 191.3 pt",
+        para(part_picture(8, 200) + run("Case 08 starts ", size=10) + run("Large", size=20)
+             + run(" " + part_text(8), size=10), space=after, mark=size_props(10))))
+    cases.append((
+        "a first-line indent of 36 pt, the picture 120 pt from the left margin: the first "
+        "line's first part from 36 to 120 pt",
+        para(part_picture(9, 120) + run(part_text(9)), ind={"firstLine": 720}, space=after)))
+    cases.append((
+        "a numbered list paragraph, its label 18 pt and its text 36 pt from the margin "
+        "(w:ind left 720, hanging 360, a tab after the label), the picture 120 pt from the "
+        "left margin",
+        para(part_picture(10, 120) + run(part_text(10)), list_item=(1, 0), space=after)))
+    for n, side, room in ((11, 20, "room for the label and its tab but no word"),
+                          (12, 40, "of which the 22 pt past the text's indent are less than "
+                                   f"\"{PART_LIST_WORD}\"")):
+        cases.append((
+            "a numbered list paragraph, its label at the margin and its text 18 pt from it "
+            f"(w:ind left 360, hanging 360), the picture {side} pt from the left margin: a "
+            f"first part of {side} pt, {room}; the text starts with the word "
+            f"\"{PART_LIST_WORD}\" (28.6 pt)",
+            para(part_picture(n, side) + run(f"{PART_LIST_WORD} " + part_text(n)),
+                 list_item=(n - 9, 0), space=after)))
+    numbering = (
+        abstract_num(1, "1A2B3C21", [level(0, "decimal", "%1.", left=720, hanging=360)])
+        + abstract_num(2, "1A2B3C22", [level(0, "decimal", "%1.", left=360, hanging=360)])
+        + abstract_num(3, "1A2B3C23", [level(0, "decimal", "%1.", left=360, hanging=360)])
+        + num(1, 1) + num(2, 2) + num(3, 3)
+    )
+    return Doc(
+        "E-wrap-parts",
+        "How Word fills the parts of the lines beside floating pictures of 60 x 160 pt wrapped "
+        "square on both sides with no distances: a narrow left side of 20, 30, 40 and 60 pt "
+        "before a word of about 24 pt and an inline picture, two pictures that make three "
+        "parts, justified and centred parts and the paragraph's last line beside the picture, "
+        "a run of 20 pt among text of 10 pt, a first-line indent and a list label in the first "
+        "part, and a list label in a first part of 20 and 40 pt",
+        part_cases(cases) + para(run("End of the document.")),
+        numbering=numbering,
+        media=(WRAP_PICTURE, PART_INLINE),
+    )
+
+
+# The words before the tab of cases 02 and 03 of E-wrap-parts-tab: in Calibri 11 pt the
+# first fill the left part of 195.65 pt beside the centred picture, and the last does not
+# fit there.
+PART_TAB_WORDS = 4
+
+
+def wrap_parts_tab(mode: int) -> Doc:
+    after = spacing(after=12)
+    stop = [("left", twips(120))]
+
+    def right_part(n: int) -> str:
+        words = " ".join(f"word{k:02d}" for k in range(1, PART_TAB_WORDS + 2))
+        return run(f"Case {n:02d} {words}") + tab_run() + run("after the tab " + part_text(n))
+
+    cases = [
+        ("a tab stop at 120 pt, the picture centred between the margins: parts of 195.65 pt "
+         "on each side; the tab in the first line's left part, after \"Case 01\"",
+         para(part_picture(1, "center") + run("Case 01") + tab_run()
+              + run("after the tab " + part_text(1)), tabs=stop, space=after)),
+        ("a tab stop at 120 pt, the picture centred between the margins: the tab in the first "
+         f"line's right part, after {PART_TAB_WORDS + 2} words that fill the left part and one "
+         "word in the right part, which starts at 255.65 pt, past the stop",
+         para(part_picture(2, "center") + right_part(2), tabs=stop, space=after)),
+        ("no tab stop of the paragraph's own, default stops every 36 pt, the picture centred "
+         f"between the margins: the tab in the first line's right part, after "
+         f"{PART_TAB_WORDS + 2} words that fill the left part and one word in the right part",
+         para(part_picture(3, "center") + right_part(3), space=after)),
+    ]
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-wrap-parts-tab{suffix}",
+        "Where Word puts the text after a tab in a line beside a floating picture of 60 x 160 "
+        "pt centred between the margins, wrapped square on both sides with no distances: a tab "
+        "stop at 120 pt with the tab in the first line's left part and in its right part, and "
+        f"default stops with the tab in its right part; in compatibility mode {mode}",
+        part_cases(cases) + para(run("End of the document.")),
+        mode=mode,
+        media=(WRAP_PICTURE,),
+    )
+
+
+# Where Word ends a line after a solidus (#616, item 1 and its comments; for #504 and #630).
+# Each case's paragraph holds "Case NN " and one word with a solidus, with a right indent that
+# leaves a line about halfway between the end of the text up to and including the solidus
+# and the end of the first visible character after it: the text up to the solidus fits on
+# the line and the rest of the word does not. The tests measure the widths: Calibri by
+# Carlito's advances, Noto Sans by the TrueType Noto Sans of tests/fonts-word. The East Asian
+# text is in fonts Windows has: SimSun, whose characters and fullwidth forms are 1 em wide
+# (the Word reference of tests/corpus/generated/contract-zh shows it), and Malgun Gothic,
+# whose Hangul advance no measurement here gives, so that case holds for any advance from
+# 0.8 to 1 em. The solidus, an ASCII character, is in Calibri (the w:ascii font) in every
+# case but those in Noto Sans.
+SOLIDUS_FONTS = {
+    "calibri": ("in Calibri 11 pt", ""),
+    "noto": ("in Noto Sans 11 pt",
+             '<w:rFonts w:ascii="Noto Sans" w:hAnsi="Noto Sans" w:eastAsia="Noto Sans" '
+             'w:cs="Noto Sans"/>'),
+    "simsun": ("the Chinese in SimSun (w:eastAsia, language zh-CN), 1 em wide, the solidus in "
+               "Calibri, 11 pt",
+               '<w:rFonts w:eastAsia="SimSun"/><w:lang w:eastAsia="zh-CN"/>'),
+    "malgun": ("the Hangul in Malgun Gothic (w:eastAsia, language ko-KR), the solidus in "
+               "Calibri, 11 pt, placed for any Hangul advance from 0.8 to 1 em",
+               '<w:rFonts w:eastAsia="Malgun Gothic"/><w:lang w:eastAsia="ko-KR"/>'),
+}
+# The inline picture of the case of a solidus before a picture: 12 x 8 pt.
+SOLIDUS_PICTURE = ("image1.png", grey_png(24, 16, 96))
+SOLIDUS_CASES = [
+    # (what the case holds, its font, the text up to and including the solidus, the rest of
+    # the word ("\t" for a tab, None for the inline picture), the line's width in twips)
+    ("Latin words joined by a solidus", "calibri", "and/", "or", 1220),
+    ("Greek words joined by a solidus", "noto", "της/", "των", 1342),
+    ("Cyrillic words joined by a solidus", "noto", "и/", "или", 1145),
+    ("a URL", "calibri", "https://example.com/", "a/b", 2773),
+    ("a path", "calibri", "docs/reports/", "summary.txt", 2019),
+    ("digits on both sides of a solidus", "calibri", "2016/", "679", 1327),
+    ("a digit before a solidus and letters after it", "calibri", "679/", "EU", 1214),
+    ("a solidus before a hyphen", "noto", "τιμή/", "-ών", 1428),
+    ("a word with a solidus wider than the line", "calibri", "Interoperability/",
+     "Standardisation", 2271),
+    ("a solidus before a space", "calibri", "and/", " or", 1245),
+    ("a solidus before a tab", "calibri", "and/", "\tor", 1220),
+    ("a solidus before a closing parenthesis", "calibri", "(and/", ")", 1262),
+    ("a solidus before an inline picture of 12 x 8 pt", "calibri", "and/", None, 1282),
+    ("a solidus before an em dash", "calibri", "and/", "—or", 1262),
+    ("Chinese characters joined by a solidus", "simsun", "東/", "京", 1156),
+    ("Chinese characters joined by a solidus", "simsun", "和/", "或", 1156),
+    ("a solidus before a corner bracket", "simsun", "東/", "「京」", 1156),
+    ("a solidus before a fullwidth parenthesis", "simsun", "東/", "（京）", 1156),
+    ("a solidus before a fullwidth Latin letter", "simsun", "東/", "Ａ", 1156),
+    ("Hangul words joined by a solidus", "malgun", "한국/", "조선", 1310),
+    ("Latin words joined by a solidus in a paragraph with w:wordWrap off", "calibri", "and/",
+     "or", 1220),
+]
+
+
+TAB = "\t"
+
+
+def solidus_run(value: str, props: str) -> str:
+    """A run of the text with these run properties, a w:tab for each tab in it."""
+    inner = "<w:tab/>".join(text(piece) for piece in value.split(TAB))
+    return f"<w:r>{f'<w:rPr>{props}</w:rPr>' if props else ''}{inner}</w:r>"
+
+
+def solidus_case(n: int, what: str, font: str, head: str, tail: str | None, width: int) -> str:
+    description, props = SOLIDUS_FONTS[font]
+    word = head + (tail if tail is not None else "")
+    if tail is None:
+        after = "inline picture after it"
+    else:
+        visible = tail.lstrip()
+        spaces = {"": "it", " ": "the space", TAB: "the tab"}[tail[:len(tail) - len(visible)]]
+        after = f'"{visible[0]}" after {spaces}'
+    label = (f'Case {n:02d}: {what}, "{word.replace(TAB, "[tab]")}", {description}; a line of '
+             f'{width / 20:g} pt holds "Case {n:02d} {head}" but not the {after}')
+    content = solidus_run(f"Case {n:02d} {head}", props)
+    if tail is None:
+        content += picture_run(inline_drawing(1, 12, 8,
+                                              drawing_picture(SOLIDUS_PICTURE[0], 12, 8)))
+    else:
+        content += solidus_run(tail, props)
+    no_wrap = '<w:wordWrap w:val="0"/>' if "w:wordWrap off" in what else None
+    return (para(solidus_run(label, props), space=spacing(before=6), keep_next=True)
+            + para(content, space=no_wrap, ind={"right": TEXT_W - width}))
+
+
+def solidus_break(mode: int) -> Doc:
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-solidus-break{suffix}",
+        "Where Word ends a line after a solidus: a line that holds the text up to and including "
+        "the solidus and not the rest of the word, in Latin, Greek and Cyrillic words, a URL, a "
+        "path, digits, before a hyphen, in a word wider than the line, before a space, a tab, a "
+        "closing parenthesis, an inline picture and an em dash, between Chinese characters in "
+        "SimSun, before a corner bracket, a fullwidth parenthesis and a fullwidth Latin "
+        "letter, between Hangul words in Malgun Gothic, and with w:wordWrap off; in "
+        f"compatibility mode {mode}",
+        "".join(solidus_case(n, *case) for n, case in enumerate(SOLIDUS_CASES, 1))
+        + para(run("End of the document.")),
+        mode=mode,
+        media=(SOLIDUS_PICTURE,),
+    )
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -10801,6 +11142,13 @@ def documents() -> list[Doc]:
         textbox_vml_inline_page_top(),
         textbox_vml_inline_contexts(),
         textbox_vml_inline_in_box(),
+        wrap_past_page(),
+        wrap_parts(),
+        wrap_parts_tab(15),
+        wrap_parts_tab(12),
+        solidus_break(15),
+        solidus_break(14),
+        *(space_before_top(mode) for mode in (14, 12, 11)),
     ]
 
 
