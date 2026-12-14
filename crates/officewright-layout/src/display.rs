@@ -1466,6 +1466,7 @@ impl Painting<'_, '_, '_> {
                 let lines = 0..inner.lines.len();
                 painting.paint_shading(lines.clone(), origin, (None, None), out);
                 painting.paint(lines, origin, out);
+                crate::tables::report_borders(paragraph, self.location, self.fonts);
             }
         }
         if let Some(outline) = text_box.outline() {

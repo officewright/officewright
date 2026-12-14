@@ -8014,6 +8014,272 @@ mod tests {
         );
     }
 
+    /// The rectangles of `color` on `page`: where, how wide and how high.
+    fn rects_of(page: &Page, color: officewright_core::Color) -> Vec<(f64, f64, f64, f64)> {
+        page.items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Rect {
+                    at,
+                    width,
+                    height,
+                    color: drawn,
+                } if *drawn == color => Some((at.x.0, at.y.0, width.0, height.0)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A red single border of 0.5 pt, 1 pt from the text, of `style`.
+    fn red_border(style: crate::ir::BorderStyle) -> crate::ir::Border {
+        crate::ir::Border::default()
+            .with_style(style)
+            .with_width(Pt(0.5))
+            .with_space(Pt(1.0))
+            .with_color(crate::ir::ColorValue::Rgb(officewright_core::Color::rgb(
+                255, 0, 0,
+            )))
+    }
+
+    #[test]
+    fn paragraphs_with_the_same_borders_share_one_box() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #673: two paragraphs of one line with the same borders, all sides and the
+        // border between them, 6 pt apart: the top border above the first only, the border
+        // between them below the first, the bottom border below the second, and the side
+        // borders, 1.5 + 0.96 + 0.48 pt outside the column, reaching through the 6 pt between
+        // them; the top and bottom borders reach the side borders' outer edges.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let border = red_border(BorderStyle::Single);
+        let borders = ParagraphBorders::default()
+            .with_top(Some(border))
+            .with_bottom(Some(border))
+            .with_between(Some(border))
+            .with_start(Some(border))
+            .with_end(Some(border));
+        let document = document(|style| {
+            one_section(vec![
+                lines(style, 1, spacing(0.0, 6.0).with_borders(borders)),
+                lines(style, 1, spacing(0.0, 0.0).with_borders(borders)),
+            ])
+        });
+        let (laid, _) = laid(&document, 10);
+        let laid = laid.expect("pages");
+        let page = laid.pages.first().expect("a page");
+        let tops: Vec<f64> = page.fragments.iter().map(|f| f.top.0).collect();
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(
+            close(tops[0], 21.44) && close(tops[1], 21.44 + 20.0 + 1.44 + 6.0),
+            "{tops:?}"
+        );
+        let rects = rects_of(page, red);
+        let (left, right) = (20.0 - 1.5 - 1.44, 20.0 + 260.0 + 1.5 + 1.44);
+        let mut bands: Vec<(f64, f64, f64, f64)> =
+            rects.iter().copied().filter(|r| r.2 > 100.0).collect();
+        bands.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let ys: Vec<f64> = bands.iter().map(|r| r.1).collect();
+        assert_eq!(ys.len(), 3, "{rects:?}");
+        for (y, want) in ys.iter().zip([20.0, 42.4, 48.88 + 20.0 + 0.96]) {
+            assert!(close(*y, want), "{ys:?}");
+        }
+        for band in &bands {
+            assert!(
+                close(band.0, left) && close(band.0 + band.2, right),
+                "{band:?}"
+            );
+        }
+        let mut sides: Vec<(f64, f64, f64, f64)> = rects
+            .iter()
+            .copied()
+            .filter(|r| r.2 < 1.0 && close(r.0, left))
+            .collect();
+        sides.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let spans: Vec<(f64, f64)> = sides.iter().map(|r| (r.1, r.1 + r.3)).collect();
+        assert_eq!(spans.len(), 2, "{rects:?}");
+        assert!(
+            close(spans[0].0, 20.0) && close(spans[0].1, 42.88),
+            "{spans:?}"
+        );
+        assert!(
+            close(spans[1].0, 42.88) && close(spans[1].1, 70.32),
+            "{spans:?}"
+        );
+    }
+
+    #[test]
+    fn a_floating_object_of_a_bordered_paragraph_is_drawn_where_the_text_goes_around_it() {
+        use crate::ir::{
+            AnchoredObject, BorderStyle, HorizontalAnchor, HorizontalPlacement,
+            HorizontalReference, ImageData, ImageFormat, Inline, ObjectContent, ParagraphBorders,
+            Picture, Size, VerticalAnchor, VerticalPlacement, VerticalReference, Wrap,
+        };
+        // Review of #673: a picture 50 by 40 pt, square wrapped, at the top of a paragraph
+        // whose top border is 31 pt from its text: drawn from the paragraph's top, 20 pt, to
+        // 60 pt; the first line, below the border's room at 52.4 pt, goes beside it, and the
+        // second, from 63.9 pt, at the column's start. The paragraph's top is above the
+        // border's room in laying out the lines as in drawing the picture.
+        let border = red_border(BorderStyle::Single).with_space(Pt(31.0));
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let float = Inline::anchored(
+            AnchoredObject::new(
+                ObjectContent::Picture(Picture::new(image)),
+                Size::new(Pt(50.0), Pt(40.0)),
+                HorizontalAnchor::default()
+                    .with_relative_to(HorizontalReference::Margin)
+                    .with_placement(HorizontalPlacement::Offset(Pt(0.0))),
+                VerticalAnchor::default()
+                    .with_relative_to(VerticalReference::Paragraph)
+                    .with_placement(VerticalPlacement::Offset(Pt(0.0))),
+            )
+            .with_wrap(Wrap::Square),
+        );
+        let paragraph = Paragraph::new(style)
+            .with_props(
+                spacing(0.0, 0.0).with_borders(ParagraphBorders::default().with_top(Some(border))),
+            )
+            .with_inlines([float, Inline::text("A ".repeat(80), style)]);
+        document.add_section(Section::new(setup()).with_blocks([Block::from(paragraph)]));
+        let (laid, _) = laid(&document, 10);
+        let laid = laid.expect("pages");
+        let page = laid.pages.first().expect("a page");
+        let drawn = page
+            .items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Image(image) => Some(image.at.y.0),
+                _ => None,
+            })
+            .expect("the picture");
+        assert!((drawn - 20.0).abs() < 1e-9, "{drawn}");
+        // Where each line starts: the start of its first run, by its baseline.
+        let mut starts: Vec<(f64, f64)> = Vec::new();
+        for item in &page.items {
+            if let DisplayItem::Glyphs(run) = item {
+                let (x, y) = (run.origin.x.0, run.origin.y.0);
+                match starts
+                    .iter_mut()
+                    .find(|(_, baseline)| (baseline - y).abs() < 1e-6)
+                {
+                    Some(start) => start.0 = start.0.min(x),
+                    None => starts.push((x, y)),
+                }
+            }
+        }
+        starts.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert!(starts.len() >= 3, "{starts:?}");
+        assert!(starts[0].0 >= 70.0 - 1e-9, "{starts:?}");
+        assert!((starts[1].0 - 20.0).abs() < 1e-9, "{starts:?}");
+    }
+
+    #[test]
+    fn a_double_border_takes_three_widths_and_draws_two_lines() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #673: a double top border of 0.5 pt, 1 pt from the text: two rectangles
+        // 0.48 pt high, 0.48 pt apart, and the first line 0.48 * 3 + 0.96 pt below the top.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let borders = ParagraphBorders::default().with_top(Some(red_border(BorderStyle::Double)));
+        let document = document(|style| {
+            one_section(vec![lines(
+                style,
+                1,
+                spacing(0.0, 0.0).with_borders(borders),
+            )])
+        });
+        let (laid, _) = laid(&document, 10);
+        let laid = laid.expect("pages");
+        let page = laid.pages.first().expect("a page");
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let rects = rects_of(page, red);
+        let ys: Vec<(f64, f64)> = rects.iter().map(|r| (r.1, r.3)).collect();
+        assert_eq!(ys.len(), 2, "{rects:?}");
+        assert!(close(ys[0].0, 20.0) && close(ys[1].0, 20.96), "{ys:?}");
+        assert!(ys.iter().all(|(_, height)| close(*height, 0.48)), "{ys:?}");
+        let top = page.fragments.first().expect("a fragment").top.0;
+        assert!(close(top, 22.4), "{top}");
+    }
+
+    #[test]
+    fn a_box_cut_over_pages_has_its_top_border_on_the_first_and_its_bottom_on_the_last() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #673: a paragraph of 12 lines of 20 pt with a top and a bottom border, on
+        // pages whose body holds 8 lines: the top border and its room on the first page,
+        // which then holds 7 lines; the bottom border below the last line on the second.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let border = red_border(BorderStyle::Single);
+        let borders = ParagraphBorders::default()
+            .with_top(Some(border))
+            .with_bottom(Some(border));
+        let document = document(|style| {
+            one_section(vec![lines(
+                style,
+                12,
+                spacing(0.0, 0.0)
+                    .with_widow_control(false)
+                    .with_borders(borders),
+            )])
+        });
+        let (laid, _) = laid(&document, 10);
+        let laid = laid.expect("pages");
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let [first, second] = &laid.pages[..] else {
+            panic!("{} pages", laid.pages.len());
+        };
+        let on_first: Vec<f64> = rects_of(first, red).iter().map(|r| r.1).collect();
+        let on_second: Vec<f64> = rects_of(second, red).iter().map(|r| r.1).collect();
+        assert!(
+            on_first.len() == 1 && close(on_first[0], 20.0),
+            "{on_first:?}"
+        );
+        let fragment = first.fragments.first().expect("a fragment");
+        assert_eq!(fragment.lines.len(), 7);
+        let last = second.fragments.first().expect("a fragment");
+        assert!(close(last.top.0, 20.0), "{}", last.top.0);
+        let bottom = 20.0 + 5.0 * 20.0 + 0.96;
+        assert!(
+            on_second.len() == 1 && close(on_second[0], bottom),
+            "{on_second:?}"
+        );
+    }
+
+    #[test]
+    fn a_border_of_another_style_is_drawn_as_a_line_and_reported() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #673: a dashed top border is stroked, 0.48 pt wide, and reported.
+        let borders = ParagraphBorders::default().with_top(Some(red_border(BorderStyle::Dashed)));
+        let document = document(|style| {
+            one_section(vec![lines(
+                style,
+                1,
+                spacing(0.0, 0.0).with_borders(borders),
+            )])
+        });
+        let (laid, report) = laid(&document, 10);
+        let laid = laid.expect("pages");
+        let page = laid.pages.first().expect("a page");
+        let widths: Vec<f64> = page
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Line(line) => Some(line.width.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(widths, [0.48]);
+        assert!(
+            report
+                .entries()
+                .iter()
+                .any(|entry| entry.message().contains("drawn as a plain line")),
+            "{report:?}"
+        );
+    }
+
     #[test]
     fn paragraph_shading_is_behind_each_page_s_lines_from_the_outermost_indent() {
         use crate::ir::{Border, ColorValue, Indent, ParagraphBorders, Shading};
@@ -8080,7 +8346,8 @@ mod tests {
                 )]
             ]
         );
-        // Its top border, of no width, is drawn and not reported (#597).
+        // Its top border, of no width and no space, takes no room and draws nothing, and is
+        // not reported (#597).
         assert!(
             !report
                 .entries()

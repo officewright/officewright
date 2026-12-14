@@ -788,6 +788,11 @@ fn a_paragraph_s_border_takes_its_width_and_space_as_word_draws_them() -> TestRe
             ParagraphBorders::default().with_bottom(Some(border(BorderStyle::Dashed, 0.5))),
         ),
         (
+            "case 06",
+            ("Cut line dashSmallGap", "Part B of case 06"),
+            ParagraphBorders::default().with_bottom(Some(border(BorderStyle::DashSmallGap, 0.5))),
+        ),
+        (
             "case 07",
             ("Part A of case 07", "Cut line on top"),
             ParagraphBorders::default(),
