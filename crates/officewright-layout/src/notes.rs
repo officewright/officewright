@@ -19,6 +19,9 @@ pub(crate) struct NoteNumbers {
     /// How numbers are written otherwise than their formats say: in decimal, or in
     /// English for a language without words.
     pub(crate) departures: Departures,
+    /// How the number of each note whose number departs from its format departs, from
+    /// which [`by_page`](Self::by_page) gives the departures of the numbers it changes.
+    departed: HashMap<NoteId, Departures>,
 }
 
 /// How a note in a section that numbers its notes again on each page is numbered.
@@ -101,9 +104,15 @@ impl NoteNumbers {
                 let (text, departures) =
                     number_text(*number, &paged.format, paged.language.as_deref());
                 *number = number.saturating_add(1);
-                numbers.departures.add(departures);
+                numbers.depart(*note, departures);
                 numbers.numbers.insert(*note, text);
             }
+        }
+        // The numbers depart as they are written now: those of the notes the pages placed
+        // as these pages number them, not as their section did (#607).
+        numbers.departures = Departures::default();
+        for departures in numbers.departed.values() {
+            numbers.departures.add(*departures);
         }
         (numbers.numbers != self.numbers).then_some(numbers)
     }
@@ -114,6 +123,17 @@ impl NoteNumbers {
     pub(crate) fn unplaced(&self, pages: &[Vec<NoteId>]) -> bool {
         let placed: HashSet<NoteId> = pages.iter().flatten().copied().collect();
         self.paged.keys().any(|note| !placed.contains(note))
+    }
+
+    /// Notes how the number of `note` departs from its format: `departures`, which it
+    /// replaces, and adds them to those of all numbers.
+    fn depart(&mut self, note: NoteId, departures: Departures) {
+        self.departures.add(departures);
+        if departures == Departures::default() {
+            self.departed.remove(&note);
+        } else {
+            self.departed.insert(note, departures);
+        }
     }
 
     /// The text of the number of `note`; `None` for a note no reference numbers.
@@ -249,7 +269,7 @@ impl Walk<'_, '_> {
             );
         }
         let (text, departures) = number_text(number, props.format(), language);
-        self.numbers.departures.add(departures);
+        self.numbers.depart(note, departures);
         self.numbers.numbers.insert(note, text);
     }
 }
