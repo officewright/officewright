@@ -6991,19 +6991,21 @@ def exact_lines_para(prefix: str, count: int, height: float = 12) -> str:
     return para(lines(values), space=spacing(line=("exact", height)))
 
 
-def cut_sections(cases: list[tuple[str, str, str, dict]], body_line: float = 12) -> tuple[
-        str, tuple[tuple[str, str], ...], str]:
+def cut_sections(cases: list[tuple[str, str, str, dict]], body_line: float = 12,
+                 empty_footers: bool = False) -> tuple[str, tuple[tuple[str, str], ...], str]:
     """The body, header and footer parts and last section of cases given as (label, header
     paragraphs, footer paragraphs or "", options of section()): a section each, its label
     the one line of its body, of exact body_line pt: short enough to fit the section's
-    width, so that the body asks for one line of room."""
+    width, so that the body asks for one line of room. With empty_footers, a case without a
+    footer gets an empty one of its own, since a section without a footer reference shows
+    the previous section's (ECMA-376 Part 1, §17.10.5)."""
     body, parts, last = "", [], ""
     for n, (label, header, footer, options) in enumerate(cases, 1):
         refs = [("headerReference", "default", f"header{n}.xml")]
         parts.append(header_part(f"header{n}.xml", header))
-        if footer:
+        if footer or empty_footers:
             refs.append(("footerReference", "default", f"footer{n}.xml"))
-            parts.append(header_part(f"footer{n}.xml", footer))
+            parts.append(header_part(f"footer{n}.xml", footer or page_para()))
         last = section(refs=tuple(refs), **options)
         body += para(run(f"Case {n:02d}: {label}"), space=spacing(line=("exact", body_line)),
                      sect=None if n == len(cases) else last)
@@ -11164,7 +11166,7 @@ def header_cut_room() -> Doc:
                           exact_lines_para("footer", footer) if footer else "",
                           {"size": size, "header_distance": distance,
                            "grid": f'<w:docGrid w:linePitch="{pitch}"/>'}))
-    body, parts, last = cut_sections(cases)
+    body, parts, last = cut_sections(cases, empty_footers=True)
     return Doc(
         "E-header-cut-room",
         "With how much room left to the body Word stops cutting a header: 15, 16, 17, 18 and "
@@ -11173,7 +11175,8 @@ def header_cut_room() -> Doc:
         "of 20 lines, and on A3 without a footer, under a document grid of 18 pt (w:linePitch "
         "360); and on A4 without a footer under a grid of 24 pt (w:linePitch 480); headers "
         "and footers of exact 12 pt lines, each label giving the page, the header's lines and "
-        "distance from the top edge, the footer's lines, a grid other than 18 pt and the room",
+        "distance from the top edge, the footer's lines, a grid other than 18 pt and the room; "
+        "a section without a footer has an empty one of its own, so that it shows none",
         body,
         headers=parts,
         last_section=last,
