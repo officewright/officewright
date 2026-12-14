@@ -10578,6 +10578,160 @@ def wrap_past_page() -> Doc:
     )
 
 
+# Lines in parts beside floating pictures (#662, for #511): how Word fills a line that a
+# picture wrapped square on both sides cuts into parts. Each picture is 60 x 160 pt, placed
+# from the left margin and from its paragraph's top, with no distances; each case's label is
+# kept with the paragraph after it, which starts with the case's pictures and holds text long
+# enough to run beside them and on below them; two cases to a page.
+PART_SIZE = (60, 160)
+PART_SENTENCES = 36
+# The inline picture of the narrow side's cases: 50 x 10 pt, a darker grey than the floating
+# pictures (WRAP_PICTURE).
+PART_INLINE = ("image2.png", grey_png(100, 20, 96))
+# A word of about 24 pt in Calibri 11 pt, and one of about 29 pt.
+PART_WORD = "Front"
+PART_LIST_WORD = "Opens"
+
+
+def part_picture(n: int, across: float | str) -> str:
+    """A picture of PART_SIZE across pt from the left margin (or aligned so), wrapped square on
+    both sides at the top of its paragraph, with no distances; n is its docPr id."""
+    return wrapped_picture(n, ("margin", across), wrap_square(), size=PART_SIZE,
+                           dist=(0, 0, 0, 0))
+
+
+def part_text(case: int, first: int = 1, count: int = PART_SENTENCES) -> str:
+    return " ".join(f"Text {k:02d} of case {case:02d} wraps around the object."
+                    for k in range(first, first + count))
+
+
+def part_cases(cases: list[tuple[str, str]]) -> str:
+    """Each case's label, kept with the paragraphs after it (given whole); two cases to a
+    page."""
+    return "".join(
+        para(run(f"Case {n:02d}: {label}"), space=spacing(before=12), keep_next=True,
+             page_break_before=n > 1 and n % 2 == 1)
+        + paragraphs
+        for n, (label, paragraphs) in enumerate(cases, 1)
+    )
+
+
+def wrap_parts() -> Doc:
+    after = spacing(after=12)
+
+    def inline(n: int) -> str:
+        return picture_run(inline_drawing(200 + n, 50, 10,
+                                          drawing_picture(PART_INLINE[0], 50, 10)))
+
+    narrow = [
+        (f"the picture {side} pt from the left margin, so that the left side is {side} pt; the "
+         f"paragraph starts with the word \"{PART_WORD}\" (24.2 pt), then an inline picture of "
+         "50 x 10 pt, then text", side)
+        for side in (20, 30, 40, 60)
+    ]
+    cases = [
+        (label, para(part_picture(n, side) + run(f"{PART_WORD} ") + inline(n)
+                     + run(" " + part_text(n)), space=after))
+        for n, (label, side) in enumerate(narrow, 1)
+    ]
+    cases.append((
+        "two pictures, 120 and 260 pt from the left margin, 80 pt apart, so that a line has "
+        "three parts, of 120, 80 and 131.3 pt",
+        para(part_picture(5, 120) + part_picture(105, 260) + run(part_text(5)), space=after)))
+    for n, (jc, name) in ((6, ("both", "justified (w:jc both)")),
+                          (7, ("center", "centred (w:jc center)"))):
+        cases.append((
+            f"{name}, the picture 180 pt from the left margin: parts of 180 and 211.3 pt; the "
+            "paragraph's 7 sentences end on a line beside the picture with words in both of "
+            "its parts (by Calibri's advances), and the next paragraph, aligned the same, runs "
+            "on beside the picture and below it",
+            para(part_picture(n, 180) + run(part_text(n, 1, 7)), jc=jc)
+            + para(run(part_text(n, 8, PART_SENTENCES - 7)), jc=jc, space=after)))
+    cases.append((
+        "text of 10 pt with a run of 20 pt in the left part of its first line, the picture "
+        "200 pt from the left margin: parts of 200 and 191.3 pt",
+        para(part_picture(8, 200) + run("Case 08 starts ", size=10) + run("Large", size=20)
+             + run(" " + part_text(8), size=10), space=after, mark=size_props(10))))
+    cases.append((
+        "a first-line indent of 36 pt, the picture 120 pt from the left margin: the first "
+        "line's first part from 36 to 120 pt",
+        para(part_picture(9, 120) + run(part_text(9)), ind={"firstLine": 720}, space=after)))
+    cases.append((
+        "a numbered list paragraph, its label 18 pt and its text 36 pt from the margin "
+        "(w:ind left 720, hanging 360, a tab after the label), the picture 120 pt from the "
+        "left margin",
+        para(part_picture(10, 120) + run(part_text(10)), list_item=(1, 0), space=after)))
+    for n, side, room in ((11, 20, "room for the label and its tab but no word"),
+                          (12, 40, "of which the 22 pt past the text's indent are less than "
+                                   f"\"{PART_LIST_WORD}\"")):
+        cases.append((
+            "a numbered list paragraph, its label at the margin and its text 18 pt from it "
+            f"(w:ind left 360, hanging 360), the picture {side} pt from the left margin: a "
+            f"first part of {side} pt, {room}; the text starts with the word "
+            f"\"{PART_LIST_WORD}\" (28.6 pt)",
+            para(part_picture(n, side) + run(f"{PART_LIST_WORD} " + part_text(n)),
+                 list_item=(n - 9, 0), space=after)))
+    numbering = (
+        abstract_num(1, "1A2B3C21", [level(0, "decimal", "%1.", left=720, hanging=360)])
+        + abstract_num(2, "1A2B3C22", [level(0, "decimal", "%1.", left=360, hanging=360)])
+        + abstract_num(3, "1A2B3C23", [level(0, "decimal", "%1.", left=360, hanging=360)])
+        + num(1, 1) + num(2, 2) + num(3, 3)
+    )
+    return Doc(
+        "E-wrap-parts",
+        "How Word fills the parts of the lines beside floating pictures of 60 x 160 pt wrapped "
+        "square on both sides with no distances: a narrow left side of 20, 30, 40 and 60 pt "
+        "before a word of about 24 pt and an inline picture, two pictures that make three "
+        "parts, justified and centred parts and the paragraph's last line beside the picture, "
+        "a run of 20 pt among text of 10 pt, a first-line indent and a list label in the first "
+        "part, and a list label in a first part of 20 and 40 pt",
+        part_cases(cases) + para(run("End of the document.")),
+        numbering=numbering,
+        media=(WRAP_PICTURE, PART_INLINE),
+    )
+
+
+# The words before the tab of cases 02 and 03 of E-wrap-parts-tab: in Calibri 11 pt the
+# first fill the left part of 195.65 pt beside the centred picture, and the last does not
+# fit there.
+PART_TAB_WORDS = 4
+
+
+def wrap_parts_tab(mode: int) -> Doc:
+    after = spacing(after=12)
+    stop = [("left", twips(120))]
+
+    def right_part(n: int) -> str:
+        words = " ".join(f"word{k:02d}" for k in range(1, PART_TAB_WORDS + 2))
+        return run(f"Case {n:02d} {words}") + tab_run() + run("after the tab " + part_text(n))
+
+    cases = [
+        ("a tab stop at 120 pt, the picture centred between the margins: parts of 195.65 pt "
+         "on each side; the tab in the first line's left part, after \"Case 01\"",
+         para(part_picture(1, "center") + run("Case 01") + tab_run()
+              + run("after the tab " + part_text(1)), tabs=stop, space=after)),
+        ("a tab stop at 120 pt, the picture centred between the margins: the tab in the first "
+         f"line's right part, after {PART_TAB_WORDS + 2} words that fill the left part and one "
+         "word in the right part, which starts at 255.65 pt, past the stop",
+         para(part_picture(2, "center") + right_part(2), tabs=stop, space=after)),
+        ("no tab stop of the paragraph's own, default stops every 36 pt, the picture centred "
+         f"between the margins: the tab in the first line's right part, after "
+         f"{PART_TAB_WORDS + 2} words that fill the left part and one word in the right part",
+         para(part_picture(3, "center") + right_part(3), space=after)),
+    ]
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-wrap-parts-tab{suffix}",
+        "Where Word puts the text after a tab in a line beside a floating picture of 60 x 160 "
+        "pt centred between the margins, wrapped square on both sides with no distances: a tab "
+        "stop at 120 pt with the tab in the first line's left part and in its right part, and "
+        f"default stops with the tab in its right part; in compatibility mode {mode}",
+        part_cases(cases) + para(run("End of the document.")),
+        mode=mode,
+        media=(WRAP_PICTURE,),
+    )
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -10867,6 +11021,9 @@ def documents() -> list[Doc]:
         textbox_vml_inline_contexts(),
         textbox_vml_inline_in_box(),
         wrap_past_page(),
+        wrap_parts(),
+        wrap_parts_tab(15),
+        wrap_parts_tab(12),
     ]
 
 

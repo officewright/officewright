@@ -10245,5 +10245,352 @@ class WrapPastPage(unittest.TestCase):
         self.assertIn("End of the document.", [b14_text(p) for p in self.body.findall(f"{W}p")])
 
 
+def fill_parts(words, parts, sizes=None):
+    """First fit of the words into lines cut into parts of these widths, in Calibri (Carlito's
+    advances) at the size of each word (11 pt unless sizes gives one per word): each line's
+    words in each part, the left part first."""
+    sizes = sizes or [11] * len(words)
+
+    def width(chosen):
+        return (sum(carlito_width(words[k], sizes[k]) for k in chosen)
+                + sum(carlito_width(" ", sizes[k]) for k in chosen[1:]))
+
+    lines, at = [], 0
+    while at < len(words):
+        line = []
+        for part in parts:
+            chosen = []
+            while at < len(words) and width(chosen + [at]) <= part:
+                chosen.append(at)
+                at += 1
+            line.append([words[k] for k in chosen])
+        if not any(line):
+            raise ValueError(f"{words[at]} fits in no part")
+        lines.append(line)
+    return lines
+
+
+class WrapParts(unittest.TestCase):
+    """#662: the parts of lines beside floating pictures wrapped square on both sides, in
+    E-wrap-parts and the tab cases of E-wrap-parts-tab (mode 15) and -12; every label read
+    against its markup, and the numbers it gives checked by Calibri's advances (Carlito)."""
+
+    COLUMN = rules.TEXT_W / 20
+    SIZE = (60.0, 160.0)
+
+    def doc(self, name):
+        return next(doc for doc in rules.documents() if doc.name == name)
+
+    def cases(self, name):
+        """Each case by number: its label and the paragraphs after it up to the next label
+        or the end of the document."""
+        parts = dict(rules.parts(self.doc(name)))
+        body = ElementTree.fromstring(parts["word/document.xml"]).find(f"{W}body")
+        found, current = {}, None
+        for p in body.findall(f"{W}p"):
+            text = b14_text(p)
+            match = re.match(r"Case (\d\d): (.*)", text)
+            if match and p.find(f".//{WP}anchor") is None:
+                current = int(match[1])
+                self.assertIsNotNone(p.find(f"{W}pPr/{W}keepNext"), text)
+                found[current] = (match[2], p, [])
+            elif text == "End of the document.":
+                current = None
+            elif current is not None:
+                found[current][2].append(p)
+        return found
+
+    def pictures(self, paragraphs):
+        """The floating pictures of the case: each checked to be 60 x 160 pt, wrapped square
+        on both sides with no distances, placed from the paragraph's top and the margin; their
+        places across."""
+        places = []
+        for anchor in (a for p in paragraphs for a in p.iter(f"{WP}anchor")):
+            facts = b14_anchor(anchor)
+            self.assertEqual(facts["size"], self.SIZE)
+            self.assertEqual(facts["wrap"], "wrapSquare")
+            self.assertEqual(anchor.find(f"{WP}wrapSquare").get("wrapText"), "bothSides")
+            self.assertEqual(tuple(int(anchor.get(f"dist{side}")) for side in "TBLR"),
+                             (0, 0, 0, 0))
+            self.assertEqual(facts["down"], ("paragraph", 0.0))
+            self.assertEqual(facts["across"][0], "margin")
+            self.assertFalse(facts["behind"])
+            self.assertEqual(facts["picture"], "rIdimage1")
+            places.append(facts["across"][1])
+        # Each anchored at the start of the first paragraph, before any text.
+        first = paragraphs[0].findall(f"{W}r")
+        self.assertEqual([r.find(f".//{WP}anchor") is not None for r in first[:len(places)]],
+                         [True] * len(places))
+        self.assertTrue(all(b14_text(r) == "" for r in first[:len(places)]))
+        return places
+
+    def parts_of(self, places):
+        """The widths of the parts of a line beside pictures at these offsets."""
+        edges = [0.0]
+        for x in sorted(places):
+            edges += [x, x + self.SIZE[0]]
+        edges.append(self.COLUMN)
+        return [round(edges[k + 1] - edges[k], 2) for k in range(0, len(edges), 2)]
+
+    def runs_below(self, paragraphs, parts, sizes=(11,)):
+        """The text cannot all fit beside the pictures: wider than as many lines of the parts
+        as the smallest line height lets beside them."""
+        text = " ".join(b14_text(p) for p in paragraphs)
+        size = min(sizes)
+        beside = -(-self.SIZE[1] // carlito_line_height(size))
+        self.assertGreater(carlito_width(text, size), beside * sum(parts))
+
+    def order(self, p):
+        """The paragraph's runs: their text, "TAB" for a tab, "INLINE" for an inline picture
+        and "ANCHOR" for a floating one."""
+        out = []
+        for r in p.findall(f"{W}r"):
+            if r.find(f".//{WP}anchor") is not None:
+                out.append("ANCHOR")
+            elif r.find(f".//{WP}inline") is not None:
+                out.append("INLINE")
+            elif r.find(f"{W}tab") is not None:
+                out.append("TAB")
+            else:
+                out.append(b14_text(r))
+        return out
+
+    def run_size(self, r):
+        size = r.find(f"{W}rPr/{W}sz")
+        return 11 if size is None else int(size.get(f"{W}val")) / 2
+
+    def test_parts_cases(self):
+        doc = self.doc("E-wrap-parts")
+        self.assertEqual(doc.mode, 15)
+        parts = dict(rules.parts(doc))
+        numbering = ElementTree.fromstring(parts["word/numbering.xml"])
+        abstract_of = {n.get(f"{W}numId"): n.find(f"{W}abstractNumId").get(f"{W}val")
+                       for n in numbering.iter(f"{W}num")}
+        levels = {a.get(f"{W}abstractNumId"): a.find(f"{W}lvl")
+                  for a in numbering.iter(f"{W}abstractNum")}
+        cases = self.cases("E-wrap-parts")
+        self.assertEqual(sorted(cases), list(range(1, 13)))
+        lists = []
+        for n, (label, label_p, paragraphs) in cases.items():
+            with self.subTest(case=n, label=label):
+                holder = paragraphs[0]
+                places = self.pictures(paragraphs)
+                parts_found = self.parts_of(places)
+                text = b14_text(holder)
+                # Two cases to a page.
+                self.assertEqual(label_p.find(f"{W}pPr/{W}pageBreakBefore") is not None,
+                                 n > 1 and n % 2 == 1)
+                single = re.search(r"the picture (\d+) pt from the left margin", label)
+                if single:
+                    self.assertEqual(places, [float(single[1])])
+                side = re.search(r"so that the left side is (\d+) pt", label)
+                if side:
+                    self.assertEqual(parts_found[0], float(side[1]))
+                pair = re.search(r"two pictures, (\d+) and (\d+) pt from the left margin, "
+                                 r"(\d+) pt apart, so that a line has three parts, of "
+                                 r"([\d.]+), ([\d.]+) and ([\d.]+) pt", label)
+                if pair:
+                    self.assertEqual(places, [float(pair[1]), float(pair[2])])
+                    self.assertEqual(places[1] - places[0] - self.SIZE[0], float(pair[3]))
+                    self.assertEqual(parts_found, [float(v) for v in pair.groups()[3:]])
+                self.assertEqual(len(places), 2 if pair else 1)
+                two = re.search(r"parts of ([\d.]+) and ([\d.]+) pt", label)
+                if two:
+                    self.assertEqual(parts_found, [float(two[1]), float(two[2])])
+                starts = re.search(r'starts with the word "(\w+)" \(([\d.]+) pt\)', label)
+                if starts:
+                    word, width = starts[1], float(starts[2])
+                    self.assertEqual(round(carlito_width(word), 1), width)
+                    self.assertTrue(text.startswith(word + " "))
+                if "then an inline picture of 50 x 10 pt, then text" in label:
+                    # The word, the inline picture, then the sentences, spaces between.
+                    self.assertEqual(self.order(holder),
+                                     ["ANCHOR", f"{word} ", "INLINE",
+                                      " " + rules.part_text(n)])
+                    (inline,) = holder.iter(f"{WP}inline")
+                    extent = inline.find(f"{WP}extent")
+                    self.assertEqual((int(extent.get("cx")), int(extent.get("cy"))),
+                                     (50 * EMU_PT, 10 * EMU_PT))
+                    self.assertEqual(inline.find(f".//{DML}blip").get(f"{REL_ID}embed"),
+                                     "rIdimage2")
+                    # The question: "about 24 pt", wider than the narrowest side and narrower
+                    # than the others.
+                    self.assertTrue(20 < carlito_width(word) < 30)
+                else:
+                    self.assertEqual(list(holder.iter(f"{WP}inline")), [])
+                # Alignment, and the paragraph that ends beside the picture.
+                jc = {"justified (w:jc both)": "both", "centred (w:jc center)": "center"}
+                named = [value for key, value in jc.items() if label.startswith(key)]
+                for p in paragraphs:
+                    found = p.find(f"{W}pPr/{W}jc")
+                    self.assertEqual(None if found is None else found.get(f"{W}val"),
+                                     named[0] if named else None)
+                ends = re.search(r"the paragraph's (\d+) sentences end on a line beside the "
+                                 r"picture with words in both of its parts", label)
+                self.assertEqual(bool(ends), bool(named))
+                if ends:
+                    count = int(ends[1])
+                    self.assertEqual(text, rules.part_text(n, 1, count))
+                    lines = fill_parts(text.split(" "), parts_found)
+                    # Every line, the last too, wholly beside the picture.
+                    self.assertLessEqual(len(lines) * carlito_line_height(11), self.SIZE[1])
+                    self.assertTrue(all(lines[-1]))
+                    # The next paragraph goes on with the sentences and runs on below.
+                    self.assertIn("the next paragraph, aligned the same, runs on beside the "
+                                  "picture and below it", label)
+                    self.assertEqual(len(paragraphs), 2)
+                    self.assertTrue(b14_text(paragraphs[1]).startswith(
+                        f"Text {count + 1:02d} of case {n:02d} "))
+                else:
+                    self.assertEqual(len(paragraphs), 1)
+                # Sizes: 11 pt but for the case of a run of 20 pt among text of 10 pt.
+                sizes = [self.run_size(r) for r in holder.findall(f"{W}r")
+                         if b14_text(r)]
+                if "text of 10 pt with a run of 20 pt in the left part of its first line" in label:
+                    self.assertEqual(sorted(set(sizes)), [10, 20])
+                    self.assertEqual(sizes.count(20), 1)
+                    runs = [r for r in holder.findall(f"{W}r") if b14_text(r)]
+                    big = sizes.index(20)
+                    # The text before the run of 20 pt, and the run, fit in the left part.
+                    before = "".join(b14_text(r) for r in runs[:big])
+                    self.assertLessEqual(carlito_width(before, 10)
+                                         + carlito_width(b14_text(runs[big]), 20),
+                                         parts_found[0])
+                    self.assertEqual(holder.find(f"{W}pPr/{W}rPr/{W}sz").get(f"{W}val"), "20")
+                    self.runs_below(paragraphs, parts_found, sizes=(10, 20))
+                else:
+                    self.assertEqual(set(sizes), {11})
+                    self.runs_below(paragraphs, parts_found)
+                # Indents and list labels.
+                ind = holder.find(f"{W}pPr/{W}ind")
+                indent = re.search(r"a first-line indent of (\d+) pt, .* the first line's "
+                                   r"first part from (\d+) to (\d+) pt", label)
+                if indent:
+                    self.assertEqual(ind.attrib, {f"{W}firstLine": str(int(indent[1]) * 20)})
+                    self.assertEqual((float(indent[2]), float(indent[3])),
+                                     (float(indent[1]), places[0]))
+                else:
+                    self.assertIsNone(ind)
+                num_pr = holder.find(f"{W}pPr/{W}numPr")
+                listed = re.search(r"a numbered list paragraph, its label (at the margin|"
+                                   r"(\d+) pt) and its text (\d+) pt from (the margin|it) "
+                                   r"\(w:ind left (\d+), hanging (\d+)", label)
+                self.assertEqual(num_pr is not None, bool(listed))
+                if listed:
+                    num_id = num_pr.find(f"{W}numId").get(f"{W}val")
+                    lists.append(abstract_of[num_id])
+                    lvl = levels[abstract_of[num_id]]
+                    self.assertEqual(num_pr.find(f"{W}ilvl").get(f"{W}val"), "0")
+                    self.assertEqual((lvl.find(f"{W}numFmt").get(f"{W}val"),
+                                      lvl.find(f"{W}lvlText").get(f"{W}val"),
+                                      lvl.find(f"{W}start").get(f"{W}val")),
+                                     ("decimal", "%1.", "1"))
+                    # A tab after the label: no w:suff.
+                    self.assertIsNone(lvl.find(f"{W}suff"))
+                    lvl_ind = lvl.find(f"{W}pPr/{W}ind")
+                    left, hanging = int(listed[5]), int(listed[6])
+                    self.assertEqual((int(lvl_ind.get(f"{W}left")),
+                                      int(lvl_ind.get(f"{W}hanging"))), (left, hanging))
+                    label_at = 0 if listed[1] == "at the margin" else float(listed[2])
+                    self.assertEqual(label_at, (left - hanging) / 20)
+                    self.assertEqual(float(listed[3]), left / 20)
+                    first_part = re.search(r"a first part of (\d+) pt", label)
+                    if first_part:
+                        self.assertEqual(parts_found[0], float(first_part[1]))
+                        room = parts_found[0] - left / 20
+                        # The label "1." and its tab, which ends at the text's indent, fit.
+                        self.assertLessEqual(carlito_width("1."), left / 20)
+                        self.assertLessEqual(left / 20, parts_found[0])
+                        if "room for the label and its tab but no word" in label:
+                            self.assertLess(room, min(carlito_width(w)
+                                                      for w in text.split(" ")))
+                        past = re.search(r'of which the (\d+) pt past the text\'s indent are '
+                                         r'less than "(\w+)"', label)
+                        if past:
+                            self.assertEqual(room, float(past[1]))
+                            self.assertLess(room, carlito_width(past[2]))
+                        self.assertTrue(text.startswith(f"{rules.PART_LIST_WORD} "))
+        # The issue's narrow sides, its two pictures 80 pt apart, and the list cases' first
+        # parts.
+        sides = [float(re.search(r"the left side is (\d+) pt", label)[1])
+                 for label, _, _ in cases.values() if "the left side is" in label]
+        self.assertEqual(sides, [20, 30, 40, 60])
+        self.assertIn("80 pt apart", cases[5][0])
+        self.assertEqual([re.search(r"a first part of (\d+) pt", cases[n][0])[1]
+                          for n in (11, 12)], ["20", "40"])
+        # Each list case has a list of its own, so that every label reads "1.".
+        self.assertEqual(len(lists), 3)
+        self.assertEqual(len(set(lists)), 3)
+        # Every drawing has an id of its own.
+        ids = [d.get("id") for d in ElementTree.fromstring(parts["word/document.xml"]).iter(
+            f"{WP}docPr")]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(struct.unpack(">II", parts["word/media/image2.png"][16:24]), (100, 20))
+
+    def test_tab_cases(self):
+        bodies = {}
+        for name, mode in (("E-wrap-parts-tab", 15), ("E-wrap-parts-tab-12", 12)):
+            doc = self.doc(name)
+            self.assertEqual(doc.mode, mode)
+            self.assertTrue(doc.purpose.endswith(f"in compatibility mode {mode}"))
+            parts = dict(rules.parts(doc))
+            settings = ElementTree.fromstring(parts["word/settings.xml"])
+            # Mode 12 is a document without the setting.
+            self.assertEqual([s.get(f"{W}val") for s in settings.iter(f"{W}compatSetting")
+                              if s.get(f"{W}name") == "compatibilityMode"],
+                             ["15"] if mode == 15 else [])
+            self.assertEqual(settings.find(f"{W}defaultTabStop").get(f"{W}val"), "720")
+            bodies[name] = parts["word/document.xml"]
+            cases = self.cases(name)
+            self.assertEqual(sorted(cases), [1, 2, 3])
+            for n, (label, label_p, paragraphs) in cases.items():
+                with self.subTest(name=name, case=n, label=label):
+                    (holder,) = paragraphs
+                    self.assertEqual(self.pictures(paragraphs), ["center"])
+                    side = (self.COLUMN - self.SIZE[0]) / 2
+                    self.assertIn("the picture centred between the margins", label)
+                    if "parts of 195.65 pt on each side" in label:
+                        self.assertEqual(side, 195.65)
+                    tabs = holder.find(f"{W}pPr/{W}tabs")
+                    if label.startswith("a tab stop at 120 pt"):
+                        self.assertEqual([(t.get(f"{W}val"), t.get(f"{W}pos"))
+                                          for t in tabs], [("left", "2400")])
+                        stop = 120
+                    else:
+                        self.assertTrue(label.startswith("no tab stop of the paragraph's own, "
+                                                         "default stops every 36 pt"))
+                        self.assertIsNone(tabs)
+                        stop = None
+                    order = self.order(holder)
+                    self.assertEqual(order[0], "ANCHOR")
+                    self.assertEqual(order.count("TAB"), 1)
+                    before = order[1:order.index("TAB")]
+                    after = order[order.index("TAB") + 1:]
+                    self.assertEqual(after, ["after the tab " + rules.part_text(n)])
+                    (before,) = before
+                    self.runs_below(paragraphs, [side, side])
+                    if "the tab in the first line's left part" in label:
+                        self.assertIn(f'after "{before}"', label)
+                        # The tab's text ends before the stop, which is in the left part.
+                        self.assertLess(carlito_width(before), stop)
+                        self.assertLess(stop, side)
+                    else:
+                        self.assertIn("the tab in the first line's right part", label)
+                        words = before.split(" ")
+                        filled = re.search(r"after (\d+) words that fill the left part and "
+                                           r"one word in the right part", label)
+                        count = int(filled[1])
+                        self.assertEqual(len(words), count + 1)
+                        self.assertLessEqual(carlito_width(" ".join(words[:count])), side)
+                        self.assertGreater(carlito_width(" ".join(words[:count + 1])), side)
+                        self.assertLessEqual(carlito_width(words[count]), side)
+                        right = re.search(r"which starts at ([\d.]+) pt, past the stop", label)
+                        if stop is not None:
+                            self.assertEqual(float(right[1]), side + self.SIZE[0])
+                            self.assertGreater(float(right[1]), stop)
+        # The same body in both modes.
+        self.assertEqual(bodies["E-wrap-parts-tab"], bodies["E-wrap-parts-tab-12"])
+
+
 if __name__ == "__main__":
     unittest.main()
