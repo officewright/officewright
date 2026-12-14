@@ -351,3 +351,37 @@ fn spans_a_rule_across_the_cell_or_text_box_it_is_in() {
     };
     assert!((width(&after.inlines()[0]) - 451.3).abs() < 1e-9);
 }
+
+#[test]
+fn spans_a_rule_in_a_note_across_the_section_wherever_its_reference_is() {
+    let body = format!(
+        r#"<w:tbl><w:tblGrid><w:gridCol w:w="2880"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:tc></w:tr></w:tbl><w:p>{}</w:p>{SECTION}"#,
+        rule("width:0;height:1pt", "")
+    );
+    let footnotes = format!(
+        r#"<w:footnotes xmlns:w="{W}"><w:footnote w:id="1"><w:p>{}</w:p></w:footnote></w:footnotes>"#,
+        rule("width:0;height:1pt", "")
+    );
+    let document = with_parts(&body, &[("footnotes", "footnotes.xml", footnotes)]);
+    let translation = translate(&document);
+    let ir::Block::Table(table) = &translation.document().sections()[0].blocks()[0] else {
+        panic!("a table first");
+    };
+    let ir::Block::Paragraph(holder) = &table.rows()[0].cells()[0].blocks()[0] else {
+        panic!("a paragraph in the cell");
+    };
+    let Some(ir::Inline::NoteReference { note, .. }) = holder.inlines().first() else {
+        panic!("a note reference: {:?}", holder.inlines());
+    };
+    let note = translation.document().note(*note).unwrap();
+    let ir::Block::Paragraph(paragraph) = &note.blocks()[0] else {
+        panic!("a paragraph in the note");
+    };
+    // Not the cell's 144 pt less its margins.
+    assert!((shape(&paragraph.inlines()[0]).1.width().0 - 451.3).abs() < 1e-9);
+    // The body after the table has the section's width too.
+    let ir::Block::Paragraph(after) = &translation.document().sections()[0].blocks()[1] else {
+        panic!("a paragraph after the table");
+    };
+    assert!((shape(&after.inlines()[0]).1.width().0 - 451.3).abs() < 1e-9);
+}

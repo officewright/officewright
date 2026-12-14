@@ -284,6 +284,9 @@ struct Translator<'a> {
     /// That of a cell is its columns' in the table's grid, which Word may widen or narrow
     /// as it fits the table.
     text_width: Pt,
+    /// The width of the text of the section being translated: [`text_width`](Self::text_width)
+    /// in its body, and that of its notes, wherever their references are.
+    section_width: Pt,
     /// The width of the lines of the paragraph being translated: [`text_width`](Self::text_width)
     /// less its indents at the start and the end.
     paragraph_width: Pt,
@@ -407,6 +410,7 @@ impl<'a> Translator<'a> {
             last_body: false,
             link_keys: HashMap::new(),
             text_width: Pt(0.0),
+            section_width: Pt(0.0),
             paragraph_width: Pt(0.0),
             link_targets: HashSet::new(),
             link_bytes: 0,

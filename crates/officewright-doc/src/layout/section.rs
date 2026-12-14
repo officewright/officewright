@@ -264,6 +264,7 @@ pub(super) fn section<'a>(t: &mut Translator<'a>, section: Section<'a>) -> ir::S
         &[(settings.endnotes(), true), (properties.endnotes(), false)],
     );
     t.text_width = text_width(&page, &columns);
+    t.section_width = t.text_width;
     let headers = t.header_footer_set(section, true);
     let footers = t.header_footer_set(section, false);
     let blocks = t.body_blocks(section.blocks());
