@@ -642,6 +642,8 @@ mod tests {
     #[test]
     fn subset_tags_are_six_capitals_and_depend_on_the_font_and_its_data() {
         let tag = subset_tag("Font", b"glyphs", false);
+        // The tag a font in no role of its own has always had: no PDF renames its subsets.
+        assert_eq!(tag, "HZOLDQ");
         assert_eq!(tag.len(), 6);
         assert!(tag.bytes().all(|b| b.is_ascii_uppercase()), "{tag}");
         assert_eq!(tag, subset_tag("Font", b"glyphs", false));
