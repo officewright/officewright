@@ -1168,8 +1168,10 @@ fn dash_lengths(pattern: UnderlineDashes) -> &'static [f64] {
 /// left edge, so that it does not start again at each run, as Word's references of
 /// `E-underline.docx` and `E-underline-24.docx` show it (#309). Each quarter of a period
 /// is a curve that meets the sine and its slope at both ends, and a quarter cut by an end
-/// of the line is that part of its curve. Where in its period the wave is at the page's
-/// left edge, on its middle and rising, is ours until Word's PDF shows it.
+/// of the line is that part of its curve. At the page's left edge the wave is at its
+/// crest, as Word's rasters of `E-underline` and `E-underline-24` (cases 15 and 16) show
+/// it to within a few hundredths of a period (review of #769). How far it swings, which
+/// the caller gives, is a hypothesis: those rasters suggest about 0.85 of it.
 fn underline_wave((start, end): (f64, f64), y: f64, swing: f64) -> pdf::GraphicsPath {
     use std::f64::consts::FRAC_PI_6;
 
@@ -1193,8 +1195,9 @@ fn underline_wave((start, end): (f64, f64), y: f64, swing: f64) -> pdf::Graphics
         }
         let from = index * quarter;
         let next = (from + quarter).min(end);
+        // A quarter later than the sine's: the page's left edge on a crest.
         let shape = QUARTERS
-            .get(index.rem_euclid(4.0) as usize)
+            .get((index + 1.0).rem_euclid(4.0) as usize)
             .copied()
             .unwrap_or_default();
         index += 1.0;

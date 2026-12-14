@@ -559,7 +559,14 @@ impl Painting<'_, '_, '_> {
                                 .underline()
                                 .is_some_and(|underline| underline.kind() == UnderlineKind::Words);
                             self.decorate(
-                                run, &style, piece, x, baseline, color, words_only, &mut front,
+                                (*item, run),
+                                &style,
+                                piece,
+                                x,
+                                baseline,
+                                color,
+                                words_only,
+                                &mut front,
                             );
                         }
                     }
@@ -995,7 +1002,7 @@ impl Painting<'_, '_, '_> {
     #[allow(clippy::too_many_arguments)] // reason: the piece's place and look, computed once by the caller
     fn decorate(
         &mut self,
-        run: &TextRun,
+        (item, run): (usize, &TextRun),
         style: &RunStyle,
         piece: &Piece,
         x: f64,
@@ -1007,10 +1014,17 @@ impl Painting<'_, '_, '_> {
         let Some(face) = run.face.and_then(|id| self.fonts.face(id)) else {
             return;
         };
+        let raised = baseline - rise(run, style, Some(&face));
         // The underline at the run's formatted size, on its baseline moved by its own
-        // position only; the strikethrough with the text as drawn.
-        let underline_at = (run.formatted_size, baseline - style.position().0);
-        let baseline = baseline - rise(run, style, Some(&face));
+        // position only, but for a superscript or subscript that it underlines alone
+        // (`Painting::underline_place`); the strikethrough with the text as drawn.
+        let underline_at = self.underline_place(
+            item,
+            style,
+            (run.formatted_size, run.size),
+            (baseline, raised),
+        );
+        let baseline = raised;
         // The piece's glyphs are placed from the column's start edge, `x` from the page's.
         let to_page = x - piece.x.0;
         let hyphen = matches!(piece.kind, PieceKind::Hyphen { .. });
@@ -1031,6 +1045,49 @@ impl Painting<'_, '_, '_> {
             color,
             out,
         );
+    }
+}
+
+impl Painting<'_, '_, '_> {
+    /// Where the underline of item `item` in `style` goes, at which size: `sizes` its
+    /// formatted and drawn sizes and `baselines` the line's baseline and the one its text
+    /// is drawn on. Word draws one line along underlined text: under "1st", "1" and the
+    /// superscript "st" both underlined, at the formatted size on the line's baseline,
+    /// moved by `w:position` only (`E-underline`, #309). A superscript or subscript with no
+    /// underlined text on the baseline next to it keeps its own line, under the text as it
+    /// is drawn, raised or lowered (`E-underline-24`, case 19, #769).
+    fn underline_place(
+        &self,
+        item: usize,
+        style: &RunStyle,
+        (formatted, drawn): (Pt, Pt),
+        (baseline, raised): (f64, f64),
+    ) -> (Pt, f64) {
+        let shifted = style.vertical() != VerticalPosition::Baseline;
+        if shifted && !self.underlined_text_beside(item) {
+            (drawn, raised)
+        } else {
+            (formatted, baseline - style.position().0)
+        }
+    }
+
+    /// Whether an item next to item `item` is underlined text or an underlined tab on the
+    /// baseline, neither a superscript nor a subscript.
+    fn underlined_text_beside(&self, item: usize) -> bool {
+        let items = &self.layout.itemized.items;
+        let underlined = |at: Option<usize>| {
+            at.and_then(|at| items.get(at))
+                .and_then(|item| match item {
+                    Item::Text(run) => Some(run.style),
+                    Item::Tab(style) => Some(*style),
+                    _ => None,
+                })
+                .and_then(|id| self.document.run_style(id))
+                .is_some_and(|style| {
+                    style.underline().is_some() && style.vertical() == VerticalPosition::Baseline
+                })
+        };
+        underlined(item.checked_sub(1)) || underlined(item.checked_add(1))
     }
 }
 
@@ -1154,7 +1211,8 @@ impl Painting<'_, '_, '_> {
         let choice = self.fonts.choose(&family, bold, italic);
         let face = choice.face.and_then(|id| self.fonts.face(id));
         let raised = baseline - rise_at(&style, formatted, face.as_deref());
-        let underline_at = (formatted, baseline - style.position().0);
+        let underline_at =
+            self.underline_place(item, &style, (formatted, size), (baseline, raised));
         let reach = self.reach(face.as_deref(), formatted, &style);
         let background = self.background_of(&style, behind, span, (baseline, reach), bounds);
         let color = text_color(style.color(), background);
