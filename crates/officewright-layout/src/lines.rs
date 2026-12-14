@@ -98,8 +98,8 @@ enum PastEnd {
     Wrap,
     /// Before mode 15: a start stop of the paragraph's own past the end is taken.
     Take,
-    /// Before mode 15, in a table cell or a text box, and a list label's tab in every
-    /// mode: the tab reaches the end.
+    /// Before mode 15, in a table cell or a text box, or in a part of a line that ends at
+    /// a floating object, and a list label's tab in every mode: the tab reaches the end.
     Reach,
 }
 
@@ -1361,7 +1361,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// and text boxes follow the rule of mode 15 as the body does is a hypothesis until a
     /// Word render: the renders show body paragraphs only. Before mode 15, the stop Word
     /// takes past the end is past the margin (`E-tab-margin-alone-12`); a part of a line
-    /// that ends at a floating object, short of the column's end, takes no stop past it,
+    /// that ends at a floating object, short of the end the column and the paragraph's end
+    /// indent give the line ([`Breaker::ends_at_object`]), takes no stop past it,
     /// and the tab reaches its end, so that the text after it goes on in the next part
     /// instead of over the object (#663): a hypothesis until Word renders it (#662).
     fn past_end(&self) -> PastEnd {
@@ -2330,7 +2331,9 @@ impl Cursor {
     ///   past the edge of the page. Hypotheses until a Word render: that the automatic
     ///   stops past the end are not taken; that mode 11 takes the paragraph's own as
     ///   modes 12 and 14 do; and that in table cells and text boxes, which the renders do
-    ///   not show and where the text would run past the cell or the box, none is taken.
+    ///   not show and where the text would run past the cell or the box, none is taken;
+    ///   and that none is taken past the end of a part of a line that ends at a floating
+    ///   object, where the text would be drawn over the object (#663).
     ///
     /// A stop at the end itself is within the line: Word's render of `cv-en-compact.docx`
     /// ends the text of an end tab at the right margin.
