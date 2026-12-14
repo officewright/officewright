@@ -1043,14 +1043,14 @@
     },
     "tests/corpus/generated/cv-en-sidebar-open.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9492,
-      "ssim_min": 0.9492,
+      "ssim_mean": 0.9497,
+      "ssim_min": 0.9497,
       "text_score": 1.0
     },
     "tests/corpus/generated/cv-en-sidebar.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9455,
-      "ssim_min": 0.9455,
+      "ssim_mean": 0.9461,
+      "ssim_min": 0.9461,
       "text_score": 1.0
     },
     "tests/corpus/generated/invoice-de-open.docx": {
@@ -1117,14 +1117,14 @@
     },
     "tests/corpus/generated/invoice-en-standard-open.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9845,
-      "ssim_min": 0.9845,
+      "ssim_mean": 0.9848,
+      "ssim_min": 0.9848,
       "text_score": 1.0
     },
     "tests/corpus/generated/invoice-en-standard.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9777,
-      "ssim_min": 0.9777,
+      "ssim_mean": 0.9783,
+      "ssim_min": 0.9783,
       "text_score": 1.0
     },
     "tests/corpus/generated/invoice-ru-open.docx": {
@@ -1195,26 +1195,26 @@
     },
     "tests/corpus/generated/quote-zh.docx": {
       "line_agreement": 0.4419,
-      "ssim_mean": 0.8325,
-      "ssim_min": 0.8325,
+      "ssim_mean": 0.8324,
+      "ssim_min": 0.8324,
       "text_score": 0.2968
     },
     "tests/corpus/word-rules/E-advance-rounding-12.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9769,
-      "ssim_min": 0.9769,
+      "ssim_mean": 0.9771,
+      "ssim_min": 0.9771,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-advance-rounding-14.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9769,
-      "ssim_min": 0.9769,
+      "ssim_mean": 0.9771,
+      "ssim_min": 0.9771,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-advance-rounding-15.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9769,
-      "ssim_min": 0.9769,
+      "ssim_mean": 0.9771,
+      "ssim_min": 0.9771,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-anchor-column-character.docx": {
