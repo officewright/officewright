@@ -1801,6 +1801,197 @@ fn before_word_2013_a_tab_past_the_end_of_a_part_beside_an_object_does_not_take_
     );
 }
 
+/// A paragraph of exact lines with a start stop at `stop` from the margin and an end
+/// indent of `end_indent` that holds `objects`, then `text` and 2 words after a tab.
+fn tab_after(
+    style: RunStyleId,
+    objects: Vec<Inline>,
+    (stop, end_indent): (f64, f64),
+    text: &str,
+) -> Block {
+    use crate::ir::{Indent, TabKind, TabStop};
+
+    let props = exact()
+        .with_indent(Indent::default().with_end(Pt(end_indent)))
+        .with_tabs([TabStop::default()
+            .with_position(Pt(stop))
+            .with_kind(TabKind::Start)]);
+    let mut inlines = objects;
+    inlines.extend([
+        Inline::text(text, style),
+        Inline::tab(style),
+        words(2, style),
+    ]);
+    Paragraph::new(style)
+        .with_props(props)
+        .with_inlines(inlines)
+        .into()
+}
+
+#[test]
+fn before_word_2013_a_tab_takes_no_stop_past_the_end_of_a_line_over_an_object_it_meets() {
+    // #741, in mode 12: a line that ends at its end indent or at the margin, with a floating
+    // object just past that end, has no parts. Before Word 2013 a tab to a start stop past
+    // the end of the line is taken, as past the margin (`E-tab-margin-alone-12`); a stop
+    // over an object the line meets is not, and the tab reaches the line's end, as in a
+    // part that ends at an object (a hypothesis until #662's render): the 2 words after it
+    // go on the next line, and none is drawn over the object.
+    let cases = [
+        // An end indent of 80, the line from 20 to 200, and a picture from 220 to 280 on
+        // the page, with a stop at 210 from the margin, at 230.
+        ((60.0, 50.0), 200.0, (210.0, 80.0)),
+        // A picture in the right margin, from 290 to 300, with a stop at 275, at 295.
+        ((10.0, 50.0), 270.0, (275.0, 0.0)),
+    ];
+    for (size, across, tab) in cases {
+        let document = document(|style, document| {
+            let wrapping = Wrapping::square([0.0; 4]);
+            let object = picture(document, size, at(across), from_paragraph(0.0), wrapping);
+            vec![tab_after(style, vec![object], tab, "AAAA AAAA")]
+        });
+        let (laid, _) = lay(&document);
+        let page = &laid.pages[0];
+        let (from, to) = (20.0 + across, 20.0 + across + size.0);
+        let over: Vec<(f64, f64)> = page
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyphs(run) => Some((run.origin.x.0, run.origin.y.0)),
+                _ => None,
+            })
+            .filter(|&(x, y)| x >= from && x < to && y < 70.0)
+            .collect();
+        assert!(over.is_empty(), "text over the picture at {over:?}");
+        assert_eq!(
+            parts(page),
+            [
+                (20.0, 36.0, "AAAA AAAA".to_owned()),
+                (20.0, 56.0, "AAAA AAAA".to_owned()),
+            ],
+            "{tab:?}"
+        );
+    }
+    // A line below the object, which it does not meet, still takes the stop: a picture in
+    // the right margin, from 290 to 300 and from 20 to 30 down, beside the first line only;
+    // the tab on the second line takes the text after it to 295.
+    let below = document(|style, document| {
+        let wrapping = Wrapping::square([0.0; 4]);
+        let object = picture(
+            document,
+            (10.0, 10.0),
+            at(270.0),
+            from_paragraph(0.0),
+            wrapping,
+        );
+        let text = ["AAAA"; 11].join(" ");
+        vec![tab_after(style, vec![object], (275.0, 0.0), &text)]
+    });
+    let (laid, _) = lay(&below);
+    assert_eq!(
+        parts(&laid.pages[0]),
+        [
+            (20.0, 36.0, ["AAAA"; 9].join(" ")),
+            (20.0, 56.0, "AAAA AAAA".to_owned()),
+            (295.0, 56.0, "AAAA".to_owned()),
+            (20.0, 76.0, "AAAA".to_owned()),
+        ]
+    );
+    // So does a line that goes below an object wrapped top and bottom, from 20 to 60 down,
+    // past the picture in the right margin, from 20 to 40: from 60, it meets neither.
+    let gone_below = document(|style, document| {
+        let wrapping = Wrapping {
+            wrap: Wrap::TopAndBottom,
+            side: WrapSide::BothSides,
+            distances: [0.0; 4],
+        };
+        let above = picture(
+            document,
+            (100.0, 40.0),
+            at(0.0),
+            from_paragraph(0.0),
+            wrapping,
+        );
+        let wrapping = Wrapping::square([0.0; 4]);
+        let margin = picture(
+            document,
+            (10.0, 20.0),
+            at(270.0),
+            from_paragraph(0.0),
+            wrapping,
+        );
+        vec![tab_after(
+            style,
+            vec![above, margin],
+            (275.0, 0.0),
+            "AAAA AAAA",
+        )]
+    });
+    let (laid, _) = lay(&gone_below);
+    assert_eq!(
+        parts(&laid.pages[0]),
+        [
+            (20.0, 76.0, "AAAA AAAA".to_owned()),
+            (295.0, 76.0, "AAAA".to_owned()),
+            (20.0, 96.0, "AAAA".to_owned()),
+        ]
+    );
+    // And a stop past the line's end that is not over an object the line meets, with an
+    // end indent of 80, the line from 20 to 200: before a picture from 240 to 280, a stop
+    // at 190 from the margin, at 210, whose word ends at 234; past a picture from 220 to
+    // 240, a stop at 230, at 250.
+    for (size, across, stop) in [((40.0, 50.0), 220.0, 190.0), ((20.0, 50.0), 200.0, 230.0)] {
+        let document = document(|style, document| {
+            let wrapping = Wrapping::square([0.0; 4]);
+            let object = picture(document, size, at(across), from_paragraph(0.0), wrapping);
+            vec![tab_after(style, vec![object], (stop, 80.0), "AAAA AAAA")]
+        });
+        let (laid, _) = lay(&document);
+        assert_eq!(
+            parts(&laid.pages[0]),
+            [
+                (20.0, 36.0, "AAAA AAAA".to_owned()),
+                (20.0 + stop, 36.0, "AAAA".to_owned()),
+                (20.0, 56.0, "AAAA".to_owned()),
+            ],
+            "{stop}"
+        );
+    }
+}
+
+#[test]
+fn a_line_laid_out_beside_an_object_past_its_end_is_laid_out_again_where_none_is() {
+    // A picture in the right margin, from 290 to 300 and from 20 to 180 down, beside the 7
+    // lines of 9 words of the first paragraph and the first line of the second, from 160,
+    // which takes no stop over it (#741): the second paragraph's tab reaches its end, and
+    // its 2 lines do not fit, so widow control moves them on. On page 2, where nothing is
+    // past its end, the paragraph is laid out again, and its tab takes the stop at 295.
+    let document = document(|style, document| {
+        let wrapping = Wrapping::square([0.0; 4]);
+        let object = picture(
+            document,
+            (10.0, 160.0),
+            at(270.0),
+            from_paragraph(0.0),
+            wrapping,
+        );
+        vec![
+            paragraph(style, vec![object], 63),
+            tab_after(style, Vec::new(), (275.0, 0.0), "AAAA AAAA"),
+        ]
+    });
+    let (laid, _) = lay(&document);
+    assert_eq!(laid.pages.len(), 2);
+    assert_eq!(words_per_line(&laid.pages[0]), [9; 7]);
+    assert_eq!(
+        parts(&laid.pages[1]),
+        [
+            (20.0, 36.0, "AAAA AAAA".to_owned()),
+            (295.0, 36.0, "AAAA".to_owned()),
+            (20.0, 56.0, "AAAA".to_owned()),
+        ]
+    );
+}
+
 #[test]
 fn shading_and_bar_tabs_reach_through_the_room_above_a_line() {
     use crate::ir::{ColorValue, Shading, TabKind, TabStop};

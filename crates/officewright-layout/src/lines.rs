@@ -23,7 +23,7 @@ use crate::metrics::{LineMetrics, TypoRule, line_metrics};
 use crate::report::{Location, ReportKind};
 use crate::shape::{ShapedRun, Shaper, ShapingFace};
 use crate::tabs::{Stop, TabStops};
-use crate::wrap::{self, Around};
+use crate::wrap::{self, Around, Kept};
 
 /// Where the baseline of a line of exact height is, as a share of the height from its
 /// top: Word's renders of `E-line-exact.docx` (Calibri 11 in lines of 8, 12, 20 and 30
@@ -96,7 +96,8 @@ enum PastEnd {
     /// an end stop past it is taken at the end; in table cells and text boxes too, a
     /// hypothesis until a Word render.
     Wrap,
-    /// Before mode 15: a start stop of the paragraph's own past the end is taken.
+    /// Before mode 15: a start stop of the paragraph's own past the end is taken, but not
+    /// one over a floating object the line meets ([`Breaker::objects_past_end`]).
     Take,
     /// Before mode 15, in a table cell or a text box, or in a part of a line that ends at
     /// a floating object, and a list label's tab in every mode: the tab reaches the end.
@@ -152,6 +153,9 @@ pub(crate) struct Line {
     /// The parts of the column that floating objects beside the line leave it, from left
     /// to right, which narrow its edges; empty where none is beside it.
     pub(crate) parts: Vec<Part>,
+    /// The floating objects the line meets past its end, from the start edge of the column
+    /// across, where a tab takes no stop ([`Breaker::objects_past_end`]).
+    pub(crate) objects: Vec<(Pt, Pt)>,
 }
 
 impl Line {
@@ -163,6 +167,15 @@ impl Line {
     /// The room of each of the line's parts.
     pub(crate) fn rooms(&self) -> Vec<(Pt, Pt)> {
         self.parts.iter().map(|part| part.room).collect()
+    }
+
+    /// What a layout that keeps the line as it is needs of it (`Around::kept`).
+    pub(crate) fn kept(&self) -> Kept {
+        Kept {
+            above: self.above,
+            rooms: self.rooms(),
+            objects: self.objects.clone(),
+        }
     }
 
     /// The pieces of each of the line's parts, from left to right: all of them, for a line
@@ -458,6 +471,9 @@ pub(crate) struct Breaker<'p, 'f, 'b> {
     /// Whether a later part of the same line follows the part being fitted, which then
     /// stays empty where what starts it does not fit (`Breaker::fit`).
     part_follows: bool,
+    /// The floating objects the line being fitted meets past its end, from the start edge
+    /// of the column across ([`Breaker::objects_past_end`]).
+    objects: Vec<(Pt, Pt)>,
     /// Whether the paragraph is in a text box.
     in_box: bool,
 }
@@ -506,6 +522,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             around,
             room: None,
             part_follows: false,
+            objects: Vec::new(),
             in_box,
         };
         breaker.scales = breaker.measure_items();
@@ -868,9 +885,12 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // The cuts that shaped the units at the end of a part again: those of the line
         // before stay, those of a round given up are undone, the last first.
         let mut splices = Vec::new();
-        if let Some((above, rooms)) = around.kept.get(index) {
+        if let Some(kept) = around.kept.get(index) {
+            self.objects.clone_from(&kept.objects);
+            let rooms = &kept.rooms;
             let (end, mut line, last) = self.row(rooms, (start, first), &mut splices, &mut make);
-            line.above = *above;
+            line.above = kept.above;
+            line.objects.clone_from(&kept.objects);
             return (end, line, last);
         }
         let (column, top) = (around.origin.0, y.unwrap_or(around.origin.1));
@@ -889,8 +909,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 .iter()
                 .map(|&(from, to)| (Pt(from - column), Pt(to - column)))
                 .collect();
+            self.objects =
+                self.objects_past_end(around.exclusions, column, top + room.above, height);
             let (end, mut line, last) = self.row(&rooms, (start, first), &mut splices, &mut make);
             line.above = Pt(room.above);
+            line.objects.clone_from(&self.objects);
             tallest = tallest.max(line.height.0);
             let settled = wrap::room(around.exclusions, top, line.height.0, edges) == room;
             round += 1;
@@ -1216,7 +1239,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     } else {
                         PastEnd::Reach
                     };
-                    cursor.tab(&self.tabs, right, rule);
+                    cursor.tab(&self.tabs, right, rule, &self.objects);
                     if from.0 <= right.0 + EPSILON && cursor.x.0 > right.0 + EPSILON {
                         beyond.get_or_insert(index);
                     }
@@ -1364,7 +1387,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// that ends at a floating object, short of the end the column and the paragraph's end
     /// indent give the line ([`Breaker::ends_at_object`]), takes no stop past it,
     /// and the tab reaches its end, so that the text after it goes on in the next part
-    /// instead of over the object (#663): a hypothesis until Word renders it (#662).
+    /// instead of over the object (#663): a hypothesis until Word renders it (#662). So does
+    /// a tab to a stop over a floating object the line meets past its end, where it has no
+    /// part that ends at the object ([`Breaker::objects_past_end`], #741).
     fn past_end(&self) -> PastEnd {
         if self.document.settings().compat_mode() >= CompatMode::Word2013 {
             PastEnd::Wrap
@@ -1375,11 +1400,48 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         }
     }
 
+    /// The end the column and the paragraph's end indent give its lines, from the start
+    /// edge of the column.
+    fn indent_end(&self) -> f64 {
+        self.width.0 - self.paragraph.props().indent().end().0
+    }
+
     /// Whether the line's current part ends at a floating object, short of the end the
     /// column and the paragraph's end indent give the line.
     fn ends_at_object(&self) -> bool {
-        let end = self.width.0 - self.paragraph.props().indent().end().0;
+        let end = self.indent_end();
         self.room.is_some_and(|(_, to)| to.0 < end - EPSILON)
+    }
+
+    /// The floating objects of `exclusions` that a line `height` high from `y` down the
+    /// page meets past the end the column and the paragraph's end indent give it, each from
+    /// its left edge to its right, distances included, from the start edge of the column,
+    /// at `column` across the page. Before Word 2013, where the line has no part that ends
+    /// at an object ([`Breaker::ends_at_object`]), a tab takes no start stop past its end
+    /// that lies over one of them, but reaches the line's end, so that the text after it
+    /// goes on the next line instead of over the object (#741), as in a part that ends at
+    /// an object ([`PastEnd::Reach`]): a hypothesis until Word renders a stop over an
+    /// object (#662). None where a tab takes no stop past the end: from Word 2013 on, in
+    /// table cells and in text boxes.
+    fn objects_past_end(
+        &self,
+        exclusions: &[wrap::Exclusion],
+        column: f64,
+        y: f64,
+        height: f64,
+    ) -> Vec<(Pt, Pt)> {
+        if self.document.settings().compat_mode() >= CompatMode::Word2013
+            || self.cell
+            || self.in_box
+        {
+            return Vec::new();
+        }
+        let end = column + self.indent_end();
+        exclusions
+            .iter()
+            .filter(|exclusion| exclusion.meets(y, y + height) && exclusion.right > end + EPSILON)
+            .map(|exclusion| (Pt(exclusion.left - column), Pt(exclusion.right - column)))
+            .collect()
     }
 
     /// Whether a tab at `x` goes to a start stop past `end`, the end of the line.
@@ -1656,7 +1718,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 } else {
                     PastEnd::Reach
                 };
-                let (x, width, leader) = cursor.tab(&self.tabs, right, rule);
+                let (x, width, leader) = cursor.tab(&self.tabs, right, rule, &self.objects);
                 pieces.push(Piece {
                     x,
                     width,
@@ -1736,6 +1798,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             overflow: fit.overflow,
             above: Pt(0.0),
             parts: Vec::new(),
+            objects: Vec::new(),
         }
     }
 
@@ -2379,11 +2442,18 @@ impl Cursor {
     ///   modes 12 and 14 do; and that in table cells and text boxes, which the renders do
     ///   not show and where the text would run past the cell or the box, none is taken;
     ///   and that none is taken past the end of a part of a line that ends at a floating
-    ///   object, where the text would be drawn over the object (#663).
+    ///   object, nor one over `objects`, the floating objects the line meets past its end,
+    ///   where the text would be drawn over the object (#663, #741).
     ///
     /// A stop at the end itself is within the line: Word's render of `cv-en-compact.docx`
     /// ends the text of an end tab at the right margin.
-    fn tab(&mut self, tabs: &TabStops, end: Pt, past_end: PastEnd) -> (Pt, Pt, TabLeader) {
+    fn tab(
+        &mut self,
+        tabs: &TabStops,
+        end: Pt,
+        past_end: PastEnd,
+        objects: &[(Pt, Pt)],
+    ) -> (Pt, Pt, TabLeader) {
         if let Some(pending) = self.pending.take() {
             self.x = Pt(pending.start.0 + pending.width() + pending.text);
         }
@@ -2404,7 +2474,13 @@ impl Cursor {
                     position: end,
                     ..stop
                 })
-            } else if past_end == PastEnd::Take && stop.kind == TabKind::Start && !stop.automatic {
+            } else if past_end == PastEnd::Take
+                && stop.kind == TabKind::Start
+                && !stop.automatic
+                && !objects.iter().any(|&(from, to)| {
+                    stop.position.0 > from.0 - EPSILON && stop.position.0 < to.0 - EPSILON
+                })
+            {
                 Some(stop)
             } else {
                 None
@@ -3337,7 +3413,7 @@ mod tests {
     fn lay_around(
         make: impl Fn(RunStyleId, RunStyleId) -> Vec<Inline>,
         exclusions: &[crate::wrap::Exclusion],
-        kept: Vec<(Pt, Vec<(Pt, Pt)>)>,
+        kept: Vec<Kept>,
     ) -> (ParagraphLayout, Vec<String>) {
         lay_around_with(ParagraphProps::default(), make, exclusions, kept)
     }
@@ -3347,7 +3423,7 @@ mod tests {
         props: ParagraphProps,
         make: impl Fn(RunStyleId, RunStyleId) -> Vec<Inline>,
         exclusions: &[crate::wrap::Exclusion],
-        kept: Vec<(Pt, Vec<(Pt, Pt)>)>,
+        kept: Vec<Kept>,
     ) -> (ParagraphLayout, Vec<String>) {
         let make = |small, big, _: &mut Document| make(small, big);
         lay_around_full((minimal(), props, make), exclusions, kept)
@@ -3362,7 +3438,7 @@ mod tests {
             impl FnOnce(RunStyleId, RunStyleId, &mut Document) -> Vec<Inline>,
         ),
         exclusions: &[crate::wrap::Exclusion],
-        kept: Vec<(Pt, Vec<(Pt, Pt)>)>,
+        kept: Vec<Kept>,
     ) -> (ParagraphLayout, Vec<String>) {
         let book = book(vec![font]);
         let mut document = Document::default();
@@ -3490,18 +3566,52 @@ mod tests {
         let make = |small, _| vec![Inline::text(words(30), small)];
         let (before, _) = lay_around(make, &object_from_30(), Vec::new());
         assert_eq!(widths(&before), [236.0, 236.0, 130.0, 130.0, 50.5]);
-        let kept: Vec<_> = before
-            .lines
-            .iter()
-            .take(3)
-            .map(|line| (line.above, line.rooms()))
-            .collect();
+        let kept: Vec<_> = before.lines.iter().take(3).map(Line::kept).collect();
         let (again, _) = lay_around(make, &[], kept);
         assert_eq!(again.lines.get(..3), before.lines.get(..3));
         let rooms: Vec<_> = again.lines.iter().map(Line::rooms).collect();
         let beside = vec![(Pt(110.0), Pt(260.0))];
         assert_eq!(rooms, [vec![], vec![], beside, vec![]]);
         assert_eq!(widths(&again), [236.0, 236.0, 130.0, 183.0]);
+    }
+
+    #[test]
+    fn a_line_laid_out_before_keeps_the_objects_it_met_past_its_end() {
+        use crate::ir::{TabKind, TabStop};
+
+        // In mode 12, an object from 265 to 275 across, past the column's end at 260, and a
+        // start stop at 270, over it (#741): the tab reaches the line's end, and the 2 words
+        // after it go on the next line. Laid out again with its first line kept and nothing
+        // to go around, the paragraph keeps that line as it was, the stop not taken, where
+        // it would take the stop and keep the word after it.
+        let props = ParagraphProps::default().with_tabs([TabStop::default()
+            .with_position(Pt(270.0))
+            .with_kind(TabKind::Start)]);
+        let make = |small, _| {
+            vec![
+                Inline::text(words(2), small),
+                Inline::tab(small),
+                Inline::text(words(2), small),
+            ]
+        };
+        let object = [crate::wrap::Exclusion {
+            top: 0.0,
+            bottom: 100.0,
+            left: 265.0,
+            right: 275.0,
+            side: Some(crate::ir::WrapSide::BothSides),
+        }];
+        let (before, _) = lay_around_with(props.clone(), make, &object, Vec::new());
+        assert_eq!(widths(&before), [260.0, 50.5]);
+        let first = before.lines.first().map(|line| line.objects.clone());
+        assert_eq!(first, Some(vec![(Pt(265.0), Pt(275.0))]));
+        let kept: Vec<_> = before.lines.iter().take(1).map(Line::kept).collect();
+        let (again, _) = lay_around_with(props.clone(), make, &[], kept);
+        assert_eq!(again.lines.get(..1), before.lines.get(..1));
+        assert_eq!(widths(&again), [260.0, 50.5]);
+        // Laid out with nothing to go around and no line kept, the tab takes the stop.
+        let (alone, _) = lay_around_with(props, make, &[], Vec::new());
+        assert_eq!(widths(&alone), [294.0, 24.0]);
     }
 
     /// An object from 100 to 160 across, from 0 to 100 down, wrapped square on both
@@ -3858,13 +3968,8 @@ mod tests {
         // lays out the 4 words left on one line of the whole column.
         let make = |small, _| vec![Inline::text(words(10), small)];
         let (before, _) = lay_around(make, &object_in_the_middle(), Vec::new());
-        let kept: Vec<_> = before
-            .lines
-            .iter()
-            .take(1)
-            .map(|line| (line.above, line.rooms()))
-            .collect();
-        assert_eq!(kept.first().map(|kept| kept.1.len()), Some(2));
+        let kept: Vec<_> = before.lines.iter().take(1).map(Line::kept).collect();
+        assert_eq!(kept.first().map(|kept| kept.rooms.len()), Some(2));
         let (again, _) = lay_around(make, &[], kept);
         assert_eq!(again.lines.get(..1), before.lines.get(..1));
         let rooms: Vec<usize> = again.lines.iter().map(|line| line.parts.len()).collect();
@@ -4031,12 +4136,7 @@ mod tests {
         let above: Vec<f64> = layout.lines.iter().map(|line| line.above.0).collect();
         assert_eq!(above, [0.0, 0.0, 77.0, 0.0]);
         assert_eq!(layout.height(), Pt(4.0 * 11.5 + 77.0));
-        let kept = layout
-            .lines
-            .iter()
-            .take(3)
-            .map(|line| (line.above, line.rooms()))
-            .collect();
+        let kept = layout.lines.iter().take(3).map(Line::kept).collect();
         let (again, _) = lay_around(make, &[], kept);
         assert_eq!(again.lines.get(2).map(|line| line.above), Some(Pt(77.0)));
         assert_eq!(again.height(), layout.height());
