@@ -600,13 +600,13 @@ mod tests {
         use crate::ir::{RunFonts, RunStyle};
         use crate::report::ReportKind;
         // Issue #405: a paragraph longer than the itemizer cuts runs at (4,096 bytes) in a
-        // face whose `A` makes two glyphs of thousands of lookups: HarfRust finds where its
+        // face whose `A` makes three glyphs of thousands of lookups: HarfRust finds where its
         // clusters start, and that work takes the layout past its allowance, so the next
         // paragraph's text, in another face, is drawn nominally, and that is reported.
         let many = crate::testing::renamed(
             crate::testing::with_multiplied_a_and_unused_lookups(
                 crate::testing::minimal(),
-                2,
+                3,
                 16_383,
             ),
             "Officewright Many",
