@@ -424,8 +424,10 @@ fn german(number: u32, ordinal: bool) -> String {
                 .unwrap_or_default(),
         );
     }
-    /// `number` below 1000; `alone` when nothing comes before it, where one hundred is
-    /// `hundert`, not `einhundert`.
+    /// `number` below 1000; `alone` when it is the whole number, not the thousands of a
+    /// larger one: one hundred is then `hundert`, not `einhundert`, as Word writes it
+    /// (`E-number-formats-languages`, #709). In the thousands, as in 100 000, it stays
+    /// `einhundert`: a hypothesis until a reference shows one.
     fn below_thousand(number: u32, alone: bool, text: &mut String) {
         let (hundreds, rest) = (number / 100, number % 100);
         if hundreds > 0 {
@@ -729,7 +731,8 @@ mod tests {
     }
 
     /// Hex as Word's reference `E-number-formats-limits` writes it, cases 03 to 05 (#707):
-    /// a number up to 65535 in hex digits, 65536 and above not at all.
+    /// 32767 and 32768 in hex digits, 65536 not at all; 65535 as `FFFF` follows `MAX_HEX`,
+    /// whose limit between them is a hypothesis.
     #[test]
     fn hex_stops_after_four_digits() {
         let hex = |number| written(number, &NumberFormat::Hex, Words::English);
