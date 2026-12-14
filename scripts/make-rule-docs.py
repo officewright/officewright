@@ -10437,7 +10437,8 @@ def textbox_vml_inline_page_top() -> Doc:
 # space before (E-textbox-vml-inline); on a later line and at the top of a page it does not
 # (E-textbox-vml-inline-second-line, -page-top). These ask the same of a box in a table
 # cell and inside a link, and of one inside a text box, in a document of its own since Word
-# may refuse a text box in a text box. The boxes are 216 x 54 pt, as in batch 14.
+# may refuse a text box in a text box. The boxes of the first are those of batch 14
+# (INLINE_VML_BOX); in the second, a VML box of 144 x 36 pt sits in one of 324 x 108 pt.
 def textbox_vml_inline_contexts() -> Doc:
     box_text = para(run("Box text"))
 
@@ -10453,7 +10454,7 @@ def textbox_vml_inline_contexts() -> Doc:
                     space=spacing(before=12), keep_lines=True)
 
     def vml(n: int) -> str:
-        return vml_box(f"t{n}", "width:216pt;height:54pt", box_text, first=n == 1)
+        return vml_box(f"t{n}", INLINE_VML_BOX, box_text, first=n == 1)
 
     cases = [
         ("an inline VML text box in the body, in a paragraph with 12 pt space before (to "

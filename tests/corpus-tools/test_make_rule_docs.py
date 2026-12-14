@@ -10026,6 +10026,8 @@ class InlineVmlBoxContexts(unittest.TestCase):
             extent = inline.find(f"{WP}extent")
             self.assertEqual((int(extent.get("cx")), int(extent.get("cy"))),
                              (size[0] * EMU_PT, size[1] * EMU_PT), label)
+            self.assertIn("DrawingML text box", label)
+            self.assertIsNotNone(inline.find(f".//{W}txbxContent"), label)
             return inline
         self.assertIn("VML text box", label)
         (shape,) = shapes
@@ -10034,6 +10036,13 @@ class InlineVmlBoxContexts(unittest.TestCase):
         self.assertEqual((css["width"], css["height"]), (f"{size[0]}pt", f"{size[1]}pt"), label)
         self.assertNotIn("position", css, "inline")
         return shape
+
+    def shapetype_first(self, body):
+        """The text box shapetype comes before the first VML shape that uses it."""
+        elements = [e for e in body.iter() if e.tag in (f"{VML}shapetype", f"{VML}shape")]
+        self.assertEqual(elements[0].tag, f"{VML}shapetype")
+        self.assertEqual(elements[0].get("id"), "_x0000_t202")
+        self.assertEqual(elements[1].get("type"), "#_x0000_t202")
 
     def before(self, p):
         spacing = p.find(f"{W}pPr/{W}spacing")
@@ -10080,8 +10089,14 @@ class InlineVmlBoxContexts(unittest.TestCase):
         marks = {b.get(f"{W}name"): p for p in body.findall(f"{W}p")
                  for b in p.findall(f"{W}bookmarkStart")}
         self.assertEqual(set(marks), set(anchors))
-        self.assertIsNotNone(marks["Target_04"].find(f"{W}pPr/{W}pageBreakBefore"))
+        paragraphs = body.findall(f"{W}p")
+        (last_page,) = [i for i, p in enumerate(paragraphs)
+                        if p.find(f"{W}pPr/{W}pageBreakBefore") is not None]
+        self.assertEqual(paragraphs[last_page], marks["Target_04"])
+        for name, p in marks.items():
+            self.assertGreaterEqual(paragraphs.index(p), last_page, name)
         self.assertEqual(b14_text(marks["Target_05"]), "Target of case 05's link.")
+        self.shapetype_first(body)
 
     def test_in_box(self):
         body = self.body("E-textbox-vml-inline-in-box")
@@ -10108,6 +10123,7 @@ class InlineVmlBoxContexts(unittest.TestCase):
             self.assertEqual(self.before(inner), str(int(points) * 20), label)
             self.box(inner, "VML text box", (144, 36))
             self.assertEqual(self.order(inner), [f"Case {n:02d} ", "BOX", " after."])
+        self.shapetype_first(body)
 
 
 if __name__ == "__main__":
