@@ -587,3 +587,114 @@ fn a_glyph_shaping_chose_that_cannot_be_embedded_is_drawn_as_the_missing_glyph()
     }
     Ok(())
 }
+
+/// Each run of a paragraph of `text` in the test font at 11 pt, with the fonts of `book`,
+/// as its text and the family it is drawn in.
+fn test_font_runs(book: &officewright_font::FontBook, text: &str) -> Vec<(String, String)> {
+    let mut document = Document::default();
+    let test = document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Officewright Test"))
+            .with_size(Pt(11.0)),
+    );
+    let paragraph =
+        officewright_layout::fuzzing::paragraph(book, &document, &[Inline::text(text, test)]);
+    paragraph
+        .runs()
+        .iter()
+        .map(|run| {
+            (
+                run.text().to_owned(),
+                run.face().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_spaces_of_a_font_that_cannot_be_embedded_at_all_are_drawn_with_its_letters() -> TestResult {
+    // Issue #553: the test font with its `.notdef` damaged cannot be embedded at all. Its
+    // letters are drawn in Carlito, the first face of the test fonts with `A`, and so is
+    // its space now, which stayed in the test font and was left out of the PDF: "A A" read
+    // "AA", and the text in the test font was reported as not drawn.
+    let mut book = book()?;
+    book.add_bytes(
+        with_damaged_glyph(0)?,
+        officewright_font::FontOrigin::Document,
+    )?;
+    assert_eq!(
+        test_font_runs(&book, "A A\u{A0}A"),
+        [("A A\u{A0}A".to_owned(), "Carlito".to_owned())]
+    );
+    let rendered = render_pdf(&in_test_font("A A"), &book, &plain())?;
+    let embedding = messages(rendered.report(), ReportKind::FontEmbedding);
+    assert_eq!(embedding.len(), 1, "{embedding:?}");
+    assert!(
+        embedding
+            .iter()
+            .all(|message| message.starts_with("some glyphs of Officewright Test")),
+        "{embedding:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_character_no_font_has_takes_the_missing_glyph_of_a_font_that_can_be_embedded() -> TestResult {
+    // Issue #553: a character that no font has is drawn as the missing-glyph shape of the
+    // run's font, which here cannot be embedded at all: it takes Carlito's, as the space
+    // does, so that the PDF draws it as the report says.
+    let mut book = book()?;
+    book.add_bytes(
+        with_damaged_glyph(0)?,
+        officewright_font::FontOrigin::Document,
+    )?;
+    let runs = test_font_runs(&book, "A\u{4E2D}");
+    assert!(
+        runs.iter().all(|(_, family)| family == "Carlito"),
+        "{runs:?}"
+    );
+    assert_eq!(
+        runs.iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<String>(),
+        "A\u{4E2D}"
+    );
+    let rendered = render_pdf(&in_test_font("A\u{4E2D}"), &book, &plain())?;
+    assert_eq!(
+        messages(rendered.report(), ReportKind::GlyphMissing),
+        [
+            "no font has 1 character of the Han script, such as U+4E2D '中'; the missing-glyph \
+          shape is drawn"
+        ]
+    );
+    let embedding = messages(rendered.report(), ReportKind::FontEmbedding);
+    assert!(
+        embedding
+            .iter()
+            .all(|message| !message.starts_with("the text in")),
+        "{embedding:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_spaces_of_a_font_that_cannot_be_read_any_more_are_drawn_with_its_letters() -> TestResult {
+    // Issue #553: a font whose file is gone by the time the layout reads it puts nothing
+    // into the PDF. Its letters are drawn in other fonts, and so is its space, which the
+    // PDF left out without a word.
+    let dir = std::env::temp_dir().join(format!("ow-layout-553-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let font = dir.join("test.ttf");
+    std::fs::copy(
+        repository().join("crates/officewright-font/tests/data/minimal.ttf"),
+        &font,
+    )?;
+    let mut book = book()?;
+    book.add_file(&font)?;
+    std::fs::remove_dir_all(&dir)?;
+    assert_eq!(
+        test_font_runs(&book, "A A"),
+        [("A A".to_owned(), "Carlito".to_owned())]
+    );
+    Ok(())
+}

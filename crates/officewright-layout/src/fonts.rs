@@ -121,6 +121,18 @@ impl<'a> Fonts<'a> {
         self.embeddable(id, &face, glyph)
     }
 
+    /// Whether face `id` can go into the PDF at all: whether subsetting it takes its
+    /// `.notdef`, which every subset of it holds ([`embeddable`]). A face that cannot be
+    /// read cannot.
+    ///
+    /// [`embeddable`]: Self::embeddable
+    pub(crate) fn embeds(&mut self, id: FaceId) -> bool {
+        let Some(face) = self.face(id) else {
+            return false;
+        };
+        self.embeddable(id, &face, GlyphId::NOTDEF)
+    }
+
     /// Whether glyph `glyph` of face `id` can go into the PDF: whether subsetting the face
     /// takes it (`FontFace::check_subset_glyph`). A glyph it refuses counts as missing, so
     /// that its text falls back to the next font that has it, as Word shows the text of a
