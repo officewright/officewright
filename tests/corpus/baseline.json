@@ -2273,10 +2273,10 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-sym-plain-font.docx": {
-      "line_agreement": 0.6087,
-      "ssim_mean": 0.9382,
-      "ssim_min": 0.9382,
-      "text_score": 0.9932
+      "line_agreement": 0.7391,
+      "ssim_mean": 0.9751,
+      "ssim_min": 0.9751,
+      "text_score": 0.9961
     },
     "tests/corpus/word-rules/E-symbol-font.docx": {
       "line_agreement": 0.4681,

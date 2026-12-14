@@ -436,13 +436,15 @@ fn a_symbol_of_a_font_that_is_not_installed_is_reported_whatever_stands_in() -> 
 }
 
 #[test]
-fn a_symbol_that_is_a_soft_hyphen_stays_with_the_character_before_it() -> TestResult {
-    // Symbol 00AD of Noto Sans, which is no symbol font, is its soft hyphen (issue #164).
-    // Its symbol F0AD is U+F0AD, which it has no glyph for, in a run of its own, as Word
-    // draws it (#509). Carlito has no soft hyphen: its symbol 00AD is no soft hyphen
-    // either, but U+F0AD. It is a run of its own: Carlito asked for by name is another
-    // PDF font than Carlito drawn for Calibri, which gives Calibri's typographic ascent
-    // (#649), as Word draws the text and the symbol in two fonts.
+fn a_symbol_00ad_of_a_font_that_is_no_symbol_font_is_a_hyphen_in_that_font() -> TestResult {
+    // Symbol 00AD of Noto Sans, which is no symbol font, is a hyphen in Noto Sans, no soft
+    // hyphen, in a run of its own, as Word draws it between Calibri (`E-sym-plain-font`,
+    // cases 06 and 07; #734): a non-breaking hyphen at the advance of Noto Sans's soft
+    // hyphen, whose text is a hyphen-minus. Its symbol F0AD is U+F0AD, which it has no
+    // glyph for, in a run of its own, as Word draws it (#509). Carlito has no soft hyphen:
+    // its symbol 00AD is U+F0AD. It is a run of its own: Carlito asked for by name is
+    // another PDF font than Carlito drawn for Calibri, which gives Calibri's typographic
+    // ascent (#649), as Word draws the text and the symbol in two fonts.
     let book = book()?;
     let mut document = Document::default();
     let id = document.add_run_style(
@@ -465,7 +467,28 @@ fn a_symbol_that_is_a_soft_hyphen_stays_with_the_character_before_it() -> TestRe
             .collect())
     };
     let run = |text: &str, face: &str| (text.to_owned(), Some(face.to_owned()));
-    assert_eq!(runs("Noto Sans", 0x00AD)?, [run("ab\u{AD}cd", "Carlito")]);
+    assert_eq!(
+        runs("Noto Sans", 0x00AD)?,
+        [
+            run("ab", "Carlito"),
+            run("\u{2011}", "Noto Sans"),
+            run("cd", "Carlito")
+        ]
+    );
+    let inlines = [
+        Inline::text("ab", id),
+        Inline::symbol("Noto Sans", 0x00AD, id),
+        Inline::text("cd", id),
+    ];
+    let paragraph = fuzzing::paragraph(&book, &document, &inlines);
+    let hyphen = paragraph.runs().get(1).ok_or("no hyphen")?;
+    assert_eq!(hyphen.source(), "-");
+    let advances: Vec<i32> = hyphen
+        .glyphs()
+        .iter()
+        .map(|glyph| glyph.x_advance())
+        .collect();
+    assert_eq!(advances, [322]);
     assert_eq!(
         runs("Noto Sans", 0xF0AD)?,
         [

@@ -655,11 +655,29 @@ impl Builder<'_, '_, '_> {
             };
             for ch in codes.into_iter().flatten().filter_map(char::from_u32) {
                 if self.fonts.has_glyph(face, ch) {
-                    // A soft hyphen of a font that is not a symbol font stays with the
-                    // character before it, whatever the symbol's run style: no reference
-                    // shows one of another size than the text before it.
+                    let size = drawn_size(&style, style.size(), false);
+                    // Symbol 00AD of a font that is no symbol font is no soft hyphen: Word
+                    // draws it as a hyphen in mid-line, in the symbol's font and size, ends
+                    // no line at it and cuts the word it is in where the word overflows
+                    // ("Hamburgefontsiv-Hamburgefont" / "siv"), and its PDF's text has a
+                    // hyphen-minus there (`E-sym-plain-font`, cases 06 and 07, Noto Sans
+                    // between Calibri; #734). It is drawn as a non-breaking hyphen, which
+                    // no line ends before or after, and which the shaper draws with the
+                    // font's glyph for it, or its hyphen-minus where it has none (#719):
+                    // Noto Sans's soft hyphen, non-breaking hyphen and hyphen-minus have
+                    // one advance. That other fonts are drawn so is a hypothesis.
+                    if ch == '\u{AD}' && !symbol {
+                        self.out.source.truncate(source_start);
+                        self.out.source.push('-');
+                        let source = source_start..self.out.source.len();
+                        let look = self.look(id, &style, choice, size, style.size(), Slot::Ascii);
+                        self.push(NON_BREAKING_HYPHEN, source, look);
+                        return;
+                    }
+                    // A soft hyphen of a symbol font that maps its codes at U+0020 to
+                    // U+00FF stays with the character before it, whatever the symbol's run
+                    // style: no reference shows one.
                     if !self.attach(ch, &source) {
-                        let size = drawn_size(&style, style.size(), false);
                         let look = self.look(id, &style, choice, size, style.size(), Slot::Ascii);
                         self.push(ch, source, look);
                     }
@@ -2305,8 +2323,14 @@ mod tests {
     }
 
     #[test]
-    fn keeps_a_symbol_that_is_a_soft_hyphen_with_the_character_before_it() {
-        // Hyph is no symbol font and has a soft hyphen: its symbol 00AD is U+00AD.
+    fn a_symbol_00ad_of_a_font_that_is_no_symbol_font_is_a_hyphen_no_line_ends_at() {
+        use crate::breaks::{BreakMap, Opportunity};
+        use crate::testing::with_low_symbol_cmap;
+        // #734: Word draws symbol 00AD of Noto Sans between Calibri as a hyphen in Noto
+        // Sans, ends no line at it, and its PDF's text has a hyphen-minus there
+        // (`E-sym-plain-font`, cases 06 and 07). Hyph is no symbol font and has a soft
+        // hyphen: its symbol 00AD is a non-breaking hyphen in its own run, font and size,
+        // whose text is a hyphen-minus.
         let hyph = renamed(with_soft_hyphen(minimal()), "Officewright Hyph");
         let mut setup = Setup::new(vec![minimal(), hyph]);
         let style = setup.style(plain(TEST));
@@ -2316,20 +2340,42 @@ mod tests {
             Inline::symbol("Officewright Hyph", 0x00AD, other),
             Inline::text("A", style),
         ]);
-        // In the run, face and size of the A before it, whatever the symbol's size.
-        assert_eq!(runs(&itemized), [("A\u{AD}A", "A\u{AD}A", 10.0)]);
-        assert_eq!(families, [TEST]);
+        assert_eq!(
+            runs(&itemized),
+            [("A", "A", 10.0), ("\u{2011}", "-", 20.0), ("A", "A", 10.0)]
+        );
+        assert_eq!(families, [TEST, "Officewright Hyph", TEST]);
         assert!(report.is_empty(), "{report:?}");
-        // With no character before it, in its own font.
+        // No line may end before it or after it.
+        let breaks = BreakMap::new(&itemized.text, true);
+        assert_eq!(
+            breaks.all(),
+            [(itemized.text.len(), Opportunity::Mandatory)]
+        );
+        // With no character before it, the same.
         let (itemized, _, families) = setup.run(&[
             Inline::symbol("Officewright Hyph", 0x00AD, other),
             Inline::text("A", style),
         ]);
-        assert_eq!(
-            runs(&itemized),
-            [("\u{AD}", "\u{AD}", 20.0), ("A", "A", 10.0)]
-        );
+        assert_eq!(runs(&itemized), [("\u{2011}", "-", 20.0), ("A", "A", 10.0)]);
         assert_eq!(families, ["Officewright Hyph", TEST]);
+        // A soft hyphen typed as text stays one, a place to end a line.
+        let (itemized, _, _) = setup.run(&[Inline::text("A\u{AD}A", style)]);
+        assert_eq!(runs(&itemized), [("A\u{AD}A", "A\u{AD}A", 10.0)]);
+        // Code 00AD of a symbol font is a symbol of its own, which no hyphen stands for:
+        // Symc maps its codes at U+0020 to U+00FF and has one at 00AD.
+        let symc = renamed(
+            with_low_symbol_cmap(with_soft_hyphen(minimal())),
+            "Officewright Symc",
+        );
+        let mut setup = Setup::new(vec![minimal(), symc]);
+        let style = setup.style(plain(TEST));
+        let (itemized, _, _) = setup.run(&[
+            Inline::text("A", style),
+            Inline::symbol("Officewright Symc", 0x00AD, style),
+        ]);
+        assert!(!itemized.text.contains(NON_BREAKING_HYPHEN), "{itemized:?}");
+        assert!(!itemized.source.contains('-'), "{itemized:?}");
     }
 
     #[test]
