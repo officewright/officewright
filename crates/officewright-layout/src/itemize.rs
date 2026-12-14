@@ -22,7 +22,9 @@ use crate::lists::Label;
 use crate::notes::NoteNumbers;
 use crate::numbers::{UNREPRESENTABLE, Words, Written, in_language, written};
 use crate::report::{Location, ReportKind};
-use crate::shape::{Features, ShapeRequest, ShapedRun, Shaper, ShapingFace, combining_class};
+use crate::shape::{
+    Features, Nominal, ShapeRequest, ShapedRun, Shaper, ShapingFace, combining_class,
+};
 use crate::slot::{Slot, slot};
 use crate::symbol::SymbolFont;
 
@@ -1261,15 +1263,23 @@ pub(crate) fn report_shaped(
 /// Reports, once per face, a run shaped without the face's layout tables or with glyphs
 /// the tables name but the face lacks.
 fn report_shaping(fonts: &mut Fonts<'_>, result: &ShapedRun, name: &str, location: &Location) {
-    if result.is_nominal() {
-        fonts.report_once(
-            ReportKind::FeatureUnsupported,
-            location,
-            format!(
-                "the layout tables of \"{name}\" cannot be used; its text is drawn \
-                     without kerning, ligatures or mark positioning"
-            ),
-        );
+    let without = "drawn without kerning, ligatures or mark positioning";
+    let message = match result.nominal() {
+        Some(Nominal::Tables) => Some(format!(
+            "the layout tables of \"{name}\" cannot be used; its text is {without}"
+        )),
+        Some(Nominal::FaceWork) => Some(format!(
+            "shaping text in \"{name}\" takes more work than the layout allows for the \
+             length of the text; its text is {without}"
+        )),
+        Some(Nominal::DocumentWork) => Some(format!(
+            "shaping the document's text has taken more work than the layout allows for its \
+             length; the text in \"{name}\" after that point is {without}"
+        )),
+        None => None,
+    };
+    if let Some(message) = message {
+        fonts.report_once(ReportKind::FeatureUnsupported, location, message);
     }
     if result.replaced_glyphs() > 0 {
         fonts.report_once(
@@ -2365,9 +2375,21 @@ mod tests {
         let book = book(vec![minimal()]);
         let mut fonts = Fonts::new(&book);
         let location = Location::default();
-        report_shaping(&mut fonts, &ShapedRun::for_tests(false, 0), "F", &location);
-        report_shaping(&mut fonts, &ShapedRun::for_tests(true, 0), "F", &location);
-        report_shaping(&mut fonts, &ShapedRun::for_tests(true, 2), "F", &location);
+        let tables = Some(Nominal::Tables);
+        report_shaping(&mut fonts, &ShapedRun::for_tests(None, 0), "F", &location);
+        report_shaping(&mut fonts, &ShapedRun::for_tests(tables, 0), "F", &location);
+        report_shaping(&mut fonts, &ShapedRun::for_tests(tables, 2), "F", &location);
+        // Issue #405: a face, or the whole document, whose shaping took more work than
+        // the layout allows for the length of its text.
+        let face = Some(Nominal::FaceWork);
+        report_shaping(&mut fonts, &ShapedRun::for_tests(face, 0), "G", &location);
+        let document = Some(Nominal::DocumentWork);
+        report_shaping(
+            &mut fonts,
+            &ShapedRun::for_tests(document, 0),
+            "H",
+            &location,
+        );
         let report = fonts.into_report();
         assert_eq!(
             messages(&report),
@@ -2381,6 +2403,18 @@ mod tests {
                     ReportKind::GlyphMissing,
                     "the layout tables of \"F\" name glyphs it does not have; the \
                      missing-glyph shape is drawn instead"
+                ),
+                (
+                    ReportKind::FeatureUnsupported,
+                    "shaping text in \"G\" takes more work than the layout allows for the \
+                     length of the text; its text is drawn without kerning, ligatures or mark \
+                     positioning"
+                ),
+                (
+                    ReportKind::FeatureUnsupported,
+                    "shaping the document's text has taken more work than the layout allows \
+                     for its length; the text in \"H\" after that point is drawn without \
+                     kerning, ligatures or mark positioning"
                 ),
             ]
         );

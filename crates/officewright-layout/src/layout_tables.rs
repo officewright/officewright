@@ -110,6 +110,38 @@ pub(crate) fn within_budget(data: &[u8], index: u32) -> bool {
     true
 }
 
+/// The lookups of the `GSUB` and `GPOS` tables of face `index` of the font file `data`:
+/// the most lookups HarfRust may apply to each glyph of a run, which the shaper counts
+/// its work by (#405). It reads each table's lookup count alone, so it takes the same
+/// short time whatever the face. A table the file does not hold, or whose lookup list
+/// lies outside it, counts none, as HarfRust applies none of it.
+pub(crate) fn lookups(data: &[u8], index: u32) -> u64 {
+    let Some(directory) = table_directory(data, index) else {
+        return 0;
+    };
+    let tables = u16_at(data, directory.saturating_add(4)).unwrap_or(0);
+    let mut count = 0;
+    for i in 0..usize::from(tables) {
+        let record = directory.saturating_add(12 + 16 * i);
+        let Some(tag) = data.get(record..record.saturating_add(4)) else {
+            break;
+        };
+        if tag != b"GSUB" && tag != b"GPOS" {
+            continue;
+        }
+        let lookups = u32_at(data, record.saturating_add(8))
+            .and_then(|offset| usize::try_from(offset).ok())
+            .and_then(|table| {
+                // Offset 0: no lookup list.
+                let list = usize::from(u16_at(data, table.checked_add(8)?)?);
+                (list != 0).then_some(())?;
+                u16_at(data, table.checked_add(list)?)
+            });
+        count += u64::from(lookups.unwrap_or(0));
+    }
+    count
+}
+
 /// Where the table directory of face `index` of the font file `data` starts; `None` for a
 /// face a collection does not have.
 fn table_directory(data: &[u8], index: u32) -> Option<usize> {
@@ -556,6 +588,28 @@ mod tests {
         }
         table.extend(subtable);
         table
+    }
+
+    #[test]
+    fn counts_the_lookups_of_gsub_and_gpos() {
+        // Issue #405: the shaper counts HarfRust's work by them.
+        assert_eq!(lookups(&minimal(), 0), 0);
+        let font = with_table(
+            with_table(minimal(), b"GSUB", &shared(1, 300, 1, &coverage(1))),
+            b"GPOS",
+            &shared(1, 20, 1, &coverage(1)),
+        );
+        assert_eq!(lookups(&font, 0), 320);
+        // Each face of a collection its own; a face it does not have counts none.
+        let both = collection(&[font.clone(), minimal()]);
+        assert_eq!(lookups(&both, 0), 320);
+        assert_eq!(lookups(&both, 1), 0);
+        assert_eq!(lookups(&both, 2), 0);
+        // No lookup list (offset 0), and one past the end of the file, count none.
+        let none = with_table(minimal(), b"GSUB", &be(&[1, 0, 10, 12, 0, 0, 0]));
+        assert_eq!(lookups(&none, 0), 0);
+        let past = with_table(minimal(), b"GSUB", &be(&[1, 0, 10, 12, 0xFFF0, 0, 0]));
+        assert_eq!(lookups(&past, 0), 0);
     }
 
     /// A coverage of glyphs 0 to `glyphs` − 1, as a list.
