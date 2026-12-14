@@ -7469,6 +7469,51 @@ mod tests {
     }
 
     #[test]
+    fn a_bordered_paragraph_of_a_cut_row_has_its_top_border_on_the_first_page_and_its_bottom_on_the_last()
+     {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // #597: after five lines, a row of one cell whose paragraph of five lines has a top and
+        // a bottom border: two of its lines on page 1, below its top border, and three on
+        // page 2, above its bottom border; each page draws one of them.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let border = red_border(BorderStyle::Single);
+        let document = document(|style| {
+            let mut blocks: Vec<Block> =
+                (0..5).map(|_| lines(style, 1, spacing(0.0, 0.0))).collect();
+            let cell = Cell::default().with_blocks([lines(
+                style,
+                5,
+                spacing(0.0, 0.0).with_borders(
+                    ParagraphBorders::default()
+                        .with_top(Some(border))
+                        .with_bottom(Some(border)),
+                ),
+            )]);
+            blocks.push(table_with(vec![Row::default().with_cells([cell])], 0.0).into());
+            one_section(blocks)
+        });
+        let (laid, _) = laid(&document, 100);
+        let laid = laid.expect("pages");
+        assert_eq!(laid.pages.len(), 2);
+        let bands = |page: &Page| -> Vec<f64> {
+            rects_of(page, red)
+                .iter()
+                .filter(|r| (r.3 - 0.48).abs() < 1e-9)
+                .map(|r| r.1)
+                .collect()
+        };
+        let (first, second) = (bands(&laid.pages[0]), bands(&laid.pages[1]));
+        assert_eq!((first.len(), second.len()), (1, 1), "{first:?} {second:?}");
+        // The top border below the five lines' 100 pt, from the body's top at 20 pt; the
+        // bottom border 0.96 pt below the three lines at the top of page 2.
+        assert!((first[0] - 120.0).abs() < 1e-9, "{first:?}");
+        assert!(
+            (second[0] - (20.0 + 60.0 + 0.96)).abs() < 1e-9,
+            "{second:?}"
+        );
+    }
+
+    #[test]
     fn a_row_is_cut_between_the_lines_of_its_cells_where_a_page_ends() {
         // Word's render of `E-table-row-split.docx`: a row that does not fit is split
         // between lines, each cell where its own lines end; the rest goes on at the top
