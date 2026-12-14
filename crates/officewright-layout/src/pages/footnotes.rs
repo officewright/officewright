@@ -649,11 +649,22 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 tail = plan.tail;
             } else {
                 // The room multiple line spacing adds below the text may reach past the
-                // bottom of the body (`Line::below_text`), over the notes too: a hypothesis
-                // until a Word render has both. The notes of the line itself go below all
-                // of it.
+                // bottom of the body (`Line::below_text`). Over the notes of the page it
+                // reaches only before Word 2013 (`defer`), the notes staying where they are
+                // (`paint_footnotes`): Word's renders of `E-line-multiple-foot-11`, `-12` and
+                // `-14` keep a line whose text ends 1 pt above the notes, spaced 3 lines (case
+                // 05) and 1.15 lines (case 07), and Word 2013 and later move it to the next
+                // page (`E-line-multiple-foot`, mode 15), as its whole height does not fit
+                // above them (#717). The notes of the line itself go below its text, and
+                // before Word 2013 may reach up into its room by as much as the space after
+                // the last note: a hypothesis until a Word render has both.
                 let end = tail.as_ref().map_or(0.0, |tail| tail.bottom);
-                if y + line.advance() - line.below_text.0 > bottom - end + EPSILON {
+                let reach = if defer || tail.is_none() {
+                    line.below_text.0
+                } else {
+                    0.0
+                };
+                if y + line.advance() - reach > bottom - end + EPSILON {
                     break;
                 }
                 if !closed && !notes.is_empty() {
@@ -1373,18 +1384,32 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         if notes.last_drawn().is_none() {
             return;
         }
-        let text_bottom = page
-            .fragments
-            .iter()
-            .map(|fragment| fragment.top.0 + fragment.height.0)
-            .fold(page.body.top.0, f64::max);
+        // Where the text ends: below the room multiple line spacing adds under the text of
+        // each fragment's last line, or above it where that room reaches `over` the notes.
+        let text_bottom = |over: bool| {
+            page.fragments
+                .iter()
+                .map(|fragment| {
+                    let reach = if over { fragment.below_text.0 } else { 0.0 };
+                    fragment.top.0 + fragment.height.0 - reach
+                })
+                .fold(page.body.top.0, f64::max)
+        };
         let section = self.document.sections().get(page.section);
         let position = section.map_or(NotePosition::PageBottom, |section| {
             section.footnotes().position()
         });
+        // At the bottom of the page, before Word 2013 that room reaches over the notes,
+        // which stay where they are: footnote 1 of `E-line-multiple-foot-11`, `-12` and
+        // `-14` at 759.9 pt under the line of case 05, whose room reaches 25.9 pt below
+        // their top (#717). Word 2013 and later move such a line to the next page
+        // (`fitting_with_notes`), and push the notes down where the room reaches only the
+        // space after the last, as the text does: a hypothesis until a Word render, as is
+        // that notes beneath the text go below that room in every mode.
+        let older = self.document.settings().compat_mode() < CompatMode::Word2013;
         let top = match position {
-            NotePosition::BeneathText => text_bottom,
-            _ => (page.body.bottom.0 - notes.room()).max(text_bottom),
+            NotePosition::BeneathText => text_bottom(false),
+            _ => (page.body.bottom.0 - notes.room()).max(text_bottom(older)),
         };
         let setup = section.map_or_else(PageSetup::default, |section| *section.page());
         let page_box = page_box(&setup, page.number);

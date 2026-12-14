@@ -1878,30 +1878,30 @@
     "tests/corpus/word-rules/E-line-multiple-foot-11.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9925,
+      "ssim_mean": 0.9928,
       "ssim_min": 0.9754,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-line-multiple-foot-12.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9925,
+      "ssim_mean": 0.9928,
       "ssim_min": 0.9754,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-line-multiple-foot-14.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9925,
+      "ssim_mean": 0.9928,
       "ssim_min": 0.9754,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-line-multiple-foot.docx": {
-      "line_agreement": 0.9931,
-      "page_break_agreement": 0.9355,
-      "ssim_mean": 0.9901,
+      "line_agreement": 1.0,
+      "page_break_agreement": 1.0,
+      "ssim_mean": 0.9911,
       "ssim_min": 0.9646,
-      "text_score": 0.9581
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-line-multiple.docx": {
       "line_agreement": 1.0,
