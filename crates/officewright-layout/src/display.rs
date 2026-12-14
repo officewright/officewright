@@ -41,9 +41,23 @@ const BAR_TAB_WIDTH: Pt = Pt(0.14);
 /// wide tab makes, is drawn as a dotted, dashed or solid line instead, and reported.
 const MAX_LEADER_GLYPHS: usize = 4096;
 
-/// The grid Word puts the glyphs of a tab leader on, in points: 1/600 in, the unit of
-/// its PDFs. The pitch of a leader is its glyph's advance rounded to it.
-const LEADER_GRID: f64 = 72.0 / 600.0;
+/// The grid of Word's PDFs, in points: 1/600 in. The pitch of a tab leader is its glyph's
+/// advance rounded to it, and the place and thickness of an underline are rounded to it.
+const WORD_GRID: f64 = 72.0 / 600.0;
+
+/// The pen of the wave of a wavy underline and of a heavy one, in points whatever the
+/// size, as Word's references of `E-underline.docx` (11 pt) and `E-underline-24.docx`
+/// (24 pt) show them (#309).
+const WAVE_PEN: f64 = 0.24;
+const HEAVY_WAVE_PEN: f64 = 0.96;
+
+/// Where the middle of the wave of a wavy underline runs below the baseline, and how far
+/// the wave swings above and below it, as shares of the size the run's formatting gives:
+/// 0.60 to 1.32 pt below the baseline at 11 pt in Word's reference of `E-underline.docx`,
+/// in proportion at 24 pt in `E-underline-24.docx` (#309), both in Calibri. Whether a
+/// face with other underline metrics moves it is a hypothesis until a Word render.
+const WAVE_MIDDLE: f64 = 0.96 / 11.0;
+const WAVE_SWING: f64 = 0.36 / 11.0;
 
 /// The most glyphs the leaders of one layout run are drawn with together, so that no
 /// number of tabs, lines or pages makes them unbounded: far more than the leaders of a
@@ -161,15 +175,37 @@ pub(crate) struct LineItem {
 }
 
 /// How a line is drawn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum LineStyle {
     Solid,
+    /// Dots, dashes and gaps as long as shares of the line's width.
     Dotted,
     Dashed,
-    LongDashed,
     DotDash,
     DotDotDash,
+    /// Half-waves twice the line's width long, swinging as far as it is wide.
     Wave,
+    /// The dots and dashes of an underline, as long as Word draws them whatever the size,
+    /// from the line's start.
+    Dashes(UnderlineDashes),
+    /// The wave of a wavy underline, of the period Word draws it with whatever the size
+    /// and in step with the page's left edge, swinging this far above and below the line.
+    Wavy(Pt),
+}
+
+/// The patterns of the dotted and dashed underlines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnderlineDashes {
+    /// `dotted` and `dottedHeavy`.
+    Dotted,
+    /// `dash` and `dashedHeavy`.
+    Dash,
+    /// `dashLong` and `dashLongHeavy`.
+    DashLong,
+    /// `dotDash` and `dashDotHeavy`.
+    DotDash,
+    /// `dotDotDash` and `dashDotDotHeavy`.
+    DotDotDash,
 }
 
 /// A picture, in a box.
@@ -856,8 +892,9 @@ impl Painting<'_, '_, '_> {
 }
 
 /// The underline over `spans.0` and the strikethrough over `spans.1` (start and end) of
-/// text in `style` drawn in `face`, at the places and in the thickness the face gives, in
-/// the underline's colour or the text's `color`. The strikethrough goes through the text at
+/// text in `style` drawn in `face`, at the places and in the thickness the face gives, the
+/// underline as [`underline_lines`] draws its kind, in the underline's colour or the
+/// text's `color`. The strikethrough goes through the text at
 /// the size it is drawn at and on its baseline (`at.0`); the underline goes under the run
 /// at the size its formatting gives and on its baseline moved by its position (`w:position`)
 /// only (`at.1`), so that small capitals and a superscript get one continuous line at the
@@ -881,11 +918,23 @@ fn decorations(
             ColorValue::Rgb(color) => color,
             ColorValue::Auto => color,
         };
-        let (position, thickness) = decoration(face, Decoration::Underline, scale);
+        let (strokes, (position, thickness)) = match underline_lines(underline.kind()) {
+            UnderlineLines::Single(style) => {
+                (vec![(style, 1.0, 0.0)], underline_on_grid(face, scale))
+            }
+            UnderlineLines::Wave(pen) => {
+                let swing = Pt(WAVE_SWING * underline_size.0);
+                let middle = -WAVE_MIDDLE * underline_size.0;
+                (vec![(LineStyle::Wavy(swing), 1.0, 0.0)], (middle, pen))
+            }
+            UnderlineLines::Face(strokes) => {
+                (strokes, decoration(face, Decoration::Underline, scale))
+            }
+        };
         for (start, end) in spans {
             push_lines(
                 out,
-                underline_lines(underline.kind()),
+                strokes.clone(),
                 *start,
                 *end,
                 baseline - position,
@@ -1107,7 +1156,7 @@ impl Painting<'_, '_, '_> {
         if advance <= 0.0 || width <= 0.0 {
             return;
         }
-        let pitch = (advance / LEADER_GRID).round() * LEADER_GRID;
+        let pitch = on_grid(advance);
         // The cells from `first` to before `end`, each wholly within the tab.
         let (first, fit) = if pitch > 0.0 {
             let first = ((x - EPSILON) / pitch).ceil();
@@ -1527,6 +1576,26 @@ enum Decoration {
     Strikeout,
 }
 
+/// `value` rounded to [`WORD_GRID`].
+fn on_grid(value: f64) -> f64 {
+    (value / WORD_GRID).round() * WORD_GRID
+}
+
+/// Where a single underline's stroke is centred, up from the baseline, and its
+/// thickness, in points at `scale` points per unit, as Word places and sizes it: the
+/// distance of the stroke's top below the baseline and its thickness, from the face's
+/// `post` table, each rounded to [`WORD_GRID`], its middle following from them. Calibri
+/// (-232 and 134 units of 2048) gives the top 1.20 pt below the baseline and 0.72 pt
+/// thick at 11 pt, 2.76 and 1.56 at 24 pt, as Word's references of `E-underline.docx`
+/// and `E-underline-24.docx` show (#309). A thickness that rounds to nothing is one step
+/// of the grid: ours, not Word's.
+fn underline_on_grid(face: &FontFace, scale: f64) -> (f64, f64) {
+    let (middle, thickness) = decoration(face, Decoration::Underline, scale);
+    let below = on_grid(-(middle + thickness / 2.0));
+    let thickness = on_grid(thickness).max(WORD_GRID);
+    (-(below + thickness / 2.0), thickness)
+}
+
 /// Where a decoration's stroke is centred, up from the baseline, and its thickness, in
 /// points at `scale` points per unit: from the face, else from the usual proportions
 /// (an underline a tenth of an em below the baseline, a strikeout three tenths above,
@@ -1555,31 +1624,57 @@ fn decoration(face: &FontFace, which: Decoration, scale: f64) -> (f64, f64) {
     ((top - thickness / 2.0) * scale, thickness * scale)
 }
 
-/// The strokes of an underline of `kind`: each with its style, its thickness as a
-/// multiple of the face's, and its offset from the face's position in thicknesses.
-/// Hypothesis until a Word reference (`E-underline.docx`): doubles a thickness above and
-/// below, heavy kinds twice as thick, wavy doubles further apart.
-fn underline_lines(kind: UnderlineKind) -> Vec<(LineStyle, f64, f64)> {
-    let one = |style, thickness| vec![(style, thickness, 0.0)];
+/// How the underline of a kind is drawn.
+#[derive(Debug)]
+enum UnderlineLines {
+    /// One line where Word puts a single underline, and as thick
+    /// ([`underline_on_grid`]).
+    Single(LineStyle),
+    /// Word's wave, drawn with a pen this many points wide ([`WAVE_PEN`]).
+    Wave(f64),
+    /// Strokes in the face's place and thickness ([`decoration`]): each with its style,
+    /// its thickness as a multiple of the face's, and its offset from the face's place in
+    /// thicknesses.
+    Face(Vec<(LineStyle, f64, f64)>),
+}
+
+/// How an underline of `kind` is drawn. A single underline, one of words only and the
+/// thin dotted and dashed ones are where Word puts them, and as thick
+/// ([`underline_on_grid`]), and a wavy one is Word's wave, as Word's references of
+/// `E-underline.docx` (11 pt) and `E-underline-24.docx` (24 pt) show them (#309); the
+/// heavy dotted and dashed ones have the thin ones' dashes. No one rule fits the place
+/// and thickness of the double, thick, heavy and wavy double ones at both sizes yet, so
+/// they stay hypotheses until a Word render: doubles a thickness above and below, heavy
+/// kinds twice as thick, wavy doubles further apart.
+fn underline_lines(kind: UnderlineKind) -> UnderlineLines {
+    use UnderlineDashes as Pattern;
+
+    let single = |pattern| UnderlineLines::Single(LineStyle::Dashes(pattern));
+    let heavy = |style| UnderlineLines::Face(vec![(style, 2.0, 0.0)]);
+    let heavy_dashes = |pattern| heavy(LineStyle::Dashes(pattern));
     match kind {
-        UnderlineKind::Double => vec![(LineStyle::Solid, 1.0, -1.0), (LineStyle::Solid, 1.0, 1.0)],
-        UnderlineKind::WavyDouble => {
-            vec![(LineStyle::Wave, 1.0, -1.5), (LineStyle::Wave, 1.0, 1.5)]
-        }
-        UnderlineKind::Thick => one(LineStyle::Solid, 2.0),
-        UnderlineKind::Dotted => one(LineStyle::Dotted, 1.0),
-        UnderlineKind::DottedHeavy => one(LineStyle::Dotted, 2.0),
-        UnderlineKind::Dash => one(LineStyle::Dashed, 1.0),
-        UnderlineKind::DashedHeavy => one(LineStyle::Dashed, 2.0),
-        UnderlineKind::DashLong => one(LineStyle::LongDashed, 1.0),
-        UnderlineKind::DashLongHeavy => one(LineStyle::LongDashed, 2.0),
-        UnderlineKind::DotDash => one(LineStyle::DotDash, 1.0),
-        UnderlineKind::DashDotHeavy => one(LineStyle::DotDash, 2.0),
-        UnderlineKind::DotDotDash => one(LineStyle::DotDotDash, 1.0),
-        UnderlineKind::DashDotDotHeavy => one(LineStyle::DotDotDash, 2.0),
-        UnderlineKind::Wave => one(LineStyle::Wave, 1.0),
-        UnderlineKind::WavyHeavy => one(LineStyle::Wave, 2.0),
-        _ => one(LineStyle::Solid, 1.0),
+        UnderlineKind::Double => UnderlineLines::Face(vec![
+            (LineStyle::Solid, 1.0, -1.0),
+            (LineStyle::Solid, 1.0, 1.0),
+        ]),
+        UnderlineKind::WavyDouble => UnderlineLines::Face(vec![
+            (LineStyle::Wave, 1.0, -1.5),
+            (LineStyle::Wave, 1.0, 1.5),
+        ]),
+        UnderlineKind::Thick => heavy(LineStyle::Solid),
+        UnderlineKind::Dotted => single(Pattern::Dotted),
+        UnderlineKind::DottedHeavy => heavy_dashes(Pattern::Dotted),
+        UnderlineKind::Dash => single(Pattern::Dash),
+        UnderlineKind::DashedHeavy => heavy_dashes(Pattern::Dash),
+        UnderlineKind::DashLong => single(Pattern::DashLong),
+        UnderlineKind::DashLongHeavy => heavy_dashes(Pattern::DashLong),
+        UnderlineKind::DotDash => single(Pattern::DotDash),
+        UnderlineKind::DashDotHeavy => heavy_dashes(Pattern::DotDash),
+        UnderlineKind::DotDotDash => single(Pattern::DotDotDash),
+        UnderlineKind::DashDotDotHeavy => heavy_dashes(Pattern::DotDotDash),
+        UnderlineKind::Wave => UnderlineLines::Wave(WAVE_PEN),
+        UnderlineKind::WavyHeavy => UnderlineLines::Wave(HEAVY_WAVE_PEN),
+        _ => UnderlineLines::Single(LineStyle::Solid),
     }
 }
 
@@ -2489,7 +2584,11 @@ mod tests {
         let styles: Vec<LineStyle> = lines.iter().map(|line| line.style).collect();
         assert_eq!(
             styles,
-            [LineStyle::Solid, LineStyle::Solid, LineStyle::Wave],
+            [
+                LineStyle::Solid,
+                LineStyle::Solid,
+                LineStyle::Wavy(Pt(WAVE_SWING * 10.0))
+            ],
             "{items:?}"
         );
         // The double strike's two lines, one above the other.
@@ -2805,13 +2904,166 @@ mod tests {
             .map(|cluster| cluster.text.as_str())
             .collect();
         assert_eq!(texts, ["A", "A", " ", "A"]);
-        // The underline: the test font's top at -100 units, 50 thick: its middle 1.25 pt
-        // below the baseline, half a point thick.
+        // The underline: the test font's top at -100 units, 50 thick, 1 and 0.5 pt at
+        // 10 pt, rounded to 1/600 in, 0.96 and 0.48 pt: its middle 1.20 pt below the
+        // baseline.
         assert_eq!((line.from.x, line.to.x), (Pt(50.0), Pt(70.5)));
         assert!(
-            (line.from.y.0 - 30.25).abs() < 1e-9 && (line.width.0 - 0.5).abs() < 1e-9,
+            (line.from.y.0 - 30.2).abs() < 1e-9 && (line.width.0 - 0.48).abs() < 1e-9,
             "{line:?}"
         );
+    }
+
+    /// The test font with Calibri's units per em and `post` underline, -232 and 134 units
+    /// of 2048.
+    fn calibri_underline() -> FontFace {
+        let font = patched(minimal(), b"head", 18, &2048_u16.to_be_bytes());
+        let post = [(-232_i16).to_be_bytes(), 134_i16.to_be_bytes()].concat();
+        crate::testing::face(patched(font, b"post", 8, &post))
+    }
+
+    /// The lines of an underline of `kind` under a run from 10 to 50 pt on a baseline
+    /// 100 pt down, at `size`, in `face`.
+    fn underline_items(face: &FontFace, kind: UnderlineKind, size: f64) -> Vec<LineItem> {
+        let style = RunStyle::default().with_underline(Some(Underline::default().with_kind(kind)));
+        let mut out = Vec::new();
+        decorations(
+            face,
+            ((Pt(size), 100.0), (Pt(size), 100.0)),
+            &style,
+            (&[(10.0, 50.0)], (10.0, 50.0)),
+            Color::BLACK,
+            &mut out,
+        );
+        line_items(&out).into_iter().copied().collect()
+    }
+
+    #[test]
+    fn a_single_underline_is_where_word_puts_it_on_its_grid() {
+        // Issue #309: Word places and sizes a single underline by the face's `post` table
+        // at the run's size, the distance of its top below the baseline and its
+        // thickness each rounded to 1/600 in (0.12 pt). Calibri's -232 and 134 units of
+        // 2048 give a top 1.2461 pt below the baseline and 0.7197 pt thick at 11 pt,
+        // drawn 1.20 and 0.72 (1.20 to 1.92 pt below); 2.7188 and 1.5703 pt at 24 pt,
+        // drawn 2.76 and 1.56, as `E-underline.docx` and `E-underline-24.docx` show.
+        let face = calibri_underline();
+        for (size, top, thickness) in [(11.0, 1.2, 0.72), (24.0, 2.76, 1.56)] {
+            let (middle, drawn) = underline_on_grid(&face, size / 2048.0);
+            assert!((drawn - thickness).abs() < 1e-9, "{size}: {drawn}");
+            assert!(
+                (middle + top + thickness / 2.0).abs() < 1e-9,
+                "{size}: {middle}"
+            );
+            // The same for words only and the thin dotted and dashed kinds, each with
+            // its pattern from the run's left edge.
+            let kinds = [
+                (UnderlineKind::Single, LineStyle::Solid),
+                (UnderlineKind::Words, LineStyle::Solid),
+                (
+                    UnderlineKind::Dotted,
+                    LineStyle::Dashes(UnderlineDashes::Dotted),
+                ),
+                (
+                    UnderlineKind::Dash,
+                    LineStyle::Dashes(UnderlineDashes::Dash),
+                ),
+                (
+                    UnderlineKind::DashLong,
+                    LineStyle::Dashes(UnderlineDashes::DashLong),
+                ),
+                (
+                    UnderlineKind::DotDash,
+                    LineStyle::Dashes(UnderlineDashes::DotDash),
+                ),
+                (
+                    UnderlineKind::DotDotDash,
+                    LineStyle::Dashes(UnderlineDashes::DotDotDash),
+                ),
+            ];
+            for (kind, style) in kinds {
+                let lines = underline_items(&face, kind, size);
+                let [line] = lines.as_slice() else {
+                    panic!("{kind:?}: {lines:?}");
+                };
+                assert_eq!(line.style, style, "{kind:?}");
+                assert_eq!((line.from.x, line.to.x), (Pt(10.0), Pt(50.0)), "{kind:?}");
+                let centre = 100.0 + top + thickness / 2.0;
+                assert!(
+                    (line.from.y.0 - centre).abs() < 1e-9 && line.from.y == line.to.y,
+                    "{kind:?} at {size}: {line:?}"
+                );
+                assert!(
+                    (line.width.0 - thickness).abs() < 1e-9,
+                    "{kind:?}: {line:?}"
+                );
+            }
+        }
+        // A thickness that rounds to nothing is one step of the grid.
+        let (_, hairline) = underline_on_grid(&face, 0.5 / 2048.0);
+        assert!((hairline - 0.12).abs() < 1e-9, "{hairline}");
+    }
+
+    #[test]
+    fn heavy_dotted_and_dashed_underlines_keep_their_place_with_the_thin_ones_dashes() {
+        // Issue #309: the dashes of the heavy kinds are as long as the thin ones'; their
+        // place and thickness stay the face's, twice as thick, a hypothesis until a Word
+        // render: the middle 1.6060 pt below the baseline at 11 pt, 1.4395 pt thick.
+        let face = calibri_underline();
+        let kinds = [
+            (UnderlineKind::DottedHeavy, UnderlineDashes::Dotted),
+            (UnderlineKind::DashedHeavy, UnderlineDashes::Dash),
+            (UnderlineKind::DashLongHeavy, UnderlineDashes::DashLong),
+            (UnderlineKind::DashDotHeavy, UnderlineDashes::DotDash),
+            (UnderlineKind::DashDotDotHeavy, UnderlineDashes::DotDotDash),
+        ];
+        for (kind, pattern) in kinds {
+            let lines = underline_items(&face, kind, 11.0);
+            let [line] = lines.as_slice() else {
+                panic!("{kind:?}: {lines:?}");
+            };
+            assert_eq!(line.style, LineStyle::Dashes(pattern), "{kind:?}");
+            let middle = 100.0 + (232.0 + 67.0) / 2048.0 * 11.0;
+            assert!((line.from.y.0 - middle).abs() < 1e-9, "{kind:?}: {line:?}");
+            assert!(
+                (line.width.0 - 2.0 * 134.0 / 2048.0 * 11.0).abs() < 1e-9,
+                "{kind:?}: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wavy_underline_is_word_s_wave_in_proportion_to_its_size() {
+        // Issue #309: Word's wave is drawn with a pen of 0.24 pt whatever the size (0.96 pt
+        // heavy), its middle and swing in proportion to the size: 0.60 to 1.32 pt below
+        // the baseline at 11 pt, so its middle 0.96 pt down and its swing 0.36 pt.
+        let face = calibri_underline();
+        for (size, middle, swing) in [
+            (11.0, 0.96, 0.36),
+            (24.0, 0.96 / 11.0 * 24.0, 0.36 / 11.0 * 24.0),
+        ] {
+            for (kind, pen) in [
+                (UnderlineKind::Wave, 0.24),
+                (UnderlineKind::WavyHeavy, 0.96),
+            ] {
+                let lines = underline_items(&face, kind, size);
+                let [line] = lines.as_slice() else {
+                    panic!("{kind:?}: {lines:?}");
+                };
+                let LineStyle::Wavy(drawn) = line.style else {
+                    panic!("{kind:?}: {line:?}");
+                };
+                assert!(
+                    (drawn.0 - swing).abs() < 1e-9,
+                    "{kind:?} at {size}: {line:?}"
+                );
+                assert!(
+                    (line.from.y.0 - (100.0 + middle)).abs() < 1e-9,
+                    "{kind:?} at {size}: {line:?}"
+                );
+                assert_eq!(line.width, Pt(pen), "{kind:?}");
+                assert_eq!((line.from.x, line.to.x), (Pt(10.0), Pt(50.0)));
+            }
+        }
     }
 
     #[test]

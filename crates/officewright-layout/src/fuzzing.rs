@@ -1041,7 +1041,7 @@ impl Painted {
 fn display_text(items: &[crate::display::DisplayItem], fonts: &mut Fonts<'_>) -> String {
     use std::fmt::Write as _;
 
-    use crate::display::{DisplayItem, LineStyle};
+    use crate::display::{DisplayItem, LineStyle, UnderlineDashes};
 
     let twips = |pt: Pt| (pt.0 * 20.0).round() as i64;
     let hex = |color: officewright_core::Color| {
@@ -1128,10 +1128,17 @@ fn display_text(items: &[crate::display::DisplayItem], fonts: &mut Fonts<'_>) ->
                     LineStyle::Solid => "solid",
                     LineStyle::Dotted => "dotted",
                     LineStyle::Dashed => "dashed",
-                    LineStyle::LongDashed => "long-dashed",
                     LineStyle::DotDash => "dot-dash",
                     LineStyle::DotDotDash => "dot-dot-dash",
                     LineStyle::Wave => "wave",
+                    LineStyle::Dashes(pattern) => match pattern {
+                        UnderlineDashes::Dotted => "underline-dotted",
+                        UnderlineDashes::Dash => "underline-dash",
+                        UnderlineDashes::DashLong => "underline-dash-long",
+                        UnderlineDashes::DotDash => "underline-dot-dash",
+                        UnderlineDashes::DotDotDash => "underline-dot-dot-dash",
+                    },
+                    LineStyle::Wavy(_) => "underline-wave",
                 };
                 writeln!(
                     text,
