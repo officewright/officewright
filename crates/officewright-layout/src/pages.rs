@@ -11306,6 +11306,36 @@ mod tests {
     }
 
     #[test]
+    fn a_text_box_s_paragraph_borders_are_reported() {
+        use crate::ir::{Border, ParagraphBorders};
+        // Review of #673: the borders of a paragraph in a text box are not drawn yet, and
+        // that is reported, in the words row 12 of the gate counts.
+        let document = document(|style| {
+            let bordered = text_paragraph(
+                style,
+                "B",
+                spacing(0.0, 0.0)
+                    .with_borders(ParagraphBorders::default().with_top(Some(Border::default()))),
+            );
+            let in_box = text_box(vec![bordered]);
+            vec![Section::new(setup()).with_blocks(vec![holding(
+                style,
+                vec![floating_box(in_box, (100.0, 100.0), (150.0, 20.0))],
+            )])]
+        });
+        let (laid, report) = laid(&document, 10);
+        assert!(laid.is_ok());
+        let messages = messages(&report);
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.starts_with("paragraph borders are not drawn yet")
+                    && m.contains("text boxes")),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
     fn a_text_box_in_a_text_box_is_not_laid_out() {
         use crate::ir::{InlineObject, ObjectContent, Size};
         // `validate` refuses a box in a box; laid out all the same, the outer box draws its
