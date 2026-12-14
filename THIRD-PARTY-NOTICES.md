@@ -156,6 +156,10 @@ those two are modified versions of Noto Sans, described in its section.
   there because documents of the corpus use them: Word lays those out with the installed
   families, and the corpus runner's layout should use the same faces, not synthesized
   ones.
+- Copy in a document: `tests/corpus/word-rules/E-embedded-font.docx` embeds
+  `LiberationMono-Regular.ttf` as its part `word/fonts/font1.odttf`, obfuscated with the
+  document's font key (ECMA-376 Part 1, §17.8.1); de-obfuscated, it is that file byte for
+  byte. Word's re-saved copy of the document in `tests/corpus/resaved/` may embed it too.
 
 ### Carlito
 
