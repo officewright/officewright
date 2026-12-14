@@ -805,5 +805,32 @@ fn carlito_drawn_for_calibri_has_the_ascent_word_gives_calibri() -> TestResult {
     // Calibri in a paragraph mark alone, which draws nothing, leaves the text in Carlito
     // with Carlito's ascent (the document defaults of `word-rules/E-smallcaps-12`).
     assert_eq!(ascents(&[("Calibri", "Carlito")])?, ["952.1484"]);
+    // The dots of a tab leader in Calibri are drawn for Calibri too.
+    let mut document = Document::default();
+    let calibri = document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Calibri"))
+            .with_size(Pt(11.0)),
+    );
+    let leader = ParagraphProps::default().with_tabs([TabStop::default()
+        .with_position(Pt(300.0))
+        .with_leader(TabLeader::Dot)]);
+    document.add_section(Section::new(PageSetup::new(PageSize::A4)).with_blocks(vec![
+        Paragraph::new(calibri)
+            .with_props(leader)
+            .with_inlines([
+                Inline::text("A", calibri),
+                Inline::tab(calibri),
+                Inline::text("1", calibri),
+            ])
+            .into(),
+    ]));
+    let pdf = text(render_pdf(&document, &book()?, &plain())?.pdf())?;
+    let found: Vec<&str> = pdf
+        .split("/Ascent ")
+        .skip(1)
+        .filter_map(|rest| rest.split(' ').next())
+        .collect();
+    assert_eq!(found, ["750"]);
     Ok(())
 }

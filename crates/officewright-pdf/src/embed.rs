@@ -145,7 +145,11 @@ impl<'a> Prepared<'a> {
         let base_font = if font.whole {
             font.name.clone()
         } else {
-            format!("{}+{}", subset_tag(&font.name, subset.data()), font.name)
+            format!(
+                "{}+{}",
+                subset_tag(&font.name, subset.data(), font.typographic_ascent),
+                font.name
+            )
         };
         Ok(Self {
             font,
@@ -529,12 +533,19 @@ pub(crate) fn fit_font_name(name: &str, whole: bool, cff: bool) -> String {
 }
 
 /// Six capital letters that tell this subset from others (ISO 32000-1, 9.6.4): a hash of
-/// the font's name and the subset's data, so different fonts or glyphs give different
+/// the font's name, of its role when it stands in for a font Word writes with its
+/// typographic ascent (`typographic_ascent`, so that a face embedded in both roles has
+/// two names), and of the subset's data, so different fonts or glyphs give different
 /// tags, and equal documents give equal files.
-fn subset_tag(name: &str, data: &[u8]) -> String {
+fn subset_tag(name: &str, data: &[u8], typographic_ascent: bool) -> String {
+    let role: &[u8] = if typographic_ascent {
+        b"/typographic-ascent"
+    } else {
+        b""
+    };
     // 64-bit FNV-1a.
     let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
-    for &byte in name.as_bytes().iter().chain(data) {
+    for &byte in name.as_bytes().iter().chain(role).chain(data) {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
     }
@@ -630,11 +641,14 @@ mod tests {
 
     #[test]
     fn subset_tags_are_six_capitals_and_depend_on_the_font_and_its_data() {
-        let tag = subset_tag("Font", b"glyphs");
+        let tag = subset_tag("Font", b"glyphs", false);
         assert_eq!(tag.len(), 6);
         assert!(tag.bytes().all(|b| b.is_ascii_uppercase()), "{tag}");
-        assert_eq!(tag, subset_tag("Font", b"glyphs"));
-        assert_ne!(tag, subset_tag("Font", b"glyphz"));
-        assert_ne!(tag, subset_tag("Other", b"glyphs"));
+        assert_eq!(tag, subset_tag("Font", b"glyphs", false));
+        assert_ne!(tag, subset_tag("Font", b"glyphz", false));
+        assert_ne!(tag, subset_tag("Other", b"glyphs", false));
+        // The same face as the substitute of a font Word writes with its typographic
+        // ascent is another font, with another name.
+        assert_ne!(tag, subset_tag("Font", b"glyphs", true));
     }
 }

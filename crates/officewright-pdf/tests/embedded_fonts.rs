@@ -626,6 +626,13 @@ fn a_face_as_itself_and_as_a_substitute_are_two_fonts() -> TestResult {
     let pdf = pdf_text(&doc)?;
     assert!(pdf.contains("/Ascent 952.1484"), "{pdf}");
     assert!(pdf.contains("/Ascent 750"), "{pdf}");
+    // Two subsets of the same glyphs, with two names (ISO 32000-1, 9.6.4).
+    let names: std::collections::BTreeSet<&str> = pdf
+        .split("/BaseFont /")
+        .skip(1)
+        .filter_map(|rest| rest.split([' ', '\n', '/', '>']).next())
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
     Ok(())
 }
 

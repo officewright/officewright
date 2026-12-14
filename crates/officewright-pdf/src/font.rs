@@ -28,7 +28,7 @@ const PROBE_BUDGET: u64 = 1 << 16;
 ///   [`Page::add_text`](crate::Page::add_text) lists them.
 ///
 /// Cloning is cheap: the font data is shared. Two fonts are equal if they are the same
-/// standard font or the same face of the same font data with the same ascent, whatever
+/// standard font or the same face of the same font data in the same role, whatever
 /// synthetic styles [`Font::resolve`] gave them, and a document embeds each font once
 /// however many pages use it. A face resolved as the substitute of a font Word writes with
 /// its typographic ascent (`Font::from_face_with_typographic_ascent`) is another font
