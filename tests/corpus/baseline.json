@@ -1058,10 +1058,10 @@
       "text_score": 1.0
     },
     "tests/corpus/generated/letter-uk.docx": {
-      "line_agreement": 0.8421,
+      "line_agreement": 0.8947,
       "ssim_mean": 0.9275,
       "ssim_min": 0.9275,
-      "text_score": 0.9436
+      "text_score": 1.0
     },
     "tests/corpus/generated/memo-ru-open.docx": {
       "line_agreement": 1.0,
@@ -2220,10 +2220,10 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-textbox-from-paragraph.docx": {
-      "line_agreement": 0.9231,
+      "line_agreement": 1.0,
       "ssim_mean": 0.9973,
       "ssim_min": 0.9973,
-      "text_score": 0.9571
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-textbox-inline-floating.docx": {
       "line_agreement": 1.0,
