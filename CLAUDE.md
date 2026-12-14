@@ -82,7 +82,7 @@ crates/
                         cut where its widow control lets it, with the continuation notice, and
                         going on at the top of the next page's notes under the continuation
                         separator, and a line whose note cannot start on its page moving to the
-                        next page with it (Word 2013 and later) or staying there while the note
+                        next page with it (Word 2010 and later) or staying there while the note
                         goes wholly to the next page (older modes), the lines of table cells
                         alike, a row cut where its lines' notes leave room (not yet: the notes
                         of references in tables nested in cells and endnotes are not laid

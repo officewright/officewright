@@ -24,15 +24,15 @@
 //! not); the continuation notice goes under the part cut (`E-footnote-long-notice.docx`).
 //! The notes the line references after the one cut go wholly on the next page. The later
 //! lines of the line's paragraph still go on the page, the part cut giving them room as far
-//! as it keeps what widow control asks, and their own notes go wholly on the next page, as
-//! Word 2010 does on page 14 of `business/form-ec-state-aid-notification-el`; the next
-//! paragraph goes to the next page (`E-footnote-long.docx`, mode 15).
+//! as it keeps what widow control asks; in Word 2010 and later one that references a note
+//! moves to the next page, with the lines after it, as a line whose note cannot start
+//! (below), and before Word 2010 it stays and its own notes go wholly on the next page; the
+//! next paragraph goes to the next page (`E-footnote-long.docx`, mode 15).
 //!
-//! Hypotheses until a Word render: in Word 2013 and later the later lines of the paragraph
-//! go on the page too, but one that references a note moves to the next page, as a line
-//! whose note cannot start; keep rules other than widow control do not hold inside notes;
-//! the notice follows the part cut with its own space before only, and is left out, and
-//! reported, where only the part fits on a page that holds nothing else; the rest of a note
+//! Hypotheses until a Word render: in Word 2010 and later the later lines of the paragraph
+//! without notes go on the page too; keep rules other than widow control do not hold inside
+//! notes; the notice follows the part cut with its own space before only, and is left out,
+//! and reported, where only the part fits on a page that holds nothing else; the rest of a note
 //! on the next page is cut again only where it does not fit that page's whole body, its
 //! text taking what is left; a blank page that an odd or even section start puts in takes
 //! none of it; on a page of another width it is laid out again at that width, going on
@@ -43,16 +43,17 @@
 //! from a page with text, and may leave the page with no text at all.
 //!
 //! A line whose note cannot start on the page, where not even its first part fits, moves
-//! to the next page with its notes in Word 2013 and later (mode 15: `E-footnote-no-room.docx`
-//! cases 02 and 04). Word 2010 (mode 14) keeps the line where it is and puts the whole note
-//! on the next page, under the continuation separator, and the next paragraph follows it
-//! there (note 21 of `business/form-ec-state-aid-notification-de` on its page 15, note 27 of
-//! `-el` on its page 19), and so do the older modes here. In those renders the note that
-//! cannot start is the first on its page in mode 15 and follows others in mode 14, so
-//! whether the mode or the notes before it decide is a hypothesis until a Word render; so is
-//! that the next paragraph follows it, as no reference has room for one there. Where
-//! nothing moves the line further, on a page that holds nothing else, its notes that cannot
-//! start there go on the next page in every mode.
+//! to the next page with its notes in Word 2010 and later (`E-footnote-no-room.docx`, mode
+//! 15, and `E-footnote-no-room-14.docx`, mode 14: cases 02 and 04), and so does a later line
+//! of a paragraph that references a note after one cut, with the lines after it, the note
+//! cut filling its page down to the bottom of the body (`E-footnote-cut-lines.docx` and
+//! `-14`). Word 2007 and older keep such a line where it is and put the whole note on the
+//! next page, under the continuation separator, and the next paragraph follows it there: a
+//! hypothesis until a Word render, from Word 2010's renders of note 21 of
+//! `business/form-ec-state-aid-notification-de` on its page 15 and note 27 of `-el` on its
+//! page 19, which keep the line, and which neither the mode nor the notes before explain
+//! (#727). Where nothing moves the line further, on a page that holds nothing else, its
+//! notes that cannot start there go on the next page in every mode.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -487,6 +488,15 @@ pub(super) type NoteLayouts<'d> = HashMap<NoteId, Vec<(u64, Option<u32>, Rc<Note
 /// The special notes laid out, by the bits of their width.
 pub(super) type Specials<'d> = HashMap<(u64, Special), Rc<NoteLayout<'d>>>;
 
+/// Whether a line whose footnote cannot start on its page stays there in compatibility mode
+/// `mode`, the note going wholly on the next page, where else the line moves there with it:
+/// before Word 2010, a hypothesis until a Word render. Word 2010 moves the line as Word 2013
+/// and later do (`E-footnote-no-room-14.docx` cases 02 and 04, `E-footnote-cut-lines-14.docx`,
+/// #727).
+fn defers(mode: CompatMode) -> bool {
+    mode < CompatMode::Word2010
+}
+
 /// Whether `table` references a footnote in a cell, nested tables' included.
 pub(super) fn has_footnote(document: &crate::ir::Document, table: &Table, depth: usize) -> bool {
     table
@@ -608,7 +618,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// How many of the lines of `layout`, the layout of paragraph `paragraph` of section
     /// `section`, from `first` on fit on the current page from `top` with the footnotes
     /// they reference, and whether the last of those ends in a page or column break. A
-    /// line whose note is cut, or before Word 2013 goes wholly on the next page, is followed
+    /// line whose note is cut, or before Word 2010 goes wholly on the next page, is followed
     /// by those that fit above what the cut keeps; a page where that happened takes no line
     /// of a later paragraph.
     pub(super) fn fitting_with_notes(
@@ -626,7 +636,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             return Ok((0, false));
         }
         let mut tail = page.tail();
-        let defer = self.document.settings().compat_mode() < CompatMode::Word2013;
+        let mode = self.document.settings().compat_mode();
+        let defer = defers(mode);
         let rules = Rules {
             defer,
             force: false,
@@ -645,7 +656,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 .into_iter()
                 .filter(|note| taken.insert(*note))
                 .collect();
-            // Notes that cannot start here move their line in Word 2013 and later.
+            // Notes that cannot start here move their line in Word 2010 and later.
             if closed && !defer && !notes.is_empty() {
                 break;
             }
@@ -664,7 +675,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             } else {
                 // The room multiple line spacing adds below the text may reach past the
                 // bottom of the body (`Line::below_text`). Over the notes of the page it
-                // reaches only before Word 2013 (`defer`), the notes staying where they are
+                // reaches only before Word 2013, the notes staying where they are
                 // (`paint_footnotes`): Word's renders of `E-line-multiple-foot-11`, `-12` and
                 // `-14` keep a line whose text ends 1 pt above the notes, spaced 3 lines (case
                 // 05) and 1.15 lines (case 07), and Word 2013 and later move it to the next
@@ -673,7 +684,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 // hypothesis until a Word render has both. The notes' room ends with the
                 // space after the last (`E-footnote-space-after`, #726).
                 let end = tail.as_ref().map_or(0.0, Tail::end);
-                let reach = if defer || tail.is_none() {
+                let reach = if mode < CompatMode::Word2013 || tail.is_none() {
                     line.below_text.0
                 } else {
                     0.0
@@ -954,20 +965,21 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// a band no page cuts under a line (of several rows, a row of exact height or a row
     /// Word could not hold, `Prepared::cuts`) goes whole, its notes cut where they do not
     /// fit under it; and then the piece takes nothing of that note's cell after its
-    /// paragraph (a later paragraph or a nested table), nor, in Word 2013 and later, a line
+    /// paragraph (a later paragraph or a nested table), nor, in Word 2010 and later, a line
     /// below the cut note's line that references a note after it, which goes wholly to the
     /// next page; the line of the cut note, and the lines of other cells beside it, keep
     /// the notes they reference after it, which go wholly to the next page. Where that
-    /// leaves out a line whose note cannot start even right under it, Word 2013 and later
+    /// leaves out a line whose note cannot start even right under it, Word 2010 and later
     /// cut the row above it, and older modes keep it, and the lines after it as far as they
     /// fit above the notes before, but nothing of its cell after its paragraph, and their
     /// notes go wholly to the next page. Word's render of `E-footnote-table.docx` (mode 15)
     /// shows a row cut three lines higher for a note of its third line. Hypotheses until a
-    /// Word render: the older modes' rule in a table; that with notes in more cells of a
-    /// row the cut comes as high as their notes need in every cell; that a note cut keeps
-    /// nothing of the other cells from the page but, in Word 2013 and later, a line below
-    /// the cut note's line that references a later note, as a later line of its own cell;
-    /// and that a row's least height is filled only as far as the room its notes leave.
+    /// Word render: the rules of Word 2010 and of older modes in a table, as of their body
+    /// text ([`defers`]); that with notes in more cells of a row the cut comes as high as
+    /// their notes need in every cell; that a note cut keeps nothing of the other cells from
+    /// the page but, in Word 2010 and later, a line below the cut note's line that
+    /// references a later note, as a later line of its own cell; and that a row's least
+    /// height is filled only as far as the room its notes leave.
     /// On a page that holds nothing else, where not even the least piece leaves its notes
     /// room to start, the least piece goes on and its notes wholly to the next page. The
     /// room found is the least that puts the piece found, so that a piece filled to a
@@ -1017,11 +1029,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
             }
         }
-        let modern = self.document.settings().compat_mode() >= CompatMode::Word2013;
+        let modern = !defers(self.document.settings().compat_mode());
         if modern || best.cut {
             return Ok((best.room.unwrap_or(low), best.notes));
         }
-        // Before Word 2013 the lines after go on as far as they fit above those notes,
+        // Before Word 2010 the lines after go on as far as they fit above those notes,
         // their notes, which cannot start, going wholly to the next page; but nothing of
         // the cell of the first such line after its paragraph, as a page takes no later
         // paragraph after a note it sends wholly on.
@@ -1147,10 +1159,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         };
         // The first note that does not end on the page is cut, and those after it go
         // wholly to the next page: the piece takes nothing of the cut note's cell after
-        // its paragraph, nor, in Word 2013 and later, a line below the cut note's line
+        // its paragraph, nor, in Word 2010 and later, a line below the cut note's line
         // that references a note after it, while the lines of other cells beside it keep
         // their notes, as the cut note's line does.
-        let modern = self.document.settings().compat_mode() >= CompatMode::Word2013;
+        let modern = !defers(self.document.settings().compat_mode());
         if let Some(cut) = plan.notes.iter().position(|placed| !placed.ends()) {
             let Some(&(_, at)) = referenced.get(cut) else {
                 return Ok(None);
