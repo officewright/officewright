@@ -699,8 +699,8 @@
     "tests/corpus/business/contract-hhs-teaming-agreement.docx": {
       "line_agreement": 0.5442,
       "page_break_agreement": 0.1667,
-      "ssim_mean": 0.734,
-      "ssim_min": 0.5463,
+      "ssim_mean": 0.7351,
+      "ssim_min": 0.5543,
       "text_score": 0.7856
     },
     "tests/corpus/business/contract-usds-statement-of-objectives.docx": {
@@ -815,7 +815,7 @@
     "tests/corpus/business/report-hhs-usability-test-plan.docx": {
       "line_agreement": 0.2216,
       "page_break_agreement": 0.2222,
-      "ssim_mean": 0.5042,
+      "ssim_mean": 0.504,
       "ssim_min": 0.0,
       "text_score": 0.4971
     },
@@ -829,7 +829,7 @@
     "tests/corpus/business/report-usds-tech-challenge-playbook.docx": {
       "line_agreement": 0.4648,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.7551,
+      "ssim_mean": 0.7572,
       "ssim_min": 0.6006,
       "text_score": 0.9714
     },
@@ -874,8 +874,8 @@
     "tests/corpus/generated/contract-zh.docx": {
       "line_agreement": 0.2703,
       "page_break_agreement": 0.0,
-      "ssim_mean": 0.8477,
-      "ssim_min": 0.7304,
+      "ssim_mean": 0.8474,
+      "ssim_min": 0.7298,
       "text_score": 0.5575
     },
     "tests/corpus/generated/cv-en-academic-open.docx": {
@@ -904,14 +904,14 @@
     },
     "tests/corpus/generated/cv-en-compact-open.docx": {
       "line_agreement": 0.9677,
-      "ssim_mean": 0.8977,
-      "ssim_min": 0.8977,
+      "ssim_mean": 0.8928,
+      "ssim_min": 0.8928,
       "text_score": 0.9972
     },
     "tests/corpus/generated/cv-en-compact.docx": {
       "line_agreement": 0.9677,
-      "ssim_mean": 0.896,
-      "ssim_min": 0.896,
+      "ssim_mean": 0.8912,
+      "ssim_min": 0.8912,
       "text_score": 0.9972
     },
     "tests/corpus/generated/cv-en-leaders-open.docx": {
@@ -930,14 +930,14 @@
     },
     "tests/corpus/generated/cv-en-sidebar-open.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.8722,
-      "ssim_min": 0.8722,
+      "ssim_mean": 0.8735,
+      "ssim_min": 0.8735,
       "text_score": 1.0
     },
     "tests/corpus/generated/cv-en-sidebar.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.8709,
-      "ssim_min": 0.8709,
+      "ssim_mean": 0.8724,
+      "ssim_min": 0.8724,
       "text_score": 1.0
     },
     "tests/corpus/generated/invoice-de-open.docx": {
@@ -1468,14 +1468,14 @@
     },
     "tests/corpus/word-rules/E-list-label-format.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9753,
-      "ssim_min": 0.9753,
+      "ssim_mean": 0.995,
+      "ssim_min": 0.995,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-list-label-height.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9743,
-      "ssim_min": 0.9743,
+      "ssim_mean": 0.998,
+      "ssim_min": 0.998,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-list-label-rstyle.docx": {
@@ -1751,8 +1751,8 @@
     "tests/corpus/word-rules/E-symbol-font.docx": {
       "line_agreement": 0.4255,
       "page_break_agreement": 0.0,
-      "ssim_mean": 0.7796,
-      "ssim_min": 0.5915,
+      "ssim_mean": 0.7821,
+      "ssim_min": 0.5966,
       "text_score": 0.4166
     },
     "tests/corpus/word-rules/E-tab-hanging-14.docx": {
