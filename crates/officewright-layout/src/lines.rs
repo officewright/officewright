@@ -1921,8 +1921,15 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     let metrics = self.text_metrics(*item);
                     extent.add(metrics, self.position(*item));
                 }
+                // A tab in a symbol font gives its line no height of its own: Word keeps a line
+                // of Calibri text with a tab in Officewright Test Symbol as tall as one
+                // without it (`E-tab-leader-no-underscore.docx`, cases 01 to 05, #687).
+                // Whether a tab in another font or size than its text is left out too is open
+                // until a Word render (#740).
                 PieceKind::Tab { item, .. } => {
-                    if let Some(style) = item_style(self.itemized, *item) {
+                    let style = item_style(self.itemized, *item)
+                        .filter(|&style| !self.style_is_symbol(style));
+                    if let Some(style) = style {
                         let metrics = self.style_metrics(style);
                         if *item < label_end {
                             label = true;
@@ -2084,6 +2091,22 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
 
     /// The vertical metrics of text in run style `id`, in the face of its first font.
     fn style_metrics(&mut self, id: RunStyleId) -> LineMetrics {
+        let (face, size) = self.style_face(id);
+        match face {
+            Some(face) => line_metrics(face.face(), size, TypoRule::default()),
+            None => no_font(size),
+        }
+    }
+
+    /// Whether the font of run style `id` is a symbol font.
+    fn style_is_symbol(&mut self, id: RunStyleId) -> bool {
+        self.style_face(id)
+            .0
+            .is_some_and(|face| face.face().is_symbol())
+    }
+
+    /// The face of run style `id`, chosen as for its text, and its size.
+    fn style_face(&mut self, id: RunStyleId) -> (Option<Arc<ShapingFace>>, Pt) {
         let style = self.document.run_style(id).cloned().unwrap_or_default();
         let complex = style.complex_script() || style.rtl();
         let (family, size, bold, italic) = if complex {
@@ -2102,11 +2125,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             )
         };
         let choice = self.fonts.choose(family, bold, italic);
-        let face: Option<Arc<ShapingFace>> = choice.face.and_then(|id| self.fonts.face(id));
-        match face {
-            Some(face) => line_metrics(face.face(), size, TypoRule::default()),
-            None => no_font(size),
-        }
+        (choice.face.and_then(|id| self.fonts.face(id)), size)
     }
 }
 
@@ -3042,6 +3061,49 @@ mod tests {
         let bottom = a.descent.0.max(b.descent.0);
         assert!((line.height.0 - (top + bottom)).abs() < 1e-9, "{line:?}");
         assert!((line.baseline.0 - top).abs() < 1e-9, "{line:?}");
+    }
+
+    #[test]
+    fn a_tab_in_a_symbol_font_gives_its_line_no_height() {
+        use crate::metrics::{TypoRule, line_metrics};
+        use crate::testing::{face, renamed, with_symbol_cmap};
+        // #687: Word keeps a line of Calibri text with a tab in Officewright Test Symbol as
+        // tall as one without it (`E-tab-leader-no-underscore.docx`, cases 01 to 05). A tab
+        // at 20 pt in Symb, a symbol font, before "A" at 10 pt in the test font: the line is
+        // as tall as the text. A tab at 20 pt in the test font still makes it taller.
+        let symbol = renamed(with_symbol_cmap(minimal()), "Officewright Symb");
+        let book = book(vec![minimal(), symbol]);
+        let height = |tab_family: &str| -> f64 {
+            let mut document = Document::default();
+            let text = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let tab = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new(tab_family))
+                    .with_size(Pt(20.0)),
+            );
+            let paragraph =
+                Paragraph::new(text).with_inlines([Inline::tab(tab), Inline::text("A", text)]);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            let location = Location::default();
+            let layout = lay_out(
+                &document,
+                &paragraph,
+                Pt(200.0),
+                &mut fonts,
+                &mut shaper,
+                &location,
+            );
+            layout.lines.first().map_or(f64::NAN, |line| line.height.0)
+        };
+        let text = line_metrics(&face(minimal()), Pt(10.0), TypoRule::default());
+        let alone = text.ascent.0 + text.leading.0 + text.descent.0;
+        assert!((height("Officewright Symb") - alone).abs() < 1e-9);
+        assert!(height("Officewright Test") > alone + 1.0);
     }
 
     #[test]
