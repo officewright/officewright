@@ -2515,7 +2515,8 @@ fn report_unsupported(table: &Table, location: &Location, fonts: &mut Fonts<'_>)
     }
 }
 
-/// Reports, once, that `paragraph`'s borders are not drawn.
+/// Reports, once, that `paragraph`'s borders are not drawn where it stands: in a table
+/// cell, a text box, a header, a footer or a note (#597 draws them in the body).
 pub(crate) fn report_borders(paragraph: &Paragraph, location: &Location, fonts: &mut Fonts<'_>) {
     let borders = paragraph.props().borders();
     let bordered = [
@@ -2532,7 +2533,9 @@ pub(crate) fn report_borders(paragraph: &Paragraph, location: &Location, fonts: 
         fonts.report_once(
             ReportKind::FeatureUnsupported,
             location,
-            "paragraph borders are not drawn yet".to_owned(),
+            "paragraph borders are not drawn yet in table cells, text boxes, headers, footers \
+             and notes"
+                .to_owned(),
         );
     }
 }
