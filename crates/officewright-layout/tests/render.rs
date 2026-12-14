@@ -834,3 +834,28 @@ fn carlito_drawn_for_calibri_has_the_ascent_word_gives_calibri() -> TestResult {
     assert_eq!(found, ["750"]);
     Ok(())
 }
+
+#[test]
+fn a_non_breaking_hyphen_of_a_font_without_one_is_drawn_in_that_font() -> TestResult {
+    // Issue #719: Liberation Sans has no U+2011; Word draws it with the font's
+    // hyphen-minus, in Liberation Sans, not in a font that has U+2011 such as Noto Sans,
+    // whose taller line would push the text down (E-justify-nbsp-14 and -15). The PDF's
+    // text keeps U+2011.
+    let document = document(|_, style| {
+        vec![Paragraph::new(style).with_inlines([Inline::text("co\u{2011}operate", style)])]
+    });
+    let rendered = render_pdf(&document, &book()?, &plain())?;
+    let pdf = text(rendered.pdf())?;
+    assert!(pdf.contains("LiberationSans"));
+    assert!(
+        !pdf.contains("NotoSans"),
+        "the hyphen is drawn in Noto Sans"
+    );
+    assert!(pdf.contains("<2011>"), "the text keeps U+2011");
+    assert!(
+        messages(rendered.report(), ReportKind::FontSubstituted).is_empty(),
+        "{:?}",
+        rendered.report()
+    );
+    Ok(())
+}

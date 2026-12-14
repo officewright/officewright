@@ -22,7 +22,9 @@ use crate::lists::Label;
 use crate::notes::NoteNumbers;
 use crate::numbers::{UNREPRESENTABLE, Words, Written, in_language, written};
 use crate::report::{Location, ReportKind};
-use crate::shape::{Features, ShapeRequest, ShapedRun, Shaper, ShapingFace, combining_class};
+use crate::shape::{
+    Features, NON_BREAKING_HYPHEN, ShapeRequest, ShapedRun, Shaper, ShapingFace, combining_class,
+};
 use crate::slot::{Slot, slot};
 use crate::symbol::SymbolFont;
 
@@ -837,6 +839,20 @@ impl Builder<'_, '_, '_> {
         if self.fonts.has_glyph(face, ch) {
             return choice;
         }
+        // Word draws a non-breaking hyphen of a font that has none with the font's
+        // hyphen-minus, in the run's font (E-justify-nbsp-14 and -15, cases 02, 05 and 08;
+        // #719); the shaper draws that glyph for it. A font that maps U+2011 to a glyph it
+        // cannot embed falls back as for any other character (#217), and so does a symbol
+        // font, whose code 2D need not be a hyphen.
+        let lacks = |loaded: &ShapingFace| {
+            loaded.face().glyph_id(NON_BREAKING_HYPHEN).is_none() && !loaded.face().is_symbol()
+        };
+        if ch == NON_BREAKING_HYPHEN
+            && self.fonts.face(face).is_some_and(|loaded| lacks(&loaded))
+            && self.fonts.has_glyph(face, '-')
+        {
+            return choice;
+        }
         if let Some(other) = self.fallback(ch, style, bold, italic, family) {
             if let Some(face) = other.face {
                 self.fonts.report_fallback(family, face, ch, self.location);
@@ -1591,6 +1607,60 @@ mod tests {
         let (_, report, families) = setup.run(&[Inline::text("\u{C1}\u{C1}", lite)]);
         assert_eq!(families, ["Officewright Zzzz"]);
         assert_eq!(report.len(), 1, "{report:?}");
+    }
+
+    #[test]
+    fn a_non_breaking_hyphen_stays_in_a_font_that_has_a_hyphen_minus() {
+        // Issue #719: Word draws U+2011 of a font without it with the font's hyphen-minus,
+        // in the run's font. Zzzz has U+2011 and comes first in the book; Dash has U+002D
+        // only; Test has neither, so its U+2011 falls back to Zzzz.
+        let mut setup = Setup::new(vec![
+            renamed(
+                crate::testing::with_non_breaking_hyphen(minimal()),
+                "Officewright Zzzz",
+            ),
+            renamed(crate::testing::with_hyphen(minimal()), "Officewright Dash"),
+            minimal(),
+        ]);
+        let dash = setup.style(plain("Officewright Dash"));
+        let (itemized, report, families) = setup.run(&[Inline::text("\u{2011}", dash)]);
+        assert_eq!(runs(&itemized), [("\u{2011}", "\u{2011}", 10.0)]);
+        assert_eq!(families, ["Officewright Dash"]);
+        assert!(report.is_empty(), "{report:?}");
+        let test = setup.style(plain(TEST));
+        let (_, report, families) = setup.run(&[Inline::text("\u{2011}", test)]);
+        assert_eq!(families, ["Officewright Zzzz"]);
+        assert_eq!(report.len(), 1, "{report:?}");
+        // A font that has U+2011, and a hyphen-minus, but cannot embed its U+2011 falls back
+        // to a font that can, as for any character (#217), not to its hyphen-minus.
+        let damaged = crate::testing::with_damaged_glyph(
+            crate::testing::with_hyphen(crate::testing::with_non_breaking_hyphen(minimal())),
+            4,
+        );
+        let mut setup = Setup::new(vec![
+            renamed(
+                crate::testing::with_non_breaking_hyphen(minimal()),
+                "Officewright Zzzz",
+            ),
+            renamed(damaged, "Officewright Dmgd"),
+        ]);
+        let style = setup.style(plain("Officewright Dmgd"));
+        let (_, _, families) = setup.run(&[Inline::text("\u{2011}", style)]);
+        assert_eq!(families, ["Officewright Zzzz"]);
+        // A symbol font with a code 2D falls back too: its code 2D need not be a hyphen.
+        let mut setup = Setup::new(vec![
+            renamed(
+                crate::testing::with_non_breaking_hyphen(minimal()),
+                "Officewright Zzzz",
+            ),
+            renamed(
+                crate::testing::with_symbol_hyphen(minimal()),
+                "Officewright Symb",
+            ),
+        ]);
+        let style = setup.style(plain("Officewright Symb"));
+        let (_, _, families) = setup.run(&[Inline::text("\u{2011}", style)]);
+        assert_eq!(families, ["Officewright Zzzz"]);
     }
 
     #[test]
