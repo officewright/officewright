@@ -2430,14 +2430,14 @@
     "tests/corpus/word-rules/E-textbox-vml-inline-page-top.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9847,
-      "ssim_min": 0.963,
+      "ssim_mean": 0.9946,
+      "ssim_min": 0.9729,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-textbox-vml-inline-second-line.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.8763,
-      "ssim_min": 0.8763,
+      "ssim_mean": 0.9852,
+      "ssim_min": 0.9852,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-textbox-vml-inline.docx": {
