@@ -626,6 +626,36 @@ fn the_spaces_of_a_font_that_cannot_be_embedded_at_all_are_drawn_with_its_letter
         test_font_runs(&book, "A A\u{A0}A"),
         [("A A\u{A0}A".to_owned(), "Carlito".to_owned())]
     );
+    // White space and control characters that no test font has, such as the ideographic
+    // space, go to the font of a space too, and are not counted as missing.
+    let mut document = Document::default();
+    let test = document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Officewright Test"))
+            .with_size(Pt(11.0)),
+    );
+    let paragraph = officewright_layout::fuzzing::paragraph(
+        &book,
+        &document,
+        &[Inline::text("A\u{3000}A\u{1}A", test)],
+    );
+    let runs: Vec<(&str, Option<&str>)> = paragraph
+        .runs()
+        .iter()
+        .map(|run| (run.text(), run.face()))
+        .collect();
+    assert!(
+        runs.iter().all(|&(_, face)| face == Some("Carlito")),
+        "{runs:?}"
+    );
+    assert_eq!(
+        runs.iter().map(|&(text, _)| text).collect::<String>(),
+        "A\u{3000}A\u{1}A"
+    );
+    assert_eq!(
+        messages(paragraph.report(), ReportKind::GlyphMissing),
+        Vec::<String>::new()
+    );
     let rendered = render_pdf(&in_test_font("A A"), &book, &plain())?;
     let embedding = messages(rendered.report(), ReportKind::FontEmbedding);
     assert_eq!(embedding.len(), 1, "{embedding:?}");
@@ -634,6 +664,33 @@ fn the_spaces_of_a_font_that_cannot_be_embedded_at_all_are_drawn_with_its_letter
             .iter()
             .all(|message| message.starts_with("some glyphs of Officewright Test")),
         "{embedding:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn white_space_drawn_in_another_font_is_reported_like_letters() -> TestResult {
+    // Issue #553: white space of a font that cannot be embedded at all, drawn in another
+    // font, is reported as a fallback of its family, even where no letter is.
+    let mut book = book()?;
+    book.add_bytes(
+        with_damaged_glyph(0)?,
+        officewright_font::FontOrigin::Document,
+    )?;
+    let mut document = Document::default();
+    let test = document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Officewright Test"))
+            .with_size(Pt(11.0)),
+    );
+    let paragraph =
+        officewright_layout::fuzzing::paragraph(&book, &document, &[Inline::text("  ", test)]);
+    assert_eq!(
+        messages(paragraph.report(), ReportKind::FontSubstituted),
+        [
+            "\"Officewright Test\" has no glyph for some characters, such as U+0020 ' '; they are \
+          drawn in \"Carlito\""
+        ]
     );
     Ok(())
 }
