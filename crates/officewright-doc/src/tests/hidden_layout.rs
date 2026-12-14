@@ -416,6 +416,13 @@ fn renders_a_hidden_shape_in_the_line_of_a_text_box() {
             hidden,
             "<wps:spPr/><wps:txbx><w:txbxContent><w:p/></w:txbxContent></wps:txbx>",
         ),
+        // A linked one too (from the re-check of #738).
+        drawing(
+            4,
+            small,
+            hidden,
+            r#"<wps:spPr/><wps:linkedTxbx id="1" seq="1"/>"#,
+        ),
     ]
     .concat();
     let outer = drawing(
@@ -431,10 +438,12 @@ fn renders_a_hidden_shape_in_the_line_of_a_text_box() {
         .save_pdf_bytes(&officewright_layout::RenderOptions::new().with_system_fonts(false))
         .unwrap();
     let listed: Vec<String> = report.iter().map(ToString::to_string).collect();
-    assert!(
+    assert_eq!(
         listed
             .iter()
-            .any(|entry| entry.contains("a drawing that shows no picture")),
+            .filter(|entry| entry.contains("a drawing that shows no picture"))
+            .count(),
+        2,
         "{listed:?}"
     );
 }

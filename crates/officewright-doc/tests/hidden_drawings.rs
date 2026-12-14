@@ -45,7 +45,7 @@ fn shows_hidden_drawings_as_word_does() {
         .filter(|(_, kinds)| !kinds.is_empty())
         .collect();
     // Cases 01 and 02: the pictures in the line, hidden or not; case 03: the text box in
-    // the line; case 04: the room of the hidden shape in the line, an empty box; case 05:
+    // the line; case 04: the room of the hidden shape in the line, an unpainted shape; case 05:
     // the visible floating picture; case 13: the picture hidden only on its wp:anchor.
     // Word shows none of the hidden floating drawings of cases 06 to 11, nor the hidden
     // VML picture of case 12.

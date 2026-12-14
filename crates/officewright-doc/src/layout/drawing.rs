@@ -49,7 +49,7 @@ impl<'a> Translator<'a> {
     /// A drawing as an IR object in the line or anchored there, at `place` among the
     /// inlines of its paragraph, or none when it shows no picture or text box or has no
     /// size; both are listed. A floating drawing marked hidden is none and not listed, and
-    /// a hidden shape in the line an empty box of its frame, not listed either. A picture
+    /// a hidden shape in the line an unpainted shape of its frame, not listed either. A picture
     /// whose image the package does not have keeps its frame, empty, and is listed.
     pub(super) fn drawing(&mut self, drawing: Drawing<'a>, place: Place) -> Option<ir::Inline> {
         // Word shows no floating drawing marked hidden and moves no text around it
@@ -66,7 +66,7 @@ impl<'a> Translator<'a> {
                 return self.text_box_object(text_box, drawing.effect_extent(), place, !hidden);
             }
             // In the line, Word draws nothing of a hidden shape without text, but keeps its
-            // frame's room (case 04): an empty box without fill or outline, and nothing is
+            // frame's room (case 04): an unpainted shape of its frame, and nothing is
             // left out. A hidden line too. A hidden chart, SmartArt, group or canvas keeps
             // its entry: Word draws a hidden picture and a hidden text box's text in the
             // line, and no reference shows what it does with these.
