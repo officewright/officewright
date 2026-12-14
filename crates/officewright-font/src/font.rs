@@ -155,8 +155,9 @@ pub struct ScriptMetrics {
 }
 
 impl ScriptMetrics {
-    /// The height of the scripts' em: `ySubscriptYSize` or `ySuperscriptYSize`. Word draws
-    /// a script at this fraction of the em of the run's size.
+    /// The height of the scripts' em, in design units: `ySubscriptYSize` or
+    /// `ySuperscriptYSize`; over the face's units per em, the fraction of the text's size
+    /// the font recommends drawing scripts at.
     pub fn size(self) -> i16 {
         self.size
     }
