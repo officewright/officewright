@@ -146,7 +146,6 @@ pub(super) fn settings(t: &mut Translator<'_>) -> ir::DocumentSettings {
         .with_hyphenation(hyphenation)
 }
 
-/// A section with its blocks.
 /// The width of the text of a section's page: of its first column, between the margins
 /// and without the gutter.
 fn text_width(page: &ir::PageSetup, columns: &ir::Columns) -> Pt {
@@ -162,6 +161,7 @@ fn text_width(page: &ir::PageSetup, columns: &ir::Columns) -> Pt {
     Pt(first.max(0.0))
 }
 
+/// A section with its blocks.
 pub(super) fn section<'a>(t: &mut Translator<'a>, section: Section<'a>) -> ir::Section {
     let properties = section.properties();
     left_out(t, properties);

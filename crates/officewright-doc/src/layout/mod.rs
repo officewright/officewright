@@ -36,7 +36,8 @@ thread_local! {
     /// styles, run styles built, places tried to cut names, comparisons of compatibility
     /// flags, table cells copied where a horizontal merge should move them, cells whose
     /// properties in effect were worked out, paragraph properties not shared, and bytes
-    /// of link addresses looked up and of link targets made.
+    /// of link addresses looked up and of link targets made, and steps taken to find the
+/// widths of table cells.
     pub(crate) static WORK: std::cell::Cell<Work> = const { std::cell::Cell::new(Work {
         inlines: 0,
         compared: 0,
@@ -50,6 +51,7 @@ thread_local! {
         props_compared: 0,
         link_key_bytes: 0,
         link_target_bytes: 0,
+        cell_widths: 0,
     }) };
 }
 
@@ -78,6 +80,9 @@ pub(crate) struct Work {
     pub(crate) link_key_bytes: usize,
     /// Bytes of the link targets made.
     pub(crate) link_target_bytes: usize,
+    /// Steps taken to find the widths of table cells in the grid: one for each column of a
+    /// table's grid, and one for each cell.
+    pub(crate) cell_widths: usize,
 }
 
 /// Counts work for [`WORK`].

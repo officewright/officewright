@@ -890,7 +890,7 @@ fn end(element: Open, found: &mut BTreeSet<&'static str>) {
         Open::Shape { text, turned, line } => {
             if !text && !line {
                 found.insert("shape");
-            } else if turned {
+            } else if text && turned {
                 found.insert("rotated text box");
             }
         }
@@ -1293,6 +1293,9 @@ mod tests {
             r#"<w:p><w:r><w:drawing><wp:anchor><wp:wrapSquare/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:spPr><a:prstGeom prst="line"/></wps:spPr></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>"#.to_owned(),
             pict(r#"<v:line from="0,0" to="10pt,0"><w10:wrap type="topAndBottom"/></v:line>"#),
             pict(r#"<v:rect style="width:0;height:1.5pt" o:hr="t"/>"#),
+            // A turned line is no turned text box (from the review of #668): the
+            // translation reports its turn, which no kind of content names.
+            shape(r#"<wps:spPr><a:xfrm rot="5400000"/><a:prstGeom prst="line"/></wps:spPr>"#),
             // One column, the default grid and line numbering off, page borders of none.
             section(r#"<w:cols w:num="1" w:space="720"/><w:docGrid w:type="default"/><w:lnNumType w:countBy="0"/><w:pgBorders><w:top w:val="none"/><w:left w:val="nil"/></w:pgBorders><w:vAlign w:val="top"/>"#),
             section(r#"<w:cols><w:col w:w="10"/></w:cols>"#),

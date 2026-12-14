@@ -262,10 +262,9 @@ fn a_bevel_wider_than_half_the_frame_stops_at_its_middle() -> TestResult {
     Ok(())
 }
 
-/// The last line of a paragraph whose inline objects are no taller than its mark's ascent
-/// is as tall as an empty paragraph's, as Word lays out a line of 0 pt and a rule of
-/// 1.5 pt in `word-rules/E-cut-lines-shapes.docx`; one with a taller object is as tall as
-/// that object.
+/// The last line of a paragraph of inline objects alone is as tall as the taller of them
+/// and of an empty paragraph's line, as Word lays out a line of 0 pt and a rule of 1.5 pt
+/// in `word-rules/E-cut-lines-shapes.docx`, and pictures taller than the line.
 #[test]
 fn a_line_of_low_objects_alone_is_as_tall_as_an_empty_one() -> TestResult {
     let book = book()?;
@@ -283,6 +282,24 @@ fn a_line_of_low_objects_alone_is_as_tall_as_an_empty_one() -> TestResult {
     let tall = Shape::new(ShapeGeometry::Rectangle).with_fill(Some(Color::BLACK));
     let alone = last_baseline(&fuzzing::paint(&book, &document, &[after()], 300.0));
     assert_eq!(below(holding(style, tall, 100.0, 30.0)), alone + 600);
+    // From the review of #668: a taller object never makes a lower line. Up to the
+    // empty line's height the line keeps that height, the object standing on a baseline
+    // as low as its height; beyond it, the line is as tall as the object.
+    let mut previous = empty;
+    for quarters in 0..=120 {
+        let height = f64::from(quarters) / 4.0;
+        let filled = Shape::new(ShapeGeometry::Rectangle).with_fill(Some(Color::BLACK));
+        let at = below(holding(style, filled, 100.0, height));
+        assert!(at >= previous, "{height} pt: {at} after {previous}");
+        previous = at;
+    }
+    // Objects of 10.4 and 10.6 pt, the review's example around the ascent, both make a
+    // line as tall as an empty one.
+    let around = |height| {
+        let filled = Shape::new(ShapeGeometry::Rectangle).with_fill(Some(Color::BLACK));
+        below(holding(style, filled, 100.0, height))
+    };
+    assert_eq!((around(10.4), around(10.6)), (empty, empty));
     // A line of low objects that does not end its paragraph keeps its own height, as
     // before: Word's reference shows only last lines (a hypothesis until a render shows
     // one that does not). Here a line of 0 pt ended by a break, then the text.

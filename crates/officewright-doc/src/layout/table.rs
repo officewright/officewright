@@ -38,6 +38,17 @@ impl<'a> Translator<'a> {
             .grid_columns()
             .map(Option::unwrap_or_default)
             .collect();
+        // Where each column of the grid starts, from the grid's start, and where the last
+        // ends: a cell's width is the difference of two, found in one step whatever its
+        // span, so that the widths of a table's cells cost one step each.
+        let starts: Vec<f64> = std::iter::once(0.0)
+            .chain(grid.iter().scan(0.0, |end, width| {
+                #[cfg(test)]
+                super::work(|work| work.cell_widths += 1);
+                *end += width.0;
+                Some(*end)
+            }))
+            .collect();
         self.table_depth += 1;
         let mut rows = Vec::new();
         for content in table.content() {
@@ -52,7 +63,7 @@ impl<'a> Translator<'a> {
             };
             self.path
                 .extend([Step::Field("rows"), Step::Index(rows.len())]);
-            if let Some(row) = self.row(row, &props, &grid) {
+            if let Some(row) = self.row(row, &props, &starts) {
                 rows.push(row);
             }
             self.path.truncate(self.path.len().saturating_sub(2));
@@ -118,8 +129,14 @@ impl<'a> Translator<'a> {
             .with_bidi_visual(properties.right_to_left().unwrap_or(false))
     }
 
-    /// A row, or none when it has no cells; that is listed.
-    fn row(&mut self, row: TableRow<'a>, table: &ir::TableProps, grid: &[Pt]) -> Option<ir::Row> {
+    /// A row, or none when it has no cells; that is listed. `starts` are where the columns
+    /// of the table's grid start, and where its last ends.
+    fn row(
+        &mut self,
+        row: TableRow<'a>,
+        table: &ir::TableProps,
+        starts: &[f64],
+    ) -> Option<ir::Row> {
         let head = self.row_head(row, table);
         // The column of the table's grid the next cell starts at.
         let mut column = usize::from(head.grid_before());
@@ -153,6 +170,10 @@ impl<'a> Translator<'a> {
                 if let Some(last) = open.take() {
                     let widened = last.grid_span().saturating_add(span);
                     open = Some(last.with_grid_span(widened));
+                    // The cells after it start past the columns it covers. The text width
+                    // of the cell it widens is that of its own columns: its blocks are
+                    // translated before the cells that widen it are read.
+                    column = column.saturating_add(usize::from(span));
                     #[cfg(test)]
                     if open
                         .as_ref()
@@ -175,13 +196,17 @@ impl<'a> Translator<'a> {
             cells.extend(open.take());
             self.path
                 .extend([Step::Field("cells"), Step::Index(cells.len())]);
-            let columns = grid.get(column..).unwrap_or_default();
-            let width = columns
-                .iter()
-                .take(usize::from(span))
-                .map(|width| width.0)
-                .sum();
-            column = column.saturating_add(usize::from(span));
+            let end = column.saturating_add(usize::from(span));
+            let at = |index: usize| {
+                starts
+                    .get(index.min(starts.len().saturating_sub(1)))
+                    .copied()
+                    .unwrap_or_default()
+            };
+            let width = at(end) - at(column);
+            #[cfg(test)]
+            super::work(|work| work.cell_widths += 1);
+            column = end;
             let built = self.cell(cell, &properties, (span, Pt(width)), &table.cell_margins());
             gone &= self.ends_deleted;
             #[cfg(test)]

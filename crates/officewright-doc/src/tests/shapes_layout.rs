@@ -458,3 +458,59 @@ fn spans_a_rule_after_a_text_box_or_a_cell_by_its_own_place() {
     // 144 pt less the default margins of 5.4 pt on each side.
     assert!((shape(&second.inlines()[0]).1.width().0 - (144.0 - 10.8)).abs() < 1e-9);
 }
+
+#[test]
+fn finds_cell_widths_in_steps_in_proportion_to_the_grid_and_the_cells() {
+    // From the review of #668: a cell's width was the sum of the grid columns it spans,
+    // so 300 rows of one cell spanning 200 columns took 60,000 steps. Now the table's
+    // grid is summed once and each cell takes one step.
+    let grid = r#"<w:gridCol w:w="100"/>"#.repeat(200);
+    let row = format!(
+        r#"<w:tr><w:tc><w:tcPr><w:gridSpan w:val="200"/></w:tcPr><w:p>{}</w:p></w:tc></w:tr>"#,
+        rule("width:0;height:1pt", "")
+    );
+    let body = format!(
+        "<w:tbl><w:tblGrid>{grid}</w:tblGrid>{}</w:tbl><w:p/>{SECTION}",
+        row.repeat(300)
+    );
+    let document = open(&body);
+    let (translation, steps) =
+        super::layout::work_of(|work| work.cell_widths, || translate(&document));
+    assert!(steps <= 200 + 300, "{steps} steps");
+    let ir::Block::Table(table) = &translation.document().sections()[0].blocks()[0] else {
+        panic!("a table");
+    };
+    let ir::Block::Paragraph(paragraph) = &table.rows()[299].cells()[0].blocks()[0] else {
+        panic!("a paragraph in the last row");
+    };
+    // 200 columns of 5 pt, less the default margins of 5.4 pt on each side.
+    assert!((shape(&paragraph.inlines()[0]).1.width().0 - (1000.0 - 10.8)).abs() < 1e-9);
+}
+
+#[test]
+fn starts_the_cells_after_a_horizontal_merge_past_the_columns_it_covers() {
+    // From the review of #668: a cell that continues a horizontal merge (w:hMerge) did
+    // not move the cells after it on, so they took the wrong columns of the grid.
+    let cell = |properties: &str, content: &str| {
+        format!("<w:tc><w:tcPr>{properties}</w:tcPr><w:p>{content}</w:p></w:tc>")
+    };
+    let full = rule("width:0;height:1pt", "");
+    let body = format!(
+        r#"<w:tbl><w:tblGrid><w:gridCol w:w="1000"/><w:gridCol w:w="2000"/><w:gridCol w:w="4000"/></w:tblGrid><w:tr>{}{}{}</w:tr></w:tbl><w:p/>{SECTION}"#,
+        cell(r#"<w:hMerge w:val="restart"/>"#, &full),
+        cell(r#"<w:hMerge/>"#, ""),
+        cell("", &full),
+    );
+    let translation = translate(&open(&body));
+    let ir::Block::Table(table) = &translation.document().sections()[0].blocks()[0] else {
+        panic!("a table");
+    };
+    let cells = table.rows()[0].cells();
+    assert_eq!(cells.len(), 2);
+    assert_eq!(cells[0].grid_span(), 2);
+    let ir::Block::Paragraph(last) = &cells[1].blocks()[0] else {
+        panic!("a paragraph in the last cell");
+    };
+    // The third column, 200 pt, less the default margins.
+    assert!((shape(&last.inlines()[0]).1.width().0 - (200.0 - 10.8)).abs() < 1e-9);
+}
