@@ -87,6 +87,24 @@ pub(crate) fn row_properties(
     properties
 }
 
+/// The span and the part in a horizontal merge a `w:tcPr` sets (`w:gridSpan`, `w:hMerge`),
+/// as [`cell_properties`] reads them, without reading the rest.
+pub(crate) fn cell_span_and_merge(
+    tc_pr: Element<'_>,
+    names: &Names,
+) -> (Option<i64>, Option<CellMerge>) {
+    let report: Report<'_> = &mut |_, _, _| {};
+    let (mut span, mut horizontal_merge) = (None, None);
+    for child in tc_pr.children_through_alternates(names.mc) {
+        match child.local_in(&names.w) {
+            Some("gridSpan") => span = value(child, names, "val", integer, report),
+            Some("hMerge") => horizontal_merge = merge(child, names, report),
+            _ => {}
+        }
+    }
+    (span, horizontal_merge)
+}
+
 /// The properties a `w:tcPr` sets.
 pub(crate) fn cell_properties(
     tc_pr: Element<'_>,

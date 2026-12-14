@@ -508,6 +508,12 @@ fn starts_the_cells_after_a_horizontal_merge_past_the_columns_it_covers() {
     let cells = table.rows()[0].cells();
     assert_eq!(cells.len(), 2);
     assert_eq!(cells[0].grid_span(), 2);
+    let ir::Block::Paragraph(first) = &cells[0].blocks()[0] else {
+        panic!("a paragraph in the merged cell");
+    };
+    // The merged cell's rule spans both its columns, 150 pt, less the default margins
+    // (#683).
+    assert!((shape(&first.inlines()[0]).1.width().0 - (150.0 - 10.8)).abs() < 1e-9);
     let ir::Block::Paragraph(last) = &cells[1].blocks()[0] else {
         panic!("a paragraph in the last cell");
     };
@@ -549,4 +555,151 @@ fn starts_the_cells_after_a_horizontal_merge_past_the_columns_it_covers() {
     // A cell that spans past the grid's last column ends with the grid: 150 pt.
     let width = last_rule(&[1000, 2000], &cell(r#"<w:gridSpan w:val="5"/>"#, &full));
     assert!((width - (150.0 - 10.8)).abs() < 1e-9, "{width}");
+}
+
+/// The widths of the horizontal rules at full width in the cells the translation builds of
+/// one row of `cells` over a grid of these widths in twips, in the order of the cells; none
+/// for a cell without a rule.
+fn rules_in_row(grid: &[u32], cells: &[String]) -> Vec<Option<f64>> {
+    let columns: String = grid
+        .iter()
+        .map(|width| format!(r#"<w:gridCol w:w="{width}"/>"#))
+        .collect();
+    let body = format!(
+        r#"<w:tbl><w:tblGrid>{columns}</w:tblGrid><w:tr>{}</w:tr></w:tbl><w:p/>{SECTION}"#,
+        cells.concat()
+    );
+    let translation = translate(&open(&body));
+    let ir::Block::Table(table) = &translation.document().sections()[0].blocks()[0] else {
+        panic!("a table");
+    };
+    table.rows()[0]
+        .cells()
+        .iter()
+        .map(|cell| match cell.blocks().first() {
+            Some(ir::Block::Paragraph(paragraph)) => paragraph
+                .inlines()
+                .first()
+                .map(|inline| shape(inline).1.width().0),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A cell with these properties and a paragraph of this content.
+fn cell_with(properties: &str, content: &str) -> String {
+    format!("<w:tc><w:tcPr>{properties}</w:tcPr><w:p>{content}</w:p></w:tc>")
+}
+
+#[test]
+fn gives_a_cell_merged_by_h_merge_the_text_width_of_all_its_columns() {
+    // #683: a cell that starts a horizontal merge (w:hMerge) gave its blocks the text width
+    // of its own columns only, as its blocks were translated before the cells that continue
+    // it were read; a rule at full width in it took that width. It takes the width of all
+    // the columns the merged cell covers, as the same merge written with w:gridSpan does,
+    // and the cells after it keep theirs. Columns of 50, 100, 200 and 400 pt, less the
+    // default margins of 5.4 pt on each side.
+    let grid = [1000, 2000, 4000, 8000];
+    let full = rule("width:0;height:1pt", "");
+    let restart = |content: &str| cell_with(r#"<w:hMerge w:val="restart"/>"#, content);
+    let continues =
+        |span: u32| cell_with(&format!(r#"<w:gridSpan w:val="{span}"/><w:hMerge/>"#), "");
+    let spans =
+        |span: u32, content: &str| cell_with(&format!(r#"<w:gridSpan w:val="{span}"/>"#), content);
+    let plain = |content: &str| cell_with("", content);
+    let text = |width: f64| Some(width - 10.8);
+    let close = |found: Vec<Option<f64>>, expected: &[Option<f64>]| {
+        assert_eq!(found.len(), expected.len(), "{found:?}");
+        for (found, expected) in found.iter().zip(expected) {
+            match (found, expected) {
+                (Some(found), Some(expected)) => {
+                    assert!((found - expected).abs() < 1e-9, "{found} for {expected}");
+                }
+                _ => assert_eq!(found, expected),
+            }
+        }
+    };
+    // Over two columns, then the third: as with w:gridSpan.
+    let merged = rules_in_row(&grid, &[restart(&full), continues(1), plain(&full)]);
+    let spanned = rules_in_row(&grid, &[spans(2, &full), plain(&full)]);
+    close(merged, &[text(150.0), text(200.0)]);
+    close(spanned, &[text(150.0), text(200.0)]);
+    // Over three columns, by two continuing cells or by one that spans two, then the
+    // fourth: as with w:gridSpan.
+    let by_two = rules_in_row(
+        &grid,
+        &[restart(&full), continues(1), continues(1), plain(&full)],
+    );
+    let by_span = rules_in_row(&grid, &[restart(&full), continues(2), plain(&full)]);
+    let spanned = rules_in_row(&grid, &[spans(3, &full), plain(&full)]);
+    for found in [by_two, by_span, spanned] {
+        close(found, &[text(350.0), text(400.0)]);
+    }
+    // A restarting cell that spans two columns itself, widened by one more.
+    let wide_restart = cell_with(
+        r#"<w:gridSpan w:val="2"/><w:hMerge w:val="restart"/>"#,
+        &full,
+    );
+    close(
+        rules_in_row(&grid, &[wide_restart, continues(1), plain(&full)]),
+        &[text(350.0), text(400.0)],
+    );
+    // Two merges in a row: each covers its own columns.
+    close(
+        rules_in_row(
+            &grid,
+            &[restart(&full), continues(1), restart(&full), continues(1)],
+        ),
+        &[text(150.0), text(600.0)],
+    );
+    // A cell before the merge keeps its column, and the merge starts after it.
+    close(
+        rules_in_row(&grid, &[plain(&full), restart(&full), continues(2)]),
+        &[text(50.0), text(700.0)],
+    );
+    // A first cell that continues a merge starts a cell of its own, which the next
+    // continuing cell widens; so does a cell that does not restart one.
+    close(
+        rules_in_row(&grid, &[cell_with("<w:hMerge/>", &full), continues(1)]),
+        &[text(150.0)],
+    );
+    close(
+        rules_in_row(&grid, &[plain(&full), continues(1), plain(&full)]),
+        &[text(150.0), text(200.0)],
+    );
+}
+
+#[test]
+fn finds_the_width_of_a_cell_merged_by_h_merge_in_one_step() {
+    // #683: the cells of a row are read ahead once for their w:hMerge and w:gridSpan, and
+    // a merged cell's width is found in one step, however many cells continue it: 100 rows
+    // of a cell merged over 100 columns by 99 continuing cells take a step for each column
+    // of the grid and one for each merged cell.
+    let grid = r#"<w:gridCol w:w="100"/>"#.repeat(100);
+    let row = format!(
+        r#"<w:tr>{}{}</w:tr>"#,
+        cell_with(
+            r#"<w:hMerge w:val="restart"/>"#,
+            &rule("width:0;height:1pt", "")
+        ),
+        cell_with("<w:hMerge/>", "").repeat(99)
+    );
+    let body = format!(
+        "<w:tbl><w:tblGrid>{grid}</w:tblGrid>{}</w:tbl><w:p/>{SECTION}",
+        row.repeat(100)
+    );
+    let document = open(&body);
+    let (translation, steps) =
+        super::layout::work_of(|work| work.cell_widths, || translate(&document));
+    assert!(steps <= 100 + 100, "{steps} steps");
+    let ir::Block::Table(table) = &translation.document().sections()[0].blocks()[0] else {
+        panic!("a table");
+    };
+    let cells = table.rows()[99].cells();
+    assert_eq!((cells.len(), cells[0].grid_span()), (1, 100));
+    let ir::Block::Paragraph(paragraph) = &cells[0].blocks()[0] else {
+        panic!("a paragraph in the last row");
+    };
+    // 100 columns of 5 pt, less the default margins of 5.4 pt on each side.
+    assert!((shape(&paragraph.inlines()[0]).1.width().0 - (500.0 - 10.8)).abs() < 1e-9);
 }
