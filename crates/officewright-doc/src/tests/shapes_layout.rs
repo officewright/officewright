@@ -385,3 +385,76 @@ fn spans_a_rule_in_a_note_across_the_section_wherever_its_reference_is() {
     };
     assert!((shape(&after.inlines()[0]).1.width().0 - 451.3).abs() < 1e-9);
 }
+
+#[test]
+fn spans_a_rule_across_its_section_s_first_column_within_its_margins_and_gutter() {
+    let width = |section: &str| -> f64 {
+        let body = format!("<w:p>{}</w:p>{section}", rule("width:0;height:1pt", ""));
+        let translation = translate(&open(&body));
+        shape(&paragraphs(&translation)[0].inlines()[0]).1.width().0
+    };
+    let page = r#"<w:pgSz w:w="11906" w:h="16838"/>"#;
+    let margins = |gutter: u32| {
+        format!(
+            r#"<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="708" w:footer="708" w:gutter="{gutter}"/>"#
+        )
+    };
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    // The gutter takes room from the text.
+    let gutter = width(&format!("<w:sectPr>{page}{}</w:sectPr>", margins(720)));
+    assert!(near(gutter, 451.3 - 36.0), "{gutter}");
+    // Two columns of equal width 36 pt apart; columns of their own widths, the first's.
+    let equal = width(&format!(
+        r#"<w:sectPr>{page}{}<w:cols w:num="2" w:space="720"/></w:sectPr>"#,
+        margins(0)
+    ));
+    assert!(near(equal, (451.3 - 36.0) / 2.0), "{equal}");
+    let own = width(&format!(
+        r#"<w:sectPr>{page}{}<w:cols w:num="2" w:equalWidth="0"><w:col w:w="2880" w:space="720"/><w:col w:w="5000"/></w:cols></w:sectPr>"#,
+        margins(0)
+    ));
+    assert!(near(own, 144.0), "{own}");
+}
+
+#[test]
+fn spans_a_rule_after_a_text_box_or_a_cell_by_its_own_place() {
+    // The box's indented paragraph has a width of its own; the rule after the box in the
+    // same paragraph takes the section's again.
+    let text_box = pict(&format!(
+        r#"<v:shape style="width:200pt;height:50pt" stroked="f"><v:textbox inset="0,0,0,0"><w:txbxContent><w:p><w:pPr><w:ind w:left="720"/></w:pPr>{}</w:p></w:txbxContent></v:textbox></v:shape>"#,
+        r#"<w:r><w:pict><v:rect style="width:0;height:1pt" o:hr="t"/></w:pict></w:r>"#
+    ));
+    // The rule of a cell after the first takes that cell's columns.
+    let cells = format!(
+        r#"<w:tbl><w:tblGrid><w:gridCol w:w="1440"/><w:gridCol w:w="2880"/></w:tblGrid><w:tr><w:tc><w:p/></w:tc><w:tc><w:p>{}</w:p></w:tc></w:tr></w:tbl>"#,
+        rule("width:0;height:1pt", "")
+    );
+    let body = format!(
+        "<w:p>{text_box}{}</w:p>{cells}{SECTION}",
+        rule("width:0;height:1pt", "")
+    );
+    let translation = translate(&open(&body));
+    let blocks = translation.document().sections()[0].blocks();
+    let ir::Block::Paragraph(holder) = &blocks[0] else {
+        panic!("a paragraph first");
+    };
+    let ir::ObjectContent::TextBox(text_box) = (match &holder.inlines()[0] {
+        ir::Inline::Object(object) => object.content(),
+        other => panic!("a box in the line: {other:?}"),
+    }) else {
+        panic!("a text box");
+    };
+    let ir::Block::Paragraph(inside) = &text_box.blocks()[0] else {
+        panic!("a paragraph in the box");
+    };
+    assert!((shape(&inside.inlines()[0]).1.width().0 - 164.0).abs() < 1e-9);
+    assert!((shape(&holder.inlines()[1]).1.width().0 - 451.3).abs() < 1e-9);
+    let ir::Block::Table(table) = &blocks[1] else {
+        panic!("a table after it");
+    };
+    let ir::Block::Paragraph(second) = &table.rows()[0].cells()[1].blocks()[0] else {
+        panic!("a paragraph in the second cell");
+    };
+    // 144 pt less the default margins of 5.4 pt on each side.
+    assert!((shape(&second.inlines()[0]).1.width().0 - (144.0 - 10.8)).abs() < 1e-9);
+}

@@ -11,8 +11,8 @@ use officewright_core::{Color, Pt};
 use officewright_font::FontBook;
 use officewright_layout::fuzzing::{self, Painted};
 use officewright_layout::ir::{
-    Bevel, Document, Inline, InlineObject, LineDash, ObjectContent, Paragraph, RunFonts, RunStyle,
-    RunStyleId, Shape, ShapeGeometry, ShapeLine, Size,
+    Bevel, BreakClear, Document, Inline, InlineObject, LineDash, ObjectContent, Paragraph,
+    RunFonts, RunStyle, RunStyleId, Shape, ShapeGeometry, ShapeLine, Size,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -231,6 +231,29 @@ fn a_bevel_wider_than_half_the_frame_stops_at_its_middle() -> TestResult {
         .filter_map(|rect| rect.split(' ').nth(2))
         .collect();
     assert_eq!(sizes, ["2000x40", "2000x40"], "{}", painted.text());
+    // In a frame narrower than two bands, those down the sides meet in its middle too.
+    let narrow = Shape::new(ShapeGeometry::Rectangle).with_bevel(bevel);
+    let painted = fuzzing::paint(
+        &book,
+        &document,
+        &[holding(style, narrow, 4.0, 100.0)],
+        300.0,
+    );
+    let rects = items(&painted, "rect ");
+    let sizes: Vec<&str> = rects
+        .iter()
+        .filter_map(|rect| rect.split(' ').nth(2))
+        .collect();
+    assert_eq!(
+        sizes,
+        ["80x100", "40x1800", "40x1800", "80x100"],
+        "{}",
+        painted.text()
+    );
+    // A bevel of no width draws nothing.
+    let none = Shape::new(ShapeGeometry::Rectangle).with_bevel(Some(Bevel::default()));
+    let painted = fuzzing::paint(&book, &document, &[holding(style, none, 100.0, 4.0)], 300.0);
+    assert!(items(&painted, "rect ").is_empty(), "{}", painted.text());
     let line = Shape::new(ShapeGeometry::LineDown)
         .with_fill(Some(Color::BLACK))
         .with_bevel(bevel);
@@ -260,5 +283,19 @@ fn a_line_of_low_objects_alone_is_as_tall_as_an_empty_one() -> TestResult {
     let tall = Shape::new(ShapeGeometry::Rectangle).with_fill(Some(Color::BLACK));
     let alone = last_baseline(&fuzzing::paint(&book, &document, &[after()], 300.0));
     assert_eq!(below(holding(style, tall, 100.0, 30.0)), alone + 600);
+    // A line of low objects that does not end its paragraph keeps its own height, as
+    // before: Word's reference shows only last lines (a hypothesis until a render shows
+    // one that does not). Here a line of 0 pt ended by a break, then the text.
+    let object = InlineObject::new(
+        ObjectContent::Shape(Shape::new(ShapeGeometry::LineDown)),
+        Size::new(Pt(100.0), Pt(0.0)),
+    );
+    let broken = Paragraph::new(style).with_inlines([
+        Inline::Object(object),
+        Inline::line_break(BreakClear::None, style),
+        Inline::text("After", style),
+    ]);
+    let painted = fuzzing::paint(&book, &document, &[broken], 300.0);
+    assert_eq!(last_baseline(&painted), alone);
     Ok(())
 }

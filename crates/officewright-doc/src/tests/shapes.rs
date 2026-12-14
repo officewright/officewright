@@ -300,7 +300,7 @@ fn reads_horizontal_rules() {
         pict(
             r##"<v:rect style="width:451.3pt;height:9pt" o:hrnoshade="t" o:hr="true" filled="f"/>"##
         ),
-        pict(r#"<v:rect style="height:2pt;visibility:hidden" o:hr="t"/>"#),
+        pict(r#"<v:rect style="height:2pt;visibility:hidden" o:hr="t" o:hrpct="5000"/>"#),
         // A rectangle that is not a rule, and a rule switched off.
         pict(r#"<v:rect style="width:10pt;height:10pt"/><v:rect style="width:10pt" o:hr="f"/>"#),
     );
@@ -353,10 +353,11 @@ fn reads_horizontal_rules() {
                 None,
                 false
             ),
+            // A share beyond all of the text's width is all of it.
             (
                 None,
                 Some(Pt(2.0)),
-                None,
+                Some(1.0),
                 AnchorHorizontalAlign::Left,
                 true,
                 Some((0xFF, 0xFF, 0xFF)),
@@ -410,4 +411,25 @@ fn reports_each_value_of_a_line_or_rule_that_its_readers_do_not_take() {
             r#"v:rect fillcolor="nocolour" is not valid; it is ignored"#,
         ]
     );
+}
+
+#[test]
+fn a_vml_line_without_from_starts_at_its_origin_and_a_negative_z_index_puts_it_behind() {
+    let body = format!(
+        "<w:p>{}{}</w:p>",
+        pict(r#"<v:line to="30pt,10pt" style="z-index:-2"/>"#),
+        pict(r#"<v:line from="5pt,0" to="30pt,10pt" style="z-index:2"/>"#),
+    );
+    let document = open(&body);
+    let lines = lines(&document);
+    let behind = lines[0].unwrap();
+    // From 0,0 where it writes no from (ECMA-376 Part 4, §19.1.2.12).
+    assert_eq!(
+        (behind.width(), behind.height()),
+        (Some(Pt(30.0)), Some(Pt(10.0)))
+    );
+    assert!(behind.anchor().unwrap().behind_text());
+    let front = lines[1].unwrap();
+    assert_eq!(front.width(), Some(Pt(25.0)));
+    assert!(!front.anchor().unwrap().behind_text());
 }

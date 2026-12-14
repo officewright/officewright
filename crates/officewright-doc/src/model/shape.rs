@@ -321,7 +321,7 @@ impl<'a> HorizontalRule<'a> {
     }
 
     /// The share of the text's width it spans (`o:hrpct`, in tenths of a percent, 1000
-    /// for all of it); none for 0 or none written.
+    /// for all of it, which a larger value is taken as); none for 0 or none written.
     pub fn share(self) -> Option<f64> {
         share(self.shape, &self.document.names, &mut |_, _, _| {})
     }
@@ -412,7 +412,8 @@ fn share(shape: Element<'_>, names: &Names, report: Report<'_>) -> Option<f64> {
         report,
     )
     .filter(|tenths| *tenths > 0.0)
-    .map(|tenths| tenths / 1000.0)
+    // Word offers no more than all of the text's width.
+    .map(|tenths| tenths.min(1000.0) / 1000.0)
 }
 
 /// Where a rule stands across the text ([`HorizontalRule::align`]).
