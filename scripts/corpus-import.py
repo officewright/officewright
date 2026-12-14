@@ -936,6 +936,29 @@ def package_relationships(
     return out
 
 
+def relationship_id_problems(parts: dict[str, bytes]) -> list[str]:
+    """A problem for each relationships part that has a relationship without an Id or gives
+    one Id twice. package_relationships() keeps one relationship per Id, while the reader
+    takes the first of several that match, so either would let the importer check another
+    part than the reader reads; Word writes every Id, and each once."""
+    problems = []
+    for name, data in parts.items():
+        folder, _, file = part_key(name).rpartition("/")
+        if not (file.endswith(".rels") and folder.rpartition("/")[2] == "_rels"):
+            continue
+        seen: set[str] = set()
+        for rel in ElementTree.fromstring(data):
+            if local_name(rel.tag) != "Relationship":
+                continue
+            rel_id = rel.get("Id", "")
+            if not rel_id:
+                problems.append(f"{name}: a relationship has no Id")
+            elif rel_id in seen:
+                problems.append(f"{name}: the relationship Id {rel_id!r} is given twice")
+            seen.add(rel_id)
+    return problems
+
+
 def font_typed_parts(parts: dict[str, bytes]) -> set[str]:
     """The parts that [Content_Types].xml gives a font's content type (one that names a
     font and is not XML: obfuscatedFont, x-fontdata, x-font-ttf, font/ttf ...)."""
@@ -990,8 +1013,9 @@ def embedded_fonts(
     officewright-doc finds the main part's. A part that holds a font otherwise (under
     word/fonts/, the target of a font relationship, of any relationship of a font table, or
     of a font content type, its name read as part_key() reads it) that no such element names
-    is refused, since nothing says how to read it."""
-    problems: list[str] = []
+    is refused, since nothing says how to read it. So is a relationships part with a relationship
+    without an Id or with one Id given twice (relationship_id_problems())."""
+    problems: list[str] = relationship_id_problems(parts)
     fonts: list[EmbeddedFont] = []
     relationships = package_relationships(parts)
     holding = {name for name in parts if part_key(name).startswith("word/fonts/")}

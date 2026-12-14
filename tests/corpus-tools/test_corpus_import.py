@@ -3798,6 +3798,30 @@ class EmbeddedFonts(unittest.TestCase):
         parts[name] = parts[name].replace(old, new)
         return parts
 
+    def test_a_relationship_without_an_id_or_with_a_repeated_one_is_refused(self):
+        # package_relationships() keeps one relationship per Id, while the reader takes the
+        # first of several that match: the re-check's copy had two fontTable relationships
+        # without an Id, the first leading to a font table that the importer never saw.
+        rels = "word/_rels/document.xml.rels"
+        font_table = (b'<Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+                      b'relationships/fontTable" Target="fontTable.dat"/>')
+        other = (b'<Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+                 b'relationships/settings" Target="settings.xml"/>')
+        no_id = self.replaced(rels, b"</Relationships>", font_table + other + b"</Relationships>")
+        problems, _ = self.check(no_id)
+        self.assertEqual(problems.count(f"{rels}: a relationship has no Id"), 2, problems)
+        empty_id = self.replaced(rels, b"</Relationships>",
+                                 b'<Relationship Id="" Type="t" Target="x.xml"/></Relationships>')
+        self.assertIn(f"{rels}: a relationship has no Id", self.check(empty_id)[0])
+        first = re.search(rb'Id="([^"]+)"', self.parts[rels]).group(1)
+        twice = self.replaced(rels, b"</Relationships>",
+                              b'<Relationship Id="' + first + b'" Type="t" Target="x.xml"/>'
+                              b"</Relationships>")
+        self.assertIn(f"{rels}: the relationship Id {first.decode()!r} is given twice",
+                      self.check(twice)[0])
+        # Every relationship of the rule document has an Id of its own.
+        self.assertEqual(importer.relationship_id_problems(self.parts), [])
+
     def test_the_test_fonts_are_the_font_files_the_notices_name_under_the_ofl(self):
         self.assertEqual(self.allowed[self.MONO_SHA256], self.MONO)
         self.assertEqual(
