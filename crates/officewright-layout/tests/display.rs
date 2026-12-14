@@ -602,9 +602,11 @@ fn superscripts_are_raised_and_pictures_sit_on_the_baseline() -> TestResult {
     let (Some(x), Some(two)) = (runs.first(), runs.get(1)) else {
         return Err("runs".into());
     };
-    // A third of 11 pt up, 73 twips, and drawn at 65 %: 7.15 pt, 143 twips.
-    assert_eq!(at(x).1 - at(two).1, 73);
-    assert!(two.contains(" 143 "), "{two}");
+    // 4 pt up, 80 twips, as Word raises it (E-superscript-steps.docx, case 20), and drawn
+    // at 65 % rounded to a half point: 7 pt, 140 twips (`E-superscript.docx`, cases 01 and
+    // 02, and `E-superscript-steps.docx`, case 20).
+    assert_eq!(at(x).1 - at(two).1, 80);
+    assert!(two.contains(" 140 "), "{two}");
     let picture = items(&painted, "image")
         .first()
         .copied()
@@ -615,55 +617,95 @@ fn superscripts_are_raised_and_pictures_sit_on_the_baseline() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn a_subscript_drops_as_far_as_the_bottom_of_the_text_beside_it() -> TestResult {
-    // Word drops a subscript in Calibri at 24 pt by 2.5 pt
-    // (tests/corpus/word-rules/E-superscript.docx, case 04) and one in Liberation Sans at
-    // 11 pt by 1 pt (E-superscript-steps.docx, case 20).
-    let book = book()?;
+/// Word's references of superscripts and subscripts beside text of their size: the font,
+/// the size, and how far Word raises the superscript and drops the subscript, in half
+/// points; Calibri's in Carlito, which shares its metrics. Superscripts and subscripts of
+/// `tests/corpus/word-rules/E-superscript.docx` (11 and 24 pt), `E-superscript-sizes.docx`
+/// (16, 20, 36 and 48 pt) and `E-superscript-steps.docx` (8 to 14 pt).
+const WORD_SHIFTS: [(&str, f64, i64, i64); 25] = [
+    ("Carlito", 8.0, 5, 1),
+    ("Carlito", 8.5, 5, 2),
+    ("Carlito", 9.0, 5, 2),
+    ("Carlito", 9.5, 6, 2),
+    ("Carlito", 10.0, 7, 1),
+    ("Carlito", 11.0, 8, 2),
+    ("Carlito", 12.0, 8, 2),
+    ("Carlito", 12.5, 9, 3),
+    ("Carlito", 14.0, 10, 2),
+    ("Carlito", 16.0, 10, 3),
+    ("Carlito", 20.0, 13, 4),
+    ("Carlito", 24.0, 16, 5),
+    ("Carlito", 36.0, 24, 6),
+    ("Carlito", 48.0, 32, 9),
+    ("Liberation Sans", 8.0, 6, 1),
+    ("Liberation Sans", 8.5, 6, 2),
+    ("Liberation Sans", 9.0, 6, 1),
+    ("Liberation Sans", 9.5, 7, 1),
+    ("Liberation Sans", 10.0, 7, 1),
+    ("Liberation Sans", 10.5, 7, 2),
+    ("Liberation Sans", 11.0, 8, 2),
+    ("Liberation Sans", 12.0, 8, 2),
+    ("Liberation Sans", 12.5, 8, 2),
+    ("Liberation Sans", 13.0, 9, 2),
+    ("Liberation Sans", 14.0, 10, 2),
+];
+
+/// Subscripts of `E-subscript-drop.docx` and how far Word drops them, in half points, where
+/// whole half points of the face's own descents, without Word's dots, miss.
+const WORD_DROPS: [(&str, f64, i64); 8] = [
+    ("Carlito", 27.0, 5),
+    ("Carlito", 30.0, 5),
+    ("Carlito", 40.0, 7),
+    ("Carlito", 72.0, 14),
+    ("Liberation Sans", 24.0, 4),
+    ("Liberation Sans", 27.0, 5),
+    ("Liberation Sans", 45.0, 7),
+    ("Liberation Sans", 72.0, 10),
+];
+
+/// How far a superscript rises and a subscript drops beside "Base" in `font` at `size`,
+/// in the dump's twips.
+fn shifts(book: &FontBook, font: &str, size: f64) -> TestResult<(i64, i64)> {
     let mut document = Document::default();
-    let carlito = RunStyle::default()
-        .with_fonts(RunFonts::new("Carlito"))
-        .with_size(Pt(24.0));
-    let large = document.add_run_style(carlito.clone());
-    let large_subscript =
-        document.add_run_style(carlito.with_vertical(VerticalPosition::Subscript));
-    let style = document.add_run_style(base());
-    let subscript = document.add_run_style(base().with_vertical(VerticalPosition::Subscript));
-    let painted = paint(
-        &book,
-        &document,
-        &[
-            one_paragraph(
-                large,
-                vec![
-                    Inline::text("Base", large),
-                    Inline::text("123", large_subscript),
-                ],
-            ),
-            one_paragraph(
-                style,
-                vec![Inline::text("Base", style), Inline::text("456", subscript)],
-            ),
-        ],
-    );
+    let text = RunStyle::default()
+        .with_fonts(RunFonts::new(font))
+        .with_size(Pt(size));
+    let plain = document.add_run_style(text.clone());
+    let raised = document.add_run_style(text.clone().with_vertical(VerticalPosition::Superscript));
+    let lowered = document.add_run_style(text.with_vertical(VerticalPosition::Subscript));
+    let pair = |script| {
+        one_paragraph(
+            plain,
+            vec![Inline::text("Base", plain), Inline::text("123", script)],
+        )
+    };
+    let painted = paint(book, &document, &[pair(raised), pair(lowered)]);
     let runs = items(&painted, "glyphs");
-    let [large, large_subscript, plain, subscript] = runs.as_slice() else {
+    let [base, superscript, beside, subscript] = runs.as_slice() else {
         return Err(painted.text().into());
     };
-    // Carlito's descent (usWinDescent 550 of 2048) at 24 pt less its descent at the
-    // 15.6 pt the subscript is drawn at: 2.26 pt, 45 twips.
-    assert_eq!(
-        at(large_subscript).1 - at(large).1,
-        45,
-        "{}",
-        painted.text()
-    );
-    assert!(large_subscript.contains(" 312 "), "{large_subscript}");
-    // Liberation Sans's (434 of 2048) at 11 pt less that at 7.15 pt: 0.82 pt, 16.3 twips
-    // between places that the dump rounds to twips.
-    let drop = at(subscript).1 - at(plain).1;
-    assert!((16..=17).contains(&drop), "{}", painted.text());
+    Ok((
+        at(base).1 - at(superscript).1,
+        at(subscript).1 - at(beside).1,
+    ))
+}
+
+#[test]
+fn superscripts_and_subscripts_shift_as_far_as_word_shifts_them() -> TestResult {
+    // Word measures the face in dots of 1/600 in and takes each length to a half point: a
+    // superscript rises until its top meets the top of the text beside it, a subscript
+    // drops until its bottom meets that text's bottom. A half point is 10 twips.
+    let book = book()?;
+    for (font, size, rise, drop) in WORD_SHIFTS {
+        assert_eq!(
+            shifts(&book, font, size)?,
+            (rise * 10, drop * 10),
+            "{font} {size}"
+        );
+    }
+    for (font, size, drop) in WORD_DROPS {
+        assert_eq!(shifts(&book, font, size)?.1, drop * 10, "{font} {size}");
+    }
     Ok(())
 }
 

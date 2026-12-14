@@ -939,17 +939,17 @@
       "text_score": 0.9714
     },
     "tests/corpus/generated/contract-de-open.docx": {
-      "line_agreement": 0.86,
+      "line_agreement": 0.88,
       "page_break_agreement": 0.0,
-      "ssim_mean": 0.9959,
-      "ssim_min": 0.992,
+      "ssim_mean": 0.9958,
+      "ssim_min": 0.9919,
       "text_score": 0.995
     },
     "tests/corpus/generated/contract-de.docx": {
-      "line_agreement": 0.86,
+      "line_agreement": 0.88,
       "page_break_agreement": 0.0,
-      "ssim_mean": 0.9908,
-      "ssim_min": 0.9818,
+      "ssim_mean": 0.9907,
+      "ssim_min": 0.9817,
       "text_score": 0.995
     },
     "tests/corpus/generated/contract-ru-open.docx": {
@@ -1059,14 +1059,14 @@
     },
     "tests/corpus/generated/invoice-en-decimal-open.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9932,
-      "ssim_min": 0.9932,
+      "ssim_mean": 0.9933,
+      "ssim_min": 0.9933,
       "text_score": 1.0
     },
     "tests/corpus/generated/invoice-en-decimal.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9912,
-      "ssim_min": 0.9912,
+      "ssim_mean": 0.9913,
+      "ssim_min": 0.9913,
       "text_score": 1.0
     },
     "tests/corpus/generated/invoice-en-long-open.docx": {
@@ -1443,15 +1443,15 @@
     "tests/corpus/word-rules/E-endnote-doc-end.docx": {
       "line_agreement": 0.4615,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.995,
-      "ssim_min": 0.9906,
+      "ssim_mean": 0.9951,
+      "ssim_min": 0.9907,
       "text_score": 0.7967
     },
     "tests/corpus/word-rules/E-endnote-numbering-settings.docx": {
       "line_agreement": 0.2143,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9947,
-      "ssim_min": 0.9902,
+      "ssim_mean": 0.9948,
+      "ssim_min": 0.9903,
       "text_score": 0.7394
     },
     "tests/corpus/word-rules/E-endnote-section-end-section.docx": {
@@ -1492,7 +1492,7 @@
       "line_agreement": 0.8333,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.9781,
-      "ssim_min": 0.969,
+      "ssim_min": 0.9689,
       "text_score": 0.8015
     },
     "tests/corpus/word-rules/E-footnote-cut-lines.docx": {
@@ -1546,7 +1546,7 @@
     "tests/corpus/word-rules/E-footnote-no-room-after-note.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9988,
+      "ssim_mean": 0.9989,
       "ssim_min": 0.9986,
       "text_score": 1.0
     },
@@ -1568,14 +1568,14 @@
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.9986,
-      "ssim_min": 0.9974,
+      "ssim_min": 0.9973,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-footnote-pages-section.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.9972,
-      "ssim_min": 0.9957,
+      "ssim_min": 0.9956,
       "text_score": 0.9945
     },
     "tests/corpus/word-rules/E-footnote-rest-beside-text.docx": {
@@ -1764,8 +1764,8 @@
     },
     "tests/corpus/word-rules/E-highlight.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9879,
-      "ssim_min": 0.9879,
+      "ssim_mean": 0.9877,
+      "ssim_min": 0.9877,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-italic-missing.docx": {
@@ -2240,28 +2240,28 @@
       "text_score": 0.9952
     },
     "tests/corpus/word-rules/E-subscript-drop.docx": {
-      "line_agreement": 0.7412,
-      "page_break_agreement": 0.875,
-      "ssim_mean": 0.9754,
-      "ssim_min": 0.9611,
-      "text_score": 0.9628
+      "line_agreement": 0.7237,
+      "page_break_agreement": 1.0,
+      "ssim_mean": 0.976,
+      "ssim_min": 0.9609,
+      "text_score": 0.955
     },
     "tests/corpus/word-rules/E-superscript-sizes.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9839,
-      "ssim_min": 0.9839,
+      "ssim_mean": 0.9846,
+      "ssim_min": 0.9846,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-superscript-steps.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9738,
-      "ssim_min": 0.9738,
+      "ssim_mean": 0.9775,
+      "ssim_min": 0.9775,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-superscript.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9961,
-      "ssim_min": 0.9961,
+      "ssim_mean": 0.9963,
+      "ssim_min": 0.9963,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-sym-plain-font.docx": {
