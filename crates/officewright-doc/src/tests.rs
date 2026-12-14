@@ -1531,7 +1531,7 @@ fn reads_the_properties_written_on_a_run() {
 #[test]
 fn reads_invalid_property_values_as_not_set() {
     let document = open(
-        r#"<w:p><w:r><w:rPr><w:b w:val="yes"/><w:sz w:val="big"/><w:color w:val="red" w:themeTint="1"/><w:u w:val="squiggly"/><w:w w:val="601"/><w:rFonts w:asciiTheme="majorLatin"/><w:i/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+        r#"<w:p><w:r><w:rPr><w:b w:val="yes"/><w:sz w:val="big"/><w:color w:val="red" w:themeTint="100"/><w:u w:val="squiggly"/><w:w w:val="601"/><w:rFonts w:asciiTheme="majorLatin"/><w:i/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
     );
     let properties = first_run(&document).properties();
     assert_eq!(properties.bold(), None);
@@ -1557,6 +1557,73 @@ fn reads_invalid_property_values_as_not_set() {
         messages[6]
             .ends_with(r#": w:rFonts w:asciiTheme="majorLatin" is not valid; it is ignored"#)
     );
+}
+
+#[test]
+fn reads_a_colour_with_a_hash_before_its_digits_as_word_does() {
+    // Word reads "#FF0000" as "FF0000" in the colour of text and of an underline and in
+    // the fill of run and paragraph shading (word-rules/E-color-hash.docx, #689).
+    let document = open(
+        r##"<w:p><w:pPr><w:shd w:val="clear" w:color="auto" w:fill="#BFBFBF"/></w:pPr><w:r><w:rPr><w:color w:val="#FF0000"/><w:u w:val="single" w:color="#00ff80"/><w:shd w:val="clear" w:color="auto" w:fill="#808080"/></w:rPr><w:t>x</w:t></w:r></w:p>"##,
+    );
+    assert!(messages(&document).is_empty(), "{:?}", messages(&document));
+    let run = first_run(&document).properties();
+    let read = [
+        run.color().and_then(Color::value),
+        run.underline()
+            .and_then(|underline| underline.color().value()),
+        run.shading().and_then(|shading| shading.fill().value()),
+        first_paragraph(&document)
+            .properties()
+            .shading()
+            .and_then(|shading| shading.fill().value()),
+    ];
+    assert_eq!(
+        read,
+        [
+            Some(ColorValue::Rgb(0xFF, 0, 0)),
+            Some(ColorValue::Rgb(0, 0xFF, 0x80)),
+            Some(ColorValue::Rgb(0x80, 0x80, 0x80)),
+            Some(ColorValue::Rgb(0xBF, 0xBF, 0xBF)),
+        ]
+    );
+    // One "#", before six digits, and nothing else.
+    for written in [
+        "##FF0000", "#F00", "#auto", "#FF00001", "FF0000#", "# FF0000",
+    ] {
+        let document = open(&format!(
+            r#"<w:p><w:r><w:rPr><w:color w:val="{written}"/></w:rPr><w:t>x</w:t></w:r></w:p>"#
+        ));
+        assert_eq!(first_run(&document).properties().color(), None, "{written}");
+        assert_eq!(messages(&document).len(), 1, "{written}");
+    }
+}
+
+#[test]
+fn reads_a_theme_tint_or_shade_of_one_digit_as_word_does() {
+    // Word reads w:themeTint "4" as "04" and w:themeShade "8" as "08", in w:color and in
+    // w:shd, and saves them with two digits (word-rules/E-value-theme-tint-short.docx,
+    // #695).
+    let document = open(
+        r#"<w:p><w:r><w:rPr><w:color w:val="000000" w:themeColor="accent1" w:themeTint="4" w:themeShade="F"/><w:shd w:val="clear" w:color="auto" w:fill="000000" w:themeFill="accent1" w:themeFillTint="a" w:themeFillShade="8"/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+    );
+    assert!(messages(&document).is_empty(), "{:?}", messages(&document));
+    let run = first_run(&document).properties();
+    let color = run.color().unwrap();
+    let fill = run.shading().unwrap().fill();
+    assert_eq!(
+        [color.tint(), color.shade(), fill.tint(), fill.shade()],
+        [Some(0x04), Some(0x0F), Some(0x0A), Some(0x08)]
+    );
+    // One or two hexadecimal digits, and nothing else.
+    for written in ["", "040", "100", "-1", "+4", " 4", "4 ", "g"] {
+        let document = open(&format!(
+            r#"<w:p><w:r><w:rPr><w:color w:val="000000" w:themeColor="accent1" w:themeTint="{written}"/></w:rPr><w:t>x</w:t></w:r></w:p>"#
+        ));
+        let tint = first_run(&document).properties().color().unwrap().tint();
+        assert_eq!(tint, None, "{written:?}");
+        assert_eq!(messages(&document).len(), 1, "{written:?}");
+    }
 }
 
 #[test]
@@ -2167,7 +2234,7 @@ fn reads_line_spacing_rules_and_strict_indentation() {
 #[test]
 fn reads_invalid_paragraph_values_as_not_set() {
     let document = open(
-        r#"<w:p><w:pPr><w:jc w:val="middle"/><w:spacing w:before="much" w:line="240" w:lineRule="often"/><w:ind w:hanging="-5"/><w:outlineLvl w:val="twelve"/><w:tabs><w:tab w:val="left" w:pos="far"/><w:tab w:val="sideways" w:pos="10"/></w:tabs><w:pBdr><w:top w:val="zigzag" w:sz="-1"/></w:pBdr><w:keepNext w:val="maybe"/></w:pPr></w:p>"#,
+        r#"<w:p><w:pPr><w:jc w:val="middle"/><w:spacing w:before="much" w:line="240" w:lineRule="often"/><w:ind w:hanging="far"/><w:outlineLvl w:val="twelve"/><w:tabs><w:tab w:val="left" w:pos="far"/><w:tab w:val="sideways" w:pos="10"/></w:tabs><w:pBdr><w:top w:val="zigzag" w:sz="-1"/></w:pBdr><w:keepNext w:val="maybe"/></w:pPr></w:p>"#,
     );
     let properties = first_paragraph(&document).properties();
     assert_eq!(properties.justification(), None);
@@ -2188,6 +2255,33 @@ fn reads_invalid_paragraph_values_as_not_set() {
         .collect();
     assert_eq!(messages.len(), 10, "{messages:?}");
     assert!(messages[0].ends_with(r#": w:jc w:val="middle" is not valid; it is ignored"#));
+}
+
+#[test]
+fn reads_a_negative_hanging_indent_as_a_first_line_indent_as_word_does() {
+    // Word lays out w:left 1440 with w:hanging -360 as with w:firstLine 360: the first
+    // line starts 18 pt further in, and it saves it so
+    // (word-rules/E-value-hanging-negative.docx, #692).
+    let document = open(
+        r#"<w:p><w:pPr><w:ind w:left="1440" w:hanging="-360"/></w:pPr></w:p><w:p><w:pPr><w:ind w:left="1440" w:hanging="-0.25in"/></w:pPr></w:p>"#,
+    );
+    assert!(messages(&document).is_empty(), "{:?}", messages(&document));
+    let mut formats = document.formats();
+    let first_lines: Vec<(Option<Pt>, Pt)> = document
+        .sections()
+        .flat_map(|section| section.blocks())
+        .map(|block| {
+            let Block::Paragraph(paragraph) = block else {
+                panic!("not a paragraph");
+            };
+            let written = paragraph.properties().indentation().unwrap().hanging();
+            (written, formats.paragraph(paragraph).first_line_indent())
+        })
+        .collect();
+    assert_eq!(
+        first_lines,
+        [(Some(Pt(-18.0)), Pt(18.0)), (Some(Pt(-18.0)), Pt(18.0))]
+    );
 }
 
 #[test]
@@ -3150,6 +3244,23 @@ fn takes_word_2007_as_the_mode_of_a_document_without_one() {
         Some(CompatibilityMode::new(16))
     );
     assert!(CompatibilityMode::new(16) > CompatibilityMode::WORD_2013);
+    // A mode with whitespace around it is none (#243): Word lays out
+    // word-rules/E-whitespace-compat, whose mode is " 15 ", in mode 12 ([MS-OI29500]
+    // 2.1.1 a), and so does the translation; the value is reported.
+    let spaced = with_settings(&format!(
+        r#"<w:settings xmlns:w="{W}"><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val=" 15 "/></w:compat></w:settings>"#
+    ));
+    assert_eq!(spaced.settings().compatibility_mode(), None);
+    assert_eq!(
+        spaced.settings().effective_compatibility_mode(),
+        CompatibilityMode::WORD_2007
+    );
+    let messages = messages(&spaced);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(
+        messages[0].ends_with(r#"w:compatSetting w:val=" 15 " is not valid; it is ignored"#),
+        "{messages:?}"
+    );
 }
 
 #[test]

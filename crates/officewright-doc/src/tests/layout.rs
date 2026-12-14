@@ -4883,3 +4883,32 @@ fn lists_a_picture_or_object_in_the_line_of_a_raised_or_lowered_run() {
     );
     assert!(listed(&[hidden]).is_empty());
 }
+
+#[test]
+fn numbers_endnotes_as_the_sections_say_only_as_word_does() {
+    // Word ignores the number format, start and restart of the settings' w:endnotePr, as it
+    // does those of w:footnotePr: its render of word-rules/E-endnote-numbering-settings
+    // numbers a section without endnote properties of its own in lower-case Roman from 1,
+    // and one with lower-case letters of its own on from there (#699). The settings still
+    // place the endnotes (ECMA-376 Part 1, §17.11.22).
+    let settings = format!(
+        r#"<w:settings xmlns:w="{W}"><w:endnotePr><w:pos w:val="sectEnd"/><w:numFmt w:val="upperRoman"/><w:numStart w:val="3"/><w:numRestart w:val="eachSect"/></w:endnotePr></w:settings>"#
+    );
+    let body = r#"<w:p><w:pPr><w:sectPr/></w:pPr></w:p><w:p/><w:sectPr><w:endnotePr><w:numFmt w:val="lowerLetter"/></w:endnotePr></w:sectPr>"#;
+    let document = with_parts(body, &[("settings", "settings.xml", settings)]);
+    let translation = translate(&document);
+    let endnotes: Vec<&ir::NoteProps> = translation
+        .document()
+        .sections()
+        .iter()
+        .map(ir::Section::endnotes)
+        .collect();
+    let placed = || ir::NoteProps::endnotes().with_position(ir::NotePosition::SectionEnd);
+    assert_eq!(
+        endnotes,
+        [
+            &placed(),
+            &placed().with_format(ir::NumberFormat::LowerLetter)
+        ]
+    );
+}

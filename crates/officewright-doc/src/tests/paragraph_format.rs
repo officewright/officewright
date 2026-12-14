@@ -2128,3 +2128,91 @@ fn looks_for_the_default_style_among_the_styles_the_resolver_uses() {
     assert_eq!(default_with(4092).as_deref(), Some("Normal"));
     assert_eq!(default_with(4100).as_deref(), Some("Normal"));
 }
+
+#[test]
+fn reads_a_negative_line_spacing_as_word_does() {
+    // Word reads w:line with its sign, as [MS-DOC]'s LSPD keeps it: a negative auto or
+    // atLeast value is exactly its size, a negative exact value at least its size
+    // (word-rules/E-value-line-negative.docx, #693). The properties keep it as written.
+    let spacing = |line: &str, rule: &str| {
+        format!(r#"<w:p><w:pPr><w:spacing w:line="{line}" w:lineRule="{rule}"/></w:pPr></w:p>"#)
+    };
+    let body = [
+        spacing("-240", "auto"),
+        spacing("-480", "auto"),
+        spacing("-480", "exact"),
+        spacing("-480", "atLeast"),
+        // Not negative: as written.
+        spacing("360", "auto"),
+        spacing("480", "exact"),
+        spacing("0", "auto"),
+        spacing("0", "exact"),
+        spacing("0", "atLeast"),
+    ]
+    .concat();
+    let document = build(&body, "", None);
+    let in_effect: Vec<LineSpacing> = formats(&document)
+        .iter()
+        .map(ParagraphFormat::line_spacing)
+        .collect();
+    assert_eq!(
+        in_effect,
+        [
+            LineSpacing::Exact(Pt(12.0)),
+            LineSpacing::Exact(Pt(24.0)),
+            LineSpacing::AtLeast(Pt(24.0)),
+            LineSpacing::Exact(Pt(24.0)),
+            LineSpacing::Multiple(1.5),
+            LineSpacing::Exact(Pt(24.0)),
+            LineSpacing::Multiple(0.0),
+            LineSpacing::Exact(Pt(0.0)),
+            LineSpacing::AtLeast(Pt(0.0)),
+        ]
+    );
+    let written = paragraphs(&document)[2]
+        .properties()
+        .spacing()
+        .unwrap()
+        .line();
+    assert_eq!(written, Some(LineSpacing::Exact(Pt(-24.0))));
+}
+
+#[test]
+fn takes_a_space_of_minus_one_twip_over_the_style_as_none_as_word_does() {
+    // Word keeps w:before and w:after of -1 and lets them override the 24 pt of the
+    // paragraph's style; it lays them out as it does 0
+    // (word-rules/E-value-spacing-minus-one.docx, #694).
+    let styles = r#"<w:style w:type="paragraph" w:styleId="Spaced"><w:pPr><w:spacing w:before="480" w:after="480"/></w:pPr></w:style>"#;
+    let spaced =
+        |spacing: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="Spaced"/>{spacing}</w:pPr></w:p>"#);
+    let body = [
+        spaced(r#"<w:spacing w:before="-1"/>"#),
+        spaced(r#"<w:spacing w:after="-1"/>"#),
+        spaced(r#"<w:spacing w:before="-1" w:after="-1"/>"#),
+        spaced(r#"<w:spacing w:before="-2pt" w:after="-0.5in"/>"#),
+        spaced(""),
+    ]
+    .concat();
+    let document = build(&body, styles, None);
+    let in_effect: Vec<(f64, f64)> = formats(&document)
+        .iter()
+        .map(|format| (format.before_spacing().0, format.after_spacing().0))
+        .collect();
+    assert_eq!(
+        in_effect,
+        [
+            (0.0, 24.0),
+            (24.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 0.0),
+            (24.0, 24.0)
+        ]
+    );
+    // The properties keep the values as written.
+    let properties = paragraphs(&document)[2].properties();
+    let spacing = properties.spacing().unwrap();
+    assert_eq!(
+        (spacing.before(), spacing.after()),
+        (Some(Pt(-0.05)), Some(Pt(-0.05)))
+    );
+}

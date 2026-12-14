@@ -579,6 +579,28 @@ impl ListLayer {
     }
 }
 
+/// Space above or below a paragraph as Word lays it out: none when nothing gives it, and
+/// none for a negative value. Word lays out w:before and w:after of -1 as it does 0, in
+/// place of a style's spacing (`word-rules/E-value-spacing-minus-one.docx`, #694), and
+/// [MS-DOC]'s sprmPDyaBefore and sprmPDyaAfter have no negative values.
+fn space_in_effect(space: Option<Pt>) -> Pt {
+    Pt(space.map_or(0.0, |space| space.0.max(0.0)))
+}
+
+/// Line spacing as Word reads it: `w:line` with its sign, as [MS-DOC]'s LSPD keeps it.
+/// A negative value is a height of its size, exactly that for `auto` and `atLeast` and at
+/// least that for `exact`; Word saves the last two so, with the rules swapped
+/// (`word-rules/E-value-line-negative.docx`, #693).
+fn as_word_reads(line: LineSpacing) -> LineSpacing {
+    match line {
+        // A multiple counts 240 twips, 12 pt, to a line.
+        LineSpacing::Multiple(factor) if factor < 0.0 => LineSpacing::Exact(Pt(-factor * 12.0)),
+        LineSpacing::Exact(height) if height.0 < 0.0 => LineSpacing::AtLeast(Pt(-height.0)),
+        LineSpacing::AtLeast(height) if height.0 < 0.0 => LineSpacing::Exact(Pt(-height.0)),
+        line => line,
+    }
+}
+
 /// The indentation one level gives.
 #[derive(Clone, Copy, Debug, Default)]
 struct Indentation {
@@ -766,13 +788,16 @@ impl ParagraphLevel {
             start_indent_chars: units(self.indentation.start_chars),
             end_indent_chars: units(self.indentation.end_chars),
             first_line_indent_chars: units(self.indentation.first_line_chars),
-            before_spacing: self.before.unwrap_or(Pt(0.0)),
-            after_spacing: self.after.unwrap_or(Pt(0.0)),
+            before_spacing: space_in_effect(self.before),
+            after_spacing: space_in_effect(self.after),
             before_spacing_lines: units(self.before_lines),
             after_spacing_lines: units(self.after_lines),
             before_auto_spacing: self.before_auto.unwrap_or(false),
             after_auto_spacing: self.after_auto.unwrap_or(false),
-            line_spacing: self.line.unwrap_or(LineSpacing::Multiple(1.0)),
+            line_spacing: self
+                .line
+                .map(as_word_reads)
+                .unwrap_or(LineSpacing::Multiple(1.0)),
             flags,
             borders: ParagraphBorders {
                 top,

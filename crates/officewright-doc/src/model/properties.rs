@@ -983,8 +983,9 @@ impl TabStop {
 #[non_exhaustive]
 ///
 /// The value is kept as written, sign included: `w:line` may be negative by the schema,
-/// and some documents have it so (LibreOffice's `tdf125469_singleSpacing.docx`). What
-/// Word makes of a negative value is to be measured.
+/// and some documents have it so (LibreOffice's `tdf125469_singleSpacing.docx`). The
+/// spacing in effect ([`ParagraphFormat::line_spacing`](crate::ParagraphFormat::line_spacing))
+/// reads a negative value as Word does.
 pub enum LineSpacing {
     /// A multiple of the line height the fonts ask for: 1.0 is single.
     Multiple(f64),
@@ -1008,12 +1009,14 @@ pub struct Spacing {
 }
 
 impl Spacing {
-    /// Space above the paragraph (`w:before`).
+    /// Space above the paragraph (`w:before`), as written: negative too, which the
+    /// spacing in effect makes none.
     pub fn before(&self) -> Option<Pt> {
         self.before
     }
 
-    /// Space below the paragraph (`w:after`).
+    /// Space below the paragraph (`w:after`), as written: negative too, which the
+    /// spacing in effect makes none.
     pub fn after(&self) -> Option<Pt> {
         self.after
     }
@@ -1077,7 +1080,8 @@ impl Indentation {
         self.first_line
     }
 
-    /// How much less far in the first line starts (`w:hanging`).
+    /// How much less far in the first line starts (`w:hanging`); negative when it
+    /// starts further in, as Word reads a negative value.
     pub fn hanging(&self) -> Option<Pt> {
         self.hanging
     }
