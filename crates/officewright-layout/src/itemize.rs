@@ -798,7 +798,13 @@ impl Builder<'_, '_, '_> {
 
     /// The face that draws `ch`: the chosen one if it has the character, else another
     /// of the run's four fonts, else any font that has it; else the chosen one, which
-    /// draws its missing-glyph shape.
+    /// draws its missing-glyph shape. White space and control characters stay in the
+    /// chosen face, which gives them its width whether it has glyphs for them or not.
+    ///
+    /// A face that cannot be embedded at all puts nothing into the PDF, so there white
+    /// space and control characters, like the letters around them, are drawn in the face
+    /// a space falls back to, and so is the missing-glyph shape of a character no font
+    /// has (#553).
     fn face_for(
         &mut self,
         ch: char,
@@ -811,28 +817,59 @@ impl Builder<'_, '_, '_> {
         let Some(face) = choice.face else {
             return choice;
         };
-        if ch.is_whitespace() || ch.is_control() || self.fonts.has_glyph(face, ch) {
+        if ch.is_whitespace() || ch.is_control() {
+            if self.fonts.embeds(face) {
+                return choice;
+            }
+            let Some(other) = self.fallback(' ', style, bold, italic, family) else {
+                return choice;
+            };
+            if let Some(face) = other.face {
+                self.fonts.report_fallback(family, face, ch, self.location);
+            }
+            return other;
+        }
+        if self.fonts.has_glyph(face, ch) {
             return choice;
         }
+        if let Some(other) = self.fallback(ch, style, bold, italic, family) {
+            if let Some(face) = other.face {
+                self.fonts.report_fallback(family, face, ch, self.location);
+            }
+            return other;
+        }
+        self.fonts.missing(ch, self.location);
+        if self.fonts.embeds(face) {
+            return choice;
+        }
+        self.fallback(' ', style, bold, italic, family)
+            .unwrap_or(choice)
+    }
+
+    /// The face that draws `ch` in place of `family`, which lacks it: another of the
+    /// run's four fonts that has it, else any font that has it.
+    fn fallback(
+        &mut self,
+        ch: char,
+        style: &RunStyle,
+        bold: bool,
+        italic: bool,
+        family: &str,
+    ) -> Option<Choice> {
         for other in Slot::ALL {
             let other_family = other.family(style.fonts());
             if crate::slot::same_family(other_family, family) {
                 continue;
             }
             let other = self.fonts.choose(other_family, bold, italic);
-            if let Some(face) = other.face.filter(|&face| self.fonts.has_glyph(face, ch)) {
-                self.fonts.report_fallback(family, face, ch, self.location);
-                return other;
+            if other
+                .face
+                .is_some_and(|face| self.fonts.has_glyph(face, ch))
+            {
+                return Some(other);
             }
         }
-        if let Some(covering) = self.fonts.covering(ch, family, bold, italic) {
-            if let Some(face) = covering.face {
-                self.fonts.report_fallback(family, face, ch, self.location);
-            }
-            return covering;
-        }
-        self.fonts.missing(ch, self.location);
-        choice
+        self.fonts.covering(ch, family, bold, italic)
     }
 
     /// A field: `PAGE`, `NUMPAGES` and `SECTIONPAGES` as their value when the layout
