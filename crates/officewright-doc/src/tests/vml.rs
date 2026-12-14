@@ -983,4 +983,25 @@ fn reads_the_side_text_wraps_on_around_a_floating_vml_picture() {
         )
     );
     assert_eq!(read(""), ((None, None), Vec::new()));
+    // As in DrawingML, wrapping top and bottom, or none, has no side, nor does a w10:wrap
+    // without a type; a side that is not one of ST_WrapSide is reported all the same.
+    assert_eq!(
+        read(r#"<w10:wrap type="topAndBottom" side="left"/>"#),
+        ((Some(WrapKind::TopAndBottom), None), Vec::new())
+    );
+    assert_eq!(
+        read(r#"<w10:wrap type="none" side="right"/>"#),
+        ((Some(WrapKind::None), None), Vec::new())
+    );
+    assert_eq!(
+        read(r#"<w10:wrap side="largest"/>"#),
+        ((None, None), Vec::new())
+    );
+    assert_eq!(
+        read(r#"<w10:wrap type="topAndBottom" side="x"/>"#),
+        (
+            (Some(WrapKind::TopAndBottom), None),
+            vec![r#"w10:wrap side="x" is not valid; it is ignored"#.to_owned()]
+        )
+    );
 }

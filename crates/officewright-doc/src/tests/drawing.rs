@@ -312,7 +312,7 @@ fn reads_what_a_floating_picture_leaves_out_and_a_negative_size() {
         (anchor.vertical_reference(), anchor.vertical_offset()),
         (None, Some(Pt(2.0)))
     );
-    assert_eq!(anchor.wrap(), None);
+    assert_eq!((anchor.wrap(), anchor.wrap_side()), (None, None));
     // ECMA-376 Part 1, §20.4.2.3 requires layoutInCell and allowOverlap; missing, they
     // are taken as on, our choice, and the others as off.
     assert!(anchor.layout_in_cell() && anchor.allow_overlap());

@@ -639,8 +639,15 @@ pub(super) fn anchor(shape: Element<'_>, names: &Names, report: Report<'_>) -> O
         .children_through_alternates(names.mc)
         .find(|child| child.is(&names.w10, "wrap"));
     let wrap = wrap_element.and_then(|wrap| value(wrap, names, "type", WrapKind::from_vml, report));
-    let wrap_side =
-        wrap_element.and_then(|wrap| value(wrap, names, "side", WrapSide::from_vml, report));
+    // As in DrawingML, only wrapping square, tight or through has a side.
+    let wrap_side = wrap_element
+        .and_then(|wrap| value(wrap, names, "side", WrapSide::from_vml, report))
+        .filter(|_| {
+            matches!(
+                wrap,
+                Some(WrapKind::Square | WrapKind::Tight | WrapKind::Through)
+            )
+        });
     let anchor_x = wrap_element.and_then(|wrap| {
         value(
             wrap,

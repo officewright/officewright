@@ -818,7 +818,8 @@ pub(super) fn anchor(frame: Element<'_>, names: &Names, report: Report<'_>) -> A
 
 /// The side text goes on around a floating frame wrapped square, tight or through: the
 /// `wrapText` of its `wp:wrapSquare`, `wp:wrapTight` or `wp:wrapThrough`, which
-/// ECMA-376 requires (Part 1, §20.4.3.7); none when not written or not taken.
+/// ECMA-376 requires (Part 1, §20.4.2.17 to §20.4.2.19), of ST_WrapText (§20.4.3.7); none
+/// when not written or not taken.
 fn wrap_text(wrap: Element<'_>, names: &Names, report: Report<'_>) -> Option<WrapSide> {
     value(wrap, names, "wrapText", WrapSide::from_xml, report)
 }

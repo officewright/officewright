@@ -10,16 +10,23 @@ use std::path::Path;
 use officewright_doc::Document;
 use officewright_layout::ir;
 
-/// How text wraps around each floating object of the body of the rule document `name`,
-/// in order.
-fn wraps(name: &str) -> Vec<(ir::Wrap, ir::WrapSide)> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/corpus/word-rules")
-        .join(name);
-    let translation = Document::open(path).unwrap().to_layout_ir();
-    translation.document().sections()[0]
-        .blocks()
+/// The rule document `name` of the committed corpus.
+fn open(name: &str) -> officewright_doc::Result<Document> {
+    Document::open(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/corpus/word-rules")
+            .join(name),
+    )
+}
+
+/// How text wraps around each floating object of the body of `document`, in order.
+fn wraps(document: &Document) -> Vec<(ir::Wrap, ir::WrapSide)> {
+    let translation = document.to_layout_ir();
+    translation
+        .document()
+        .sections()
         .iter()
+        .flat_map(ir::Section::blocks)
         .filter_map(|block| match block {
             ir::Block::Paragraph(paragraph) => Some(paragraph.inlines()),
             _ => None,
@@ -44,7 +51,7 @@ fn passes_on_the_side_each_drawingml_picture_names() {
         .into_iter()
         .map(|side| (ir::Wrap::Square, side))
         .collect();
-    assert_eq!(wraps("E-wrap-square.docx"), expected);
+    assert_eq!(wraps(&open("E-wrap-square.docx").unwrap()), expected);
 }
 
 #[test]
@@ -53,7 +60,7 @@ fn passes_on_the_side_each_vml_picture_names() {
     use ir::WrapSide::{BothSides, Left};
     // Case 06 writes side="left"; the others write no side, and case 09 no w10:wrap.
     assert_eq!(
-        wraps("E-wrap-vml.docx"),
+        wraps(&open("E-wrap-vml.docx").unwrap()),
         [
             (Square, BothSides),
             (Square, BothSides),
