@@ -43,6 +43,9 @@ pub(crate) struct Fonts<'a> {
     /// What is reported once per layout run.
     reported: HashSet<String>,
     report: LayoutReport,
+    /// The faces chosen to stand in for a font whose PDF Word writes with its typographic
+    /// ascent (Carlito for Calibri), which the PDF gives theirs.
+    typographic_ascent: HashSet<FaceId>,
 }
 
 impl<'a> Fonts<'a> {
@@ -55,6 +58,7 @@ impl<'a> Fonts<'a> {
             fallbacks: HashSet::new(),
             reported: HashSet::new(),
             report: LayoutReport::default(),
+            typographic_ascent: HashSet::new(),
         }
     }
 
@@ -62,6 +66,9 @@ impl<'a> Fonts<'a> {
     pub(crate) fn choose(&mut self, family: &str, bold: bool, italic: bool) -> Choice {
         let request = FontRequest::new(family).bold(bold).italic(italic);
         let resolution = self.resolver.resolve(&request);
+        if let (Some(face), true) = (resolution.face(), resolution.typographic_ascent()) {
+            self.typographic_ascent.insert(face);
+        }
         Choice {
             face: resolution.face(),
             synthetic_bold: resolution.synthetic_bold(),
@@ -73,6 +80,17 @@ impl<'a> Fonts<'a> {
                 ResolutionKind::Exact | ResolutionKind::Alias
             ),
         }
+    }
+
+    /// Whether face `id` was chosen to stand in for a font whose PDF Word writes with its
+    /// typographic ascent ([`Resolution::typographic_ascent`]), so that the PDF gives the
+    /// face's own typographic ascent. A face also chosen as itself in the same document
+    /// takes it there too: the PDF holds one font for each face.
+    ///
+    /// [`Resolution::typographic_ascent`]: officewright_font::Resolution::typographic_ascent
+    #[cfg(feature = "pdf")]
+    pub(crate) fn typographic_ascent(&self, id: FaceId) -> bool {
+        self.typographic_ascent.contains(&id)
     }
 
     /// A loaded face, ready to shape with.

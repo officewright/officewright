@@ -792,15 +792,23 @@ impl Painter<'_, '_, '_> {
     }
 
     /// The PDF font of face `id`, made once, with what its license or format restricts
-    /// reported; `None`, reported once, when it cannot be embedded.
+    /// reported; `None`, reported once, when it cannot be embedded. A face that stands in
+    /// for a font whose PDF Word writes with its typographic ascent has its own (Carlito
+    /// for Calibri, `Fonts::typographic_ascent`).
     fn font(&mut self, id: FaceId) -> Option<pdf::Font> {
         if let Some(font) = self.pdf_fonts.get(&id) {
             return font.clone();
         }
+        let typographic = self.fonts.typographic_ascent(id);
         let face = self.fonts.face(id);
         let font = face.and_then(|face| {
             let name = face.face().names().family().unwrap_or("a font").to_owned();
-            match pdf::Font::from_face(face.face().clone()) {
+            let font = if typographic {
+                pdf::Font::from_face_with_typographic_ascent(face.face().clone())
+            } else {
+                pdf::Font::from_face(face.face().clone())
+            };
+            match font {
                 Ok(font) => {
                     for note in font.embedding_notes() {
                         self.note(

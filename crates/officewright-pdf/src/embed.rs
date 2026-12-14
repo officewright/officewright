@@ -246,14 +246,37 @@ impl<'a> Prepared<'a> {
     }
 
     /// The font descriptor's entries from the font's metrics (ISO 32000-1, 9.8).
+    ///
+    /// The ascent, descent and cap height are those Word writes, as the word boxes of
+    /// its references show, which text extractors make from the ascent and descent:
+    /// - the ascent is the typographic one (`sTypoAscender`) when the font sets
+    ///   `USE_TYPO_METRICS` or stands in for a font that does
+    ///   ([`Embedded::typographic_ascent`]), else the `hhea` ascent, which is the Windows
+    ///   ascent Word gives in the fonts of the corpus;
+    /// - the descent is the typographic one, the font's own in Carlito too (the `-open`
+    ///   twins in `tests/corpus/reference/generated/`, whose word boxes are as tall as
+    ///   Carlito's Windows ascent and typographic descent);
+    /// - the cap height is the typographic ascent, as in Word's descriptors.
+    ///
+    /// A font without an `OS/2` table has `hhea`'s ascent and descent, and its cap height
+    /// is its ascent.
     fn metrics(&self) -> String {
         let face = &self.font.face;
         let bbox = face.bounding_box();
-        let hhea = face.metrics().hhea();
-        let ascent = self.scale(f64::from(hhea.ascender()));
-        let cap_height = face
-            .cap_height()
-            .map_or(ascent, |height| self.scale(f64::from(height)));
+        let metrics = face.metrics();
+        let hhea = metrics.hhea();
+        let typo = metrics.typo();
+        let ascender = match typo {
+            Some(typo) if self.font.typographic_ascent || metrics.use_typo_metrics() => {
+                typo.ascender()
+            }
+            _ => hhea.ascender(),
+        };
+        let ascent = self.scale(f64::from(ascender));
+        let descent = self.scale(f64::from(
+            typo.map_or(hhea.descender(), |typo| typo.descender()),
+        ));
+        let cap_height = typo.map_or(ascent, |typo| self.scale(f64::from(typo.ascender())));
         // Flags (Table 123): the glyphs are addressed by CID, not by a standard Latin
         // encoding, so the font is symbolic.
         let mut flags = 4;
@@ -276,7 +299,7 @@ impl<'a> Prepared<'a> {
             number(self.scale(f64::from(bbox.y_max()))),
             number(face.italic_angle().unwrap_or(0.0)),
             number(ascent),
-            number(self.scale(f64::from(hhea.descender()))),
+            number(descent),
             number(cap_height),
             number(stem_v)
         )

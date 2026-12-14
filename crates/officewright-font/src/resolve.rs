@@ -155,6 +155,7 @@ pub struct Resolution {
     synthetic_bold: bool,
     synthetic_italic: bool,
     unrequested_bold: bool,
+    typographic_ascent: bool,
 }
 
 impl Resolution {
@@ -228,6 +229,15 @@ impl Resolution {
     /// by its full or PostScript name.
     pub fn unrequested_bold(&self) -> bool {
         self.unrequested_bold
+    }
+
+    /// Whether the face stands in for a font whose PDF Word writes with its typographic
+    /// ascent, as that font's `USE_TYPO_METRICS` asks ([`TYPOGRAPHIC_ASCENT`]): a PDF writer
+    /// then gives the face's own typographic ascent as the font's ascent, so that text
+    /// extractors put its words where they put Word's. Only a metric-compatible substitute
+    /// of such a font does.
+    pub fn typographic_ascent(&self) -> bool {
+        self.typographic_ascent
     }
 
     /// Whether the output will differ from the document as its author saw it: another
@@ -363,6 +373,20 @@ const METRIC_COMPATIBLE: [(&str, &str, GenericFamily); 4] = [
     ("times new roman", "Liberation Serif", GenericFamily::Serif),
     ("courier new", "Liberation Mono", GenericFamily::Monospace),
 ];
+
+/// The Microsoft fonts of [`METRIC_COMPATIBLE`] whose PDF Word writes with their
+/// typographic ascent as the font descriptor's `/Ascent`, as their `USE_TYPO_METRICS`
+/// asks; Word gives a font without that flag its Windows ascent. Their free counterparts
+/// do not set the flag, so they take the typographic ascent of their own tables only
+/// where they stand in for one of these ([`Resolution::typographic_ascent`]).
+///
+/// Word's reference of `tests/corpus/word-rules/E-spacing-condensed.docx`, set in
+/// Calibri, shows it: its word boxes, which text extractors make from the ascent and
+/// descent, are exactly as tall as the size, as the typographic ascent and descent are
+/// apart. Those of the `-open` twins in `tests/corpus/reference/generated/`, set in
+/// Carlito, which does not set the flag, are as tall as Carlito's Windows ascent and its
+/// typographic descent.
+const TYPOGRAPHIC_ASCENT: [&str; 1] = ["calibri"];
 
 /// Families of Microsoft fonts and free fonts of similar design that are not
 /// metric-compatible: the free font is the closest stand-in and the first fallback, but
@@ -505,6 +529,7 @@ impl FontBook {
                     .is_some_and(|(_, info)| request.bold && info.weight() < BOLD_WEIGHT),
                 synthetic_italic: face.is_some_and(|(_, info)| request.italic && !info.is_italic()),
                 unrequested_bold: face.is_some_and(|(_, info)| !request.bold && info.is_bold()),
+                typographic_ascent: false,
             }
         };
         let key = name_key(&request.family);
@@ -541,7 +566,10 @@ impl FontBook {
         let family = alias.map_or(key, name_key);
         let known = Pair::of(&METRIC_COMPATIBLE, &family);
         if let Some(face) = known.and_then(|pair| self.find_other(pair, request)) {
-            return resolution(Some(face), ResolutionKind::MetricCompatible);
+            return Resolution {
+                typographic_ascent: TYPOGRAPHIC_ASCENT.contains(&family.as_str()),
+                ..resolution(Some(face), ResolutionKind::MetricCompatible)
+            };
         }
         let similar_design = Pair::of(&SIMILAR_DESIGNS, &family);
         if let Some(face) = similar_design.and_then(|pair| self.find_other(pair, request)) {
@@ -893,6 +921,34 @@ mod tests {
             resolution
                 .to_string()
                 .ends_with("matched by PostScript name)")
+        );
+    }
+
+    #[test]
+    fn only_a_substitute_of_a_font_word_writes_with_its_typographic_ascent_takes_it() {
+        let book = book(&[
+            system(TestFont::new("Carlito")),
+            system(TestFont::new("Liberation Sans")),
+            system(TestFont::new("Calibri Light")),
+        ]);
+        // Carlito for Calibri, by the reference of `E-spacing-condensed`.
+        let calibri = book.resolve(&FontRequest::new("Calibri").bold(true));
+        assert_eq!(calibri.kind(), ResolutionKind::MetricCompatible);
+        assert!(calibri.typographic_ascent());
+        // Carlito as itself, another pair's substitute, and a family that only starts
+        // like Calibri do not.
+        assert!(
+            !book
+                .resolve(&FontRequest::new("Carlito"))
+                .typographic_ascent()
+        );
+        let arial = book.resolve(&FontRequest::new("Arial"));
+        assert_eq!(arial.kind(), ResolutionKind::MetricCompatible);
+        assert!(!arial.typographic_ascent());
+        assert!(
+            !book
+                .resolve(&FontRequest::new("Calibri Light"))
+                .typographic_ascent()
         );
     }
 

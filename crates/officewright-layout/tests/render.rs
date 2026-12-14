@@ -755,3 +755,30 @@ fn the_spaces_of_a_font_that_cannot_be_read_any_more_are_drawn_with_its_letters(
     );
     Ok(())
 }
+
+#[test]
+fn carlito_drawn_for_calibri_has_the_ascent_word_gives_calibri() -> TestResult {
+    // Issue #649: Word writes Calibri's descriptor with its typographic ascent, and text
+    // extractors put the tops of its words by the ascent. Carlito, which stands in for it,
+    // takes its own typographic ascent there; as itself, its Windows ascent, as Word
+    // writes it in the `-open` references.
+    let ascent = |family: &str| -> TestResult<String> {
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new(family))
+                .with_size(Pt(11.0)),
+        );
+        document.add_section(Section::new(PageSetup::new(PageSize::A4)).with_blocks(vec![
+            Paragraph::new(style).with_inlines([Inline::text("Ab", style)]).into(),
+        ]));
+        let rendered = render_pdf(&document, &book()?, &plain())?;
+        let pdf = text(rendered.pdf())?;
+        let (_, rest) = pdf.split_once("/Ascent ").ok_or("no /Ascent")?;
+        let (value, _) = rest.split_once(' ').ok_or("no end")?;
+        Ok(value.to_owned())
+    };
+    assert_eq!(ascent("Calibri")?, "750");
+    assert_eq!(ascent("Carlito")?, "952.1484");
+    Ok(())
+}
