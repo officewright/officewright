@@ -699,8 +699,8 @@
     "tests/corpus/business/contract-hhs-teaming-agreement.docx": {
       "line_agreement": 0.5442,
       "page_break_agreement": 0.1667,
-      "ssim_mean": 0.7351,
-      "ssim_min": 0.5543,
+      "ssim_mean": 0.7349,
+      "ssim_min": 0.5529,
       "text_score": 0.7856
     },
     "tests/corpus/business/contract-usds-statement-of-objectives.docx": {
@@ -874,8 +874,8 @@
     "tests/corpus/generated/contract-zh.docx": {
       "line_agreement": 0.2703,
       "page_break_agreement": 0.0,
-      "ssim_mean": 0.8474,
-      "ssim_min": 0.7298,
+      "ssim_mean": 0.8479,
+      "ssim_min": 0.7309,
       "text_score": 0.5575
     },
     "tests/corpus/generated/cv-en-academic-open.docx": {
@@ -930,14 +930,14 @@
     },
     "tests/corpus/generated/cv-en-sidebar-open.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.8735,
-      "ssim_min": 0.8735,
+      "ssim_mean": 0.8734,
+      "ssim_min": 0.8734,
       "text_score": 1.0
     },
     "tests/corpus/generated/cv-en-sidebar.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.8724,
-      "ssim_min": 0.8724,
+      "ssim_mean": 0.8723,
+      "ssim_min": 0.8723,
       "text_score": 1.0
     },
     "tests/corpus/generated/invoice-de-open.docx": {
