@@ -11,10 +11,18 @@ const CHICAGO: [char; 4] = ['*', '\u{2020}', '\u{2021}', '\u{00A7}'];
 /// references `E-number-formats` and `E-number-formats-letters` show).
 const MAX_LETTERS: u32 = 30;
 
-/// The most thousands a Roman numeral writes, as repeated `M`, so that no number makes a
-/// long text. Word writes 10000 as ten `M` (`E-number-formats-letters`); where it stops
-/// is not known.
-const MAX_THOUSANDS: u32 = 64;
+/// The largest number written in Roman numerals, thousands as repeated `M`. Word writes
+/// 10,000 as ten `M` (`E-number-formats-letters`) and its error text for 64,999, 65,000
+/// and 100,000 (`E-number-formats-limits`, cases 13 to 15). Where between 10,001 and
+/// 64,999 it stops is not known (`E-number-formats-roman` asks): that it writes every
+/// number below 64,999 is a hypothesis until a Word reference shows it.
+const MAX_ROMAN: u32 = 64_998;
+
+/// The largest number written in hexadecimal. Word writes 32,768 as `8000` and its error
+/// text for 65,536 (`E-number-formats-limits`, cases 04 and 05); that it stops at 65,535,
+/// the largest number of 16 bits, is a hypothesis until a Word reference shows a number
+/// between them.
+const MAX_HEX: u32 = 0xFFFF;
 
 /// The most times a Chicago mark is repeated, so that no number makes a long text. Word
 /// writes page 117 as thirty `*` (`E-number-formats`), so the marks go on past 116,
@@ -138,6 +146,9 @@ pub(crate) fn written(number: u32, format: &NumberFormat, words: Words) -> Writt
         NumberFormat::NumberInDash => format!("- {number} -"),
         NumberFormat::LowerLetter => return letters(number, false),
         NumberFormat::UpperLetter => return letters(number, true),
+        NumberFormat::LowerRoman | NumberFormat::UpperRoman if number > MAX_ROMAN => {
+            return Written::Unrepresentable;
+        }
         NumberFormat::LowerRoman => roman(number).to_lowercase(),
         NumberFormat::UpperRoman => roman(number),
         NumberFormat::Ordinal => match words {
@@ -159,8 +170,7 @@ pub(crate) fn written(number: u32, format: &NumberFormat, words: Words) -> Writt
             };
             format!("{} {and} 00/100", in_words(number, false, words))
         }
-        // Word 97 wrote no hex number past 32,767 (Q97591); whether Word still stops there
-        // is not known.
+        NumberFormat::Hex if number > MAX_HEX => return Written::Unrepresentable,
         NumberFormat::Hex => format!("{number:X}"),
         NumberFormat::Chicago => chicago(number),
         NumberFormat::Bullet | NumberFormat::None => String::new(),
@@ -185,8 +195,8 @@ fn letters(number: u32, upper: bool) -> Written {
     Written::Text(std::iter::repeat_n(letter, repeats as usize).collect())
 }
 
-/// `number` in capital Roman numerals, thousands as repeated `M` up to
-/// [`MAX_THOUSANDS`]; 0 as nothing, as Word writes it.
+/// `number`, at most [`MAX_ROMAN`], in capital Roman numerals, thousands as repeated `M`;
+/// 0 as nothing, as Word writes it.
 fn roman(number: u32) -> String {
     const PARTS: [(u32, &str); 13] = [
         (1000, "M"),
@@ -203,7 +213,7 @@ fn roman(number: u32) -> String {
         (4, "IV"),
         (1, "I"),
     ];
-    let mut rest = number.min(MAX_THOUSANDS * 1000 + 999);
+    let mut rest = number.min(MAX_ROMAN);
     let mut text = String::new();
     for (value, part) in PARTS {
         while rest >= value {
@@ -609,13 +619,53 @@ mod tests {
     #[test]
     fn large_numbers_stay_short() {
         // 64 thousands and 64 marks at most.
-        assert!(text(u32::MAX, NumberFormat::UpperRoman).len() < 100);
+        assert!(text(MAX_ROMAN, NumberFormat::UpperRoman).len() < 100);
         assert_eq!(text(u32::MAX, NumberFormat::Chicago), "\u{2021}".repeat(64));
-        assert_eq!(text(u32::MAX, NumberFormat::Hex), "FFFFFFFF");
-        assert_eq!(
-            written(u32::MAX, &NumberFormat::UpperLetter, Words::English),
-            Written::Unrepresentable
-        );
+        for format in [
+            NumberFormat::UpperLetter,
+            NumberFormat::UpperRoman,
+            NumberFormat::LowerRoman,
+            NumberFormat::Hex,
+        ] {
+            assert_eq!(
+                written(u32::MAX, &format, Words::English),
+                Written::Unrepresentable
+            );
+        }
+    }
+
+    /// Each field of Word's reference `E-number-formats-limits` that past a format's
+    /// limit writes the error text, and the field just within it: a number, its format and
+    /// what Word writes.
+    #[test]
+    fn numbers_past_a_format_s_limit_are_written_as_word_writes_them() {
+        use NumberFormat::*;
+        let error = UNREPRESENTABLE;
+        let cases = [
+            (32767, Hex, "7FFF"),
+            (32768, Hex, "8000"),
+            (65536, Hex, error),
+            (64999, UpperRoman, error),
+            (65000, UpperRoman, error),
+            (100_000, UpperRoman, error),
+            // The largest numbers within the limits, the hypotheses of `MAX_HEX` and
+            // `MAX_ROMAN`.
+            (65535, Hex, "FFFF"),
+            (64998, UpperRoman, &format!("{}CMXCVIII", "M".repeat(64))),
+            (64999, LowerRoman, error),
+        ];
+        for (number, format, word) in cases {
+            let ours = match written(number, &format, Words::English) {
+                Written::Text(text) => text,
+                Written::Decimal(text) => format!("decimal {text}"),
+                Written::Unrepresentable => UNREPRESENTABLE.to_owned(),
+            };
+            assert_eq!(ours, word, "{number} in {format:?}");
+        }
+        // Lists and notes write such a number in decimal and say so.
+        let (text, departures) = number_text(65536, &Hex, Option::None);
+        assert_eq!(text, "65536");
+        assert!(departures.unrepresentable);
     }
 
     /// Each line of Word's references `E-number-formats` and `E-number-formats-letters`:

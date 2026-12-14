@@ -1974,11 +1974,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-number-formats-limits.docx": {
-      "line_agreement": 0.7925,
+      "line_agreement": 0.8679,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9923,
-      "ssim_min": 0.9768,
-      "text_score": 0.7671
+      "ssim_mean": 0.9967,
+      "ssim_min": 0.9907,
+      "text_score": 0.8813
     },
     "tests/corpus/word-rules/E-number-formats.docx": {
       "line_agreement": 1.0,
