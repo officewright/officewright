@@ -12,9 +12,9 @@ use crate::fonts::Fonts;
 use crate::ir::{
     AnchorHorizontalAlign, AnchoredObject, Block, Cell, Document, HeaderFooterSet,
     HorizontalAnchor, HorizontalPlacement, HorizontalReference, ImageData, ImageFormat, Inline,
-    Insets, LineSpacing, Margins, ObjectContent, PageSetup, Paragraph, ParagraphProps, Picture,
-    Row, RunFonts, RunStyle, RunStyleId, Section, Size, Spacing, Table, VerticalAnchor,
-    VerticalPlacement, VerticalReference, Wrap, WrapSide,
+    Insets, LineSpacing, ListItem, Margins, ObjectContent, PageSetup, Paragraph, ParagraphProps,
+    Picture, Row, RunFonts, RunStyle, RunStyleId, Section, Size, Spacing, TabLeader, TabStop,
+    Table, VerticalAnchor, VerticalPlacement, VerticalReference, Wrap, WrapSide,
 };
 use crate::report::LayoutReport;
 use crate::shape::Shaper;
@@ -725,49 +725,78 @@ fn a_line_laid_out_as_before_once_the_budget_is_spent_is_drawn_on_its_page() {
     }
 }
 
-#[test]
-fn a_line_laid_out_as_before_once_the_budget_is_spent_keeps_its_room_while_its_text_is_on_the_page()
-{
+/// The test font at 10 pt raised `position` pt, lowered where it is negative.
+fn positioned(document: &mut Document, position: f64) -> RunStyleId {
+    document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Officewright Test"))
+            .with_size(Pt(10.0))
+            .with_position(Pt(position)),
+    )
+}
+
+/// Where the text of page 2's first line is drawn, its text raised `position` pt: 40 words
+/// in lines of exact 20 pt and a picture `height` tall, 30 pt below the top of the
+/// paragraph that anchors it, wrapped top and bottom, with a wrap budget that lays the
+/// paragraph out once.
+fn second_page_once_the_budget_is_spent(height: f64, position: f64) -> Option<f64> {
     use super::{MAX_FRAME_DRAWN, MAX_FRAME_LAID, paginate_wrapping};
     use crate::tables::MAX_TABLE_REDRAWN;
 
-    // #667, by the bottom of the glyphs: a picture `height` tall, 30 pt below the top of the
-    // paragraph that anchors it, wrapped top and bottom, with a wrap budget that lays the
-    // paragraph out once. Page 2's first line keeps the room above it from page 1 while
-    // its glyphs end on the page: below a picture of 151 pt it is drawn at 197, its glyphs
-    // ending at 199.5; of 153 pt they would end at 201.5, and it starts at the page's top.
-    let second_page = |height| {
-        let document = document(|style, document| {
-            let wrapping = Wrapping {
-                wrap: Wrap::TopAndBottom,
-                side: WrapSide::BothSides,
-                distances: [0.0; 4],
-            };
-            let object = picture(
-                document,
-                (100.0, height),
-                at(0.0),
-                from_paragraph(30.0),
-                wrapping,
-            );
-            vec![paragraph(style, vec![object], 40)]
-        });
-        let cost = match document.sections().first().and_then(|s| s.blocks().first()) {
-            Some(Block::Paragraph(paragraph)) => super::paragraph_cost(&document, paragraph, true),
-            _ => panic!("a paragraph"),
+    let document = document(|_, document| {
+        let style = positioned(document, position);
+        let wrapping = Wrapping {
+            wrap: Wrap::TopAndBottom,
+            side: WrapSide::BothSides,
+            distances: [0.0; 4],
         };
-        let book = book(vec![minimal()]);
-        let mut fonts = Fonts::new(&book);
-        let mut shaper = Shaper::new();
-        let budgets = ((MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN), cost);
-        let laid = paginate_wrapping(&document, (&mut fonts, &mut shaper), 100, budgets, Vec::new)
-            .expect("pages");
-        laid.sink
-            .get(1)
-            .and_then(|page| lines(page).first().map(|&(_, baseline)| baseline))
+        let object = picture(
+            document,
+            (100.0, height),
+            at(0.0),
+            from_paragraph(30.0),
+            wrapping,
+        );
+        vec![paragraph(style, vec![object], 40)]
+    });
+    let cost = match document.sections().first().and_then(|s| s.blocks().first()) {
+        Some(Block::Paragraph(paragraph)) => super::paragraph_cost(&document, paragraph, true),
+        _ => panic!("a paragraph"),
     };
+    let book = book(vec![minimal()]);
+    let mut fonts = Fonts::new(&book);
+    let mut shaper = Shaper::new();
+    let budgets = ((MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN), cost);
+    let laid = paginate_wrapping(&document, (&mut fonts, &mut shaper), 100, budgets, Vec::new)
+        .expect("pages");
+    laid.sink
+        .get(1)
+        .and_then(|page| lines(page).first().map(|&(_, baseline)| baseline))
+}
+
+#[test]
+fn a_line_laid_out_as_before_once_the_budget_is_spent_keeps_its_room_while_its_text_is_on_the_page()
+{
+    // #667, by the bottom of the glyphs: page 2's first line keeps the room above it from
+    // page 1 while its glyphs end on the page: below a picture of 151 pt it is drawn at
+    // 197, its glyphs ending at 199.5; of 153 pt they would end at 201.5, and it starts at
+    // the page's top.
+    let second_page = |height| second_page_once_the_budget_is_spent(height, 0.0);
     assert_eq!(second_page(151.0), Some(197.0));
     assert_eq!(second_page(153.0), Some(36.0));
+}
+
+#[test]
+fn a_raised_line_laid_out_as_before_once_the_budget_is_spent_is_measured_by_its_glyphs() {
+    // #667 by #676's measure: every run of the line is raised 20 pt, so its glyphs end
+    // 17.5 pt above its baseline. Below a picture of 160 pt the baseline is at 206, past
+    // the page's edge at 200, but the text is drawn at 186 and ends at 188.5: the line
+    // keeps its room. Below one of 171 pt the text is drawn at 197 and ends at 199.5; of
+    // 173 pt it would end at 201.5, and the line starts at the page's top.
+    let second_page = |height| second_page_once_the_budget_is_spent(height, 20.0);
+    assert_eq!(second_page(160.0), Some(186.0));
+    assert_eq!(second_page(171.0), Some(197.0));
+    assert_eq!(second_page(173.0), Some(16.0));
 }
 
 #[test]
@@ -1639,6 +1668,213 @@ fn below_a_picture(height: f64, line: f64) -> (Vec<f64>, bool) {
         .iter()
         .any(|m| m.contains("going below it would take the line past the bottom"));
     (baselines, over)
+}
+
+/// The list label of a paragraph, if any, and what its words follow.
+type Before = (Option<ListItem>, Vec<Inline>);
+
+/// The baseline of the first line of 30 words in `run` below a picture `height` tall and as
+/// wide as the column, from the margin's top, with `spacing`, and whether the line was
+/// moved over the picture because going below it would take it past the page. `make` gives
+/// the paragraph its list label, if any, and what the words follow, from the style of
+/// `run` and that of the test font at 10 pt; its tab stops are at 50 pt, and at 100 pt with
+/// a dot leader.
+fn styled_below_a_picture(
+    height: f64,
+    spacing: LineSpacing,
+    run: RunStyle,
+    make: impl FnOnce(&mut Document, RunStyleId, RunStyleId) -> Before,
+) -> (f64, bool) {
+    let document = document(|plain, document| {
+        let style = document.add_run_style(run);
+        let (label, before) = make(document, style, plain);
+        let wrapping = Wrapping {
+            wrap: Wrap::TopAndBottom,
+            side: WrapSide::BothSides,
+            distances: [0.0; 4],
+        };
+        let object = picture(
+            document,
+            (260.0, height),
+            at(0.0),
+            (VerticalReference::Margin, 0.0),
+            wrapping,
+        );
+        let stop = |at| TabStop::default().with_position(Pt(at));
+        vec![
+            Paragraph::new(style)
+                .with_list(label)
+                .with_props(
+                    ParagraphProps::default()
+                        .with_spacing(
+                            Spacing::default()
+                                .with_line(spacing)
+                                .with_before(Pt(0.0))
+                                .with_after(Pt(0.0)),
+                        )
+                        .with_tabs([stop(50.0), stop(100.0).with_leader(TabLeader::Dot)]),
+                )
+                .with_inlines([object].into_iter().chain(before).chain([words(30, style)]))
+                .into(),
+        ]
+    });
+    let (laid, report) = lay(&document);
+    let first = lines(&laid.pages[0]).first().map_or(f64::NAN, |&(_, y)| y);
+    let over = messages(&report)
+        .iter()
+        .any(|m| m.contains("going below it would take the line past the bottom"));
+    (first, over)
+}
+
+#[test]
+fn a_raised_line_whose_glyphs_end_on_the_page_goes_below_the_object() {
+    // #676: the depth of a line's glyphs below its baseline, not its descent, which never
+    // goes above the baseline, tells whether its text ends on the page. Text raised 20 pt,
+    // single spacing (its glyphs 2.5 pt deep): below a picture of 160 pt the first line's
+    // text is drawn at 189 and goes below it; of 168 pt, at 197, ending at 199.5, on the
+    // page; of 170 pt it would end at 201.5, and the line runs over the picture.
+    let run = || {
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Officewright Test"))
+            .with_size(Pt(10.0))
+    };
+    let raised = |height| {
+        let run = run().with_position(Pt(20.0));
+        styled_below_a_picture(height, LineSpacing::Multiple(1.0), run, |_, _, _| {
+            (None, Vec::new())
+        })
+    };
+    assert_eq!(raised(160.0), (189.0, false));
+    assert_eq!(raised(168.0), (197.0, false));
+    assert_eq!(raised(170.0), (29.0, true));
+    // Superscripts, drawn at 6.5 pt and 3 pt higher, with exact spacing of 20 pt: below a
+    // picture of 165 pt their glyphs, 1.625 pt deep, end at 199.625, on the page; of 166 pt
+    // past it.
+    let superscript = |height| {
+        let run = run().with_vertical(crate::ir::VerticalPosition::Superscript);
+        styled_below_a_picture(height, LineSpacing::Exact(Pt(20.0)), run, |_, _, _| {
+            (None, Vec::new())
+        })
+    };
+    assert_eq!(superscript(165.0), (198.0, false));
+    assert_eq!(superscript(166.0), (33.0, true));
+}
+
+#[test]
+fn what_else_a_raised_line_draws_is_measured_and_what_draws_nothing_is_not() {
+    use crate::ir::{Level, LevelTextPart, ListDefinition, ListInstance, Note, NoteKind};
+
+    // The text of the test above, raised 20 pt, below a picture `height` tall, after
+    // something of the size and font of the text that is not raised, on the line's
+    // baseline: 209 below a picture of 160 pt, past the page's edge at 200, so the line
+    // runs over the picture where that draws, and goes below it, the text drawn at 189,
+    // where it does not (#676).
+    let raised = |height, make: &dyn Fn(&mut Document, RunStyleId, RunStyleId) -> Before| {
+        let run = RunStyle::default()
+            .with_fonts(RunFonts::new("Officewright Test"))
+            .with_size(Pt(10.0))
+            .with_position(Pt(20.0));
+        styled_below_a_picture(height, LineSpacing::Multiple(1.0), run, make)
+    };
+    let (below, over) = ((189.0, false), (29.0, true));
+    // An inline picture stands on the baseline.
+    let small = |document: &mut Document, _, _| {
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let picture = ObjectContent::Picture(Picture::new(image));
+        let small = crate::ir::InlineObject::new(picture, Size::new(Pt(5.0), Pt(5.0)));
+        (None, vec![Inline::Object(small)])
+    };
+    assert_eq!(raised(160.0, &small), over);
+    // A tab without a leader, to the stop at 50 pt, draws nothing, in either style.
+    assert_eq!(
+        raised(160.0, &|_, up, _| (None, vec![Inline::tab(up)])),
+        below
+    );
+    let plain_tab = |_: &mut Document, _, plain| (None, vec![Inline::tab(plain)]);
+    assert_eq!(raised(160.0, &plain_tab), below);
+    // A second one, to the stop at 100 pt, has a leader, raised as its style is.
+    let up_leader = |_: &mut Document, up, _| (None, vec![Inline::tab(up); 2]);
+    assert_eq!(raised(160.0, &up_leader), below);
+    let plain_leader = |_: &mut Document, _, plain| (None, vec![Inline::tab(plain); 2]);
+    assert_eq!(raised(160.0, &plain_leader), over);
+    // The mark of a note's reference draws nothing: here of an endnote with a mark of its
+    // own, whose text is not laid out.
+    let note = |document: &mut Document, _, plain| {
+        let note = document.add_note(Note::new(NoteKind::Endnote, []));
+        (None, vec![Inline::note_reference(note, true, plain)])
+    };
+    assert_eq!(raised(160.0, &note), below);
+    // A list label is drawn on the baseline, 2.5 pt deep as text of its size, though it
+    // adds no descent to the line: below a picture of 148 pt it ends at 199.5, the text
+    // drawn at 177, and of 150 pt it would end at 201.5.
+    let label = |document: &mut Document, _, plain| {
+        let level = Level::default().with_text([LevelTextPart::Literal("A".into())]);
+        let list = document.add_list(ListDefinition::default().with_levels([level]));
+        let instance = document.add_list_instance(ListInstance::new(list));
+        (Some(ListItem::new(instance, 0, plain)), Vec::new())
+    };
+    assert_eq!(raised(148.0, &label), (177.0, false));
+    assert_eq!(raised(150.0, &label), over);
+}
+
+#[test]
+fn a_line_of_an_inline_picture_alone_is_measured_by_the_picture_not_the_mark() {
+    // An inline picture 5 pt square alone in its paragraph, in a line as tall as the mark's
+    // (11.5 pt, its baseline 9 pt below its top), below a picture as wide as the column
+    // that wraps top and bottom. The mark draws nothing, so the line's lowest point is the
+    // bottom of the inline picture, on the baseline (#676): below a picture of 170 pt it is
+    // at 199, on the page, though the mark's descent would end at 201.5; of 172 pt it would
+    // be at 201, and the line runs over the picture.
+    let below = |height| {
+        let document = document(|style, document| {
+            let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+            let small = crate::ir::InlineObject::new(
+                ObjectContent::Picture(Picture::new(image)),
+                Size::new(Pt(5.0), Pt(5.0)),
+            );
+            let wrapping = Wrapping {
+                wrap: Wrap::TopAndBottom,
+                side: WrapSide::BothSides,
+                distances: [0.0; 4],
+            };
+            let object = picture(
+                document,
+                (260.0, height),
+                at(0.0),
+                (VerticalReference::Margin, 0.0),
+                wrapping,
+            );
+            let props = ParagraphProps::default().with_spacing(
+                Spacing::default()
+                    .with_line(LineSpacing::Multiple(1.0))
+                    .with_before(Pt(0.0))
+                    .with_after(Pt(0.0)),
+            );
+            vec![
+                Paragraph::new(style)
+                    .with_props(props)
+                    .with_inlines([object, Inline::Object(small)])
+                    .into(),
+            ]
+        });
+        let (laid, report) = lay(&document);
+        let bottoms: Vec<f64> = laid.pages[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Image(image) if image.width == Pt(5.0) => {
+                    Some(image.at.y.0 + image.height.0)
+                }
+                _ => None,
+            })
+            .collect();
+        let over = messages(&report)
+            .iter()
+            .any(|m| m.contains("going below it would take the line past the bottom"));
+        (bottoms, over)
+    };
+    assert_eq!(below(170.0), (vec![199.0], false));
+    assert_eq!(below(172.0), (vec![29.0], true));
 }
 
 #[test]

@@ -1638,7 +1638,7 @@ fn rise(run: &TextRun, style: &RunStyle, face: Option<&ShapingFace>) -> f64 {
 /// Word's subscripts drop less than the layout's. No reference shows whether
 /// `ySuperscriptYOffset` holds a superscript down likewise: in Calibri and Liberation
 /// Sans it is larger than every rise.
-fn rise_at(style: &RunStyle, size: Pt, face: Option<&ShapingFace>) -> f64 {
+pub(crate) fn rise_at(style: &RunStyle, size: Pt, face: Option<&ShapingFace>) -> f64 {
     let vertical = style.vertical();
     let shift = match vertical {
         VerticalPosition::Superscript | VerticalPosition::Subscript => {

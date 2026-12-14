@@ -13,12 +13,13 @@ use officewright_core::Pt;
 use crate::breaks::{
     BreakMap, Opportunity, PLACEHOLDER_BREAK, PLACEHOLDER_MARK, PLACEHOLDER_OBJECT, PLACEHOLDER_TAB,
 };
+use crate::display::rise_at;
 use crate::fonts::Fonts;
 use crate::ir::{
     Alignment, BreakKind, CompatFlag, CompatMode, Document, Inline, LevelAlignment, LineSpacing,
-    Paragraph, RunStyleId, TabKind, TabLeader,
+    Paragraph, RunStyle, RunStyleId, TabKind, TabLeader,
 };
-use crate::itemize::{InlinePath, Item, Itemized, TextRun, report_shaped, request};
+use crate::itemize::{InlinePath, Item, Itemized, TextRun, drawn_size, report_shaped, request};
 use crate::metrics::{LineMetrics, TypoRule, line_metrics};
 use crate::report::{Location, ReportKind};
 use crate::shape::{ShapedRun, Shaper, ShapingFace};
@@ -134,6 +135,12 @@ pub(crate) struct Line {
     /// its fonts add.
     pub(crate) ascent: Pt,
     pub(crate) descent: Pt,
+    /// How far the line's lowest glyph reaches below its baseline, negative when all of
+    /// them are above it: each run's descent at the size it is drawn at, less its rise
+    /// (its position, a superscript's rise), which the height of the line does not take;
+    /// the list label's too, which adds none to that height. What draws no glyphs, such as
+    /// a tab without a leader, counts only on a line of nothing else: its descent then.
+    pub(crate) glyph_descent: Pt,
     /// The height, after the paragraph's line spacing.
     pub(crate) height: Pt,
     /// The baseline, from the top of the line.
@@ -1729,6 +1736,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             width: Pt(content_end.0 - left.0),
             ascent: Pt(0.0),
             descent: Pt(0.0),
+            glyph_descent: Pt(0.0),
             height: Pt(0.0),
             baseline: Pt(0.0),
             below_text: Pt(0.0),
@@ -1926,12 +1934,14 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 PieceKind::Text { item, .. } if *item < label_end => {
                     label = true;
                     let metrics = self.text_metrics(*item);
-                    extent.add(no_descent(metrics), self.position(*item));
+                    let glyphs = self.glyph_descent(*item);
+                    extent.add(no_descent(metrics), self.position(*item), glyphs);
                 }
                 PieceKind::Text { item, .. } => {
                     text = true;
                     let metrics = self.text_metrics(*item);
-                    extent.add(metrics, self.position(*item));
+                    let glyphs = self.glyph_descent(*item);
+                    extent.add(metrics, self.position(*item), glyphs);
                 }
                 // A tab in a symbol font gives its line no height of its own: Word keeps a line
                 // of Calibri text with a tab in Officewright Test Symbol as tall as one
@@ -1939,16 +1949,21 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 // Whether a tab in another font or size than its text is left out too is open
                 // until a Word render (#740), and so is the height of a line that holds such a
                 // tab alone: the empty line's, as nothing else gives it one.
-                PieceKind::Tab { item, .. } => {
+                PieceKind::Tab { item, leader } => {
                     let style = item_style(self.itemized, *item)
                         .filter(|&style| !self.style_is_symbol(style));
                     if let Some(style) = style {
-                        let metrics = self.style_metrics(style);
+                        let mut metrics = self.style_metrics(style);
                         if *item < label_end {
                             label = true;
-                            extent.add(no_descent(metrics), Pt(0.0));
+                            metrics = no_descent(metrics);
+                        }
+                        // The glyphs of a leader are raised with the tab's text.
+                        if *leader == TabLeader::None {
+                            extent.add_undrawn(metrics);
                         } else {
-                            extent.add(metrics, Pt(0.0));
+                            let glyphs = self.leader_descent(style);
+                            extent.add(metrics, Pt(0.0), glyphs);
                         }
                     }
                 }
@@ -1963,8 +1978,10 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                         object = true;
                         extent.raise(height.0);
                     } else if let Some(style) = item_style(self.itemized, *item) {
+                        // The mark of a note's reference, whose number is text of its own,
+                        // or a note separator's rule, which is above the baseline.
                         let metrics = self.style_metrics(style);
-                        extent.add(metrics, Pt(0.0));
+                        extent.add_undrawn(metrics);
                     }
                 }
             }
@@ -1987,11 +2004,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         if !(text || object) || (self.cell && !text) {
             let broken = !breaks.is_empty();
             for metrics in breaks {
-                extent.add(metrics, Pt(0.0));
+                extent.add_undrawn(metrics);
             }
             if last || extent.empty || (label && !broken && !object) {
                 let metrics = self.style_metrics(self.paragraph.mark());
-                extent.add(metrics, Pt(0.0));
+                extent.add_undrawn(metrics);
             }
         } else if object && !text && last {
             // The last line of a paragraph of inline objects alone is as tall as the taller
@@ -2006,7 +2023,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             let metrics = self.style_metrics(self.paragraph.mark());
             let line = metrics.ascent.0 + metrics.descent.0 + metrics.leading.0;
             if extent.ascent <= metrics.ascent.0 {
-                extent.add(metrics, Pt(0.0));
+                extent.add_undrawn(metrics);
             } else if extent.ascent < line {
                 extent.descent = extent.descent.max(line - extent.ascent);
             }
@@ -2039,6 +2056,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         };
         line.ascent = Pt(extent.ascent);
         line.descent = Pt(extent.descent);
+        line.glyph_descent = Pt(if extent.glyphs.is_finite() {
+            extent.glyphs
+        } else {
+            extent.descent
+        });
         line.height = Pt(height);
         line.baseline = Pt(baseline);
         line.below_text = Pt(below_text);
@@ -2087,6 +2109,32 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             Some(face) => line_metrics(face.face(), size, TypoRule::default()),
             None => no_font(size),
         }
+    }
+
+    /// How far the glyphs of text item `item` reach below the line's baseline: the descent
+    /// of its face at the size it is drawn at, less the rise it is drawn with
+    /// (`display::rise_at`). A subscript's comes to that of its full size, but for the half
+    /// points its drop is rounded to.
+    fn glyph_descent(&mut self, item: usize) -> f64 {
+        let Some(Item::Text(run)) = self.itemized.items.get(item) else {
+            return 0.0;
+        };
+        let style = self
+            .document
+            .run_style(run.style)
+            .cloned()
+            .unwrap_or_default();
+        let face = run.face.and_then(|id| self.fonts.face(id));
+        drawn_descent(&style, face.as_deref(), (run.size, run.formatted_size))
+    }
+
+    /// How far the glyphs of the leader of a tab in run style `id` reach below the line's
+    /// baseline, as [`glyph_descent`](Self::glyph_descent) gives it for text of that style.
+    fn leader_descent(&mut self, id: RunStyleId) -> f64 {
+        let style = self.document.run_style(id).cloned().unwrap_or_default();
+        let (face, formatted) = self.style_face(id);
+        let drawn = drawn_size(&style, formatted, false);
+        drawn_descent(&style, face.as_deref(), (drawn, formatted))
     }
 
     /// How far text item `item` is raised (positive) or lowered by its position
@@ -2152,6 +2200,21 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     }
 }
 
+/// How far glyphs of `style` and `face` reach below the baseline of their line: the descent
+/// of the face at `drawn`, the size they are drawn at, less their rise, which goes by
+/// `formatted`, the size their formatting gives.
+fn drawn_descent(
+    style: &RunStyle,
+    face: Option<&ShapingFace>,
+    (drawn, formatted): (Pt, Pt),
+) -> f64 {
+    let metrics = face.map_or_else(
+        || no_font(drawn),
+        |face| line_metrics(face.face(), drawn, TypoRule::default()),
+    );
+    metrics.descent.0 - rise_at(style, formatted, face)
+}
+
 /// Line spacing in words, for the report.
 fn describe(spacing: LineSpacing) -> String {
     match spacing {
@@ -2195,6 +2258,9 @@ struct Extent {
     /// leading: a hypothesis until a Word render.
     objects: f64,
     empty: bool,
+    /// How far the lowest glyph or inline object reaches below the baseline
+    /// ([`Line::glyph_descent`]), minus infinity before any.
+    glyphs: f64,
 }
 
 impl Default for Extent {
@@ -2206,17 +2272,27 @@ impl Default for Extent {
             leading: 0.0,
             objects: 0.0,
             empty: true,
+            glyphs: f64::NEG_INFINITY,
         }
     }
 }
 
 impl Extent {
-    /// Adds text with `metrics`, raised by `shift`.
-    fn add(&mut self, metrics: LineMetrics, shift: Pt) {
+    /// Adds what gives the line room of `metrics` and draws no glyphs: a tab without a
+    /// leader, a break, the paragraph mark, the mark of a note's reference. How far down
+    /// the line draws stays as it is.
+    fn add_undrawn(&mut self, metrics: LineMetrics) {
+        self.add(metrics, Pt(0.0), f64::NEG_INFINITY);
+    }
+
+    /// Adds text with `metrics`, raised by `shift`, whose glyphs reach `glyphs` below the
+    /// baseline.
+    fn add(&mut self, metrics: LineMetrics, shift: Pt, glyphs: f64) {
         self.ascent = self.ascent.max(metrics.ascent.0 + shift.0);
         self.descent = self.descent.max(metrics.descent.0 - shift.0);
         self.top = self.top.max(metrics.ascent.0 + shift.0 + metrics.leading.0);
         self.leading = self.leading.max(metrics.leading.0);
+        self.glyphs = self.glyphs.max(glyphs);
         self.empty = false;
     }
 
@@ -2224,6 +2300,7 @@ impl Extent {
     fn raise(&mut self, height: f64) {
         self.ascent = self.ascent.max(height);
         self.objects = self.objects.max(height);
+        self.glyphs = self.glyphs.max(0.0);
         self.empty = false;
     }
 
