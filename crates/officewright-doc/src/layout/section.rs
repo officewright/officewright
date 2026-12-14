@@ -177,8 +177,8 @@ pub(super) fn section<'a>(t: &mut Translator<'a>, section: Section<'a>) -> ir::S
         Some(_) => grid.and_then(DocumentGrid::line_pitch),
     };
     // A character unit on a grid of characters is the grid's character: the Normal style's
-    // size and the grid's w:charSpace in 4096ths of a point (ECMA-376 Part 1, §17.6.5), 11
-    // and 10 pt in E-paragraph-units-char-grid (#761). A grid of characters only, which no
+    // size and the grid's w:charSpace divided by 4096, in points (ECMA-376 Part 1, §17.6.5),
+    // 11 and 10 pt in E-paragraph-units-char-grid (#761). A grid of characters only, which no
     // render shows, is taken to measure them alike.
     t.char_pitch = match kind {
         Some(DocumentGridKind::LinesAndChars | DocumentGridKind::SnapToChars) => {
