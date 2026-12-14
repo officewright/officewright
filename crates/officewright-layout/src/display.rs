@@ -53,9 +53,11 @@ const HEAVY_WAVE_PEN: f64 = 0.96;
 
 /// Where the middle of the wave of a wavy underline runs below the baseline, and how far
 /// the wave swings above and below it, as shares of the size the run's formatting gives:
-/// 0.60 to 1.32 pt below the baseline at 11 pt in Word's reference of `E-underline.docx`,
-/// in proportion at 24 pt in `E-underline-24.docx` (#309), both in Calibri. Whether a
-/// face with other underline metrics moves it is a hypothesis until a Word render.
+/// its middle 0.96 pt below the baseline at 11 pt, from the 0.60 to 1.32 pt that Word's
+/// reference of `E-underline.docx` covers, in proportion at 24 pt (`E-underline-24.docx`,
+/// #309), both in Calibri. The swing is a hypothesis: those references' rasters suggest
+/// about 0.85 of it. Whether a face with other underline metrics moves the wave is a
+/// hypothesis too until a Word render.
 const WAVE_MIDDLE: f64 = 0.96 / 11.0;
 const WAVE_SWING: f64 = 0.36 / 11.0;
 
@@ -521,8 +523,10 @@ impl Painting<'_, '_, '_> {
             top += line.above.0;
             let baseline = top + line.baseline.0;
             let bounds = (top, top + line.height.0);
-            for piece in &line.pieces {
+            let joined = self.joined_underlines(&line.pieces);
+            for (index, piece) in line.pieces.iter().enumerate() {
                 let x = origin.x.0 + piece.x.0;
+                let joins = joined.get(index).copied().unwrap_or(false);
                 match &piece.kind {
                     PieceKind::Text { item, .. } | PieceKind::Hyphen { item, .. } => {
                         let Some(Item::Text(run)) = itemized.items.get(*item) else {
@@ -559,7 +563,7 @@ impl Painting<'_, '_, '_> {
                                 .underline()
                                 .is_some_and(|underline| underline.kind() == UnderlineKind::Words);
                             self.decorate(
-                                (*item, run),
+                                (joins, run),
                                 &style,
                                 piece,
                                 x,
@@ -573,7 +577,8 @@ impl Painting<'_, '_, '_> {
                     PieceKind::Tab { item, leader } => {
                         let width = if piece.hanging { Pt(0.0) } else { piece.width };
                         let layers = (&mut behind, &mut front);
-                        self.tab(*item, *leader, (x, width), baseline, bounds, layers);
+                        let tab = (*item, joins);
+                        self.tab(tab, *leader, (x, width), baseline, bounds, layers);
                     }
                     PieceKind::Object {
                         item,
@@ -1002,7 +1007,7 @@ impl Painting<'_, '_, '_> {
     #[allow(clippy::too_many_arguments)] // reason: the piece's place and look, computed once by the caller
     fn decorate(
         &mut self,
-        (item, run): (usize, &TextRun),
+        (joins, run): (bool, &TextRun),
         style: &RunStyle,
         piece: &Piece,
         x: f64,
@@ -1016,10 +1021,11 @@ impl Painting<'_, '_, '_> {
         };
         let raised = baseline - rise(run, style, Some(&face));
         // The underline at the run's formatted size, on its baseline moved by its own
-        // position only, but for a superscript or subscript that it underlines alone
-        // (`Painting::underline_place`); the strikethrough with the text as drawn.
+        // position only, but for a superscript or subscript that it underlines with no
+        // text on the baseline (`Painting::underline_place`); the strikethrough with the
+        // text as drawn.
         let underline_at = self.underline_place(
-            item,
+            joins,
             style,
             (run.formatted_size, run.size),
             (baseline, raised),
@@ -1049,57 +1055,81 @@ impl Painting<'_, '_, '_> {
 }
 
 impl Painting<'_, '_, '_> {
-    /// Where the underline of item `item` in `style` goes, at which size: `sizes` its
-    /// formatted and drawn sizes and `baselines` the line's baseline and the one its text
-    /// is drawn on. Word draws one line along underlined text: under "1st", "1" and the
-    /// superscript "st" both underlined, at the formatted size on the line's baseline,
-    /// moved by `w:position` only (`E-underline`, #309). A superscript or subscript with no
-    /// underlined text on the baseline next to it keeps its own line, under the text as it
-    /// is drawn, raised or lowered (`E-underline-24`, case 19, #769).
+    /// Where the underline of a piece in `style` goes, at which size: `sizes` its formatted
+    /// and drawn sizes, `baselines` the line's baseline and the one its text is drawn on,
+    /// and `joins` whether it is in a stretch of underlined text that holds text on the
+    /// baseline ([`joined_underlines`](Self::joined_underlines)). Word draws one line along
+    /// such a stretch: under "1st", "1" and the superscript "st" both underlined, at the
+    /// formatted size on the line's baseline (`E-underline`, #309), moved by the run's
+    /// `w:position`, a hypothesis until a Word render. A superscript underlined in a
+    /// stretch with no text on the baseline keeps its
+    /// own line, under the text as it is drawn, raised (`E-underline-24`, case 19, #769);
+    /// a subscript, lowered, as a hypothesis until a Word render.
     fn underline_place(
         &self,
-        item: usize,
+        joins: bool,
         style: &RunStyle,
         (formatted, drawn): (Pt, Pt),
         (baseline, raised): (f64, f64),
     ) -> (Pt, f64) {
-        let shifted = style.vertical() != VerticalPosition::Baseline;
-        if shifted && !self.underlined_text_beside(item) {
+        if style.vertical() != VerticalPosition::Baseline && !joins {
             (drawn, raised)
         } else {
             (formatted, baseline - style.position().0)
         }
     }
 
-    /// Whether an item next to item `item` is underlined text or an underlined tab on the
-    /// baseline, neither a superscript nor a subscript.
-    fn underlined_text_beside(&self, item: usize) -> bool {
+    /// Which of `pieces`, a line's, are in a stretch of underlined text that holds text on
+    /// the baseline, neither a superscript nor a subscript: a stretch is underlined text,
+    /// hyphens and tabs one after another on the line, so a superscript split over several
+    /// runs joins the line of the text beside it whole. One pass over the line.
+    fn joined_underlines(&self, pieces: &[Piece]) -> Vec<bool> {
         let items = &self.layout.itemized.items;
-        let underlined = |at: Option<usize>| {
-            at.and_then(|at| items.get(at))
-                .and_then(|item| match item {
-                    Item::Text(run) => Some(run.style),
-                    Item::Tab(style) => Some(*style),
+        let underlined: Vec<Option<&RunStyle>> = pieces
+            .iter()
+            .map(|piece| {
+                let id = match &piece.kind {
+                    PieceKind::Text { item, .. } | PieceKind::Hyphen { item, .. } => {
+                        match items.get(*item) {
+                            Some(Item::Text(run)) => Some(run.style),
+                            _ => None,
+                        }
+                    }
+                    PieceKind::Tab { item, .. } => match items.get(*item) {
+                        Some(Item::Tab(style)) => Some(*style),
+                        _ => None,
+                    },
                     _ => None,
-                })
-                .and_then(|id| self.document.run_style(id))
-                .is_some_and(|style| {
-                    style.underline().is_some() && style.vertical() == VerticalPosition::Baseline
-                })
-        };
-        underlined(item.checked_sub(1)) || underlined(item.checked_add(1))
+                };
+                id.and_then(|id| self.document.run_style(id))
+                    .filter(|style| style.underline().is_some())
+            })
+            .collect();
+        let mut joined = Vec::with_capacity(underlined.len() + 1);
+        for stretch in underlined.split(Option::is_none) {
+            let on_baseline = stretch
+                .iter()
+                .flatten()
+                .any(|style| style.vertical() == VerticalPosition::Baseline);
+            joined.extend(std::iter::repeat_n(on_baseline, stretch.len()));
+            // The piece that ends the stretch, if any.
+            joined.push(false);
+        }
+        joined.truncate(underlined.len());
+        joined
     }
 }
 
 /// The underline over `spans.0` and the strikethrough over `spans.1` (start and end) of
 /// text in `style` drawn in `face`, at the places and in the thickness the face gives, the
 /// underline as [`underline_lines`] draws its kind, in the underline's colour or the
-/// text's `color`. The strikethrough goes through the text at
-/// the size it is drawn at and on its baseline (`at.0`); the underline goes under the run
-/// at the size its formatting gives and on its baseline moved by its position (`w:position`)
-/// only (`at.1`), so that small capitals and a superscript get one continuous line at the
-/// run's size and place, with no step, as Word's reference of `E-underline.docx` shows them
-/// (#309).
+/// text's `color`. The strikethrough goes through the text at the size it is drawn at and
+/// on its baseline (`at.0`); the underline goes at the size and on the baseline
+/// [`Painting::underline_place`] gives (`at.1`): for small capitals, and a superscript
+/// beside underlined text on the baseline, the run's formatted size on its baseline, one
+/// continuous line with no step, as Word's reference of `E-underline.docx` shows them
+/// (#309), moved by its position (`w:position`); for a superscript underlined with no such
+/// text, its drawn size on its raised baseline (`E-underline-24`, case 19).
 fn decorations(
     face: &FontFace,
     at: ((Pt, f64), (Pt, f64)),
@@ -1171,13 +1201,14 @@ fn decorations(
 
 impl Painting<'_, '_, '_> {
     /// A tab of item `item`, `span` its start and width, on `baseline`, on a line from
-    /// `bounds.0` to `bounds.1`: the highlight or shading of its run style behind it,
+    /// `bounds.0` to `bounds.1`, `joins` whether its underline joins that of text on the
+    /// baseline ([`Self::underline_place`]): the highlight or shading of its run style behind it,
     /// and its underline, strikethrough and leader in front, as the text of that style
     /// would have them. Its font is the one its line measured it in: the complex-script
     /// font for complex-script or right-to-left text.
     fn tab(
         &mut self,
-        item: usize,
+        (item, joins): (usize, bool),
         leader: TabLeader,
         span: (f64, Pt),
         baseline: f64,
@@ -1212,7 +1243,7 @@ impl Painting<'_, '_, '_> {
         let face = choice.face.and_then(|id| self.fonts.face(id));
         let raised = baseline - rise_at(&style, formatted, face.as_deref());
         let underline_at =
-            self.underline_place(item, &style, (formatted, size), (baseline, raised));
+            self.underline_place(joins, &style, (formatted, size), (baseline, raised));
         let reach = self.reach(face.as_deref(), formatted, &style);
         let background = self.background_of(&style, behind, span, (baseline, reach), bounds);
         let color = text_color(style.color(), background);
