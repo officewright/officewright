@@ -9571,5 +9571,146 @@ class SubscriptDropDerived(unittest.TestCase):
                 self.assertLess(width, rules.TEXT_W / 20)
 
 
+class InlineVmlBoxPlaces(unittest.TestCase):
+    """Batch 14, part F (#521): an inline VML text box not on its paragraph's first line, and
+    one in a paragraph that starts a page, each of 216 x 54 pt in a paragraph with 12 pt
+    space before unless its label says otherwise."""
+
+    BEFORE = re.compile(r"(\d+) pt space before")
+
+    def body(self, name):
+        doc = next(doc for doc in rules.documents() if doc.name == name)
+        self.assertEqual(doc.mode, 15)
+        return ElementTree.fromstring(dict(rules.parts(doc))["word/document.xml"]).find(
+            f"{W}body")
+
+    def box(self, element, label):
+        """The one box an element holds, checked to be what the label names, 216 x 54 pt."""
+        shapes = list(element.iter(f"{VML}shape"))
+        inlines = list(element.iter(f"{WP}inline"))
+        self.assertEqual(len(shapes) + len(inlines), 1, label)
+        if "DrawingML" in label:
+            (inline,) = inlines
+            extent = inline.find(f"{WP}extent")
+            self.assertEqual((int(extent.get("cx")), int(extent.get("cy"))),
+                             (216 * EMU_PT, 54 * EMU_PT), label)
+            self.assertIn("216 x 54 pt", label)
+            self.assertIsNotNone(inline.find(f".//{W}txbxContent"), label)
+            return inline
+        self.assertIn("VML text box", label)
+        (shape,) = shapes
+        self.assertEqual(shape.get("type"), "#_x0000_t202", label)
+        css = b14_css(shape)
+        self.assertEqual((css["width"], css["height"]), ("216pt", "54pt"), label)
+        self.assertNotIn("position", css, "inline")
+        self.assertIsNotNone(shape.find(f"{VML}textbox/{W}txbxContent"), label)
+        return shape
+
+    def spacing(self, p):
+        spacing = p.find(f"{W}pPr/{W}spacing")
+        return {} if spacing is None else {k[len(W):]: v for k, v in spacing.attrib.items()}
+
+    def test_second_line(self):
+        paragraphs = self.body("E-textbox-vml-inline-second-line").findall(f"{W}p")
+        labels = [p for p in paragraphs if b14_text(p).startswith("Case ")
+                  and ":" in b14_text(p)[:9]]
+        self.assertEqual([b14_text(p)[:8] for p in labels],
+                         [f"Case {n:02d}:" for n in range(1, 5)])
+        widths = rules.TEXT_W / 20
+        for n, label_p in enumerate(labels, 1):
+            label = b14_text(label_p)
+            holder = paragraphs[paragraphs.index(label_p) + 1]
+            after = paragraphs[paragraphs.index(label_p) + 2]
+            self.assertIsNotNone(label_p.find(f"{W}pPr/{W}keepNext"), label)
+            # The case stays on one page with the paragraph after it.
+            for tag in ("keepLines", "keepNext"):
+                self.assertIsNotNone(holder.find(f"{W}pPr/{W}{tag}"), label)
+            self.assertEqual(b14_text(after), f"The paragraph after case {n:02d}.")
+            self.assertEqual(self.spacing(after), {"after": "240"})
+            (before,) = self.BEFORE.findall(label)
+            self.assertEqual(self.spacing(holder), {"before": str(int(before) * 20)}, label)
+            box = self.box(holder, label)
+            found = b14_lines(holder)
+            if "after a line break" in label:
+                # The box on the second line, words before and after it there.
+                self.assertEqual([(text, len(drawings)) for text, drawings in found],
+                                 [(f"Case {n:02d}, the first line.", 0),
+                                  (f"Case {n:02d}  after the box.", 1)], label)
+                self.assertIs(found[1][1][0], box)
+            else:
+                self.assertIn("after words that fill the first line", label)
+                ((text, drawings),) = found
+                self.assertEqual(drawings, [box])
+                before_box, after_box = text.split("  ")
+                self.assertEqual(after_box, "after the box.")
+                # First fit in Calibri 11 pt (Carlito's advances): the words before the box
+                # do not fit on one line, and the ones the first line leaves fit on the
+                # second with the box and the text after it.
+                first, rest = [], []
+                for word in before_box.split(" "):
+                    if not rest and carlito_width(" ".join(first + [word])) <= widths:
+                        first.append(word)
+                    else:
+                        rest.append(word)
+                self.assertTrue(rest, label)
+                self.assertLess(carlito_width(" ".join(rest) + " ") + 216
+                                + carlito_width(" after the box."), widths, label)
+
+    def test_page_top(self):
+        body = self.body("E-textbox-vml-inline-page-top")
+        paragraphs = body.findall(f"{W}p")
+        holders = [p for p in paragraphs if re.fullmatch(r"Case \d\d  after the box\.",
+                                                         b14_text(p))]
+        self.assertEqual(len(holders), 6)
+        # The pages the markup starts (case 04 flows on to the next page, below).
+        pages = [page for page, p in b14_pages(body) if any(p is h for h in holders)]
+        self.assertEqual(pages, [1, 2, 3, 4, 5, 6])
+        body_height = (rules.PAGE_H - 2 * rules.MARGIN) / 20
+        for n, holder in enumerate(holders, 1):
+            index = paragraphs.index(holder)
+            after = paragraphs[index + 1]
+            prefix = f"The paragraph after case {n:02d}: "
+            self.assertTrue(b14_text(after).startswith(prefix), n)
+            label = b14_text(after)[len(prefix):]
+            self.assertEqual(self.spacing(after), {"after": "240"})
+            # The box on the paragraph's first line, with 12 pt before.
+            ((text, drawings),) = b14_lines(holder)
+            self.assertEqual(drawings, [self.box(holder, label)])
+            self.assertEqual(self.spacing(holder), {"before": "240"})
+            for tag in ("keepLines", "keepNext"):
+                self.assertIsNotNone(holder.find(f"{W}pPr/{W}{tag}"), label)
+            previous = paragraphs[index - 1] if index else None
+            only_break = (previous is not None and b14_text(previous) == ""
+                          and [br.get(f"{W}type") for br in previous.iter(f"{W}br")] == ["page"])
+            self.assertEqual("after a paragraph that holds only a page break" in label,
+                             only_break, label)
+            self.assertEqual("page break before" in label,
+                             holder.find(f"{W}pPr/{W}pageBreakBefore") is not None, label)
+            if "the first paragraph of the document" in label:
+                self.assertEqual(index, 0)
+            if "flowed to a new page" in label:
+                # 33 lines of exactly 20 pt from the top of a page leave less room than the
+                # box's line takes.
+                filler = previous
+                self.assertTrue(paragraphs[index - 2].find(f".//{W}br") is not None)
+                self.assertEqual(self.spacing(filler), {"line": "400", "lineRule": "exact"})
+                self.assertEqual(filler.find(f"{W}pPr/{W}widowControl").get(f"{W}val"), "0")
+                count = len(b14_lines(filler))
+                self.assertIn(f"under {count} lines of 20 pt", label)
+                self.assertLessEqual(count * 20, body_height)
+                self.assertLess(body_height - count * 20, 54)
+            ends_section = after.find(f"{W}pPr/{W}sectPr") is not None
+            self.assertEqual("the last paragraph of section 1" in label, ends_section, label)
+            if ends_section:
+                self.assertIsNone(after.find(f"{W}pPr/{W}sectPr/{W}type"), "a new page")
+            starts_section = (previous is not None
+                              and previous.find(f"{W}pPr/{W}sectPr") is not None)
+            self.assertEqual("the first paragraph of section 2" in label, starts_section, label)
+            # Every way of starting a page that the label names is the only one.
+            self.assertEqual(sum(map(bool, (index == 0, only_break, starts_section,
+                                            "pageBreakBefore" in label,
+                                            "flowed" in label))), 1, label)
+
+
 if __name__ == "__main__":
     unittest.main()

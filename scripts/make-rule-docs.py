@@ -10222,6 +10222,106 @@ def subscript_drop_derived() -> Doc:
     )
 
 
+# Batch 14, part F: where Word draws an inline VML text box that is not on its paragraph's
+# first line, and one in a paragraph whose space before is dropped at the top of a page
+# (#521's comment of 2026-12-14). In E-textbox-vml-inline Word draws such a box from the top
+# of its paragraph, above the space before, while the line keeps that space; neither case
+# here is in that document. The boxes are 216 x 54 pt, so that every case fits on a page.
+INLINE_VML_BOX = "width:216pt;height:54pt"
+
+
+def textbox_vml_inline_second_line() -> Doc:
+    box_text = para(run("Box text"))
+    # Case 03's words fill its first line in Calibri 11 pt, so that the box is on the second
+    # line with words before it (the tests measure them).
+    words = " ".join(f"word{n:02d}" for n in range(1, 14))
+    cases = [
+        ("an inline VML text box on the second line, after a line break, in a paragraph with "
+         "12 pt space before", 12,
+         run("Case 01, the first line.") + line_break_run() + run("Case 01 ")
+         + vml_box("t1", INLINE_VML_BOX, box_text, first=True) + run(" after the box.")),
+        ("the same inline VML text box on the second line, after a line break, in a "
+         "paragraph with 0 pt space before (to compare)", 0,
+         run("Case 02, the first line.") + line_break_run() + run("Case 02 ")
+         + vml_box("t2", INLINE_VML_BOX, box_text) + run(" after the box.")),
+        ("an inline VML text box on the second line, after words that fill the first line, "
+         "in a paragraph with 12 pt space before", 12,
+         run(f"Case 03 {words} ") + vml_box("t3", INLINE_VML_BOX, box_text)
+         + run(" after the box.")),
+        ("an inline DrawingML text box of 216 x 54 pt on the second line, after a line break, "
+         "in a paragraph with 12 pt space before (to compare)", 12,
+         run("Case 04, the first line.") + line_break_run() + run("Case 04 ")
+         + inline_box(1, 216, 54, box_text) + run(" after the box.")),
+    ]
+    body = "".join(
+        para(run(f"Case {n:02d}: {label}"), keep_next=True)
+        + para(content, space=spacing(before=before), keep_lines=True, keep_next=True)
+        + para(run(f"The paragraph after case {n:02d}."), space=spacing(after=12))
+        for n, (label, before, content) in enumerate(cases, 1)
+    )
+    return Doc(
+        "E-textbox-vml-inline-second-line",
+        "Where Word puts an inline VML text box of 216 x 54 pt on the second line of its "
+        "paragraph, after a line break with 12 and 0 pt space before and after words that fill "
+        "the first line with 12 pt before, beside an inline DrawingML text box on the second "
+        "line with 12 pt before; text before and after each box on its line, a paragraph "
+        "after it",
+        body + para(run("End of the document.")),
+    )
+
+
+def textbox_vml_inline_page_top() -> Doc:
+    box_text = para(run("Box text"))
+
+    def case(n: int, box: str, **props) -> str:
+        # The box on the paragraph's first line, with the paragraph's 12 pt space before;
+        # the case's label is in the paragraph after it, so that this one starts the page.
+        return para(run(f"Case {n:02d} ") + box + run(" after the box."),
+                    space=spacing(before=12), keep_lines=True, keep_next=True, **props)
+
+    def after(n: int, label: str, **props) -> str:
+        return para(run(f"The paragraph after case {n:02d}: {label}."),
+                    space=spacing(after=12), **props)
+
+    def vml(n: int) -> str:
+        return vml_box(f"t{n}", INLINE_VML_BOX, box_text, first=n == 1)
+
+    # 33 lines of 20 pt leave 38 pt of the 698 pt body: case 04's line, 54 pt tall with its
+    # box, cannot fit under them and flows to the next page.
+    filler = [f"Filler line {n}" for n in range(1, 34)]
+    body = (
+        case(1, vml(1))
+        + after(1, "the first paragraph of the document, an inline VML text box (its space "
+                   "before kept)")
+        + para(page_break_run())
+        + case(2, vml(2))
+        + after(2, "after a paragraph that holds only a page break, an inline VML text box")
+        + case(3, vml(3), page_break_before=True)
+        + after(3, "with page break before (w:pageBreakBefore), an inline VML text box")
+        + para(page_break_run())
+        + para(lines(filler), widow_control=False, space=spacing(line=("exact", 20)))
+        + case(4, vml(4))
+        + after(4, "flowed to a new page under 33 lines of 20 pt, an inline VML text box; "
+                   "the last paragraph of section 1", sect=sect_pr())
+        + case(5, vml(5))
+        + after(5, "the first paragraph of section 2, which starts on a new page, an inline "
+                   "VML text box (its space before kept in mode 15)")
+        + para(page_break_run())
+        + case(6, inline_box(1, 216, 54, box_text))
+        + after(6, "after a paragraph that holds only a page break, an inline DrawingML text "
+                   "box of 216 x 54 pt (to compare)")
+    )
+    return Doc(
+        "E-textbox-vml-inline-page-top",
+        "Where Word puts an inline VML text box of 216 x 54 pt on the first line of a paragraph "
+        "with 12 pt space before that starts a page: the document's first paragraph, after a "
+        "paragraph that holds only a page break, with page break before, flowed to a new page, "
+        "the first paragraph of a section on a new page, and an inline DrawingML text box "
+        "after a page break to compare; text before and after each box on its line",
+        body + para(run("End of the document.")),
+    )
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -10505,6 +10605,8 @@ def documents() -> list[Doc]:
         tab_leader_no_underscore(),
         *(theme_font_lang(*language) for language in THEME_LANGUAGES),
         subscript_drop_derived(),
+        textbox_vml_inline_second_line(),
+        textbox_vml_inline_page_top(),
     ]
 
 
