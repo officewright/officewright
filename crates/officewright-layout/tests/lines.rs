@@ -2425,7 +2425,7 @@ fn the_spaces_of_a_list_label_never_narrow() -> TestResult {
     };
 
     // A label of three spaces before text of two, in Word 2013's mode: a justified line
-    // may reach past its end by a fifth of the two spaces of its text, not of the five.
+    // may reach past its end by a quarter of the two spaces of its text, not of the five.
     let book = book()?;
     let laid = |alignment: Alignment, width: f64| {
         let mut document =
@@ -2457,10 +2457,54 @@ fn the_spaces_of_a_list_label_never_narrow() -> TestResult {
         .iter()
         .map(|word| word.end())
         .fold(0.0, f64::max);
-    // Liberation Sans's space at 10 pt is 2.78 pt: a fifth of the text's two is 1.11 pt,
-    // of all five 2.78 pt.
+    // Liberation Sans's space at 10 pt is 2.78 pt: a quarter of the text's two is 1.39 pt,
+    // of all five 3.47 pt.
     assert_eq!(laid(Alignment::Both, end - 1.0).lines().len(), 1);
     assert_eq!(laid(Alignment::Both, end - 2.0).lines().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_justified_line_holds_the_next_word_where_word_narrows_its_spaces() -> TestResult {
+    use officewright_layout::ir::Alignment;
+
+    // `E-justify-narrow`: each case is a justified paragraph of Liberation Sans 11 pt whose
+    // first line holds the word after it only with its spaces narrowed, by 5 to 40 %, and
+    // with 4 to 70 % of the word past the margin. Word's first line, and its second, give
+    // the paragraph's text; ours must end where Word's does: in mode 15 Word holds the word
+    // in 9 of the 21 cases, in modes 11, 12 and 14 in none.
+    let book = book()?;
+    for (name, mode, held) in [
+        ("E-justify-narrow", CompatMode::Word2013, 9),
+        ("E-justify-narrow-14", CompatMode::Word2010, 0),
+        ("E-justify-narrow-12", CompatMode::Word2007, 0),
+        ("E-justify-narrow-11", CompatMode::Word2003, 0),
+    ] {
+        let (document, style) = eleven_points_in(mode, "Liberation Sans");
+        let lines = word_lines(name)?;
+        let (mut cases, mut holding) = (0, 0);
+        for (index, label) in lines.iter().enumerate() {
+            if !label.text.starts_with("Case ") {
+                continue;
+            }
+            let first = lines.get(index + 1).ok_or("no first line")?;
+            let second = lines.get(index + 2).ok_or("no second line")?;
+            let text = format!("{} {}", first.text, second.text);
+            let paragraph = paragraph(
+                style,
+                aligned(Alignment::Both),
+                vec![Inline::text(text, style)],
+            );
+            let laid = lay_out(&book, &document, &paragraph);
+            let ours = laid.lines().first().ok_or("no line")?.text().trim_end();
+            assert_eq!(ours, first.text, "{name}, {}", label.text);
+            cases += 1;
+            if second.text.starts_with("and the second line") {
+                holding += 1;
+            }
+        }
+        assert_eq!((cases, holding), (21, held), "{name}");
+    }
     Ok(())
 }
 

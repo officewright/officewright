@@ -46,14 +46,27 @@ pub(crate) const SEPARATOR_LENGTH: f64 = 144.0;
 pub(crate) const EPSILON: f64 = 1e-9;
 
 /// The share of their width by which the spaces of a justified line may narrow so that the
-/// next word fits on it, as Word 2013 and later narrow them (#497): Word's gaps in
-/// `generated/contract-ru` go down to 76 % of the space. A fifth is measured over the
-/// corpus, where with it no document's lines agree with Word's less than without it. It
-/// is not Word's rule, which no share of the spaces gives: Word narrows some lines by
-/// more than a fifth (24 % in `generated/contract-ru`) and does not narrow others that
-/// need less (about a tenth for «з» in `generated/letter-uk`), so a line can hold a word
-/// more or less than Word's. Measured so until a rule document shows Word's limit.
-const SPACE_SHRINK: f64 = 0.2;
+/// next word fits on it, as Word 2013 and later narrow them (#497), as far as
+/// [`WORD_PAST_END`] lets the word reach past the end. Measured by the fonts' advances,
+/// over the spaces of the line up to the word: Word holds the word with them narrowed by
+/// 20.0 % in `word-rules/E-justify-narrow` (case 16) and by 24.8 % in
+/// `generated/contract-ru` («суммы»), and breaks before it at 25.1 % in
+/// `business/form-gsa-pacs-series-form` («products.») and at 25.7 % in `E-justify-narrow`
+/// (case 04). In modes 11 to 14 Word never narrows them (`E-justify-narrow-11`, `-12` and
+/// `-14`).
+const SPACE_SHRINK: f64 = 0.25;
+
+/// The share of the width of the next word, with the spaces before it, that may reach past
+/// the end of a justified line that holds the word by narrowing its spaces
+/// ([`SPACE_SHRINK`]). Measured in `word-rules/E-justify-narrow`, where words that need
+/// the same share of the spaces are held or not: Word holds "at" with 34.8 % of it past
+/// the end and breaks before "time" with 35.6 %, both after 14 spaces. Of the corpus lines
+/// Word narrows or not in mode 15, «з» in `generated/letter-uk` is the nearest, 38.2 %
+/// past the end and not held. A hypothesis: that the share does not depend on the number
+/// of spaces. The cases near it all have 14 spaces, and they fit as well a rule that holds
+/// the word while its spaces narrow by at most half the share by which they would widen
+/// without it.
+const WORD_PAST_END: f64 = 0.35;
 
 /// How many clusters after a cut are shaped again at most when HarfRust marks none of
 /// them safe to break before, which bounds the work per line in a run kerned
@@ -1101,25 +1114,33 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         let (left, right) = self.edges(first);
         let mut cursor = Cursor::new(left);
         // How far past its end a justified line may reach: it narrows its spaces, from
-        // Word 2013 on. Documents saved in Word 2010's mode keep their spaces (the EC
-        // documents of business/, mode 14, lose up to a quarter of their lines to
-        // narrowing).
+        // Word 2013 on. Documents saved in earlier modes keep their spaces
+        // (`E-justify-narrow-11`, `-12` and `-14`; the EC documents of business/, mode 14,
+        // lose up to a quarter of their lines to narrowing).
         let justified = self.paragraph.props().alignment() == Alignment::Both
             && self.document.settings().compat_mode() >= CompatMode::Word2013;
-        let squeeze = |cursor: &Cursor| {
+        // How far past its end a line may reach that narrows `spaces` and whose last word
+        // is `word` wide after spaces `before` wide: the text after the line's last place
+        // to end so far, which would go to the next line if the line ended there.
+        let reach = |spaces: f64, word: f64, before: f64| {
             if justified {
-                SPACE_SHRINK * cursor.narrowable()
+                (SPACE_SHRINK * spaces).min(WORD_PAST_END * (word.max(0.0) + before))
             } else {
                 0.0
             }
         };
+        // Where the text after the last place the line may end starts, and the width of
+        // the spaces before it that justification narrows.
+        let mut word_start = left.0;
+        let mut word_spaces = 0.0;
+        // How far past its end the line may reach where text added now would end at `end`.
+        let squeeze = |cursor: &Cursor, end: f64, word_start: f64, word_spaces: f64| {
+            reach(cursor.narrowable(), end - word_start, word_spaces)
+        };
         // What a line that ends here may narrow: its spaces before its last text.
-        let held = |cursor: &Cursor| {
-            if justified {
-                SPACE_SHRINK * cursor.inner_spaces
-            } else {
-                0.0
-            }
+        let held = |cursor: &Cursor, word_start: f64, word_spaces: f64| {
+            let end = cursor.x.0 - cursor.last_spaces;
+            reach(cursor.inner_spaces, end - word_start, word_spaces)
         };
         // The unit after the last place the line may end, where it would fit, whether
         // that place is a soft hyphen, and how far past its end the line may reach when
@@ -1187,7 +1208,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                         overflow,
                         hanging_tab,
                         beyond: beyond.is_some(),
-                        squeeze: held(&cursor),
+                        squeeze: held(&cursor, word_start, word_spaces),
                     };
                 }
                 UnitKind::Tab { item } => {
@@ -1208,7 +1229,14 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                         // past its end, even where UAX #14 lets no line end, and the tab
                         // starts the next line (`E-tab-margin`, cases 1, 2 and 4 to 8:
                         // after "before", after "(" and between two tabs).
-                        return wrap(index, false, overflow, hanging_tab, beyond, held(&cursor));
+                        return wrap(
+                            index,
+                            false,
+                            overflow,
+                            hanging_tab,
+                            beyond,
+                            held(&cursor, word_start, word_spaces),
+                        );
                     }
                     let from = cursor.x;
                     let rule = if *item >= label_end {
@@ -1232,7 +1260,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     // condensed to no width and drawn characters with no advance show,
                     // and must start before the end.
                     let over = shows(self.itemized, &unit)
-                        && x.0 > right.0 + EPSILON + squeeze(&cursor)
+                        && x.0 > right.0 + EPSILON + squeeze(&cursor, x.0, word_start, word_spaces)
                         && beyond.is_none();
                     if over {
                         // The line ends at its last place to end, if it has one (after
@@ -1259,7 +1287,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                                 overflow,
                                 hanging_tab,
                                 beyond,
-                                held(&cursor),
+                                held(&cursor, word_start, word_spaces),
                             );
                         }
                         self.report_overflow(kind);
@@ -1301,13 +1329,23 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                                 overflow,
                                 hanging_tab,
                                 beyond,
-                                held(&cursor),
+                                held(&cursor, word_start, word_spaces),
                             );
                         }
                     } else {
-                        let end = right.0 + EPSILON + squeeze(&cursor);
-                        if !hyphen || cursor.x.0 + self.hyphen_width(index - 1).0 <= end {
-                            candidate = Some((index, hyphen, held(&cursor)));
+                        // A line that ends at a soft hyphen draws the hyphen, which ends
+                        // its last word.
+                        let reach = if hyphen {
+                            let end = cursor.x.0 + self.hyphen_width(index - 1).0;
+                            let reach = squeeze(&cursor, end, word_start, word_spaces);
+                            (end <= right.0 + EPSILON + reach).then_some(reach)
+                        } else {
+                            Some(held(&cursor, word_start, word_spaces))
+                        };
+                        if let Some(reach) = reach {
+                            candidate = Some((index, hyphen, reach));
+                            word_start = cursor.x.0;
+                            word_spaces = cursor.last_spaces;
                         }
                     }
                 }
@@ -1331,7 +1369,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                             overflow,
                             hanging_tab,
                             beyond: beyond.is_some(),
-                            squeeze: held(&cursor),
+                            squeeze: held(&cursor, word_start, word_spaces),
                         };
                     }
                 }
@@ -1345,7 +1383,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             overflow,
             hanging_tab,
             beyond: beyond.is_some(),
-            squeeze: held(&cursor),
+            squeeze: held(&cursor, word_start, word_spaces),
         }
     }
 
@@ -2818,9 +2856,9 @@ mod tests {
     }
 
     #[test]
-    fn a_justified_line_narrows_its_spaces_by_a_fifth_to_hold_the_next_word() {
+    fn a_justified_line_narrows_its_spaces_by_a_quarter_to_hold_the_next_word() {
         // "AA AA AA" is 41 pt with spaces of 2.5 pt; in 40 pt its two spaces narrow to
-        // 2 pt, from Word 2013's mode on, the most they may.
+        // 2 pt, from Word 2013's mode on.
         let both = || ParagraphProps::default().with_alignment(Alignment::Both);
         let lay = |mode, width| lay_in_mode(minimal(), mode, text("AA AA AA"), both(), width).0;
         let layout = lay(CompatMode::Word2013, 40.0);
@@ -2854,9 +2892,11 @@ mod tests {
             40.0,
         );
         assert_eq!(widths(&layout), [40.0, 12.0]);
-        // A little narrower, the last word goes to the next line whole, as it does in
-        // Word 2010's mode and in a paragraph aligned at its start.
-        assert_eq!(widths(&lay(CompatMode::Word2013, 39.9)), [39.9, 12.0]);
+        // They narrow by a quarter at most, to 1.875 pt in 39.75 pt. A little narrower,
+        // the last word goes to the next line whole, as it does in Word 2010's mode and in
+        // a paragraph aligned at its start.
+        assert_eq!(widths(&lay(CompatMode::Word2013, 39.75)), [39.75]);
+        assert_eq!(widths(&lay(CompatMode::Word2013, 39.7)), [39.7, 12.0]);
         assert_eq!(widths(&lay(CompatMode::Word2010, 40.0)), [40.0, 12.0]);
         let start = ParagraphProps::default();
         let (layout, _) = lay_in_mode(
@@ -2895,8 +2935,15 @@ mod tests {
         // The space before a word of one letter counts: "AA AA A" is 35 pt, and in 34 pt
         // its two spaces make up the 1 pt.
         assert_eq!(widths(&word("AA AA A", 34.0)), [34.0]);
-        // No more than a fifth: 41 pt in 39.99 pt needs 1.01 pt of 5 pt of spaces.
-        assert_eq!(widths(&word("AA AA AA", 39.99)), [39.99, 12.0]);
+        // No more than a quarter: 41 pt in 39.7 pt needs 1.3 pt of 5 pt of spaces.
+        assert_eq!(widths(&word("AA AA AA", 39.7)), [39.7, 12.0]);
+        // And the word may reach past the end by no more than 35 % of its width with the
+        // space before it: "AA AA AA AA AA A" is 78.5 pt, and the last "A" with its space
+        // is 8.5 pt, which may reach 2.975 pt past the end. In 75.55 pt it is 2.95 pt past
+        // and stays; in 75.5 pt it is 3 pt past and goes to the next line, though its
+        // five spaces would make up 3.125 pt.
+        assert_eq!(widths(&word("AA AA AA AA AA A", 75.55)), [75.55]);
+        assert_eq!(widths(&word("AA AA AA AA AA A", 75.5)), [75.5, 6.0]);
         // A run of letters cut between two of them, with no place to end before: the
         // cut may come after a letter that the space before it makes room for. "AA " and
         // four letters end 0.2 pt past 38.3 pt, which the space's half point covers.
@@ -2906,7 +2953,7 @@ mod tests {
         // A line too wide for want of a place to end keeps its spaces: no line may start
         // with "!" (UAX #14 LB13), so the three spaces before it cannot end a line, and
         // "   !", the font's missing glyph 5 pt wide, is 12.5 pt in 10 pt, more than a
-        // fifth of the spaces, 1.5 pt, makes up.
+        // quarter of the spaces, 1.875 pt, makes up.
         let held = word("   !AAAA", 10.0);
         let line = held.lines.first().expect("a line");
         assert!(line.overflow);
