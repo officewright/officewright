@@ -607,12 +607,15 @@ fn tabs(element: Element<'_>, names: &Names, report: Report<'_>) -> Vec<TabStop>
 }
 
 fn spacing(element: Element<'_>, names: &Names, report: Report<'_>) -> Spacing {
+    // ST_TwipsMeasure has no negative values, but Word keeps w:before and w:after of -1
+    // and lets them override a style's spacing (`word-rules/E-value-spacing-minus-one.docx`,
+    // #694): they are read with their sign, and the spacing in effect makes them none.
     let twips = |attribute, report: Report<'_>| {
         value(
             element,
             names,
             attribute,
-            |v| twips_measure(v, false),
+            |v| twips_measure(v, true),
             report,
         )
     };

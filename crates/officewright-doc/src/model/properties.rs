@@ -1009,12 +1009,14 @@ pub struct Spacing {
 }
 
 impl Spacing {
-    /// Space above the paragraph (`w:before`).
+    /// Space above the paragraph (`w:before`), as written: negative too, which the
+    /// spacing in effect makes none.
     pub fn before(&self) -> Option<Pt> {
         self.before
     }
 
-    /// Space below the paragraph (`w:after`).
+    /// Space below the paragraph (`w:after`), as written: negative too, which the
+    /// spacing in effect makes none.
     pub fn after(&self) -> Option<Pt> {
         self.after
     }
