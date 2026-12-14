@@ -737,11 +737,14 @@ impl Painter<'_, '_, '_> {
                 continue;
             };
             // The run made so far takes the cluster when it holds every glyph of it that
-            // reaches the page; else a run starts at the cluster's first.
-            let held = current.as_ref().is_some_and(|open| {
-                on.iter()
-                    .all(|glyph| holds(open.start, offset(glyph, open.first)))
-            });
+            // reaches the page, unless the cluster starts a run of its own after a soft
+            // hyphen or a zero-width space, as in Word's PDF (#502); else a run starts at
+            // the cluster's first.
+            let held = !cluster.starts_run
+                && current.as_ref().is_some_and(|open| {
+                    on.iter()
+                        .all(|glyph| holds(open.start, offset(glyph, open.first)))
+                });
             if !held {
                 let start = place(lead);
                 if !holds(start, (0.0, 0.0)) {
@@ -1813,6 +1816,7 @@ mod tests {
                 .iter()
                 .map(|&(x, y)| Cluster {
                     text: "A".to_owned(),
+                    starts_run: false,
                     glyphs: vec![DrawnGlyph {
                         glyph: officewright_font::GlyphId::new(1),
                         x: Pt(x),
@@ -2141,6 +2145,7 @@ mod tests {
         let mut leader = run(0.0, 70.0, &[]);
         leader.clusters = vec![Cluster {
             text: "\t".to_owned(),
+            starts_run: false,
             glyphs: (0..=130)
                 .map(|n| DrawnGlyph {
                     glyph: officewright_font::GlyphId::new(1),
@@ -2353,10 +2358,12 @@ mod tests {
             clusters: vec![
                 Cluster {
                     text: "A".to_owned(),
+                    starts_run: false,
                     glyphs: vec![glyph(-32_667.0, 0.0)],
                 },
                 Cluster {
                     text: "e\u{301}".to_owned(),
+                    starts_run: false,
                     glyphs: vec![glyph(50.0, 0.0), glyph(150.0, 0.0)],
                 },
             ],
@@ -2391,6 +2398,7 @@ mod tests {
             h_scale: 6.0,
             clusters: vec![Cluster {
                 text: "AB".to_owned(),
+                starts_run: false,
                 glyphs: vec![glyph(-32_600.0, 0.0), glyph(32_700.0, 0.0)],
             }],
             ..run(0.0, 100.0, &[])
@@ -2477,6 +2485,7 @@ mod tests {
         };
         item.clusters = vec![Cluster {
             text: "EFG".to_owned(),
+            starts_run: false,
             glyphs: vec![glyph(-200.0), glyph(30.0), glyph(40.0)],
         }];
         let (drawn, _) = painted(
@@ -2495,6 +2504,43 @@ mod tests {
     }
 
     #[test]
+    fn a_cluster_after_a_soft_hyphen_or_a_zero_width_space_starts_a_run() {
+        // Issue #502: Word's PDF starts a positioned run after each soft hyphen and
+        // zero-width space, and so does the painter for a cluster marked so.
+        let mut item = run(10.0, 50.0, &[]);
+        let glyph = |x: f64| DrawnGlyph {
+            glyph: officewright_font::GlyphId::new(1),
+            x: Pt(x),
+            y: Pt(0.0),
+        };
+        let cluster = |text: &str, starts_run: bool, x: f64| Cluster {
+            text: text.to_owned(),
+            starts_run,
+            glyphs: vec![glyph(x), glyph(x + 5.0)],
+        };
+        item.clusters = vec![
+            cluster("ab", false, 0.0),
+            cluster("cd", true, 10.0),
+            cluster("ef", false, 20.0),
+        ];
+        let (drawn, _) = painted(
+            &Document::default(),
+            crate::testing::minimal(),
+            &[DisplayItem::Glyphs(item)],
+        );
+        let runs: Vec<Vec<String>> = drawn
+            .iter()
+            .filter_map(|drawn| match drawn {
+                Drawn::Glyphs(run) => {
+                    Some(run.clusters().map(|(text, _)| text.to_owned()).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(runs, [vec!["ab"], vec!["cd", "ef"]]);
+    }
+
+    #[test]
     fn a_cluster_cut_down_to_one_glyph_stands_for_no_text() {
         // "AB" of a glyph left of the page's reach and one on it; then "CD" whole.
         let mut item = run(10.0, 50.0, &[]);
@@ -2506,10 +2552,12 @@ mod tests {
         item.clusters = vec![
             Cluster {
                 text: "AB".to_owned(),
+                starts_run: false,
                 glyphs: vec![glyph(-200.0), glyph(0.0)],
             },
             Cluster {
                 text: "CD".to_owned(),
+                starts_run: false,
                 glyphs: vec![glyph(10.0), glyph(20.0)],
             },
         ];

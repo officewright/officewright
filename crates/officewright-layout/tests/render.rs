@@ -834,3 +834,25 @@ fn carlito_drawn_for_calibri_has_the_ascent_word_gives_calibri() -> TestResult {
     assert_eq!(found, ["750"]);
     Ok(())
 }
+
+#[test]
+fn a_soft_hyphen_or_a_zero_width_space_starts_a_new_run_in_the_pdf() -> TestResult {
+    // Issue #502: Word's PDF starts a positioned run after each soft hyphen and zero-width
+    // space, whether the line breaks there or not; readers of the PDF's text take that as
+    // a word's start where condensed letters overlap (E-spacing-condensed). Each glyph
+    // run of the PDF is a text object of its own.
+    let book = book()?;
+    let runs = |content: &str| -> TestResult<usize> {
+        let document = document(|_, style| {
+            vec![Paragraph::new(style).with_inlines([Inline::text(content, style)])]
+        });
+        let rendered = render_pdf(&document, &book, &plain())?;
+        Ok(text(rendered.pdf())?.matches("BT\n").count())
+    };
+    assert_eq!(runs("abcdef")?, 1);
+    assert_eq!(runs("ab\u{200B}cd\u{200B}ef")?, 3);
+    assert_eq!(runs("ab\u{AD}cd ef")?, 2);
+    // A mark after a soft hyphen makes one cluster with it, which starts the run.
+    assert_eq!(runs("ab\u{AD}\u{301}cd")?, 2);
+    Ok(())
+}

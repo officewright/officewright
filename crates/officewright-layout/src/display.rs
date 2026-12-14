@@ -139,6 +139,11 @@ pub(crate) struct Cluster {
     /// for this one's text too.
     pub(crate) text: String,
     pub(crate) glyphs: Vec<DrawnGlyph>,
+    /// The cluster comes after a soft hyphen or a zero-width space, where Word's PDF
+    /// starts a new positioned run, whether the line breaks there or not; readers of the
+    /// PDF's text take that as the start of a word where its letters overlap the ones
+    /// before (E-spacing-condensed, #502).
+    pub(crate) starts_run: bool,
 }
 
 /// A glyph, from the origin of its run.
@@ -796,8 +801,9 @@ impl Painting<'_, '_, '_> {
             origin,
             clusters: clusters
                 .into_iter()
-                .map(|(text, glyphs)| Cluster {
+                .map(|(text, glyphs, starts_run)| Cluster {
                     text,
+                    starts_run,
                     glyphs: glyphs
                         .into_iter()
                         .map(|glyph| DrawnGlyph {
@@ -1147,6 +1153,7 @@ impl Painting<'_, '_, '_> {
         let clusters = (0..count)
             .map(|index| Cluster {
                 text: text.clone(),
+                starts_run: false,
                 glyphs: vec![DrawnGlyph {
                     glyph,
                     x: Pt(index as f64 * pitch),
@@ -1399,15 +1406,16 @@ fn rise_at(style: &RunStyle, size: Pt, face: Option<&ShapingFace>) -> f64 {
 /// that draws the first character drawn for it (`ß` in capitals, `SS`, goes with the
 /// first `S`). A cluster's text runs to the next cluster's start in the text, whichever
 /// order the glyphs are in (right-to-left text has them backwards). Soft hyphens and
-/// zero-width spaces stand for no text, and a cluster of nothing else is left out. `tables`
-/// are the run's when its characters correspond one to one.
+/// zero-width spaces stand for no text, and a cluster of nothing else is left out; the
+/// cluster after one starts a run ([`Cluster::starts_run`]). `tables` are the run's when
+/// its characters correspond one to one.
 fn clusters(
     itemized: &Itemized,
     run: &TextRun,
     placed: &[PlacedGlyph],
     piece: &Piece,
     tables: Option<&SourceTables>,
-) -> Vec<(String, Vec<PlacedGlyph>)> {
+) -> Vec<(String, Vec<PlacedGlyph>, bool)> {
     let hyphen = matches!(piece.kind, PieceKind::Hyphen { .. });
     let piece_end = match &piece.kind {
         PieceKind::Text { text, .. } => text.end,
@@ -1423,8 +1431,10 @@ fn clusters(
             .unwrap_or(piece_end)
             .max(cluster)
     };
-    let mut out: Vec<(String, Vec<PlacedGlyph>)> = Vec::new();
+    let mut out: Vec<(String, Vec<PlacedGlyph>, bool)> = Vec::new();
     let mut index = 0;
+    // Whether the text so far ended with a soft hyphen or a zero-width space.
+    let mut after_invisible = false;
     while let Some(first) = placed.get(index) {
         let mut end = index + 1;
         while placed
@@ -1449,10 +1459,13 @@ fn clusters(
         if !text.is_empty() && text.chars().all(invisible) {
             // Nothing is drawn for them either, as in Word's PDF: glyphs with no text
             // would cut their word in two for a reader of the PDF's text.
+            after_invisible = true;
             continue;
         }
+        let starts_run = after_invisible || text.starts_with(invisible);
+        after_invisible = text.ends_with(invisible);
         let text = text.chars().filter(|&ch| !invisible(ch)).collect();
-        out.push((text, glyphs));
+        out.push((text, glyphs, starts_run));
     }
     out
 }
@@ -1730,7 +1743,9 @@ mod tests {
     use crate::paragraph::lay_out;
     use crate::report::LayoutReport;
     use crate::shape::Shaper;
-    use crate::testing::{book, minimal, patched, renamed, with_hyphen, with_period};
+    use crate::testing::{
+        book, minimal, patched, renamed, with_hyphen, with_period, without_space,
+    };
 
     #[test]
     fn words_are_found_by_cluster_however_many_glyphs_a_cluster_has() {
@@ -2281,6 +2296,30 @@ mod tests {
         };
         assert!((low.origin.y.0 - 31.0).abs() < 1e-9, "{runs:?}");
         assert!((low.origin.y.0 - high.origin.y.0 - (2.0 + 10.0 / 3.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_cluster_after_one_that_ends_with_a_zero_width_space_starts_a_run() {
+        // Issue #502: in a font with no space, HarfRust deletes the glyph of a zero-width
+        // space and merges it with the `A` before; the next `A` still starts a run.
+        let (items, _) = painted_with(
+            vec![without_space(minimal())],
+            &[RunStyle::default()],
+            |ids, _| {
+                let style = ids.first().copied().expect("a style");
+                (
+                    ParagraphProps::default(),
+                    vec![Inline::text("AA\u{200B}AA", style)],
+                )
+            },
+        );
+        let starts: Vec<(String, bool)> = glyph_runs(&items)
+            .iter()
+            .flat_map(|run| &run.clusters)
+            .map(|cluster| (cluster.text.clone(), cluster.starts_run))
+            .collect();
+        let a = |starts_run| ("A".to_owned(), starts_run);
+        assert_eq!(starts, [a(false), a(false), a(true), a(false)], "{items:?}");
     }
 
     #[test]

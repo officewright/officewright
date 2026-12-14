@@ -139,6 +139,15 @@ pub(crate) fn with_soft_hyphen(font: Vec<u8>) -> Vec<u8> {
     remapped(font, 2, 0xB4, 0xAD)
 }
 
+/// `font` (the test font) with its space glyph mapped from `!` instead, as
+/// [`with_period`] does: a font with no space, for which HarfRust deletes the glyphs of
+/// default ignorables such as the zero-width space, merging their clusters with the one
+/// before.
+pub(crate) fn without_space(font: Vec<u8>) -> Vec<u8> {
+    // The first segment is the space alone.
+    remapped(font, 0, 0x20, 0x21)
+}
+
 /// `font` (the test font) with each of its glyphs mapped from the code U+F000 above its
 /// character instead, in both subtables of its `cmap`, as [`with_period`] does: a font
 /// that is no symbol font and has its glyphs at private-use codes only.

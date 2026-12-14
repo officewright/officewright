@@ -9895,6 +9895,7 @@ mod tests {
                 },
                 clusters: vec![crate::display::Cluster {
                     text,
+                    starts_run: false,
                     glyphs: vec![
                         crate::display::DrawnGlyph {
                             glyph: officewright_font::GlyphId::new(1),
