@@ -868,14 +868,14 @@
     "tests/corpus/business/form-gsa-pacs-series-form.docx": {
       "line_agreement": 0.9543,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.7715,
+      "ssim_mean": 0.7722,
       "ssim_min": 0.0,
       "text_score": 0.8115
     },
     "tests/corpus/business/form-gsa-reseller-form.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.8385,
+      "ssim_mean": 0.8409,
       "ssim_min": 0.7233,
       "text_score": 1.0
     },
@@ -1043,14 +1043,14 @@
     },
     "tests/corpus/generated/cv-en-sidebar-open.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9492,
-      "ssim_min": 0.9492,
+      "ssim_mean": 0.9733,
+      "ssim_min": 0.9733,
       "text_score": 1.0
     },
     "tests/corpus/generated/cv-en-sidebar.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9455,
-      "ssim_min": 0.9455,
+      "ssim_mean": 0.9684,
+      "ssim_min": 0.9684,
       "text_score": 1.0
     },
     "tests/corpus/generated/invoice-de-open.docx": {
@@ -1375,8 +1375,8 @@
     },
     "tests/corpus/word-rules/E-cell-mark-height-picture.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9739,
-      "ssim_min": 0.9739,
+      "ssim_mean": 0.9741,
+      "ssim_min": 0.9741,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-cell-mark-height.docx": {
