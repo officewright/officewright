@@ -166,10 +166,27 @@ pub(super) fn section<'a>(t: &mut Translator<'a>, section: Section<'a>) -> ir::S
     let properties = section.properties();
     left_out(t, properties);
     // A line unit of spacing is 12 pt without a document grid (E-paragraph-units, cases
-    // 05 to 08); what it is on a grid is not known yet.
-    t.line_unit = match properties.grid().and_then(DocumentGrid::kind) {
+    // 05 to 08), and the grid's pitch on a grid of lines, of lines and characters or of
+    // characters: 24 pt in E-paragraph-units-line-grid, 18 pt in each grid of
+    // E-paragraph-units-grids (#761). A grid without a pitch keeps the points, and that is
+    // listed.
+    let grid = properties.grid();
+    let kind = grid.and_then(DocumentGrid::kind);
+    t.line_unit = match kind {
         None | Some(DocumentGridKind::Default) => Some(Pt(12.0)),
-        Some(_) => None,
+        Some(_) => grid.and_then(DocumentGrid::line_pitch),
+    };
+    // A character unit on a grid of characters is the grid's character: the Normal style's
+    // size and the grid's w:charSpace in 4096ths of a point (ECMA-376 Part 1, §17.6.5), 11
+    // and 10 pt in E-paragraph-units-char-grid (#761). A grid of characters only, which no
+    // render shows, is taken to measure them alike.
+    t.char_pitch = match kind {
+        Some(DocumentGridKind::LinesAndChars | DocumentGridKind::SnapToChars) => {
+            let space = grid.and_then(DocumentGrid::character_space).unwrap_or(0);
+            let normal = t.formats.default_mark().size();
+            Some(Pt((normal.0 + space as f64 / 4096.0).max(0.0)))
+        }
+        _ => None,
     };
     // Word's page when the document gives none: Letter, as Word writes into a new
     // document in the United States; margins the IR's defaults.

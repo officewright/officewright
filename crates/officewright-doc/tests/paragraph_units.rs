@@ -1,6 +1,5 @@
-//! Indents in character units and spacing in line units, as Word's renders of
-//! `word-rules/E-paragraph-units.docx`, `E-paragraph-units-normal.docx` and
-//! `E-paragraph-units-sizes.docx` place them. It reads `tests/corpus` at the root of the
+//! Indents in character units and spacing in line units, as Word's renders of the
+//! `word-rules/E-paragraph-units*.docx` documents place them. It reads `tests/corpus` at the root of the
 //! repository, so it is left out of the published crate.
 #![cfg(feature = "pdf")]
 
@@ -73,26 +72,101 @@ fn measures_characters_in_normal_s_font_size_as_word_does() {
     );
 }
 
+/// The indents of the first section's paragraphs, of a rule document of `tests/corpus`;
+/// none when it does not open or has no section.
+fn indents(document: &str) -> Option<Vec<ir::Indent>> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/corpus/word-rules")
+        .join(document);
+    let document = Document::open(path).ok()?;
+    let translation = document.to_layout_ir();
+    let section = translation.document().sections().first()?;
+    Some(
+        section
+            .blocks()
+            .iter()
+            .filter_map(|block| match block {
+                ir::Block::Paragraph(paragraph) => Some(paragraph.props().indent()),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
 #[test]
-fn starts_the_first_line_of_a_hanging_indent_in_characters_where_word_does() {
+fn starts_the_lines_of_a_hanging_indent_in_characters_where_word_does() {
     // word-rules/E-paragraph-units-sizes.docx, cases 01 to 04: w:leftChars 300 and
     // w:hangingChars 100, with Normal 11 pt and styles, marks and text of 10 to 14 pt. Word
-    // starts every first line 33 pt past the margin, 3 × Normal's 11 pt. The other lines
-    // start as far past it as the paragraph hangs, which is the text's size in Word and the
-    // mark's here (#761).
+    // starts every first line 33 pt past the margin, 3 × Normal's 11 pt, and the other lines
+    // as far past it as the text's size: 43, 43, 47 and 47 pt (#761).
+    let lines: Vec<(Pt, Pt)> = indents("E-paragraph-units-sizes.docx")
+        .unwrap()
+        .into_iter()
+        .filter(|indent| indent.first_line() < Pt(0.0))
+        .map(|indent| (Pt(indent.start().0 + indent.first_line().0), indent.start()))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (Pt(33.0), Pt(43.0)),
+            (Pt(33.0), Pt(43.0)),
+            (Pt(33.0), Pt(47.0)),
+            (Pt(33.0), Pt(47.0)),
+        ]
+    );
+}
+
+#[test]
+fn measures_characters_on_a_grid_of_characters_as_word_does() {
+    // word-rules/E-paragraph-units-char-grid.docx: a grid of lines and characters with
+    // w:charSpace 40960, a character of 11 + 10 pt. Word's formatting gives case 01
+    // (w:leftChars 200 beside 72 pt) a start of 42 pt; case 02 (w:hangingChars 100 beside
+    // 72 pt and a hanging of 18 pt) 21 pt and a first line of -21 pt; case 03 (72 pt only)
+    // 72 pt (#761).
+    let cases: Vec<(Pt, Pt)> = indents("E-paragraph-units-char-grid.docx")
+        .unwrap()
+        .into_iter()
+        .filter(|indent| *indent != ir::Indent::default())
+        .map(|indent| (indent.start(), indent.first_line()))
+        .collect();
+    assert_eq!(
+        cases,
+        [
+            (Pt(42.0), Pt(0.0)),
+            (Pt(21.0), Pt(-21.0)),
+            (Pt(72.0), Pt(0.0)),
+        ]
+    );
+}
+
+#[test]
+fn measures_lines_on_a_grid_of_lines_as_word_does() {
+    // word-rules/E-paragraph-units-line-grid.docx: a grid of lines of 24 pt. Word's
+    // formatting gives w:beforeLines 100 beside 6 pt 24 pt of space before, 50 12 pt, 6 pt
+    // alone 6 pt, and w:afterLines 100 beside 6 pt 24 pt after (#761).
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/corpus/word-rules/E-paragraph-units-sizes.docx");
+        .join("../../tests/corpus/word-rules/E-paragraph-units-line-grid.docx");
     let document = Document::open(path).unwrap();
     let translation = document.to_layout_ir();
-    let first_lines: Vec<Pt> = translation.document().sections()[0]
+    let spacing: Vec<(Pt, Pt)> = translation.document().sections()[0]
         .blocks()
         .iter()
         .filter_map(|block| match block {
-            ir::Block::Paragraph(paragraph) => Some(paragraph.props().indent()),
+            ir::Block::Paragraph(paragraph) => {
+                let spacing = paragraph.props().spacing();
+                Some((spacing.before(), spacing.after()))
+            }
             _ => None,
         })
-        .filter(|indent| indent.first_line() < Pt(0.0))
-        .map(|indent| Pt(indent.start().0 + indent.first_line().0))
+        .filter(|&(before, after)| before != Pt(0.0) || after != Pt(0.0))
         .collect();
-    assert_eq!(first_lines, [Pt(33.0); 4]);
+    assert_eq!(
+        spacing,
+        [
+            (Pt(24.0), Pt(0.0)),
+            (Pt(12.0), Pt(0.0)),
+            (Pt(6.0), Pt(0.0)),
+            (Pt(0.0), Pt(24.0)),
+        ]
+    );
 }
