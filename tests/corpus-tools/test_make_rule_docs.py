@@ -11583,5 +11583,129 @@ class HeaderCutRoom(unittest.TestCase):
         self.assertEqual(compat(self.doc), ([], 15))
 
 
+
+def reference_lines(name):
+    """The text of every line of a word-rules document's Word reference, page by page."""
+    path = SCRIPTS.parent / f"tests/corpus/reference/word-rules/{name}/geometry.json"
+    pages = json.loads(path.read_text(encoding="utf-8"))["pages"]
+    return [" ".join(w["text"] for w in line["words"]) for page in pages
+            for line in page.get("lines", [])]
+
+
+def roman_numeral(number):
+    """Word's Roman numeral of a number: an M for every thousand, then subtractive pairs."""
+    out = "M" * (number // 1000)
+    number %= 1000
+    for value, letters in ((900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"),
+                           (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"),
+                           (1, "I")):
+        while number >= value:
+            out += letters
+            number -= value
+    return out
+
+
+class NumberFormatsRoman(unittest.TestCase):
+    """#546: page numbers in ROMAN, roman and Arabic from 10001 to 64000; each label read
+    against its section and fields, and the comment's bounds against Word's references."""
+
+    LABEL = re.compile(r"Case (\d\d): page numbers restarted at (\d+), a numeral of (\d+) "
+                       r"letters")
+    SWITCHES = ("ROMAN", "roman", "Arabic")
+
+    def setUp(self):
+        self.doc = doc_named("E-number-formats-roman")
+        self.body = doc_part(self.doc, "word/document.xml").find(f"{W}body")
+
+    def sections(self):
+        """Each section's paragraphs and its w:sectPr."""
+        found, current = [], []
+        paragraphs = self.body.findall(f"{W}p")
+        for k, p in enumerate(paragraphs):
+            current.append(p)
+            sect = p.find(f"{W}pPr/{W}sectPr")
+            if k == len(paragraphs) - 1:
+                self.assertIsNone(sect)
+                sect = self.body.find(f"{W}sectPr")
+            if sect is not None:
+                found.append((current, sect))
+                current = []
+        return found
+
+    def test_sections(self):
+        starts = []
+        for n, (paragraphs, sect) in enumerate(self.sections(), 1):
+            label, *fields = paragraphs
+            match = self.LABEL.fullmatch(b14_text(label))
+            self.assertIsNotNone(match, b14_text(label))
+            self.assertEqual(int(match[1]), n)
+            start, letters = int(match[2]), int(match[3])
+            self.assertEqual(len(roman_numeral(start)), letters, b14_text(label))
+            numbers = sect.find(f"{W}pgNumType")
+            self.assertEqual(numbers.attrib, {f"{W}start": str(start)})
+            self.assertEqual(len(fields), len(self.SWITCHES))
+            for p, switch in zip(fields, self.SWITCHES):
+                instr = f"PAGE \\* {switch}"
+                (simple,) = p.findall(f"{W}fldSimple")
+                self.assertEqual(simple.get(f"{W}instr"), f" {instr} ")
+                (before,) = p.findall(f"{W}r")
+                self.assertEqual(b14_text(before), f"{instr}: ")
+            starts.append(start)
+        self.assertEqual(starts, rules.ROMAN_STARTS)
+
+    def test_cases_bisect_the_range(self):
+        starts = rules.ROMAN_STARTS
+        self.assertEqual(starts, sorted(set(starts)))
+        # Between the 10000 Word writes and the 64999 it does not, as its references show.
+        lines = reference_lines("E-number-formats-letters")
+        self.assertIn("Case 08: page numbers restarted at 10000", lines)
+        self.assertIn(f"PAGE \\* ROMAN: {'M' * 10}", lines)
+        self.assertIn(f"PAGE \\* ROMAN: {roman_numeral(1664)}", lines)
+        lines = reference_lines("E-number-formats-limits")
+        at = lines.index("Case 13: page numbers restarted at 64999")
+        self.assertEqual(lines[at + 1], "PAGE \\* ROMAN: Error! Number cannot be represented "
+                                        "in specified format.")
+        self.assertEqual((starts[0], starts[-1]), (10001, 64000))
+        self.assertTrue(all(10000 < s < 64999 for s in starts))
+        # Round thousands at least every 8000; 16384 and 32768, powers of two, and the
+        # numbers below them.
+        thousands = [s for s in starts if s % 1000 == 0]
+        self.assertTrue(all(b - a <= 8000 for a, b in zip(thousands, thousands[1:])))
+        for power in (14, 15):
+            self.assertIn(2 ** power, starts)
+            self.assertIn(2 ** power - 1, starts)
+        # Numerals longer than those of larger round thousands: a limit on the length and
+        # one on the number give different switches.
+        longer = {16383: (20000, 24000), 31888: (32000, 36000, 40000), 63888: (64000,)}
+        for number, larger in longer.items():
+            self.assertIn(number, starts)
+            for other in larger:
+                self.assertIn(other, thousands)
+                self.assertGreater(other, number)
+                self.assertGreater(len(roman_numeral(number)), len(roman_numeral(other)))
+        self.assertEqual([s for s in starts if s % 1000 and s not in (16384, 32768, 32767)],
+                         [10001, 16383, 31888, 63888])
+
+    def test_purpose(self):
+        purpose = self.doc.purpose
+        for claim in ("PAGE fields in ROMAN, roman and Arabic at page numbers from 10001 to "
+                      "64000", "between the 10000 Word writes and the 64999 it does not",
+                      "the powers of two 16384 and 32768 and the numbers below them",
+                      "16383, 31888 and 63888, whose numerals are longer than those of 20000 "
+                      "and 24000, of 32000 to 40000 and of 64000",
+                      "each label gives the numeral's length"):
+            self.assertIn(claim, purpose)
+        self.assertEqual(compat(self.doc), ([], 15))
+
+    def test_roman(self):
+        # The generator's numerals are Word's, as the references show them and as the test's
+        # own reckoning gives them.
+        lines = reference_lines("E-number-formats-letters")
+        for start in (520, 780, 781, 1040, 1300, 1664, 5000, 10000):
+            self.assertIn(f"PAGE \\* ROMAN: {rules.roman(start)}", lines)
+        for number in list(range(1, 4000)) + rules.ROMAN_STARTS:
+            self.assertEqual(rules.roman(number), roman_numeral(number), number)
+
+
 if __name__ == "__main__":
     unittest.main()

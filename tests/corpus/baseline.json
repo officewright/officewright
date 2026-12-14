@@ -571,6 +571,7 @@
     "tests/corpus/word-rules/E-number-formats-languages.docx": "opened",
     "tests/corpus/word-rules/E-number-formats-letters.docx": "opened",
     "tests/corpus/word-rules/E-number-formats-limits.docx": "opened",
+    "tests/corpus/word-rules/E-number-formats-roman.docx": "opened",
     "tests/corpus/word-rules/E-number-formats.docx": "opened",
     "tests/corpus/word-rules/E-object-line-height-14.docx": "opened",
     "tests/corpus/word-rules/E-object-line-height-noleading-14.docx": "opened",

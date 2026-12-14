@@ -28,6 +28,7 @@ import struct
 import sys
 import zipfile
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -8205,12 +8206,15 @@ def footnote_pages_section() -> Doc:
 # Number formats past what E-number-formats and E-number-formats-letters show (#546). Each case
 # is a section of one page whose numbers start where its label says; PAGE fields show the
 # number in the formats the label names, with \* Arabic beside them.
-def number_cases(cases: list[tuple[int, str | None, list[str]]], first: int = 1) -> list:
-    """Sections for (page start, page number format, \\* switches of PAGE)."""
+def number_cases(cases: list[tuple[int, str | None, list[str]]], first: int = 1,
+                 detail: Callable[[int], str] | None = None) -> list:
+    """Sections for (page start, page number format, \\* switches of PAGE); detail gives
+    the text that follows a case's label for its start."""
     sections = []
     for n, (start, page_format, switches) in enumerate(cases, first):
         what = "Chicago page numbers" if page_format else "page numbers"
-        contents = [run(f"Case {n:02d}: {what} restarted at {start}")]
+        more = detail(start) if detail else ""
+        contents = [run(f"Case {n:02d}: {what} restarted at {start}{more}")]
         for switch in switches:
             instr = f"PAGE \\* {switch}" if switch else "PAGE"
             contents.append(run(f"{instr}: ") + field(instr))
@@ -8232,6 +8236,48 @@ def number_formats_limits() -> Doc:
         "DollarText) at 999999 and 1000000, Hex at 32767, 32768 and 65536, Chicago page "
         "numbers restarted at 118, 120, 121, 200, 256, 257 and 1000, ROMAN at 64999, 65000 and "
         "100000, and CardText with \\* Caps and OrdText with \\* Upper at 27",
+        sectioned(sections),
+        last_section=sections[-1][1],
+    )
+
+
+# Where Word's Roman numerals end (#546): E-number-formats-letters shows 10000 as ten M, and
+# E-number-formats-limits shows the error text for 64999, so the first number Word cannot
+# write lies between 10001 and 64999. The cases bisect that range: round thousands, whose
+# numerals are M alone; the powers of two 16384 and 32768 and the numbers below them; and
+# 16383, 31888 and 63888, whose numerals are longer than those of larger round thousands
+# (20000 and 24000, 32000 to 40000, 64000), so that a limit on the numeral's length and one
+# on the number differ.
+ROMAN_STARTS = [10001, 12000, 16000, 16383, 16384, 20000, 24000, 28000, 31888, 32000, 32767,
+                32768, 36000, 40000, 48000, 56000, 63888, 64000]
+
+
+def roman(number: int) -> str:
+    """number as Word's Roman numeral: one M for every thousand, then the hundreds, tens and
+    units."""
+    digits = (("C", "D", "M"), ("X", "L", "C"), ("I", "V", "X"))
+    out = "M" * (number // 1000)
+    for k, (one, five, ten) in enumerate(digits):
+        digit = number // 10 ** (2 - k) % 10
+        out += {0: "", 4: one + five, 9: one + ten}.get(
+            digit, (five if digit >= 5 else "") + one * (digit % 5))
+    return out
+
+
+def number_formats_roman() -> Doc:
+    def detail(start: int) -> str:
+        return f", a numeral of {len(roman(start))} letters"
+
+    sections = number_cases([(start, None, ["ROMAN", "roman", "Arabic"])
+                             for start in ROMAN_STARTS], detail=detail)
+    return Doc(
+        "E-number-formats-roman",
+        "Up to which number Word writes Roman numerals: PAGE fields in ROMAN, roman and "
+        "Arabic at page numbers from 10001 to 64000, between the 10000 Word writes and the "
+        "64999 it does not; round thousands, the powers of two 16384 and 32768 and the "
+        "numbers below them, and 16383, 31888 and 63888, whose numerals are longer than "
+        "those of 20000 and 24000, of 32000 to 40000 and of 64000; each label gives the "
+        "numeral's length",
         sectioned(sections),
         last_section=sections[-1][1],
     )
@@ -11418,6 +11464,7 @@ def documents() -> list[Doc]:
         object_line_height(14, True),
         tab_line_height(),
         header_cut_room(),
+        number_formats_roman(),
     ]
 
 
