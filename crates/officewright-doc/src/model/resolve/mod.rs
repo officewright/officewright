@@ -81,30 +81,30 @@ pub struct Formats<'a> {
     table_texts: HashMap<(usize, u16), Arc<table::TableText>>,
     /// The id the last table text got.
     next_table_text: u64,
-    /// Over each table text, by its id: the paragraph defaults with it laid over them,
-    /// and the default paragraph style's level once its justification gave way.
-    cell_paragraphs: HashMap<u64, CellParagraphs>,
+    /// Over each table text, by its id: the paragraph defaults with it laid over them.
+    cell_paragraphs: HashMap<u64, Arc<ParagraphLevel>>,
     /// What each paragraph style gives with the styles it is based on, before anything
     /// lies below it: its cleared tab stops kept, to clear those of the table text a
     /// cell's paragraph lies on. Worked out once per style, whatever the number of table
     /// texts.
     paragraph_chains: StyleLevels<ParagraphLevel>,
     /// A paragraph style's chain laid over a table text, by the table text's id and the
-    /// style; at most [`MAX_CELL_LEVELS`] at a time.
+    /// style, a left justification it takes from the default paragraph style given way
+    /// where it does; at most [`MAX_CELL_LEVELS`] at a time.
     cell_levels: HashMap<(u64, usize), Arc<ParagraphLevel>>,
     /// The sizes, and whether the left justification, that the default paragraph style
     /// gives give way to a table style's ([MS-DOCX] 2.3.1
     /// `overrideTableStyleFontSizeAndJustification`), once worked out.
     table_style_wins: Option<TableStyleWins>,
+    /// Whether each paragraph style takes each value that may give way to a table
+    /// style's from the default paragraph style, by the style and the value, once worked
+    /// out (`Formats::takes_from_default_style`): at most three for each of the
+    /// [`MAX_STYLES`] styles.
+    from_default_style: HashMap<(usize, GivingWay), bool>,
     /// How much work the caches saved, for tests.
     #[cfg(test)]
     work: Work,
 }
-
-/// What lies under the paragraphs of cells of one table text: the paragraph defaults with
-/// it laid over them, and the default paragraph style's level once its justification gave
-/// way to the table style's.
-type CellParagraphs = (Arc<ParagraphLevel>, Option<Arc<ParagraphLevel>>);
 
 /// How many paragraph style chains laid over table texts are kept at a time: each is one
 /// level, so the bound keeps them small whatever the number of table texts and styles.
@@ -136,6 +136,8 @@ pub(crate) struct Work {
     pub(crate) cell_style_reads: usize,
     /// Paragraph style chains laid over a table text.
     pub(crate) cell_levels: usize,
+    /// Styles walked to tell whether they take a value from the default paragraph style.
+    pub(crate) default_style_steps: usize,
 }
 
 impl<'a> Formats<'a> {
@@ -162,6 +164,7 @@ impl<'a> Formats<'a> {
             paragraph_chains: StyleLevels::unsettled(),
             cell_levels: HashMap::new(),
             table_style_wins: None,
+            from_default_style: HashMap::new(),
             table_styles: StyleLevels::default(),
             tables: HashMap::new(),
             table_of: HashMap::new(),
@@ -536,14 +539,18 @@ impl Formats<'_> {
 
     /// Whether, in a cell, the left justification that the default paragraph style gives
     /// gives way to the table style's: when the setting
-    /// `overrideTableStyleFontSizeAndJustification` ([MS-DOCX] 2.3.1) is off.
+    /// `overrideTableStyleFontSizeAndJustification` ([MS-DOCX] 2.3.1) is off. So does
+    /// that of a style that takes it from the default style
+    /// ([`takes_from_default_style`](Self::takes_from_default_style)).
     fn table_style_wins(&mut self) -> bool {
         self.table_style_override() != TableStyleWins::Never
     }
 
     /// The sizes that, in a cell, the default paragraph style gives way with to the table
-    /// style's: none with the setting `overrideTableStyleFontSizeAndJustification` on,
-    /// which it is from compatibility mode 15 when it is not written.
+    /// style's, and so does a style that takes its size from the default style
+    /// ([`takes_from_default_style`](Self::takes_from_default_style)): none with the
+    /// setting `overrideTableStyleFontSizeAndJustification` on, which it is from
+    /// compatibility mode 15 when it is not written.
     ///
     /// With the setting off, only 12 pt. Word deviates here from [MS-DOCX] 2.3.1, which
     /// lets 11 or 12 pt give way with the setting off: in mode 14, Word draws the cells of
@@ -562,6 +569,69 @@ impl Formats<'_> {
         match self.table_style_override() {
             TableStyleWins::Never => &[],
             TableStyleWins::Off => &[Pt(12.0)],
+        }
+    }
+
+    /// Whether the paragraph style at `index` takes `value` from the default paragraph
+    /// style, so that in a cell it gives way to the table style's as the default style's
+    /// own does: the default style itself, and a style based on it, through any number of
+    /// styles, when no style on the way changes the value. A style that gives the value it
+    /// inherits changes nothing, as Word keeps a style as what it changes from its base:
+    /// in mode 14, Word draws the cells of word-rules/E-table-style-based-on-normal-14.docx
+    /// in the styles BasedInherit, which gives no size, and BasedOwn, which gives Normal's
+    /// 12 pt again and lost it in the copy Word saved, in the table style's 14 pt, as those
+    /// in Normal (#697). The reference cannot tell BasedOwn's own 12 pt from an inherited
+    /// one, since Word exports it from that copy; taking it as inherited is our choice, as
+    /// is the same rule for a left justification, which no render shows a style inherit
+    /// from a Normal whose left is its own.
+    ///
+    /// Each style's answer is kept, so a chain is walked once whatever the number of
+    /// cells and styles on it; the walk stops at a style met twice, and a chain on a
+    /// cycle that leaves the default style out does not reach it.
+    fn takes_from_default_style(&mut self, index: usize, value: GivingWay) -> bool {
+        let Some(default) = self.paragraph_style(None) else {
+            return false;
+        };
+        let document = self.document;
+        // The styles up the chain not worked out yet, the asked one first; each of them
+        // takes the value from the default style when the last does.
+        let mut path = Vec::new();
+        let mut seen = HashSet::new();
+        let mut current = Some(index);
+        let mut taken = false;
+        while let Some(style) = current {
+            if style == default {
+                taken = true;
+                break;
+            }
+            if let Some(&known) = self.from_default_style.get(&(style, value)) {
+                taken = known;
+                break;
+            }
+            if !seen.insert(style) {
+                break;
+            }
+            path.push(style);
+            #[cfg(test)]
+            {
+                self.work.default_style_steps += 1;
+            }
+            // A style that changes the value takes it from no style above it.
+            current = parent(document, style).filter(|&parent| !self.changes(style, parent, value));
+        }
+        for style in path {
+            self.from_default_style.insert((style, value), taken);
+        }
+        taken
+    }
+
+    /// Whether the paragraph style at `style` gives `value` another value than `parent`,
+    /// the style it is based on, each with the styles it is based on.
+    fn changes(&mut self, style: usize, parent: usize, value: GivingWay) -> bool {
+        match value {
+            GivingWay::Size => self.changes_size(style, parent, false),
+            GivingWay::SizeComplexScript => self.changes_size(style, parent, true),
+            GivingWay::Justification => self.changes_justification(style, parent),
         }
     }
 
@@ -617,6 +687,18 @@ enum TableStyleWins {
     Never,
     /// Normal's 12 pt and left justification: the setting is off.
     Off,
+}
+
+/// A value of the default paragraph style that, in a cell, may give way to the table
+/// style's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum GivingWay {
+    /// The size of runs.
+    Size,
+    /// The size of runs of complex script.
+    SizeComplexScript,
+    /// The justification of paragraphs.
+    Justification,
 }
 
 /// How many combinations of a paragraph style and a list level the resolver keeps at a

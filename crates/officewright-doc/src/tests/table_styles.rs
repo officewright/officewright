@@ -1457,9 +1457,12 @@ fn lets_the_table_style_win_over_the_default_style_s_size_and_left_when_the_sett
     );
     // The paragraph names the default style.
     assert_eq!(case(left_12, 14, &[], "Normal"), table_wins);
-    // Our choice, no render shows it yet: a style based on the default style keeps
-    // what it inherits, the size; the left justification is not Normal's to inherit.
-    assert_eq!(case(left_12, 14, &[], "Child"), normal_12);
+    // A style based on the default style that takes Normal's 12 pt gives it up as Normal
+    // does: Word's render of word-rules/E-table-style-based-on-normal-14.docx shows
+    // BasedInherit's cells in the table style's 14 pt (#697). Normal's left is not its own
+    // here, so the table style's centring shows through.
+    assert_eq!(case(left_12, 14, &[], "Child"), table_wins);
+    assert_eq!(case(left_12, 15, &[], "Child"), normal_12);
     // A size equal to the document defaults' (11 pt) is not Normal's own either: the
     // table style's 14 pt shows through even with the setting on, as the render of
     // E-table-style-size-11pt.docx shows.
@@ -1721,6 +1724,153 @@ fn drops_the_default_style_s_size_equal_to_word_s_own_defaults() {
     // Each size on its own; a size other than Word's own is Normal's.
     assert_eq!(case(&size(22, 24)), (14.0, 12.0, 11.0, 12.0));
     assert_eq!(case(&size(24, 22)), (12.0, 14.0, 12.0, 11.0));
+}
+
+#[test]
+fn lets_a_style_based_on_the_default_style_give_way_as_the_default_style_does() {
+    // word-rules/E-table-style-based-on-normal-14.docx (#697): in mode 14, the setting not
+    // written, Word draws the cells in the styles BasedInherit and BasedOwn, based on a
+    // Normal of 12 pt, in the table style's 14 pt, as those in Normal. Here the document
+    // defaults are 11 pt and right-aligned, so Normal's 12 pt and left justification are
+    // its own; the table style Big gives 14 pt, centred.
+    let styles = |extra: &str| {
+        format!(
+            r#"<w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:jc w:val="right"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:jc w:val="left"/></w:pPr><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:style><w:style w:type="table" w:styleId="Big"><w:name w:val="Big"/><w:pPr><w:jc w:val="center"/></w:pPr><w:rPr><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr></w:style>{extra}"#
+        )
+    };
+    let style = |id: &str, based: &str, properties: &str| {
+        let based = if based.is_empty() {
+            String::new()
+        } else {
+            format!(r#"<w:basedOn w:val="{based}"/>"#)
+        };
+        format!(
+            r#"<w:style w:type="paragraph" w:styleId="{id}"><w:name w:val="{id}"/>{based}{properties}</w:style>"#
+        )
+    };
+    let size = |size: u32, complex_script: u32| {
+        format!(r#"<w:rPr><w:sz w:val="{size}"/><w:szCs w:val="{complex_script}"/></w:rPr>"#)
+    };
+    let jc = |value: &str| format!(r#"<w:pPr><w:jc w:val="{value}"/></w:pPr>"#);
+    let extra = [
+        style("Inherit", "Normal", ""),
+        style("Own", "Normal", &format!("{}{}", jc("left"), size(24, 24))),
+        style("Deep", "Inherit", ""),
+        style("Bigger", "Normal", &size(26, 24)),
+        style("Right", "Normal", &jc("right")),
+        style("Eleven", "Normal", &size(22, 22)),
+        style("Back", "Eleven", &size(24, 24)),
+        style("Apart", "", &format!("{}{}", jc("left"), size(24, 24))),
+        style(
+            "CycleA",
+            "CycleB",
+            &format!("{}{}", jc("left"), size(24, 24)),
+        ),
+        style(
+            "CycleB",
+            "CycleA",
+            &format!("{}{}", jc("left"), size(24, 24)),
+        ),
+    ]
+    .concat();
+    let case = |setting: &str, id: &str| {
+        let settings = format!(
+            r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="14"/>{setting}</w:compat>"#
+        );
+        let body = format!(
+            r#"<w:tbl><w:tblPr><w:tblStyle w:val="Big"/></w:tblPr><w:tblGrid/><w:tr><w:tc><w:p><w:pPr><w:pStyle w:val="{id}"/></w:pPr></w:p></w:tc></w:tr></w:tbl><w:p/>"#
+        );
+        let document = open_text(&styles(&extra), &settings, "", &body);
+        let mut formats = document.formats();
+        let paragraph = cell_paragraphs(&document)[0];
+        let mark = formats.paragraph_mark(paragraph);
+        (
+            mark.size().0,
+            mark.size_complex_script().0,
+            formats.paragraph(paragraph).justification(),
+        )
+    };
+    let table_wins = (14.0, 14.0, Justification::Center);
+    // Normal itself, and the style that inherits Normal's values, one level up or two.
+    assert_eq!(case("", "Normal"), table_wins);
+    assert_eq!(case("", "Inherit"), table_wins);
+    assert_eq!(case("", "Deep"), table_wins);
+    // A style that gives Normal's values again changes nothing (BasedOwn).
+    assert_eq!(case("", "Own"), table_wins);
+    // A value a style changes is its own; each value on its own.
+    assert_eq!(case("", "Bigger"), (13.0, 14.0, Justification::Center));
+    assert_eq!(case("", "Right"), (14.0, 14.0, Justification::Right));
+    // A style between that changes the size makes the 12 pt of a style based on it that
+    // style's own.
+    assert_eq!(case("", "Eleven"), (11.0, 11.0, Justification::Center));
+    assert_eq!(case("", "Back"), (12.0, 12.0, Justification::Center));
+    // A style not based on Normal keeps the same values.
+    assert_eq!(case("", "Apart"), (12.0, 12.0, Justification::Left));
+    // Styles based on one another in a cycle, with Normal's values, do not reach Normal,
+    // and the walk ends.
+    assert_eq!(case("", "CycleA"), (12.0, 12.0, Justification::Left));
+    assert_eq!(case("", "CycleB"), (12.0, 12.0, Justification::Left));
+    // With the setting on, nothing gives way.
+    let on = r#"<w:compatSetting w:name="overrideTableStyleFontSizeAndJustification" w:uri="http://schemas.microsoft.com/office/word" w:val="1"/>"#;
+    assert_eq!(case(on, "Inherit"), (12.0, 12.0, Justification::Left));
+    assert_eq!(case(on, "Own"), (12.0, 12.0, Justification::Left));
+}
+
+#[test]
+fn works_out_once_per_style_what_a_long_chain_takes_from_the_default_style() {
+    // 3,000 styles based on one another up to Normal, each giving nothing of its own but
+    // the last, in the cells of 3,000 tables, the last style first: each style is walked
+    // once for each value that may give way, not once per cell.
+    let chain = 3000;
+    let mut styles = String::from(
+        r#"<w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:jc w:val="right"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:pPr><w:jc w:val="left"/></w:pPr><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:style><w:style w:type="table" w:styleId="Big"><w:name w:val="Big"/><w:pPr><w:jc w:val="center"/></w:pPr><w:rPr><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr></w:style>"#,
+    );
+    for k in 0..chain {
+        let based = if k == 0 {
+            "Normal".to_owned()
+        } else {
+            format!("P{}", k - 1)
+        };
+        styles.push_str(&format!(
+            r#"<w:style w:type="paragraph" w:styleId="P{k}"><w:name w:val="P{k}"/><w:basedOn w:val="{based}"/></w:style>"#
+        ));
+    }
+    let settings = r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="14"/></w:compat>"#;
+    let body: String = (0..chain)
+        .rev()
+        .map(|k| {
+            format!(
+                r#"<w:tbl><w:tblPr><w:tblStyle w:val="Big"/></w:tblPr><w:tblGrid/><w:tr><w:tc><w:p><w:pPr><w:pStyle w:val="P{k}"/></w:pPr></w:p></w:tc></w:tr></w:tbl><w:p/>"#
+            )
+        })
+        .collect();
+    let document = open_text(&styles, settings, "", &body);
+    let mut formats = document.formats();
+    let mut n = 0;
+    for block in document.sections().next().unwrap().blocks() {
+        let Block::Table(table) = block else {
+            continue;
+        };
+        let cell = table.rows().next().unwrap().cells().next().unwrap();
+        let Some(Block::Paragraph(paragraph)) = cell.blocks().next() else {
+            panic!("no paragraph");
+        };
+        let mark = formats.paragraph_mark(paragraph);
+        assert_eq!(
+            (mark.size().0, mark.size_complex_script().0),
+            (14.0, 14.0),
+            "table {n}"
+        );
+        assert_eq!(
+            formats.paragraph(paragraph).justification(),
+            Justification::Center,
+            "table {n}"
+        );
+        n += 1;
+    }
+    assert_eq!(n, chain);
+    // The size, the complex script size and the justification.
+    assert_eq!(formats.work().default_style_steps, 3 * chain);
 }
 
 #[test]

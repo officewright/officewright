@@ -6,7 +6,7 @@ use std::sync::Arc;
 use officewright_core::Pt;
 
 use super::table::TableText;
-use super::{Formats, Layer, overwrite, style_index};
+use super::{Formats, GivingWay, Layer, overwrite, style_index};
 use crate::model::Document;
 use crate::model::format::{CharacterFormat, FontFamilies};
 use crate::model::properties::{
@@ -124,12 +124,10 @@ impl Formats<'_> {
         let document = self.document;
         let defaults = self.run_defaults();
         let table = table.map(|table| &table.character);
-        // A size of 11 or 12 pt the default paragraph style gives may give way to the
-        // table style's (`Formats::sizes_giving_way`).
-        let giving_way = if table.is_some()
-            && paragraph_style.is_some()
-            && paragraph_style == self.paragraph_style(None)
-        {
+        // A size that the paragraph style takes from the default paragraph style may give
+        // way to the table style's (`Formats::sizes_giving_way`,
+        // `Formats::takes_from_default_style`).
+        let giving_way = if table.is_some() && paragraph_style.is_some() {
             self.sizes_giving_way()
         } else {
             &[]
@@ -155,12 +153,20 @@ impl Formats<'_> {
         }
         if let Some(paragraph) = &paragraph {
             effect.overlay(paragraph);
-            if let Some(table) = table.filter(|_| !giving_way.is_empty()) {
+            if let (Some(table), Some(style)) =
+                (table.filter(|_| !giving_way.is_empty()), paragraph_style)
+            {
                 let small = |size: Option<Pt>| size.is_some_and(|size| giving_way.contains(&size));
-                if small(paragraph.size) && table.size.is_some() {
+                if small(paragraph.size)
+                    && table.size.is_some()
+                    && self.takes_from_default_style(style, GivingWay::Size)
+                {
                     effect.size = table.size;
                 }
-                if small(paragraph.size_complex_script) && table.size_complex_script.is_some() {
+                if small(paragraph.size_complex_script)
+                    && table.size_complex_script.is_some()
+                    && self.takes_from_default_style(style, GivingWay::SizeComplexScript)
+                {
                     effect.size_complex_script = table.size_complex_script;
                 }
             }
@@ -259,6 +265,27 @@ impl Formats<'_> {
             border: effect.border.unwrap_or(false),
             text_effects: effect.text_effects,
             font_choices: effect.font_choices,
+        }
+    }
+
+    /// Whether the paragraph style at `style` gives runs another size, or with
+    /// `complex_script` another complex script size, than `parent`, the style it is based
+    /// on, each with the styles it is based on.
+    pub(super) fn changes_size(
+        &mut self,
+        style: usize,
+        parent: usize,
+        complex_script: bool,
+    ) -> bool {
+        let document = self.document;
+        let [style, parent] = [style, parent].map(|index| {
+            self.characters
+                .level(document, index, &CharacterLevel::default())
+        });
+        if complex_script {
+            style.size_complex_script != parent.size_complex_script
+        } else {
+            style.size != parent.size
         }
     }
 

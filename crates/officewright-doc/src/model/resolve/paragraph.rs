@@ -10,7 +10,7 @@ use officewright_core::Pt;
 use super::character::CharacterLevel;
 use super::table::TableText;
 use super::{
-    Formats, IGNORED_STYLES, Layer, MAX_CELL_LEVELS, MAX_COMBINATIONS,
+    Formats, GivingWay, IGNORED_STYLES, Layer, MAX_CELL_LEVELS, MAX_COMBINATIONS,
     drops_values_equal_to_defaults, overwrite, style_index,
 };
 use crate::model::Document;
@@ -96,8 +96,9 @@ impl Formats<'_> {
     /// The defaults, with what the table style gives a paragraph in a cell laid over them
     /// (`table`), and the paragraph style at `style` with the styles it is based on laid
     /// over that; worked out once per style and table text. In a cell, a left
-    /// justification of the default paragraph style may give way to the table style's
-    /// (`Formats::table_style_wins`).
+    /// justification that the paragraph style takes from the default paragraph style may
+    /// give way to the table style's (`Formats::table_style_wins`,
+    /// `Formats::takes_from_default_style`).
     fn paragraph_base(
         &mut self,
         style: Option<usize>,
@@ -111,69 +112,66 @@ impl Formats<'_> {
                 None => defaults,
             };
         };
-        let yields = style.is_some()
-            && style == self.paragraph_style(None)
-            && table.paragraph.justification.is_some()
-            && self.table_style_wins();
-        let (root, _) = self.cell_paragraphs.entry(table.id).or_insert_with(|| {
+        let root = Arc::clone(self.cell_paragraphs.entry(table.id).or_insert_with(|| {
             let mut root = ParagraphLevel::clone(&defaults);
             root.overlay(&table.paragraph);
             root.settle();
-            (Arc::new(root), None)
-        });
-        let root = Arc::clone(root);
+            Arc::new(root)
+        }));
         let Some(index) = style else {
             return root;
         };
-        let level = match self.cell_levels.get(&(table.id, index)) {
-            Some(level) => Arc::clone(level),
-            None => {
-                // The style's chain, worked out once for every table text, laid over this
-                // one: its cleared stops clear the table text's (#76). The same as laying
-                // the chain over the root style by style, except where a level would keep
-                // only some of the stops (MAX_TABS set and as many cleared): when the chain
-                // clears more than that, or the table text's stops and the chain's
-                // together set more, the stops kept may differ.
-                #[cfg(test)]
-                let reads = self.paragraph_chains.reads;
-                let chain =
-                    self.paragraph_chains
-                        .level(document, index, &ParagraphLevel::default());
-                #[cfg(test)]
-                {
-                    self.work.cell_style_reads += self.paragraph_chains.reads - reads;
-                    self.work.cell_levels += 1;
-                }
-                let mut level = ParagraphLevel::clone(&root);
-                level.overlay(&chain);
-                level.settle();
-                let level = Arc::new(level);
-                if self.cell_levels.len() >= MAX_CELL_LEVELS {
-                    self.cell_levels.clear();
-                }
-                self.cell_levels
-                    .insert((table.id, index), Arc::clone(&level));
-                level
-            }
-        };
+        if let Some(level) = self.cell_levels.get(&(table.id, index)) {
+            return Arc::clone(level);
+        }
+        // The style's chain, worked out once for every table text, laid over this one: its
+        // cleared stops clear the table text's (#76). The same as laying the chain over the
+        // root style by style, except where a level would keep only some of the stops
+        // (MAX_TABS set and as many cleared): when the chain clears more than that, or the
+        // table text's stops and the chain's together set more, the stops kept may differ.
+        #[cfg(test)]
+        let reads = self.paragraph_chains.reads;
+        let chain = self
+            .paragraph_chains
+            .level(document, index, &ParagraphLevel::default());
+        #[cfg(test)]
+        {
+            self.work.cell_style_reads += self.paragraph_chains.reads - reads;
+            self.work.cell_levels += 1;
+        }
+        let mut level = ParagraphLevel::clone(&root);
+        level.overlay(&chain);
+        level.settle();
         // Strict documents write `start` where Transitional ones write `left`.
         let left = matches!(
             level.justification,
             Some(Justification::Left | Justification::Start)
         );
-        if !yields || !left {
-            return level;
-        }
-        // The default paragraph style's left justification gives way to the table
-        // style's; the same for every paragraph of that style in such cells.
-        let Some((_, yielded)) = self.cell_paragraphs.get_mut(&table.id) else {
-            return level;
-        };
-        Arc::clone(yielded.get_or_insert_with(|| {
-            let mut level = ParagraphLevel::clone(&level);
+        if left
+            && table.paragraph.justification.is_some()
+            && self.table_style_wins()
+            && self.takes_from_default_style(index, GivingWay::Justification)
+        {
             level.justification = table.paragraph.justification;
-            Arc::new(level)
-        }))
+        }
+        let level = Arc::new(level);
+        if self.cell_levels.len() >= MAX_CELL_LEVELS {
+            self.cell_levels.clear();
+        }
+        self.cell_levels
+            .insert((table.id, index), Arc::clone(&level));
+        level
+    }
+
+    /// Whether the paragraph style at `style` gives paragraphs another justification than
+    /// `parent`, the style it is based on, each with the styles it is based on.
+    pub(super) fn changes_justification(&mut self, style: usize, parent: usize) -> bool {
+        let document = self.document;
+        let [style, parent] = [style, parent].map(|index| {
+            self.paragraph_chains
+                .level(document, index, &ParagraphLevel::default())
+        });
+        style.justification != parent.justification
     }
 
     /// What the document defaults give to paragraphs.
