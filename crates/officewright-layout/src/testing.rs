@@ -170,6 +170,13 @@ pub(crate) fn with_low_symbol_cmap(mut font: Vec<u8>) -> Vec<u8> {
     font
 }
 
+/// `font` (the test font) with its glyph of `Á` mapped from the non-breaking hyphen
+/// (U+2011) instead, as [`with_period`] does: a font with a glyph of its own for it.
+pub(crate) fn with_non_breaking_hyphen(font: Vec<u8>) -> Vec<u8> {
+    // The fourth segment is `Á` alone.
+    remapped(font, 3, 0xC1, 0x2011)
+}
+
 /// `font` (the test font) with its glyph of `A` mapped from the hyphen-minus instead, as
 /// [`with_period`] does: a font whose hyphen [`with_multiplied_a`] multiplies.
 pub(crate) fn with_hyphen(font: Vec<u8>) -> Vec<u8> {
