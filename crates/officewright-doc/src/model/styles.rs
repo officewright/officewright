@@ -201,7 +201,10 @@ impl<'a> Style<'a> {
         Self { document, data }
     }
 
-    /// The style id, by which paragraphs, runs and other styles name it (`w:styleId`).
+    /// The style id, by which paragraphs, runs and other styles name it (`w:styleId`). A
+    /// style written without one, or with an empty one, has its name as its id: Word gives
+    /// such a style to a paragraph that names its name (word-rules/E-style-id-missing.docx,
+    /// #691).
     pub fn id(self) -> &'a str {
         &self.data.id
     }

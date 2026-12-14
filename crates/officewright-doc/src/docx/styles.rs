@@ -124,14 +124,25 @@ fn style(c: &mut Capture<'_, '_, '_>, names: &Names, span: Span, offset: usize) 
             .and_then(|child| child.attribute(w, "val"))
             .map(Into::into)
     };
+    let name: Option<Box<str>> = child("name");
+    // A style without a w:styleId, or with an empty one, has its w:name as its id. Word
+    // keeps such a style, and gives it to the paragraph of
+    // word-rules/E-style-id-missing.docx whose w:pStyle writes its name, not to the one
+    // that writes the name without its spaces (#691); it saves the style with an id made
+    // of the name. ECMA-376 Part 1, §17.7.4.17 makes w:styleId optional and does not say
+    // how other content names such a style. Taking an empty id as none is our choice by
+    // the same rule: Word saves the two styles of word-rules/E-style-id-repeated.docx
+    // whose id is empty as it saves one without, and gives the paragraph that names the
+    // empty id no style (case 02). A style with neither cannot be named and is left out.
     let id = element
         .attribute(w, "styleId")
         .filter(|id| !id.is_empty())
-        .map(Box::<str>::from);
+        .map(Box::<str>::from)
+        .or_else(|| name.clone().filter(|name| !name.is_empty()));
     let data = id.as_ref().map(|id| StyleData {
         kind: *kind.as_ref().unwrap_or(&StyleKind::Paragraph),
         id: std::sync::Arc::from(id.as_ref()),
-        name: child("name"),
+        name,
         based_on: child("basedOn"),
         next: child("next"),
         link: child("link"),
@@ -157,7 +168,7 @@ fn style(c: &mut Capture<'_, '_, '_>, names: &Names, span: Span, offset: usize) 
     }
     let Some(data) = data else {
         c.diagnose(offset, DiagnosticKind::UnexpectedContent, || {
-            "a w:style without a w:styleId is ignored".into()
+            "a w:style without a w:styleId or a w:name is ignored".into()
         });
         return;
     };

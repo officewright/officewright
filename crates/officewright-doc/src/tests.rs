@@ -1835,31 +1835,93 @@ fn takes_the_last_style_of_the_kind_a_reference_names() {
 }
 
 #[test]
+fn names_a_style_without_an_id_by_its_name() {
+    // word-rules/E-style-id-missing.docx (#691): Word keeps a style without w:styleId,
+    // and gives it, centred and bold, to the paragraph whose w:pStyle writes its name,
+    // not to the one that writes the name without its spaces. An empty id counts as none
+    // (word-rules/E-style-id-repeated.docx, case 02: the paragraph naming the empty id
+    // gets no style). A style based on the name takes the style too, by the same rule; a
+    // style with neither an id nor a name, or with an empty name, is left out.
+    let styles = format!(
+        r#"<w:styles xmlns:w="{W}"><w:style w:type="paragraph" w:customStyle="1"><w:name w:val="No Id Style"/><w:pPr><w:jc w:val="center"/></w:pPr><w:rPr><w:b/></w:rPr></w:style><w:style w:type="paragraph" w:styleId=""><w:name w:val="Empty id"/><w:pPr><w:jc w:val="right"/></w:pPr></w:style><w:style w:type="paragraph"><w:pPr><w:jc w:val="both"/></w:pPr></w:style><w:style w:type="paragraph"><w:name w:val=""/><w:pPr><w:jc w:val="distribute"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="OnNoId"><w:name w:val="On"/><w:basedOn w:val="No Id Style"/><w:rPr><w:i/></w:rPr></w:style></w:styles>"#
+    );
+    let body: String = ["NoIdStyle", "No Id Style", "", "Empty id", "OnNoId"]
+        .iter()
+        .map(|style| {
+            format!(
+                r#"<w:p><w:pPr><w:pStyle w:val="{style}"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p>"#
+            )
+        })
+        .collect();
+    let document = with_styles(&body, &styles);
+    let mut formats = document.formats();
+    let summary: Vec<_> = format::paragraphs(&document)
+        .into_iter()
+        .map(|paragraph| {
+            let run = formats.run(paragraph.runs().next().unwrap());
+            (
+                formats.paragraph(paragraph).justification(),
+                run.bold(),
+                run.italic(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (Justification::Start, false, false),
+            (Justification::Center, true, false),
+            (Justification::Start, false, false),
+            (Justification::Right, false, false),
+            (Justification::Center, true, true),
+        ]
+    );
+    let styles = document.styles();
+    assert_eq!(styles.iter().len(), 3);
+    assert_eq!(styles.get("No Id Style").unwrap().id(), "No Id Style");
+    assert_eq!(
+        styles.get("No Id Style").unwrap().name(),
+        Some("No Id Style")
+    );
+    assert!(styles.get("NoIdStyle").is_none() && styles.get("").is_none());
+    let messages: Vec<&str> = document
+        .diagnostics()
+        .iter()
+        .map(Diagnostic::message)
+        .collect();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    for message in messages {
+        assert!(message.ends_with("a w:style without a w:styleId or a w:name is ignored"));
+    }
+}
+
+#[test]
 fn repairs_damaged_style_lists() {
     let styles = format!(
         r#"<w:styles xmlns:w="{W}"><w:style w:styleId="A"><w:name w:val="first"/></w:style><w:style w:styleId="A"><w:name w:val="second"/></w:style><w:style w:type="paragraph" w:styleId=""><w:name w:val="no id"/></w:style><w:style w:type="list" w:styleId="B"><w:rPr><w:sz w:val="x"/></w:rPr></w:style></w:styles>"#
     );
     let document = with_styles("<w:p/>", &styles);
     let styles = document.styles();
-    // The last style with an id is the one found by it; one without an id is dropped.
+    // The last style with an id is the one found by it; one with an empty id is found by
+    // its name.
     assert_eq!(styles.get("A").unwrap().name(), Some("second"));
-    assert_eq!(styles.iter().len(), 3);
+    assert_eq!(styles.iter().len(), 4);
+    assert_eq!(styles.get("no id").unwrap().id(), "no id");
     assert_eq!(styles.get("B").unwrap().kind(), StyleKind::Paragraph);
     let messages: Vec<&str> = document
         .diagnostics()
         .iter()
         .map(Diagnostic::message)
         .collect();
-    assert_eq!(messages.len(), 4, "{messages:?}");
+    assert_eq!(messages.len(), 3, "{messages:?}");
     assert!(messages[0].starts_with("/word/styles.xml, line 1, column "));
     assert!(messages[0].ends_with(
         "the style id A is repeated; a reference takes the last style with it of the kind it names"
     ));
-    assert!(messages[1].ends_with("a w:style without a w:styleId is ignored"));
-    assert!(messages[2].ends_with(
+    assert!(messages[1].ends_with(
         r#"w:style w:type="list" is not valid; the style is read as a paragraph style"#
     ));
-    assert!(messages[3].ends_with(r#"w:sz w:val="x" is not valid; it is ignored"#));
+    assert!(messages[2].ends_with(r#"w:sz w:val="x" is not valid; it is ignored"#));
     // A styles part whose root is not w:styles is damage.
     let err = Document::from_bytes(package(
         DOCUMENT,
