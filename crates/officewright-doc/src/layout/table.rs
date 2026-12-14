@@ -52,7 +52,7 @@ impl<'a> Translator<'a> {
             };
             self.path
                 .extend([Step::Field("rows"), Step::Index(rows.len())]);
-            if let Some(row) = self.row(row, &props) {
+            if let Some(row) = self.row(row, &props, &grid) {
                 rows.push(row);
             }
             self.path.truncate(self.path.len().saturating_sub(2));
@@ -119,8 +119,10 @@ impl<'a> Translator<'a> {
     }
 
     /// A row, or none when it has no cells; that is listed.
-    fn row(&mut self, row: TableRow<'a>, table: &ir::TableProps) -> Option<ir::Row> {
+    fn row(&mut self, row: TableRow<'a>, table: &ir::TableProps, grid: &[Pt]) -> Option<ir::Row> {
         let head = self.row_head(row, table);
+        // The column of the table's grid the next cell starts at.
+        let mut column = usize::from(head.grid_before());
         // Whether the last paragraph mark of every cell is deleted or moved away as a
         // tracked change. Word marks them so in a row it deletes, and nothing else marks
         // a row it moves away: its w:trPr has no w:moveFrom (ECMA-376 Part 1, §17.13.5),
@@ -173,7 +175,14 @@ impl<'a> Translator<'a> {
             cells.extend(open.take());
             self.path
                 .extend([Step::Field("cells"), Step::Index(cells.len())]);
-            let built = self.cell(cell, &properties, span, &table.cell_margins());
+            let columns = grid.get(column..).unwrap_or_default();
+            let width = columns
+                .iter()
+                .take(usize::from(span))
+                .map(|width| width.0)
+                .sum();
+            column = column.saturating_add(usize::from(span));
+            let built = self.cell(cell, &properties, (span, Pt(width)), &table.cell_margins());
             gone &= self.ends_deleted;
             #[cfg(test)]
             {
@@ -257,16 +266,21 @@ impl<'a> Translator<'a> {
             .with_width_after(preferred(properties.width_after()))
     }
 
-    /// A cell, with its properties in effect and the span it has so far.
+    /// A cell, with its properties in effect, the span it has so far and the width of the
+    /// columns of the grid it spans.
     fn cell(
         &mut self,
         cell: TableCell<'a>,
         properties: &TableCellProperties,
-        span: u16,
+        (span, width): (u16, Pt),
         margins: &ir::CellMargins,
     ) -> ir::Cell {
         let head = self.cell_head(properties, span, margins);
+        let inside = head.margins().unwrap_or(*margins);
+        let inside = width.0 - inside.start().0 - inside.end().0;
+        let outer = std::mem::replace(&mut self.text_width, Pt(inside.max(0.0)));
         let blocks = self.cell_blocks(cell.blocks());
+        self.text_width = outer;
         head.with_blocks(blocks)
     }
 

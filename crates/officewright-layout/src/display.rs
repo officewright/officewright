@@ -15,9 +15,10 @@ use officewright_font::{FaceId, FontFace, GlyphId};
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
     AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Block, ColorValue, CompatFlag,
-    Crop, Document, HorizontalPlacement, HorizontalReference, Inline, LinkTarget, ObjectContent,
-    Paragraph, RunStyle, Shading, ShadingPattern, Size, TabKind, TabLeader, TextBox, TextBoxAnchor,
-    UnderlineKind, VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
+    Crop, Document, HorizontalPlacement, HorizontalReference, Inline, LineDash, LinkTarget,
+    ObjectContent, Paragraph, RunStyle, Shading, ShadingPattern, Shape, ShapeGeometry, Size,
+    TabKind, TabLeader, TextBox, TextBoxAnchor, UnderlineKind, VerticalPlacement, VerticalPosition,
+    VerticalReference, Wrap,
 };
 use crate::itemize::{Item, Itemized, TextRun, drawn_size};
 use crate::lines::{EPSILON, Piece, PieceKind, PlacedGlyph, inline_at, no_font};
@@ -167,6 +168,8 @@ pub(crate) enum LineStyle {
     DotDash,
     DotDotDash,
     Wave,
+    /// The dashes of a shape's line, in widths of the line.
+    Shape(LineDash),
 }
 
 /// A picture, in a box.
@@ -1266,6 +1269,7 @@ impl Painting<'_, '_, '_> {
                 flip_vertical: picture.flip_vertical(),
             })),
             ObjectContent::TextBox(text_box) => self.text_box(item, text_box, (at, size), out),
+            ObjectContent::Shape(shape) => paint_shape(shape, (at, size), out),
         }
     }
 
@@ -1351,6 +1355,83 @@ impl Painting<'_, '_, '_> {
             );
             border_line(&outline, (left, top), (left, bottom), out);
             border_line(&outline, (right, top), (right, bottom), out);
+        }
+    }
+}
+
+/// Adds to `out` what `shape` draws in a frame whose top left corner is at `at`: a
+/// rectangle's fill, then its bevel, then the line along its geometry.
+fn paint_shape(shape: &Shape, (at, size): (Point, Size), out: &mut Vec<DisplayItem>) {
+    let (left, top) = (at.x.0, at.y.0);
+    let (width, height) = (size.width().0, size.height().0);
+    let (right, bottom) = (left + width, top + height);
+    let rect = |x: f64, y: f64, width: f64, height: f64, color: Color| DisplayItem::Rect {
+        at: Point { x: Pt(x), y: Pt(y) },
+        width: Pt(width),
+        height: Pt(height),
+        color,
+    };
+    if shape.geometry() == ShapeGeometry::Rectangle {
+        if let Some(color) = shape.fill() {
+            out.push(rect(left, top, width, height, color));
+        }
+        if let Some(bevel) = shape.bevel().filter(|bevel| bevel.width().0 > 0.0) {
+            // The bands across take the corners; those down stand between them.
+            let across = bevel.width().0.min(height / 2.0);
+            let down = bevel.width().0.min(width / 2.0);
+            let between = height - 2.0 * across;
+            out.push(rect(left, top, width, across, bevel.top_left()));
+            if between > 0.0 {
+                out.push(rect(left, top + across, down, between, bevel.top_left()));
+                out.push(rect(
+                    right - down,
+                    top + across,
+                    down,
+                    between,
+                    bevel.bottom_right(),
+                ));
+            }
+            out.push(rect(
+                left,
+                bottom - across,
+                width,
+                across,
+                bevel.bottom_right(),
+            ));
+        }
+    }
+    let Some(line) = shape.line() else {
+        return;
+    };
+    let mut push = |from: (f64, f64), to: (f64, f64)| {
+        if from == to {
+            return;
+        }
+        out.push(DisplayItem::Line(LineItem {
+            from: Point {
+                x: Pt(from.0),
+                y: Pt(from.1),
+            },
+            to: Point {
+                x: Pt(to.0),
+                y: Pt(to.1),
+            },
+            width: line.width(),
+            style: LineStyle::Shape(line.dash()),
+            color: line.color(),
+        }));
+    };
+    match shape.geometry() {
+        ShapeGeometry::LineDown => push((left, top), (right, bottom)),
+        ShapeGeometry::LineUp => push((left, bottom), (right, top)),
+        // The sides across reach over the ends of those down, so that the corners are
+        // closed.
+        _ => {
+            let reach = line.width().0 / 2.0;
+            push((left - reach, top), (right + reach, top));
+            push((left - reach, bottom), (right + reach, bottom));
+            push((left, top), (left, bottom));
+            push((right, top), (right, bottom));
         }
     }
 }

@@ -1825,6 +1825,18 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 let metrics = self.style_metrics(self.paragraph.mark());
                 extent.add(metrics, Pt(0.0));
             }
+        } else if object && !text && last {
+            // The last line of a paragraph whose inline objects are no taller than its mark's
+            // ascent is as tall as the mark's line: Word's reference of
+            // `word-rules/E-cut-lines-shapes.docx` lays out a line of 0 pt and a horizontal
+            // rule of 1.5 pt, each alone in a paragraph of Calibri 11 pt, in a line as tall
+            // as an empty one, the line and the rule on its baseline. Taller objects take
+            // only their own height (above); where the rule changes between the two is a
+            // hypothesis.
+            let metrics = self.style_metrics(self.paragraph.mark());
+            if extent.ascent <= metrics.ascent.0 {
+                extent.add(metrics, Pt(0.0));
+            }
         }
         let leading = if no_leading { 0.0 } else { extent.leading };
         let natural = extent.ascent + extent.descent + leading;

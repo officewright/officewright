@@ -15,6 +15,7 @@ mod notes;
 mod paragraph;
 mod render;
 mod section;
+mod shape;
 mod style;
 mod table;
 
@@ -278,6 +279,14 @@ struct Translator<'a> {
     /// The bytes of the targets in [`link_targets`](Self::link_targets), at most
     /// [`MAX_LINK_BYTES`].
     link_bytes: usize,
+    /// The width of the text the blocks being translated stand in: a column of their
+    /// section's, a table cell's inside its margins, or a text box's inside its insets.
+    /// That of a cell is its columns' in the table's grid, which Word may widen or narrow
+    /// as it fits the table.
+    text_width: Pt,
+    /// The width of the lines of the paragraph being translated: [`text_width`](Self::text_width)
+    /// less its indents at the start and the end.
+    paragraph_width: Pt,
 }
 
 /// The most bytes of distinct link targets the translation makes: one target in the
@@ -357,6 +366,13 @@ enum Once {
     WrapLeftOut = 1 << 50,
     LinkBytes = 1 << 51,
     LongLinkField = 1 << 52,
+    LineTurned = 1 << 53,
+    LineArrowheads = 1 << 54,
+    LineTransparency = 1 << 55,
+    LineColor = 1 << 56,
+    LineCompound = 1 << 57,
+    LineDash = 1 << 58,
+    RuleFill = 1 << 59,
 }
 
 impl<'a> Translator<'a> {
@@ -390,6 +406,8 @@ impl<'a> Translator<'a> {
             pending_bookmarks: Vec::new(),
             last_body: false,
             link_keys: HashMap::new(),
+            text_width: Pt(0.0),
+            paragraph_width: Pt(0.0),
             link_targets: HashSet::new(),
             link_bytes: 0,
         }

@@ -147,6 +147,21 @@ pub(super) fn settings(t: &mut Translator<'_>) -> ir::DocumentSettings {
 }
 
 /// A section with its blocks.
+/// The width of the text of a section's page: of its first column, between the margins
+/// and without the gutter.
+fn text_width(page: &ir::PageSetup, columns: &ir::Columns) -> Pt {
+    let margins = page.margins();
+    let width = page.size().width().0 - margins.left().0 - margins.right().0 - margins.gutter().0;
+    let first = match columns.widths().first() {
+        Some(column) => column.width().0,
+        None => {
+            let count = f64::from(columns.count().max(1));
+            (width - (count - 1.0) * columns.spacing().0) / count
+        }
+    };
+    Pt(first.max(0.0))
+}
+
 pub(super) fn section<'a>(t: &mut Translator<'a>, section: Section<'a>) -> ir::Section {
     let properties = section.properties();
     left_out(t, properties);
@@ -248,6 +263,7 @@ pub(super) fn section<'a>(t: &mut Translator<'a>, section: Section<'a>) -> ir::S
         ir::NoteProps::endnotes(),
         &[(settings.endnotes(), true), (properties.endnotes(), false)],
     );
+    t.text_width = text_width(&page, &columns);
     let headers = t.header_footer_set(section, true);
     let footers = t.header_footer_set(section, false);
     let blocks = t.body_blocks(section.blocks());

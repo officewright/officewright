@@ -1,0 +1,353 @@
+//! Lines and horizontal rules in the translation into the layout IR: their shapes, frames
+//! and places, the width a rule spans, and what a line has that the IR does not hold.
+
+use officewright_core::Color;
+use officewright_layout::ReportEntry;
+use officewright_layout::ir;
+
+use super::layout::{paragraphs, translate};
+use super::*;
+
+/// The namespaces of drawings and VML that the test documents do not declare.
+const NAMESPACES: &str = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w10="urn:schemas-microsoft-com:office:word""#;
+
+/// The section of the tests: A4, margins of 1 in, so 451.3 pt of text across.
+const SECTION: &str = r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>"#;
+
+/// A run with a line in the line of text, 100 pt long, of this transform and line.
+fn inline_line(xfrm: &str, line: &str) -> String {
+    format!(
+        r#"<w:r><w:drawing {NAMESPACES}><wp:inline><wp:extent cx="1270000" cy="0"/><wp:effectExtent l="0" t="0" r="12700" b="0"/><wp:docPr id="1" name="Line 1"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvCnPr/><wps:spPr>{xfrm}<a:prstGeom prst="line"/>{line}</wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
+    )
+}
+
+/// A run with a VML drawing of `shapes`.
+fn pict(shapes: &str) -> String {
+    format!("<w:r><w:pict {NAMESPACES}>{shapes}</w:pict></w:r>")
+}
+
+/// A run with a horizontal rule of this `style` and these attributes.
+fn rule(style: &str, attributes: &str) -> String {
+    pict(&format!(
+        r#"<v:rect style="{style}" o:hr="t" {attributes} stroked="f"/>"#
+    ))
+}
+
+/// The shape an inline shows, with its frame.
+fn shape(inline: &ir::Inline) -> (ir::Shape, ir::Size) {
+    let (content, size) = match inline {
+        ir::Inline::Object(object) => (object.content(), object.size()),
+        ir::Inline::Anchored(object) => (object.content(), object.size()),
+        other => panic!("not an object: {other:?}"),
+    };
+    match content {
+        ir::ObjectContent::Shape(shape) => (*shape, size),
+        other => panic!("not a shape: {other:?}"),
+    }
+}
+
+#[test]
+fn translates_lines_as_shapes_in_the_line_and_floating() {
+    let body = format!(
+        "<w:p>{}{}{}</w:p>{SECTION}",
+        inline_line(
+            "",
+            r#"<a:ln w="12700"><a:solidFill><a:srgbClr val="123456"/></a:solidFill><a:prstDash val="sysDash"/></a:ln>"#
+        ),
+        pict(
+            r#"<v:line from="0,6pt" to="432pt,6pt" strokeweight="1pt"><v:stroke dashstyle="dash"/></v:line>"#
+        ),
+        pict(
+            r#"<v:line style="position:absolute;z-index:-3;mso-position-horizontal-relative:margin;mso-position-vertical-relative:paragraph" from="0,30pt" to="20pt,10pt"><w10:wrap type="topAndBottom"/></v:line>"#
+        ),
+    );
+    let translation = translate(&open(&body));
+    let inlines = paragraphs(&translation)[0].inlines();
+    assert_eq!(inlines.len(), 3);
+
+    let ir::Inline::Object(object) = &inlines[0] else {
+        panic!("a line in the line: {:?}", inlines[0]);
+    };
+    assert_eq!(
+        object.effect_extent(),
+        ir::Insets::default().with_right(Pt(1.0))
+    );
+    let (drawn, size) = shape(&inlines[0]);
+    assert_eq!(size, ir::Size::new(Pt(100.0), Pt(0.0)));
+    assert_eq!(
+        drawn,
+        ir::Shape::new(ir::ShapeGeometry::LineDown).with_line(Some(
+            ir::ShapeLine::default()
+                .with_width(Pt(1.0))
+                .with_color(Color::rgb(0x12, 0x34, 0x56))
+                .with_dash(ir::LineDash::SystemDash)
+        ))
+    );
+
+    // Word places a VML line in the line from its character and the top of its line.
+    let ir::Inline::Anchored(anchored) = &inlines[1] else {
+        panic!("a VML line placed from its line: {:?}", inlines[1]);
+    };
+    assert_eq!(
+        (anchored.horizontal(), anchored.vertical()),
+        (
+            ir::HorizontalAnchor::default()
+                .with_relative_to(ir::HorizontalReference::Character)
+                .with_placement(ir::HorizontalPlacement::Offset(Pt(0.0))),
+            ir::VerticalAnchor::default()
+                .with_relative_to(ir::VerticalReference::Line)
+                .with_placement(ir::VerticalPlacement::Offset(Pt(0.0)))
+        )
+    );
+    assert_eq!(anchored.wrap(), ir::Wrap::None);
+    assert!(!anchored.behind_text());
+    let (drawn, size) = shape(&inlines[1]);
+    assert_eq!(size, ir::Size::new(Pt(432.0), Pt(0.0)));
+    assert_eq!(drawn.geometry(), ir::ShapeGeometry::LineDown);
+    assert_eq!(
+        drawn.line().map(|line| line.dash()),
+        Some(ir::LineDash::Dash)
+    );
+
+    // A floating line's frame starts where its ends are nearest the top left corner, and the
+    // line rises from its left.
+    let ir::Inline::Anchored(floating) = &inlines[2] else {
+        panic!("a floating line: {:?}", inlines[2]);
+    };
+    assert_eq!(
+        (
+            floating.horizontal().placement(),
+            floating.vertical().placement()
+        ),
+        (
+            ir::HorizontalPlacement::Offset(Pt(0.0)),
+            ir::VerticalPlacement::Offset(Pt(10.0))
+        )
+    );
+    assert_eq!(floating.wrap(), ir::Wrap::TopAndBottom);
+    assert!(floating.behind_text());
+    let (drawn, size) = shape(&inlines[2]);
+    assert_eq!(size, ir::Size::new(Pt(20.0), Pt(20.0)));
+    assert_eq!(drawn.geometry(), ir::ShapeGeometry::LineUp);
+    assert_eq!(
+        drawn.line(),
+        Some(ir::ShapeLine::default().with_width(Pt(0.75)))
+    );
+    assert!(
+        translation.left_out().is_empty(),
+        "{:?}",
+        translation.left_out()
+    );
+}
+
+#[test]
+fn lists_what_a_line_has_that_the_ir_does_not_hold_once_each() {
+    let body = format!(
+        "<w:p>{}{}{}{}{}{}{}{}{}</w:p>{SECTION}",
+        inline_line(r#"<a:xfrm rot="2700000"/>"#, ""),
+        inline_line(
+            "",
+            r#"<a:ln w="12700" cmpd="dbl"><a:solidFill><a:srgbClr val="000000"><a:alpha val="50000"/></a:srgbClr></a:solidFill><a:custDash><a:ds d="100000" sp="100000"/></a:custDash><a:headEnd type="arrow"/></a:ln>"#
+        ),
+        inline_line(
+            "",
+            r#"<a:ln><a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs></a:gsLst></a:gradFill></a:ln>"#
+        ),
+        // The same again, and a line of no colour at all, list nothing more.
+        inline_line(r#"<a:xfrm rot="2700000"/>"#, ""),
+        pict(
+            r#"<v:line from="0,0" to="1pt,1pt" style="rotation:30"><v:stroke opacity="0.5" endarrow="block" linestyle="thinThin" dashstyle="1 2 3"/></v:line>"#
+        ),
+        pict(r#"<v:line from="0,0" to="1pt,1pt"><v:stroke opacity="0"/></v:line>"#),
+        // Without its end it is left out; hidden, it is left out without an entry.
+        pict(r#"<v:line from="0,0"/>"#),
+        pict(r#"<v:line style="visibility:hidden" from="0,0" to="1pt,0"/>"#),
+        // Its other shapes are listed.
+        pict(r#"<v:line from="0,0" to="1pt,0"/><v:oval style="width:1pt;height:1pt"/>"#),
+    );
+    let translation = translate(&open(&body));
+    let inlines = paragraphs(&translation)[0].inlines();
+    assert_eq!(inlines.len(), 7);
+    // A line of no colour still floats or stands where the document puts it.
+    let (clear, _) = shape(&inlines[5]);
+    assert_eq!(clear.line(), None);
+    // A gradient is drawn black; dashes of the document's own, as dashes.
+    let (gradient, _) = shape(&inlines[2]);
+    assert_eq!(gradient.line().map(|line| line.color()), Some(Color::BLACK));
+    let (custom, _) = shape(&inlines[1]);
+    assert_eq!(
+        custom.line().map(|line| line.dash()),
+        Some(ir::LineDash::Dash)
+    );
+    let left_out: Vec<&str> = translation
+        .left_out()
+        .iter()
+        .map(ReportEntry::message)
+        .collect();
+    assert_eq!(
+        left_out,
+        [
+            "a turned line (a:xfrm rot, or rotation in VML) is drawn unturned, here and wherever else the document has one",
+            "a line's arrowheads (a:headEnd and a:tailEnd, or startarrow and endarrow in VML) are not drawn, here and wherever else the document has them",
+            "a line's partly transparent colour (a:alpha, or opacity in VML) is drawn opaque, here and wherever else the document has one",
+            "a line of two or three strokes (cmpd, or linestyle in VML) is drawn as one, here and wherever else the document has one",
+            "a line of dashes of the document's own lengths (a:custDash, or numbers in dashstyle) is drawn with plain dashes, here and wherever else the document has one",
+            "a line in a gradient, a pattern or a colour the document does not define is drawn black, here and wherever else the document has one",
+            "a line without a size is left out",
+            "a VML drawing's shapes other than its first line or horizontal rule are left out (w:pict)",
+        ]
+    );
+}
+
+#[test]
+fn spans_a_rule_across_its_paragraph_as_it_is_aligned() {
+    let body = format!(
+        "<w:p>{}</w:p><w:p>{}</w:p><w:p>{}</w:p><w:p><w:pPr><w:ind w:left=\"720\" w:right=\"360\"/></w:pPr>{}</w:p><w:p>{}</w:p>{SECTION}",
+        // As wide as the text, shaded.
+        rule(
+            "width:0;height:1.5pt",
+            r##"o:hralign="center" o:hrstd="t" fillcolor="#a0a0a0""##
+        ),
+        // Half of it by its width, centred; a quarter by its share alone, at the right.
+        rule(
+            "width:225.65pt;height:1.5pt",
+            r##"o:hrpct="500" o:hralign="center" fillcolor="#a0a0a0""##
+        ),
+        rule(
+            "width:0;height:2pt",
+            r#"o:hrpct="250" o:hralign="right" o:hrnoshade="t" fillcolor="red""#
+        ),
+        // Between the paragraph's indents, at the left.
+        rule("width:0;height:9pt", r#"o:hrnoshade="t" filled="f""#),
+        rule("width:0;height:1pt;visibility:hidden", ""),
+    );
+    let translation = translate(&open(&body));
+    let rules: Vec<(ir::Shape, ir::Size, ir::Insets)> = paragraphs(&translation)
+        .iter()
+        .flat_map(|paragraph| paragraph.inlines())
+        .map(|inline| match inline {
+            ir::Inline::Object(object) => {
+                let (shape, size) = shape(inline);
+                (shape, size, object.effect_extent())
+            }
+            other => panic!("not an object in the line: {other:?}"),
+        })
+        .collect();
+    assert_eq!(rules.len(), 4);
+    let near = |a: Pt, b: f64| (a.0 - b).abs() < 1e-9;
+    let shaded = ir::Bevel::default()
+        .with_width(Pt(0.24))
+        .with_top_left(Color::rgb(0xA0, 0xA0, 0xA0))
+        .with_bottom_right(Color::rgb(0xE3, 0xE3, 0xE3));
+    let expected = [
+        // Width, height, room at the left and right, fill, bevel.
+        (
+            451.3,
+            1.5,
+            0.0,
+            0.0,
+            Some(Color::rgb(0xA0, 0xA0, 0xA0)),
+            Some(shaded),
+        ),
+        (
+            225.65,
+            1.5,
+            112.825,
+            112.825,
+            Some(Color::rgb(0xA0, 0xA0, 0xA0)),
+            Some(shaded),
+        ),
+        (
+            112.825,
+            2.0,
+            338.475,
+            0.0,
+            Some(Color::rgb(0xFF, 0, 0)),
+            None,
+        ),
+        (397.3, 9.0, 0.0, 0.0, None, None),
+    ];
+    for ((shape, size, extent), (width, height, left, right, fill, bevel)) in
+        rules.iter().zip(expected)
+    {
+        assert!(
+            near(size.width(), width) && near(size.height(), height),
+            "{size:?}"
+        );
+        assert!(
+            near(extent.left(), left) && near(extent.right(), right),
+            "{extent:?}"
+        );
+        // Its bottom stands 0.48 pt below the baseline, as Word draws it.
+        assert!(
+            near(extent.top(), 0.0) && near(extent.bottom(), -0.48),
+            "{extent:?}"
+        );
+        assert_eq!(shape.geometry(), ir::ShapeGeometry::Rectangle);
+        assert_eq!(
+            (shape.fill(), shape.bevel(), shape.line()),
+            (fill, bevel, None)
+        );
+    }
+    assert!(translation.left_out().is_empty());
+}
+
+#[test]
+fn spans_a_rule_across_the_cell_or_text_box_it_is_in() {
+    let cell = format!(
+        r#"<w:tbl><w:tblPr><w:tblCellMar><w:left w:w="100" w:type="dxa"/><w:right w:w="140" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="1440"/><w:gridCol w:w="2880"/><w:gridCol w:w="720"/></w:tblGrid><w:tr><w:trPr><w:gridBefore w:val="1"/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p>{}</w:p></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:tcMar><w:left w:w="0" w:type="dxa"/></w:tcMar></w:tcPr><w:p>{}</w:p></w:tc><w:tc><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl>"#,
+        rule("width:0;height:1pt", ""),
+        rule("width:0;height:1pt", ""),
+    );
+    let text_box = format!(
+        r#"<w:p>{}</w:p>"#,
+        pict(&format!(
+            r#"<v:shape style="width:200pt;height:50pt" stroked="f"><v:textbox inset="10pt,0,5pt,0"><w:txbxContent><w:p>{}</w:p></w:txbxContent></v:textbox></v:shape>"#,
+            r#"<w:r><w:pict><v:rect style="width:0;height:1pt" o:hr="t"/></w:pict></w:r>"#
+        ))
+    );
+    let body = format!(
+        "{cell}{text_box}<w:p>{}</w:p>{SECTION}",
+        rule("width:0;height:1pt", "")
+    );
+    let translation = translate(&open(&body));
+    let blocks = translation.document().sections()[0].blocks();
+    let width = |inline: &ir::Inline| shape(inline).1.width().0;
+    let ir::Block::Table(table) = &blocks[0] else {
+        panic!("a table first");
+    };
+    let in_cell = |row: usize| -> f64 {
+        let ir::Block::Paragraph(paragraph) = &table.rows()[row].cells()[0].blocks()[0] else {
+            panic!("a paragraph");
+        };
+        width(&paragraph.inlines()[0])
+    };
+    // Its grid columns after the one before it, 144 and 36 pt, less the table's margins of
+    // 5 and 7 pt; in the first column, 72 pt, less the cell's own left margin of 0 and the
+    // table's right one.
+    assert!(
+        (in_cell(0) - (180.0 - 5.0 - 7.0)).abs() < 1e-9,
+        "{}",
+        in_cell(0)
+    );
+    assert!((in_cell(1) - (72.0 - 7.0)).abs() < 1e-9, "{}", in_cell(1));
+    // In the box, 200 pt less its insets.
+    let ir::Block::Paragraph(holder) = &blocks[1] else {
+        panic!("a paragraph holding the box");
+    };
+    let ir::ObjectContent::TextBox(text_box) = (match &holder.inlines()[0] {
+        ir::Inline::Object(object) => object.content(),
+        other => panic!("a box in the line: {other:?}"),
+    }) else {
+        panic!("a text box");
+    };
+    let ir::Block::Paragraph(inside) = &text_box.blocks()[0] else {
+        panic!("a paragraph in the box");
+    };
+    assert!((width(&inside.inlines()[0]) - 185.0).abs() < 1e-9);
+    // After the box, the section's width again.
+    let ir::Block::Paragraph(after) = &blocks[2] else {
+        panic!("a paragraph after the box");
+    };
+    assert!((width(&after.inlines()[0]) - 451.3).abs() < 1e-9);
+}
