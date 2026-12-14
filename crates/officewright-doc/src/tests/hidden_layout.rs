@@ -438,3 +438,30 @@ fn renders_a_hidden_shape_in_the_line_of_a_text_box() {
         "{listed:?}"
     );
 }
+
+#[test]
+fn keeps_the_room_of_a_hidden_text_box_s_line_only_when_the_line_shows() {
+    // From the re-check of #738: a hidden text box keeps its line's room in its insets
+    // though the line is not drawn; a line that is fully transparent takes none.
+    let wps = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
+    let insets = |alpha: &str| {
+        let body = format!(
+            r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="457200"/><wp:docPr id="1" name="b" hidden="1"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="{wps}"><wps:wsp xmlns:wps="{wps}"><wps:cNvSpPr txBox="1"/><wps:spPr><a:ln w="12700"><a:solidFill><a:srgbClr val="000000">{alpha}</a:srgbClr></a:solidFill></a:ln></wps:spPr><wps:txbx><w:txbxContent><w:p/></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#
+        );
+        let translation = translate(&super::open(&body));
+        let ir::Block::Paragraph(paragraph) = &translation.document().sections()[0].blocks()[0]
+        else {
+            panic!("a paragraph");
+        };
+        let Some(ir::Inline::Object(object)) = paragraph.inlines().first() else {
+            panic!("the box: {:?}", paragraph.inlines());
+        };
+        let ir::ObjectContent::TextBox(text_box) = object.content() else {
+            panic!("a text box");
+        };
+        text_box.insets().left().0
+    };
+    // A 1 pt line: half of it inside the frame, on top of the default 7.2 pt.
+    assert!((insets("") - 7.7).abs() < 1e-9, "{}", insets(""));
+    assert!((insets(r#"<a:alpha val="0"/>"#) - 7.2).abs() < 1e-9);
+}
