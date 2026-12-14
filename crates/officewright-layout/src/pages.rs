@@ -1211,7 +1211,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let props = paragraph.props();
             // A page break before a paragraph that already starts a page makes no page.
             // Hypothesis until a Word render (`E-page-break-before-top.docx`).
-            if props.page_break_before() && !self.page_is_empty() {
+            let break_before_made = props.page_break_before() && !self.page_is_empty();
+            if break_before_made {
                 self.new_page(flowed.section, section.page())?;
                 broke_page = true;
             }
@@ -1246,13 +1247,14 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
                 None => break,
             };
-            // Before Word 2013, a paragraph that a page break before starts on a page keeps
+            // Before Word 2013, a paragraph whose page break before starts a new page keeps
             // its space above there; Word 2013 and later drop it, as at the top of any other
             // page (`E-table-vmerge-heights-14.docx`, mode 14, against `-heights.docx`, mode
-            // 15: pages 2 and 3, #714). Modes 11 and 12 as mode 14: a hypothesis until Word
-            // renders them.
-            let break_kept = props.page_break_before()
-                && self.document.settings().compat_mode() < CompatMode::Word2013;
+            // 15: pages 2 and 3, each after a table, #714). Modes 11 and 12 as mode 14, and a
+            // page break before that makes no new page (at a section's start, or after a page
+            // break) dropping the space as before: hypotheses until Word renders them.
+            let break_kept =
+                break_before_made && self.document.settings().compat_mode() < CompatMode::Word2013;
             let keeps_space = kept_top || index == 0 || break_kept;
             let (mut first_page, mut ends_with_break) = self.place(
                 flow,
