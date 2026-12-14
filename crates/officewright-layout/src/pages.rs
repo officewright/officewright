@@ -1464,7 +1464,21 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     });
                     Some(own)
                 }
-                (None, before) => before.filter(|_| goes_on),
+                (None, before) => {
+                    // A paragraph of the chain split over pages without last lines of its
+                    // own (its last piece too short to leave lines behind) holds the chain
+                    // where it is, as a chain at the top of a page: moving it whole would
+                    // only move its last lines again from the top of the next page, leaving
+                    // its first lines alone there (from the re-check of #745; a hypothesis
+                    // until a Word render). One with `PAGE` fields moves whole all the same.
+                    if here.first_page != here.last_page && !page_field {
+                        chain = chain.map(|start| Checkpoint {
+                            at_top: true,
+                            ..start
+                        });
+                    }
+                    before.filter(|_| goes_on)
+                }
             };
             // Only a chain that can still move goes back past the next paragraph's start:
             // one that does not start at the top of a page. A chain moved once starts again
@@ -7206,6 +7220,70 @@ mod tests {
         );
         assert_eq!(laid[1], [(4, 2..3), (5, 0..1)], "{laid:?}");
         assert_eq!(laid[2], [(6, 0..8)], "{laid:?}");
+    }
+
+    #[test]
+    fn a_chain_that_starts_at_a_paragraph_split_without_last_lines_stays() {
+        // From the re-check of #745: six one-line paragraphs, B kept with the next, which
+        // splits over pages 1 and 2 with two lines on page 1 and no last lines of its own
+        // (3 lines without widow control, its last piece one line; 4 with it, its last
+        // piece two), C of 1 line kept with the next, and 8 lines kept together that do
+        // not fit after C. The chain stays where it starts, as a chain at the top of a
+        // page: moving it whole would only move B's last lines again from the top of the
+        // next page, leaving its first lines alone there.
+        for (widow, count) in [(false, 3), (true, 4)] {
+            let document = document(|style| {
+                let props = || spacing(0.0, 0.0).with_widow_control(widow);
+                let mut blocks: Vec<Block> = (0..6).map(|_| lines(style, 1, props())).collect();
+                blocks.push(lines(style, count, props().with_keep_next(true)));
+                blocks.push(lines(style, 1, props().with_keep_next(true)));
+                blocks.push(lines(style, 8, props().with_keep_lines(true)));
+                one_section(blocks)
+            });
+            let laid = page_lines(&document);
+            assert_eq!(laid.len(), 3, "widow {widow}: {laid:?}");
+            assert_eq!(laid[0].last(), Some(&(6, 0..2)), "widow {widow}: {laid:?}");
+            assert_eq!(
+                laid[1],
+                [(6, 2..count), (7, 0..1)],
+                "widow {widow}: {laid:?}"
+            );
+            assert_eq!(laid[2], [(8, 0..8)], "widow {widow}: {laid:?}");
+        }
+    }
+
+    #[test]
+    fn a_chain_that_starts_at_a_split_paragraph_with_a_page_field_moves_whole() {
+        // As `a_chain_that_starts_at_a_paragraph_split_without_last_lines_stays`, B holding a
+        // `PAGE` field in its last line: laid out for the page it starts on, it moves whole,
+        // so the chain moves to page 2 and the 8 lines to page 3.
+        let document = document(|style| {
+            let props = || spacing(0.0, 0.0).with_widow_control(false);
+            let mut blocks: Vec<Block> = (0..6).map(|_| lines(style, 1, props())).collect();
+            let mut inlines = Vec::new();
+            for _ in 0..2 {
+                inlines.push(Inline::text("A", style));
+                inlines.push(Inline::line_break(BreakClear::None, style));
+            }
+            inlines.push(Inline::Field(crate::ir::Field::new(
+                crate::ir::FieldKind::Page,
+                style,
+            )));
+            blocks.push(
+                Paragraph::new(style)
+                    .with_props(props().with_keep_next(true))
+                    .with_inlines(inlines)
+                    .into(),
+            );
+            blocks.push(lines(style, 1, props().with_keep_next(true)));
+            blocks.push(lines(style, 8, props().with_keep_lines(true)));
+            one_section(blocks)
+        });
+        let laid = page_lines(&document);
+        assert_eq!(laid.len(), 3, "{laid:?}");
+        assert_eq!(laid[0].last(), Some(&(5, 0..1)), "{laid:?}");
+        assert_eq!(laid[1], [(6, 0..3), (7, 0..1)], "{laid:?}");
+        assert_eq!(laid[2], [(8, 0..8)], "{laid:?}");
     }
 
     #[test]
