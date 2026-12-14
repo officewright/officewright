@@ -2307,31 +2307,31 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-vml-pictures.docx": {
-      "line_agreement": 0.4068,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.87,
-      "ssim_min": 0.8653,
+      "ssim_mean": 0.9781,
+      "ssim_min": 0.9778,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-wrap-square.docx": {
-      "line_agreement": 0.9172,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9408,
-      "ssim_min": 0.7568,
+      "ssim_mean": 0.9765,
+      "ssim_min": 0.9643,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-wrap-textbox.docx": {
-      "line_agreement": 0.8815,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9536,
-      "ssim_min": 0.8811,
-      "text_score": 0.9941
+      "ssim_mean": 0.9778,
+      "ssim_min": 0.9749,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-wrap-tight.docx": {
-      "line_agreement": 0.4551,
+      "line_agreement": 0.5321,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.7953,
-      "ssim_min": 0.7033,
+      "ssim_mean": 0.8521,
+      "ssim_min": 0.7542,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-wrap-top-bottom.docx": {
@@ -2349,9 +2349,9 @@
       "text_score": 0.9684
     },
     "tests/corpus/word-rules/E-wrap-vml.docx": {
-      "line_agreement": 0.6329,
+      "line_agreement": 0.7215,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9001,
+      "ssim_mean": 0.9257,
       "ssim_min": 0.8083,
       "text_score": 1.0
     }
