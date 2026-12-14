@@ -36,7 +36,9 @@ pub struct Scores {
     /// Reference words, and those matched to ours in order by their text.
     pub words: usize,
     pub words_matched: usize,
-    /// Differences of the matched words' left and top edges, in points.
+    /// Differences of the matched words' left edges (dx) and bottoms (dy), in points. The
+    /// bottom is the descent's side for text set upright only; turned text, which the layout
+    /// reports as unsupported, has its bottom on another side.
     pub dx_median: Option<f64>,
     pub dx_p95: Option<f64>,
     pub dy_median: Option<f64>,
@@ -684,6 +686,23 @@ mod tests {
         assert_eq!(scores.words_matched, 2);
         assert_eq!((scores.dy_median, scores.dy_p95), (Some(1.0), Some(1.0)));
         assert_eq!(scores.dx_median, Some(0.0));
+        // Our text 1 pt higher measures 1 pt too.
+        let higher = Geometry::from_bbox(
+            r#"<page><line>
+                <word xMin="72" yMin="89.2" xMax="100" yMax="102">Lorem</word>
+                <word xMin="104" yMin="89.2" xMax="130" yMax="102">ipsum</word>
+            </line></page>"#,
+        )
+        .unwrap();
+        let word = Geometry::from_reference(
+            r#"{"format": 1, "pages": [{"number": 1, "lines": [
+                {"text": "Lorem ipsum", "box": [72.0, 92.5, 130.0, 103.0], "words": [
+                    {"text": "Lorem", "box": [72.0, 92.5, 100.0, 103.0]},
+                    {"text": "ipsum", "box": [104.0, 92.5, 130.0, 103.0]}]}]}]}"#,
+        )
+        .unwrap();
+        let scores = score(&page(higher), &page(word));
+        assert_eq!((scores.dy_median, scores.dy_p95), (Some(1.0), Some(1.0)));
     }
 
     #[test]
