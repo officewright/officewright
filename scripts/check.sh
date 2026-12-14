@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Quality gate for every pull request. CI runs exactly this script on Linux, macOS and
-# Windows (Git Bash with the MSVC environment loaded). It stops at the first failure.
+# Quality gate for every pull request. CI runs exactly this script on Linux and Windows
+# (Git Bash with the MSVC environment loaded) for every pull request and in the merge
+# queue, and on macOS every night (#778). It stops at the first failure.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
