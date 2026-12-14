@@ -1739,11 +1739,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-hidden-drawings.docx": {
-      "line_agreement": 0.9134,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9158,
-      "ssim_min": 0.7577,
-      "text_score": 0.9978
+      "ssim_mean": 0.9763,
+      "ssim_min": 0.9683,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-hidden-pictures.docx": {
       "line_agreement": 1.0,
