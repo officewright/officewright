@@ -1359,15 +1359,26 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
 
     /// What a tab to a stop past the end of a line of the paragraph does. That table cells
     /// and text boxes follow the rule of mode 15 as the body does is a hypothesis until a
-    /// Word render: the renders show body paragraphs only.
+    /// Word render: the renders show body paragraphs only. Before mode 15, the stop Word
+    /// takes past the end is past the margin (`E-tab-margin-alone-12`); a part of a line
+    /// that ends at a floating object, short of the column's end, takes no stop past it,
+    /// and the tab reaches its end, so that the text after it goes on in the next part
+    /// instead of over the object (#663): a hypothesis until Word renders it (#662).
     fn past_end(&self) -> PastEnd {
         if self.document.settings().compat_mode() >= CompatMode::Word2013 {
             PastEnd::Wrap
-        } else if self.cell || self.in_box {
+        } else if self.cell || self.in_box || self.ends_at_object() {
             PastEnd::Reach
         } else {
             PastEnd::Take
         }
+    }
+
+    /// Whether the line's current part ends at a floating object, short of the end the
+    /// column and the paragraph's end indent give the line.
+    fn ends_at_object(&self) -> bool {
+        let end = self.width.0 - self.paragraph.props().indent().end().0;
+        self.room.is_some_and(|(_, to)| to.0 < end - EPSILON)
     }
 
     /// Whether a tab at `x` goes to a start stop past `end`, the end of the line.
