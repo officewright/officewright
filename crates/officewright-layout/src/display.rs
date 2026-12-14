@@ -1213,6 +1213,24 @@ impl Painting<'_, '_, '_> {
             TabLeader::MiddleDot => ('\u{00B7}', LineStyle::Dotted),
             TabLeader::Underscore | TabLeader::Heavy => ('_', LineStyle::Solid),
         };
+        // Each glyph stands for the leader's character, as in Word's PDF text, which reads
+        // the dots of a dot leader (E-tab-leader's reference); the tab itself has no text.
+        // In a symbol font that is installed and has the character's code U+F000 above it,
+        // the glyphs stand for that code, as text in such a font does: Word's PDF reads the
+        // leaders of a tab in Officewright Test Symbol as U+F05F, U+F02E, U+F02D and
+        // U+F0B7 (E-tab-leader-no-underscore, cases 01 to 05), whatever font draws them.
+        let code = char::from_u32(0xF000 | u32::from(character))
+            .filter(|_| choice.installed)
+            .filter(|&code| {
+                choice.face.is_some_and(|id| {
+                    self.fonts.has_glyph(id, code)
+                        && self
+                            .fonts
+                            .face(id)
+                            .is_some_and(|face| face.face().is_symbol())
+                })
+            });
+        let text = code.unwrap_or(character).to_string();
         let choice = match choice.face {
             Some(id) if self.fonts.has_glyph(id, character) => choice,
             _ => match self
@@ -1284,9 +1302,6 @@ impl Painting<'_, '_, '_> {
         }
         let count = fit as usize;
         self.leaders.left -= count;
-        // Each glyph stands for the leader's character, as in Word's PDF text, which reads
-        // the dots of a dot leader (E-tab-leader's reference); the tab itself has no text.
-        let text = character.to_string();
         let clusters = (0..count)
             .map(|index| Cluster {
                 text: text.clone(),
@@ -3059,6 +3074,108 @@ mod tests {
             if glyphs.contains(&GlyphId::new(2)) {
                 assert_eq!(text, "A", "{clusters:?}");
             }
+        }
+    }
+
+    /// The texts of the clusters of `items`' glyph runs, with their glyphs.
+    fn cluster_texts(items: &[DisplayItem]) -> Vec<(Vec<GlyphId>, String)> {
+        glyph_runs(items)
+            .iter()
+            .flat_map(|run| &run.clusters)
+            .map(|cluster| {
+                let glyphs = cluster.glyphs.iter().map(|glyph| glyph.glyph).collect();
+                (glyphs, cluster.text.clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn text_in_a_symbol_font_stands_for_its_codes_in_the_pdf_s_text() {
+        // #774: Word's PDF reads "A A" in a symbol font as the codes it draws it with,
+        // U+F041 U+F020 U+F041 (`E-symbol-font`, case 01), and so does ours, with the same
+        // glyphs: 2 for `A` and 1 for the space.
+        let sym = renamed(
+            crate::testing::with_symbol_cmap(minimal()),
+            "Officewright Symb",
+        );
+        let (items, _) = painted_with(vec![minimal(), sym], &[RunStyle::default()], |_, doc| {
+            let symbol = doc.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Symb"))
+                    .with_size(Pt(10.0)),
+            );
+            (ParagraphProps::default(), vec![Inline::text("A A", symbol)])
+        });
+        let clusters = cluster_texts(&items);
+        let expected = [
+            (vec![GlyphId::new(2)], "\u{F041}"),
+            (vec![GlyphId::new(1)], "\u{F020}"),
+            (vec![GlyphId::new(2)], "\u{F041}"),
+        ]
+        .map(|(glyphs, text)| (glyphs, text.to_owned()));
+        assert_eq!(clusters, expected);
+    }
+
+    #[test]
+    fn a_leader_of_a_tab_in_a_symbol_font_stands_for_the_code_of_its_character() {
+        // #774: Word's PDF reads the leaders of a tab in Officewright Test Symbol as the
+        // codes of their characters, U+F02D for a hyphen leader (E-tab-leader-no-underscore,
+        // case 04). Symb is a symbol font with a glyph at U+F02D, and none for `-`: the
+        // leader is drawn from Dash, which has `-`, and stands for U+F02D. In the test font
+        // and in Rais, no symbol fonts, the latter with a glyph at U+F02D, the same leader
+        // stands for `-`; a dot leader in Symb, which has no glyph at U+F02E, for `.`; and a
+        // hyphen leader in Wingdings, which is not installed, for `-`, though the font that
+        // stands in, a copy of Symb named Arial, is a symbol font.
+        let sym = renamed(
+            crate::testing::with_symbol_hyphen(minimal()),
+            "Officewright Symb",
+        );
+        let raised = renamed(
+            crate::testing::with_raised_hyphen(minimal()),
+            "Officewright Rais",
+        );
+        let hyphens = renamed(with_hyphen(minimal()), "Officewright Dash");
+        let dots = renamed(with_period(minimal()), "Officewright Dots");
+        let arial =
+            crate::testing::with_family(crate::testing::with_symbol_hyphen(minimal()), "Arial");
+        for (family, leader, text) in [
+            ("Officewright Symb", TabLeader::Hyphen, "\u{F02D}"),
+            ("Officewright Test", TabLeader::Hyphen, "-"),
+            ("Officewright Rais", TabLeader::Hyphen, "-"),
+            ("Officewright Symb", TabLeader::Dot, "."),
+            ("Wingdings", TabLeader::Hyphen, "-"),
+        ] {
+            let fonts = vec![
+                minimal(),
+                sym.clone(),
+                raised.clone(),
+                hyphens.clone(),
+                dots.clone(),
+                arial.clone(),
+            ];
+            let (items, _) = painted_with(fonts, &[RunStyle::default()], |ids, doc| {
+                let tab = doc.add_run_style(
+                    RunStyle::default()
+                        .with_fonts(RunFonts::new(family))
+                        .with_size(Pt(10.0)),
+                );
+                let (props, mut inlines) = leader_paragraph(ids, leader, 0);
+                inlines.pop();
+                inlines.push(Inline::tab(tab));
+                (props, inlines)
+            });
+            let runs = glyph_runs(&items);
+            let leader = runs
+                .get(1)
+                .unwrap_or_else(|| panic!("no leader in {family}: {runs:?}"));
+            assert!(leader.clusters.len() > 2, "{leader:?}");
+            assert!(
+                leader
+                    .clusters
+                    .iter()
+                    .all(|cluster| cluster.text == text && cluster.glyphs.len() == 1),
+                "{family}: {leader:?}"
+            );
         }
     }
 

@@ -373,6 +373,44 @@ pub(crate) fn attaches(ch: char) -> bool {
         || combining_class(ch) > 0
 }
 
+/// The text Word's PDF gives for symbol `code`, as written, of a symbol font that draws it
+/// with its code `drawn`: that code, but for a code of Symbol or Wingdings written at
+/// U+F020 to U+F0FF that Word knows a Unicode character for, which is that character.
+///
+/// Word's references read text of Officewright Test Symbol as the codes it is drawn with,
+/// U+F041 for `A` and for symbols F041 and 0041 alike (`E-symbol-font`, cases 01, 02, 04 to
+/// 06 and 16 to 24), and the symbol 00A3 of Wingdings 2 as U+F0A3
+/// (`letter-dol-cobra-election-notice`); but Symbol's codes F0B7 and F02D as U+2022 and
+/// U+2212 (`report-hhs-usability-test-plan`, `letter-cfo-controller-alert`,
+/// `contract-hhs-sow-usability-testing`) and Wingdings' F0A7 and F0FC as U+25AA and U+2713
+/// (`contract-hhs-sow-usability-testing`, `report-hhs-usability-test-report`), the
+/// characters of [`SymbolFont`]'s tables, while the Wingdings bullet written U+00A8 reads
+/// as U+F0A8 (`letter-cfpb-validation-notice`), not as the table's U+25FB. That Word reads
+/// only codes written at U+F0xx by its tables, and every other code of those tables as
+/// they do, is a hypothesis that fits these references: none shows a code of Symbol
+/// written at U+0020 to U+00FF.
+fn symbol_text(code: u32, drawn: char, table: Option<SymbolFont>) -> char {
+    if (0xF020..=0xF0FF).contains(&code) {
+        if let Some(ch) = table.and_then(|table| table.unicode(code)) {
+            return ch;
+        }
+    }
+    drawn
+}
+
+/// The text Word's PDF gives for character `typed` of text in a symbol font
+/// ([`symbol_text`]): a character U+0020 to U+00FF, but a soft hyphen, reads as the code
+/// U+F000 above it when the font draws it as that code (`as_code`), and Word reads it so
+/// without making it a capital (`E-symbol-font`, case 13: U+F061 to U+F063 for `abc` in
+/// `w:caps`).
+fn read_as_symbol(typed: char, table: Option<SymbolFont>, as_code: bool) -> char {
+    let drawn = Some(typed)
+        .filter(|&ch| as_code && ('\u{20}'..='\u{FF}').contains(&ch) && ch != '\u{AD}')
+        .and_then(|ch| char::from_u32(0xF000 | u32::from(ch)))
+        .unwrap_or(typed);
+    symbol_text(u32::from(typed), drawn, table)
+}
+
 impl Builder<'_, '_, '_> {
     fn inlines(&mut self, inlines: &[Inline]) {
         for (index, inline) in inlines.iter().enumerate() {
@@ -579,7 +617,8 @@ impl Builder<'_, '_, '_> {
             }
             let source = source_start..self.out.source.len();
             // The characters drawn for one character of the source (ŉ in capitals is ʼN)
-            // stay together, in the look and script of the first.
+            // stay together, in the look and script of the first, and with its source,
+            // which the first may have made read otherwise (a symbol font's).
             let mut drawn = drawn.into_iter();
             if let Some(first) = drawn.next() {
                 self.character(first, source.clone(), id, style, small);
@@ -587,8 +626,12 @@ impl Builder<'_, '_, '_> {
             for ch in drawn {
                 match self.pending.last() {
                     Some(previous) => {
-                        let (look, script) = (previous.look.clone(), previous.script);
-                        self.push_as(ch, source.clone(), look, script);
+                        let (look, script, source) = (
+                            previous.look.clone(),
+                            previous.script,
+                            previous.source.clone(),
+                        );
+                        self.push_as(ch, source, look, script);
                     }
                     None => self.character(ch, source.clone(), id, style, small),
                 }
@@ -611,11 +654,8 @@ impl Builder<'_, '_, '_> {
         }
         let (bold, italic) = (style.bold(), style.italic());
         let choice = self.fonts.choose(font, bold, italic);
-        let source_start = self.out.source.len();
-        if let Some(ch) = char::from_u32(code) {
-            self.out.source.push(ch);
-        }
-        let source = source_start..self.out.source.len();
+        let written = char::from_u32(code);
+        let table = SymbolFont::of(font);
         // The font itself. A symbol font maps its codes at U+F020 to U+F0FF, or at U+0020
         // to U+00FF, and a code of either range stands for the same symbol. Another font
         // draws the code as it is written: Word draws symbol F0AD of Noto Sans with its
@@ -629,11 +669,13 @@ impl Builder<'_, '_, '_> {
         // the line (a break, a tab, a soft hyphen) it would take; else the code U+F000 above
         // the low byte, which has none.
         let mut missing = 0xF000 | low;
-        if let (true, Some(face)) = (choice.installed, choice.face) {
-            let symbol = self
-                .fonts
+        let installed = choice.face.filter(|_| choice.installed);
+        let symbol = installed.is_some_and(|face| {
+            self.fonts
                 .face(face)
-                .is_some_and(|shaping| shaping.face().is_symbol());
+                .is_some_and(|shaping| shaping.face().is_symbol())
+        });
+        if let Some(face) = installed {
             let codes = if symbol {
                 [Some(0xF000 | low), Some(low)]
             } else {
@@ -645,6 +687,14 @@ impl Builder<'_, '_, '_> {
             };
             for ch in codes.into_iter().flatten().filter_map(char::from_u32) {
                 if self.fonts.has_glyph(face, ch) {
+                    // In the PDF's text, a symbol font's symbol is the code it is drawn
+                    // with ([`symbol_text`]); another font's, the code as written.
+                    let text = if symbol {
+                        Some(symbol_text(code, ch, table))
+                    } else {
+                        written
+                    };
+                    let source = self.push_source(text);
                     // A soft hyphen of a font that is not a symbol font stays with the
                     // character before it, whatever the symbol's run style: no reference
                     // shows one of another size than the text before it.
@@ -657,9 +707,20 @@ impl Builder<'_, '_, '_> {
                 }
             }
         }
+        // In the PDF's text, the symbol of a font that is not installed, which Word draws
+        // from the font itself, is the code a symbol font is drawn with, U+F000 above its
+        // low byte: Word's PDF reads symbol 00A3 of Wingdings 2 as U+F0A3
+        // (`letter-dol-cobra-election-notice`). So is the symbol of a symbol font that has
+        // no glyph for it. Another font's is the code as written.
+        let text = if installed.is_some() && !symbol {
+            written
+        } else {
+            char::from_u32(0xF000 | low).map(|drawn| symbol_text(code, drawn, table))
+        };
+        let source = self.push_source(text);
         // A symbol font that is not installed: its code as the Unicode character it
         // stands for, from a font that has it.
-        let unicode = SymbolFont::of(font)
+        let unicode = table
             .filter(|_| !choice.installed)
             .and_then(|symbol| symbol.unicode(code));
         match unicode {
@@ -778,9 +839,10 @@ impl Builder<'_, '_, '_> {
         let size = drawn_size(style, formatted_size, small);
         let family = slot.family(style.fonts()).to_owned();
         let choice = self.fonts.choose(&family, bold, italic);
+        let table = SymbolFont::of(&family);
         // A symbol font that is not installed: its codes stand for Unicode characters,
         // drawn from a font that has them.
-        let symbol = SymbolFont::of(&family).filter(|_| !choice.installed);
+        let symbol = table.filter(|_| !choice.installed);
         let ch = match symbol.and_then(|symbol| symbol.unicode(u32::from(ch))) {
             Some(mapped) => {
                 self.fonts.report_once(
@@ -801,21 +863,27 @@ impl Builder<'_, '_, '_> {
         // (`w:sym`, #509). Word's reference of `E-symbol-font.docx` keeps such a run whole
         // on its line (cases 01 and 07, #720). A soft hyphen stays one, a place to end a
         // line with a hyphen, as no reference shows one in a symbol font.
-        let ch = match choice.face.filter(|_| choice.installed) {
-            Some(face)
-                if ('\u{20}'..='\u{FF}').contains(&ch)
-                    && ch != '\u{AD}'
-                    && self
-                        .fonts
-                        .face(face)
-                        .is_some_and(|shaping| shaping.face().is_symbol()) =>
-            {
+        let installed = choice.face.filter(|_| choice.installed).filter(|&face| {
+            self.fonts
+                .face(face)
+                .is_some_and(|shaping| shaping.face().is_symbol())
+        });
+        let code = installed
+            .filter(|_| ('\u{20}'..='\u{FF}').contains(&ch) && ch != '\u{AD}')
+            .and_then(|face| {
                 char::from_u32(0xF000 | u32::from(ch))
                     .filter(|&code| self.fonts.has_glyph(face, code))
-                    .unwrap_or(ch)
-            }
-            _ => ch,
+            });
+        // In the PDF's text, the characters of a symbol font read as Word's PDF reads them
+        // ([`read_as_symbol`]): those it draws as codes, and all of a symbol font that is
+        // not installed, which Word draws from the font itself.
+        let source = if symbol.is_some() || installed.is_some() {
+            let as_code = symbol.is_some() || code.is_some();
+            self.read_source_as(source, |typed| read_as_symbol(typed, table, as_code))
+        } else {
+            source
         };
+        let ch = code.unwrap_or(ch);
         let face = self.face_for(ch, choice, style, bold, italic, &family);
         let look = self.look(id, style, face, size, formatted_size, slot);
         self.push(ch, source, look);
@@ -982,6 +1050,31 @@ impl Builder<'_, '_, '_> {
 
     fn push(&mut self, ch: char, source: Range<usize>, look: Look) {
         self.push_as(ch, source, look, ch.script());
+    }
+
+    /// Adds `text`, if there is any, to the source text; returns its bytes there.
+    fn push_source(&mut self, text: Option<char>) -> Range<usize> {
+        let start = self.out.source.len();
+        if let Some(ch) = text {
+            self.out.source.push(ch);
+        }
+        start..self.out.source.len()
+    }
+
+    /// Makes each character of `source`, the bytes of the source text of the character
+    /// being added, which end that text, read as `read` gives; returns their bytes after.
+    fn read_source_as(
+        &mut self,
+        source: Range<usize>,
+        read: impl Fn(char) -> char,
+    ) -> Range<usize> {
+        let Some(text) = self.out.source.get(source.start..) else {
+            return source;
+        };
+        let text: String = text.chars().map(read).collect();
+        self.out.source.truncate(source.start);
+        self.out.source.push_str(&text);
+        source.start..self.out.source.len()
     }
 
     fn push_as(&mut self, ch: char, source: Range<usize>, look: Look, script: Script) {
@@ -1526,12 +1619,13 @@ mod tests {
         assert_eq!(itemized.text, "\u{130}SS");
         assert_eq!(itemized.source, "\u{130}SS");
         // Lower-case text in a symbol font that is not installed: small capitals draw the
-        // Greek capitals its capitals stand for, and the letters stand for the capitals of
-        // the letters typed, as small capitals make them.
+        // Greek capitals its capitals stand for, and the letters stand for the codes of the
+        // capitals of the letters typed, as small capitals make them, which Word's PDF
+        // gives for text in a symbol font (#774).
         let symbol_small = setup.style(plain("Symbol").with_small_caps(true));
         let (itemized, _, _) = setup.run(&[Inline::text("ab", symbol_small)]);
         assert_eq!(itemized.text, "\u{391}\u{392}");
-        assert_eq!(itemized.source, "AB");
+        assert_eq!(itemized.source, "\u{F041}\u{F042}");
     }
 
     #[test]
@@ -1782,7 +1876,9 @@ mod tests {
             Inline::symbol("Wingdings", 0xF041, style),
         ]);
         assert_eq!(itemized.text, "\u{25AA}\u{2022}\u{3B1}\u{F041}");
-        assert_eq!(itemized.source, "\u{F0A7}\u{F0B7}a\u{F041}");
+        // The PDF's text is Word's (#774): the bullets as its tables read them, the letter
+        // as the code it is drawn with in Symbol, a code of no table as it is.
+        assert_eq!(itemized.source, "\u{25AA}\u{2022}\u{F061}\u{F041}");
         let kinds: Vec<_> = messages(&report);
         assert!(kinds.contains(&(
             ReportKind::FontSubstituted,
@@ -2265,7 +2361,11 @@ mod tests {
         let mut setup = Setup::new(vec![minimal(), sym]);
         let style = setup.style(plain("Officewright Symb"));
         let (itemized, report, families) = setup.run(&[Inline::text("A A", style)]);
-        assert_eq!(runs(&itemized), [("\u{F041}\u{F020}\u{F041}", "A A", 10.0)]);
+        // The PDF's text is those codes too (#774).
+        assert_eq!(
+            runs(&itemized),
+            [("\u{F041}\u{F020}\u{F041}", "\u{F041}\u{F020}\u{F041}", 10.0)]
+        );
         assert_eq!(families, ["Officewright Symb"]);
         assert!(report.is_empty(), "{report:?}");
         let breaks = BreakMap::new(&itemized.text, true);
@@ -2282,6 +2382,99 @@ mod tests {
         assert_eq!(runs(&itemized), [("A A", "A A", 10.0)]);
         let breaks = BreakMap::new(&itemized.text, true);
         assert_eq!(breaks.all().first(), Some(&(2, Opportunity::Allowed)));
+    }
+
+    #[test]
+    fn text_in_a_symbol_font_reads_as_word_s_pdf_reads_it() {
+        use crate::testing::with_symbol_cmap;
+        // #774: Word's PDF reads text in an installed symbol font as the codes it draws,
+        // U+F000 above the characters typed, also in capitals, which Word does not draw in
+        // a symbol font (`E-symbol-font`, cases 01 and 13). Symb has glyphs at U+F020,
+        // U+F041, U+F0B4 and U+F0C1 only: `a` in capitals is drawn as U+F041 and reads as
+        // U+F061; `B` it has no code for is drawn as written, and reads so.
+        let sym = renamed(with_symbol_cmap(minimal()), "Officewright Symb");
+        let mut setup = Setup::new(vec![minimal(), sym]);
+        let caps = setup.style(plain("Officewright Symb").with_caps(true));
+        let (itemized, _, _) = setup.run(&[Inline::text("a B", caps)]);
+        assert_eq!(itemized.text, "\u{F041}\u{F020}B");
+        assert_eq!(itemized.source, "\u{F061}\u{F020}B");
+
+        // Symbol and Wingdings, which Word has and the book does not: their codes written
+        // at U+F0xx read as the characters of Word's tables, U+2022 and U+2212 for Symbol's
+        // F0B7 and F02D (`report-hhs-usability-test-plan`,
+        // `contract-hhs-sow-usability-testing`), U+25AA and U+2713 for Wingdings' F0A7 and
+        // F0FC (`contract-hhs-sow-usability-testing`); a code written at U+0020 to U+00FF
+        // reads as the code U+F000 above it, U+F0A8 for Wingdings' U+00A8
+        // (`letter-cfpb-validation-notice`), and a symbol of a font that is not installed
+        // as the code U+F000 above its low byte, U+F0A3 for symbol 00A3 of Wingdings 2
+        // (`letter-dol-cobra-election-notice`). What is drawn stays the same.
+        let mut setup = Setup::new(vec![minimal()]);
+        let style = setup.style(plain(TEST));
+        let symbol = setup.style(plain("Symbol"));
+        let wingdings = setup.style(plain("Wingdings"));
+        let (itemized, _, _) = setup.run(&[
+            Inline::text("\u{F0B7}\u{F02D}a", symbol),
+            Inline::text("\u{F0A7}\u{F0FC}\u{A8}", wingdings),
+            Inline::symbol("Wingdings 2", 0x00A3, style),
+            Inline::symbol("Symbol", 0x00B7, style),
+            Inline::symbol("Symbol", 0xF0B7, style),
+        ]);
+        assert_eq!(
+            itemized.text,
+            "\u{2022}\u{2212}\u{3B1}\u{25AA}\u{2713}\u{25FB}\u{F0A3}\u{2022}\u{2022}"
+        );
+        assert_eq!(
+            itemized.source,
+            "\u{2022}\u{2212}\u{F061}\u{25AA}\u{2713}\u{F0A8}\u{F0A3}\u{F0B7}\u{2022}"
+        );
+        // A soft hyphen of a run of its own in Wingdings, which has no code for it, stays
+        // one, and reads so.
+        let (itemized, _, _) = setup.run(&[
+            Inline::text("A", style),
+            Inline::text("\u{AD}", wingdings),
+            Inline::text("A", style),
+        ]);
+        assert_eq!(itemized.source, "A\u{AD}A");
+        // `ß` in capitals is drawn as two characters, which share its source, read as its
+        // code U+F0DF, and cover it whole.
+        let caps = setup.style(plain("Symbol").with_caps(true));
+        let (itemized, _, _) = setup.run(&[Inline::text("\u{DF}", caps)]);
+        assert_eq!(itemized.text.chars().count(), 2, "{:?}", itemized.text);
+        let sources: Vec<&str> = itemized
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Text(run) => itemized.source.get(run.source.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sources, ["\u{F0DF}"]);
+
+        // Symbol installed, as Word has it: a code written at U+F0xx reads as the table's
+        // character, in text and as a symbol, and a letter as the code it is drawn with.
+        let installed = crate::testing::with_family(with_symbol_cmap(minimal()), "Symbol");
+        let mut setup = Setup::new(vec![minimal(), installed]);
+        let style = setup.style(plain(TEST));
+        let symbol = setup.style(plain("Symbol"));
+        let (itemized, _, families) = setup.run(&[
+            Inline::text("\u{F041}A", symbol),
+            Inline::symbol("Symbol", 0xF041, style),
+            Inline::symbol("Symbol", 0x0041, style),
+        ]);
+        assert_eq!(families, ["Symbol", "Symbol"]);
+        assert_eq!(itemized.text, "\u{F041}\u{F041}\u{F041}\u{F041}");
+        assert_eq!(itemized.source, "\u{391}\u{F041}\u{391}\u{F041}");
+
+        // A font named Symbol that is installed and no symbol font reads as written.
+        let named = crate::testing::with_family(minimal(), "Symbol");
+        let mut setup = Setup::new(vec![minimal(), named]);
+        let style = setup.style(plain(TEST));
+        let symbol = setup.style(plain("Symbol"));
+        let (itemized, _, _) = setup.run(&[
+            Inline::text("A", symbol),
+            Inline::symbol("Symbol", 0x0041, style),
+        ]);
+        assert_eq!(itemized.source, "AA");
     }
 
     #[test]
@@ -2331,11 +2524,15 @@ mod tests {
             Inline::symbol("Officewright Symb", 0xF041, style),
             Inline::symbol("Officewright Symb", 0x0041, style),
         ]);
-        assert_eq!(runs(&itemized), [("\u{F041}\u{F041}", "\u{F041}A", 10.0)]);
+        // Both read as U+F041 in the PDF's text, as in Word's (#774).
+        assert_eq!(
+            runs(&itemized),
+            [("\u{F041}\u{F041}", "\u{F041}\u{F041}", 10.0)]
+        );
         assert_eq!(families, ["Officewright Symb"]);
         assert!(report.is_empty(), "{report:?}");
         // Symc is a symbol font that maps its codes at U+0020 to U+00FF: both codes are
-        // its glyph at U+0041.
+        // its glyph at U+0041, and read as that code.
         let low = renamed(with_low_symbol_cmap(minimal()), "Officewright Symc");
         let mut setup = Setup::new(vec![minimal(), low]);
         let style = setup.style(plain(TEST));
@@ -2343,14 +2540,14 @@ mod tests {
             Inline::symbol("Officewright Symc", 0xF041, style),
             Inline::symbol("Officewright Symc", 0x0041, style),
         ]);
-        assert_eq!(runs(&itemized), [("AA", "\u{F041}A", 10.0)]);
+        assert_eq!(runs(&itemized), [("AA", "AA", 10.0)]);
         assert_eq!(families, ["Officewright Symc"]);
         assert!(report.is_empty(), "{report:?}");
         // A code neither has, 0042, is drawn U+F000 above, with the font's missing-glyph
-        // shape, and reported.
+        // shape, and reported; it reads as what is drawn.
         let (itemized, report, _) =
             setup.run(&[Inline::symbol("Officewright Symc", 0x0042, style)]);
-        assert_eq!(runs(&itemized), [("\u{F042}", "B", 10.0)]);
+        assert_eq!(runs(&itemized), [("\u{F042}", "\u{F042}", 10.0)]);
         assert_eq!(messages(&report).len(), 1, "{report:?}");
     }
 

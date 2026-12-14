@@ -803,11 +803,11 @@
       "text_score": 0.8115
     },
     "tests/corpus/business/contract-hhs-sow-usability-testing.docx": {
-      "line_agreement": 0.8822,
+      "line_agreement": 0.9378,
       "page_break_agreement": 0.0,
       "ssim_mean": 0.5111,
       "ssim_min": 0.4453,
-      "text_score": 0.6136
+      "text_score": 0.6145
     },
     "tests/corpus/business/contract-hhs-teaming-agreement.docx": {
       "line_agreement": 0.5442,
@@ -831,11 +831,11 @@
       "text_score": 1.0
     },
     "tests/corpus/business/form-cfpb-credit-form-c3-es.docx": {
-      "line_agreement": 0.4746,
+      "line_agreement": 0.5424,
       "page_break_agreement": 0.0,
       "ssim_mean": 0.6197,
       "ssim_min": 0.563,
-      "text_score": 0.9764
+      "text_score": 0.9773
     },
     "tests/corpus/business/form-ec-state-aid-notification-bg.docx": {
       "line_agreement": 0.9498,
@@ -866,11 +866,11 @@
       "text_score": 0.9362
     },
     "tests/corpus/business/form-gsa-pacs-series-form.docx": {
-      "line_agreement": 0.9543,
+      "line_agreement": 0.9704,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.7715,
       "ssim_min": 0.0,
-      "text_score": 0.8115
+      "text_score": 0.8117
     },
     "tests/corpus/business/form-gsa-reseller-form.docx": {
       "line_agreement": 1.0,
@@ -880,37 +880,37 @@
       "text_score": 1.0
     },
     "tests/corpus/business/letter-cfo-controller-alert.docx": {
-      "line_agreement": 0.75,
+      "line_agreement": 0.95,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.7995,
       "ssim_min": 0.6025,
-      "text_score": 0.9981
+      "text_score": 1.0
     },
     "tests/corpus/business/letter-cfpb-validation-notice-es.docx": {
-      "line_agreement": 0.4,
+      "line_agreement": 0.4375,
       "ssim_mean": 0.1166,
       "ssim_min": 0.0,
       "text_score": 0.0075
     },
     "tests/corpus/business/letter-cfpb-validation-notice.docx": {
-      "line_agreement": 0.4103,
+      "line_agreement": 0.4744,
       "ssim_mean": 0.1196,
       "ssim_min": 0.0,
       "text_score": 0.0084
     },
     "tests/corpus/business/letter-dol-cobra-election-notice.docx": {
-      "line_agreement": 0.9318,
-      "page_break_agreement": 0.875,
+      "line_agreement": 0.987,
+      "page_break_agreement": 1.0,
       "ssim_mean": 0.9075,
       "ssim_min": 0.6628,
-      "text_score": 0.999
+      "text_score": 0.9998
     },
     "tests/corpus/business/letter-dol-cobra-general-notice.docx": {
-      "line_agreement": 0.8962,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.839,
       "ssim_min": 0.5641,
-      "text_score": 0.9988
+      "text_score": 1.0
     },
     "tests/corpus/business/letter-nara-ibr-request.docx": {
       "line_agreement": 1.0,
@@ -926,25 +926,25 @@
       "text_score": 1.0
     },
     "tests/corpus/business/report-hhs-usability-test-plan.docx": {
-      "line_agreement": 0.2216,
+      "line_agreement": 0.2687,
       "page_break_agreement": 0.2222,
       "ssim_mean": 0.504,
       "ssim_min": 0.0,
-      "text_score": 0.4971
+      "text_score": 0.4974
     },
     "tests/corpus/business/report-hhs-usability-test-report.docx": {
-      "line_agreement": 0.7491,
+      "line_agreement": 0.899,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.751,
       "ssim_min": 0.5781,
-      "text_score": 0.9813
+      "text_score": 0.9862
     },
     "tests/corpus/business/report-usds-tech-challenge-playbook.docx": {
-      "line_agreement": 0.4648,
+      "line_agreement": 0.569,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.7572,
       "ssim_min": 0.6006,
-      "text_score": 0.9714
+      "text_score": 0.9732
     },
     "tests/corpus/generated/contract-de-open.docx": {
       "line_agreement": 0.88,
@@ -2279,11 +2279,11 @@
       "text_score": 0.9932
     },
     "tests/corpus/word-rules/E-symbol-font.docx": {
-      "line_agreement": 0.4681,
-      "page_break_agreement": 0.0,
+      "line_agreement": 0.766,
+      "page_break_agreement": 1.0,
       "ssim_mean": 0.8808,
       "ssim_min": 0.7633,
-      "text_score": 0.4207
+      "text_score": 0.9961
     },
     "tests/corpus/word-rules/E-tab-hanging-14.docx": {
       "line_agreement": 1.0,
@@ -2310,10 +2310,10 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-tab-leader-no-underscore.docx": {
-      "line_agreement": 0.5,
+      "line_agreement": 0.7143,
       "ssim_mean": 0.8922,
       "ssim_min": 0.8922,
-      "text_score": 0.7109
+      "text_score": 0.9941
     },
     "tests/corpus/word-rules/E-tab-leader.docx": {
       "line_agreement": 0.7872,
