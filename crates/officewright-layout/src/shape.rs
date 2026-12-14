@@ -1493,6 +1493,99 @@ mod tests {
         );
     }
 
+    /// The Mongolian letter A, which joins on both sides, in a script written left to right.
+    const LETTER: char = '\u{1820}';
+
+    /// A face in which [`LETTER`] takes its initial, medial and final forms (glyphs 1, 2
+    /// and 3); the letter alone is glyph 4.
+    fn joining_face() -> ShapingFace {
+        let data = crate::testing::with_joining_letter(crate::testing::minimal(), 0x1820, b"mong");
+        ShapingFace::new(FontFace::from_bytes(data, 0).expect("the test font"))
+    }
+
+    /// The glyphs of a run of `letters` [`LETTER`]s shaped whole: the first initial, the
+    /// last final and every other medial.
+    fn joined(letters: usize) -> Vec<u16> {
+        let mut glyphs = vec![2; letters];
+        glyphs[0] = 1;
+        glyphs[letters - 1] = 3;
+        glyphs
+    }
+
+    #[test]
+    fn letters_joined_across_the_cuts_of_a_long_run_keep_their_forms() {
+        // Issue #405: a run of 600 letters that join, without a space, is cut between two
+        // of them; each letter takes the form it takes in the run shaped whole, those at
+        // the cuts included, as the characters around each piece and each cut shaped again
+        // are its context. HarfRust marks the first glyph of each piece unsafe to put next
+        // to another, so every cut is shaped again, from the start of the piece before it
+        // to the end of the piece after it: the text before the second cut's pieces counts
+        // here, the text after a piece only where a cut is not shaped again (next test).
+        let face = joining_face();
+        let request = ShapeRequest::default();
+        let short = shape(
+            &face,
+            &LETTER.to_string().repeat(3),
+            &request,
+            &mut Plans::default(),
+            &mut Work::default(),
+        );
+        let forms: Vec<u16> = ids(&short).iter().map(|glyph| glyph.0).collect();
+        assert_eq!(forms, vec![1, 2, 3]);
+        let alone = shape(
+            &face,
+            &LETTER.to_string(),
+            &request,
+            &mut Plans::default(),
+            &mut Work::default(),
+        );
+        assert_eq!(ids(&alone)[0].0, 4);
+        let text = LETTER.to_string().repeat(600);
+        assert_eq!(pieces(&text).len(), 3);
+        let run = shape(
+            &face,
+            &text,
+            &request,
+            &mut Plans::default(),
+            &mut Work::default(),
+        );
+        assert_eq!(run.nominal(), None);
+        let glyphs: Vec<u16> = ids(&run).iter().map(|glyph| glyph.0).collect();
+        assert_eq!(glyphs, joined(600));
+        let clusters: Vec<usize> = ids(&run).iter().map(|glyph| glyph.1).collect();
+        assert_eq!(clusters, (0..600).map(|at| 3 * at).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn letters_at_a_cut_not_shaped_again_take_their_forms_from_the_text_around_it() {
+        // Issue #405: when shaping the words at the cuts again would take the layout past
+        // its work, the pieces of a run stay as they were shaped, each with the characters
+        // before and after it as its context: the letters on either side of each cut are
+        // medial, as in the run shaped whole. The face's lookups count as one more than a
+        // character's allowance, and the layout starts 600 short of its floor: its three
+        // pieces fit, the first cut's 512 characters do not.
+        let mut face = joining_face();
+        face.lookups = WORK_PER_CHARACTER + 1;
+        let text = LETTER.to_string().repeat(600);
+        let mut work = Work {
+            done: DOCUMENT_WORK_FLOOR - 600,
+            ..Work::default()
+        };
+        let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
+        let run = shape(
+            &face,
+            &text,
+            &ShapeRequest::default(),
+            &mut Plans::default(),
+            &mut work,
+        );
+        assert_eq!(HARFRUST_CALLS.with(std::cell::Cell::get) - calls, 3);
+        assert!(work.over, "{work:?}");
+        assert_eq!(run.nominal(), None);
+        let glyphs: Vec<u16> = ids(&run).iter().map(|glyph| glyph.0).collect();
+        assert_eq!(glyphs, joined(600));
+    }
+
     #[test]
     fn a_face_whose_piece_takes_more_work_than_its_length_allows_costs_one_piece() {
         // Issue #405: `A` makes three glyphs in a face of 16,383 lookups: the first piece
