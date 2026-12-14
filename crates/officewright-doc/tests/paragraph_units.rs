@@ -45,3 +45,29 @@ fn converts_character_and_line_units_as_words_render_shows() {
         translation.left_out()
     );
 }
+
+#[test]
+fn measures_characters_in_normal_s_font_size_as_word_does() {
+    // #696: word-rules/E-paragraph-units-normal.docx: Normal is 16 pt over defaults of
+    // 11 pt, and each paragraph of cases 01 to 05 has w:leftChars 200. Word's lines start
+    // at 104.1 pt in all five, 32 pt past the 72 pt margin: 2 × Normal's 16 pt, whatever
+    // the mark's and the text's size (11 or 20 pt, Latin or East Asian, w:sz or w:szCs).
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/corpus/word-rules/E-paragraph-units-normal.docx");
+    let document = Document::open(path).unwrap();
+    let translation = document.to_layout_ir();
+    let indents: Vec<Pt> = translation.document().sections()[0]
+        .blocks()
+        .iter()
+        .filter_map(|block| match block {
+            ir::Block::Paragraph(paragraph) => Some(paragraph.props().indent().start()),
+            _ => None,
+        })
+        .filter(|indent| *indent != Pt(0.0))
+        .collect();
+    assert_eq!(indents.len(), 5, "{indents:?}");
+    assert!(
+        indents.iter().all(|indent| *indent == Pt(32.0)),
+        "{indents:?}"
+    );
+}

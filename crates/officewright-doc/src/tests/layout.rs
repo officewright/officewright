@@ -151,13 +151,15 @@ fn keeps_line_units_in_points_on_a_document_grid_and_bounds_units() {
     assert!(props.spacing().after().0 <= bound);
     assert!(props.indent().start().0 <= bound);
     assert!(props.indent().first_line().0 >= -bound);
-    // A character is the paragraph mark's size: two of a 16 pt mark are 32 pt, the first
-    // line of a Chinese paragraph (contract-zh and notice-zh). The grid Word writes into
-    // every document, of the default type, is no grid: a line is 12 pt there.
+    // A character is Normal's size, not the paragraph mark's (#696, Word's render of
+    // word-rules/E-paragraph-units-normal.docx): two under a 16 pt mark are 22 pt with
+    // Normal's 11 pt. The Chinese paragraphs of contract-zh and notice-zh, whose marks
+    // have Normal's size, show the same either way. The grid Word writes into every
+    // document, of the default type, is no grid: a line is 12 pt there.
     let body = r#"<w:p><w:pPr><w:spacing w:beforeLines="100"/><w:ind w:firstLineChars="200"/><w:rPr><w:sz w:val="32"/></w:rPr></w:pPr></w:p><w:sectPr><w:docGrid w:linePitch="360"/></w:sectPr>"#;
     let translation = translate(&with_parts(body, &[]));
     let props = paragraphs(&translation)[0].props();
-    assert_eq!(props.indent().first_line(), Pt(32.0));
+    assert_eq!(props.indent().first_line(), Pt(22.0));
     assert_eq!(props.spacing().before(), Pt(12.0));
     let typed = body.replace(r#"<w:docGrid "#, r#"<w:docGrid w:type="default" "#);
     let translation = translate(&with_parts(&typed, &[]));
