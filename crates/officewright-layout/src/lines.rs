@@ -1925,7 +1925,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 // of Calibri text with a tab in Officewright Test Symbol as tall as one
                 // without it (`E-tab-leader-no-underscore.docx`, cases 01 to 05, #687).
                 // Whether a tab in another font or size than its text is left out too is open
-                // until a Word render (#740).
+                // until a Word render (#740), and so is the height of a line that holds such a
+                // tab alone: the empty line's, as nothing else gives it one.
                 PieceKind::Tab { item, .. } => {
                     let style = item_style(self.itemized, *item)
                         .filter(|&style| !self.style_is_symbol(style));
@@ -2100,9 +2101,19 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
 
     /// Whether the font of run style `id` is a symbol font.
     fn style_is_symbol(&mut self, id: RunStyleId) -> bool {
-        self.style_face(id)
-            .0
-            .is_some_and(|face| face.face().is_symbol())
+        // A symbol font that is not installed is one too, as itemizing takes it: Symbol or
+        // Wingdings, whose codes another font draws.
+        let style = self.document.run_style(id).cloned().unwrap_or_default();
+        let family = if style.complex_script() || style.rtl() {
+            style.fonts().complex_script()
+        } else {
+            style.fonts().ascii()
+        };
+        crate::symbol::SymbolFont::of(family).is_some()
+            || self
+                .style_face(id)
+                .0
+                .is_some_and(|face| face.face().is_symbol())
     }
 
     /// The face of run style `id`, chosen as for its text, and its size.
