@@ -16,7 +16,7 @@ use crate::display::{self, DisplayItem, Float, LeaderBudget, PageBox, Painting, 
 use crate::error::{Error, Result};
 use crate::fonts::Fonts;
 use crate::ir::{
-    Block, CompatFlag, CompatMode, Document, FieldKind, HorizontalReference, Inline,
+    Block, Border, CompatFlag, CompatMode, Document, FieldKind, HorizontalReference, Inline,
     MAX_TABLE_DEPTH, PageSetup, PageVerticalAlign, Paragraph, ParagraphProps, Row, Section,
     SectionStart, Table, VerticalReference, Wrap,
 };
@@ -869,6 +869,39 @@ fn stack_space(document: &Document, above: Option<&Flowed<'_>>, below: &Flowed<'
         (Some(above), None) => paragraph::space_after(document, above.props()).0,
         (None, None) => 0.0,
     }
+}
+
+/// The borders of `part` of a stack of a header, footer or note, between `above` and
+/// `below` in it, as in the body (`Pager::place`, `Pager::put`): its top border unless the
+/// paragraph above shares its box, its bottom border or the one between it and the next
+/// paragraph of its box, and whether the paragraph above shares its box (#597).
+fn stack_borders(
+    above: Option<&Flowed<'_>>,
+    part: &Flowed<'_>,
+    below: Option<&Flowed<'_>>,
+) -> (Option<Border>, Option<Border>, bool) {
+    let Some(paragraph) = part.paragraph() else {
+        return (None, None, false);
+    };
+    let props = paragraph.props();
+    let borders = props.borders();
+    let shares = |a: Option<&Flowed<'_>>, b: &ParagraphProps, upper: bool| {
+        a.and_then(Flowed::paragraph).is_some_and(|other| {
+            if upper {
+                paragraph::same_border_box(other.props(), b)
+            } else {
+                paragraph::same_border_box(b, other.props())
+            }
+        })
+    };
+    let shares_above = shares(above, props, true);
+    let top = borders.top().filter(|_| !shares_above);
+    let bottom = if shares(below, props, false) {
+        borders.between()
+    } else {
+        borders.bottom()
+    };
+    (top, bottom, shares_above)
 }
 
 /// How far above its first line the top of a paragraph with `props` is, which the objects
@@ -3110,13 +3143,24 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let mut parts = Vec::new();
         let mut height = 0.0;
         let mut above: Option<&Flowed<'d>> = None;
-        for (index, laid) in kept {
+        let nexts: Vec<Option<usize>> = kept
+            .iter()
+            .skip(1)
+            .map(|(index, _)| Some(*index))
+            .chain([None])
+            .collect();
+        for ((index, laid), next) in kept.into_iter().zip(nexts) {
             let Some((part, _)) = candidates.parts.get(index) else {
                 continue;
             };
+            let below = next
+                .and_then(|next| candidates.parts.get(next))
+                .map(|(below, _)| below);
+            let (top_border, bottom_border, _) = stack_borders(above, part, below);
             height += stack_space(document, above, part);
+            height += top_border.map_or(0.0, paragraph::border_room);
             let top = height;
-            height += laid.height();
+            height += laid.height() + bottom_border.map_or(0.0, paragraph::border_room);
             above = Some(part);
             parts.push((index, laid, top));
         }
@@ -3231,18 +3275,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let Some((part, _)) = frame.candidates.parts.get(*index) else {
                 continue;
             };
-            // The part above it, and where that ends, for the space laid out between them.
-            let (above, bottom) = match at_part.checked_sub(1).and_then(|at| frame.parts.get(at)) {
-                Some((above, laid, top)) => (
-                    frame
-                        .candidates
-                        .parts
-                        .get(*above)
-                        .and_then(|(above, _)| above.paragraph()),
-                    top + laid.height(),
-                ),
-                None => (None, 0.0),
-            };
+            // The paragraph above it, for the space laid out between them.
+            let above = at_part
+                .checked_sub(1)
+                .and_then(|at| frame.parts.get(at))
+                .and_then(|(above, _, _)| frame.candidates.parts.get(*above))
+                .and_then(|(above, _)| above.paragraph());
             let walked = match laid.as_ref() {
                 FramePart::Paragraph(_, walked) => *walked,
                 FramePart::Table(_) => 0,
@@ -3257,7 +3295,19 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 match (laid.as_ref(), part.paragraph()) {
                     (FramePart::Paragraph(layout, _), Some(paragraph)) => {
                         self.frames_walked = self.frames_walked.saturating_add(walked);
-                        tables::report_borders(paragraph, &part.location, self.fonts);
+                        // Its borders, as the frame keeps room for them: the bottom one only
+                        // where all its lines are drawn (#597).
+                        let part_at = |at: Option<usize>| {
+                            at.and_then(|at| frame.parts.get(at))
+                                .and_then(|(index, _, _)| frame.candidates.parts.get(*index))
+                                .map(|(part, _)| part)
+                        };
+                        let above_part = part_at(at_part.checked_sub(1));
+                        let (top_border, bottom_border, shares_above) =
+                            stack_borders(above_part, part, part_at(Some(at_part + 1)));
+                        let bottom_border = bottom_border.filter(|_| drawn_lines.is_none());
+                        let gap = stack_space(self.document, above_part, part);
+                        let joined = if shares_above { gap } else { 0.0 };
                         let mut painting = Painting {
                             document: self.document,
                             paragraph,
@@ -3275,9 +3325,21 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         };
                         let lines = 0..drawn_lines.unwrap_or(layout.lines.len());
                         let above = above.map(Paragraph::props);
+                        let border = top_border.map_or(0.0, paragraph::border_room);
                         let space =
-                            space_laid_above(self.document, above, paragraph.props(), top - bottom);
-                        painting.paint_shading(lines.clone(), at, (None, None), items);
+                            space_laid_above(self.document, above, paragraph.props(), gap) + border;
+                        painting.paint_shading(
+                            lines.clone(),
+                            at,
+                            (top_border, bottom_border),
+                            items,
+                        );
+                        painting.paint_borders(
+                            lines.clone(),
+                            at,
+                            (top_border, bottom_border, joined),
+                            items,
+                        );
                         painting.paint_with_space_before(lines, at, space, items);
                         anchored = painting.floats;
                     }
@@ -9600,12 +9662,14 @@ mod tests {
         });
         let (_, report) = laid(&document, 100);
         let all = messages(&report);
-        for expected in ["borders", "table cells", "decimal", "chapter"] {
+        for expected in ["table cells", "decimal", "chapter"] {
             assert!(
                 all.iter().any(|m| m.contains(expected)),
                 "{expected}: {all:?}"
             );
         }
+        // The header's paragraph borders are drawn, and not reported (#597).
+        assert!(!all.iter().any(|m| m.contains("borders")), "{all:?}");
     }
 
     #[test]

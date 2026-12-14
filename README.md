@@ -95,8 +95,7 @@ The main things not laid out yet:
   WordArt, columns in a box, shadows and other effects, gradient and pattern fills (drawn
   in their first colour) and picture fills;
 - text in several columns (laid out in one column), page borders, paragraph borders in
-  table cells, text boxes, headers, footers and notes and beside a paragraph (`w:bar`),
-  and line numbers;
+  text boxes and notes and beside a paragraph (`w:bar`), and line numbers;
 - the document grid, which sets the line height of many Chinese and Japanese documents;
 - frames and drop caps, and character borders and effects such as emboss, outline,
   shadow, glow, reflection and emphasis marks;
@@ -130,7 +129,7 @@ target/release/officewright docx-to-pdf --font-dir ./fonts --report notes.json c
 It prints notes such as these:
 
 ```text
-note: sections[0].headers.primary[1]: paragraph borders are not drawn yet in table cells, text boxes, headers, footers and notes
+note: sections[0].blocks[2].rows[0].cells[1].blocks[0]: floating objects in table cells are not drawn yet
 note: document: "Calibri" → "Carlito" (metric-compatible substitute)
 ```
 
