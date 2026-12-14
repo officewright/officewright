@@ -986,7 +986,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     let what = self.decimal_char(kind);
                     let x = cursor.peek(unit.width, what);
                     // What does not show fits wherever the line has got to; characters
-                    // condensed to no width show, and must start before the end.
+                    // condensed to no width and drawn characters with no advance show,
+                    // and must start before the end.
                     let over = shows(self.itemized, &unit)
                         && x.0 > right.0 + EPSILON + squeeze(&cursor)
                         && beyond.is_none();
@@ -1359,8 +1360,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // The spaces after the last piece of content hang past the end of the line, in
         // pieces of their own: those before the break that ends the line, and those
         // before what takes no room, such as soft hyphens, too. Characters that letter
-        // spacing condenses to no width are content still: they are drawn, so the
-        // spaces before them do not hang, and the hyphen comes after them.
+        // spacing condenses to no width, and drawn characters with no advance, are
+        // content still: they are drawn, so the spaces before them do not hang, and the
+        // hyphen comes after them.
         // A tab that starts past the end hangs too.
         let hanging_tab = fit.hanging_tab.and_then(|tab| tab.checked_sub(start));
         let last_content = units
@@ -2736,11 +2738,11 @@ mod tests {
         // next line instead (#406). 30 spaces are 75 pt; the column is 50 pt.
         let spaces = " ".repeat(30);
         for ch in ['\u{2060}', '\u{FEFF}'] {
-            for (font, word) in [(minimal(), "AA"), (with_a_of_no_width(), "AA")] {
-                let text = format!("{word}{spaces}{ch}AA");
+            for font in [minimal(), with_a_of_no_width()] {
+                let text = format!("AA{spaces}{ch}AA");
                 let make = |style| vec![Inline::text(text.as_str(), style)];
-                let (layout, _) = lay_in(font.clone(), make, ParagraphProps::default(), 50.0);
-                let first = format!("{word}{spaces}{ch}");
+                let (layout, _) = lay_in(font, make, ParagraphProps::default(), 50.0);
+                let first = format!("AA{spaces}{ch}");
                 assert_eq!(
                     line_texts(&layout),
                     [first.as_str(), "AA"],
@@ -2755,6 +2757,40 @@ mod tests {
         let (layout, _) = lay_in(with_a_of_no_width(), make, ParagraphProps::default(), 50.0);
         let first = format!("AA{spaces}");
         assert_eq!(line_texts(&layout), [first.as_str(), "AAA"]);
+        // A cluster of a drawn character and a default ignorable one, `A` of no advance and
+        // the variation selector U+FE0F, is drawn: it does not fit after the spaces either.
+        let text = format!("AA{spaces}A\u{FE0F}");
+        let make = |style| vec![Inline::text(text.as_str(), style)];
+        let (layout, _) = lay_in(with_a_of_no_width(), make, ParagraphProps::default(), 50.0);
+        assert_eq!(line_texts(&layout), [first.as_str(), "A\u{FE0F}"]);
+    }
+
+    #[test]
+    fn a_word_of_no_width_is_text_before_a_tab_past_the_end() {
+        use crate::ir::TabStop;
+        // In Word 2013's mode a line ends before a tab to a start stop past its end once it
+        // holds text that shows (`E-tab-margin`). A word of no advance is such text, as a
+        // word of any width is: "AA", a tab to a stop at 30 pt and "AA" in 20 pt end their
+        // first line before the tab in the test font and in the font that gives `A` no
+        // advance. The tab reaches the end of the next line: the 12 pt word after it goes on
+        // to a third line, the word of no advance starts at the end and stays.
+        let props =
+            ParagraphProps::default().with_tabs([TabStop::default().with_position(Pt(30.0))]);
+        let cases = [
+            (minimal(), &["AA", "\t", "AA"][..]),
+            (with_a_of_no_width(), &["AA", "\tAA"][..]),
+        ];
+        for (font, lines) in cases {
+            let make = |style| {
+                vec![
+                    Inline::text("AA", style),
+                    Inline::tab(style),
+                    Inline::text("AA", style),
+                ]
+            };
+            let (layout, _) = lay_in_mode(font, CompatMode::Word2013, make, props.clone(), 20.0);
+            assert_eq!(line_texts(&layout), lines);
+        }
     }
 
     #[test]
