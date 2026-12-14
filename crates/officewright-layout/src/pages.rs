@@ -1674,13 +1674,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // with no object left out, once.
             let mut guess = beyond(layout, first, top, self.body()?.bottom.0);
             let mut limit = guess;
+            // The item from which the objects are left out because going around them would
+            // take the page's first line past its bottom edge, if any.
+            let mut past_page = None;
             let (fit, breaks, rest, taken) = loop {
                 self.wrap(
                     flowed,
                     (paragraph, label),
                     (layout, laid_for),
                     first,
-                    (top, space, limit),
+                    (top, space, limit, past_page.is_some()),
                 );
                 let rest = layout.lines.len().saturating_sub(first);
                 if rest == 0 {
@@ -1694,7 +1697,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 // The line of the first object left out among the lines that fit, if any: the
                 // lines before it fit, the last of them ending in no break, as a break the
                 // lines that fit end in comes at or after its line.
-                let left_out = limit.and_then(|limit| {
+                // Objects left out because going around them would take the page's first line
+                // past its edge stay on the page: they do not end it.
+                let left_out = limit.filter(|_| past_page.is_none()).and_then(|limit| {
                     wrapping_objects(layout, paragraph, first + 1..first + fit)
                         .find(|&(_, item)| item >= limit)
                         .map(|(line, _)| line)
@@ -1714,6 +1719,35 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
                 if let Some(line) = left_out {
                     (fit, breaks) = (line - first, false);
+                }
+                // On a bare page, a first line that does not fit, whose text goes below the band
+                // of an object reaching past the page's bottom edge, would be drawn where no page
+                // shows it (#655): the
+                // paragraph is laid out again without going around the objects of its lines from
+                // that line on, so that its text runs over or under them, which is reported.
+                // What Word does there is not known yet.
+                if bare && fit == 0 && past_page.is_none() {
+                    let item = layout
+                        .lines
+                        .get(first)
+                        .filter(|line| {
+                            // The bottom of its glyphs: the room below the text of a line of
+                            // multiple spacing, or the box of a line of exact spacing, may pass
+                            // the edge while all its text is on the page. A line's descent is
+                            // never below its baseline, so a line whose every run is raised
+                            // is measured down to its baseline, lower than its glyphs (#676).
+                            let text_bottom = top + line.above.0 + line.baseline.0 + line.descent.0;
+                            line.above.0 > EPSILON
+                                && text_bottom > section.size().height().0 + EPSILON
+                        })
+                        .and_then(|line| line.pieces.first())
+                        .map(item_of)
+                        .filter(|&item| limit.is_none_or(|limit| item < limit));
+                    if let Some(item) = item {
+                        past_page = Some(item);
+                        (guess, limit) = (None, Some(item));
+                        continue;
+                    }
                 }
                 let taken = lines_taken(
                     (fit, breaks, rest),
@@ -1740,7 +1774,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 wrapping_objects(layout, paragraph, first..first + taken)
                     .any(|(_, item)| item >= limit)
             });
-            if back {
+            if past_page.is_some() {
+                self.fonts.report_once(
+                    ReportKind::FeatureUnsupported,
+                    &flowed.location,
+                    "a line does not go around a floating object it holds where going below it \
+                     would take the line past the bottom of its page: it runs over or under it"
+                        .to_owned(),
+                );
+            } else if back {
                 self.fonts.report_once(
                     ReportKind::FeatureUnsupported,
                     &flowed.location,
@@ -1812,7 +1854,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// objects on the current page, from `top` down, `space` below the paragraph's top: the
     /// objects of the paragraphs above on the page, and those the paragraph anchors in
     /// these lines, positioned from its top (`float_position`), but for those of its items
-    /// from `limit` on, if any, after line `first` (see `Pager::place`). Its lines before
+    /// from `limit` on, if any, after line `first`, or with `first_too` in line `first` too
+    /// (see `Pager::place`). Its lines before
     /// `first` stay as they are. A layout whose lines from `first` on meet none of them, and
     /// went around none where they were placed before, stays as it is: a document without
     /// floating objects that text wraps around is laid out as without this.
@@ -1827,7 +1870,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         (paragraph, label): (&Paragraph, Option<&Label>),
         (layout, laid_for): (&mut ParagraphLayout, u32),
         first: usize,
-        (top, space, limit): (f64, f64, Option<usize>),
+        (top, space, limit, first_too): (f64, f64, Option<usize>, bool),
     ) {
         let Some(page) = self.pages.last() else {
             return;
@@ -1851,7 +1894,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let mut left_out = false;
         for (index, line) in layout.lines.iter().enumerate().skip(first) {
             // The lines from the one that starts at `limit` on hold no object to go around.
-            if index > first && limit.is_some_and(|limit| starts_from(line, limit)) {
+            let after = index > first || first_too;
+            if after && limit.is_some_and(|limit| starts_from(line, limit)) {
                 break;
             }
             count_walked();
@@ -1859,7 +1903,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 let PieceKind::Object { item, height: None } = piece.kind else {
                     continue;
                 };
-                if index > first && limit.is_some_and(|limit| item >= limit) {
+                if after && limit.is_some_and(|limit| item >= limit) {
                     continue;
                 }
                 let Some(object) = anchored(layout, paragraph, item) else {
