@@ -1757,6 +1757,89 @@ fn a_page_takes_the_lines_that_fit_with_the_room_above_them() {
 }
 
 #[test]
+fn before_word_2013_a_tab_past_the_end_of_a_part_beside_an_object_does_not_take_its_stop() {
+    use crate::ir::{TabKind, TabStop};
+
+    // #663: the centred picture (from 120 to 180, its room from 20 to 110 and from 190 to
+    // 280), a start stop at 120 from the margin, at 140, then 2 words, a tab and 6 words,
+    // in mode 12. Before Word 2013 a tab to a start stop past the end of the line is taken,
+    // as past the margin (`E-tab-margin-alone-12`); past the end of a part, at the object,
+    // it reaches the part's end instead (a hypothesis until #662's render), and the text
+    // after it goes on in the part right of the object: none is drawn over it.
+    let beside = document(|style, document| {
+        let object = centred(document);
+        let props = exact().with_tabs([TabStop::default()
+            .with_position(Pt(120.0))
+            .with_kind(TabKind::Start)]);
+        vec![
+            Paragraph::new(style)
+                .with_props(props)
+                .with_inlines([object, words(2, style), Inline::tab(style), words(6, style)])
+                .into(),
+        ]
+    });
+    let (laid, _) = lay(&beside);
+    let page = &laid.pages[0];
+    let over: Vec<(f64, f64)> = page
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Glyphs(run) => Some((run.origin.x.0, run.origin.y.0)),
+            _ => None,
+        })
+        .filter(|&(x, y)| x > 110.0 && x < 190.0 && y < 70.0)
+        .collect();
+    assert!(over.is_empty(), "text over the picture at {over:?}");
+    assert!(lines(page).first().is_some_and(|&(x, _)| x == 20.0));
+    // The tab reaches the end of the left part, and the text after it starts the part right
+    // of the picture, at 190; the text goes on in the next line.
+    let first: Vec<(f64, f64, String)> = parts(page)
+        .into_iter()
+        .filter(|(_, y, _)| *y < 60.0)
+        .collect();
+    assert_eq!(
+        first,
+        [
+            (20.0, 36.0, "AAAA AAAA".to_owned()),
+            (190.0, 36.0, "AAAA AAAA AAAA".to_owned()),
+            (20.0, 56.0, "AAAA AAAA AAAA".to_owned()),
+        ],
+    );
+    // A part that ends at the paragraph's end indent, not at an object, still takes a start
+    // stop past its end, as a line does: a picture at the margin, its room from 90 to 250
+    // with an end indent of 30, and a stop at 245 from the margin, at 265, past 250.
+    let indented = document(|style, document| {
+        let object = picture(
+            document,
+            (60.0, 50.0),
+            at(0.0),
+            from_paragraph(0.0),
+            Wrapping::square([0.0, 0.0, 10.0, 0.0]),
+        );
+        let props = exact()
+            .with_indent(crate::ir::Indent::default().with_end(Pt(30.0)))
+            .with_tabs([TabStop::default()
+                .with_position(Pt(245.0))
+                .with_kind(TabKind::Start)]);
+        vec![
+            Paragraph::new(style)
+                .with_props(props)
+                .with_inlines([object, words(2, style), Inline::tab(style), words(2, style)])
+                .into(),
+        ]
+    });
+    let (laid, _) = lay(&indented);
+    let taken = laid.pages[0].items.iter().any(|item| match item {
+        DisplayItem::Glyphs(run) => run.origin.x.0 == 265.0 && run.origin.y.0 < 70.0,
+        _ => false,
+    });
+    assert!(
+        taken,
+        "the text after the tab at the stop past the end indent"
+    );
+}
+
+#[test]
 fn shading_and_bar_tabs_reach_through_the_room_above_a_line() {
     use crate::ir::{ColorValue, Shading, TabKind, TabStop};
     use officewright_core::Color;

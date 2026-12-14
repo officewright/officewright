@@ -1969,7 +1969,7 @@ def autofit_setting_cases(first: int) -> list[tuple[int, str, str]]:
     picture = vml_picture(
         "image1.png", "f1",
         "position:absolute;margin-left:0;margin-top:0;width:216pt;height:108pt;z-index:1;"
-        "mso-position-horizontal-relative:margin;mso-position-vertical-relative:paragraph",
+        "mso-position-horizontal-relative:margin;mso-position-vertical-relative:text",
         "square", first=True)
     return [
         (first, f"three cells each holding {AUTOFIT_WORD}, together wider than the text width",
@@ -2160,10 +2160,10 @@ def vml_pictures() -> Doc:
         ("a floating picture of 72 x 72 pt, 144 pt from the left margin and 6 pt below the "
          "paragraph's top, text wrapped square around it",
          para(vml_picture("image3.png", "p3", floating.format(
-             x=144, y=6, z=1, h="margin", v="paragraph"), "square") + run(words))),
+             x=144, y=6, z=1, h="margin", v="text"), "square") + run(words))),
         ("a floating picture behind the text (a negative z-index), no wrap",
          para(vml_picture("image3.png", "p4", floating.format(
-             x=36, y=0, z=-251658240, h="margin", v="paragraph"), "none") + run(words))),
+             x=36, y=0, z=-251658240, h="margin", v="text"), "none") + run(words))),
         ("on a page of its own, a floating picture placed from the page's top left corner, "
          "300 pt across and 150 pt down, text wrapped square",
          para(vml_picture("image3.png", "p5", floating.format(
@@ -4098,7 +4098,7 @@ def table_autofit_beside(mode: int, flag: str | None = None) -> Doc:
     picture = vml_picture(
         "image1.png", "f1",
         "position:absolute;margin-left:0;margin-top:0;width:216pt;height:108pt;z-index:1;"
-        "mso-position-horizontal-relative:margin;mso-position-vertical-relative:paragraph",
+        "mso-position-horizontal-relative:margin;mso-position-vertical-relative:text",
         "square", first=True)
     small = [[cell(para(run(f"Cell {r}{c}")), width(0, "auto")) for c in "abc"] for r in (1, 2)]
     fixed = [[cell(para(run(f"Cell {r}{c}")), width(1000, "dxa")) for c in "abc"]
@@ -4113,7 +4113,7 @@ def table_autofit_beside(mode: int, flag: str | None = None) -> Doc:
              "image1.png", "f2",
              "position:absolute;margin-left:0;margin-top:0;width:216pt;height:108pt;"
              "z-index:2;mso-position-horizontal-relative:margin;"
-             "mso-position-vertical-relative:paragraph", "square")
+             "mso-position-vertical-relative:text", "square")
               + run("The picture is anchored here."))
          + rule_table(fixed, [1000] * 3, tbl_w=(3000, "dxa"), fixed=True)),
     ]
@@ -6163,7 +6163,7 @@ def wrap_vml_doc() -> Doc:
     def floating(x: str, extra: str = "") -> str:
         return ("position:absolute;" + x + ";margin-top:0;width:108pt;height:108pt;z-index:1;"
                 "mso-position-horizontal-relative:margin;mso-position-vertical-relative:"
-                "paragraph" + extra)
+                "text" + extra)
 
     left = floating("margin-left:0")
     cases = [
@@ -6212,7 +6212,7 @@ def wrap_vml_textbox_doc() -> Doc:
     def floating(extra: str = "") -> str:
         return ("position:absolute;margin-left:0;margin-top:0;width:180pt;height:90pt;"
                 "z-index:1;mso-position-horizontal-relative:margin;"
-                "mso-position-vertical-relative:paragraph" + extra)
+                "mso-position-vertical-relative:text" + extra)
 
     fill = f"#{BOX_FILL}"
     cases = [
@@ -6880,7 +6880,7 @@ def drawing_line(width: float, dashed: bool) -> str:
 
 def vml_line(shape_id: str, dashed: bool, floating: bool) -> str:
     style = (' style="position:absolute;z-index:1;mso-position-horizontal-relative:margin;'
-             'mso-position-vertical-relative:paragraph"' if floating else "")
+             'mso-position-vertical-relative:text"' if floating else "")
     dash = '<v:stroke dashstyle="dash"/>' if dashed else ""
     wrap = '<w10:wrap type="none"/>' if floating else ""
     return (f'<w:r><w:pict><v:line id="{shape_id}"{style} from="0,6pt" to="432pt,6pt" '
@@ -9056,7 +9056,7 @@ BEHIND_Z = -251658240
 def vml_stack() -> Doc:
     def picture(n: int, name: str, at: int, z: int) -> str:
         return vml_floating(name, f"s{n}", ANCHOR_SIZE, z, ("margin", 100 + 48 * at),
-                            ("paragraph", 6 + 24 * at), first=n == 1)
+                            ("text", 6 + 24 * at), first=n == 1)
 
     dark, light = DARK_PICTURE[0], LIGHT_PICTURE[0]
     cases = [
@@ -9100,7 +9100,7 @@ def vml_crop_rotate() -> Doc:
     # turned by 90 degrees, which reaches 36 pt above and below its frame.
     def picture(n: int, extra: str = "", image_attrs: str = "") -> str:
         return vml_floating("image1.png", f"c{n}", PATTERN_SIZE, n, ("margin", 144),
-                            ("paragraph", 0), extra, first=n == 1, image_attrs=image_attrs)
+                            ("text", 0), extra, first=n == 1, image_attrs=image_attrs)
 
     cases = [
         ("not cropped, not turned (to compare)", picture(1)),
@@ -9285,7 +9285,7 @@ def hidden_drawings() -> Doc:
                for n, (label, kind, wrap, hidden) in enumerate(floating_cases, first)]
     vml_style = ("position:absolute;margin-left:0;margin-top:0;width:144pt;height:72pt;"
                  "z-index:1;visibility:hidden;mso-position-horizontal-relative:margin;"
-                 "mso-position-vertical-relative:paragraph")
+                 "mso-position-vertical-relative:text")
     objects.append(("a floating VML picture, visibility:hidden, wrapped square (to compare)",
                     vml_frame("image1.png", "h1", vml_style, wrap="square", first=True)))
     n = first + len(objects)
@@ -10854,6 +10854,166 @@ def solidus_break(mode: int) -> Doc:
     )
 
 
+# A horizontal rule in a table cell merged across grid columns by the legacy w:hMerge
+# (ECMA-376 Part 1, §17.4.22: a cell that restarts the merge, then cells that continue it),
+# beside the same merge written with w:gridSpan (#683): the width Word gives the rule and the
+# text of the merged cell. The grid's columns are 75, 125 and 175 pt, of a table with a fixed
+# layout, so that the columns are the grid's. Every cell but one that continues a merge holds
+# two rules 1.5 pt tall, the first at 100 % of the text's width (o:hrpct 1000), the second as
+# Word inserts it from Borders (width 0, no o:hrpct), and then its text: in a merged cell
+# words enough to wrap, in any other its column's number and width. Liberation Sans 11 pt.
+MERGE_GRID = [1500, 2500, 3500]
+MERGE_TEXT = ("Text of the cell, with words enough to run onto more lines than one, so that "
+              "where its lines end shows the width Word gives the text of the cell.")
+LIBERATION_DEFAULTS = " ".join(f'w:{slot}="{CELL_FONT}"'
+                               for slot in ("ascii", "hAnsi", "eastAsia", "cs"))
+
+
+def merge_rules(shape: str) -> str:
+    """The two rules of a cell, of the shape ids <shape>a and <shape>b."""
+    return (para(vml_rule(f"{shape}a", "width:0;height:1.5pt", ' o:hrpct="1000"'))
+            + para(vml_rule(f"{shape}b", "width:0;height:1.5pt")))
+
+
+def merge_columns(first: int, last: int) -> str:
+    """How a label names the grid columns first to last, counted from 1."""
+    joined = " and " if last == first + 1 else " to "
+    return f"{first}{joined}{last}"
+
+
+def merge_table(n: int, merged: tuple[int, int], kind: str, grid: list[int]) -> str:
+    """Case n's table over grid: its first row merges the columns merged (first and last,
+    counted from 1) by kind, hMerge or gridSpan, the other columns cells of their own, and
+    with more than one column a second row has a cell in every column."""
+    first, last = merged
+
+    def own(row: int, k: int) -> tuple[str, str]:
+        content = merge_rules(f"c{n:02d}r{row}k{k}") + para(
+            run(f"Column {k}, {grid[k - 1] / 20:g} pt"))
+        return cell(content, width(grid[k - 1], "dxa"))
+
+    rules_and_text = merge_rules(f"c{n:02d}r1k{first}") + para(run(MERGE_TEXT))
+    row = [own(1, k) for k in range(1, first)]
+    if kind == "hMerge":
+        row.append(cell(rules_and_text,
+                        width(grid[first - 1], "dxa") + '<w:hMerge w:val="restart"/>'))
+        row += [cell(para(), width(grid[k - 1], "dxa") + "<w:hMerge/>")
+                for k in range(first + 1, last + 1)]
+    elif kind == "gridSpan":
+        span = last - first + 1
+        tc_pr = width(sum(grid[first - 1:last]), "dxa")
+        if span > 1:
+            tc_pr += f'<w:gridSpan w:val="{span}"/>'
+        row.append(cell(rules_and_text, tc_pr))
+    else:
+        raise ValueError(f"{kind} is not a way to merge cells")
+    row += [own(1, k) for k in range(last + 1, len(grid) + 1)]
+    rows = [row]
+    if len(grid) > 1:
+        rows.append([own(2, k) for k in range(1, len(grid) + 1)])
+    return rule_table(rows, grid, tbl_w=(sum(grid), "dxa"), fixed=True)
+
+
+def rule_hmerge() -> Doc:
+    def pt(twips_value: int) -> str:
+        return f"{twips_value / 20:g} pt"
+
+    cases = []
+    for first, last in ((1, 2), (2, 3), (1, 3)):
+        columns = merge_columns(first, last)
+        widths = ", ".join(pt(w) for w in MERGE_GRID[first - 1:last])
+        together = pt(sum(MERGE_GRID[first - 1:last]))
+        others = "".join(f"; its column {k} ({pt(MERGE_GRID[k - 1])}) is a cell of its own"
+                         for k in range(1, len(MERGE_GRID) + 1) if not first <= k <= last)
+        merged = f"row 1 merges grid columns {columns} ({widths}; {together} together)"
+        rest = f"{others}; row 2 has a cell in each column"
+        continuing = {1: "one cell that continues it", 2: "two cells that continue it"}
+        cases.append((f"{merged} with w:hMerge, one cell that restarts the merge and "
+                      f"{continuing[last - first]}{rest}",
+                      (first, last), "hMerge", MERGE_GRID))
+        cases.append((f"{merged} with w:gridSpan {last - first + 1} in one cell (to compare)"
+                      f"{rest}", (first, last), "gridSpan", MERGE_GRID))
+    for first, last in ((1, 2), (2, 3), (1, 3)):
+        together = sum(MERGE_GRID[first - 1:last])
+        cases.append((f"a table of one column of {pt(together)}, as wide as grid columns "
+                      f"{merge_columns(first, last)} together, its one cell unmerged (to "
+                      "compare)", (1, 1), "gridSpan", [together]))
+    body = ""
+    for n, (label, merged, kind, grid) in enumerate(cases, 1):
+        # Two cases on each page, the hMerge case beside its gridSpan case, and the three
+        # one-column tables on the last page.
+        body += (para(run(f"Case {n:02d}: {label}"), keep_next=True,
+                      page_break_before=n in (3, 5, 7))
+                 + merge_table(n, merged, kind, grid)
+                 + para(run(f"The paragraph after case {n:02d}."), space=spacing(after=12)))
+    return Doc(
+        "E-rule-hmerge",
+        "The width Word gives a horizontal rule (VML o:hr, 1.5 pt tall, at 100 % with o:hrpct "
+        "1000 and as Word inserts it from Borders) and the text in a table cell merged across "
+        "two and three grid columns by the legacy w:hMerge, beside the same merges written "
+        "with w:gridSpan, rules in unmerged cells of each column, and one-column tables as "
+        "wide as each merged cell; fixed layout, columns of 75, 125 and 175 pt, Liberation Sans",
+        body + para(run("End of the document.")),
+        run_default_fonts=LIBERATION_DEFAULTS,
+    )
+
+
+# The line of a paragraph that holds only an inline picture (#684). Word's reference of
+# E-cut-lines-shapes lays out a 0 pt line and a 1.5 pt rule, each alone in a paragraph of
+# Calibri 11 pt, in a line as tall as an empty one; these documents go on from there to
+# pictures taller than the empty line. In Liberation Sans 11 pt the paragraph mark's ascent
+# is 9.96 pt and its line 12.65 pt, of which 0.36 pt is the font's line gap (hhea lineGap),
+# which the legacy w:compat option noLeading leaves out: 12.29 pt. The pictures, 72 pt wide,
+# are as tall as OBJECT_LINE_SIZES, below the mark's ascent, between it and the line without
+# and with the gap, and above. In each case a label, the paragraph of the picture and a
+# paragraph of text follow one another without space between them; an empty paragraph in
+# the place of the picture's, first and last, gives the lines to compare.
+OBJECT_LINE_SIZES = (1, 8, 9, 10, 11, 12, 12.3, 12.6, 13, 14, 20)
+OBJECT_LINE_PICTURE = ("image1.png", grey_png(96, 16))
+
+
+def object_line_height(mode: int, no_leading: bool) -> Doc:
+    def case(n: int, label: str, middle: str) -> str:
+        return (para(run(f"Case {n:02d}: {label}"), keep_next=True)
+                + middle + para(run(f"The paragraph after case {n:02d}.")))
+
+    empty = "the next paragraph is empty (to compare)"
+    sizes = OBJECT_LINE_SIZES
+    body = case(1, empty, para(keep_next=True))
+    for n, size in enumerate(sizes, 2):
+        picture = picture_run(inline_drawing(n, 72, size,
+                                             drawing_picture("image1.png", 72, size)))
+        body += case(n, "the next paragraph holds only an inline picture 72 pt wide and "
+                     f"{size:g} pt tall", para(picture, keep_next=True))
+    body += case(len(sizes) + 2, empty, para(keep_next=True))
+    name = "E-object-line-height" + ("-noleading" if no_leading else "")
+    flag = ""
+    if no_leading and mode == 15:
+        flag = (", with the w:compat option noLeading in mode 15, whose re-saved copy shows "
+                "whether Word keeps the option there")
+    elif no_leading:
+        flag = (f", with the w:compat option noLeading in compatibility mode {mode}, where "
+                "Word keeps and applies legacy w:compat options it drops in mode 15, such as "
+                "doNotUseIndentAsNumberingTabStop")
+    elif mode != 15:
+        flag = f", in compatibility mode {mode}"
+    if mode != 15:
+        name += f"-{mode}"
+    listed = ", ".join(f"{size:g}" for size in sizes[:-1]) + f" or {sizes[-1]:g}"
+    return Doc(
+        name,
+        "How tall Word makes the line of a paragraph that holds only an inline picture 72 pt "
+        f"wide and {listed} pt tall, between a label and a paragraph of text, beside empty "
+        "paragraphs; Liberation Sans 11 pt, its ascent 9.96 pt and its line 12.65 pt with its "
+        f"line gap of 0.36 pt, 12.29 pt without{flag}",
+        body + para(run("End of the document.")),
+        mode=mode,
+        compat_flags=("noLeading",) if no_leading else (),
+        run_default_fonts=LIBERATION_DEFAULTS,
+        media=(OBJECT_LINE_PICTURE,),
+    )
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -11149,6 +11309,11 @@ def documents() -> list[Doc]:
         solidus_break(15),
         solidus_break(14),
         *(space_before_top(mode) for mode in (14, 12, 11)),
+        rule_hmerge(),
+        object_line_height(15, False),
+        object_line_height(15, True),
+        object_line_height(14, False),
+        object_line_height(14, True),
     ]
 
 

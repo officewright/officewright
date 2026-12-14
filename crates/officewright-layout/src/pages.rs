@@ -11215,7 +11215,7 @@ mod tests {
             [
                 "text A1 20 36".to_owned(),
                 format!("line 20 153.75 {end} 153.75 0.5"),
-                "text 1 20 172.66666666666666".to_owned(),
+                "text 1 20 173".to_owned(),
                 "text N 23.25 176".to_owned(),
             ]
         };
@@ -11287,10 +11287,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let text = |text: &str, y: f64| (text.to_owned(), y);
-        let note = (
-            vec![153.75],
-            [text("1", 172.666_666_666_666_66), text("N", 176.0)],
-        );
+        let note = (vec![153.75], [text("1", raised(176.0)), text("N", 176.0)]);
         // With room below it, the line stays.
         let pages = lay(5, 0, false);
         assert_eq!(pages.len(), 1);
@@ -11390,7 +11387,7 @@ mod tests {
             .map(separators_and_texts)
             .collect();
         let text = |text: &str, y: f64| (text.to_owned(), y);
-        let raised = |line: f64| line - 3.333_333_333_333_333_5;
+        let raised = |line: f64| line - 3.0;
         assert_eq!(
             pages,
             [
@@ -11432,9 +11429,10 @@ mod tests {
         (text.to_owned(), y)
     }
 
-    /// The baseline of a note's number in a line whose baseline is at `line`.
+    /// The baseline of a note's number in a line whose baseline is at `line`: 3 pt above
+    /// it, the rise of a superscript of the test font at 10 pt (`display::rise_at`).
     fn raised(line: f64) -> f64 {
-        line - 3.333_333_333_333_333_5
+        line - 3.0
     }
 
     #[test]
@@ -12958,7 +12956,7 @@ mod tests {
             assert!(messages(&report).iter().all(|m| !m.contains("footnote")));
             pages
         };
-        let note = |separator: f64| (separator, [at("1", 172.666_666_666_666_66), at("N", 176.0)]);
+        let note = |separator: f64| (separator, [at("1", raised(176.0)), at("N", 176.0)]);
         let texts = |page: &Separated| page.1.len();
         let notes_of = |page: &Separated| page.1.iter().filter(|(t, _)| t == "N").count();
         // Line 3 of the row references the note: the first page holds six of its lines and
@@ -13133,7 +13131,7 @@ mod tests {
         // The notes of A and B under the separator from 120: one 20 pt line each.
         assert_eq!(newer[0].0, [133.75]);
         assert_eq!(newer[0].1.get(3), Some(&at("A", 96.0)));
-        assert_eq!(newer[0].1.get(4), Some(&at("1", 152.666_666_666_666_66)));
+        assert_eq!(newer[0].1.get(4), Some(&at("1", raised(156.0))));
         assert_eq!(notes(&newer[0]), ["1", "2"]);
         assert_eq!(newer[1].1.first(), Some(&at("A3", 36.0)));
         assert_eq!(notes(&newer[1]), ["3"]);

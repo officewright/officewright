@@ -5,6 +5,10 @@ extend-ignore-re = [
   # Unicode code points in Rust escapes and in text: hexadecimal, not words.
   '\\u\{[0-9A-Fa-f]{1,6}\}',
   'U\+[0-9A-Fa-f]{4,6}',
+  # Bashkir and Faroese among the language subtags of [MS-LCID] that
+  # crates/officewright-doc/src/model/resolve/character.rs lists: language codes, not words.
+  '"ba", "be", "bg"',
+  '"fil", "fo", "fr"',
 ]
 
 [files]
