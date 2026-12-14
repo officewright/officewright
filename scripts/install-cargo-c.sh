@@ -40,6 +40,11 @@ if command -v sha256sum >/dev/null; then sum=(sha256sum); else sum=(shasum -a 25
 (cd "$download" && echo "$sha256  $file" | "${sum[@]}" -c -)
 mkdir -p "$bin_dir"
 case $file in
+*-windows-msvc.zip)
+	# The Windows images do not all have unzip (actions/runner-images#15504), so Python's
+	# zipfile unpacks the archive there, as scripts/package.sh packs the release archives.
+	python -m zipfile -e "$(cygpath -w "$download/$file")" "$(cygpath -w "$bin_dir")"
+	;;
 *.zip) unzip -oq "$download/$file" -d "$bin_dir" ;;
 *) tar -xzf "$download/$file" -C "$bin_dir" ;;
 esac
