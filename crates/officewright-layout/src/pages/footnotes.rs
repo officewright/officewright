@@ -1404,11 +1404,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // `-14` at 759.9 pt under the line of case 05, whose room reaches 25.9 pt below
         // their top (#717). Word 2013 and later move such a line to the next page
         // (`fitting_with_notes`), and push the notes down where the room reaches only the
-        // space after the last, as the text does: a hypothesis until a Word render, as is
-        // that notes beneath the text go below that room in every mode.
+        // space after the last, as the text does: a hypothesis until a Word render.
+        // Beneath the text the notes go below that room where it leaves them room in the
+        // body, and else end at its bottom, the room reaching over them as over the notes
+        // at the bottom of the page before Word 2013, and the text staying above them, as
+        // the pager keeps it above their room: a hypothesis until a Word render (#753).
         let older = self.document.settings().compat_mode() < CompatMode::Word2013;
         let top = match position {
-            NotePosition::BeneathText => text_bottom(false),
+            NotePosition::BeneathText => {
+                text_bottom(false).min(page.body.bottom.0 - notes.needed())
+            }
             _ => (page.body.bottom.0 - notes.room()).max(text_bottom(older)),
         };
         let setup = section.map_or_else(PageSetup::default, |section| *section.page());

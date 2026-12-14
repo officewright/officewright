@@ -13498,6 +13498,77 @@ mod tests {
     }
 
     #[test]
+    fn footnotes_beneath_the_text_stay_in_the_body_under_the_room_multiple_spacing_adds() {
+        use crate::ir::NotePosition;
+        // As in `the_room_multiple_spacing_adds_reaches_over_the_notes_only_before_word_2013`,
+        // with the notes beneath the text: a line referencing a note of one line (20 to 40),
+        // an exact line of 53 pt, and two lines spaced 3 lines, whose second's text ends 1 pt
+        // above the notes' room (140 to 180) while its spacing's room reaches 22 pt over it.
+        // Word 2010 keeps the line, and the notes end at the bottom of the body under it,
+        // the room reaching over them, not past the body (#753); Word 2013 and later move the
+        // line, and the notes follow the room of the first spaced line (93 to 127.5).
+        let exact = |height: f64| {
+            ParagraphProps::default()
+                .with_spacing(Spacing::default().with_line(LineSpacing::Exact(Pt(height))))
+        };
+        let spaced = ParagraphProps::default()
+            .with_spacing(Spacing::default().with_line(LineSpacing::Multiple(3.0)))
+            .with_widow_control(false);
+        let lay = |mode: CompatMode| {
+            let document = with_notes_in(
+                mode,
+                setup(),
+                NotePosition::BeneathText,
+                Inline::separator,
+                |document, style, mark| {
+                    let note = footnote(document, (style, mark), 1, spacing(0.0, 0.0));
+                    vec![
+                        referencing(style, (0, 0), &[note], spacing(0.0, 0.0)),
+                        lines(style, 1, exact(53.0)),
+                        lines(style, 2, spaced.clone()),
+                        lines(style, 1, spacing(0.0, 0.0)),
+                    ]
+                },
+            );
+            let (laid, report) = laid(&document, 10);
+            let pages = laid.expect("pages").pages;
+            let first = pages.first().map(|page| {
+                let fragments: Vec<_> = page
+                    .fragments
+                    .iter()
+                    .map(|fragment| (fragment.paragraph, fragment.lines.clone()))
+                    .collect();
+                let (separators, texts) = separators_and_texts(page);
+                let note = texts.iter().find(|(text, _)| text == "N").map(|at| at.1);
+                (fragments, separators, note)
+            });
+            (first, messages(&report))
+        };
+        let (older, messages) = lay(CompatMode::Word2010);
+        assert_eq!(
+            older,
+            Some((
+                vec![(0, 0..1), (1, 0..1), (2, 0..2)],
+                vec![153.75],
+                Some(176.0)
+            ))
+        );
+        assert!(
+            !messages.iter().any(|m| m.contains("footnote")),
+            "{messages:?}"
+        );
+        let (newer, _) = lay(CompatMode::Word2013);
+        assert_eq!(
+            newer,
+            Some((
+                vec![(0, 0..1), (1, 0..1), (2, 0..1)],
+                vec![141.25],
+                Some(163.5)
+            ))
+        );
+    }
+
+    #[test]
     fn a_footnote_moves_with_the_line_a_keep_rule_moves() {
         use crate::ir::NotePosition;
         // Five lines (20 to 120), a line referencing a note, kept with the next paragraph,
