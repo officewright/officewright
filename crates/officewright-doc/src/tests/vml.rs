@@ -927,3 +927,60 @@ fn reports_the_values_of_a_preview_and_of_a_rectangle() {
         ]
     );
 }
+
+#[test]
+fn reads_the_side_text_wraps_on_around_a_floating_vml_picture() {
+    let read = |wrap: &str| {
+        let document = with_images(&format!(
+            "<w:p>{}</w:p>",
+            vml_picture(
+                "rIdPng",
+                "position:absolute;width:1pt;height:1pt",
+                "",
+                "",
+                wrap
+            )
+        ));
+        let anchor = vml_drawings(&document)[0]
+            .picture()
+            .unwrap()
+            .anchor()
+            .unwrap();
+        ((anchor.wrap(), anchor.wrap_side()), reported(&document))
+    };
+    let sides = [
+        ("both", WrapSide::BothSides),
+        ("left", WrapSide::Left),
+        ("right", WrapSide::Right),
+        ("largest", WrapSide::Largest),
+    ];
+    for (kind, wraps) in [
+        ("square", WrapKind::Square),
+        ("tight", WrapKind::Tight),
+        ("through", WrapKind::Through),
+    ] {
+        for (value, side) in sides {
+            let wrap = format!(r#"<w10:wrap type="{kind}" side="{value}"/>"#);
+            assert_eq!(
+                read(&wrap),
+                ((Some(wraps), Some(side)), Vec::new()),
+                "{wrap}"
+            );
+        }
+    }
+    // Not written, the side is not known (ST_WrapSide's default is both); a value that is
+    // not one of ST_WrapSide, such as DrawingML's `bothSides`, is reported and read as not
+    // written. Without w10:wrap there is no side either.
+    assert_eq!(
+        read(r#"<w10:wrap type="square"/>"#),
+        ((Some(WrapKind::Square), None), Vec::new())
+    );
+    assert_eq!(
+        read(r#"<w10:wrap type="square" side="bothSides"/>"#),
+        (
+            (Some(WrapKind::Square), None),
+            vec![r#"w10:wrap side="bothSides" is not valid; it is ignored"#.to_owned()]
+        )
+    );
+    assert_eq!(read(""), ((None, None), Vec::new()));
+}

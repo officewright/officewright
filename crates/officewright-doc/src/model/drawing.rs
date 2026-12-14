@@ -382,6 +382,7 @@ pub struct Anchor {
     pub(super) vertical_align: Option<AnchorVerticalAlign>,
     pub(super) vertical_offset: Option<Pt>,
     pub(super) wrap: Option<WrapKind>,
+    pub(super) wrap_side: Option<WrapSide>,
     pub(super) behind_text: bool,
     pub(super) layout_in_cell: bool,
     pub(super) allow_overlap: bool,
@@ -425,6 +426,12 @@ impl Anchor {
     /// How text wraps around it.
     pub fn wrap(&self) -> Option<WrapKind> {
         self.wrap
+    }
+
+    /// On which of its sides text wrapped square, tight or through goes (`wrapText` of
+    /// `wp:wrapSquare`, `wp:wrapTight` or `wp:wrapThrough`; VML's `side` of `w10:wrap`).
+    pub fn wrap_side(&self) -> Option<WrapSide> {
+        self.wrap_side
     }
 
     /// Whether it is behind the text (`behindDoc`).
@@ -519,6 +526,16 @@ pub enum WrapKind {
     Through,
     /// Above and below, nothing beside it (`wp:wrapTopAndBottom`).
     TopAndBottom,
+}
+
+xml_enum! {
+    /// On which sides of a floating drawing wrapping text goes (ST_WrapText).
+    WrapSide {
+        BothSides = "bothSides",
+        Left = "left",
+        Right = "right",
+        Largest = "largest",
+    }
 }
 
 impl WrapKind {
@@ -716,6 +733,7 @@ pub(super) fn anchor(frame: Element<'_>, names: &Names, report: Report<'_>) -> A
         vertical_align: None,
         vertical_offset: None,
         wrap: None,
+        wrap_side: None,
         behind_text: value(frame, names, "behindDoc", boolean, report).unwrap_or(false),
         layout_in_cell: value(frame, names, "layoutInCell", boolean, report).unwrap_or(true),
         allow_overlap: value(frame, names, "allowOverlap", boolean, report).unwrap_or(true),
@@ -763,11 +781,22 @@ pub(super) fn anchor(frame: Element<'_>, names: &Names, report: Report<'_>) -> A
                     report,
                 );
             }
-            Some("wrapNone") => anchor.wrap = Some(WrapKind::None),
-            Some("wrapSquare") => anchor.wrap = Some(WrapKind::Square),
-            Some("wrapTight") => anchor.wrap = Some(WrapKind::Tight),
-            Some("wrapThrough") => anchor.wrap = Some(WrapKind::Through),
-            Some("wrapTopAndBottom") => anchor.wrap = Some(WrapKind::TopAndBottom),
+            Some("wrapNone") => (anchor.wrap, anchor.wrap_side) = (Some(WrapKind::None), None),
+            Some("wrapSquare") => {
+                (anchor.wrap, anchor.wrap_side) =
+                    (Some(WrapKind::Square), wrap_text(child, names, report))
+            }
+            Some("wrapTight") => {
+                (anchor.wrap, anchor.wrap_side) =
+                    (Some(WrapKind::Tight), wrap_text(child, names, report))
+            }
+            Some("wrapThrough") => {
+                (anchor.wrap, anchor.wrap_side) =
+                    (Some(WrapKind::Through), wrap_text(child, names, report))
+            }
+            Some("wrapTopAndBottom") => {
+                (anchor.wrap, anchor.wrap_side) = (Some(WrapKind::TopAndBottom), None)
+            }
             _ => {}
         }
     }
@@ -785,6 +814,13 @@ pub(super) fn anchor(frame: Element<'_>, names: &Names, report: Report<'_>) -> A
         anchor.vertical_offset = Some(y);
     }
     anchor
+}
+
+/// The side text goes on around a floating frame wrapped square, tight or through: the
+/// `wrapText` of its `wp:wrapSquare`, `wp:wrapTight` or `wp:wrapThrough`, which
+/// ECMA-376 requires (Part 1, §20.4.3.7); none when not written or not taken.
+fn wrap_text(wrap: Element<'_>, names: &Names, report: Report<'_>) -> Option<WrapSide> {
+    value(wrap, names, "wrapText", WrapSide::from_xml, report)
 }
 
 /// A distance a floating frame keeps from wrapping text (`distL` and the others); none

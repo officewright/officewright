@@ -13,7 +13,7 @@ use crate::model::{
     Anchor, AnchorHorizontalAlign, AnchorVerticalAlign, CompoundLine, Crop, Drawing,
     EmbeddedObject, FillKind, HorizontalReference, Image, LineAlignment, LineDash, Offsets,
     ShapeFill, ShapeOutline, TextBox, TextBoxAnchor, TextBoxDirection, VerticalReference,
-    VmlDrawing, VmlPicture, WrapKind,
+    VmlDrawing, VmlPicture, WrapKind, WrapSide,
 };
 
 /// What a text box may have that the IR does not hold: what is listed once for it,
@@ -610,6 +610,7 @@ fn crop(crop: Crop) -> ir::Crop {
 fn anchored(content: ir::ObjectContent, size: ir::Size, anchor: &Anchor) -> ir::AnchoredObject {
     ir::AnchoredObject::new(content, size, horizontal(anchor), vertical(anchor))
         .with_wrap(wrap(anchor.wrap()))
+        .with_wrap_side(wrap_side(anchor.wrap_side()))
         .with_behind_text(anchor.behind_text())
         .with_layout_in_cell(anchor.layout_in_cell())
         .with_allow_overlap(anchor.allow_overlap())
@@ -689,6 +690,16 @@ fn wrap(wrap: Option<WrapKind>) -> ir::Wrap {
         Some(WrapKind::Through) => ir::Wrap::Through,
         Some(WrapKind::TopAndBottom) => ir::Wrap::TopAndBottom,
         Some(WrapKind::None) | None => ir::Wrap::None,
+    }
+}
+
+/// On which sides text wraps; on both when the file does not say.
+fn wrap_side(side: Option<WrapSide>) -> ir::WrapSide {
+    match side {
+        Some(WrapSide::Left) => ir::WrapSide::Left,
+        Some(WrapSide::Right) => ir::WrapSide::Right,
+        Some(WrapSide::Largest) => ir::WrapSide::Largest,
+        Some(WrapSide::BothSides) | None => ir::WrapSide::BothSides,
     }
 }
 

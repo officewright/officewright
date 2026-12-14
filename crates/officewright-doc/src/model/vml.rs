@@ -11,7 +11,7 @@ use officewright_core::Pt;
 
 use super::drawing::{
     Anchor, AnchorHorizontalAlign, AnchorVerticalAlign, Crop, HorizontalReference, Image, Offsets,
-    VerticalReference, WrapKind,
+    VerticalReference, WrapKind, WrapSide,
 };
 use super::drawing::{attribute, value};
 use super::text_box::TextBox;
@@ -442,11 +442,11 @@ impl<'a> VmlPicture<'a> {
     /// `margin-top` and `top`. Where the style names no base, `w10:wrap`'s `anchorx` and
     /// `anchory` do, as Word 2007 wrote it, `text` when not written (§19.3.2.6(a)); Office
     /// takes `margin`, `page` and `text` there, not `char` or `line` (§19.3.3.3(a),
-    /// §19.3.3.4(a)). A
-    /// negative `z-index` puts it behind the text, and the value orders it among the
-    /// floating objects of its side. Text wraps as its `w10:wrap`
-    /// says, `mso-wrap-distance-left` and `-right` from it, 9 pt when not written, as
-    /// Word takes them (§19.1.2.1(o)), and `-top` and `-bottom`, 0 when not written.
+    /// §19.3.3.4(a)). A negative `z-index` puts it behind the text, and the value orders
+    /// it among the floating objects of its side. Text wraps as its `w10:wrap` says, by
+    /// its `type` on the sides its `side` names, `mso-wrap-distance-left` and `-right`
+    /// from it, 9 pt when not written, as Word takes them (§19.1.2.1(o)), and `-top` and
+    /// `-bottom`, 0 when not written.
     pub fn anchor(self) -> Option<Anchor> {
         anchor(self.shape, &self.document.names, &mut |_, _, _| {})
     }
@@ -639,6 +639,8 @@ pub(super) fn anchor(shape: Element<'_>, names: &Names, report: Report<'_>) -> O
         .children_through_alternates(names.mc)
         .find(|child| child.is(&names.w10, "wrap"));
     let wrap = wrap_element.and_then(|wrap| value(wrap, names, "type", WrapKind::from_vml, report));
+    let wrap_side =
+        wrap_element.and_then(|wrap| value(wrap, names, "side", WrapSide::from_vml, report));
     let anchor_x = wrap_element.and_then(|wrap| {
         value(
             wrap,
@@ -673,6 +675,7 @@ pub(super) fn anchor(shape: Element<'_>, names: &Names, report: Report<'_>) -> O
         vertical_align,
         vertical_offset: vertical_align.is_none().then_some(vertical_offset),
         wrap,
+        wrap_side,
         behind_text: z_index < 0,
         layout_in_cell,
         allow_overlap,
@@ -1030,6 +1033,19 @@ impl WrapKind {
             "tight" => Self::Tight,
             "through" => Self::Through,
             "topAndBottom" => Self::TopAndBottom,
+            _ => return None,
+        })
+    }
+}
+
+impl WrapSide {
+    /// The `side` of `w10:wrap` (ECMA-376 Part 4, §19.3.2.6), of ST_WrapSide (§19.3.3).
+    fn from_vml(value: &str) -> Option<Self> {
+        Some(match value {
+            "both" => Self::BothSides,
+            "left" => Self::Left,
+            "right" => Self::Right,
+            "largest" => Self::Largest,
             _ => return None,
         })
     }
