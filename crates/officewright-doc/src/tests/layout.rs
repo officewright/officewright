@@ -4050,6 +4050,57 @@ fn translates_pictures_with_their_images() {
 }
 
 #[test]
+fn translates_the_side_text_wraps_on_around_a_floating_object() {
+    use super::drawing::{with_images, wrapped_picture};
+    use super::vml::vml_picture;
+    let vml = |side: &str| {
+        vml_picture(
+            "rIdPng",
+            "position:absolute;width:1pt;height:1pt",
+            "",
+            "",
+            &format!(r#"<w10:wrap type="square"{side}/>"#),
+        )
+    };
+    let drawing = |side: &str| wrapped_picture("rIdPng", &format!(r#"<wp:wrapTight{side}/>"#));
+    let sides = [
+        ("bothSides", "both", ir::WrapSide::BothSides),
+        ("left", "left", ir::WrapSide::Left),
+        ("right", "right", ir::WrapSide::Right),
+        ("largest", "largest", ir::WrapSide::Largest),
+    ];
+    let body: String = sides
+        .iter()
+        .flat_map(|(drawing_ml, side, _)| {
+            [
+                drawing(&format!(r#" wrapText="{drawing_ml}""#)),
+                vml(&format!(r#" side="{side}""#)),
+            ]
+        })
+        .chain([drawing(""), vml("")])
+        .collect();
+    let translation = translate(&with_images(&format!("<w:p>{body}</w:p>")));
+    let found: Vec<(ir::Wrap, ir::WrapSide)> = paragraphs(&translation)[0]
+        .inlines()
+        .iter()
+        .map(|inline| match inline {
+            ir::Inline::Anchored(object) => (object.wrap(), object.wrap_side()),
+            other => panic!("not a floating object: {other:?}"),
+        })
+        .collect();
+    // Each object's side as the file names it; on both sides when it does not.
+    let expected: Vec<(ir::Wrap, ir::WrapSide)> = sides
+        .iter()
+        .flat_map(|(_, _, side)| [(ir::Wrap::Tight, *side), (ir::Wrap::Square, *side)])
+        .chain([
+            (ir::Wrap::Tight, ir::WrapSide::BothSides),
+            (ir::Wrap::Square, ir::WrapSide::BothSides),
+        ])
+        .collect();
+    assert_eq!(found, expected);
+}
+
+#[test]
 fn translates_vml_pictures_as_pictures_are() {
     use super::drawing::{inline_picture, with_images};
     use super::vml::{

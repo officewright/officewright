@@ -231,16 +231,26 @@ ir_struct! {
         /// adds `l`, `r` and `t` at the left, right and top, where the standard says
         /// bottom (MS-OI29500 2.1.1352 a).
         copy effect_extent: Insets => with_effect_extent;
+        /// Whether, in its paragraph's first line, the object is drawn as much higher as
+        /// the paragraph's space before laid out above that line, which the line keeps:
+        /// Word draws an inline VML text box from the paragraph's top, above its space
+        /// before, as its render of `word-rules/E-textbox-vml-inline.docx` shows (#521).
+        /// Where a page or column break drops the space, the object is drawn where it would
+        /// be without it. In a table cell or a text box it is not raised either, though the
+        /// space is laid out there: a hypothesis until a Word render shows such a box there.
+        copy raised_by_space_before: bool => with_raised_by_space_before;
     }
 }
 
 impl InlineObject {
-    /// An object showing this content in a frame of this size, without effects.
+    /// An object showing this content in a frame of this size, without effects, drawn
+    /// in its line.
     pub fn new(content: ObjectContent, size: Size) -> Self {
         Self {
             content,
             size,
             effect_extent: Insets::default(),
+            raised_by_space_before: false,
         }
     }
 }
@@ -297,10 +307,10 @@ ir_struct! {
 }
 
 ir_struct! {
-    /// A floating object (`wp:anchor`), anchored to the paragraph it appears in. Text
-    /// does not wrap around it yet: it is drawn at its position, and any wrapping is
-    /// reported. A position Word writes as `simplePos` the producer passes as offsets from
-    /// the page on both axes.
+    /// A floating object (`wp:anchor`), anchored to the paragraph it appears in, drawn at
+    /// its position. The body text after its anchor wraps around it as [`Wrap`] and
+    /// [`WrapSide`] say. A position Word writes as `simplePos` the producer passes as
+    /// offsets from the page on both axes.
     ///
     /// ```
     /// use officewright_core::Pt;
@@ -337,7 +347,8 @@ ir_struct! {
         /// The size of its frame (`wp:extent`).
         copy size: Size => with_size;
         /// How far effects reach beyond the frame on each side (`wp:effectExtent`, read as
-        /// in [`InlineObject::effect_extent`]).
+        /// in [`InlineObject::effect_extent`]); text wrapped around the object stays out of
+        /// them too.
         copy effect_extent: Insets => with_effect_extent;
         /// Where it is across the page.
         copy horizontal: HorizontalAnchor => with_horizontal;
@@ -345,6 +356,9 @@ ir_struct! {
         copy vertical: VerticalAnchor => with_vertical;
         /// How text wraps around it.
         copy wrap: Wrap => with_wrap;
+        /// On which of its sides text wrapped square, tight or through goes
+        /// (`wrapText`; VML's `side`).
+        copy wrap_side: WrapSide => with_wrap_side;
         /// Whether it is drawn behind the text instead of in front.
         copy behind_text: bool => with_behind_text;
         /// Whether, anchored in a table cell, it is positioned within the cell.
@@ -362,10 +376,11 @@ ir_struct! {
 
 impl AnchoredObject {
     /// An object with this content, frame size and position, without effects, in front
-    /// of the text, without wrapping, positioned within a table cell when anchored in
-    /// one, allowed to overlap other objects, at the bottom of the stack and with no
-    /// distances. WordprocessingML requires the wrapping, `behindDoc`, `layoutInCell`,
-    /// `allowOverlap` and `relativeHeight`, so the producer passes the document's.
+    /// of the text, without wrapping (text wrapped around it would go on both sides),
+    /// positioned within a table cell when anchored in one, allowed to overlap other
+    /// objects, at the bottom of the stack and with no distances. WordprocessingML requires
+    /// the wrapping, `behindDoc`, `layoutInCell`, `allowOverlap` and `relativeHeight`, so
+    /// the producer passes the document's.
     pub fn new(
         content: ObjectContent,
         size: Size,
@@ -379,6 +394,7 @@ impl AnchoredObject {
             horizontal,
             vertical,
             wrap: Wrap::None,
+            wrap_side: WrapSide::BothSides,
             behind_text: false,
             layout_in_cell: true,
             allow_overlap: true,
@@ -529,8 +545,11 @@ pub enum AnchorVerticalAlign {
     Outside,
 }
 
-/// How text wraps around an anchored object. Only [`None`](Self::None) is laid out yet:
-/// with the others the text runs as if the object were not there, and that is reported.
+/// How text wraps around an anchored object: the lines of its paragraph and of the
+/// paragraphs after it on its page go beside it or below it, its distances away. Lines
+/// above its paragraph, tables, and the text of headers, footers and notes do not wrap
+/// around it yet, nor does text around the floating objects of headers, footers and notes:
+/// they run over or under it, and that is reported.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Wrap {
@@ -541,10 +560,29 @@ pub enum Wrap {
     TopAndBottom,
     /// Text flows around its bounding box.
     Square,
-    /// Text flows around its outline.
+    /// Text flows around its outline. Laid out as [`Square`](Self::Square), around the
+    /// frame, and reported.
     Tight,
-    /// Text flows around its outline and into open parts of it.
+    /// Text flows around its outline and into open parts of it. Laid out as
+    /// [`Square`](Self::Square), around the frame, and reported.
     Through,
+}
+
+/// On which sides of an anchored object text wrapped around it goes (ST_WrapText), where
+/// it has room. Text goes on one side of an object only: where both sides have room for
+/// it, on the side with more, which is reported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WrapSide {
+    /// On both sides.
+    #[default]
+    BothSides,
+    /// On the left only.
+    Left,
+    /// On the right only.
+    Right,
+    /// On the side with more room only.
+    Largest,
 }
 
 impl Check for HorizontalPlacement {
@@ -581,5 +619,6 @@ no_rules!(
     AnchorHorizontalAlign,
     AnchorVerticalAlign,
     TextBoxAnchor,
-    Wrap
+    Wrap,
+    WrapSide
 );
