@@ -1198,9 +1198,9 @@ impl Painting<'_, '_, '_> {
     }
 
     /// Adds to `out` what the inline object of item `item` shows, its box's top left
-    /// corner at `x`, `top`: inside the room its effects take, and `raise` higher if the
-    /// object is [raised by the space before](crate::ir::InlineObject::raised_by_space_before) laid
-    /// out above its line, which is `raise`.
+    /// corner at `x`, `top`: inside the room its effects take, and `raise` higher where
+    /// that is the space laid out above its line and the object is raised by it
+    /// ([`raised_by_space_before`](crate::ir::InlineObject::raised_by_space_before)).
     fn object(&mut self, item: usize, x: f64, top: f64, raise: f64, out: &mut Vec<DisplayItem>) {
         let Some(Item::Object(path)) = self.layout.itemized.items.get(item) else {
             return;
