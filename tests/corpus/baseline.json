@@ -2266,11 +2266,11 @@
       "text_score": 0.9932
     },
     "tests/corpus/word-rules/E-symbol-font.docx": {
-      "line_agreement": 0.4255,
+      "line_agreement": 0.4681,
       "page_break_agreement": 0.0,
-      "ssim_mean": 0.7864,
-      "ssim_min": 0.6051,
-      "text_score": 0.4166
+      "ssim_mean": 0.8808,
+      "ssim_min": 0.7633,
+      "text_score": 0.4207
     },
     "tests/corpus/word-rules/E-tab-hanging-14.docx": {
       "line_agreement": 1.0,
