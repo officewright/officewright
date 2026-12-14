@@ -36,8 +36,15 @@ pub struct WordLine {
 
 /// The lines of `geometry.json` of rule document `name`.
 pub fn word_lines(name: &str) -> TestResult<Vec<WordLine>> {
+    word_lines_in("word-rules", name)
+}
+
+/// The lines of `geometry.json` of document `name` of corpus folder `group`, such as
+/// `generated`.
+pub fn word_lines_in(group: &str, name: &str) -> TestResult<Vec<WordLine>> {
     let path = repository()
-        .join("tests/corpus/reference/word-rules")
+        .join("tests/corpus/reference")
+        .join(group)
         .join(name)
         .join("geometry.json");
     let json = std::fs::read_to_string(path)?;

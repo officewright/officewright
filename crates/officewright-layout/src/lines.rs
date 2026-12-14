@@ -1633,14 +1633,14 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // 11 pt, whether the label takes its size from its level (`E-list-label-height`,
         // cases 1 and 2) or from the paragraph mark (case 3; #309), and a bullet of the
         // symbol font (Noto Sans's metrics) over Liberation Sans text keeps the text's
-        // descent (`E-symbol-font`, cases 21 and 22). That the label's leading counts is a
-        // hypothesis: no reference has a label with leading, and the lines of mixed fonts
-        // of `E-symbol-font` fit a rule that puts each run's leading on its own ascent
-        // (#657). The label is not the line's text, so a line of a label alone takes the
-        // height an empty line takes, its break's or else the paragraph mark's; in a table
-        // cell a line of a label and an inline picture or text box takes them as a line of
-        // the picture alone does, and in the body it is as tall as the picture and the
-        // label's ascent: hypotheses until a Word render.
+        // descent (`E-symbol-font`, cases 21 and 22). Its leading counts: a 10 pt bullet of
+        // Liberation Sans over 9 pt text in it makes lines of 11.287 pt, which Word's lines
+        // 11.28 pt apart in `cv-en-sidebar` round to (without the leading, 11.254 pt), as the
+        // rule that puts each run's leading on its own ascent gives too (#657). The label is
+        // not the line's text, so a line of a label alone takes the height an empty line
+        // takes, its break's or else the paragraph mark's; a line of a label and an inline
+        // picture or text box takes what a line of the picture alone takes, or the label's
+        // ascent where that is more: hypotheses until a Word render.
         let label_end = self.label_end();
         let no_descent = |metrics: LineMetrics| LineMetrics {
             descent: Pt(0.0),
@@ -1713,7 +1713,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             for metrics in breaks {
                 extent.add(metrics, Pt(0.0));
             }
-            if last || extent.empty || (label && !broken) {
+            if last || extent.empty || (label && !broken && !object) {
                 let metrics = self.style_metrics(self.paragraph.mark());
                 extent.add(metrics, Pt(0.0));
             }

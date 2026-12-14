@@ -15,7 +15,7 @@ use officewright_layout::ir::{
 
 mod common;
 
-use common::{TestResult, WordLine, book, random_paragraph, word_lines};
+use common::{TestResult, WordLine, book, random_paragraph, word_lines, word_lines_in};
 
 /// The width of the text of the rule documents: A4 with 1 inch margins.
 const TEXT_WIDTH: f64 = (11906.0 - 2.0 * 1440.0) / 20.0;
@@ -2595,9 +2595,9 @@ fn a_line_of_a_list_label_without_text_is_as_tall_as_an_empty_line() -> TestResu
     // Review of #648: a line that holds a list label and no text takes the height an empty
     // line takes, a hypothesis until a Word render. A label of no text (`w:lvlText` empty)
     // and its tab, the word after it too wide for the rest of the line and going to the
-    // next: the line of the tab takes the paragraph mark's height. A label "1." and a line
-    // break, the paragraph mark 20 pt: the line takes the break's height, as an empty line
-    // ended by a break does, not the mark's.
+    // next: the line of the tab takes the paragraph mark's height. A label "1." of 8 pt and
+    // a line break of 11 pt, the paragraph mark 20 pt: the line takes the break's height,
+    // as an empty line ended by a break does, not the mark's nor the label's own.
     let book = book()?;
     let (mut document, text) = calibri(11.0);
     let large = document.add_run_style(
@@ -2606,7 +2606,7 @@ fn a_line_of_a_list_label_without_text_is_as_tall_as_an_empty_line() -> TestResu
             .with_size(Pt(20.0))
             .with_size_complex_script(Pt(20.0)),
     );
-    let item = |document: &mut Document, label: &str, mark, inlines: Vec<Inline>| {
+    let item = |document: &mut Document, label: &str, label_style, mark, inlines: Vec<Inline>| {
         let level = officewright_layout::ir::Level::default()
             .with_text(
                 (!label.is_empty())
@@ -2616,7 +2616,7 @@ fn a_line_of_a_list_label_without_text_is_as_tall_as_an_empty_line() -> TestResu
         let list = document.add_list(ListDefinition::default().with_levels([level]));
         let instance = document.add_list_instance(ListInstance::new(list));
         Paragraph::new(mark)
-            .with_list(Some(ListItem::new(instance, 0, text)))
+            .with_list(Some(ListItem::new(instance, 0, label_style)))
             .with_inlines(inlines)
     };
     let empty = Paragraph::new(text).with_inlines([Inline::text("", text)]);
@@ -2629,6 +2629,7 @@ fn a_line_of_a_list_label_without_text_is_as_tall_as_an_empty_line() -> TestResu
         &mut document,
         "",
         text,
+        text,
         vec![Inline::text("Characteristically", text)],
     );
     let laid = fuzzing::lay_out(&book, &document, &tabbed, 100.0);
@@ -2640,9 +2641,16 @@ fn a_line_of_a_list_label_without_text_is_as_tall_as_an_empty_line() -> TestResu
         (first - empty_height).abs() < 1e-9,
         "{first} pt, {empty_height} pt"
     );
+    let small = document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Calibri"))
+            .with_size(Pt(8.0))
+            .with_size_complex_script(Pt(8.0)),
+    );
     let broken = item(
         &mut document,
         "1.",
+        small,
         large,
         vec![
             Inline::line_break(Default::default(), text),
@@ -2655,5 +2663,56 @@ fn a_line_of_a_list_label_without_text_is_as_tall_as_an_empty_line() -> TestResu
         (first - empty_height).abs() < 1e-9,
         "{first} pt, {empty_height} pt"
     );
+    Ok(())
+}
+
+#[test]
+fn a_list_label_s_leading_counts_as_word_s_lines_show() -> TestResult {
+    use officewright_layout::ir::{
+        Level, LevelTextPart, ListDefinition, ListInstance, ListItem, Suffix,
+    };
+
+    // Review of #648: Word's reference of `generated/cv-en-sidebar-open` has five items of
+    // Liberation Sans 9 pt whose bullet takes the paragraph mark's 10 pt, 45.12 pt from the
+    // first to the last. With the label's ascent and its leading, 0.327 + 9.053, over the
+    // text's descent, 1.907, the lines are 11.287 pt and the four 45.15 pt; without the
+    // leading 45.02. Word rounds positions to 1/600 in, so a right height lands within half
+    // of that, 0.06 pt.
+    let book = book()?;
+    let word = word_lines_in("generated", "cv-en-sidebar-open")?;
+    let bullets: Vec<f64> = word
+        .iter()
+        .filter(|line| line.text.starts_with('\u{2022}'))
+        .map(|line| line.top)
+        .collect();
+    assert_eq!(bullets.len(), 5, "{bullets:?}");
+    let span = bullets.last().ok_or("no line")? - bullets.first().ok_or("no line")?;
+    let (mut document, mark) = liberation(10.0);
+    let text = document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Liberation Sans"))
+            .with_size(Pt(9.0)),
+    );
+    let level = Level::default()
+        .with_text([LevelTextPart::Literal("\u{2022}".into())])
+        .with_suffix(Suffix::Tab);
+    let list = document.add_list(ListDefinition::default().with_levels([level]));
+    let instance = document.add_list_instance(ListInstance::new(list));
+    let props = ParagraphProps::default().with_indent(
+        Indent::default()
+            .with_start(Pt(18.0))
+            .with_first_line(Pt(-18.0)),
+    );
+    let item = Paragraph::new(mark)
+        .with_props(props)
+        .with_list(Some(ListItem::new(instance, 0, mark)))
+        .with_inlines([Inline::text("Project planning", text)]);
+    let height = lay_out(&book, &document, &item)
+        .lines()
+        .first()
+        .ok_or("no line")?
+        .height();
+    let ours = 4.0 * height;
+    assert!((ours - span).abs() <= 0.06, "{ours} pt, Word's {span} pt");
     Ok(())
 }
