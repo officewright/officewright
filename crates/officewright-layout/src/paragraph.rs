@@ -852,8 +852,8 @@ mod tests {
             Inline::line_break(BreakClear::None, big),
             Inline::text("A", small),
         ]);
-        // A line of an inline picture 30 pt high is as tall as the picture out of a cell,
-        // and taller in one.
+        // A line of an inline picture 30 pt high is as tall as the picture, in a cell as out
+        // of one: Word's render of E-cell-mark-height-picture (#729).
         let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
         let picture = Paragraph::new(big).with_inlines([Inline::Object(InlineObject::new(
             ObjectContent::Picture(Picture::new(image)),
@@ -922,10 +922,7 @@ mod tests {
             heights(&picture, false)
         );
         let in_cell = heights(&picture, true);
-        assert!(
-            !in_cell.is_empty() && in_cell.iter().all(|height| *height > 30.0),
-            "{in_cell:?}"
-        );
+        assert!(close(&in_cell, &[30.0]), "{in_cell:?}");
         let out_of_cell = heights(&beside, false);
         assert!(
             out_of_cell.len() == 1 && close(&heights(&beside, true), &out_of_cell),

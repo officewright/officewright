@@ -1973,10 +1973,10 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // or text box in a cell, hypotheses until Word renders them. A line with none of
         // them has the height of its break, and the last line of a paragraph that of the
         // mark too, such as an empty line. In a table cell a line of an inline picture or
-        // text box alone takes them too, though Word's pictures in the cells of
-        // form-gsa-reseller-form and form-gsa-pacs-series-form sit 1.3 pt lower than ours:
-        // a hypothesis until E-cell-mark-height-picture has a render.
-        if !(text || object) || (self.cell && !text) {
+        // text box alone is as tall as in the body: Word's render of
+        // E-cell-mark-height-picture makes a row of a 20 pt picture alone 20.3 pt from
+        // border to border, whether its mark is of 9, 11 or 20 pt (#729).
+        if !(text || object) {
             let broken = !breaks.is_empty();
             for metrics in breaks {
                 extent.add(metrics, Pt(0.0));
