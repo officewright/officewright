@@ -1712,7 +1712,7 @@ mod tests {
         ));
         let bordered = ParagraphProps::default()
             .with_page_break_before(true)
-            .with_borders(ParagraphBorders::default().with_top(Some(Border::default())));
+            .with_borders(ParagraphBorders::default().with_bar(Some(Border::default())));
         document.add_section(
             Section::new(PageSetup::new(PageSize::A4)).with_blocks([
                 Block::from(Paragraph::new(style).with_inlines([picture])),

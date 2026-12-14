@@ -1644,7 +1644,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 Some(line) if empty => gap.min((bottom - self.cursor - line.advance()).max(0.0)),
                 _ => gap,
             };
-            let top = self.cursor + gap;
             // The paragraphs it meets, whose styles decide whether contextual spacing leaves
             // its own spacing out: the one above it on the page, and the next.
             let neighbours = (
@@ -1657,8 +1656,19 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .and_then(Flowed::paragraph)
                     .map(Paragraph::props),
             );
-            // Floating objects are positioned from the paragraph's top (`float_position`).
-            let space = space_laid_above(self.document, neighbours.0, props, top - self.cursor);
+            // Its top border, under the space above and over its first line, unless the
+            // paragraph above on the page shares its box (`E-cut-lines-text`; #597). That a
+            // box going on at the top of a page draws its top border there again is a
+            // hypothesis until a Word render.
+            let border = if first == 0 {
+                paragraph::border_room_above(props, neighbours.0)
+            } else {
+                0.0
+            };
+            let top = self.cursor + gap + border;
+            // Floating objects are positioned from the paragraph's top (`float_position`),
+            // above its top border's room, as `put` draws them.
+            let space = space_laid_above(self.document, neighbours.0, props, gap) + border;
             // The lines go around the objects of the lines that stay on the page, those the
             // page draws (`Painting::float`), and those of line `first` whatever happens to
             // it: where one they went around goes on to a later page with its line, they are
@@ -2068,7 +2078,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         )?;
         let bottom = self.notes_top()?;
         let mut items = Vec::new();
-        tables::report_borders(paragraph, &flowed.location, self.fonts);
+        if paragraph.props().borders().bar().is_some() {
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                &flowed.location,
+                "paragraph borders are not drawn yet beside the paragraph (w:bar)".to_owned(),
+            );
+        }
         let origin = Point {
             x: left,
             y: Pt(top),
@@ -2111,10 +2127,55 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             exclusions: Some(Vec::new()),
             bar_reach: (above, below),
         };
-        painting.paint_shading(lines.clone(), origin, &mut items);
+        // The top border where the part starts the paragraph's box, the bottom one, or the
+        // one between it and the next paragraph of its box, where it ends the paragraph:
+        // as `place` and the end of this function keep room for them. Where the paragraph
+        // above on the page shares its box, the side borders reach up through the space
+        // between them.
+        let borders = props.borders();
+        let shares_above = neighbours
+            .0
+            .is_some_and(|above| paragraph::same_border_box(above, props));
+        let top_border = borders.top().filter(|_| lines.start == 0 && !shares_above);
+        let joined = if lines.start == 0 && shares_above {
+            (top - self.cursor).max(0.0)
+        } else {
+            0.0
+        };
+        let bottom_border = if lines.end >= layout.lines.len() {
+            if neighbours
+                .1
+                .is_some_and(|below| paragraph::same_border_box(props, below))
+            {
+                borders.between()
+            } else {
+                borders.bottom()
+            }
+        } else {
+            None
+        };
+        painting.paint_shading(
+            lines.clone(),
+            origin,
+            (top_border, bottom_border),
+            &mut items,
+        );
+        painting.paint_borders(
+            lines.clone(),
+            origin,
+            (top_border, bottom_border, joined),
+            &mut items,
+        );
         // Floating objects positioned from the paragraph are measured from its top
-        // (`float_position`).
-        let space = space_laid_above(self.document, neighbours.0, props, top - self.cursor);
+        // (`float_position`), above its top border's room, as `place` lays the lines out
+        // around them.
+        let border = top_border.map_or(0.0, paragraph::border_room);
+        let space = space_laid_above(
+            self.document,
+            neighbours.0,
+            props,
+            top - self.cursor - border,
+        ) + border;
         painting.paint_with_space_before(lines.clone(), origin, space, &mut items);
         let floats = painting.floats;
         let exclusions = painting.exclusions.unwrap_or_default();
@@ -2158,7 +2219,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 repeated: false,
             });
         }
-        self.cursor = top + height;
+        // Its bottom border, or the border between it and the next paragraph of its box,
+        // below its last line (#597). That the room may reach past the bottom of the body,
+        // as it does not count where the lines fit, is a hypothesis until a Word render.
+        let border = if lines.end >= layout.lines.len() {
+            paragraph::border_room_below(props, neighbours.1)
+        } else {
+            0.0
+        };
+        self.cursor = top + height + border;
         self.above = Some(index);
         Ok(())
     }
@@ -3208,7 +3277,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         let above = above.map(Paragraph::props);
                         let space =
                             space_laid_above(self.document, above, paragraph.props(), top - bottom);
-                        painting.paint_shading(lines.clone(), at, items);
+                        painting.paint_shading(lines.clone(), at, (None, None), items);
                         painting.paint_with_space_before(lines, at, space, items);
                         anchored = painting.floats;
                     }
@@ -7918,6 +7987,550 @@ mod tests {
     }
 
     #[test]
+    fn paragraph_borders_are_drawn_around_the_lines_with_their_room() {
+        use crate::ir::{Border, ColorValue, ParagraphBorders};
+        // #597: a top and a bottom border, single 0.5 pt, 1 pt from the text, around a
+        // paragraph of two lines of 20 pt at the top of the body (20 pt down, 20 pt in, 260
+        // pt wide): drawn as filled rectangles 0.48 pt high, 1.5 pt past the column on each
+        // side, the top one at the top of the body and the first line 1.44 pt below it, the
+        // bottom one 0.96 pt below the last line; the next paragraph starts 1.44 pt below
+        // the last line.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let border = Border::default()
+            .with_width(Pt(0.5))
+            .with_space(Pt(1.0))
+            .with_color(ColorValue::Rgb(red));
+        let document = document(|style| {
+            let bordered = spacing(0.0, 0.0).with_borders(
+                ParagraphBorders::default()
+                    .with_top(Some(border))
+                    .with_bottom(Some(border)),
+            );
+            one_section(vec![
+                lines(style, 2, bordered),
+                lines(style, 1, spacing(0.0, 0.0)),
+            ])
+        });
+        let (laid, report) = laid(&document, 10);
+        let laid = laid.expect("pages");
+        let page = laid.pages.first().expect("a page");
+        let rects: Vec<(Point, Pt, Pt)> = page
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Rect {
+                    at,
+                    width,
+                    height,
+                    color,
+                } if *color == red => Some((*at, *width, *height)),
+                _ => None,
+            })
+            .collect();
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let [(top, top_width, top_height), (bottom, _, bottom_height)] = rects[..] else {
+            panic!("{rects:?}");
+        };
+        assert!(
+            close(top.x.0, 18.5) && close(top_width.0, 263.0),
+            "{rects:?}"
+        );
+        assert!(
+            close(top.y.0, 20.0) && close(top_height.0, 0.48),
+            "{rects:?}"
+        );
+        assert!(close(bottom.y.0, 20.0 + 1.44 + 40.0 + 0.96), "{rects:?}");
+        assert!(close(bottom_height.0, 0.48), "{rects:?}");
+        let tops: Vec<f64> = page.fragments.iter().map(|f| f.top.0).collect();
+        assert!(
+            close(tops[0], 21.44) && close(tops[1], 21.44 + 40.0 + 1.44),
+            "{tops:?}"
+        );
+        assert!(
+            !report
+                .entries()
+                .iter()
+                .any(|entry| entry.message().contains("borders")),
+            "{report:?}"
+        );
+    }
+
+    /// The rectangles of `color` on `page`: where, how wide and how high.
+    fn rects_of(page: &Page, color: officewright_core::Color) -> Vec<(f64, f64, f64, f64)> {
+        page.items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Rect {
+                    at,
+                    width,
+                    height,
+                    color: drawn,
+                } if *drawn == color => Some((at.x.0, at.y.0, width.0, height.0)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A red single border of 0.5 pt, 1 pt from the text, of `style`.
+    fn red_border(style: crate::ir::BorderStyle) -> crate::ir::Border {
+        crate::ir::Border::default()
+            .with_style(style)
+            .with_width(Pt(0.5))
+            .with_space(Pt(1.0))
+            .with_color(crate::ir::ColorValue::Rgb(officewright_core::Color::rgb(
+                255, 0, 0,
+            )))
+    }
+
+    #[test]
+    fn paragraphs_with_the_same_borders_share_one_box() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #673: two paragraphs of one line with the same borders, all sides and the
+        // border between them, 6 pt apart: the top border above the first only, the border
+        // between them below the first, the bottom border below the second, and the side
+        // borders, 1.5 + 0.96 + 0.48 pt outside the column, reaching through the 6 pt between
+        // them; the top and bottom borders reach the side borders' outer edges.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let border = red_border(BorderStyle::Single);
+        let borders = ParagraphBorders::default()
+            .with_top(Some(border))
+            .with_bottom(Some(border))
+            .with_between(Some(border))
+            .with_start(Some(border))
+            .with_end(Some(border));
+        let document = document(|style| {
+            one_section(vec![
+                lines(style, 1, spacing(0.0, 6.0).with_borders(borders)),
+                lines(style, 1, spacing(0.0, 0.0).with_borders(borders)),
+            ])
+        });
+        let (laid, _) = laid(&document, 10);
+        let laid = laid.expect("pages");
+        let page = laid.pages.first().expect("a page");
+        let tops: Vec<f64> = page.fragments.iter().map(|f| f.top.0).collect();
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(
+            close(tops[0], 21.44) && close(tops[1], 21.44 + 20.0 + 1.44 + 6.0),
+            "{tops:?}"
+        );
+        let rects = rects_of(page, red);
+        let (left, right) = (20.0 - 1.5 - 1.44, 20.0 + 260.0 + 1.5 + 1.44);
+        let mut bands: Vec<(f64, f64, f64, f64)> =
+            rects.iter().copied().filter(|r| r.2 > 100.0).collect();
+        bands.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let ys: Vec<f64> = bands.iter().map(|r| r.1).collect();
+        assert_eq!(ys.len(), 3, "{rects:?}");
+        for (y, want) in ys.iter().zip([20.0, 42.4, 48.88 + 20.0 + 0.96]) {
+            assert!(close(*y, want), "{ys:?}");
+        }
+        for band in &bands {
+            assert!(
+                close(band.0, left) && close(band.0 + band.2, right),
+                "{band:?}"
+            );
+        }
+        let mut sides: Vec<(f64, f64, f64, f64)> = rects
+            .iter()
+            .copied()
+            .filter(|r| r.2 < 1.0 && close(r.0, left))
+            .collect();
+        sides.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let spans: Vec<(f64, f64)> = sides.iter().map(|r| (r.1, r.1 + r.3)).collect();
+        assert_eq!(spans.len(), 2, "{rects:?}");
+        assert!(
+            close(spans[0].0, 20.0) && close(spans[0].1, 42.88),
+            "{spans:?}"
+        );
+        assert!(
+            close(spans[1].0, 42.88) && close(spans[1].1, 70.32),
+            "{spans:?}"
+        );
+    }
+
+    /// The tops of the fragments of the first page of `document`, and the bands (rectangles
+    /// wider than 100 pt) it draws in `color`, as (y, height) from the top.
+    fn tops_and_bands(
+        document: &Document,
+        color: officewright_core::Color,
+    ) -> (Vec<f64>, Vec<(f64, f64)>) {
+        let (laid, _) = laid(document, 10);
+        let laid = laid.expect("pages");
+        let page = laid.pages.first().expect("a page");
+        let tops = page.fragments.iter().map(|f| f.top.0).collect();
+        let mut bands: Vec<(f64, f64)> = rects_of(page, color)
+            .iter()
+            .filter(|r| r.2 > 100.0)
+            .map(|r| (r.1, r.3))
+            .collect();
+        bands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        (tops, bands)
+    }
+
+    fn all_close(got: &[f64], want: &[f64]) -> bool {
+        got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9)
+    }
+
+    /// The rectangles of the first page of a document of one paragraph of one exact line of
+    /// 20 pt, shaded grey, with `borders`, in `color`, as (x, y, width, height).
+    fn shaded_with(
+        borders: crate::ir::ParagraphBorders,
+        color: officewright_core::Color,
+    ) -> Vec<(f64, f64, f64, f64)> {
+        use crate::ir::{ColorValue, Shading};
+        let grey = officewright_core::Color::rgb(200, 200, 200);
+        let document = document(|style| {
+            one_section(vec![lines(
+                style,
+                1,
+                spacing(0.0, 0.0)
+                    .with_borders(borders)
+                    .with_shading(Some(Shading::default().with_fill(ColorValue::Rgb(grey)))),
+            )])
+        });
+        let (laid, _) = laid(&document, 10);
+        let laid = laid.expect("pages");
+        rects_of(laid.pages.first().expect("a page"), color)
+    }
+
+    #[test]
+    fn the_fill_reaches_side_borders_only_where_a_paragraph_has_both() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #673: Word's fill reaches the side borders of a paragraph with left and
+        // right borders (`E-para-shading-borders-sides` case 01) and keeps its extent without
+        // borders beside a left border alone (`E-para-shading-borders` case 03). Borders of
+        // 0.5 pt 4 pt from the text in a column from 20 to 280 pt.
+        let grey = officewright_core::Color::rgb(200, 200, 200);
+        let border = red_border(BorderStyle::Single).with_space(Pt(4.0));
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let left = shaded_with(ParagraphBorders::default().with_start(Some(border)), grey);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(
+            close(left[0].0, 18.5) && close(left[0].0 + left[0].2, 281.5),
+            "{left:?}"
+        );
+        let both = shaded_with(
+            ParagraphBorders::default()
+                .with_start(Some(border))
+                .with_end(Some(border)),
+            grey,
+        );
+        assert_eq!(both.len(), 1, "{both:?}");
+        assert!(
+            close(both[0].0, 18.5 - 3.96) && close(both[0].0 + both[0].2, 281.5 + 3.96),
+            "{both:?}"
+        );
+    }
+
+    #[test]
+    fn the_fill_reaches_through_the_spaces_of_the_top_and_bottom_borders() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #673: with a top and a bottom border 4 pt from the text the fill runs from
+        // just under the top border to the bottom one (`E-para-shading-borders-sides` case
+        // 02): the line's top at 20 + 0.48 + 3.96, the fill 3.96 pt above it and below it.
+        let grey = officewright_core::Color::rgb(200, 200, 200);
+        let border = red_border(BorderStyle::Single).with_space(Pt(4.0));
+        let fill = shaded_with(
+            ParagraphBorders::default()
+                .with_top(Some(border))
+                .with_bottom(Some(border)),
+            grey,
+        );
+        assert_eq!(fill.len(), 1, "{fill:?}");
+        assert!((fill[0].1 - 20.48).abs() < 1e-9, "{fill:?}");
+        assert!((fill[0].3 - (3.96 + 20.0 + 3.96)).abs() < 1e-9, "{fill:?}");
+    }
+
+    #[test]
+    fn a_double_side_border_draws_both_its_lines_outside_the_box() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #673: a double border of 0.5 pt 1 pt from the text on both sides takes
+        // three widths and its space outside the box: at the start its lines from
+        // 20 - 1.5 - 0.96 - 1.44 = 16.10 pt and 0.96 pt further in, the inner one ending at
+        // 17.54, its space short of the box; at the end from 280 + 1.5 + 0.96 = 282.46 pt and
+        // 0.96 pt further out.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let border = red_border(BorderStyle::Double);
+        let rects = shaded_with(
+            ParagraphBorders::default()
+                .with_start(Some(border))
+                .with_end(Some(border)),
+            red,
+        );
+        let mut xs: Vec<f64> = rects.iter().map(|r| r.0).collect();
+        xs.sort_by(f64::total_cmp);
+        assert_eq!(xs.len(), 4, "{rects:?}");
+        for (x, want) in xs.iter().zip([16.1, 17.06, 282.46, 283.42]) {
+            assert!((x - want).abs() < 1e-9, "{xs:?}");
+        }
+        assert!(rects.iter().all(|r| (r.2 - 0.48).abs() < 1e-9), "{rects:?}");
+    }
+
+    #[test]
+    fn the_border_between_paragraphs_of_one_box_is_drawn_and_takes_room_as_its_own() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #673: two paragraphs of one line, 6 pt apart, with red top and bottom
+        // borders of 0.5 pt and a blue thick border of 1.5 pt between them, each 1 pt from the
+        // text. The border between is drawn below the first, 1.44 pt high, and keeps its own
+        // room, 1.44 + 0.96 pt; the top and bottom borders are red and 0.48 pt high.
+        let (red, blue) = (
+            officewright_core::Color::rgb(255, 0, 0),
+            officewright_core::Color::rgb(0, 0, 255),
+        );
+        let between = red_border(BorderStyle::Thick)
+            .with_width(Pt(1.5))
+            .with_color(crate::ir::ColorValue::Rgb(blue));
+        let borders = ParagraphBorders::default()
+            .with_top(Some(red_border(BorderStyle::Single)))
+            .with_bottom(Some(red_border(BorderStyle::Single)))
+            .with_between(Some(between));
+        let document = document(|style| {
+            one_section(vec![
+                lines(style, 1, spacing(0.0, 6.0).with_borders(borders)),
+                lines(style, 1, spacing(0.0, 0.0).with_borders(borders)),
+            ])
+        });
+        let (tops, reds) = tops_and_bands(&document, red);
+        let second = 21.44 + 20.0 + 2.40 + 6.0;
+        assert!(all_close(&tops, &[21.44, second]), "{tops:?}");
+        let (_, blues) = tops_and_bands(&document, blue);
+        assert_eq!(blues.len(), 1, "{blues:?}");
+        assert!(
+            all_close(&[blues[0].0, blues[0].1], &[42.40, 1.44]),
+            "{blues:?}"
+        );
+        let reds: Vec<f64> = reds.iter().map(|band| band.0).collect();
+        assert!(all_close(&reds, &[20.0, second + 20.0 + 0.96]), "{reds:?}");
+    }
+
+    #[test]
+    fn paragraphs_of_one_box_without_a_border_between_keep_no_room_between() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #673: the same two paragraphs with a top and a bottom border and none
+        // between: one box, its top border above the first and its bottom border below the
+        // second, and nothing between them but the 6 pt of spacing.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let borders = ParagraphBorders::default()
+            .with_top(Some(red_border(BorderStyle::Single)))
+            .with_bottom(Some(red_border(BorderStyle::Single)));
+        let document = document(|style| {
+            one_section(vec![
+                lines(style, 1, spacing(0.0, 6.0).with_borders(borders)),
+                lines(style, 1, spacing(0.0, 0.0).with_borders(borders)),
+            ])
+        });
+        let (tops, bands) = tops_and_bands(&document, red);
+        let second = 21.44 + 20.0 + 6.0;
+        assert!(all_close(&tops, &[21.44, second]), "{tops:?}");
+        let ys: Vec<f64> = bands.iter().map(|band| band.0).collect();
+        assert!(all_close(&ys, &[20.0, second + 20.0 + 0.96]), "{ys:?}");
+    }
+
+    #[test]
+    fn paragraphs_with_the_same_borders_and_other_indents_have_a_box_each() {
+        use crate::ir::{BorderStyle, Indent, ParagraphBorders};
+        // Review of #673: the same two paragraphs, the second indented 10 pt: two boxes, each
+        // with its top and its bottom border and their room.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let borders = ParagraphBorders::default()
+            .with_top(Some(red_border(BorderStyle::Single)))
+            .with_bottom(Some(red_border(BorderStyle::Single)));
+        let document = document(|style| {
+            one_section(vec![
+                lines(style, 1, spacing(0.0, 6.0).with_borders(borders)),
+                lines(
+                    style,
+                    1,
+                    spacing(0.0, 0.0)
+                        .with_borders(borders)
+                        .with_indent(Indent::default().with_start(Pt(10.0))),
+                ),
+            ])
+        });
+        let (tops, bands) = tops_and_bands(&document, red);
+        let second = 21.44 + 20.0 + 1.44 + 6.0 + 1.44;
+        assert!(all_close(&tops, &[21.44, second]), "{tops:?}");
+        let ys: Vec<f64> = bands.iter().map(|band| band.0).collect();
+        assert!(
+            all_close(&ys, &[20.0, 42.40, second - 1.44, second + 20.0 + 0.96]),
+            "{ys:?}"
+        );
+    }
+
+    #[test]
+    fn a_floating_object_of_a_bordered_paragraph_is_drawn_where_the_text_goes_around_it() {
+        use crate::ir::{
+            AnchoredObject, BorderStyle, HorizontalAnchor, HorizontalPlacement,
+            HorizontalReference, ImageData, ImageFormat, Inline, ObjectContent, ParagraphBorders,
+            Picture, Size, VerticalAnchor, VerticalPlacement, VerticalReference, Wrap,
+        };
+        // Review of #673: a picture 50 by 40 pt, square wrapped, at the top of a paragraph
+        // whose top border is 31 pt from its text: drawn from the paragraph's top, 20 pt, to
+        // 60 pt; the first line, below the border's room at 52.4 pt, goes beside it, and the
+        // second, from 63.9 pt, at the column's start. The paragraph's top is above the
+        // border's room in laying out the lines as in drawing the picture.
+        let border = red_border(BorderStyle::Single).with_space(Pt(31.0));
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let float = Inline::anchored(
+            AnchoredObject::new(
+                ObjectContent::Picture(Picture::new(image)),
+                Size::new(Pt(50.0), Pt(40.0)),
+                HorizontalAnchor::default()
+                    .with_relative_to(HorizontalReference::Margin)
+                    .with_placement(HorizontalPlacement::Offset(Pt(0.0))),
+                VerticalAnchor::default()
+                    .with_relative_to(VerticalReference::Paragraph)
+                    .with_placement(VerticalPlacement::Offset(Pt(0.0))),
+            )
+            .with_wrap(Wrap::Square),
+        );
+        let paragraph = Paragraph::new(style)
+            .with_props(
+                spacing(0.0, 0.0).with_borders(ParagraphBorders::default().with_top(Some(border))),
+            )
+            .with_inlines([float, Inline::text("A ".repeat(80), style)]);
+        document.add_section(Section::new(setup()).with_blocks([Block::from(paragraph)]));
+        let (laid, _) = laid(&document, 10);
+        let laid = laid.expect("pages");
+        let page = laid.pages.first().expect("a page");
+        let drawn = page
+            .items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Image(image) => Some(image.at.y.0),
+                _ => None,
+            })
+            .expect("the picture");
+        assert!((drawn - 20.0).abs() < 1e-9, "{drawn}");
+        // Where each line starts: the start of its first run, by its baseline.
+        let mut starts: Vec<(f64, f64)> = Vec::new();
+        for item in &page.items {
+            if let DisplayItem::Glyphs(run) = item {
+                let (x, y) = (run.origin.x.0, run.origin.y.0);
+                match starts
+                    .iter_mut()
+                    .find(|(_, baseline)| (baseline - y).abs() < 1e-6)
+                {
+                    Some(start) => start.0 = start.0.min(x),
+                    None => starts.push((x, y)),
+                }
+            }
+        }
+        starts.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert!(starts.len() >= 3, "{starts:?}");
+        assert!(starts[0].0 >= 70.0 - 1e-9, "{starts:?}");
+        assert!((starts[1].0 - 20.0).abs() < 1e-9, "{starts:?}");
+    }
+
+    #[test]
+    fn a_double_border_takes_three_widths_and_draws_two_lines() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #673: a double top border of 0.5 pt, 1 pt from the text: two rectangles
+        // 0.48 pt high, 0.48 pt apart, and the first line 0.48 * 3 + 0.96 pt below the top.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let borders = ParagraphBorders::default().with_top(Some(red_border(BorderStyle::Double)));
+        let document = document(|style| {
+            one_section(vec![lines(
+                style,
+                1,
+                spacing(0.0, 0.0).with_borders(borders),
+            )])
+        });
+        let (laid, _) = laid(&document, 10);
+        let laid = laid.expect("pages");
+        let page = laid.pages.first().expect("a page");
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let rects = rects_of(page, red);
+        let ys: Vec<(f64, f64)> = rects.iter().map(|r| (r.1, r.3)).collect();
+        assert_eq!(ys.len(), 2, "{rects:?}");
+        assert!(close(ys[0].0, 20.0) && close(ys[1].0, 20.96), "{ys:?}");
+        assert!(ys.iter().all(|(_, height)| close(*height, 0.48)), "{ys:?}");
+        let top = page.fragments.first().expect("a fragment").top.0;
+        assert!(close(top, 22.4), "{top}");
+    }
+
+    #[test]
+    fn a_box_cut_over_pages_has_its_top_border_on_the_first_and_its_bottom_on_the_last() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #673: a paragraph of 12 lines of 20 pt with a top and a bottom border, on
+        // pages whose body holds 8 lines: the top border and its room on the first page,
+        // which then holds 7 lines; the bottom border below the last line on the second.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let border = red_border(BorderStyle::Single);
+        let borders = ParagraphBorders::default()
+            .with_top(Some(border))
+            .with_bottom(Some(border));
+        let document = document(|style| {
+            one_section(vec![lines(
+                style,
+                12,
+                spacing(0.0, 0.0)
+                    .with_widow_control(false)
+                    .with_borders(borders),
+            )])
+        });
+        let (laid, _) = laid(&document, 10);
+        let laid = laid.expect("pages");
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let [first, second] = &laid.pages[..] else {
+            panic!("{} pages", laid.pages.len());
+        };
+        let on_first: Vec<f64> = rects_of(first, red).iter().map(|r| r.1).collect();
+        let on_second: Vec<f64> = rects_of(second, red).iter().map(|r| r.1).collect();
+        assert!(
+            on_first.len() == 1 && close(on_first[0], 20.0),
+            "{on_first:?}"
+        );
+        let fragment = first.fragments.first().expect("a fragment");
+        assert_eq!(fragment.lines.len(), 7);
+        let last = second.fragments.first().expect("a fragment");
+        assert!(close(last.top.0, 20.0), "{}", last.top.0);
+        let bottom = 20.0 + 5.0 * 20.0 + 0.96;
+        assert!(
+            on_second.len() == 1 && close(on_second[0], bottom),
+            "{on_second:?}"
+        );
+    }
+
+    #[test]
+    fn a_border_of_another_style_is_drawn_as_a_line_and_reported() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // Review of #673: a dashed top border is stroked, 0.48 pt wide, and reported.
+        let borders = ParagraphBorders::default().with_top(Some(red_border(BorderStyle::Dashed)));
+        let document = document(|style| {
+            one_section(vec![lines(
+                style,
+                1,
+                spacing(0.0, 0.0).with_borders(borders),
+            )])
+        });
+        let (laid, report) = laid(&document, 10);
+        let laid = laid.expect("pages");
+        let page = laid.pages.first().expect("a page");
+        let widths: Vec<f64> = page
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Line(line) => Some(line.width.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(widths, [0.48]);
+        assert!(
+            report
+                .entries()
+                .iter()
+                .any(|entry| entry.message().contains("drawn as a plain line")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
     fn paragraph_shading_is_behind_each_page_s_lines_from_the_outermost_indent() {
         use crate::ir::{Border, ColorValue, Indent, ParagraphBorders, Shading};
         let grey = officewright_core::Color::rgb(200, 200, 200);
@@ -7983,8 +8596,10 @@ mod tests {
                 )]
             ]
         );
+        // Its top border, of no width and no space, takes no room and draws nothing, and is
+        // not reported (#597).
         assert!(
-            report
+            !report
                 .entries()
                 .iter()
                 .any(|entry| entry.message().contains("borders")),
@@ -10895,6 +11510,36 @@ mod tests {
         );
         assert!(
             messages.contains(&"floating objects in text boxes are not drawn".to_owned()),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn a_text_box_s_paragraph_borders_are_reported() {
+        use crate::ir::{Border, ParagraphBorders};
+        // Review of #673: the borders of a paragraph in a text box are not drawn yet, and
+        // that is reported, in the words row 12 of the gate counts.
+        let document = document(|style| {
+            let bordered = text_paragraph(
+                style,
+                "B",
+                spacing(0.0, 0.0)
+                    .with_borders(ParagraphBorders::default().with_top(Some(Border::default()))),
+            );
+            let in_box = text_box(vec![bordered]);
+            vec![Section::new(setup()).with_blocks(vec![holding(
+                style,
+                vec![floating_box(in_box, (100.0, 100.0), (150.0, 20.0))],
+            )])]
+        });
+        let (laid, report) = laid(&document, 10);
+        assert!(laid.is_ok());
+        let messages = messages(&report);
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.starts_with("paragraph borders are not drawn yet")
+                    && m.contains("text boxes")),
             "{messages:?}"
         );
     }
