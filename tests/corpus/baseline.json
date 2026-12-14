@@ -2298,8 +2298,8 @@
     },
     "tests/corpus/word-rules/E-tab-leader-no-underscore.docx": {
       "line_agreement": 0.5,
-      "ssim_mean": 0.8922,
-      "ssim_min": 0.8922,
+      "ssim_mean": 0.9791,
+      "ssim_min": 0.9791,
       "text_score": 0.7109
     },
     "tests/corpus/word-rules/E-tab-leader.docx": {
