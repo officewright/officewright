@@ -3603,6 +3603,57 @@ mod tests {
     }
 
     #[test]
+    fn the_cuts_of_every_part_of_a_line_given_up_are_put_back() {
+        // In the test font with a space kerned 1 pt closer to the `A` after it, the first
+        // line, `AA` of 30 pt then words of 10 pt, is fitted first as high as 11.5, beside
+        // the object from 100 to 160 alone: in parts from 0 to 100 and from 160 to 260, each
+        // ending at a space where the run is shaped again on each side. As high as its 30 pt
+        // text, 34.5, it meets the object from 0 to 30, from 30 down, and is fitted again
+        // from 30 to 100 and from 160 to 260. Both cuts of the round given up are put back,
+        // the last first: the spaces before the cuts the lines end at now are kerned, as in
+        // lines that never met those cuts. With the first round's left cut kept, the space
+        // after the right part's first word would be shaped apart, 1 pt wider, and the
+        // right part end at 236; with its right cut kept, the second line's left part would
+        // end at 80.5.
+        let make = |_, _, document: &mut Document| {
+            let [small, big] = [10.0, 30.0].map(|size| {
+                document.add_run_style(
+                    RunStyle::default()
+                        .with_fonts(RunFonts::new("Officewright Test"))
+                        .with_size(Pt(size))
+                        .with_kern_min(Some(Pt(1.0))),
+                )
+            });
+            vec![
+                Inline::text("AA", big),
+                Inline::text(" ".to_owned() + &words(20), small),
+            ]
+        };
+        let band = |(left, right, top): (f64, f64, f64)| crate::wrap::Exclusion {
+            top,
+            bottom: 200.0,
+            left,
+            right,
+            side: Some(crate::ir::WrapSide::BothSides),
+        };
+        let objects = [band((100.0, 160.0, 0.0)), band((0.0, 30.0, 30.0))];
+        let font = crate::testing::with_kerned_space(minimal(), -100);
+        let paragraph = (font, ParagraphProps::default(), make);
+        let (layout, messages) = lay_around_full(paragraph, &objects, Vec::new());
+        let (Some(first), Some(second)) = (layout.lines.first(), layout.lines.get(1)) else {
+            panic!("two lines: {:?}", layout.lines);
+        };
+        let rooms = [(Pt(30.0), Pt(100.0)), (Pt(160.0), Pt(260.0))];
+        assert_eq!((first.rooms(), first.height), (rooms.to_vec(), Pt(34.5)));
+        // `AA` and a word after a kerned space; three words with two.
+        assert_eq!(part_extents(first), [(30.0, 91.5), (160.0, 235.0)]);
+        // Two words with one.
+        assert_eq!(second.rooms(), rooms);
+        assert_eq!(part_extents(second).first(), Some(&(30.0, 79.5)));
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+
+    #[test]
     fn the_indents_hold_beside_an_object_where_they_are_past_its_room() {
         // Indents of 120 at the start and 30 at the end: beside the object, whose room is
         // from 110 to 260, the lines go from 120 to 230, and take 4 words, not the 5 the
