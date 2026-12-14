@@ -8,7 +8,8 @@ use officewright_core::Pt;
 
 use crate::fonts::Fonts;
 use crate::ir::{
-    Block, CompatFlag, Document, Inline, ObjectContent, Paragraph, ParagraphProps, Size, TextBox,
+    Block, Border, BorderStyle, CompatFlag, Document, Inline, ObjectContent, Paragraph,
+    ParagraphProps, Size, TextBox,
 };
 use crate::itemize::{FieldValues, Item, Itemized, itemize_with, shape_runs};
 use crate::lines::{Breaker, Input, Line, LineEnd, inline_at};
@@ -440,6 +441,62 @@ pub(crate) fn space_after(document: &Document, props: &ParagraphProps) -> Pt {
     } else {
         spacing.after()
     }
+}
+
+/// How Word scales the widths and spaces of a paragraph's borders: each eighth of a point
+/// becomes 1/600 in, 0.96 of it. Word's PDFs of `E-cut-lines-text` and
+/// `E-para-shading-borders-sides` draw a border of 0.5 pt 0.48 pt wide, of 0.75 pt 0.72,
+/// of 1.5 pt 1.44, and keep a space of 1 pt as 0.96 pt and of 4 pt as 3.84 (#597).
+pub(crate) const BORDER_SCALE: f64 = 0.96;
+
+/// Whether paragraphs with `above` and `below`, one under the other, share one box of
+/// borders: with the same borders and the same indents, Word draws the top border above
+/// the first and the bottom border below the last only, and the border between them
+/// (`w:between`) in between.
+pub(crate) fn same_border_box(above: &ParagraphProps, below: &ParagraphProps) -> bool {
+    above.borders() == below.borders() && above.indent() == below.indent()
+}
+
+/// The room a paragraph with `props` keeps above its first line for its top border, after
+/// the paragraph `above` it: the border's width and its space, scaled as Word draws them
+/// ([`BORDER_SCALE`]); none where it shares its box with the paragraph above.
+pub(crate) fn border_room_above(props: &ParagraphProps, above: Option<&ParagraphProps>) -> f64 {
+    if above.is_some_and(|above| same_border_box(above, props)) {
+        return 0.0;
+    }
+    props.borders().top().map_or(0.0, border_room)
+}
+
+/// The room a paragraph with `props` keeps below its last line for its bottom border,
+/// before the paragraph `below` it: the border between it and `below` where the two share a
+/// box, else its bottom border.
+pub(crate) fn border_room_below(props: &ParagraphProps, below: Option<&ParagraphProps>) -> f64 {
+    let borders = props.borders();
+    let border = if below.is_some_and(|below| same_border_box(props, below)) {
+        borders.between()
+    } else {
+        borders.bottom()
+    };
+    border.map_or(0.0, border_room)
+}
+
+/// The room `border` takes across its line: the lines it draws and its space. A double
+/// border is two lines and the gap between them, each as wide as the border's width (Word
+/// draws a double 0.5 pt border as 0.48, 0.51 and 0.48 pt); the other styles of several
+/// lines take one width each and their gaps, a hypothesis until a Word render.
+pub(crate) fn border_room(border: Border) -> f64 {
+    let lines = match border.style() {
+        BorderStyle::Double => 3.0,
+        BorderStyle::Triple => 5.0,
+        BorderStyle::Single
+        | BorderStyle::Thick
+        | BorderStyle::Dotted
+        | BorderStyle::Dashed
+        | BorderStyle::DotDash
+        | BorderStyle::DotDotDash => 1.0,
+        _ => 3.0,
+    };
+    BORDER_SCALE * (border.width().0 * lines + border.space().0)
 }
 
 /// Whether automatic spacing is on in `document`.

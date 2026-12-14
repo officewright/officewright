@@ -1644,7 +1644,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 Some(line) if empty => gap.min((bottom - self.cursor - line.advance()).max(0.0)),
                 _ => gap,
             };
-            let top = self.cursor + gap;
             // The paragraphs it meets, whose styles decide whether contextual spacing leaves
             // its own spacing out: the one above it on the page, and the next.
             let neighbours = (
@@ -1658,7 +1657,17 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .map(Paragraph::props),
             );
             // Floating objects are positioned from the paragraph's top (`float_position`).
-            let space = space_laid_above(self.document, neighbours.0, props, top - self.cursor);
+            let space = space_laid_above(self.document, neighbours.0, props, gap);
+            // Its top border, under the space above and over its first line, unless the
+            // paragraph above on the page shares its box (`E-cut-lines-text`; #597). That a
+            // box going on at the top of a page draws its top border there again is a
+            // hypothesis until a Word render.
+            let border = if first == 0 {
+                paragraph::border_room_above(props, neighbours.0)
+            } else {
+                0.0
+            };
+            let top = self.cursor + gap + border;
             // The lines go around the objects of the lines that stay on the page, those the
             // page draws (`Painting::float`), and those of line `first` whatever happens to
             // it: where one they went around goes on to a later page with its line, they are
@@ -2024,7 +2033,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         )?;
         let bottom = self.notes_top()?;
         let mut items = Vec::new();
-        tables::report_borders(paragraph, &flowed.location, self.fonts);
+        if paragraph.props().borders().bar().is_some() {
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                &flowed.location,
+                "paragraph borders are not drawn yet beside the paragraph (w:bar)".to_owned(),
+            );
+        }
         let origin = Point {
             x: left,
             y: Pt(top),
@@ -2068,6 +2083,34 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             bar_reach: (above, below),
         };
         painting.paint_shading(lines.clone(), origin, &mut items);
+        // The top border where the part starts the paragraph's box, the bottom one, or the
+        // one between it and the next paragraph of its box, where it ends the paragraph:
+        // as `place` and the end of this function keep room for them.
+        let borders = props.borders();
+        let top_border = borders.top().filter(|_| {
+            lines.start == 0
+                && !neighbours
+                    .0
+                    .is_some_and(|above| paragraph::same_border_box(above, props))
+        });
+        let bottom_border = if lines.end >= layout.lines.len() {
+            if neighbours
+                .1
+                .is_some_and(|below| paragraph::same_border_box(props, below))
+            {
+                borders.between()
+            } else {
+                borders.bottom()
+            }
+        } else {
+            None
+        };
+        painting.paint_borders(
+            lines.clone(),
+            origin,
+            (top_border, bottom_border),
+            &mut items,
+        );
         // Floating objects positioned from the paragraph are measured from its top
         // (`float_position`).
         let space = space_laid_above(self.document, neighbours.0, props, top - self.cursor);
@@ -2114,7 +2157,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 repeated: false,
             });
         }
-        self.cursor = top + height;
+        // Its bottom border, or the border between it and the next paragraph of its box,
+        // below its last line (#597). That the room may reach past the bottom of the body,
+        // as it does not count where the lines fit, is a hypothesis until a Word render.
+        let border = if lines.end >= layout.lines.len() {
+            paragraph::border_room_below(props, neighbours.1)
+        } else {
+            0.0
+        };
+        self.cursor = top + height + border;
         self.above = Some(index);
         Ok(())
     }
@@ -7942,8 +7993,9 @@ mod tests {
                 )]
             ]
         );
+        // Its top border, of no width, is drawn and not reported (#597).
         assert!(
-            report
+            !report
                 .entries()
                 .iter()
                 .any(|entry| entry.message().contains("borders")),
