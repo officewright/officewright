@@ -176,15 +176,16 @@ impl Line {
     }
 
     /// Whether the line wraps: it ends where what follows does not fit, or its text goes
-    /// on from one of its parts to the next.
+    /// on from one of its parts to a later one, the parts it leaves empty where what would
+    /// start them does not fit there included: its last part that holds pieces is not its
+    /// first.
     pub(crate) fn wraps(&self) -> bool {
         self.end == LineEnd::Wrap
             || self
                 .parts
                 .iter()
-                .filter(|part| !part.pieces.is_empty())
-                .count()
-                > 1
+                .rposition(|part| !part.pieces.is_empty())
+                .is_some_and(|last| last > 0)
     }
 }
 
@@ -3628,7 +3629,8 @@ mod tests {
     fn a_word_wider_than_a_part_goes_whole_to_a_later_part_and_is_cut_only_in_the_last() {
         // A part of 25 pt left of the object does not hold a word of six letters, 36 pt: it
         // stays empty, and the word starts the part right of the object whole, with the
-        // two words after it, where the line starts.
+        // two words after it, where the line starts. The line wraps from the empty part to
+        // the next, where Word would hyphenate (#671).
         let object = [crate::wrap::Exclusion {
             left: 25.0,
             ..object_in_the_middle()[0]
@@ -3646,7 +3648,8 @@ mod tests {
                 .is_some_and(|part| part.pieces.is_empty())
         );
         assert_eq!((line.start, line.width), (Pt(160.0), Pt(89.0)));
-        assert!(!line.wraps());
+        assert_eq!(line.end, LineEnd::Paragraph);
+        assert!(line.wraps());
         assert!(messages.is_empty(), "{messages:?}");
         // A word of twenty letters, 120 pt, is wider than both parts: the left part stays
         // empty, and the right one, the line's last, takes what fits of it, 16 letters up

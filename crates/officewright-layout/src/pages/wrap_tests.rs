@@ -1152,6 +1152,53 @@ fn automatic_hyphenation_is_reported_where_a_line_wraps_from_part_to_part() {
 }
 
 #[test]
+fn automatic_hyphenation_is_reported_where_a_line_skips_a_part_too_narrow_for_its_text() {
+    use crate::ir::{DocumentSettings, Hyphenation};
+
+    // A picture 60 by 50 at 20 pt from the margin, wrapped square with no distances: the
+    // room beside it is from 20 to 40, 20 pt, and from 100 to 280, which takes 6 words. A
+    // word, 24 pt, does not fit the left part: a paragraph of one word, or of six, leaves it
+    // empty and is one line in the right part, which wraps from the left part, where Word
+    // would hyphenate (#671). A word of 18 pt fits the left part, where the paragraph ends:
+    // its line does not wrap, the right part left empty.
+    let make = |text: String| {
+        let settings =
+            DocumentSettings::default().with_hyphenation(Hyphenation::default().with_auto(true));
+        let mut document = Document::new(settings);
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let object = picture(
+            &mut document,
+            (60.0, 50.0),
+            at(20.0),
+            from_paragraph(0.0),
+            Wrapping::square([0.0; 4]),
+        );
+        let block = Paragraph::new(style)
+            .with_props(exact())
+            .with_inlines([object, Inline::text(text, style)])
+            .into();
+        document.add_section(Section::new(setup()).with_blocks(vec![block]));
+        document
+    };
+    let hyphenation = "automatic hyphenation is not done: words are not hyphenated at the ends \
+                       of lines";
+    for count in [1, 6] {
+        let (laid, report) = lay(&make(vec!["AAAA"; count].join(" ")));
+        let parts = parts(&laid.pages[0]);
+        assert_eq!(parts.iter().map(|part| part.0).collect::<Vec<_>>(), [100.0]);
+        assert_eq!(words_per_part(&parts), [count]);
+        assert_eq!(messages(&report), [hyphenation]);
+    }
+    let (laid, report) = lay(&make("AAA".to_owned()));
+    assert_eq!(parts(&laid.pages[0]), [(20.0, 36.0, "AAA".to_owned())]);
+    assert!(messages(&report).is_empty(), "{:?}", messages(&report));
+}
+
+#[test]
 fn objects_whose_effects_take_more_than_their_frames_keep_the_room_beside_them_small() {
     use crate::wrap::MAX_EXCLUSIONS;
 
