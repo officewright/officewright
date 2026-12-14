@@ -516,7 +516,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 let cell = self.cell(row, placed.cell);
                 laid.push(match (cell, placed.merge) {
                     (Some(cell), Merge::Single | Merge::Spans(_)) => {
-                        let margins = self.margins(cell);
+                        let margins = self.laid_margins(row, cell);
                         let width = self.content_width(placed, &margins);
                         let mut location = self.location.clone();
                         for step in [
@@ -1232,14 +1232,39 @@ impl<'d, 'l> Prepared<'d, 'l> {
             .unwrap_or_else(|| self.table.props().cell_margins())
     }
 
+    /// The margins `cell` of row `row` is laid out with: its own or the table's at the
+    /// start, the end and the bottom, and at the top the largest top margin of the row's
+    /// cells. Word's renders show a top margin moving the text of every cell of its row
+    /// down: `E-table-row-exact-margins.docx`, cases 01 and 02, where only the first cell
+    /// of a row has a top margin, 10 pt, and the other cells' text starts 10 pt down with
+    /// it (cases 04 and 05, where every cell has it, alike), and
+    /// `E-table-vmerge-heights.docx` and `-14`, case 07, where the top margin of a merge
+    /// starting in a row moves the merge beside it down. Hypotheses until a Word render:
+    /// the cells of the row merged into the cells above and those that hide their mark
+    /// count with their own margins, as they do in the row's largest bottom margin; a
+    /// merge takes the top margin of its first row; each piece of a row cut over pages
+    /// takes it; the rows of a nested table take theirs from their own cells; a row of no
+    /// exact height grows to hold the cells it moves down; and each cell keeps its own
+    /// bottom margin in such a row, as no render has its cells with different bottom
+    /// margins.
+    fn laid_margins(&self, row: usize, cell: &Cell) -> CellMargins {
+        self.margins(cell)
+            .with_top(Pt(self.largest_margin(row, CellMargins::top)))
+    }
+
     /// The largest bottom margin of the cells of row `row`.
     fn largest_bottom_margin(&self, row: usize) -> f64 {
+        self.largest_margin(row, CellMargins::bottom)
+    }
+
+    /// The largest margin on the side `side` gives of the cells of row `row`.
+    fn largest_margin(&self, row: usize, side: fn(&CellMargins) -> Pt) -> f64 {
         self.table
             .rows()
             .get(row)
             .into_iter()
             .flat_map(|row| row.cells())
-            .map(|cell| self.margins(cell).bottom().0)
+            .map(|cell| side(&self.margins(cell)).0)
             .fold(0.0, f64::max)
     }
 
@@ -3363,7 +3388,12 @@ mod tests {
             ]);
         let (_, bands) = laid(&document, &table, (400.0, &[]));
         let heights: Vec<f64> = bands.iter().map(|band| band.height.0).collect();
-        assert_eq!(heights, [90.0]);
+        // The cell going on the merge in the third row has the margins as its own, and
+        // its top margin moves that row's own text down as any cell's top margin moves
+        // its row's (a hypothesis for such a cell until a Word render: in Word's
+        // `E-table-vmerge-heights.docx` only the merge's first cell has margins): rows of
+        // 20, 30 and 45 pt.
+        assert_eq!(heights, [95.0]);
     }
 
     #[test]
@@ -3451,6 +3481,124 @@ mod tests {
         let (_, bands) = laid(&document, &bordered, (400.0, &[]));
         let heights: Vec<f64> = bands.iter().map(|band| band.height.0).collect();
         assert_eq!(heights, [21.5, 30.0, 23.0]);
+    }
+
+    #[test]
+    fn a_cell_s_top_margin_moves_the_text_of_every_cell_of_its_row_down() {
+        let (document, style) = document(CompatMode::Word2013);
+        let top = |points: f64| Some(CellMargins::default().with_top(Pt(points)));
+        // Where the first line of each cell is drawn, by its text, from the table's top.
+        let tops = |table: &Table| -> Vec<(String, f64)> {
+            let (_, bands) = laid(&document, table, (400.0, &[]));
+            let mut y = 0.0;
+            let mut tops = Vec::new();
+            for band in &bands {
+                for (_, at, text) in glyphs(band) {
+                    if !tops.iter().any(|(seen, _)| *seen == text) {
+                        tops.push((text, y + at));
+                    }
+                }
+                y += band.height.0;
+            }
+            tops
+        };
+        let text = |text: &str, y: f64| (text.to_owned(), y);
+        // Word's render of `E-table-row-exact-margins.docx`, case 02: only the first cell of
+        // a row of exact height has a top margin, of 10 pt, and the text of every cell of
+        // the row starts 10 pt down with it. The row keeps its height.
+        let exact = |margin| {
+            Table::default()
+                .with_grid([Pt(100.0), Pt(100.0), Pt(100.0)])
+                .with_props(fixed_props())
+                .with_rows(vec![
+                    row(vec![
+                        cell(vec![lines(style, 1, "A")]),
+                        cell(vec![lines(style, 1, "A")]),
+                        cell(vec![lines(style, 1, "A")]),
+                    ]),
+                    row(vec![
+                        cell(vec![lines(style, 1, "B")]).with_margins(top(margin)),
+                        cell(vec![lines(style, 1, "C")]),
+                        cell(vec![lines(style, 1, "D")]),
+                    ])
+                    .with_height(RowHeight::Exact(Pt(40.0))),
+                    row(vec![cell(vec![lines(style, 1, "E")])]),
+                ])
+        };
+        let flush = tops(&exact(0.0));
+        let line = flush
+            .iter()
+            .find(|(drawn, _)| drawn == "B")
+            .map_or(f64::NAN, |(_, y)| *y);
+        assert_eq!(
+            tops(&exact(10.0)),
+            [
+                text("A", line - 20.0),
+                text("B", line + 10.0),
+                text("C", line + 10.0),
+                text("D", line + 10.0),
+                text("E", line + 40.0),
+            ]
+        );
+        // In a row of no exact height a cell without the margin is moved down by it too,
+        // and the row grows to hold its lines: 10 pt and three lines of 20 pt (that it
+        // grows is a hypothesis until a Word render has such a cell taller than the one
+        // with the margin).
+        let grown = Table::default()
+            .with_grid([Pt(100.0), Pt(100.0)])
+            .with_props(fixed_props())
+            .with_rows(vec![
+                row(vec![
+                    cell(vec![lines(style, 1, "B")]).with_margins(top(10.0)),
+                    cell(vec![lines(style, 3, "C")]),
+                ]),
+                row(vec![cell(vec![lines(style, 1, "E")])]),
+            ]);
+        let first = line - 20.0;
+        assert_eq!(
+            tops(&grown),
+            [
+                text("B", first + 10.0),
+                text("C", first + 10.0),
+                text("E", first + 70.0),
+            ]
+        );
+        // `E-table-vmerge-heights.docx`, case 07: the top margin of a merge starting in a
+        // row of only merged cells moves down the merge of one line starting beside it,
+        // and not the next row, whose cells have no margins of their own.
+        let merged = |merge, text| cell(vec![lines(style, 1, text)]).with_vertical_merge(merge);
+        let spaced = cell(vec![lines(style, 2, "C")])
+            .with_vertical_merge(VerticalMerge::Restart)
+            .with_margins(top(4.0));
+        let table = Table::default()
+            .with_grid([Pt(100.0), Pt(100.0), Pt(100.0)])
+            .with_props(fixed_props())
+            .with_rows(vec![
+                row(vec![
+                    merged(VerticalMerge::Restart, "A"),
+                    cell(vec![lines(style, 1, "A")]),
+                    cell(vec![lines(style, 1, "A")]),
+                ]),
+                row(vec![
+                    merged(VerticalMerge::Continue, ""),
+                    spaced,
+                    merged(VerticalMerge::Restart, "M"),
+                ]),
+                row(vec![
+                    cell(vec![lines(style, 1, "D")]),
+                    merged(VerticalMerge::Continue, ""),
+                    merged(VerticalMerge::Continue, ""),
+                ]),
+            ]);
+        assert_eq!(
+            tops(&table),
+            [
+                text("A", first),
+                text("C", first + 24.0),
+                text("M", first + 24.0),
+                text("D", first + 44.0),
+            ]
+        );
     }
 
     #[test]

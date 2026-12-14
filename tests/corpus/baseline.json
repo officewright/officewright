@@ -2494,10 +2494,10 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-table-row-exact-cut.docx": {
-      "line_agreement": 0.9756,
-      "ssim_mean": 0.9835,
-      "ssim_min": 0.9835,
-      "text_score": 0.9801
+      "line_agreement": 1.0,
+      "ssim_mean": 0.9852,
+      "ssim_min": 0.9852,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-table-row-exact-height.docx": {
       "line_agreement": 1.0,
@@ -2506,11 +2506,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-table-row-exact-margins.docx": {
-      "line_agreement": 0.9765,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.982,
-      "ssim_min": 0.9649,
-      "text_score": 0.986
+      "ssim_mean": 0.9838,
+      "ssim_min": 0.9684,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-table-row-exact-valign.docx": {
       "line_agreement": 1.0,

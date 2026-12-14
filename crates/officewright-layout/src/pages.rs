@@ -4228,7 +4228,11 @@ mod tests {
         // A cell that has ended still takes its margins on the pages its row goes on to: a
         // line with margins of 50 pt above and below, beside thirty lines, after a page of
         // a header row of seven lines and a row. The header row is left off every page of
-        // the row, as it and the ended cell's margins leave no room for a line.
+        // the row, as it and the ended cell's margins leave no room for a line. The top
+        // margin is the row's, so the thirty lines start 50 pt down on every page too, as
+        // Word moves the text of every cell of a row down by one cell's top margin
+        // (`tables::Prepared::laid_margins`; that it does so on every page of a row cut
+        // over pages is a hypothesis until a Word render).
         let ended = laid(&|style| {
             use crate::ir::CellMargins;
 
@@ -4252,7 +4256,7 @@ mod tests {
                 ]),
             ]
         });
-        assert_eq!(ended, (vec![2, 1, 1, 1, 1], 0, true));
+        assert_eq!(ended, (vec![2, 1, 1, 1, 1, 1, 1], 0, true));
         // Each cell's first piece is measured from where it goes on, down to where a page
         // may end there: two cells, a line of 100 pt then ten lines, and a line of 100 pt
         // then one of 120 pt, below a header row of four lines.
