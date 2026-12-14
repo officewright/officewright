@@ -16,9 +16,6 @@ pub(crate) struct NoteNumbers {
     /// The notes numbered in a section that starts their numbers again on each page: by
     /// the section, the start, the format and the language of their numbers.
     paged: HashMap<NoteId, Paged>,
-    /// The notes referenced in headers and footers, where a reference shows no number
-    /// unless the body numbers its note.
-    framed: HashSet<NoteId>,
     /// How numbers are written otherwise than their formats say: in decimal, or in
     /// English for a language without words.
     pub(crate) departures: Departures,
@@ -47,10 +44,8 @@ impl NoteNumbers {
     /// 2.1.302 b and 2.1.305 a), nor a second reference to a note, nor one in the result
     /// of a field the layout computes, which is not laid out. One in hidden text is
     /// numbered, a hypothesis until a Word render. References in headers and footers take
-    /// no number and mark their notes: a reference to a marked note that the body does
-    /// not number shows none, wherever it stands, which the itemizer reports where the
-    /// first such reference is laid out; one to a note the body numbers shows that
-    /// number.
+    /// no number: one to a note the body does not number shows none, as Word's render of
+    /// `E-footnote-header.docx` shows; one to a note the body numbers shows that number.
     pub(crate) fn new(document: &Document) -> Self {
         let mut numbers = Self::default();
         let mut next = Counters::default();
@@ -125,12 +120,6 @@ impl NoteNumbers {
     pub(crate) fn text(&self, note: NoteId) -> Option<&str> {
         self.numbers.get(&note).map(String::as_str)
     }
-
-    /// Whether `note` is referenced in a header or footer, so that a reference to it that
-    /// shows no number is reported.
-    pub(crate) fn framed(&self, note: NoteId) -> bool {
-        self.framed.contains(&note)
-    }
 }
 
 /// The next number of each kind of note, and how many of each are numbered so far.
@@ -185,8 +174,8 @@ struct Walk<'a, 'd> {
     index: usize,
     numbers: &'a mut NoteNumbers,
     next: &'a mut Counters,
-    /// Whether the blocks walked are a header's or footer's, whose references are marked
-    /// instead of numbered.
+    /// Whether the blocks walked are a header's or footer's, whose references take no
+    /// number.
     frames: bool,
 }
 
@@ -209,7 +198,7 @@ impl Walk<'_, '_> {
         self.inlines(paragraph.inlines(), true);
     }
 
-    /// Numbers the references of `inlines`, or marks them in headers and footers, those of
+    /// Numbers the references of `inlines`, but not those of headers and footers, those of
     /// the stored result of a field the layout does not compute too, one field deep, as
     /// the itemizer lays results out. A text box's references are passed over, as Word
     /// ignores them.
@@ -220,13 +209,7 @@ impl Walk<'_, '_> {
                     note,
                     custom_mark,
                     style,
-                } if !custom_mark => {
-                    if self.frames {
-                        self.numbers.framed.insert(*note);
-                    } else {
-                        self.reference(*note, *style);
-                    }
-                }
+                } if !custom_mark && !self.frames => self.reference(*note, *style),
                 Inline::Field(field) if results && !crate::itemize::computed(field.kind()) => {
                     self.inlines(field.result(), false);
                 }
@@ -373,20 +356,6 @@ mod tests {
         assert_eq!(numbers.text(headed_in_box), None);
         assert_eq!(numbers.text(footed), None);
         assert_eq!(numbers.text(evened), None);
-        // The references of headers and footers are marked, those of their fields' results
-        // too, but not those of their text boxes, nor any of the body's.
-        let framed = [headed, headed_in_field, footed, evened];
-        assert!(framed.iter().all(|&id| numbers.framed(id)));
-        let unframed = [
-            first,
-            second,
-            end,
-            custom,
-            boxed,
-            boxed_in_field,
-            headed_in_box,
-        ];
-        assert!(!unframed.iter().any(|&id| numbers.framed(id)));
         assert!(numbers.departures == Departures::default() && !numbers.unplaced(&[]));
     }
 

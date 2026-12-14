@@ -5615,14 +5615,12 @@ mod tests {
     }
 
     #[test]
-    fn numbers_written_otherwise_and_references_that_show_no_number_are_reported() {
+    fn note_numbers_written_otherwise_are_reported_and_references_in_headers_are_not() {
         use crate::ir::{
             InlineObject, Note, NoteKind, NoteProps, NoteRestart, NumberFormat, ObjectContent, Size,
         };
         const DECIMAL: &str =
             "numbers in a format the layout does not write are written as decimal";
-        const FRAMES: &str =
-            "note references in headers and footers show no number, and their notes are left out";
         // A section whose footnotes are numbered in a format the layout does not write and
         // start again on each page, with its one footnote referenced nowhere, in the
         // body, in a text box of the body, in a field's result in that box, in the header,
@@ -5679,37 +5677,42 @@ mod tests {
             let (laid, report) = laid(&document, 10);
             let mut texts = texts(&laid.expect("pages").pages[0]);
             texts.sort();
-            let messages = messages(&report);
-            let reported = [DECIMAL, FRAMES].map(|m| messages.iter().any(|r| r == m));
-            (texts, reported)
+            let unsupported: Vec<String> = report
+                .iter()
+                .filter(|entry| entry.kind() == ReportKind::FeatureUnsupported)
+                .map(|entry| entry.message().to_owned())
+                .collect();
+            (texts, unsupported)
         };
+        let none: Vec<String> = Vec::new();
         // Numbered in the body, in decimal, which is reported, from the start on its page;
         // the number in the text's style is one run with it.
         assert_eq!(
             lay(Place::Body),
-            (vec!["A1".into(), "Z".into()], [true, false])
+            (vec!["A1".into(), "Z".into()], vec![DECIMAL.to_owned()])
         );
         // A footnote referenced nowhere numbers nothing, and nothing is reported; nor is
         // one in a text box, which Word ignores, even in a field's result there.
         assert_eq!(
             lay(Place::Nowhere),
-            (vec!["A".into(), "Z".into()], [false; 2])
+            (vec!["A".into(), "Z".into()], none.clone())
         );
         for place in [Place::TextBox, Place::TextBoxField] {
             assert_eq!(
                 lay(place),
-                (vec!["A".into(), "B".into(), "Z".into()], [false; 2])
+                (vec!["A".into(), "B".into(), "Z".into()], none.clone())
             );
         }
-        // One in the header shows no number, which is reported, also when a text box
-        // references the note too.
+        // One in the header shows no number and its note is left out, also when a text
+        // box references the note too: as Word's render of `E-footnote-header.docx`
+        // shows, so nothing is reported (#549).
         assert_eq!(
             lay(Place::Header),
-            (vec!["A".into(), "Z".into()], [false, true])
+            (vec!["A".into(), "Z".into()], none.clone())
         );
         assert_eq!(
             lay(Place::HeaderAndTextBox),
-            (vec!["A".into(), "B".into(), "Z".into()], [false, true])
+            (vec!["A".into(), "B".into(), "Z".into()], none)
         );
     }
 

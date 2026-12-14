@@ -413,20 +413,17 @@ impl Builder<'_, '_, '_> {
                 if endnote {
                     self.unsupported("endnotes are not laid out yet: their texts are left out");
                 }
-                // The note's number, unless the text after it is the mark.
+                // The note's number, unless the text after it is the mark. A note that only
+                // headers and footers reference has none: its references show no number,
+                // and no page shows the note, as Word's render of
+                // `E-footnote-header.docx` shows.
                 if !custom_mark {
-                    if let Some(values) = self.fields {
-                        match values.notes.text(*note) {
-                            Some(number) => {
-                                let number = number.to_owned();
-                                self.text(&number, *style);
-                            }
-                            None if values.notes.framed(*note) => self.unsupported(
-                                "note references in headers and footers show no number, and \
-                                 their notes are left out",
-                            ),
-                            None => {}
-                        }
+                    let number = self
+                        .fields
+                        .and_then(|values| values.notes.text(*note))
+                        .map(str::to_owned);
+                    if let Some(number) = number {
+                        self.text(&number, *style);
                     }
                 }
                 self.item(Item::NoteReference(path, *style));
