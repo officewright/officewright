@@ -11278,5 +11278,212 @@ class ObjectLineHeight(unittest.TestCase):
         self.assertIn("such as doNotUseIndentAsNumberingTabStop", doc.purpose)
 
 
+
+def cmap_codes(path, platform, encoding):
+    """The characters a font's cmap subtable of format 4 or 12 maps to a glyph other than 0,
+    or None when the font has no such subtable."""
+    cmap = font_tables(path)[b"cmap"]
+    (subtables,) = struct.unpack(">H", cmap[2:4])
+    for i in range(subtables):
+        found = struct.unpack(">HHI", cmap[4 + 8 * i: 12 + 8 * i])
+        if found[:2] == (platform, encoding):
+            sub = cmap[found[2]:]
+            break
+    else:
+        return None
+    (fmt,) = struct.unpack(">H", sub[0:2])
+    codes = set()
+    if fmt == 12:
+        (groups,) = struct.unpack(">I", sub[12:16])
+        for g in range(groups):
+            first, last, glyph = struct.unpack(">III", sub[16 + 12 * g: 28 + 12 * g])
+            codes.update(code for code in range(first, last + 1) if glyph + code - first)
+        return codes
+    if fmt != 4:
+        raise AssertionError(f"cmap subtable of format {fmt}")
+    segments = struct.unpack(">H", sub[6:8])[0] // 2
+    ends = struct.unpack(f">{segments}H", sub[14: 14 + 2 * segments])
+    at = 16 + 2 * segments
+    starts = struct.unpack(f">{segments}H", sub[at: at + 2 * segments])
+    deltas = struct.unpack(f">{segments}h", sub[at + 2 * segments: at + 4 * segments])
+    ranges_at = at + 4 * segments
+    ranges = struct.unpack(f">{segments}H", sub[ranges_at: ranges_at + 2 * segments])
+    for k in range(segments):
+        for code in range(starts[k], ends[k] + 1):
+            if ranges[k] == 0:
+                glyph = (code + deltas[k]) & 0xFFFF
+            else:
+                place = ranges_at + 2 * k + ranges[k] + 2 * (code - starts[k])
+                (glyph,) = struct.unpack(">H", sub[place: place + 2])
+                glyph = (glyph + deltas[k]) & 0xFFFF if glyph else 0
+            if glyph and code != 0xFFFF:
+                codes.add(code)
+    return codes
+
+
+def cmap_subtables(path):
+    """The (platform, encoding) of every cmap subtable of a font."""
+    cmap = font_tables(path)[b"cmap"]
+    (subtables,) = struct.unpack(">H", cmap[2:4])
+    return [struct.unpack(">HH", cmap[4 + 8 * i: 8 + 8 * i]) for i in range(subtables)]
+
+
+def paragraph_runs(p):
+    """Each run of a paragraph: its w:rPr's fonts of the four slots and size in points (None
+    for a run without w:rPr), its text and whether it holds a w:tab."""
+    found = []
+    for r in p.findall(f"{W}r"):
+        r_pr = r.find(f"{W}rPr")
+        props = None
+        if r_pr is not None:
+            fonts = r_pr.find(f"{W}rFonts")
+            sizes = {r_pr.find(f"{W}{tag}").get(f"{W}val") for tag in ("sz", "szCs")}
+            (size,) = sizes
+            props = ({fonts.get(f"{W}{slot}") for slot in ("ascii", "hAnsi", "eastAsia", "cs")},
+                     int(size) / 2)
+        found.append((props, "".join(t.text or "" for t in r.iter(f"{W}t")),
+                      r.find(f"{W}tab") is not None))
+    return found
+
+
+class TabLineHeight(unittest.TestCase):
+    """#687: tabs in Officewright Test Symbol, Noto Sans and Calibri at 11 and 20 pt in lines
+    of Calibri 11 pt text, alone on their lines, and an x in each font and size in place of
+    the tab; each label read against its markup and the fonts' character maps."""
+
+    TAB = re.compile(r"tab in (.+) (\d+) pt, (no|dot) leader( \(to compare\))?")
+    ALONE = re.compile(r"only a tab in (.+) (\d+) pt, no leader")
+    X = re.compile(r"an x in (.+) (\d+) pt(, the symbol code F078)? \(to compare\)")
+    SYMBOL = CARLITO.parents[2] / "fonts-word/test-symbol/OfficewrightTestSymbol-Regular.ttf"
+
+    def setUp(self):
+        self.doc = doc_named("E-tab-line-height")
+        self.body = doc_part(self.doc, "word/document.xml").find(f"{W}body")
+
+    def cases(self):
+        """Each case's label without its number, its line's paragraph and whether its label
+        starts a page."""
+        paragraphs = self.body.findall(f"{W}p")
+        self.assertEqual(b14_text(paragraphs[-1]), "End of the document.")
+        self.assertEqual(len(paragraphs) % 2, 1)
+        out = []
+        for n, k in enumerate(range(0, len(paragraphs) - 1, 2), 1):
+            label, line = paragraphs[k:k + 2]
+            text_ = b14_text(label)
+            self.assertTrue(text_.startswith(f"Case {n:02d}: "), text_)
+            self.assertEqual([r[0] for r in paragraph_runs(label)], [None], text_)
+            page = label.find(f"{W}pPr/{W}pageBreakBefore") is not None
+            out.append((text_[len(f"Case {n:02d}: "):], line, page))
+        return out
+
+    def stop(self, line):
+        (stop,) = line.find(f"{W}pPr/{W}tabs")
+        self.assertEqual((stop.get(f"{W}val"), stop.get(f"{W}pos")), ("left", "4320"))
+        return stop.get(f"{W}leader")
+
+    def test_cases(self):
+        found = []
+        for label, line, page in self.cases():
+            runs = paragraph_runs(line)
+            leader = self.stop(line)
+            if match := self.TAB.fullmatch(label):
+                font, size = match[1], int(match[2])
+                self.assertEqual(leader, None if match[3] == "no" else "dot", label)
+                self.assertEqual(runs, [(None, "Text before the tab", False),
+                                        (({font}, size), "", True),
+                                        (None, "text after the tab", False)], label)
+                self.assertEqual(match[4] is not None, (font, size) == ("Calibri", 11), label)
+                found.append(("tab", font, size, leader))
+            elif match := self.ALONE.fullmatch(label):
+                font, size = match[1], int(match[2])
+                self.assertIsNone(leader, label)
+                self.assertEqual(runs, [(({font}, size), "", True)], label)
+                found.append(("alone", font, size, leader))
+            else:
+                match = self.X.fullmatch(label)
+                self.assertIsNotNone(match, label)
+                font, size = match[1], int(match[2])
+                self.assertIsNone(leader, label)
+                symbol = font == rules.SYMBOL_FONT
+                self.assertEqual(match[3] is not None, symbol, label)
+                self.assertEqual(runs, [(None, "Text before the x ", False),
+                                        (({font}, size), "" if symbol else "x", False),
+                                        (None, " text after", False)], label)
+                found.append(("x", font, size, leader))
+            self.assertEqual(page, found[-1][0] != "tab" and found[-2][0] == "tab", label)
+        fonts = ("Officewright Test Symbol", "Noto Sans", "Calibri")
+        self.assertEqual(found, [("tab", f, s, leader) for f in fonts for s in (11, 20)
+                                 for leader in (None, "dot")]
+                         + [("alone", f, 20, None) for f in fonts]
+                         + [("x", f, s, None) for f in fonts for s in (11, 20)
+                            if (f, s) != ("Calibri", 11)])
+
+    def test_fonts_have_no_tab_character(self):
+        # Test Symbol: one character map, a symbol one, without U+0009 or the code F009, but
+        # with F078 for its x.
+        self.assertEqual(cmap_subtables(self.SYMBOL), [(3, 0)])
+        symbol = cmap_codes(self.SYMBOL, 3, 0)
+        self.assertTrue({9, 0xF009}.isdisjoint(symbol))
+        self.assertIn(0xF078, symbol)
+        # Noto Sans, the TrueType build Word has: Unicode character maps without U+0009.
+        for encoding in (1, 10):
+            codes = cmap_codes(NOTO_TRUETYPE, 3, encoding)
+            self.assertIn(ord("x"), codes)
+            self.assertNotIn(9, codes)
+        # No Windows character map of a test font maps U+0009.
+        root = CARLITO.parents[2]
+        fonts = sorted([*root.glob("fonts/*/*.ttf"), *root.glob("fonts/*/*.otf"),
+                        *root.glob("fonts-word/*/*.ttf")])
+        self.assertGreater(len(fonts), 20)
+        for path in fonts:
+            for platform, encoding in cmap_subtables(path):
+                if platform == 3:
+                    self.assertNotIn(9, cmap_codes(path, platform, encoding), path.name)
+
+    def test_noto_sans_is_taller_than_calibri(self):
+        # The comment's claim: a line of Noto Sans, and of Test Symbol, made from it, is
+        # taller than one of Calibri (Carlito, its twin) at the same size.
+        for font in (NOTO_TRUETYPE, self.SYMBOL):
+            for size in (11, 20):
+                self.assertGreater(sum(win_metrics(font, size)), carlito_line_height(size))
+
+    def test_pages_hold_their_cases(self):
+        # Every case on the page it starts on, even if Word gives each case's line the height
+        # of the tallest font on it; the label lines and the last one in Calibri 11 pt.
+        def line(font, size):
+            path = {"Calibri": CARLITO, "Noto Sans": NOTO_TRUETYPE,
+                    rules.SYMBOL_FONT: self.SYMBOL}[font]
+            return max(carlito_line_height(11), sum(win_metrics(path, size)))
+
+        pages = [[], []]
+        for label, line_p, page in self.cases():
+            pages[pages[1] != [] or page].append(label)
+        heights = []
+        for labels in pages:
+            total = 0
+            for label in labels:
+                match = (self.TAB.fullmatch(label) or self.ALONE.fullmatch(label)
+                         or self.X.fullmatch(label))
+                total += carlito_line_height(11) + line(match[1], int(match[2]))
+            heights.append(total)
+        heights[1] += carlito_line_height(11)
+        self.assertEqual([len(labels) for labels in pages], [12, 8])
+        for total in heights:
+            self.assertLess(total, (rules.PAGE_H - 2 * rules.MARGIN) / 20)
+
+    def test_purpose_and_settings(self):
+        self.assertEqual(run_defaults(self.doc), ({"Calibri"}, 11))
+        self.assertEqual(compat(self.doc), ([], 15))
+        purpose = self.doc.purpose
+        for claim in ("a tab in Officewright Test Symbol, whose only character map is a "
+                      "symbol one", "in Noto Sans, whose Unicode character maps have no "
+                      "U+0009 either", "at 11 and 20 pt, without and with a dot leader to a "
+                      "left stop at 216 pt", "lines holding only such a tab at 20 pt",
+                      "from a new page", "which has the stop too"):
+            self.assertIn(claim, purpose)
+        for label, _, _ in self.cases():
+            self.assertLess(carlito_width(f"Case 00: {label}") + 12, rules.TEXT_W / 20, label)
+
+
 if __name__ == "__main__":
     unittest.main()

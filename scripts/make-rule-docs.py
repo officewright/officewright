@@ -11014,6 +11014,60 @@ def object_line_height(mode: int, no_leading: bool) -> Doc:
     )
 
 
+# The height of a line of Calibri 11 pt text that holds a tab in another font or size (#687).
+# Word's reference of E-tab-leader-no-underscore keeps such a line as tall as Calibri's with
+# the tab in Officewright Test Symbol, whose only character map is a symbol one (U+F020 to
+# U+F0FF). Noto Sans, taller than Calibri, has Unicode character maps, but neither maps
+# U+0009, as no Windows character map of a test font does, so every tab here is in a font
+# without a character for it. Each case is a label line, then the case's line: Calibri text,
+# the tab to a left stop at 216 pt and more Calibri text; or the tab alone; or an x in the
+# tab's font and size in place of the tab, which gives that font's own line to compare.
+TAB_HEIGHT_FONTS = (SYMBOL_FONT, "Noto Sans", "Calibri")
+TAB_HEIGHT_STOP = 4320
+
+
+def tab_line_height() -> Doc:
+    cases = []
+    for font in TAB_HEIGHT_FONTS:
+        for size in (11, 20):
+            for leader in (None, "dot"):
+                compare = " (to compare)" if (font, size) == ("Calibri", 11) else ""
+                label = f"tab in {font} {size} pt, {leader or 'no'} leader{compare}"
+                content = (run("Text before the tab") + tab(font, size)
+                           + run("text after the tab"))
+                cases.append((label, content, leader))
+    for font in TAB_HEIGHT_FONTS:
+        cases.append((f"only a tab in {font} 20 pt, no leader", tab(font, 20), None))
+    for font in TAB_HEIGHT_FONTS:
+        for size in (11, 20):
+            if (font, size) == ("Calibri", 11):
+                continue
+            x = symbol_codes("x") if font == SYMBOL_FONT else "x"
+            code = ", the symbol code F078" if font == SYMBOL_FONT else ""
+            cases.append((f"an x in {font} {size} pt{code} (to compare)",
+                          run("Text before the x ") + run(x, font, size) + run(" text after"),
+                          None))
+    # The lines with a tab between text take page 1, the others page 2, so that no case's
+    # two lines go over a page however tall Word makes them.
+    first_alone = 1 + sum(1 for label, _, _ in cases if label.startswith("tab in "))
+    body = ""
+    for n, (label, content, leader) in enumerate(cases, 1):
+        stop = ("left", TAB_HEIGHT_STOP, leader) if leader else ("left", TAB_HEIGHT_STOP)
+        body += (para(run(f"Case {n:02d}: {label}"), page_break_before=n == first_alone)
+                 + para(content, tabs=[stop]))
+    return Doc(
+        "E-tab-line-height",
+        "How tall Word makes a line of Calibri 11 pt text that holds a tab in another font or "
+        "size: a tab in Officewright Test Symbol, whose only character map is a symbol one, "
+        "in Noto Sans, whose Unicode character maps have no U+0009 either, and in Calibri, at "
+        "11 and 20 pt, without and with a dot leader to a left stop at 216 pt, between "
+        "Calibri text; lines holding only such a tab at 20 pt; and lines with an x in each "
+        "font and size in place of the tab (to compare), from a new page; each case a label "
+        "line and the case's line, which has the stop too",
+        body + para(run("End of the document.")),
+    )
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -11314,6 +11368,7 @@ def documents() -> list[Doc]:
         object_line_height(15, True),
         object_line_height(14, False),
         object_line_height(14, True),
+        tab_line_height(),
     ]
 
 

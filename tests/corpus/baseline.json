@@ -633,6 +633,7 @@
     "tests/corpus/word-rules/E-tab-hanging.docx": "opened",
     "tests/corpus/word-rules/E-tab-leader-no-underscore.docx": "opened",
     "tests/corpus/word-rules/E-tab-leader.docx": "opened",
+    "tests/corpus/word-rules/E-tab-line-height.docx": "opened",
     "tests/corpus/word-rules/E-tab-margin-alone-12.docx": "opened",
     "tests/corpus/word-rules/E-tab-margin-alone-14.docx": "opened",
     "tests/corpus/word-rules/E-tab-margin-alone.docx": "opened",
