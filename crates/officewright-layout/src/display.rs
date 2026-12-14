@@ -246,12 +246,18 @@ pub(crate) fn stack(items: Vec<DisplayItem>, mut floats: Vec<Float>) -> Vec<Disp
 /// before), under paragraphs with no space after, put the frames that much higher than
 /// the first line's top, and those of paragraphs with no space before at it; those of
 /// `letter-cfpb-validation-notice` and its `-es` twin, 4 pt before under 2 pt after, which
-/// make 4 pt between the lines, 2 pt higher.
+/// make 4 pt between the lines, 2 pt higher. A line is aligned to from its top to its
+/// bottom, and a character is a point, which a picture aligned left starts at, one centred
+/// is centred on and one aligned right ends at (`E-anchor-paragraph-line` cases 06 to 08,
+/// `E-anchor-column-character` cases 03 to 05). A picture aligned against its paragraph
+/// has its top at the paragraph's top, centred or aligned bottom as well as aligned top
+/// (`E-anchor-paragraph-line` cases 03 to 05, anchored in the first of five lines, which
+/// are taller than the picture); that it does so too in a paragraph shorter than the
+/// picture, or anchored in a later line, is a hypothesis, as no reference shows it.
 ///
 /// Hypotheses until Word renders the rule documents of #314: down, the inside margin is
 /// the top one on odd pages and the bottom one on even pages, as across (ST_RelFromV and
-/// ST_AlignV do not say); a line is aligned to from its top to its bottom, a paragraph
-/// and a character are points; a paragraph's top is its first line's where the space
+/// ST_AlignV do not say); a paragraph's top is its first line's where the space
 /// after of the paragraph above is as large as its own space before, where the top of a
 /// page drops its space before, and where contextual spacing leaves it out; below a table
 /// or at the top of a page that keeps it, above all its space before; in the later part
@@ -311,6 +317,10 @@ pub(crate) fn float_position(
     };
     let down = match vertical.placement() {
         VerticalPlacement::Offset(offset) => start + offset.0,
+        // Word aligns nothing against a paragraph: the top stays at its top.
+        VerticalPlacement::Align(_) if vertical.relative_to() == VerticalReference::Paragraph => {
+            start
+        }
         VerticalPlacement::Align(align) => {
             let align = match align {
                 AnchorVerticalAlign::Inside if page.odd => AnchorVerticalAlign::Top,
@@ -2046,6 +2056,28 @@ mod tests {
                 (X::Column, align(H::Center)),
                 (Y::Line, valign(V::Center)),
                 (250.0, 285.0),
+            ),
+            // Against its paragraph (top 280), centred and aligned bottom as aligned top:
+            // at the paragraph's top (`E-anchor-paragraph-line` cases 03 to 05).
+            (
+                (X::Page, offset(0.0)),
+                (Y::Paragraph, valign(V::Top)),
+                (0.0, 280.0),
+            ),
+            (
+                (X::Page, offset(0.0)),
+                (Y::Paragraph, valign(V::Center)),
+                (0.0, 280.0),
+            ),
+            (
+                (X::Page, offset(0.0)),
+                (Y::Paragraph, valign(V::Bottom)),
+                (0.0, 280.0),
+            ),
+            (
+                (X::Page, offset(0.0)),
+                (Y::Paragraph, valign(V::Outside)),
+                (0.0, 280.0),
             ),
         ];
         for (across, vertical, expected) in cases {

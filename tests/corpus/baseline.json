@@ -1274,8 +1274,8 @@
     "tests/corpus/word-rules/E-anchor-paragraph-line.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9885,
-      "ssim_min": 0.9814,
+      "ssim_mean": 0.9907,
+      "ssim_min": 0.9864,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-anchor-paragraph-spacing.docx": {
