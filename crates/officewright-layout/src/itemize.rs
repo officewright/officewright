@@ -1080,7 +1080,11 @@ impl Builder<'_, '_, '_> {
 /// at 16, 13 at 20, 15.5 at 24, 23.5 at 36 and 31 at 48 (`E-superscript.docx` and
 /// `E-superscript-sizes.docx`; #309). A size that rounds to nothing keeps its fraction.
 /// That small capitals in a superscript are rounded the same way, after both scales, is a
-/// hypothesis until a Word render.
+/// hypothesis until a Word render. Known misses: at the ties 25 and 35 pt (16.25 and 22.75)
+/// Word draws 16 and 22.5 pt where this gives 16.5 and 23, though at 45 pt (29.25) it
+/// draws 29.5 (`E-subscript-drop.docx`, cases 07, 17, 27, 38, 48 and 58); and fonts whose
+/// OS/2 script size is not 0.65, such as Noto Sans at 0.60, Word draws at their own size
+/// (#715, which waits for #722).
 pub(crate) fn drawn_size(style: &RunStyle, formatted: Pt, small: bool) -> Pt {
     let mut size = formatted.0;
     if small {

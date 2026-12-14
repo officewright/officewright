@@ -1464,10 +1464,11 @@ fn rise(run: &TextRun, style: &RunStyle, face: Option<&ShapingFace>) -> f64 {
 /// at every half point from 8 to 14 pt and at 16, 20, 24, 36 and 48 pt, and in Liberation
 /// Sans from 8 to 14 pt (`tests/corpus/word-rules/E-superscript.docx`,
 /// `E-superscript-sizes.docx`, `E-superscript-steps.docx`), and subscripts at 12 pt,
-/// every point from 20 to 48 pt and 72 pt in Calibri and Liberation Sans, and in Noto
-/// Sans, Libre Barcode 128 and two fonts derived from Noto Sans wherever their OS/2
-/// offset does not hold the drop back (`E-subscript-drop.docx`,
-/// `E-subscript-drop-derived.docx`). Word writes its PDFs on its grid of dots, so a
+/// every point from 20 to 48 pt and 72 pt in Calibri and Liberation Sans
+/// (`E-subscript-drop.docx`). In Noto Sans, Libre Barcode 128 and the two fonts derived
+/// from Noto Sans, Word applies the rule at the size it draws them, their own OS/2 script
+/// size (0.60), which the layout does not read yet (#722): their drops can be off either
+/// way until then. Word writes its PDFs on its grid of dots, so a
 /// shift of 4.5 pt shows there as 4.56.
 ///
 /// Word drops a subscript no further than the face's OS/2 `ySubscriptYOffset` at `size`,

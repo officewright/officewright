@@ -602,8 +602,9 @@ fn superscripts_are_raised_and_pictures_sit_on_the_baseline() -> TestResult {
     let (Some(x), Some(two)) = (runs.first(), runs.get(1)) else {
         return Err("runs".into());
     };
-    // 4 pt up, 80 twips, as Word raises it (E-superscript-steps.docx, case 19), and drawn
-    // at 65 % rounded to a half point: 7 pt, 140 twips (`E-superscript-sizes`).
+    // 4 pt up, 80 twips, as Word raises it (E-superscript-steps.docx, case 20), and drawn
+    // at 65 % rounded to a half point: 7 pt, 140 twips (`E-superscript.docx`, cases 01 and
+    // 02, and `E-superscript-steps.docx`, case 20).
     assert_eq!(at(x).1 - at(two).1, 80);
     assert!(two.contains(" 140 "), "{two}");
     let picture = items(&painted, "image")
