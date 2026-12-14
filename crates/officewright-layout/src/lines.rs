@@ -13,12 +13,13 @@ use officewright_core::Pt;
 use crate::breaks::{
     BreakMap, Opportunity, PLACEHOLDER_BREAK, PLACEHOLDER_MARK, PLACEHOLDER_OBJECT, PLACEHOLDER_TAB,
 };
+use crate::display::rise_at;
 use crate::fonts::Fonts;
 use crate::ir::{
     Alignment, BreakKind, CompatFlag, CompatMode, Document, Inline, LevelAlignment, LineSpacing,
     Paragraph, RunStyleId, TabKind, TabLeader,
 };
-use crate::itemize::{InlinePath, Item, Itemized, TextRun, report_shaped, request};
+use crate::itemize::{InlinePath, Item, Itemized, TextRun, drawn_size, report_shaped, request};
 use crate::metrics::{LineMetrics, TypoRule, line_metrics};
 use crate::report::{Location, ReportKind};
 use crate::shape::{ShapedRun, Shaper, ShapingFace};
@@ -134,6 +135,10 @@ pub(crate) struct Line {
     /// its fonts add.
     pub(crate) ascent: Pt,
     pub(crate) descent: Pt,
+    /// How far the line's lowest glyph reaches below its baseline, negative when all of
+    /// them are above it: each run's descent at the size it is drawn at, less its rise
+    /// (its position, a superscript's rise), which the height of the line does not take.
+    pub(crate) glyph_descent: Pt,
     /// The height, after the paragraph's line spacing.
     pub(crate) height: Pt,
     /// The baseline, from the top of the line.
@@ -1717,6 +1722,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             width: Pt(content_end.0 - left.0),
             ascent: Pt(0.0),
             descent: Pt(0.0),
+            glyph_descent: Pt(0.0),
             height: Pt(0.0),
             baseline: Pt(0.0),
             below_text: Pt(0.0),
@@ -1919,7 +1925,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 PieceKind::Text { item, .. } => {
                     text = true;
                     let metrics = self.text_metrics(*item);
-                    extent.add(metrics, self.position(*item));
+                    let glyphs = self.glyph_descent(*item);
+                    extent.add_text(metrics, self.position(*item), glyphs);
                 }
                 PieceKind::Tab { item, .. } => {
                     if let Some(style) = item_style(self.itemized, *item) {
@@ -1942,6 +1949,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     if let Some(height) = height {
                         object = true;
                         extent.ascent = extent.ascent.max(height.0);
+                        extent.glyphs = extent.glyphs.max(0.0);
                         extent.empty = false;
                     } else if let Some(style) = item_style(self.itemized, *item) {
                         let metrics = self.style_metrics(style);
@@ -2000,6 +2008,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         };
         line.ascent = Pt(extent.ascent);
         line.descent = Pt(extent.descent);
+        line.glyph_descent = Pt(if extent.glyphs.is_finite() {
+            extent.glyphs
+        } else {
+            extent.descent
+        });
         line.height = Pt(height);
         line.baseline = Pt(baseline);
         line.below_text = Pt(below_text);
@@ -2048,6 +2061,31 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             Some(face) => line_metrics(face.face(), size, TypoRule::default()),
             None => no_font(size),
         }
+    }
+
+    /// How far the glyphs of text item `item` reach below the line's baseline: the descent
+    /// of its face at the size it is drawn at, less the rise it is drawn with
+    /// (`display::rise_at`). A subscript's comes to that of its full size.
+    fn glyph_descent(&mut self, item: usize) -> f64 {
+        let Some(Item::Text(run)) = self.itemized.items.get(item) else {
+            return 0.0;
+        };
+        let style = self
+            .document
+            .run_style(run.style)
+            .cloned()
+            .unwrap_or_default();
+        let face = run.face.and_then(|id| self.fonts.face(id));
+        let drawn = drawn_size(&style, run.formatted_size, false);
+        let descent = face
+            .as_deref()
+            .map_or_else(
+                || no_font(drawn),
+                |face| line_metrics(face.face(), drawn, TypoRule::default()),
+            )
+            .descent
+            .0;
+        descent - rise_at(&style, run.formatted_size, face.as_deref())
     }
 
     /// How far text item `item` is raised (positive) or lowered by its position
@@ -2122,6 +2160,9 @@ struct Extent {
     descent: f64,
     leading: f64,
     empty: bool,
+    /// How far the lowest glyph reaches below the baseline ([`Line::glyph_descent`]),
+    /// minus infinity before any.
+    glyphs: f64,
 }
 
 impl Default for Extent {
@@ -2131,6 +2172,7 @@ impl Default for Extent {
             descent: 0.0,
             leading: 0.0,
             empty: true,
+            glyphs: f64::NEG_INFINITY,
         }
     }
 }
@@ -2138,9 +2180,16 @@ impl Default for Extent {
 impl Extent {
     /// Adds text with `metrics`, raised by `shift`.
     fn add(&mut self, metrics: LineMetrics, shift: Pt) {
+        self.add_text(metrics, shift, metrics.descent.0 - shift.0);
+    }
+
+    /// Adds text with `metrics`, raised by `shift`, whose glyphs reach `glyphs` below the
+    /// baseline.
+    fn add_text(&mut self, metrics: LineMetrics, shift: Pt, glyphs: f64) {
         self.ascent = self.ascent.max(metrics.ascent.0 + shift.0);
         self.descent = self.descent.max(metrics.descent.0 - shift.0);
         self.leading = self.leading.max(metrics.leading.0);
+        self.glyphs = self.glyphs.max(glyphs);
         self.empty = false;
     }
 }

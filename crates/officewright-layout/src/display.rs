@@ -1375,7 +1375,7 @@ fn rise(run: &TextRun, style: &RunStyle, face: Option<&ShapingFace>) -> f64 {
 /// `tests/corpus/word-rules/E-superscript.docx` (2.5 pt at 24 pt, 1 pt at 11 pt),
 /// `E-superscript-sizes.docx` and `E-superscript-steps.docx`. How Word comes to its
 /// half points is open.
-fn rise_at(style: &RunStyle, size: Pt, face: Option<&ShapingFace>) -> f64 {
+pub(crate) fn rise_at(style: &RunStyle, size: Pt, face: Option<&ShapingFace>) -> f64 {
     let vertical = match style.vertical() {
         VerticalPosition::Superscript => size.0 * SUPERSCRIPT_RISE,
         VerticalPosition::Subscript => {

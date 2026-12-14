@@ -1548,6 +1548,96 @@ fn below_a_picture(height: f64, line: f64) -> (Vec<f64>, bool) {
     (baselines, over)
 }
 
+/// The baseline of the first line of 30 words in `run` below a picture `height` tall and as
+/// wide as the column, from the margin's top, with `spacing`, and whether the line was
+/// moved over the picture because going below it would take it past the page. With
+/// `inline`, the words follow an inline picture 5 pt square.
+fn styled_below_a_picture(
+    height: f64,
+    spacing: LineSpacing,
+    run: RunStyle,
+    inline: bool,
+) -> (f64, bool) {
+    let document = document(|_, document| {
+        let style = document.add_run_style(run);
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let small = crate::ir::InlineObject::new(
+            ObjectContent::Picture(Picture::new(image)),
+            Size::new(Pt(5.0), Pt(5.0)),
+        );
+        let wrapping = Wrapping {
+            wrap: Wrap::TopAndBottom,
+            side: WrapSide::BothSides,
+            distances: [0.0; 4],
+        };
+        let object = picture(
+            document,
+            (260.0, height),
+            at(0.0),
+            (VerticalReference::Margin, 0.0),
+            wrapping,
+        );
+        vec![
+            Paragraph::new(style)
+                .with_props(
+                    ParagraphProps::default().with_spacing(
+                        Spacing::default()
+                            .with_line(spacing)
+                            .with_before(Pt(0.0))
+                            .with_after(Pt(0.0)),
+                    ),
+                )
+                .with_inlines(
+                    [object]
+                        .into_iter()
+                        .chain(inline.then_some(Inline::Object(small)))
+                        .chain([words(30, style)]),
+                )
+                .into(),
+        ]
+    });
+    let (laid, report) = lay(&document);
+    let first = lines(&laid.pages[0]).first().map_or(f64::NAN, |&(_, y)| y);
+    let over = messages(&report)
+        .iter()
+        .any(|m| m.contains("going below it would take the line past the bottom"));
+    (first, over)
+}
+
+#[test]
+fn a_raised_line_whose_glyphs_end_on_the_page_goes_below_the_object() {
+    // #676: the depth of a line's glyphs below its baseline, not its descent, which never
+    // goes above the baseline, tells whether its text ends on the page. Text raised 20 pt,
+    // single spacing (its glyphs 2.5 pt deep): below a picture of 160 pt the first line's
+    // text is drawn at 189 and goes below it; of 168 pt, at 197, ending at 199.5, on the
+    // page; of 170 pt it would end at 201.5, and the line runs over the picture.
+    let run = || {
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Officewright Test"))
+            .with_size(Pt(10.0))
+    };
+    let raised = |height, inline| {
+        let run = run().with_position(Pt(20.0));
+        styled_below_a_picture(height, LineSpacing::Multiple(1.0), run, inline)
+    };
+    assert_eq!(raised(160.0, false), (189.0, false));
+    assert_eq!(raised(168.0, false), (197.0, false));
+    assert_eq!(raised(170.0, false), (29.0, true));
+    // An inline picture on the line stands on its baseline, 20 pt below the raised text:
+    // below the picture of 160 pt it would end at 209, past the page.
+    assert_eq!(raised(160.0, true), (29.0, true));
+    // Superscripts, drawn smaller and a third of their size higher, with exact spacing of
+    // 20 pt: below a picture of 165 pt their glyphs end on the page, of 166 pt past it.
+    let superscript = |height| {
+        let run = run().with_vertical(crate::ir::VerticalPosition::Superscript);
+        styled_below_a_picture(height, LineSpacing::Exact(Pt(20.0)), run, false)
+    };
+    let (below, over) = superscript(165.0);
+    assert!((below - 197.67).abs() < 0.01 && !over, "{below} {over}");
+    let (top, over) = superscript(166.0);
+    assert!(top < 40.0 && over, "{top} {over}");
+}
+
 #[test]
 fn a_line_of_exact_spacing_whose_glyphs_end_on_the_page_goes_below_the_object() {
     // From the re-check of #665: lines of exact 40 pt below a picture of 141 pt. The first
