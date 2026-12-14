@@ -235,9 +235,9 @@ ir_struct! {
         /// the paragraph's space before laid out above that line, which the line keeps:
         /// Word draws an inline VML text box from the paragraph's top, above its space
         /// before, as its render of `word-rules/E-textbox-vml-inline.docx` shows (#521).
-        /// Where a page or column break drops the space, or no space is laid out above the
-        /// paragraph, as in a table cell or a text box, the object is drawn where it would
-        /// be without it.
+        /// Where a page or column break drops the space, the object is drawn where it would
+        /// be without it. In a table cell or a text box it is not raised either, though the
+        /// space is laid out there: a hypothesis until a Word render shows such a box there.
         copy raised_by_space_before: bool => with_raised_by_space_before;
     }
 }
