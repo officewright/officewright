@@ -1625,8 +1625,22 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             .has_compat_flag(&CompatFlag::NoLeading);
         let mut extent = Extent::default();
         let mut text = false;
+        let mut label = false;
         let mut object = false;
         let mut breaks = Vec::new();
+        // The list label and its suffix raise the line by their ascent only: a 20 pt label
+        // on 11 pt text makes a line of 21.96 pt, the ascent of 20 pt Calibri and the
+        // descent of 11 pt, whether the label takes its size from its level or from the
+        // paragraph mark (`E-list-label-height`, cases 1 to 3; #309). That the label adds
+        // no leading either is a hypothesis until a Word render: Calibri has none. The
+        // label is not the line's text, so a line of a label alone takes the paragraph
+        // mark's height as an empty line does, a hypothesis until a Word render.
+        let label_end = self.label_end();
+        let ascent_only = |metrics: LineMetrics| LineMetrics {
+            descent: Pt(0.0),
+            leading: Pt(0.0),
+            ..metrics
+        };
         for piece in &line.pieces {
             match &piece.kind {
                 // Soft hyphens of a run of another size make the line no taller, nor
@@ -1635,6 +1649,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 // letters' run draws its hyphen as tall as they are.
                 PieceKind::Hyphen { .. } => {}
                 PieceKind::Text { text: drawn, .. } if self.soft_hyphens_only(drawn) => {}
+                PieceKind::Text { item, .. } if *item < label_end => {
+                    label = true;
+                    let metrics = self.text_metrics(*item);
+                    extent.add(ascent_only(metrics), self.position(*item));
+                }
                 PieceKind::Text { item, .. } => {
                     text = true;
                     let metrics = self.text_metrics(*item);
@@ -1643,7 +1662,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 PieceKind::Tab { item, .. } => {
                     if let Some(style) = item_style(self.itemized, *item) {
                         let metrics = self.style_metrics(style);
-                        extent.add(metrics, Pt(0.0));
+                        if *item < label_end {
+                            extent.add(ascent_only(metrics), Pt(0.0));
+                        } else {
+                            extent.add(metrics, Pt(0.0));
+                        }
                     }
                 }
                 // A break counts only on a line without text (below).
@@ -1683,7 +1706,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             for metrics in breaks {
                 extent.add(metrics, Pt(0.0));
             }
-            if last || extent.empty {
+            if last || extent.empty || label {
                 let metrics = self.style_metrics(self.paragraph.mark());
                 extent.add(metrics, Pt(0.0));
             }

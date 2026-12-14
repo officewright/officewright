@@ -2506,3 +2506,84 @@ fn a_list_label_is_never_stretched() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn a_list_label_larger_than_its_text_raises_the_line_by_its_ascent_only() -> TestResult {
+    use officewright_layout::ir::{
+        Level, LevelTextPart, ListDefinition, ListInstance, ListItem, Suffix,
+    };
+
+    // Word's reference of `E-list-label-height` (#309): a 20 pt label "1." on Calibri 11 pt
+    // text, with an 11 pt and with a 20 pt paragraph mark. The line is as tall as the
+    // label's ascent and the text's descent: as far as the top of its label is from the
+    // top of the next item's, which has the same label.
+    let book = book()?;
+    let word = word_lines("E-list-label-height")?;
+    let top = |case: &str| -> TestResult<f64> {
+        Ok(word
+            .iter()
+            .find(|line| line.text.contains(case))
+            .ok_or("no such line")?
+            .top)
+    };
+    let pitches = [
+        top("Case 02")? - top("Case 01")?,
+        top("Case 03")? - top("Case 02")?,
+    ];
+    let (mut document, text) = calibri(11.0);
+    let large = document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Calibri"))
+            .with_size(Pt(20.0))
+            .with_size_complex_script(Pt(20.0)),
+    );
+    let level = Level::default()
+        .with_text([LevelTextPart::Literal("1.".into())])
+        .with_suffix(Suffix::Tab);
+    let list = document.add_list(ListDefinition::default().with_levels([level]));
+    let instance = document.add_list_instance(ListInstance::new(list));
+    let props = ParagraphProps::default().with_indent(
+        Indent::default()
+            .with_start(Pt(36.0))
+            .with_first_line(Pt(-18.0)),
+    );
+    for ((mark, case), pitch) in [(text, "Case 01"), (large, "Case 02")]
+        .into_iter()
+        .zip(pitches)
+    {
+        let item = Paragraph::new(mark)
+            .with_props(props.clone())
+            .with_list(Some(ListItem::new(instance, 0, large)))
+            .with_inlines([Inline::text(format!("{case}: a label of 20 pt"), text)]);
+        let laid = lay_out(&book, &document, &item);
+        let height = laid.lines().first().ok_or("no line")?.height();
+        assert!(
+            (height - pitch).abs() <= GRID,
+            "{case}: {height} pt, Word's {pitch} pt"
+        );
+    }
+    // A label alone on a line, "Article 12." in 20 pt and a space, the word after it too
+    // wide to follow it in 130 pt and going to the next line: the line keeps the paragraph
+    // mark's descent too, as a line without text does (a hypothesis until a Word render).
+    let level = Level::default()
+        .with_text([LevelTextPart::Literal("Article 12.".into())])
+        .with_suffix(Suffix::Space);
+    let list = document.add_list(ListDefinition::default().with_levels([level]));
+    let instance = document.add_list_instance(ListInstance::new(list));
+    let item = Paragraph::new(text)
+        .with_props(props)
+        .with_list(Some(ListItem::new(instance, 0, large)))
+        .with_inlines([Inline::text("Word", text)]);
+    let laid = fuzzing::lay_out(&book, &document, &item, 130.0);
+    let lines = laid.lines();
+    let texts: Vec<&str> = lines.iter().map(|line| line.text()).collect();
+    assert_eq!(texts, ["Article 12. ", "Word"]);
+    let first = lines.first().ok_or("no line")?;
+    assert!(
+        (first.height() - pitches[0]).abs() <= GRID,
+        "{} pt, Word's {} pt",
+        first.height(),
+        pitches[0]
+    );
+    Ok(())
+}
