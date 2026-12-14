@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 140] = [
+pub const MESSAGES: [(&str, Option<&str>); 142] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -242,6 +242,9 @@ pub const MESSAGES: [(&str, Option<&str>); 140] = [
     ("a cell that does not end with a paragraph", None),
     // Not required: fonts the layout cannot use or embed, which rows 3 and 11 look at.
     ("the layout tables of", None),
+    // Text shaped past the layout's budget of work and drawn nominally (#681).
+    ("shaping text in", None),
+    ("shaping the document's text", None),
     ("is not drawn: ", None),
     ("is not installed: its symbols are drawn", None),
     // Not required: fields shown with their stored result, as phase 1 lays them out.
@@ -312,6 +315,19 @@ mod tests {
             ),
             (
                 "text does not wrap around floating objects yet: it runs over or under them",
+                Class::NotRequired,
+            ),
+            // The layout's words, `report_shaping` in officewright-layout's itemize.rs.
+            (
+                "shaping text in \"Noto Sans\" takes more work than the layout allows for the \
+                 length of the text; its text is drawn without kerning, ligatures or mark \
+                 positioning",
+                Class::NotRequired,
+            ),
+            (
+                "shaping the document's text has taken more work than the layout allows for its \
+                 length; the text in \"Noto Sans\" after that point is drawn without kerning, \
+                 ligatures or mark positioning",
                 Class::NotRequired,
             ),
             (
