@@ -1404,6 +1404,20 @@ fn before_word_2013_a_tab_past_the_end_of_a_part_beside_an_object_does_not_take_
         .collect();
     assert!(over.is_empty(), "text over the picture at {over:?}");
     assert!(lines(page).first().is_some_and(|&(x, _)| x == 20.0));
+    // The tab reaches the end of the left part, and the text after it starts the part right
+    // of the picture, at 190; the text goes on in the next line.
+    let first: Vec<(f64, f64, String)> = parts(page)
+        .into_iter()
+        .filter(|(_, y, _)| *y < 60.0)
+        .collect();
+    assert_eq!(
+        first,
+        [
+            (20.0, 36.0, "AAAA AAAA".to_owned()),
+            (190.0, 36.0, "AAAA AAAA AAAA".to_owned()),
+            (20.0, 56.0, "AAAA AAAA AAAA".to_owned()),
+        ],
+    );
     // A part that ends at the paragraph's end indent, not at an object, still takes a start
     // stop past its end, as a line does: a picture at the margin, its room from 90 to 250
     // with an end indent of 30, and a stop at 245 from the margin, at 265, past 250.
