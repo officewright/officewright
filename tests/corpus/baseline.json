@@ -2278,9 +2278,9 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-wrap-square.docx": {
-      "line_agreement": 0.858,
+      "line_agreement": 0.9172,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.92,
+      "ssim_mean": 0.9408,
       "ssim_min": 0.7568,
       "text_score": 1.0
     },
