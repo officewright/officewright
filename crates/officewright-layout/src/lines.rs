@@ -987,7 +987,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     let x = cursor.peek(unit.width, what);
                     // What does not show fits wherever the line has got to; characters
                     // condensed to no width show, and must start before the end.
-                    let over = shows(&unit)
+                    let over = shows(self.itemized, &unit)
                         && x.0 > right.0 + EPSILON + squeeze(&cursor)
                         && beyond.is_none();
                     if over {
@@ -1011,7 +1011,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                         self.report_overflow(kind);
                         overflow = true;
                     }
-                    shown |= shows(&unit) && unit.kind.item() >= label_end;
+                    shown |= shows(self.itemized, &unit) && unit.kind.item() >= label_end;
                     cursor.add(unit.width, what);
                 }
             }
@@ -1368,8 +1368,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             .enumerate()
             .rposition(|(index, unit)| match unit.kind {
                 UnitKind::Tab { .. } => hanging_tab.is_none_or(|tab| index < tab),
-                UnitKind::Object { .. } => shows(unit),
-                UnitKind::Glyphs { .. } => shows(unit) && !self.is_space_unit(unit),
+                UnitKind::Object { .. } => shows(self.itemized, unit),
+                UnitKind::Glyphs { .. } => shows(self.itemized, unit) && !self.is_space_unit(unit),
                 UnitKind::Break { .. } | UnitKind::Zero { .. } => false,
             })
             .map_or(0, |index| index + 1);
@@ -2240,14 +2240,50 @@ fn stretches(ch: char) -> bool {
     ch == ' '
 }
 
-/// Whether `unit` shows on its line: it takes room, or it is glyphs with an advance of
-/// their own that letter spacing (`w:spacing`) condenses to no width, which are drawn
-/// all the same. A soft hyphen, a joiner and an object of no size do not show. What
-/// Word does with such characters is a hypothesis until a Word render
-/// (`E-spacing-condensed.docx`).
-fn shows(unit: &Unit) -> bool {
+/// Whether `unit` shows on its line: it takes room, or it is glyphs that are drawn all
+/// the same. Those are glyphs with an advance of their own that letter spacing
+/// (`w:spacing`) condenses to no width, and glyphs of a character that is not default
+/// ignorable but has no advance in its font, such as a combining mark on its own or a
+/// letter of a damaged font (#406). A soft hyphen, a joiner and an object of no size do
+/// not show. What Word does with condensed characters is a hypothesis until a Word render
+/// (`E-spacing-condensed.docx`); that it starts a character with no advance before the
+/// end of the line, as it does one with an advance, is a hypothesis until a Word render
+/// too.
+fn shows(itemized: &Itemized, unit: &Unit) -> bool {
     unit.width.0 > 0.0
-        || matches!(&unit.kind, UnitKind::Glyphs { run, glyphs, .. } if design_advance(run, glyphs) > 0)
+        || matches!(&unit.kind, UnitKind::Glyphs { run, glyphs, text, .. }
+            if design_advance(run, glyphs) > 0
+                || itemized
+                    .text
+                    .get(text.clone())
+                    .is_some_and(|text| text.chars().any(|ch| !default_ignorable(ch))))
+}
+
+/// Whether `ch` is default ignorable, a character that is not drawn unless a font has a
+/// glyph for it on purpose: the `Default_Ignorable_Code_Point` property of Unicode's
+/// DerivedCoreProperties.txt (Unicode 18.0). Soft hyphens, joiners, bidirectional controls,
+/// variation selectors and tags are among them.
+fn default_ignorable(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
 }
 
 /// The advance of glyphs `glyphs` of `run` in design units, before letter spacing.
@@ -2637,6 +2673,88 @@ mod tests {
         // A word longer than the line breaks after the last character that fits.
         let (layout, _) = lay(text("AAAAAAAAAA"), ParagraphProps::default(), 20.0);
         assert_eq!(widths(&layout), [18.0, 18.0, 18.0, 6.0]);
+    }
+
+    /// The test font with its glyph of `A` given no advance.
+    fn with_a_of_no_width() -> Vec<u8> {
+        // `hmtx` holds an advance and a side bearing for each glyph; `A` is glyph 2.
+        crate::testing::patched(minimal(), b"hmtx", 8, &[0, 0])
+    }
+
+    /// The text of each line of `layout`.
+    fn line_texts(layout: &ParagraphLayout) -> Vec<String> {
+        let (text, _) = break_text(&layout.itemized);
+        layout
+            .lines
+            .iter()
+            .map(|line| text.get(line.range.clone()).unwrap_or("?").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn words_of_no_width_wrap_at_the_spaces_between_them() {
+        use crate::ir::Alignment;
+        // Issue #406: in a font that gives `A` no advance, a word must start before the
+        // end of its line as a word of any width does, so the spaces between the words
+        // wrap the lines. In 50 pt the 21st word starts at the end, after 20 spaces of
+        // 2.5 pt, and the 22nd past it: 21 words to the first line, 19 to the second.
+        // Nothing reaches past the end, so nothing is reported.
+        let words = "AAAA ".repeat(40);
+        for alignment in [Alignment::Start, Alignment::End] {
+            let props = ParagraphProps::default().with_alignment(alignment);
+            let make = |style| vec![Inline::text(words.as_str(), style)];
+            let (layout, report) = lay_in(with_a_of_no_width(), make, props, 50.0);
+            assert_eq!(
+                line_texts(&layout),
+                [words.get(..105).unwrap(), words.get(105..).unwrap()],
+                "{alignment:?}"
+            );
+            assert_eq!(widths(&layout), [50.0, 45.0], "{alignment:?}");
+            assert!(report.is_empty(), "{alignment:?}: {report:?}");
+            // Every word is drawn within the column; only spaces hang past its end.
+            for line in &layout.lines {
+                for piece in &line.pieces {
+                    let text = match &piece.kind {
+                        PieceKind::Text { text, .. } => layout.itemized.text.get(text.clone()),
+                        _ => None,
+                    };
+                    if text.is_some_and(|text| text.contains('A')) {
+                        assert!(!piece.hanging, "{alignment:?}: {piece:?}");
+                        assert!(piece.x.0 <= 50.0 + EPSILON, "{alignment:?}: {piece:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn characters_not_drawn_fit_after_spaces_that_hang() {
+        // A word joiner and a zero width no-break space are not drawn, whatever their
+        // font: after "AA" and spaces that hang past the end of the line, they stay on
+        // the line, as a soft hyphen does, and the word after them, which no line may end
+        // before, goes to the next. A character of no advance that is drawn starts the
+        // next line instead (#406). 30 spaces are 75 pt; the column is 50 pt.
+        let spaces = " ".repeat(30);
+        for ch in ['\u{2060}', '\u{FEFF}'] {
+            for (font, word) in [(minimal(), "AA"), (with_a_of_no_width(), "AA")] {
+                let text = format!("{word}{spaces}{ch}AA");
+                let make = |style| vec![Inline::text(text.as_str(), style)];
+                let (layout, _) = lay_in(font.clone(), make, ParagraphProps::default(), 50.0);
+                let first = format!("{word}{spaces}{ch}");
+                assert_eq!(
+                    line_texts(&layout),
+                    [first.as_str(), "AA"],
+                    "{:04X}",
+                    u32::from(ch)
+                );
+            }
+        }
+        // `A` of no advance where the joiner was: it does not fit after the spaces.
+        let text = format!("AA{spaces}AAA");
+        let make = |style| vec![Inline::text(text.as_str(), style)];
+        let (layout, _) = lay_in(with_a_of_no_width(), make, ParagraphProps::default(), 50.0);
+        let first = format!("AA{spaces}");
+        assert_eq!(line_texts(&layout), [first.as_str(), "AAA"]);
     }
 
     #[test]
