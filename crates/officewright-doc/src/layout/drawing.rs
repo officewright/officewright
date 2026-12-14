@@ -2,7 +2,8 @@
 //! objects (`w:object`) as IR objects: a picture or a text box in the line or floating,
 //! with a picture's image added to the IR once however many pictures show it, or a line or
 //! horizontal rule (`shape`). Drawings that show none of these (other shapes, charts,
-//! groups) and objects without a preview are listed.
+//! groups) and objects without a preview are listed, but drawings marked hidden that Word
+//! does not show: floating ones, and shapes in the line, which keep their room.
 
 use officewright_core::{Color, Pt};
 use officewright_layout::ReportKind;
@@ -51,12 +52,44 @@ const JPEG: &[u8] = b"\xFF\xD8\xFF";
 impl<'a> Translator<'a> {
     /// A drawing as an IR object in the line or anchored there, at `place` among the
     /// inlines of its paragraph, or none when it shows no picture or text box or has no
-    /// size; both are listed. A picture whose image the package does not have keeps its
-    /// frame, empty, and is listed.
+    /// size; both are listed. A floating drawing marked hidden is none and not listed, and
+    /// a hidden shape in the line an unpainted shape of its frame, not listed either. A picture
+    /// whose image the package does not have keeps its frame, empty, and is listed.
     pub(super) fn drawing(&mut self, drawing: Drawing<'a>, place: Place) -> Option<ir::Inline> {
+        // Word shows no floating drawing marked hidden and moves no text around it
+        // (`word-rules/E-hidden-drawings.docx`, cases 06 to 11), so nothing of it is left
+        // out of the PDF, and nothing is listed.
+        let hidden = drawing.is_hidden();
+        if hidden && drawing.anchor().is_some() {
+            return None;
+        }
         let Some(picture) = drawing.picture() else {
             if let Some(text_box) = drawing.text_box() {
-                return self.text_box_object(text_box, drawing.effect_extent(), place);
+                // In the line, Word draws a hidden text box's text, not its fill and
+                // outline (case 03); a hidden picture it draws whole (case 02).
+                return self.text_box_object(text_box, drawing.effect_extent(), place, !hidden);
+            }
+            // In the line, Word draws nothing of a hidden shape without text, but keeps its
+            // frame's room (case 04): an unpainted shape of its frame, and nothing is
+            // left out. A hidden line too. A hidden chart, SmartArt, group or canvas keeps
+            // its entry: Word draws a hidden picture and a hidden text box's text in the
+            // line, and no reference shows what it does with these.
+            if let (true, true, Some(width), Some(height)) = (
+                hidden,
+                drawing.is_shape(),
+                drawing.width(),
+                drawing.height(),
+            ) {
+                return Some(
+                    // An unpainted rectangle, which a text box may hold too (from the
+                    // re-check of #738: an empty text box inside a text box is refused).
+                    ir::InlineObject::new(
+                        ir::ObjectContent::Shape(ir::Shape::new(ir::ShapeGeometry::Rectangle)),
+                        ir::Size::new(width, height),
+                    )
+                    .with_effect_extent(insets(drawing.effect_extent()))
+                    .into(),
+                );
             }
             if let Some(line) = drawing.line() {
                 return self.line(line);
@@ -193,7 +226,7 @@ impl<'a> Translator<'a> {
         // In the line, Word gives the box room below and right of its frame, and draws it
         // from its paragraph's top, above the space before (#521).
         Some(
-            match self.text_box_object(text_box, Offsets::default(), place)? {
+            match self.text_box_object(text_box, Offsets::default(), place, true)? {
                 ir::Inline::Object(object) => {
                     let (bottom, right) = VML_INLINE_TEXT_BOX_ROOM;
                     object
@@ -216,6 +249,7 @@ impl<'a> Translator<'a> {
         text_box: TextBox<'a>,
         effect_extent: Offsets,
         place: Place,
+        painted: bool,
     ) -> Option<ir::Inline> {
         if text_box.is_hidden() {
             return None;
@@ -227,7 +261,7 @@ impl<'a> Translator<'a> {
             self.report_wrap_left_out(text_box.anchor());
             return None;
         };
-        let content = self.text_box(text_box, place);
+        let content = self.text_box(text_box, place, painted);
         let size = ir::Size::new(width, height);
         let effect_extent = insets(effect_extent);
         Some(match text_box.anchor() {
@@ -247,7 +281,12 @@ impl<'a> Translator<'a> {
     /// document leaves out the content of such a box as it opens), so that no IR text box
     /// holds one, which `Document::validate` refuses.
     #[inline(never)]
-    fn text_box(&mut self, text_box: TextBox<'a>, place: Place) -> ir::ObjectContent {
+    fn text_box(
+        &mut self,
+        text_box: TextBox<'a>,
+        place: Place,
+        painted: bool,
+    ) -> ir::ObjectContent {
         let depth = self.path.len();
         self.path.push(Step::Index(place.index));
         if let Some(index) = place.in_result {
@@ -256,19 +295,25 @@ impl<'a> Translator<'a> {
         }
         self.path.push(Step::Field("content"));
         self.list_text_box_features(text_box);
-        let fill = self.text_box_fill(text_box.fill());
         let line = text_box.outline();
-        let outline = self.text_box_outline(line);
+        let (fill, painted_line) = if painted {
+            (text_box.fill(), line)
+        } else {
+            (None, None)
+        };
+        let fill = self.text_box_fill(fill);
+        let outline = self.text_box_outline(painted_line);
         // Word starts a box's text inside its line: the insets count from the line's inner
         // edge, half a centred line's width and all of a line inside the frame within it, on
         // every side (Word's references of E-textbox-fill-outline, cases 04 to 06, and of
-        // E-textbox-vml). The IR's insets count from the frame.
-        let reach = match (outline, line) {
-            (Some(outline), Some(line)) => match line.alignment() {
-                LineAlignment::Inside => outline.width().0,
-                _ => outline.width().0 / 2.0,
+        // E-textbox-vml). The IR's insets count from the frame. A hidden box's line keeps
+        // that room though Word draws no line (E-hidden-drawings, case 03).
+        let reach = match line.filter(|line| line.opacity() > 0.0) {
+            Some(line) => match line.alignment() {
+                LineAlignment::Inside => line.width().0,
+                _ => line.width().0 / 2.0,
             },
-            _ => 0.0,
+            None => 0.0,
         };
         let written = text_box.insets();
         if !self.reported(Once::TextBoxInsets)

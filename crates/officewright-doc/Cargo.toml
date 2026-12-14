@@ -13,6 +13,7 @@ exclude = [
   "tests/cut_lines.rs",
   "tests/default_theme.rs",
   "tests/footnote_numbering.rs",
+  "tests/hidden_drawings.rs",
   "tests/layout_corpus.rs",
   "tests/paragraph_units.rs",
   "tests/table_cell_margins_style.rs",

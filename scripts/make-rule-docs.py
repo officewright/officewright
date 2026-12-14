@@ -28,6 +28,7 @@ import struct
 import sys
 import zipfile
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -8205,16 +8206,21 @@ def footnote_pages_section() -> Doc:
 # Number formats past what E-number-formats and E-number-formats-letters show (#546). Each case
 # is a section of one page whose numbers start where its label says; PAGE fields show the
 # number in the formats the label names, with \* Arabic beside them.
-def number_cases(cases: list[tuple[int, str | None, list[str]]], first: int = 1) -> list:
-    """Sections for (page start, page number format, \\* switches of PAGE)."""
+def number_cases(cases: list[tuple[int, str | None, list[str]]], first: int = 1,
+                 detail: Callable[[int], str] | None = None,
+                 size: tuple[int, int] = (PAGE_W, PAGE_H)) -> list:
+    """Sections for (page start, page number format, \\* switches of PAGE); detail gives
+    the text that follows a case's label for its start; size, the page's, in twips."""
     sections = []
     for n, (start, page_format, switches) in enumerate(cases, first):
         what = "Chicago page numbers" if page_format else "page numbers"
-        contents = [run(f"Case {n:02d}: {what} restarted at {start}")]
+        more = detail(start) if detail else ""
+        contents = [run(f"Case {n:02d}: {what} restarted at {start}{more}")]
         for switch in switches:
             instr = f"PAGE \\* {switch}" if switch else "PAGE"
             contents.append(run(f"{instr}: ") + field(instr))
-        sections.append((contents, section(page_start=start, page_format=page_format)))
+        sections.append((contents, section(page_start=start, page_format=page_format,
+                                           size=size)))
     return sections
 
 
@@ -8232,6 +8238,50 @@ def number_formats_limits() -> Doc:
         "DollarText) at 999999 and 1000000, Hex at 32767, 32768 and 65536, Chicago page "
         "numbers restarted at 118, 120, 121, 200, 256, 257 and 1000, ROMAN at 64999, 65000 and "
         "100000, and CardText with \\* Caps and OrdText with \\* Upper at 27",
+        sectioned(sections),
+        last_section=sections[-1][1],
+    )
+
+
+# Where Word's Roman numerals end (#546): E-number-formats-letters shows 10000 as ten M, and
+# E-number-formats-limits shows the error text for 64999, so the first number Word cannot
+# write lies between 10001 and 64999. The cases bisect that range: round thousands, whose
+# numerals are M alone; the powers of two 16384 and 32768 and the numbers below them; and
+# 16383, 31888 and 63888, whose numerals are longer than those of larger round thousands
+# (20000 and 24000, 32000 to 40000, 64000), so that a limit on the numeral's length and one
+# on the number differ. The pages are A3 in landscape, whose text column, 1046.6 pt wide,
+# holds the longest line, the 75 letters of 63888 in ROMAN, unbroken.
+ROMAN_STARTS = [10001, 12000, 16000, 16383, 16384, 20000, 24000, 28000, 31888, 32000, 32767,
+                32768, 36000, 40000, 48000, 56000, 63888, 64000]
+
+
+def roman(number: int) -> str:
+    """number as Word's Roman numeral: one M for every thousand, then the hundreds, tens and
+    units."""
+    digits = (("C", "D", "M"), ("X", "L", "C"), ("I", "V", "X"))
+    out = "M" * (number // 1000)
+    for k, (one, five, ten) in enumerate(digits):
+        digit = number // 10 ** (2 - k) % 10
+        out += {0: "", 4: one + five, 9: one + ten}.get(
+            digit, (five if digit >= 5 else "") + one * (digit % 5))
+    return out
+
+
+def number_formats_roman() -> Doc:
+    def detail(start: int) -> str:
+        return f", a numeral of {len(roman(start))} letters"
+
+    sections = number_cases([(start, None, ["ROMAN", "roman", "Arabic"])
+                             for start in ROMAN_STARTS], detail=detail, size=(A3[1], A3[0]))
+    return Doc(
+        "E-number-formats-roman",
+        "Up to which number Word writes Roman numerals: PAGE fields in ROMAN, roman and "
+        "Arabic at page numbers from 10001 to 64000, between the 10000 Word writes and the "
+        "64999 it does not; round thousands, the powers of two 16384 and 32768 and the "
+        "numbers below them, and 16383, 31888 and 63888, whose numerals are longer than "
+        "those of 20000 and 24000, of 32000 to 40000 and of 64000; each label gives the "
+        "numeral's length; A3 pages in landscape, whose text column holds every numeral on "
+        "its line unbroken",
         sectioned(sections),
         last_section=sections[-1][1],
     )
@@ -8523,16 +8573,21 @@ def anchor_column_character() -> Doc:
     )
 
 
-def five_lines(n: int, anchor_line: int, objects: str, **props) -> str:
-    """A paragraph of five lines broken by w:br, Case NN line 1 to 5, with the objects' runs at
-    the end of line anchor_line."""
+def case_lines(n: int, count: int, anchor_line: int, objects: str, **props) -> str:
+    """A paragraph of count lines broken by w:br, Case NN line 1 to count, with the objects'
+    runs at the end of line anchor_line."""
     content = ""
-    for k in range(1, 6):
+    for k in range(1, count + 1):
         held = k == anchor_line
         content += (line_break_run() if k > 1 else "") + run(
             f"Case {n:02d} line {k}" + (" holds the anchor" if held else ""))
         content += objects if held else ""
     return para(content, **props)
+
+
+def five_lines(n: int, anchor_line: int, objects: str, **props) -> str:
+    """A paragraph of five lines broken by w:br (case_lines())."""
+    return case_lines(n, 5, anchor_line, objects, **props)
 
 
 # Where the pictures of E-anchor-paragraph-line lie across: to the right of the lines, the
@@ -11014,6 +11069,289 @@ def object_line_height(mode: int, no_leading: bool) -> Doc:
     )
 
 
+# The height of a line of Calibri 11 pt text that holds a tab in another font or size (#687).
+# Word's reference of E-tab-leader-no-underscore keeps such a line as tall as Calibri's with
+# the tab in Officewright Test Symbol, whose only character map is a symbol one (U+F020 to
+# U+F0FF). Noto Sans, taller than Calibri, has Unicode character maps, but neither maps
+# U+0009, as no Windows character map of a test font does, so the tabs in these two fonts are
+# in a font without a character for them. Calibri is not a test font, and whether its
+# character map has U+0009 is not known here. Each case is a label line, then the case's
+# line: Calibri text, the tab to a left stop at 216 pt and more Calibri text; or the tab
+# alone; or an x in the tab's font and size in place of the tab, which gives that font's own
+# line to compare.
+TAB_HEIGHT_FONTS = (SYMBOL_FONT, "Noto Sans", "Calibri")
+TAB_HEIGHT_STOP = 4320
+
+
+def tab_line_height() -> Doc:
+    cases = []
+    for font in TAB_HEIGHT_FONTS:
+        for size in (11, 20):
+            for leader in (None, "dot"):
+                compare = " (to compare)" if (font, size) == ("Calibri", 11) else ""
+                label = f"tab in {font} {size} pt, {leader or 'no'} leader{compare}"
+                content = (run("Text before the tab") + tab(font, size)
+                           + run("text after the tab"))
+                cases.append((label, content, leader))
+    for font in TAB_HEIGHT_FONTS:
+        cases.append((f"only a tab in {font} 20 pt, no leader", tab(font, 20), None))
+    for font in TAB_HEIGHT_FONTS:
+        for size in (11, 20):
+            if (font, size) == ("Calibri", 11):
+                continue
+            x = symbol_codes("x") if font == SYMBOL_FONT else "x"
+            code = ", the symbol code F078" if font == SYMBOL_FONT else ""
+            cases.append((f"an x in {font} {size} pt{code} (to compare)",
+                          run("Text before the x ") + run(x, font, size) + run(" text after"),
+                          None))
+    # The lines with a tab between text take page 1, the others page 2, so that no case's
+    # two lines go over a page however tall Word makes them.
+    first_alone = 1 + sum(1 for label, _, _ in cases if label.startswith("tab in "))
+    body = ""
+    for n, (label, content, leader) in enumerate(cases, 1):
+        stop = ("left", TAB_HEIGHT_STOP, leader) if leader else ("left", TAB_HEIGHT_STOP)
+        body += (para(run(f"Case {n:02d}: {label}"), page_break_before=n == first_alone)
+                 + para(content, tabs=[stop]))
+    return Doc(
+        "E-tab-line-height",
+        "How tall Word makes a line of Calibri 11 pt text that holds a tab in another font or "
+        "size: a tab in Officewright Test Symbol, whose only character map is a symbol one, "
+        "in Noto Sans, whose Unicode character maps have no U+0009 either, and in Calibri, at "
+        "11 and 20 pt, without and with a dot leader to a left stop at 216 pt, between "
+        "Calibri text; lines holding only such a tab at 20 pt; and lines with an x in each "
+        "font and size in place of the tab (to compare), from a new page; each case a label "
+        "line and the case's line, which has the stop too",
+        body + para(run("End of the document.")),
+    )
+
+
+# The room below which Word cuts a header (#548): it cut with 14.5 pt of room
+# (E-header-cut-distance case 01, A4, a header and a footer of 33 lines) and not with 19.9 pt
+# (E-header-cut-threshold case 16, A5, a header alone). Each group of sections leaves the
+# body 15 to 19 pt, a point more in each, by moving a header of lines of exact 12 pt away
+# from the top edge, so that a fixed amount, a share of the page's height, an effect of the
+# footer and one line of the document grid give different switches: on A4 under a footer of
+# 33 lines and without one, on A5 without a footer and under one of 20 lines, and on A3
+# without one, under a grid of 18 pt (w:linePitch 360, which Word writes); and on A4 without
+# a footer under a grid of 24 pt, more than any of the rooms. A footer stands 35.4 pt from
+# the bottom edge and reaches above the bottom margin; every header and footer is taller than
+# 0.4 of its page, so that a cut shows in both; every header stands 30 to 41 pt from the top
+# edge, so that the groups differ in the page, the footer and the grid alone.
+HEADER_ROOM_GROUPS = [
+    # (page, its size in twips, header lines, footer lines or 0, the grid's pitch in twips)
+    ("A4", (PAGE_W, PAGE_H), 30, 33, 360),
+    ("A4", (PAGE_W, PAGE_H), 60, 0, 360),
+    ("A5", A5, 39, 0, 360),
+    ("A5", A5, 22, 20, 360),
+    ("A3", A3, 89, 0, 360),
+    ("A4", (PAGE_W, PAGE_H), 60, 0, 480),
+]
+HEADER_ROOMS = (15, 16, 17, 18, 19)
+
+
+def header_cut_room() -> Doc:
+    cases = []
+    for page, size, count, footer, pitch in HEADER_ROOM_GROUPS:
+        # The body ends at the bottom margin, or above a footer taller than it.
+        bottom = size[1] - (708 + 240 * footer if footer else MARGIN)
+        for room in HEADER_ROOMS:
+            distance = bottom - 240 * count - twips(room)
+            footer_label = f"footer {footer}" if footer else "no footer"
+            grid_label = "" if pitch == 360 else f"grid {pitch / 20:g} pt, "
+            cases.append((f"{page}, header {count} at {distance / 20:g} pt, {footer_label}, "
+                          f"{grid_label}{room} pt left",
+                          exact_lines_para("header", count),
+                          exact_lines_para("footer", footer) if footer else "",
+                          {"size": size, "header_distance": distance,
+                           "grid": f'<w:docGrid w:linePitch="{pitch}"/>'}))
+    body, parts, last = cut_sections(cases)
+    return Doc(
+        "E-header-cut-room",
+        "With how much room left to the body Word stops cutting a header: 15, 16, 17, 18 and "
+        "19 pt, set by the header's distance from the top edge, 30 to 41 pt, on A4 under a "
+        "footer of 33 lines and without a footer, on A5 without a footer and under a footer "
+        "of 20 lines, and on A3 without a footer, under a document grid of 18 pt (w:linePitch "
+        "360); and on A4 without a footer under a grid of 24 pt (w:linePitch 480); headers "
+        "and footers of exact 12 pt lines, each label giving the page, the header's lines and "
+        "distance from the top edge, the footer's lines, a grid other than 18 pt and the room",
+        body,
+        headers=parts,
+        last_section=last,
+    )
+
+
+# The rest of #314's open cases, from Word's references of batch 14.
+#
+# E-anchor-character-letter: Word put the anchor of E-anchor-column-character's "…01, " at
+# the end of "01,", before the space ahead of the anchor's run, not at the next word. Here
+# the anchor follows a letter M, 9.4 pt wide in Calibri 11 pt, almost four times a space, so
+# that the left and right edges of the letter before it lie far apart; one space and two;
+# and nothing, first in its paragraph.
+# Each picture lies 18 pt below its paragraph's top, within its 60 pt after, as there.
+def anchor_character_letter() -> Doc:
+    def anchored(n: int, across: tuple[str, float | str], before: str | None) -> str:
+        picture = floating_picture(n, ANCHOR_SIZE, across, ("paragraph", 18))
+        head = "" if before is None else run(f"Words before the anchor of case {n:02d},{before}")
+        return para(head + picture + run("MMM and words after it."), space=spacing(after=60))
+
+    letter, space, spaces = " MMM", " ", "  "
+    cases = [
+        ("0 pt from the character of the anchor, right after the letter M",
+         anchored(1, ("character", 0), letter)),
+        ("aligned left against the character of the anchor, right after the letter M",
+         anchored(2, ("character", "left"), letter)),
+        ("centred on the character of the anchor, right after the letter M",
+         anchored(3, ("character", "center"), letter)),
+        ("aligned right against the character of the anchor, right after the letter M",
+         anchored(4, ("character", "right"), letter)),
+        ("0 pt from the character of the anchor, after a space", anchored(5, ("character", 0),
+                                                                        space)),
+        ("0 pt from the character of the anchor, after two spaces",
+         anchored(6, ("character", 0), spaces)),
+        ("0 pt from the character of the anchor, first in its paragraph",
+         anchored(7, ("character", 0), None)),
+    ]
+    body = "".join(para(run(f"Case {n:02d}: {label}"), keep_next=True) + content
+                   for n, (label, content) in enumerate(cases, 1))
+    return Doc(
+        "E-anchor-character-letter",
+        "Where Word puts a floating picture of 96 x 48 pt placed across from the character of "
+        "its anchor when the anchor follows a letter directly (an offset of 0 pt, aligned "
+        "left, centred and right), one space or two, or nothing, first in its paragraph; the "
+        "anchor's line Calibri 11 pt, the picture 18 pt below its paragraph's top, no wrapping",
+        body + para(run("End of the document.")),
+        media=(ANCHOR_PICTURE,),
+    )
+
+
+# E-anchor-paragraph-align: Word put a picture centred on or aligned to the bottom of its
+# paragraph of five lines, anchored in line 1, where it put one aligned to the top. These move
+# the anchor to line 3 and line 5, and make the paragraph one line, shorter than the picture.
+# As in E-anchor-paragraph-line, an empty line of exact 36 pt above each paragraph and its 36
+# pt after keep the label and the next case clear of a picture that reaches past it.
+def anchor_paragraph_align() -> Doc:
+    def picture(n: int, align: str) -> str:
+        return floating_picture(n, ANCHOR_SIZE, ("margin", FIRST_ACROSS), ("paragraph", align))
+
+    words = {"center": "centred on", "bottom": "aligned bottom against",
+             "top": "aligned top against"}
+    cases = []
+    for count, line, aligns in ((5, 3, ("center", "bottom", "top")), (5, 5, ("center", "bottom")),
+                                (1, 1, ("center", "bottom", "top"))):
+        for align in aligns:
+            n = len(cases) + 1
+            compare = " (to compare)" if align == "top" else ""
+            if count == 1:
+                what = ("its paragraph of one line" if align == "top"
+                        else "its paragraph of one line, shorter than the picture")
+            else:
+                what = f"its paragraph of five lines, anchored in line {line}"
+            cases.append((f"{words[align]} {what}{compare}",
+                          case_lines(n, count, line, picture(n, align),
+                                     space=spacing(after=36), keep_lines=True)))
+    body = "".join(
+        para(run(f"Case {n:02d}: {label}"), keep_next=True)
+        + para("", space=spacing(line=("exact", 36)), keep_next=True) + content
+        for n, (label, content) in enumerate(cases, 1))
+    return Doc(
+        "E-anchor-paragraph-align",
+        "Where Word puts a floating picture of 96 x 48 pt centred on, aligned to the bottom of "
+        "and aligned to the top of its paragraph: a paragraph of five lines anchored in line 3 "
+        "and in line 5, and a paragraph of one line, shorter than the picture; the lines "
+        "Calibri 11 pt, no wrapping",
+        body + para(run("End of the document.")),
+        media=(ANCHOR_PICTURE,),
+    )
+
+
+# E-anchor-stack-equal: Word stacks floating pictures by relativeHeight whatever the order they
+# are written in. These give two overlapping pictures one relativeHeight, in front of the text
+# and behind it, each order written, and anchored in two paragraphs. The pictures are placed
+# from the margins, the dark one 30 pt down and the light one 48 pt right of it and 24 pt
+# below, under the label's line at the top of each page.
+def anchor_stack_equal() -> Doc:
+    def picture(n: int, name: str, at: int, height: int, behind: bool) -> str:
+        return floating_picture(n, ANCHOR_SIZE, ("margin", 100 + 48 * at),
+                                ("margin", 30 + 24 * at), name, behind=behind,
+                                relative_height=height)
+
+    dark, light = DARK_PICTURE[0], LIGHT_PICTURE[0]
+    cases = [
+        # (label, the objects of the label's paragraph, the objects of the text's)
+        ("both in front, one relativeHeight, dark written first", False, "", "dark light"),
+        ("both in front, one relativeHeight, light written first", False, "", "light dark"),
+        ("both behind the text, one relativeHeight, dark written first", True, "",
+         "dark light"),
+        ("both behind the text, one relativeHeight, light written first", True, "",
+         "light dark"),
+        ("both in front, one relativeHeight, dark anchored here, light below", False, "dark",
+         "light"),
+        ("both in front, one relativeHeight, light anchored here, dark below", False, "light",
+         "dark"),
+    ]
+    body = ""
+    ids = iter(range(1, 2 * len(cases) + 1))
+    for n, (label, behind, here, below) in enumerate(cases, 1):
+        height = 251659264 + 2048 * (n - 1)
+
+        def objects(names: str) -> str:
+            return "".join(picture(next(ids), {"dark": dark, "light": light}[name],
+                                   int(name == "light"), height, behind)
+                           for name in names.split())
+
+        body += (para(objects(here) + run(f"Case {n:02d}: {label}"), page_break_before=n > 1)
+                 + para(objects(below) + stack_text(n)))
+    return Doc(
+        "E-anchor-stack-equal",
+        "In which order Word stacks two overlapping floating pictures of 96 x 48 pt, dark and "
+        "light grey, of one relativeHeight: in front of the text and behind it (behindDoc), "
+        "the dark one written first and the light one, and in front of the text anchored in "
+        "two paragraphs, the label's and the next; placed from the margins, one case to a "
+        "page, no wrapping",
+        body + para(run("End of the document.")),
+        media=(DARK_PICTURE, LIGHT_PICTURE),
+    )
+
+
+# E-anchor-inside-strip: with a gutter, E-anchor-inside-outside shows where the inside and
+# outside margin areas start; aligned right, centred and aligned left in them, these
+# pictures show where they end, so how wide the inside one is, beside the left and right
+# margin areas. Each placement on an odd and the next, even page, a gutter of 36 pt on every
+# page, the picture 400 pt below the page's top, under the label.
+INSIDE_STRIP = (
+    ("aligned right in insideMargin", ("insideMargin", "right")),
+    ("centred in insideMargin", ("insideMargin", "center")),
+    ("aligned left in outsideMargin", ("outsideMargin", "left")),
+    ("centred in outsideMargin", ("outsideMargin", "center")),
+    ("aligned right in leftMargin", ("leftMargin", "right")),
+    ("aligned left in rightMargin", ("rightMargin", "left")),
+)
+
+
+def anchor_inside_strip(mirror: bool) -> Doc:
+    cases, n = [], 1
+    for label, across in INSIDE_STRIP:
+        for parity in ("odd", "even"):
+            cases.append((f"{label}; page {n}, {parity}",
+                          floating_picture(n, MARGIN_SIZE, across, ("page", 400))))
+            n += 1
+    suffix = "-mirror" if mirror else ""
+    settings = "with" if mirror else "without"
+    return Doc(
+        f"E-anchor-inside-strip{suffix}",
+        "How wide Word makes the inside and outside margin areas with a gutter of 36 pt: a "
+        "floating picture of 48 x 24 pt aligned right and centred in insideMargin, aligned "
+        "left and centred in outsideMargin, aligned right in leftMargin and left in "
+        "rightMargin, each on an odd and an even page; "
+        f"{settings} mirrored margins (w:mirrorMargins), the margins 72 pt on the left and "
+        "top and 144 pt on the right and bottom, no wrapping",
+        paged_cases(cases) + para(run("End of the document.")),
+        media=(ANCHOR_PICTURE,),
+        last_section=wide_margins(gutter=GUTTER),
+        mirror_margins=mirror,
+    )
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -11314,6 +11652,14 @@ def documents() -> list[Doc]:
         object_line_height(15, True),
         object_line_height(14, False),
         object_line_height(14, True),
+        tab_line_height(),
+        header_cut_room(),
+        number_formats_roman(),
+        anchor_character_letter(),
+        anchor_paragraph_align(),
+        anchor_stack_equal(),
+        anchor_inside_strip(False),
+        anchor_inside_strip(True),
     ]
 
 

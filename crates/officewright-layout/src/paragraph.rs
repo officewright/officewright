@@ -8,7 +8,8 @@ use officewright_core::Pt;
 
 use crate::fonts::Fonts;
 use crate::ir::{
-    Block, CompatFlag, Document, Inline, ObjectContent, Paragraph, ParagraphProps, Size, TextBox,
+    Block, Border, BorderStyle, CompatFlag, Document, Inline, ObjectContent, Paragraph,
+    ParagraphProps, Size, TextBox,
 };
 use crate::itemize::{FieldValues, Item, Itemized, itemize_with, shape_runs};
 use crate::lines::{Breaker, Input, Line, inline_at};
@@ -165,7 +166,7 @@ fn lay_out_paragraph(
     let itemized = itemize_with(
         document,
         (label, paragraph.inlines()),
-        fonts,
+        (fonts, shaper),
         location,
         fields,
     );
@@ -314,8 +315,15 @@ fn lay_out_box(
                 "floating objects in text boxes are not drawn".to_owned(),
             );
         }
+        // Its borders' room, as in the body (#597).
+        let (top_border, bottom_border, _) = box_borders(
+            box_neighbour(text_box, index.checked_sub(1)),
+            inner.props(),
+            box_neighbour(text_box, index.checked_add(1)),
+        );
+        height += top_border.map_or(0.0, border_room);
         let top = height;
-        height += layout.height().0;
+        height += layout.height().0 + bottom_border.map_or(0.0, border_room);
         paragraphs.push((index, layout, top));
         above = Some(inner);
     }
@@ -327,6 +335,15 @@ fn lay_out_box(
         item,
         paragraphs,
         height,
+    }
+}
+
+/// The properties of the block at `index` of `text_box`, where it is a paragraph: a
+/// neighbour whose borders may share a box with those of a paragraph next to it.
+pub(crate) fn box_neighbour(text_box: &TextBox, index: Option<usize>) -> Option<&ParagraphProps> {
+    match text_box.blocks().get(index?) {
+        Some(Block::Paragraph(paragraph)) => Some(paragraph.props()),
+        _ => None,
     }
 }
 
@@ -350,7 +367,7 @@ pub(crate) fn content_widths(
     let itemized = itemize_with(
         document,
         (label, paragraph.inlines()),
-        fonts,
+        (fonts, shaper),
         location,
         fields,
     );
@@ -442,6 +459,100 @@ pub(crate) fn space_after(document: &Document, props: &ParagraphProps) -> Pt {
     }
 }
 
+/// Word's grid for the measures of a paragraph's borders: 1/600 in.
+const BORDER_GRID: f64 = 0.12;
+
+/// A width or a space of a paragraph's border as Word lays it out: rounded down to its grid
+/// of 1/600 in. Word's PDFs of `E-cut-lines-text` and `E-para-shading-borders-sides` draw a
+/// border of 0.5 pt 0.48 pt wide, of 0.75 pt 0.72, of 1.5 pt 1.44, and keep a space of 1 pt
+/// as 0.96 pt and of 4 pt as 3.96 (#597).
+pub(crate) fn border_measure(points: f64) -> f64 {
+    ((points / BORDER_GRID) + 1e-9).floor().max(0.0) * BORDER_GRID
+}
+
+/// Whether paragraphs with `above` and `below`, one under the other, share one box of
+/// borders: with the same borders and the same indents, Word draws the top border above
+/// the first and the bottom border below the last only, and the border between them
+/// (`w:between`) in between.
+pub(crate) fn same_border_box(above: &ParagraphProps, below: &ParagraphProps) -> bool {
+    above.borders() == below.borders() && above.indent() == below.indent()
+}
+
+/// The room a paragraph with `props` keeps above its first line for its top border, after
+/// the paragraph `above` it: the border's width and its space, as Word lays them out
+/// ([`border_measure`]); none where it shares its box with the paragraph above.
+pub(crate) fn border_room_above(props: &ParagraphProps, above: Option<&ParagraphProps>) -> f64 {
+    if above.is_some_and(|above| same_border_box(above, props)) {
+        return 0.0;
+    }
+    props.borders().top().map_or(0.0, border_room)
+}
+
+/// The room a paragraph with `props` keeps below its last line for its bottom border,
+/// before the paragraph `below` it: the border between it and `below` where the two share a
+/// box, else its bottom border.
+pub(crate) fn border_room_below(props: &ParagraphProps, below: Option<&ParagraphProps>) -> f64 {
+    let borders = props.borders();
+    let border = if below.is_some_and(|below| same_border_box(props, below)) {
+        borders.between()
+    } else {
+        borders.bottom()
+    };
+    border.map_or(0.0, border_room)
+}
+
+/// The borders a paragraph with `props` draws in a story where the paragraph `above` it
+/// and the paragraph `below` it are its neighbours, as in the body (`Pager::place`,
+/// `Pager::put`): its top border unless the paragraph above shares its box, its bottom
+/// border or the border between it and the next paragraph of its box, and whether the
+/// paragraph above shares its box, whose side borders then reach up to it (#597).
+pub(crate) fn box_borders(
+    above: Option<&ParagraphProps>,
+    props: &ParagraphProps,
+    below: Option<&ParagraphProps>,
+) -> (Option<Border>, Option<Border>, bool) {
+    let borders = props.borders();
+    let shares_above = above.is_some_and(|above| same_border_box(above, props));
+    let top = borders.top().filter(|_| !shares_above);
+    let bottom = if below.is_some_and(|below| same_border_box(props, below)) {
+        borders.between()
+    } else {
+        borders.bottom()
+    };
+    (top, bottom, shares_above)
+}
+
+/// The room `border` takes across its line: the lines it draws and its space
+/// ([`border_lines`] widths).
+pub(crate) fn border_room(border: Border) -> f64 {
+    border_measure(border.width().0) * border_lines(border.style())
+        + border_measure(border.space().0)
+}
+
+/// How many widths a border of `style` takes across: its lines and the gaps between them. A
+/// double border is two lines and the gap between them, each as wide as the border's width
+/// (Word draws a double 0.5 pt border as 0.48, 0.51 and 0.48 pt); dashed, dotted and the
+/// other styles of one line take one width (`E-cut-lines-text`, cases 04 to 06). That the
+/// other styles of two lines take three widths and those of three lines five is a
+/// hypothesis until a Word render.
+pub(crate) fn border_lines(style: BorderStyle) -> f64 {
+    match style {
+        BorderStyle::Double
+        | BorderStyle::ThinThickSmallGap
+        | BorderStyle::ThickThinSmallGap
+        | BorderStyle::ThinThickMediumGap
+        | BorderStyle::ThickThinMediumGap
+        | BorderStyle::ThinThickLargeGap
+        | BorderStyle::ThickThinLargeGap
+        | BorderStyle::DoubleWave => 3.0,
+        BorderStyle::Triple
+        | BorderStyle::ThinThickThinSmallGap
+        | BorderStyle::ThinThickThinMediumGap
+        | BorderStyle::ThinThickThinLargeGap => 5.0,
+        _ => 1.0,
+    }
+}
+
 /// Whether automatic spacing is on in `document`.
 fn auto_spacing(document: &Document) -> bool {
     !document
@@ -467,6 +578,22 @@ mod tests {
     /// The space between paragraphs `a` and `b`.
     fn between(document: &Document, a: &ParagraphProps, b: &ParagraphProps) -> f64 {
         space_between(document, a, b).0
+    }
+
+    #[test]
+    fn border_measures_are_rounded_down_to_word_s_grid() {
+        // Review of #673: Word lays a border's width and space out on its grid of 1/600 in,
+        // rounded down: 0.5 pt is 0.48, 0.75 is 0.72, 1.5 is 1.44, a space of 1 pt is 0.96
+        // and of 4 pt 3.96 (`E-cut-lines-text`, `E-para-shading-borders-sides`).
+        for (points, laid) in [
+            (0.5, 0.48),
+            (0.75, 0.72),
+            (1.5, 1.44),
+            (1.0, 0.96),
+            (4.0, 3.96),
+        ] {
+            assert!((border_measure(points) - laid).abs() < 1e-9, "{points}");
+        }
     }
 
     #[test]
@@ -503,6 +630,82 @@ mod tests {
         let long = " ".repeat(5000);
         assert!(lay_out_text("A") > 0);
         assert_eq!(lay_out_text(&long), 0);
+    }
+
+    #[test]
+    fn text_the_itemizer_cuts_for_its_length_counts_toward_the_layout_s_work() {
+        use crate::ir::{RunFonts, RunStyle};
+        use crate::report::ReportKind;
+        // Issue #405: a paragraph longer than the itemizer cuts runs at (4,096 bytes) in a
+        // face whose `A` makes two glyphs of thousands of lookups: HarfRust finds where its
+        // clusters start, and that work takes the layout past its allowance, so the next
+        // paragraph's text, in another face, is drawn nominally, and that is reported.
+        let many = crate::testing::renamed(
+            crate::testing::with_multiplied_a_and_unused_lookups(
+                crate::testing::minimal(),
+                2,
+                16_383,
+            ),
+            "Officewright Many",
+        );
+        let book = crate::testing::book(vec![many, crate::testing::minimal()]);
+        let mut document = Document::default();
+        let mut style = |family: &str| {
+            document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new(family))
+                    .with_size(Pt(10.0)),
+            )
+        };
+        let (many, plain) = (style("Officewright Many"), style("Officewright Test"));
+        let location = Location::default();
+        // The long paragraph laid out, then measured as a table measures its cells'.
+        for measured in [false, true] {
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            let long = Paragraph::new(many).with_inlines([Inline::text("A".repeat(4_100), many)]);
+            if measured {
+                content_widths(
+                    &document,
+                    (&long, None),
+                    (&mut fonts, &mut shaper),
+                    &location,
+                    None,
+                );
+            } else {
+                lay_out(
+                    &document,
+                    &long,
+                    Pt(400.0),
+                    &mut fonts,
+                    &mut shaper,
+                    &location,
+                );
+            }
+            let short = Paragraph::new(plain).with_inlines([Inline::text("A", plain)]);
+            lay_out(
+                &document,
+                &short,
+                Pt(400.0),
+                &mut fonts,
+                &mut shaper,
+                &location,
+            );
+            let report = fonts.into_report();
+            let messages: Vec<&str> = report
+                .entries()
+                .iter()
+                .filter(|entry| entry.kind() == ReportKind::FeatureUnsupported)
+                .map(|entry| entry.message())
+                .collect();
+            assert!(
+                messages.iter().any(|message| message.starts_with(
+                    "shaping the document's text has taken more work than the layout allows \
+                     for its length; the text in \"Officewright Test\""
+                )),
+                "measured {measured}: {messages:?}"
+            );
+        }
     }
 
     #[test]
