@@ -2063,9 +2063,9 @@
       "text_score": 0.9979
     },
     "tests/corpus/word-rules/E-paragraph-units-sizes.docx": {
-      "line_agreement": 0.7308,
-      "ssim_mean": 0.89,
-      "ssim_min": 0.89,
+      "line_agreement": 1.0,
+      "ssim_mean": 0.941,
+      "ssim_min": 0.941,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-paragraph-units.docx": {
