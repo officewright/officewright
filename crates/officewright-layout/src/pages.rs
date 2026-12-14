@@ -2725,6 +2725,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let footer = self.cached_frame(ir, section, false, kind, &values, room)?;
             let header_top = margins.header().0;
             let footer_bottom = setup.size().height().0 - margins.footer().0;
+            // The body the margins alone leave.
+            let within_margins = body;
             // An empty header or footer takes no room (design 6.4).
             if margins.top().0 >= 0.0 && !header.parts.is_empty() {
                 body.top = Pt(body.top.0.max(header_top + header.height));
@@ -2744,8 +2746,17 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // down to a share of the page's height, in whole lines, a cut footer ending at
             // its distance from the bottom; the body stays where the uncut header puts it
             // (`E-header-no-room.docx`, `E-header-taller-than-page.docx`, case 5 of
-            // `E-header-cut.docx`, case 01 of `E-header-cut-distance.docx`).
-            let (header_cut, footer_cut) = if body.bottom.0 - body.top.0 < LEAST_BODY_ROOM {
+            // `E-header-cut.docx`, case 01 of `E-header-cut-distance.docx`). Only where the
+            // header or the footer takes room the margins leave the body: Word drew all 30
+            // lines of a header taller than 0.4 of the page above fixed margins that left
+            // the body 6.9 pt (case 01 of `E-header-cut-margins.docx`, #725). Hypotheses
+            // until a Word render: positive margins that leave the body as little room,
+            // which neither reaches past, cut neither either; and where one of them takes
+            // room, both are cut.
+            let taken =
+                body.top.0 > within_margins.top.0 || body.bottom.0 < within_margins.bottom.0;
+            let (header_cut, footer_cut) = if taken && body.bottom.0 - body.top.0 < LEAST_BODY_ROOM
+            {
                 (header.cut, footer.cut)
             } else {
                 (None, None)
@@ -8803,6 +8814,39 @@ mod tests {
         };
         assert_eq!(drawn(15.5), 5);
         assert_eq!(drawn(15.01), 10);
+    }
+
+    #[test]
+    fn a_header_is_not_cut_where_the_margins_alone_leave_the_body_little_room() {
+        // Issue #725: a header of 5 lines of 20 pt from 10 pt ends at 110 and is taller
+        // than the 80 pt a cut keeps of the 200 pt page.
+        let drawn = |top: f64, bottom: f64| {
+            let setup = setup().with_margins(
+                Margins::default()
+                    .with_top(Pt(top))
+                    .with_bottom(Pt(bottom))
+                    .with_left(Pt(20.0))
+                    .with_right(Pt(20.0))
+                    .with_header(Pt(10.0))
+                    .with_footer(Pt(10.0)),
+            );
+            runs_drawn(|style| {
+                vec![
+                    Section::new(setup)
+                        .with_headers(HeaderFooterSet::default().with_primary(frame_of(style, 5)))
+                        .with_blocks(vec![lines(style, 1, spacing(0.0, 0.0))]),
+                ]
+            }) - 1
+        };
+        // Fixed margins put the body from 120 to 130, 10 pt below the header: drawn
+        // whole, as Word drew a header of 30 lines above fixed margins that left the body
+        // 6.9 pt (case 01 of `E-header-cut-margins.docx`).
+        assert_eq!(drawn(-120.0, -70.0), 5);
+        // Positive margins that leave the body as little, which it does not reach past,
+        // do not cut it either (hypothesis).
+        assert_eq!(drawn(120.0, 70.0), 5);
+        // Past a top margin of 100 it leaves the body 15 pt, down to 125: cut to 4 lines.
+        assert_eq!(drawn(100.0, 75.0), 4);
     }
 
     /// The number of glyph runs of the first page of `sections`.

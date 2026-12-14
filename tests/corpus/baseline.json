@@ -1669,11 +1669,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-header-cut-margins.docx": {
-      "line_agreement": 0.9524,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9957,
-      "ssim_min": 0.993,
-      "text_score": 0.9707
+      "ssim_mean": 0.997,
+      "ssim_min": 0.9957,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-header-cut-page-sizes.docx": {
       "line_agreement": 1.0,
