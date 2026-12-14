@@ -739,6 +739,72 @@ mod tests {
     }
 
     #[test]
+    fn a_list_label_beside_a_picture_adds_no_mark_in_a_table_cell() {
+        use crate::fonts::Fonts;
+        use crate::ir::{
+            ImageData, ImageFormat, Inline, InlineObject, Level, LevelTextPart, ListDefinition,
+            ListInstance, ListItem, ObjectContent, Picture, RunFonts, RunStyle, Size, Suffix,
+        };
+        use crate::testing::{book, minimal};
+        // Re-check of #648: in a table cell, a line of a list label and an inline picture
+        // 30 pt high, the word after them going to the next line, is as tall as that line
+        // without the label. The label adds its ascent, 9 pt, less than the picture; the
+        // 20 pt paragraph mark adds nothing, as it adds nothing to the picture alone.
+        let book = book(vec![minimal()]);
+        let mut document = Document::default();
+        let style = |size: f64| {
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(size))
+        };
+        let (small, big) = (
+            document.add_run_style(style(10.0)),
+            document.add_run_style(style(20.0)),
+        );
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let level = Level::default()
+            .with_text([LevelTextPart::Literal("A".into())])
+            .with_suffix(Suffix::Tab);
+        let list = document.add_list(ListDefinition::default().with_levels([level]));
+        let instance = document.add_list_instance(ListInstance::new(list));
+        let inlines = || {
+            [
+                Inline::Object(InlineObject::new(
+                    ObjectContent::Picture(Picture::new(image)),
+                    Size::new(Pt(30.0), Pt(30.0)),
+                )),
+                Inline::text("AAAAAAAAAAAAAAA", small),
+            ]
+        };
+        let labelled = Paragraph::new(big)
+            .with_list(Some(ListItem::new(instance, 0, small)))
+            .with_inlines(inlines());
+        let plain = Paragraph::new(big).with_inlines(inlines());
+        let first = |paragraph: &Paragraph| -> (usize, f64) {
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            let location = Location::default();
+            let label = paragraph.list().and_then(|item| {
+                crate::lists::Counters::default().label(&document, &item, &location)
+            });
+            let layout = lay_out_in_cell(
+                &document,
+                (paragraph, label.as_ref()),
+                Pt(100.0),
+                (&mut fonts, &mut shaper),
+                &location,
+                None,
+            );
+            let height = layout.lines.first().map_or(0.0, |line| line.height.0);
+            (layout.lines.len(), height)
+        };
+        let (lines, labelled) = first(&labelled);
+        assert_eq!(lines, 2);
+        assert_eq!(labelled, first(&plain).1);
+        assert_eq!(labelled, 30.0);
+    }
+
+    #[test]
     fn a_paragraph_is_measured_by_its_widest_word_and_its_widest_line() {
         use crate::fonts::Fonts;
         use crate::ir::{BreakClear, Indent, Inline, RunFonts, RunStyle};
