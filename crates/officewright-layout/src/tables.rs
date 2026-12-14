@@ -2158,7 +2158,11 @@ fn stack<'d>(
                 // Its borders, as in the body (`Pager::place` and `Pager::put`): the room of
                 // its top border above its first line, unless the paragraph above in the cell
                 // shares its box, and of its bottom border, or the one between it and the
-                // next paragraph of its box, below its last (#597).
+                // next paragraph of its box, below its last (#597). Unlike the body, which
+                // takes the paragraph above on the page, the cell takes the one above in the
+                // cell: a box that goes on at the top of a page in a row cut there draws no
+                // top border on that page. A hypothesis until a Word render, as the body's
+                // rule is.
                 let below = match blocks.get(index + 1) {
                     Some(Block::Paragraph(below)) => Some(below.props()),
                     _ => None,
@@ -2573,8 +2577,6 @@ fn report_unsupported(table: &Table, location: &Location, fonts: &mut Fonts<'_>)
     }
 }
 
-/// Reports, once, that `paragraph`'s borders are not drawn where it stands: in a note (#597
-/// draws them in the body, table cells, headers, footers and text boxes).
 /// Reports, once, that `paragraph`'s border beside it (`w:bar`) is not drawn, wherever it
 /// stands.
 pub(crate) fn report_bar(paragraph: &Paragraph, location: &Location, fonts: &mut Fonts<'_>) {
@@ -2587,6 +2589,8 @@ pub(crate) fn report_bar(paragraph: &Paragraph, location: &Location, fonts: &mut
     }
 }
 
+/// Reports, once, that `paragraph`'s borders are not drawn where it stands: in a note (#597
+/// draws them in the body, table cells, headers, footers and text boxes).
 pub(crate) fn report_borders(paragraph: &Paragraph, location: &Location, fonts: &mut Fonts<'_>) {
     let borders = paragraph.props().borders();
     let bordered = [
