@@ -173,24 +173,36 @@ fn keeps_a_hidden_paragraph_that_lists_what_it_leaves_out() {
             "</w:t></w:r>",
             r#"</w:t><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/></w:r>"#,
         ),
+        // The tab in a shown run of its own.
+        hidden_mark("Shown tab").replace(
+            "</w:p>",
+            r#"<w:r><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/></w:r></w:p>"#,
+        ),
         paragraph("Plain", false, false, ""),
     ]
     .concat();
     let translation = translate(&super::open(&body));
     assert_eq!(
         texts(translation.document().sections()[0].blocks()),
-        ["Hidden framed", "Hidden equation", "Hidden tab", "Plain"]
+        [
+            "Hidden framed",
+            "Hidden equation",
+            "Hidden tab",
+            "Shown tab",
+            "Plain"
+        ]
     );
     let entries: Vec<String> = translation
         .left_out()
         .iter()
         .map(ToString::to_string)
         .collect();
-    assert_eq!(entries.len(), 3, "{entries:?}");
+    assert_eq!(entries.len(), 4, "{entries:?}");
     for (entry, (at, what)) in entries.iter().zip([
         ("sections[0].blocks[0]", "a text frame"),
         ("sections[0].blocks[1].inlines", "an equation is left out"),
         ("sections[0].blocks[2].inlines", "an absolute position tab"),
+        ("sections[0].blocks[3].inlines", "an absolute position tab"),
     ]) {
         assert!(
             entry.starts_with(&format!("{at}: ")) && entry.contains(what),
@@ -220,6 +232,10 @@ fn leaves_out_a_paragraph_hidden_whole_and_keeps_what_others_list() {
         paragraph("Plain", false, false, ""),
     ]
     .concat();
+    assert_eq!(
+        texts(translate(&super::open(&table)).document().sections()[0].blocks()),
+        ["", "Plain"]
+    );
     let listed = entries(&table);
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert!(
