@@ -1327,6 +1327,57 @@ fn follows_each_link_once_through_definitions_on_the_way() {
 }
 
 #[test]
+fn finds_a_paragraph_style_and_a_numbering_style_of_one_id_by_their_kinds() {
+    // From the review of #775: a paragraph style X, then a numbering style X. A w:pStyle X
+    // finds the paragraph style, centred, and a w:numStyleLink X the numbering style, whose
+    // list is definition 600: each kind keeps its own last style of an id (#690), so the
+    // numbering style after the paragraph style does not take the w:pStyle.
+    let mut numbering = definition(600, "");
+    numbering.push_str(
+        r#"<w:num w:numId="6000"><w:abstractNumId w:val="600"/></w:num><w:abstractNum w:abstractNumId="500"><w:numStyleLink w:val="X"/></w:abstractNum><w:num w:numId="5000"><w:abstractNumId w:val="500"/></w:num>"#,
+    );
+    let styles = [
+        defaults(""),
+        style("paragraph", "X", None, r#"<w:jc w:val="center"/>"#),
+        style(
+            "numbering",
+            "X",
+            None,
+            r#"<w:numPr><w:numId w:val="6000"/></w:numPr>"#,
+        ),
+    ]
+    .concat();
+    let body = [
+        paragraph("X", ""),
+        paragraph(
+            "",
+            r#"<w:numPr><w:ilvl w:val="0"/><w:numId w:val="5000"/></w:numPr>"#,
+        ),
+    ]
+    .concat();
+    let document = build_damaged(&body, &styles, &numbering);
+    assert_eq!(
+        messages(&document),
+        [
+            "/word/styles.xml, line 1, column 265: the style id X is repeated; a reference takes the last style with it of the kind it names"
+        ]
+    );
+    let mut formats = document.formats();
+    let found: Vec<(Justification, Option<i64>)> = paragraphs(&document)
+        .into_iter()
+        .map(|paragraph| {
+            let format = formats.paragraph(paragraph);
+            (
+                format.justification(),
+                format.list().and_then(|list| list.definition()),
+            )
+        })
+        .collect();
+    assert_eq!(found[0], (Justification::Center, None));
+    assert_eq!(found[1].1, Some(600));
+}
+
+#[test]
 fn takes_the_first_override_of_a_level_and_the_last_num_pr_of_a_numbering_style() {
     let numbering = [
         definition(10, ""),
