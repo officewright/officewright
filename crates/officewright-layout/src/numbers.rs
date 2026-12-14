@@ -24,11 +24,14 @@ const MAX_ROMAN: u32 = 64_998;
 /// between them.
 const MAX_HEX: u32 = 0xFFFF;
 
-/// The most times a Chicago mark is repeated, so that no number makes a long text. Word
-/// writes page 117 as thirty `*` (`E-number-formats`), so the marks go on past 116,
-/// although MS-OI29500 2.1.548 k says Word writes no sequence number past it; how far is
-/// not known.
-const MAX_MARKS: u32 = 64;
+/// How many numbers Chicago marks write before they start again from one `*`: thirty
+/// rounds of the four marks. Word writes 117 as thirty `*` (`E-number-formats`), although
+/// MS-OI29500 2.1.548 k says Word writes no sequence number past 116; then 118 as thirty
+/// `†`, 120 as thirty `§`, 121 as one `*`, 200 as twenty `§`, 256 as four `§`, 257 as
+/// five `*` and 1000 as ten `§` (`E-number-formats-limits`, cases 06 to 12). Those are
+/// page numbers in fields; that list labels and notes start again alike is a hypothesis
+/// until a Word reference numbers one past 120.
+const CHICAGO_ROUND: u32 = 120;
 
 /// The largest number written in words. A hypothesis from Microsoft's knowledge base
 /// article Q97591 (Word 97), whose limits for letters and Roman numerals Word's
@@ -238,14 +241,15 @@ fn ordinal(number: u32) -> String {
     format!("{number}{}", example.get(1..).unwrap_or_default())
 }
 
-/// `number` in Chicago marks: *, †, ‡, §, then the same doubled, tripled, up to
-/// [`MAX_MARKS`] times; 0 as decimal.
+/// `number` in Chicago marks: *, †, ‡, §, then the same doubled, tripled, up to thirty
+/// times, and from one `*` again after each [`CHICAGO_ROUND`]; 0 as decimal.
 fn chicago(number: u32) -> String {
     if number == 0 {
         return number.to_string();
     }
-    let index = ((number - 1) % 4) as usize;
-    let repeats = ((number - 1) / 4 + 1).min(MAX_MARKS);
+    let place = (number - 1) % CHICAGO_ROUND;
+    let index = (place % 4) as usize;
+    let repeats = place / 4 + 1;
     let mark = CHICAGO.get(index).copied().unwrap_or('*');
     std::iter::repeat_n(mark, repeats as usize).collect()
 }
@@ -618,9 +622,10 @@ mod tests {
 
     #[test]
     fn large_numbers_stay_short() {
-        // 64 thousands and 64 marks at most.
+        // 64 thousands and 30 marks at most.
         assert!(text(MAX_ROMAN, NumberFormat::UpperRoman).len() < 100);
-        assert_eq!(text(u32::MAX, NumberFormat::Chicago), "\u{2021}".repeat(64));
+        // 4,294,967,295 is 15 past a multiple of 120.
+        assert_eq!(text(u32::MAX, NumberFormat::Chicago), "\u{2021}".repeat(4));
         for format in [
             NumberFormat::UpperLetter,
             NumberFormat::UpperRoman,
@@ -666,6 +671,28 @@ mod tests {
         let (text, departures) = number_text(65536, &Hex, Option::None);
         assert_eq!(text, "65536");
         assert!(departures.unrepresentable);
+    }
+
+    /// The Chicago page numbers of Word's reference `E-number-formats-limits`, cases 06 to
+    /// 12, with those of `E-number-formats` at 116 and 117: after thirty rounds of four
+    /// marks, at 120, they start again from one `*`.
+    #[test]
+    fn chicago_marks_start_again_after_120_as_word_writes_them() {
+        let marks = |mark: &str, count: usize| mark.repeat(count);
+        let cases = [
+            (116, marks("\u{a7}", 29)),
+            (117, marks("*", 30)),
+            (118, marks("\u{2020}", 30)),
+            (120, marks("\u{a7}", 30)),
+            (121, marks("*", 1)),
+            (200, marks("\u{a7}", 20)),
+            (256, marks("\u{a7}", 4)),
+            (257, marks("*", 5)),
+            (1000, marks("\u{a7}", 10)),
+        ];
+        for (number, word) in cases {
+            assert_eq!(text(number, NumberFormat::Chicago), word, "{number}");
+        }
     }
 
     /// Each line of Word's references `E-number-formats` and `E-number-formats-letters`:
