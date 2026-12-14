@@ -1533,7 +1533,7 @@ class CompatibilityMode(unittest.TestCase):
         self.assertEqual(importer.compatibility_mode(dict(rules.parts(doc))), 12)
 
     def test_other_values_are_refused(self):
-        for value in ("fifteen", "+15", "1 5", "15.0", "", "\u0661\u0665"):
+        for value in ("fifteen", "+15", "1 5", "15.0", "", "\u0661\u0665", "\u00a015"):
             with self.subTest(value):
                 with self.assertRaises(ValueError):
                     importer.compatibility_mode(self.parts(value))
