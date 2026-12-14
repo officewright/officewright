@@ -46,8 +46,11 @@ impl TabStops {
             .tabs()
             .iter()
             .filter(|stop| stop.kind() != TabKind::Bar)
+            // Word puts each stop on whole dots of its printer, measured from the column's
+            // start: 567 twips at 236 dots, so that `contract-de`'s text after a label's tab
+            // starts at 590 + 236 dots (#500).
             .map(|stop| Stop {
-                position: stop.position(),
+                position: crate::device::position_on_dots(stop.position()),
                 kind: stop.kind(),
                 leader: stop.leader(),
                 automatic: false,
@@ -58,7 +61,7 @@ impl TabStops {
             && settings.compat_mode() < CompatMode::Word2013
             && settings.has_compat_flag(&CompatFlag::DoNotUseIndentAsNumberingTabStop);
         if indent.first_line().0 < 0.0 && !flag_applies {
-            let position = indent.start();
+            let position = crate::device::position_on_dots(indent.start());
             if !stops.iter().any(|stop| stop.position == position) {
                 stops.push(Stop {
                     position,
@@ -96,10 +99,26 @@ impl TabStops {
             .map_or(f64::NEG_INFINITY, |stop| stop.position.0);
         let from = x.0.max(last);
         // The first multiple of the interval after `from`.
-        let mut position = ((from / self.interval.0).floor() + 1.0) * self.interval.0;
+        let mut multiple = (from / self.interval.0).floor() + 1.0;
+        let mut exact = multiple * self.interval.0;
         // Rounding can leave the product at `from` itself.
+        if exact <= from {
+            multiple += 1.0;
+            exact = multiple * self.interval.0;
+        }
+        // On whole dots, as Word puts it (#500). Put on dots, a stop can fall back to `from`
+        // or before it; the next multiples are tried, a few, whatever the interval (one far
+        // smaller than a dot would take many), and the stop stays off the dots past them.
+        let mut position = crate::device::position_on_dots(Pt(exact)).0;
+        for _ in 0..4 {
+            if position > from {
+                break;
+            }
+            multiple += 1.0;
+            position = crate::device::position_on_dots(Pt(multiple * self.interval.0)).0;
+        }
         if position <= from {
-            position += self.interval.0;
+            position = exact;
         }
         Some(Stop {
             position: Pt(position),

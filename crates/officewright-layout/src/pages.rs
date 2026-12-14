@@ -3555,10 +3555,14 @@ pub(crate) fn body(setup: &PageSetup) -> Body {
     let right = size.width().0 - margins.right().0;
     let top = margins.top().0.abs();
     let bottom = size.height().0 - margins.bottom().0.abs();
+    // Word starts the column on whole dots of its printer and makes it whole dots wide,
+    // each rounded as one value: 1,417 twips of margin at 590 dots, and the width of
+    // `contract-de` and `contract-ru`, 9,355 twips, at 3,898 dots where their page and
+    // margins rounded apart would give 3,899 (#500).
     Body {
-        left: Pt(left),
+        left: crate::device::position_on_dots(Pt(left)),
         top: Pt(top),
-        width: Pt((right - left).max(0.0)),
+        width: crate::device::position_on_dots(Pt((right - left).max(0.0))),
         bottom: Pt(bottom),
     }
 }

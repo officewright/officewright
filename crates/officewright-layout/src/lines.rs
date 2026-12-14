@@ -1083,13 +1083,17 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// narrowed to the room floating objects leave the line where they are past them.
     fn edges(&self, first: bool) -> (Pt, Pt) {
         let indent = self.paragraph.props().indent();
-        let start = indent.start().0
+        // Word puts a line's start on whole dots of its printer, the indents of the line
+        // rounded as one value: a hanging indent and its first line together, as 2,697
+        // first lines of the references show, and the end indent on its own (#500).
+        let start = crate::device::position_on_dots(Pt(indent.start().0
             + if first {
                 indent.first_line().0 + self.label_shift.0
             } else {
                 0.0
-            };
-        let end = self.width.0 - indent.end().0;
+            }))
+        .0;
+        let end = self.width.0 - crate::device::position_on_dots(indent.end()).0;
         match self.room {
             Some((from, to)) => (Pt(start.max(from.0)), Pt(end.min(to.0))),
             None => (Pt(start), Pt(end)),
@@ -1779,7 +1783,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             .has_compat_flag(&CompatFlag::DoNotExpandShiftReturn);
         match alignment {
             Alignment::Start => {}
-            Alignment::Center => shift(line, Pt(room / 2.0)),
+            // Half the room, rounded down to whole dots, as Word centres (#500).
+            Alignment::Center => shift(line, crate::device::half_down_on_dots(Pt(room))),
             Alignment::End => shift(line, Pt(room)),
             Alignment::Both => {
                 let justified = match line.end {
