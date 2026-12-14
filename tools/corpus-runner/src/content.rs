@@ -9,8 +9,16 @@
 //! `w:evenAndOddHeaders`), the footnotes and the endnotes; not the styles, so content a style
 //! gives is not found. Deleted text, the formatting a revision replaced, the fallbacks of
 //! Markup Compatibility, and what groups of shapes, canvases and objects shown by a drawing
-//! hold, which the translation leaves out whole, are skipped. Transitional and Strict names
-//! are read alike.
+//! hold, which the translation leaves out whole, are skipped. So is what Word hides, which
+//! the translation leaves out without an entry: the drawings, VML drawings and embedded
+//! objects of hidden runs, and a paragraph hidden whole, its mark and every run hidden, with
+//! all it holds but its section's properties (of such a paragraph the translation still names
+//! its first text frame and right-to-left text and every ruby, which the scan does not ask
+//! for). Hidden is text whose `w:vanish` is on, as the translation reads it from the run, its
+//! character style, its paragraph's style and the document defaults. A table style's value is
+//! not read, though the translation applies it in cells: text a table style alone hides is
+//! still counted, and a drawing whose hiding a table style turns off in a cell is not.
+//! Transitional and Strict names are read alike.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -173,7 +181,8 @@ pub fn scan_bytes(bytes: Vec<u8>) -> Result<Scanned, String> {
         .ok_or("the package has no main document part")?;
     let mut found = BTreeSet::new();
     let mut sections = Sections::default();
-    scan_part(&main, &limits, &mut found, Some(&mut sections))
+    let hiding = hiding(&main, &limits)?;
+    scan_part(&main, &limits, &hiding, &mut found, Some(&mut sections))
         .map_err(|error| format!("{}: {error}", main.name()))?;
     let even = even_and_odd_headers(&main, &limits)?;
     // Each section shows the headers and footers in effect for it: its own of each kind
@@ -215,7 +224,7 @@ pub fn scan_bytes(bytes: Vec<u8>) -> Result<Scanned, String> {
         .filter_map(|name| package.part(name))
         .chain(notes);
     for part in stories {
-        scan_part(&part, &limits, &mut found, None)
+        scan_part(&part, &limits, &hiding, &mut found, None)
             .map_err(|error| format!("{}: {error}", part.name()))?;
     }
     Ok(Scanned {
@@ -273,6 +282,261 @@ fn even_and_odd_headers(main: &Part, limits: &Limits) -> Result<bool, String> {
         }
     }
     Ok(false)
+}
+
+/// The relationship types of the styles part.
+const STYLES: [&str; 2] = [
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/styles",
+];
+
+/// The styles whose children Word ignores, as officewright-doc reads them: they give
+/// nothing and are based on no style.
+const IGNORED_STYLES: [&str; 3] = ["NoList", "DefaultParagraphFont", "TableNormal"];
+
+/// Hidden text (`w:vanish`) as the styles give it, read as the translation reads it: the
+/// document defaults' value, and each paragraph and character style's own, else the first
+/// up its `w:basedOn` chain. A table style's is not read.
+#[derive(Default)]
+struct Hiding {
+    defaults: Option<bool>,
+    /// By style id, the paragraph styles' and the character styles'.
+    paragraph: BTreeMap<String, Option<bool>>,
+    character: BTreeMap<String, Option<bool>>,
+    /// The default paragraph style's: the last paragraph style marked default.
+    default_paragraph: Option<bool>,
+}
+
+/// What a run or a paragraph mark gives of hidden text: its character style's value
+/// (`w:rStyle`) and its own (`w:vanish`).
+#[derive(Clone, Copy, Default)]
+struct Hides {
+    style: Option<bool>,
+    own: Option<bool>,
+}
+
+impl Hiding {
+    /// The value of the paragraph style that `w:pStyle` names, else of the default
+    /// paragraph style.
+    fn paragraph_style(&self, id: Option<&str>) -> Option<bool> {
+        match id.and_then(|id| self.paragraph.get(id)) {
+            Some(value) => *value,
+            None => self.default_paragraph,
+        }
+    }
+
+    /// The value of the character style that `w:rStyle` names.
+    fn character_style(&self, id: Option<&str>) -> Option<bool> {
+        id.and_then(|id| self.character.get(id)).copied().flatten()
+    }
+
+    /// Whether text is hidden whose paragraph style gives `paragraph`: its own value sets
+    /// it, and each style whose value differs from the document defaults' turns that over
+    /// (ECMA-376 Part 1, §17.7.3; MS-OI29500 §17.7.3(a), (b)), as officewright-doc
+    /// combines toggle properties.
+    fn hides(&self, paragraph: Option<bool>, hides: Hides) -> bool {
+        let default = self.defaults.unwrap_or(false);
+        let turns = [paragraph, hides.style]
+            .into_iter()
+            .flatten()
+            .filter(|value| *value != default)
+            .count();
+        hides.own.unwrap_or(default ^ (turns % 2 == 1))
+    }
+}
+
+/// The kinds of styles that hidden text depends on.
+#[derive(Clone, Copy, PartialEq)]
+enum StyleKind {
+    Paragraph,
+    Character,
+    Other,
+}
+
+/// A style, as far as hidden text goes.
+struct Style {
+    id: String,
+    kind: StyleKind,
+    based_on: Option<String>,
+    default: bool,
+    vanish: Option<bool>,
+}
+
+/// Where the reading of the styles part is.
+enum InStyles {
+    Root,
+    Defaults,
+    RunDefaults,
+    DefaultRun,
+    Style,
+    StyleRun,
+    Other,
+}
+
+/// Hidden text as the styles part of the main part gives it.
+fn hiding(main: &Part, limits: &Limits) -> Result<Hiding, String> {
+    let Some(part) = main
+        .relationships()
+        .iter()
+        .filter(|rel| STYLES.contains(&rel.relationship_type()))
+        .find_map(|rel| main.package().part(&rel.target_part()?))
+    else {
+        return Ok(Hiding::default());
+    };
+    let fail = |error: officewright_opc::Error| format!("{}: {error}", part.name());
+    let bytes = part.read().map_err(fail)?;
+    let input = Input::decode(&bytes).map_err(fail)?;
+    let mut reader = input.reader(limits);
+    let names = Names::new(&mut reader);
+    let mut open: Vec<InStyles> = Vec::new();
+    let mut styles: Vec<Style> = Vec::new();
+    let mut defaults = None;
+    let mut defaults_read = false;
+    while let Some(event) = reader.read_event().map_err(fail)? {
+        match event {
+            // Only these paths are read, so the formatting a revision replaced
+            // (w:rPrChange) and what Markup Compatibility holds are not.
+            Event::Start(tag) => {
+                let name = tag.name();
+                let local = if names.is_w(&name) { name.local() } else { "" };
+                let at = match (open.last(), local) {
+                    (None, _) => InStyles::Root,
+                    // Only the first w:docDefaults counts.
+                    (Some(InStyles::Root), "docDefaults") if !defaults_read => {
+                        defaults_read = true;
+                        InStyles::Defaults
+                    }
+                    (Some(InStyles::Defaults), "rPrDefault") => InStyles::RunDefaults,
+                    (Some(InStyles::RunDefaults), "rPr") => InStyles::DefaultRun,
+                    (Some(InStyles::DefaultRun), "vanish") => {
+                        defaults = on_off(&tag, &names);
+                        InStyles::Other
+                    }
+                    (Some(InStyles::Root), "style") => {
+                        match w_value(&tag, &names, "styleId").filter(|id| !id.is_empty()) {
+                            Some(id) => {
+                                styles.push(Style {
+                                    id: id.to_owned(),
+                                    // Without w:type, or with one not valid, a paragraph
+                                    // style.
+                                    kind: match w_value(&tag, &names, "type") {
+                                        Some("character") => StyleKind::Character,
+                                        Some("table" | "numbering") => StyleKind::Other,
+                                        _ => StyleKind::Paragraph,
+                                    },
+                                    based_on: None,
+                                    default: w_value(&tag, &names, "default")
+                                        .and_then(on_off_value)
+                                        .unwrap_or(false),
+                                    vanish: None,
+                                });
+                                InStyles::Style
+                            }
+                            None => InStyles::Other,
+                        }
+                    }
+                    (Some(InStyles::Style), "basedOn") => {
+                        if let Some(style) = styles.last_mut() {
+                            if style.based_on.is_none() {
+                                style.based_on = w_value(&tag, &names, "val").map(str::to_owned);
+                            }
+                        }
+                        InStyles::Other
+                    }
+                    (Some(InStyles::Style), "rPr") => InStyles::StyleRun,
+                    (Some(InStyles::StyleRun), "vanish") => {
+                        if let Some(style) = styles.last_mut() {
+                            style.vanish = on_off(&tag, &names);
+                        }
+                        InStyles::Other
+                    }
+                    _ => InStyles::Other,
+                };
+                open.push(at);
+            }
+            Event::End(_) => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    // Styles are looked up by id, the first of an id winning.
+    let mut by_id: BTreeMap<&str, usize> = BTreeMap::new();
+    for (index, style) in styles.iter().enumerate() {
+        by_id.entry(style.id.as_str()).or_insert(index);
+    }
+    let values = chain_values(&styles, &by_id);
+    let value = |index: usize| values.get(index).copied().flatten();
+    let of_kind = |kind: StyleKind| {
+        by_id
+            .iter()
+            .filter(|(_, index)| styles.get(**index).is_some_and(|style| style.kind == kind))
+            .map(|(id, index)| ((*id).to_owned(), value(*index)))
+            .collect()
+    };
+    Ok(Hiding {
+        defaults,
+        paragraph: of_kind(StyleKind::Paragraph),
+        character: of_kind(StyleKind::Character),
+        default_paragraph: styles
+            .iter()
+            .rposition(|style| style.kind == StyleKind::Paragraph && style.default)
+            .and_then(value),
+    })
+}
+
+/// The value of `w:vanish` each style gives with the styles it is based on: its own, else
+/// the first up its `w:basedOn` chain, as officewright-doc reads them. A `w:basedOn` that
+/// names no style of the same kind ends the chain, the styles whose children Word ignores
+/// give nothing and are based on none, and a style on a cycle of `w:basedOn`, which Word
+/// does not allow, gives its own value only.
+fn chain_values(styles: &[Style], by_id: &BTreeMap<&str, usize>) -> Vec<Option<bool>> {
+    let read = |index: usize| {
+        styles
+            .get(index)
+            .filter(|style| !IGNORED_STYLES.contains(&style.id.as_str()))
+    };
+    let own = |index: usize| read(index).and_then(|style| style.vanish);
+    let parent = |index: usize| {
+        let style = read(index)?;
+        let parent = *by_id.get(style.based_on.as_deref()?)?;
+        (styles.get(parent)?.kind == style.kind).then_some(parent)
+    };
+    // Each style's value once worked out.
+    let mut values: Vec<Option<Option<bool>>> = vec![None; styles.len()];
+    for index in 0..styles.len() {
+        // The styles up the chain not worked out yet, from this one.
+        let mut path = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut above = None;
+        let mut current = Some(index);
+        while let Some(style) = current {
+            if let Some(value) = values.get(style).copied().flatten() {
+                above = value;
+                break;
+            }
+            if !seen.insert(style) {
+                let from = path.iter().position(|&other| other == style).unwrap_or(0);
+                for &on_cycle in path.get(from..).unwrap_or_default() {
+                    if let Some(slot) = values.get_mut(on_cycle) {
+                        *slot = Some(own(on_cycle));
+                    }
+                }
+                above = own(style);
+                path.truncate(from);
+                break;
+            }
+            path.push(style);
+            current = parent(style);
+        }
+        for &style in path.iter().rev() {
+            above = own(style).or(above);
+            if let Some(slot) = values.get_mut(style) {
+                *slot = Some(above);
+            }
+        }
+    }
+    values.into_iter().map(Option::flatten).collect()
 }
 
 const W: [&str; 2] = [
@@ -446,14 +710,51 @@ enum Open {
     TextBox,
     /// A table cell.
     Cell,
-    /// A section's properties.
-    Section,
+    /// A paragraph, which may be hidden whole.
+    Paragraph(Paragraph),
+    /// A paragraph's properties.
+    ParagraphProperties,
+    /// A paragraph mark's properties (`w:pPr/w:rPr`).
+    MarkProperties,
+    /// A run, which may be hidden.
+    Run(Run),
+    /// A run's properties.
+    RunProperties,
+    /// A section's properties, with the kinds found before them set aside while they are
+    /// read, so that what they find is known.
+    Section { outside: BTreeSet<&'static str> },
     /// The columns of a section, with the w:col elements counted.
     Columns(usize),
     /// A section's page borders.
     PageBorders,
     /// Anything else.
     Other,
+}
+
+/// A paragraph being read. Hidden whole, its mark hidden and none of its runs shown, Word
+/// shows nothing of it and the translation lists nothing for it (#666), so the kinds found
+/// from its start are taken back, but for those of its section's properties, which Word
+/// applies hidden or not.
+struct Paragraph {
+    /// What its style gives of hidden text.
+    style: Option<bool>,
+    mark: Hides,
+    /// Whether a run that is not hidden, or an equation, which the translation lists
+    /// hidden or not, shows.
+    shown: bool,
+    /// The kinds found until its start.
+    before: BTreeSet<&'static str>,
+    /// The kinds its section's properties find.
+    section: BTreeSet<&'static str>,
+}
+
+/// A run being read: what its paragraph's style and its own properties give of hidden
+/// text. Word shows no drawing, VML drawing or embedded object of a hidden run, and the
+/// translation leaves them out without an entry (`word-rules/E-hidden-pictures.docx`,
+/// #447).
+struct Run {
+    paragraph: Option<bool>,
+    hides: Hides,
 }
 
 /// What a start tag tells the scan to do.
@@ -467,6 +768,7 @@ enum Step {
 fn scan_part(
     part: &Part,
     limits: &Limits,
+    hiding: &Hiding,
     found: &mut BTreeSet<&'static str>,
     mut sections: Option<&mut Sections>,
 ) -> Result<(), String> {
@@ -485,6 +787,7 @@ fn scan_part(
                         &tag,
                         &names,
                         part,
+                        hiding,
                         &mut open,
                         found,
                         sections.as_deref_mut(),
@@ -497,7 +800,7 @@ fn scan_part(
             }
             Event::End(_) => {
                 if let Some(element) = open.pop() {
-                    end(element, found);
+                    end(element, &mut open, hiding, found);
                 }
             }
             _ => {}
@@ -522,6 +825,21 @@ fn skipped(tag: &StartTag, names: &Names) -> bool {
 /// Whether an on/off attribute is on: absent, or not 0, false or off.
 fn on(value: Option<&str>) -> bool {
     !matches!(value, Some("0" | "false" | "off"))
+}
+
+/// An on/off value (ST_OnOff) as officewright-doc reads it: `None` when it is not one.
+fn on_off_value(value: &str) -> Option<bool> {
+    match value {
+        "true" | "on" | "1" => Some(true),
+        "false" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// An on/off property such as `w:vanish` as officewright-doc reads it: on without
+/// `w:val`, and given by no value that is not one.
+fn on_off(tag: &StartTag, names: &Names) -> Option<bool> {
+    w_value(tag, names, "val").map_or(Some(true), on_off_value)
 }
 
 /// The value of attribute `local` of `tag` in WordprocessingML's namespace.
@@ -574,6 +892,7 @@ fn start(
     tag: &StartTag,
     names: &Names,
     part: &Part,
+    hiding: &Hiding,
     open: &mut [Open],
     found: &mut BTreeSet<&'static str>,
     sections: Option<&mut Sections>,
@@ -591,13 +910,77 @@ fn start(
         && !in_text_box
         && !open.iter().any(|element| matches!(element, Open::Cell));
     if names.is_w(&name) {
-        let parent_section = matches!(open.last(), Some(Open::Section));
+        let parent_section = matches!(open.last(), Some(Open::Section { .. }));
         match local {
+            "drawing" | "pict" | "object" if in_hidden_run(open, hiding) => return Step::Skip,
+            "p" => {
+                return Step::Open(Open::Paragraph(Paragraph {
+                    style: hiding.paragraph_style(None),
+                    mark: Hides::default(),
+                    shown: false,
+                    before: found.clone(),
+                    section: BTreeSet::new(),
+                }));
+            }
+            "pPr" if matches!(open.last(), Some(Open::Paragraph(_))) => {
+                return Step::Open(Open::ParagraphProperties);
+            }
+            "pStyle" if matches!(open.last(), Some(Open::ParagraphProperties)) => {
+                if let Some(Open::Paragraph(paragraph)) = open.iter_mut().rev().nth(1) {
+                    paragraph.style = hiding.paragraph_style(w_value(tag, names, "val"));
+                }
+            }
+            "rPr" if matches!(open.last(), Some(Open::ParagraphProperties)) => {
+                return Step::Open(Open::MarkProperties);
+            }
+            "r" => {
+                let paragraph = open
+                    .iter()
+                    .rev()
+                    .find_map(|element| match element {
+                        Open::Paragraph(paragraph) => Some(paragraph.style),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| hiding.paragraph_style(None));
+                return Step::Open(Open::Run(Run {
+                    paragraph,
+                    hides: Hides::default(),
+                }));
+            }
+            "rPr" if matches!(open.last(), Some(Open::Run(_))) => {
+                return Step::Open(Open::RunProperties);
+            }
+            "rStyle" | "vanish" => {
+                let hides = match open.last() {
+                    Some(Open::RunProperties) => {
+                        open.iter_mut().rev().find_map(|element| match element {
+                            Open::Run(run) => Some(&mut run.hides),
+                            _ => None,
+                        })
+                    }
+                    Some(Open::MarkProperties) => {
+                        open.iter_mut().rev().find_map(|element| match element {
+                            Open::Paragraph(paragraph) => Some(&mut paragraph.mark),
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(hides) = hides {
+                    if local == "vanish" {
+                        hides.own = on_off(tag, names);
+                    } else {
+                        hides.style = hiding.character_style(w_value(tag, names, "val"));
+                    }
+                }
+            }
             "sectPr" => {
                 if let Some(sections) = sections {
                     sections.0.push(SectionRefs::default());
                 }
-                return Step::Open(Open::Section);
+                return Step::Open(Open::Section {
+                    outside: std::mem::take(found),
+                });
             }
             "headerReference" | "footerReference" if parent_section => {
                 let id = attribute(tag, &names.r, "id");
@@ -858,6 +1241,7 @@ fn start(
     } else if in_any(&name, &names.m) {
         if matches!(local, "oMath" | "oMathPara") {
             found.insert("equation");
+            shown(open);
         }
     } else if name.namespace() == Some(names.v) {
         if local == "group" {
@@ -930,9 +1314,31 @@ fn start(
     Step::Open(Open::Other)
 }
 
-/// What an element shows once its content is read.
-fn end(element: Open, found: &mut BTreeSet<&'static str>) {
+/// What an element shows once its content is read; `open` holds the elements around it.
+fn end(element: Open, open: &mut [Open], hiding: &Hiding, found: &mut BTreeSet<&'static str>) {
     match element {
+        Open::Run(run) => {
+            if !hiding.hides(run.paragraph, run.hides) {
+                shown(open);
+            }
+        }
+        Open::Paragraph(paragraph) => {
+            if !paragraph.shown && hiding.hides(paragraph.style, paragraph.mark) {
+                *found = paragraph.before;
+                found.extend(paragraph.section);
+            }
+        }
+        Open::Section { outside } => {
+            let own = std::mem::replace(found, outside);
+            found.extend(own.iter().copied());
+            if let Some(Open::Paragraph(paragraph)) = open
+                .iter_mut()
+                .rev()
+                .find(|e| matches!(e, Open::Paragraph(_)))
+            {
+                paragraph.section.extend(own);
+            }
+        }
         Open::Shape { text, turned, line } => {
             if !text && !line {
                 found.insert("shape");
@@ -988,6 +1394,28 @@ fn end(element: Open, found: &mut BTreeSet<&'static str>) {
             found.insert("columns");
         }
         _ => {}
+    }
+}
+
+/// Whether the innermost run being read is hidden.
+fn in_hidden_run(open: &[Open], hiding: &Hiding) -> bool {
+    open.iter()
+        .rev()
+        .find_map(|element| match element {
+            Open::Run(run) => Some(run),
+            _ => None,
+        })
+        .is_some_and(|run| hiding.hides(run.paragraph, run.hides))
+}
+
+/// Marks the innermost paragraph being read, if any, as one that shows something.
+fn shown(open: &mut [Open]) {
+    if let Some(Open::Paragraph(paragraph)) = open
+        .iter_mut()
+        .rev()
+        .find(|e| matches!(e, Open::Paragraph(_)))
+    {
+        paragraph.shown = true;
     }
 }
 
@@ -1088,17 +1516,25 @@ pub(crate) mod tests {
     /// they show.
     fn package(body: &str, headers: [&str; 3], settings: &str, styles: &str) -> Vec<u8> {
         let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-        package_with(body, headers, settings, styles, &format!("{rel}/settings"))
+        package_with(
+            body,
+            headers,
+            settings,
+            styles,
+            [&format!("{rel}/settings"), &format!("{rel}/styles")],
+        )
     }
 
-    /// As [`package`], the settings part named by a relationship of type `settings_type`.
+    /// As [`package`], the settings and styles parts named by relationships of types
+    /// `types`.
     fn package_with(
         body: &str,
         headers: [&str; 3],
         settings: &str,
         styles: &str,
-        settings_type: &str,
+        types: [&str; 2],
     ) -> Vec<u8> {
+        let [settings_type, styles_type] = types;
         let main = "application/vnd.openxmlformats-officedocument.wordprocessingml";
         let types = format!(
             r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -1116,7 +1552,7 @@ pub(crate) mod tests {
         let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
         let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
         let document_rels = format!(
-            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{rel}/image" Target="media/image1.emf"/><Relationship Id="rId2" Type="{rel}/image" Target="media/image2.png"/><Relationship Id="rId3" Type="{rel}/header" Target="header1.xml"/><Relationship Id="rId4" Type="{rel}/header" Target="header2.xml"/><Relationship Id="rId5" Type="{rel}/header" Target="header3.xml"/><Relationship Id="rId6" Type="{settings_type}" Target="settings.xml"/></Relationships>"#
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{rel}/image" Target="media/image1.emf"/><Relationship Id="rId2" Type="{rel}/image" Target="media/image2.png"/><Relationship Id="rId3" Type="{rel}/header" Target="header1.xml"/><Relationship Id="rId4" Type="{rel}/header" Target="header2.xml"/><Relationship Id="rId5" Type="{rel}/header" Target="header3.xml"/><Relationship Id="rId6" Type="{settings_type}" Target="settings.xml"/><Relationship Id="rId7" Type="{styles_type}" Target="styles.xml"/></Relationships>"#
         );
         let story = |root: &str, content: &str| {
             format!(
@@ -1481,6 +1917,305 @@ pub(crate) mod tests {
         );
     }
 
+    /// #675: Word shows no drawing, VML drawing or embedded object of a hidden run, and the
+    /// translation leaves them out without an entry (#447), so they are not found.
+    #[test]
+    fn the_objects_of_hidden_runs_are_not_found() {
+        let hide = |body: &str, properties: &str| {
+            body.replace("<w:r>", &format!("<w:r><w:rPr>{properties}</w:rPr>"))
+        };
+        let objects = [
+            (graphic("http://schemas.openxmlformats.org/drawingml/2006/chart", ""), "chart"),
+            (shape(""), "shape"),
+            (pict(r#"<v:rect style="width:10pt"/>"#), "shape"),
+            ("<w:p><w:r><w:object/></w:r></w:p>".to_owned(), "embedded object"),
+            (
+                "<w:p><w:r><mc:AlternateContent><mc:Choice Requires=\"wps\"><w:object/></mc:Choice></mc:AlternateContent></w:r></w:p>".to_owned(),
+                "embedded object",
+            ),
+        ];
+        for (body, kind) in &objects {
+            assert_eq!(kinds(body), [*kind], "{body}");
+            for on in ["", r#" w:val="1""#, r#" w:val="true""#, r#" w:val="on""#] {
+                let hidden = hide(body, &format!("<w:vanish{on}/>"));
+                assert!(kinds(&hidden).is_empty(), "{hidden}");
+            }
+            // Turned off, or not an on/off value, w:vanish hides nothing, and neither do
+            // w:specVanish and w:webHidden, nor the formatting a revision replaced.
+            for shows in [
+                r#"<w:vanish w:val="0"/>"#,
+                r#"<w:vanish w:val="false"/>"#,
+                r#"<w:vanish w:val="off"/>"#,
+                r#"<w:vanish w:val="yes"/>"#,
+                "<w:specVanish/>",
+                "<w:webHidden/>",
+                "<w:rPrChange><w:rPr><w:vanish/></w:rPr></w:rPrChange>",
+            ] {
+                let body = hide(body, shows);
+                assert_eq!(kinds(&body), [*kind], "{body}");
+            }
+        }
+        // A hidden run hides only what it holds; a hidden paragraph mark hides no run.
+        let object = "<w:r><w:object/></w:r>";
+        let hidden = "<w:r><w:rPr><w:vanish/></w:rPr><w:t>a</w:t></w:r>";
+        let mark = "<w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr>";
+        assert_eq!(
+            kinds(&format!("<w:p>{hidden}{object}</w:p>")),
+            ["embedded object"]
+        );
+        assert_eq!(
+            kinds(&format!("<w:p>{mark}{object}</w:p>")),
+            ["embedded object"]
+        );
+        // What else a hidden run holds is found: the translation lists ruby, hidden or not.
+        assert_eq!(
+            kinds("<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:ruby/></w:r></w:p>"),
+            ["ruby"]
+        );
+        // In a text box, a hidden run of its own hides its objects.
+        let in_box = shape(&format!(
+            "<wps:txbx><w:txbxContent><w:p>{}</w:p></w:txbxContent></wps:txbx>",
+            hide(object, "<w:vanish/>")
+        ));
+        assert!(kinds(&in_box).is_empty(), "{in_box}");
+    }
+
+    /// #675: a paragraph hidden whole, its mark and every run hidden, shows nothing in Word
+    /// and the translation lists nothing for it (#666): nothing it holds is found, but for
+    /// what its section's properties give, which Word applies.
+    #[test]
+    fn a_paragraph_hidden_whole_is_not_found() {
+        let mark = r#"<w:pPr><w:bidi/><w:framePr w:w="10"/><w:rPr><w:vanish/></w:rPr></w:pPr>"#;
+        let hidden = r#"<w:r><w:rPr><w:vanish/><w:rtl/></w:rPr><w:t>a</w:t></w:r>"#;
+        let shown = "<w:r><w:t>a</w:t></w:r>";
+        for body in [
+            format!("<w:p>{mark}{hidden}</w:p>"),
+            format!("<w:p>{mark}</w:p>"),
+            format!(r#"<w:p>{mark}<w:hyperlink r:id="rId9">{hidden}</w:hyperlink></w:p>"#),
+        ] {
+            assert!(kinds(&body).is_empty(), "{body}");
+        }
+        let found = ["text frame", "right-to-left text"];
+        // A run that shows, inside a link too, or an equation, keeps it.
+        assert_eq!(kinds(&format!("<w:p>{mark}{hidden}{shown}</w:p>")), found);
+        assert_eq!(
+            kinds(&format!(
+                r#"<w:p>{mark}<w:hyperlink r:id="rId9">{shown}</w:hyperlink></w:p>"#
+            )),
+            found
+        );
+        assert_eq!(
+            kinds(&format!("<w:p>{mark}<m:oMath/></w:p>")),
+            ["equation", "text frame", "right-to-left text"]
+        );
+        // So does a mark that is not hidden.
+        for off in [
+            r#"<w:vanish w:val="0"/>"#,
+            r#"<w:vanish w:val="false"/>"#,
+            "",
+        ] {
+            let body = format!("<w:p>{}{hidden}</w:p>", mark.replace("<w:vanish/>", off));
+            assert_eq!(kinds(&body), found, "{body}");
+        }
+        // What was found before it stays found, and so does what is found after it.
+        let frame = r#"<w:p><w:pPr><w:framePr w:w="10"/></w:pPr></w:p>"#;
+        let chart = graphic("http://schemas.openxmlformats.org/drawingml/2006/chart", "");
+        assert_eq!(
+            kinds(&format!("{frame}<w:p>{mark}{hidden}</w:p>{chart}")),
+            ["chart", "text frame"]
+        );
+        // Its section's properties are found, also a kind its hidden content holds too.
+        let section = |content: &str| {
+            format!(
+                r#"<w:p><w:pPr><w:framePr w:w="10"/><w:textDirection w:val="btLr"/><w:rPr><w:vanish/></w:rPr><w:sectPr>{content}</w:sectPr></w:pPr>{hidden}</w:p>"#
+            )
+        };
+        assert!(kinds(&section("")).is_empty());
+        assert_eq!(kinds(&section(r#"<w:cols w:num="2"/>"#)), ["columns"]);
+        assert_eq!(
+            kinds(&section(r#"<w:textDirection w:val="tbRl"/>"#)),
+            ["vertical text"]
+        );
+        // A paragraph hidden whole in a text box that shows, and one whose run shows.
+        let in_box = |runs: &str| {
+            shape(&format!(
+                "<wps:txbx><w:txbxContent><w:p>{mark}{runs}</w:p></w:txbxContent></wps:txbx>"
+            ))
+        };
+        assert!(kinds(&in_box(hidden)).is_empty());
+        assert_eq!(kinds(&in_box(shown)), ["text frame", "right-to-left text"]);
+    }
+
+    /// #675: the styles hide text as the translation reads them: a character style, a
+    /// paragraph style, the default paragraph style and the document defaults, each style
+    /// with those it is based on, each turning the defaults' value over, and direct
+    /// formatting setting it.
+    #[test]
+    fn styles_hide_text_as_the_translation_reads_them() {
+        let styles = concat!(
+            r#"<w:style w:type="character" w:styleId="Hidden"><w:rPr><w:vanish/></w:rPr></w:style>"#,
+            r#"<w:style w:type="character" w:styleId="Child"><w:basedOn w:val="Hidden"/></w:style>"#,
+            r#"<w:style w:type="character" w:styleId="Hidden"/>"#,
+            r#"<w:style w:type="character" w:styleId="Changed"><w:rPr><w:rPrChange><w:rPr><w:vanish/></w:rPr></w:rPrChange></w:rPr></w:style>"#,
+            r#"<w:style w:type="character" w:styleId="DefaultParagraphFont"><w:rPr><w:vanish/></w:rPr></w:style>"#,
+            r#"<w:style w:type="character" w:styleId="OnParagraph"><w:basedOn w:val="HiddenText"/></w:style>"#,
+            r#"<w:style w:type="character" w:styleId="IntoCycle"><w:basedOn w:val="CycleB"/></w:style>"#,
+            r#"<w:style w:type="character" w:styleId="CycleA"><w:basedOn w:val="CycleB"/></w:style>"#,
+            r#"<w:style w:type="character" w:styleId="CycleB"><w:basedOn w:val="CycleA"/><w:rPr><w:vanish/></w:rPr></w:style>"#,
+            r#"<w:style w:type="character" w:styleId="TwoBases"><w:basedOn w:val="Hidden"/><w:basedOn w:val="Nothing"/></w:style>"#,
+            r#"<w:style w:styleId=""><w:rPr><w:vanish/></w:rPr></w:style>"#,
+            r#"<w:style w:styleId="HiddenText"><w:rPr><w:vanish/></w:rPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Shown"><w:basedOn w:val="HiddenText"/><w:rPr><w:vanish w:val="0"/></w:rPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Table"><w:basedOn w:val="TableHidden"/></w:style>"#,
+            r#"<w:style w:type="table" w:styleId="TableHidden"><w:rPr><w:vanish/></w:rPr></w:style>"#,
+        );
+        let scan = |styles: &str, body: &str| scan_bytes(document(body, "", styles)).unwrap().kinds;
+        let object = |paragraph: &str, run: &str| {
+            format!(
+                r#"<w:p><w:pPr><w:pStyle w:val="{paragraph}"/></w:pPr><w:r><w:rPr><w:rStyle w:val="{run}"/></w:rPr><w:object/></w:r></w:p>"#
+            )
+        };
+        let hidden = |paragraph: &str, run: &str| scan(styles, &object(paragraph, run)).is_empty();
+        // A character style hides, and one based on it, the first style of an id and the
+        // first w:basedOn of a style counting.
+        assert!(hidden("", "Hidden"));
+        assert!(hidden("", "Child"));
+        assert!(hidden("", "TwoBases"));
+        // A style without an id is not read, so a w:pStyle without one names no style.
+        assert!(!hidden("", ""));
+        // A paragraph style hides its runs, and one based on it unless it turns w:vanish
+        // off.
+        assert!(hidden("HiddenText", ""));
+        assert!(!hidden("Shown", ""));
+        // Each style turns the value over: hidden by both, the text shows.
+        assert!(!hidden("HiddenText", "Hidden"));
+        // Not hidden: formatting a revision replaced, a style whose children Word ignores,
+        // a style based on one of another kind, a style on a cycle of w:basedOn without a
+        // w:vanish of its own, an unknown style.
+        for run in [
+            "Changed",
+            "DefaultParagraphFont",
+            "OnParagraph",
+            "CycleA",
+            "Nothing",
+        ] {
+            assert!(!hidden("", run), "{run}");
+        }
+        assert!(!hidden("Table", ""));
+        // A style on a cycle with a w:vanish of its own hides, and so does one based on it.
+        assert!(hidden("", "CycleB"));
+        assert!(hidden("", "IntoCycle"));
+        // Direct formatting sets the value; one that is not on/off gives none.
+        for (value, shows) in [("0", true), ("false", true), ("off", true), ("yes", false)] {
+            let body = object("", "Hidden").replace(
+                "</w:rPr>",
+                &format!(r#"<w:vanish w:val="{value}"/></w:rPr>"#),
+            );
+            assert_eq!(scan(styles, &body).is_empty(), !shows, "{value}");
+        }
+        // A paragraph without w:pStyle, or with one that names no paragraph style, takes
+        // the default paragraph style: the last marked default.
+        let defaults = concat!(
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="First"/>"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:rPr><w:vanish/></w:rPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:default="0" w:styleId="NotDefault"/>"#,
+            r#"<w:style w:type="character" w:styleId="Character"/>"#,
+        );
+        for paragraph in ["", "Character", "Nothing"] {
+            let body = object(paragraph, "");
+            assert!(scan(defaults, &body).is_empty(), "{paragraph}");
+        }
+        assert_eq!(
+            scan(defaults, &object("NotDefault", "")),
+            ["embedded object"]
+        );
+        // The document defaults hide all text; a style that hides too turns nothing over,
+        // one that does not shows its text. Only the first w:docDefaults counts.
+        let hiding_defaults = concat!(
+            r#"<w:docDefaults><w:rPrDefault><w:rPr><w:vanish/></w:rPr></w:rPrDefault></w:docDefaults>"#,
+            r#"<w:docDefaults><w:rPrDefault><w:rPr><w:vanish w:val="0"/></w:rPr></w:rPrDefault></w:docDefaults>"#,
+            r#"<w:style w:type="character" w:styleId="Hidden"><w:rPr><w:vanish/></w:rPr></w:style>"#,
+            r#"<w:style w:type="character" w:styleId="Shown"><w:rPr><w:vanish w:val="0"/></w:rPr></w:style>"#,
+        );
+        assert!(scan(hiding_defaults, &object("", "")).is_empty());
+        assert!(scan(hiding_defaults, &object("", "Hidden")).is_empty());
+        assert_eq!(
+            scan(hiding_defaults, &object("", "Shown")),
+            ["embedded object"]
+        );
+        // A paragraph hidden whole by its style, its mark and its runs.
+        let framed = r#"<w:p><w:pPr><w:pStyle w:val="HiddenText"/><w:framePr w:w="10"/></w:pPr><w:r><w:t>a</w:t></w:r></w:p>"#;
+        assert!(scan(styles, framed).is_empty());
+        // The mark's own character style hides it too, and turns its paragraph style's
+        // value over.
+        let mark = |paragraph: &str, run: &str| {
+            format!(
+                r#"<w:p><w:pPr><w:pStyle w:val="{paragraph}"/><w:framePr w:w="10"/><w:rPr><w:rStyle w:val="{run}"/></w:rPr></w:pPr></w:p>"#
+            )
+        };
+        assert!(scan(styles, &mark("", "Hidden")).is_empty());
+        assert_eq!(scan(styles, &mark("HiddenText", "Hidden")), ["text frame"]);
+    }
+
+    /// #675: hidden text in Strict names, with styles of Strict names in a styles part that
+    /// Strict's relationship type names.
+    /// A `w:pStyle` that names a numbering style takes no `w:vanish` from it, as the reader
+    /// reads a numbering style as no paragraph style; the same style typed as a paragraph
+    /// style hides the object.
+    #[test]
+    fn a_numbering_style_named_as_a_paragraph_style_does_not_hide() {
+        let document = r#"<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:pPr><w:pStyle w:val="Hiding"/></w:pPr><w:r><w:t>x</w:t></w:r><w:r><w:object/></w:r></w:p>"#;
+        let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let scan = |kind: &str| {
+            let styles = format!(
+                r#"<w:style xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" w:type="{kind}" w:styleId="Hiding"><w:rPr><w:vanish/></w:rPr></w:style>"#
+            );
+            scan_bytes(package_with(
+                document,
+                ["", "", ""],
+                "",
+                &styles,
+                [&format!("{rel}/settings"), &format!("{rel}/styles")],
+            ))
+            .unwrap()
+            .kinds
+        };
+        assert_eq!(scan("numbering"), ["embedded object"]);
+        assert!(scan("paragraph").is_empty());
+    }
+
+    #[test]
+    fn hidden_text_is_read_in_strict_names_too() {
+        let strict = r#"xmlns:sw="http://purl.oclc.org/ooxml/wordprocessingml/main""#;
+        let object = |properties: &str| {
+            format!(
+                r#"<sw:p {strict}><sw:r><sw:rPr>{properties}</sw:rPr><sw:object/></sw:r></sw:p>"#
+            )
+        };
+        assert!(kinds(&object("<sw:vanish/>")).is_empty());
+        assert_eq!(
+            kinds(&object(r#"<sw:vanish sw:val="0"/>"#)),
+            ["embedded object"]
+        );
+        let paragraph = format!(
+            r#"<sw:p {strict}><sw:pPr><sw:framePr sw:w="10"/><sw:rPr><sw:vanish/></sw:rPr></sw:pPr></sw:p>"#
+        );
+        assert!(kinds(&paragraph).is_empty());
+        let styles = format!(
+            r#"<sw:style {strict} sw:type="character" sw:styleId="Hidden"><sw:rPr><sw:vanish/></sw:rPr></sw:style>"#
+        );
+        let rel = "http://purl.oclc.org/ooxml/officeDocument/relationships";
+        let scanned = scan_bytes(package_with(
+            &object(r#"<sw:rStyle sw:val="Hidden"/>"#),
+            ["", "", ""],
+            "",
+            &styles,
+            [&format!("{rel}/settings"), &format!("{rel}/styles")],
+        ))
+        .unwrap();
+        assert!(scanned.kinds.is_empty(), "{scanned:?}");
+    }
+
     /// Text wrapped around a floating object is found where the layout does not lay it out:
     /// in a header, a table cell or a text box, tight or through, and around an object the
     /// translation leaves out; not around a picture or a text box of the body.
@@ -1584,7 +2319,10 @@ pub(crate) mod tests {
             headers,
             "<w:evenAndOddHeaders/>",
             "",
-            "http://purl.oclc.org/ooxml/officeDocument/relationships/settings",
+            [
+                "http://purl.oclc.org/ooxml/officeDocument/relationships/settings",
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles",
+            ],
         ))
         .unwrap();
         assert_eq!(strict_settings.kinds, ["chart", "ruby"]);
@@ -1707,6 +2445,8 @@ pub(crate) mod tests {
     fn damaged_markup_is_an_error() {
         let error = scan_bytes(document("<w:p>", "", "")).unwrap_err();
         assert!(error.starts_with("/word/document.xml: "), "{error}");
+        let error = scan_bytes(document("<w:p/>", "", "<w:style>")).unwrap_err();
+        assert!(error.starts_with("/word/styles.xml: "), "{error}");
         assert!(scan_bytes(b"not a zip".to_vec()).is_err());
         assert!(scan(std::path::Path::new("/nonexistent/a.docx")).is_err());
     }
