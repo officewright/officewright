@@ -11068,6 +11068,54 @@ def tab_line_height() -> Doc:
     )
 
 
+# The room below which Word cuts a header (#548): it cut with 14.5 pt of room
+# (E-header-cut-distance case 01, A4, a header and a footer of 33 lines) and not with 19.9 pt
+# (E-header-cut-threshold case 16, A5, a header alone). Each group of sections leaves the
+# body 15 to 19 pt, a point more in each, by moving a header of lines of exact 12 pt away
+# from the top edge, so that a fixed amount, a share of the page's height and an effect of
+# the footer give different switches: on A4 under a footer of 33 lines and without one, on
+# A5 without a footer and under one of 20 lines, and on A3 without one. A footer stands
+# 35.4 pt from the bottom edge and reaches above the bottom margin; every header and footer
+# is taller than 0.4 of its page, so that a cut shows in both.
+HEADER_ROOM_GROUPS = [
+    # (page, its size in twips, header lines, footer lines or 0)
+    ("A4", (PAGE_W, PAGE_H), 32, 33),
+    ("A4", (PAGE_W, PAGE_H), 60, 0),
+    ("A5", A5, 39, 0),
+    ("A5", A5, 22, 20),
+    ("A3", A3, 89, 0),
+]
+HEADER_ROOMS = (15, 16, 17, 18, 19)
+
+
+def header_cut_room() -> Doc:
+    cases = []
+    for page, size, count, footer in HEADER_ROOM_GROUPS:
+        # The body ends at the bottom margin, or above a footer taller than it.
+        bottom = size[1] - (708 + 240 * footer if footer else MARGIN)
+        for room in HEADER_ROOMS:
+            distance = bottom - 240 * count - twips(room)
+            footer_label = f"footer {footer}" if footer else "no footer"
+            cases.append((f"{page}, header {count} at {distance / 20:g} pt, {footer_label}, "
+                          f"{room} pt left",
+                          exact_lines_para("header", count),
+                          exact_lines_para("footer", footer) if footer else "",
+                          {"size": size, "header_distance": distance}))
+    body, parts, last = cut_sections(cases)
+    return Doc(
+        "E-header-cut-room",
+        "With how much room left to the body Word stops cutting a header: 15, 16, 17, 18 and "
+        "19 pt, set by the header's distance from the top edge, on A4 under a footer of 33 "
+        "lines and without a footer, on A5 without a footer and under a footer of 20 lines, "
+        "and on A3 without a footer; headers and footers of exact 12 pt lines, each label "
+        "giving the page, the header's lines and distance from the top edge, the footer's "
+        "lines and the room",
+        body,
+        headers=parts,
+        last_section=last,
+    )
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -11369,6 +11417,7 @@ def documents() -> list[Doc]:
         object_line_height(14, False),
         object_line_height(14, True),
         tab_line_height(),
+        header_cut_room(),
     ]
 
 

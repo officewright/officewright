@@ -514,6 +514,7 @@
     "tests/corpus/word-rules/E-header-cut-line-heights.docx": "opened",
     "tests/corpus/word-rules/E-header-cut-margins.docx": "opened",
     "tests/corpus/word-rules/E-header-cut-page-sizes.docx": "opened",
+    "tests/corpus/word-rules/E-header-cut-room.docx": "opened",
     "tests/corpus/word-rules/E-header-cut-table.docx": "opened",
     "tests/corpus/word-rules/E-header-cut-threshold-24.docx": "opened",
     "tests/corpus/word-rules/E-header-cut-threshold.docx": "opened",

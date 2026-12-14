@@ -11485,5 +11485,103 @@ class TabLineHeight(unittest.TestCase):
             self.assertLess(carlito_width(f"Case 00: {label}") + 12, rules.TEXT_W / 20, label)
 
 
+
+class HeaderCutRoom(unittest.TestCase):
+    """#548: headers that leave the body 15 to 19 pt, on A4, A5 and A3, with and without a
+    footer; each label read against its section, header and footer."""
+
+    LABEL = re.compile(r"Case (\d\d): (A[345]), header (\d+) at ([\d.]+) pt, "
+                       r"(?:footer (\d+)|no footer), (\d+) pt left")
+    # ISO 216 sizes in millimetres, in twips as Word writes them.
+    MM = {"A3": (297, 420), "A4": (210, 297), "A5": (148, 210)}
+
+    def setUp(self):
+        self.doc = doc_named("E-header-cut-room")
+        self.parts = dict(rules.parts(self.doc))
+        self.body = ElementTree.fromstring(self.parts["word/document.xml"]).find(f"{W}body")
+
+    def sections(self):
+        """Each section's label, w:sectPr and header and footer parts by kind."""
+        targets = {r.get("Id"): r.get("Target") for r in ElementTree.fromstring(
+            self.parts["word/_rels/document.xml.rels"])}
+        paragraphs = self.body.findall(f"{W}p")
+        found = []
+        for k, p in enumerate(paragraphs):
+            sect = p.find(f"{W}pPr/{W}sectPr")
+            if k == len(paragraphs) - 1:
+                self.assertIsNone(sect)
+                sect = self.body.find(f"{W}sectPr")
+            # One paragraph to a section: its label, one line of exact 12 pt.
+            self.assertIsNotNone(sect, b14_text(p))
+            spacing = p.find(f"{W}pPr/{W}spacing")
+            self.assertEqual((spacing.get(f"{W}line"), spacing.get(f"{W}lineRule")),
+                             ("240", "exact"))
+            stories = {}
+            for ref in sect:
+                if ref.tag in (f"{W}headerReference", f"{W}footerReference"):
+                    self.assertEqual(ref.get(f"{W}type"), "default")
+                    stories[ref.tag[len(W):-len("Reference")]] = ElementTree.fromstring(
+                        self.parts["word/" + targets[ref.get(f"{REL_ID}id")]])
+            found.append((b14_text(p), sect, stories))
+        return found
+
+    def lines(self, story, kind):
+        """The number of lines of a header or footer: one paragraph of exact 12 pt lines,
+        <kind> line 1 to n."""
+        (p,) = list(story)
+        self.assertEqual(p.tag, f"{W}p")
+        spacing = p.find(f"{W}pPr/{W}spacing")
+        self.assertEqual((spacing.get(f"{W}line"), spacing.get(f"{W}lineRule")),
+                         ("240", "exact"))
+        found = b14_lines(p)
+        self.assertEqual([t for t, _ in found],
+                         [f"{kind} line {k}" for k in range(1, len(found) + 1)])
+        return len(found)
+
+    def test_sections(self):
+        groups = []
+        for n, (label, sect, stories) in enumerate(self.sections(), 1):
+            match = self.LABEL.fullmatch(label)
+            self.assertIsNotNone(match, label)
+            self.assertEqual(int(match[1]), n)
+            page, count, distance = match[2], int(match[3]), float(match[4])
+            footer, room = int(match[5] or 0), int(match[6])
+            size, mar = sect.find(f"{W}pgSz"), sect.find(f"{W}pgMar")
+            width, height = int(size.get(f"{W}w")), int(size.get(f"{W}h"))
+            self.assertEqual((width, height),
+                             tuple(round(mm * 1440 / 25.4) for mm in self.MM[page]), label)
+            top, bottom = int(mar.get(f"{W}top")), int(mar.get(f"{W}bottom"))
+            self.assertEqual((top, bottom), (1440, 1440), label)
+            self.assertEqual(int(mar.get(f"{W}header")), round(distance * 20), label)
+            self.assertEqual(int(mar.get(f"{W}footer")), 708, label)
+            self.assertEqual(set(stories), {"header", "footer"} if footer else {"header"}, label)
+            self.assertEqual(self.lines(stories["header"], "header"), count, label)
+            if footer:
+                self.assertEqual(self.lines(stories["footer"], "footer"), footer, label)
+            # The room: from the header's end to the footer's top, or to the bottom margin.
+            body_end = height - (708 + 240 * footer if footer else bottom)
+            self.assertEqual(body_end - round(distance * 20) - 240 * count, room * 20, label)
+            # A footer reaches above the bottom margin; every header and footer is taller
+            # than 0.4 of its page.
+            if footer:
+                self.assertLess(body_end, height - bottom, label)
+            for lines_ in (count, footer) if footer else (count,):
+                self.assertGreater(240 * lines_, 0.4 * height, label)
+            groups.append(((page, count, footer), room))
+        rooms = [15, 16, 17, 18, 19]
+        self.assertEqual(groups, [(group, room) for group in [
+            ("A4", 32, 33), ("A4", 60, 0), ("A5", 39, 0), ("A5", 22, 20), ("A3", 89, 0)]
+            for room in rooms])
+
+    def test_purpose(self):
+        purpose = self.doc.purpose
+        for claim in ("15, 16, 17, 18 and 19 pt, set by the header's distance from the top "
+                      "edge", "on A4 under a footer of 33 lines and without a footer",
+                      "on A5 without a footer and under a footer of 20 lines",
+                      "on A3 without a footer", "exact 12 pt lines"):
+            self.assertIn(claim, purpose)
+        self.assertEqual(compat(self.doc), ([], 15))
+
+
 if __name__ == "__main__":
     unittest.main()
