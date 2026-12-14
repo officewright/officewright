@@ -738,6 +738,7 @@
     "tests/corpus/word-rules/E-whitespace-align.docx": "opened",
     "tests/corpus/word-rules/E-whitespace-compat.docx": "opened",
     "tests/corpus/word-rules/E-whitespace-pos-offset.docx": "opened",
+    "tests/corpus/word-rules/E-wrap-past-page.docx": "opened",
     "tests/corpus/word-rules/E-wrap-square.docx": "opened",
     "tests/corpus/word-rules/E-wrap-textbox.docx": "opened",
     "tests/corpus/word-rules/E-wrap-tight.docx": "opened",

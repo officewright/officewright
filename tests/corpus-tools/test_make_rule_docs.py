@@ -10126,5 +10126,124 @@ class InlineVmlBoxContexts(unittest.TestCase):
         self.shapetype_first(body)
 
 
+class WrapPastPage(unittest.TestCase):
+    """#659: a paragraph whose first line would go below a floating picture reaching past the
+    page's bottom, each case on a page of its own of a Letter page; every label read against
+    its markup and the page's geometry."""
+
+    def setUp(self):
+        doc = next(doc for doc in rules.documents() if doc.name == "E-wrap-past-page")
+        self.assertEqual(doc.mode, 15)
+        self.body = ElementTree.fromstring(dict(rules.parts(doc))["word/document.xml"]).find(
+            f"{W}body")
+        self.geometry = b14_geometry(self.body.find(f"{W}sectPr"))
+
+    def test_page_is_letter_with_one_inch_margins(self):
+        self.assertEqual(self.geometry, (612, 792, 72, 72, 72, 72))
+        self.assertEqual(len(self.body.findall(f".//{W}sectPr")), 1)
+
+    def cases(self):
+        """Each case's paragraph by number, with its page and the paragraphs before it on that
+        page."""
+        pages = b14_pages(self.body)
+        found = {}
+        for index, (page, p) in enumerate(pages):
+            match = re.match(r"Case (\d\d): ", b14_text(p))
+            if match:
+                before = [q for number, q in pages[:index] if number == page]
+                found[int(match[1])] = (page, p, before)
+        return found
+
+    def test_cases_have_the_markup_their_labels_name(self):
+        width, height, left, right, top, bottom = self.geometry
+        column, body_height = width - left - right, height - top - bottom
+        line = carlito_line_height(11)
+        cases = self.cases()
+        self.assertEqual(sorted(cases), [1, 2, 3, 4, 5])
+        for n, (page, p, before) in cases.items():
+            text = b14_text(p)
+            label = text.split(". Text 01 ")[0]
+            with self.subTest(case=n, label=label):
+                # Each case on a page of its own.
+                self.assertEqual(page, n)
+                # The picture anchored at the paragraph's start, before the label.
+                runs = p.findall(f"{W}r")
+                self.assertIsNotNone(runs[0].find(f".//{WP}anchor"))
+                self.assertEqual(b14_text(runs[0]), "")
+                (anchor,) = p.iter(f"{WP}anchor")
+                facts = b14_anchor(anchor)
+                # No distances in any case.
+                self.assertEqual(tuple(int(anchor.get(f"dist{side}")) for side in "TBLR"),
+                                 (0, 0, 0, 0))
+                self.assertFalse(facts["behind"])
+                # At the left margin.
+                self.assertEqual(facts["across"], ("margin", 0.0))
+                # The size the label names.
+                (size,) = re.findall(r"(\d+(?:\.\d+)?) x (\d+(?:\.\d+)?) pt", label)
+                self.assertEqual(facts["size"], tuple(float(v) for v in size))
+                # The wrapping the label names.
+                wrap = anchor.find(f"{WP}{facts['wrap']}")
+                if "wrapped square on both sides" in label:
+                    self.assertEqual((facts["wrap"], wrap.get("wrapText")),
+                                     ("wrapSquare", "bothSides"))
+                else:
+                    self.assertIn("wrapped top and bottom", label)
+                    self.assertEqual(facts["wrap"], "wrapTopAndBottom")
+                # Where the picture's top is: below the paragraph's top, which is at the top
+                # margin or lower, or on the page's top edge.
+                if "from page, offset 0" in label:
+                    self.assertEqual(facts["down"], ("page", 0.0))
+                    lowest_top = 0
+                else:
+                    self.assertIn("10 pt below the top of its paragraph", label)
+                    self.assertEqual(facts["down"], ("paragraph", 10.0))
+                    # No space before: a paragraph first on its page starts at the top margin.
+                    self.assertIsNone(p.find(f"{W}pPr/{W}spacing"))
+                    lowest_top = top + 10
+                picture_bottom = lowest_top + facts["size"][1]
+                # The paragraph first on its page, or second after a paragraph of one line.
+                if "after a paragraph of one line" in label:
+                    (previous,) = before
+                    self.assertEqual(b14_text(previous),
+                                     f"The paragraph before case {n:02d}, one line.")
+                    self.assertLessEqual(carlito_width(b14_text(previous)), column)
+                    self.assertEqual(previous.find(f"{W}pPr/{W}pageBreakBefore") is not None,
+                                     n > 1)
+                    self.assertIsNone(p.find(f"{W}pPr/{W}pageBreakBefore"))
+                    self.assertTrue("second on its page" in label or "on the same page" in label)
+                else:
+                    self.assertEqual(before, [])
+                    self.assertIn("first on its page", label)
+                # The numbers each label gives.
+                if "reaching past the page's bottom" in label:
+                    self.assertGreater(picture_bottom, height)
+                if "reaching 8 pt past the page's bottom" in label:
+                    self.assertEqual(picture_bottom - height, 8)
+                if "as wide as the column" in label:
+                    self.assertEqual(facts["size"][0], column)
+                    self.assertGreater(picture_bottom, height)
+                if "the body's height and 10 pt" in label:
+                    self.assertEqual(facts["size"][1], body_height + 10)
+                if "ending 20 pt into the bottom margin" in label:
+                    self.assertEqual(picture_bottom - (height - bottom), 20)
+                    # A line of Calibri 11 pt below the picture would end inside the page.
+                    self.assertLessEqual(picture_bottom + line, height)
+                    self.assertIn("first line would go below it into the margin", label)
+                else:
+                    # Every other picture reaches past the page's bottom, wherever its
+                    # paragraph starts.
+                    self.assertGreater(picture_bottom, height)
+                # The issue's picture is 108 pt wide and taller than the body, unless the case
+                # says otherwise.
+                self.assertGreater(facts["size"][1], body_height)
+                if "as wide as the column" not in label:
+                    self.assertEqual(facts["size"][0], 108)
+                # 20 sentences after the label.
+                self.assertTrue(text.startswith(f"Case {n:02d}: "))
+                self.assertIn(f" Text 20 of case {n:02d} ", text + " ")
+                self.assertNotIn(f"Text 21 of case {n:02d}", text)
+        self.assertIn("End of the document.", [b14_text(p) for p in self.body.findall(f"{W}p")])
+
+
 if __name__ == "__main__":
     unittest.main()

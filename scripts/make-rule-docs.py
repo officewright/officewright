@@ -10513,6 +10513,71 @@ def textbox_vml_inline_in_box() -> Doc:
     )
 
 
+# A paragraph whose first line would go below a floating picture that reaches past the
+# bottom of the page (#659, for #655). On a Letter page with 1 inch margins (a column of
+# 468 pt and a body of 648 pt), each case on a page of its own: the picture at the left
+# margin, wrapped top and bottom with no distances, anchored at the start of a paragraph of
+# 20 sentences, which starts with the case's label.
+PAST_PAGE_SENTENCES = 20
+
+
+def past_page_case(n: int, label: str, size: tuple[float, float], wrap: str,
+                   down: tuple[str, float], before: bool) -> str:
+    """The case's paragraph, its picture and its label first, then 20 sentences; before it,
+    on the same page, a paragraph of one line when before is set."""
+    first = (para(run(f"The paragraph before case {n:02d}, one line."), page_break_before=n > 1)
+             if before else "")
+    picture = wrapped_picture(n, ("margin", 0), wrap, down=down, size=size,
+                              dist=(0, 0, 0, 0))
+    return first + para(
+        picture + run(f"Case {n:02d}: {label}. " + wrap_text(n, PAST_PAGE_SENTENCES)),
+        page_break_before=n > 1 and not before,
+    )
+
+
+def wrap_past_page() -> Doc:
+    column = (LETTER[0] - 2 * MARGIN) / 20
+    body_height = (LETTER[1] - 2 * MARGIN) / 20
+    tall = (108, 800)
+    cases = [
+        ("a picture of 108 x 800 pt at the left margin, 10 pt below the top of its paragraph "
+         "(from paragraph), wrapped top and bottom, no distances, reaching past the page's "
+         "bottom; the paragraph first on its page", tall, TOP_AND_BOTTOM, 10, False),
+        ("the same picture of 108 x 800 pt, 10 pt below the top of its paragraph, wrapped top "
+         "and bottom; the paragraph after a paragraph of one line on the same page", tall,
+         TOP_AND_BOTTOM, 10, True),
+        (f"a picture as wide as the column, {column:g} x 800 pt, 10 pt below the top of its "
+         "paragraph, wrapped square on both sides, no distances, so that no line has room "
+         "beside it; the paragraph first on its page", (column, 800), wrap_square(), 10,
+         False),
+        (f"a picture of 108 x {body_height + 10:g} pt, the body's height and 10 pt, 10 pt below "
+         "the top of its paragraph, wrapped top and bottom, ending 20 pt into the bottom "
+         "margin, so that the first line would go below it into the margin; the paragraph "
+         "first on its page", (108, body_height + 10), TOP_AND_BOTTOM, 10, False),
+        ("the picture of 108 x 800 pt placed from the page's top edge (from page, offset 0), "
+         "wrapped top and bottom, reaching 8 pt past the page's bottom; the paragraph second "
+         "on its page, after a paragraph of one line", tall, TOP_AND_BOTTOM, "page", True),
+    ]
+    body = "".join(
+        past_page_case(n, label, size, wrap,
+                       ("page", 0) if down == "page" else ("paragraph", down), before)
+        for n, (label, size, wrap, down, before) in enumerate(cases, 1)
+    )
+    return Doc(
+        "E-wrap-past-page",
+        "Where Word puts the first lines of a paragraph that would go below a floating picture "
+        "reaching past the page's bottom, on a Letter page, each case on a page of its own: a "
+        "picture of 108 x 800 pt at the left margin, 10 pt below the top of its paragraph, "
+        "wrapped top and bottom, with the paragraph first on its page and after a paragraph of "
+        "one line; a picture as wide as the column wrapped square on both sides; a picture "
+        "ending 20 pt into the bottom margin; and a picture placed from the page's top, with "
+        "the paragraph second on its page",
+        body + para(run("End of the document.")),
+        media=(WRAP_PICTURE,),
+        last_section=section(size=LETTER),
+    )
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -10801,6 +10866,7 @@ def documents() -> list[Doc]:
         textbox_vml_inline_page_top(),
         textbox_vml_inline_contexts(),
         textbox_vml_inline_in_box(),
+        wrap_past_page(),
     ]
 
 
