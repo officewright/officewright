@@ -1211,7 +1211,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let props = paragraph.props();
             // A page break before a paragraph that already starts a page makes no page.
             // Hypothesis until a Word render (`E-page-break-before-top.docx`).
-            if props.page_break_before() && !self.page_is_empty() {
+            let break_before_made = props.page_break_before() && !self.page_is_empty();
+            if break_before_made {
                 self.new_page(flowed.section, section.page())?;
                 broke_page = true;
             }
@@ -1246,7 +1247,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
                 None => break,
             };
-            let keeps_space = kept_top || index == 0;
+            // Before Word 2013, a paragraph whose page break before starts a new page keeps
+            // its space above there; Word 2013 and later drop it, as at the top of any other
+            // page (`E-table-vmerge-heights-14.docx`, mode 14, against `-heights.docx`, mode
+            // 15: pages 2 and 3, each after a table, #714). Modes 11 and 12 as mode 14, and a
+            // page break before that makes no new page (at a section's start, or after a page
+            // break) dropping the space as before: hypotheses until Word renders them.
+            let break_kept =
+                break_before_made && self.document.settings().compat_mode() < CompatMode::Word2013;
+            let keeps_space = kept_top || index == 0 || break_kept;
             let (mut first_page, mut ends_with_break) = self.place(
                 flow,
                 index,
@@ -5972,8 +5981,10 @@ mod tests {
         // - 2: 12 pt before: the line's top at 52, the raised picture 12 pt higher;
         // - 3: 12 pt before, the pictures on its second line, which has no space above;
         // - 4: 12 pt before, at the top of the next page after a page break, which drops
-        //   the space.
-        let mut document = Document::default();
+        //   the space in mode 15, the mode of Word's render.
+        let mut document = Document::new(
+            crate::ir::DocumentSettings::default().with_compat_mode(CompatMode::Word2013),
+        );
         let style = document.add_run_style(
             RunStyle::default()
                 .with_fonts(RunFonts::new("Officewright Test"))
@@ -6660,16 +6671,20 @@ mod tests {
     }
 
     #[test]
-    fn space_above_is_kept_at_the_top_of_a_page_only_where_a_document_or_section_starts() {
+    fn space_above_at_the_top_of_a_page_is_kept_by_the_mode_and_what_starts_the_page() {
         // Word's render of `E-space-before-top.docx` (mode 15): kept at the start of the
         // document and of a section on a new page; dropped after flowing, after a page
         // break, and for a page break before. Before mode 15 it is dropped at the start of
-        // a section too (contract-ec-data-processing-clauses-el, mode 14).
+        // a section too (contract-ec-data-processing-clauses-el, mode 14), and kept for a
+        // page break before that starts a new page, here after a table as in
+        // `E-table-vmerge-heights-14.docx` (mode 14, #714). A page break before that makes
+        // no new page, after a page break or at a section's start, drops it as before.
         let sections = |style| {
             let mut first = vec![lines(style, 1, spacing(24.0, 0.0))];
             first.extend((0..7).map(|_| lines(style, 1, spacing(0.0, 0.0))));
-            // Flows to page 2.
+            // Flows to page 2, with a table after it.
             first.push(lines(style, 1, spacing(24.0, 0.0)));
+            first.push(table_with(vec![row_of(style, &[1], false)], 0.0).into());
             // A page break before.
             first.push(lines(
                 style,
@@ -6683,17 +6698,27 @@ mod tests {
                     .with_inlines([Inline::text("A", style), Inline::page_break(style)])
                     .into(),
             );
-            first.push(lines(style, 1, spacing(24.0, 0.0)));
+            // A page break before on the paragraph that the page break puts at the top of a
+            // page, and on the first paragraph of the next section: neither makes a page.
+            first.push(lines(
+                style,
+                1,
+                spacing(24.0, 0.0).with_page_break_before(true),
+            ));
             vec![
                 Section::new(setup()).with_blocks(first),
-                Section::new(setup()).with_blocks(vec![lines(style, 1, spacing(24.0, 0.0))]),
+                Section::new(setup()).with_blocks(vec![lines(
+                    style,
+                    1,
+                    spacing(24.0, 0.0).with_page_break_before(true),
+                )]),
             ]
         };
-        for (mode, section_top) in [
-            (CompatMode::Word2003, 20.0),
-            (CompatMode::Word2007, 20.0),
-            (CompatMode::Word2010, 20.0),
-            (CompatMode::Word2013, 44.0),
+        for (mode, break_top, section_top) in [
+            (CompatMode::Word2003, 44.0, 20.0),
+            (CompatMode::Word2007, 44.0, 20.0),
+            (CompatMode::Word2010, 44.0, 20.0),
+            (CompatMode::Word2013, 20.0, 44.0),
         ] {
             let mut document =
                 Document::new(crate::ir::DocumentSettings::default().with_compat_mode(mode));
@@ -6709,11 +6734,11 @@ mod tests {
             let tops: Vec<f64> = laid.iter().map(|page| page[0].2).collect();
             assert_eq!(
                 tops,
-                [44.0, 20.0, 20.0, 20.0, section_top],
+                [44.0, 20.0, break_top, 20.0, section_top],
                 "{mode:?}: {laid:?}"
             );
             // The paragraph that ends in a page break shares page 3 with the one before it.
-            assert_eq!(laid[2].iter().map(|f| f.0).collect::<Vec<_>>(), [9, 10]);
+            assert_eq!(laid[2].iter().map(|f| f.0).collect::<Vec<_>>(), [10, 11]);
         }
     }
 
@@ -11975,6 +12000,87 @@ mod tests {
                 .any(|message| message == "a line is taller than the body of its page"),
             "{messages:?}"
         );
+    }
+
+    #[test]
+    fn the_room_multiple_spacing_adds_reaches_over_the_notes_only_before_word_2013() {
+        use crate::ir::NotePosition;
+        // A line referencing a note of one line (20 to 40), whose separator and line take the
+        // body's last 40 pt (140 to 180), an exact line of 53 pt, and a paragraph of two lines
+        // spaced 3 lines, 34.5 pt each for 11.5 pt of text, without widow control, then a
+        // line: the text of the second spaced line (127.5 to 162) ends 1 pt above the notes,
+        // and the room its spacing adds reaches 22 pt over them, as in case 05 of
+        // `E-line-multiple-foot` (#717). Word 2010 keeps the line, and the notes where they
+        // are, the separator 13.75 pt down their room; Word 2013 and later move the line to
+        // the next page. Without the note, the paragraph 40 pt lower, the text of its second
+        // line ending 1 pt above the bottom of the body, stays in every mode, the room
+        // reaching past the body.
+        let exact = |height: f64| {
+            ParagraphProps::default()
+                .with_spacing(Spacing::default().with_line(LineSpacing::Exact(Pt(height))))
+        };
+        let spaced = ParagraphProps::default()
+            .with_spacing(Spacing::default().with_line(LineSpacing::Multiple(3.0)))
+            .with_widow_control(false);
+        let lay = |mode: CompatMode, noted: bool| {
+            let document = with_notes_in(
+                mode,
+                setup(),
+                NotePosition::PageBottom,
+                Inline::separator,
+                |document, style, mark| {
+                    let (first, filler) = if noted {
+                        let note = footnote(document, (style, mark), 1, spacing(0.0, 0.0));
+                        let first = referencing(style, (0, 0), &[note], spacing(0.0, 0.0));
+                        (first, 53.0)
+                    } else {
+                        (lines(style, 1, spacing(0.0, 0.0)), 93.0)
+                    };
+                    vec![
+                        first,
+                        lines(style, 1, exact(filler)),
+                        lines(style, 2, spaced.clone()),
+                        lines(style, 1, spacing(0.0, 0.0)),
+                    ]
+                },
+            );
+            let (laid, _) = laid(&document, 10);
+            laid.expect("pages")
+                .pages
+                .iter()
+                .map(|page| {
+                    let fragments: Vec<_> = page
+                        .fragments
+                        .iter()
+                        .map(|fragment| (fragment.paragraph, fragment.lines.clone()))
+                        .collect();
+                    (fragments, separators_and_texts(page))
+                })
+                .collect::<Vec<_>>()
+        };
+        let note = |page: &(Vec<(usize, Range<usize>)>, Separated)| {
+            let (separators, texts) = &page.1;
+            let line = texts.iter().find(|(text, _)| text == "N").map(|at| at.1);
+            (separators.clone(), line)
+        };
+        let fragments = |page: &(Vec<(usize, Range<usize>)>, Separated)| page.0.clone();
+        let kept = vec![(0, 0..1), (1, 0..1), (2, 0..2)];
+        let older = lay(CompatMode::Word2010, true);
+        assert_eq!(older.len(), 2);
+        assert_eq!(fragments(&older[0]), kept);
+        assert_eq!(note(&older[0]), (vec![153.75], Some(176.0)));
+        assert_eq!(fragments(&older[1]), [(3, 0..1)]);
+        let newer = lay(CompatMode::Word2013, true);
+        assert_eq!(newer.len(), 2);
+        assert_eq!(fragments(&newer[0]), [(0, 0..1), (1, 0..1), (2, 0..1)]);
+        assert_eq!(note(&newer[0]), (vec![153.75], Some(176.0)));
+        assert_eq!(fragments(&newer[1]), [(2, 1..2), (3, 0..1)]);
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
+            let pages = lay(mode, false);
+            assert_eq!(pages.len(), 2, "{mode:?}");
+            assert_eq!(fragments(&pages[0]), kept, "{mode:?}");
+            assert_eq!(fragments(&pages[1]), [(3, 0..1)], "{mode:?}");
+        }
     }
 
     #[test]
