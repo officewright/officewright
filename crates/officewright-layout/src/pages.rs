@@ -1926,8 +1926,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let page_box = page_box(&setup, page.number);
         let height = layout.lines.get(first).map_or(0.0, |line| line.height.0);
         let mut guessed = false;
-        // Past the most a page wraps around, the paragraph's own objects are left out.
-        let mut left_out = false;
+        // Past the most a page wraps around, the paragraph's own objects are left out. That is
+        // reported where the page takes their lines (`put`), not here: lines this lays out
+        // again may go on to later pages with their objects (#654).
         for (index, line) in layout.lines.iter().enumerate().skip(first) {
             // The lines from the one that starts at `limit` on hold no object to go around.
             let after = index > first || first_too;
@@ -1952,12 +1953,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     || object.vertical().relative_to() == VerticalReference::Line;
                 let anchor = (body.left.0, (top, top + height), top - space);
                 let at = display::float_position(object, &page_box, anchor);
-                if let Some(exclusion) = Exclusion::of(object, at) {
-                    if exclusions.len() < MAX_EXCLUSIONS {
-                        exclusions.push(exclusion);
-                    } else {
-                        left_out = true;
-                    }
+                if exclusions.len() < MAX_EXCLUSIONS {
+                    exclusions.extend(Exclusion::of(object, at));
                 }
             }
         }
@@ -1986,9 +1983,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }
         if !meets && !stale {
             return;
-        }
-        if left_out {
-            self.report_exclusions_left_out(&flowed.location);
         }
         let cost = paragraph_cost(self.document, paragraph, true);
         if cost > self.wrap_budget {
@@ -2216,6 +2210,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .to_owned(),
             );
         }
+        // The objects of the lines the page takes past the most it wraps around, which the
+        // lines laid out around its objects (`wrap`) left out too: text runs over or under
+        // them.
         let room = self.pages.last().map_or(0, |page| {
             MAX_EXCLUSIONS.saturating_sub(page.exclusions.len())
         });

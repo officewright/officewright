@@ -2602,6 +2602,66 @@ fn a_page_whose_first_line_does_not_fit_goes_around_an_object_it_takes_in() {
 }
 
 #[test]
+fn a_page_whose_rounds_start_over_counts_only_the_objects_of_the_lines_it_takes() {
+    use crate::wrap::MAX_EXCLUSIONS;
+
+    // The paragraph of the test above, with more pictures like `small` after it than a page
+    // wraps around, each followed by 5 words. Page 2's rounds start over, as there, with
+    // no object left out: the objects of the paragraph's later lines are more than a page
+    // wraps around, but the page takes one line, which draws one picture, as without them,
+    // and nothing is reported (#654).
+    let document = document(|style, document| {
+        let wrapping = Wrapping::square([10.0, 0.0, 10.0, 0.0]);
+        let a = picture(
+            document,
+            (150.0, 400.0),
+            at(0.0),
+            from_paragraph(0.0),
+            wrapping,
+        );
+        let props = ParagraphProps::default()
+            .with_spacing(
+                Spacing::default()
+                    .with_line(LineSpacing::Exact(Pt(170.0)))
+                    .with_before(Pt(0.0))
+                    .with_after(Pt(0.0)),
+            )
+            .with_widow_control(false);
+        let mut inlines = vec![
+            a,
+            words(8, style),
+            small(document),
+            Inline::text(" ".to_owned() + &["AAAA"; 20].join(" "), style),
+        ];
+        for _ in 0..MAX_EXCLUSIONS + 8 {
+            inlines.push(small(document));
+            inlines.push(Inline::text(" ".to_owned() + &["AAAA"; 5].join(" "), style));
+        }
+        vec![
+            Paragraph::new(style)
+                .with_props(props)
+                .with_inlines(inlines)
+                .into(),
+        ]
+    });
+    let (laid, report) = lay(&document);
+    let messages = messages(&report);
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.contains("floating objects of a page only")),
+        "{messages:?}"
+    );
+    assert!(
+        laid.pages
+            .iter()
+            .all(|page| page.exclusions.len() < MAX_EXCLUSIONS)
+    );
+    let pages = drawn(&document);
+    assert_eq!(pages.get(1), Some(&(vec![130.0], vec![5], 1)));
+}
+
+#[test]
 fn a_page_goes_around_an_object_at_the_first_item_it_left_out() {
     // A picture 200 high wrapped top and bottom 65 pt below the paragraph's top, 36 words
     // and a line break, then `small` and 5 words: page 2's first limit is `small`'s item,
