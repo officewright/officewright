@@ -6601,17 +6601,20 @@ mod tests {
     }
 
     #[test]
-    fn space_above_is_kept_at_the_top_of_a_page_only_where_a_document_or_section_starts() {
+    fn space_above_at_the_top_of_a_page_is_kept_by_the_mode_and_what_starts_the_page() {
         // Word's render of `E-space-before-top.docx` (mode 15): kept at the start of the
         // document and of a section on a new page; dropped after flowing, after a page
         // break, and for a page break before. Before mode 15 it is dropped at the start of
         // a section too (contract-ec-data-processing-clauses-el, mode 14), and kept for a
-        // page break before (`E-table-vmerge-heights-14.docx`, mode 14, #714).
+        // page break before that starts a new page, here after a table as in
+        // `E-table-vmerge-heights-14.docx` (mode 14, #714). A page break before that makes
+        // no new page, after a page break or at a section's start, drops it as before.
         let sections = |style| {
             let mut first = vec![lines(style, 1, spacing(24.0, 0.0))];
             first.extend((0..7).map(|_| lines(style, 1, spacing(0.0, 0.0))));
-            // Flows to page 2.
+            // Flows to page 2, with a table after it.
             first.push(lines(style, 1, spacing(24.0, 0.0)));
+            first.push(table_with(vec![row_of(style, &[1], false)], 0.0).into());
             // A page break before.
             first.push(lines(
                 style,
@@ -6625,10 +6628,20 @@ mod tests {
                     .with_inlines([Inline::text("A", style), Inline::page_break(style)])
                     .into(),
             );
-            first.push(lines(style, 1, spacing(24.0, 0.0)));
+            // A page break before on the paragraph that the page break puts at the top of a
+            // page, and on the first paragraph of the next section: neither makes a page.
+            first.push(lines(
+                style,
+                1,
+                spacing(24.0, 0.0).with_page_break_before(true),
+            ));
             vec![
                 Section::new(setup()).with_blocks(first),
-                Section::new(setup()).with_blocks(vec![lines(style, 1, spacing(24.0, 0.0))]),
+                Section::new(setup()).with_blocks(vec![lines(
+                    style,
+                    1,
+                    spacing(24.0, 0.0).with_page_break_before(true),
+                )]),
             ]
         };
         for (mode, break_top, section_top) in [
@@ -6655,7 +6668,7 @@ mod tests {
                 "{mode:?}: {laid:?}"
             );
             // The paragraph that ends in a page break shares page 3 with the one before it.
-            assert_eq!(laid[2].iter().map(|f| f.0).collect::<Vec<_>>(), [9, 10]);
+            assert_eq!(laid[2].iter().map(|f| f.0).collect::<Vec<_>>(), [10, 11]);
         }
     }
 
