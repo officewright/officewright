@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
+    inputs:
+      macos-only:
+        description: Run only check.sh on macOS, for instance again after its runner was not assigned
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,7 +22,10 @@ env:
 jobs:
   # check.sh on macOS, which the checks of pull requests and the merge queue leave out while
   # GitHub's hosted macOS runners are often not assigned (#771, #778): a failure on macOS
-  # shows within a day. It sets up as ci.yml's check job does.
+  # shows at the next nightly run whose macOS job gets a runner. A job cancelled for want of
+  # one runs again by `gh run rerun <run> --failed`, or alone by dispatching this workflow
+  # with `macos-only`. It sets up as ci.yml's check job does, with the same tools at the
+  # same versions.
   check-macos:
     name: check.sh (macOS, nightly)
     runs-on: macos-latest
@@ -59,6 +67,7 @@ jobs:
         shell: bash
 
   checks:
+    if: ${{ !inputs.macos-only }}
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
@@ -76,6 +85,7 @@ jobs:
           if-no-files-found: ignore
 
   fuzz-targets:
+    if: ${{ !inputs.macos-only }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     outputs:
