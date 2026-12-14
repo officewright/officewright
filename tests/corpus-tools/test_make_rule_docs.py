@@ -10904,7 +10904,7 @@ class SpaceBeforeTopTwins(unittest.TestCase):
 
 class VmlRelativeValues(unittest.TestCase):
     """Every VML shape positions itself from a value Word takes (#433): [MS-OI29500] lists
-    them for Part 4, 19.1.2.19 (e) and 19.1.2.1 (m). Word drops any other value from its
+    them for Part 4, 19.1.2.1: (j) across and (m) down. Word drops any other value from its
     re-saved copy, as it dropped "paragraph" from every rule document that wrote it."""
 
     TAKEN = {
