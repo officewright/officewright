@@ -129,7 +129,7 @@ target/release/officewright docx-to-pdf --font-dir ./fonts --report notes.json c
 It prints notes such as these:
 
 ```text
-note: sections[0].blocks[2].rows[0].cells[1].blocks[0]: floating objects in table cells are not drawn yet
+note: sections[0].blocks[1].rows[0].cells[1].blocks[1]: floating objects in table cells are not drawn yet
 note: document: "Calibri" → "Carlito" (metric-compatible substitute)
 ```
 
