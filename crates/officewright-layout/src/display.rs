@@ -240,9 +240,14 @@ pub(crate) fn stack(items: Vec<DisplayItem>, mut floats: Vec<Float>) -> Vec<Disp
 /// area inside the margins, as every section is laid out in one column. Word's renders
 /// confirm the page down and the column across, with a negative offset
 /// (`letter-cfpb-validation-notice`), and that the offset positions the frame, not the box
-/// its effects reach (the header logo of `report-hhs-usability-test-plan`). A paragraph's
-/// top is where the space after of the paragraph above it ends, so above the part of its
-/// space before that goes past that space after (#541): Word's renders of
+/// its effects reach (the header logo of `report-hhs-usability-test-plan`,
+/// `E-anchor-effects` cases 01 and 02), while an alignment positions that box: a picture
+/// whose shadow reaches 12 pt past its left side and 6 pt above it, aligned left and top
+/// against the margins, has its frame 12 pt right of the left margin and 6 pt below the
+/// top one (`E-anchor-effects` case 03); that the box is centred and aligned right and
+/// bottom too, against every reference, is a hypothesis, as no reference shows it. A
+/// paragraph's top is where the space after of the paragraph above it ends, so above the
+/// part of its space before that goes past that space after (#541): Word's renders of
 /// `E-textbox-from-paragraph` (DrawingML, 4 pt before) and `E-textbox-vml` (VML, 6 pt
 /// before), under paragraphs with no space after, put the frames that much higher than
 /// the first line's top, and those of paragraphs with no space before at it; those of
@@ -272,6 +277,8 @@ pub(crate) fn float_position(
 ) -> (f64, f64) {
     let [left, top, right, bottom] = page.margins;
     let (width, height) = (object.size().width().0, object.size().height().0);
+    // An alignment places the box the object's effects reach, an offset its frame.
+    let effects = object.effect_extent();
     let horizontal = object.horizontal();
     let (start, end) = match horizontal.relative_to() {
         HorizontalReference::Character => (x, x),
@@ -294,12 +301,15 @@ pub(crate) fn float_position(
                 AnchorHorizontalAlign::Outside => AnchorHorizontalAlign::Left,
                 other => other,
             };
+            let (before, after) = (effects.left().0, effects.right().0);
             match align {
-                AnchorHorizontalAlign::Center => (start + end - width) / 2.0,
-                AnchorHorizontalAlign::Right => end - width,
+                AnchorHorizontalAlign::Center => {
+                    (start + end - before - width - after) / 2.0 + before
+                }
+                AnchorHorizontalAlign::Right => end - after - width,
                 AnchorHorizontalAlign::Left
                 | AnchorHorizontalAlign::Inside
-                | AnchorHorizontalAlign::Outside => start,
+                | AnchorHorizontalAlign::Outside => start + before,
             }
         }
     };
@@ -318,24 +328,26 @@ pub(crate) fn float_position(
     };
     let down = match vertical.placement() {
         VerticalPlacement::Offset(offset) => start + offset.0,
-        // Word aligns nothing against a paragraph: the top stays at its top.
-        VerticalPlacement::Align(_) if vertical.relative_to() == VerticalReference::Paragraph => {
-            start
-        }
         VerticalPlacement::Align(align) => {
             let align = match align {
+                // Word aligns nothing against a paragraph: it takes every alignment there
+                // for the top.
+                _ if vertical.relative_to() == VerticalReference::Paragraph => {
+                    AnchorVerticalAlign::Top
+                }
                 AnchorVerticalAlign::Inside if page.odd => AnchorVerticalAlign::Top,
                 AnchorVerticalAlign::Inside => AnchorVerticalAlign::Bottom,
                 AnchorVerticalAlign::Outside if page.odd => AnchorVerticalAlign::Bottom,
                 AnchorVerticalAlign::Outside => AnchorVerticalAlign::Top,
                 other => other,
             };
+            let (above, below) = (effects.top().0, effects.bottom().0);
             match align {
-                AnchorVerticalAlign::Center => (start + end - height) / 2.0,
-                AnchorVerticalAlign::Bottom => end - height,
+                AnchorVerticalAlign::Center => (start + end - above - height - below) / 2.0 + above,
+                AnchorVerticalAlign::Bottom => end - below - height,
                 AnchorVerticalAlign::Top
                 | AnchorVerticalAlign::Inside
-                | AnchorVerticalAlign::Outside => start,
+                | AnchorVerticalAlign::Outside => start + above,
             }
         }
     };
@@ -2179,6 +2191,111 @@ mod tests {
             at(margin_outside_across, margin_inside_down, false),
             (72.0, 678.0)
         );
+    }
+
+    #[test]
+    fn an_alignment_places_the_box_an_object_s_effects_reach_and_an_offset_its_frame() {
+        use crate::ir::{HorizontalAnchor, ImageId, Insets, Picture, VerticalAnchor};
+
+        // Word's reference of `E-anchor-effects`: a picture whose shadow reaches 12 pt past
+        // its left and right sides, 6 pt above it and 18 pt below it is placed by an offset
+        // from its frame (cases 01 and 02) and, aligned left and top, with that box against
+        // the margins (case 03). The page and the anchor are those of
+        // `floating_objects_go_where_their_references_and_placements_say`; the object is
+        // 100 x 50.
+        let mut document = Document::default();
+        let image: ImageId = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let page = PageBox {
+            width: 600.0,
+            height: 800.0,
+            margins: [72.0, 72.0, 528.0, 728.0],
+            odd: true,
+        };
+        let at = |across: (HorizontalReference, HorizontalPlacement),
+                  down: (VerticalReference, VerticalPlacement),
+                  [left, top, right, bottom]: [f64; 4]| {
+            let object = AnchoredObject::new(
+                ObjectContent::Picture(Picture::new(image)),
+                Size::new(Pt(100.0), Pt(50.0)),
+                HorizontalAnchor::default()
+                    .with_relative_to(across.0)
+                    .with_placement(across.1),
+                VerticalAnchor::default()
+                    .with_relative_to(down.0)
+                    .with_placement(down.1),
+            )
+            .with_effect_extent(
+                Insets::default()
+                    .with_left(Pt(left))
+                    .with_top(Pt(top))
+                    .with_right(Pt(right))
+                    .with_bottom(Pt(bottom)),
+            );
+            float_position(&object, &page, (150.0, (300.0, 320.0), 280.0))
+        };
+        let offset = |d: f64| HorizontalPlacement::Offset(Pt(d));
+        let down = |d: f64| VerticalPlacement::Offset(Pt(d));
+        let align = HorizontalPlacement::Align;
+        let valign = VerticalPlacement::Align;
+        use AnchorHorizontalAlign as H;
+        use AnchorVerticalAlign as V;
+        use HorizontalReference as X;
+        use VerticalReference as Y;
+        let shadow = [12.0, 6.0, 12.0, 18.0];
+        // Hypotheses below: a box reaching 4 pt past the left side and 20 pt past the
+        // right one, 124 x 74 with the shadow's top and bottom.
+        let uneven = [4.0, 6.0, 20.0, 18.0];
+        let cases = [
+            // Offsets place the frame.
+            (
+                (X::Margin, offset(144.0)),
+                (Y::Margin, down(144.0)),
+                shadow,
+                (216.0, 216.0),
+            ),
+            // Aligned left and top: the effects' box at the margins (case 03).
+            (
+                (X::Margin, align(H::Left)),
+                (Y::Margin, valign(V::Top)),
+                shadow,
+                (84.0, 78.0),
+            ),
+            // The box aligned right and bottom (the frame at 528 - 20 - 100 and
+            // 728 - 18 - 50), and centred on the page (at 238 + 4 and 363 + 6).
+            (
+                (X::Margin, align(H::Right)),
+                (Y::Margin, valign(V::Bottom)),
+                uneven,
+                (408.0, 660.0),
+            ),
+            (
+                (X::Page, align(H::Center)),
+                (Y::Page, valign(V::Center)),
+                uneven,
+                (242.0, 369.0),
+            ),
+            // Against a character (150) and a paragraph (280), aligned right and taken for
+            // the top; centred on the character and aligned to the bottom of the line (320).
+            (
+                (X::Character, align(H::Right)),
+                (Y::Paragraph, valign(V::Center)),
+                uneven,
+                (30.0, 286.0),
+            ),
+            (
+                (X::Character, align(H::Center)),
+                (Y::Line, valign(V::Bottom)),
+                uneven,
+                (92.0, 252.0),
+            ),
+        ];
+        for (across, vertical, effects, expected) in cases {
+            assert_eq!(
+                at(across, vertical, effects),
+                expected,
+                "{across:?} {vertical:?} {effects:?}"
+            );
+        }
     }
 
     #[test]
