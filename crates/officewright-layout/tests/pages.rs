@@ -746,7 +746,8 @@ fn a_paragraph_s_border_takes_its_width_and_space_as_word_draws_them() -> TestRe
 
     // #597: Word's reference of `E-cut-lines-text`: between "Part A", a paragraph of a
     // border 1 pt from its text, and "Part B", in Calibri 11 pt. The lines go as far apart
-    // as a line and the border's room: its width and its space, each at 0.96 of its size.
+    // as a line and the border's room: its width and its space, each rounded down to Word's
+    // grid of 1/600 in.
     let book = book()?;
     let word = word_lines("E-cut-lines-text")?;
     let top = |text: &str| -> TestResult<f64> {
