@@ -10592,5 +10592,307 @@ class WrapParts(unittest.TestCase):
         self.assertEqual(bodies["E-wrap-parts-tab"], bodies["E-wrap-parts-tab-12"])
 
 
+def compat_mode(parts):
+    """The compatibilityMode a document's settings give, None without one (mode 12)."""
+    settings = ElementTree.fromstring(parts["word/settings.xml"])
+    modes = [s.get(f"{W}val") for s in settings.iter(f"{W}compatSetting")
+             if s.get(f"{W}name") == "compatibilityMode"]
+    return int(modes[0]) if modes else None
+
+
+class SolidusBreak(unittest.TestCase):
+    """#616, item 1 and its comments: lines that hold the text up to and including a solidus
+    and not the rest of the word, in modes 15 and 14; every label read against its markup and
+    its numbers checked by the fonts' advances."""
+
+    LABEL = re.compile(r'Case (\d\d): (.*), "(.*)", (.*); a line of ([\d.]+) pt holds "(.*)" '
+                       r'but not the (.*)')
+    FONTS = {
+        "in Calibri 11 pt": (None, None),
+        "in Noto Sans 11 pt": ("Noto Sans", None),
+        "the Chinese in SimSun (w:eastAsia, language zh-CN), 1 em wide, the solidus in "
+        "Calibri, 11 pt": ("SimSun", "zh-CN"),
+        "the Hangul in Malgun Gothic (w:eastAsia, language ko-KR), the solidus in Calibri, "
+        "11 pt, placed for any Hangul advance from 0.8 to 1 em": ("Malgun Gothic", "ko-KR"),
+    }
+
+    def width(self, value, font, hangul_em):
+        """The width in points of the text at 11 pt: ASCII and other Latin, Greek and
+        Cyrillic text in Calibri (Carlito's advances) or Noto Sans; Chinese characters and
+        fullwidth forms in SimSun 1 em; Hangul syllables hangul_em; a tab nothing; "PICTURE"
+        the inline picture, 12 pt."""
+        total = 0
+        for piece in re.split(r"(PICTURE)", value):
+            if piece == "PICTURE":
+                total += 12
+                continue
+            for character in piece:
+                name = unicodedata.name(character, "")
+                if character == "\t":
+                    continue
+                if name.startswith("HANGUL SYLLABLE"):
+                    total += 11 * hangul_em
+                elif (name.startswith(("CJK UNIFIED", "FULLWIDTH"))
+                      or "CORNER BRACKET" in name):
+                    total += 11
+                else:
+                    total += carlito_width(character,
+                                           font=NOTO_TRUETYPE if font == "Noto Sans"
+                                           else CARLITO)
+        return total
+
+    def content(self, p):
+        """The paragraph's text, "\\t" for a tab and "PICTURE" for an inline picture."""
+        out = ""
+        for r in p.findall(f"{W}r"):
+            if r.find(f".//{WP}inline") is not None:
+                (inline,) = r.iter(f"{WP}inline")
+                extent = inline.find(f"{WP}extent")
+                self.assertEqual((int(extent.get("cx")), int(extent.get("cy"))),
+                                 (12 * EMU_PT, 8 * EMU_PT))
+                out += "PICTURE"
+            for child in r:
+                if child.tag == f"{W}t":
+                    out += child.text or ""
+                elif child.tag == f"{W}tab":
+                    out += "\t"
+        return out
+
+    def test_simsun_is_one_em_wide_in_words_reference(self):
+        # The Word reference of contract-zh: SimSun 12 pt, its characters, fullwidth colon and
+        # parentheses 12 pt wide each on lines that are not justified.
+        folder = Path(rules.ROOT) / "tests/corpus/reference/generated/contract-zh"
+        formatting = json.loads((folder / "formatting.json").read_text(encoding="utf-8"))
+        fonts = formatting["fonts"]
+        paragraphs = formatting["stories"][0]["paragraphs"]
+        lines = [line for page in json.loads((folder / "geometry.json").read_text(
+            encoding="utf-8"))["pages"] for line in page["lines"]]
+        for index, text in ((2, "甲方（委托方）：星河软件有限公司"),
+                            (4, "提供技术服务事宜达成如下协议：")):
+            paragraph = paragraphs[index]
+            self.assertTrue(paragraph["text"].endswith(text))
+            for count, font in paragraph["runs"][:-1]:
+                self.assertEqual((fonts[font]["name"], fonts[font]["size"]), ("SimSun", 12))
+            (line,) = [line for line in lines if line["text"] == text]
+            left, _, right, _ = line["box"]
+            self.assertAlmostEqual(right - left, 12 * len(text), places=3)
+
+    def test_cases(self):
+        bodies = {}
+        for name, mode in (("E-solidus-break", 15), ("E-solidus-break-14", 14)):
+            doc = next(doc for doc in rules.documents() if doc.name == name)
+            parts = dict(rules.parts(doc))
+            self.assertEqual((doc.mode, compat_mode(parts)), (mode, mode))
+            self.assertTrue(doc.purpose.endswith(f"in compatibility mode {mode}"))
+            bodies[name] = parts["word/document.xml"]
+        self.assertEqual(bodies["E-solidus-break"], bodies["E-solidus-break-14"])
+        body = ElementTree.fromstring(bodies["E-solidus-break"]).find(f"{W}body")
+        paragraphs = body.findall(f"{W}p")
+        self.assertEqual(b14_text(paragraphs[-1]), "End of the document.")
+        pairs = list(zip(paragraphs[:-1:2], paragraphs[1:-1:2]))
+        self.assertEqual(len(pairs) * 2 + 1, len(paragraphs))
+        whats, words = [], []
+        for n, (label_p, case_p) in enumerate(pairs, 1):
+            label = b14_text(label_p)
+            with self.subTest(label=label):
+                self.assertIsNotNone(label_p.find(f"{W}pPr/{W}keepNext"))
+                match = self.LABEL.fullmatch(label)
+                number, what, word, fonts, width, held, after = match.groups()
+                self.assertEqual(int(number), n)
+                whats.append(what)
+                words.append(word)
+                font, lang = self.FONTS[fonts]
+                # The run properties of every run of the case and of its label.
+                for r in [*label_p.findall(f"{W}r"), *case_p.findall(f"{W}r")]:
+                    if r.find(f".//{WP}inline") is not None:
+                        continue
+                    r_fonts = r.find(f"{W}rPr/{W}rFonts")
+                    r_lang = r.find(f"{W}rPr/{W}lang")
+                    if font is None:
+                        self.assertIsNone(r.find(f"{W}rPr"))
+                    elif lang is None:
+                        self.assertEqual(dict(r_fonts.attrib), {f"{W}{slot}": font for slot in
+                                                                ("ascii", "hAnsi", "eastAsia",
+                                                                 "cs")})
+                        self.assertIsNone(r_lang)
+                    else:
+                        # Only the East Asian font: the solidus takes Calibri, the w:ascii font
+                        # of the document defaults.
+                        self.assertEqual(dict(r_fonts.attrib), {f"{W}eastAsia": font})
+                        self.assertEqual(dict(r_lang.attrib), {f"{W}eastAsia": lang})
+                # The paragraph holds the case's number and its word, the line as wide as the
+                # label says.
+                content = self.content(case_p)
+                shown = word.replace("[tab]", "\t")
+                if after == "inline picture after it":
+                    shown += "PICTURE"
+                self.assertEqual(content, f"Case {n:02d} {shown}")
+                ind = case_p.find(f"{W}pPr/{W}ind")
+                self.assertEqual(list(ind.attrib), [f"{W}right"])
+                line = (rules.TEXT_W - int(ind.get(f"{W}right"))) / 20
+                self.assertEqual(line, float(width))
+                # What the line holds, up to and including the solidus, and what follows.
+                self.assertTrue(content.startswith(held))
+                self.assertTrue(held.endswith("/"))
+                rest = content[len(held):]
+                visible = rest.lstrip(" \t")
+                gap = rest[:len(rest) - len(visible)]
+                expected = {"": "it", " ": "the space", "\t": "the tab"}[gap]
+                if visible.startswith("PICTURE"):
+                    self.assertEqual(after, "inline picture after it")
+                    nxt = "PICTURE"
+                else:
+                    self.assertEqual(after, f'"{visible[0]}" after {expected}')
+                    nxt = visible[0]
+                for em in ((0.8, 1.0) if lang == "ko-KR" else (1.0,)):
+                    # At least 1 pt to spare on either side.
+                    self.assertLessEqual(self.width(held, font, em) + 1, line, em)
+                    self.assertGreaterEqual(self.width(held + gap + nxt, font, em), line + 1, em)
+                # The characters on either side of the solidus.
+                at = word.rindex("/", 0, len(held) - len(f"Case {n:02d} "))
+                before_slash, after_slash = word[at - 1], word[at + 1:at + 2] or "PICTURE"
+                if what.startswith(("Latin words", "Greek words", "Cyrillic words",
+                                    "Chinese characters", "Hangul words")):
+                    script = {"Latin": "LATIN", "Greek": "GREEK", "Cyrillic": "CYRILLIC",
+                              "Chinese": "CJK UNIFIED", "Hangul": "HANGUL SYLLABLE"}[
+                        what.split(" ")[0]]
+                    for character in (before_slash, after_slash):
+                        self.assertTrue(unicodedata.name(character).startswith(script))
+                if what == "digits on both sides of a solidus":
+                    self.assertTrue(before_slash.isdigit() and after_slash.isdigit())
+                if what == "a digit before a solidus and letters after it":
+                    self.assertTrue(before_slash.isdigit())
+                    self.assertTrue(word[at + 1:].isalpha())
+                followers = {"a solidus before a hyphen": "HYPHEN-MINUS",
+                             "a solidus before a space": "SPACE",
+                             "a solidus before a closing parenthesis": "RIGHT PARENTHESIS",
+                             "a solidus before an em dash": "EM DASH",
+                             "a solidus before a corner bracket": "LEFT CORNER BRACKET",
+                             "a solidus before a fullwidth parenthesis":
+                                 "FULLWIDTH LEFT PARENTHESIS",
+                             "a solidus before a fullwidth Latin letter":
+                                 "FULLWIDTH LATIN CAPITAL LETTER A"}
+                if what in followers:
+                    self.assertEqual(unicodedata.name(rest[0]), followers[what])
+                if what == "a solidus before a tab":
+                    self.assertEqual(rest[0], "\t")
+                if what.startswith("a solidus before an inline picture"):
+                    self.assertTrue(rest.startswith("PICTURE"))
+                if what == "a URL":
+                    self.assertTrue(word.startswith("https://"))
+                if what == "a path":
+                    self.assertEqual(word.count("/"), 2)
+                    self.assertNotIn(":", word)
+                if what == "a word with a solidus wider than the line":
+                    self.assertNotIn(" ", word)
+                    self.assertGreater(self.width(word, font, 1.0), line)
+                # w:wordWrap off only where the label says so.
+                wrap = case_p.find(f"{W}pPr/{W}wordWrap")
+                if "w:wordWrap off" in what:
+                    self.assertEqual(dict(wrap.attrib), {f"{W}val": "0"})
+                else:
+                    self.assertIsNone(wrap)
+        # Every group of the issue and its comments.
+        self.assertTrue({"and/or", "της/των", "и/или", "https://example.com/a/b", "2016/679",
+                         "679/EU", "東/京", "和/或", "東/「京」", "東/（京）", "東/Ａ",
+                         "한국/조선"} <= set(words))
+        self.assertTrue(any("/-ών" in word for word in words))
+        for what in ("a path", "a word with a solidus wider than the line",
+                     "a solidus before a space", "a solidus before a tab",
+                     "a solidus before a closing parenthesis",
+                     "a solidus before an inline picture of 12 x 8 pt",
+                     "a solidus before an em dash",
+                     "Latin words joined by a solidus in a paragraph with w:wordWrap off"):
+            self.assertIn(what, whats)
+
+
+class SpaceBeforeTopTwins(unittest.TestCase):
+    """#616, item 2: E-space-before-top in modes 14, 12 and 11, with the mode-15 document's
+    cases and, after them, sections that start on an odd and on an even page."""
+
+    NOTE = " (in this mode the paragraph mark after the break may start this page)"
+
+    def body(self, name):
+        doc = next(doc for doc in rules.documents() if doc.name == name)
+        parts = dict(rules.parts(doc))
+        return doc, parts, ElementTree.fromstring(parts["word/document.xml"]).find(f"{W}body")
+
+    def label(self, element):
+        return "".join(t.text or "" for t in element.iter(f"{W}t"))
+
+    def test_twins(self):
+        doc15, parts15, body15 = self.body("E-space-before-top")
+        self.assertEqual(compat_mode(parts15), 15)
+        self.assertNotIn(self.NOTE, self.label(body15))
+        children15 = list(body15)
+        # The mode-15 document ends with its last case's table, then the end and the section.
+        self.assertEqual(self.label(children15[-2]), "End of the document.")
+        for mode in (14, 12, 11):
+            name = f"E-space-before-top-{mode}"
+            with self.subTest(name=name):
+                doc, parts, body = self.body(name)
+                self.assertEqual(doc.mode, mode)
+                self.assertEqual(compat_mode(parts), None if mode == 12 else mode)
+                self.assertTrue(doc.purpose.startswith(doc15.purpose + "; "))
+                self.assertTrue(doc.purpose.endswith(
+                    "; sections that start on an odd and on an even page; in compatibility "
+                    f"mode {mode}"))
+                children = list(body)
+                # The mode-15 document's cases, the note added to the labels it names.
+                noted = []
+                for k, (element, original) in enumerate(zip(children, children15[:-2])):
+                    texts = list(element.iter(f"{W}t"))
+                    for t in texts:
+                        if (t.text or "").endswith(self.NOTE):
+                            noted.append((k, t.text))
+                            t.text = t.text[:-len(self.NOTE)]
+                    self.assertEqual(ElementTree.tostring(element),
+                                     ElementTree.tostring(original))
+                # The notes are on the labels of the cases after a paragraph that ends in a
+                # page break, and only there.
+                breaks = [k for k in range(1, len(children15) - 2)
+                          if children15[k].tag in (f"{W}p", f"{W}tbl")
+                          and self.label(children15[k]).startswith("Case")
+                          and children15[k - 1].tag == f"{W}p"
+                          and [br.get(f"{W}type") for br in children15[k - 1].iter(f"{W}br")][-1:]
+                          == ["page"]]
+                self.assertEqual([k for k, _ in noted], breaks)
+                self.assertEqual([text.split(":")[0] for _, text in noted],
+                                 ["Case 2", "Case 6", "Case 7"])
+                # Then section 2 ends, and sections 3 and 4 start with cases 9 and 10.
+                extra = children[len(children15) - 2:]
+                self.assertEqual([self.label(e) for e in extra[:-1]], [
+                    "The last paragraph of section 2.",
+                    "Case 9: first paragraph of section 3, which starts on an odd page "
+                    "(w:type oddPage)",
+                    "The last paragraph of section 3.",
+                    "Case 10: first paragraph of section 4, which starts on an even page "
+                    "(w:type evenPage)",
+                    "End of the document.",
+                ])
+                sections = [e.find(f"{W}pPr/{W}sectPr") for e in extra[:-1]]
+                self.assertEqual([s is not None for s in sections],
+                                 [True, False, True, False, False])
+                self.assertEqual(extra[-1].tag, f"{W}sectPr")
+                kinds = [None if s.find(f"{W}type") is None else s.find(f"{W}type").get(
+                    f"{W}val") for s in (sections[0], sections[2], extra[-1])]
+                self.assertEqual(kinds, [None, "oddPage", "evenPage"])
+                # Sections are counted: the one each case starts is the one after the sections
+                # before it.
+                all_sections = list(body.iter(f"{W}sectPr"))
+                for k, number in ((1, 3), (3, 4)):
+                    before = sum(1 for e in children[:len(children15) - 2 + k]
+                                 for _ in e.iter(f"{W}sectPr"))
+                    self.assertEqual(before + 1, number)
+                self.assertEqual(len(all_sections), 4)
+                # Cases 9 and 10 are formatted as the other cases: shaded, exact 20 pt lines,
+                # 24 pt before.
+                for case in (extra[1], extra[3]):
+                    self.assertEqual(ElementTree.tostring(case.find(f"{W}pPr/{W}shd")),
+                                     ElementTree.tostring(children15[0].find(f"{W}pPr/{W}shd")))
+                    self.assertEqual(case.find(f"{W}pPr/{W}spacing").attrib,
+                                     children15[0].find(f"{W}pPr/{W}spacing").attrib)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -694,7 +694,7 @@ def advance_rounding(mode: int) -> Doc:
     )
 
 
-def space_before_top() -> Doc:
+def space_before_top(mode: int = 15) -> Doc:
     exact = ("exact", 20)
 
     def case(label: str, before: float = 24, **props) -> str:
@@ -705,12 +705,15 @@ def space_before_top() -> Doc:
 
     # Cases 2, 6 and 7 rely on mode 15 keeping the paragraph mark that follows a page break
     # on the page of the break; in earlier modes (w:splitPgBreakAndParaMark) an empty
-    # paragraph would start the next page. A variant in another mode must say so.
+    # paragraph may start the next page, which their labels say in those modes. Those
+    # documents also hold sections that start on an odd and on an even page (#616).
+    older = mode != 15
+    mark = " (in this mode the paragraph mark after the break may start this page)" if older else ""
     filler = [f"Filler line {n}" for n in range(1, 34)]
     body = [
         case("Case 1: first paragraph of the document, space before 24 pt"),
         para(page_break_run()),
-        case("Case 2: after a paragraph that holds only a page break"),
+        case("Case 2: after a paragraph that holds only a page break" + mark),
         case("Case 3: page break before, space before 24 pt", page_break_before=True),
         case("Control: page break before, space before 0", before=0, page_break_before=True),
         # 33 lines of 20 pt leave 17.9 pt of the body: case 4 cannot fit and flows.
@@ -718,19 +721,35 @@ def space_before_top() -> Doc:
         case("Case 4: flowed to a new page; the last paragraph of section 1", sect=sect_pr()),
         case("Case 5: first paragraph of section 2, which starts on a new page"),
         para(run("A paragraph with text that ends in a page break.") + page_break_run()),
-        case("Case 6: after a page break that ends a paragraph with text"),
+        case("Case 6: after a page break that ends a paragraph with text" + mark),
         para(page_break_run()),
-        case_in_table("Case 7: first paragraph of a table cell at the top of a page"),
+        case_in_table("Case 7: first paragraph of a table cell at the top of a page" + mark),
         para(run("Reference paragraph between the two tables, single line spacing.")),
         case_in_table("Case 8: first paragraph of a table cell in the middle of a page"),
-        para(run("End of the document.")),
     ]
+    last = ""
+    if older:
+        body += [
+            para(run("The last paragraph of section 2."), sect=sect_pr()),
+            case("Case 9: first paragraph of section 3, which starts on an odd page "
+                 "(w:type oddPage)"),
+            para(run("The last paragraph of section 3."), sect=section(kind="oddPage")),
+            case("Case 10: first paragraph of section 4, which starts on an even page "
+                 "(w:type evenPage)"),
+        ]
+        last = section(kind="evenPage")
+    body.append(para(run("End of the document.")))
+    suffix = "" if mode == 15 else f"-{mode}"
+    sections = ("; sections that start on an odd and on an even page; in compatibility mode "
+                f"{mode}") if older else ""
     return Doc(
-        "E-space-before-top",
+        f"E-space-before-top{suffix}",
         "Space before (24 pt) of a paragraph at the top of a page: document start, after "
         "page breaks, page break before, flowed, section start, in table cells; shaded "
-        "20 pt exact lines mark the paragraph boxes",
+        f"20 pt exact lines mark the paragraph boxes{sections}",
         "".join(body),
+        mode=mode,
+        last_section=last,
     )
 
 
@@ -10732,6 +10751,109 @@ def wrap_parts_tab(mode: int) -> Doc:
     )
 
 
+# Where Word ends a line after a solidus (#616, item 1 and its comments; for #504 and #630).
+# Each case's paragraph holds "Case NN " and one word with a solidus, with a right indent that
+# leaves a line about halfway between the end of the text up to and including the solidus
+# and the end of the first visible character after it: the text up to the solidus fits on
+# the line and the rest of the word does not. The tests measure the widths: Calibri by
+# Carlito's advances, Noto Sans by the TrueType Noto Sans of tests/fonts-word. The East Asian
+# text is in fonts Windows has: SimSun, whose characters and fullwidth forms are 1 em wide
+# (the Word reference of tests/corpus/generated/contract-zh shows it), and Malgun Gothic,
+# whose Hangul advance no measurement here gives, so that case holds for any advance from
+# 0.8 to 1 em. The solidus, an ASCII character, is in Calibri (the w:ascii font) in every
+# case but those in Noto Sans.
+SOLIDUS_FONTS = {
+    "calibri": ("in Calibri 11 pt", ""),
+    "noto": ("in Noto Sans 11 pt",
+             '<w:rFonts w:ascii="Noto Sans" w:hAnsi="Noto Sans" w:eastAsia="Noto Sans" '
+             'w:cs="Noto Sans"/>'),
+    "simsun": ("the Chinese in SimSun (w:eastAsia, language zh-CN), 1 em wide, the solidus in "
+               "Calibri, 11 pt",
+               '<w:rFonts w:eastAsia="SimSun"/><w:lang w:eastAsia="zh-CN"/>'),
+    "malgun": ("the Hangul in Malgun Gothic (w:eastAsia, language ko-KR), the solidus in "
+               "Calibri, 11 pt, placed for any Hangul advance from 0.8 to 1 em",
+               '<w:rFonts w:eastAsia="Malgun Gothic"/><w:lang w:eastAsia="ko-KR"/>'),
+}
+# The inline picture of the case of a solidus before a picture: 12 x 8 pt.
+SOLIDUS_PICTURE = ("image1.png", grey_png(24, 16, 96))
+SOLIDUS_CASES = [
+    # (what the case holds, its font, the text up to and including the solidus, the rest of
+    # the word ("\t" for a tab, None for the inline picture), the line's width in twips)
+    ("Latin words joined by a solidus", "calibri", "and/", "or", 1220),
+    ("Greek words joined by a solidus", "noto", "της/", "των", 1342),
+    ("Cyrillic words joined by a solidus", "noto", "и/", "или", 1145),
+    ("a URL", "calibri", "https://example.com/", "a/b", 2773),
+    ("a path", "calibri", "docs/reports/", "summary.txt", 2019),
+    ("digits on both sides of a solidus", "calibri", "2016/", "679", 1327),
+    ("a digit before a solidus and letters after it", "calibri", "679/", "EU", 1214),
+    ("a solidus before a hyphen", "noto", "τιμή/", "-ών", 1428),
+    ("a word with a solidus wider than the line", "calibri", "Interoperability/",
+     "Standardisation", 2271),
+    ("a solidus before a space", "calibri", "and/", " or", 1245),
+    ("a solidus before a tab", "calibri", "and/", "\tor", 1220),
+    ("a solidus before a closing parenthesis", "calibri", "(and/", ")", 1262),
+    ("a solidus before an inline picture of 12 x 8 pt", "calibri", "and/", None, 1282),
+    ("a solidus before an em dash", "calibri", "and/", "—or", 1262),
+    ("Chinese characters joined by a solidus", "simsun", "東/", "京", 1156),
+    ("Chinese characters joined by a solidus", "simsun", "和/", "或", 1156),
+    ("a solidus before a corner bracket", "simsun", "東/", "「京」", 1156),
+    ("a solidus before a fullwidth parenthesis", "simsun", "東/", "（京）", 1156),
+    ("a solidus before a fullwidth Latin letter", "simsun", "東/", "Ａ", 1156),
+    ("Hangul words joined by a solidus", "malgun", "한국/", "조선", 1310),
+    ("Latin words joined by a solidus in a paragraph with w:wordWrap off", "calibri", "and/",
+     "or", 1220),
+]
+
+
+TAB = "\t"
+
+
+def solidus_run(value: str, props: str) -> str:
+    """A run of the text with these run properties, a w:tab for each tab in it."""
+    inner = "<w:tab/>".join(text(piece) for piece in value.split(TAB))
+    return f"<w:r>{f'<w:rPr>{props}</w:rPr>' if props else ''}{inner}</w:r>"
+
+
+def solidus_case(n: int, what: str, font: str, head: str, tail: str | None, width: int) -> str:
+    description, props = SOLIDUS_FONTS[font]
+    word = head + (tail if tail is not None else "")
+    if tail is None:
+        after = "inline picture after it"
+    else:
+        visible = tail.lstrip()
+        spaces = {"": "it", " ": "the space", TAB: "the tab"}[tail[:len(tail) - len(visible)]]
+        after = f'"{visible[0]}" after {spaces}'
+    label = (f'Case {n:02d}: {what}, "{word.replace(TAB, "[tab]")}", {description}; a line of '
+             f'{width / 20:g} pt holds "Case {n:02d} {head}" but not the {after}')
+    content = solidus_run(f"Case {n:02d} {head}", props)
+    if tail is None:
+        content += picture_run(inline_drawing(1, 12, 8,
+                                              drawing_picture(SOLIDUS_PICTURE[0], 12, 8)))
+    else:
+        content += solidus_run(tail, props)
+    no_wrap = '<w:wordWrap w:val="0"/>' if "w:wordWrap off" in what else None
+    return (para(solidus_run(label, props), space=spacing(before=6), keep_next=True)
+            + para(content, space=no_wrap, ind={"right": TEXT_W - width}))
+
+
+def solidus_break(mode: int) -> Doc:
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-solidus-break{suffix}",
+        "Where Word ends a line after a solidus: a line that holds the text up to and including "
+        "the solidus and not the rest of the word, in Latin, Greek and Cyrillic words, a URL, a "
+        "path, digits, before a hyphen, in a word wider than the line, before a space, a tab, a "
+        "closing parenthesis, an inline picture and an em dash, between Chinese characters in "
+        "SimSun, before a corner bracket, a fullwidth parenthesis and a fullwidth Latin "
+        "letter, between Hangul words in Malgun Gothic, and with w:wordWrap off; in "
+        f"compatibility mode {mode}",
+        "".join(solidus_case(n, *case) for n, case in enumerate(SOLIDUS_CASES, 1))
+        + para(run("End of the document.")),
+        mode=mode,
+        media=(SOLIDUS_PICTURE,),
+    )
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -11024,6 +11146,9 @@ def documents() -> list[Doc]:
         wrap_parts(),
         wrap_parts_tab(15),
         wrap_parts_tab(12),
+        solidus_break(15),
+        solidus_break(14),
+        *(space_before_top(mode) for mode in (14, 12, 11)),
     ]
 
 
