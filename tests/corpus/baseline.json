@@ -1741,7 +1741,7 @@
     "tests/corpus/word-rules/E-hidden-drawings.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9763,
+      "ssim_mean": 0.9764,
       "ssim_min": 0.9683,
       "text_score": 1.0
     },
