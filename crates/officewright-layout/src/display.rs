@@ -1178,7 +1178,12 @@ impl Painting<'_, '_, '_> {
         match (&mut self.exclusions, Exclusion::of(object, (x, y))) {
             (_, None) => {}
             (Some(exclusions), Some(exclusion)) => {
-                if matches!(object.wrap(), Wrap::Tight | Wrap::Through) {
+                // Without a wrap polygon of three points at least and
+                // `MAX_OUTLINE_POINTS` at most, text wrapped tight or through goes around
+                // the frame.
+                if matches!(object.wrap(), Wrap::Tight | Wrap::Through)
+                    && exclusion.outline.is_none()
+                {
                     self.fonts.report_once(
                         ReportKind::FeatureUnsupported,
                         self.location,
