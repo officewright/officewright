@@ -454,8 +454,9 @@ Arial and Arial Bold, and so do the rasters, with a note "drawn with ArialMT as 
 substitutes it".
 
 Word saves each document again before it exports it, and the PDF is made from that saved
-copy, which is kept under `resaved/` with the same path: its `w:lastRenderedPageBreak`
-marks are Word's page breaks for that PDF. The Notes give the compatibility mode Word used,
+copy, which is kept under `resaved/` with the same path, unless it holds a test font Word
+embedded again (below): its `w:lastRenderedPageBreak` marks are Word's page breaks for
+that PDF. The Notes give the compatibility mode Word used,
 the page count, Word's printer (Microsoft Print to PDF, or a note that another printer was
 used, without its name), the fonts Word did not have and substituted, the legacy `w:compat`
 settings Word dropped from the re-saved copy (those it does not apply in the document's
@@ -479,7 +480,13 @@ then list each such change after "accepted with --allow-locale". A re-saved copy
 fonts Word embedded in it only when each is one of the OFL test fonts of `tests/fonts` and
 `tests/fonts-word` that THIRD-PARTY-NOTICES.md names with its SHA-256 (compared de-obfuscated
 or as stored); the Notes then name each after "fonts the re-saved copy embeds, OFL test
-fonts:", by its file and SHA-256. A copy that embeds any other font is not imported.
+fonts:", by its file and SHA-256. A copy that embeds any other font is not imported, with one
+exception: when its only other fonts are test fonts Word embedded again, their family,
+unique and full names renamed to `___WRD_EMBED_SUB_<n>` and `head`'s checkSumAdjustment
+computed again, every other byte the test font's, the reference is imported and the copy is
+not committed. The row then says "copy not committed", and its Notes give the copy's SHA-256
+and, for each such font, the test font it was made from, by its file and SHA-256. The copy
+still gives the page breaks and body style ids; only the repository goes without it.
 
 From `make-reference.ps1` format 3 on, the folder also holds `formatting.json`: the
 formatting Word computes for every paragraph of every story (whether its style is built in,

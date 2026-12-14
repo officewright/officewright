@@ -1150,6 +1150,14 @@ class Import(unittest.TestCase):
                               row)
                 self.assertFalse((self.corpus / "resaved" / "word-rules" / f"{doc.name}.docx")
                                  .exists())
+                if key == old and not lower:
+                    # The checks of committed references take the input's key only from an
+                    # input that has one.
+                    self.assertEqual(self.reference_check_failures(), [])
+                    rewrite(self.corpus / "word-rules" / f"{doc.name}.docx",
+                            {"word/fontTable.xml": [(f' w:fontKey="{old}"'.encode(), b"")]})
+                    self.assertTrue(any("the input embeds no font with a key" in failure
+                                        for failure in self.reference_check_failures()))
 
     def test_a_font_word_embedded_again_with_any_other_problem_is_refused_as_before(self):
         mono = rules.EMBEDDED_MONO.data()
@@ -4995,6 +5003,34 @@ class WordReembedding(unittest.TestCase):
                                                 (b"name", self.tiny_names(self.FAMILY))])
         copy = with_adjustment(bytes(self.renamed_in_place(original, offsets[1], records[1:])),
                                offsets[0])
+        self.assertEqual(importer.word_reembedding(copy, original), WORD_NAME)
+
+    def test_a_test_font_with_a_table_in_the_name_table_s_padding_is_no_match(self):
+        # A font of head, name and a post of 2 bytes that starts in the 2 bytes of padding
+        # after the name table; a copy with Word's names in place keeps those bytes, but its
+        # post is no longer a table of its own.
+        head = struct.pack(">IIII", 0x00010000, 0x00010000, 0, 0x5F0F3CF5) + bytes(38)
+        names = self.tiny_names(self.FAMILY)
+        self.assertEqual(len(names) % 4, 2)
+        original, offsets, records = self.tiny([(b"head", head), (b"name", names),
+                                                (b"post", bytes(2))])
+        font = bytearray(original)
+        struct.pack_into(">I", font, records[2] + 8, offsets[1] + len(names))
+        original = with_adjustment(bytes(font), offsets[0])
+        copy = with_adjustment(bytes(self.renamed_in_place(original, offsets[1], records[1:2])),
+                               offsets[0])
+        self.assertNotEqual(copy, original)
+        self.assertIsNone(importer.word_reembedding(copy, original))
+
+    def test_a_test_font_with_head_after_the_name_table_is_found(self):
+        # Word's name table is longer than the font's, so head, laid out after it, moves,
+        # and Word's checkSumAdjustment is computed where head is in the copy.
+        head = struct.pack(">IIII", 0x00010000, 0x00010000, 0, 0x5F0F3CF5) + bytes(38)
+        original, offsets, _ = self.tiny([(b"name", self.tiny_names("Short")), (b"head", head)])
+        original = with_adjustment(original, offsets[1])
+        copy = as_word_embeds(original, self.tiny_names(WORD_NAME))
+        self.assertGreater(len(copy), len(original))
+        self.assertEqual(checksum(copy), 0xB1B0AFBA)
         self.assertEqual(importer.word_reembedding(copy, original), WORD_NAME)
 
     def test_embedded_fonts_takes_word_s_font_into_the_list_only_when_given_one(self):
