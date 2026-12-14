@@ -2065,15 +2065,15 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-paragraph-units-normal.docx": {
-      "line_agreement": 0.7,
-      "ssim_mean": 0.8212,
-      "ssim_min": 0.8212,
+      "line_agreement": 0.9,
+      "ssim_mean": 0.8314,
+      "ssim_min": 0.8314,
       "text_score": 0.9979
     },
     "tests/corpus/word-rules/E-paragraph-units-sizes.docx": {
-      "line_agreement": 0.7308,
-      "ssim_mean": 0.8866,
-      "ssim_min": 0.8866,
+      "line_agreement": 1.0,
+      "ssim_mean": 0.941,
+      "ssim_min": 0.941,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-paragraph-units.docx": {
@@ -2442,11 +2442,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-table-header-repeat-off.docx": {
-      "line_agreement": 0.9949,
-      "page_break_agreement": 0.9091,
-      "ssim_mean": 0.8133,
+      "line_agreement": 0.9987,
+      "page_break_agreement": 0.9545,
+      "ssim_mean": 0.8127,
       "ssim_min": 0.0,
-      "text_score": 0.4986
+      "text_score": 0.493
     },
     "tests/corpus/word-rules/E-table-header-repeat-single-tall.docx": {
       "line_agreement": 1.0,

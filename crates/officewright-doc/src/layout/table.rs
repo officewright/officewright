@@ -13,13 +13,23 @@ use super::{Once, Step, Translator};
 use crate::model::{
     Block, Border, BorderStyle, CellMerge, HeightRule, PositionAnchor, RowContent, Table,
     TableBorders, TableCell, TableCellProperties, TableContent, TableJustification, TableLayout,
-    TablePosition, TableRow, TableWidth, TextDirection, VerticalJustification,
+    TablePosition, TableProperties, TableRow, TableWidth, TextDirection, VerticalJustification,
 };
 
 impl<'a> Translator<'a> {
-    /// A table, or none when it has no rows or is nested deeper than the IR allows; both
-    /// are listed.
-    pub(super) fn table(&mut self, table: Table<'a>) -> Option<ir::Table> {
+    /// Tables that nothing separates, one or more, as one IR table, or none when they have
+    /// no rows or are nested deeper than the IR allows; both are listed.
+    ///
+    /// Word joins tables with no paragraph between them into one: its re-saved copy of
+    /// `word-rules/E-table-header-repeat-off.docx`, case 03, has one table of 35 rows where
+    /// the document has a table of 32 and one of 3, and its render lays the second
+    /// table's rows out right after the first's (#701). The joined table takes the first
+    /// table's properties; its grid has a column between each two edges of the tables'
+    /// grids; and the rows of each later table keep that table's borders, cell margins
+    /// and shading, which Word's copy writes as their row exceptions (`w:tblPrEx`). Other
+    /// table properties of a later table that differ from the first's are listed. The
+    /// caller passes no table that floats: Word keeps one apart.
+    pub(super) fn tables(&mut self, tables: &[Table<'a>]) -> Option<ir::Table> {
         if self.table_depth >= ir::MAX_TABLE_DEPTH {
             self.leave_out(ReportKind::FeatureUnsupported, || {
                 format!(
@@ -32,6 +42,114 @@ impl<'a> Translator<'a> {
         // What is built before and after the rows is built in functions of their own, so
         // that its temporaries take no room in this frame, which every nested table
         // repeats (#187).
+        let (tables, parts, grid) = self.parts(tables);
+        let props = &parts.first()?.props;
+        self.table_depth += 1;
+        let mut rows = Vec::new();
+        let count = parts.len();
+        for (index, (&table, part)) in tables.iter().zip(&parts).enumerate() {
+            // The place of the last table's last row with cells, so that the joined table's
+            // last row ends with its table's bottom border; found only where a later
+            // table's rows are joined.
+            let last_row = if count > 1 && index + 1 == count {
+                last_row_with_cells(table)
+            } else {
+                0
+            };
+            let mut own_rows = 0;
+            for content in table.content() {
+                // A bookmark between rows starts at the next paragraph, the row's first.
+                let row = match content {
+                    TableContent::Row(row) => row,
+                    TableContent::BookmarkStart(start) => {
+                        self.bookmark_before(start);
+                        continue;
+                    }
+                    _ => continue,
+                };
+                own_rows += 1;
+                let join = (count > 1).then(|| Join {
+                    edges: &part.edges,
+                    own: (index > 0).then_some(&part.props),
+                    joined: props,
+                    bottom: own_rows == last_row,
+                });
+                self.path
+                    .extend([Step::Field("rows"), Step::Index(rows.len())]);
+                if let Some(row) = self.row(row, &part.props, &part.starts, join.as_ref()) {
+                    rows.push(row);
+                }
+                self.path.truncate(self.path.len().saturating_sub(2));
+            }
+        }
+        self.table_depth -= 1;
+        self.finish_table(parts, grid, rows)
+    }
+
+    /// The tables to join, those without rows left out and listed when there are more
+    /// than one, with their parts and the grid of the table they make; the table
+    /// properties of a later table that the joined table does not keep are listed.
+    #[inline(never)]
+    fn parts(&mut self, tables: &[Table<'a>]) -> (Vec<Table<'a>>, Vec<Part>, Vec<Pt>) {
+        // A table without rows is left out of those joined, as it is on its own, so that
+        // it gives the joined table no properties.
+        let tables: Vec<Table<'a>> = match tables {
+            [_] => tables.to_vec(),
+            _ => {
+                let kept: Vec<Table<'a>> = tables
+                    .iter()
+                    .copied()
+                    .filter(|&table| rows_of(table) > 0)
+                    .collect();
+                for _ in kept.len()..tables.len() {
+                    self.leave_out(ReportKind::FeatureUnsupported, || {
+                        "a table without rows is left out".into()
+                    });
+                }
+                kept
+            }
+        };
+        let mut parts: Vec<Part> = tables.iter().map(|&table| self.part(table)).collect();
+        let grid = match parts.as_mut_slice() {
+            [only] => std::mem::take(&mut only.grid),
+            parts => joined_grid(parts),
+        };
+        let loses = parts.split_first().is_some_and(|(first, later)| {
+            later
+                .iter()
+                .any(|part| !takes_the_props_of(&part.props, &first.props))
+        });
+        if loses {
+            self.leave_out(ReportKind::FeatureUnsupported, || JOINED_PROPERTIES.into());
+        }
+        (tables, parts, grid)
+    }
+
+    /// The table of these rows, with the first part's properties, or none when it has no
+    /// rows; that is listed.
+    #[inline(never)]
+    fn finish_table(
+        &mut self,
+        parts: Vec<Part>,
+        grid: Vec<Pt>,
+        mut rows: Vec<ir::Row>,
+    ) -> Option<ir::Table> {
+        // A vector keeps the room it grew to; a long table would keep it.
+        rows.shrink_to_fit();
+        if rows.is_empty() {
+            self.leave_out(ReportKind::FeatureUnsupported, || {
+                "a table without rows is left out".into()
+            });
+            return None;
+        }
+        let props = parts.into_iter().next()?.props;
+        Some(new_table(props, grid, rows))
+    }
+
+    /// A table's properties and grid, and where its grid's columns start and its last
+    /// ends.
+    #[inline(never)]
+    fn part(&mut self, table: Table<'a>) -> Part {
         let props = self.table_props(table);
         // The reader reads w:gridCol as ST_TwipsMeasure, which has no negative widths.
         let grid: Vec<Pt> = table
@@ -49,35 +167,12 @@ impl<'a> Translator<'a> {
                 Some(*end)
             }))
             .collect();
-        self.table_depth += 1;
-        let mut rows = Vec::new();
-        for content in table.content() {
-            // A bookmark between rows starts at the next paragraph, the row's first.
-            let row = match content {
-                TableContent::Row(row) => row,
-                TableContent::BookmarkStart(start) => {
-                    self.bookmark_before(start);
-                    continue;
-                }
-                _ => continue,
-            };
-            self.path
-                .extend([Step::Field("rows"), Step::Index(rows.len())]);
-            if let Some(row) = self.row(row, &props, &starts) {
-                rows.push(row);
-            }
-            self.path.truncate(self.path.len().saturating_sub(2));
+        Part {
+            props,
+            grid,
+            starts,
+            edges: Vec::new(),
         }
-        self.table_depth -= 1;
-        // A vector keeps the room it grew to; a long table would keep it.
-        rows.shrink_to_fit();
-        if rows.is_empty() {
-            self.leave_out(ReportKind::FeatureUnsupported, || {
-                "a table without rows is left out".into()
-            });
-            return None;
-        }
-        Some(new_table(props, grid, rows))
     }
 
     /// The properties of a table, its style listed when it has one.
@@ -124,22 +219,39 @@ impl<'a> Translator<'a> {
                     .shading()
                     .and_then(|shading| self.shading(shading)),
             )
-            // Word ignores a w:tblpPr in a note (MS-OI29500 §17.4.57(b)).
-            .with_floating(!self.in_note && floats(properties.position()))
+            .with_floating(self.floats_here(&properties))
             .with_bidi_visual(properties.right_to_left().unwrap_or(false))
     }
 
+    /// Whether a table floats here; built in a function of its own, so that the properties
+    /// it reads take no room in the frame of the blocks that nest tables (#187).
+    #[inline(never)]
+    pub(super) fn table_floats(&mut self, table: Table<'a>) -> bool {
+        let properties = self.formats.table_properties(table);
+        self.floats_here(&properties)
+    }
+
+    /// Whether a table of these properties floats here: Word ignores a `w:tblpPr` in a
+    /// note (MS-OI29500 §17.4.57(b)).
+    fn floats_here(&self, properties: &TableProperties) -> bool {
+        !self.in_note && floats(properties.position())
+    }
+
     /// A row, or none when it has no cells; that is listed. `starts` are where the columns
-    /// of the table's grid start, and where its last ends.
+    /// of the table's grid start, and where its last ends; `join` places the row in the
+    /// table its table is joined into, if it is.
     fn row(
         &mut self,
         row: TableRow<'a>,
         table: &ir::TableProps,
         starts: &[f64],
+        join: Option<&Join<'_>>,
     ) -> Option<ir::Row> {
         let head = self.row_head(row, table);
         // The column of the table's grid the next cell starts at.
         let mut column = usize::from(head.grid_before());
+        // The column of the table's grid the last cell starts at.
+        let mut open_from = column;
         // Whether the last paragraph mark of every cell is deleted or moved away as a
         // tracked change. Word marks them so in a row it deletes, and nothing else marks
         // a row it moves away: its w:trPr has no w:moveFrom (ECMA-376 Part 1, §17.13.5),
@@ -193,9 +305,10 @@ impl<'a> Translator<'a> {
                     continue;
                 }
             }
-            cells.extend(open.take());
+            close(&mut cells, &mut open, join, open_from, false);
             self.path
                 .extend([Step::Field("cells"), Step::Index(cells.len())]);
+            open_from = column;
             let end = column.saturating_add(usize::from(span));
             let at = |index: usize| {
                 starts
@@ -216,7 +329,7 @@ impl<'a> Translator<'a> {
             open = Some(built);
             self.path.truncate(self.path.len().saturating_sub(2));
         }
-        cells.extend(open);
+        close(&mut cells, &mut open, join, open_from, true);
         cells.shrink_to_fit();
         if cells.is_empty() {
             self.leave_out(ReportKind::FeatureUnsupported, || {
@@ -227,7 +340,7 @@ impl<'a> Translator<'a> {
         if gone {
             self.report_once(Once::DeletedRow, DELETED_ROW);
         }
-        Some(head.with_cells(cells))
+        Some(finish_row(head, cells, join, column))
     }
 
     /// A row's properties as an IR row without its cells; what the IR has no place for
@@ -447,8 +560,224 @@ impl<'a> Translator<'a> {
 /// The entry of a table row deleted or moved away as a tracked change.
 const DELETED_ROW: &str = "a table row deleted or moved away as a tracked change (w:del, or w:moveFrom on the marks of its cells) is kept, where Word's PDF of the document without markup leaves it out, here and wherever else the document has one";
 
+/// The entry of the table properties a table joined to the one before it does not keep
+/// (#701): its rows take the joined table's, where Word keeps the table's own as their
+/// row exceptions (`w:tblPrEx`).
+const JOINED_PROPERTIES: &str = "the row's table property exceptions are not applied: the rows of a table that follows another with nothing between them take that table's width, layout, indent, alignment, cell spacing and right-to-left order, and its shading where they have none";
+
+/// Two edges of joined grids nearer than this, in points, are one edge.
+const SAME_EDGE: f64 = 1e-6;
+
+/// One of the tables [`Translator::tables`] joins: its properties and grid, where its
+/// grid's columns start and its last ends, and the joined grid's edge at each of those.
+struct Part {
+    props: ir::TableProps,
+    grid: Vec<Pt>,
+    starts: Vec<f64>,
+    edges: Vec<usize>,
+}
+
+/// Moves the cell kept open, which starts at column `from` of its table's grid, to the
+/// row's `cells`, placed in the joined table when the row is joined; `last` says whether
+/// it is the row's last. A function of its own, so that the cell takes no room in the
+/// frame of [`Translator::row`], which every nested table repeats (#187).
+#[inline(never)]
+fn close(
+    cells: &mut Vec<ir::Cell>,
+    open: &mut Option<ir::Cell>,
+    join: Option<&Join<'_>>,
+    from: usize,
+    last: bool,
+) {
+    let Some(done) = open.take() else {
+        return;
+    };
+    let first = cells.is_empty();
+    cells.push(match join {
+        Some(join) => join.cell(done, from, first, last),
+        None => done,
+    });
+}
+
+/// A row's head with its cells, placed in the joined table when the row is joined; `end`
+/// is its table's column after the last cell. A function of its own for the reason
+/// [`close`] is.
+#[inline(never)]
+fn finish_row(head: ir::Row, cells: Vec<ir::Cell>, join: Option<&Join<'_>>, end: usize) -> ir::Row {
+    let head = match join {
+        Some(join) => join.head(head, end),
+        None => head,
+    };
+    head.with_cells(cells)
+}
+
+/// Where a row of a table joined into another goes there (#701).
+struct Join<'j> {
+    /// The joined grid's edge at each edge of the row's table's own grid.
+    edges: &'j [usize],
+    /// The properties of the row's table, when it is not the first of those joined: its
+    /// cells take its borders, cell margins and shading where they have none of their
+    /// own, as Word's row exceptions give them.
+    own: Option<&'j ir::TableProps>,
+    /// The properties of the joined table, the first table's.
+    joined: &'j ir::TableProps,
+    /// Whether the row is the joined table's last, whose bottom is the table's edge.
+    bottom: bool,
+}
+
+impl Join<'_> {
+    /// The joined grid's edge at edge `own` of the row's own grid; past its end, as far
+    /// past the joined grid's edge at its end: the cells a row has past its own grid take
+    /// the joined grid's next columns, and lie past its end where it has no more.
+    fn edge(&self, own: usize) -> usize {
+        let last = self.edges.len().saturating_sub(1);
+        match self.edges.get(own) {
+            Some(edge) => *edge,
+            None => self
+                .edges
+                .last()
+                .copied()
+                .unwrap_or_default()
+                .saturating_add(own.saturating_sub(last)),
+        }
+    }
+
+    /// How many columns of the joined grid lie where `count` columns of the own grid lie
+    /// from column `from`.
+    fn columns(&self, from: usize, count: usize) -> u16 {
+        let columns = self
+            .edge(from.saturating_add(count))
+            .saturating_sub(self.edge(from));
+        u16::try_from(columns).unwrap_or(u16::MAX)
+    }
+
+    /// The row's head with its columns before and after its cells in the joined grid;
+    /// `end` is the own grid's column after its last cell.
+    fn head(&self, head: ir::Row, end: usize) -> ir::Row {
+        let before = usize::from(head.grid_before());
+        let after = usize::from(head.grid_after());
+        head.with_grid_before(self.columns(0, before))
+            .with_grid_after(self.columns(end, after))
+    }
+
+    /// A cell of the row that starts at column `from` of the own grid, its span in the
+    /// joined grid; `first` and `last` say whether it is the row's first and last.
+    fn cell(&self, cell: ir::Cell, from: usize, first: bool, last: bool) -> ir::Cell {
+        let span = self.columns(from, usize::from(cell.grid_span())).max(1);
+        let cell = cell.with_grid_span(span);
+        let Some(own) = self.own else {
+            return cell;
+        };
+        // The side the cell takes from its own table's borders where it has none: an inner
+        // edge's but at the row's ends and the joined table's bottom, as Word takes a
+        // row's exceptions. A table's border that is not written is none.
+        let borders = own.borders();
+        let side = |written: ir::BorderSide, table: ir::BorderSide| match (written, table) {
+            (ir::BorderSide::Inherit, ir::BorderSide::Inherit) => ir::BorderSide::None,
+            (ir::BorderSide::Inherit, table) => table,
+            (written, _) => written,
+        };
+        let sides = cell.borders();
+        let bottom = if self.bottom {
+            borders.bottom()
+        } else {
+            borders.inside_horizontal()
+        };
+        let start = if first {
+            borders.start()
+        } else {
+            borders.inside_vertical()
+        };
+        let end = if last {
+            borders.end()
+        } else {
+            borders.inside_vertical()
+        };
+        let sides = sides
+            .with_top(side(sides.top(), borders.inside_horizontal()))
+            .with_bottom(side(sides.bottom(), bottom))
+            .with_start(side(sides.start(), start))
+            .with_end(side(sides.end(), end));
+        let margins = match cell.margins() {
+            None if own.cell_margins() != self.joined.cell_margins() => Some(own.cell_margins()),
+            margins => margins,
+        };
+        let shading = cell.shading().or(own.shading());
+        cell.with_borders(sides)
+            .with_margins(margins)
+            .with_shading(shading)
+    }
+}
+
+/// The grid of tables joined into one: a column between each two edges of their grids,
+/// laid side by side from their start; it fills each part's `edges` with the joined
+/// grid's edge at each edge of its own.
+#[inline(never)]
+fn joined_grid(parts: &mut [Part]) -> Vec<Pt> {
+    let mut edges: Vec<f64> = parts
+        .iter()
+        .flat_map(|part| part.starts.iter().copied())
+        .collect();
+    edges.sort_by(f64::total_cmp);
+    edges.dedup_by(|later, earlier| *later - *earlier < SAME_EDGE);
+    for part in parts.iter_mut() {
+        part.edges = part
+            .starts
+            .iter()
+            .map(|start| edges.partition_point(|edge| *edge < start - SAME_EDGE))
+            .collect();
+    }
+    edges
+        .windows(2)
+        .map(|pair| match pair {
+            [start, end] => Pt(end - start),
+            _ => Pt(0.0),
+        })
+        .collect()
+}
+
+/// How many rows a table has.
+fn rows_of(table: Table<'_>) -> usize {
+    table
+        .content()
+        .filter(|content| matches!(content, TableContent::Row(_)))
+        .count()
+}
+
+/// The place among a table's rows, from 1, of its last row with a cell, or 0: a row
+/// without cells is left out ([`Translator::row`]).
+fn last_row_with_cells(table: Table<'_>) -> usize {
+    let rows = table.content().filter_map(|content| match content {
+        TableContent::Row(row) => Some(row),
+        _ => None,
+    });
+    let mut last = 0;
+    for (place, row) in rows.enumerate() {
+        if row
+            .content()
+            .any(|content| matches!(content, RowContent::Cell(_)))
+        {
+            last = place + 1;
+        }
+    }
+    last
+}
+
+/// Whether the rows of a table of properties `own` lose nothing by taking those of the
+/// table they are joined into, `joined`, besides the borders, cell margins and shading
+/// their cells keep.
+fn takes_the_props_of(own: &ir::TableProps, joined: &ir::TableProps) -> bool {
+    own.width() == joined.width()
+        && own.layout() == joined.layout()
+        && own.indent() == joined.indent()
+        && own.alignment() == joined.alignment()
+        && own.cell_spacing() == joined.cell_spacing()
+        && own.bidi_visual() == joined.bidi_visual()
+        && (own.shading().is_some() || joined.shading().is_none())
+}
+
 /// A table of these parts; built here, so that its temporaries take no room in the
-/// frame of [`Translator::table`], which recurses.
+/// frame of [`Translator::tables`], which recurses.
 #[inline(never)]
 fn new_table(props: ir::TableProps, grid: Vec<Pt>, rows: Vec<ir::Row>) -> ir::Table {
     ir::Table::default()
