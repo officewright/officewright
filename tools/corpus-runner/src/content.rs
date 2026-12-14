@@ -942,7 +942,7 @@ fn drawn(open: &mut [Open]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn crc32(data: &[u8]) -> u32 {
@@ -961,7 +961,7 @@ mod tests {
     }
 
     /// A ZIP archive of `files`, stored without compression.
-    fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(crate) fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut central = Vec::new();
         for (name, data) in files {

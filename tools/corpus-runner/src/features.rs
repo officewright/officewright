@@ -34,7 +34,10 @@ pub const MESSAGES: [(&str, Option<&str>); 141] = [
     ("a shading pattern of stripes or crosses", Some("shading")),
     // Footnotes and endnotes (phase 2, required).
     ("endnotes are not laid out", Some("notes")),
-    ("footnotes referenced in table cells", Some("notes")),
+    (
+        "footnotes referenced in tables nested in table cells",
+        Some("notes"),
+    ),
     (
         "notes that start their numbers again on each page",
         Some("notes"),
@@ -287,8 +290,8 @@ mod tests {
                 Class::Required("notes"),
             ),
             (
-                "footnotes referenced in table cells are not laid out yet: their texts are \
-                 left out",
+                "footnotes referenced in tables nested in table cells are not laid out yet: \
+                 their texts are left out",
                 Class::Required("notes"),
             ),
             (
