@@ -2693,10 +2693,11 @@ mod tests {
             },
             ..level
         };
-        // Thicker than any dash pattern of it could be drawn: as thick as allowed.
+        // Thicker than any dash pattern of it could be drawn, in the longest pattern of
+        // all, a shape's long dash of eight widths: as thick as allowed.
         let thick = LineItem {
             width: Pt(10_000.0),
-            style: LineStyle::Dashed,
+            style: LineStyle::Shape(crate::ir::LineDash::LongDash),
             ..level
         };
         let (drawn, report) = painted(
@@ -3063,10 +3064,11 @@ mod tests {
     #[test]
     fn an_underline_s_wave_has_word_s_period_in_step_with_the_page() {
         // Issue #309: Word's wave has a period of 2.4 pt whatever the size, and its phase
-        // follows the page's x, not the start of each run. Its middle 20 pt down a page
-        // 100 pt high, swinging 0.36 pt, from the page's left edge over one period: on
-        // its middle, then a crest, the middle, a trough and the middle, every quarter
-        // of 0.6 pt, the control points a third of a quarter apart.
+        // follows the page's x, not the start of each run, with a crest at the page's
+        // left edge (review of #769). Its middle 20 pt down a page 100 pt high, swinging
+        // 0.36 pt, from the page's left edge over one period: a crest, then the middle, a
+        // trough, the middle and a crest, every quarter of 0.6 pt, the control points a
+        // third of a quarter apart.
         let wave = |from: f64, to: f64| {
             let (path, stroke) = line_path(
                 &LineItem {
@@ -3084,11 +3086,11 @@ mod tests {
         assert_eq!(period.len(), 1 + 3 * 4, "{period:?}");
         let ends: Vec<(f64, f64)> = period.iter().step_by(3).copied().collect();
         let expected = [
-            (0.0, 80.0),
-            (0.6, 80.36),
-            (1.2, 80.0),
-            (1.8, 79.64),
-            (2.4, 80.0),
+            (0.0, 80.36),
+            (0.6, 80.0),
+            (1.2, 79.64),
+            (1.8, 80.0),
+            (2.4, 80.36),
         ];
         for ((x, y), (ex, ey)) in ends.iter().zip(expected) {
             assert!((x - ex).abs() < 1e-9 && (y - ey).abs() < 1e-9, "{ends:?}");
@@ -3096,12 +3098,21 @@ mod tests {
         for (index, (x, _)) in period.iter().enumerate() {
             assert!((x - index as f64 * 0.2).abs() < 1e-9, "{period:?}");
         }
+        // The control points of the first quarter, from the crest down to the middle: at
+        // the crest's height, then where the sine's slope at the middle puts them, π/6 of
+        // the swing above it.
+        let heights: Vec<f64> = period.iter().skip(1).take(2).map(|p| p.1).collect();
+        assert!((heights[0] - 80.36).abs() < 1e-9, "{heights:?}");
+        assert!(
+            (heights[1] - (80.0 + 0.36 * std::f64::consts::FRAC_PI_6)).abs() < 1e-9,
+            "{heights:?}"
+        );
         // Nowhere past its crest and trough.
         assert!(period.iter().all(|(_, y)| (y - 80.0).abs() <= 0.36 + 1e-9));
         // Two runs, the second from 5.5 pt on: the second goes on where the first ends,
-        // and its crest is where the page's period puts it (at 7.8 pt, three periods and
-        // a quarter in), whatever the run's start; a run from 0.7 pt starts on the curve
-        // of the second quarter of the period, falling from its crest.
+        // and its crest is where the page's period puts it (at 7.2 pt, three periods
+        // in), whatever the run's start; a run from 0.7 pt starts on the curve of the
+        // second quarter of the period, falling from the middle to the trough.
         let first = wave(0.0, 5.5);
         let second = wave(5.5, 9.0);
         let (end, start) = (first.last().copied(), second.first().copied());
@@ -3116,10 +3127,10 @@ mod tests {
             .map(|(x, _)| *x)
             .collect();
         assert_eq!(crests.len(), 1, "{second:?}");
-        assert!((crests[0] - 7.8).abs() < 1e-9, "{crests:?}");
+        assert!((crests[0] - 7.2).abs() < 1e-9, "{crests:?}");
         let late = wave(0.7, 2.4);
         let falling = late.first().map_or(f64::NAN, |point| point.1);
-        assert!(falling < 80.36 && falling > 80.0, "{late:?}");
+        assert!(falling < 80.0 && falling > 79.64, "{late:?}");
         let late_ends: Vec<(f64, f64)> = late.iter().skip(3).step_by(3).copied().collect();
         assert_eq!(late_ends.len(), 3, "{late:?}");
         for ((x, y), (ex, ey)) in late_ends.iter().zip(&ends[2..]) {

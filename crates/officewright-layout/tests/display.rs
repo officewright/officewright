@@ -1424,3 +1424,52 @@ fn dotted_underlines_start_at_each_run_and_waves_keep_their_pen() -> TestResult 
     assert!(wave.contains(" 5 underline-wave "), "{wave}");
     Ok(())
 }
+
+#[test]
+fn a_superscript_underlined_alone_keeps_its_line_under_its_raised_text() -> TestResult {
+    use officewright_layout::ir::VerticalPosition;
+
+    // Review of #769: Word's reference of `E-underline-24`, case 19, underlines a superscript
+    // whose neighbours are not underlined under the raised superscript itself, at its drawn
+    // size, where "1st" with "1" underlined too gets one line on the baseline.
+    let book = book()?;
+    let mut document = Document::default();
+    let plain = document.add_run_style(base());
+    let superscript = document.add_run_style(
+        base()
+            .with_underline(Some(Underline::default()))
+            .with_vertical(VerticalPosition::Superscript),
+    );
+    let on_baseline = document.add_run_style(base().with_underline(Some(Underline::default())));
+    let line = |middle| -> TestResult<(i64, i64)> {
+        let painted = paint(
+            &book,
+            &document,
+            &[one_paragraph(
+                plain,
+                vec![
+                    Inline::text("base ", plain),
+                    Inline::text("123", middle),
+                    Inline::text(" base", plain),
+                ],
+            )],
+        );
+        let lines = items(&painted, "line");
+        let first = lines.first().ok_or("an underline")?;
+        let thickness = first
+            .split_whitespace()
+            .nth(3)
+            .and_then(|t| t.parse().ok())
+            .ok_or("a thickness")?;
+        Ok((ends(first).0.1, thickness))
+    };
+    let (alone, alone_thickness) = line(superscript)?;
+    let (beside, beside_thickness) = line(on_baseline)?;
+    // Twips from the top: the lone superscript's line is at least 2 pt higher, and thinner.
+    assert!(alone < beside - 40, "{alone} {beside}");
+    assert!(
+        alone_thickness < beside_thickness,
+        "{alone_thickness} {beside_thickness}"
+    );
+    Ok(())
+}
