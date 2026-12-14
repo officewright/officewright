@@ -471,7 +471,6 @@ enum Open {
     Other,
 }
 
-/// What a start tag tells the scan to do.
 /// The points of a `wp:wrapPolygon` so far: how many, and whether one is its `wp:start`.
 /// As the reader, only the first polygon of the wrap element and its first `wp:start`
 /// count.
@@ -512,6 +511,7 @@ fn usable_wrapcoords(list: &str) -> bool {
         && values.iter().all(|value| wrap_coordinate(value))
 }
 
+/// What a start tag tells the scan to do.
 enum Step {
     /// Keep the element open.
     Open(Open),
