@@ -420,8 +420,15 @@ enum Open {
     },
     /// A floating DrawingML object: whether the body's text wraps around it square or top
     /// and bottom, which the layout lays out where it draws the object, and whether it does:
-    /// a picture or a text box.
-    Anchor { wraps: bool, drawn: bool },
+    /// a picture or a text box. Marked hidden by its `wp:docPr`, it shows nothing in Word
+    /// and the translation leaves it out with no entry, so the kinds found from its start
+    /// are taken back: `before` holds those found until then.
+    Anchor {
+        wraps: bool,
+        drawn: bool,
+        hidden: bool,
+        before: BTreeSet<&'static str>,
+    },
     /// An embedded object: whether it shows a VML preview picture or a drawing.
     Object { preview: bool, drawing: bool },
     /// The paragraphs of a text box.
@@ -784,13 +791,23 @@ fn start(
                 }
             }
             "anchor" => {
+                let before = found.clone();
                 if in_text_box {
                     found.insert("text box content");
                 }
                 return Step::Open(Open::Anchor {
                     wraps: false,
                     drawn: false,
+                    hidden: false,
+                    before,
                 });
+            }
+            // Word shows no floating drawing whose wp:docPr is hidden (ECMA-376 Part 1,
+            // §20.4.2.5; word-rules/E-hidden-drawings, cases 06 to 11).
+            "docPr" => {
+                if let Some(Open::Anchor { hidden, .. }) = open.last_mut() {
+                    *hidden = matches!(tag.attribute(None, "hidden"), Some("1" | "true"));
+                }
             }
             _ => {}
         }
@@ -913,8 +930,14 @@ fn end(element: Open, found: &mut BTreeSet<&'static str>) {
             }
         }
         Open::Anchor {
+            hidden: true,
+            before,
+            ..
+        } => *found = before,
+        Open::Anchor {
             wraps: true,
             drawn: false,
+            ..
         } => {
             found.insert("text wrapping");
         }
@@ -1346,6 +1369,55 @@ mod tests {
     /// Text wrapped around a floating object is found where the layout does not lay it out:
     /// in a header, a table cell or a text box, tight or through, and around an object the
     /// translation leaves out; not around a picture or a text box of the body.
+    #[test]
+    fn a_floating_drawing_marked_hidden_is_not_found() {
+        // #592: Word shows nothing of a floating drawing whose wp:docPr is hidden, and the
+        // translation leaves it out with no entry: a shape that the text wraps around, a
+        // chart, an object in a text box.
+        let hidden = |anchor: &str| {
+            anchor.replace(
+                "<a:graphic>",
+                r#"<wp:docPr id="1" name="d" hidden="1"/><a:graphic>"#,
+            )
+        };
+        let chart = r#"<w:p><w:r><w:drawing><wp:anchor><wp:wrapSquare/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"/></a:graphic></wp:anchor></w:drawing></w:r></w:p>"#;
+        let wsp = r#"<w:p><w:r><w:drawing><wp:anchor><wp:wrapSquare/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp/></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>"#;
+        let tight = anchored("<wp:wrapTight/>");
+        let in_box = shape(&format!(
+            "<wps:txbx><w:txbxContent>{}</w:txbxContent></wps:txbx>",
+            hidden(&anchored("<wp:wrapSquare/>"))
+        ));
+        assert_eq!(kinds(wsp), ["shape", "text wrapping"]);
+        for body in [hidden(chart), hidden(wsp), hidden(&tight), in_box] {
+            assert!(kinds(&body).is_empty(), "{body}");
+        }
+        // What was found before it stays found, and so does what is found after it.
+        assert_eq!(
+            kinds(&format!("{chart}{}", hidden(wsp))),
+            ["chart", "text wrapping"]
+        );
+        assert_eq!(
+            kinds(&format!("{}{wsp}", hidden(chart))),
+            ["shape", "text wrapping"]
+        );
+        // hidden="true" too; hidden="0", hidden on wp:anchor itself, and a drawing in the
+        // line, which Word lays out, are found as before.
+        assert!(kinds(&hidden(wsp).replace(r#""1""#, r#""true""#)).is_empty());
+        assert_eq!(
+            kinds(&hidden(wsp).replace(r#"hidden="1""#, r#"hidden="0""#)),
+            ["shape", "text wrapping"]
+        );
+        assert_eq!(
+            kinds(&wsp.replace("<wp:anchor>", r#"<wp:anchor hidden="1">"#)),
+            ["shape", "text wrapping"]
+        );
+        let inline = shape("").replace(
+            "<a:graphic>",
+            r#"<wp:docPr id="1" name="d" hidden="1"/><a:graphic>"#,
+        );
+        assert_eq!(kinds(&inline), ["shape"]);
+    }
+
     #[test]
     fn text_wrapping_is_found_where_the_layout_does_not_lay_it_out() {
         let square = anchored("<wp:wrapSquare/>");
