@@ -20,7 +20,7 @@ use crate::ir::{
 };
 use crate::lists::Label;
 use crate::notes::NoteNumbers;
-use crate::numbers::{UNREPRESENTABLE, Words, Written, in_language, written};
+use crate::numbers::{UNREPRESENTABLE, Words, Written, cased, in_language, written};
 use crate::report::{Location, ReportKind};
 use crate::shape::{
     Features, NON_BREAKING_HYPHEN, Nominal, ShapeRequest, ShapedRun, Shaper, ShapingFace,
@@ -927,8 +927,10 @@ impl Builder<'_, '_, '_> {
 
     /// A field: `PAGE`, `NUMPAGES` and `SECTIONPAGES` as their value when the layout
     /// computes them, written in the field's format, else the section's page number
-    /// format for `PAGE` and decimal for the others; every other field, and those without
-    /// values, as the result the document stores.
+    /// format for `PAGE` and decimal for the others, then in the field's case; every other
+    /// field, and those without values, as the result the document stores. Word's error
+    /// text for a number the format cannot represent keeps its case, a hypothesis until a
+    /// reference shows it.
     fn field(&mut self, field: &Field) {
         let Some(values) = self.fields else {
             self.inlines(field.result());
@@ -960,14 +962,18 @@ impl Builder<'_, '_, '_> {
                  written in English",
             );
         }
+        let in_case = |text: String| match field.case() {
+            Some(case) => cased(&text, case),
+            None => text,
+        };
         let start = self.out.text.len();
         match written(number, format, words) {
-            Written::Text(text) => self.text_in(&text, field.style(), &style),
+            Written::Text(text) => self.text_in(&in_case(text), field.style(), &style),
             Written::Decimal(text) => {
                 self.unsupported(
                     "numbers in a format the layout does not write are written as decimal",
                 );
-                self.text_in(&text, field.style(), &style);
+                self.text_in(&in_case(text), field.style(), &style);
             }
             // Word writes its error text in bold.
             Written::Unrepresentable => {

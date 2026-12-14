@@ -9751,6 +9751,68 @@ mod tests {
         );
     }
 
+    #[test]
+    fn page_fields_write_their_value_in_the_case_of_their_case_switch() {
+        use crate::ir::{Field, FieldCase, FieldKind, Language, NumberFormat, PageNumbering};
+        // E-number-formats-limits, case 16 (#700): page 27 in CardText with `\* Caps` is
+        // "Twenty-Seven", in OrdText with `\* Upper` "TWENTY-SEVENTH". A field without a
+        // case switch keeps the case of its format, and the error text keeps its own.
+        let mut document = Document::default();
+        let english = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0))
+                .with_language(Language::default().with_latin(Some("en-US".into()))),
+        );
+        let paragraph = |format, case| -> Block {
+            Paragraph::new(english)
+                .with_props(spacing(0.0, 0.0))
+                .with_inlines([Inline::Field(
+                    Field::new(FieldKind::Page, english)
+                        .with_format(Some(format))
+                        .with_case(case),
+                )])
+                .into()
+        };
+        document.add_section(
+            Section::new(setup())
+                .with_page_numbering(PageNumbering::default().with_start(Some(27)))
+                .with_blocks(vec![
+                    paragraph(NumberFormat::CardinalText, Some(FieldCase::Caps)),
+                    paragraph(NumberFormat::OrdinalText, Some(FieldCase::Upper)),
+                    paragraph(NumberFormat::CardinalText, None),
+                ]),
+        );
+        document.add_section(
+            Section::new(setup())
+                .with_page_numbering(PageNumbering::default().with_start(Some(781)))
+                .with_blocks(vec![paragraph(
+                    NumberFormat::UpperLetter,
+                    Some(FieldCase::Lower),
+                )]),
+        );
+        let (result, _) = laid(&document, 100);
+        let pages: Vec<String> = result
+            .expect("pages")
+            .pages
+            .iter()
+            .map(|page| {
+                let texts: Vec<String> = texts(page)
+                    .into_iter()
+                    .filter(|text| !text.trim().is_empty())
+                    .collect();
+                texts.join("|")
+            })
+            .collect();
+        assert_eq!(
+            pages,
+            [
+                "Twenty-Seven|TWENTY-SEVENTH|twenty-seven",
+                "Error! Number cannot be represented in specified|format.",
+            ]
+        );
+    }
+
     /// A paragraph of the fields `kinds`, in the test font.
     fn fields(style: RunStyleId, kinds: Vec<crate::ir::FieldKind>) -> Block {
         Paragraph::new(style)
