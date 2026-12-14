@@ -514,7 +514,7 @@ impl<'a> Translator<'a> {
         let mut held: Option<(ir::Block, bool)> = None;
         let steps = if field.is_some() { 2 } else { 1 };
         // Content controls nest: walked with a stack of their blocks, never recursively.
-        let mut pending: Vec<Box<dyn Iterator<Item = Block<'a>> + 'a>> = vec![Box::new(blocks)];
+        let mut pending: Vec<BlockStream<'a>> = vec![stream(blocks)];
         while let Some(top) = pending.last_mut() {
             let Some(block) = top.next() else {
                 pending.pop();
@@ -543,12 +543,20 @@ impl<'a> Translator<'a> {
                         out.push(block);
                     }
                 }
-                Block::ContentControl(control) => pending.push(Box::new(control.blocks())),
+                Block::ContentControl(control) => pending.push(stream(control.blocks())),
                 Block::Table(table) => {
                     held = None;
                     self.joined();
                     ends_deleted = false;
-                    if let Some(table) = self.table(table) {
+                    // Word joins the tables that follow with nothing between them into one
+                    // (#701).
+                    let mut run = vec![table];
+                    while let Some(Block::Table(next)) =
+                        top.next_if(|block| matches!(block, Block::Table(_)))
+                    {
+                        run.push(next);
+                    }
+                    if let Some(table) = self.tables(&run) {
                         out.push(table.into());
                     }
                 }
@@ -776,6 +784,15 @@ fn last_bookmarks(document: &Document) -> HashMap<&str, Span> {
         }
     }
     last
+}
+
+/// Blocks being walked, the next one looked at before it is taken.
+type BlockStream<'a> = std::iter::Peekable<Box<dyn Iterator<Item = Block<'a>> + 'a>>;
+
+/// `blocks` as a [`BlockStream`].
+fn stream<'a>(blocks: impl Iterator<Item = Block<'a>> + 'a) -> BlockStream<'a> {
+    let blocks: Box<dyn Iterator<Item = Block<'a>> + 'a> = Box::new(blocks);
+    blocks.peekable()
 }
 
 /// Whether an element kept without being understood only marks a place, such as a
