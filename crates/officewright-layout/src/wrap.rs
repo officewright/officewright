@@ -641,26 +641,31 @@ mod tests {
     /// a bar along its top and teeth hanging from it, in `points` corners, its openings
     /// between the teeth.
     fn comb(points: usize) -> Exclusion {
+        comb_at(points, 50.0, 200.0)
+    }
+
+    /// A comb as [`comb`] from `left` across the page, `width` wide.
+    fn comb_at(points: usize, left: f64, width: f64) -> Exclusion {
         let teeth = (points - 3) / 4;
-        let step = 200.0 / (2 * teeth) as f64;
-        let mut corners = vec![(50.0, 0.0)];
+        let step = width / (2 * teeth) as f64;
+        let mut corners = vec![(left, 0.0)];
         for tooth in 0..teeth {
             let (x0, x1) = (
-                50.0 + (2 * tooth) as f64 * step,
-                50.0 + (2 * tooth + 1) as f64 * step,
+                left + (2 * tooth) as f64 * step,
+                left + (2 * tooth + 1) as f64 * step,
             );
             corners.extend([(x0, 600.0), (x1, 600.0), (x1, 30.0)]);
             if tooth + 1 < teeth {
-                corners.push((50.0 + (2 * tooth + 2) as f64 * step, 30.0));
+                corners.push((left + (2 * tooth + 2) as f64 * step, 30.0));
             }
         }
-        corners.extend([(250.0, 30.0), (250.0, 0.0)]);
+        corners.extend([(left + width, 30.0), (left + width, 0.0)]);
         corners.truncate(points);
         Exclusion {
             top: 0.0,
             bottom: 600.0,
-            left: 50.0,
-            right: 250.0,
+            left,
+            right: left + width,
             side: Some(WrapSide::BothSides),
             outline: Some(Arc::new(Outline {
                 points: corners,
@@ -668,6 +673,33 @@ mod tests {
                 distances: (0.0, 0.0, 0.0, 0.0),
             })),
         }
+    }
+
+    #[test]
+    fn a_line_beside_outlines_side_by_side_keeps_no_part_too_narrow_for_text() {
+        // From the re-check of #678: 32 combs of 1023 points side by side, 12 pt wide each,
+        // wrapped through. Each opening is a part of 0.02 pt; dropped as soon as a comb
+        // makes it, they do not pile up for the next combs to cut, which took seconds a
+        // line. The line has its parts left and right of the combs.
+        let combs: Vec<Exclusion> = (0..32)
+            .map(|n| comb_at(1023, 50.0 + 12.0 * f64::from(n), 12.0))
+            .collect();
+        let started = std::time::Instant::now();
+        let mut lines = Vec::new();
+        for n in 0..20 {
+            lines.push(room(&combs, 40.0 + 13.0 * f64::from(n), 12.0, (0.0, 500.0)));
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs_f64() < 5.0, "{elapsed:?}");
+        assert!(
+            lines.iter().all(|line| match line.spans.as_slice() {
+                [(a, b), (c, d)] =>
+                    (*a, *b, *d) == (0.0, 50.0, 500.0) && (433.9..434.0).contains(c),
+                _ => false,
+            }),
+            "{:?}",
+            lines.first()
+        );
     }
 
     #[test]
