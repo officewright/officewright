@@ -531,34 +531,54 @@ mod tests {
             )
         };
         let (many, plain) = (style("Officewright Many"), style("Officewright Test"));
-        let mut fonts = Fonts::new(&book);
-        let mut shaper = Shaper::new();
         let location = Location::default();
-        for (style, text) in [(many, "A".repeat(4_100)), (plain, "A".to_owned())] {
-            let paragraph = Paragraph::new(style).with_inlines([Inline::text(text, style)]);
+        // The long paragraph laid out, then measured as a table measures its cells'.
+        for measured in [false, true] {
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            let long = Paragraph::new(many).with_inlines([Inline::text("A".repeat(4_100), many)]);
+            if measured {
+                content_widths(
+                    &document,
+                    (&long, None),
+                    (&mut fonts, &mut shaper),
+                    &location,
+                    None,
+                );
+            } else {
+                lay_out(
+                    &document,
+                    &long,
+                    Pt(400.0),
+                    &mut fonts,
+                    &mut shaper,
+                    &location,
+                );
+            }
+            let short = Paragraph::new(plain).with_inlines([Inline::text("A", plain)]);
             lay_out(
                 &document,
-                &paragraph,
+                &short,
                 Pt(400.0),
                 &mut fonts,
                 &mut shaper,
                 &location,
             );
+            let report = fonts.into_report();
+            let messages: Vec<&str> = report
+                .entries()
+                .iter()
+                .filter(|entry| entry.kind() == ReportKind::FeatureUnsupported)
+                .map(|entry| entry.message())
+                .collect();
+            assert!(
+                messages.iter().any(|message| message.starts_with(
+                    "shaping the document's text has taken more work than the layout allows \
+                     for its length; the text in \"Officewright Test\""
+                )),
+                "measured {measured}: {messages:?}"
+            );
         }
-        let report = fonts.into_report();
-        let messages: Vec<&str> = report
-            .entries()
-            .iter()
-            .filter(|entry| entry.kind() == ReportKind::FeatureUnsupported)
-            .map(|entry| entry.message())
-            .collect();
-        assert!(
-            messages.iter().any(|message| message.starts_with(
-                "shaping the document's text has taken more work than the layout allows for \
-                 its length; the text in \"Officewright Test\""
-            )),
-            "{messages:?}"
-        );
     }
 
     #[test]
