@@ -2577,8 +2577,7 @@ pub(crate) fn report_borders(paragraph: &Paragraph, location: &Location, fonts: 
         fonts.report_once(
             ReportKind::FeatureUnsupported,
             location,
-            "paragraph borders are not drawn yet in text boxes and notes"
-                .to_owned(),
+            "paragraph borders are not drawn yet in text boxes and notes".to_owned(),
         );
     }
 }

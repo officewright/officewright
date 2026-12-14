@@ -9632,6 +9632,47 @@ mod tests {
     }
 
     #[test]
+    fn a_header_s_paragraph_draws_its_borders_and_keeps_their_room() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // #597: a header paragraph of one line of 20 pt with a top and a bottom border of
+        // 0.5 pt, 1 pt from its text: two rectangles 0.48 pt high, the bottom one 1.44 + 20 +
+        // 0.96 pt below the top one, and nothing reported.
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let border = red_border(BorderStyle::Single);
+        let document = document(|style| {
+            let bordered = lines(
+                style,
+                1,
+                spacing(0.0, 0.0).with_borders(
+                    ParagraphBorders::default()
+                        .with_top(Some(border))
+                        .with_bottom(Some(border)),
+                ),
+            );
+            vec![
+                Section::new(close_frames())
+                    .with_headers(HeaderFooterSet::default().with_primary(vec![bordered]))
+                    .with_blocks(vec![lines(style, 1, spacing(0.0, 0.0))]),
+            ]
+        });
+        let (laid, report) = laid(&document, 10);
+        let laid = laid.expect("pages");
+        let page = laid.pages.first().expect("a page");
+        let mut ys: Vec<(f64, f64)> = rects_of(page, red).iter().map(|r| (r.1, r.3)).collect();
+        ys.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(ys.len(), 2, "{ys:?}");
+        assert!(
+            (ys[1].0 - ys[0].0 - (1.44 + 20.0 + 0.96)).abs() < 1e-9,
+            "{ys:?}"
+        );
+        assert!(ys.iter().all(|(_, h)| (h - 0.48).abs() < 1e-9), "{ys:?}");
+        assert!(
+            !messages(&report).iter().any(|m| m.contains("borders")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
     fn what_frames_and_page_numbers_leave_out_is_reported() {
         use crate::ir::{Border, FieldKind, NumberFormat, PageNumbering, ParagraphBorders};
         let document = document(|style| {
