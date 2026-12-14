@@ -232,10 +232,11 @@ impl Resolution {
     }
 
     /// Whether the face stands in for a font whose PDF Word writes with its typographic
-    /// ascent, as that font's `USE_TYPO_METRICS` asks ([`TYPOGRAPHIC_ASCENT`]): a PDF writer
-    /// then gives the face's own typographic ascent as the font's ascent, so that text
-    /// extractors put its words where they put Word's. Only a metric-compatible substitute
-    /// of such a font does.
+    /// ascent, as that font's `USE_TYPO_METRICS` asks (Calibri, as Word's reference of
+    /// `tests/corpus/word-rules/E-spacing-condensed.docx` shows): a PDF writer then gives
+    /// the face's own typographic ascent as the font's ascent, so that text extractors put
+    /// its words where they put Word's. Only a metric-compatible substitute of such a font
+    /// does.
     pub fn typographic_ascent(&self) -> bool {
         self.typographic_ascent
     }
