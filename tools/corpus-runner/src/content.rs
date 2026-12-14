@@ -429,6 +429,15 @@ enum Open {
         hidden: bool,
         before: BTreeSet<&'static str>,
     },
+    /// A DrawingML object in the line: whether it is a picture or a text box, which the
+    /// layout draws. Marked hidden by its `wp:docPr` and neither, it shows nothing in Word
+    /// and the translation keeps its room, empty, with no entry, so the kinds found from
+    /// its start are taken back: `before` holds those found until then.
+    Inline {
+        drawn: bool,
+        hidden: bool,
+        before: BTreeSet<&'static str>,
+    },
     /// An embedded object: whether it shows a VML preview picture or a drawing.
     Object { preview: bool, drawing: bool },
     /// The paragraphs of a text box.
@@ -802,10 +811,20 @@ fn start(
                     before,
                 });
             }
+            "inline" => {
+                return Step::Open(Open::Inline {
+                    drawn: false,
+                    hidden: false,
+                    before: found.clone(),
+                });
+            }
             // Word shows no floating drawing whose wp:docPr is hidden (ECMA-376 Part 1,
-            // §20.4.2.5; word-rules/E-hidden-drawings, cases 06 to 11).
+            // §20.4.2.5; word-rules/E-hidden-drawings, cases 06 to 11), nor one in the line
+            // that is neither a picture nor a text box (case 04).
             "docPr" => {
-                if let Some(Open::Anchor { hidden, .. }) = open.last_mut() {
+                if let Some(Open::Anchor { hidden, .. } | Open::Inline { hidden, .. }) =
+                    open.last_mut()
+                {
                     *hidden = matches!(tag.attribute(None, "hidden"), Some("1" | "true"));
                 }
             }
@@ -934,6 +953,11 @@ fn end(element: Open, found: &mut BTreeSet<&'static str>) {
             before,
             ..
         } => *found = before,
+        Open::Inline {
+            hidden: true,
+            drawn: false,
+            before,
+        } => *found = before,
         Open::Anchor {
             wraps: true,
             drawn: false,
@@ -953,12 +977,13 @@ fn end(element: Open, found: &mut BTreeSet<&'static str>) {
     }
 }
 
-/// Marks the floating DrawingML object being read, if any, as one the layout draws.
+/// Marks the DrawingML object being read, floating or in the line, if any, as one the
+/// layout draws.
 fn drawn(open: &mut [Open]) {
-    if let Some(Open::Anchor { drawn, .. }) = open
+    if let Some(Open::Anchor { drawn, .. } | Open::Inline { drawn, .. }) = open
         .iter_mut()
         .rev()
-        .find(|e| matches!(e, Open::Anchor { .. }))
+        .find(|e| matches!(e, Open::Anchor { .. } | Open::Inline { .. }))
     {
         *drawn = true;
     }
@@ -1411,11 +1436,27 @@ mod tests {
             kinds(&wsp.replace("<wp:anchor>", r#"<wp:anchor hidden="1">"#)),
             ["shape", "text wrapping"]
         );
-        let inline = shape("").replace(
-            "<a:graphic>",
-            r#"<wp:docPr id="1" name="d" hidden="1"/><a:graphic>"#,
+        // In the line, a hidden shape is not found either (case 04): the translation keeps
+        // its room, empty, as Word does; a hidden text box whose box is turned still is,
+        // since its text is drawn, and so is a shape that is not hidden.
+        let hidden_inline = |drawing: String| {
+            drawing.replace(
+                "<a:graphic>",
+                r#"<wp:docPr id="1" name="d" hidden="1"/><a:graphic>"#,
+            )
+        };
+        assert!(kinds(&hidden_inline(shape(""))).is_empty());
+        assert_eq!(
+            kinds(&hidden_inline(shape(&format!(
+                r#"<wps:spPr><a:xfrm rot="5400000"/></wps:spPr>{TEXT}"#
+            )))),
+            ["rotated text box"]
         );
-        assert_eq!(kinds(&inline), ["shape"]);
+        assert_eq!(kinds(&shape("")), ["shape"]);
+        assert_eq!(
+            kinds(&format!("{}{}", shape(""), hidden_inline(shape("")))),
+            ["shape"]
+        );
     }
 
     #[test]
