@@ -23,7 +23,7 @@ use crate::ir::{
 use crate::itemize::{Item, Itemized, TextRun, drawn_size};
 use crate::lines::{EPSILON, Piece, PieceKind, PlacedGlyph, inline_at, no_font};
 use crate::metrics::{TypoRule, line_metrics};
-use crate::paragraph::{BORDER_SCALE, ParagraphLayout, border_room};
+use crate::paragraph::{ParagraphLayout, border_measure, border_room};
 use crate::report::{Location, ReportKind};
 use crate::shape::ShapingFace;
 use crate::tables::border_line;
@@ -553,13 +553,16 @@ impl Painting<'_, '_, '_> {
     /// `origin.y`, in a column whose start edge is at `origin.x`: from
     /// [`SHADING_OUTSET`] before its start indent, or its first line's where that hangs
     /// further out, to as far past its end indent, over the lines only, as Word's
-    /// reference of `E-para-shading.docx` shows it. Open until Word renders
-    /// `E-para-shading-borders.docx`: whether two shaded paragraphs with space between them
-    /// are joined across it, and how shading meets the paragraph's borders.
+    /// reference of `E-para-shading.docx` shows it. Where the paragraph has borders, the fill
+    /// reaches them: up and down through the space of the `top` and `bottom` borders it
+    /// draws, and out through the space of its side borders, as Word's references of
+    /// `E-para-shading-borders` and `-sides` show (#597). Open until a Word render: whether
+    /// two shaded paragraphs with space between them are joined across it.
     pub(crate) fn paint_shading(
         &mut self,
         lines: Range<usize>,
         origin: Point,
+        (top, bottom): (Option<Border>, Option<Border>),
         out: &mut Vec<DisplayItem>,
     ) {
         let props = self.paragraph.props();
@@ -569,16 +572,20 @@ impl Painting<'_, '_, '_> {
         let Some(color) = self.shading_color(&shading) else {
             return;
         };
+        let space =
+            |border: Option<Border>| border.map_or(0.0, |border| border_measure(border.space().0));
+        let borders = props.borders();
         let indent = props.indent();
         let start = indent
             .start()
             .0
             .min(indent.start().0 + indent.first_line().0)
-            - SHADING_OUTSET;
-        let end = self.layout.width.0 - indent.end().0 + SHADING_OUTSET;
+            - SHADING_OUTSET
+            - space(borders.start());
+        let end = self.layout.width.0 - indent.end().0 + SHADING_OUTSET + space(borders.end());
         // The room above a line that a floating object takes is shaded too: a hypothesis
         // until a Word render.
-        let height: f64 = self
+        let lines_height: f64 = self
             .layout
             .lines
             .get(lines)
@@ -586,11 +593,13 @@ impl Painting<'_, '_, '_> {
             .iter()
             .map(crate::lines::Line::advance)
             .sum();
-        if end > start && height > 0.0 {
+        let (above, below) = (space(top), space(bottom));
+        let height = above + lines_height + below;
+        if end > start && lines_height > 0.0 {
             out.push(DisplayItem::Rect {
                 at: Point {
                     x: Pt(origin.x.0 + start),
-                    y: origin.y,
+                    y: Pt(origin.y.0 - above),
                 },
                 width: Pt(end - start),
                 height: Pt(height),
@@ -604,18 +613,22 @@ impl Painting<'_, '_, '_> {
     /// border above them, its space between it and the first line, where `top` says the part
     /// starts the paragraph's box; the bottom border, or the one between it and the next
     /// paragraph of its box, below them where `bottom` gives that border; and the side
-    /// borders beside the lines and the room of those two. Word draws single, thick and
-    /// double borders as filled rectangles, of the width scaled as [`BORDER_SCALE`] says
-    /// (`E-cut-lines-text`); the other styles are drawn as a line of their kind and reported
+    /// borders beside the lines, the room of those two and `joined` above them, the space
+    /// between it and the paragraph above in the same box. The top and bottom borders reach
+    /// the outer edges of the side borders, which close the corners, as Word's references of
+    /// `E-para-shading-borders` and `-sides` show. Word draws single, thick and double
+    /// borders as filled rectangles of their width as it lays them out ([`border_measure`];
+    /// `E-cut-lines-text`); the other styles are drawn as a line of their kind and reported
     /// (#597).
     pub(crate) fn paint_borders(
         &mut self,
         lines: Range<usize>,
         origin: Point,
-        (top, bottom): (Option<Border>, Option<Border>),
+        (top, bottom, joined): (Option<Border>, Option<Border>, f64),
         out: &mut Vec<DisplayItem>,
     ) {
         let props = self.paragraph.props();
+        let borders = props.borders();
         let indent = props.indent();
         let start = origin.x.0
             + indent
@@ -635,34 +648,41 @@ impl Painting<'_, '_, '_> {
         let above = top.map_or(0.0, border_room);
         let below = bottom.map_or(0.0, border_room);
         let (box_top, box_bottom) = (origin.y.0 - above, origin.y.0 + height + below);
+        // How far each side border reaches out from the box: its space and its width.
+        let reach = |border: Option<Border>| {
+            border.map_or(0.0, |border| {
+                border_measure(border.space().0) + border_measure(border.width().0)
+            })
+        };
+        let span = (start - reach(borders.start()), end + reach(borders.end()));
         if let Some(border) = top {
-            self.band(&border, (start, end), box_top, out);
+            self.band(&border, span, box_top, out);
         }
         if let Some(border) = bottom {
-            let y = origin.y.0 + height + BORDER_SCALE * border.space().0;
-            self.band(&border, (start, end), y, out);
+            let y = origin.y.0 + height + border_measure(border.space().0);
+            self.band(&border, span, y, out);
         }
-        let borders = props.borders();
+        let sides = (box_top - joined, box_bottom);
         if let Some(border) = borders.start() {
-            let x = start - BORDER_SCALE * (border.space().0 + border.width().0);
-            self.side(&border, x, (box_top, box_bottom), out);
+            self.side(&border, span.0, sides, out);
         }
         if let Some(border) = borders.end() {
-            let x = end + BORDER_SCALE * border.space().0;
-            self.side(&border, x, (box_top, box_bottom), out);
+            let x = end + border_measure(border.space().0);
+            self.side(&border, x, sides, out);
         }
     }
 
     /// One border across `span` with its top at `y`.
     fn band(&mut self, border: &Border, span: (f64, f64), y: f64, out: &mut Vec<DisplayItem>) {
-        let width = BORDER_SCALE * border.width().0;
+        let width = border_measure(border.width().0);
         let strokes: &[f64] = match border.style() {
             BorderStyle::Single | BorderStyle::Thick => &[0.0],
             BorderStyle::Double => &[0.0, 2.0],
             _ => {
                 self.report_border_style();
                 let middle = y + width / 2.0;
-                border_line(border, (span.0, middle), (span.1, middle), out);
+                let laid = border.with_width(Pt(width));
+                border_line(&laid, (span.0, middle), (span.1, middle), out);
                 return;
             }
         };
@@ -677,14 +697,15 @@ impl Painting<'_, '_, '_> {
 
     /// One side border with its outer edge at `x`, from `span.0` down to `span.1`.
     fn side(&mut self, border: &Border, x: f64, span: (f64, f64), out: &mut Vec<DisplayItem>) {
-        let width = BORDER_SCALE * border.width().0;
+        let width = border_measure(border.width().0);
         let strokes: &[f64] = match border.style() {
             BorderStyle::Single | BorderStyle::Thick => &[0.0],
             BorderStyle::Double => &[0.0, 2.0],
             _ => {
                 self.report_border_style();
                 let middle = x + width / 2.0;
-                border_line(border, (middle, span.0), (middle, span.1), out);
+                let laid = border.with_width(Pt(width));
+                border_line(&laid, (middle, span.0), (middle, span.1), out);
                 return;
             }
         };
@@ -702,8 +723,8 @@ impl Painting<'_, '_, '_> {
         self.fonts.report_once(
             ReportKind::FeatureUnsupported,
             self.location,
-            "paragraph borders are not drawn yet in their own style but single, thick and \
-             double: drawn as a line of their kind"
+            "paragraph borders are not drawn yet in styles other than single, thick and double: \
+             such a border is drawn as a plain line of its kind"
                 .to_owned(),
         );
     }
@@ -1443,7 +1464,7 @@ impl Painting<'_, '_, '_> {
                     y: Pt(start + offset),
                 };
                 let lines = 0..inner.lines.len();
-                painting.paint_shading(lines.clone(), origin, out);
+                painting.paint_shading(lines.clone(), origin, (None, None), out);
                 painting.paint(lines, origin, out);
             }
         }

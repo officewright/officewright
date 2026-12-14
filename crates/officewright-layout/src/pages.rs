@@ -1656,8 +1656,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .and_then(Flowed::paragraph)
                     .map(Paragraph::props),
             );
-            // Floating objects are positioned from the paragraph's top (`float_position`).
-            let space = space_laid_above(self.document, neighbours.0, props, gap);
             // Its top border, under the space above and over its first line, unless the
             // paragraph above on the page shares its box (`E-cut-lines-text`; #597). That a
             // box going on at the top of a page draws its top border there again is a
@@ -1668,6 +1666,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 0.0
             };
             let top = self.cursor + gap + border;
+            // Floating objects are positioned from the paragraph's top (`float_position`),
+            // above its top border's room, as `put` draws them.
+            let space = space_laid_above(self.document, neighbours.0, props, gap) + border;
             // The lines go around the objects of the lines that stay on the page, those the
             // page draws (`Painting::float`), and those of line `first` whatever happens to
             // it: where one they went around goes on to a later page with its line, they are
@@ -2082,17 +2083,21 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             exclusions: Some(Vec::new()),
             bar_reach: (above, below),
         };
-        painting.paint_shading(lines.clone(), origin, &mut items);
         // The top border where the part starts the paragraph's box, the bottom one, or the
         // one between it and the next paragraph of its box, where it ends the paragraph:
-        // as `place` and the end of this function keep room for them.
+        // as `place` and the end of this function keep room for them. Where the paragraph
+        // above on the page shares its box, the side borders reach up through the space
+        // between them.
         let borders = props.borders();
-        let top_border = borders.top().filter(|_| {
-            lines.start == 0
-                && !neighbours
-                    .0
-                    .is_some_and(|above| paragraph::same_border_box(above, props))
-        });
+        let shares_above = neighbours
+            .0
+            .is_some_and(|above| paragraph::same_border_box(above, props));
+        let top_border = borders.top().filter(|_| lines.start == 0 && !shares_above);
+        let joined = if lines.start == 0 && shares_above {
+            (top - self.cursor).max(0.0)
+        } else {
+            0.0
+        };
         let bottom_border = if lines.end >= layout.lines.len() {
             if neighbours
                 .1
@@ -2105,15 +2110,28 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         } else {
             None
         };
-        painting.paint_borders(
+        painting.paint_shading(
             lines.clone(),
             origin,
             (top_border, bottom_border),
             &mut items,
         );
+        painting.paint_borders(
+            lines.clone(),
+            origin,
+            (top_border, bottom_border, joined),
+            &mut items,
+        );
         // Floating objects positioned from the paragraph are measured from its top
-        // (`float_position`).
-        let space = space_laid_above(self.document, neighbours.0, props, top - self.cursor);
+        // (`float_position`), above its top border's room, as `place` lays the lines out
+        // around them.
+        let border = top_border.map_or(0.0, paragraph::border_room);
+        let space = space_laid_above(
+            self.document,
+            neighbours.0,
+            props,
+            top - self.cursor - border,
+        ) + border;
         painting.paint_with_space_before(lines.clone(), origin, space, &mut items);
         let floats = painting.floats;
         let exclusions = painting.exclusions.unwrap_or_default();
@@ -3215,7 +3233,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         let above = above.map(Paragraph::props);
                         let space =
                             space_laid_above(self.document, above, paragraph.props(), top - bottom);
-                        painting.paint_shading(lines.clone(), at, items);
+                        painting.paint_shading(lines.clone(), at, (None, None), items);
                         painting.paint_with_space_before(lines, at, space, items);
                         anchored = painting.floats;
                     }

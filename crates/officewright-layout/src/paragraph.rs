@@ -443,11 +443,16 @@ pub(crate) fn space_after(document: &Document, props: &ParagraphProps) -> Pt {
     }
 }
 
-/// How Word scales the widths and spaces of a paragraph's borders: each eighth of a point
-/// becomes 1/600 in, 0.96 of it. Word's PDFs of `E-cut-lines-text` and
-/// `E-para-shading-borders-sides` draw a border of 0.5 pt 0.48 pt wide, of 0.75 pt 0.72,
-/// of 1.5 pt 1.44, and keep a space of 1 pt as 0.96 pt and of 4 pt as 3.84 (#597).
-pub(crate) const BORDER_SCALE: f64 = 0.96;
+/// Word's grid for the measures of a paragraph's borders: 1/600 in.
+const BORDER_GRID: f64 = 0.12;
+
+/// A width or a space of a paragraph's border as Word lays it out: rounded down to its grid
+/// of 1/600 in. Word's PDFs of `E-cut-lines-text` and `E-para-shading-borders-sides` draw a
+/// border of 0.5 pt 0.48 pt wide, of 0.75 pt 0.72, of 1.5 pt 1.44, and keep a space of 1 pt
+/// as 0.96 pt and of 4 pt as 3.96 (#597).
+pub(crate) fn border_measure(points: f64) -> f64 {
+    ((points / BORDER_GRID) + 1e-9).floor().max(0.0) * BORDER_GRID
+}
 
 /// Whether paragraphs with `above` and `below`, one under the other, share one box of
 /// borders: with the same borders and the same indents, Word draws the top border above
@@ -458,8 +463,8 @@ pub(crate) fn same_border_box(above: &ParagraphProps, below: &ParagraphProps) ->
 }
 
 /// The room a paragraph with `props` keeps above its first line for its top border, after
-/// the paragraph `above` it: the border's width and its space, scaled as Word draws them
-/// ([`BORDER_SCALE`]); none where it shares its box with the paragraph above.
+/// the paragraph `above` it: the border's width and its space, as Word lays them out
+/// ([`border_measure`]); none where it shares its box with the paragraph above.
 pub(crate) fn border_room_above(props: &ParagraphProps, above: Option<&ParagraphProps>) -> f64 {
     if above.is_some_and(|above| same_border_box(above, props)) {
         return 0.0;
@@ -480,23 +485,35 @@ pub(crate) fn border_room_below(props: &ParagraphProps, below: Option<&Paragraph
     border.map_or(0.0, border_room)
 }
 
-/// The room `border` takes across its line: the lines it draws and its space. A double
-/// border is two lines and the gap between them, each as wide as the border's width (Word
-/// draws a double 0.5 pt border as 0.48, 0.51 and 0.48 pt); the other styles of several
-/// lines take one width each and their gaps, a hypothesis until a Word render.
+/// The room `border` takes across its line: the lines it draws and its space
+/// ([`border_lines`] widths).
 pub(crate) fn border_room(border: Border) -> f64 {
-    let lines = match border.style() {
-        BorderStyle::Double => 3.0,
-        BorderStyle::Triple => 5.0,
-        BorderStyle::Single
-        | BorderStyle::Thick
-        | BorderStyle::Dotted
-        | BorderStyle::Dashed
-        | BorderStyle::DotDash
-        | BorderStyle::DotDotDash => 1.0,
-        _ => 3.0,
-    };
-    BORDER_SCALE * (border.width().0 * lines + border.space().0)
+    border_measure(border.width().0) * border_lines(border.style())
+        + border_measure(border.space().0)
+}
+
+/// How many widths a border of `style` takes across: its lines and the gaps between them. A
+/// double border is two lines and the gap between them, each as wide as the border's width
+/// (Word draws a double 0.5 pt border as 0.48, 0.51 and 0.48 pt); dashed, dotted and the
+/// other styles of one line take one width (`E-cut-lines-text`, cases 04 to 06). That the
+/// other styles of two lines take three widths and those of three lines five is a
+/// hypothesis until a Word render.
+pub(crate) fn border_lines(style: BorderStyle) -> f64 {
+    match style {
+        BorderStyle::Double
+        | BorderStyle::ThinThickSmallGap
+        | BorderStyle::ThickThinSmallGap
+        | BorderStyle::ThinThickMediumGap
+        | BorderStyle::ThickThinMediumGap
+        | BorderStyle::ThinThickLargeGap
+        | BorderStyle::ThickThinLargeGap
+        | BorderStyle::DoubleWave => 3.0,
+        BorderStyle::Triple
+        | BorderStyle::ThinThickThinSmallGap
+        | BorderStyle::ThinThickThinMediumGap
+        | BorderStyle::ThinThickThinLargeGap => 5.0,
+        _ => 1.0,
+    }
 }
 
 /// Whether automatic spacing is on in `document`.

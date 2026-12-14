@@ -2040,7 +2040,7 @@ impl<'d> Stacked<'d> {
                         // only through the lines.
                         bar_reach: (0.0, 0.0),
                     };
-                    painting.paint_shading(lines.clone(), origin, &mut items);
+                    painting.paint_shading(lines.clone(), origin, (None, None), &mut items);
                     painting.paint(lines, origin, &mut items);
                 }
                 Some(Part::Table {

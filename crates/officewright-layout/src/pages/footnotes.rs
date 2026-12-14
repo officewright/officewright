@@ -1499,7 +1499,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         bar_reach: (0.0, 0.0),
                     };
                     let lines = first..last;
-                    painting.paint_shading(lines.clone(), at, items);
+                    painting.paint_shading(lines.clone(), at, (None, None), items);
                     painting.paint_with_space_before(lines, at, space, items);
                     floats.extend(painting.floats);
                 }
