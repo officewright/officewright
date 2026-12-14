@@ -5852,12 +5852,26 @@ mod tests {
         );
     }
 
-    /// Two pictures for case `n`, neither moved down: one from its paragraph, at x
-    /// `100 + 10 n` on the page, and one from its line, at `105 + 10 n`.
-    fn from_paragraph_and_line(document: &mut Document, n: u32) -> [Inline; 2] {
+    #[test]
+    fn a_picture_from_a_paragraph_s_first_line_is_measured_from_above_its_space_before() {
         use crate::ir::VerticalReference as Y;
         use crate::ir::{HorizontalPlacement, HorizontalReference, VerticalPlacement};
-        let mut at = |x: f64, down: Y| {
+        // Word's references of `E-anchor-paragraph-line` (case 09) and
+        // `E-anchor-paragraph-header-note` (cases 01 and 02): a picture 0 pt down from the
+        // line of a paragraph's first line is level with one 0 pt down from the paragraph,
+        // above the paragraph's space before, in the body and in a header; one from a later
+        // line is at that line's top. In the body, under a paragraph of one exact 20 pt line,
+        // a paragraph with 12 pt before holds pictures from itself (x 100) and from its
+        // first line (140), and on its second line one from that line (180); in the header,
+        // under such a paragraph, one with 5 pt before holds pictures from itself (200) and
+        // from its line (240).
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let at = |document: &mut Document, x: f64, down: Y| {
             anchored_picture(
                 document,
                 (
@@ -5867,8 +5881,86 @@ mod tests {
                 (down, VerticalPlacement::Offset(Pt(0.0))),
             )
         };
+        let body = Paragraph::new(style)
+            .with_props(spacing(12.0, 0.0))
+            .with_inlines([
+                at(&mut document, 100.0, Y::Paragraph),
+                at(&mut document, 140.0, Y::Line),
+                Inline::text("A", style),
+                Inline::line_break(BreakClear::None, style),
+                Inline::text("B", style),
+                at(&mut document, 180.0, Y::Line),
+            ]);
+        let header = Paragraph::new(style)
+            .with_props(spacing(5.0, 0.0))
+            .with_inlines([
+                at(&mut document, 200.0, Y::Paragraph),
+                at(&mut document, 240.0, Y::Line),
+                Inline::text("H", style),
+            ]);
+        document.add_section(
+            Section::new(close_frames())
+                .with_headers(
+                    HeaderFooterSet::default().with_primary([
+                        text_paragraph(style, "H", spacing(0.0, 0.0)),
+                        header.into(),
+                    ]),
+                )
+                .with_blocks(vec![
+                    text_paragraph(style, "W", spacing(0.0, 0.0)),
+                    body.into(),
+                ]),
+        );
+        let (laid, _) = laid(&document, 10);
+        let pages = laid.expect("pages").pages;
+        let places = picture_places(&pages[0]);
+        let y = |x: f64| {
+            places
+                .iter()
+                .find(|place| (place.0 - x).abs() < 0.01)
+                .map(|place| place.1)
+                .expect("a picture")
+        };
+        assert_eq!(y(140.0), y(100.0), "{places:?}");
+        assert_eq!(y(180.0), y(100.0) + 12.0 + 20.0, "{places:?}");
+        assert_eq!(y(240.0), y(200.0), "{places:?}");
+    }
+
+    /// Two pictures for case `n`, in a paragraph of one exact 20 pt line: one 0 pt down
+    /// from its paragraph, at x `100 + 10 n` on the page, and one aligned to the bottom of
+    /// its line, at `105 + 10 n`, which, 10 pt high, has its top 10 pt below the line's.
+    fn from_paragraph_and_line(document: &mut Document, n: u32) -> [Inline; 2] {
+        use crate::ir::VerticalReference as Y;
+        use crate::ir::{
+            AnchorVerticalAlign, HorizontalPlacement, HorizontalReference, VerticalPlacement,
+        };
+        let mut at = |x: f64, down: (Y, VerticalPlacement)| {
+            anchored_picture(
+                document,
+                (
+                    HorizontalReference::Page,
+                    HorizontalPlacement::Offset(Pt(x)),
+                ),
+                down,
+            )
+        };
         let x = 100.0 + 10.0 * f64::from(n);
-        [at(x, Y::Paragraph), at(x + 5.0, Y::Line)]
+        [
+            at(x, (Y::Paragraph, VerticalPlacement::Offset(Pt(0.0)))),
+            at(
+                x + 5.0,
+                (
+                    Y::Line,
+                    VerticalPlacement::Align(AnchorVerticalAlign::Bottom),
+                ),
+            ),
+        ]
+    }
+
+    /// The top of the line of the picture aligned to its bottom of
+    /// [`from_paragraph_and_line`], drawn at `y`.
+    fn line_top_of(y: f64) -> f64 {
+        y - 10.0
     }
 
     /// How far above its line's top the picture from its paragraph of each case of
@@ -5884,7 +5976,7 @@ mod tests {
         let mut above: Vec<(u32, f64)> = (1..20)
             .filter_map(|n| {
                 let x = 100.0 + 10.0 * f64::from(n);
-                Some((n, y(x + 5.0)? - y(x)?))
+                Some((n, line_top_of(y(x + 5.0)?) - y(x)?))
             })
             .collect();
         above.sort_by_key(|&(n, _)| n);
@@ -6182,7 +6274,7 @@ mod tests {
         let line = picture_places(&pages[0])
             .into_iter()
             .find(|place| (place.0 - 235.0).abs() < 0.01)
-            .map(|place| place.1);
+            .map(|place| line_top_of(place.1));
         assert_eq!(line, Some(160.0));
     }
 

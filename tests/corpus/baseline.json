@@ -1267,14 +1267,14 @@
     "tests/corpus/word-rules/E-anchor-paragraph-header-note.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9912,
-      "ssim_min": 0.9908,
+      "ssim_mean": 0.9975,
+      "ssim_min": 0.9971,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-anchor-paragraph-line.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9907,
+      "ssim_mean": 0.9917,
       "ssim_min": 0.9864,
       "text_score": 1.0
     },

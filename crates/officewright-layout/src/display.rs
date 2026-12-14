@@ -231,8 +231,9 @@ pub(crate) fn stack(items: Vec<DisplayItem>, mut floats: Vec<Float>) -> Vec<Disp
 }
 
 /// Where `object` goes on `page`: the top left corner of its frame. `anchor` is where the
-/// object is anchored: its x in its line, the top and bottom of its line, and the top of
-/// its paragraph on this page.
+/// object is anchored: its x in its line, the top and bottom of its line (the paragraph's
+/// first on this page from above the space before laid out above it), and the top of its
+/// paragraph on this page.
 ///
 /// Across, the references follow ECMA-376 Part 1, ST_RelFromH and ST_AlignH: the inside
 /// margin is the left one on odd pages and the right one on even pages; a column is the
@@ -550,7 +551,19 @@ impl Painting<'_, '_, '_> {
                         if matches!(itemized.items.get(*item), Some(Item::Separator(..))) {
                             self.separator(*item, (x, piece.width), baseline, &mut front);
                         } else {
-                            self.float(*item, (x, (top, top + line.height.0), paragraph_top));
+                            // The first line's box reaches up through the space before laid
+                            // out above it: Word measures a picture positioned from the line
+                            // of a paragraph's first line from the paragraph's top, level
+                            // with one positioned from the paragraph (`E-anchor-paragraph-line`
+                            // case 09, 24 pt before; `E-anchor-paragraph-header-note` cases
+                            // 01 and 02, 12 pt before in a header and in a footnote), and one
+                            // from a later line from that line's top (cases 02 and 10 of the
+                            // first). Hypotheses, as no reference shows them: a picture
+                            // centred on the first line or aligned to its bottom is aligned
+                            // within that box, and the box of a first line moved below a
+                            // floating object reaches up from the line's top.
+                            let line_box = (top - raise, top + line.height.0);
+                            self.float(*item, (x, line_box, paragraph_top));
                         }
                     }
                     PieceKind::Break { .. } => {}
