@@ -1590,8 +1590,9 @@ fn lets_only_12_pt_give_way_in_mode_14_when_the_setting_is_not_written() {
     // Written off (#595). E-table-style-override-off-11pt, -12pt and -11pt-14: document
     // defaults a point more than Normal and right-aligned. In mode 14, as Word's render of
     // -11pt-14 shows, Normal's 11 pt stays and its left justification gives way. From
-    // mode 15 no render shows it, since Word's copies of -11pt and -12pt lost the
-    // setting: the same, our choice.
+    // mode 15 the same, as Word shows -11pt and -12pt opened as written (Office
+    // 16.0.17932.21216, on 2026-12-14, #595); its renders cannot, since its copies of
+    // them lost the setting.
     let off = on.replace(r#"w:val="1""#, r#"w:val="0""#);
     let override_off = |normal_half_points: u32, mode: u32| {
         case(

@@ -551,9 +551,12 @@ impl Formats<'_> {
     /// 12 pt, and those of E-table-style-defaults-size-14.docx,
     /// E-table-style-defaults-size-10-11-14.docx, E-table-style-defaults-size-right-14.docx
     /// and E-table-style-override-off-11pt-14.docx, the last with the setting written 0,
-    /// in Normal's 11 pt (#506, #595). From mode 15, with the setting written off, no
-    /// render shows what Word does (see [`table_style_override`](Self::table_style_override)):
-    /// the same, our choice.
+    /// in Normal's 11 pt (#506, #595). From mode 15, with the setting written 0, Word does
+    /// the same: opened as written, unsaved, in Word (Office 16.0.17932.21216, on
+    /// 2026-12-14), E-table-style-override-off-11pt.docx shows its cells in Normal's 11 pt
+    /// and E-table-style-override-off-12pt.docx in the table style's 14 pt, both centred
+    /// (#595). Word's references of the two cannot show it (see
+    /// [`table_style_override`](Self::table_style_override)).
     fn sizes_giving_way(&mut self) -> &'static [Pt] {
         match self.table_style_override() {
             TableStyleWins::Never => &[],
@@ -578,7 +581,8 @@ impl Formats<'_> {
     /// E-table-style-override-off-11pt.docx and -12pt.docx, also of mode 15: Word reads
     /// the 0 as off, not as not written (#595). Those copies, and so Word's references of
     /// the two documents, which are exported from them, read as on, so they do not show
-    /// how Word lays out a setting written off from mode 15.
+    /// how Word lays out a setting written off from mode 15. Word itself, opening the
+    /// documents as written, lays them out with the setting off (#595).
     fn table_style_override(&mut self) -> TableStyleWins {
         if let Some(wins) = self.table_style_wins {
             return wins;
