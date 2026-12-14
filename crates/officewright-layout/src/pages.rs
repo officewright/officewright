@@ -9847,6 +9847,7 @@ mod tests {
                 h_scale: 1.0,
                 synthetic_bold: false,
                 synthetic_italic: false,
+                typographic_ascent: false,
                 origin: Point {
                     x: Pt(0.0),
                     y: Pt(0.0),

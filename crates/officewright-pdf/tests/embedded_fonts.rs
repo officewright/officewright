@@ -526,15 +526,113 @@ fn widths_and_metrics_are_the_fonts_own() -> TestResult {
         );
     }
     // The descriptor's metrics, also in 1/1000 em: the head table's bounding box
-    // (-1114, -621, 2666, 2007), the hhea ascender and descender (1854, -434) and the
-    // OS/2 cap height (1409).
+    // (-1114, -621, 2666, 2007), the hhea ascender (1854), and as Word writes them, the
+    // OS/2 typographic descender (-431) and the typographic ascender as the cap height
+    // (1491).
     assert!(
         pdf.contains(
             "/Flags 4 /FontBBox [-543.9453 -303.2227 1301.7578 979.9805] /ItalicAngle 0 \
-             /Ascent 905.2734 /Descent -211.9141 /CapHeight 687.9883 /StemV 88"
+             /Ascent 905.2734 /Descent -210.4492 /CapHeight 728.0273 /StemV 88"
         ),
         "{pdf}"
     );
+    Ok(())
+}
+
+/// The ascent, descent and cap height of the font descriptor of `font` in a PDF.
+fn descriptor_metrics(font: &Font) -> TestResult<String> {
+    let pdf = pdf_text(&one_line(font, "Ab")?)?;
+    let (_, rest) = pdf.split_once("/Ascent ").ok_or("no /Ascent")?;
+    let (metrics, _) = rest.split_once(" /StemV").ok_or("no /StemV")?;
+    Ok(format!("/Ascent {metrics}"))
+}
+
+/// `font` with `USE_TYPO_METRICS` (bit 7 of `fsSelection` in `OS/2`) set.
+fn with_use_typo_metrics(mut font: Vec<u8>) -> TestResult<Vec<u8>> {
+    let offset = table(&font, b"OS/2").ok_or("no OS/2")?;
+    let selection = font.get_mut(offset + 62..offset + 64).ok_or("short OS/2")?;
+    let value = u16::from_be_bytes(selection.try_into()?) | 0x80;
+    selection.copy_from_slice(&value.to_be_bytes());
+    Ok(font)
+}
+
+#[test]
+fn the_descriptor_gives_the_ascent_word_gives() -> TestResult {
+    // Carlito embedded as itself: its Windows ascent (= hhea, 1950 of 2048), and its
+    // typographic descent and ascent (-512, 1536) as descent and cap height, as Word
+    // writes Carlito in the `-open` references (word boxes as tall as 1950 + 512).
+    let carlito = read("tests/fonts/carlito/Carlito-Regular.ttf")?;
+    let face = FontFace::from_bytes(carlito.clone(), 0)?;
+    assert_eq!(
+        descriptor_metrics(&Font::from_face(face.clone())?)?,
+        "/Ascent 952.1484 /Descent -250 /CapHeight 750"
+    );
+    // Standing in for a font Word writes with its typographic ascent, Carlito takes its
+    // own typographic ascent.
+    assert_eq!(
+        descriptor_metrics(&Font::from_face_with_typographic_ascent(face)?)?,
+        "/Ascent 750 /Descent -250 /CapHeight 750"
+    );
+    // Resolved for Calibri, which the book lacks, Carlito is that substitute; resolved
+    // for itself, it is not.
+    let mut book = FontBook::new();
+    book.add_bytes(carlito, officewright_font::FontOrigin::Document)?;
+    let mut resolver = FontResolver::new(&book);
+    let calibri = Font::resolve(&mut resolver, &FontRequest::new("Calibri"))?;
+    assert_eq!(
+        descriptor_metrics(&calibri)?,
+        "/Ascent 750 /Descent -250 /CapHeight 750"
+    );
+    let itself = Font::resolve(&mut resolver, &FontRequest::new("Carlito"))?;
+    assert_eq!(
+        descriptor_metrics(&itself)?,
+        "/Ascent 952.1484 /Descent -250 /CapHeight 750"
+    );
+    // A font that sets USE_TYPO_METRICS has its typographic ascent (Liberation Sans:
+    // 1491 of 2048, where its hhea ascender is 1854).
+    let flagged = with_use_typo_metrics(liberation_sans()?)?;
+    assert_eq!(
+        descriptor_metrics(&Font::from_bytes(flagged, 0)?)?,
+        "/Ascent 728.0273 /Descent -210.4492 /CapHeight 728.0273"
+    );
+    // A font whose typographic metrics are left at zero has its hhea descent and OS/2
+    // cap height (Liberation Sans: -434 and 1409).
+    let mut unset = liberation_sans()?;
+    let offset = table(&unset, b"OS/2").ok_or("no OS/2")?;
+    unset
+        .get_mut(offset + 68..offset + 74)
+        .ok_or("short OS/2")?
+        .fill(0);
+    assert_eq!(
+        descriptor_metrics(&Font::from_bytes(unset, 0)?)?,
+        "/Ascent 905.2734 /Descent -211.9141 /CapHeight 687.9883"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_face_as_itself_and_as_a_substitute_are_two_fonts() -> TestResult {
+    // Carlito drawn as itself and for Calibri in one document: two PDF fonts, each with
+    // its own descriptor, not one with the descriptor of whichever came first.
+    let face = FontFace::from_bytes(read("tests/fonts/carlito/Carlito-Regular.ttf")?, 0)?;
+    let itself = Font::from_face(face.clone())?;
+    let substitute = Font::from_face_with_typographic_ascent(face)?;
+    assert_ne!(itself, substitute);
+    let mut doc = Document::new();
+    for font in [&itself, &substitute] {
+        doc.add_page(PageSize::A4)?
+            .add_text(Pt(72.0), Pt(700.0), font, Pt(12.0), "Ab")?;
+    }
+    let pdf = pdf_text(&doc)?;
+    assert!(pdf.contains("/Ascent 952.1484"), "{pdf}");
+    assert!(pdf.contains("/Ascent 750"), "{pdf}");
+    // Two subsets of the same glyphs, with two names (ISO 32000-1, 9.6.4).
+    let names: std::collections::BTreeSet<&str> = pdf
+        .split("/BaseFont /")
+        .skip(1)
+        .filter_map(|rest| rest.split([' ', '\n', '/', '>']).next())
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
     Ok(())
 }
 

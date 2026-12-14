@@ -28,9 +28,11 @@ const PROBE_BUDGET: u64 = 1 << 16;
 ///   [`Page::add_text`](crate::Page::add_text) lists them.
 ///
 /// Cloning is cheap: the font data is shared. Two fonts are equal if they are the same
-/// standard font or the same face of the same font data, whatever synthetic styles
-/// [`Font::resolve`] gave them, and a document embeds each font once however many pages
-/// use it. A `Font` is `Send` and `Sync`.
+/// standard font or the same face of the same font data in the same role, whatever
+/// synthetic styles [`Font::resolve`] gave them, and a document embeds each font once
+/// however many pages use it. A face resolved as the substitute of a font Word writes with
+/// its typographic ascent (`Font::from_face_with_typographic_ascent`) is another font
+/// than the face itself. A `Font` is `Send` and `Sync`.
 #[derive(Clone, Debug)]
 pub struct Font {
     kind: Kind,
@@ -87,7 +89,9 @@ impl PartialEq for Kind {
             (Self::Standard(a), Self::Standard(b)) => a == b,
             (Self::Embedded(a), Self::Embedded(b)) => {
                 Arc::ptr_eq(a, b)
-                    || (a.face.index() == b.face.index() && a.face.data() == b.face.data())
+                    || (a.face.index() == b.face.index()
+                        && a.face.data() == b.face.data()
+                        && a.typographic_ascent == b.typographic_ascent)
             }
             _ => false,
         }
@@ -105,6 +109,9 @@ pub(crate) struct Embedded {
     pub(crate) name: String,
     /// The license forbids subsetting, so every glyph is embedded.
     pub(crate) whole: bool,
+    /// The face stands in for a font whose PDF Word writes with its typographic ascent,
+    /// so the descriptor gives the face's own typographic ascent.
+    pub(crate) typographic_ascent: bool,
     notes: Vec<EmbeddingNote>,
 }
 
@@ -202,7 +209,7 @@ impl Font {
             path: Some(path.to_owned()),
             source,
         })?;
-        Self::embed(face, Some(path))
+        Self::embed(face, Some(path), false)
     }
 
     /// Reads face `face_index` of a TrueType or OpenType font or font collection in
@@ -214,7 +221,7 @@ impl Font {
     pub fn from_bytes(data: impl Into<Arc<[u8]>>, face_index: u32) -> Result<Self> {
         let face = FontFace::from_bytes(data, face_index)
             .map_err(|source| Error::Font { path: None, source })?;
-        Self::embed(face, None)
+        Self::embed(face, None, false)
     }
 
     /// A face read by `officewright-font`, for example one a
@@ -236,7 +243,24 @@ impl Font {
     /// all, an FDSelect of more than 2,048 ranges, or a CFF `.notdef` glyph that takes more
     /// than 65,536 operands, operators and hint mask bytes to decompile).
     pub fn from_face(face: FontFace) -> Result<Self> {
-        Self::embed(face, None)
+        Self::embed(face, None, false)
+    }
+
+    /// [`from_face`](Self::from_face) for a face that stands in for a font whose PDF Word
+    /// writes with its typographic ascent
+    /// ([`Resolution::typographic_ascent`](officewright_font::Resolution::typographic_ascent)):
+    /// the font descriptor then gives the face's own typographic ascent as its ascent, as
+    /// [`resolve`](Self::resolve) does for such a substitute.
+    ///
+    /// One of the drawing primitives the layout engine paints with: public, but exempt
+    /// from semantic versioning until officewright 1.0 (feature `unstable-drawing`).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`from_face`](Self::from_face).
+    #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
+    pub fn from_face_with_typographic_ascent(face: FontFace) -> Result<Self> {
+        Self::embed(face, None, true)
     }
 
     /// The font a [`FontResolver`] chooses for `request`, for embedding: the requested
@@ -249,7 +273,10 @@ impl Font {
     /// license restricts. A style the face lacks is reported as synthetic bold or italic,
     /// and [`Page::add_text`](crate::Page::add_text) draws it on top of the face, as the
     /// layout engine does: italic slanted by a third about the baseline, bold filled and
-    /// stroked with a stroke a thirtieth of the size wide.
+    /// stroked with a stroke a thirtieth of the size wide. A metric-compatible substitute
+    /// of a font whose PDF Word writes with its typographic ascent (Carlito for Calibri,
+    /// [`Resolution::typographic_ascent`](officewright_font::Resolution::typographic_ascent))
+    /// gives its own typographic ascent in the font descriptor, as Word gives the font's.
     ///
     /// ```no_run
     /// use officewright_font::{FontBook, FontRequest, FontResolver};
@@ -276,6 +303,7 @@ impl Font {
             bold: resolution.synthetic_bold(),
             italic: resolution.synthetic_italic(),
         };
+        let typographic_ascent = resolution.typographic_ascent();
         let Some(id) = resolution.face() else {
             return Err(Error::FontNotFound {
                 family: request.family().to_owned(),
@@ -287,7 +315,7 @@ impl Font {
             path: path.map(Path::to_owned),
             source,
         })?;
-        let mut font = Self::embed(face, path)?;
+        let mut font = Self::embed(face, path, typographic_ascent)?;
         font.synthetic = synthetic;
         Ok(font)
     }
@@ -297,7 +325,7 @@ impl Font {
         self.synthetic
     }
 
-    fn embed(face: FontFace, path: Option<&Path>) -> Result<Self> {
+    fn embed(face: FontFace, path: Option<&Path>, typographic_ascent: bool) -> Result<Self> {
         let name = postscript_name(&face);
         let permissions = face.embedding();
         if !permissions.allows_embedding() || permissions.bitmap_only() {
@@ -334,6 +362,7 @@ impl Font {
                 face,
                 name,
                 whole,
+                typographic_ascent,
                 notes,
             })),
             synthetic: Synthetic::default(),

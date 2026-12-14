@@ -440,7 +440,9 @@ fn a_symbol_that_is_a_soft_hyphen_stays_with_the_character_before_it() -> TestRe
     // Symbol 00AD of Noto Sans, which is no symbol font, is its soft hyphen (issue #164).
     // Its symbol F0AD is U+F0AD, which it has no glyph for, in a run of its own, as Word
     // draws it (#509). Carlito has no soft hyphen: its symbol 00AD is no soft hyphen
-    // either, but U+F0AD, in the run of the Carlito text around it.
+    // either, but U+F0AD. It is a run of its own: Carlito asked for by name is another
+    // PDF font than Carlito drawn for Calibri, which gives Calibri's typographic ascent
+    // (#649), as Word draws the text and the symbol in two fonts.
     let book = book()?;
     let mut document = Document::default();
     let id = document.add_run_style(
@@ -472,7 +474,14 @@ fn a_symbol_that_is_a_soft_hyphen_stays_with_the_character_before_it() -> TestRe
             run("cd", "Carlito")
         ]
     );
-    assert_eq!(runs("Carlito", 0x00AD)?, [run("ab\u{F0AD}cd", "Carlito")]);
+    assert_eq!(
+        runs("Carlito", 0x00AD)?,
+        [
+            run("ab", "Carlito"),
+            run("\u{F0AD}", "Carlito"),
+            run("cd", "Carlito")
+        ]
+    );
     Ok(())
 }
 

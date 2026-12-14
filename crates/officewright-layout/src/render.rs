@@ -282,7 +282,7 @@ fn render(
 /// page to page.
 struct PdfPages<'a> {
     document: &'a Document,
-    pdf_fonts: HashMap<FaceId, Option<pdf::Font>>,
+    pdf_fonts: HashMap<(FaceId, bool), Option<pdf::Font>>,
     images: HashMap<ImageId, Option<pdf::Image>>,
     pdf: pdf::Document,
     /// What painting reported, for the report of the layout pass whose PDF this is.
@@ -447,8 +447,10 @@ impl PageSink for PdfPages<'_> {
 struct Painter<'a, 'f, 'b> {
     document: &'a Document,
     fonts: &'f mut Fonts<'b>,
-    /// The PDF font of every face drawn so far; `None` for one that cannot be embedded.
-    pdf_fonts: HashMap<FaceId, Option<pdf::Font>>,
+    /// The PDF font of every face drawn so far, apart for a face drawn as itself and as
+    /// the substitute of a font Word writes with its typographic ascent (`true`); `None`
+    /// for one that cannot be embedded.
+    pdf_fonts: HashMap<(FaceId, bool), Option<pdf::Font>>,
     /// The PDF image of every picture drawn so far; `None` for one that cannot be drawn.
     images: HashMap<ImageId, Option<pdf::Image>>,
     pdf: pdf::Document,
@@ -711,7 +713,7 @@ impl Painter<'_, '_, '_> {
             }
             // A face that cannot be embedded at all is reported as such, once.
             if font.is_none() {
-                match self.font(run.face) {
+                match self.font(run.face, run.typographic_ascent) {
                     Some(made) => font = Some(made),
                     None => return Vec::new(),
                 }
@@ -792,15 +794,23 @@ impl Painter<'_, '_, '_> {
     }
 
     /// The PDF font of face `id`, made once, with what its license or format restricts
-    /// reported; `None`, reported once, when it cannot be embedded.
-    fn font(&mut self, id: FaceId) -> Option<pdf::Font> {
-        if let Some(font) = self.pdf_fonts.get(&id) {
+    /// reported; `None`, reported once, when it cannot be embedded. Where the face stands
+    /// in for a font whose PDF Word writes with its typographic ascent (`typographic`,
+    /// Carlito for Calibri), a PDF font of its own gives the face's typographic ascent, so
+    /// that the face's text as itself keeps the font Word writes for it.
+    fn font(&mut self, id: FaceId, typographic: bool) -> Option<pdf::Font> {
+        if let Some(font) = self.pdf_fonts.get(&(id, typographic)) {
             return font.clone();
         }
         let face = self.fonts.face(id);
         let font = face.and_then(|face| {
             let name = face.face().names().family().unwrap_or("a font").to_owned();
-            match pdf::Font::from_face(face.face().clone()) {
+            let font = if typographic {
+                pdf::Font::from_face_with_typographic_ascent(face.face().clone())
+            } else {
+                pdf::Font::from_face(face.face().clone())
+            };
+            match font {
                 Ok(font) => {
                     for note in font.embedding_notes() {
                         self.note(
@@ -828,7 +838,7 @@ impl Painter<'_, '_, '_> {
                 }
             }
         });
-        self.pdf_fonts.insert(id, font.clone());
+        self.pdf_fonts.insert((id, typographic), font.clone());
         font
     }
 
@@ -1797,6 +1807,7 @@ mod tests {
             h_scale: 1.0,
             synthetic_bold: false,
             synthetic_italic: false,
+            typographic_ascent: false,
             origin: Point { x: Pt(x), y: Pt(y) },
             clusters: offsets
                 .iter()
