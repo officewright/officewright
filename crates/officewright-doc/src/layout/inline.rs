@@ -705,11 +705,6 @@ fn style_of(inline: &ir::Inline) -> Option<ir::RunStyleId> {
     }
 }
 
-/// What a field is and the number format its `\*` switch gives, from its instruction:
-/// the name first, case-insensitive (`PAGE`, `NUMPAGES`, `SECTIONPAGES` are computed by
-/// the layout), then switches. Of the format switches, the case of `ROMAN` and
-/// `ALPHABETIC` gives the case of the result; MERGEFORMAT, CHARFORMAT and the case
-/// switches are not number formats.
 /// The case a field's general formatting switches give the value the layout computes:
 /// the first of `\* Upper`, `\* Lower`, `\* FirstCap` and `\* Caps`, before or
 /// after the number format (ECMA-376 Part 1, §17.16.4.1). Word writes "Twenty-Seven" for
@@ -735,6 +730,11 @@ fn case_of(instruction: &str) -> ir::FieldCase {
     ir::FieldCase::AsWritten
 }
 
+/// What a field is and the number format its `\*` switch gives, from its instruction:
+/// the name first, case-insensitive (`PAGE`, `NUMPAGES`, `SECTIONPAGES` are computed by
+/// the layout), then switches. Of the format switches, the case of `ROMAN` and
+/// `ALPHABETIC` gives the case of the result; MERGEFORMAT, CHARFORMAT and the case
+/// switches are not number formats.
 fn parse(instruction: &str) -> (ir::FieldKind, Option<ir::NumberFormat>) {
     let mut words = instruction.split_whitespace();
     let name = words.next().unwrap_or_default();
