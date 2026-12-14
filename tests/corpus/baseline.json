@@ -1636,10 +1636,10 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-greek-caps.docx": {
-      "line_agreement": 0.6154,
-      "ssim_mean": 0.9833,
-      "ssim_min": 0.9833,
-      "text_score": 0.8759
+      "line_agreement": 0.6538,
+      "ssim_mean": 0.9861,
+      "ssim_min": 0.9861,
+      "text_score": 0.8819
     },
     "tests/corpus/word-rules/E-header-cut-distance.docx": {
       "line_agreement": 1.0,

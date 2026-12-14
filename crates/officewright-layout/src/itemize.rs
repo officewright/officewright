@@ -569,7 +569,9 @@ impl Builder<'_, '_, '_> {
                 continue;
             }
             let lowercase = ch.is_lowercase();
-            let upper = style.caps() || (style.small_caps() && lowercase);
+            // A polytonic letter is not capitalized ([`polytonic`]); small capitals draw a
+            // lower-case one as a smaller lower-case letter (`E-greek-caps`, case 13).
+            let upper = !polytonic(ch) && (style.caps() || (style.small_caps() && lowercase));
             if !('\u{300}'..='\u{36F}').contains(&ch) {
                 raised_greek = greek && upper && lowercase && is_greek(ch);
             }
@@ -1217,13 +1219,10 @@ fn uppercase(ch: char, turkic: bool, greek: bool) -> Vec<char> {
 /// - in any other language they keep it, as Unicode's capitals do: ΜΆΙΟΣ (cases 01 to 04
 ///   with the document's en-US, 09 and 10 with `w:lang en-US`). That text without a
 ///   language keeps it too is a hypothesis.
-///
-/// That the letters with an oxia, which Unicode takes for the tonos, are drawn as those
-/// with the tonos is a hypothesis.
 fn greek_capital(ch: char, greek: bool) -> Option<char> {
     match ch {
-        '\u{390}' | '\u{1FD3}' => return Some('\u{3AA}'),
-        '\u{3B0}' | '\u{1FE3}' => return Some('\u{3AB}'),
+        '\u{390}' => return Some('\u{3AA}'),
+        '\u{3B0}' => return Some('\u{3AB}'),
         _ => {}
     }
     if !greek {
@@ -1237,22 +1236,22 @@ fn greek_capital(ch: char, greek: bool) -> Option<char> {
         '\u{3CC}' => '\u{39F}',
         '\u{3CD}' => '\u{3A5}',
         '\u{3CE}' => '\u{3A9}',
-        // The same letters with an oxia, which Unicode takes for the tonos.
-        '\u{1F71}' => '\u{391}',
-        '\u{1F73}' => '\u{395}',
-        '\u{1F75}' => '\u{397}',
-        '\u{1F77}' => '\u{399}',
-        '\u{1F79}' => '\u{39F}',
-        '\u{1F7B}' => '\u{3A5}',
-        '\u{1F7D}' => '\u{3A9}',
         _ => return None,
     })
 }
 
-/// Whether `ch` is in Unicode's Greek and Coptic block (monotonic Greek; polytonic
-/// letters keep their accents).
+/// Whether `ch` is in Unicode's Greek and Coptic block (monotonic Greek).
 fn is_greek(ch: char) -> bool {
     matches!(ch, '\u{370}'..='\u{3FF}')
+}
+
+/// Whether `ch` is in Unicode's Greek Extended block (polytonic Greek), whose letters Word
+/// does not capitalize in capitals or small capitals: it draws ἄ ῆ ὦ ἄλλος as ἄ ῆ ὦ ἄΛΛΟΣ
+/// in either (`E-greek-caps`, cases 12 and 13, with the document's en-US; #733). That it
+/// leaves every letter of the block so, those with an oxia that Unicode takes for the
+/// tonos included, and in every language, is a hypothesis.
+fn polytonic(ch: char) -> bool {
+    matches!(ch, '\u{1F00}'..='\u{1FFF}')
 }
 
 /// The script of each character, with characters common to scripts and inherited ones
@@ -1615,14 +1614,15 @@ mod tests {
             ("E\u{301}".to_owned(), "e\u{301}".to_owned())
         );
         // The same letters written otherwise are drawn the same: ΐ fully decomposed, and
-        // with a combining dialytika and tonos, and ό with an oxia.
+        // with a combining dialytika and tonos. ό with an oxia is a polytonic letter, which
+        // stays as it is (#733).
         assert_eq!(
             drawn(
                 &mut setup,
                 "\u{3B9}\u{308}\u{301}\u{3B9}\u{344}\u{1F79}",
                 small
             ),
-            both("\u{399}\u{308}\u{399}\u{308}\u{39F}")
+            both("\u{399}\u{308}\u{399}\u{308}\u{1F79}")
         );
         // In capitals, a capital typed with its tonos keeps it, composed or not, as small
         // capitals keep it; capitals with small capitals are capitals.
@@ -1692,6 +1692,45 @@ mod tests {
                 "{language:?}"
             );
         }
+    }
+
+    #[test]
+    fn polytonic_greek_is_not_capitalized_and_small_capitals_draw_it_smaller() {
+        // #733: Word draws ἄ ῆ ὦ ἄλλος in capitals and small capitals as ἄ ῆ ὦ ἄΛΛΟΣ, in
+        // small capitals the polytonic letters as smaller lower case (E-greek-caps, cases
+        // 12 and 13).
+        let mut setup = Setup::new(vec![minimal()]);
+        let typed = "\u{1F04} \u{1FC6} \u{1F66} \u{1F04}\u{3BB}\u{3BB}\u{3BF}\u{3C2}";
+        let drawn = "\u{1F04} \u{1FC6} \u{1F66} \u{1F04}\u{39B}\u{39B}\u{39F}\u{3A3}";
+        for language in ["en-US", "el-GR"] {
+            let caps = setup.style(tagged(plain(TEST).with_caps(true), language));
+            let (itemized, _, _) = setup.run(&[Inline::text(typed, caps)]);
+            assert_eq!(runs(&itemized), [(drawn, typed, 10.0)], "{language}");
+            let small = setup.style(tagged(plain(TEST).with_small_caps(true), language));
+            let (itemized, _, _) = setup.run(&[Inline::text(typed, small)]);
+            assert_eq!(
+                runs(&itemized),
+                [
+                    ("\u{1F04}", "\u{1F04}", 8.0),
+                    (" ", " ", 10.0),
+                    ("\u{1FC6}", "\u{1FC6}", 8.0),
+                    (" ", " ", 10.0),
+                    ("\u{1F66}", "\u{1F66}", 8.0),
+                    (" ", " ", 10.0),
+                    (
+                        "\u{1F04}\u{39B}\u{39B}\u{39F}\u{3A3}",
+                        "\u{1F04}\u{39B}\u{39B}\u{39F}\u{3A3}",
+                        8.0
+                    ),
+                ],
+                "{language}"
+            );
+        }
+        // Capitals of the block, and its title-case letters, stay as they are too, where
+        // Unicode would write ᾈ as two letters.
+        let caps = setup.style(plain(TEST).with_caps(true));
+        let (itemized, _, _) = setup.run(&[Inline::text("\u{1F0C}\u{1F88}", caps)]);
+        assert_eq!(itemized.text, "\u{1F0C}\u{1F88}");
     }
 
     #[test]
