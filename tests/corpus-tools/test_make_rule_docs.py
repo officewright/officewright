@@ -9990,5 +9990,141 @@ class InlineVmlBoxPlaces(unittest.TestCase):
                                             "flowed" in label))), 1, label)
 
 
+class InlineVmlBoxContexts(unittest.TestCase):
+    """Batch 15 (#650): an inline VML text box in a paragraph with space before, in a table
+    cell, inside a link and inside a text box; each case's label read against its markup."""
+
+    BEFORE = re.compile(r"(\d+) pt space before")
+
+    def body(self, name):
+        doc = next(doc for doc in rules.documents() if doc.name == name)
+        self.assertEqual(doc.mode, 15)
+        return ElementTree.fromstring(dict(rules.parts(doc))["word/document.xml"]).find(
+            f"{W}body")
+
+    def order(self, element):
+        """The runs directly under element, and under a w:hyperlink there, in order: their
+        text, or "BOX" for a run that holds a drawing or a VML picture at any depth."""
+        out = []
+        for r in element:
+            if r.tag == f"{W}hyperlink":
+                out += ["LINK", *self.order(r), "END"]
+            elif r.tag == f"{W}r":
+                if any(e.tag in (f"{W}drawing", f"{W}pict") for e in r.iter()):
+                    out.append("BOX")
+                else:
+                    out += [t.text or "" for t in r.iter(f"{W}t")]
+        return out
+
+    def box(self, element, label, size):
+        """The one box element holds, of the kind the label names, size (width, height) pt."""
+        shapes = [s for s in element.iter(f"{VML}shape")]
+        inlines = [i for i in element.iter(f"{WP}inline")]
+        if "DrawingML" in label:
+            self.assertEqual(len(shapes), 0, label)
+            (inline,) = inlines
+            extent = inline.find(f"{WP}extent")
+            self.assertEqual((int(extent.get("cx")), int(extent.get("cy"))),
+                             (size[0] * EMU_PT, size[1] * EMU_PT), label)
+            self.assertIn("DrawingML text box", label)
+            self.assertIsNotNone(inline.find(f".//{W}txbxContent"), label)
+            return inline
+        self.assertIn("VML text box", label)
+        (shape,) = shapes
+        self.assertEqual(shape.get("type"), "#_x0000_t202", label)
+        css = b14_css(shape)
+        self.assertEqual((css["width"], css["height"]), (f"{size[0]}pt", f"{size[1]}pt"), label)
+        self.assertNotIn("position", css, "inline")
+        return shape
+
+    def shapetype_first(self, body):
+        """The text box shapetype comes before the first VML shape that uses it."""
+        elements = [e for e in body.iter() if e.tag in (f"{VML}shapetype", f"{VML}shape")]
+        self.assertEqual(elements[0].tag, f"{VML}shapetype")
+        self.assertEqual(elements[0].get("id"), "_x0000_t202")
+        self.assertEqual(elements[1].get("type"), "#_x0000_t202")
+
+    def before(self, p):
+        spacing = p.find(f"{W}pPr/{W}spacing")
+        return None if spacing is None else spacing.get(f"{W}before")
+
+    def test_contexts(self):
+        body = self.body("E-textbox-vml-inline-contexts")
+        children = list(body)
+        labels = [e for e in children if e.tag == f"{W}p"
+                  and re.match(r"Case \d\d: ", b14_text(e))]
+        self.assertEqual([b14_text(p)[:8] for p in labels],
+                         [f"Case {n:02d}:" for n in range(1, 6)])
+        anchors = {}
+        for n, label_p in enumerate(labels, 1):
+            label = b14_text(label_p)
+            self.assertIsNotNone(label_p.find(f"{W}pPr/{W}keepNext"), label)
+            following = children[children.index(label_p) + 1]
+            in_table = "one-cell table" in label
+            if in_table:
+                self.assertEqual(following.tag, f"{W}tbl", label)
+                (tc,) = following.iter(f"{W}tc")
+                (holder,) = tc.findall(f"{W}p")
+            else:
+                holder = following
+                self.assertEqual(holder.tag, f"{W}p", label)
+            after = children[children.index(following) + 1]
+            self.assertEqual(b14_text(after), f"The paragraph after case {n:02d}.")
+            (points,) = self.BEFORE.findall(label)
+            self.assertEqual(self.before(holder), str(int(points) * 20), label)
+            self.assertIsNotNone(holder.find(f"{W}pPr/{W}keepLines"), label)
+            box = self.box(holder, label, (216, 54))
+            words = [f"Case {n:02d} ", "BOX", " after the box."]
+            links = holder.findall(f"{W}hyperlink")
+            if "inside a link" in label:
+                (link,) = links
+                anchors[link.get(f"{W}anchor")] = n
+                self.assertEqual(self.order(holder), ["LINK", *words, "END"], label)
+                self.assertIn(box, list(link.iter()))
+            else:
+                self.assertEqual(links, [], label)
+                self.assertEqual(self.order(holder), words, label)
+        # Each link goes to a bookmark of its own on the last page.
+        self.assertEqual(anchors, {"Target_04": 4, "Target_05": 5})
+        marks = {b.get(f"{W}name"): p for p in body.findall(f"{W}p")
+                 for b in p.findall(f"{W}bookmarkStart")}
+        self.assertEqual(set(marks), set(anchors))
+        paragraphs = body.findall(f"{W}p")
+        (last_page,) = [i for i, p in enumerate(paragraphs)
+                        if p.find(f"{W}pPr/{W}pageBreakBefore") is not None]
+        self.assertEqual(paragraphs[last_page], marks["Target_04"])
+        for name, p in marks.items():
+            self.assertGreaterEqual(paragraphs.index(p), last_page, name)
+        self.assertEqual(b14_text(marks["Target_05"]), "Target of case 05's link.")
+        self.shapetype_first(body)
+
+    def test_in_box(self):
+        body = self.body("E-textbox-vml-inline-in-box")
+        paragraphs = body.findall(f"{W}p")
+        labels = [p for p in paragraphs if re.match(r"Case \d\d: ", b14_text(p))]
+        self.assertEqual(len(labels), 2)
+        for n, label_p in enumerate(labels, 1):
+            label = b14_text(label_p)
+            holder = paragraphs[paragraphs.index(label_p) + 1]
+            self.assertEqual(b14_text(paragraphs[paragraphs.index(label_p) + 2]),
+                             f"The paragraph after case {n:02d}.")
+            # The outer box: an inline DrawingML text box of 324 x 108 pt, alone in its
+            # paragraph.
+            (outer,) = holder.iter(f"{WP}inline")
+            extent = outer.find(f"{WP}extent")
+            self.assertEqual((int(extent.get("cx")), int(extent.get("cy"))),
+                             (324 * EMU_PT, 108 * EMU_PT))
+            self.assertIn("inside an inline DrawingML text box of 324 x 108 pt", label)
+            self.assertIn("inline VML text box of 144 x 36 pt", label)
+            # The outer box's own content comes first; the VML box's is inside it.
+            content = next(outer.iter(f"{W}txbxContent"))
+            (inner,) = content.findall(f"{W}p")
+            (points,) = self.BEFORE.findall(label)
+            self.assertEqual(self.before(inner), str(int(points) * 20), label)
+            self.box(inner, "VML text box", (144, 36))
+            self.assertEqual(self.order(inner), [f"Case {n:02d} ", "BOX", " after."])
+        self.shapetype_first(body)
+
+
 if __name__ == "__main__":
     unittest.main()

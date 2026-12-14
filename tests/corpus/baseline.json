@@ -704,6 +704,8 @@
     "tests/corpus/word-rules/E-textbox-insets.docx": "opened",
     "tests/corpus/word-rules/E-textbox-lists.docx": "opened",
     "tests/corpus/word-rules/E-textbox-spacing.docx": "opened",
+    "tests/corpus/word-rules/E-textbox-vml-inline-contexts.docx": "opened",
+    "tests/corpus/word-rules/E-textbox-vml-inline-in-box.docx": "opened",
     "tests/corpus/word-rules/E-textbox-vml-inline-page-top.docx": "opened",
     "tests/corpus/word-rules/E-textbox-vml-inline-second-line.docx": "opened",
     "tests/corpus/word-rules/E-textbox-vml-inline-shapes.docx": "opened",
