@@ -13614,11 +13614,12 @@ def picture_turned(mode: int = 15) -> Doc:
 # other name the font table gives (w:altName; Calibri for Public Sans in
 # tests/corpus/business/form-gsa-dira-dias-template), and Times New Roman for a font of unknown
 # design (w:family auto; Helvetica Neue in contract-hhs-teaming-agreement). Every font here but
-# the names of real ones is invented, one for each case, and so is every other name that no
-# font has. The PDF comes from the copy Word saves first, and Word may write another name of its
-# own into an entry: in the re-saved copies of those two documents it did so for the two missing
-# fonts whose entries have no w:sig, and for no other. So the entries here have one unless the
-# label says otherwise, and the re-saved copy's font table is read beside the PDF's fonts.
+# the names of real ones is invented, one for each case, and no two cases give the same other
+# name. The PDF comes from the copy Word saves first, and Word may write another name of its own
+# into an entry: in the re-saved copies of those two documents it did so for two of the three
+# missing fonts whose entries have no w:sig (one of the two shared its other name with the
+# third), and for none with one. So the entries here have a w:sig unless the label says
+# otherwise, and the re-saved copy's font table is read beside the PDF's fonts.
 MISSING_SAMPLE = "ABCXYZ 0123456789 mill"
 CYRILLIC_SAMPLE = "АБВГДЖЩ 0123456789 жщю"
 CHINESE_SAMPLE = "中文字体测试 ABC 0123456789"
@@ -13683,8 +13684,8 @@ def missing_font_cases() -> list[tuple[str, str | None, str | None, str]]:
             ("roman", "Other Face {}", True), ("auto", "Other Face {}", True),
             ("auto", "Calibri", True), ("auto", "Other Face {},Arial", True),
             ("auto", "Other Face {}, Arial", True), ("auto", "Arial,Courier New", True),
-            ("swiss", "Other Face {};Courier New", True), ("auto", "Calibri", False),
-            ("roman", "Arial", False), ("swiss", "Other Face {}", False)):
+            ("swiss", "Other Face {};Courier New", True), ("auto", "Georgia", False),
+            ("roman", "Verdana", False), ("swiss", "Other Face {}", False)):
         alt = alt.format(f"{len(cases) + 1:02d}")
         add(f'{said_of(family, "variable")}, w:altName "{alt}"' + ("" if sig else ", no w:sig"),
             font_entry(family, alt=alt, sig=sig))

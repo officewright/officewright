@@ -16034,7 +16034,10 @@ class MissingFonts(unittest.TestCase):
             self.assertEqual(int(sig.get(f"{W}csb0"), 16), self.CODE_PAGES[code])
             self.assertEqual({len(sig.get(f"{W}{part}")) for part in
                               ("usb0", "usb1", "usb2", "usb3", "csb0", "csb1")}, {8})
-        # An absent name given as another font's altName stands in no other case.
+        # No two cases give the same altName; an absent one carries its case's number.
+        names = [alt.get(f"{W}val") for alt in
+                 doc_part(self.doc, "word/fontTable.xml").iter(f"{W}altName")]
+        self.assertEqual((len(names), len(set(names))), (15, 15))
         absent = re.findall(r"Other Face (\d\d)", " ".join(said for said, *_ in self.cases))
         self.assertEqual(absent, [f"{n:02d}" for n, (said, *_) in enumerate(self.cases, 1)
                                   if "Other Face" in said])
