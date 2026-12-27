@@ -312,11 +312,14 @@ impl Baseline {
     }
 }
 
-/// Whether a score dropped, stayed within the tolerance or rose from `old` to `new`.
+/// Whether a score dropped, stayed within the tolerance or rose from `old` to `new`. The
+/// difference is rounded to the four decimals scores have, so that a move by just the
+/// tolerance is within it wherever it starts, here and in `scripts/merge-main.py`.
 fn movement(old: f64, new: f64) -> Ordering {
-    if new < old - SCORE_TOLERANCE {
+    let moved = ((new - old) * 1e4).round() / 1e4;
+    if moved < -SCORE_TOLERANCE {
         Ordering::Less
-    } else if new > old + SCORE_TOLERANCE {
+    } else if moved > SCORE_TOLERANCE {
         Ordering::Greater
     } else {
         Ordering::Equal
@@ -738,6 +741,22 @@ mod tests {
         }
         assert_eq!(passed, [true, false, false]);
         assert_eq!(baseline.scores["a"]["ssim_mean"], 0.95);
+    }
+
+    #[test]
+    fn a_move_by_just_the_tolerance_is_within_it_wherever_it_starts() {
+        for score in 0..=9900 {
+            let (low, high) = (f64::from(score) / 1e4, f64::from(score + 100) / 1e4);
+            let more = f64::from(score + 101) / 1e4;
+            assert!(
+                movement(high, low).is_eq() && movement(low, high).is_eq(),
+                "{low}"
+            );
+            assert!(
+                movement(more, low).is_lt() && movement(low, more).is_gt(),
+                "{low}"
+            );
+        }
     }
 
     #[test]
