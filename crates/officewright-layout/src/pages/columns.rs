@@ -105,7 +105,7 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
             .compat_flags()
             .iter()
             .any(|flag| matches!(flag, CompatFlag::Other(name) if name == "noColumnBalance"));
-        if columns > 1 && lines > 1 && !self.column_broken && wanted {
+        if columns > 1 && lines > 1 && !page.column_broken && wanted {
             let mut location = Location::default();
             location.push(Step::Field("sections"));
             location.push(Step::Index(section));

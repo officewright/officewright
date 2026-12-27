@@ -1154,6 +1154,33 @@ fn columns_a_continuous_section_follows_are_reported_as_not_balanced() {
     assert!(!report(two(), &broken, below, false));
     assert!(!report(two(), &four, SectionStart::NextPage, false));
     assert!(!report(two(), &four, below, true));
+    // A break on the page before: the columns of the last page are balanced.
+    let broken_before = |style| {
+        let mut blocks = broken(style);
+        blocks.extend(one_line_each(style, 8));
+        blocks
+    };
+    assert!(report(two(), &broken_before, below, false));
+    // A line in each column, the second of a next-column section: neither has more to balance.
+    let document = document(|style, _| {
+        let section = |start| {
+            Section::new(setup())
+                .with_start(start)
+                .with_columns(two())
+                .with_blocks(one_line_each(style, 1))
+        };
+        vec![
+            section(SectionStart::NextPage),
+            section(SectionStart::NextColumn),
+            section(below),
+        ]
+    });
+    let (laid, messages) = lay(&document);
+    assert_eq!(laid.pages[0].areas.len(), 2);
+    assert!(
+        !messages.iter().any(|m| m.contains("not balanced")),
+        "{messages:?}"
+    );
 }
 
 #[test]
@@ -1310,4 +1337,30 @@ fn a_line_between_columns_goes_down_to_the_deepest() {
     let own = wide(&[50.0, 80.0, 60.0]).with_separator(true);
     let gaps = case(own, &|style| one_line_each(style, 17));
     assert_eq!(gaps, [[(80.0, 20.0, 180.0), (180.0, 20.0, 180.0)]]);
+}
+
+#[test]
+fn a_column_of_footnotes_alone_has_no_line_before_it() {
+    // A line with a note of 20 lines, then a line, in two columns with a line between them:
+    // on page 1 the second column holds nothing but the rest of the note, and on page 2 the
+    // first, with the next line in the second.
+    let document = with_notes(&[20], |style, notes| {
+        let blocks = vec![referencing(style, notes[0]), lines(style, 1, exact())];
+        vec![
+            Section::new(setup())
+                .with_columns(two().with_separator(true))
+                .with_blocks(blocks),
+        ]
+    });
+    let (laid, _) = lay(&document);
+    let between: Vec<Vec<_>> = laid
+        .pages
+        .iter()
+        .map(|page| {
+            let mut lines = drawn_lines(page);
+            lines.retain(|(from, to, _)| from == to);
+            lines
+        })
+        .collect();
+    assert_eq!(between, [vec![], vec![(150.0, 150.0, 20.0)]]);
 }
