@@ -2033,27 +2033,25 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     let glyphs = self.glyph_descent(*item);
                     extent.add(metrics, self.position(*item), glyphs);
                 }
-                // A tab in a symbol font gives its line no height of its own: Word keeps a line
-                // of Calibri text with a tab in Officewright Test Symbol as tall as one
-                // without it (`E-tab-leader-no-underscore.docx`, cases 01 to 05, #687).
-                // Whether a tab in another font or size than its text is left out too is open
-                // until a Word render (#740), and so is the height of a line that holds such a
-                // tab alone: the empty line's, as nothing else gives it one.
+                // A tab gives its line no height of its own, whatever its font and size, with a
+                // leader or without one, and a line of tabs alone is as tall as an empty line
+                // (`E-tab-line-height.docx`, cases 01 to 15; #687, #801). The dots of a leader
+                // still count for how far down the line draws. A tab of the list label keeps
+                // the label's height, which has the same font: a hypothesis until a Word
+                // render.
                 PieceKind::Tab { item, leader } => {
                     let style = item_style(self.itemized, *item)
                         .filter(|&style| !self.style_is_symbol(style));
                     if let Some(style) = style {
-                        let mut metrics = self.style_metrics(style);
                         if *item < label_end {
                             label = true;
-                            metrics = no_descent(metrics);
+                            let metrics = no_descent(self.style_metrics(style));
+                            extent.add_undrawn(metrics);
                         }
                         // The glyphs of a leader are raised with the tab's text.
-                        if *leader == TabLeader::None {
-                            extent.add_undrawn(metrics);
-                        } else {
+                        if *leader != TabLeader::None {
                             let glyphs = self.leader_descent(style);
-                            extent.add(metrics, Pt(0.0), glyphs);
+                            extent.glyphs = extent.glyphs.max(glyphs);
                         }
                     }
                 }
@@ -3362,13 +3360,13 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_in_a_symbol_font_gives_its_line_no_height() {
+    fn a_tab_gives_its_line_no_height_in_any_font() {
         use crate::metrics::{TypoRule, line_metrics};
         use crate::testing::{face, renamed, with_symbol_cmap};
         // #687: Word keeps a line of Calibri text with a tab in Officewright Test Symbol as
         // tall as one without it (`E-tab-leader-no-underscore.docx`, cases 01 to 05). A tab
         // at 20 pt in Symb, a symbol font, before "A" at 10 pt in the test font: the line is
-        // as tall as the text. A tab at 20 pt in the test font still makes it taller.
+        // as tall as the text. A tab at 20 pt in the test font alike (#801).
         let symbol = renamed(with_symbol_cmap(minimal()), "Officewright Symb");
         let book = book(vec![minimal(), symbol]);
         let height = |tab_family: &str| -> f64 {
@@ -3401,9 +3399,56 @@ mod tests {
         let text = line_metrics(&face(minimal()), Pt(10.0), TypoRule::default());
         let alone = text.ascent.0 + text.leading.0 + text.descent.0;
         assert!((height("Officewright Symb") - alone).abs() < 1e-9);
-        assert!(height("Officewright Test") > alone + 1.0);
+        assert!((height("Officewright Test") - alone).abs() < 1e-9);
         // Review of #760: Wingdings, a symbol font that is not installed here, alike.
         assert!((height("Wingdings") - alone).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_line_of_tabs_alone_is_as_tall_as_an_empty_one() {
+        use crate::metrics::{TypoRule, line_metrics};
+        use crate::testing::face;
+        // Word's render of `E-tab-line-height.docx`, cases 13 to 15 (#801): a line that holds
+        // only a tab is as tall as an empty line of the paragraph's mark. Here the mark has
+        // 10 pt and the tab 20; with a dot leader the line draws as far down as its dots.
+        let book = book(vec![minimal()]);
+        let line = |leader: TabLeader| {
+            let mut document = Document::default();
+            let [mark, tab] = [10.0, 20.0].map(|size| {
+                document.add_run_style(
+                    RunStyle::default()
+                        .with_fonts(RunFonts::new("Officewright Test"))
+                        .with_size(Pt(size)),
+                )
+            });
+            let stop = crate::ir::TabStop::default().with_position(Pt(100.0));
+            let props = ParagraphProps::default().with_tabs([stop.with_leader(leader)]);
+            let paragraph = Paragraph::new(mark)
+                .with_props(props)
+                .with_inlines([Inline::tab(tab)]);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            let location = Location::default();
+            let layout = lay_out(
+                &document,
+                &paragraph,
+                Pt(200.0),
+                &mut fonts,
+                &mut shaper,
+                &location,
+            );
+            let line = layout.lines.first().expect("a line");
+            (line.height.0, line.glyph_descent.0)
+        };
+        let of = |size| line_metrics(&face(minimal()), Pt(size), TypoRule::default());
+        let (mark, tab) = (of(10.0), of(20.0));
+        let empty = mark.ascent.0 + mark.leading.0 + mark.descent.0;
+        let (height, glyphs) = line(TabLeader::None);
+        assert!((height - empty).abs() < 1e-9, "{height}");
+        assert!((glyphs - mark.descent.0).abs() < 1e-9, "{glyphs}");
+        let (height, glyphs) = line(TabLeader::Dot);
+        assert!((height - empty).abs() < 1e-9, "{height}");
+        assert!((glyphs - tab.descent.0).abs() < 1e-9, "{glyphs}");
     }
 
     #[test]
