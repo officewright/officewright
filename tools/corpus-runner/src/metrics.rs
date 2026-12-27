@@ -69,6 +69,13 @@ pub struct Scores {
     /// as not complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub word_fonts_complete: Option<bool>,
+    /// The characters of Word's text per font, from the runs that `word_text_fonts` takes
+    /// its fonts from, in all the stories the export holds, those no page shows among
+    /// them; `(unresolved)` for a font without a name. `None` unless the export holds the
+    /// runs of every paragraph with text: a paragraph's first character says nothing of
+    /// how much of it a font sets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_font_characters: Option<BTreeMap<String, u64>>,
     /// The fonts of Word's text, by the story they are in (`main`, `footnotes`,
     /// `primary-header`, ...): those of its runs of two or more characters, paragraph
     /// marks left out, or without the runs, of each first character of a paragraph with
@@ -89,6 +96,7 @@ impl Scores {
         if let Some(fonts) = word_fonts(reference)? {
             self.word_fonts = Some(fonts.all);
             self.word_fonts_complete = Some(fonts.complete);
+            self.word_font_characters = fonts.characters;
             self.word_text_fonts = Some(fonts.text);
         }
         Ok(())
@@ -375,6 +383,7 @@ pub fn score(ours: &Rendering, reference: &Rendering) -> Scores {
         fonts_not_embedded: None,
         word_fonts: None,
         word_fonts_complete: None,
+        word_font_characters: None,
         word_text_fonts: None,
         pdf_fonts: None,
     }
@@ -454,6 +463,8 @@ pub struct WordFonts {
     /// Whether they are all of them: true only when the export holds the runs of
     /// formatting and is complete.
     pub complete: bool,
+    /// The characters of the text per font, as [`Scores::word_font_characters`] says.
+    pub characters: Option<BTreeMap<String, u64>>,
     /// The fonts of the text by story, as [`Scores::word_text_fonts`] says, sorted, each
     /// once.
     pub text: BTreeMap<String, Vec<String>>,
@@ -481,8 +492,20 @@ pub fn word_fonts(reference: &Path) -> Result<Option<WordFonts>, String> {
     all.sort();
     all.dedup();
     let mut text: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (story, index) in text_font_indices(&value) {
-        if let Some(name) = fonts.get(index).and_then(font_name) {
+    let mut characters: BTreeMap<String, u64> = BTreeMap::new();
+    let mut counted = true;
+    for (story, index, length) in text_font_indices(&value) {
+        let name = fonts.get(index).and_then(font_name);
+        match length {
+            Some(length) => {
+                let total = characters
+                    .entry(name.unwrap_or("(unresolved)").to_owned())
+                    .or_default();
+                *total = total.saturating_add(length);
+            }
+            None => counted = false,
+        }
+        if let Some(name) = name {
             text.entry(story).or_default().push(name.to_owned());
         }
     }
@@ -491,9 +514,11 @@ pub fn word_fonts(reference: &Path) -> Result<Option<WordFonts>, String> {
         names.dedup();
     }
     let flag = |key: &str| value.get(key).and_then(serde_json::Value::as_bool) == Some(true);
+    let complete = flag("runs") && flag("complete");
     Ok(Some(WordFonts {
         all,
-        complete: flag("runs") && flag("complete"),
+        complete,
+        characters: (complete && counted).then_some(characters),
         text,
     }))
 }
@@ -501,8 +526,9 @@ pub fn word_fonts(reference: &Path) -> Result<Option<WordFonts>, String> {
 /// The indices into the fonts table of the fonts of Word's text, with the stories they are
 /// in: of each run of a paragraph that has two or more characters, without the paragraph's
 /// mark, which is its last character; for a paragraph without runs, of its first character
-/// when it has text.
-fn text_font_indices(export: &serde_json::Value) -> Vec<(String, usize)> {
+/// when it has text. With each run its characters, those of the mark left out; `None` for
+/// a paragraph without runs.
+fn text_font_indices(export: &serde_json::Value) -> Vec<(String, usize, Option<u64>)> {
     let as_index =
         |value: &serde_json::Value| value.as_u64().and_then(|index| usize::try_from(index).ok());
     let paragraphs = export
@@ -537,7 +563,7 @@ fn text_font_indices(export: &serde_json::Value) -> Vec<(String, usize)> {
                         length
                     };
                     if characters >= 2 {
-                        indices.push((story.to_owned(), font));
+                        indices.push((story.to_owned(), font, u64::try_from(characters).ok()));
                     }
                 }
             }
@@ -548,7 +574,7 @@ fn text_font_indices(export: &serde_json::Value) -> Vec<(String, usize)> {
                     .is_some_and(|text| !text.is_empty());
                 if let Some(font) = paragraph.get("font").and_then(as_index) {
                     if has_text {
-                        indices.push((story.to_owned(), font));
+                        indices.push((story.to_owned(), font, None));
                     }
                 }
             }
@@ -987,6 +1013,7 @@ ABC+Short CID TrueType Identity-H yes yes yes 15 0\n";
             Some(WordFonts {
                 all: vec!["(unresolved)".to_owned(), "Calibri".to_owned()],
                 complete: false,
+                characters: None,
                 text: BTreeMap::new(),
             }),
             "without runs, the table has only the first characters' fonts"
@@ -1066,9 +1093,51 @@ ABC+Short CID TrueType Identity-H yes yes yes 15 0\n";
              left out; Liberation Mono from a paragraph without runs"
         );
         assert_eq!(fonts.all.len(), 7);
+        assert_eq!(
+            fonts.characters, None,
+            "a paragraph with text and without runs leaves the count unknown"
+        );
         let mut scores = score(&rendering(&[]), &rendering(&[]));
         scores.read_word_fonts(&scratch.path).unwrap();
         assert_eq!(scores.word_text_fonts.as_ref(), Some(&fonts.text));
+    }
+
+    /// Characters are counted from the runs whose fonts are the text's, and only when the
+    /// export has the runs of all of them.
+    #[test]
+    fn characters_of_word_s_text_are_counted_by_font() {
+        let scratch = Scratch::new().unwrap();
+        let characters = |runs: bool, complete: bool| {
+            std::fs::write(
+                scratch.path.join("formatting.json"),
+                format!(
+                    r#"{{"complete": {complete}, "runs": {runs},
+                        "fonts": [{{"name": "Carlito"}}, {{"name": "Cambria"}}, {{"name": null}}],
+                        "stories": [
+                          {{"story": "main", "paragraphs": [
+                            {{"text": "a", "font": 0, "runs": [[70, 0], [1, 1], [5, 2], [4, 1]]}},
+                            {{"text": "", "font": 1, "runs": [[1, 1]]}}]}},
+                          {{"story": "primary-footer", "paragraphs": [
+                            {{"text": "b", "font": 0, "runs": [[6, 0]]}}]}}]}}"#
+                ),
+            )
+            .unwrap();
+            let mut scores = score(&rendering(&[]), &rendering(&[]));
+            scores.read_word_fonts(&scratch.path).unwrap();
+            scores.word_font_characters
+        };
+        let by_font = |counts: [(&str, u64); 3]| {
+            Some(BTreeMap::from(
+                counts.map(|(name, count)| (name.to_owned(), count)),
+            ))
+        };
+        assert_eq!(
+            characters(true, true),
+            by_font([("(unresolved)", 5), ("Cambria", 3), ("Carlito", 75)]),
+            "the last run without the mark, a run of one character left out"
+        );
+        assert_eq!(characters(false, true), None);
+        assert_eq!(characters(true, false), None);
     }
 
     #[test]
