@@ -2021,7 +2021,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         let (top, text_top) = if no_leading {
             (extent.ascent, extent.letters)
         } else {
-            (extent.top(), extent.top)
+            (extent.top(), extent.top.max(extent.leading))
         };
         // The text's part of the line, or the empty line of a line of objects alone, which
         // multiple line spacing grows.
@@ -2038,15 +2038,18 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             // The factor grows the text's part of the line only, not a picture's: the line
             // of a picture 71.05 pt tall alone in form-gsa-dira-dias-template, in a run of
             // Calibri 10 pt and spaced 1.15, is 1.9 pt taller than single in Word, 0.15 of
-            // that font's empty line of 12.2 pt being 1.83 (#795). That the text beside a
-            // picture gives its line the same room is a hypothesis until a Word render.
+            // that font's empty line of 12.2 pt being 1.83 (#795). Hypotheses until a Word
+            // render (#859): that the text beside a picture gives its line the same room, that
+            // a picture between the font's ascent and the empty line gives that of the empty
+            // line, and that the empty line is that of the picture's run where the paragraph
+            // mark has another font (there both have the same).
             LineSpacing::Multiple(factor) if factor >= 1.0 => {
                 let room = text_part * (factor - 1.0);
                 (natural + room, top, room)
             }
             // Lines closer than single are scaled whole: the text keeps its place in
             // the line (E-line-multiple, 0.5 and 0.83 lines). A line that an inline object
-            // makes taller than its text loses what the text's part loses (a hypothesis).
+            // makes taller than its text loses what the text's part loses (a hypothesis, #859).
             LineSpacing::Multiple(factor) => {
                 let lost = 1.0 - factor;
                 let height = natural - text_part * lost;
@@ -4315,6 +4318,50 @@ mod tests {
         assert_eq!(measure(vec![], 30.0, false, 0.5), (23.5, 23.5, 0.0));
         assert_eq!(measure(no_leading(), 30.0, true, 0.5), (26.75, 25.5, 0.0));
         assert_eq!(measure(vec![], 5.0, false, 0.5), (6.5, 5.25, 0.0));
+    }
+
+    #[test]
+    fn multiple_line_spacing_grows_raised_and_lowered_text_with_its_leading() {
+        use crate::ir::{CompatFlag, DocumentSettings};
+        use crate::testing::patched;
+        // As above: ascent 9 pt, descent 2.5 pt, leading 1.5 pt.
+        let book = book(vec![patched(minimal(), b"hhea", 8, &300i16.to_be_bytes())]);
+        let measure = |flags: Vec<CompatFlag>, position: f64, factor: f64| {
+            let mut document = Document::new(DocumentSettings::default().with_compat_flags(flags));
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0))
+                    .with_position(Pt(position)),
+            );
+            let spacing = Spacing::default().with_line(LineSpacing::Multiple(factor));
+            let paragraph = Paragraph::new(style)
+                .with_props(ParagraphProps::default().with_spacing(spacing))
+                .with_inlines(vec![Inline::text("A", style)]);
+            let mut fonts = Fonts::new(&book);
+            let layout = lay_out(
+                &document,
+                &paragraph,
+                Pt(200.0),
+                &mut fonts,
+                &mut Shaper::new(),
+                &Location::default(),
+            );
+            let line = layout.lines.first().expect("a line");
+            (line.height.0, line.baseline.0, line.below_text.0)
+        };
+        let no_leading = || vec![CompatFlag::NoLeading];
+        // The whole line grows, for it is all text: its height is the factor times that of
+        // the same line spaced single, below which the room goes.
+        assert_eq!(measure(vec![], 0.0, 2.0), (26.0, 10.5, 13.0));
+        assert_eq!(measure(vec![], 3.0, 2.0), (27.0, 13.5, 13.5));
+        assert_eq!(measure(no_leading(), 3.0, 2.0), (24.0, 12.0, 12.0));
+        // Lowered by more than its ascent, the text reaches from its leading, 1.5 pt above
+        // the baseline, to 22.5 pt below it.
+        assert_eq!(measure(vec![], -20.0, 1.0), (24.0, 1.5, 0.0));
+        assert_eq!(measure(vec![], -20.0, 2.0), (48.0, 1.5, 24.0));
+        assert_eq!(measure(no_leading(), -20.0, 2.0), (45.0, 0.0, 22.5));
+        assert_eq!(measure(vec![], -20.0, 0.5), (12.0, 0.75, 0.0));
     }
 
     #[test]
