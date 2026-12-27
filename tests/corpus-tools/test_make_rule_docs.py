@@ -12033,5 +12033,294 @@ class AnchorOpenCases(unittest.TestCase):
         self.assertEqual(*documents.values())
 
 
+NOTO_CFF = CARLITO.parents[1] / "noto/NotoSans-Regular.otf"
+
+
+def noto_metrics(font):
+    """Noto Sans's OS/2 typographic ascent, descent and line gap, its superscript size and
+    offset, in em, and whether it sets USE_TYPO_METRICS (bit 7 of fsSelection)."""
+    tables = font_tables(font)
+    (units,) = struct.unpack(">H", tables[b"head"][18:20])
+    os2 = tables[b"OS/2"]
+    (superscript,) = struct.unpack(">h", os2[20:22])
+    (offset,) = struct.unpack(">h", os2[24:26])
+    (selection,) = struct.unpack(">H", os2[62:64])
+    ascender, descender, gap = struct.unpack(">hhh", os2[68:74])
+    return (ascender / units, -descender / units, gap / units, superscript / units,
+            offset / units, bool(selection & 0x80))
+
+
+def superscript_rise(ascent, gap, size, drawn):
+    """How far Word raises a superscript drawn at drawn pt beside text of size pt, in a face
+    of this ascent and line gap (em): the ascent with the gap at size less the ascent at
+    drawn, each in whole dots of 600 dpi, then to the half point (display.rs)."""
+    def dots(points):
+        return round(points * 600 / 72)
+
+    def half_point(count):
+        return round(count * 72 / 600 * 2) / 2
+
+    top = half_point(round(ascent * dots(size)) + round(gap * dots(size)))
+    return top - half_point(round(ascent * dots(drawn)))
+
+
+class PositionCases:
+    """What the documents of #680 share: a paragraph of Noto Sans 10 pt for each case, its
+    lines broken by w:br and labelled, every run and the paragraph mark with the case's run
+    properties, no space before or after, widow control off, each case from a new page; in
+    compatibility modes 15 and 12."""
+
+    PREFIX = ""
+    LABEL = None
+
+    def setUp(self):
+        ascent, descent, gap, superscript, offset, typo = noto_metrics(NOTO_CFF)
+        # The TrueType build installed for Word's renders has the same metrics, and Word lays
+        # it out by them (E-line-fonts-truetype).
+        self.assertEqual(noto_metrics(NOTO_TRUETYPE),
+                         (ascent, descent, gap, superscript, offset, typo))
+        self.assertTrue(typo)
+        self.assertEqual(gap, 0)
+        self.ascent, self.descent, self.gap = ascent, descent, gap
+        self.superscript, self.offset = superscript, offset
+        self.docs = [doc for doc in rules.documents()
+                     if doc.name in (self.PREFIX, f"{self.PREFIX}-12")]
+        self.assertEqual({(doc.name, doc.mode) for doc in self.docs},
+                         {(self.PREFIX, 15), (f"{self.PREFIX}-12", 12)})
+
+    def body(self, doc):
+        parts = dict(rules.parts(doc))
+        # Mode 12 is Word's default without a compatibilityMode setting.
+        self.assertEqual(compat_mode(parts), None if doc.mode == 12 else doc.mode)
+        self.assertTrue(doc.purpose.endswith(f"; in compatibility mode {doc.mode}"))
+        self.assertLessEqual(len(doc.purpose), 700)
+        # No flag of w:compat, such as usePrinterMetrics, lays the lines out otherwise.
+        self.assertEqual(doc.compat_flags, ())
+        body = ElementTree.fromstring(parts["word/document.xml"]).find(f"{W}body")
+        # A document grid without a type, which lays no line out.
+        self.assertEqual(body.find(f"{W}sectPr/{W}docGrid").attrib, {f"{W}linePitch": "360"})
+        paragraphs = body.findall(f"{W}p")
+        self.assertEqual(b14_text(paragraphs[-1]), "End of the document.")
+        self.assertEqual(len(list(body)), len(paragraphs) + 1)
+        return body, paragraphs[:-1]
+
+    def case(self, p, n):
+        """Case n's paragraph: the label of its first line, its lines, its run properties
+        and its w:spacing; the runs holding a drawing come first."""
+        ppr = p.find(f"{W}pPr")
+        self.assertEqual([child.tag for child in ppr],
+                         [f"{W}pageBreakBefore"] * (n > 1)
+                         + [f"{W}widowControl", f"{W}spacing", f"{W}rPr"])
+        self.assertEqual(ppr.find(f"{W}widowControl").get(f"{W}val"), "0")
+        mark = ElementTree.tostring(ppr.find(f"{W}rPr"))
+        runs = p.findall(f"{W}r")
+        self.assertEqual([None if r.find(f"{W}rPr") is None
+                          else ElementTree.tostring(r.find(f"{W}rPr")) for r in runs],
+                         [mark] * len(runs))
+        props = ppr.find(f"{W}rPr")
+        fonts = props.find(f"{W}rFonts")
+        self.assertEqual({fonts.get(f"{W}{slot}") for slot in ("ascii", "hAnsi", "eastAsia",
+                                                                 "cs")}, {"Noto Sans"})
+        self.assertEqual((props.find(f"{W}sz").get(f"{W}val"),
+                          props.find(f"{W}szCs").get(f"{W}val")), ("20", "20"))
+        space = ppr.find(f"{W}spacing")
+        self.assertEqual((space.get(f"{W}before"), space.get(f"{W}after")), ("0", "0"))
+        # Every break ends a line, not a page or a column.
+        self.assertEqual([br.attrib for br in p.iter(f"{W}br")],
+                         [{}] * len(p.findall(f".//{W}br")))
+        found = b14_lines(p)
+        texts = [line for line, _ in found]
+        label = texts[0]
+        self.assertTrue(label.startswith(f"Case {n:02d} line 01: "), label)
+        self.assertEqual(texts[1:], [f"Case {n:02d} line {k:02d}"
+                                     for k in range(2, len(texts) + 1)])
+        # No line wraps: each fits the column in Noto Sans 10 pt.
+        for value in texts:
+            self.assertLess(carlito_width(value, 10, NOTO_TRUETYPE), 451.3, value)
+        drawings = [d for _, items in found for d in items]
+        self.assertEqual([d for d in found[0][1]], drawings)
+        return label, len(texts), props, space, drawings
+
+    def shift(self, props):
+        """The w:position of run properties, in points, and their w:vertAlign."""
+        position = props.find(f"{W}position")
+        align = props.find(f"{W}vertAlign")
+        order = [child.tag[len(W):] for child in props]
+        self.assertEqual(order, ["rFonts"] + ["position"] * (position is not None)
+                         + ["sz", "szCs"] + ["vertAlign"] * (align is not None))
+        return (0 if position is None else int(position.get(f"{W}val")) / 2,
+                None if align is None else align.get(f"{W}val"))
+
+
+class LoweredFoot(PositionCases, unittest.TestCase):
+    """#680, cases 1 to 3: lines lowered by w:position at the foot of a page, the 36th line
+    of exact spacing ending 1 pt above the body's bottom; every edge recomputed from Noto
+    Sans's metrics."""
+
+    PREFIX = "E-lowered-foot"
+    LABEL = re.compile(r"Case (\d\d) line 01: lowered (\d+) pt \(w:position (-\d+)\), "
+                       r"(?:lines of exactly (\d+) pt|(single spacing))")
+    # (lowered, exact height or None for single spacing, lines), as #680 names the cases; a
+    # paragraph of single lines needs more lines than 40 for a page to end inside it.
+    CASES = [(30, 20, 40), (30, None, 60), (10, 20, 40)]
+
+    def test_cases(self):
+        for doc in self.docs:
+            body, cases = self.body(doc)
+            width, height, left, right, top, bottom = b14_geometry(body.find(f"{W}sectPr"))
+            self.assertEqual((width, height, left, right, top, bottom),
+                             (595.3, 841.9, 72, 72, 100.9, 20))
+            body_end = height - bottom
+            # 36 lines of 20 pt fill the body but for 1 pt.
+            self.assertEqual(round(body_end - top - 36 * 20, 6), 1)
+            self.assertIn("a bottom margin of 20 pt, whose body holds 36 lines of 20 pt and "
+                          "1 pt", doc.purpose)
+            found = []
+            for n, p in enumerate(cases, 1):
+                label, count, props, space, drawings = self.case(p, n)
+                with self.subTest(doc=doc.name, case=n, label=label):
+                    self.assertEqual(drawings, [])
+                    match = self.LABEL.fullmatch(label)
+                    self.assertIsNotNone(match)
+                    lowered = int(match[2])
+                    self.assertEqual(int(match[3]), -2 * lowered)
+                    self.assertEqual(self.shift(props), (-lowered, None))
+                    exact = int(match[4]) if match[4] else None
+                    found.append((lowered, exact, count))
+                    if exact:
+                        self.assertEqual((space.get(f"{W}line"), space.get(f"{W}lineRule")),
+                                         (str(exact * 20), "exact"))
+                        # The last line the body holds, its baseline at 0.8 of it
+                        # (E-line-exact), and where its lowered glyphs are drawn.
+                        last = top + 35 * exact
+                        self.assertEqual(round(body_end - (last + exact), 6), 1)
+                        baseline = last + 0.8 * exact + lowered
+                        glyph_top = baseline - self.ascent * 10
+                        glyph_end = baseline + self.descent * 10
+                        # The glyphs reach below the body, the top of them on the page.
+                        self.assertLess(glyph_top, height)
+                        self.assertGreater(glyph_end, body_end)
+                        if lowered > bottom:
+                            # Lowered more than the bottom margin: the baseline past the
+                            # page's edge.
+                            self.assertEqual(round(baseline - height, 6), 5)
+                            self.assertIn(f"lowered {lowered} pt, past the page's edge",
+                                          doc.purpose)
+                        else:
+                            self.assertLess(glyph_end, height - 10)
+                            self.assertLess(glyph_top, body_end)
+                            self.assertIn(f"lowered {lowered} pt, into the bottom margin",
+                                          doc.purpose)
+                    else:
+                        self.assertEqual(match[5], "single spacing")
+                        self.assertEqual((space.get(f"{W}line"), space.get(f"{W}lineRule")),
+                                         ("240", "auto"))
+                        # Whatever height the lowering gives a line, none, its own or down
+                        # to the lowered glyphs, the paragraph passes the page's end, and the
+                        # first line past the body's bottom is clear of an exact fit.
+                        single = (self.ascent + self.descent) * 10
+                        for line in (single, single + lowered, self.descent * 10 + lowered):
+                            fit = int((body_end - top) // line)
+                            self.assertLess(fit, count)
+                            self.assertGreater(top + (fit + 1) * line - body_end, 0.8)
+                            self.assertGreater(body_end - (top + fit * line), 0.8)
+            self.assertEqual(found, self.CASES)
+        self.assertEqual(self.docs[0].body, self.docs[1].body)
+
+
+class RaisedBelowPicture(PositionCases, unittest.TestCase):
+    """#680, cases 4 and 5: the first line below a floating picture as wide as the column,
+    raised 20 pt or of superscripts, its glyphs ending about 1 pt above and past the page's
+    edge and the body's bottom, and plain text about the body's bottom; every edge recomputed
+    from Noto Sans's metrics and the picture's markup."""
+
+    PREFIX = "E-raised-below-picture"
+    LABEL = re.compile(r"Case (\d\d) line 01: (?:raised (\d+) pt, single spacing|"
+                       r"(superscripts), exactly (\d+) pt|(not raised), single spacing), "
+                       r"glyphs end (about )?1 pt (above|past) the (page's edge|body's bottom)")
+    CASES = [(kind, edge, side) for kind in ("raised", "superscripts")
+             for edge in ("page's edge", "body's bottom") for side in ("above", "past")]
+    CASES += [("plain", "body's bottom", side) for side in ("above", "past")]
+
+    def test_cases(self):
+        for doc in self.docs:
+            body, cases = self.body(doc)
+            width, height, left, right, top, bottom = b14_geometry(body.find(f"{W}sectPr"))
+            self.assertEqual((width, height, left, right, top, bottom),
+                             (595.3, 841.9, 72, 72, 72, 10))
+            self.assertIn("a bottom margin of 10 pt", doc.purpose)
+            column, body_end = width - left - right, height - bottom
+            found = []
+            for n, p in enumerate(cases, 1):
+                label, count, props, space, drawings = self.case(p, n)
+                with self.subTest(doc=doc.name, case=n, label=label):
+                    self.assertEqual(count, 40)
+                    match = self.LABEL.fullmatch(label)
+                    self.assertIsNotNone(match)
+                    edge = {"page's edge": height, "body's bottom": body_end}[match[8]]
+                    side = {"above": -1, "past": 1}[match[7]]
+                    line_top = top + self.picture(p, drawings, column)
+                    # The first line starts inside the body, as in #676.
+                    self.assertLess(line_top, body_end - 2)
+                    if match[3]:
+                        exact = int(match[4])
+                        self.assertEqual(self.shift(props), (0, "superscript"))
+                        self.assertEqual((space.get(f"{W}line"), space.get(f"{W}lineRule")),
+                                         (str(exact * 20), "exact"))
+                        self.assertIsNotNone(match[6])
+                        # The rise by the ascents (display.rs), and the smaller one of the
+                        # font's own superscript offset, which no reference tells apart yet:
+                        # the glyphs end on the side the label names by either.
+                        drawn = self.superscript * 10
+                        rises = (superscript_rise(self.ascent, self.gap, 10, drawn),
+                                 self.offset * 10)
+                        self.assertEqual(rises, (4, 3.5))
+                        baseline = line_top + 0.8 * exact
+                        for rise in rises:
+                            glyph_end = baseline - rise + self.descent * drawn
+                            self.assertGreaterEqual(round(side * (glyph_end - edge), 2), 0.74)
+                            self.assertLessEqual(round(side * (glyph_end - edge), 2), 1.26)
+                        kind = "superscripts"
+                    else:
+                        raised = int(match[2] or 0)
+                        self.assertEqual(self.shift(props), (raised, None))
+                        self.assertEqual((space.get(f"{W}line"), space.get(f"{W}lineRule")),
+                                         ("240", "auto"))
+                        self.assertIsNone(match[6])
+                        # The line's ascent is the font's and the rise; its raised glyphs
+                        # end their descent below the baseline raised by the rise.
+                        baseline = line_top + self.ascent * 10 + raised
+                        glyph_end = baseline - raised + self.descent * 10
+                        self.assertAlmostEqual(glyph_end, edge + side, delta=0.006)
+                        kind = "raised" if raised else "plain"
+                        self.assertEqual(raised, 20 if match[2] else 0)
+                    if kind != "plain":
+                        self.assertGreater(baseline, edge)
+                    found.append((kind, match[8], match[7]))
+            self.assertEqual(found, self.CASES)
+        self.assertEqual(self.docs[0].body, self.docs[1].body)
+
+    def picture(self, p, drawings, column):
+        """The height of the picture, the paragraph's only drawing: as wide as the column, at
+        the margins' corner, wrapped top and bottom with no distances, visible, its image as
+        large as its frame, anchored in the first run, which holds no text."""
+        (anchor,) = drawings
+        first = p.findall(f"{W}r")[0]
+        self.assertIsNotNone(first.find(f".//{WP}anchor"))
+        self.assertEqual(b14_text(first), "")
+        facts = b14_anchor(anchor)
+        self.assertEqual(tuple(int(anchor.get(f"dist{side}")) for side in "TBLR"), (0, 0, 0, 0))
+        self.assertEqual((facts["across"], facts["down"], facts["wrap"]),
+                         (("margin", 0.0), ("margin", 0.0), "wrapTopAndBottom"))
+        self.assertEqual((facts["behind"], facts["hidden"], anchor.get("hidden")),
+                         (False, False, None))
+        self.assertEqual(facts["effects"], (0, 0, 0, 0))
+        self.assertAlmostEqual(facts["size"][0], column, places=6)
+        image = anchor.find(f".//{DML}xfrm/{DML}ext")
+        self.assertEqual((int(image.get("cx")) / EMU_PT, int(image.get("cy")) / EMU_PT),
+                         facts["size"])
+        return facts["size"][1]
+
+
 if __name__ == "__main__":
     unittest.main()
