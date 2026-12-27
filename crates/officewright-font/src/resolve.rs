@@ -185,7 +185,8 @@ pub enum ResolutionKind {
 /// What a substitute has in common with the family it stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Likeness {
-    /// The same advance widths and line height: [`METRIC_COMPATIBLE`].
+    /// The same advance widths and line height: [`METRIC_COMPATIBLE`], and [`SAME_WIDTHS`]
+    /// with a line height given.
     Metrics,
     /// A similar design with other metrics: [`SIMILAR_DESIGNS`].
     Design,
@@ -349,10 +350,11 @@ impl Resolution {
     }
 
     /// How high the lines of text in the face are to be on single line spacing, in
-    /// thousandths of the font size, in place of the face's own line height: for a
-    /// [`ResolutionKind::Fallback`] that stands for a family whose line height was measured
-    /// from Word's output, such as Georgia, so that the pages break where Word's do. `None`
-    /// for every other face, which keeps its own.
+    /// thousandths of the font size, in place of the face's own line height: for a font that
+    /// stands in for a family whose line height was measured from Word's output, such as
+    /// Georgia, as its [`ResolutionKind::MetricCompatible`] substitute or a
+    /// [`ResolutionKind::Fallback`], so that the pages break where Word's do. `None` for
+    /// every other face, which keeps its own.
     pub fn line_height(&self) -> Option<u16> {
         self.line_height.map(|(_, height)| height)
     }
@@ -534,6 +536,18 @@ const METRIC_COMPATIBLE: [(&str, &str, GenericFamily); 4] = [
     ("courier new", "Liberation Mono", GenericFamily::Monospace),
 ];
 
+/// Families of Microsoft fonts and free fonts with the same advance widths but other line
+/// heights. The free font lays out as the Microsoft one does on lines of the height
+/// [`LINE_HEIGHTS`] gives for that, so it stands in for it as a metric-compatible
+/// substitute; the Microsoft font stands in for the free one, whose line height it does not
+/// have, as a font of similar design.
+///
+/// `tests/metric_compatible.rs` measures the pairs as those of [`METRIC_COMPATIBLE`], by
+/// Word's render of `tests/corpus/word-rules/E-line-fonts.docx`: Gelasio's own lines are
+/// 12 % further apart than Word sets Georgia's.
+const SAME_WIDTHS: [(&str, &str, GenericFamily); 1] =
+    [("georgia", "Gelasio", GenericFamily::Serif)];
+
 /// The Microsoft fonts of [`METRIC_COMPATIBLE`] whose PDF Word writes with their
 /// typographic ascent as the font descriptor's `/Ascent`, as their `USE_TYPO_METRICS`
 /// asks; Word gives a font without that flag its Windows ascent. Their free counterparts
@@ -587,8 +601,8 @@ fn measured_line_height(key: &str) -> Option<(&'static str, u16)> {
         .map(|&(_, name, height)| (name, height))
 }
 
-/// The other font of a pair of [`METRIC_COMPATIBLE`] or [`SIMILAR_DESIGNS`] that a
-/// family belongs to, whichever side it is on.
+/// The other font of a pair of [`METRIC_COMPATIBLE`], [`SAME_WIDTHS`] or
+/// [`SIMILAR_DESIGNS`] that a family belongs to, whichever side it is on.
 #[derive(Clone, Copy)]
 struct Pair {
     /// The other font: a free font's family name, or a Microsoft font's normalized
@@ -600,6 +614,18 @@ struct Pair {
 }
 
 impl Pair {
+    /// The pair whose other font sets the text of `family` as `family` does.
+    fn with_metrics(family: &str) -> Option<Self> {
+        Self::of(&METRIC_COMPATIBLE, family)
+            .or_else(|| Self::of(&SAME_WIDTHS, family).filter(|pair| pair.other_is_free))
+    }
+
+    /// The pair whose other font looks like `family` but sets its text otherwise.
+    fn with_design(family: &str) -> Option<Self> {
+        Self::of(&SIMILAR_DESIGNS, family)
+            .or_else(|| Self::of(&SAME_WIDTHS, family).filter(|pair| !pair.other_is_free))
+    }
+
     /// The pair of `pairs` that the family with the normalized name `family` is in.
     fn of(pairs: &[(&'static str, &'static str, GenericFamily)], family: &str) -> Option<Self> {
         pairs.iter().find_map(|&(microsoft, free, generic)| {
@@ -783,7 +809,6 @@ const KNOWN_FAMILIES: [(GenericFamily, &[&str]); 3] = [
             "elephant pro",
             "footlight mt light",
             "garamond",
-            "georgia",
             "georgia pro",
             "gloucester mt extra condensed",
             "goudy old style",
@@ -905,8 +930,8 @@ impl Known {
     /// it, or the name itself.
     fn of(key: &str, of_alternative: bool) -> Self {
         let family = alias_of(key).map_or_else(|| key.to_owned(), name_key);
-        let metrics = Pair::of(&METRIC_COMPATIBLE, &family);
-        let design = Pair::of(&SIMILAR_DESIGNS, &family);
+        let metrics = Pair::with_metrics(&family);
+        let design = Pair::with_design(&family);
         let free = |pair: Option<Pair>, likeness| {
             pair.filter(|pair| pair.other_is_free)
                 .map(|pair| Uninstalled {
@@ -970,7 +995,11 @@ impl FontBook {
         }
         let line_height = measured_line_height(&key);
         if let Some(found) = self.resolve_name(&key, request) {
-            let line_height = line_height.filter(|_| found.kind == ResolutionKind::Fallback);
+            let stands_in = matches!(
+                found.kind,
+                ResolutionKind::Fallback | ResolutionKind::MetricCompatible
+            );
+            let line_height = line_height.filter(|_| stands_in);
             return Resolution {
                 line_height,
                 ..found
@@ -990,7 +1019,10 @@ impl FontBook {
             .and_then(|name| self.resolve_name(name, request))
         {
             // The font of the other name, or one with its metrics, has its line height.
-            let stands_in = found.kind == ResolutionKind::Fallback;
+            let stands_in = matches!(
+                found.kind,
+                ResolutionKind::Fallback | ResolutionKind::MetricCompatible
+            );
             return Resolution {
                 by_alternative: true,
                 kind: ResolutionKind::Fallback,
@@ -1052,14 +1084,14 @@ impl FontBook {
         }
         // The family the name stands for: the alias target, or the name itself.
         let family = alias.map_or_else(|| key.to_owned(), name_key);
-        let known = Pair::of(&METRIC_COMPATIBLE, &family);
+        let known = Pair::with_metrics(&family);
         if let Some(face) = known.and_then(|pair| self.find_other(pair, request)) {
             return Some(Resolution {
                 typographic_ascent: TYPOGRAPHIC_ASCENT.contains(&family.as_str()),
                 ..Resolution::new(request, Some(face), ResolutionKind::MetricCompatible)
             });
         }
-        let similar_design = Pair::of(&SIMILAR_DESIGNS, &family);
+        let similar_design = Pair::with_design(&family);
         let face = similar_design.and_then(|pair| self.find_other(pair, request))?;
         Some(Resolution {
             similar_design: true,
@@ -1417,8 +1449,9 @@ mod tests {
         assert_eq!(georgia.line_height(), Some(1136));
         assert_eq!(
             georgia.to_string(),
-            "\"Georgia\" bold → \"Liberation Serif\" (fallback; not installed) with synthetic \
-             bold, on lines as high as those of \"Georgia\""
+            "\"Georgia\" bold → \"Liberation Serif\" (fallback; metric-compatible substitute \
+             \"Gelasio\" is not installed) with synthetic bold, on lines as high as those of \
+             \"Georgia\""
         );
         // Whatever the document gives as Georgia's other name, Word has Georgia.
         let request = FontRequest::new("Georgia").alternative("Arial");
@@ -1837,6 +1870,42 @@ mod tests {
         // font in a Word reference render and its free font in tests/fonts there first.
         let measured = ["calibri", "arial", "times new roman", "courier new"];
         assert_eq!(METRIC_COMPATIBLE.map(|(family, _, _)| family), measured);
+        assert_eq!(SAME_WIDTHS.map(|(family, _, _)| family), ["georgia"]);
+        // One of the same widths lays out as the Microsoft font only on lines of its height.
+        for (family, _, _) in SAME_WIDTHS {
+            assert!(measured_line_height(family).is_some(), "{family}");
+        }
+    }
+
+    #[test]
+    fn a_font_of_the_same_widths_stands_in_on_the_other_s_lines_one_way_only() {
+        let fonts = book(&[system(TestFont::new("Gelasio"))]);
+        let georgia = fonts.resolve(&FontRequest::new("Georgia"));
+        assert_eq!(georgia.kind(), ResolutionKind::MetricCompatible);
+        assert_eq!(georgia.line_height(), Some(1136));
+        assert_eq!(
+            georgia.to_string(),
+            "\"Georgia\" → \"Gelasio\" (metric-compatible substitute), on lines as high as \
+             those of \"Georgia\""
+        );
+        // As the other name of a font nothing is known of, too.
+        let other = fonts.resolve(&FontRequest::new("Nowhere Serif").alternative("Georgia"));
+        assert_eq!(other.family(), Some("Gelasio"));
+        assert_eq!(other.line_height(), Some(1136));
+        // Gelasio itself keeps its own lines, and Georgia, whose lines are lower, is only
+        // like it.
+        let gelasio = fonts.resolve(&FontRequest::new("Gelasio"));
+        assert_eq!(gelasio.kind(), ResolutionKind::Exact);
+        assert_eq!(gelasio.line_height(), None);
+        let fonts = book(&[system(TestFont::new("Georgia"))]);
+        let gelasio = fonts.resolve(&FontRequest::new("Gelasio"));
+        assert_eq!(gelasio.family(), Some("Georgia"));
+        assert_eq!(gelasio.kind(), ResolutionKind::Fallback);
+        assert_eq!(gelasio.line_height(), None);
+        assert!(
+            gelasio.to_string().contains("of similar design"),
+            "{gelasio}"
+        );
     }
 
     #[test]
@@ -2126,6 +2195,7 @@ mod tests {
             assert_eq!(*name, name_key(name));
             assert!(seen.insert(*name), "{name} is listed twice");
             assert!(Pair::of(&METRIC_COMPATIBLE, name).is_none(), "{name}");
+            assert!(Pair::of(&SAME_WIDTHS, name).is_none(), "{name}");
             assert!(Pair::of(&SIMILAR_DESIGNS, name).is_none(), "{name}");
             // One that follows from another by its style words needs no entry.
             let mut rest = *name;
