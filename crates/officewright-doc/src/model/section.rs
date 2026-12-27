@@ -512,7 +512,8 @@ xml_enum! {
         Lines = "lines",
         /// Lines and characters snap to the grid.
         LinesAndChars = "linesAndChars",
-        /// Characters snap to the grid, lines do not.
+        /// Lines and characters snap to the grid, and each full-width character takes a
+        /// square of its own.
         SnapToChars = "snapToChars",
     }
 }

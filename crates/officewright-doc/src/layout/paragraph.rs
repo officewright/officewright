@@ -11,7 +11,8 @@ use super::style::color;
 use super::{Once, Translator};
 use crate::model::properties::Frame;
 use crate::model::{
-    Border, BorderStyle, Justification, LineSpacing, Paragraph, ParagraphFormat, TabKind, TabLeader,
+    Border, BorderStyle, Justification, LineSpacing, Paragraph, ParagraphFormat, RunContent,
+    TabKind, TabLeader,
 };
 
 /// A paragraph: its formatting, its mark, its list and its content; and whether its mark
@@ -59,7 +60,8 @@ pub(super) fn paragraph<'a>(
         let level = u8::try_from(list.level_number()).ok()?;
         Some(ir::ListItem::new(instance, level, label))
     });
-    let props = props(t, &format, mark_size).with_style_key(t.style_key(paragraph));
+    let first_line_size = first_line_size(t, paragraph, &format, mark_size);
+    let props = props(t, &format, first_line_size).with_style_key(t.style_key(paragraph));
     let props = t.shared_props(props);
     let indent = props.indent();
     let width = Pt(t.text_width.0 - indent.start().0 - indent.end().0);
@@ -201,33 +203,75 @@ fn fingerprint(props: &ir::ParagraphProps) -> u64 {
     hasher.finish()
 }
 
+/// The size of a character of the paragraph's first-line or hanging indent in character
+/// units off a grid of characters: that of its first run whose text shows, neither deleted
+/// or moved away nor hidden, and the mark's in a paragraph without such text. Word's render
+/// of word-rules/E-paragraph-units-sizes.docx hangs by the text's 10 or 14 pt beside marks
+/// of 11, 14 and 10 pt (cases 01 to 04, #761). A first-line indent is the same property with
+/// the other sign ([MS-DOC] sprmPDxcLeft1), so it is taken to measure alike; the renders that
+/// have one (generated/contract-zh and notice-zh) have text and mark of one size. Which run
+/// counts when several sizes follow, and that a hidden one does not, no render shows (#452).
+fn first_line_size<'a>(
+    t: &mut Translator<'a>,
+    paragraph: Paragraph<'a>,
+    format: &ParagraphFormat,
+    mark_size: Pt,
+) -> Pt {
+    if t.char_pitch.is_some()
+        || format
+            .first_line_indent_chars()
+            .is_none_or(|chars| chars == 0)
+    {
+        return mark_size;
+    }
+    paragraph
+        .kept_runs()
+        .filter(|run| {
+            run.content()
+                .any(|content| matches!(content, RunContent::Text(text) if !text.is_empty()))
+        })
+        .map(|run| t.formats.run(run))
+        .find(|format| !format.hidden())
+        .map_or(mark_size, |format| format.size())
+}
+
 /// The paragraph's properties in the IR. Indents in character units are hundredths of a
-/// character, and spacing in line units hundredths of 12 pt without a document grid: Word's
-/// render of word-rules/E-paragraph-units.docx shows a character of 11 pt and a line of
-/// 12 pt for 11 pt text. A start or end indent takes characters of Normal's font size: Word's
-/// render of E-paragraph-units-normal.docx shows Normal's 16 pt over defaults of 11 pt,
-/// whatever the size of the paragraph's mark and text, Latin or East Asian, 11 or 20 pt
-/// (cases 01 to 05, #696), and that of E-paragraph-units-sizes.docx Normal's 11 pt in a
-/// paragraph style of 14 pt (cases 01 and 04). There a hanging indent in characters
-/// starts the first line at the start indent in characters, and the other lines as far
-/// past it as it hangs (cases 01 to 04). A first-line or hanging indent takes characters
-/// of the paragraph mark's size: Word hangs by the text's size, and no render shows a
-/// first-line indent in characters. Off a document grid, a hanging indent in characters
-/// beside a start indent in points keeps that start indent, our choice, where Word drops it
-/// on a character grid. Word's renders on document grids show what a line and a character
-/// are there, where spacing in line units keeps its value in points, and that is listed
-/// (#761).
-fn props(t: &mut Translator<'_>, format: &ParagraphFormat, mark_size: Pt) -> ir::ParagraphProps {
+/// character, and spacing in line units hundredths of a line: 12 pt without a document
+/// grid, as Word's render of word-rules/E-paragraph-units.docx shows, and the grid's pitch
+/// on one (#761). A character of a start or end indent is Normal's font size: Word's render
+/// of E-paragraph-units-normal.docx shows Normal's 16 pt over defaults of 11 pt, whatever
+/// the size of the paragraph's mark and text, Latin or East Asian, 11 or 20 pt (cases 01
+/// to 05, #696), and that of E-paragraph-units-sizes.docx Normal's 11 pt in a paragraph
+/// style of 14 pt (cases 01 and 04). A character of a first-line or hanging indent is
+/// `first_line_size` ([`first_line_size`]). On a grid of characters a character is the
+/// grid's, 21 pt in E-paragraph-units-char-grid.docx (#761); that render has Normal, mark and
+/// text of one size, so that a hanging or first-line indent takes the grid's character there
+/// too, whatever the text's size, is a hypothesis (#452).
+///
+/// A hanging indent in characters starts the first line at the start indent in
+/// characters, and the other lines as far past it as the paragraph hangs
+/// (E-paragraph-units-sizes, cases 01 to 04). On a grid of characters, a hanging indent in
+/// characters beside a start indent in points starts the first line at the margin, as Word
+/// drops that start indent (E-paragraph-units-char-grid, case 02); off a grid it keeps the
+/// start indent, which no render shows.
+fn props(
+    t: &mut Translator<'_>,
+    format: &ParagraphFormat,
+    first_line_size: Pt,
+) -> ir::ParagraphProps {
     // As far as lengths in points go (`units::measure`); hundredths come from the file.
     let bound = f64::from(i32::MAX) / 20.0;
+    let char_pitch = t.char_pitch;
     // Normal's size, worked out only for a paragraph that has a start or end indent in
-    // characters.
-    let normal_size =
-        if format.start_indent_chars().is_some() || format.end_indent_chars().is_some() {
+    // characters off a grid of characters.
+    let normal_size = match char_pitch {
+        Some(pitch) => pitch,
+        None if format.start_indent_chars().is_some() || format.end_indent_chars().is_some() => {
             t.formats.default_mark().size()
-        } else {
-            Pt(0.0)
-        };
+        }
+        None => Pt(0.0),
+    };
+    let first_line_size = char_pitch.unwrap_or(first_line_size);
     let in_chars = |chars: Option<i64>, points: Pt, size: Pt| {
         chars.map_or(points, |chars| {
             Pt((chars as f64 / 100.0 * size.0).clamp(-bound, bound))
@@ -271,15 +315,17 @@ fn props(t: &mut Translator<'_>, format: &ParagraphFormat, mark_size: Pt) -> ir:
     let first_line = in_chars(
         format.first_line_indent_chars(),
         format.first_line_indent(),
-        mark_size,
+        first_line_size,
     );
-    // A hanging indent in characters beside a start indent in characters starts the first
-    // line at that start indent, and the other lines as far past it as it hangs.
-    let start = match (
-        format.start_indent_chars(),
-        format.first_line_indent_chars(),
-    ) {
-        (Some(_), Some(chars)) if chars < 0 => Pt((start.0 - first_line.0).clamp(-bound, bound)),
+    // A hanging indent in characters starts the first line at the start indent in
+    // characters, or at the margin on a grid of characters, and the other lines as far past
+    // it as it hangs.
+    let hanging = format
+        .first_line_indent_chars()
+        .is_some_and(|chars| chars < 0);
+    let start = match (format.start_indent_chars(), hanging, char_pitch) {
+        (Some(_), true, _) => Pt((start.0 - first_line.0).clamp(-bound, bound)),
+        (None, true, Some(_)) => Pt((-first_line.0).clamp(-bound, bound)),
         _ => start,
     };
     let indent = ir::Indent::default()
