@@ -4885,6 +4885,47 @@ fn lists_a_picture_or_object_in_the_line_of_a_raised_or_lowered_run() {
 }
 
 #[test]
+fn gives_a_page_field_the_case_of_its_switch() {
+    // #700: the case switch follows the number format, in a complex field with a result,
+    // in one without, and in a simple field.
+    let run = |content: &str| format!("<w:r>{content}</w:r>");
+    let char = |kind: &str| run(&format!(r#"<w:fldChar w:fldCharType="{kind}"/>"#));
+    let instruction =
+        run(r#"<w:instrText xml:space="preserve"> PAGE \* CardText \* Caps </w:instrText>"#);
+    let result = run("<w:t>One</w:t>");
+    let fields = [
+        [
+            char("begin"),
+            instruction.clone(),
+            char("separate"),
+            result.clone(),
+            char("end"),
+        ]
+        .concat(),
+        [char("begin"), instruction, char("end")].concat(),
+        format!(r#"<w:fldSimple w:instr=" PAGE \* CardText \* Caps ">{result}</w:fldSimple>"#),
+    ];
+    for field in fields {
+        let translation = translate(&open(&format!("<w:p>{field}</w:p>")));
+        let translated = paragraphs(&translation)[0]
+            .inlines()
+            .iter()
+            .find_map(|inline| match inline {
+                ir::Inline::Field(field) => Some(field),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(translated.kind(), &ir::FieldKind::Page, "{field}");
+        assert_eq!(
+            translated.format(),
+            &Some(ir::NumberFormat::CardinalText),
+            "{field}"
+        );
+        assert_eq!(translated.case(), ir::FieldCase::Caps, "{field}");
+    }
+}
+
+#[test]
 fn numbers_endnotes_as_the_sections_say_only_as_word_does() {
     // Word ignores the number format, start and restart of the settings' w:endnotePr, as it
     // does those of w:footnotePr: its render of word-rules/E-endnote-numbering-settings
