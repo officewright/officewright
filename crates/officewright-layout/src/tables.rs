@@ -2322,11 +2322,17 @@ fn stack<'d>(
                     );
                 }
                 // Widow control keeps two lines on each side of a page's end, as in the
-                // body: Word moves a row of two lines whole (its render of
-                // `E-table-autofit-15.docx`, case 11). Keeping a paragraph's lines together
-                // (`w:keepLines`) keeps them on one page as in the body too: a hypothesis
-                // until a Word render.
-                let widow = props.widow_control();
+                // body, in Word 2013's mode: Word moves a row of two lines whole there (its
+                // render of `E-table-autofit-15.docx`, case 11). In earlier modes Word
+                // ignores it in a cell (MS-OI29500 2.1.66 a) and cuts a paragraph of two
+                // lines after its first (its render of
+                // `business/contract-hhs-teaming-agreement`, mode 14; that modes 11 and 12
+                // do too is a hypothesis). Keeping a paragraph's lines together
+                // (`w:keepLines`) keeps them on one page as in the body in every mode: a
+                // hypothesis until a Word render, since MS-OI29500 2.1.46 a says that Word
+                // ignores it in a cell too.
+                let widow = props.widow_control()
+                    && document.settings().compat_mode() >= CompatMode::Word2013;
                 let together = props.keep_lines();
                 let count = layout.lines.len();
                 // The room of its borders goes with its first and last lines, so that a page
