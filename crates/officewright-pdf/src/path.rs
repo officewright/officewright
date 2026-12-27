@@ -19,7 +19,9 @@ const MAX_DASH_LENGTHS: usize = 8191;
 /// Coordinates are page coordinates in points, as for [`Page::add_text`](crate::Page::add_text):
 /// the origin is the bottom-left corner of the page and `y` grows upwards. A path is made of
 /// subpaths; each starts at a point, and [`close`](Self::close) joins its end to that
-/// point. Filling and clipping use the nonzero winding number rule (ISO 32000-1, 8.5.3.3.2).
+/// point. What is inside a path whose lines cross, or one subpath of which lies in another,
+/// is told by its [`FillRule`], [`FillRule::Nonzero`] unless
+/// [`with_fill_rule`](Self::with_fill_rule) sets another.
 ///
 /// One of the drawing primitives the layout engine paints with: public, but exempt from
 /// semantic versioning until officewright 1.0 (feature `unstable-drawing`).
@@ -40,6 +42,39 @@ const MAX_DASH_LENGTHS: usize = 8191;
 #[derive(Clone, Debug, PartialEq)]
 pub struct GraphicsPath {
     segments: Vec<Segment>,
+    fill_rule: FillRule,
+}
+
+/// Which points are inside a path, to fill it or to clip to it. Strokes do not depend on it.
+///
+/// One of the drawing primitives the layout engine paints with: public, but exempt from
+/// semantic versioning until officewright 1.0 (feature `unstable-drawing`).
+///
+/// ```
+/// use officewright_pdf::{Color, Document, FillRule, GraphicsPath, PageSize, Pt};
+///
+/// // A square with a square hole: both run the same way round, so only the even-odd rule
+/// // leaves the inner one out.
+/// let mut frame = GraphicsPath::rect(Pt(100.0), Pt(100.0), Pt(90.0), Pt(90.0))
+///     .with_fill_rule(FillRule::EvenOdd);
+/// frame.add_rect(Pt(130.0), Pt(130.0), Pt(30.0), Pt(30.0));
+///
+/// let mut doc = Document::new();
+/// doc.add_page(PageSize::A4)?.fill_path(&frame, Color::BLACK)?;
+/// # Ok::<(), officewright_pdf::Error>(())
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FillRule {
+    /// A point is inside when the path winds around it, each turn one way undoing one the
+    /// other way (ISO 32000-1, 8.5.3.3.2): a star drawn in one line is filled in its middle
+    /// too, and a subpath in another leaves a hole only when it runs the other way round.
+    #[default]
+    Nonzero,
+    /// A point is inside when a line from it outwards crosses the path an odd number of
+    /// times (ISO 32000-1, 8.5.3.3.3), whichever way the path runs: the middle of the star
+    /// and the inner subpath are left out.
+    EvenOdd,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,6 +92,7 @@ impl GraphicsPath {
     pub fn new(x: Pt, y: Pt) -> Self {
         Self {
             segments: vec![Segment::Move(x, y)],
+            fill_rule: FillRule::default(),
         }
     }
 
@@ -74,7 +110,19 @@ impl GraphicsPath {
     pub fn rect(x: Pt, y: Pt, width: Pt, height: Pt) -> Self {
         Self {
             segments: vec![Segment::Rect([x, y, width, height])],
+            fill_rule: FillRule::default(),
         }
+    }
+
+    /// Sets which points are inside the path.
+    pub fn with_fill_rule(mut self, rule: FillRule) -> Self {
+        self.fill_rule = rule;
+        self
+    }
+
+    /// Which points are inside the path.
+    pub fn fill_rule(&self) -> FillRule {
+        self.fill_rule
     }
 
     /// Starts a new subpath at (`x`, `y`).
@@ -399,6 +447,21 @@ mod tests {
             written(&GraphicsPath::rect(Pt(1.0), Pt(2.0), Pt(3.0), Pt(4.0))),
             "1 2 3 4 re\n"
         );
+    }
+
+    #[test]
+    fn a_path_has_the_nonzero_rule_until_another_is_set() {
+        let rect = GraphicsPath::rect(Pt(1.0), Pt(2.0), Pt(3.0), Pt(4.0));
+        assert_eq!(rect.fill_rule(), FillRule::Nonzero);
+        let mut path = GraphicsPath::new(Pt(0.0), Pt(0.0));
+        assert_eq!(path.fill_rule(), FillRule::Nonzero);
+        path = path.with_fill_rule(FillRule::EvenOdd);
+        path.line_to(Pt(1.0), Pt(0.0)).close();
+        assert_eq!(path.fill_rule(), FillRule::EvenOdd);
+        // Two shapes that fill differently are not the same.
+        assert_ne!(rect, rect.clone().with_fill_rule(FillRule::EvenOdd));
+        let back = path.with_fill_rule(FillRule::Nonzero);
+        assert_eq!(back.fill_rule(), FillRule::Nonzero);
     }
 
     #[test]
