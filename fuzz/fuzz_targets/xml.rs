@@ -114,21 +114,17 @@ fn compare(input: &Input<'_>, limits: &Limits) {
                 matches!(node, Node::Start { attributes, .. } if attributes.iter().any(|attribute| {
                     is_prefixed_xmlns(attribute) && attribute.2 == uri
                 }))
-            }) => {}
+            }) =>
+        {
+            compare_renamed(input, limits);
+        }
         // For the same reason roxmltree finds the default namespace declared twice in a start
         // tag with such an attribute next to xmlns, or with two of them
-        // (RazrFalcon/roxmltree#188). Under another name the attributes are plain ones for
-        // both, which must then read the same from the document. A document that does declare
-        // its default namespace twice keeps the duplicate under that name, so officewright
-        // must still reject it.
+        // (RazrFalcon/roxmltree#188).
         (Ok(ours), Err(roxmltree::Error::DuplicatedNamespace(prefix, _)))
             if prefix.is_empty() && ours.iter().any(has_prefixed_xmlns) =>
         {
-            let renamed = input.as_str().replace(":xmlns", ":xmlnz");
-            match Input::decode(renamed.as_bytes()) {
-                Ok(renamed) => compare(&renamed, limits),
-                Err(err) => panic!("officewright cannot decode {renamed:?}: {err}"),
-            }
+            compare_renamed(input, limits);
         }
         (Ok(ours), Err(err)) => {
             panic!("roxmltree rejects ({err}) what officewright reads as {ours:?}")
@@ -136,6 +132,42 @@ fn compare(input: &Input<'_>, limits: &Limits) {
         (Err(err), Ok(_)) if rejected_on_purpose(input.as_str(), &err) => {}
         (Err(err), Ok(_)) => panic!("officewright rejects ({err}) what roxmltree accepts"),
         (Err(_), Err(_)) => {}
+    }
+}
+
+/// Compares what both parsers read from `input`, which officewright accepts, with the local
+/// name of every `p:xmlns` in it changed: to roxmltree too they are then plain attributes.
+/// The new name is not in the text and takes the place of whole names only, so officewright
+/// must accept the document still, and a default namespace declared twice, which the change
+/// leaves alone, makes roxmltree reject it.
+fn compare_renamed(input: &Input<'_>, limits: &Limits) {
+    let text = input.as_str();
+    let name = (0_usize..)
+        .map(|n| format!(":x{n}"))
+        .find(|name| !text.contains(name.as_str()))
+        .expect("a text of finite length lacks one of the names");
+    let mut renamed = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once(":xmlns") {
+        renamed.push_str(before);
+        // What may follow the name of an attribute or an element.
+        renamed.push_str(if after.starts_with([' ', '\t', '\n', '=', '/', '>']) {
+            &name
+        } else {
+            ":xmlns"
+        });
+        rest = after;
+    }
+    renamed.push_str(rest);
+    let renamed = Input::decode(renamed.as_bytes())
+        .unwrap_or_else(|err| panic!("officewright cannot decode {renamed:?}: {err}"));
+    match read(&renamed, limits) {
+        // The new names may be longer than the old ones.
+        Ok(_) | Err(Error::LimitExceeded { .. }) => compare(&renamed, limits),
+        Err(err) => panic!(
+            "officewright rejects ({err}) {:?}, which it reads with other names",
+            renamed.as_str()
+        ),
     }
 }
 
@@ -174,6 +206,17 @@ fn rejected_on_purpose(text: &str, err: &Error) -> bool {
     if message == "expected a name" && char_at(text, *line, *column) == Some(':') {
         return true;
     }
+    // For the same reason officewright ends the target `xml:b` before its colon, at the
+    // reserved target `xml` (production 17), where roxmltree reads the name `xml:b`.
+    let reserved_target = message == DECLARATION_ELSEWHERE;
+    if reserved_target && char_at(text, *line, *column + 5) == Some(':') {
+        return true;
+    }
+    // XML 1.0, section 3.1, Unique Att Spec: roxmltree does not record that the prefix xml is
+    // declared, as it may be with its own namespace, so it does not find it declared twice.
+    if message.starts_with("duplicate attribute xmlns:xml in <") {
+        return true;
+    }
     // Namespaces in XML 1.0, section 5, Prefix Declared: the prefix of an attribute p:xmlns
     // must be declared like any other; roxmltree takes such an attribute for a declaration
     // of the default namespace and never looks its prefix up. The error points at the
@@ -204,7 +247,11 @@ fn rejected_on_purpose(text: &str, err: &Error) -> bool {
     }
     // Productions 23 to 32: roxmltree does not check the grammar of the XML
     // declaration, such as `version="0.0"`.
-    if !text.starts_with("<?xml") {
+    let Some(after) = text.strip_prefix("<?xml") else {
+        return false;
+    };
+    // But that it is a declaration, for the whitespace after `<?xml`, both must see.
+    if reserved_target && after.starts_with([' ', '\t', '\n']) {
         return false;
     }
     let declaration = text.find("?>").map_or(text, |end| &text[..end + 2]);
@@ -217,6 +264,11 @@ fn rejected_on_purpose(text: &str, err: &Error) -> bool {
         .count() as u64;
     (*line, *column) <= (end_line, end_column)
 }
+
+/// What officewright says of a processing instruction whose target is `xml` in any case,
+/// where no XML declaration may be.
+const DECLARATION_ELSEWHERE: &str =
+    "an xml declaration is allowed only at the start of the document";
 
 fn char_at(text: &str, line: u64, column: u64) -> Option<char> {
     text.get(offset(text, line, column)?..)?.chars().next()
