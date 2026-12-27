@@ -3861,7 +3861,13 @@ mod tests {
 
     /// A document of the test font at 10 pt with the sections `make` gives.
     fn document(make: impl Fn(RunStyleId) -> Vec<Section>) -> Document {
-        let mut document = Document::default();
+        document_in(crate::ir::DocumentSettings::default().compat_mode(), make)
+    }
+
+    /// [`document`] in compatibility mode `mode`.
+    fn document_in(mode: CompatMode, make: impl Fn(RunStyleId) -> Vec<Section>) -> Document {
+        let mut document =
+            Document::new(crate::ir::DocumentSettings::default().with_compat_mode(mode));
         let style = document.add_run_style(
             RunStyle::default()
                 .with_fonts(RunFonts::new("Officewright Test"))
@@ -8289,16 +8295,37 @@ mod tests {
         assert_eq!((first.0.len() - 6, first.1.len()), (2, 1));
         assert_eq!((second.0.len(), second.1.len()), (3, 0));
         assert!(messages(&report).is_empty(), "{report:?}");
-        // Widow control keeps two lines on each side of the page's end, as in the body
-        // (Word moves a row of two lines whole, `E-table-autofit-15.docx` case 11): a
-        // cell of three lines with two lines of room goes whole to page 2.
-        let kept = document(|style| {
-            let mut blocks: Vec<Block> =
-                (0..6).map(|_| lines(style, 1, spacing(0.0, 0.0))).collect();
-            blocks.push(table_with(vec![row_of(style, &[3], true)], 0.0).into());
-            one_section(blocks)
-        });
-        assert_eq!(pages(&kept)[1], [(6, 0..1, 20.0)]);
+        // Widow control keeps two lines on each side of the page's end in Word 2013's mode,
+        // as in the body (Word moves a row of two lines whole, `E-table-autofit-15.docx`
+        // case 11): a cell of three lines with two lines of room goes whole to page 2, and so
+        // does one of two lines with one line of room. In earlier modes Word cuts both: its
+        // reference of `business/contract-hhs-teaming-agreement`, in mode 14, has the first
+        // line of a cell's paragraph of two at the foot of page 3 and the second on page 4.
+        let kept = |mode: CompatMode, above: usize, count: usize| {
+            let document = document_in(mode, |style| {
+                let mut blocks: Vec<Block> = (0..above)
+                    .map(|_| lines(style, 1, spacing(0.0, 0.0)))
+                    .collect();
+                blocks.push(table_with(vec![row_of(style, &[count], true)], 0.0).into());
+                one_section(blocks)
+            });
+            let (on_pages, _) = laid(&document, 100);
+            let on_pages = on_pages.expect("pages").pages;
+            on_pages
+                .iter()
+                .map(|page| baselines(page, 300.0).0.len())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kept(CompatMode::Word2013, 6, 3), [6, 3]);
+        assert_eq!(kept(CompatMode::Word2013, 7, 2), [7, 2]);
+        for mode in [
+            CompatMode::Word2003,
+            CompatMode::Word2007,
+            CompatMode::Word2010,
+        ] {
+            assert_eq!(kept(mode, 6, 3), [8, 1], "{mode:?}");
+            assert_eq!(kept(mode, 7, 2), [8, 1], "{mode:?}");
+        }
         // A row taller than a page is cut on every page it reaches, without a report;
         // its least height is filled by its last piece.
         let tall = document(|style| {
@@ -14831,6 +14858,8 @@ mod tests {
         // referencing a note of one line and line 2 one of four: the note of line 1 counts
         // under line 2, though widow control lets no page end there, and page 1 takes
         // everything with two lines of the second note. 18: case 17 without the line.
+        // Before Word 2013's mode a cell does not follow widow control, so there cases 13,
+        // 14 and 16 to 18 put what the same blocks without it put in the body.
         let lay = |mode: CompatMode, case: usize, cell: bool| {
             let document = with_notes_in(
                 mode,
@@ -14853,6 +14882,7 @@ mod tests {
                     // One paragraph of `count` lines, with widow control where `widow`
                     // says so, `notes` giving the line of each note it references.
                     let lines_with = |count: usize, notes: &[(usize, NoteId)], widow: bool| {
+                        let widow = widow && (cell || mode == CompatMode::Word2013);
                         let mut inlines = Vec::new();
                         for at in 1..=count {
                             if at > 1 {
@@ -14961,10 +14991,12 @@ mod tests {
         assert_eq!(lines(CompatMode::Word2013, 11, 0), 3);
         assert_eq!(lines(CompatMode::Word2013, 12, 0), 3);
         assert_eq!(lines(CompatMode::Word2010, 12, 0), 5);
-        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
-            assert_eq!(lines(mode, 13, 0), 1, "{mode:?}");
-            assert_eq!(lines(mode, 14, 0), 1, "{mode:?}");
-        }
+        assert_eq!(lines(CompatMode::Word2013, 13, 0), 1);
+        assert_eq!(lines(CompatMode::Word2013, 14, 0), 1);
+        // The separator takes a line's room: beside a note of five lines the page has room
+        // for two, beside one of four for three.
+        assert_eq!(lines(CompatMode::Word2010, 13, 0), 2);
+        assert_eq!(lines(CompatMode::Word2010, 14, 0), 3);
     }
 
     #[test]
@@ -15219,6 +15251,7 @@ mod tests {
         // the second cell's line 2 takes nothing of it, and leaves the second note room to
         // fit whole: page 1 takes the second cell's lines 1 and 2 and the second note
         // whole, page 2 the rest and the first note. So with widow control in both cells.
+        // Before Word 2013's mode only lines kept together hold a cell's lines.
         let off = || spacing(0.0, 0.0).with_widow_control(false);
         let cases = [
             ("widow control", spacing(0.0, 0.0), off()),
@@ -15231,6 +15264,9 @@ mod tests {
         ];
         for (case, first, second) in cases {
             for mode in [CompatMode::Word2013, CompatMode::Word2010] {
+                if mode == CompatMode::Word2010 && !first.keep_lines() {
+                    continue;
+                }
                 let document = with_notes_in(
                     mode,
                     setup(),
