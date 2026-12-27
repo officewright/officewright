@@ -5335,8 +5335,8 @@ mod tests {
         );
         assert!((lines_x[1] - 217.15).abs() < 0.05, "{lines_x:?}");
         // Hypotheses: the indent and the borders count in every mode, a table that starts
-        // left of its cell's content needs as much less, and the indent of a centred one
-        // does not count.
+        // left of its cell's content needs as much less, and the indent of one centred
+        // or at the end does not count.
         for mode in [CompatMode::Word2010, CompatMode::Word2013] {
             let (document, style) = document(mode);
             let props = || TableProps::default().with_borders(borders(1.0));
@@ -5348,6 +5348,12 @@ mod tests {
                     props()
                         .with_indent(Pt(30.0))
                         .with_alignment(TableAlignment::Center),
+                    100.0 + 1.0,
+                ),
+                (
+                    props()
+                        .with_indent(Pt(30.0))
+                        .with_alignment(TableAlignment::End),
                     100.0 + 1.0,
                 ),
                 // All of it left of the content: nothing but the outer cell's margins.
