@@ -499,23 +499,14 @@ pub(super) fn shape_style(shape: Element<'_>) -> Style<'_, { PROPERTIES.len() }>
 /// `cropright` and `cropbottom`); none for all of it.
 fn crop(shape: Element<'_>, names: &Names, report: Report<'_>) -> Option<Crop> {
     let data = image_data(shape, names)?;
-    let mut side = |name| value(data, names, name, fraction, report);
-    let sides = [
-        side("cropleft"),
-        side("croptop"),
-        side("cropright"),
-        side("cropbottom"),
-    ];
-    if sides.iter().all(Option::is_none) {
-        return None;
+    let mut side = |name| value(data, names, name, fraction, report).unwrap_or(0.0);
+    Crop {
+        left: side("cropleft"),
+        top: side("croptop"),
+        right: side("cropright"),
+        bottom: side("cropbottom"),
     }
-    let [left, top, right, bottom] = sides.map(|side| side.unwrap_or(0.0));
-    Some(Crop {
-        left,
-        top,
-        right,
-        bottom,
-    })
+    .unless_whole()
 }
 
 /// The axes `flip` mirrors: Word takes `x`, `y`, `x y` and `y x` (MS-OI29500, Part 4,
