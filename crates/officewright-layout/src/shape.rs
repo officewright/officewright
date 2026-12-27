@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use harfrust::{
     Buffer, BufferFlags, Direction, Feature, Language, Script, ShapeOptions, ShapePlan, ShaperFont,
@@ -33,10 +33,16 @@ pub(crate) struct ShapingFace {
     font: Option<harfrust::Font>,
     /// Whether HarfRust shaped a run of the face into more glyphs than the layout keeps,
     /// a run with one cluster of more glyphs than that for its characters, or ran out of
-    /// room for one ([`MAX_GLYPHS_PER_CHARACTER`]): its later runs are then shaped from
-    /// the character map, without HarfRust. The face is loaded once for a
-    /// layout and its copies share the mark, so every shaper of the layout sees it.
-    refused: Arc<AtomicBool>,
+    /// room for one ([`MAX_GLYPHS_PER_CHARACTER`]), or shaping a run of it took more work
+    /// than the layout allows ([`WORK_PER_CHARACTER`]): its later runs are then shaped
+    /// from the character map, without HarfRust, and the mark says why (0: not refused,
+    /// else a [`Nominal`]). The face is loaded once for a layout and its copies share the
+    /// mark, so every shaper of the layout sees it.
+    refused: Arc<AtomicU8>,
+    /// The lookups of its `GSUB` and `GPOS` tables and the subtables of its AAT tables,
+    /// by which the shaper counts the work HarfRust does for its runs
+    /// ([`crate::layout_tables::lookups`]).
+    lookups: u64,
 }
 
 impl ShapingFace {
@@ -56,22 +62,32 @@ impl ShapingFace {
                 harfrust::Font::new(harfrust::font::Blob::from(bytes), face.index())
             })
             .flatten();
+        let lookups = crate::layout_tables::lookups(face.data(), face.index());
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             face,
             font,
-            refused: Arc::new(AtomicBool::new(false)),
+            refused: Arc::new(AtomicU8::new(0)),
+            lookups,
         }
     }
 
-    /// Whether the face's runs are shaped from the character map from now on.
-    fn refused(&self) -> bool {
-        self.refused.load(Ordering::Relaxed)
+    /// Why the face's runs are shaped from the character map from now on, if they are.
+    fn refused(&self) -> Option<Nominal> {
+        match self.refused.load(Ordering::Relaxed) {
+            0 => None,
+            2 => Some(Nominal::FaceWork),
+            _ => Some(Nominal::Tables),
+        }
     }
 
-    /// Shapes the face's later runs from the character map.
-    fn refuse(&self) {
-        self.refused.store(true, Ordering::Relaxed);
+    /// Shapes the face's later runs from the character map, for the reason `why`.
+    fn refuse(&self, why: Nominal) {
+        let code = match why {
+            Nominal::FaceWork => 2,
+            Nominal::Tables | Nominal::DocumentWork => 1,
+        };
+        self.refused.store(code, Ordering::Relaxed);
     }
 
     /// `face` as if HarfRust could not read it, for the tests of what the layout then does.
@@ -165,6 +181,41 @@ impl Features {
 /// without HarfRust, so that only one run of it takes that time in a layout (#405).
 const MAX_GLYPHS_PER_CHARACTER: usize = 32;
 
+/// The most work the layout lets HarfRust do for each character of a run, the work
+/// counted as the glyphs it shapes the run into times the lookups of the face's `GSUB`
+/// and `GPOS` and the subtables of its AAT tables ([`Work`],
+/// [`lookups`](crate::layout_tables::lookups)); a run that takes more is kept, but the
+/// face's later runs are shaped nominally, and that is reported, so that a font whose
+/// lookups each apply to glyphs it multiplies costs its time once (#405). The count is of
+/// the glyphs HarfRust returns: a font that multiplies glyphs and joins them again before
+/// the run ends takes more than it counts, bounded only by HarfRust's own limits (#405).
+///
+/// Real text takes far less, measured with HarfRust 0.16.0 (2026-12-14) in every face of
+/// 954 font files (`tests/fonts`, `tests/fonts-word`, a Linux installation): sample texts
+/// of 37 scripts at most 1,043 a character (Noto Serif Tibetan, 1,214 lookups); the marks
+/// of each of those scripts without a base, and each mark repeated 50 times, at most 3,666
+/// (U+0F77 or U+0F79 in Noto Serif Tibetan); the committed corpus at most 64 a character
+/// in a run and 53 in a document; the Word documents of `corpus-ext/` at most 64 in
+/// either. This is 4.47 times the largest. HarfRust 0.16.0 gives up on Noto Sans Duployan
+/// before this counts its work (#481).
+const WORK_PER_CHARACTER: u64 = 16_384;
+
+/// The work any run may take however short it is, so that a short run in a face of many
+/// lookups, whose glyphs a character are not yet averaged out, is not refused.
+const RUN_WORK_FLOOR: u64 = 1 << 16;
+
+/// The work a layout may take beyond [`WORK_PER_CHARACTER`] for each character HarfRust
+/// has shaped: past it, every later run is shaped nominally, and that is reported, so
+/// that many faces, or many runs each under their own floor, cannot add up to more.
+const DOCUMENT_WORK_FLOOR: u64 = 1 << 22;
+
+/// The work `characters` characters may take, with `floor` on top.
+fn allowance(characters: u64, floor: u64) -> u64 {
+    characters
+        .saturating_mul(WORK_PER_CHARACTER)
+        .saturating_add(floor)
+}
+
 /// The non-breaking hyphen, U+2011, which a font that has no glyph for it draws with its
 /// hyphen-minus, as Word does ([`hyphen_minus_for_non_breaking_hyphens`]).
 pub(crate) const NON_BREAKING_HYPHEN: char = '\u{2011}';
@@ -196,13 +247,27 @@ pub(crate) struct ShapeRequest {
     pub(crate) language: Option<String>,
 }
 
+/// Why a run is shaped from the character map and the advances alone, without its
+/// face's layout tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Nominal {
+    /// HarfRust cannot read the face, or its layout tables make more glyphs than the
+    /// layout keeps ([`MAX_GLYPHS_PER_CHARACTER`]).
+    Tables,
+    /// Shaping text in the face takes more work than the layout allows for the length of
+    /// the text ([`WORK_PER_CHARACTER`]).
+    FaceWork,
+    /// Shaping the document's text has taken more work than the layout allows for its
+    /// length ([`DOCUMENT_WORK_FLOOR`]): no run is given to HarfRust any more.
+    DocumentWork,
+}
+
 /// A run of text shaped in one face, in the face's design units.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ShapedRun {
     glyphs: Vec<ShapedGlyph>,
-    /// Whether the run was shaped from the character map and advances alone, because
-    /// HarfRust could not read the face.
-    nominal: bool,
+    /// Why the run was shaped from the character map and advances alone, if it was.
+    nominal: Option<Nominal>,
     /// How many glyphs the face's layout tables named that the face does not have; each
     /// was replaced by the missing-glyph shape.
     replaced: usize,
@@ -212,7 +277,7 @@ impl ShapedRun {
     /// A run without glyphs, shaped nominally or with `replaced` glyphs replaced, for
     /// the tests of what is reported about shaping.
     #[cfg(test)]
-    pub(crate) fn for_tests(nominal: bool, replaced: usize) -> Self {
+    pub(crate) fn for_tests(nominal: Option<Nominal>, replaced: usize) -> Self {
         Self {
             glyphs: Vec::new(),
             nominal,
@@ -226,6 +291,11 @@ impl ShapedRun {
     }
 
     pub(crate) fn is_nominal(&self) -> bool {
+        self.nominal.is_some()
+    }
+
+    /// Why the run is shaped nominally, if it is.
+    pub(crate) fn nominal(&self) -> Option<Nominal> {
         self.nominal
     }
 
@@ -260,6 +330,20 @@ pub(crate) struct Shaper {
     /// About how many bytes the cache holds at most; when a run would pass it, the cache
     /// starts empty again.
     capacity: usize,
+    /// The work HarfRust has done for the layout.
+    work: Work,
+}
+
+/// The work HarfRust has done for a layout, counted as the glyphs of each run it shaped
+/// times the lookups of the run's face, and the characters of those runs (#405): of every
+/// run, those the itemizer gives it to find where clusters start among them.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Work {
+    done: u64,
+    characters: u64,
+    /// The work passed what the layout allows for those characters: no run is given to
+    /// HarfRust any more.
+    over: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -283,6 +367,7 @@ impl Shaper {
             plans: Plans::default(),
             cached_bytes: 0,
             capacity,
+            work: Work::default(),
         }
     }
 
@@ -302,11 +387,11 @@ impl Shaper {
         if let Some(run) = self
             .cache
             .get(&key)
-            .filter(|run| run.nominal || !face.refused())
+            .filter(|run| run.nominal.is_some() || face.refused().is_none())
         {
             return Arc::clone(run);
         }
-        let run = Arc::new(shape(face, text, request, &mut self.plans));
+        let run = Arc::new(shape(face, text, request, &mut self.plans, &mut self.work));
         let bytes = cost(&key, &run);
         if self.cached_bytes.saturating_add(bytes) > self.capacity {
             self.cache.clear();
@@ -332,8 +417,8 @@ impl Shaper {
         text: &str,
         request: &ShapeRequest,
     ) -> Option<Vec<usize>> {
-        let run = shape(face, text, request, &mut self.plans);
-        if run.nominal {
+        let run = shape(face, text, request, &mut self.plans, &mut self.work);
+        if run.nominal.is_some() {
             return None;
         }
         let mut starts: Vec<usize> = run.glyphs.iter().map(|glyph| glyph.cluster).collect();
@@ -415,10 +500,39 @@ thread_local! {
 /// face the run of which HarfRust shapes into more glyphs than the layout keeps, has one
 /// cluster of more glyphs than that for its characters, or does not fit in HarfRust's
 /// room.
-fn shape(face: &ShapingFace, text: &str, request: &ShapeRequest, plans: &mut Plans) -> ShapedRun {
-    let Some(font) = face.font.as_ref().filter(|_| !face.refused()) else {
-        return shape_nominal(&face.face, text);
+fn shape(
+    face: &ShapingFace,
+    text: &str,
+    request: &ShapeRequest,
+    plans: &mut Plans,
+    work: &mut Work,
+) -> ShapedRun {
+    if let Some(why) = face.refused() {
+        return shape_nominal(&face.face, text, why);
+    }
+    let Some(font) = face.font.as_ref() else {
+        return shape_nominal(&face.face, text, Nominal::Tables);
     };
+    if work.over {
+        return shape_nominal(&face.face, text, Nominal::DocumentWork);
+    }
+    // Before HarfRust runs: every character makes a glyph at least, which each lookup may
+    // visit, so a run that would take more than its allowance even so is not given to
+    // HarfRust, nor one that would take the layout past its own.
+    let characters = u64::try_from(text.chars().count()).unwrap_or(u64::MAX);
+    let least = characters.saturating_mul(face.lookups);
+    if least > allowance(characters, RUN_WORK_FLOOR) {
+        face.refuse(Nominal::FaceWork);
+        return shape_nominal(&face.face, text, Nominal::FaceWork);
+    }
+    let layout = allowance(
+        work.characters.saturating_add(characters),
+        DOCUMENT_WORK_FLOOR,
+    );
+    if work.done.saturating_add(least) > layout {
+        work.over = true;
+        return shape_nominal(&face.face, text, Nominal::DocumentWork);
+    }
     let mut buffer = Buffer::new();
     buffer.push_str(text);
     buffer.set_direction(Direction::LeftToRight);
@@ -453,7 +567,16 @@ fn shape(face: &ShapingFace, text: &str, request: &ShapeRequest, plans: &mut Pla
     if harfrust::shape(&shaper, &mut buffer, options).is_err() {
         // HarfRust refuses a buffer only for reasons this code rules out (no direction,
         // a plan for another script); shaping nominally keeps the text all the same.
-        return shape_nominal(&face.face, text);
+        return shape_nominal(&face.face, text, Nominal::Tables);
+    }
+    // The work HarfRust did: each glyph it returns, which each lookup may have visited.
+    let done = u64::try_from(buffer.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(face.lookups);
+    work.done = work.done.saturating_add(done);
+    work.characters = work.characters.saturating_add(characters);
+    if work.done > allowance(work.characters, DOCUMENT_WORK_FLOOR) {
+        work.over = true;
     }
     if !buffer.allocation_successful() {
         #[cfg(test)]
@@ -461,8 +584,8 @@ fn shape(face: &ShapingFace, text: &str, request: &ShapeRequest, plans: &mut Pla
         // The font made HarfRust run out of room: more than 256 glyphs per character or
         // more than 4096 lookup steps per character (at least 65536 of each). The buffer
         // then holds a half-substituted state, so the run is shaped nominally.
-        face.refuse();
-        return shape_nominal(&face.face, text);
+        face.refuse(Nominal::Tables);
+        return shape_nominal(&face.face, text, Nominal::Tables);
     }
     if buffer.len()
         > text
@@ -470,14 +593,19 @@ fn shape(face: &ShapingFace, text: &str, request: &ShapeRequest, plans: &mut Pla
             .count()
             .saturating_mul(MAX_GLYPHS_PER_CHARACTER)
     {
-        face.refuse();
-        return shape_nominal(&face.face, text);
+        face.refuse(Nominal::Tables);
+        return shape_nominal(&face.face, text, Nominal::Tables);
     }
     // One cluster past the bound: the run is kept, as it is within the bound on average,
     // but HarfRust has done that work for it, so the face's later runs are shaped without
     // HarfRust.
     if crowded_cluster(buffer.glyph_infos(), text) {
-        face.refuse();
+        face.refuse(Nominal::Tables);
+    }
+    // A run past its allowance is kept, as HarfRust has done its work, but the face's
+    // later runs are shaped without HarfRust.
+    if done > allowance(characters, RUN_WORK_FLOOR) {
+        face.refuse(Nominal::FaceWork);
     }
     let raw = buffer
         .glyph_infos()
@@ -495,7 +623,7 @@ fn shape(face: &ShapingFace, text: &str, request: &ShapeRequest, plans: &mut Pla
     hyphen_minus_for_non_breaking_hyphens(&face.face, text, &mut glyphs);
     ShapedRun {
         glyphs,
-        nominal: false,
+        nominal: None,
         replaced,
     }
 }
@@ -600,7 +728,7 @@ fn hyphen_minus_for_non_breaking_hyphens(face: &FontFace, text: &str, glyphs: &m
 
 /// Shapes from the character map and the advances alone: one glyph per character, the
 /// missing-glyph shape for a character the face does not map.
-fn shape_nominal(face: &FontFace, text: &str) -> ShapedRun {
+fn shape_nominal(face: &FontFace, text: &str, why: Nominal) -> ShapedRun {
     let map = face.char_map();
     let mut glyphs: Vec<ShapedGlyph> = text
         .char_indices()
@@ -619,7 +747,7 @@ fn shape_nominal(face: &FontFace, text: &str) -> ShapedRun {
     hyphen_minus_for_non_breaking_hyphens(face, text, &mut glyphs);
     ShapedRun {
         glyphs,
-        nominal: true,
+        nominal: Some(why),
         replaced: 0,
     }
 }
@@ -645,7 +773,7 @@ mod tests {
     #[test]
     fn a_face_harfrust_cannot_read_is_shaped_from_its_character_map() {
         let face = minimal();
-        let run = shape_nominal(&face, "A \u{C1}B");
+        let run = shape_nominal(&face, "A \u{C1}B", Nominal::Tables);
         assert!(run.is_nominal());
         // B is not in the font: the missing-glyph shape, with its advance.
         assert_eq!(
@@ -659,6 +787,7 @@ mod tests {
             "A",
             &ShapeRequest::default(),
             &mut Plans::default(),
+            &mut Work::default(),
         );
         assert!(shaped.is_nominal());
         let with_layout = ShapingFace::new(face);
@@ -667,6 +796,7 @@ mod tests {
             "A \u{C1}",
             &ShapeRequest::default(),
             &mut Plans::default(),
+            &mut Work::default(),
         );
         assert!(!shaped.is_nominal());
         assert_eq!(ids(&shaped), [(2, 0, 600), (1, 1, 250), (4, 2, 600)]);
@@ -710,6 +840,7 @@ mod tests {
             "A",
             &ShapeRequest::default(),
             &mut Plans::default(),
+            &mut Work::default(),
         );
         assert!(!shaped.is_nominal());
         assert_eq!(ids(&shaped), [(2, 0, 600)]);
@@ -729,21 +860,35 @@ mod tests {
             "A",
             &ShapeRequest::default(),
             &mut Plans::default(),
+            &mut Work::default(),
         );
         assert!(run.is_nominal());
         assert_eq!(ids(&run), [(2, 0, 600)]);
         // Up to the bound, the font's glyphs are kept: 32 of `A`, and 64 for two.
         let face = multiplied(32);
-        let run = shape(&face, "A", &ShapeRequest::default(), &mut Plans::default());
+        let run = shape(
+            &face,
+            "A",
+            &ShapeRequest::default(),
+            &mut Plans::default(),
+            &mut Work::default(),
+        );
         assert!(!run.is_nominal());
         assert_eq!(run.glyphs().len(), 32);
-        let run = shape(&face, "AA", &ShapeRequest::default(), &mut Plans::default());
+        let run = shape(
+            &face,
+            "AA",
+            &ShapeRequest::default(),
+            &mut Plans::default(),
+            &mut Work::default(),
+        );
         assert_eq!(run.glyphs().len(), 64);
         let run = shape(
             &multiplied(33),
             "A",
             &ShapeRequest::default(),
             &mut Plans::default(),
+            &mut Work::default(),
         );
         assert!(run.is_nominal());
         // Characters are counted, not bytes: `AÁ` is three bytes, and 65 glyphs are more
@@ -753,6 +898,7 @@ mod tests {
             "AÁ",
             &ShapeRequest::default(),
             &mut Plans::default(),
+            &mut Work::default(),
         );
         assert!(run.is_nominal());
     }
@@ -827,9 +973,182 @@ mod tests {
             &"A".repeat(40),
             &ShapeRequest::default(),
             &mut Plans::default(),
+            &mut Work::default(),
         );
         assert!(run.is_nominal());
         assert_eq!(HARFRUST_STOPPED.with(std::cell::Cell::get), before + 1);
+    }
+
+    #[test]
+    fn a_face_whose_run_takes_more_work_than_its_length_allows_is_shaped_nominally_after() {
+        // Issue #405: `A` turns into 30 glyphs, under the 32 a character the layout keeps,
+        // and 2,000 lookups each visit them all. HarfRust shapes the run to the end, but
+        // its 1,200 glyphs times 2,001 lookups pass what 40 characters may take: the run
+        // is kept, as HarfRust has done the work, and the face's later runs are shaped
+        // without HarfRust.
+        let data =
+            crate::testing::with_multiplied_a_and_swaps(crate::testing::minimal(), 30, 2_000);
+        let face = ShapingFace::new(FontFace::from_bytes(data, 0).expect("the test font"));
+        assert_eq!(face.lookups, 2_001);
+        let request = ShapeRequest::default();
+        let mut shaper = Shaper::new();
+        let first = shaper.shape(&face, &"A".repeat(40), &request);
+        assert_eq!(first.nominal(), None);
+        assert_eq!(first.glyphs().len(), 1_200);
+        let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
+        let later = shaper.shape(&face, "AA", &request);
+        assert_eq!(later.nominal(), Some(Nominal::FaceWork));
+        assert_eq!(HARFRUST_CALLS.with(std::cell::Cell::get), calls);
+        // The layout's own work is still within what it allows: another face is shaped.
+        let other = ShapingFace::new(minimal());
+        assert_eq!(shaper.shape(&other, "AA", &request).nominal(), None);
+        // A run of a few characters in the same font takes no more than any run may.
+        let fresh = ShapingFace::new(
+            FontFace::from_bytes(
+                crate::testing::with_multiplied_a_and_swaps(crate::testing::minimal(), 30, 2_000),
+                0,
+            )
+            .expect("the test font"),
+        );
+        assert_eq!(Shaper::new().shape(&fresh, "A", &request).nominal(), None);
+        assert_eq!(fresh.refused(), None);
+    }
+
+    #[test]
+    fn a_run_whose_lookups_alone_pass_its_allowance_is_not_given_to_harfrust() {
+        // Every character makes a glyph at least: a face of more lookups than a run may
+        // take for each of its characters is refused before HarfRust runs.
+        let data = crate::testing::with_multiplied_a(crate::testing::minimal(), 2);
+        let mut face = ShapingFace::new(FontFace::from_bytes(data, 0).expect("the test font"));
+        face.lookups = WORK_PER_CHARACTER + RUN_WORK_FLOOR / 10 + 1;
+        let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
+        let run = shape(
+            &face,
+            &"A".repeat(10),
+            &ShapeRequest::default(),
+            &mut Plans::default(),
+            &mut Work::default(),
+        );
+        assert_eq!(run.nominal(), Some(Nominal::FaceWork));
+        assert_eq!(face.refused(), Some(Nominal::FaceWork));
+        assert_eq!(HARFRUST_CALLS.with(std::cell::Cell::get), calls);
+    }
+
+    #[test]
+    fn past_the_layout_s_work_no_run_is_given_to_harfrust() {
+        // `A` makes two glyphs in a face of one lookup. A layout that has done all the
+        // work its characters allow gives HarfRust no run any more, in any face, once a
+        // run would pass it, and reports why.
+        let data = crate::testing::with_multiplied_a(crate::testing::minimal(), 2);
+        let face = ShapingFace::new(FontFace::from_bytes(data, 0).expect("the test font"));
+        let request = ShapeRequest::default();
+        let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
+        let mut work = Work {
+            done: allowance(1, DOCUMENT_WORK_FLOOR),
+            ..Work::default()
+        };
+        let run = shape(&face, "A", &request, &mut Plans::default(), &mut work);
+        assert_eq!(run.nominal(), Some(Nominal::DocumentWork));
+        assert!(work.over);
+        assert_eq!(HARFRUST_CALLS.with(std::cell::Cell::get), calls);
+        let other = ShapingFace::new(minimal());
+        let run = shape(&other, "B", &request, &mut Plans::default(), &mut work);
+        assert_eq!(run.nominal(), Some(Nominal::DocumentWork));
+        // A run that takes the layout past it is kept, as HarfRust has done its work, and
+        // the later ones are not shaped: one lookup short of the allowance, `A` makes two.
+        let mut work = Work {
+            done: allowance(1, DOCUMENT_WORK_FLOOR) - 1,
+            ..Work::default()
+        };
+        let run = shape(&face, "A", &request, &mut Plans::default(), &mut work);
+        assert_eq!(run.nominal(), None);
+        assert!(work.over);
+        let run = shape(&face, "A", &request, &mut Plans::default(), &mut work);
+        assert_eq!(run.nominal(), Some(Nominal::DocumentWork));
+        // The face itself is not refused: another layout shapes it.
+        assert_eq!(face.refused(), None);
+    }
+
+    /// A face in which `A` makes `copies` glyphs, of `lookups` lookups, all but one of
+    /// which HarfRust skips for text of `A`s alone: its work counts far more than it takes.
+    /// Past the 16,384 lookups of `GSUB` that the check of the layout tables lets a test
+    /// font have, the rest are subtables of a `kerx` table, which kern nothing.
+    fn counted_face(copies: u16, lookups: u64) -> ShapingFace {
+        let kerx = lookups.saturating_sub(16_384);
+        let unused = u16::try_from(lookups - kerx - 1).expect("fewer lookups");
+        let mut data = crate::testing::with_multiplied_a_and_unused_lookups(
+            crate::testing::minimal(),
+            copies,
+            unused,
+        );
+        if kerx > 0 {
+            // A `kerx` table of `kerx` subtables of format 0 without pairs, 28 bytes each.
+            let mut table = vec![0, 2, 0, 0, 0, 0, 0, 0];
+            for _ in 0..kerx {
+                table.extend(28u32.to_be_bytes());
+                table.extend([0; 24]);
+            }
+            data = crate::testing::with_table(data, b"kerx", &table);
+        }
+        let face = ShapingFace::new(FontFace::from_bytes(data, 0).expect("the test font"));
+        assert_eq!((face.lookups, face.refused()), (lookups, None));
+        face
+    }
+
+    #[test]
+    fn the_layout_s_allowance_grows_with_the_characters_it_shapes() {
+        // Issue #405: runs that each take just under their characters' allowance never
+        // take the layout past its own, however many there are, as a document of long
+        // text in a face of many lookups does.
+        let face = counted_face(1, WORK_PER_CHARACTER - 1);
+        let text = "A".repeat(100);
+        let mut work = Work::default();
+        for _ in 0..10 {
+            let run = shape(
+                &face,
+                &text,
+                &ShapeRequest::default(),
+                &mut Plans::default(),
+                &mut work,
+            );
+            assert_eq!(run.nominal(), None);
+        }
+        // Almost four times the floor's worth of work, and the layout is not past its
+        // allowance.
+        assert!(work.done > 3 * DOCUMENT_WORK_FLOOR, "{work:?}");
+        assert!(!work.over, "{work:?}");
+        assert_eq!(face.refused(), None);
+    }
+
+    #[test]
+    fn a_run_that_takes_exactly_its_allowance_keeps_its_face() {
+        // Issue #405: 64 `A`s in a face of as many lookups as make their work exactly
+        // their allowance are shaped, before and after HarfRust runs; one more `A` passes
+        // it before HarfRust runs.
+        let lookups = WORK_PER_CHARACTER + RUN_WORK_FLOOR / 64;
+        let face = counted_face(1, lookups);
+        let request = ShapeRequest::default();
+        let mut work = Work::default();
+        let run = shape(
+            &face,
+            &"A".repeat(64),
+            &request,
+            &mut Plans::default(),
+            &mut work,
+        );
+        assert_eq!(run.nominal(), None);
+        assert_eq!(work.done, allowance(64, RUN_WORK_FLOOR));
+        assert_eq!(face.refused(), None);
+        let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
+        let run = shape(
+            &face,
+            &"A".repeat(65),
+            &request,
+            &mut Plans::default(),
+            &mut work,
+        );
+        assert_eq!(run.nominal(), Some(Nominal::FaceWork));
+        assert_eq!(HARFRUST_CALLS.with(std::cell::Cell::get), calls);
     }
 
     #[test]
@@ -842,7 +1161,10 @@ mod tests {
         let run = Shaper::new().shape(&face, "\u{2011}\u{2011}", &ShapeRequest::default());
         assert_eq!(ids(&run), [(2, 0, 600), (2, 3, 600)]);
         // Shaped nominally too.
-        assert_eq!(ids(&shape_nominal(&dash, "\u{2011}")), [(2, 0, 600)]);
+        assert_eq!(
+            ids(&shape_nominal(&dash, "\u{2011}", Nominal::Tables)),
+            [(2, 0, 600)]
+        );
         // A face with a glyph of its own for U+2011 keeps it, though it has a hyphen-minus
         // (its `A`), and one with neither draws its missing-glyph shape.
         let own = ShapingFace::new(
@@ -924,7 +1246,16 @@ mod tests {
                 request: request.clone(),
                 text: text.to_owned(),
             };
-            cost(&key, &shape(&face, text, &request, &mut Plans::default()))
+            cost(
+                &key,
+                &shape(
+                    &face,
+                    text,
+                    &request,
+                    &mut Plans::default(),
+                    &mut Work::default(),
+                ),
+            )
         };
         // Room for "AA" and "AAA" exactly.
         let mut shaper = Shaper::with_capacity(entry("AA") + entry("AAA"));
@@ -958,7 +1289,16 @@ mod tests {
                 request: request.clone(),
                 text: text.to_owned(),
             };
-            cost(&key, &shape(&face, text, &request, &mut Plans::default()))
+            cost(
+                &key,
+                &shape(
+                    &face,
+                    text,
+                    &request,
+                    &mut Plans::default(),
+                    &mut Work::default(),
+                ),
+            )
         };
         let glyph = std::mem::size_of::<ShapedGlyph>();
         // Two more characters: two more glyphs and two more bytes of text.
@@ -1143,8 +1483,15 @@ mod tests {
             );
             ShapingFace::new(FontFace::from_bytes(data, 0).expect("the test font"))
         };
-        let shaped =
-            |face: &ShapingFace| shape(face, "A", &ShapeRequest::default(), &mut Plans::default());
+        let shaped = |face: &ShapingFace| {
+            shape(
+                face,
+                "A",
+                &ShapeRequest::default(),
+                &mut Plans::default(),
+                &mut Work::default(),
+            )
+        };
         let damaged = shaped(&font(40_000));
         assert!(damaged.is_nominal());
         assert_eq!(ids(&damaged), [(2, 0, 600)]);
