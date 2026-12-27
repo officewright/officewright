@@ -948,7 +948,6 @@ pub fn check_lines(
     };
     // The first-line indent and the label are on the first line of the text, after the page
     // and column breaks the paragraph begins with.
-    let text_first = crate::pages::text_first(&layout);
     let mut end = 0;
     for (index, line) in layout.lines.iter().enumerate() {
         if line.range.start != end {
@@ -958,15 +957,13 @@ pub fn check_lines(
             ));
         }
         end = line.range.end;
-        let label_room = if index == text_first { label_room } else { 0.0 };
+        let first =
+            crate::pages::beside_text(&layout, index).map_or(index == 0, std::cmp::Ordering::is_eq);
+        let label_room = if first { label_room } else { 0.0 };
         let room = width
             - indent.start().0
             - indent.end().0
-            - if index == text_first {
-                indent.first_line().0
-            } else {
-                0.0
-            }
+            - if first { indent.first_line().0 } else { 0.0 }
             + label_room;
         let wide = line.width.0 > room.max(0.0) + 1e-6 && line.width.0 > 0.0;
         let beyond = document.settings().compat_mode() < crate::ir::CompatMode::Word2013

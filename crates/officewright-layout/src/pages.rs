@@ -5,6 +5,7 @@
 // the `fuzzing` module do.
 #![cfg_attr(not(any(test, feature = "fuzzing")), allow(dead_code))]
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -1741,14 +1742,14 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // to go and starts the next at its top; `business/report-hhs-usability-test-plan` and
             // `-report`, mode 12, whose headings are 4 and 10 pt below it (#791). Modes 11 and 14
             // as mode 12: a hypothesis until a Word render.
-            let text_first = text_first(layout);
-            let gap = if text_first > 0 && first <= text_first {
+            let at_text = beside_text(layout, first);
+            let gap = if at_text.is_some_and(Ordering::is_le) {
                 let above = self.above.filter(|_| !empty);
                 match above.and_then(|i| flow.get(i)).and_then(Flowed::paragraph) {
                     Some(above) => {
                         paragraph::own_space_after(self.document, above.props(), Some(props)).0
                     }
-                    None if first == text_first
+                    None if at_text == Some(Ordering::Equal)
                         && self.document.settings().compat_mode() < CompatMode::Word2013 =>
                     {
                         paragraph::space_before(self.document, props).0
@@ -2803,7 +2804,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// the layout does not lay out: every page takes the left and right margins of an odd
     /// page, with the gutter on its left (#376). So mirrored margins are reported on an
     /// even page whose margins they would move, and a gutter at the top where there is a
-    /// gutter.
+    /// gutter and the margins are not mirrored, which leaves `w:gutterAtTop` out (ECMA-376
+    /// Part 1, §17.15.1.49).
     fn report_margins(&mut self, section: usize, setup: &PageSetup, number: u32) {
         let settings = self.document.settings();
         let margins = setup.margins();
@@ -2823,7 +2825,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .to_owned(),
             );
         }
-        if settings.gutter_at_top() && gutter != 0.0 {
+        if settings.gutter_at_top() && !settings.mirror_margins() && gutter != 0.0 {
             self.fonts.report_once(
                 ReportKind::FeatureUnsupported,
                 &location,
@@ -3779,13 +3781,28 @@ fn beyond(layout: &ParagraphLayout, first: usize, top: f64, bottom: f64) -> Opti
     None
 }
 
-/// The line of `layout` its paragraph's text starts on, after the page and column breaks the
-/// paragraph begins with (`Itemized::leading`).
-pub(crate) fn text_first(layout: &ParagraphLayout) -> usize {
-    match layout.itemized.leading {
-        0 => 0,
-        leading => line_from(layout, 0, leading),
+/// Whether line `line` of `layout` is before, at or after the one its paragraph's text starts
+/// on, where the paragraph begins with page or column breaks (`Itemized::leading`); `None`
+/// where it begins with none. The line and the one before it tell, so that a paragraph of many
+/// breaks, each of which starts a page, does not walk all of them for every page.
+pub(crate) fn beside_text(layout: &ParagraphLayout, line: usize) -> Option<Ordering> {
+    let leading = layout.itemized.leading;
+    if leading == 0 {
+        return None;
     }
+    // A line that holds nothing is that of the paragraph mark, after the text.
+    let of_text = |line: usize| {
+        count_walked();
+        let first = layout.lines.get(line).and_then(|line| line.pieces.first());
+        first.is_none_or(|piece| item_of(piece) >= leading)
+    };
+    Some(if !of_text(line) {
+        Ordering::Less
+    } else if line.checked_sub(1).is_some_and(of_text) {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    })
 }
 
 /// Whether `line` ends in a page or column break, after which the next line starts the
@@ -5570,8 +5587,18 @@ mod tests {
             (none.clone(), none.clone())
         );
         assert_eq!(reported(mirror, margins, 2), (none.clone(), none.clone()));
-        // A gutter at the top, on any page; none without a gutter.
-        assert_eq!(reported(top.clone(), gutter, 1), (none.clone(), section));
+        // A gutter at the top, on any page; none without a gutter, nor with mirrored margins,
+        // which put it at the side: on an odd page the left, as laid out.
+        assert_eq!(
+            reported(top.clone(), gutter, 1),
+            (none.clone(), section.clone())
+        );
+        let both = top.clone().with_mirror_margins(true);
+        assert_eq!(
+            reported(both.clone(), gutter, 1),
+            (none.clone(), none.clone())
+        );
+        assert_eq!(reported(both, gutter, 2), (section, none.clone()));
         assert_eq!(reported(top, margins, 1), (none.clone(), none.clone()));
         // Neither setting: nothing.
         assert_eq!(
@@ -8975,18 +9002,56 @@ mod tests {
                 )
             ]
         );
-        // A break alone keeps the space above it, and shows no label.
         // At the top of a page the break's line has nothing above it: the six lines leave it
         // no room on the first page once the space of the paragraph above, 100 pt, is there.
+        // That the break then takes a page of its own is a hypothesis until a Word render.
         let top = texts_after(100.0, CompatMode::Word2013, |style| {
             vec![Inline::page_break(style), Inline::text("A", style)]
         });
         let tops: Vec<&[f64]> = top.iter().map(|(tops, _)| tops.as_slice()).collect();
         assert_eq!(tops, [&[20.0][..], &[20.0], &[20.0]]);
-        let alone = texts(CompatMode::Word2013, |style| {
-            vec![Inline::page_break(style)]
-        });
-        assert_eq!(alone, [(vec![20.0], vec![]), (vec![20.0], vec![])]);
+        // A break alone keeps the space above it, which leaves it no room on the first page,
+        // where that of a paragraph with text after it stays: a hypothesis too. It shows no
+        // label from Word 2013 on, and before it shows it on the line of the break.
+        let alone = |mode| texts(mode, |style| vec![Inline::page_break(style)]);
+        assert_eq!(
+            alone(CompatMode::Word2013),
+            [(vec![20.0], vec![]), (vec![20.0], vec![])]
+        );
+        for mode in [
+            CompatMode::Word2010,
+            CompatMode::Word2007,
+            CompatMode::Word2003,
+        ] {
+            assert_eq!(
+                alone(mode),
+                [
+                    (vec![20.0], vec![]),
+                    (vec![20.0], vec!["text Á 50 36".to_owned()])
+                ],
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_break_a_paragraph_begins_with_walks_its_own_page_only() {
+        // Twice the breaks start twice the pages and walk about twice the lines: each page
+        // looks at its own line and the one before it, not at those of all pages before.
+        let walked = |breaks: usize| {
+            let document = document(|style| {
+                let mut inlines = vec![Inline::page_break(style); breaks];
+                inlines.push(Inline::text("A", style));
+                let paragraph = Paragraph::new(style).with_inlines(inlines);
+                vec![Section::new(setup()).with_blocks(vec![paragraph.into()])]
+            });
+            WRAP_WALKED.with(|walked| walked.set(0));
+            let (laid, _) = laid(&document, 1000);
+            assert_eq!(laid.expect("pages").pages.len(), breaks + 1);
+            WRAP_WALKED.with(std::cell::Cell::get)
+        };
+        let (short, long) = (walked(200), walked(400));
+        assert!(long <= short * 5 / 2, "{short} {long}");
     }
 
     #[test]
@@ -15722,7 +15787,9 @@ mod tests {
         // the second cell's line 2 takes nothing of it, and leaves the second note room to
         // fit whole: page 1 takes the second cell's lines 1 and 2 and the second note
         // whole, page 2 the rest and the first note. So with widow control in both cells.
-        // Before Word 2013's mode only lines kept together hold a cell's lines.
+        // Before Word 2013's mode only lines kept together hold a cell's lines: with widow
+        // control page 1 takes four lines of each cell, the first note and two lines of the
+        // second, as in the test below.
         let off = || spacing(0.0, 0.0).with_widow_control(false);
         let cases = [
             ("widow control", spacing(0.0, 0.0), off()),
@@ -15735,9 +15802,6 @@ mod tests {
         ];
         for (case, first, second) in cases {
             for mode in [CompatMode::Word2013, CompatMode::Word2010] {
-                if mode == CompatMode::Word2010 && !first.keep_lines() {
-                    continue;
-                }
                 let document = with_notes_in(
                     mode,
                     setup(),
@@ -15765,16 +15829,14 @@ mod tests {
                 );
                 let (pages, _) = noted_pages(&document);
                 assert_eq!(pages.len(), 2, "{case}, {mode:?}: {pages:?}");
-                assert_eq!(
-                    texts_and_notes(&pages, 0),
-                    (2, 5),
-                    "{case}, {mode:?}: {pages:?}"
-                );
-                assert_eq!(
-                    texts_and_notes(&pages, 1),
-                    (6, 1),
-                    "{case}, {mode:?}: {pages:?}"
-                );
+                let held = mode == CompatMode::Word2013 || first.keep_lines();
+                let taken = [texts_and_notes(&pages, 0), texts_and_notes(&pages, 1)];
+                let expected = if held {
+                    [(2, 5), (6, 1)]
+                } else {
+                    [(7, 3), (1, 3)]
+                };
+                assert_eq!(taken, expected, "{case}, {mode:?}: {pages:?}");
             }
         }
     }
