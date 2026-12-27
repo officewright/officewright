@@ -93,9 +93,9 @@ const ROOM_STEPS: usize = 32;
 /// [`layout_cost`], for each width of a page, and draw, by [`drawn`], or by [`layout_cost`]
 /// where that is more, on every page, all together: one that no longer fits is left out,
 /// which is reported. Every page with notes repeats them, so without it a long one would
-/// cost its length on each (#889). The separator the endnotes start under is text of the
-/// body, and does not count.
-const MAX_SEPARATORS: usize = 1 << 20;
+/// cost its length on each (#889). So would the separator of endnotes in every section that
+/// has its notes at its end, where those after the first count too.
+pub(super) const MAX_SEPARATORS: usize = 1 << 20;
 
 /// How near the room its notes leave the search must land for the piece to take that room
 /// exactly: far more than the search's last step, far less than a line.
@@ -518,10 +518,10 @@ impl Special {
 pub(super) type NoteLayouts<'d> = HashMap<NoteId, Vec<(u64, Option<u32>, Rc<NoteLayout<'d>>)>>;
 
 /// The special notes of footnotes and endnotes: those laid out, by the bits of their width;
-/// what they may still lay out and draw, [`MAX_SEPARATORS`] at first; and what each costs,
-/// laid out at a width or drawn on a page: [`layout_cost`], or the most it has drawn where
-/// that is more. None of it is kept at checkpoints: going back does not undo what was laid
-/// out and drawn.
+/// what they may still lay out and draw, at first what the separators of endnotes in the flow
+/// left of [`MAX_SEPARATORS`]; and what each costs, laid out at a width or drawn on a page:
+/// [`layout_cost`], or the most it has drawn where that is more. None of it is kept at
+/// checkpoints: going back does not undo what was laid out and drawn.
 pub(super) struct Specials<'d> {
     laid: HashMap<(u64, NoteKind, Special), Rc<NoteLayout<'d>>>,
     budget: usize,
@@ -529,7 +529,8 @@ pub(super) struct Specials<'d> {
 }
 
 impl<'d> Specials<'d> {
-    pub(super) fn new(document: &'d Document) -> Self {
+    /// Those of `document`, whose flow took `spent` for separators of endnotes.
+    pub(super) fn new(document: &'d Document, spent: usize) -> Self {
         let mut costs = HashMap::new();
         for kind in [NoteKind::Footnote, NoteKind::Endnote] {
             for special in [
@@ -543,7 +544,7 @@ impl<'d> Specials<'d> {
         }
         Self {
             laid: HashMap::new(),
-            budget: MAX_SEPARATORS,
+            budget: MAX_SEPARATORS.saturating_sub(spent),
             costs,
         }
     }

@@ -149,8 +149,12 @@ impl<'a> Flowed<'a> {
 }
 
 /// The paragraphs and tables of the body of every section of `document`, in reading
-/// order, and the endnotes after them.
-pub(crate) fn flow<'a>(document: &'a Document, fonts: &mut Fonts<'_>) -> Result<Vec<Flowed<'a>>> {
+/// order, and the endnotes after those of their section or of the document; and what the
+/// separators of endnotes took of [`footnotes::MAX_SEPARATORS`].
+pub(crate) fn flow<'a>(
+    document: &'a Document,
+    fonts: &mut Fonts<'_>,
+) -> Result<(Vec<Flowed<'a>>, usize)> {
     let mut out = Vec::new();
     let mut location = Location::default();
     // The lists of the body count on from section to section.
@@ -170,12 +174,12 @@ pub(crate) fn flow<'a>(document: &'a Document, fonts: &mut Fonts<'_>) -> Result<
         walk.blocks(section.blocks())?;
         location.pop();
         location.pop();
-        endnotes.collect(document, index);
+        endnotes.end_section(document, index, &mut out, fonts)?;
     }
     let last = document.sections().len().saturating_sub(1);
     endnotes.put(document, last, &mut out, fonts)?;
     report_list_formats(&counters, fonts);
-    Ok(out)
+    Ok((out, endnotes.spent))
 }
 
 /// A walk over the blocks of a section for [`flow`].
@@ -453,7 +457,7 @@ fn paginate_wrapping<S: PageSink>(
     ),
     mut sink: impl FnMut() -> S,
 ) -> Result<Laid<S>> {
-    let flow = flow(document, fonts)?;
+    let (flow, spent) = flow(document, fonts)?;
     let mut notes = Arc::new(NoteNumbers::new(document));
     // `NUMPAGES` and `SECTIONPAGES` depend on the layout they are part of: each pass lays
     // out with the counts the one before found, until they agree.
@@ -507,7 +511,7 @@ fn paginate_wrapping<S: PageSink>(
             footnotes: Vec::new(),
             placed: HashSet::new(),
             note_layouts: HashMap::new(),
-            specials: Specials::new(document),
+            specials: Specials::new(document, spent),
             pending: Vec::new(),
             noted: Vec::new(),
         };

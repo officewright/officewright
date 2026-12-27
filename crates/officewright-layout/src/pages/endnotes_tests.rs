@@ -5,16 +5,16 @@
 
 use officewright_core::{PageSize, Pt};
 
-use super::{Page, Paginated, paginate};
+use super::{Endnote, Page, Paginated, flow, paginate};
 use crate::display::DisplayItem;
 use crate::fonts::Fonts;
 use crate::ir::{
     AnchoredObject, Block, BreakClear, Cell, Document, Field, FieldKind, HeaderFooterSet,
     HorizontalAnchor, ImageData, ImageFormat, Inline, InlineObject, Level, LevelTextPart,
     LineSpacing, ListDefinition, ListInstance, ListItem, Margins, Note, NoteId, NoteKind,
-    NoteSeparators, ObjectContent, PageSetup, Paragraph, ParagraphProps, Picture, Row, RunFonts,
-    RunStyle, RunStyleId, Section, Size, Spacing, Table, TextBox, VerticalAnchor, VerticalPosition,
-    Wrap,
+    NotePosition, NoteProps, NoteSeparators, ObjectContent, PageSetup, Paragraph, ParagraphProps,
+    Picture, Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size, Spacing, Table,
+    TextBox, VerticalAnchor, VerticalPosition, Wrap,
 };
 use crate::report::{LayoutReport, ReportKind};
 use crate::shape::Shaper;
@@ -145,6 +145,17 @@ impl Notes {
     fn section(&mut self, blocks: Vec<Block>) {
         self.document
             .add_section(Section::new(setup()).with_blocks(blocks));
+    }
+
+    /// Adds a section that starts as `start` says, with its endnotes at `position`.
+    fn ending(&mut self, blocks: Vec<Block>, start: SectionStart, position: NotePosition) {
+        let endnotes = NoteProps::endnotes().with_position(position);
+        self.document.add_section(
+            Section::new(setup())
+                .with_start(start)
+                .with_endnotes(endnotes)
+                .with_blocks(blocks),
+        );
     }
 
     /// The pages, each with what it draws in order: `---` for a separator's line, else the
@@ -1010,48 +1021,392 @@ fn the_continuation_notice_goes_above_the_footnotes_of_the_page() {
     );
 }
 
-#[test]
-fn long_continuation_separators_are_left_out_past_their_budget() {
-    // A separator of 30,000 characters of 0.01 pt is laid out once and drawn 33 times within
-    // 2^20: the pages after the 33rd that notes go on to have none, which is reported.
-    let mut notes = Notes::new();
+const LEFT_OUT: &str = "separators and continuation notices of endnotes are left out past 1048576 \
+                        glyphs, characters, shapes and pieces on all pages together";
+
+/// `text` in characters of 0.01 pt and lines of 1 pt.
+fn tiny(notes: &mut Notes, text: String) -> Block {
     let small = notes.document.add_run_style(
         RunStyle::default()
             .with_fonts(RunFonts::new("Officewright Test"))
             .with_size(Pt(0.01)),
     );
-    let long = notes.paragraph(vec![Inline::text("A".repeat(30_000), small)]);
     let height = Spacing::default()
         .with_line(LineSpacing::Exact(Pt(1.0)))
         .with_before(Pt(0.0))
         .with_after(Pt(0.0));
-    let long = long.with_props(exact().with_spacing(height));
+    notes
+        .paragraph(vec![Inline::text(text, small)])
+        .with_props(exact().with_spacing(height))
+        .into()
+}
+
+/// Notes with the separators that `make` gives a line of `count` [`tiny`] characters.
+fn with_long(count: usize, make: impl FnOnce(Block) -> NoteSeparators) -> Notes {
+    let mut notes = Notes::new();
+    let long = tiny(&mut notes, "A".repeat(count));
+    notes
+        .document
+        .set_note_separators(NoteKind::Endnote, make(long));
+    notes
+}
+
+#[test]
+fn long_continuation_separators_are_left_out_past_their_budget() {
+    // One of 30,000 characters is laid out for each of two widths of pages and drawn 32
+    // times within 2^20: the pages after the 32nd that notes go on to have none, which is
+    // reported.
+    let mut notes = with_long(30_000, |long| {
+        NoteSeparators::default().with_continuation_separator([long])
+    });
+    let wide = PageSetup::new(PageSize::new(Pt(320.0), Pt(200.0))).with_margins(setup().margins());
+    let endnotes = NoteProps::endnotes().with_position(NotePosition::SectionEnd);
+    for (page, lines) in [(setup(), 7 * 10), (wide, 7 * 27)] {
+        let note = notes.endnote("E", lines);
+        let block = notes.referencing(&[note]);
+        notes.document.add_section(
+            Section::new(page)
+                .with_endnotes(endnotes.clone())
+                .with_blocks([block]),
+        );
+    }
+    let (laid, report) = notes.laid();
+    let pages: Vec<_> = laid.pages.iter().map(drawn).collect();
+    let separated: Vec<usize> = (0..pages.len())
+        .filter(|&page| pages[page].iter().any(|(text, _)| text.starts_with("AAA")))
+        .collect();
+    let second = pages
+        .iter()
+        .position(|page| page.contains(&at("Aii", 36.0)))
+        .expect("the second section");
+    let expected: Vec<usize> = (1..second).chain(second + 1..).take(32).collect();
+    assert_eq!(separated, expected);
+    assert!(pages.len() > expected[31] + 2);
+    assert_eq!(pages[1].last(), Some(&at("E", 157.0)));
+    assert_eq!(pages[expected[31] + 1], run_of("E", 8, 36.0));
+    assert!(report.entries().iter().any(|e| e.message() == LEFT_OUT));
+}
+
+#[test]
+fn a_continuation_notice_past_its_budget_keeps_no_room() {
+    // One of 30,000 characters is laid out once and drawn 33 times within 2^20, under seven
+    // lines; the pages after those hold eight lines.
+    let notes = with_long(30_000, |long| {
+        NoteSeparators::default().with_continuation_notice([long])
+    });
+    let contents = vec![vec![notes.lines(Vec::new(), "E", 7 * 34 + 8 * 2).into()]];
+    let (pages, overflows) = referenced(notes, contents);
+    let lines = |page: &[(String, f64)]| page.iter().filter(|(text, _)| text == "E").count();
+    let noticed = |page: &[(String, f64)]| page.iter().any(|(text, _)| text.starts_with("AAA"));
+    let drawn: Vec<usize> = (0..pages.len())
+        .filter(|&page| noticed(&pages[page]))
+        .collect();
+    assert_eq!(drawn, (0..33).collect::<Vec<_>>());
+    assert!(pages[1..33].iter().all(|page| lines(page) == 7));
+    assert_eq!([33, 34].map(|page| lines(&pages[page])), [8, 8]);
+    assert_eq!(overflows, [LEFT_OUT]);
+}
+
+#[test]
+fn the_last_continuation_separator_that_fits_is_not_reported_as_left_out() {
+    // One of 30,000 characters, laid out once and drawn 33 times, leaves less than it takes
+    // once more: that is reported only where one more page needs it.
+    let laid = |pages: usize| {
+        let notes = with_long(30_000, |long| {
+            NoteSeparators::default().with_continuation_separator([long])
+        });
+        let contents = vec![vec![notes.lines(Vec::new(), "E", 7 * pages).into()]];
+        let (pages, overflows) = referenced(notes, contents);
+        let separated = pages
+            .iter()
+            .filter(|page| page.iter().any(|(text, _)| text.starts_with("AAA")))
+            .count();
+        (pages.len(), separated, overflows)
+    };
+    assert_eq!(laid(34), (34, 33, Vec::new()));
+    assert_eq!(laid(35), (35, 33, vec![LEFT_OUT.to_owned()]));
+}
+
+#[test]
+fn a_continuation_notice_too_long_for_any_page_leaves_the_continuation_separators() {
+    // The notice costs more than all may take: it is left out, and nothing else is.
+    let mut notes = Notes::going_on(0.0, None);
+    let separators = notes.document.note_separators(NoteKind::Endnote).clone();
+    let long = notes.paragraph(vec![Inline::text("A".repeat(1 << 20), notes.text)]);
     notes.document.set_note_separators(
         NoteKind::Endnote,
-        NoteSeparators::default().with_continuation_separator([long.into()]),
+        separators.with_continuation_notice([long.into()]),
     );
-    let contents = vec![vec![notes.lines(Vec::new(), "E", 7 * 38).into()]];
+    let contents = vec![vec![notes.lines(Vec::new(), "E", 6 + 7 + 7).into()]];
     let (pages, overflows) = referenced(notes, contents);
-    let drawn: Vec<bool> = pages[1..]
-        .iter()
-        .map(|page| page.iter().any(|(text, _)| text.starts_with('A')))
+    let continued = [vec![at("---", 33.75)], run_of("E", 7, 56.0)].concat();
+    assert_eq!(pages[1..], [continued.clone(), continued]);
+    assert_eq!(overflows, [LEFT_OUT]);
+}
+
+/// `notes` with a footnote under a separator of `bytes` bytes, and a block that references
+/// it: in [`tiny`] characters of four bytes, so that few of them cost much.
+fn with_footnote(notes: &mut Notes, bytes: usize) -> Block {
+    let long = tiny(notes, "\u{10000}".repeat(bytes / 4));
+    notes.document.set_note_separators(
+        NoteKind::Footnote,
+        NoteSeparators::default().with_separator([long]),
+    );
+    let content = notes.lines(Vec::new(), "F", 1).into();
+    let note = notes
+        .document
+        .add_note(Note::new(NoteKind::Footnote, [content]));
+    let inlines = vec![
+        Inline::text("A", notes.text),
+        Inline::note_reference(note, true, notes.text),
+    ];
+    notes.paragraph(inlines).into()
+}
+
+/// The pages of `notes` that draw text starting with `text`, and what the report says is
+/// left out.
+fn separated(notes: &Notes, text: &str) -> (Vec<usize>, Vec<String>) {
+    let (laid, report) = notes.laid();
+    let pages = laid.pages.iter().map(drawn).enumerate();
+    let with_text = pages
+        .filter(|(_, page)| page.iter().any(|(drawn, _)| drawn.starts_with(text)))
+        .map(|(page, _)| page)
         .collect();
-    assert_eq!(drawn.iter().filter(|&&drawn| drawn).count(), 33);
-    assert!(drawn[..33].iter().all(|&drawn| drawn) && drawn.len() > 36);
-    let tops: Vec<f64> = pages[1..]
+    let overflows = report
+        .entries()
         .iter()
-        .filter_map(|page| page.iter().find(|(text, _)| text == "E").map(|&(_, y)| y))
+        .filter(|entry| entry.kind() == ReportKind::Overflow)
+        .map(|entry| entry.message().to_owned())
         .collect();
-    assert!(
-        tops[..33].iter().all(|&y| y == tops[0] && y > 36.0)
-            && tops[33..].iter().all(|&y| y == 36.0),
-        "{tops:?}"
+    (with_text, overflows)
+}
+
+#[test]
+fn separators_of_footnotes_leave_less_for_those_of_endnotes() {
+    // A continuation separator of endnotes of 100,000 characters, laid out once and drawn on
+    // the second page, takes less than 2^20, but more than what laying out one of footnotes of
+    // 900,000 bytes leaves.
+    let laid = |bytes: usize| {
+        let mut notes = with_long(100_000, |long| {
+            NoteSeparators::default().with_continuation_separator([long])
+        });
+        let footnote = with_footnote(&mut notes, bytes);
+        let note = notes.endnote("E", 9);
+        let endnotes = notes.referencing(&[note]);
+        notes.section(vec![footnote, endnotes]);
+        separated(&notes, "AAA")
+    };
+    assert_eq!(laid(4), (vec![1], Vec::new()));
+    let (pages, overflows) = laid(900_000);
+    assert_eq!(pages, [0; 0]);
+    assert!(overflows.iter().any(|message| message == LEFT_OUT));
+}
+
+#[test]
+fn separators_of_endnotes_in_sections_leave_less_for_those_of_footnotes() {
+    // One of footnotes of 200,000 bytes, laid out and drawn once, takes what the separators
+    // of endnotes in two sections after the first, of 300,000 characters each, leave of
+    // 2^20, but not what those in three do.
+    let laid = |sections: usize| {
+        let mut notes = Notes::new();
+        let long = tiny(&mut notes, "\u{10001}".repeat(75_000));
+        notes.document.set_note_separators(
+            NoteKind::Endnote,
+            NoteSeparators::default().with_separator([long]),
+        );
+        let mut blocks = vec![with_footnote(&mut notes, 200_000)];
+        for _ in 0..sections {
+            let note = notes.endnote("E", 1);
+            blocks.push(notes.referencing(&[note]));
+            notes.ending(
+                std::mem::take(&mut blocks),
+                SectionStart::NextPage,
+                NotePosition::SectionEnd,
+            );
+        }
+        separated(&notes, "\u{10000}")
+    };
+    assert_eq!(laid(3), (vec![0], Vec::new()));
+    let left_out = LEFT_OUT.replace("endnotes", "footnotes");
+    assert_eq!(laid(4), (Vec::new(), vec![left_out]));
+}
+
+#[test]
+fn long_separators_of_many_sections_are_left_out_past_their_budget() {
+    // One of 300,000 characters goes above the notes of the first section and, within 2^20,
+    // of three more: those of the sections after them have none, which is reported.
+    let mut notes = with_long(300_000, |long| {
+        NoteSeparators::default().with_separator([long])
+    });
+    for _ in 0..6 {
+        let note = notes.endnote("E", 1);
+        let block = notes.referencing(&[note]);
+        notes.ending(
+            vec![block],
+            SectionStart::NextPage,
+            NotePosition::SectionEnd,
+        );
+    }
+    let book = book(vec![minimal()]);
+    let mut fonts = Fonts::new(&book);
+    let (flow, _) = flow(&notes.document, &mut fonts).expect("the flow");
+    let sections = |separator: bool| -> Vec<usize> {
+        flow.iter()
+            .filter(|part| part.endnote.is_some())
+            .filter(|part| (part.endnote == Some(Endnote::Separator)) == separator)
+            .map(|part| part.section)
+            .collect()
+    };
+    assert_eq!(sections(true), [0, 1, 2, 3]);
+    assert_eq!(sections(false), [0, 1, 2, 3, 4, 5]);
+    let report = fonts.into_report();
+    assert!(report.entries().iter().any(|e| e.message() == LEFT_OUT));
+}
+
+#[test]
+fn endnotes_at_the_end_of_sections_follow_the_text_of_theirs() {
+    // As `E-endnote-section-end` lays them out: the notes of each section under a separator
+    // of their own after its last line, the text of the second section, continuous, right
+    // under those of the first, and the third on a page of its own.
+    let mut notes = Notes::new();
+    let [first, second, third, last] = [(); 4].map(|()| notes.endnote("E", 1));
+    for (ids, start) in [
+        (vec![first, second], SectionStart::NextPage),
+        (vec![third], SectionStart::Continuous),
+        (vec![last], SectionStart::NextPage),
+    ] {
+        let block = notes.referencing(&ids);
+        notes.ending(vec![block], start, NotePosition::SectionEnd);
+    }
+    assert_eq!(
+        notes.pages(),
+        [
+            vec![
+                at("Ai", 36.0),
+                at("ii", 36.0),
+                at("---", 53.75),
+                at("i", 73.0),
+                at("E", 76.0),
+                at("ii", 93.0),
+                at("E", 96.0),
+                at("Aiii", 116.0),
+                at("---", 133.75),
+                at("iii", 153.0),
+                at("E", 156.0),
+            ],
+            vec![
+                at("Aiv", 36.0),
+                at("---", 53.75),
+                at("iv", 73.0),
+                at("E", 76.0)
+            ]
+        ]
+    );
+}
+
+#[test]
+fn a_section_takes_no_part_in_the_endnotes_of_the_one_before() {
+    // The notes of the first section fill all but one line of the page, so that those of the
+    // second, whose text takes it, start on the next page, anew; and the last section, with
+    // no text and no notes, starts a page with nothing on it.
+    let mut notes = Notes::going_on(0.0, Some(20.0));
+    let first = notes.endnote("E", 5);
+    let second = notes.endnote("E", 1);
+    let block = notes.referencing(&[first]);
+    notes.ending(
+        vec![block],
+        SectionStart::NextPage,
+        NotePosition::SectionEnd,
+    );
+    let block = notes.referencing(&[second]);
+    notes.ending(
+        vec![block],
+        SectionStart::Continuous,
+        NotePosition::SectionEnd,
+    );
+    notes.ending(Vec::new(), SectionStart::NextPage, NotePosition::SectionEnd);
+    let (laid, _) = notes.laid();
+    let pages: Vec<_> = laid.pages.iter().map(drawn).collect();
+    assert_eq!(pages.len(), 3);
+    assert_eq!(
+        pages[0][3..],
+        [run_of("E", 5, 76.0), vec![at("Aii", 176.0)]].concat()
+    );
+    assert_eq!(pages[1], [at("---", 33.75), at("ii", 53.0), at("E", 56.0)]);
+    assert_eq!(pages[2], []);
+    let width = laid.pages[1].items.iter().find_map(|item| match item {
+        DisplayItem::Line(line) => Some(line.to.x.0 - line.from.x.0),
+        _ => None,
+    });
+    assert_eq!(width, Some(144.0));
+}
+
+#[test]
+fn the_notice_of_a_section_s_endnotes_is_settled_for_them_alone() {
+    // Two sections on a page: the notes of the first fit there whole, and those of the
+    // second go on, which takes the notice's line from them.
+    let mut notes = Notes::going_on(0.0, Some(20.0));
+    let first = notes.endnote("E", 1);
+    let second = notes.endnote("N", 4);
+    let block = notes.referencing(&[first]);
+    notes.ending(
+        vec![block],
+        SectionStart::NextPage,
+        NotePosition::SectionEnd,
+    );
+    let block = notes.referencing(&[second]);
+    notes.ending(
+        vec![block],
+        SectionStart::Continuous,
+        NotePosition::SectionEnd,
+    );
+    let pages = notes.pages();
+    assert_eq!(
+        pages[0][4..],
+        [
+            at("Aii", 96.0),
+            at("---", 113.75),
+            at("ii", 133.0),
+            at("N", 136.0),
+            at("N", 156.0),
+            at("C", 176.0)
+        ]
     );
     assert_eq!(
-        overflows,
-        [
-            "separators and continuation notices of endnotes are left out past 1048576 glyphs, \
-             characters, shapes and pieces on all pages together"
-        ]
+        pages[1],
+        [vec![at("---", 33.75)], run_of("N", 2, 56.0)].concat()
+    );
+}
+
+#[test]
+fn endnotes_for_the_end_of_the_document_wait_for_it() {
+    // A section whose notes go to the end of the document, then one with its own at its end:
+    // those of the last come first, and then those that waited, under another separator.
+    let mut notes = Notes::new();
+    let [waiting, own] = ["E", "N"].map(|text| notes.endnote(text, 1));
+    let block = notes.referencing(&[waiting]);
+    notes.ending(
+        vec![block],
+        SectionStart::NextPage,
+        NotePosition::DocumentEnd,
+    );
+    let block = notes.referencing(&[own]);
+    notes.ending(
+        vec![block],
+        SectionStart::Continuous,
+        NotePosition::SectionEnd,
+    );
+    assert_eq!(
+        notes.pages(),
+        [[
+            at("Ai", 36.0),
+            at("Aii", 56.0),
+            at("---", 73.75),
+            at("ii", 93.0),
+            at("N", 96.0),
+            at("---", 113.75),
+            at("i", 133.0),
+            at("E", 136.0)
+        ]]
     );
 }

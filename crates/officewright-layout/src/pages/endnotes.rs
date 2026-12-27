@@ -1,11 +1,13 @@
 //! Endnotes: their texts in the flow of the body, under their separator, after the last
-//! line of the document (design 6.8).
+//! line of their section or of the document (design 6.8).
 //!
 //! The notes follow the text as more paragraphs and tables of it would, in the order of
 //! their references, as Word's render of `E-endnote-doc-end.docx` shows (case 02: the
 //! separator right under the last line of the last page, then notes i to iii one under the
 //! other), and so go on over pages by the body's rules: those of `E-endnote-doc-end-full.docx`
-//! go with their separator to a page after the last, full one.
+//! go with their separator to a page after the last, full one. At the end of sections, each
+//! section's notes have a separator of their own, and the text of a continuous section starts
+//! right under the last note of the one before (`E-endnote-section-end.docx`, case 02).
 //!
 //! Notes that go on to another page do so under their continuation separator, at the top of
 //! its body, and with their continuation notice under what stays, if they have one. No
@@ -19,7 +21,8 @@
 //!
 //! Further hypotheses until a Word render: the space after the text's last paragraph meets the
 //! separator's space before as between two paragraphs; a page break that ends the text's
-//! last paragraph sends the notes to the next page; the separator is kept on the page of
+//! last paragraph sends the notes to the next page; a section's notes come at its end also
+//! where it has text in columns; the separator is kept on the page of
 //! the first lines under it, as that of footnotes is; footnotes stay at the bottom of a page
 //! that endnotes share with them; the list numbers of each note count from their start, as
 //! those of a footnote do; a note whose only references are hidden is left out with them;
@@ -29,10 +32,10 @@ use std::collections::HashSet;
 
 use officewright_core::Pt;
 
-use super::footnotes::{At, NoteLayout, Special};
+use super::footnotes::{At, MAX_SEPARATORS, NoteLayout, Special, report_separators_left_out};
 use super::{
-    EPSILON, Flowed, PageSink, Pager, Walk, page_box, report_list_formats, space_laid_above,
-    stack_space, trailing_space,
+    EPSILON, Flowed, PageSink, Pager, Walk, layout_cost, page_box, report_list_formats,
+    space_laid_above, stack_space, trailing_space,
 };
 use crate::display::Point;
 use crate::error::Result;
@@ -69,23 +72,41 @@ impl Endnote {
     }
 }
 
-/// The endnotes of the sections walked so far that wait for the end of the document.
+/// The endnotes of the sections walked so far: those seen, those that wait for the end of
+/// the document, what laying out their separator costs, once the first is, and what those
+/// after the first, which each section with notes at its end repeats, take of
+/// [`MAX_SEPARATORS`].
 #[derive(Default)]
 pub(super) struct Endnotes {
     seen: HashSet<NoteId>,
     waiting: Vec<NoteId>,
+    separator: Option<usize>,
+    pub(super) spent: usize,
 }
 
 impl Endnotes {
-    /// Takes the endnotes that the body's text of section `section` of `document`
-    /// references for the first time.
-    pub(super) fn collect(&mut self, document: &Document, section: usize) {
-        let Some(section) = document.sections().get(section) else {
-            return;
+    /// Takes the endnotes that the text of section `index` of `document` references for the
+    /// first time, and adds them to `out`, which ends with that text, where they go at the
+    /// end of the section.
+    pub(super) fn end_section<'d>(
+        &mut self,
+        document: &'d Document,
+        index: usize,
+        out: &mut Vec<Flowed<'d>>,
+        fonts: &mut Fonts<'_>,
+    ) -> Result<()> {
+        let Some(section) = document.sections().get(index) else {
+            return Ok(());
         };
-        if section.endnotes().position() == NotePosition::DocumentEnd {
+        if section.endnotes().position() != NotePosition::SectionEnd {
             self.blocks(document, section.blocks(), 0);
+            return Ok(());
         }
+        let waiting = std::mem::take(&mut self.waiting);
+        self.blocks(document, section.blocks(), 0);
+        self.put(document, index, out, fonts)?;
+        self.waiting = waiting;
+        Ok(())
     }
 
     /// Adds the endnotes that `blocks`, nested `depth` deep in tables, reference and none
@@ -139,10 +160,11 @@ impl Endnotes {
         if self.waiting.is_empty() {
             return Ok(());
         }
-        let mut story = |out: &mut Vec<Flowed<'d>>,
-                         blocks: &'d [Block],
-                         steps: &[Step],
-                         endnote: Endnote|
+        let story = |out: &mut Vec<Flowed<'d>>,
+                     fonts: &mut Fonts<'_>,
+                     blocks: &'d [Block],
+                     steps: &[Step],
+                     endnote: Endnote|
          -> Result<()> {
             let mut location = Location::default();
             for step in steps {
@@ -165,18 +187,33 @@ impl Endnotes {
             Ok(())
         };
         let separator = document.note_separators(NoteKind::Endnote).separator();
-        story(
-            out,
-            separator,
-            &[Step::Field("endnote_separators"), Step::Field("separator")],
-            Endnote::Separator,
-        )?;
+        let cost = match self.separator {
+            None => {
+                self.separator = Some(layout_cost(document, separator));
+                0
+            }
+            Some(cost) => cost,
+        };
+        let spent = self.spent.saturating_add(cost);
+        if spent > MAX_SEPARATORS {
+            report_separators_left_out(fonts, NoteKind::Endnote);
+        } else {
+            self.spent = spent;
+            story(
+                out,
+                fonts,
+                separator,
+                &[Step::Field("endnote_separators"), Step::Field("separator")],
+                Endnote::Separator,
+            )?;
+        }
         let mut from = None;
         for note in self.waiting.drain(..) {
             let from = *from.get_or_insert(out.len());
             let blocks = document.note(note).map_or(&[][..], |note| note.blocks());
             story(
                 out,
+                fonts,
                 blocks,
                 &[
                     Step::Field("notes"),
@@ -203,10 +240,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .is_some_and(|last| last.paragraph >= from)
     }
 
-    /// The room kept for the continuation notice under the endnotes being placed.
+    /// The room kept for the continuation notice under the endnotes being placed. Notes that
+    /// need it go on to the next page, so no others on this one meet it.
     pub(super) fn notice_room(&self) -> f64 {
         match (self.endnote, self.notice) {
-            (Some(Endnote::Note { from, .. }), Some((notes, room))) if notes == from => room,
+            (Some(Endnote::Note { .. }), Some((_, room))) => room,
             _ => 0.0,
         }
     }
@@ -231,13 +269,23 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             return Ok(());
         }
         self.notice = Some((from, 0.0));
-        let special = (NoteKind::Endnote, Special::ContinuationNotice);
-        let notice = self.special_layout(special, flowed.section)?;
+        let special = Special::ContinuationNotice;
+        if special
+            .content(self.document, NoteKind::Endnote)
+            .0
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let room = self.text_bottom()? - self.cursor - gap;
+        if self.rest_fits(flow, (index, from), paragraph, room)? {
+            return Ok(());
+        }
+        let notice = self.special_layout((NoteKind::Endnote, special), flowed.section)?;
         let Some(first) = notice.first() else {
             return Ok(());
         };
         let needed = stack_space(self.document, None, first) + notice.height;
-        let mut left = self.text_bottom()? - self.cursor - gap;
         // Where nothing but their separator is above them on the page, they fit no better on
         // the next: a first line that does not fit above the notice goes there in its place,
         // as does a table, whose rows may not be cut for it.
@@ -256,9 +304,22 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         .all(|part| part.endnote == Some(Endnote::Separator))
                 })
             });
-        if alone && !self.holds_continued_notes() && least + needed > left + EPSILON {
-            return Ok(());
+        if !alone || self.holds_continued_notes() || least + needed <= room + EPSILON {
+            self.notice = Some((from, needed));
         }
+        Ok(())
+    }
+
+    /// Whether the endnotes under the separator before part `from` of `flow` end within
+    /// `room`, from part `index` on, and of a paragraph from the line given on.
+    fn rest_fits(
+        &mut self,
+        flow: &[Flowed<'d>],
+        (index, from): (usize, usize),
+        paragraph: Option<(&[Line], usize)>,
+        room: f64,
+    ) -> Result<bool> {
+        let mut left = room;
         let width = self.body()?.width;
         // What only measuring draws takes nothing from what the document may draw.
         let leaders = self.leaders;
@@ -297,10 +358,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             above = Some(part);
         }
         self.leaders = leaders;
-        if left < -EPSILON {
-            self.notice = Some((from, needed));
-        }
-        Ok(())
+        Ok(left >= -EPSILON)
     }
 
     /// Draws the continuation notice under the endnotes that go on from the current page,
