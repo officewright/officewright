@@ -872,6 +872,15 @@ mod tests {
             let second = Inline::Object(object(second).with_style(Some(big)));
             Paragraph::new(big).with_inlines([inline(first), second])
         };
+        let turned = |first: f64, second: f64| {
+            let first = Inline::Object(object(first).with_style(Some(big)));
+            Paragraph::new(big).with_inlines([first, inline(second)])
+        };
+        // Beside text a picture's run adds nothing, however low the picture (a hypothesis).
+        let low_beside = |height: f64| {
+            let low = Inline::Object(object(height).with_style(Some(big)));
+            Paragraph::new(big).with_inlines([Inline::text("A", small), low])
+        };
         // A 20 pt break ending the picture's line adds nothing to it either (a hypothesis).
         let broken = |height: f64| {
             Paragraph::new(big).with_inlines([
@@ -946,6 +955,9 @@ mod tests {
                 (two(12.0, 5.0), vec![23.0]),
                 (two(20.0, 19.0), vec![23.0]),
                 (two(24.0, 5.0), vec![24.0]),
+                (turned(5.0, 12.0), vec![23.0]),
+                (turned(19.0, 20.0), vec![23.0]),
+                (low_beside(5.0), vec![11.5]),
                 (broken(5.0), vec![11.5, 11.5]),
                 (broken(20.0), vec![20.0, 11.5]),
             ] {
@@ -1036,6 +1048,65 @@ mod tests {
         assert_eq!(lines, 2);
         assert_eq!(labelled, first(&plain).1);
         assert_eq!(labelled, 30.0);
+    }
+
+    #[test]
+    fn a_list_label_leaves_a_low_picture_the_descent_of_its_run() {
+        use crate::fonts::Fonts;
+        use crate::ir::{
+            ImageData, ImageFormat, Inline, InlineObject, Level, LevelTextPart, ListDefinition,
+            ListInstance, ListItem, ObjectContent, Picture, RunFonts, RunStyle, Size, Suffix,
+        };
+        use crate::testing::{book, minimal};
+        // A picture 5 pt high in a run of 10 pt stands in an empty line of that run, ascent
+        // 9 pt and descent 2.5 pt, whatever the label before it: one of 10 pt changes nothing,
+        // one of 20 pt raises the line to its ascent, 18 pt (a hypothesis, as for text beside
+        // a taller label). The 20 pt mark adds nothing.
+        let book = book(vec![minimal()]);
+        let mut document = Document::default();
+        let style = |size: f64| {
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(size))
+        };
+        let (small, big) = (
+            document.add_run_style(style(10.0)),
+            document.add_run_style(style(20.0)),
+        );
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let level = Level::default()
+            .with_text([LevelTextPart::Literal("A".into())])
+            .with_suffix(Suffix::Tab);
+        let list = document.add_list(ListDefinition::default().with_levels([level]));
+        let instance = document.add_list_instance(ListInstance::new(list));
+        for (label, expected) in [(small, (11.5, 9.0)), (big, (20.5, 18.0))] {
+            let picture = InlineObject::new(
+                ObjectContent::Picture(Picture::new(image)),
+                Size::new(Pt(30.0), Pt(5.0)),
+            );
+            let paragraph = Paragraph::new(big)
+                .with_list(Some(ListItem::new(instance, 0, label)))
+                .with_inlines([Inline::Object(picture.with_style(Some(small)))]);
+            let mut fonts = Fonts::new(&book);
+            let location = Location::default();
+            let label = paragraph.list().and_then(|item| {
+                crate::lists::Counters::default().label(&document, &item, &location)
+            });
+            let layout = lay_out_in_cell(
+                &document,
+                (&paragraph, label.as_ref()),
+                Pt(200.0),
+                (&mut fonts, &mut Shaper::new()),
+                &location,
+                None,
+            );
+            let lines: Vec<_> = layout
+                .lines
+                .iter()
+                .map(|line| (line.height.0, line.baseline.0))
+                .collect();
+            assert_eq!(lines, [expected]);
+        }
     }
 
     #[test]

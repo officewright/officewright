@@ -1909,8 +1909,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // rule that puts each run's leading on its own ascent gives too (#657). The label is
         // not the line's text, so a line of a label alone takes the height an empty line
         // takes, its break's or else the paragraph mark's; a line of a label and an inline
-        // picture or text box takes what a line of the picture alone takes, or the label's
-        // ascent and leading where that is more: hypotheses until a Word render.
+        // picture or text box takes what a line of the picture alone takes, raised to the
+        // label's ascent and leading where they reach higher: hypotheses until a Word render.
         let label_end = self.label_end();
         let no_descent = |metrics: LineMetrics| LineMetrics {
             descent: Pt(0.0),
@@ -3207,7 +3207,10 @@ mod tests {
         // leading both are 12.65 pt. The test font with a line gap of 300, at 10 pt: ascent
         // 9 pt, descent 2.5 pt, leading 1.5 pt.
         let book = book(vec![patched(minimal(), b"hhea", 8, &300i16.to_be_bytes())]);
-        for (flags, empty) in [(vec![], 13.0), (vec![CompatFlag::NoLeading], 11.5)] {
+        for (flags, empty, low) in [
+            (vec![], 13.0, 10.5),
+            (vec![CompatFlag::NoLeading], 11.5, 9.0),
+        ] {
             let mut document =
                 Document::new(DocumentSettings::default().with_compat_flags(flags.clone()));
             let style = |size| {
@@ -3222,13 +3225,14 @@ mod tests {
             let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
             let mut fonts = Fonts::new(&book);
             let mut shaper = Shaper::new();
-            for (height, expected) in [
-                (0.0, empty),
-                (9.0, empty),
-                (9.5, empty),
-                (11.25, empty),
-                (12.5, f64::max(empty, 12.5)),
-                (14.0, 14.0),
+            // One no taller than the ascent stands on the empty line's baseline.
+            for (height, expected, baseline) in [
+                (0.0, empty, low),
+                (9.0, empty, low),
+                (9.5, empty, 9.5),
+                (11.25, empty, 11.25),
+                (12.5, f64::max(empty, 12.5), 12.5),
+                (14.0, 14.0, 14.0),
             ] {
                 let object = InlineObject::new(
                     ObjectContent::Picture(Picture::new(image)),
@@ -3247,7 +3251,8 @@ mod tests {
                 );
                 let line = layout.lines.first().expect("a line");
                 assert!(
-                    (line.height.0 - expected).abs() < 1e-6,
+                    (line.height.0 - expected).abs() < 1e-6
+                        && (line.baseline.0 - baseline).abs() < 1e-6,
                     "{flags:?}, {height} pt: {line:?}"
                 );
             }
