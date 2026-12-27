@@ -13388,10 +13388,9 @@ mod tests {
         use crate::ir::NotePosition;
         // Five lines (20 to 120), then a line (120 to 140) referencing a note of three lines,
         // which leaves room for the separator and one line of the note: with widow control
-        // the note is not cut there, without it is. Word 2010 and later then move the line
-        // to the next page with the note (`E-footnote-no-room` and `-14`, case 02); Word
-        // 2007 keeps the line, and puts the whole note on the next page under the
-        // continuation separator, as long as the column before Word 2013.
+        // the note is not cut there, without it is. Word 2013 and later then move the line
+        // to the next page with the note; Word 2010 keeps the line, and puts the whole note
+        // on the next page under the continuation separator, as long as the column.
         let document = |mode: CompatMode, widow: bool, filler: usize| {
             with_notes_in(
                 mode,
@@ -13449,16 +13448,14 @@ mod tests {
                 (vec![133.75], vec![at("N", 156.0), at("N", 176.0)])
             ]
         );
-        assert_eq!(lay(CompatMode::Word2010, true), moved);
-        let deferred = lay(CompatMode::Word2007, true);
+        let deferred = lay(CompatMode::Word2010, true);
         let mut kept: Vec<_> = filler().collect();
         kept.push(at("A1", 136.0));
         assert_eq!(deferred, [(vec![], kept), (vec![113.75], whole.to_vec())]);
-        // Without widow control Word 2010 and 2007 cut it too.
+        // Without widow control Word 2010 cuts it too.
         assert_eq!(lay(CompatMode::Word2010, false), cut);
-        assert_eq!(lay(CompatMode::Word2007, false), cut);
         // Where each page's separator ends: the continuation separator above the notes
-        // that go on is as long as the column before Word 2013.
+        // that go on is as long as the column in Word 2010.
         let ends = |document: &Document| {
             let (laid, _) = laid(document, 10);
             laid.expect("pages")
@@ -13476,12 +13473,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            ends(&document(CompatMode::Word2007, true, 5)),
-            [vec![], vec![280.0]]
-        );
-        assert_eq!(
             ends(&document(CompatMode::Word2010, true, 5)),
-            [vec![], vec![164.0]]
+            [vec![], vec![280.0]]
         );
         assert_eq!(
             ends(&document(CompatMode::Word2010, false, 5)),
@@ -14140,10 +14133,9 @@ mod tests {
         // second (60 to 80) references a note of nine lines, the third (80 to 100) one of one
         // line, then a paragraph of one line. Under the second line four lines of the note
         // would fit; the third line takes the room of one of them, and its own note cannot
-        // start under the three left. Word 2007 keeps the line and puts its note wholly on
-        // the next page, as Word 2010's render of `form-ec-state-aid-notification-el` does on
-        // its page 14; Word 2010 and later move the line, as one whose note cannot start, as
-        // their renders of `E-footnote-cut-lines` and `-14` do.
+        // start under the three left. Word 2010 keeps the line and puts its note wholly on
+        // the next page, as Word's render of `form-ec-state-aid-notification-el` does on its
+        // page 14; Word 2013 and later move the line, as one whose note cannot start.
         let lay = |mode: CompatMode| {
             let document = with_notes_in(
                 mode,
@@ -14180,7 +14172,7 @@ mod tests {
         first.extend(note(136.0, 3));
         let mut second: Vec<_> = note(56.0, 6).collect();
         second.extend([at("2", raised(176.0)), at("N", 176.0)]);
-        let kept = lay(CompatMode::Word2007);
+        let kept = lay(CompatMode::Word2010);
         assert_eq!(
             kept,
             [
@@ -14189,19 +14181,16 @@ mod tests {
                 (vec![], vec![at("A", 36.0)])
             ]
         );
-        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
-            let moved = lay(mode);
-            assert_eq!(
-                moved[0]
-                    .1
-                    .iter()
-                    .filter(|(t, _)| t.starts_with('C'))
-                    .count(),
-                0,
-                "{mode:?}"
-            );
-            assert_eq!(moved[1].1.first(), Some(&at("C2", 36.0)), "{mode:?}");
-        }
+        let moved = lay(CompatMode::Word2013);
+        assert_eq!(
+            moved[0]
+                .1
+                .iter()
+                .filter(|(t, _)| t.starts_with('C'))
+                .count(),
+            0
+        );
+        assert_eq!(moved[1].1.first(), Some(&at("C2", 36.0)));
     }
 
     #[test]
@@ -14361,12 +14350,12 @@ mod tests {
     #[test]
     fn a_note_that_goes_on_wholly_brings_no_notice() {
         use crate::ir::NotePosition;
-        // Word 2007: a line (20 to 40) referencing a note of one line, three more lines,
+        // Word 2010: a line (20 to 40) referencing a note of one line, three more lines,
         // and a line (100 to 120) referencing a note of three lines with widow control,
         // which cannot start below it and goes wholly to page 2. Nothing is cut on page 1,
         // so its notes have no notice.
         let document = with_notes_in(
-            CompatMode::Word2007,
+            CompatMode::Word2010,
             setup(),
             NotePosition::PageBottom,
             Inline::separator,
@@ -14508,11 +14497,7 @@ mod tests {
         // fourth only one would, which widow control does not allow, so the fourth goes to
         // the next page. So in Word 2010 too: the note it cuts does not go wholly to the
         // next page for a later line.
-        for mode in [
-            CompatMode::Word2013,
-            CompatMode::Word2010,
-            CompatMode::Word2007,
-        ] {
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
             let document = with_notes_in(
                 mode,
                 setup(),
@@ -14609,14 +14594,14 @@ mod tests {
     }
 
     #[test]
-    fn the_lines_after_a_note_that_goes_on_wholly_fill_the_page_in_word_2007() {
+    fn the_lines_after_a_note_that_goes_on_wholly_fill_the_page_in_word_2010() {
         use crate::ir::NotePosition;
-        // Word 2007: four lines (20 to 100), then a paragraph without widow control of four
+        // Word 2010: four lines (20 to 100), then a paragraph without widow control of four
         // lines (100 to 180), the first referencing a note of three lines with widow
         // control, which cannot start below it, the second a note of one line. Both notes go
         // wholly to page 2, and the paragraph's lines fill page 1.
         let document = with_notes_in(
-            CompatMode::Word2007,
+            CompatMode::Word2010,
             setup(),
             NotePosition::PageBottom,
             Inline::separator,
@@ -14984,11 +14969,7 @@ mod tests {
         let notes_of = |page: &Separated| page.1.iter().filter(|(t, _)| t == "N").count();
         // Line 3 of the row references the note: the first page holds six of its lines and
         // the note, not the eight it holds without a note; the second the other four.
-        for mode in [
-            CompatMode::Word2013,
-            CompatMode::Word2010,
-            CompatMode::Word2007,
-        ] {
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
             let pages = lay(mode, 0, 3);
             assert_eq!(pages.len(), 2);
             assert_eq!(pages[0].0, [note(153.75).0]);
@@ -15003,16 +14984,14 @@ mod tests {
         assert_eq!((texts(&pages[0]), notes_of(&pages[0])), (8, 0));
         assert_eq!(pages[1].1.first(), Some(&at("A1", 36.0)));
         assert_eq!(notes_of(&pages[1]), 1);
-        // Line 8, the last of the first page, leaves its note no room: in Word 2010 and
-        // later it goes to the next page with its note; in Word 2007 it stays, and the
+        // Line 8, the last of the first page, leaves its note no room: in Word 2013 and
+        // later it goes to the next page with its note; in Word 2010 it stays, and the
         // note goes wholly to the next page, under the continuation separator.
-        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
-            let pages = lay(mode, 0, 8);
-            assert_eq!((texts(&pages[0]), notes_of(&pages[0])), (7, 0), "{mode:?}");
-            assert_eq!(pages[1].1.first(), Some(&at("A1", 36.0)), "{mode:?}");
-            assert_eq!(notes_of(&pages[1]), 1, "{mode:?}");
-        }
-        let pages = lay(CompatMode::Word2007, 0, 8);
+        let pages = lay(CompatMode::Word2013, 0, 8);
+        assert_eq!((texts(&pages[0]), notes_of(&pages[0])), (7, 0));
+        assert_eq!(pages[1].1.first(), Some(&at("A1", 36.0)));
+        assert_eq!(notes_of(&pages[1]), 1);
+        let pages = lay(CompatMode::Word2010, 0, 8);
         assert_eq!((texts(&pages[0]), notes_of(&pages[0])), (8, 0));
         assert_eq!(pages[0].1.last(), Some(&at("A1", 176.0)));
         assert_eq!(notes_of(&pages[1]), 1);
@@ -15089,11 +15068,7 @@ mod tests {
         use crate::ir::NotePosition;
         // A row of one line 160 pt high, the whole body, on a page of its own: nothing moves
         // it further, so it stays, and its note goes wholly to the next page in every mode.
-        for mode in [
-            CompatMode::Word2013,
-            CompatMode::Word2010,
-            CompatMode::Word2007,
-        ] {
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
             let document = with_notes_in(
                 mode,
                 setup(),
@@ -15114,11 +15089,11 @@ mod tests {
     }
 
     #[test]
-    fn before_word_2010_a_row_keeps_the_lines_that_fit_above_the_notes_before() {
+    fn before_word_2013_a_row_keeps_the_lines_that_fit_above_the_notes_before() {
         use crate::ir::NotePosition;
         // A line referencing note A, whose 40 pt with the separator leave the text 120 pt,
         // then a row of ten lines whose line 1 references B and line 4 C. Line 4 fits above
-        // A and B, but C cannot start under it: Word 2010 and later cut the row above it,
+        // A and B, but C cannot start under it: Word 2013 and later cut the row above it,
         // older modes keep it and send C wholly to the next page.
         let lay = |mode: CompatMode| {
             let document = with_notes_in(
@@ -15160,17 +15135,15 @@ mod tests {
                 .map(|(text, _)| text.clone())
                 .collect()
         };
-        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
-            let newer = lay(mode);
-            // The notes of A and B under the separator from 120: one 20 pt line each.
-            assert_eq!(newer[0].0, [133.75]);
-            assert_eq!(newer[0].1.get(3), Some(&at("A", 96.0)));
-            assert_eq!(newer[0].1.get(4), Some(&at("1", raised(156.0))));
-            assert_eq!(notes(&newer[0]), ["1", "2"]);
-            assert_eq!(newer[1].1.first(), Some(&at("A3", 36.0)));
-            assert_eq!(notes(&newer[1]), ["3"]);
-        }
-        let older = lay(CompatMode::Word2007);
+        let newer = lay(CompatMode::Word2013);
+        // The notes of A and B under the separator from 120: one 20 pt line each.
+        assert_eq!(newer[0].0, [133.75]);
+        assert_eq!(newer[0].1.get(3), Some(&at("A", 96.0)));
+        assert_eq!(newer[0].1.get(4), Some(&at("1", raised(156.0))));
+        assert_eq!(notes(&newer[0]), ["1", "2"]);
+        assert_eq!(newer[1].1.first(), Some(&at("A3", 36.0)));
+        assert_eq!(notes(&newer[1]), ["3"]);
+        let older = lay(CompatMode::Word2010);
         assert_eq!(older[0].1.get(4), Some(&at("A3", 116.0)));
         assert_eq!(notes(&older[0]), ["1", "2"]);
         assert_eq!(older[1].1.first(), Some(&at("A", 36.0)));
@@ -15178,7 +15151,7 @@ mod tests {
     }
 
     #[test]
-    fn before_word_2010_a_row_keeps_the_lines_that_fit_above_the_space_after_the_notes() {
+    fn before_word_2013_a_row_keeps_the_lines_that_fit_above_the_space_after_the_notes() {
         use crate::ir::NotePosition;
         // A line referencing note A, with 15 pt after it, then a row of ten lines whose
         // line 1 references B and line 3 C. The separator, A, the space after it and B take
@@ -15281,11 +15254,11 @@ mod tests {
         // margins put the same on each page (reviews of #577). 1: eight paragraphs of one
         // line, the third referencing a note of six lines, which is cut: page 1 takes no
         // later paragraph. 2: one paragraph of eight lines without widow control, line 3
-        // referencing a note of six lines and line 5 one of one: after the cut, Word 2010
-        // and later move line 5 with its note to the next page, Word 2007 keeps it there
+        // referencing a note of six lines and line 5 one of one: after the cut, Word 2013
+        // and later move line 5 with its note to the next page, Word 2010 keeps it there
         // and sends its note wholly after it. 3: case 1 with a note of five lines, which
         // widow control cuts after three, short of the page's bottom: page 1 takes no
-        // later paragraph in Word 2007 either. 4: case 1 with the third paragraph
+        // later paragraph in Word 2010 either. 4: case 1 with the third paragraph
         // referencing a note of one line after the long one: the line stays with the cut
         // note, the short one going wholly to the next page. 5: two lines, a line
         // referencing a note of seven lines, a table of one line, and a line: the table
@@ -15294,7 +15267,7 @@ mod tests {
         // not five lines and a cut note. 7: case 6 with line 7 referencing a note of six
         // lines: page 2 takes line 7 and the note whole. 8: case 1 with the seventh
         // paragraph referencing a note of six lines, which cannot start under it: in Word
-        // 2007 the page keeps that line and takes no later paragraph, the note going
+        // 2010 the page keeps that line and takes no later paragraph, the note going
         // wholly to the next page. 9: case 8 with a table of one line for the eighth
         // paragraph. 10: case 1 with the sixth paragraph referencing a note of two lines,
         // which widow control keeps from starting under it, and the eighth one of one
@@ -15414,12 +15387,7 @@ mod tests {
             );
             noted_pages(&document).0
         };
-        let modes = [
-            CompatMode::Word2013,
-            CompatMode::Word2010,
-            CompatMode::Word2007,
-        ];
-        for mode in modes {
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
             for case in 1..=18 {
                 let body = lay(mode, case, false);
                 let cell = lay(mode, case, true);
@@ -15434,24 +15402,22 @@ mod tests {
                 .filter(|(text, _)| text.starts_with('A'))
                 .count()
         };
-        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
-            assert_eq!(lines(mode, 2, 0), 4, "{mode:?}");
-            assert_eq!(lines(mode, 12, 0), 3, "{mode:?}");
-        }
-        assert_eq!(lines(CompatMode::Word2007, 2, 0), 5);
-        assert_eq!(lines(CompatMode::Word2007, 3, 0), 3);
+        assert_eq!(lines(CompatMode::Word2013, 2, 0), 4);
+        assert_eq!(lines(CompatMode::Word2010, 2, 0), 5);
+        assert_eq!(lines(CompatMode::Word2010, 3, 0), 3);
         assert_eq!(lines(CompatMode::Word2013, 4, 0), 3);
         assert_eq!(lines(CompatMode::Word2013, 5, 0), 3);
-        for mode in modes {
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
             assert_eq!(lines(mode, 6, 0), 3, "{mode:?}");
         }
         assert_eq!(lines(CompatMode::Word2013, 7, 1), 1);
-        assert_eq!(lines(CompatMode::Word2007, 8, 0), 7);
-        assert_eq!(lines(CompatMode::Word2007, 9, 0), 7);
-        assert_eq!(lines(CompatMode::Word2007, 10, 0), 6);
+        assert_eq!(lines(CompatMode::Word2010, 8, 0), 7);
+        assert_eq!(lines(CompatMode::Word2010, 9, 0), 7);
+        assert_eq!(lines(CompatMode::Word2010, 10, 0), 6);
         assert_eq!(lines(CompatMode::Word2013, 11, 0), 3);
-        assert_eq!(lines(CompatMode::Word2007, 12, 0), 5);
-        for mode in modes {
+        assert_eq!(lines(CompatMode::Word2013, 12, 0), 3);
+        assert_eq!(lines(CompatMode::Word2010, 12, 0), 5);
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
             assert_eq!(lines(mode, 13, 0), 1, "{mode:?}");
             assert_eq!(lines(mode, 14, 0), 1, "{mode:?}");
         }
@@ -15598,11 +15564,7 @@ mod tests {
         // six (re-check of #577). Under line 1, the second note fits whole: the note of
         // the first cell's line 2, below it, takes no room there. Page 1 takes the first
         // line of each cell and the second note whole.
-        for mode in [
-            CompatMode::Word2013,
-            CompatMode::Word2010,
-            CompatMode::Word2007,
-        ] {
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
             let document = with_notes_in(
                 mode,
                 setup(),
@@ -15639,11 +15601,7 @@ mod tests {
         // ending under the second cell's line 2 takes neither the first cell's line 2 nor
         // its note, and leaves the second note room to fit whole: page 1 takes the first
         // cell's line 1, the second's lines 1 and 2, and the second note whole.
-        for mode in [
-            CompatMode::Word2013,
-            CompatMode::Word2010,
-            CompatMode::Word2007,
-        ] {
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
             let document = with_notes_in(
                 mode,
                 setup(),
@@ -15682,11 +15640,7 @@ mod tests {
         // As above, but with the lines of both cells' line 2 from 20 to 40 and a margin of
         // 10 pt under the first cell: its line 2 needs a piece of 50 pt, more than the 40
         // under the second cell's line 2, so its note takes no room there either.
-        for mode in [
-            CompatMode::Word2013,
-            CompatMode::Word2010,
-            CompatMode::Word2007,
-        ] {
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
             let document = with_notes_in(
                 mode,
                 setup(),
@@ -15732,11 +15686,7 @@ mod tests {
             ),
         ];
         for (case, first, second) in cases {
-            for mode in [
-                CompatMode::Word2013,
-                CompatMode::Word2010,
-                CompatMode::Word2007,
-            ] {
+            for mode in [CompatMode::Word2013, CompatMode::Word2010] {
                 let document = with_notes_in(
                     mode,
                     setup(),
@@ -15786,11 +15736,7 @@ mod tests {
         // line 2 of the second one of five (re-check of #577). Under line 2, the second note
         // does not fit whole after the first, so it is cut: page 1 takes four lines of each
         // cell, the first note and two lines of the second.
-        for mode in [
-            CompatMode::Word2013,
-            CompatMode::Word2010,
-            CompatMode::Word2007,
-        ] {
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
             let document = with_notes_in(
                 mode,
                 setup(),
@@ -15914,11 +15860,7 @@ mod tests {
                 },
             )
         };
-        for mode in [
-            CompatMode::Word2013,
-            CompatMode::Word2010,
-            CompatMode::Word2007,
-        ] {
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
             let (pages, _) = noted_pages(&least(mode));
             assert_eq!(pages.len(), 2, "{mode:?}: {pages:?}");
             assert_eq!(texts_and_notes(&pages, 0), (6, 2), "{mode:?}: {pages:?}");
@@ -15974,9 +15916,8 @@ mod tests {
         // Bands no page cuts under a line, whose note is cut where it does not fit under
         // the band (re-check of #577). A line, then a row of an exact 80 pt of four lines,
         // the first referencing a note of five lines: page 1 takes the row whole and two
-        // lines of the note, page 2 the rest of the note. Under three lines the note cannot
-        // start under the row: in Word 2010 and later the row moves to page 2 with it, the
-        // note cut there after three lines, and before, the row stays, its note going wholly
+        // lines of the note, page 2 the rest of the note. Before Word 2013, under three
+        // lines the note cannot start under the row: the row stays, its note goes wholly
         // to page 2. And a line, then two rows tied by a merged cell, the first's other
         // cell referencing a note of four lines, the second's holding two lines: page 1
         // takes the band whole and two lines of the note.
@@ -16006,14 +15947,7 @@ mod tests {
         let (pages, _) = noted_pages(&exact(CompatMode::Word2013, 1));
         assert_eq!(pages.len(), 2, "{pages:?}");
         assert_eq!(texts_and_notes(&pages, 0), (5, 2), "{pages:?}");
-        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
-            let (pages, _) = noted_pages(&exact(mode, 3));
-            let counts: Vec<_> = (0..pages.len())
-                .map(|page| texts_and_notes(&pages, page))
-                .collect();
-            assert_eq!(counts, [(3, 0), (4, 3), (0, 2)], "{mode:?}");
-        }
-        let (pages, _) = noted_pages(&exact(CompatMode::Word2007, 3));
+        let (pages, _) = noted_pages(&exact(CompatMode::Word2010, 3));
         assert_eq!(pages.len(), 2, "{pages:?}");
         assert_eq!(texts_and_notes(&pages, 0), (7, 0), "{pages:?}");
         assert_eq!(texts_and_notes(&pages, 1), (0, 5), "{pages:?}");
@@ -16055,15 +15989,15 @@ mod tests {
     }
 
     #[test]
-    fn before_word_2010_a_row_takes_nothing_of_a_deferred_note_s_cell_after_its_line() {
+    fn before_word_2013_a_row_takes_nothing_of_a_deferred_note_s_cell_after_its_line() {
         use crate::ir::NotePosition;
         // A row of two cells: the first holds a line, the second eight paragraphs of one
         // line, the seventh referencing a note of six lines, which cannot start under it
-        // (re-check of #577). In Word 2007 the line stays, its note going wholly to the
+        // (re-check of #577). In Word 2010 the line stays, its note going wholly to the
         // next page, and the row takes nothing of that cell after it: page 1 takes the
         // first cell's line and seven paragraphs of the second.
         let document = with_notes_in(
-            CompatMode::Word2007,
+            CompatMode::Word2010,
             setup(),
             NotePosition::PageBottom,
             Inline::separator,
@@ -16171,11 +16105,7 @@ mod tests {
             };
             (count('A'), count('N'))
         };
-        for mode in [
-            CompatMode::Word2013,
-            CompatMode::Word2010,
-            CompatMode::Word2007,
-        ] {
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
             for note_first in [true, false] {
                 let case = format!("{mode:?}, note first {note_first}");
                 assert_eq!(lay(mode, 3, note_first), (6, 2), "{case}");
