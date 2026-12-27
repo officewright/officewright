@@ -553,7 +553,11 @@ fn shape(
             work,
         ) {
             Ok(piece) => {
-                glyphs.extend(piece.glyphs);
+                if glyphs.is_empty() {
+                    glyphs = piece.glyphs;
+                } else {
+                    glyphs.extend(piece.glyphs);
+                }
                 replaced += piece.replaced;
                 edges.push(piece.unsafe_edges);
             }
@@ -586,6 +590,11 @@ fn shape(
         let from = glyphs.partition_point(|glyph: &ShapedGlyph| glyph.cluster < window.start);
         let to = glyphs.partition_point(|glyph: &ShapedGlyph| glyph.cluster < window.end);
         glyphs.splice(from..to, again.glyphs);
+    }
+    // The run may be kept as long as the layout; the spare room its pieces were gathered in
+    // is given back.
+    if several {
+        glyphs.shrink_to_fit();
     }
     ShapedRun {
         glyphs,
