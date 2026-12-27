@@ -12108,14 +12108,17 @@ class ColumnDocuments(unittest.TestCase):
             self.assertEqual(labels, [
                 "Case 01a: 1, 2, 1 columns; 9 lines in the 2, balanced",
                 "Case 01b: 1, 2, 1 columns; 3 lines, column break, 6 lines",
-                "Case 02a: as 01a, 12 pt after and before at each break",
-                "Case 02b: as 01b, 12 pt after and before at each break",
+                "Case 02a: as 01a, 18 pt after, 6 pt before at each break",
+                "Case 02b: as 01b, 18 pt after, 6 pt before at each break",
+                "Case 02c: as 01a, 6 pt after, 18 pt before at each break",
+                "Case 02d: as 01b, 6 pt after, 18 pt before at each break",
                 "Case 03: continuous section, left margin 144 pt, right 36 pt",
                 "Case 04: continuous section, top margin 144 pt, bottom 216 pt",
                 "Case 05a: continuous section on a Letter page (612 x 792 pt)",
                 "Case 05b: continuous section on a landscape A4 page",
                 "Case 06: continuous section with a header of 6 lines and a footer of 5"])
-            for found, number in zip(cases, ("01a", "01b", "02a", "02b")):
+            spaces = {"02a": (18, 6), "02b": (18, 6), "02c": (6, 18), "02d": (6, 18)}
+            for found, number in zip(cases, ("01a", "01b", *spaces)):
                 with self.subTest(name=name, number=number):
                     before, inside, after = found
                     self.assertEqual([s["kind"] for s in found],
@@ -12125,7 +12128,7 @@ class ColumnDocuments(unittest.TestCase):
                     self.assertEqual(b19_lines(before)[1:],
                                      [f"c{number} above L02", f"c{number} above L03"])
                     self.numbered(after, f"c{number} below", 3)
-                    if number.endswith("b"):
+                    if number[-1] in "bd":
                         self.broken(inside, f"c{number} cols", 9, [3])
                     else:
                         self.numbered(inside, f"c{number} cols", 9)
@@ -12134,18 +12137,26 @@ class ColumnDocuments(unittest.TestCase):
                               for s, sect in enumerate(found)
                               for n, p in enumerate(sect["paragraphs"])
                               if p["before"] or p["after"]]
-                    expected = [(0, 2, 0, 12), (1, 0, 12, 0), (1, 8, 0, 12), (2, 0, 12, 0)]
-                    self.assertEqual(spaced, expected if number.startswith("02") else [])
+                    expected = []
+                    if number in spaces:
+                        end, start = spaces[number]
+                        expected = [(0, 2, 0, end), (1, 0, start, 0), (1, 8, 0, end),
+                                    (2, 0, start, 0)]
+                    self.assertEqual(spaced, expected)
                     for sect in found:
                         self.assertTrue(all(p["height"] == 20 and not p["widow"]
                                             for p in sect["paragraphs"]))
-            for found in cases[4:]:
+            for found in cases[6:]:
                 first, second = found
                 self.assertEqual((first["kind"], first["page"], first["margins"],
                                   second["kind"], first["num"], second["num"]),
                                  (None, A4_PAGE, B19_MARGINS, "continuous", 1, 1))
-            changed = [found[1] for found in cases[4:]]
+            changed = [found[1] for found in cases[6:]]
             third, fourth, letter, landscape, sixth = changed
+            # No two readings of the space at a break agree in both orders.
+            answers = [(max(end, start), end + start, end, start)
+                       for end, start in set(spaces.values())]
+            self.assertEqual(len(set(zip(*answers))), 4)
             # What each changes, and nothing else.
             self.assertEqual((third["margins"], third["page"]), ((72, 36, 72, 144), A4_PAGE))
             self.assertEqual((fourth["margins"], fourth["page"]), ((144, 72, 216, 72), A4_PAGE))
@@ -12163,7 +12174,7 @@ class ColumnDocuments(unittest.TestCase):
             self.numbered(letter, "c05a new", 5)
             self.numbered(landscape, "c05b new", 5)
             self.numbered(sixth, "c06 new", 45)
-            for n, found in enumerate(cases[4:], 4):
+            for n, found in enumerate(cases[6:], 4):
                 self.assertEqual(len(found[0]["paragraphs"]), 10 if n == 5 else 5)
             # Only case 06, the last, has headers and footers, a section's own in each.
             self.assertFalse(any(s["stories"] for found in cases[:-1] for s in found))
@@ -12340,7 +12351,12 @@ class PtabDocument(unittest.TestCase):
         self.assertLess(past + carlito_width("Centre") + 12, 468)
         before = carlito_width(rules.PTAB_NO_ROOM)
         self.assertLess(before + 12, 468)
-        self.assertGreater(before + carlito_width(rules.PTAB_AFTER_NO_ROOM), 468 + 12)
+        # Nor does a part of the text after the tab, should Word break the line there.
+        words = rules.PTAB_AFTER_NO_ROOM.split()
+        ends = [before + carlito_width(" ".join(words[:k])) for k in range(1, len(words) + 1)]
+        self.assertGreater(ends[-1], 468 + 12)
+        for end in ends:
+            self.assertGreater(abs(end - 468), 12, end)
 
 
 LIBERATION_SANS = CARLITO.parents[1] / "liberation/LiberationSans-Regular.ttf"
@@ -12584,7 +12600,7 @@ class ColumnsObjects(ColumnCases, unittest.TestCase):
         self.assertEqual([(c[0], c[1]) for c in cases], [(label, 2) for label in (
             "28 lines, then 12 table rows with a repeated header row",
             "3 lines, a fixed table 300 pt wide, then 40 lines",
-            "3 lines, a autofit table 300 pt wide, then 40 lines",
+            "3 lines, an autofit table 300 pt wide, then 40 lines",
             "a square picture 150 pt wide, 120 pt from column 1, 100 pt down",
             "a square picture 100 pt wide, 0 pt from its column, at line 39")])
         column = (TEXT_PT - 36) / 2
@@ -12620,16 +12636,19 @@ class ColumnsObjects(ColumnCases, unittest.TestCase):
 class BreakClear(ColumnsAndFloats, unittest.TestCase):
     NAME = "E-break-clear"
     LABEL = re.compile(r"(left|right) picture at 0 pt, (left|right) one at (\d+) pt"
-                       r"(, under the break|, under the first)?; clear (left|right|all|none)")
+                       r"(, under line 3|, under the first|, beside line 3 only)?"
+                       r"; clear (left|right|all|none)")
 
     def test_cases(self):
         self.check_defaults(self.NAME)
         cases = self.cases(self.NAME)
-        self.assertEqual(len(cases), 8)
+        self.assertEqual(len(cases), 9)
+        kinds = []
         for n, (label, p, blocks) in enumerate(cases, 1):
             self.assertEqual(p.find(f"{W}pPr/{W}pageBreakBefore") is not None, n > 1)
-            match = self.LABEL.fullmatch(label)
-            first, second, top, under, clear = match.groups()
+            first, second, top, place, clear = self.LABEL.fullmatch(label).groups()
+            top = int(top)
+            kinds.append((first, clear))
             (body,) = blocks
             self.assertEqual(self.texts(body), [f"C{n:02d} line {k}" for k in range(1, 10)])
             breaks = [b.attrib for b in body.iter(f"{W}br")]
@@ -12647,20 +12666,26 @@ class BreakClear(ColumnsAndFloats, unittest.TestCase):
                 self.assertEqual(relative, "margin")
                 pictures.append(({0.0: "left", "right": "right"}[value], facts["down"][1],
                                  facts["size"]))
-            height = 60 if under == ", under the first" else 100
-            self.assertEqual(pictures, [(first, 0, (100, 100)),
-                                        (second, int(top), (100, height))])
+            height = 60 if place == ", under the first" else 105
+            self.assertEqual(pictures, [(first, 0, (100, 90)), (second, top, (100, height))])
             self.assertNotEqual(first, second)
-            # Line 3 starts at 40 pt, under the two lines before the break.
-            if under == ", under the break":
-                self.assertTrue(40 < int(top) < 100)
-            if under == ", under the first":
-                self.assertGreater(int(top), 100)
-        self.assertEqual([(self.LABEL.fullmatch(c[0])[1], self.LABEL.fullmatch(c[0])[5])
-                          for c in cases],
-                         [("left", "left"), ("left", "right"), ("left", "all"),
-                          ("left", "none"), ("right", "left"), ("right", "right"),
-                          ("left", "all"), ("left", "all")])
+
+            # Lines of 20 pt: the break ends line 2, at 20 to 40 pt.
+            beside = lambda line: top < line + 20 and top + height > line
+            self.assertEqual({
+                None: beside(20) and beside(40),
+                ", beside line 3 only": not beside(20) and beside(40),
+                ", under line 3": not beside(40) and beside(90),
+                ", under the first": not beside(90) and top > 90}[place], True, label)
+            # Wherever line 3 starts, no later line's edge comes near a picture's edge.
+            edges = [90, top, top + height]
+            for start in (40, 90, top + height):
+                for edge in edges:
+                    if edge > start:
+                        self.assertTrue(4 < (edge - start) % 20 < 16, (label, start, edge))
+        self.assertEqual(kinds, [("left", "left"), ("left", "right"), ("left", "all"),
+                                 ("left", "none"), ("right", "left"), ("right", "right"),
+                                 ("left", "all"), ("left", "all"), ("left", "right")])
 
 
 class TableVmergeExactMargins(ColumnsAndFloats, unittest.TestCase):
@@ -12779,6 +12804,9 @@ class TablesJoinedFormats(ColumnsAndFloats, unittest.TestCase):
                   self.xml(self.NAME, "word/styles.xml").iter(f"{W}style")}
         fills = {}
         for name in ("Joined", "Other"):
+            # Without a band size Word draws no bands (E-table-style-bands, case 01).
+            band = styles[name].find(f"{W}tblPr/{W}tblStyleRowBandSize")
+            self.assertEqual(band.get(f"{W}val"), "1")
             conditions = styles[name].findall(f"{W}tblStylePr")
             self.assertEqual([c.get(f"{W}type") for c in conditions],
                              ["firstRow", "lastRow", "firstCol", "lastCol", "band1Horz",

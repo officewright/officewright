@@ -11505,21 +11505,21 @@ def columns_fill_no_balance(mode: int = 15) -> Doc:
         mode, compat_flags=("noColumnBalance",))
 
 
-def start_case(n: str, label: str, second_taller: bool, spaced: bool) -> tuple:
+def start_case(n: str, label: str, second_taller: bool,
+               spaces: tuple[int, int] | None = None) -> tuple:
     """A page of one column, then two columns of 9 lines, then one column again, the three
     parted by continuous breaks; with a column break before line 4 of the columns when the
-    second is to be the taller, and 12 pt around each break when spaced."""
+    second is to be the taller, and spaces, points after the last paragraph before each
+    break and before the first one after it."""
     before = [col_line(f"Case {n}: {label}")] + col_lines(f"c{n} above", 2, 2)
     inside = (broken_column(f"c{n} cols", 3, 6) if second_taller
               else col_lines(f"c{n} cols", 9))
     after = col_lines(f"c{n} below", 3)
-    if spaced:
-        exact = ("exact", 20)
-        for found, index, value in ((before, -1, {"after": 12, "before": 0}),
-                                    (inside, 0, {"before": 12, "after": 0}),
-                                    (inside, -1, {"before": 0, "after": 12}),
-                                    (after, 0, {"before": 12, "after": 0})):
-            found[index][1]["space"] = spacing(**value, line=exact)
+    if spaces:
+        end, start = {"before": 0, "after": spaces[0]}, {"before": spaces[1], "after": 0}
+        for found, index, value in ((before, -1, end), (inside, 0, start),
+                                    (inside, -1, end), (after, 0, start)):
+            found[index][1]["space"] = spacing(**value, line=("exact", 20))
     return None, [{"paragraphs": before},
                   in_columns(inside, columns(2), "continuous"),
                   {"kind": "continuous", "paragraphs": after}]
@@ -11542,10 +11542,14 @@ def page_case_sections(n: str, label: str, above: int, changed: dict,
 def columns_start(mode: int = 15) -> Doc:
     landscape = {"size": (PAGE_H, PAGE_W), "orient": "landscape"}
     cases = [
-        start_case("01a", "1, 2, 1 columns; 9 lines in the 2, balanced", False, False),
-        start_case("01b", "1, 2, 1 columns; 3 lines, column break, 6 lines", True, False),
-        start_case("02a", "as 01a, 12 pt after and before at each break", False, True),
-        start_case("02b", "as 01b, 12 pt after and before at each break", True, True),
+        start_case("01a", "1, 2, 1 columns; 9 lines in the 2, balanced", False),
+        start_case("01b", "1, 2, 1 columns; 3 lines, column break, 6 lines", True),
+        # Unequal, in both orders: the larger, the sum, only the one after and only the one
+        # before each give another pair of answers.
+        start_case("02a", "as 01a, 18 pt after, 6 pt before at each break", False, (18, 6)),
+        start_case("02b", "as 01b, 18 pt after, 6 pt before at each break", True, (18, 6)),
+        start_case("02c", "as 01a, 6 pt after, 18 pt before at each break", False, (6, 18)),
+        start_case("02d", "as 01b, 6 pt after, 18 pt before at each break", True, (6, 18)),
         page_case_sections(
             "03", "continuous section, left margin 144 pt, right 36 pt", 4,
             {"sides": (2880, 720)},
@@ -11580,7 +11584,8 @@ def columns_start(mode: int = 15) -> Doc:
     doc = columns_doc(
         f"E-columns-start{suffix}",
         "Sections that start inside a page: one column to two and back, the first or the "
-        "second the taller, without and with 12 pt around the breaks; a continuous section "
+        "second the taller, without space around the breaks, with 18 pt after and 6 pt before "
+        "them, and with 6 and 18; a continuous section "
         "with other side margins, top and bottom margins, page size, orientation, or headers "
         "and footers; Liberation Sans, exact 20 pt lines, each case on its own page; "
         f"compatibility mode {mode}",
@@ -11703,11 +11708,12 @@ def columns_shape_more() -> Doc:
 # Letter with 72 pt margins: 468 pt of text, the middle at 234.
 LETTER_SIDES = (1440, 1440)
 # A text whose end lies past the middle of the text's width, and one that leaves less than
-# the text after a right tab needs, in Calibri 11 pt.
+# the text after a right tab needs, in Calibri 11 pt; the room left ends far from every space
+# of that text.
 PTAB_PAST_CENTRE = "This text before the tab runs well past the middle of the line, far"
 PTAB_NO_ROOM = ("This longer text before the tab fills nearly the whole of the line and leaves "
                 "little")
-PTAB_AFTER_NO_ROOM = "Right side text that needs room"
+PTAB_AFTER_NO_ROOM = "Right text needing considerably more room"
 
 
 def ptab(alignment: str, relative_to: str = "margin", leader: str = "none") -> str:
@@ -11721,11 +11727,11 @@ def ptab_line(relative_to: str = "margin") -> str:
             + ptab("right", relative_to) + run("Right"))
 
 
-def ptab_tabbed(relative_to_first: bool) -> tuple[str, dict]:
+def ptab_tabbed(tab_first: bool) -> tuple[str, dict]:
     """A, a tab, B, a right ptab, C; or A, a centre ptab, B, a tab, C: with left and right
     tab stops at 100 and 300 pt."""
     stops = {"tabs": [("left", 2000), ("right", 6000)]}
-    if relative_to_first:
+    if tab_first:
         return run("A") + tab() + run("B") + ptab("right") + run("C"), stops
     return run("A") + ptab("center") + run("B") + tab() + run("C"), stops
 
@@ -12416,10 +12422,10 @@ def wide_table(case: int, fixed: bool) -> str:
 
 def columns_objects() -> Doc:
     wide = [
-        (f"3 lines, a {kind} table 300 pt wide, then 40 lines",
+        (f"3 lines, {kind} table 300 pt wide, then 40 lines",
          plain_lines(n, 1, 3, word="before") + wide_table(n, fixed)
          + plain_lines(n, 1, 40))
-        for n, fixed, kind in ((2, True, "fixed"), (3, False, "autofit"))
+        for n, fixed, kind in ((2, True, "a fixed"), (3, False, "an autofit"))
     ]
     reach = picture_run(anchored_drawing(
         1, 150, 100, drawing_picture("image1.png", 150, 100), across=("column", 120),
@@ -12454,34 +12460,33 @@ def clear_break(kind: str) -> str:
 
 
 def break_clear() -> Doc:
-    # #624: two pictures of 100 x 100 pt whose bottoms differ, so that clearing the left
-    # one, the right one and both give other places for line 3.
-    def picture(n: int, side: str, top: float, height: float = 100) -> str:
+    # #624: two pictures 100 pt wide whose bottoms differ, so that clearing the left one, the
+    # right one and both give other places for line 3. No edge of a picture lies on the edge
+    # of a line, wherever line 3 starts, so that a line beside a picture and one that only
+    # touches it cannot be taken for each other.
+    def picture(n: int, side: str, top: float, height: float) -> str:
         across = ("margin", 0.0) if side == "left" else ("margin", "right")
         return picture_run(anchored_drawing(
             n, 100, height, drawing_picture("image1.png", 100, height), across=across,
             down=("paragraph", top), wrap=wrap_square(), dist=(0, 0, 9, 9)))
 
-    left_first = [("left", 0, 100), ("right", 40, 100)]
-    right_first = [("right", 0, 100), ("left", 40, 100)]
+    # (first side, top and height of the second picture, where that stands, the break's kind)
     cases = [
-        ("left picture at 0 pt, right one at 40 pt; clear left", left_first, "left"),
-        ("left picture at 0 pt, right one at 40 pt; clear right", left_first, "right"),
-        ("left picture at 0 pt, right one at 40 pt; clear all", left_first, "all"),
-        ("left picture at 0 pt, right one at 40 pt; clear none", left_first, "none"),
-        ("right picture at 0 pt, left one at 40 pt; clear left", right_first, "left"),
-        ("right picture at 0 pt, left one at 40 pt; clear right", right_first, "right"),
-        ("left picture at 0 pt, right one at 60 pt, under the break; clear all",
-         [("left", 0, 100), ("right", 60, 100)], "all"),
-        ("left picture at 0 pt, right one at 120 pt, under the first; clear all",
-         [("left", 0, 100), ("right", 120, 60)], "all"),
+        ("left", 30, 105, "", "left"),
+        ("left", 30, 105, "", "right"),
+        ("left", 30, 105, "", "all"),
+        ("left", 30, 105, "", "none"),
+        ("right", 30, 105, "", "left"),
+        ("right", 30, 105, "", "right"),
+        ("left", 70, 105, ", under line 3", "all"),
+        ("left", 125, 60, ", under the first", "all"),
+        ("left", 50, 105, ", beside line 3 only", "right"),
     ]
-    body, number = "", 0
-    for n, (label, pictures, kind) in enumerate(cases, 1):
-        anchors = ""
-        for side, top, height in pictures:
-            number += 1
-            anchors += picture(number, side, top, height)
+    body = ""
+    for n, (side, top, height, place, kind) in enumerate(cases, 1):
+        other = "right" if side == "left" else "left"
+        label = f"{side} picture at 0 pt, {other} one at {top} pt{place}; clear {kind}"
+        anchors = picture(2 * n - 1, side, 0, 90) + picture(2 * n, other, top, height)
         first = f"C{n:02d} line 1"
         rest = [f"C{n:02d} line {k}" for k in range(3, 10)]
         body += (para(run(f"Case {n:02d}: {label}"), page_break_before=n > 1)
@@ -12491,8 +12496,9 @@ def break_clear() -> Doc:
         "E-break-clear",
         "Line breaks that clear (w:br w:clear left, right, all and none) after the second "
         "line of a paragraph between square-wrapped pictures at the left and right margins "
-        "whose bottoms differ, and clear all when a picture starts below the break: where "
-        "the next line starts",
+        "whose bottoms differ, both beside the line of the break, and when the second "
+        "picture starts beside the next line only, below it, or below the first picture: "
+        "where the next line starts",
         body + para(run("End of the document.")),
         media=(WRAP_PICTURE,),
     )
@@ -12605,7 +12611,7 @@ def tables_joined_formats() -> Doc:
         for n, (label, content) in enumerate(cases, 1))
     styles = "".join(
         table_style(style_id, [(kind, "000000", fill) for kind, fill in
-                               zip(JOINED_KINDS, fills)])
+                               zip(JOINED_KINDS, fills)], row_band=1)
         for style_id, fills in (("Joined", JOINED_FILLS), ("Other", OTHER_FILLS)))
     return exact_20_doc(
         "E-tables-joined-formats",
