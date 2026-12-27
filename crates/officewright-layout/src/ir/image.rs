@@ -8,7 +8,7 @@ use officewright_core::{Color, Pt};
 use super::macros::{ir_struct, no_rules};
 use super::rules;
 use super::walk::{Check, Checker, Clamp, Clamper};
-use super::{Block, Border, ImageId, Shape};
+use super::{Block, Border, ImageId, RunStyleId, Shape};
 use crate::Result;
 
 ir_struct! {
@@ -243,6 +243,11 @@ ir_struct! {
         /// be without it. In a table cell or a text box it is not raised either, though the
         /// space is laid out there: a hypothesis until a Word render shows such a box there.
         copy raised_by_space_before: bool => with_raised_by_space_before;
+        /// The style of the run that holds the object: a line of inline objects alone is no
+        /// lower than an empty line in that style (Word's render of
+        /// `word-rules/E-object-line-height.docx`, #729). `None` takes the style of the
+        /// paragraph's mark.
+        copy style: Option<RunStyleId> => with_style;
     }
 }
 
@@ -255,6 +260,7 @@ impl InlineObject {
             size,
             effect_extent: Insets::default(),
             raised_by_space_before: false,
+            style: None,
         }
     }
 }
@@ -363,6 +369,10 @@ ir_struct! {
         /// On which of its sides text wrapped square, tight or through goes
         /// (`wrapText`; VML's `side`).
         copy wrap_side: WrapSide => with_wrap_side;
+        /// The outline that text wrapped tight or through goes around, as its points in
+        /// order (`wp:wrapPolygon`; VML's `wrapcoords`); none for the frame. Text wrapped
+        /// square or top and bottom goes around the frame whatever this says.
+        vec wrap_polygon: WrapPoint => with_wrap_polygon;
         /// Whether it is drawn behind the text instead of in front.
         copy behind_text: bool => with_behind_text;
         /// Whether, anchored in a table cell, it is positioned within the cell.
@@ -399,12 +409,29 @@ impl AnchoredObject {
             vertical,
             wrap: Wrap::None,
             wrap_side: WrapSide::BothSides,
+            wrap_polygon: Vec::new(),
             behind_text: false,
             layout_in_cell: true,
             allow_overlap: true,
             z_order: 0,
             distances: Insets::default(),
         }
+    }
+}
+
+ir_struct! {
+    /// A point of the outline that text wrapped tight or through goes around
+    /// ([`AnchoredObject::wrap_polygon`]): where it is across and down the object's frame,
+    /// as shares of the frame's width and height from its top left corner. Office reads a
+    /// wrapping polygon's points in a space of 21600 by 21600 over the frame (MS-OI29500's
+    /// notes on ECMA-376 Part 1, §20.4.2.9 and §20.4.2.14), so that the producer passes
+    /// `x / 21600` and `y / 21600`. A point may lie outside the frame.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct WrapPoint {
+        /// Across, 0 at the frame's left edge and 1 at its right.
+        copy x: f64 = 0.0 => with_x;
+        /// Down, 0 at the frame's top edge and 1 at its bottom.
+        copy y: f64 = 0.0 => with_y;
     }
 }
 

@@ -28,7 +28,7 @@ use crate::paragraph::{self, ParagraphLayout};
 use crate::report::{Location, ReportKind, Step};
 use crate::shape::Shaper;
 use crate::tables::{self, Context, Drawn, Prepared};
-use crate::wrap::{Around, Exclusion, MAX_EXCLUSIONS};
+use crate::wrap::{Around, Exclusion, MAX_EXCLUSIONS, MAX_PAGE_OUTLINE_POINTS};
 
 mod footnotes;
 #[cfg(test)]
@@ -2001,8 +2001,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .exclusions
             .iter()
             .filter(|exclusion| exclusion.bottom > top + EPSILON)
-            .copied()
+            .cloned()
             .collect();
+        // The outline points the page has left, spent on the paragraph's objects in the
+        // order it lays them out, as painting spends them (`Painting::float`).
+        let mut points = outline_points_left(&page.exclusions);
         let setup = self
             .document
             .sections()
@@ -2037,8 +2040,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     || object.vertical().relative_to() == VerticalReference::Line;
                 let anchor = (body.left.0, (top, top + height), top - space);
                 let at = display::float_position(object, &page_box, anchor);
-                if let Some(exclusion) = Exclusion::of(object, at) {
+                if let Some(exclusion) = Exclusion::within(object, at, points) {
                     if exclusions.len() < MAX_EXCLUSIONS {
+                        points = points.saturating_sub(exclusion.outline_points());
                         exclusions.push(exclusion);
                     } else {
                         left_out = true;
@@ -2229,7 +2233,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             leaders: &mut self.leaders,
             page,
             floats: Vec::new(),
-            exclusions: Some(Vec::new()),
+            exclusions: Some((
+                Vec::new(),
+                self.pages.last().map_or(MAX_PAGE_OUTLINE_POINTS, |page| {
+                    outline_points_left(&page.exclusions)
+                }),
+            )),
             bar_reach: (above, below),
         };
         // The top border where the part starts the paragraph's box, the bottom one, or the
@@ -2283,7 +2292,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         ) + border;
         painting.paint_with_space_before(lines.clone(), origin, space, &mut items);
         let floats = painting.floats;
-        let exclusions = painting.exclusions.unwrap_or_default();
+        let exclusions = painting
+            .exclusions
+            .map(|(exclusions, _)| exclusions)
+            .unwrap_or_default();
         // The lines above the paragraph on its page stay as they were placed, where the band
         // of an object reaches up to them: Word moves them aside or below it
         // (`E-wrap-square` case 08 and `E-wrap-top-bottom` case 02, whose distance above
@@ -3729,6 +3741,11 @@ fn line_from(layout: &ParagraphLayout, from: usize, item: usize) -> usize {
 
 /// Whether `line` starts at item `item` or after it, so that every floating object in it
 /// and after it has an item from `item` on.
+/// The outline points a page with `exclusions` has left of [`MAX_PAGE_OUTLINE_POINTS`].
+fn outline_points_left(exclusions: &[Exclusion]) -> usize {
+    MAX_PAGE_OUTLINE_POINTS.saturating_sub(exclusions.iter().map(Exclusion::outline_points).sum())
+}
+
 fn starts_from(line: &crate::lines::Line, item: usize) -> bool {
     line.pieces
         .first()
@@ -4354,7 +4371,11 @@ mod tests {
         // A cell that has ended still takes its margins on the pages its row goes on to: a
         // line with margins of 50 pt above and below, beside thirty lines, after a page of
         // a header row of seven lines and a row. The header row is left off every page of
-        // the row, as it and the ended cell's margins leave no room for a line.
+        // the row, as it and the ended cell's margins leave no room for a line. The top
+        // margin is the row's, so the thirty lines start 50 pt down on every page too, as
+        // Word moves the text of every cell of a row down by one cell's top margin
+        // (`tables::Prepared::lay_out_cell`; that it does so on every page of a row cut
+        // over pages is a hypothesis until a Word render).
         let ended = laid(&|style| {
             use crate::ir::CellMargins;
 
@@ -4378,7 +4399,7 @@ mod tests {
                 ]),
             ]
         });
-        assert_eq!(ended, (vec![2, 1, 1, 1, 1], 0, true));
+        assert_eq!(ended, (vec![2, 1, 1, 1, 1, 1, 1], 0, true));
         // Each cell's first piece is measured from where it goes on, down to where a page
         // may end there: two cells, a line of 100 pt then ten lines, and a line of 100 pt
         // then one of 120 pt, below a header row of four lines.
@@ -4924,8 +4945,9 @@ mod tests {
     fn header_rows_tied_to_a_body_row_are_not_repeated() {
         // A header row merged vertically with the row below, which is no header row, makes
         // a band that is not all header rows: Word repeats only header rows, so nothing is
-        // repeated on page 2. The merged cell's line, then ten rows: eight on page 1, three
-        // on page 2.
+        // repeated on page 2. The merged cell's line and a line for the row that holds
+        // only its rest (Word's render of `E-table-vmerge-heights.docx`, case 10), then ten
+        // rows: the band and six rows on page 1, four rows on page 2.
         let document = document(|style| {
             let cell = |merge| {
                 Cell::default()
@@ -4942,7 +4964,7 @@ mod tests {
             one_section(vec![table_with(rows, 0.0).into()])
         });
         let counts: Vec<usize> = pages(&document).iter().map(Vec::len).collect();
-        assert_eq!(counts, [8, 3]);
+        assert_eq!(counts, [7, 4]);
     }
 
     #[test]
@@ -7758,15 +7780,16 @@ mod tests {
 
     #[test]
     fn links_that_a_row_of_exact_height_cuts_off_are_reported() {
-        use crate::ir::{Alignment, Indent, LinkTarget, RowHeight};
+        use crate::ir::{Alignment, CellMargins, Indent, LinkTarget, RowHeight};
         const CUT: &str =
             "links of text and pictures that a table row of exact height cuts off are left out";
         // A row of an exact `height` holding two 20 pt lines, the link over `linked`, spaced
         // by `letters`, between two `A` on line `on`, its paragraph with `props`: reported
         // where the row leaves none of the link, below it or beside it, as an overflow; not
         // where it is inside the row, nor where the row cuts it only in part, nor where the
-        // link is too small to be one anywhere.
-        let reported = |height: f64, on: usize, props: ParagraphProps, (linked, letters)| {
+        // link is too small to be one anywhere. `margined` gives its cell a bottom margin
+        // `bottom` pt, `reported` none.
+        let margined = |(height, bottom), on: usize, props: ParagraphProps, (linked, letters)| {
             let mut document = Document::default();
             let font = RunStyle::default()
                 .with_fonts(RunFonts::new("Officewright Test"))
@@ -7791,10 +7814,12 @@ mod tests {
             }
             let row = Row::default()
                 .with_height(RowHeight::Exact(Pt(height)))
-                .with_cells([Cell::default().with_blocks([Paragraph::new(style)
-                    .with_props(props)
-                    .with_inlines(inlines)
-                    .into()])]);
+                .with_cells([Cell::default()
+                    .with_margins(Some(CellMargins::default().with_bottom(Pt(bottom))))
+                    .with_blocks([Paragraph::new(style)
+                        .with_props(props)
+                        .with_inlines(inlines)
+                        .into()])]);
             document.add_section(
                 Section::new(setup()).with_blocks(vec![table_with(vec![row], 0.0).into()]),
             );
@@ -7806,10 +7831,22 @@ mod tests {
                 .find(|entry| entry.message() == CUT)
                 .map(crate::report::ReportEntry::kind)
         };
+        let reported =
+            |height: f64, on: usize, props: ParagraphProps, linked: (&'static str, f64)| {
+                margined((height, 0.0), on, props, linked)
+            };
         let plain = || spacing(0.0, 0.0);
         let a = ("A", 0.0);
         assert_eq!(reported(20.0, 2, plain(), a), Some(ReportKind::Overflow));
         assert_eq!(reported(20.0, 1, plain(), a), None);
+        // Line 2, from 20 to 40, in a row of 20 whose cell's bottom margin of 20 pt makes it
+        // 40 pt tall: in the margin, where the row cuts the text off (Word's renders of
+        // `E-table-row-exact-margins.docx`).
+        assert_eq!(
+            margined((20.0, 20.0), 2, plain(), a),
+            Some(ReportKind::Overflow)
+        );
+        assert_eq!(margined((20.0, 20.0), 1, plain(), a), None);
         // Line 2, from 20 to 40, in a row of 30: cut in part, and kept as far as the row.
         assert_eq!(reported(30.0, 2, plain(), a), None);
         // Line 1 inside a row of 30, but 60 pt left of the cell, which the row clips to,
@@ -10062,6 +10099,76 @@ mod tests {
             report_note_numbers(&notes, &mut fonts);
             assert_eq!(messages(&fonts.into_report()), [message]);
         }
+    }
+
+    #[test]
+    fn page_fields_write_their_value_in_the_case_their_switch_gives() {
+        use crate::ir::{Field, FieldCase, FieldKind, Language, NumberFormat, PageNumbering};
+        // #700: Word writes "Twenty-Seven" for `PAGE \* CardText \* Caps` and
+        // "TWENTY-SEVENTH" for `PAGE \* OrdText \* Upper`
+        // (word-rules/E-number-formats-limits.docx, page 16).
+        let mut document = Document::default();
+        let english = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0))
+                .with_language(Language::default().with_latin(Some("en-US".into()))),
+        );
+        let field = |kind, format, case| -> Block {
+            let field = Field::new(kind, english);
+            Paragraph::new(english)
+                .with_props(spacing(0.0, 0.0))
+                .with_inlines([Inline::Field(field.with_format(format).with_case(case))])
+                .into()
+        };
+        let paragraph = |format, case| field(FieldKind::Page, Some(format), case);
+        document.add_section(
+            Section::new(setup())
+                .with_page_numbering(PageNumbering::default().with_start(Some(27)))
+                .with_blocks(vec![
+                    paragraph(NumberFormat::CardinalText, FieldCase::Caps),
+                    paragraph(NumberFormat::OrdinalText, FieldCase::Upper),
+                    paragraph(NumberFormat::CardinalText, FieldCase::FirstCap),
+                    paragraph(NumberFormat::UpperLetter, FieldCase::Lower),
+                    paragraph(NumberFormat::OrdinalText, FieldCase::AsWritten),
+                ]),
+        );
+        // Word's error text for a number the format cannot represent keeps its own case.
+        document.add_section(
+            Section::new(setup())
+                .with_page_numbering(PageNumbering::default().with_start(Some(781)))
+                .with_blocks(vec![paragraph(NumberFormat::UpperLetter, FieldCase::Lower)]),
+        );
+        // The other counts, and a page number in the section's own format.
+        let words = Some(NumberFormat::CardinalText);
+        document.add_section(
+            Section::new(setup())
+                .with_page_numbering(
+                    PageNumbering::default()
+                        .with_start(Some(27))
+                        .with_format(NumberFormat::CardinalText),
+                )
+                .with_blocks(vec![
+                    field(FieldKind::NumPages, words.clone(), FieldCase::Upper),
+                    field(FieldKind::SectionPages, words, FieldCase::Caps),
+                    field(FieldKind::Page, None, FieldCase::Upper),
+                ]),
+        );
+        let (result, _) = laid(&document, 100);
+        let paginated = result.expect("pages");
+        let text: Vec<String> = paginated
+            .pages
+            .iter()
+            .map(|page| texts(page).concat())
+            .collect();
+        assert_eq!(
+            text,
+            [
+                "Twenty-SevenTWENTY-SEVENTHTwenty-sevenaatwenty-seventh",
+                "Error! Number cannot be represented in specified format.",
+                "THREEOneTWENTY-SEVEN",
+            ]
+        );
     }
 
     #[test]

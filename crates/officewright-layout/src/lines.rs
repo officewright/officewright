@@ -46,14 +46,30 @@ pub(crate) const SEPARATOR_LENGTH: f64 = 144.0;
 pub(crate) const EPSILON: f64 = 1e-9;
 
 /// The share of their width by which the spaces of a justified line may narrow so that the
-/// next word fits on it, as Word 2013 and later narrow them (#497): Word's gaps in
-/// `generated/contract-ru` go down to 76 % of the space. A fifth is measured over the
-/// corpus, where with it no document's lines agree with Word's less than without it. It
-/// is not Word's rule, which no share of the spaces gives: Word narrows some lines by
-/// more than a fifth (24 % in `generated/contract-ru`) and does not narrow others that
-/// need less (about a tenth for «з» in `generated/letter-uk`), so a line can hold a word
-/// more or less than Word's. Measured so until a rule document shows Word's limit.
-const SPACE_SHRINK: f64 = 0.2;
+/// next word fits on it, as Word 2013 and later narrow them (#497), as far as
+/// [`WORD_PAST_END`] lets the word reach past the end. Measured by the fonts' advances,
+/// over the spaces of the line up to the word: Word holds the word with them narrowed by
+/// 20.0 % in `word-rules/E-justify-narrow` (case 16) and by 24.8 % in
+/// `generated/contract-ru` («суммы»), and breaks before it at 25.1 % in
+/// `business/form-gsa-pacs-series-form` («products.») and at 25.7 % in `E-justify-narrow`
+/// (case 04). In modes 11 to 14 Word never narrows them (`E-justify-narrow-11`, `-12` and
+/// `-14`). Hypotheses: the share itself between 24.8 % and 25.1 %, and that two spaces in a
+/// row, no-break spaces and spaces of another size count as any others.
+const SPACE_SHRINK: f64 = 0.25;
+
+/// The share of the width of the next word, with the spaces before it, that may reach past
+/// the end of a justified line that holds the word by narrowing its spaces
+/// ([`SPACE_SHRINK`]). Measured in `word-rules/E-justify-narrow`, where words that need
+/// the same share of the spaces are held or not: Word holds "at" with 34.8 % of it past
+/// the end and breaks before "time" with 35.6 %, both after 14 spaces. The nearest lines
+/// of other documents in mode 15 are "Series" in `business/form-gsa-pacs-series-form`,
+/// held at 32.7 %, and «з» in `generated/letter-uk`, not held at 38.2 %. A hypothesis:
+/// that the share does not depend on the number of spaces. The cases near it all have 14
+/// spaces, and they fit as well a rule that holds the word while its spaces narrow by at
+/// most half the share by which they would widen without it. Hypotheses too: that a word
+/// ends at a hyphen or a soft hyphen within it, so that its part up to there is weighed
+/// alone and the line may end there, and that a word after a tab is weighed as any other.
+const WORD_PAST_END: f64 = 0.35;
 
 /// How many clusters after a cut are shaped again at most when HarfRust marks none of
 /// them safe to break before, which bounds the work per line in a run kerned
@@ -415,8 +431,8 @@ pub(crate) struct Input<'p> {
     pub(crate) width: Pt,
     /// The paragraph's place, for the report.
     pub(crate) location: &'p Location,
-    /// Whether the paragraph is in a table cell, where its paragraph mark and breaks count
-    /// in the height of a line of an inline picture or text box alone (see `set_height`).
+    /// Whether the paragraph is in a table cell, which decides what a tab to a stop past
+    /// the end of its line does (see `past_end`).
     pub(crate) cell: bool,
     /// The floating objects its lines go around, if any.
     pub(crate) around: Option<&'p Around<'p>>,
@@ -1101,26 +1117,33 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         let (left, right) = self.edges(first);
         let mut cursor = Cursor::new(left);
         // How far past its end a justified line may reach: it narrows its spaces, from
-        // Word 2013 on. Documents saved in Word 2010's mode keep their spaces (the EC
-        // documents of business/, mode 14, lose up to a quarter of their lines to
-        // narrowing).
+        // Word 2013 on. Documents saved in earlier modes keep their spaces
+        // (`E-justify-narrow-11`, `-12` and `-14`; the EC documents of business/, mode 14,
+        // lose up to a quarter of their lines to narrowing).
         let justified = self.paragraph.props().alignment() == Alignment::Both
             && self.document.settings().compat_mode() >= CompatMode::Word2013;
-        let squeeze = |cursor: &Cursor| {
+        // How far past its end a line may reach that narrows `spaces`.
+        let squeeze = |spaces: f64| {
             if justified {
-                SPACE_SHRINK * cursor.narrowable()
+                SPACE_SHRINK * spaces
             } else {
                 0.0
             }
         };
-        // What a line that ends here may narrow: its spaces before its last text.
-        let held = |cursor: &Cursor| {
-            if justified {
-                SPACE_SHRINK * cursor.inner_spaces
-            } else {
-                0.0
-            }
+        // How far past its end the line may reach where text added now ends its last word,
+        // `word` wide with the spaces before it: the text after the line's last place to
+        // end so far, which would go to the next line if the line ended there.
+        let reach = |cursor: &Cursor, word: f64| {
+            squeeze(cursor.narrowable()).min(WORD_PAST_END * word.max(0.0))
         };
+        // The width of that last word so far. It is the text's own width, not how far the
+        // line's end moved: text after a tab that ends or centres it moves the end by less.
+        // That a word after a tab may reach as far as any other is a hypothesis.
+        let mut word = 0.0;
+        // What a line that ends here may narrow: its spaces before its last text. The words
+        // it holds were weighed as they were added, so a mark or an object that does not
+        // show after the last one takes nothing from what the line may narrow for it.
+        let held = |cursor: &Cursor| squeeze(cursor.inner_spaces);
         // The unit after the last place the line may end, where it would fit, whether
         // that place is a soft hyphen, and how far past its end the line may reach when
         // it ends there.
@@ -1224,6 +1247,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 }
                 UnitKind::Glyphs { text, .. } if is_space(self.itemized, text) => {
                     cursor.space(unit.width, !self.in_label(&unit));
+                    word += unit.width.0;
                 }
                 kind => {
                     let what = self.decimal_char(kind);
@@ -1232,7 +1256,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     // condensed to no width and drawn characters with no advance show,
                     // and must start before the end.
                     let over = shows(self.itemized, &unit)
-                        && x.0 > right.0 + EPSILON + squeeze(&cursor)
+                        && x.0 > right.0 + EPSILON + reach(&cursor, word + unit.width.0)
                         && beyond.is_none();
                     if over {
                         // The line ends at its last place to end, if it has one (after
@@ -1247,8 +1271,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                         // then the word or the inline object that would start it, stays
                         // empty, without what takes no room before that, such as an anchor:
                         // the line goes on in the next part, so that a word is not cut
-                        // across the parts and an object is not drawn over the floating
-                        // one beside the part (a hypothesis until a Word render, #662).
+                        // across the parts (`E-wrap-parts` case 01) and an object is not
+                        // drawn over the floating one beside the part (for an object that
+                        // would start the part a hypothesis until a Word render, #662).
                         if self.part_follows {
                             return wrap(start, false, false, None, None, 0.0);
                         }
@@ -1267,6 +1292,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     }
                     shown |= shows(self.itemized, &unit) && unit.kind.item() >= label_end;
                     cursor.add(unit.width, what);
+                    word += unit.width.0;
                 }
             }
             index += 1;
@@ -1305,9 +1331,15 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                             );
                         }
                     } else {
-                        let end = right.0 + EPSILON + squeeze(&cursor);
-                        if !hyphen || cursor.x.0 + self.hyphen_width(index - 1).0 <= end {
+                        // A line that ends at a soft hyphen draws the hyphen, which ends
+                        // its last word.
+                        let fits = !hyphen || {
+                            let width = self.hyphen_width(index - 1).0;
+                            cursor.x.0 + width <= right.0 + EPSILON + reach(&cursor, word + width)
+                        };
+                        if fits {
                             candidate = Some((index, hyphen, held(&cursor)));
+                            word = cursor.last_spaces;
                         }
                     }
                 }
@@ -1895,7 +1927,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         let mut extent = Extent::default();
         let mut text = false;
         let mut label = false;
-        let mut object = false;
+        // The metrics of the runs that hold the line's inline objects.
+        let mut objects = Vec::new();
         let mut breaks = Vec::new();
         // The list label and its suffix add no descent to the line: a 20 pt label on 11 pt
         // text makes a line of 21.96 pt, the ascent of 20 pt Calibri and the descent of
@@ -1908,8 +1941,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // rule that puts each run's leading on its own ascent gives too (#657). The label is
         // not the line's text, so a line of a label alone takes the height an empty line
         // takes, its break's or else the paragraph mark's; a line of a label and an inline
-        // picture or text box takes what a line of the picture alone takes, or the label's
-        // ascent and leading where that is more: hypotheses until a Word render.
+        // picture or text box takes what a line of the picture alone takes, raised to the
+        // label's ascent and leading where they reach higher: hypotheses until a Word render.
         let label_end = self.label_end();
         let no_descent = |metrics: LineMetrics| LineMetrics {
             descent: Pt(0.0),
@@ -1960,7 +1993,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 }
                 PieceKind::Object { item, height } => {
                     if let Some(height) = height {
-                        object = true;
+                        let style = self.object_style(*item);
+                        objects.push(self.style_metrics(style));
                         extent.raise(height.0);
                     } else if let Some(style) = item_style(self.itemized, *item) {
                         let metrics = self.style_metrics(style);
@@ -1980,35 +2014,40 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // and 20 pt); in modes 11 and 12 too, and on a line of text with an inline picture
         // or text box in a cell, hypotheses until Word renders them. A line with none of
         // them has the height of its break, and the last line of a paragraph that of the
-        // mark too, such as an empty line. In a table cell a line of an inline picture or
-        // text box alone takes them too, though Word's pictures in the cells of
-        // form-gsa-reseller-form and form-gsa-pacs-series-form sit 1.3 pt lower than ours:
-        // a hypothesis until E-cell-mark-height-picture has a render.
-        if !(text || object) || (self.cell && !text) {
+        // mark too, such as an empty line.
+        if !text && objects.is_empty() {
             let broken = !breaks.is_empty();
             for metrics in breaks {
                 extent.add(metrics, Pt(0.0));
             }
-            if last || extent.empty || (label && !broken && !object) {
+            if last || extent.empty || (label && !broken) {
                 let metrics = self.style_metrics(self.paragraph.mark());
                 extent.add(metrics, Pt(0.0));
             }
-        } else if object && !text && last {
-            // The last line of a paragraph of inline objects alone is as tall as the taller
-            // of them and of the mark's line: Word's reference of
-            // `word-rules/E-cut-lines-shapes.docx` lays out a line of 0 pt and a horizontal
-            // rule of 1.5 pt, each alone in a paragraph of Calibri 11 pt, in a line as tall
-            // as an empty one, the line and the rule on the mark's baseline, while taller
-            // pictures and text boxes take only their own height (above). An object taller
-            // than the mark's ascent stands on a baseline as low as its height, the descent
-            // below it shrinking to what the mark's line leaves: a hypothesis between the
-            // two, which keeps a taller object's line no lower than a shorter one's.
-            let metrics = self.style_metrics(self.paragraph.mark());
-            let line = metrics.ascent.0 + metrics.descent.0 + metrics.leading.0;
-            if extent.ascent <= metrics.ascent.0 {
-                extent.add(metrics, Pt(0.0));
-            } else if extent.ascent < line {
-                extent.descent = extent.descent.max(line - extent.ascent);
+        }
+        // A line of inline objects alone is as tall as the tallest of them, and no lower than
+        // an empty line in the font of the run that holds them: Word's reference of
+        // E-object-line-height gives pictures of 1 to 12.6 pt the 12.65 pt of Liberation Sans
+        // 11 pt, and those of 13 pt and more their own height; that of E-cell-mark-height-picture
+        // gives pictures of 20 pt in runs of 11 pt their own height beside marks of 9, 11 and
+        // 20 pt, whose empty line is 23 pt, in the body and in a cell (#729). With
+        // `w:noLeading` in the modes that read it the empty line has no leading
+        // (E-object-line-height-noleading-14, #684). Objects no taller than the font's ascent
+        // stand on its baseline (E-cut-lines-shapes: a line of 0 pt and a horizontal rule of
+        // 1.5 pt), a taller one on a baseline as low as its height, where Word draws pictures
+        // at the bottom of the line (#802). Hypotheses until a Word render: a run of another
+        // font or size than Word's references have, text boxes and shapes between the ascent
+        // and the empty line, objects whose line a break ends or the next object that does
+        // not fit, that beside text the objects' runs add nothing, and that a list label's
+        // height above an object taller than the ascent takes the room below it.
+        let mut least: f64 = 0.0;
+        if !text {
+            for metrics in objects {
+                let leading = if no_leading { 0.0 } else { metrics.leading.0 };
+                least = least.max(metrics.ascent.0 + metrics.descent.0 + leading);
+                if extent.objects <= metrics.ascent.0 {
+                    extent.add(metrics, Pt(0.0));
+                }
             }
         }
         let top = if no_leading {
@@ -2016,6 +2055,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         } else {
             extent.top()
         };
+        extent.descent = extent.descent.max(least - top);
         let natural = top + extent.descent;
         let (height, baseline, below_text) = match self.line_spacing() {
             // The room multiple lines add goes below the text, and at the foot of a page
@@ -2109,6 +2149,20 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             Some(face) => line_metrics(face.face(), size, TypoRule::default()),
             None => no_font(size),
         }
+    }
+
+    /// The style of the run that holds the inline object `item`, or the paragraph mark's
+    /// where the IR names none.
+    fn object_style(&self, item: usize) -> RunStyleId {
+        let object = match self.itemized.items.get(item) {
+            Some(Item::Object(path)) => inline_at(self.paragraph.inlines(), path),
+            _ => None,
+        };
+        match object {
+            Some(Inline::Object(object)) => object.style(),
+            _ => None,
+        }
+        .unwrap_or(self.paragraph.mark())
     }
 
     /// Whether the font of run style `id` is a symbol font.
@@ -2908,9 +2962,9 @@ mod tests {
     }
 
     #[test]
-    fn a_justified_line_narrows_its_spaces_by_a_fifth_to_hold_the_next_word() {
+    fn a_justified_line_narrows_its_spaces_by_a_quarter_to_hold_the_next_word() {
         // "AA AA AA" is 41 pt with spaces of 2.5 pt; in 40 pt its two spaces narrow to
-        // 2 pt, from Word 2013's mode on, the most they may.
+        // 2 pt, from Word 2013's mode on.
         let both = || ParagraphProps::default().with_alignment(Alignment::Both);
         let lay = |mode, width| lay_in_mode(minimal(), mode, text("AA AA AA"), both(), width).0;
         let layout = lay(CompatMode::Word2013, 40.0);
@@ -2944,9 +2998,11 @@ mod tests {
             40.0,
         );
         assert_eq!(widths(&layout), [40.0, 12.0]);
-        // A little narrower, the last word goes to the next line whole, as it does in
-        // Word 2010's mode and in a paragraph aligned at its start.
-        assert_eq!(widths(&lay(CompatMode::Word2013, 39.9)), [39.9, 12.0]);
+        // They narrow by a quarter at most, to 1.875 pt in 39.75 pt. A little narrower,
+        // the last word goes to the next line whole, as it does in Word 2010's mode and in
+        // a paragraph aligned at its start.
+        assert_eq!(widths(&lay(CompatMode::Word2013, 39.75)), [39.75]);
+        assert_eq!(widths(&lay(CompatMode::Word2013, 39.7)), [39.7, 12.0]);
         assert_eq!(widths(&lay(CompatMode::Word2010, 40.0)), [40.0, 12.0]);
         let start = ParagraphProps::default();
         let (layout, _) = lay_in_mode(
@@ -2985,8 +3041,15 @@ mod tests {
         // The space before a word of one letter counts: "AA AA A" is 35 pt, and in 34 pt
         // its two spaces make up the 1 pt.
         assert_eq!(widths(&word("AA AA A", 34.0)), [34.0]);
-        // No more than a fifth: 41 pt in 39.99 pt needs 1.01 pt of 5 pt of spaces.
-        assert_eq!(widths(&word("AA AA AA", 39.99)), [39.99, 12.0]);
+        // No more than a quarter: 41 pt in 39.7 pt needs 1.3 pt of 5 pt of spaces.
+        assert_eq!(widths(&word("AA AA AA", 39.7)), [39.7, 12.0]);
+        // And the word may reach past the end by no more than 35 % of its width with the
+        // space before it: "AA AA AA AA AA A" is 78.5 pt, and the last "A" with its space
+        // is 8.5 pt, which may reach 2.975 pt past the end. In 75.55 pt it is 2.95 pt past
+        // and stays; in 75.5 pt it is 3 pt past and goes to the next line, though its
+        // five spaces would make up 3.125 pt.
+        assert_eq!(widths(&word("AA AA AA AA AA A", 75.55)), [75.55]);
+        assert_eq!(widths(&word("AA AA AA AA AA A", 75.5)), [75.5, 6.0]);
         // A run of letters cut between two of them, with no place to end before: the
         // cut may come after a letter that the space before it makes room for. "AA " and
         // four letters end 0.2 pt past 38.3 pt, which the space's half point covers.
@@ -2996,7 +3059,7 @@ mod tests {
         // A line too wide for want of a place to end keeps its spaces: no line may start
         // with "!" (UAX #14 LB13), so the three spaces before it cannot end a line, and
         // "   !", the font's missing glyph 5 pt wide, is 12.5 pt in 10 pt, more than a
-        // fifth of the spaces, 1.5 pt, makes up.
+        // quarter of the spaces, 1.875 pt, makes up.
         let held = word("   !AAAA", 10.0);
         let line = held.lines.first().expect("a line");
         assert!(line.overflow);
@@ -3008,6 +3071,143 @@ mod tests {
             .map(|glyph| glyph.advance.0)
             .collect();
         assert_eq!(advances, [2.5, 2.5, 2.5, 5.0]);
+        // In 10.7 pt it is 1.8 pt past the end: the spaces make that up, and count in the
+        // word, which without them would hold at 1.75 pt.
+        let held = word("   !AAAA", 10.7);
+        assert!(!held.lines.first().expect("a line").overflow);
+        assert_eq!(widths(&held).first().copied(), Some(10.7));
+    }
+
+    /// The first line's characters of `content`, justified in mode 15 in `width`.
+    fn first_line_justified(content: impl Fn(RunStyleId) -> Vec<Inline>, width: f64) -> String {
+        let both = ParagraphProps::default().with_alignment(Alignment::Both);
+        let (layout, _) = lay_in_mode(minimal(), CompatMode::Word2013, content, both, width);
+        line_texts(&layout).into_iter().next().expect("a line")
+    }
+
+    #[test]
+    fn a_held_word_stays_whole_before_what_does_not_show() {
+        use crate::ir::{InlineObject, ObjectContent, Size, TextBox};
+        // "AA" six times is 84.5 pt, and in 82 pt its five spaces make up the 2.5 pt. What
+        // follows the last of them without showing, before the next place the line may
+        // end, takes nothing from that: the line keeps the whole word.
+        let words = "AA AA AA AA AA AA";
+        for after in [
+            " AA",
+            " \u{200E} AA",
+            " \u{200F} AA",
+            " \u{200C} AA",
+            "\u{200E} AA",
+            " \u{200E} \u{200E} AA",
+        ] {
+            let content = |style| vec![Inline::text(format!("{words}{after}"), style)];
+            let line = first_line_justified(content, 82.0);
+            assert_eq!(line.matches('A').count(), 12, "{after:?}: {line:?}");
+        }
+        // A soft hyphen between spaces, and an inline object of no size, with spaces around
+        // it and without.
+        let object = || {
+            Inline::Object(InlineObject::new(
+                ObjectContent::text_box(TextBox::default()),
+                Size::new(Pt(0.0), Pt(0.0)),
+            ))
+        };
+        for (before, hyphen, after) in [
+            (" ", true, " AA"),
+            ("", true, " AA"),
+            (" ", false, " AA"),
+            ("", false, " AA"),
+            ("", false, "AA"),
+        ] {
+            let content = |style| {
+                let between = if hyphen {
+                    Inline::soft_hyphen(style)
+                } else {
+                    object()
+                };
+                vec![
+                    Inline::text(format!("{words}{before}"), style),
+                    between,
+                    Inline::text(after, style),
+                ]
+            };
+            let line = first_line_justified(content, 82.0);
+            let letters = line.matches('A').count();
+            assert_eq!(letters, 12, "{before:?} {hyphen} {after:?}: {line:?}");
+        }
+    }
+
+    #[test]
+    fn a_word_after_a_tab_is_held_by_its_own_width() {
+        use crate::ir::TabStop;
+        // "AA" six times after a tab: the last of them may reach 3.125 pt past the end, a
+        // quarter of the five spaces after the tab, which is less than 35 % of the word
+        // with its space, 5.075 pt. So it is after a tab that ends the text at its stop, or
+        // centres it, though the word then moves the line's end by less than its width.
+        // That Word holds a word after a tab as any other is a hypothesis.
+        let content = |style| {
+            vec![
+                Inline::text("AA", style),
+                Inline::tab(style),
+                Inline::text("AA AA AA AA AA AA", style),
+            ]
+        };
+        // The tab, its stop, and where the text, 84.5 pt, ends: from the stop on; from the
+        // "AA" before the tab on, as it does not fit between that and the stop; and around
+        // the stop.
+        for (kind, stop, end) in [
+            (TabKind::Start, 20.0, 104.5),
+            (TabKind::End, 93.2, 96.5),
+            (TabKind::Center, 55.0, 97.25),
+        ] {
+            let held = |width: f64| {
+                let props = ParagraphProps::default()
+                    .with_alignment(Alignment::Both)
+                    .with_tabs([TabStop::default().with_position(Pt(stop)).with_kind(kind)]);
+                let (layout, _) =
+                    lay_in_mode(minimal(), CompatMode::Word2013, content, props, width);
+                let line = line_texts(&layout).into_iter().next().expect("a line");
+                line.matches('A').count()
+            };
+            assert_eq!(held(end - 3.1), 14, "{kind:?}");
+            assert_eq!(held(end - 3.2), 12, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_hyphen_of_a_soft_hyphen_counts_in_the_word_a_line_holds() {
+        // "AA" eight times, "A" and a hyphen: the word "A-" with the space before it may
+        // reach further past the end than "A" alone, which 35 % would hold at 2.975 pt.
+        let content = |style| {
+            vec![
+                Inline::text("AA AA AA AA AA AA AA AA A", style),
+                Inline::soft_hyphen(style),
+                Inline::text("AAAA", style),
+            ]
+        };
+        let alone = |style| {
+            vec![
+                Inline::text("A", style),
+                Inline::soft_hyphen(style),
+                Inline::text("AAAA", style),
+            ]
+        };
+        let hyphen = widths(&lay(alone, ParagraphProps::default(), 20.0).0)[0] - 6.0;
+        let end = 122.0 + hyphen;
+        let share = 0.35 * (8.5 + hyphen);
+        assert!(share > 3.5 && share < 5.0, "{hyphen}");
+        assert_eq!(
+            first_line_justified(content, end - 3.5)
+                .matches('A')
+                .count(),
+            17
+        );
+        assert_eq!(
+            first_line_justified(content, end - share - 0.1)
+                .matches('A')
+                .count(),
+            16
+        );
     }
 
     #[test]
@@ -3172,6 +3372,70 @@ mod tests {
         let line = layout.lines.first().expect("a line");
         assert_eq!(line.baseline, Pt(30.0));
         assert!(line.height.0 > 30.0 && line.height.0 < 35.0, "{line:?}");
+    }
+
+    #[test]
+    fn a_line_of_a_low_object_without_leading_is_as_tall_as_an_empty_one() {
+        use crate::ir::{
+            CompatFlag, DocumentSettings, ImageData, ImageFormat, InlineObject, ObjectContent,
+            Picture, Size,
+        };
+        use crate::testing::patched;
+        // Word's render of E-object-line-height-noleading-14 (#684): with `noLeading` the line
+        // of a low picture is 12.29 pt in Liberation Sans 11 pt, as an empty one; with the
+        // leading both are 12.65 pt. The test font with a line gap of 300, at 10 pt: ascent
+        // 9 pt, descent 2.5 pt, leading 1.5 pt.
+        let book = book(vec![patched(minimal(), b"hhea", 8, &300i16.to_be_bytes())]);
+        for (flags, empty, low) in [
+            (vec![], 13.0, 10.5),
+            (vec![CompatFlag::NoLeading], 11.5, 9.0),
+        ] {
+            let mut document =
+                Document::new(DocumentSettings::default().with_compat_flags(flags.clone()));
+            let style = |size| {
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(size))
+            };
+            let (small, big) = (
+                document.add_run_style(style(10.0)),
+                document.add_run_style(style(20.0)),
+            );
+            let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            // One no taller than the ascent stands on the empty line's baseline.
+            for (height, expected, baseline) in [
+                (0.0, empty, low),
+                (9.0, empty, low),
+                (9.5, empty, 9.5),
+                (11.25, empty, 11.25),
+                (12.5, f64::max(empty, 12.5), 12.5),
+                (14.0, 14.0, 14.0),
+            ] {
+                let object = InlineObject::new(
+                    ObjectContent::Picture(Picture::new(image)),
+                    Size::new(Pt(40.0), Pt(height)),
+                );
+                let paragraph = Paragraph::new(big)
+                    .with_inlines([Inline::Object(object.with_style(Some(small)))]);
+                let location = Location::default();
+                let layout = lay_out(
+                    &document,
+                    &paragraph,
+                    Pt(200.0),
+                    &mut fonts,
+                    &mut shaper,
+                    &location,
+                );
+                let line = layout.lines.first().expect("a line");
+                assert!(
+                    (line.height.0 - expected).abs() < 1e-6
+                        && (line.baseline.0 - baseline).abs() < 1e-6,
+                    "{flags:?}, {height} pt: {line:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3487,6 +3751,7 @@ mod tests {
             left: 0.0,
             right: 110.0,
             side: Some(crate::ir::WrapSide::BothSides),
+            outline: None,
         }]
     }
 
@@ -3589,6 +3854,7 @@ mod tests {
             left: 100.0,
             right: 160.0,
             side: Some(crate::ir::WrapSide::BothSides),
+            outline: None,
         }]
     }
 
@@ -3706,7 +3972,7 @@ mod tests {
         // two words after it, where the line starts.
         let object = [crate::wrap::Exclusion {
             left: 25.0,
-            ..object_in_the_middle()[0]
+            ..object_in_the_middle()[0].clone()
         }];
         let make = |small, _| vec![Inline::text("AAAAAA ".to_owned() + &words(2), small)];
         let (layout, messages) = lay_around(make, &object, Vec::new());
@@ -3738,7 +4004,7 @@ mod tests {
         let band = |left: f64| crate::wrap::Exclusion {
             left,
             right: left + 20.0,
-            ..object_in_the_middle()[0]
+            ..object_in_the_middle()[0].clone()
         };
         let make = |small, _| vec![Inline::text(words(7), small)];
         let (layout, messages) = lay_around(make, &[band(100.0), band(140.0)], Vec::new());
@@ -3766,7 +4032,7 @@ mod tests {
         };
 
         // An anchor, which takes no room, then an inline picture 50 wide, which the part of
-        // 25 pt left of the object does not hold: the part stays empty, without the anchor,
+        // 40 pt left of the object does not hold: the part stays empty, without the anchor,
         // and both start the part right of the object, at 160, the picture whole, with
         // nothing reported; the second line's left part takes the next word. With a hanging
         // indent of 170, the right part is still fitted as the paragraph's first line, which
@@ -3789,8 +4055,8 @@ mod tests {
             ]
         };
         let object = [crate::wrap::Exclusion {
-            left: 25.0,
-            ..object_in_the_middle()[0]
+            left: 40.0,
+            ..object_in_the_middle()[0].clone()
         }];
         // The first two pieces of each part: where each starts, how wide it is, and what it
         // is.
@@ -3975,6 +4241,7 @@ mod tests {
             left,
             right,
             side: Some(crate::ir::WrapSide::BothSides),
+            outline: None,
         };
         let objects = [band((26.5, 0.0, 60.0)), band((41.5, 180.0, 260.0))];
         let paragraph = (minimal(), ParagraphProps::default(), make);
@@ -4053,6 +4320,7 @@ mod tests {
             left,
             right,
             side: Some(crate::ir::WrapSide::BothSides),
+            outline: None,
         };
         let objects = [band((100.0, 160.0, 0.0)), band((0.0, 30.0, 30.0))];
         let font = crate::testing::with_kerned_space(minimal(), -100);
@@ -4099,7 +4367,7 @@ mod tests {
         // laid out again with its first three lines kept, the third keeps it.
         let below = [crate::wrap::Exclusion {
             side: None,
-            ..object_from_30()[0]
+            ..object_from_30()[0].clone()
         }];
         let make = |small, _| vec![Inline::text(words(30), small)];
         let (layout, _) = lay_around(make, &below, Vec::new());

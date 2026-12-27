@@ -259,7 +259,7 @@ fn render(
     document.validate()?;
     let mut document = document.clone();
     let mut report = document.clamp();
-    let mut layout_fonts = Fonts::new(fonts);
+    let mut layout_fonts = Fonts::for_document(fonts, &document);
     let mut shaper = Shaper::new();
     // Each page is painted as soon as it is laid out, and dropped (#332).
     let mut painted = pages::paginate_into(
@@ -498,7 +498,14 @@ impl Painter<'_, '_, '_> {
     fn page(&mut self, page: &Page) -> Result<()> {
         let width = Pt(page.width.0.max(MIN_PAGE_SIDE));
         let height = Pt(page.height.0.max(MIN_PAGE_SIDE));
-        if (width, height) != (page.width, page.height) {
+        let clamped = (width, height) != (page.width, page.height);
+        // Word's pages are whole dots of its printer: A4 is 595.32 by 841.92 pt (#500).
+        // What is drawn keeps its distance from the page's top.
+        let (width, height) = (
+            crate::device::on_dots(width),
+            crate::device::on_dots(height),
+        );
+        if clamped {
             self.note(
                 ReportKind::ValueClamped,
                 &Location::default(),
@@ -759,7 +766,10 @@ impl Painter<'_, '_, '_> {
                 let Some(font) = &font else {
                     return Vec::new();
                 };
-                let mut glyphs = pdf::GlyphRun::new(font, run.size, Pt(start.0), Pt(start.1))
+                // Word writes each size on whole dots of its printer (11 pt as 11.04; #500);
+                // the glyphs stay where the layout put them at the run's own size.
+                let size = crate::device::on_dots(run.size);
+                let mut glyphs = pdf::GlyphRun::new(font, size, Pt(start.0), Pt(start.1))
                     .with_color(run.color)
                     .with_horizontal_scale(run.h_scale);
                 if run.synthetic_bold {
@@ -1811,6 +1821,39 @@ mod tests {
         let (rendered, waiting) = render(&document, &book, &RenderOptions::new()).expect("a PDF");
         assert_eq!(rendered.pdf().page_count(), 50);
         assert_eq!(waiting, 2);
+    }
+
+    #[test]
+    fn a_missing_font_is_drawn_in_what_the_document_says_of_it() {
+        use crate::ir::{
+            FontDescription, FontDesign, Inline, PageSetup, Paragraph, RunFonts, RunStyle, Section,
+        };
+
+        let fonts = ["Liberation Sans", "Liberation Serif", "Liberation Mono"];
+        let font = |name: &&str| crate::testing::with_family(crate::testing::minimal(), name);
+        let book = crate::testing::book(fonts.iter().map(font).collect());
+        for (design, expected) in [
+            (FontDesign::Unknown, "Liberation Serif"),
+            (FontDesign::SansSerif, "Liberation Sans"),
+            (FontDesign::Monospace, "Liberation Mono"),
+        ] {
+            let mut document = Document::default();
+            document.add_font(FontDescription::new("Nowhere").with_design(design));
+            let style =
+                document.add_run_style(RunStyle::default().with_fonts(RunFonts::new("Nowhere")));
+            document.add_section(
+                Section::new(PageSetup::new(PageSize::A4)).with_blocks([Paragraph::new(style)
+                    .with_inlines([Inline::text("A", style)])
+                    .into()]),
+            );
+            let rendered = render_pdf(&document, &book, &RenderOptions::new()).expect("a PDF");
+            assert_eq!(
+                messages(rendered.report()),
+                [format!(
+                    "\"Nowhere\" → \"{expected}\" (fallback; not installed)"
+                )]
+            );
+        }
     }
 
     #[test]

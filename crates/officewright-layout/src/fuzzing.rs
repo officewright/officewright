@@ -142,8 +142,16 @@ impl Settings {
 
 /// Shapes `text` in `face`, left to right, as the layout shapes a run.
 pub fn shape(face: &FontFace, text: &str, settings: &Settings) -> Shaped {
-    let face = ShapingFace::new(face.clone());
-    let run = Shaper::new().shape(&face, text, &settings.request());
+    shape_run(&ShapingFace::new(face.clone()), text, settings)
+}
+
+/// Shapes `text` as [`shape`] does, in pieces if it is long, as in a face of many lookups.
+pub fn shape_in_pieces(face: &FontFace, text: &str, settings: &Settings) -> Shaped {
+    shape_run(&ShapingFace::new(face.clone()).in_pieces(), text, settings)
+}
+
+fn shape_run(face: &ShapingFace, text: &str, settings: &Settings) -> Shaped {
+    let run = Shaper::new().shape(face, text, &settings.request());
     Shaped {
         glyphs: run
             .glyphs()

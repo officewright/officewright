@@ -14,6 +14,7 @@ import random
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -243,6 +244,7 @@ class Import(unittest.TestCase):
         self.info = "Producer:        Microsoft Word\nAuthor:          \nPages:           3\n"
         self.xmp = ""
         self.bbox = BBOX
+        self.poppler = "26.01.0"
         self.raster_pages = 3
         self.font_dir = self.temp / "fonts"
         self.font_dir.mkdir()
@@ -258,7 +260,7 @@ class Import(unittest.TestCase):
             fonts=self.fonts,
             raster=self.raster,
             bbox=lambda path: self.bbox,
-            version=lambda: "24.02.0",
+            version=lambda: self.poppler,
             objects=lambda path: json.dumps(OBJECTS),
             update=self.update,
         )
@@ -389,11 +391,55 @@ class Import(unittest.TestCase):
             "re-saved copy: 0 dropped, 0 added, 0 changed (listed in geometry.json); paragraph "
             "styles of the re-saved copy changed: 0 (listed in geometry.json); fields as saved; "
             "PDF not "
-            f"committed, SHA-256 {pdf_sha256}; rasters and geometry by poppler 24.02.0 at 110 dpi, "
+            f"committed, SHA-256 {pdf_sha256}; rasters and geometry by poppler 26.01.0 at 110 dpi, "
             "grey; fonts the PDF does not embed, rasterized with the maintainer's installed "
             f"copies: Garamond (Garamond, Version 2.40, SHA-256 {sha256(self.garamond)}) |",
             sources,
         )
+
+    def test_refuses_a_poppler_of_another_major_version(self):
+        # pdftotext 24.02 reads letters drawn over each other otherwise than the 26.x with
+        # which our PDFs are read (#571).
+        for version in ("24.02.0", "25.12.0", "27.01.0", "2.26.0", "260.1", "unknown", ""):
+            with self.subTest(version=version):
+                self.poppler = version
+                message = self.refused()
+                self.assertEqual(
+                    message,
+                    "references are read with poppler 26, the version CI reads our PDFs with, "
+                    f"not with {version}",
+                )
+                self.assertEqual(self.refused(dry_run=True), message)
+
+    def test_records_the_version_that_read_the_reference(self):
+        for version in ("26.01.0", "26.11.0"):
+            with self.subTest(version=version):
+                self.poppler = version
+                self.run_import()
+                folder = self.corpus / "reference" / "word-rules" / "E-line-fonts"
+                geometry = json.loads((folder / "geometry.json").read_text(encoding="utf-8"))
+                self.assertEqual(geometry["made_with"], f"pdftotext {version} -bbox-layout")
+                self.assertIn(f"; rasters and geometry by poppler {version} at 110 dpi",
+                              (self.corpus / "SOURCES.md").read_text(encoding="utf-8"))
+
+    def test_the_version_is_of_pdftotext_and_pdftoppm_alike(self):
+        def versions(**printed):
+            def run(args, **_):
+                (tool, flag) = args
+                self.assertEqual(flag, "-v")
+                return subprocess.CompletedProcess(args, 0, b"", printed[tool])
+            return mock.patch.object(importer.subprocess, "run", run)
+
+        new, old = b"version 26.01.0\nCopyright", b"version 24.02.0\nCopyright"
+        with versions(pdftotext=b"pdftotext " + new, pdftoppm=b"pdftoppm " + new):
+            self.assertEqual(importer.poppler_version(), "26.01.0")
+        with versions(pdftotext=b"pdftotext " + old, pdftoppm=b"pdftoppm " + new):
+            with self.assertRaises(importer.Refused) as caught:
+                importer.poppler_version()
+        self.assertEqual(str(caught.exception),
+                         "pdftotext is of poppler 24.02.0, but pdftoppm of poppler 26.01.0")
+        with versions(pdftotext=b"no version", pdftoppm=b"no version"):
+            self.assertEqual(importer.poppler_version(), "unknown")
 
     def test_rasters_are_grey_pngs_of_each_page(self):
         self.run_import()

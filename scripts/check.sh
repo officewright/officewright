@@ -184,7 +184,8 @@ step "corpus runner over tests/corpus (against tests/corpus/baseline.json)"
 # Word reference is also scored, and a score that moves by more than 0.01 fails; macOS and
 # Windows compare the statuses only, since rasterizing differs between poppler builds and
 # Windows has no official one. An improvement is accepted by running this on Linux with
-# --update-baseline and committing the baseline.
+# --update-baseline, which leaves the scores that moved by less as recorded, and committing
+# the baseline.
 # The TrueType Noto Sans comes first: of two faces of one family and style, the font book
 # takes the one added first, and the references that use Noto Sans were rendered by Word
 # with that build, but for E-line-fonts (THIRD-PARTY-NOTICES.md). The symbol font of
