@@ -131,17 +131,52 @@ fn compare(input: &Input<'_>, limits: &Limits) {
         }
         (Err(err), Ok(_)) if rejected_on_purpose(input.as_str(), &err) => {}
         (Err(err), Ok(_)) => panic!("officewright rejects ({err}) what roxmltree accepts"),
+        // roxmltree rejects the text for the namespace a p:xmlns declares to it, which says
+        // nothing of officewright's reason: officewright must reject it with that attribute
+        // renamed too.
+        (
+            Err(err),
+            Err(
+                roxmltree::Error::DuplicatedNamespace(_, _)
+                | roxmltree::Error::UnexpectedXmlUri(_)
+                | roxmltree::Error::UnexpectedXmlnsUri(_),
+            ),
+        ) => {
+            let renamed = without_prefixed_xmlns(input.as_str());
+            assert!(
+                renamed == input.as_str() || read(&decoded(&renamed), limits).is_err(),
+                "officewright rejects ({err}) what it reads as {renamed:?} with other names"
+            );
+        }
         (Err(_), Err(_)) => {}
     }
 }
 
-/// Compares what both parsers read from `input`, which officewright accepts, with the local
-/// name of every `p:xmlns` in it changed: to roxmltree too they are then plain attributes.
-/// The new name is not in the text and takes the place of whole names only, so officewright
-/// must accept the document still, and a default namespace declared twice, which the change
-/// leaves alone, makes roxmltree reject it.
+/// Compares what both parsers read from `input`, which officewright accepts, with every
+/// attribute `p:xmlns` in it renamed: to roxmltree too they are then plain attributes.
+/// Officewright must accept the document still, and a default namespace declared twice,
+/// which the change leaves alone, makes roxmltree reject it.
 fn compare_renamed(input: &Input<'_>, limits: &Limits) {
-    let text = input.as_str();
+    let renamed = without_prefixed_xmlns(input.as_str());
+    let renamed = decoded(&renamed);
+    if let Err(err) = read(&renamed, limits) {
+        panic!(
+            "officewright rejects ({err}) {:?}, which it reads with other names",
+            renamed.as_str()
+        );
+    }
+    compare(&renamed, limits);
+}
+
+fn decoded(text: &str) -> Input<'_> {
+    Input::decode(text.as_bytes())
+        .unwrap_or_else(|err| panic!("officewright cannot decode {text:?}: {err}"))
+}
+
+/// `text` with another local name, one that is not in it, for every attribute `p:xmlns`: a
+/// `:xmlns` before an equals sign and a quote. The declaration `xmlns:xmlns` keeps its name.
+fn without_prefixed_xmlns(text: &str) -> String {
+    let space = [' ', '\t', '\n'];
     let name = (0_usize..)
         .map(|n| format!(":x{n}"))
         .find(|name| !text.contains(name.as_str()))
@@ -150,8 +185,14 @@ fn compare_renamed(input: &Input<'_>, limits: &Limits) {
     let mut rest = text;
     while let Some((before, after)) = rest.split_once(":xmlns") {
         renamed.push_str(before);
-        // What may follow the name of an attribute or an element.
-        renamed.push_str(if after.starts_with([' ', '\t', '\n', '=', '/', '>']) {
+        let attribute = after
+            .trim_start_matches(space)
+            .strip_prefix('=')
+            .is_some_and(|value| value.trim_start_matches(space).starts_with(['"', '\'']));
+        let declaration = before
+            .strip_suffix("xmlns")
+            .is_some_and(|tag| tag.ends_with(space));
+        renamed.push_str(if attribute && !declaration {
             &name
         } else {
             ":xmlns"
@@ -159,16 +200,7 @@ fn compare_renamed(input: &Input<'_>, limits: &Limits) {
         rest = after;
     }
     renamed.push_str(rest);
-    let renamed = Input::decode(renamed.as_bytes())
-        .unwrap_or_else(|err| panic!("officewright cannot decode {renamed:?}: {err}"));
-    match read(&renamed, limits) {
-        // The new names may be longer than the old ones.
-        Ok(_) | Err(Error::LimitExceeded { .. }) => compare(&renamed, limits),
-        Err(err) => panic!(
-            "officewright rejects ({err}) {:?}, which it reads with other names",
-            renamed.as_str()
-        ),
-    }
+    renamed
 }
 
 /// `text` with a space for a tab or a line feed right after `<?xml`: production 24 allows
@@ -250,8 +282,9 @@ fn rejected_on_purpose(text: &str, err: &Error) -> bool {
     let Some(after) = text.strip_prefix("<?xml") else {
         return false;
     };
-    // But that it is a declaration, for the whitespace after `<?xml`, both must see.
-    if reserved_target && after.starts_with([' ', '\t', '\n']) {
+    // But that it is a declaration, for the whitespace after `<?xml`, both must see, and
+    // that `<?xmlfoo?>` is none.
+    if reserved_target || !after.starts_with([' ', '\t', '\n']) {
         return false;
     }
     let declaration = text.find("?>").map_or(text, |end| &text[..end + 2]);
