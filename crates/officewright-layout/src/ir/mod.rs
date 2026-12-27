@@ -15,6 +15,7 @@
 //! [`Document::clamp`] brings values a document may hold, but Word does not accept,
 //! within Word's limits, and reports each change.
 
+mod font;
 mod image;
 mod inline;
 mod list;
@@ -34,6 +35,7 @@ mod tests;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub use font::{FontDescription, FontDesign};
 pub use image::{
     AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Crop, HorizontalAnchor,
     HorizontalPlacement, HorizontalReference, ImageData, ImageFormat, InlineObject, Insets,
@@ -70,9 +72,9 @@ pub use walk::MAX_TABLE_DEPTH;
 use crate::{LayoutReport, Result};
 use walk::{Checker, Clamper};
 
-/// A document in the layout IR: its settings, the run styles its text uses, its list
-/// definitions and their instances, its images, its footnotes and endnotes, and its
-/// sections.
+/// A document in the layout IR: its settings, what it says about the fonts it names, the
+/// run styles its text uses, its list definitions and their instances, its images, its
+/// footnotes and endnotes, and its sections.
 ///
 /// ```
 /// use officewright_core::{PageSize, Pt};
@@ -105,6 +107,7 @@ pub struct Document {
     /// entries here, and ids they made later name none.
     ancestors: Vec<(DocumentTag, TableCounts)>,
     settings: DocumentSettings,
+    fonts: Vec<FontDescription>,
     run_styles: Vec<RunStyle>,
     lists: Vec<ListDefinition>,
     list_instances: Vec<ListInstance>,
@@ -122,6 +125,7 @@ impl Document {
             tag: DocumentTag::next(),
             ancestors: Vec::new(),
             settings,
+            fonts: Vec::new(),
             run_styles: Vec::new(),
             lists: Vec::new(),
             list_instances: Vec::new(),
@@ -136,6 +140,17 @@ impl Document {
     /// The settings.
     pub fn settings(&self) -> &DocumentSettings {
         &self.settings
+    }
+
+    /// Adds what the document says about a font it names. Of several descriptions of one
+    /// name, compared without regard to case, the first counts.
+    pub fn add_font(&mut self, font: FontDescription) {
+        self.fonts.push(font);
+    }
+
+    /// What the document says about the fonts it names, in the order added.
+    pub fn fonts(&self) -> &[FontDescription] {
+        &self.fonts
     }
 
     /// Adds a run style and returns its id, which this document and the clones made of it
@@ -275,6 +290,7 @@ impl Document {
     pub fn validate(&self) -> Result<()> {
         let mut checker = Checker::new(self);
         checker.visit("settings", &self.settings)?;
+        checker.visit("fonts", &self.fonts)?;
         checker.visit("run_styles", &self.run_styles)?;
         checker.visit("lists", &self.lists)?;
         checker.visit("list_instances", &self.list_instances)?;
@@ -313,6 +329,7 @@ impl Document {
     pub fn clamp(&mut self) -> LayoutReport {
         let mut clamper = Clamper::default();
         clamper.visit("settings", &mut self.settings);
+        clamper.visit("fonts", &mut self.fonts);
         clamper.visit("run_styles", &mut self.run_styles);
         clamper.visit("lists", &mut self.lists);
         clamper.visit("list_instances", &mut self.list_instances);
@@ -399,6 +416,7 @@ impl Clone for Document {
             tag: DocumentTag::next(),
             ancestors,
             settings: self.settings.clone(),
+            fonts: self.fonts.clone(),
             run_styles: self.run_styles.clone(),
             lists: self.lists.clone(),
             list_instances: self.list_instances.clone(),
