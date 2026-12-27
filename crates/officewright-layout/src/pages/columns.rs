@@ -17,9 +17,7 @@
 
 use officewright_core::Pt;
 
-use super::{
-    Area, AreaNotes, Body, EPSILON, Flowed, MAX_WRAP_LAID, PageSink, Pager, body, paragraph_cost,
-};
+use super::{Area, AreaNotes, Body, EPSILON, Flowed, PageSink, Pager, body, paragraph_cost};
 use crate::display::PageBox;
 use crate::error::Result;
 use crate::ir::{MAX_COLUMNS, Paragraph, Section, WORD_MAX_LENGTH};
@@ -30,11 +28,15 @@ use crate::report::ReportKind;
 use crate::wrap::{Around, Exclusion, Kept};
 
 /// How often the text of the body may be laid out again in all, besides
-/// [`MAX_WRAP_LAID`], where paragraphs go on to columns of another width: a paragraph is
+/// [`MAX_COLUMN_LAID`], where paragraphs go on to columns of another width: a paragraph is
 /// laid out again whole each time it does, so that a document whose paragraphs seldom go
 /// over more than a few columns has all of them laid out for their widths, and one of a
 /// paragraph over thousands of columns takes time in proportion to its size.
 pub(super) const COLUMN_LAID_SHARE: usize = 4;
+
+/// The most that is laid out again there besides, by [`paragraph_cost`]: enough for a page
+/// of text over twenty columns, and little beside what laying out a small document takes.
+pub(super) const MAX_COLUMN_LAID: usize = 1 << 16;
 
 impl<S: PageSink> Pager<'_, '_, '_, S> {
     /// Moves the cursor to the top of the area that the text of section `section` goes on
@@ -83,7 +85,7 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
                 &flowed.location,
                 format!(
                     "paragraphs that go on to columns of another width are laid out again for \
-                     them up to {MAX_WRAP_LAID} characters and pieces and {COLUMN_LAID_SHARE} \
+                     them up to {MAX_COLUMN_LAID} characters and pieces and {COLUMN_LAID_SHARE} \
                      times the text of the document: the lines after stay as wide as before"
                 ),
             );

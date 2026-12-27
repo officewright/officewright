@@ -694,7 +694,10 @@ fn laying_paragraphs_out_again_around_objects_is_bounded() {
         let book = book(vec![minimal()]);
         let mut fonts = Fonts::new(&book);
         let mut shaper = Shaper::new();
-        let budgets = ((MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN), budget);
+        let budgets = (
+            (MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN),
+            (budget, 0),
+        );
         let laid = paginate_wrapping(&document, (&mut fonts, &mut shaper), 100, budgets, Vec::new)
             .expect("pages");
         let page = laid.sink.first().expect("a page");

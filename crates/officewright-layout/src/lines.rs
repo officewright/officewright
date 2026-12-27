@@ -872,9 +872,10 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// floating objects the paragraph goes around leave it, if any, `make` fitting each of
     /// its parts from a unit as the paragraph's first line or not (`Breaker::row`);
     /// `before` is the height of the line before. A line laid out before that stays takes
-    /// the room it had, in a column as wide as it had. Any other is fitted in the room a line as high as the one before has
-    /// from `y`, its top down the page; where the height it then takes leaves it other room,
-    /// it is fitted again in that, up to [`WRAP_ROUNDS`] times. `y` moves on below it.
+    /// the room it had, in a column as wide as it had. Any other is fitted in the room a line
+    /// as high as the one before has from `y`, its top down the page; where the height it then
+    /// takes leaves it other room, it is fitted again in that, up to [`WRAP_ROUNDS`] times.
+    /// `y` moves on below it.
     fn around(
         &mut self,
         index: usize,

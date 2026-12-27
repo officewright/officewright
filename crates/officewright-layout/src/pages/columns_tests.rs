@@ -580,22 +580,22 @@ fn lines_of_a_paragraph_kept_with_the_next_go_back_to_the_column_they_came_from(
 
 #[test]
 fn a_long_paragraph_is_laid_out_again_for_columns_of_another_width_up_to_a_bound() {
-    // A paragraph of 900 words over columns of 80 and 160: 72 words a page, so it goes on
-    // to a column of another width 24 times. Allowed four times its own cost, it is laid
-    // out again four times; the lines after keep the width of the column before, and all
-    // of them are placed.
-    let document = in_columns(wide(&[80.0, 160.0]), |style| {
-        vec![paragraph(style, vec![words(900, style)], exact())]
-    });
+    // A paragraph of `count` words over columns of 80 and 160: 72 words a page, so that one
+    // of 600 goes on to a column of another width 16 times. Allowed four times its own cost,
+    // it is laid out again four times; the lines after keep the width of the column before,
+    // and all of them are placed.
     let book = book(vec![minimal()]);
-    let lay = |budget: usize| {
+    let lay = |count: usize, budget: usize| {
+        let document = in_columns(wide(&[80.0, 160.0]), |style| {
+            vec![paragraph(style, vec![words(count, style)], exact())]
+        });
         let mut fonts = Fonts::new(&book);
         let mut shaper = Shaper::new();
         let laid = paginate_wrapping(
             &document,
             (&mut fonts, &mut shaper),
             1000,
-            ((usize::MAX, usize::MAX, usize::MAX), budget),
+            ((usize::MAX, usize::MAX, usize::MAX), (0, budget)),
             Vec::new,
         )
         .expect("pages");
@@ -605,7 +605,7 @@ fn a_long_paragraph_is_laid_out_again_for_columns_of_another_width_up_to_a_bound
             .flat_map(texts)
             .map(|(text, ..)| text.matches('A').count())
             .sum();
-        assert_eq!(letters, 3600);
+        assert_eq!(letters, 4 * count);
         (laid.sink.len(), messages(&fonts.into_report()))
     };
     let bounded = |messages: &[String]| {
@@ -613,10 +613,13 @@ fn a_long_paragraph_is_laid_out_again_for_columns_of_another_width_up_to_a_bound
             .iter()
             .any(|m| m.starts_with("paragraphs that go on to columns of another width"))
     };
-    let (pages, messages) = lay(super::MAX_WRAP_LAID);
-    assert_eq!(pages, 13);
+    let (pages, messages) = lay(600, super::MAX_COLUMN_LAID);
+    assert_eq!(pages, 9);
     assert!(!bounded(&messages), "{messages:?}");
-    let (_, messages) = lay(0);
+    let (_, messages) = lay(600, 0);
+    assert!(bounded(&messages), "{messages:?}");
+    // One of 1,500 words, over 41 columns, takes more than a document of its size may.
+    let (_, messages) = lay(1500, super::MAX_COLUMN_LAID);
     assert!(bounded(&messages), "{messages:?}");
 }
 

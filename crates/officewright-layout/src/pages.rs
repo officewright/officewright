@@ -41,7 +41,7 @@ mod wrap_tests;
 pub(crate) use columns::column_body;
 #[cfg(feature = "fuzzing")]
 pub(crate) use columns::narrowest_column;
-use columns::{COLUMN_LAID_SHARE, column_count, kept_lines, reaches_into};
+use columns::{COLUMN_LAID_SHARE, MAX_COLUMN_LAID, column_count, kept_lines, reaches_into};
 use footnotes::{AreaNotes, NoteLayouts, Specials, Waiting};
 
 /// Lengths closer than this are equal, so that lines that reach the bottom of the body
@@ -450,20 +450,21 @@ fn paginate_with<S: PageSink>(
         document,
         (fonts, shaper),
         max_pages,
-        (budgets, MAX_WRAP_LAID),
+        (budgets, (MAX_WRAP_LAID, MAX_COLUMN_LAID)),
         sink,
     )
 }
 
 /// [`paginate_with`], laying the body's paragraphs out again around floating objects at
-/// most `max_wrap_laid` in a pass, by [`paragraph_cost`].
+/// most `max_wrap_laid` in a pass, by [`paragraph_cost`], and for columns of another width
+/// at most `max_column_laid` and [`COLUMN_LAID_SHARE`] times the text of the body.
 fn paginate_wrapping<S: PageSink>(
     document: &Document,
     (fonts, shaper): (&mut Fonts<'_>, &mut Shaper),
     max_pages: usize,
-    ((max_frame_drawn, max_frame_laid, max_table_redrawn), max_wrap_laid): (
+    ((max_frame_drawn, max_frame_laid, max_table_redrawn), (max_wrap_laid, max_column_laid)): (
         (usize, usize, usize),
-        usize,
+        (usize, usize),
     ),
     mut sink: impl FnMut() -> S,
 ) -> Result<Laid<S>> {
@@ -488,7 +489,7 @@ fn paginate_wrapping<S: PageSink>(
             .map(|paragraph| paragraph_cost(document, paragraph, true))
             .fold(0, usize::saturating_add)
             .saturating_mul(COLUMN_LAID_SHARE)
-            .saturating_add(max_wrap_laid)
+            .saturating_add(max_column_laid)
     } else {
         0
     };
