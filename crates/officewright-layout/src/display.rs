@@ -559,7 +559,11 @@ impl Painting<'_, '_, '_> {
         for line in lines {
             top += line.above.0;
             let baseline = top + line.baseline.0;
-            let bounds = (top, top + line.height.0);
+            // The box of a highlight or run shading on the line ([`background_of`]).
+            let bounds = (
+                (baseline - line.natural_top.0).max(top),
+                (baseline + line.descent.0).min(top + line.height.0),
+            );
             // The last anchor of the line and where it is anchored across ([`anchor_x`]).
             let mut anchored = None;
             for (index, piece) in line.pieces.iter().enumerate() {
@@ -577,15 +581,8 @@ impl Painting<'_, '_, '_> {
                         // Spaces that hang past the end of the line have no box: like
                         // their underline, it would reach into the margin.
                         let width = if piece.hanging { Pt(0.0) } else { piece.width };
-                        let face = run.face.and_then(|id| self.fonts.face(id));
-                        let reach = self.reach(face.as_deref(), run.formatted_size, &style);
-                        let background = self.background_of(
-                            &style,
-                            &mut behind,
-                            (x, width),
-                            (baseline, reach),
-                            bounds,
-                        );
+                        let background =
+                            self.background_of(&style, &mut behind, (x, width), bounds);
                         let color = text_color(style.color(), background);
                         let placed = (piece, x, baseline);
                         if let Some(glyphs) =
@@ -869,30 +866,33 @@ impl Painting<'_, '_, '_> {
         );
     }
 
-    /// The background of a piece of text or a tab in `style`, `span` its start and width,
-    /// on the line's baseline `at.0`, reaching `at.1` above and below it (`reach`), on a
-    /// line from `bounds.0` to `bounds.1`: the run's highlight or shading, whose rectangle
-    /// goes to `behind`, else the paragraph's shading, else what is behind the paragraph.
+    /// The background of a piece of text or a tab in `style`, `span` its start and width: the
+    /// run's highlight or shading, whose rectangle goes to `behind`, else the paragraph's
+    /// shading, else what is behind the paragraph.
+    ///
+    /// The rectangle runs from `bounds.0` to `bounds.1` down the page: over the line as far
+    /// as what it holds reaches, whatever the size and the position of the run, without the
+    /// room line spacing adds, cut to a line of exact height. Word's reference of
+    /// `E-highlight-spacing` shows it for lines 1.15, 1.5 and 2 lines and at least 24 pt
+    /// high (cases 01 to 08), for a 6 pt run among 11 pt ones and an 11 pt run beside one of
+    /// 20 pt (09 to 12), beside a 20 pt paragraph mark, which counts in no line of text (13
+    /// and 14), for lowered text and text beside a raised run (21 to 24), and
+    /// `E-highlight` for an exact height (#309, #346, #818). That an inline picture taller
+    /// than the text makes the box as tall as itself is a hypothesis until a Word render.
     fn background_of(
         &mut self,
         style: &RunStyle,
         behind: &mut Vec<DisplayItem>,
-        span: (f64, Pt),
-        at: (f64, (f64, f64)),
+        (x, width): (f64, Pt),
         bounds: (f64, f64),
     ) -> Option<Color> {
         let shading = style
             .shading()
             .and_then(|shading| self.shading_color(&shading));
-        // A highlight hides the run's shading, which is then not painted at all; either
-        // is one rectangle over the room the run takes in its line (`reach`), cut to the
-        // line (#309).
+        // A highlight hides the run's shading, which is then not painted at all.
         let own = style.highlight().or(shading);
         if let Some(color) = own {
-            let (x, width) = span;
-            let (baseline, (above, below)) = at;
-            let top = (baseline - above).max(bounds.0);
-            let bottom = (baseline + below).min(bounds.1);
+            let (top, bottom) = bounds;
             if width.0 > 0.0 && bottom > top {
                 behind.push(DisplayItem::Rect {
                     at: Point {
@@ -987,41 +987,6 @@ impl Painting<'_, '_, '_> {
     /// The colour a shading fills with: see [`fill_color`].
     fn shading_color(&mut self, shading: &Shading) -> Option<Color> {
         fill_color(shading, self.fonts, self.location)
-    }
-
-    /// How far the box of a highlight or run shading in `style` reaches above and below
-    /// the line's baseline: as far as the run's text does when the line's height is set
-    /// (`lines::Breaker::set_height`), in `face` at `formatted`, the size its formatting
-    /// gives: its ascent above and its descent below, further up by a raise of its
-    /// position (`w:position`), from the baseline as well, so that a raised run's box
-    /// keeps the room below it. A superscript or subscript keeps its full size and the
-    /// baseline, as its line does. In a line of one size that is the whole line, as
-    /// Word's reference of `E-highlight.docx` shows for superscript, subscript and raised
-    /// text, and the box stays the run's own where the layout makes a line taller than
-    /// Word does: the title of `contract-usds-statement-of-objectives`, whose 20 pt
-    /// paragraph mark the layout counts (#359), is shaded 13.7 pt high, as by Word.
-    /// Hypotheses until a Word reference (#346): the leading above the ascent, as a line
-    /// puts it; text lowered by its position, whose box takes the room below; runs of
-    /// another size than the rest of their line; at-least and multiple line spacing.
-    fn reach(&self, face: Option<&ShapingFace>, formatted: Pt, style: &RunStyle) -> (f64, f64) {
-        let metrics = face.map_or_else(
-            || no_font(formatted),
-            |face| line_metrics(face.face(), formatted, TypoRule::default()),
-        );
-        let leading = if self
-            .document
-            .settings()
-            .has_compat_flag(&CompatFlag::NoLeading)
-        {
-            0.0
-        } else {
-            metrics.leading.0
-        };
-        let position = style.position().0;
-        (
-            leading + metrics.ascent.0 + position.max(0.0),
-            metrics.descent.0 + (-position).max(0.0),
-        )
     }
 
     /// The glyph run of a piece of text.
@@ -1227,8 +1192,7 @@ impl Painting<'_, '_, '_> {
         let choice = self.fonts.choose(&family, bold, italic);
         let face = choice.face.and_then(|id| self.fonts.face(id));
         let raised = baseline - rise_at(&style, formatted, face.as_deref());
-        let reach = self.reach(face.as_deref(), formatted, &style);
-        let background = self.background_of(&style, behind, span, (baseline, reach), bounds);
+        let background = self.background_of(&style, behind, span, bounds);
         let color = text_color(style.color(), background);
         let (x, width) = span;
         if width.0 <= 0.0 {
@@ -2820,10 +2784,10 @@ mod tests {
     }
 
     #[test]
-    fn a_highlight_covers_the_room_its_run_takes_in_its_line() {
-        // E-highlight: a superscript keeps its full size and the baseline, so its box is
-        // the plain run's; text raised by its position takes the room above it as well,
-        // and keeps the room below.
+    fn a_highlight_covers_the_line_beside_a_raised_run() {
+        // E-highlight-spacing, cases 23 and 24 (#818): the box of a run beside one raised by
+        // its position is as high as the line the raised one makes taller, and so is the
+        // raised one's.
         let marked = RunStyle::default().with_highlight(Some(Color::rgb(255, 255, 0)));
         let raised = marked
             .clone()
@@ -2843,14 +2807,12 @@ mod tests {
         let boxes = rects(&items);
         assert_eq!((runs.len(), boxes.len()), (2, 2), "{items:?}");
         // The test font reaches 9 pt above the baseline and 2.5 below at 10 pt. The
-        // raised run puts the line's top 2 pt higher, at 20, and the baseline at 31: its
-        // box is the whole line, from 20 to 33.5, and the plain run's starts 2 pt lower.
-        let ((plain_at, _, plain_height, _), (raised_at, _, raised_height, _)) =
-            (boxes[0], boxes[1]);
-        assert!((raised_at.y.0 - 20.0).abs() < 1e-9, "{boxes:?}");
-        assert!((raised_height.0 - 13.5).abs() < 1e-9, "{boxes:?}");
-        assert!((plain_at.y.0 - 22.0).abs() < 1e-9, "{boxes:?}");
-        assert!((plain_height.0 - 11.5).abs() < 1e-9, "{boxes:?}");
+        // raised run puts the line's top 2 pt higher, at 20, and the baseline at 31: both
+        // boxes are the whole line, from 20 to 33.5.
+        for (at, _, height, _) in &boxes {
+            assert!((at.y.0 - 20.0).abs() < 1e-9, "{boxes:?}");
+            assert!((height.0 - 13.5).abs() < 1e-9, "{boxes:?}");
+        }
         let (Some(low), Some(high)) = (runs.first(), runs.get(1)) else {
             panic!("runs");
         };
@@ -2860,11 +2822,10 @@ mod tests {
     }
 
     #[test]
-    fn a_superscript_s_box_stays_on_the_baseline_in_a_taller_line() {
-        // A superscript keeps its full size and the baseline in its line, and so does its
-        // box: beside a 14 pt run the line's top is 12.6 pt above the baseline (at 32.6),
-        // and the 10 pt superscript's box reaches 9 above it and 2.5 below, not raised
-        // with its text.
+    fn a_superscript_s_box_covers_its_line_beside_larger_text() {
+        // A superscript's box is as high as its line, not raised with its text (#818):
+        // beside a 14 pt run, which reaches 12.6 pt above the baseline and 3.5 below, from
+        // 20 to 36.1.
         let superscript = RunStyle::default()
             .with_highlight(Some(Color::rgb(255, 255, 0)))
             .with_vertical(VerticalPosition::Superscript);
@@ -2883,16 +2844,14 @@ mod tests {
         let boxes = rects(&items);
         assert_eq!(boxes.len(), 1, "{items:?}");
         let (at, _, height, _) = boxes[0];
-        assert!((at.y.0 - 23.6).abs() < 1e-9, "{boxes:?}");
-        assert!((height.0 - 11.5).abs() < 1e-9, "{boxes:?}");
+        assert!((at.y.0 - 20.0).abs() < 1e-9, "{boxes:?}");
+        assert!((height.0 - 16.1).abs() < 1e-9, "{boxes:?}");
     }
 
     #[test]
-    fn a_highlight_is_as_high_as_its_run_in_a_taller_line() {
-        // A 6 pt highlighted run in a line a 10 pt run makes taller: the box is the run's
-        // own. Word shades the 12 pt title of contract-usds-statement-of-objectives
-        // 13.7 pt high, its own height; a hypothesis for runs of different sizes until
-        // #346.
+    fn a_highlight_is_as_high_as_its_line_whatever_its_run_s_size() {
+        // E-highlight-spacing, cases 09 to 12 (#818): the box of a 6 pt run among 11 pt ones
+        // and of an 11 pt run beside one of 20 pt is as high as the line.
         let (items, _) = painted(&[RunStyle::default()], |ids, document| {
             let small = document.add_run_style(
                 RunStyle::default()
@@ -2905,25 +2864,27 @@ mod tests {
         });
         let boxes = rects(&items);
         assert_eq!(boxes.len(), 1, "{items:?}");
-        // The 10 pt run sets the line, from 20 to 31.5, with its baseline at 29; the 6 pt
-        // run reaches 5.4 pt above it and 1.5 below.
+        // The 10 pt run sets the line, from 20 to 31.5.
         let (at, _, height, _) = boxes[0];
-        assert!((at.y.0 - 23.6).abs() < 1e-9, "{boxes:?}");
-        assert!((height.0 - 6.9).abs() < 1e-9, "{boxes:?}");
+        assert!((at.y.0 - 20.0).abs() < 1e-9, "{boxes:?}");
+        assert!((height.0 - 11.5).abs() < 1e-9, "{boxes:?}");
     }
 
     #[test]
     fn a_highlight_takes_the_leading_its_font_puts_above_its_text() {
+        use crate::ir::LineSpacing;
         // The test font with a `hhea` line gap of 300 has a line taller than its Windows
-        // one: external leading of 0.15 em, which a line puts above its text, and so does
-        // a run's box. A 6 pt highlighted run in the line of a 10 pt run: with
-        // leading the line's baseline is at 20 + 1.5 + 9 = 30.5 and the box reaches
-        // 0.9 + 5.4 above it and 1.5 below; without (`w:noLeading`) the baseline is at
-        // 29 and the box reaches 5.4 above it.
+        // one: external leading of 0.15 em, which a line puts above its text and which the
+        // box takes in. A 6 pt highlighted run in the line of a 10 pt run: the box is
+        // 1.5 + 9 + 2.5 pt high with the leading, and 11.5 without (`w:noLeading`). Lines
+        // twice as high put the rest below the text and lines of at least 24 pt above it,
+        // outside the box (`E-highlight-spacing`, cases 05 to 08).
         let tall = patched(minimal(), b"hhea", 8, &300i16.to_be_bytes());
-        for (flags, top, height) in [
-            (vec![], 24.2, 7.8),
-            (vec![CompatFlag::NoLeading], 23.6, 6.9),
+        let (double, least) = (LineSpacing::Multiple(2.0), LineSpacing::AtLeast(Pt(24.0)));
+        for (flags, line, top, height) in [
+            (vec![], double, 20.0, 13.0),
+            (vec![], least, 31.0, 13.0),
+            (vec![CompatFlag::NoLeading], double, 20.0, 11.5),
         ] {
             let settings = crate::ir::DocumentSettings::default().with_compat_flags(flags);
             let (items, _) = painted_in(
@@ -2938,7 +2899,8 @@ mod tests {
                             .with_highlight(Some(Color::rgb(255, 255, 0))),
                     );
                     let inlines = vec![Inline::text("A", ids[0]), Inline::text("A", small)];
-                    (ParagraphProps::default(), inlines)
+                    let spacing = crate::ir::Spacing::default().with_line(line);
+                    (ParagraphProps::default().with_spacing(spacing), inlines)
                 },
             );
             let boxes = rects(&items);
@@ -3120,10 +3082,9 @@ mod tests {
 
     #[test]
     fn a_highlighted_tab_s_box_is_placed_like_its_text_s() {
-        // A highlighted tab in a superscript keeps the baseline, as text does: from the
-        // line's top at 20 to 31.5. One raised 2 pt by its position, in a line that text
-        // raised 4 pt makes taller (top at 20, baseline at 33), reaches 9 + 2 above the
-        // baseline and 2.5 below: from 22 to 35.5.
+        // A highlighted tab's box is as high as its line (#818): in a superscript from the
+        // line's top at 20 to 31.5; one raised 2 pt by its position, in a line that text
+        // raised 4 pt makes taller, from 20 to 35.5.
         let superscript = RunStyle::default()
             .with_vertical(VerticalPosition::Superscript)
             .with_highlight(Some(Color::rgb(255, 255, 0)));
@@ -3150,14 +3111,13 @@ mod tests {
         let superscript_tab = boxes_of(1, 0);
         assert!(close(&superscript_tab, (20.0, 11.5)), "{superscript_tab:?}");
         let positioned_tab = boxes_of(2, 3);
-        assert!(close(&positioned_tab, (22.0, 13.5)), "{positioned_tab:?}");
+        assert!(close(&positioned_tab, (20.0, 15.5)), "{positioned_tab:?}");
     }
 
     #[test]
-    fn a_smaller_highlighted_tab_without_a_font_reaches_as_far_as_its_own_text() {
+    fn a_smaller_highlighted_tab_without_a_font_reaches_as_far_as_its_line() {
         // With no font, a 6 pt tab after a 10 pt one: the line takes the 10 pt tab's 8 pt
-        // above its baseline (at 28) and 2 below, and the small tab's box its own 0.8 and
-        // 0.2 of 6 pt, from 23.2 to 29.2.
+        // above its baseline and 2 below, and so does the small tab's box, from 20 to 30.
         let (items, _) = painted_with(Vec::new(), &[RunStyle::default()], |ids, document| {
             let small = document.add_run_style(
                 RunStyle::default()
@@ -3173,8 +3133,8 @@ mod tests {
         let [(at, _, height, _)] = boxes.as_slice() else {
             panic!("{items:?}");
         };
-        assert!((at.y.0 - 23.2).abs() < 1e-9, "{boxes:?}");
-        assert!((height.0 - 6.0).abs() < 1e-9, "{boxes:?}");
+        assert!((at.y.0 - 20.0).abs() < 1e-9, "{boxes:?}");
+        assert!((height.0 - 10.0).abs() < 1e-9, "{boxes:?}");
     }
 
     #[test]
