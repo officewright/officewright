@@ -898,11 +898,11 @@
       "text_score": 0.774
     },
     "tests/corpus/business/form-gsa-dira-dias-template.docx": {
-      "line_agreement": 0.9218,
+      "line_agreement": 0.9366,
       "page_break_agreement": 0.8571,
-      "ssim_mean": 0.5727,
-      "ssim_min": 0.0,
-      "text_score": 0.3999
+      "ssim_mean": 0.7537,
+      "ssim_min": 0.616,
+      "text_score": 0.961
     },
     "tests/corpus/business/form-gsa-pacs-series-form.docx": {
       "line_agreement": 0.9731,
