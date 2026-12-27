@@ -170,6 +170,9 @@ def samples():
 
     noise = [[(sample(), sample(), sample()) for _ in range(64)] for _ in range(63)]
     adam7 = [[RED if x < 4 and y < 4 else GREEN if y < 4 else BLUE if x < 4 else WHITE for x in range(8)] for y in range(8)]
+    # Colours and an alpha that change slowly, so that they compress, filtered or not.
+    ramps = [[(4 * x, 4 * y, 2 * (x ^ y), 255 - 2 * (x + y)) for x in range(64)] for y in range(63)]
+    masked = [("image", 64, 63, "rgb", 3, 8, "image"), ("smask", 64, 63, "gray", 1, 8, "image")]
     return [
         ("rgb.png", png(2, 2, 2, 8, quadrants), [("image", 2, 2, "rgb", 3, 8, "image")]),
         (
@@ -210,6 +213,10 @@ def samples():
             jpeg(16, 8, [[(0, 255, 255, 255), (255, 0, 255, 255)]], adobe=0),
             [("image", 16, 8, "cmyk", 4, 8, "jpeg")],
         ),
+        # The same pixels with an alpha channel, with each filter type in turn: the colours
+        # and the alpha go into the PDF apart, still filtered; and interlaced, so decoded.
+        ("alpha-filtered.png", png(64, 63, 6, 8, ramps, filters=(0, 1, 2, 3, 4)), masked),
+        ("alpha-decoded.png", png(64, 63, 6, 8, ramps, interlaced=True, filters=(0, 1, 2, 3, 4)), masked),
     ]
 
 

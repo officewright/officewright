@@ -12,6 +12,7 @@ use std::{fmt, fs};
 use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_zlib_with_limit};
 
 use crate::document::number;
+use crate::planes::{Rows, unfiltered_rows};
 use crate::stream::{Kept, stream_object};
 use crate::{Compression, Error, Result};
 
@@ -159,10 +160,85 @@ enum Encoding {
     /// They are kept compressed: a document may show a hundred screenshots of 4 million
     /// pixels each, which would take over a gigabyte until it is written (#834).
     Decoded {
-        samples: Kept,
+        samples: Plane,
         space: ColorSpace,
-        alpha: Option<Kept>,
+        alpha: Option<Plane>,
     },
+}
+
+/// Samples of 8 bits of a decoded image: its colours or its alpha.
+struct Plane {
+    data: Kept,
+    /// The samples in a pixel.
+    channels: usize,
+    /// Whether each row still has its PNG filter, and the byte of its type before it. Then
+    /// the data is kept compressed: the filters are undone with Flate only.
+    filtered: bool,
+}
+
+impl Plane {
+    fn new(samples: Vec<u8>, channels: usize) -> Self {
+        Self {
+            data: Kept::new(samples),
+            channels,
+            filtered: false,
+        }
+    }
+
+    /// The plane of `rows` of `width` pixels that are filtered, as [`Rows::plane`] gives
+    /// them.
+    fn filtered(rows: Vec<u8>, width: usize, channels: usize) -> Self {
+        let data = Kept::new(rows);
+        if data.is_compressed() {
+            return Self {
+                data,
+                channels,
+                filtered: true,
+            };
+        }
+        let rows = data.data().unwrap_or_default();
+        Self::new(unfiltered(&rows, width, channels), channels)
+    }
+
+    /// The samples of a plane whose rows have `width` pixels.
+    fn samples(&self, width: usize) -> Option<Cow<'_, [u8]>> {
+        let data = self.data.data()?;
+        Some(if self.filtered {
+            Cow::Owned(unfiltered(&data, width, self.channels))
+        } else {
+            data
+        })
+    }
+
+    /// The image object of the plane, whose rows have `width` pixels.
+    fn object(&self, entries: &str, width: usize, compression: Compression) -> Vec<u8> {
+        if !self.filtered {
+            return self.data.stream_object(entries, compression);
+        }
+        match compression {
+            Compression::Flate => {
+                let parameters = format!(
+                    " /DecodeParms << /Predictor 15 /Colors {} /Columns {width} >>{entries}",
+                    self.channels
+                );
+                self.data.stream_object(&parameters, compression)
+            }
+            Compression::None => {
+                let samples = self.samples(width).unwrap_or_default();
+                stream_object(entries, &samples, compression)
+            }
+        }
+    }
+}
+
+/// The samples of filtered `rows` of `width` pixels.
+fn unfiltered(rows: &[u8], width: usize, channels: usize) -> Vec<u8> {
+    let mut samples = Vec::with_capacity(rows.len());
+    unfiltered_rows(rows, width, channels, |row| {
+        samples.extend_from_slice(row);
+        true
+    });
+    samples
 }
 
 impl fmt::Debug for Encoding {
@@ -196,7 +272,7 @@ impl fmt::Debug for Encoding {
                 alpha,
             } => f
                 .debug_struct("Decoded")
-                .field("samples", &samples.len())
+                .field("samples", &samples.data.len())
                 .field("space", space)
                 .field("alpha", &alpha.is_some())
                 .finish(),
@@ -392,10 +468,11 @@ impl Image {
                     "{size} /ColorSpace {} /BitsPerComponent 8{smask}",
                     space.entry()
                 );
-                let mut objects = vec![samples.stream_object(&entries, compression)];
+                let width = usize::try_from(inner.width).unwrap_or(usize::MAX);
+                let mut objects = vec![samples.object(&entries, width, compression)];
                 if let Some(alpha) = alpha {
                     let entries = format!("{size} /ColorSpace /DeviceGray /BitsPerComponent 8");
-                    objects.push(alpha.stream_object(&entries, compression));
+                    objects.push(alpha.object(&entries, width, compression));
                 }
                 objects
             }
@@ -1339,6 +1416,9 @@ fn read_png(data: &[u8]) -> std::result::Result<(u32, u32, Encoding), Problem> {
             },
         ));
     }
+    if !header.interlaced && matches!(header.color_type, 4 | 6) {
+        return Ok((header.width, header.height, split(header, rows, space)));
+    }
     let (samples, alpha) = decode(header, &rows, palette.as_deref(), transparency.as_deref());
     // Compressing takes room of its own, so what is read is given back first.
     drop(rows);
@@ -1351,11 +1431,39 @@ fn read_png(data: &[u8]) -> std::result::Result<(u32, u32, Encoding), Problem> {
         header.width,
         header.height,
         Encoding::Decoded {
-            samples: Kept::new(samples),
+            samples: Plane::new(samples, usize::from(space.components())),
             space,
-            alpha: alpha.map(Kept::new),
+            alpha: alpha.map(|alpha| Plane::new(alpha, 1)),
         },
     ))
+}
+
+/// The colours and the alpha of the checked `rows` of an image that has both and is not
+/// interlaced, each filtered as it is ([`Rows::plane`]).
+fn split(header: Header, data: Vec<u8>, space: ColorSpace) -> Encoding {
+    let width = usize::try_from(header.width).unwrap_or(usize::MAX);
+    let channels = usize::from(space.components());
+    let rows = Rows {
+        data: &data,
+        width,
+        channels: channels + 1,
+        bytes: usize::from(header.bits / 8),
+    };
+    let alpha = rows.plane(channels..channels + 1);
+    let mut opaque = true;
+    unfiltered_rows(&alpha, width, 1, |row| {
+        opaque = row.iter().all(|&a| a == 255);
+        opaque
+    });
+    let alpha = (!opaque).then(|| Plane::filtered(alpha, width, 1));
+    let samples = rows.plane(0..channels);
+    // Compressing takes room of its own, so what is read is given back first.
+    drop(data);
+    Encoding::Decoded {
+        samples: Plane::filtered(samples, width, channels),
+        space,
+        alpha,
+    }
 }
 
 /// The header's fields, checked (PNG specification, 11.2.2).
@@ -1525,7 +1633,7 @@ fn decode(
 }
 
 /// Undoes a row's filter (PNG specification, 7.3 and 9), given the row above it.
-fn unfilter(filter: u8, row: &mut [u8], previous: &[u8], bytes_per_pixel: usize) {
+pub(crate) fn unfilter(filter: u8, row: &mut [u8], previous: &[u8], bytes_per_pixel: usize) {
     for i in 0..row.len() {
         let left = i
             .checked_sub(bytes_per_pixel)
@@ -1909,17 +2017,18 @@ pub(crate) mod tests {
     }
 
     fn decoded(image: &Image) -> (Vec<u8>, &ColorSpace, Option<Vec<u8>>) {
+        let width = image.inner.width as usize;
         match &image.inner.encoding {
             Encoding::Decoded {
                 samples,
                 space,
                 alpha,
             } => (
-                samples.data().unwrap().into_owned(),
+                samples.samples(width).unwrap().into_owned(),
                 space,
                 alpha
                     .as_ref()
-                    .map(|alpha| alpha.data().unwrap().into_owned()),
+                    .map(|alpha| alpha.samples(width).unwrap().into_owned()),
             ),
             other => panic!("not decoded: {other:?}"),
         }
@@ -2601,21 +2710,67 @@ pub(crate) mod tests {
     #[test]
     fn a_decoded_image_takes_little_memory_until_it_is_written() {
         // Two pictures of one colour, one half transparent and one opaque: 4 and 3 MB of
-        // samples.
+        // samples. The same interlaced, which is written without filters.
         for (alpha, masks) in [(128, 1), (255, 0)] {
-            let mut png = Png::new(1000, 1000, 6, 8);
-            png.pixels.fill(vec![200, 10, 10, alpha]);
-            let image = Image::from_bytes(png.encode()).unwrap();
-            let Encoding::Decoded { samples, alpha, .. } = &image.inner.encoding else {
-                panic!("not decoded: {image:?}");
-            };
-            assert_eq!(samples.len(), 3_000_000);
-            assert!(samples.room() < 10_000, "{}", samples.room());
-            assert_eq!(
-                alpha.iter().map(Kept::len).sum::<usize>(),
-                masks * 1_000_000
+            for interlaced in [false, true] {
+                let mut png = Png::new(1000, 1000, 6, 8);
+                png.pixels.fill(vec![200, 10, 10, alpha]);
+                png.interlaced = interlaced;
+                let image = Image::from_bytes(png.encode()).unwrap();
+                let (samples, _, mask) = decoded(&image);
+                assert_eq!(samples.len(), 3_000_000);
+                assert_eq!(mask.map_or(0, |mask| mask.len()), masks * 1_000_000);
+                let Encoding::Decoded { samples, alpha, .. } = &image.inner.encoding else {
+                    panic!("not decoded: {image:?}");
+                };
+                for plane in [Some(samples), alpha.as_ref()].into_iter().flatten() {
+                    assert!(plane.data.room() < 10_000, "{}", plane.data.room());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_whose_filters_make_noise_is_as_small_in_the_pdf_as_in_its_file() {
+        // The same byte everywhere, and a filter that makes noise of it (#842).
+        let (width, height) = (600, 600);
+        for (color_type, bits, channels) in [(6, 8, 4), (4, 8, 2), (6, 16, 4), (4, 16, 2)] {
+            let row = [vec![3], vec![50; width * channels * bits / 8]].concat();
+            let header = [
+                &(width as u32).to_be_bytes()[..],
+                &(height as u32).to_be_bytes(),
+                &[bits as u8, color_type, 0, 0, 0],
+            ]
+            .concat();
+            let mut file = PNG_SIGNATURE.to_vec();
+            Png::chunk(&mut file, b"IHDR", &header);
+            let data = compress_to_vec_zlib(&row.repeat(height), 6);
+            Png::chunk(&mut file, b"IDAT", &data);
+            Png::chunk(&mut file, b"IEND", b"");
+            let size = file.len();
+            let image = Image::from_bytes(file).unwrap();
+            let objects = image.objects(1, Compression::Flate);
+            assert_eq!(objects.len(), 2);
+            for object in &objects {
+                assert!(object.len() < size + 400, "{} of {size}", object.len());
+            }
+            let object = String::from_utf8_lossy(&objects[0]);
+            let parameters = format!(
+                "/DecodeParms << /Predictor 15 /Colors {} /Columns {width} >>",
+                channels - 1
             );
-            assert!(alpha.iter().all(|alpha| alpha.room() < 10_000));
+            assert!(object.contains(&parameters), "{object}");
+            // Without compression there is no predictor either, and the noise is written.
+            let objects = image.objects(1, Compression::None);
+            let (samples, _, alpha) = decoded(&image);
+            for (object, samples) in objects.iter().zip([samples, alpha.unwrap()]) {
+                let dictionary = String::from_utf8_lossy(object);
+                let dictionary = dictionary.split_once("stream").unwrap().0;
+                assert!(!dictionary.contains("Predictor"), "{dictionary}");
+                assert!(!dictionary.contains("Filter"), "{dictionary}");
+                assert!(object.ends_with(&[&samples[..], b"\nendstream"].concat()));
+                assert!(compress_to_vec_zlib(&samples, 6).len() > samples.len() / 4);
+            }
         }
     }
 
@@ -2638,7 +2793,7 @@ pub(crate) mod tests {
                 crate::Pt(10.0),
             )
             .unwrap();
-        let flate = "/Filter /FlateDecode /Type /XObject /Subtype /Image";
+        let flate = "/Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors ";
         let pdf = String::from_utf8_lossy(&doc.to_bytes().unwrap()).into_owned();
         assert_eq!(pdf.matches(flate).count(), 2, "{pdf}");
         doc.set_compression(Compression::None);

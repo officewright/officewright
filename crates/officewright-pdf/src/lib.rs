@@ -46,6 +46,7 @@ mod helvetica;
 mod image;
 mod link;
 mod path;
+mod planes;
 mod script;
 mod stream;
 mod text;

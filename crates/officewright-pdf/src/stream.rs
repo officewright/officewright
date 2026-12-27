@@ -89,6 +89,11 @@ impl Kept {
         Self { data, decompressed }
     }
 
+    /// Whether the data is kept compressed, as it is whenever that makes it shorter.
+    pub(crate) fn is_compressed(&self) -> bool {
+        self.decompressed.is_some()
+    }
+
     /// The bytes of the data, decompressed.
     pub(crate) fn len(&self) -> usize {
         self.decompressed.unwrap_or(self.data.len())
