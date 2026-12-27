@@ -101,10 +101,9 @@ The main things not laid out yet:
   shadow, glow, reflection and emphasis marks;
 - right-to-left text (Arabic, Hebrew) in its reading order, and vertical text;
 - links, which keep their look but cannot be clicked, and automatic hyphenation;
-- rotated or mirrored pictures, which are drawn upright and not mirrored, pictures in
-  formats other than PNG and JPEG, such as the WMF and EMF previews most embedded objects
-  are shown by, which are drawn as grey boxes, and the outlines and colour adjustments of
-  pictures;
+- pictures in formats other than PNG and JPEG, such as the WMF and EMF previews most
+  embedded objects are shown by, which are drawn as grey boxes, and the outlines and
+  colour adjustments of pictures;
 - fields other than page numbers and page counts, which show the result stored in the
   document, and page numbers in table header rows repeated on later pages or in a table
   row cut across pages, which show the number of one page.

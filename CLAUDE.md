@@ -65,8 +65,8 @@ crates/
                         pages shows the number of one page only),
                         and draws the part of a picture its crop leaves over its whole frame, as Word
                         does, the PDF holding only the pixels left of a PNG image (not yet: what a
-                        crop cuts off a JPEG image stays in the PDF, hidden, and is reported, and
-                        turned and mirrored pictures are drawn upright),
+                        crop cuts off a JPEG image stays in the PDF, hidden, and is reported),
+                        turned and mirrored about the frame's centre,
                         and floating pictures where they are anchored (stacked behind or in
                         front of the text, the body's lines from the anchor paragraph on going
                         around those of the body that wrap text: square, tight and through as

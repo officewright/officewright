@@ -820,6 +820,68 @@ impl Page {
         check_range("image height", height.0, MIN_IMAGE_SIDE, MAX_POSITION)?;
         check_position(x, y)?;
         check_position(Pt(x.0 + width.0), Pt(y.0 + height.0))?;
+        self.place_image(image, [width.0, 0.0, 0.0, height.0, x.0, y.0]);
+        Ok(())
+    }
+
+    #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
+    /// Draws `image` turned, mirrored or slanted: over the parallelogram that `matrix`
+    /// makes of the unit square, as the `cm` operator takes it (ISO 32000-1, 8.3.4). For
+    /// `[a, b, c, d, e, f]` the image's lower-left corner is at (`e`, `f`), its lower-right
+    /// one at (`e + a`, `f + b`) and its upper-left one at (`e + c`, `f + d`), in points.
+    /// [`draw_image`](Self::draw_image) draws the same for `[width, 0, 0, height, x, y]`.
+    ///
+    /// ```
+    /// use officewright_pdf::{Document, Image, PageSize};
+    ///
+    /// # let png = &b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x02\0\0\0\x90wS\xde\
+    /// #     \0\0\0\x0cIDATx\xdac\xf8\xcf\xc0\0\0\x03\x01\x01\0\xf7\x03AC\
+    /// #     \0\0\0\0IEND\xaeB`\x82"[..];
+    /// let image = Image::from_bytes(png)?;
+    /// let mut doc = Document::new();
+    /// // 144 pt wide and 72 pt high, turned clockwise by a quarter: the image's lower-left
+    /// // corner is at the upper left, its lower-right one 144 pt below.
+    /// doc.add_page(PageSize::A4)?
+    ///     .draw_image_placed(&image, [0.0, -144.0, 72.0, 0.0, 200.0, 600.0])?;
+    /// # Ok::<(), officewright_pdf::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfRange`] if the parallelogram's width (its lower side) or its height
+    /// (its left side) is outside 0.01 to 32767 pt, or if the distance between two of its
+    /// opposite sides is below 0.01 pt, and [`Error::InvalidPosition`] if one of its corners
+    /// is outside -32767 to 32767 pt. On error the page is unchanged.
+    pub fn draw_image_placed(&mut self, image: &Image, matrix: [f64; 6]) -> Result<()> {
+        let [a, b, c, d, e, f] = matrix;
+        let (width, height) = (a.hypot(b), c.hypot(d));
+        check_range("image width", width, MIN_IMAGE_SIDE, MAX_POSITION)?;
+        check_range("image height", height, MIN_IMAGE_SIDE, MAX_POSITION)?;
+        for (x, y) in [
+            (e, f),
+            (e + a, f + b),
+            (e + c, f + d),
+            (e + a + c, f + b + d),
+        ] {
+            check_position(Pt(x), Pt(y))?;
+        }
+        // The smaller of the two distances. For a rectangle it is the shorter side, which
+        // rounding may leave a hair below the least one allowed.
+        let distance = (a * d - b * c).abs() / width.max(height);
+        if distance < MIN_IMAGE_SIDE * (1.0 - 1e-9) {
+            return Err(Error::OutOfRange {
+                what: "distance between the sides of an image",
+                value: distance,
+                min: MIN_IMAGE_SIDE,
+                max: MAX_POSITION,
+            });
+        }
+        self.place_image(image, matrix);
+        Ok(())
+    }
+
+    /// Draws `image` where `matrix`, which is within what a PDF holds, takes the unit square.
+    fn place_image(&mut self, image: &Image, matrix: [f64; 6]) {
         let resource = match self.images.iter().position(|known| known == image) {
             Some(index) => index,
             None => {
@@ -827,9 +889,8 @@ impl Page {
                 self.images.len() - 1
             }
         };
-        let operators = draw_operators(resource + 1, x.0, y.0, width.0, height.0);
+        let operators = draw_operators(resource + 1, matrix);
         self.push_operators(operators.as_bytes());
-        Ok(())
     }
 
     #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
@@ -1923,6 +1984,101 @@ mod tests {
         }
         assert!(page.content.is_empty() && page.images.is_empty());
         page.draw_image(&image, Pt(-32767.0), Pt(0.0), Pt(0.01), Pt(32767.0))
+            .unwrap();
+    }
+
+    #[test]
+    fn places_images_by_a_matrix_as_the_cm_operator_takes_it() {
+        use crate::image::tests::Png;
+        let image = Image::from_bytes(Png::new(2, 1, 0, 8).encode()).unwrap();
+        let mut doc = Document::new();
+        let page = doc.add_page(PageSize::A4).unwrap();
+        // A quarter turn, a mirroring, and an eighth of a turn.
+        let eighth = 50.0_f64.sqrt();
+        for matrix in [
+            [0.0, -144.0, 72.0, 0.0, 200.0, 600.0],
+            [-144.0, 0.0, 0.0, 72.0, 344.0, 100.0],
+            [eighth, eighth, -eighth, eighth, 300.0, 300.0],
+        ] {
+            page.draw_image_placed(&image, matrix).unwrap();
+        }
+        doc.set_compression(Compression::None);
+        let pdf = String::from_utf8_lossy(&doc.to_bytes().unwrap()).into_owned();
+        let content = object(&pdf, 4);
+        assert!(
+            content.contains(
+                "q\n0 -144 72 0 200 600 cm\n/Im1 Do\nQ\n\
+                 q\n-144 0 0 72 344 100 cm\n/Im1 Do\nQ\n\
+                 q\n7.0711 7.0711 -7.0711 7.0711 300 300 cm\n/Im1 Do\nQ\n"
+            ),
+            "{content}"
+        );
+        assert_eq!(pdf.matches("/Subtype /Image").count(), 1);
+    }
+
+    #[test]
+    fn rejects_image_matrices_out_of_range_and_leaves_the_page_unchanged() {
+        use crate::image::tests::Png;
+        let image = Image::from_bytes(Png::new(1, 1, 0, 8).encode()).unwrap();
+        let mut doc = Document::new();
+        let page = doc.add_page(PageSize::A4).unwrap();
+        let far = "is outside the -32767 to 32767 pt range";
+        let cases = [
+            (
+                [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                "image width 0 is outside the 0.01 to 32767 range".to_owned(),
+            ),
+            (
+                [1.0, 0.0, 0.003, 0.004, 0.0, 0.0],
+                "image height 0.005 is outside the 0.01 to 32767 range".to_owned(),
+            ),
+            (
+                [f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0],
+                "image width NaN is outside the 0.01 to 32767 range".to_owned(),
+            ),
+            (
+                [1.0, 0.0, 0.0, f64::INFINITY, 0.0, 0.0],
+                "image height inf is outside the 0.01 to 32767 range".to_owned(),
+            ),
+            // Each corner past the range on its own.
+            (
+                [1.0, 0.0, 0.0, 1.0, -32768.0, 5.0],
+                format!("position (-32768, 5) pt {far}"),
+            ),
+            (
+                [10.0, 0.0, -20.0, 10.0, 32760.0, 0.0],
+                format!("position (32770, 0) pt {far}"),
+            ),
+            (
+                [10.0, -10.0, 0.0, 10.0, 0.0, 32760.0],
+                format!("position (0, 32770) pt {far}"),
+            ),
+            (
+                [5.0, 5.0, -5.0, 5.0, 0.0, 32760.0],
+                format!("position (0, 32770) pt {far}"),
+            ),
+            (
+                [f64::MAX, 0.0, 0.0, 1.0, 0.0, 0.0],
+                format!(
+                    "image width {} is outside the 0.01 to 32767 range",
+                    f64::MAX
+                ),
+            ),
+            (
+                [3.0, 4.0, 6.0, 8.0, 0.0, 0.0],
+                "distance between the sides of an image 0 is outside the 0.01 to 32767 range"
+                    .to_owned(),
+            ),
+        ];
+        for (matrix, message) in cases {
+            let err = page.draw_image_placed(&image, matrix).unwrap_err();
+            assert_eq!(err.to_string(), message, "{matrix:?}");
+        }
+        assert!(page.content.is_empty() && page.images.is_empty());
+        // The least and the largest sides, turned, are within it.
+        let turn = |side: f64| (side * 0.3_f64.cos(), side * 0.3_f64.sin());
+        let ((a, b), (d, c)) = (turn(30000.0), turn(0.01));
+        page.draw_image_placed(&image, [a, b, -c, d, 0.0, 0.0])
             .unwrap();
     }
 

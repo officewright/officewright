@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 146] = [
+pub const MESSAGES: [(&str, Option<&str>); 145] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -50,7 +50,6 @@ pub const MESSAGES: [(&str, Option<&str>); 146] = [
     ("the rest of a footnote cut on a page", Some("notes")),
     // Pictures: cropping and rotation (phase 2, required), PNG and JPEG anchored or inline
     // (phase 1), also in table cells.
-    ("turned or mirrored pictures", Some("pictures")),
     ("pictures cropped to nothing", Some("pictures")),
     ("pictures enlarged by their crop", Some("pictures")),
     ("the parts cut off cropped jpeg pictures", Some("pictures")),
@@ -301,10 +300,6 @@ mod tests {
                 "footnotes referenced in tables nested in table cells are not laid out yet: \
                  their texts are left out",
                 Class::Required("notes"),
-            ),
-            (
-                "turned or mirrored pictures are drawn upright and not mirrored",
-                Class::Required("pictures"),
             ),
             (
                 "pictures cropped to nothing are drawn whole",
