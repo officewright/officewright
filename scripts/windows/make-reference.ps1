@@ -77,7 +77,8 @@
 .PARAMETER NoFormatting
     Do not read the formatting, which takes longest: only the re-saved copy, the PDF and the
     record are written. For the documents of the Word sweep (tools/word-sweep), whose numbers
-    come from the PDF alone; corpus-import.py refuses such results.
+    come from the PDF alone; corpus-import.py refuses such results, also after a later
+    -FormattingOnly: render the document again with -Overwrite and without this switch.
 
 .PARAMETER SkipFailed
     Also leave out documents an earlier run could not render, as -Overwrite's absence leaves

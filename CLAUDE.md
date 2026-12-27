@@ -167,8 +167,9 @@ tools/word-sweep/       asks Word on which numbers a rule depends (Python): `run
                         hundreds of cases, one to a page under a label, from the families `family1.py` to
                         `family4.py`, every case in two documents among other neighbours; `run.py read`
                         reads the numbers from Word's PDFs into one JSON table per family, a fifth of the
-                        cases held out to check a rule already written down; `run.py check` tells whether
-                        family 2 gives the known height of a line, before any table is used. Neither the
+                        cases and some whole scans held out to check a rule already written down, and refuses
+                        a PDF whose record of make-reference.ps1 names another document; `run.py check` tells
+                        whether family 2 gives the known height of a line, before any table is used. Neither the
                         documents nor the PDFs are committed, only the scripts and, in
                         tests/corpus/word-sweep/, the tables with Word's version
 tools/ooxml-validate/   small .NET tool: validates generated OOXML with Open XML SDK's OpenXmlValidator (MIT)

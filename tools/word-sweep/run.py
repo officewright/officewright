@@ -2,13 +2,18 @@
 """Writes the documents of the Word sweep, and reads the numbers back from Word's PDFs.
 
     run.py write DIR [--family N]...        the documents and DIR/manifest.json
-    run.py read PDFS TABLES [--family N]... [--held-out N]...
+    run.py read PDFS TABLES [--family N]... [--held-out N]... [--no-records]
                                             TABLES/S<N>.json from the PDFs of the documents
     run.py check TABLES                     whether family 2 gives the known height of a line
 
 A table lists every case with its parameters and, unless the case is held out, what the family
 measures on its pages. --held-out N shows the held-out numbers of a family; use it once, to
 check a rule that is already written down. No family is used before check passes.
+
+PDFS holds the documents' manifest.json and, beside each PDF, the record make-reference.ps1
+wrote (<document>.json): a PDF whose record names another document than the manifest is
+refused, and so is one without a record, unless --no-records says that the PDFs are another
+program's.
 """
 
 from __future__ import annotations
@@ -82,38 +87,63 @@ def measure_document(job: tuple[int, str, str, list[str], dict]) -> tuple[str, d
 
 
 def table_rows(cases: dict, results: dict[str, list[tuple[str, dict]]], show: bool) -> dict:
-    """A row for each case: its entry of the manifest and what its copies measured, with
-    "errors" or "copies_differ" when they give no answer to use. Unless show is set, the
-    numbers of a case held out stay out of the row, those of copies that differ too."""
+    """A row for each case: its entry of the manifest, how many copies were measured and what
+    they gave, or "errors" or "copies_differ" when they give no answer to use. Unless show is
+    set, what a case held out gave stays out of the row, numbers and the texts of errors,
+    which can quote them."""
     rows = {}
     for label, found in sorted(results.items()):
         row = dict(cases[label])
         hidden = row["held_out"] and not show
         good = [(name, result["measured"]) for name, result in found if "measured" in result]
-        bad = [f"{name}: {result['error']}" for name, result in found if "error" in result]
+        bad = [name if hidden else f"{name}: {result['error']}"
+               for name, result in found if "error" in result]
         row["copies"] = len(good)
-        if bad:
-            row["errors"] = bad
         if any(not sweep.agree(good[0][1], other) for _, other in good[1:]):
             row["copies_differ"] = True if hidden else dict(good)
-        elif good:
+        if bad:
+            row["errors"] = bad
+        elif good and "copies_differ" not in row:
             row["measured"] = "held out" if hidden else good[0][1]
         rows[label] = row
     return rows
 
 
-def read(pdfs: Path, tables: Path, numbers: list[int], shown: set[int]) -> int:
+def not_of_the_manifest(pdf: Path, sha256: str) -> str:
+    """Why a PDF cannot be taken for the manifest's document, by the record beside it; empty
+    when it can."""
+    try:
+        record = json.loads(pdf.with_suffix(".json").read_text("utf-8-sig"))
+        rendered = record["sha256"]
+    except FileNotFoundError:
+        return "the PDF has no record beside it"
+    except (ValueError, KeyError, TypeError):
+        return "the record beside the PDF cannot be read"
+    if rendered != sha256:
+        return "the PDF was made from another document than the manifest's"
+    return ""
+
+
+def read(pdfs: Path, tables: Path, numbers: list[int], shown: set[int],
+         records: bool = True) -> int:
     path = pdfs / "manifest.json"
     if not path.exists():
         print("run.py: the folder of PDFs needs the manifest.json of its documents",
               file=sys.stderr)
         return 2
     manifest = json.loads(path.read_text("utf-8"))
+    absent = [n for n in numbers
+              if not any(name.startswith(f"S{n}-") for name in manifest["documents"])]
+    if absent:
+        print(f"run.py: the manifest has no document of family {', '.join(map(str, absent))}",
+              file=sys.stderr)
+        return 2
     tables.mkdir(parents=True, exist_ok=True)
     failed = 0
     for number in numbers:
         prefix = f"S{number}-"
         cases = {k: v for k, v in manifest["cases"].items() if k.startswith(prefix)}
+        by_case: dict[str, list[tuple[str, dict]]] = {label: [] for label in cases}
         jobs, missing = [], []
         for name, entry in manifest["documents"].items():
             if not name.startswith(prefix):
@@ -122,9 +152,13 @@ def read(pdfs: Path, tables: Path, numbers: list[int], shown: set[int]) -> int:
             if not pdf.exists():
                 missing.append(name)
                 continue
+            why = records and not_of_the_manifest(pdf, entry["sha256"])
+            if why:
+                for label in entry["cases"]:
+                    by_case[label].append((name, {"error": why}))
+                continue
             jobs.append((number, name, str(pdf), entry["cases"],
                          {label: cases[label]["params"] for label in entry["cases"]}))
-        by_case: dict[str, list[tuple[str, dict]]] = {label: [] for label in cases}
         with ProcessPoolExecutor(max_workers=8) as pool:
             for name, results in pool.map(measure_document, jobs):
                 for label, result in results.items():
@@ -159,6 +193,7 @@ def main() -> int:
     reading.add_argument("pdfs", type=Path)
     reading.add_argument("tables", type=Path)
     reading.add_argument("--held-out", type=int, action="append", default=[], choices=FAMILIES)
+    reading.add_argument("--no-records", action="store_true")
     checking = commands.add_parser("check")
     checking.add_argument("tables", type=Path)
     for command in (writing, reading):
@@ -168,7 +203,8 @@ def main() -> int:
         return check(args.tables)
     if args.command == "write":
         return write(args.out, chosen(args.family))
-    return read(args.pdfs, args.tables, chosen(args.family), set(args.held_out))
+    return read(args.pdfs, args.tables, chosen(args.family), set(args.held_out),
+                not args.no_records)
 
 
 if __name__ == "__main__":

@@ -1,11 +1,21 @@
 """Family 1 (#497): on which numbers it depends whether Word narrows the spaces of a
 justified line to keep one more word.
 
-Each case is one justified paragraph of Liberation Sans whose first line holds `n` spaces and
-then the tested word; the right indent, in steps of 1 twip, sets how far the line with the word
-reaches past its end at the spaces' natural width (`over`, in twips). The text of a scan stays
-the same, only the room changes. Two limits are searched apart: a share of the tested word with
-the space before it, and a quarter of the line's spaces.
+Each case is one justified paragraph of Liberation Sans whose first line holds `n` words, a space
+after each, and then the tested word (`word`); the right indent, in steps of 1 twip, sets how far
+the line with the word reaches past its end at the spaces' natural width (`over`, in twips). The
+text of a scan stays the same, only the room changes. Two limits are searched apart: a share of
+the tested word with the space before it, and a quarter of the line's spaces.
+
+`right` is the right indent as written, in twips; `over` is rounded, by up to half a twip: the
+overhang itself is the line's natural width less the 9026 twips of the text's width less `right`.
+In group count `n` is still the words before the tested one, 14; the line's spaces, 13 to 16, are
+those of `head`, its text up to the tested word's end. Kind bigspace has spaces of 24 pt, which
+`head` does not show: the fourth and the ninth with limit quarter, the one before the tested word
+with limit share.
+
+A sixth of the scans of the groups share and quart is held out whole; each kind of group count has
+one scan for each limit, and the other groups take coarse steps.
 
 Group share: the share, over 8 numbers of spaces; the tested words are chosen for each number so
 that the share binds before the quarter wherever it can (with 2 and 3 spaces it cannot, so
@@ -312,7 +322,8 @@ def groups() -> list[Group]:
     sizes = [c for size in (8, 14) for n, word in ((5, "i"), (14, "that"))
              for c in share_scan(n, word, size)]
     sizes += [c for size in (8, 14) for n in (5, 14) for c in quarter_scan(n, size)]
-    return [Group("share", tuple(share)), Group("quart", tuple(quart)),
+    scans = {"steps": ("over", "right")}
+    return [Group("share", tuple(share), **scans), Group("quart", tuple(quart), **scans),
             Group("size", tuple(sizes)), Group("count", tuple(count_cases())),
             Group("coarse", tuple(coarse_cases())),
             Group("m14", tuple(old_cases()), {"mode": 14})]

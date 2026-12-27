@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -41,6 +42,21 @@ def text(x: float, y: float, chars: str, size: float = 11.04, font: str = "ABCDE
 
 
 class Placing(unittest.TestCase):
+    def test_whole_scans_are_held_out_too(self):
+        cases = tuple(sweep.case("<w:p/>", word=word, over=over)
+                      for word in range(60) for over in range(20))
+        for steps, whole in ((("over",), True), ((), False)):
+            items = sweep.place(9, [sweep.Group("one", cases, steps=steps)])["one"]
+            held = collections.Counter(dict(i.case.params)["word"] for i in items if i.held_out)
+            full = sum(count == 20 for count in held.values())
+            self.assertEqual(4 < full < 18, whole, full)
+            self.assertTrue(whole or full == 0)
+
+    def test_the_placement_is_of_the_groups_asked_for(self):
+        for n in range(100):
+            self.assertEqual(list(sweep.place_cache(9, [sweep.Group(f"g{n}", plain(1))])),
+                             [f"g{n}"])
+
     def test_every_case_has_a_label_of_its_own(self):
         groups = [sweep.Group("one", plain(30)), sweep.Group("two", plain(30))]
         placed = sweep.place(9, groups)
@@ -140,6 +156,28 @@ class Reader(unittest.TestCase):
         self.assertEqual((glyph.font, glyph.size, glyph.advance), ("Calibri", 11.04, 5.52))
         self.assertEqual(first.words(), [(72, "ab"), (88.56, "c")])
 
+    def test_the_transform_scales_size_and_advance(self):
+        # Word draws text in units of its own under a scaling matrix.
+        span = ('<fill_text transform="0.24 0 0 -0.24 0 841.92"><span font="Calibri" wmode="0" '
+                'trm="46 0 0 46"><g unicode="a" glyph="g" x="300" y="3000" adv="0.5"/></span>'
+                '</fill_text>')
+        glyph = sweep.read_trace(trace(span))[0].glyphs[0]
+        self.assertEqual((glyph.x, glyph.y, glyph.size, glyph.advance), (72, 121.92, 11.04, 5.52))
+
+    def test_a_damaged_pdf_is_an_error_of_its_own(self):
+        class Mutool:
+            def __init__(self, written, code):
+                self.stdout, self.wait = io.BytesIO(written), lambda: code
+
+        for written, code in ((b"", 1), (b'<document><page number="1"', 1),
+                              (b'<document><a actualtext="b & c"/></document>', 0),
+                              (b"<document></document>", 1)):
+            with self.subTest(written=written), \
+                    mock.patch.object(sweep.subprocess, "Popen",
+                                      lambda *a, **k: Mutool(written, code)), \
+                    self.assertRaisesRegex(RuntimeError, "cut.pdf"):
+                sweep.read_pages(Path("cut.pdf"))
+
     def test_shapes_keep_their_box_and_colour(self):
         path = ('<fill_path winding="nonzero" color="1 0 0" transform="1 0 0 -1 0 841.92">'
                 '<moveto x="10" y="800"/><lineto x="30" y="800"/><lineto x="30" y="790"/>'
@@ -159,6 +197,13 @@ class Reader(unittest.TestCase):
                          {"S9-0001": [1, 2], "S9-0002": [3]})
         self.assertEqual([line.text for line in found["S9-0001"][0].lines()], ["one"])
 
+    def test_the_labels_paragraph_mark_goes_with_it(self):
+        # Word ends the label with the blank of its paragraph mark, in the default font.
+        label = text(72, 760, "S9-0001", 8, "LiberationSans") + text(110, 760, " ", 11.04)
+        pages = sweep.read_trace(trace(label + text(72, 740, "one ")))
+        [page] = sweep.split_cases(pages)["S9-0001"]
+        self.assertEqual([(line.text, line.y) for line in page.lines()], [("one ", 101.92)])
+
     def test_labels_that_do_not_fit_the_document_are_refused(self):
         label = text(72, 760, "S9-0001", 8)
         with self.assertRaisesRegex(ValueError, "before the first label"):
@@ -177,13 +222,14 @@ class Reader(unittest.TestCase):
 class Tables(unittest.TestCase):
     def rows(self, show: bool) -> dict:
         cases = {name: {"held_out": name.startswith("h"), "params": {}}
-                 for name in ("good", "h-good", "differ", "h-differ", "error")}
+                 for name in ("good", "h-good", "differ", "h-differ", "error", "h-error")}
         results = {
             "good": [("a", {"measured": {"y": 1.0}}), ("b", {"measured": {"y": 1.02}})],
             "h-good": [("a", {"measured": {"y": 1.0}})],
             "differ": [("a", {"measured": {"y": 1.0}}), ("b", {"measured": {"y": 2.0}})],
             "h-differ": [("a", {"measured": {"y": 1.0}}), ("b", {"measured": {"y": 2.0}})],
             "error": [("a", {"measured": {"y": 1.0}}), ("b", {"error": "no page"})],
+            "h-error": [("a", {"measured": {"y": 1.0}}), ("b", {"error": "it reads 'x'"})],
         }
         return run.table_rows(cases, results, show)
 
@@ -193,7 +239,16 @@ class Tables(unittest.TestCase):
         self.assertEqual(rows["h-good"]["measured"], "held out")
         self.assertIs(rows["h-differ"]["copies_differ"], True)
         self.assertEqual(rows["error"]["errors"], ["b: no page"])
+        # The text of an error can hold what was measured.
+        self.assertEqual(rows["h-error"]["errors"], ["b"])
+        self.assertEqual(self.rows(True)["h-error"]["errors"], ["b: it reads 'x'"])
         self.assertEqual(self.rows(True)["h-good"]["measured"], {"y": 1.0})
+
+    def test_a_case_with_an_error_gives_no_number(self):
+        for show in (False, True):
+            for name in ("error", "h-error"):
+                self.assertNotIn("measured", self.rows(show)[name])
+                self.assertEqual(self.rows(show)[name]["copies"], 1)
 
     def test_copies_that_differ_give_no_number(self):
         for show in (False, True):
@@ -223,6 +278,103 @@ class Tables(unittest.TestCase):
                                          "S9-0002": {"error": "no page has the label"}})
 
 
+class Reading(unittest.TestCase):
+    """run.py read, from a folder of PDFs to the table."""
+
+    class Family:
+        TITLE = "test"
+        made = [sweep.Group("one", plain(3))]
+
+        @classmethod
+        def groups(cls):
+            return cls.made
+
+        @staticmethod
+        def measure(params, pages):
+            return {"text": pages[0].lines()[0].text}
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.pdfs, self.tables = Path(folder.name, "pdfs"), Path(folder.name, "tables")
+        for target, name, value in (
+                (run, "family", lambda number: self.Family),
+                (run, "ProcessPoolExecutor", ThreadPoolExecutor),
+                (sweep, "read_pages", self.pages)):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.said = mock.patch("builtins.print").start()
+        self.addCleanup(mock.patch.stopall)
+        run.write(self.pdfs, [9])
+        self.manifest = json.loads((self.pdfs / "manifest.json").read_text("utf-8"))
+        for name, entry in self.manifest["documents"].items():
+            (self.pdfs / f"{name}.pdf").write_bytes(b"")
+            self.record(name, json.dumps({"sha256": entry["sha256"]}))
+
+    def record(self, name, content):
+        # Windows PowerShell writes UTF-8 with a byte order mark.
+        (self.pdfs / f"{name}.json").write_text(content, "utf-8-sig")
+
+    def pages(self, pdf):
+        if pdf.stem in self.damaged:
+            raise RuntimeError("cut off")
+        return sweep.read_trace(trace(*(
+            text(72, 760, label, 8) + text(72, 740, f"text of {label}")
+            for label in self.manifest["documents"][pdf.stem]["cases"])))
+
+    damaged: tuple = ()
+
+    def read(self, numbers=(9,), **more):
+        code = run.read(self.pdfs, self.tables, list(numbers), {9}, **more)
+        path = self.tables / "S9.json"
+        return code, json.loads(path.read_text("utf-8")) if path.exists() else None
+
+    def test_the_table_has_what_each_case_measures(self):
+        code, table = self.read()
+        self.assertEqual((code, table["missing_documents"]), (0, []))
+        self.assertEqual({k: (r["measured"], r["copies"]) for k, r in table["cases"].items()},
+                         {f"S9-000{n}": ({"text": f"text of S9-000{n}"}, 2) for n in (1, 2, 3)})
+
+    def errors(self, table):
+        return {e for row in table["cases"].values() for e in row.get("errors", ())}
+
+    def test_a_pdf_of_another_document_is_refused(self):
+        for content, why in (
+                (json.dumps({"sha256": "0" * 64}),
+                 "the PDF was made from another document than the manifest's"),
+                ("{", "the record beside the PDF cannot be read"),
+                ("[]", "the record beside the PDF cannot be read"),
+                (None, "the PDF has no record beside it")):
+            if content is None:
+                (self.pdfs / "S9-one-b01.json").unlink()
+            else:
+                self.record("S9-one-b01", content)
+            code, table = self.read()
+            self.assertEqual((code, self.errors(table)), (1, {f"S9-one-b01: {why}"}))
+            self.assertFalse(any("measured" in row for row in table["cases"].values()))
+        self.assertEqual(self.read(records=False)[0], 0)
+
+    def test_a_damaged_pdf_costs_its_own_cases_only(self):
+        self.Family.made = [sweep.Group("one", plain(3)), sweep.Group("two", plain(2))]
+        self.addCleanup(setattr, self.Family, "made", [sweep.Group("one", plain(3))])
+        self.setUp()
+        self.damaged = ("S9-two-a01",)
+        code, table = self.read()
+        self.assertEqual((code, self.errors(table)), (1, {"S9-two-a01: cut off"}))
+        self.assertEqual([k for k, row in table["cases"].items() if "measured" in row],
+                         ["S9-0001", "S9-0002", "S9-0003"])
+
+    def test_a_missing_document_fails_the_command(self):
+        (self.pdfs / "S9-one-a01.pdf").unlink()
+        code, table = self.read()
+        self.assertEqual((code, table["missing_documents"]), (1, ["S9-one-a01"]))
+        self.assertEqual({row["copies"] for row in table["cases"].values()}, {1})
+
+    def test_a_family_the_manifest_lacks_writes_no_table(self):
+        self.assertEqual(self.read(numbers=(9, 8)), (2, None))
+
+
 class KnownHeight(unittest.TestCase):
     """The check of the method: family 2 must give the height of a line that E-line-fonts and
     E-line-multiple show."""
@@ -233,7 +385,7 @@ class KnownHeight(unittest.TestCase):
         return {"held_out": False, "group": "line",
                 "params": {"font": font, "size": size, "line": line, "rule": "auto"},
                 "measured": {"y": [[100 + n * pitch for n in range(12)]], "size": size,
-                             "font": "ABCDEF+" + font.replace(" ", "")}, **more}
+                             "font": "ABCDEF+" + font.replace(" ", "")}, "copies": 2, **more}
 
     def test_words_own_lines_agree(self):
         # The lines of E-line-multiple in Word's reference: Calibri 11 pt.
@@ -253,8 +405,12 @@ class KnownHeight(unittest.TestCase):
     def test_another_formula_is_found(self):
         single = 13.428
         self.assertEqual(family2.check({"S2-1": self.row(single)}), (1, []))
-        # A dot and a half off; a multiple that leaves the line gap, a fifth, alone.
-        for row in (self.row(single + 0.18), self.row(single * 1.4, line=360)):
+        # The first and the last baseline may each be half a dot off, over eleven pitches.
+        self.assertEqual(family2.check({"S2-1": self.row(single + 0.12 / 11)}), (1, []))
+        # Every line a dot too tall, or a quarter of one; a multiple that leaves the line gap, a
+        # fifth, alone.
+        for row in (self.row(single + 0.12), self.row(single + 0.03),
+                    self.row(single * 1.4, line=360)):
             count, wrong = family2.check({"S2-1": row})
             self.assertEqual((count, len(wrong)), (1, 1))
             self.assertRegex(wrong[0], r"^S2-1: a pitch of [\d.]+ pt, [\d.]+ by the formula$")
@@ -268,6 +424,10 @@ class KnownHeight(unittest.TestCase):
                          (2, ["S2-1: Calibri asked for, Ubuntu in the PDF",
                               "S2-2: not measured"]))
 
+    def test_a_case_of_one_copy_does_not_agree(self):
+        self.assertEqual(family2.check({"S2-1": self.row(13.428, copies=1)}),
+                         (1, ["S2-1: measured in one copy only"]))
+
     def test_only_cases_shown_and_known_count(self):
         held = self.row(1, held_out=True)
         held["measured"] = "held out"
@@ -280,6 +440,191 @@ class KnownHeight(unittest.TestCase):
             with tempfile.TemporaryDirectory() as folder, mock.patch("builtins.print"):
                 Path(folder, "S2.json").write_text(json.dumps({"cases": rows}))
                 self.assertEqual(run.check(Path(folder)), code)
+
+
+WP = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
+VML = "{urn:schemas-microsoft-com:vml}"
+
+
+def value(element, path: str, name: str = "val"):
+    found = element.find("/".join(W + part for part in path.split("/")))
+    return None if found is None else found.get(W + name)
+
+
+class Markup(unittest.TestCase):
+    """What the documents hold is what the parameters of the tables say."""
+
+    def cases(self, number: int, every: int):
+        """(group, parameters, the case's block elements, its section) of every so many cases,
+        read back from the documents of copy A."""
+        found = []
+        for _, copy, items, options in sweep.documents(number, run.family(number).groups()):
+            if copy != "a":
+                continue
+            chunk = items[::every]
+            package = zipfile.ZipFile(io.BytesIO(
+                sweep.rules.package(sweep.document("S", "test", chunk, options))))
+            body = list(ET.fromstring(package.read("word/document.xml")).find(f"{W}body"))
+            by_label, open_cases, blocks = {i.label: i for i in chunk}, [], None
+            for element in body:
+                words = "".join(t.text or "" for t in element.iter(f"{W}t"))
+                if words in by_label:
+                    blocks = []
+                    open_cases.append((by_label.pop(words), blocks))
+                elif element.tag != f"{W}sectPr":
+                    blocks.append(element)
+                section = element if element.tag == f"{W}sectPr" else element.find(
+                    f"{W}pPr/{W}sectPr")
+                if section is not None:
+                    found += [(i.group, dict(i.case.params), b, section) for i, b in open_cases]
+                    open_cases = []
+            self.assertEqual((by_label, open_cases), ({}, []))
+        self.assertGreater(len(found), 100)
+        return found
+
+    def test_family_1(self):
+        family = run.family(1)
+        scans = collections.defaultdict(list)
+        for group, p, [paragraph], _ in self.cases(1, 7):
+            words = "".join(t.text for t in paragraph.iter(f"{W}t"))
+            self.assertEqual(value(paragraph, "pPr/jc"), "both")
+            self.assertEqual(value(paragraph, "pPr/ind", "right"), str(p["right"]), p)
+            line = p["head"] if "head" in p else f"{p['before']} {p['word']}"
+            if p.get("kind") != "softhyphen":
+                self.assertTrue(words.startswith(line.replace("\t", "")), (words, p))
+            if "before" in p:
+                self.assertEqual(p["n"], len(p["before"].split()))
+                reach = family.width(line, p["size"]) * 20 - (9026 - p["right"])
+                self.assertLessEqual(abs(reach - p["over"]), 0.5, p)
+            sizes = {int(s.get(f"{W}val")) / 2 for s in paragraph.iter(f"{W}sz")}
+            self.assertEqual(sizes, {p["size"], 24} if p.get("kind") == "bigspace"
+                             else {p["size"]})
+        for group in family.groups():
+            for item in group.cases:
+                p = dict(item.params)
+                if group.name == "quart":
+                    scans[p["n"]].append(p["over"])
+        # A space of Liberation Sans is 569/2048 em: each scan holds a quarter of its spaces.
+        self.assertEqual(sorted(scans), sorted(family.NUMBERS))
+        for n, overs in scans.items():
+            limit = 0.25 * n * 12 * 569 / 2048 * 20
+            self.assertTrue(min(overs) < limit < max(overs), (n, limit, overs))
+
+    def test_family_2(self):
+        for group, p, blocks, section in self.cases(2, 5):
+            self.assertEqual(value(section, "pgMar", "top"), str(p.get("top", 1440)))
+            count = 0
+            for paragraph in blocks:
+                marks = [value(r, "rPr/rFonts", "ascii") for r in paragraph.iter(f"{W}r")
+                         if r.find(f"{W}t") is not None]
+                if not marks:
+                    continue  # the plain paragraph that ends a section
+                count += len(list(paragraph.iter(f"{W}t")))
+                self.assertEqual(set(marks), {p["font"]})
+                self.assertEqual({s.get(f"{W}val") for s in paragraph.iter(f"{W}sz")},
+                                 {f"{p['size'] * 2:g}"})
+                space = paragraph.find(f"{W}pPr/{W}spacing")
+                self.assertEqual({k: space.get(W + k) for k in
+                                  ("line", "lineRule", "before", "after")},
+                                 {"line": str(p["line"]), "lineRule": p["rule"],
+                                  "before": str(p.get("before", 0)),
+                                  "after": str(p.get("after", 0))}, p)
+            self.assertEqual(count, 8 if p["size"] > 36 else 12, p)
+
+    def test_family_3(self):
+        kinds = set()
+        for group, p, blocks, _ in self.cases(3, 3):
+            self.assertEqual(["".join(t.text or "" for t in blocks[k].iter(f"{W}t"))
+                              for k in (0, -1)], ["Bef", "Aft"])
+            tested = blocks[1]
+            self.assertEqual(tested.tag == f"{W}tbl", p["place"].startswith("cell"))
+            if tested.tag == f"{W}tbl":
+                inside = tested.findall(f"{W}tr/{W}tc/{W}p")
+                self.assertEqual(len(inside), 2 if p["place"] == "cellfirst" else 1)
+                tested = inside[0]
+            space = tested.find(f"{W}pPr/{W}spacing")
+            unit = 1 if p["rule"] == "auto" else 20
+            self.assertEqual([space.get(W + k) for k in ("line", "lineRule", "before", "after")],
+                             [str(p["line"] * unit), p["rule"], str(p["before"] * 20),
+                              str(p["after"] * 20)], p)
+            self.assertEqual(value(tested, "pPr/rPr/sz"), str(p["mark"] * 2))
+            runs = tested.findall(f"{W}r")
+            self.assertEqual(len(runs), 2 if p["text"] else 1)
+            self.assertEqual([int(value(r, "rPr/sz")) / 2 for r in runs],
+                             ([p["text"]] if p["text"] else []) + [p["run"]])
+            extent = runs[-1].find(f".//{WP}extent")
+            shape = next((e for e in runs[-1].iter() if e.tag.startswith(VML)
+                          and "height" in e.get("style", "")), None)
+            self.assertEqual(extent is None, p["kind"].startswith("vml"))
+            if extent is not None:
+                width, height = int(extent.get("cx")) / 12700, int(extent.get("cy")) / 12700
+            else:
+                width, height = map(float, re.search(r"width:([\d.]+)pt;height:([\d.]+)pt",
+                                                     shape.get("style")).groups())
+            self.assertEqual((width, height), (72 if "pic" in p["kind"] else 144, p["h"]), p)
+            kinds.add((p["kind"], p["place"]))
+        self.assertGreaterEqual({k for k, _ in kinds}, {"pic", "box", "vmlpic", "vmlbox"})
+
+    def test_family_4(self):
+        styles = {"caps": (True, None), "super": (False, "superscript"),
+                  "sub": (False, "subscript"), "capsuper": (True, "superscript")}
+        for group, p, [paragraph], _ in self.cases(4, 5):
+            self.assertEqual(group, f"m{p['mode']}")
+            first, piece, last = paragraph.findall(f"{W}r")
+            for r in (first, piece, last):
+                self.assertEqual((value(r, "rPr/rFonts", "ascii"), value(r, "rPr/sz")),
+                                 (p["font"], str(p["sz"])))
+                self.assertEqual((r.find(f"{W}rPr/{W}smallCaps") is not None,
+                                  value(r, "rPr/vertAlign")),
+                                 styles[p["kind"]] if r is piece else (False, None))
+
+
+class Measuring(unittest.TestCase):
+    """What each family makes of a page as Word's PDFs have it: y in points from the top."""
+
+    def measure(self, number: int, params: dict, *pages: str) -> dict:
+        return run.family(number).measure(params, sweep.read_trace(trace(*pages)))
+
+    @staticmethod
+    def at(x, y, chars, size=12.0, font="LiberationSans"):
+        return text(x, 841.92 - y, chars, size, font)
+
+    def test_family_1(self):
+        params = {"before": "ab cd", "word": "ef"}
+        for held, first, second in ((True, "ab cd ef", "gh i"), (False, "ab cd", "ef gh")):
+            found = self.measure(1, params, self.at(72, 96, first + " ")
+                                 + self.at(72, 110, second + " "))
+            self.assertEqual((found["held"], found["x"], found["last"]),
+                             (held, [72, 90, 108][: 3 if held else 2], first.split()[-1]))
+            self.assertEqual(found["end"], 72 + 6 * len(first))
+            self.assertEqual(found["second"], [second.split()[0], 72])
+        with self.assertRaisesRegex(ValueError, "does not hold the words before"):
+            self.measure(1, params, self.at(72, 96, "ab") + self.at(72, 110, "cd ef"))
+
+    def test_family_2(self):
+        page = self.at(72, 100, "Hxgp") + self.at(80, 113.5, "Hxgp") + self.at(72, 127, "Hxgp ")
+        self.assertEqual(self.measure(2, {}, page, self.at(72, 90, "Hxgp")),
+                         {"y": [[100, 113.5, 127], [90]], "font": "LiberationSans", "size": 12})
+
+    def test_family_3(self):
+        image = '<fill_image transform="72 0 0 40 90 103"/>'
+        page = (self.at(72, 100, "Bef ") + self.at(72, 140, "Hxgp") + image
+                + self.at(162, 140, " ", 11.04, "Calibri") + self.at(72, 165, "Aft "))
+        found = self.measure(3, {"kind": "pic", "text": 11}, page)
+        self.assertEqual((found["between"], found["object"], found["object_below_bef"]),
+                         (45, [90, 103, 162, 143], [3, 43]))
+        self.assertEqual((found["text_y"], found["text_x"], found["pages"]), ([140], [72], 1))
+        with self.assertRaisesRegex(ValueError, "stands alone"):
+            self.measure(3, {"kind": "pic", "text": 0}, page)
+        with self.assertRaisesRegex(ValueError, "no picture"):
+            self.measure(3, {"kind": "box", "text": 11}, page)
+
+    def test_family_4(self):
+        page = (self.at(72, 100, "H") + self.at(80, 96, "2222", 7.92) + self.at(100, 100, "H "))
+        found = self.measure(4, {"kind": "super"}, page)
+        self.assertEqual((found["text"], found["size"], found["below"]),
+                         (["H", "2222", "H"], [12, 7.92, 12], [0, -4, 0]))
+        self.assertEqual(found["baseline"], [100, 96, 100])
 
 
 class Families(unittest.TestCase):

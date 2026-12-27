@@ -3,6 +3,10 @@
 It carries the check of the method: the height of a line as the font's own height times size
 times w:line is known (E-line-fonts, E-line-multiple). If the sweep does not give that formula
 back, no family is used until the method is repaired.
+
+The parameters: the font; size in points; rule and line as w:spacing writes them, line in 1/240
+of a line for auto and in twips for exact and atLeast; before and after, the space around each
+of twelve paragraphs, and top, the page's top margin, in twips.
 """
 
 import json
@@ -21,9 +25,11 @@ CORE = ("Calibri", "Arial", "Times New Roman", "Liberation Sans")
 # The references that show the known formula: ten lines of each font at 11 and at 12 pt.
 REFERENCES = Path(__file__).resolve().parents[2] / "tests/corpus/reference/word-rules"
 KNOWN_GROUPS = ("size", "line", "mode14", "mode12")
-# How far a pitch, averaged over a case's lines, may be from the formula: a dot of the 600 dpi
-# printer Word lays out for, on which it rounds, and what a dot in the nine pitches of the
-# reference's lines of 12 pt makes at the case's size.
+# Word puts the baselines, not the pitches, on the dots of the 600 dpi printer it lays out for
+# (in E-line-fonts pitches of 12.60 and 12.72 pt follow each other), so that the first and the
+# last line of a case are together off by a dot at most, and the pitch averaged over the lines
+# by a dot over their number less one. The known heights are off alike: by a dot in the nine
+# pitches of the reference's lines of 12 pt, which grows with the case's size.
 DOT = 72 / 600
 REFERENCE_ERROR = DOT / 9 / 12
 # Fonts business documents name, for the line height of a substitute; a font the laptop does
@@ -103,7 +109,8 @@ def known_heights() -> dict[str, float]:
 
 def check(rows: dict) -> tuple[int, list[str]]:
     """The check of the method: how many shown cases there are of single and multiple spacing in
-    the fonts of CORE, and those whose pitch is not the font's height x size x w:line / 240."""
+    the fonts of CORE, and those whose pitch is not the font's height x size x w:line / 240, that
+    have no number or that only one copy measured."""
     heights = known_heights()
     count, wrong = 0, []
     for label, row in rows.items():
@@ -114,6 +121,9 @@ def check(rows: dict) -> tuple[int, list[str]]:
         if measured is None:
             wrong.append(f"{label}: not measured")
             continue
+        if row["copies"] < 2:
+            wrong.append(f"{label}: measured in one copy only")
+            continue
         if params["font"].replace(" ", "") not in measured["font"].replace(" ", ""):
             wrong.append(f"{label}: {params['font']} asked for, {measured['font']} in the PDF")
             continue
@@ -121,6 +131,6 @@ def check(rows: dict) -> tuple[int, list[str]]:
         pitch = (page[-1] - page[0]) / (len(page) - 1)
         scale = params["size"] * params["line"] / 240
         expected = heights[params["font"]] * scale
-        if abs(pitch - expected) > DOT + REFERENCE_ERROR * scale:
+        if abs(pitch - expected) > DOT / (len(page) - 1) + REFERENCE_ERROR * scale:
             wrong.append(f"{label}: a pitch of {pitch:.3f} pt, {expected:.3f} by the formula")
     return count, wrong

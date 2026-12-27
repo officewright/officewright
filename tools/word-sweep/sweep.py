@@ -12,7 +12,8 @@ Three things guard the answer:
   cases once more in a document of their own. A case whose copies differ is not used.
 - a fifth of the cases, chosen by a hash of their parameters before anything is rendered, are
   held out: the tables name them, but their numbers are shown only on request, to check a rule
-  already written down.
+  already written down. Where a group scans one number in small steps, a held-out case stands
+  between two shown ones and tests little, so a sixth of its scans is held out whole too.
 - cases are generated from their parameters alone, so the same script writes the same bytes
   everywhere, and a table row can be traced to its markup.
 """
@@ -50,11 +51,6 @@ LABEL_FONT = "Liberation Sans"
 LABEL_SIZE = 8
 LABEL_LINE = 12
 LABEL = re.compile(r"^S(\d)-(\d{4})$")
-# A4 with margins of 72 pt, as sect_pr() of make-rule-docs.py: the label's line is the first
-# of the body, so the case starts LABEL_LINE below TOP.
-TOP = 72.0
-LEFT = 72.0
-PAGE = (595.3, 841.9)
 # Half a dot of the 1/600 inch grid Word puts baselines on; PDF numbers wobble by 0.03 pt.
 COPIES_AGREE = 0.06
 
@@ -83,30 +79,47 @@ def case(body, *, notes: tuple[str, ...] = (), section: str = "", **params) -> C
 @dataclass(frozen=True)
 class Group:
     """Cases that can share a document: name tells the group's documents apart (S1-<name>-...),
-    options are Doc's of make-rule-docs.py (mode, compat_flags, styles, footnote_props ...)."""
+    options are Doc's of make-rule-docs.py (mode, compat_flags, styles, footnote_props ...).
+    steps names the parameters that change within a scan: cases that differ in nothing else
+    are one scan."""
 
     name: str
     cases: tuple[Case, ...]
     options: dict = field(default_factory=dict)
     per_document: int = 200
+    steps: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class Placed:
-    """A case with the number its family gives it."""
+    """A case with the number its family gives it; scan_held_out when its scan is held out
+    whole."""
 
     label: str
     case: Case
     group: str
     digest: int
+    scan_held_out: bool = False
 
     @property
     def held_out(self) -> bool:
-        return self.digest % 5 == 0
+        return self.digest % 5 == 0 or self.scan_held_out
 
     @property
     def alone(self) -> bool:
         return (self.digest // 5) % 33 == 0
+
+
+def _digest(key: str) -> int:
+    return int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], "big")
+
+
+def _scan_held_out(family: int, group: Group, item: Case) -> bool:
+    if not group.steps:
+        return False
+    same = {name: value for name, value in item.params if name not in group.steps}
+    key = json.dumps(same, sort_keys=True, ensure_ascii=False)
+    return _digest(f"scan {family}:{group.name}:{key}") % 6 == 0
 
 
 def place(family: int, groups: list[Group]) -> dict[str, list[Placed]]:
@@ -125,8 +138,8 @@ def place(family: int, groups: list[Group]) -> dict[str, list[Placed]]:
             if key in seen:
                 raise ValueError(f"{label} is {seen[key]} once more: {key}")
             seen[key] = label
-            digest = int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], "big")
-            found.append(Placed(label, item, group.name, digest))
+            found.append(Placed(label, item, group.name, _digest(key),
+                                _scan_held_out(family, group, item)))
     if number > 9999:
         raise ValueError(f"family {family} has {number} cases, more than a label can name")
     return placed
@@ -201,13 +214,13 @@ def _sections_first(item: Placed) -> str:
     return item.case.section
 
 
-_PLACED: dict[int, tuple[int, dict[str, list[Placed]]]] = {}
+_PLACED: dict[int, tuple[list[Group], dict[str, list[Placed]]]] = {}
 
 
 def place_cache(family: int, groups: list[Group]) -> dict[str, list[Placed]]:
     known = _PLACED.get(family)
-    if known is None or known[0] != id(groups):
-        known = (id(groups), place(family, groups))
+    if known is None or known[0] is not groups:
+        known = (groups, place(family, groups))
         _PLACED[family] = known
     return known[1]
 
@@ -299,11 +312,14 @@ def _apply(m: tuple[float, ...], x: float, y: float) -> tuple[float, float]:
 
 
 def read_pages(pdf: Path) -> list[Page]:
-    """Every page of a PDF, as mutool trace draws it."""
+    """Every page of a PDF, as mutool trace draws it; a RuntimeError for a PDF that is damaged
+    or cut off, or whose trace is not XML."""
     process = subprocess.Popen(["mutool", "trace", str(pdf)], stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL)
     try:
         pages = read_trace(process.stdout)
+    except ET.ParseError as error:
+        raise RuntimeError(f"the trace of {pdf.name} cannot be read: {error}") from error
     finally:
         process.stdout.close()
         code = process.wait()
@@ -365,8 +381,9 @@ def read_trace(stream) -> list[Page]:
 
 
 def split_cases(pages: list[Page]) -> dict[str, list[Page]]:
-    """The pages of every case, by its label, with the label's glyphs taken out. A page without
-    a label goes on with the case before it."""
+    """The pages of every case, by its label, with the label's line taken out: its glyphs, and
+    every blank on it, since Word draws the paragraph mark as a blank in the mark's own font
+    and size. A page without a label goes on with the case before it."""
     found: dict[str, list[Page]] = {}
     current: list[Page] | None = None
     for page in pages:
@@ -377,7 +394,8 @@ def split_cases(pages: list[Page]) -> dict[str, list[Page]]:
                 if label in found:
                     raise ValueError(f"{label} is on two pages")
                 current = found.setdefault(label, [])
-                gone = {id(g) for g in line.glyphs if abs(g.size - LABEL_SIZE) < 0.2}
+                gone = {id(g) for g in line.glyphs
+                        if abs(g.size - LABEL_SIZE) < 0.2 or not g.char.strip()}
                 page.glyphs = [g for g in page.glyphs if id(g) not in gone]
                 break
         if current is None:
