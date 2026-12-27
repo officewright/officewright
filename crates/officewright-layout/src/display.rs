@@ -1110,6 +1110,15 @@ impl Painting<'_, '_, '_> {
             return;
         }
         if let Some(face) = &face {
+            // Word strikes a list label out, but not the tab after it
+            // (`E-list-label-mark-style.docx`, case 05), which the label's highlight covers
+            // (`E-list-label-mark-highlight.docx`, case 02).
+            let label = self.layout.itemized.label;
+            let style = if label.is_some_and(|label| item < label.with_suffix) {
+                style.clone().with_strike(false).with_double_strike(false)
+            } else {
+                style.clone()
+            };
             // A words-only underline leaves tabs out, as it does spaces.
             let words_only = style
                 .underline()
@@ -2057,10 +2066,11 @@ fn border_rect(border: &Border, at: (f64, f64), size: (f64, f64)) -> Option<Disp
 mod tests {
     use super::*;
     use crate::ir::{
-        ImageData, ImageFormat, InlineObject, ParagraphProps, RunFonts, Size, TabKind, TabStop,
-        Underline,
+        ImageData, ImageFormat, InlineObject, LevelAlignment, ParagraphProps, RunFonts, Size,
+        Suffix, TabKind, TabStop, Underline,
     };
-    use crate::paragraph::lay_out;
+    use crate::lists::Label;
+    use crate::paragraph::lay_out_with;
     use crate::report::LayoutReport;
     use crate::shape::Shaper;
     use crate::testing::{
@@ -2343,6 +2353,18 @@ mod tests {
         styles: &[RunStyle],
         make: impl Fn(&[crate::ir::RunStyleId], &mut Document) -> (ParagraphProps, Vec<Inline>),
     ) -> (Vec<DisplayItem>, LayoutReport) {
+        painted_item(settings, fonts, styles, None, make)
+    }
+
+    /// [`painted_in`] with the text `label` as the paragraph's list label, in the first style
+    /// and with a tab after it.
+    fn painted_item(
+        settings: crate::ir::DocumentSettings,
+        fonts: Vec<Vec<u8>>,
+        styles: &[RunStyle],
+        label: Option<&str>,
+        make: impl Fn(&[crate::ir::RunStyleId], &mut Document) -> (ParagraphProps, Vec<Inline>),
+    ) -> (Vec<DisplayItem>, LayoutReport) {
         let book = book(fonts);
         let mut document = Document::new(settings);
         let ids: Vec<_> = styles
@@ -2362,13 +2384,19 @@ mod tests {
         let mut fonts = Fonts::new(&book);
         let mut shaper = Shaper::new();
         let location = Location::default();
-        let layout = lay_out(
+        let label = label.map(|text| Label {
+            text: text.into(),
+            style: mark,
+            suffix: Suffix::Tab,
+            alignment: LevelAlignment::Start,
+        });
+        let layout = lay_out_with(
             &document,
-            &paragraph,
+            (&paragraph, label.as_ref()),
             Pt(100.0),
-            &mut fonts,
-            &mut shaper,
+            (&mut fonts, &mut shaper),
             &location,
+            None,
         );
         let mut leaders = LeaderBudget::default();
         let mut painting = Painting {
@@ -2910,6 +2938,35 @@ mod tests {
             [Color::rgb(255, 255, 0)]
         );
         assert_eq!(glyph_runs(&items)[2].color, Color::BLACK);
+    }
+
+    #[test]
+    fn a_label_s_strike_ends_with_it_and_a_tab_in_the_text_is_struck() {
+        // `E-list-label-mark-style.docx`, case 05: Word strikes the label "A", 6 pt wide,
+        // and not the tab after it, up to the text at 40 pt. A struck tab of the text is
+        // struck to its end, the stop at 80 pt.
+        for style in [
+            RunStyle::default().with_strike(true),
+            RunStyle::default().with_double_strike(true),
+        ] {
+            let lines = if style.double_strike() { 2 } else { 1 };
+            let styles = [style, RunStyle::default()];
+            let settings = crate::ir::DocumentSettings::default();
+            let (items, _) =
+                painted_item(settings, vec![minimal()], &styles, Some("A"), |ids, _| {
+                    let stops = [40.0, 80.0].map(|at| TabStop::default().with_position(Pt(at)));
+                    (
+                        ParagraphProps::default().with_tabs(stops),
+                        vec![Inline::text("A", ids[1]), Inline::tab(ids[0])],
+                    )
+                });
+            let struck: Vec<_> = line_items(&items)
+                .iter()
+                .map(|line| (line.from.x.0, line.to.x.0))
+                .collect();
+            let expected = [(50.0, 56.0), (96.0, 130.0)];
+            assert_eq!(struck, expected.map(|part| vec![part; lines]).concat());
+        }
     }
 
     #[test]
