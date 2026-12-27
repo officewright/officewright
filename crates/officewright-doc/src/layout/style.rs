@@ -9,8 +9,8 @@ use officewright_layout::ir;
 
 use super::Translator;
 use crate::model::{
-    CharacterFormat, ColorValue, FontFamilies, FontHint, Highlight, Ligatures, Shading,
-    ShadingPattern, UnderlineStyle, VerticalPosition,
+    CharacterFormat, ColorValue, FontDeclaration, FontFamilies, FontFamily, FontHint, FontPitch,
+    Highlight, Ligatures, Shading, ShadingPattern, UnderlineStyle, VerticalPosition,
 };
 
 /// The longest font name passed on, in bytes, cut at the end of a character. Word lets
@@ -435,6 +435,30 @@ impl Translator<'_> {
                 .with_fill(color(document.resolve_color(shading.fill()))),
         )
     }
+}
+
+/// The character set of symbol fonts (`SYMBOL_CHARSET` of Windows' LOGFONT), whatever
+/// design their entries give: `roman` for Symbol.
+const SYMBOL_CHARSET: u8 = 2;
+
+/// What the font table says of a font, as far as the choice of another in its place
+/// depends on it. The design is that of `w:family`, and fixed pitch whatever the family
+/// says; `modern`, fonts with strokes of one width, are of fixed pitch unless `w:pitch`
+/// says they are not (MS PGothic).
+pub(super) fn font_description(font: &FontDeclaration) -> ir::FontDescription {
+    let design = match (font.family(), font.pitch()) {
+        _ if font.charset() == Some(SYMBOL_CHARSET) => ir::FontDesign::Symbol,
+        (_, Some(FontPitch::Fixed)) => ir::FontDesign::Monospace,
+        (Some(FontFamily::Roman), _) => ir::FontDesign::Serif,
+        (Some(FontFamily::Swiss), _) | (Some(FontFamily::Modern), Some(FontPitch::Variable)) => {
+            ir::FontDesign::SansSerif
+        }
+        (Some(FontFamily::Modern), _) => ir::FontDesign::Monospace,
+        _ => ir::FontDesign::Unknown,
+    };
+    ir::FontDescription::new(cut_name(font.name()))
+        .with_alternative_name(font.alternative_name().map(|name| cut_name(name).into()))
+        .with_design(design)
 }
 
 /// A font name cut to at most [`MAX_FONT_NAME`] bytes, at the end of a character: the name

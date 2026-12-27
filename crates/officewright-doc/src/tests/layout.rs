@@ -5244,3 +5244,64 @@ fn numbers_endnotes_as_the_sections_say_only_as_word_does() {
         ]
     );
 }
+
+#[test]
+fn passes_on_what_the_font_table_says_of_each_font() {
+    let long = "L".repeat(300);
+    let entries = [
+        (
+            r#"w:name="Helvetica Neue""#,
+            r#"<w:altName w:val="Times New Roman"/><w:charset w:val="00"/><w:family w:val="auto"/><w:pitch w:val="default"/>"#,
+        ),
+        (
+            r#"w:name="Georgia""#,
+            r#"<w:family w:val="roman"/><w:pitch w:val="variable"/>"#,
+        ),
+        (r#"w:name="Verdana""#, r#"<w:family w:val="swiss"/>"#),
+        (
+            r#"w:name="Consolas""#,
+            r#"<w:family w:val="modern"/><w:pitch w:val="fixed"/>"#,
+        ),
+        (
+            r#"w:name="Fixed Roman""#,
+            r#"<w:family w:val="roman"/><w:pitch w:val="fixed"/>"#,
+        ),
+        (r#"w:name="Modern""#, r#"<w:family w:val="modern"/>"#),
+        (
+            r#"w:name="MS PGothic""#,
+            r#"<w:family w:val="modern"/><w:pitch w:val="variable"/>"#,
+        ),
+        (r#"w:name="Script""#, r#"<w:family w:val="script"/>"#),
+        (
+            r#"w:name="Symbol""#,
+            r#"<w:charset w:val="02"/><w:family w:val="roman"/>"#,
+        ),
+        (r#"w:name="Bare""#, ""),
+    ];
+    let mut table: String = entries
+        .iter()
+        .map(|(name, content)| format!("<w:font {name}>{content}</w:font>"))
+        .collect();
+    table.push_str(&format!(
+        r#"<w:font w:name="{long}"><w:altName w:val="{long}"/></w:font>"#
+    ));
+    let table = format!(r#"<w:fonts xmlns:w="{W}">{table}</w:fonts>"#);
+    let document = with_parts("<w:p/>", &[("fontTable", "fontTable.xml", table)]);
+    let translation = translate(&document);
+    let fonts = translation.document().fonts();
+    let designs: Vec<_> = fonts.iter().map(ir::FontDescription::design).collect();
+    use ir::FontDesign::{Monospace, SansSerif, Serif, Symbol, Unknown};
+    assert_eq!(
+        designs,
+        [
+            Unknown, Serif, SansSerif, Monospace, Monospace, Monospace, SansSerif, Unknown, Symbol,
+            Unknown, Unknown
+        ]
+    );
+    assert_eq!(fonts[0].name(), "Helvetica Neue");
+    assert_eq!(fonts[0].alternative_name(), Some("Times New Roman"));
+    assert_eq!(fonts[1].alternative_name(), None);
+    // Names are cut as those of the runs are.
+    assert_eq!(fonts[10].name().len(), 256);
+    assert_eq!(fonts[10].alternative_name().map(str::len), Some(256));
+}

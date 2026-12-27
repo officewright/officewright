@@ -1,5 +1,6 @@
 //! Results, the report, expected errors and the baseline.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -287,6 +288,42 @@ impl Baseline {
                 .collect(),
         }
     }
+
+    /// This baseline after the run of `report`: the run's statuses, and its scores but those
+    /// within the tolerance of the recorded ones, which stay as recorded. So small losses add
+    /// up against the recorded score, and the run that takes them past the tolerance fails,
+    /// where a baseline that followed each of them would let any number pass.
+    pub fn updated(&self, report: &Report) -> Self {
+        let mut new = Self::of(report);
+        for (path, scores) in &mut new.scores {
+            let Some(recorded) = self.scores.get(path) else {
+                continue;
+            };
+            for (metric, score) in scores {
+                if let Some(&old) = recorded
+                    .get(metric)
+                    .filter(|&&old| movement(old, *score).is_eq())
+                {
+                    *score = old;
+                }
+            }
+        }
+        new
+    }
+}
+
+/// Whether a score dropped, stayed within the tolerance or rose from `old` to `new`. The
+/// difference is rounded to the four decimals scores have, so that a move by just the
+/// tolerance is within it wherever it starts, here and in `scripts/merge-main.py`.
+fn movement(old: f64, new: f64) -> Ordering {
+    let moved = ((new - old) * 1e4).round() / 1e4;
+    if moved < -SCORE_TOLERANCE {
+        Ordering::Less
+    } else if moved > SCORE_TOLERANCE {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
 }
 
 /// How a run differs from its baseline: one line per change, and the files changed. A file
@@ -405,24 +442,18 @@ fn compare_scores(baseline: &Baseline, now: &BTreeMap<&str, &FileResult>, change
         };
         let after = tracked(scores);
         for (metric, &old) in before {
-            match after.get(metric) {
-                Some(&new) if new < old - SCORE_TOLERANCE => {
-                    changes.worse(
-                        path,
-                        format!("{path}: {metric} {old} in the baseline, now {new}"),
-                    );
-                }
-                Some(&new) if new > old + SCORE_TOLERANCE => {
-                    changes.better(
-                        path,
-                        format!("{path}: {metric} {old} in the baseline, now {new}"),
-                    );
-                }
-                Some(_) => {}
-                None => changes.worse(
+            let Some(&new) = after.get(metric) else {
+                changes.worse(
                     path,
                     format!("{path}: {metric} {old} in the baseline, now none"),
-                ),
+                );
+                continue;
+            };
+            let line = format!("{path}: {metric} {old} in the baseline, now {new}");
+            match movement(old, new) {
+                Ordering::Less => changes.worse(path, line),
+                Ordering::Greater => changes.better(path, line),
+                Ordering::Equal => {}
             }
         }
     }
@@ -690,6 +721,85 @@ mod tests {
             serde_json::to_string(&Baseline::of(&Report::new(vec![file("x", Status::Opened)])))
                 .unwrap();
         assert!(!json.contains("scores"), "no scores, no key: {json}");
+    }
+
+    /// Three changes that each take 0.006 from a score: the baseline accepted after the first
+    /// keeps the recorded score, so the second fails, 0.012 below it, and so does the third.
+    #[test]
+    fn small_losses_add_up_against_the_recorded_score() {
+        let mut baseline = Baseline::of(&Report::new(vec![scored("a", 0.99, 0.95)]));
+        let mut passed = Vec::new();
+        for ssim in [0.944, 0.938, 0.932] {
+            let run = Report::new(vec![scored("a", 0.99, ssim)]);
+            let changes = compare(&baseline, &run);
+            passed.push(changes.worse.is_empty());
+            if changes.worse.is_empty() {
+                baseline = baseline.updated(&run);
+            } else {
+                let line = format!("a: ssim_mean 0.95 in the baseline, now {ssim}");
+                assert!(changes.worse.contains(&line), "{:?}", changes.worse);
+            }
+        }
+        assert_eq!(passed, [true, false, false]);
+        assert_eq!(baseline.scores["a"]["ssim_mean"], 0.95);
+    }
+
+    #[test]
+    fn a_move_by_just_the_tolerance_is_within_it_wherever_it_starts() {
+        for score in 0..=9900 {
+            let (low, high) = (f64::from(score) / 1e4, f64::from(score + 100) / 1e4);
+            let more = f64::from(score + 101) / 1e4;
+            assert!(
+                movement(high, low).is_eq() && movement(low, high).is_eq(),
+                "{low}"
+            );
+            assert!(
+                movement(more, low).is_lt() && movement(low, more).is_gt(),
+                "{low}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_update_records_the_scores_that_moved_beyond_the_tolerance() {
+        let baseline = Baseline::of(&Report::new(vec![
+            scored("falls", 0.99, 0.95),
+            scored("gone", 0.99, 0.95),
+            scored("no longer scored", 0.99, 0.95),
+            scored("rises", 0.97, 0.95),
+            scored("stays", 0.99, 0.95),
+        ]));
+        let mut breaks = scored("stays", 0.981, 0.959);
+        if let Some(scores) = &mut breaks.scores {
+            scores.page_break_agreement = Some(0.5);
+        }
+        let run = Report::new(vec![
+            scored("falls", 0.985, 0.93),
+            scored("new", 0.8, 0.7),
+            file("no longer scored", Status::UnexpectedError),
+            scored("rises", 0.975, 0.97),
+            breaks,
+        ]);
+        let updated = baseline.updated(&run);
+        // Each score for itself: `falls` keeps its text score, `rises` too. A score the
+        // baseline did not have is recorded as measured.
+        let scores = |path: &str, metric: &str| updated.scores.get(path)?.get(metric).copied();
+        assert_eq!(scores("falls", "text_score"), Some(0.99));
+        assert_eq!(scores("falls", "ssim_mean"), Some(0.93));
+        assert_eq!(scores("rises", "text_score"), Some(0.97));
+        assert_eq!(scores("rises", "ssim_mean"), Some(0.97));
+        assert_eq!(scores("stays", "text_score"), Some(0.99));
+        assert_eq!(scores("stays", "ssim_mean"), Some(0.95));
+        assert_eq!(scores("stays", "page_break_agreement"), Some(0.5));
+        assert_eq!(scores("new", "text_score"), Some(0.8));
+        assert_eq!(updated.scores.len(), 4, "{:?}", updated.scores);
+        // The statuses are the run's, and the run passes against what it wrote.
+        assert_eq!(updated.files, Baseline::of(&run).files);
+        let changes = compare(&updated, &run);
+        assert!(
+            changes.worse.is_empty() && changes.better.is_empty(),
+            "{changes:?}"
+        );
     }
 
     /// A file that regressed in two scores, or in its status and its scores, is one file
