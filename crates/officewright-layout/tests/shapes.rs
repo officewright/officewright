@@ -262,9 +262,9 @@ fn a_bevel_wider_than_half_the_frame_stops_at_its_middle() -> TestResult {
     Ok(())
 }
 
-/// The last line of a paragraph of inline objects alone is as tall as the taller of them
-/// and of an empty paragraph's line, as Word lays out a line of 0 pt and a rule of 1.5 pt
-/// in `word-rules/E-cut-lines-shapes.docx`, and pictures taller than the line.
+/// A line of inline objects alone is as tall as the taller of them and of an empty line, as
+/// Word lays out a line of 0 pt and a rule of 1.5 pt in `word-rules/E-cut-lines-shapes.docx`,
+/// and pictures lower and taller than the line in `word-rules/E-object-line-height.docx`.
 #[test]
 fn a_line_of_low_objects_alone_is_as_tall_as_an_empty_one() -> TestResult {
     let book = book()?;
@@ -300,9 +300,8 @@ fn a_line_of_low_objects_alone_is_as_tall_as_an_empty_one() -> TestResult {
         below(holding(style, filled, 100.0, height))
     };
     assert_eq!((around(10.4), around(10.6)), (empty, empty));
-    // A line of low objects that does not end its paragraph keeps its own height, as
-    // before: Word's reference shows only last lines (a hypothesis until a render shows
-    // one that does not). Here a line of 0 pt ended by a break, then the text.
+    // So is a line of low objects that does not end its paragraph (a hypothesis: Word's
+    // references show only last lines). Here a line of 0 pt ended by a break, then the text.
     let object = InlineObject::new(
         ObjectContent::Shape(Shape::new(ShapeGeometry::LineDown)),
         Size::new(Pt(100.0), Pt(0.0)),
@@ -313,6 +312,6 @@ fn a_line_of_low_objects_alone_is_as_tall_as_an_empty_one() -> TestResult {
         Inline::text("After", style),
     ]);
     let painted = fuzzing::paint(&book, &document, &[broken], 300.0);
-    assert_eq!(last_baseline(&painted), alone);
+    assert_eq!(last_baseline(&painted), empty);
     Ok(())
 }
