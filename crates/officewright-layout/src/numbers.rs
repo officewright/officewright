@@ -175,7 +175,7 @@ pub(crate) fn written(number: u32, format: &NumberFormat, words: Words) -> Writt
     Written::Text(text)
 }
 
-/// `text`, a field's computed value, in the case of its `\*` case switch. Word writes 27
+/// `text`, a field's computed value, in the case of its `\*` case switches. Word writes 27
 /// in CardText with `\* Caps` as "Twenty-Seven" and in OrdText with `\* Upper` as
 /// "TWENTY-SEVENTH" (`word-rules/E-number-formats-limits.docx`, page 16, #700): a word
 /// starts at a letter that follows no letter or digit, as after the hyphen. That a digit is
@@ -187,6 +187,8 @@ pub(crate) fn cased(text: String, case: FieldCase) -> String {
         FieldCase::AsWritten => return text,
         FieldCase::Upper => return text.to_uppercase(),
         FieldCase::Lower => return text.to_lowercase(),
+        FieldCase::LowerCaps => return cased(text.to_lowercase(), FieldCase::Caps),
+        FieldCase::LowerFirstCap => return cased(text.to_lowercase(), FieldCase::FirstCap),
         FieldCase::Caps => true,
         FieldCase::FirstCap => false,
     };
@@ -559,10 +561,41 @@ mod tests {
             ("Dreißigste", FieldCase::Upper, "DREISSIGSTE"),
             ("", FieldCase::Caps, ""),
             ("Twenty-Seven", FieldCase::AsWritten, "Twenty-Seven"),
+            ("XXVII", FieldCase::LowerFirstCap, "Xxvii"),
+            ("ONE AND TWO", FieldCase::LowerFirstCap, "One and two"),
+            ("ONE AND TWO", FieldCase::LowerCaps, "One And Two"),
         ];
         for (value, case, expected) in cases {
             assert_eq!(cased(value.into(), case), expected, "{value} in {case:?}");
         }
+    }
+
+    /// Microsoft's knowledge base (Q118481, Q196724) turns RICHARD into Richard with
+    /// `\*lower \*firstcap`: the switches apply in turn.
+    #[test]
+    fn case_switches_apply_in_turn() {
+        use FieldCase::{AsWritten, Caps, FirstCap, Lower, LowerCaps, LowerFirstCap, Upper};
+        let all = [
+            AsWritten,
+            Upper,
+            Lower,
+            FirstCap,
+            Caps,
+            LowerFirstCap,
+            LowerCaps,
+        ];
+        for first in all {
+            for next in all {
+                for text in ["RICHARD the Third", "one TWO", "twenty-seven and 00/100"] {
+                    assert_eq!(
+                        cased(text.into(), first.then(next)),
+                        cased(cased(text.into(), first), next),
+                        "{text} in {first:?}, then {next:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(cased("RICHARD".into(), Lower.then(FirstCap)), "Richard");
     }
 
     #[test]

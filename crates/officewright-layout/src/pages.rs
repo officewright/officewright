@@ -10077,16 +10077,14 @@ mod tests {
                 .with_size(Pt(10.0))
                 .with_language(Language::default().with_latin(Some("en-US".into()))),
         );
-        let paragraph = |format, case| -> Block {
+        let field = |kind, format, case| -> Block {
+            let field = Field::new(kind, english);
             Paragraph::new(english)
                 .with_props(spacing(0.0, 0.0))
-                .with_inlines([Inline::Field(
-                    Field::new(FieldKind::Page, english)
-                        .with_format(Some(format))
-                        .with_case(case),
-                )])
+                .with_inlines([Inline::Field(field.with_format(format).with_case(case))])
                 .into()
         };
+        let paragraph = |format, case| field(FieldKind::Page, Some(format), case);
         document.add_section(
             Section::new(setup())
                 .with_page_numbering(PageNumbering::default().with_start(Some(27)))
@@ -10104,6 +10102,21 @@ mod tests {
                 .with_page_numbering(PageNumbering::default().with_start(Some(781)))
                 .with_blocks(vec![paragraph(NumberFormat::UpperLetter, FieldCase::Lower)]),
         );
+        // The other counts, and a page number in the section's own format.
+        let words = Some(NumberFormat::CardinalText);
+        document.add_section(
+            Section::new(setup())
+                .with_page_numbering(
+                    PageNumbering::default()
+                        .with_start(Some(27))
+                        .with_format(NumberFormat::CardinalText),
+                )
+                .with_blocks(vec![
+                    field(FieldKind::NumPages, words.clone(), FieldCase::Upper),
+                    field(FieldKind::SectionPages, words, FieldCase::Caps),
+                    field(FieldKind::Page, None, FieldCase::Upper),
+                ]),
+        );
         let (result, _) = laid(&document, 100);
         let paginated = result.expect("pages");
         let text: Vec<String> = paginated
@@ -10116,6 +10129,7 @@ mod tests {
             [
                 "Twenty-SevenTWENTY-SEVENTHTwenty-sevenaatwenty-seventh",
                 "Error! Number cannot be represented in specified format.",
+                "THREEOneTWENTY-SEVEN",
             ]
         );
     }
