@@ -54,7 +54,10 @@ pub(crate) struct Itemized {
     pub(crate) items: Vec<Item>,
     /// The bytes of the drawn text that each `PAGE` field the layout computes shows.
     pub(crate) page_fields: Vec<Range<usize>>,
-    /// The list label the paragraph starts with, if it is a list item.
+    /// How many items come before the paragraph's text where it begins with a page or
+    /// column break ([`leading_breaks`]): those breaks and the floating objects among them.
+    pub(crate) leading: usize,
+    /// The list label the paragraph's text starts with, if it is a list item.
     pub(crate) label: Option<LabelItems>,
     /// The links, in order: none overlaps another, none is empty.
     pub(crate) links: Vec<LinkSpan>,
@@ -80,12 +83,13 @@ pub(crate) struct LinkSpan {
     pub(crate) target: Arc<LinkTarget>,
 }
 
-/// Where a paragraph's list label is among its items.
+/// Where a paragraph's list label is among its items: before it come only the breaks the
+/// paragraph begins with ([`Itemized::leading`]), which take no room across a line.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LabelItems {
-    /// The label's own items: its text.
+    /// The end of the label's own items: its text.
     pub(crate) text: usize,
-    /// Its items with the suffix after it: a tab, a space or nothing.
+    /// The end of its items with the suffix after it: a tab, a space or nothing.
     pub(crate) with_suffix: usize,
     /// How it stands at the start of the first line.
     pub(crate) alignment: LevelAlignment,
@@ -244,13 +248,53 @@ pub(crate) fn itemize_with(
         shaper,
         link: None,
     };
-    if let Some(label) = label {
+    let (leading, text_follows) = leading_breaks(document, inlines);
+    let (breaks, text) = inlines.split_at_checked(leading).unwrap_or((&[], inlines));
+    builder.inlines_from(0, breaks);
+    if text_follows {
+        builder.out.leading = builder.out.items.len();
+    }
+    // Nothing that shows follows the breaks: Word draws no label, neither above the break
+    // nor on the next page (its reference of `business/report-usds-tech-challenge-playbook`,
+    // a list item of a page break alone at the end of page 3).
+    if let Some(label) = label.filter(|_| text_follows || leading == 0) {
         builder.label(label);
     }
-    builder.inlines(inlines);
+    builder.inlines_from(leading, text);
     builder.flush();
     builder.end_link();
     builder.out
+}
+
+/// How many of `inlines`, a paragraph's, come before its text where it begins with a page
+/// or column break, up to the last of the breaks it begins with, and whether anything that
+/// shows follows them. The label, the first-line indent and the space above the paragraph go
+/// with the text after the break (Word's references of `business/form-gsa-pacs-series-form`
+/// and `business/report-hhs-usability-test-plan`, whose headings begin with a page break;
+/// #791). Hidden inlines, marks and floating objects show nothing in the line, before a
+/// break or after it; that a floating object before the break leaves it the paragraph's
+/// beginning, and that one alone after it gives the label no line, are hypotheses until a
+/// Word render.
+fn leading_breaks(document: &Document, inlines: &[Inline]) -> (usize, bool) {
+    let mut leading = 0;
+    for (index, inline) in inlines.iter().enumerate() {
+        if hidden(document, inline) {
+            continue;
+        }
+        match inline {
+            Inline::Break {
+                kind: BreakKind::Page | BreakKind::Column,
+                ..
+            } => leading = index + 1,
+            Inline::Anchored(_)
+            | Inline::LinkStart { .. }
+            | Inline::LinkEnd
+            | Inline::Bookmark { .. } => {}
+            Inline::Text { text, .. } if text.is_empty() => {}
+            _ => return (leading, leading > 0),
+        }
+    }
+    (leading, false)
 }
 
 struct Builder<'d, 'f, 'a> {
@@ -375,8 +419,13 @@ pub(crate) fn attaches(ch: char) -> bool {
 
 impl Builder<'_, '_, '_> {
     fn inlines(&mut self, inlines: &[Inline]) {
+        self.inlines_from(0, inlines);
+    }
+
+    /// Adds `inlines`, the first of them the one at `first` among its siblings.
+    fn inlines_from(&mut self, first: usize, inlines: &[Inline]) {
         for (index, inline) in inlines.iter().enumerate() {
-            self.path.push(index);
+            self.path.push(first + index);
             self.inline(inline);
             self.path.pop();
         }
@@ -2491,6 +2540,103 @@ mod tests {
         let none = itemized(&label(Suffix::Tab, hidden));
         assert_eq!(runs(&none), [("A", "A", 10.0)]);
         assert_eq!(none.label, None);
+    }
+
+    #[test]
+    fn a_list_label_comes_after_the_page_breaks_its_paragraph_begins_with() {
+        use crate::ir::{
+            AnchoredObject, BreakClear, HorizontalAnchor, ImageData, ImageFormat, LevelAlignment,
+            ObjectContent, Picture, Size, Suffix, VerticalAnchor,
+        };
+
+        let mut setup = Setup::new(vec![minimal()]);
+        let style = setup.style(plain(TEST));
+        let hidden = setup.style(plain(TEST).with_hidden(true));
+        let image = setup
+            .document
+            .add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let label = Label {
+            text: "AA".into(),
+            style,
+            suffix: Suffix::Tab,
+            alignment: LevelAlignment::Start,
+        };
+        // Each item as a letter, with the items before the text and the label's end.
+        let itemized = |inlines: &[Inline]| {
+            let mut fonts = Fonts::new(&setup.book);
+            let itemized = itemize_with(
+                &setup.document,
+                (Some(&label), inlines),
+                (&mut fonts, &mut Shaper::new()),
+                &Location::default(),
+                None,
+            );
+            let items: String = itemized
+                .items
+                .iter()
+                .map(|item| match item {
+                    Item::Text(run) => &itemized.text[run.range.clone()],
+                    Item::Tab(_) => ">",
+                    Item::Break(BreakKind::Line(_), _) => "l",
+                    Item::Break(..) => "p",
+                    Item::Anchored(_) => "f",
+                    _ => "?",
+                })
+                .collect();
+            let label = itemized.label.map(|label| (label.text, label.with_suffix));
+            (items, itemized.leading, label)
+        };
+        let page = || Inline::page_break(style);
+        let column = || Inline::column_break(style);
+        let text = |text: &str| Inline::text(text, style);
+        let anchored = || {
+            Inline::anchored(AnchoredObject::new(
+                ObjectContent::Picture(Picture::new(image)),
+                Size::new(Pt(10.0), Pt(10.0)),
+                HorizontalAnchor::default(),
+                VerticalAnchor::default(),
+            ))
+        };
+        let after = |items: &str, leading| {
+            let end = (leading + 1, leading + 2);
+            (items.to_owned(), leading, Some(end))
+        };
+        // After the break, or the last of several, with marks, hidden text and floating
+        // objects among them; its items keep their places among the paragraph's inlines.
+        assert_eq!(itemized(&[page(), text("A")]), after("pAA>A", 1));
+        assert_eq!(itemized(&[column(), text("A")]), after("pAA>A", 1));
+        assert_eq!(
+            itemized(&[
+                Inline::bookmark("B"),
+                page(),
+                Inline::text("A", hidden),
+                anchored(),
+                text(""),
+                page(),
+                text("A"),
+            ]),
+            after("pfpAA>A", 3)
+        );
+        // What follows the last break comes after the label, a floating object too.
+        assert_eq!(
+            itemized(&[page(), anchored(), text("A")]),
+            after("pAA>fA", 1)
+        );
+        // A line break, a tab or text before a page break starts the paragraph's text.
+        let line = || Inline::line_break(BreakClear::None, style);
+        assert_eq!(itemized(&[line(), page(), text("A")]), after("AA>lpA", 0));
+        assert_eq!(
+            itemized(&[Inline::tab(style), page(), text("A")]),
+            after("AA>>pA", 0)
+        );
+        assert_eq!(itemized(&[text("A"), page()]), after("AA>Ap", 0));
+        assert_eq!(itemized(&[]), after("AA>", 0));
+        // Where nothing that shows follows the break, there is no label.
+        assert_eq!(itemized(&[page()]), ("p".to_owned(), 0, None));
+        assert_eq!(
+            itemized(&[page(), anchored(), Inline::text("A", hidden)]),
+            ("pf".to_owned(), 0, None)
+        );
     }
 
     #[test]
