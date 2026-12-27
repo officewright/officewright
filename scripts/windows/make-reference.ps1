@@ -74,6 +74,16 @@
     with the reason. When reading fails, the new export holds personal data, or it is
     incomplete or without runs where the earlier one was not, the earlier files are kept.
 
+.PARAMETER NoFormatting
+    Do not read the formatting, which takes longest: only the re-saved copy, the PDF and the
+    record are written. For the documents of the Word sweep (tools/word-sweep), whose numbers
+    come from the PDF alone; corpus-import.py refuses such results.
+
+.PARAMETER SkipFailed
+    Also leave out documents an earlier run could not render, as -Overwrite's absence leaves
+    out those it rendered, so that a document on which Word hangs does not stop every run
+    that goes on after it.
+
 .PARAMETER DryRun
     Check the inputs, the output folder, the fonts and the printer, print what would be
     rendered, and stop before Word starts.
@@ -104,11 +114,20 @@ param(
 
     [switch] $FormattingOnly,
 
+    [switch] $NoFormatting,
+
+    [switch] $SkipFailed,
+
     [switch] $DryRun
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+
+if ($FormattingOnly -and ($NoFormatting -or $SkipFailed)) {
+    Write-Host 'make-reference: -FormattingOnly goes with neither -NoFormatting nor -SkipFailed' -ForegroundColor Red
+    exit 1
+}
 
 # Bumped whenever the output files change shape; corpus-import.py checks it.
 $ScriptVersion = 3
@@ -136,6 +155,20 @@ function ConvertTo-OrderedRecord($Object) {
     $record = [ordered]@{}
     foreach ($property in $Object.PSObject.Properties) { $record[$property.Name] = $property.Value }
     return $record
+}
+
+function Get-SkipReason([string] $Json, [int] $Version, [bool] $SkipFailed) {
+    # Why a document with this record is not rendered again, or an empty string when it is.
+    if (-not (Test-Path -LiteralPath $Json)) { return '' }
+    try {
+        $previous = Get-Content -LiteralPath $Json -Raw | ConvertFrom-Json
+        if ($previous.script_version -ne $Version) { return '' }
+        if ($previous.status -eq 'rendered') { return 'rendered before; -Overwrite renders it again' }
+        if ($SkipFailed) { return "$($previous.status) before; without -SkipFailed it is tried again" }
+    } catch {
+        return ''
+    }
+    return ''
 }
 
 function Get-FormattingOnlyState([string] $InputFile, [string] $OutDir, [int] $Version) {
@@ -1114,20 +1147,16 @@ $plan = @()
 foreach ($file in $inputs) {
     $fonts = @(Get-DocumentFonts $file.FullName)
     $skip = $false
-    $why = 'rendered before; -Overwrite renders it again'
+    $why = ''
     $again = $null
     $json = Join-Path $outDir ($file.BaseName + '.json')
     if ($FormattingOnly) {
         $again = Get-FormattingOnlyState $file.FullName $outDir $ScriptVersion
         $skip = -not $again.Ready
         $why = $again.Reason
-    } elseif (-not $Overwrite -and (Test-Path -LiteralPath $json)) {
-        try {
-            $previous = Get-Content -LiteralPath $json -Raw | ConvertFrom-Json
-            $skip = $previous.status -eq 'rendered' -and $previous.script_version -eq $ScriptVersion
-        } catch {
-            $skip = $false
-        }
+    } elseif (-not $Overwrite) {
+        $why = Get-SkipReason $json $ScriptVersion $SkipFailed
+        $skip = $why -ne ''
     }
     $plan += New-Object PSObject -Property @{
         File = $file
@@ -1364,6 +1393,9 @@ try {
             if ($record.privacy_findings.Count -gt 0) {
                 $record.status = 'privacy-failed'
                 $record.error = 'personal data in the output; corpus-import.py refuses this document'
+            } elseif ($NoFormatting) {
+                $record.formatting_file = ''
+                $record.status = 'rendered'
             } else {
                 $step = Read-DocumentFormatting $record $resaved $formattingPath $docTokens
                 if (Test-ForeignStep $step) {

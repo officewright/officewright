@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Writes the documents of the Word sweep, and reads the numbers back from Word's PDFs.
+
+    run.py write DIR [--family N]...        the documents and DIR/manifest.json
+    run.py read PDFS TABLES [--family N]... [--held-out N]...
+                                            TABLES/S<N>.json from the PDFs of the documents
+
+A table lists every case with its parameters and, unless the case is held out, what the family
+measures on its pages. --held-out N shows the held-out numbers of a family; use it once, to
+check a rule that is already written down.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib
+import json
+import sys
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sweep  # noqa: E402
+
+FAMILIES = (1, 2, 3, 4, 5, 6, 7, 8)
+
+
+def family(number: int):
+    return importlib.import_module(f"family{number}")
+
+
+def chosen(numbers: list[int] | None) -> list[int]:
+    return sorted(set(numbers)) if numbers else list(FAMILIES)
+
+
+def write(out: Path, numbers: list[int]) -> int:
+    out.mkdir(parents=True, exist_ok=True)
+    manifest = {"documents": {}, "cases": {}}
+    for number in numbers:
+        module = family(number)
+        groups = module.groups()
+        purpose = f"Word sweep, family {number}: {module.TITLE}"
+        for items in sweep.place_cache(number, groups).values():
+            for item in items:
+                manifest["cases"][item.label] = {
+                    "group": item.group, "held_out": item.held_out,
+                    "params": dict(item.case.params)}
+        for name, copy, items, options in sweep.documents(number, groups):
+            data = sweep.rules.package(sweep.document(name, purpose, items, options))
+            (out / f"{name}.docx").write_bytes(data)
+            manifest["documents"][name] = {
+                "copy": copy, "sha256": hashlib.sha256(data).hexdigest(),
+                "cases": [item.label for item in items]}
+        cases = sum(len(g.cases) for g in groups)
+        count = sum(name.startswith(f"S{number}-") for name in manifest["documents"])
+        print(f"family {number}: {cases} cases in {count} documents")
+    (out / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=0, sort_keys=True) + "\n", "utf-8")
+    return 0
+
+
+def measure_document(job: tuple[int, str, str, list[str], dict]) -> tuple[str, dict]:
+    """What the family measures for each case of one PDF, or the reason it cannot."""
+    number, name, pdf, labels, params = job
+    module = family(number)
+    try:
+        found = sweep.split_cases(sweep.read_pages(Path(pdf)))
+    except (ValueError, RuntimeError) as error:
+        return name, {label: {"error": str(error)} for label in labels}
+    results = {}
+    for label in labels:
+        if label not in found:
+            results[label] = {"error": "no page has the label"}
+            continue
+        try:
+            results[label] = {"measured": module.measure(params[label], found[label])}
+        except (ValueError, IndexError, KeyError) as error:
+            results[label] = {"error": f"{type(error).__name__}: {error}"}
+    return name, results
+
+
+def table_rows(cases: dict, results: dict[str, list[tuple[str, dict]]], show: bool) -> dict:
+    """A row for each case: its entry of the manifest and what its copies measured, with
+    "errors" or "copies_differ" when they give no answer to use. Unless show is set, the
+    numbers of a case held out stay out of the row, those of copies that differ too."""
+    rows = {}
+    for label, found in sorted(results.items()):
+        row = dict(cases[label])
+        hidden = row["held_out"] and not show
+        good = [(name, result["measured"]) for name, result in found if "measured" in result]
+        bad = [f"{name}: {result['error']}" for name, result in found if "error" in result]
+        row["copies"] = len(good)
+        if bad:
+            row["errors"] = bad
+        if any(not sweep.agree(good[0][1], other) for _, other in good[1:]):
+            row["copies_differ"] = True if hidden else dict(good)
+        elif good:
+            row["measured"] = "held out" if hidden else good[0][1]
+        rows[label] = row
+    return rows
+
+
+def read(pdfs: Path, tables: Path, numbers: list[int], shown: set[int]) -> int:
+    path = pdfs / "manifest.json"
+    if not path.exists():
+        print("run.py: the folder of PDFs needs the manifest.json of its documents",
+              file=sys.stderr)
+        return 2
+    manifest = json.loads(path.read_text("utf-8"))
+    tables.mkdir(parents=True, exist_ok=True)
+    failed = 0
+    for number in numbers:
+        prefix = f"S{number}-"
+        cases = {k: v for k, v in manifest["cases"].items() if k.startswith(prefix)}
+        jobs, missing = [], []
+        for name, entry in manifest["documents"].items():
+            if not name.startswith(prefix):
+                continue
+            pdf = pdfs / f"{name}.pdf"
+            if not pdf.exists():
+                missing.append(name)
+                continue
+            jobs.append((number, name, str(pdf), entry["cases"],
+                         {label: cases[label]["params"] for label in entry["cases"]}))
+        by_case: dict[str, list[tuple[str, dict]]] = {label: [] for label in cases}
+        with ProcessPoolExecutor(max_workers=8) as pool:
+            for name, results in pool.map(measure_document, jobs):
+                for label, result in results.items():
+                    by_case[label].append((name, result))
+        rows = table_rows(cases, by_case, number in shown)
+        errors = [label for label, row in rows.items() if "errors" in row]
+        unequal = [label for label, row in rows.items() if "copies_differ" in row]
+        table = {"family": number, "missing_documents": missing, "cases": rows}
+        (tables / f"S{number}.json").write_text(
+            json.dumps(table, ensure_ascii=False, indent=0, sort_keys=True) + "\n", "utf-8")
+        failed += len(errors) + len(unequal) + len(missing)
+        print(f"family {number}: {len(rows)} cases, {len(errors)} with an error "
+              f"{errors[:3]}, {len(unequal)} whose copies differ {unequal[:3]}, "
+              f"{len(missing)} documents missing {missing[:3]}")
+    return 1 if failed else 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    writing = commands.add_parser("write")
+    writing.add_argument("out", type=Path)
+    reading = commands.add_parser("read")
+    reading.add_argument("pdfs", type=Path)
+    reading.add_argument("tables", type=Path)
+    reading.add_argument("--held-out", type=int, action="append", default=[], choices=FAMILIES)
+    for command in (writing, reading):
+        command.add_argument("--family", type=int, action="append", choices=FAMILIES)
+    args = parser.parse_args()
+    if args.command == "write":
+        return write(args.out, chosen(args.family))
+    return read(args.pdfs, args.tables, chosen(args.family), set(args.held_out))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
