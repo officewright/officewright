@@ -391,7 +391,7 @@ fn fonts(element: Element<'_>, names: &Names, report: Report<'_>) -> RunFonts {
 fn color(element: Element<'_>, names: &Names, attributes: [&str; 4], report: Report<'_>) -> Color {
     let [val, theme, tint, shade] = attributes;
     Color {
-        value: value(element, names, val, hex_color, report),
+        value: value(element, names, val, word_hex_color, report),
         theme: value(element, names, theme, ThemeColor::from_xml, report),
         tint: value(element, names, tint, hex_byte, report),
         shade: value(element, names, shade, hex_byte, report),
@@ -416,6 +416,18 @@ pub(super) fn shading(element: Element<'_>, names: &Names, report: Report<'_>) -
     }
 }
 
+/// ST_HexColor as Word reads it: also six hexadecimal digits after one `#`, which the
+/// schema does not allow. Word reads `#FF0000` as `FF0000` in the colour of text, of an
+/// underline and in the fill of run and paragraph shading, and saves it without the `#`
+/// (`word-rules/E-color-hash.docx`, #689).
+fn word_hex_color(value: &str) -> Option<ColorValue> {
+    match value.strip_prefix('#') {
+        Some(digits) if digits.len() == 6 => hex_color(digits),
+        Some(_) => None,
+        None => hex_color(value),
+    }
+}
+
 /// ST_HexColor: `auto`, or red, green and blue in hexadecimal.
 fn hex_color(value: &str) -> Option<ColorValue> {
     if value == "auto" {
@@ -428,9 +440,11 @@ fn hex_color(value: &str) -> Option<ColorValue> {
     Some(ColorValue::Rgb(byte(0)?, byte(2)?, byte(4)?))
 }
 
-/// ST_UcharHexNumber: one byte in two hexadecimal digits.
+/// ST_UcharHexNumber: one byte in two hexadecimal digits, or in one, which the schema
+/// does not allow: Word reads a theme tint or shade of "4" as "04" and saves it so
+/// (`word-rules/E-value-theme-tint-short.docx`, #695).
 fn hex_byte(value: &str) -> Option<u8> {
-    let digits = value.len() == 2 && value.bytes().all(|b| b.is_ascii_hexdigit());
+    let digits = matches!(value.len(), 1 | 2) && value.bytes().all(|b| b.is_ascii_hexdigit());
     digits.then(|| u8::from_str_radix(value, 16).ok())?
 }
 
@@ -595,12 +609,15 @@ fn tabs(element: Element<'_>, names: &Names, report: Report<'_>) -> Vec<TabStop>
 }
 
 fn spacing(element: Element<'_>, names: &Names, report: Report<'_>) -> Spacing {
+    // ST_TwipsMeasure has no negative values, but Word keeps w:before and w:after of -1
+    // and lets them override a style's spacing (`word-rules/E-value-spacing-minus-one.docx`,
+    // #694): they are read with their sign, and the spacing in effect makes them none.
     let twips = |attribute, report: Report<'_>| {
         value(
             element,
             names,
             attribute,
-            |v| twips_measure(v, false),
+            |v| twips_measure(v, true),
             report,
         )
     };
@@ -670,7 +687,10 @@ fn indentation(element: Element<'_>, names: &Names, report: Report<'_>) -> Inden
         start: length(&["start", "left"], true, report),
         end: length(&["end", "right"], true, report),
         first_line: length(&["firstLine"], false, report),
-        hanging: length(&["hanging"], false, report),
+        // ST_TwipsMeasure has no negative values, but Word reads a negative hanging
+        // indent as a first line indent of its size and saves it so
+        // (`word-rules/E-value-hanging-negative.docx`, #692).
+        hanging: length(&["hanging"], true, report),
         start_chars: chars(&["startChars", "leftChars"], report),
         end_chars: chars(&["endChars", "rightChars"], report),
         first_line_chars: chars(&["firstLineChars"], report),
