@@ -9,12 +9,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use officewright_font::{
-    FaceId, FontBook, FontRequest, FontResolver, GlyphId, Resolution, ResolutionKind,
+    FaceId, FontBook, FontRequest, FontResolver, GenericFamily, GlyphId, Resolution, ResolutionKind,
 };
 use unicode_script::UnicodeScript;
 
+use crate::ir::{Document, FontDescription, FontDesign};
 use crate::report::{LayoutReport, Location, ReportKind};
 use crate::shape::ShapingFace;
+use crate::symbol::SymbolFont;
 
 /// The face a family and style resolve to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +40,11 @@ pub(crate) struct Choice {
 /// The fonts of a layout run.
 pub(crate) struct Fonts<'a> {
     resolver: FontResolver<'a>,
+    /// What the document says about the fonts it names, by name in lower case.
+    described: HashMap<String, FontDescription>,
+    /// The choices made so far, by family as asked for, each for neither bold nor italic,
+    /// bold, italic, and both: text asks for each character.
+    choices: HashMap<String, [Option<Choice>; 4]>,
     /// Every face loaded so far; `None` for one whose file could not be read.
     faces: HashMap<FaceId, Option<Arc<ShapingFace>>>,
     /// The faces that have a character, best first, by character, style and the first
@@ -48,9 +55,6 @@ pub(crate) struct Fonts<'a> {
     /// answer reads the face's character map from the start (#799). Those it did not find
     /// are not kept, so that a glyph the PDF cannot embed is reported wherever it is met.
     found: HashMap<(FaceId, u32), [u64; 4]>,
-    /// The last request [`choose`](Self::choose) answered, with its answer: the characters
-    /// of a run ask for the same family and style one after another.
-    chosen: Option<(String, bool, bool, Choice)>,
     /// How many times [`has_glyph`](Self::has_glyph) asked a face, for its tests.
     #[cfg(test)]
     lookups: usize,
@@ -100,10 +104,11 @@ impl<'a> Fonts<'a> {
     pub(crate) fn new(book: &'a FontBook) -> Self {
         Self {
             resolver: FontResolver::new(book),
+            described: HashMap::new(),
+            choices: HashMap::new(),
             faces: HashMap::new(),
             covering: HashMap::new(),
             found: HashMap::new(),
-            chosen: None,
             #[cfg(test)]
             lookups: 0,
             missing: BTreeMap::new(),
@@ -136,19 +141,79 @@ impl<'a> Fonts<'a> {
         self.substituted.clone_from(&mark.substituted);
         self.report.truncate(mark.entries);
         // Chosen again, a substitute is recorded again.
-        self.chosen = None;
+        self.choices.clear();
     }
 
-    /// The face for `family` in bold and italic, as the resolver chooses it.
+    /// The fonts of `book` for laying out `document`, which says what its fonts are like.
+    pub(crate) fn for_document(book: &'a FontBook, document: &Document) -> Self {
+        let mut fonts = Self::new(book);
+        for font in document.fonts() {
+            fonts
+                .described
+                .entry(font.name().trim().to_lowercase())
+                .or_insert_with(|| font.clone());
+        }
+        fonts
+    }
+
+    /// The face for `family` in bold and italic, as the resolver chooses it
+    /// ([`request`](Self::request)).
     pub(crate) fn choose(&mut self, family: &str, bold: bool, italic: bool) -> Choice {
-        if let Some((_, _, _, choice)) = self
-            .chosen
-            .as_ref()
-            .filter(|last| last.0 == family && (last.1, last.2) == (bold, italic))
-        {
+        let style = usize::from(bold) | (usize::from(italic) << 1);
+        let chosen = self
+            .choices
+            .get(family)
+            .and_then(|styles| styles.get(style));
+        if let Some(Some(choice)) = chosen {
             return *choice;
         }
-        let request = FontRequest::new(family).bold(bold).italic(italic);
+        let choice = self.resolve(family, bold, italic);
+        let styles = self.choices.entry(family.to_owned()).or_default();
+        if let Some(slot) = styles.get_mut(style) {
+            *slot = Some(choice);
+        }
+        choice
+    }
+
+    /// The request for `family` in bold and italic. For a family that is not installed,
+    /// Word takes the font of the other name the document's font table gives (Calibri for
+    /// Public Sans in `form-gsa-dira-dias-template`, Times New Roman for Helvetica Neue in
+    /// `contract-hhs-performance-work-statement`), and Times New Roman where the table says
+    /// nothing about the design (Helvetica Neue in `contract-hhs-teaming-agreement`). That
+    /// it takes Times New Roman for a font the table does not list too, and a common font
+    /// of the design where the table gives one, are hypotheses: no reference has such a
+    /// font missing. What is known of either name counts before the table's design, since
+    /// Word has the common fonts, and other programs give wrong designs for them.
+    fn request(&self, family: &str, bold: bool, italic: bool) -> FontRequest {
+        let request = FontRequest::new(family)
+            .bold(bold)
+            .italic(italic)
+            .generic_if_unknown(GenericFamily::Serif);
+        // No other font has the pictures of a symbol font, and Word has the common ones: a
+        // code that no table maps ([`SymbolFont`]) is drawn as a character of a font
+        // without serifs.
+        if SymbolFont::of(family).is_some() {
+            return request.generic(GenericFamily::SansSerif);
+        }
+        let Some(font) = self.described.get(&family.trim().to_lowercase()) else {
+            return request;
+        };
+        let request = match font.design() {
+            FontDesign::Unknown => request,
+            FontDesign::Serif => request.generic_if_unknown(GenericFamily::Serif),
+            FontDesign::SansSerif | FontDesign::Symbol => {
+                request.generic_if_unknown(GenericFamily::SansSerif)
+            }
+            FontDesign::Monospace => request.generic_if_unknown(GenericFamily::Monospace),
+        };
+        match font.alternative_name() {
+            Some(name) => request.alternative(name),
+            None => request,
+        }
+    }
+
+    fn resolve(&mut self, family: &str, bold: bool, italic: bool) -> Choice {
+        let request = self.request(family, bold, italic);
         let resolution = self.resolver.resolve(&request);
         if resolution.is_substitution() {
             let styles = match self.substituted.get_mut(family) {
@@ -157,7 +222,7 @@ impl<'a> Fonts<'a> {
             };
             *styles |= style_bit(bold, italic);
         }
-        let choice = Choice {
+        Choice {
             face: resolution.face(),
             synthetic_bold: resolution.synthetic_bold(),
             synthetic_italic: resolution.synthetic_italic(),
@@ -168,9 +233,7 @@ impl<'a> Fonts<'a> {
                 ResolutionKind::Exact | ResolutionKind::Alias
             ),
             typographic_ascent: resolution.typographic_ascent(),
-        };
-        self.chosen = Some((family.to_owned(), bold, italic, choice));
-        choice
+        }
     }
 
     /// A loaded face, ready to shape with.
@@ -419,7 +482,7 @@ impl<'a> Fonts<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{book, minimal, renamed};
+    use crate::testing::{book, minimal, renamed, with_family};
 
     /// The messages of `fonts`' report.
     fn messages(fonts: Fonts<'_>) -> Vec<String> {
@@ -477,7 +540,7 @@ mod tests {
 
     #[test]
     fn a_substitute_chosen_again_after_a_rewind_is_reported() {
-        // The last choice is kept (#799), but the report's going back forgets it: a family
+        // The choices are kept, but the report's going back forgets them: a family
         // the book lacks, chosen just before that and again after it, is in the report.
         let book = book(vec![minimal()]);
         let mut fonts = Fonts::new(&book);
@@ -530,5 +593,89 @@ mod tests {
         assert!(bold.synthetic_bold && !bold.synthetic_italic);
         let italic = fonts.choose("Officewright Test", false, true);
         assert!(italic.synthetic_italic && !italic.synthetic_bold);
+    }
+
+    /// A book of one font per family.
+    fn families(names: &[&str]) -> FontBook {
+        book(
+            names
+                .iter()
+                .map(|name| with_family(minimal(), name))
+                .collect(),
+        )
+    }
+
+    /// The family of the face that `fonts` chooses for `family`.
+    fn chosen(fonts: &mut Fonts<'_>, family: &str) -> String {
+        let choice = fonts.choose(family, false, false);
+        assert_eq!(choice, fonts.choose(family, false, false), "{family} again");
+        let face = fonts.face(choice.face.expect("a face")).expect("the font");
+        face.face().names().family().expect("a family").to_owned()
+    }
+
+    #[test]
+    fn a_missing_font_is_replaced_by_what_the_document_says_of_it() {
+        let book = families(&[
+            "Liberation Sans",
+            "Liberation Serif",
+            "Liberation Mono",
+            "Carlito",
+        ]);
+        let mut document = Document::default();
+        let described = |name: &str, alternative: Option<&str>, design| {
+            FontDescription::new(name)
+                .with_alternative_name(alternative.map(Into::into))
+                .with_design(design)
+        };
+        for font in [
+            described("Helvetica Neue", None, FontDesign::Unknown),
+            described("Public Sans", Some("Calibri"), FontDesign::Unknown),
+            // The first description of a name counts.
+            described("public sans", Some("Courier New"), FontDesign::Unknown),
+            described("Unknown Sans", None, FontDesign::SansSerif),
+            described("Unknown Serif", Some("Nowhere"), FontDesign::Serif),
+            described("Unknown Mono", None, FontDesign::Monospace),
+            described("Unknown Symbols", None, FontDesign::Symbol),
+            // What is known of a name counts before the design, and before what is known
+            // of the other name.
+            described("Tahoma", Some("Georgia"), FontDesign::Serif),
+            described("Some Corbel", Some("Corbel"), FontDesign::Serif),
+        ] {
+            document.add_font(font);
+        }
+        let mut fonts = Fonts::for_document(&book, &document);
+        for (family, expected) in [
+            ("Helvetica Neue", "Liberation Serif"),
+            ("PUBLIC SANS", "Carlito"),
+            ("Unknown Sans", "Liberation Sans"),
+            ("Unknown Serif", "Liberation Serif"),
+            ("Unknown Mono", "Liberation Mono"),
+            ("Unknown Symbols", "Liberation Sans"),
+            ("Tahoma", "Liberation Sans"),
+            ("Some Corbel", "Liberation Sans"),
+            // Not in the table: Times New Roman, unless the font is a common one.
+            ("Nameless", "Liberation Serif"),
+            ("Verdana", "Liberation Sans"),
+            ("Symbol", "Liberation Sans"),
+            ("Wingdings 3", "Liberation Sans"),
+            ("Arial", "Liberation Sans"),
+        ] {
+            assert_eq!(chosen(&mut fonts, family), expected, "{family}");
+        }
+    }
+
+    #[test]
+    fn a_choice_is_kept_for_each_style_of_a_family() {
+        let book = families(&["Officewright Test"]);
+        let mut fonts = Fonts::new(&book);
+        for _ in 0..2 {
+            for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+                let choice = fonts.choose("Officewright Test", bold, italic);
+                assert_eq!(
+                    (choice.synthetic_bold, choice.synthetic_italic),
+                    (bold, italic)
+                );
+            }
+        }
     }
 }

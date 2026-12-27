@@ -215,6 +215,13 @@ pub(crate) fn with_middle_dot(font: Vec<u8>) -> Vec<u8> {
     remapped(font, 2, 0xB4, 0xB7)
 }
 
+/// `font` (the test font) with its glyph of `Á` mapped from the dotted circle (U+25CC)
+/// instead, as [`with_period`] does, which HarfRust draws before a mark without a base.
+pub(crate) fn with_dotted_circle(font: Vec<u8>) -> Vec<u8> {
+    // The fourth segment is `Á` alone.
+    remapped(font, 3, 0xC1, 0x25CC)
+}
+
 /// `font`, a TrueType font with long `loca` offsets such as the test font, with glyph
 /// `glyph` damaged: its `loca` entry starts it past the end of `glyf`, so that it, and the
 /// glyph before it, which ends there, cannot be subset (#217).
@@ -389,6 +396,81 @@ pub(crate) fn with_multiplied_a_and_unused_lookups(
     }
     gsub[6..8].copy_from_slice(&feature_list.to_be_bytes());
     gsub[8..10].copy_from_slice(&lookup_list.to_be_bytes());
+    with_table(font, b"GSUB", &gsub)
+}
+
+/// `font` (the test font) with its glyph of `Á` (glyph 4) mapped from `letter` instead, as
+/// [`with_period`] does, and a `GSUB` table whose `init`, `medi` and `fina` features turn
+/// that glyph into glyphs 1, 2 and 3 by one single substitution each, for the script
+/// `script` alone. For a letter that joins on both sides, of a script HarfRust shapes
+/// with its joining shaper once the font has a script record for it (such as the
+/// Mongolian letter A, U+1820, and `mong`), a run of the letter left to right is drawn
+/// as glyph 1, then glyphs 2, then glyph 3, and the letter alone stays glyph 4.
+/// `letter` must come after U+00B4 and before U+FFFF, to keep the `cmap` in order.
+pub(crate) fn with_joining_letter(font: Vec<u8>, letter: u16, script: &[u8; 4]) -> Vec<u8> {
+    let font = remapped(font, 3, 0xC1, letter);
+    let be = |values: &[u16]| -> Vec<u8> { values.iter().flat_map(|v| v.to_be_bytes()).collect() };
+    let mut gsub = be(&[1, 0, 10, 0, 0]);
+    // Script list: `script`, whose default language system has features 0, 1 and 2.
+    gsub.extend(be(&[1]));
+    gsub.extend(script);
+    gsub.extend(be(&[8, 4, 0, 0, 0xFFFF, 3, 0, 1, 2]));
+    let feature_list = u16::try_from(gsub.len()).expect("small");
+    // Feature list, in the order of tags: fina, init and medi, each 6 bytes long after
+    // the 20 of the list's records, each with the lookup of its own index.
+    gsub.extend(be(&[3]));
+    for (index, tag) in [b"fina", b"init", b"medi"].into_iter().enumerate() {
+        let index = u16::try_from(index).expect("small");
+        gsub.extend(tag);
+        gsub.extend(be(&[20 + 6 * index]));
+    }
+    for index in 0..3 {
+        gsub.extend(be(&[0, 1, index]));
+    }
+    let lookup_list = u16::try_from(gsub.len()).expect("small");
+    // Lookup list: three lookups of 20 bytes after its 8, each a single substitution of
+    // glyph 4 by a delta: to 3 (fina), 1 (init) and 2 (medi).
+    let single = |delta: i16| -> Vec<u8> {
+        let mut lookup = be(&[1, 0, 1, 8, 1, 6]);
+        lookup.extend(delta.to_be_bytes());
+        lookup.extend(be(&[1, 1, 4]));
+        lookup
+    };
+    gsub.extend(be(&[3, 8, 28, 48]));
+    for delta in [-1, -3, -2] {
+        gsub.extend(single(delta));
+    }
+    gsub[6..8].copy_from_slice(&feature_list.to_be_bytes());
+    gsub[8..10].copy_from_slice(&lookup_list.to_be_bytes());
+    with_table(font, b"GSUB", &gsub)
+}
+
+/// `font` (the test font) with a `GSUB` table whose `liga` feature joins an `A` (glyph 2)
+/// and an `Á` (glyph 4) into glyph `ligature`.
+pub(crate) fn with_ligature(font: Vec<u8>, ligature: u16) -> Vec<u8> {
+    ligature_of_a(font, 4, ligature)
+}
+
+/// As [`with_ligature`], but of two `A`s.
+pub(crate) fn with_ligature_of_two(font: Vec<u8>, ligature: u16) -> Vec<u8> {
+    ligature_of_a(font, 2, ligature)
+}
+
+/// `font` with a `GSUB` table of a `DFLT` script, the feature `liga` and one lookup, which
+/// joins glyph 2 and glyph `second` into glyph `ligature`.
+fn ligature_of_a(font: Vec<u8>, second: u16, ligature: u16) -> Vec<u8> {
+    let be = |values: &[u16]| -> Vec<u8> { values.iter().flat_map(|v| v.to_be_bytes()).collect() };
+    let mut gsub = be(&[1, 0, 10, 30, 44]);
+    gsub.extend(be(&[1]));
+    gsub.extend(b"DFLT");
+    gsub.extend(be(&[8, 4, 0, 0, 0xFFFF, 1, 0]));
+    gsub.extend(be(&[1]));
+    gsub.extend(b"liga");
+    gsub.extend(be(&[8, 0, 1, 0]));
+    // One lookup of type 4 with one subtable: a coverage of glyph 2 and one set of one
+    // ligature.
+    gsub.extend(be(&[1, 4, 4, 0, 1, 8]));
+    gsub.extend(be(&[1, 8, 1, 14, 1, 1, 2, 1, 4, ligature, 2, second]));
     with_table(font, b"GSUB", &gsub)
 }
 
