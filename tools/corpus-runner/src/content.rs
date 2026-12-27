@@ -11,7 +11,8 @@
 //! Markup Compatibility, and what groups of shapes, canvases and objects shown by a drawing
 //! hold, which the translation leaves out whole, are skipped. So is what Word hides, which
 //! the translation leaves out without an entry: the drawings, VML drawings and embedded
-//! objects of hidden runs, and a paragraph hidden whole, its mark and every run hidden, with
+//! objects of hidden runs and their right-to-left text, which the layout skips before it
+//! reports it, and a paragraph hidden whole, its mark and every run hidden, with
 //! all it holds but its section's properties (of such a paragraph the translation still names
 //! its first text frame and right-to-left text and every ruby, which the scan does not ask
 //! for). Hidden is text whose `w:vanish` is on, as the translation reads it from the run, its
@@ -755,6 +756,10 @@ struct Paragraph {
 struct Run {
     paragraph: Option<bool>,
     hides: Hides,
+    /// Whether its properties set right-to-left text (`w:rtl`), counted once the run is
+    /// read and only if it shows: the layout skips hidden text before it reports
+    /// right-to-left text (#765).
+    rtl: bool,
 }
 
 /// What a start tag tells the scan to do.
@@ -945,6 +950,7 @@ fn start(
                 return Step::Open(Open::Run(Run {
                     paragraph,
                     hides: Hides::default(),
+                    rtl: false,
                 }));
             }
             "rPr" if matches!(open.last(), Some(Open::Run(_))) => {
@@ -1051,6 +1057,16 @@ fn start(
             "textDirection" => {
                 if w_value(tag, names, "val").is_some_and(|value| !HORIZONTAL.contains(&value)) {
                     found.insert("vertical text");
+                }
+            }
+            "rtl" if matches!(open.last(), Some(Open::RunProperties)) => {
+                if on(w_value(tag, names, "val")) {
+                    if let Some(run) = open.iter_mut().rev().find_map(|element| match element {
+                        Open::Run(run) => Some(run),
+                        _ => None,
+                    }) {
+                        run.rtl = true;
+                    }
                 }
             }
             // A section's w:bidi turns its page setup, not its text.
@@ -1320,6 +1336,9 @@ fn end(element: Open, open: &mut [Open], hiding: &Hiding, found: &mut BTreeSet<&
         Open::Run(run) => {
             if !hiding.hides(run.paragraph, run.hides) {
                 shown(open);
+                if run.rtl {
+                    found.insert("right-to-left text");
+                }
             }
         }
         Open::Paragraph(paragraph) => {
@@ -1978,6 +1997,50 @@ pub(crate) mod tests {
             hide(object, "<w:vanish/>")
         ));
         assert!(kinds(&in_box).is_empty(), "{in_box}");
+    }
+
+    /// #765: right-to-left text in a hidden run of a paragraph that shows is not found, as
+    /// the layout skips hidden text before it reports right-to-left text; whether the run is
+    /// hidden is known only once its properties are read.
+    #[test]
+    fn right_to_left_text_in_a_hidden_run_is_not_found() {
+        let shown = "<w:r><w:t>a</w:t></w:r>";
+        let run = |properties: &str| {
+            format!("<w:p>{shown}<w:r><w:rPr>{properties}</w:rPr><w:t>b</w:t></w:r></w:p>")
+        };
+        for properties in [
+            "<w:vanish/><w:rtl/>",
+            "<w:rtl/><w:vanish/>",
+            r#"<w:rtl w:val="0"/>"#,
+        ] {
+            let body = run(properties);
+            assert!(kinds(&body).is_empty(), "{body}");
+        }
+        for properties in ["<w:rtl/>", r#"<w:vanish w:val="0"/><w:rtl/>"#] {
+            let body = run(properties);
+            assert_eq!(kinds(&body), ["right-to-left text"], "{body}");
+        }
+        // A paragraph mark's w:rtl is counted as before, with no run of its own.
+        let mark = format!("<w:p><w:pPr><w:rPr><w:rtl/></w:rPr></w:pPr>{shown}</w:p>");
+        assert_eq!(kinds(&mark), ["right-to-left text"], "{mark}");
+        // Hidden by its character style.
+        let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let w = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        let document = format!(
+            r#"<w:p {w}><w:r><w:t>a</w:t></w:r><w:r><w:rPr><w:rStyle w:val="Hidden"/><w:rtl/></w:rPr><w:t>b</w:t></w:r></w:p>"#
+        );
+        let styles = format!(
+            r#"<w:style {w} w:type="character" w:styleId="Hidden"><w:rPr><w:vanish/></w:rPr></w:style>"#
+        );
+        let scanned = scan_bytes(package_with(
+            &document,
+            ["", "", ""],
+            "",
+            &styles,
+            [&format!("{rel}/settings"), &format!("{rel}/styles")],
+        ))
+        .unwrap();
+        assert!(scanned.kinds.is_empty(), "{scanned:?}");
     }
 
     /// #675: a paragraph hidden whole, its mark and every run hidden, shows nothing in Word
