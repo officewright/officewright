@@ -1895,12 +1895,16 @@ fn a_list_label_takes_the_paragraph_style_and_the_marks_character_style() {
         paragraph("", &item(0, r#"<w:rStyle w:val="Strong"/>"#)),
         // A level that gives only a size.
         paragraph("", &item(1, r#"<w:sz w:val="28"/>"#)),
-        // Only the character style's underline is left out: one of the paragraph style,
-        // and one written on the mark itself, stay. No render shows these yet (#298).
+        // Nor an underline of the paragraph style, or one written on the mark itself
+        // (word-rules/E-list-label-mark-style.docx, cases 07 to 09, #816).
         paragraph("Lined", &item(0, r#"<w:rStyle w:val="Strong"/>"#)),
+        paragraph("Lined", &item(0, "")),
         paragraph(
             "",
-            &item(0, r#"<w:rStyle w:val="Strong"/><w:u w:val="dotted"/>"#),
+            &item(
+                0,
+                r#"<w:rStyle w:val="Strong"/><w:u w:val="dotted" w:color="00FF00"/>"#,
+            ),
         ),
     ]
     .concat();
@@ -1927,11 +1931,20 @@ fn a_list_label_takes_the_paragraph_style_and_the_marks_character_style() {
         (Some(UnderlineStyle::Single), ColorValue::Rgb(255, 0, 0))
     );
     assert_eq!(labels[2].size(), Pt(8.0));
-    assert_eq!(
-        (labels[3].underline(), labels[3].underline_color()),
-        (Some(UnderlineStyle::Double), ColorValue::Rgb(0, 0, 255))
-    );
-    assert_eq!(labels[4].underline(), Some(UnderlineStyle::Dotted));
+    for (place, underline) in [
+        (3, UnderlineStyle::Single),
+        (4, UnderlineStyle::Double),
+        (5, UnderlineStyle::Dotted),
+    ] {
+        let label = &labels[place];
+        assert_eq!(
+            (label.underline(), label.underline_color()),
+            (None, ColorValue::Auto),
+            "{place}"
+        );
+        let mark = formats.paragraph_mark(paragraphs(&document)[place]);
+        assert_eq!(mark.underline(), Some(underline), "{place}");
+    }
 
     // A paragraph of another document is labelled by its own document's numbering and
     // styles.
@@ -1941,6 +1954,70 @@ fn a_list_label_takes_the_paragraph_style_and_the_marks_character_style() {
     let label = document.formats().list_label(theirs).unwrap();
     assert_eq!(label, other.formats().list_label(theirs).unwrap());
     assert_eq!(label.size(), Pt(10.0));
+}
+
+#[test]
+fn a_list_label_takes_a_highlight_of_the_mark_itself_and_what_its_level_gives() {
+    // #816: word-rules/E-list-label-mark-highlight.docx, cases 01 and 02, and, for the
+    // highlight of a level, E-list-label-rstyle.docx, case 02 (#308).
+    let level = |ilvl: i64, r_pr: &str| {
+        format!(
+            r#"<w:lvl w:ilvl="{ilvl}"><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:rPr>{r_pr}</w:rPr></w:lvl>"#
+        )
+    };
+    let numbering = format!(
+        r#"<w:abstractNum w:abstractNumId="10">{}{}</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="10"/></w:num>"#,
+        level(0, ""),
+        level(
+            1,
+            r#"<w:u w:val="wave" w:color="0000FF"/><w:highlight w:val="green"/>"#
+        ),
+    );
+    let styles = [
+        defaults(""),
+        r#"<w:style w:type="character" w:styleId="Marked"><w:name w:val="Marked"/><w:rPr><w:u w:val="single"/><w:highlight w:val="yellow"/></w:rPr></w:style>"#.to_owned(),
+        r#"<w:style w:type="paragraph" w:styleId="Bright"><w:name w:val="Bright"/><w:rPr><w:u w:val="double"/><w:highlight w:val="red"/></w:rPr></w:style>"#.to_owned(),
+    ]
+    .concat();
+    let marked = r#"<w:rStyle w:val="Marked"/>"#;
+    let cyan = r#"<w:rStyle w:val="Marked"/><w:highlight w:val="cyan"/>"#;
+    let cases = [
+        // The paragraph style, the level, what is on the mark, and the label's highlight.
+        ("", 0, marked, None),
+        ("Bright", 0, "", None),
+        ("Bright", 0, cyan, Some(Highlight::Cyan)),
+        ("Bright", 1, cyan, Some(Highlight::Green)),
+        ("Bright", 1, "", Some(Highlight::Green)),
+    ];
+    let body: String = cases
+        .iter()
+        .map(|(style, level, r_pr, _)| {
+            paragraph(
+                style,
+                &format!(
+                    r#"<w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="1"/></w:numPr><w:rPr>{r_pr}</w:rPr>"#
+                ),
+            )
+        })
+        .collect();
+    let document = build(&body, &styles, Some(&numbering));
+    let mut formats = document.formats();
+    for (place, (style, level, r_pr, highlight)) in cases.into_iter().enumerate() {
+        let label = formats
+            .list_label(paragraphs(&document)[place])
+            .expect("a label");
+        assert_eq!(label.highlight(), highlight, "{style} {level} {r_pr}");
+        // The level's underline is the label's.
+        let underline = match level {
+            0 => (None, ColorValue::Auto),
+            _ => (Some(UnderlineStyle::Wave), ColorValue::Rgb(0, 0, 255)),
+        };
+        assert_eq!(
+            (label.underline(), label.underline_color()),
+            underline,
+            "{style} {level} {r_pr}"
+        );
+    }
 }
 
 #[test]

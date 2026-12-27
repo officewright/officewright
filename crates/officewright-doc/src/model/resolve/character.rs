@@ -172,15 +172,20 @@ impl Formats<'_> {
             }
         }
         if let Some(character) = &character {
-            let underline = (effect.underline_style, effect.underline_color);
             effect.overlay(character);
-            // Word gives a list label the size of the mark's character style but not its
-            // underline: word-rules/E-list-label-format.docx, case 05 (#330).
-            if matches!(resolving, Resolving::Label(_)) {
-                (effect.underline_style, effect.underline_color) = underline;
-            }
+        }
+        // Of the highlights below the level, Word draws only one written on the mark itself
+        // behind a list label: word-rules/E-list-label-mark-highlight.docx (#816).
+        if matches!(resolving, Resolving::Label(_)) {
+            effect.highlight = None;
         }
         effect.overlay(&direct);
+        // Word underlines a list label only as its level says, whatever the mark, its
+        // character style and the paragraph style give: word-rules/E-list-label-format.docx,
+        // case 05 (#330), and E-list-label-mark-style.docx, cases 07 to 09 (#816).
+        if matches!(resolving, Resolving::Label(_)) {
+            (effect.underline_style, effect.underline_color) = (None, None);
+        }
         if let Some(label) = label {
             effect.overlay(label);
         }
