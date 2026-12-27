@@ -64,6 +64,7 @@ PIXELS = (
     # Two clips: the blue fill shows only where both overlap.
     ((375, 325), BLUE),
     ((325, 375), WHITE),
+    ((425, 275), WHITE),
     # The stars: a point and the middle, which the even-odd rule leaves out.
     ((122, 250), GREEN),
     ((122, 220), WHITE),
