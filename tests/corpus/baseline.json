@@ -900,7 +900,7 @@
     "tests/corpus/business/form-gsa-dira-dias-template.docx": {
       "line_agreement": 0.9027,
       "page_break_agreement": 0.5714,
-      "ssim_mean": 0.7015,
+      "ssim_mean": 0.7018,
       "ssim_min": 0.5865,
       "text_score": 0.9362
     },
@@ -972,11 +972,11 @@
       "text_score": 0.4971
     },
     "tests/corpus/business/report-hhs-usability-test-report.docx": {
-      "line_agreement": 0.7491,
+      "line_agreement": 0.7909,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.751,
+      "ssim_mean": 0.7511,
       "ssim_min": 0.5781,
-      "text_score": 0.9814
+      "text_score": 0.9913
     },
     "tests/corpus/business/report-usds-tech-challenge-playbook.docx": {
       "line_agreement": 0.4648,
@@ -2705,8 +2705,8 @@
     },
     "tests/corpus/word-rules/E-table-nested-empty-para-14.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9901,
-      "ssim_min": 0.9901,
+      "ssim_mean": 0.9959,
+      "ssim_min": 0.9959,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-table-row-cant-split-tall.docx": {
@@ -2840,8 +2840,8 @@
     },
     "tests/corpus/word-rules/E-table-style-header-rows-format.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.7986,
-      "ssim_min": 0.7986,
+      "ssim_mean": 0.9734,
+      "ssim_min": 0.9734,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-table-style-header-rows-off.docx": {
