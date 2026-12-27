@@ -1208,8 +1208,9 @@ fn a_tab_in_complex_script_text_has_the_complex_script_font() -> TestResult {
 
 #[test]
 fn text_whose_drawn_and_source_bytes_differ_keeps_its_text() -> TestResult {
-    // In Symbol, which is not installed, its code U+F061 (three bytes) is drawn `α` (two),
-    // U+F031 (three) `1` (one) and `x` (one) `ξ` (two): as many characters, other bytes.
+    // In Symbol, which is not installed, its codes U+F061 and U+F031 are drawn `α` and `1`
+    // and read so, as Word's tables have them, while `x` is drawn `ξ` (two bytes) and reads
+    // as its code U+F078 (three; #774): as many characters, other bytes.
     let book = book()?;
     let mut document = Document::default();
     let symbol = document.add_run_style(base().with_fonts(RunFonts::new("Symbol")));
@@ -1228,7 +1229,7 @@ fn text_whose_drawn_and_source_bytes_differ_keeps_its_text() -> TestResult {
         .collect();
     assert_eq!(
         texts.concat(),
-        r"\u{f061}\u{f062}xyz \u{f031}\u{f032} and plain words after",
+        r"αβ\u{f078}\u{f079}\u{f07a}\u{f020}12 and plain words after",
         "{}",
         painted.text()
     );
