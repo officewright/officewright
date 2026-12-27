@@ -57,7 +57,8 @@ crates/
                         borders by Word's conflict rules, shading, nesting, rows cut across pages
                         between the lines of their cells and header rows repeated as Word does them,
                         and text taller than a row of exact height cut off at the top of its cell's
-                        bottom margin, its pictures drawn whole, as Word draws them;
+                        bottom margin, or at the bottom of a merged cell, its pictures drawn whole,
+                        as Word draws them;
                         not yet: rows tied by a vertically merged cell are not cut, nor a nested
                         table's rows inside their lines, a nested table's header rows are not
                         repeated, and a PAGE field in repeated header rows or in a row cut over

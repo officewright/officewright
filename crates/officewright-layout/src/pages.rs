@@ -4357,7 +4357,7 @@ mod tests {
         // the row, as it and the ended cell's margins leave no room for a line. The top
         // margin is the row's, so the thirty lines start 50 pt down on every page too, as
         // Word moves the text of every cell of a row down by one cell's top margin
-        // (`tables::Prepared::laid_margins`; that it does so on every page of a row cut
+        // (`tables::Prepared::lay_out_cell`; that it does so on every page of a row cut
         // over pages is a hypothesis until a Word render).
         let ended = laid(&|style| {
             use crate::ir::CellMargins;

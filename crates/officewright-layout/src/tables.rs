@@ -42,6 +42,8 @@ const WORD_MAX_CELLS: usize = 63;
 thread_local! {
     /// How many ends [`Stacked::fit`] tried on this thread: for the tests of its cost.
     pub(crate) static FIT_TRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How often the margins of a cell were looked up on this thread: likewise.
+    static MARGIN_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The most that table rows draw again on later pages, on all pages together, as page
@@ -517,13 +519,17 @@ impl<'d, 'l> Prepared<'d, 'l> {
             let own = placed_cells
                 .clone()
                 .any(|placed| placed.merge == Merge::Single);
+            let top = Pt(self.largest_margin(row, CellMargins::top));
             let mut line: f64 = 0.0;
             for placed in placed_cells {
                 let cell = self.cell(row, placed.cell);
                 laid.push(match (cell, placed.merge) {
-                    (Some(cell), Merge::Single | Merge::Spans(_)) => {
-                        Some(self.lay_out_cell((row, placed, cell), true, &mut labels, context))
-                    }
+                    (Some(cell), Merge::Single | Merge::Spans(_)) => Some(self.lay_out_cell(
+                        (row, placed, cell),
+                        (top, true),
+                        &mut labels,
+                        context,
+                    )),
                     (Some(cell), Merge::Continues) => {
                         // A cell merged into the one above draws nothing of its own, but
                         // its paragraphs keep their labels. Hypothesis until a Word render
@@ -543,8 +549,12 @@ impl<'d, 'l> Prepared<'d, 'l> {
                         } else {
                             // In a row with no cell of its own it is measured all the
                             // same: its first line counts in the row's height.
-                            let measured =
-                                self.lay_out_cell((row, placed, cell), false, &mut labels, context);
+                            let measured = self.lay_out_cell(
+                                (row, placed, cell),
+                                (top, false),
+                                &mut labels,
+                                context,
+                            );
                             line = line.max(measured.first_line());
                         }
                         None
@@ -564,16 +574,32 @@ impl<'d, 'l> Prepared<'d, 'l> {
     }
 
     /// Lays out the content of `cell`, `placed` in row `row`, at its width, with its
-    /// margins; its text's automatic colour decided by its shading or the table's where
-    /// `drawn`, and else as on white, for a cell measured only.
+    /// margins at the start, the end and the bottom, its own or the table's, and at the
+    /// top `top`, the largest top margin of the row's cells; its text's automatic colour
+    /// decided by its shading or the table's where `drawn`, and else as on white, for a
+    /// cell measured only.
+    ///
+    /// Word's renders show a top margin moving the text of every cell of its row down:
+    /// `E-table-row-exact-margins.docx`, cases 01 and 02, where only the first cell of a
+    /// row has a top margin, 10 pt, and the other cells' text starts 10 pt down with it
+    /// (cases 04 and 05, where every cell has it, alike), and
+    /// `E-table-vmerge-heights.docx` and `-14`, case 07, where the top margin of a merge
+    /// starting in a row moves the merge beside it down. Hypotheses until a Word render:
+    /// the cells of the row merged into the cells above and those that hide their mark
+    /// count with their own margins, as they do in the row's largest bottom margin; a
+    /// merge takes the top margin of its first row; each piece of a row cut over pages
+    /// takes it; the rows of a nested table take theirs from their own cells; a row of no
+    /// exact height grows to hold the cells it moves down; and each cell keeps its own
+    /// bottom margin in such a row (in row 2 of case 07, whose cells have bottom margins
+    /// of 0, 4 and 0 pt, the cell with the margin is also the tallest).
     fn lay_out_cell(
         &self,
         (row, placed, cell): (usize, &Placed, &'d Cell),
-        drawn: bool,
+        (top, drawn): (Pt, bool),
         labels: &mut Labels<'_>,
         context: &mut Context<'d, '_, '_>,
     ) -> LaidCell<'d> {
-        let margins = self.laid_margins(row, cell);
+        let margins = self.margins(cell).with_top(top);
         let width = self.content_width(placed, &margins);
         let mut location = self.location.clone();
         for step in [
@@ -1179,7 +1205,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 if drawn.height.0 > reach + EPSILON {
                     // Taller than its row of exact height: its text is cut off at the cell's
                     // box, from below the row's top border to the top of the cell's bottom
-                    // margin, and its pictures are drawn whole, over what follows. Word's
+                    // margin, a merged cell's at the border below it, and its pictures are
+                    // drawn whole, over what follows. Word's
                     // render of `E-table-row-exact-height.docx`, whose cells have no top or
                     // bottom margin, cuts the text at the top of the next row's border, as
                     // does `E-table-row-exact-margins.docx` with a top margin alone (case
@@ -1232,8 +1259,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
                         ReportKind::Overflow,
                         &self.location,
                         "text taller than its table row of exact height is cut off at the top \
-                         of its cell's bottom margin, as Word cuts it, and pictures there are \
-                         drawn whole"
+                         of its cell's bottom margin, or at the bottom of a merged cell, and \
+                         pictures there are drawn whole"
                             .to_owned(),
                     );
                     if cut_off {
@@ -1300,28 +1327,10 @@ impl<'d, 'l> Prepared<'d, 'l> {
 
     /// The margins of `cell`: its own, else the table's.
     fn margins(&self, cell: &Cell) -> CellMargins {
+        #[cfg(test)]
+        MARGIN_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
         cell.margins()
             .unwrap_or_else(|| self.table.props().cell_margins())
-    }
-
-    /// The margins `cell` of row `row` is laid out with: its own or the table's at the
-    /// start, the end and the bottom, and at the top the largest top margin of the row's
-    /// cells. Word's renders show a top margin moving the text of every cell of its row
-    /// down: `E-table-row-exact-margins.docx`, cases 01 and 02, where only the first cell
-    /// of a row has a top margin, 10 pt, and the other cells' text starts 10 pt down with
-    /// it (cases 04 and 05, where every cell has it, alike), and
-    /// `E-table-vmerge-heights.docx` and `-14`, case 07, where the top margin of a merge
-    /// starting in a row moves the merge beside it down. Hypotheses until a Word render:
-    /// the cells of the row merged into the cells above and those that hide their mark
-    /// count with their own margins, as they do in the row's largest bottom margin; a
-    /// merge takes the top margin of its first row; each piece of a row cut over pages
-    /// takes it; the rows of a nested table take theirs from their own cells; a row of no
-    /// exact height grows to hold the cells it moves down; and each cell keeps its own
-    /// bottom margin in such a row, as no render has its cells with different bottom
-    /// margins.
-    fn laid_margins(&self, row: usize, cell: &Cell) -> CellMargins {
-        self.margins(cell)
-            .with_top(Pt(self.largest_margin(row, CellMargins::top)))
     }
 
     /// The largest bottom margin of the cells of row `row`.
@@ -1621,12 +1630,12 @@ impl<'d, 'l> Prepared<'d, 'l> {
 
 /// The borders along the grid line between the cells `above` and the cells `below`,
 /// each in order: one segment wherever the cells on either side change, sides of the
-/// same border joined; and the room the line takes, that of its thickest border, those
-/// inside merged cells included, which are not drawn. A row of only cells that go on
-/// merges from above has the room of its top border all the same (Word's render of
-/// `E-table-vmerge-heights.docx`, case 10, where the two rows of three merges are each
-/// a border and a line high); that a border inside a merged cell counts where it is
-/// thicker than those drawn beside it is a hypothesis.
+/// same border joined; and the room the line takes, that of its thickest border. A
+/// border inside a merged cell is not drawn. It has room only above a row of nothing but
+/// cells that go on merges from above (Word's render of `E-table-vmerge-heights.docx`,
+/// case 10, where the two rows of three merges are each a border and a line high); that
+/// it has none beside cells that start in the row is a hypothesis, as no render has it
+/// thicker there than the borders drawn.
 fn horizontal_line(
     above: &[(&Placed, &Cell)],
     below: &[(&Placed, &Cell)],
@@ -1653,6 +1662,9 @@ fn horizontal_line(
             .map(|_| *next)
     };
     let (mut next_above, mut next_below) = (0, 0);
+    let only_merged = below
+        .iter()
+        .all(|(placed, _)| placed.merge == Merge::Continues);
     let mut segments: Vec<Segment> = Vec::new();
     let mut room: f64 = 0.0;
     for pair in cuts.windows(2) {
@@ -1679,7 +1691,9 @@ fn horizontal_line(
         let Some(border) = conflict(upper_side, lower_side) else {
             continue;
         };
-        room = room.max(border.width().0);
+        if !merged || only_merged {
+            room = room.max(border.width().0);
+        }
         // No line inside a merged cell.
         if merged {
             continue;
@@ -1791,12 +1805,16 @@ impl LaidCell<'_> {
         self.content.units.len() - self.next.min(self.content.units.len())
     }
 
-    /// The height of its first unit, with its margins but not the space above it: a
-    /// paragraph's first line without the space before the paragraph, or the first band
-    /// of a table and the border below it.
+    /// The height of its first unit, with its margins but without the space above and
+    /// below it: a paragraph's first line, or the first band of a table and the border
+    /// below it. Word leaves out the space before the paragraph (`heights`, case 08);
+    /// that it leaves out the space after it too, where the content is one line, is a
+    /// hypothesis, since a merge of one line and one of more give their row the same
+    /// height (cases 01 to 06, without such space).
     fn first_line(&self) -> f64 {
-        let above = self.content.units.first().map_or(0.0, |unit| unit.top);
-        let first = self.content.extent(0, self.content.units.len().min(1)) - above;
+        let first = self.content.units.first().map_or(0.0, |unit| {
+            unit.height + self.content.closing(unit).map_or(0.0, |line| line.height.0)
+        });
         self.margins.top().0 + first + self.margins.bottom().0
     }
 }
@@ -3739,6 +3757,184 @@ mod tests {
             .map(|(_, y0, _, _, _)| y0)
             .collect();
         assert!(across.iter().all(|y| *y < 1.0), "{across:?} {grid:?}");
+    }
+
+    #[test]
+    fn a_row_s_margins_are_looked_up_a_few_times_for_each_of_its_cells() {
+        // The largest top margin of a row is that of all its cells: it is found once for
+        // the row, not again for each cell, or a row of 80,000 cells takes minutes.
+        let (document, style) = document(CompatMode::Word2013);
+        let lookups = |cells: usize| {
+            let table =
+                Table::default().with_rows(vec![row(vec![
+                    cell(vec![Paragraph::new(style).into()]);
+                    cells
+                ])]);
+            MARGIN_LOOKUPS.with(|lookups| lookups.set(0));
+            laid(&document, &table, (400.0, &[]));
+            MARGIN_LOOKUPS.with(std::cell::Cell::get)
+        };
+        let (few, many) = (lookups(50), lookups(500));
+        assert!(few >= 50 && many <= 11 * few, "{few} {many}");
+    }
+
+    #[test]
+    fn a_border_inside_a_merge_takes_no_room_beside_a_cell_of_the_row() {
+        // The first column is a merge over three rows whose cells each have a box of 4 pt,
+        // the second has a cell of 20 pt in each row and no borders: the rows follow each
+        // other 20 pt apart, and only the merge's top and bottom borders take room.
+        let (document, style) = document(CompatMode::Word2013);
+        let line = BorderSide::Line(Border::default().with_width(Pt(4.0)));
+        let boxed = |merge| {
+            cell(vec![lines(style, 1, "A")])
+                .with_vertical_merge(merge)
+                .with_borders(
+                    CellBorders::default()
+                        .with_top(line)
+                        .with_start(line)
+                        .with_bottom(line)
+                        .with_end(line),
+                )
+        };
+        let own = |text| cell(vec![lines(style, 1, text)]);
+        let table = Table::default()
+            .with_grid([Pt(100.0), Pt(100.0)])
+            .with_rows(vec![
+                row(vec![boxed(VerticalMerge::Restart), own("B")]),
+                row(vec![boxed(VerticalMerge::Continue), own("C")]),
+                row(vec![boxed(VerticalMerge::Continue), own("D")]),
+            ]);
+        let (_, bands) = laid(&document, &table, (400.0, &[]));
+        let heights: Vec<f64> = bands.iter().map(|band| band.height.0).collect();
+        assert_eq!(heights, [68.0]);
+        let y = |text: &str| {
+            glyphs(&bands[0])
+                .into_iter()
+                .find(|(_, _, drawn)| drawn == text)
+                .map(|(_, y, _)| y)
+                .expect("the text")
+        };
+        assert_eq!((y("C") - y("B"), y("D") - y("C")), (20.0, 20.0));
+    }
+
+    #[test]
+    fn a_row_of_merged_cells_only_takes_their_first_line_without_the_space_around_it() {
+        // The second row has no cell of its own: it goes on a merge from the first row and
+        // starts one, "C", or goes on another. Each of its cells counts with its first
+        // line and its margins, the cells going on a merge with those of their own
+        // paragraph, and none with the space before or after its paragraph, whether that
+        // is one line or two (hypotheses but for the space before).
+        let (document, style) = document(CompatMode::Word2013);
+        let paragraph = |count: usize, height: f64, around: f64| {
+            let mut inlines = Vec::new();
+            for line in 0..count {
+                if line > 0 {
+                    inlines.push(Inline::line_break(BreakClear::None, style));
+                }
+                inlines.push(Inline::text("C", style));
+            }
+            let spacing = Spacing::default()
+                .with_before(Pt(around))
+                .with_after(Pt(around))
+                .with_line(LineSpacing::Exact(Pt(height)));
+            Paragraph::new(style)
+                .with_props(ParagraphProps::default().with_spacing(spacing))
+                .with_inlines(inlines)
+        };
+        let merged =
+            |merge, paragraph: Paragraph| cell(vec![paragraph.into()]).with_vertical_merge(merge);
+        let below = |second: Vec<Cell>| {
+            let table = Table::default()
+                .with_grid([Pt(100.0), Pt(100.0)])
+                .with_rows(vec![
+                    row(vec![
+                        merged(VerticalMerge::Restart, paragraph(1, 20.0, 0.0)),
+                        merged(VerticalMerge::Restart, paragraph(1, 20.0, 0.0)),
+                    ]),
+                    row(second),
+                    row(vec![
+                        cell(vec![lines(style, 5, "D")]),
+                        merged(VerticalMerge::Continue, paragraph(0, 20.0, 0.0)),
+                    ]),
+                ]);
+            let (_, bands) = laid(&document, &table, (400.0, &[]));
+            let y = glyphs(&bands[0]).into_iter().chain(
+                bands
+                    .get(1)
+                    .into_iter()
+                    .flat_map(glyphs)
+                    .map(|(x, y, text)| (x, y + bands[0].height.0, text)),
+            );
+            let y: Vec<_> = y.filter(|(_, _, text)| text == "D").collect();
+            // The first baseline of the third row, less that of the first.
+            y.first().expect("the third row").1 - glyphs(&bands[0])[0].1 - 20.0
+        };
+        let go_on = |height, around| merged(VerticalMerge::Continue, paragraph(0, height, around));
+        let start = |count, height, around| {
+            merged(VerticalMerge::Restart, paragraph(count, height, around))
+        };
+        assert_eq!(below(vec![go_on(20.0, 0.0), go_on(20.0, 0.0)]), 20.0);
+        assert_eq!(below(vec![go_on(20.0, 8.0), go_on(20.0, 8.0)]), 20.0);
+        assert_eq!(below(vec![go_on(20.0, 0.0), start(1, 20.0, 8.0)]), 20.0);
+        assert_eq!(below(vec![go_on(20.0, 0.0), start(2, 20.0, 8.0)]), 20.0);
+        // The taller line of the cell that goes on, and its bottom margin.
+        assert_eq!(below(vec![go_on(30.0, 0.0), start(1, 20.0, 0.0)]), 30.0);
+        let margins = CellMargins::default().with_bottom(Pt(7.0));
+        assert_eq!(
+            below(vec![
+                go_on(20.0, 0.0).with_margins(Some(margins)),
+                start(1, 20.0, 0.0),
+            ]),
+            27.0
+        );
+    }
+
+    #[test]
+    fn the_labels_of_a_row_of_merged_cells_only_are_passed_over() {
+        // The second row's cells only go on merges, and are measured for the row's height:
+        // their paragraphs take the labels "AA" and "AAA", which are not drawn, and the
+        // third row's paragraph has its own.
+        let (document, style) = document(CompatMode::Word2013);
+        let label = |text: &str| {
+            Some(Label {
+                text: text.into(),
+                style,
+                suffix: Suffix::Nothing,
+                alignment: LevelAlignment::Start,
+            })
+        };
+        let merged = |merge| cell(vec![lines(style, 1, "B")]).with_vertical_merge(merge);
+        let table = Table::default()
+            .with_grid([Pt(100.0), Pt(100.0)])
+            .with_rows(vec![
+                row(vec![
+                    merged(VerticalMerge::Restart),
+                    merged(VerticalMerge::Restart),
+                ]),
+                row(vec![
+                    merged(VerticalMerge::Continue),
+                    merged(VerticalMerge::Continue),
+                ]),
+                row(vec![
+                    merged(VerticalMerge::Continue),
+                    cell(vec![lines(style, 1, "B")]),
+                ]),
+            ]);
+        let labels = [
+            None,
+            None,
+            label("AA"),
+            label("AAA"),
+            label("AAAA"),
+            label("A"),
+        ];
+        let (_, bands) = laid(&document, &table, (400.0, &labels));
+        let text: String = bands
+            .iter()
+            .flat_map(glyphs)
+            .map(|(_, _, text)| text)
+            .collect();
+        assert_eq!(text, "BBAB");
     }
 
     #[test]
