@@ -428,7 +428,7 @@ pub fn measure_against(report: &Report, main: Option<&Report>, same_fonts: bool)
             .fold(1.0, f64::min);
         let mut measure = Measure::counted(
             format!(
-                "{below} of {} below 0.99 (lowest {lowest:.4})",
+                "{below} of {} below {TEXT_LIMIT} (lowest {lowest:.4})",
                 scored.len()
             ),
             below,
@@ -916,12 +916,16 @@ pub fn degradations(report: &Report) -> Degradations {
     out
 }
 
-/// Of the documents row 5 fails, those Word set in fonts the run lacks, each with its
-/// `text_score` and those fonts, all of them named: a line above the table that keeps what
-/// only the release run with Word's fonts can show apart from faults of the layout. Row 5
-/// counts them all the same. A font is lacking when the layout reports that it drew another
-/// in its place that is no metric-compatible one.
-fn set_in_fonts_the_run_lacks(report: &Report) -> Option<String> {
+/// Of the documents row 5 fails, those that ask for fonts the run lacks: a line above the
+/// table that names each with its `text_score`, those fonts, all of them, and how much of
+/// its text is in them. It points to a possible cause of the miss, no more. Word's export
+/// holds the fonts a document asks for, which Word may not have had either (the reference's
+/// row of `SOURCES.md` lists the "fonts Word substituted"): a font both lack points to the
+/// choice of the fallback. A font is lacking when the layout reports a fallback for it. The
+/// share is of all the text the export holds, stories no page shows among them, and is left
+/// out where the characters are not counted. A run without layout reports (`--ours`) has no
+/// line. Row 5 counts these documents all the same.
+fn asking_for_fonts_the_run_lacks(report: &Report) -> Option<String> {
     let mut failing = 0;
     let mut items = Vec::new();
     for file in &report.files {
@@ -936,42 +940,77 @@ fn set_in_fonts_the_run_lacks(report: &Report) -> Option<String> {
             .layout_report
             .iter()
             .flatten()
-            .filter(|entry| {
-                entry.kind == "font-substituted" && entry.message.contains("\" (fallback")
-            })
-            .filter_map(|entry| substituted(&entry.message))
+            .filter(|entry| entry.kind == "font-substituted")
+            .filter_map(|entry| fallback_for(&entry.message))
             .map(str::to_lowercase)
             .collect();
+        let lacking = |font: &str| replaced.contains(&font.to_lowercase());
         let fonts: Vec<&str> = scores
             .word_fonts
             .iter()
             .flatten()
             .map(String::as_str)
-            .filter(|font| replaced.contains(&font.to_lowercase()))
+            .filter(|font| lacking(font))
             .collect();
-        if !fonts.is_empty() {
-            items.push(format!(
-                "{} {:.4} ({})",
-                file_name(&file.path),
-                scores.text_score,
-                fonts.join(", ")
-            ));
+        if fonts.is_empty() {
+            continue;
         }
+        let share = scores.word_font_characters.as_ref().map(|characters| {
+            let total = characters.values().sum();
+            let in_them = characters
+                .iter()
+                .filter(|(font, _)| lacking(font))
+                .map(|(_, count)| count)
+                .sum();
+            format!(", {}", share_of_text(in_them, total))
+        });
+        items.push(format!(
+            "{} {:.4} ({}{})",
+            file_name(&file.path),
+            scores.text_score,
+            fonts.join(", "),
+            share.unwrap_or_default()
+        ));
     }
     (!items.is_empty()).then(|| {
         format!(
-            "Row 5, of {failing} documents below {TEXT_LIMIT}, {} set in fonts this run lacks: {}",
+            "Row 5, of {failing} documents below {TEXT_LIMIT}, {} ask for fonts this run lacks: {}",
             items.len(),
             items.join(", ")
         )
     })
 }
 
-/// The lines above the table that name the documents of row 5 set in fonts the run lacks and
+/// The family for which a `font-substituted` entry says the layout fell back to a font that
+/// is no metric-compatible one.
+fn fallback_for(message: &str) -> Option<&str> {
+    substituted(message).filter(|_| message.contains("\" (fallback"))
+}
+
+/// How much `part` characters are of `total`, in percent: two significant digits below 1 %,
+/// whole percent from there on, and neither "0 %" for some characters nor "100 %" for
+/// less than all.
+fn share_of_text(part: u64, total: u64) -> String {
+    if part == 0 {
+        // The font is in the export, but only in single characters and paragraph marks.
+        return "in no run of two or more characters".to_owned();
+    }
+    let percent = 100.0 * part as f64 / total as f64;
+    if percent < 1.0 {
+        let decimals = (1.0 - percent.log10().floor()) as usize;
+        format!("{percent:.decimals$} % of the text")
+    } else if part < total && percent >= 99.5 {
+        ">99 % of the text".to_owned()
+    } else {
+        format!("{percent:.0} % of the text")
+    }
+}
+
+/// The lines above the table that name the documents of row 5 that ask for fonts the run lacks and
 /// what rows 11 and 12 find, by the paths of the report, so that a miss can be read without
 /// opening the report.
 pub fn findings(report: &Report) -> Vec<String> {
-    let mut lines: Vec<String> = set_in_fonts_the_run_lacks(report).into_iter().collect();
+    let mut lines: Vec<String> = asking_for_fonts_the_run_lacks(report).into_iter().collect();
     let silent = silences(report);
     if !silent.found.is_empty() {
         let items: Vec<String> = silent
@@ -1114,6 +1153,10 @@ pub fn passes(measures: &[Measure]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    use officewright_font::{FontBook, FontRequest};
+
     use super::*;
 
     fn scores(pages: usize, text: f64, lines: usize, agreeing: usize, fonts: &[&str]) -> Scores {
@@ -1144,6 +1187,7 @@ mod tests {
             fonts_not_embedded: Some(Vec::new()),
             word_fonts: Some(fonts.iter().map(|font| (*font).to_owned()).collect()),
             word_fonts_complete: Some(true),
+            word_font_characters: None,
             word_text_fonts: Some(BTreeMap::from([(
                 "main".to_owned(),
                 fonts.iter().map(|font| (*font).to_owned()).collect(),
@@ -2067,10 +2111,11 @@ mod tests {
         assert_eq!(branch.new_against(&Silences::default()), 0);
     }
 
-    /// Row 5 counts a document set in fonts the run lacks, and the line above the table
-    /// names it with its value and those fonts, however many there are.
+    /// Row 5 counts a document that asks for fonts the run lacks, and the line above the
+    /// table names it with its value, those fonts and their share of its text, however many
+    /// documents there are.
     #[test]
-    fn documents_below_row_5_in_fonts_the_run_lacks_are_named() {
+    fn documents_below_row_5_asking_for_fonts_the_run_lacks_are_named() {
         let mut report = good();
         assert_eq!(findings(&report), Vec::<String>::new());
         // Drawn in another font: Georgia and Cambria. Not lacking: Helvetica, whose twin is
@@ -2119,8 +2164,20 @@ mod tests {
         assert_eq!(
             findings(&report),
             [
-                "Row 5, of 2 documents below 0.99, 1 set in fonts this run lacks: \
+                "Row 5, of 2 documents below 0.99, 1 ask for fonts this run lacks: \
                  poster.docx 0.9899 (Cambria, georgia)"
+            ]
+        );
+        // With the characters counted, the share of those fonts, in any case of the name.
+        scores_of(&mut report, "c/poster.docx").word_font_characters = Some(BTreeMap::from(
+            [("Cambria", 1), ("Georgia", 2), ("Helvetica", 17)]
+                .map(|(font, count)| (font.to_owned(), count)),
+        ));
+        assert_eq!(
+            findings(&report),
+            [
+                "Row 5, of 2 documents below 0.99, 1 ask for fonts this run lacks: \
+                 poster.docx 0.9899 (Cambria, georgia, 15 % of the text)"
             ]
         );
         assert!(
@@ -2144,8 +2201,87 @@ mod tests {
             })
             .collect();
         let lines = findings(&Report::new(many));
-        assert!(lines[0].starts_with("Row 5, of 23 documents below 0.99, 23 set in"));
+        assert!(lines[0].starts_with("Row 5, of 23 documents below 0.99, 23 ask for"));
         assert_eq!(lines[0].matches(" 0.5000 (Verdana)").count(), 23);
+    }
+
+    #[test]
+    fn a_share_of_the_text_is_neither_none_nor_all_unless_it_is() {
+        let share = |part, total| share_of_text(part, total);
+        assert_eq!(share(1, 50_000), "0.0020 % of the text");
+        assert_eq!(share(36, 25_220), "0.14 % of the text");
+        assert_eq!(share(1, 100), "1 % of the text");
+        assert_eq!(share(481, 7101), "7 % of the text");
+        assert_eq!(share(994, 1000), "99 % of the text");
+        assert_eq!(share(18_819, 18_984), "99 % of the text");
+        assert_eq!(share(995, 1000), ">99 % of the text");
+        assert_eq!(share(99_999, 100_000), ">99 % of the text");
+        assert_eq!(share(7, 7), "100 % of the text");
+        assert_eq!(share(0, 7), "in no run of two or more characters");
+        assert_eq!(share(0, 0), "in no run of two or more characters");
+    }
+
+    /// The text of row 5's criterion and of the row itself name the bound it checks.
+    #[test]
+    fn row_5_names_its_bound() {
+        assert_eq!(CRITERIA[4].1, format!("≥ {TEXT_LIMIT} per document"));
+        let text = &measure(&good(), false)[4].text;
+        assert!(
+            text.starts_with(&format!("0 of 4 below {TEXT_LIMIT} ")),
+            "{text}"
+        );
+    }
+
+    /// The messages the library's font resolution writes into a layout report, in each
+    /// wording of a fallback and without one.
+    #[test]
+    fn fallbacks_are_told_from_the_library_s_messages() {
+        let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fonts");
+        let replaced = |book: &FontBook, request: FontRequest| {
+            let message = book.resolve(&request).to_string();
+            (fallback_for(&message).map(str::to_owned), message)
+        };
+        let check = |book: &FontBook, request: FontRequest, wording: &str| {
+            let family = request.family().to_owned();
+            let (found, message) = replaced(book, request);
+            assert!(message.contains(wording), "{message}");
+            assert_eq!(found, Some(family), "{message}");
+        };
+
+        let mut book = FontBook::new();
+        book.add_dir(&fonts).unwrap();
+        check(
+            &book,
+            FontRequest::new("Verdana"),
+            "(fallback; not installed)",
+        );
+        check(
+            &book,
+            FontRequest::new("Cambria").bold(true),
+            "\"Caladea\", of similar design, is not installed",
+        );
+        let (found, message) = replaced(&book, FontRequest::new("Calibri"));
+        assert_eq!(found, None, "{message}");
+
+        // A book without the metric-compatible twin, and one with the font of similar
+        // design: Liberation Sans under its name.
+        let mut book = FontBook::new();
+        book.add_dir(fonts.join("noto")).unwrap();
+        check(
+            &book,
+            FontRequest::new("Calibri"),
+            "metric-compatible substitute \"Carlito\" is not installed",
+        );
+        book.add_file_as(
+            fonts.join("liberation/LiberationSans-Regular.ttf"),
+            "Caladea",
+        )
+        .unwrap();
+        check(
+            &book,
+            FontRequest::new("Cambria"),
+            "(fallback of similar design;",
+        );
     }
 
     #[test]
