@@ -208,6 +208,13 @@ pub(crate) fn with_combining_acute(font: Vec<u8>) -> Vec<u8> {
     remapped(font, 3, 0xC1, 0x301)
 }
 
+/// `font` (the test font) with its glyph of the acute mapped from the middle dot instead,
+/// as [`with_period`] does: a font with a leader's character that is not its glyph of `A`.
+pub(crate) fn with_middle_dot(font: Vec<u8>) -> Vec<u8> {
+    // The third segment is the acute alone.
+    remapped(font, 2, 0xB4, 0xB7)
+}
+
 /// `font`, a TrueType font with long `loca` offsets such as the test font, with glyph
 /// `glyph` damaged: its `loca` entry starts it past the end of `glyf`, so that it, and the
 /// glyph before it, which ends there, cannot be subset (#217).

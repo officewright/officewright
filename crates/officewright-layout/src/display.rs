@@ -1235,6 +1235,7 @@ impl Painting<'_, '_, '_> {
         let Some(face_id) = choice.face else {
             return;
         };
+        let has_space = self.fonts.has_glyph(face_id, ' ');
         let Some(face) = self.fonts.face(face_id) else {
             return;
         };
@@ -1243,6 +1244,7 @@ impl Painting<'_, '_, '_> {
         let Some(glyph) = face.glyph_id(character) else {
             return;
         };
+        let space = face.glyph_id(' ').filter(|_| has_space);
         // The character scale (`w:w`) of the tab's style widens or narrows each glyph.
         let advance = f64::from(face.advance_width(glyph).unwrap_or(0)) * scale * look.scale;
         if advance <= 0.0 || width <= 0.0 {
@@ -1284,33 +1286,50 @@ impl Painting<'_, '_, '_> {
         }
         let count = fit as usize;
         self.leaders.left -= count;
+        let start = first * pitch;
+        let end = start + count as f64 * pitch;
+        let mut draw = |text: &str, glyph: GlyphId, x: f64, count: usize| {
+            let clusters = (0..count)
+                .map(|index| Cluster {
+                    text: text.to_owned(),
+                    glyphs: vec![DrawnGlyph {
+                        glyph,
+                        x: Pt(index as f64 * pitch),
+                        y: Pt(0.0),
+                    }],
+                })
+                .collect();
+            out.push(DisplayItem::Glyphs(GlyphItem {
+                face: face_id,
+                size: look.size,
+                color: look.color,
+                h_scale: look.scale,
+                synthetic_bold: choice.synthetic_bold,
+                synthetic_italic: choice.synthetic_italic,
+                typographic_ascent: choice.typographic_ascent,
+                origin: Point {
+                    x: Pt(x),
+                    y: Pt(baseline),
+                },
+                clusters,
+            }));
+        };
+        // Word draws a space of the leader's font where the tab starts, when the leader does
+        // not start there, and another where the leader ends, when the text after it does
+        // not: they keep the leader and the text on either side apart as words, however
+        // small the gap (0.15 pt in generated/cv-en-leaders). Where a gap is less than half
+        // a step of 1/600 in there is none, and the two read as one word (E-tab-leader's
+        // case 07; #524). A font without a space draws none, a hypothesis.
+        let apart = |gap: f64| (gap / LEADER_GRID).round() >= 1.0;
+        if let Some(space) = space.filter(|_| apart(start - x)) {
+            draw(" ", space, x, 1);
+        }
         // Each glyph stands for the leader's character, as in Word's PDF text, which reads
         // the dots of a dot leader (E-tab-leader's reference); the tab itself has no text.
-        let text = character.to_string();
-        let clusters = (0..count)
-            .map(|index| Cluster {
-                text: text.clone(),
-                glyphs: vec![DrawnGlyph {
-                    glyph,
-                    x: Pt(index as f64 * pitch),
-                    y: Pt(0.0),
-                }],
-            })
-            .collect();
-        out.push(DisplayItem::Glyphs(GlyphItem {
-            face: face_id,
-            size: look.size,
-            color: look.color,
-            h_scale: look.scale,
-            synthetic_bold: choice.synthetic_bold,
-            synthetic_italic: choice.synthetic_italic,
-            typographic_ascent: choice.typographic_ascent,
-            origin: Point {
-                x: Pt(first * pitch),
-                y: Pt(baseline),
-            },
-            clusters,
-        }));
+        draw(&character.to_string(), glyph, start, count);
+        if let Some(space) = space.filter(|_| apart(x + width - end)) {
+            draw(" ", space, end, 1);
+        }
     }
 
     /// Adds the floating object of item `item`, if it is one, to the page's floats,
@@ -2044,7 +2063,10 @@ mod tests {
     use crate::paragraph::lay_out;
     use crate::report::LayoutReport;
     use crate::shape::Shaper;
-    use crate::testing::{book, minimal, patched, renamed, with_hyphen, with_period};
+    use crate::testing::{
+        book, minimal, patched, renamed, with_damaged_glyph, with_hyphen, with_middle_dot,
+        with_period,
+    };
 
     #[test]
     fn words_are_found_by_cluster_however_many_glyphs_a_cluster_has() {
@@ -2413,6 +2435,15 @@ mod tests {
         (props, vec![Inline::text("A", style), Inline::tab(tab)])
     }
 
+    /// The dots of the leader drawn in `items`, without the spaces around it.
+    fn dots_of(items: &[DisplayItem]) -> GlyphItem {
+        glyph_runs(items)
+            .into_iter()
+            .find(|run| run.clusters.iter().all(|c| c.text == "."))
+            .unwrap_or_else(|| panic!("no leader: {items:?}"))
+            .clone()
+    }
+
     #[test]
     fn a_leader_stands_for_its_characters_in_the_pdf_s_text() {
         // Word's PDF text of a leader is the characters it is drawn with: E-tab-leader's
@@ -2454,11 +2485,7 @@ mod tests {
                 painted_with(vec![minimal(), dots.clone()], &[plain, narrow], |ids, _| {
                     leader_paragraph(ids, TabLeader::Dot, tab_style)
                 });
-            let leader = glyph_runs(&items).get(1).map(|run| (*run).clone());
-            (
-                leader.unwrap_or_else(|| panic!("no leader: {items:?}")),
-                report,
-            )
+            (dots_of(&items), report)
         };
         let (full, report) = leader_of(0);
         let (half, _) = leader_of(1);
@@ -2515,9 +2542,7 @@ mod tests {
             leader_paragraph(ids, TabLeader::Dot, 1)
         });
         let runs = glyph_runs(&items);
-        let (Some(text), Some(leader)) = (runs.first(), runs.get(1)) else {
-            panic!("{items:?}");
-        };
+        let (text, leader) = (runs.first().expect("the text"), dots_of(&items));
         // At 65 % of 10 pt, and 3 pt above the baseline, the rise of the test font's
         // superscripts at 10 pt.
         assert_eq!(leader.size, Pt(6.5));
@@ -2543,7 +2568,8 @@ mod tests {
             shaded(ids, 0)
         });
         let runs = glyph_runs(&items);
-        assert!(runs.len() == 2, "{items:?}");
+        // The letter, and the leader with the space before it.
+        assert!(runs.len() == 3, "{items:?}");
         assert!(runs.iter().all(|run| run.color == Color::WHITE), "{runs:?}");
         // Highlighted: a yellow box from the end of `A` to the stop, and black dots on it.
         let (items, _) = painted_with(fonts(), &[plain, highlighted], |ids, _| shaded(ids, 1));
@@ -2555,8 +2581,76 @@ mod tests {
             panic!("{items:?}");
         };
         assert!((at.x.0 + width.0 - 90.0).abs() < 1e-9, "{at:?} {width:?}");
-        let leader = glyph_runs(&items).get(1).copied().expect("a leader");
-        assert_eq!(leader.color, Color::BLACK);
+        assert_eq!(dots_of(&items).color, Color::BLACK);
+    }
+
+    #[test]
+    fn a_leader_has_a_space_on_each_side_where_it_does_not_reach_the_text() {
+        // Word draws a space where the tab starts and one where the leader ends, unless the
+        // leader starts or ends there (#524): in E-tab-leader's case 07 the hyphens end at
+        // the text and read as one word with it, and in generated/cv-en-leaders a gap of
+        // 0.15 pt parts them. The dots here are 6 pt wide, in cells from the page's edge,
+        // and the column starts at 50, so the tab starts at 56 after an `A`, and at 60 with
+        // an indent of 4 pt.
+        let dots = renamed(with_period(minimal()), "Officewright Dots");
+        let drawn = |indent: f64, stop: f64| {
+            let (items, _) = painted_with(
+                vec![minimal(), dots.clone()],
+                &[RunStyle::default()],
+                |ids, _| {
+                    let style = ids.first().copied().expect("a style");
+                    let props = ParagraphProps::default()
+                        .with_indent(crate::ir::Indent::default().with_start(Pt(indent)))
+                        .with_tabs([TabStop::default()
+                            .with_position(Pt(stop))
+                            .with_kind(TabKind::Start)
+                            .with_leader(TabLeader::Dot)]);
+                    (props, vec![Inline::text("A", style), Inline::tab(style)])
+                },
+            );
+            glyph_runs(&items)
+                .into_iter()
+                .skip(1)
+                .map(|run| {
+                    let text: String = run.clusters.iter().map(|c| c.text.as_str()).collect();
+                    (text, (run.origin.x.0 * 100.0).round() / 100.0)
+                })
+                .collect::<Vec<_>>()
+        };
+        let run = |text: &str, x: f64| (text.to_owned(), x);
+        // From 56 to 90: the leader starts at 60 and ends at the stop.
+        assert_eq!(drawn(0.0, 40.0), [run(" ", 56.0), run(".....", 60.0)]);
+        // From 60: it starts where the tab does.
+        assert_eq!(drawn(4.0, 40.0), [run(".....", 60.0)]);
+        // To 90.05, nearer to 90 than to the next 1/600 in, and to 90.15.
+        assert_eq!(drawn(4.0, 40.05), [run(".....", 60.0)]);
+        assert_eq!(drawn(4.0, 40.15), [run(".....", 60.0), run(" ", 90.0)]);
+        assert_eq!(
+            drawn(0.0, 43.0),
+            [run(" ", 56.0), run(".....", 60.0), run(" ", 90.0)]
+        );
+        // A font whose space cannot be subset draws its leader without them: with glyph 2
+        // damaged, the glyph before it, the space, cannot be either (#217).
+        let damaged = with_damaged_glyph(with_middle_dot(minimal()), 2);
+        let (items, _) = painted_with(
+            vec![minimal(), renamed(damaged, "Officewright Dots")],
+            &[RunStyle::default()],
+            |ids, _| {
+                let style = ids.first().copied().expect("a style");
+                let props = ParagraphProps::default().with_tabs([TabStop::default()
+                    .with_position(Pt(43.0))
+                    .with_kind(TabKind::Start)
+                    .with_leader(TabLeader::MiddleDot)]);
+                (props, vec![Inline::text("A", style), Inline::tab(style)])
+            },
+        );
+        let runs = glyph_runs(&items);
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        let leader = runs.last().expect("a leader");
+        assert!(
+            leader.clusters.iter().all(|c| c.text == "\u{B7}"),
+            "{leader:?}"
+        );
     }
 
     #[test]
