@@ -851,24 +851,35 @@ mod tests {
             Inline::line_break(BreakClear::None, big),
             Inline::text("A", small),
         ]);
-        // A line of an inline picture 20 pt high is as tall as the picture, in a cell as out
-        // of one, though the 20 pt mark's own line is 23 pt: Word's render of
-        // E-cell-mark-height-picture (#729). So is one of 30 pt. One of 18 pt, the mark's
-        // ascent, is as tall as an empty line (a hypothesis for pictures).
+        // A line of an inline picture is as tall as the picture, and no lower than an empty
+        // line in the 10 pt font of its run, 11.5 pt, in a cell as out of one: Word's renders
+        // of E-object-line-height, and of E-cell-mark-height-picture, whose 20 pt marks add
+        // nothing to pictures of 20 pt in runs of 11 pt (#729). The font's ascent is 9 pt.
         let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
-        let inline = |height: f64| {
-            Inline::Object(InlineObject::new(
+        let object = |height: f64| {
+            InlineObject::new(
                 ObjectContent::Picture(Picture::new(image)),
                 Size::new(Pt(40.0), Pt(height)),
-            ))
+            )
         };
+        let inline = |height: f64| Inline::Object(object(height).with_style(Some(small)));
         let picture = |height: f64| Paragraph::new(big).with_inlines([inline(height)]);
+        // A picture without a style takes the mark's: an empty line is 23 pt.
+        let unnamed =
+            |height: f64| Paragraph::new(big).with_inlines([Inline::Object(object(height))]);
+        // The taller of two pictures in runs of 10 and 20 pt, and of the runs' empty lines.
+        let two = |first: f64, second: f64| {
+            let second = Inline::Object(object(second).with_style(Some(big)));
+            Paragraph::new(big).with_inlines([inline(first), second])
+        };
         // A 20 pt break ending the picture's line adds nothing to it either (a hypothesis).
-        let broken = Paragraph::new(big).with_inlines([
-            inline(20.0),
-            Inline::line_break(BreakClear::None, big),
-            Inline::text("A", small),
-        ]);
+        let broken = |height: f64| {
+            Paragraph::new(big).with_inlines([
+                inline(height),
+                Inline::line_break(BreakClear::None, big),
+                Inline::text("A", small),
+            ])
+        };
         // A line of 10 pt text beside that picture is as tall in a cell as out of one: the
         // 20 pt mark adds nothing to it (a hypothesis for cells).
         let beside = Paragraph::new(big).with_inlines([Inline::text("A", small), inline(30.0)]);
@@ -921,15 +932,30 @@ mod tests {
             heights(&text, true)
         );
         for cell in [false, true] {
-            for (height, line) in [(18.0, line(20.0)), (20.0, 20.0), (30.0, 30.0)] {
-                let found = heights(&picture(height), cell);
+            for (paragraph, expected) in [
+                (picture(5.0), vec![11.5]),
+                (picture(9.0), vec![11.5]),
+                (picture(9.5), vec![11.5]),
+                (picture(11.25), vec![11.5]),
+                (picture(12.0), vec![12.0]),
+                (picture(20.0), vec![20.0]),
+                (picture(30.0), vec![30.0]),
+                (unnamed(5.0), vec![23.0]),
+                (unnamed(20.0), vec![23.0]),
+                (unnamed(24.0), vec![24.0]),
+                (two(12.0, 5.0), vec![23.0]),
+                (two(20.0, 19.0), vec![23.0]),
+                (two(24.0, 5.0), vec![24.0]),
+                (broken(5.0), vec![11.5, 11.5]),
+                (broken(20.0), vec![20.0, 11.5]),
+            ] {
+                let found = heights(&paragraph, cell);
                 assert!(
-                    close(&found, &[line]),
-                    "cell {cell}, {height} pt: {found:?}"
+                    close(&found, &expected),
+                    "cell {cell}: {found:?}, not {expected:?}, of {:?}",
+                    paragraph.inlines()
                 );
             }
-            let found = heights(&broken, cell);
-            assert!(close(&found, &[20.0, line(10.0)]), "cell {cell}: {found:?}");
         }
         let out_of_cell = heights(&beside, false);
         assert!(
