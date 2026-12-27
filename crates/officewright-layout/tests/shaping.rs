@@ -6,7 +6,7 @@
 use std::error::Error;
 
 use officewright_font::FontFace;
-use officewright_layout::fuzzing::{Settings, Shaped, check_shaping, shape};
+use officewright_layout::fuzzing::{Settings, Shaped, check_shaping, shape, shape_in_pieces};
 use officewright_layout::ir::Ligatures;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -240,6 +240,58 @@ fn a_character_the_face_lacks_takes_the_missing_glyph() -> TestResult {
     assert!(ids.first() != Some(&0) && ids.get(2) != Some(&0));
     assert_eq!(clusters(&shaped), [0, 1, 4]);
     assert_eq!(shaped.replaced_glyphs(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_long_run_in_pieces_comes_out_as_the_run_shaped_whole() -> TestResult {
+    let ligatures = with_ligatures(|ligatures| ligatures.with_standard(true));
+    let kerning = Settings::new().with_kerning(true);
+    // Without a space, so that a ligature or a pair is across the cuts; pairs of a letter
+    // and a space; prose; and accents on letters.
+    let latin = "Wave after wave, the office of Tav. AVATAR fits five offers; ";
+    let greek = "Ξεσκεπάζω την ψυχοφθόρα βδελυγμία, ";
+    let cyrillic = "Съешь же ещё этих мягких французских булок. ";
+    let texts = [
+        "fi",
+        "ffi",
+        "AV",
+        "A cd ",
+        latin,
+        greek,
+        cyrillic,
+        "e\u{301}n\u{303} ",
+    ];
+    for face in [carlito()?, liberation_sans()?, noto_sans()?] {
+        for text in texts {
+            for shift in 0..12 {
+                // 1,000 characters are four pieces.
+                let text: String = "x"
+                    .repeat(shift)
+                    .chars()
+                    .chain(text.chars().cycle())
+                    .take(1000)
+                    .collect();
+                for settings in [&ligatures, &kerning] {
+                    let whole = shape(&face, &text, settings);
+                    let parted = shape_in_pieces(&face, &text, settings);
+                    assert!(!parted.is_nominal());
+                    let name = face.names().full_name();
+                    assert_eq!(parted.glyphs(), whole.glyphs(), "{name:?}, {shift}: {text}");
+                }
+            }
+        }
+    }
+    // No letter is drawn twice, and every pair at a cut is kerned.
+    let shaped = shape_in_pieces(&carlito()?, &format!("x{}", "fi".repeat(400)), &ligatures);
+    assert_eq!(shaped.glyphs().len(), 1 + 400);
+    let shaped = shape_in_pieces(&liberation_sans()?, &"A cd ".repeat(200), &kerning);
+    let a = shaped
+        .glyphs()
+        .iter()
+        .step_by(5)
+        .map(|glyph| glyph.x_advance());
+    assert_eq!(a.collect::<Vec<_>>(), [1253; 200]);
     Ok(())
 }
 
