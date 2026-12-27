@@ -230,6 +230,28 @@ impl<'a> Paragraph<'a> {
         })
     }
 
+    /// The runs of the paragraph that its text keeps, in document order: every run but
+    /// those deleted or moved away by a tracked change.
+    // reason: only the translation into the layout IR asks for them.
+    #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+    pub(crate) fn kept_runs(self) -> impl Iterator<Item = Run<'a>> + 'a {
+        let document = self.document;
+        walk(document, &self.node.children, |kind| match kind {
+            Kind::Revision(data) => {
+                !matches!(data.kind, RevisionKind::Deletion | RevisionKind::MoveFrom)
+            }
+            Kind::Hyperlink(_)
+            | Kind::ContentControl { .. }
+            | Kind::SimpleField { .. }
+            | Kind::Wrapper => true,
+            _ => false,
+        })
+        .filter_map(move |index| {
+            let node = document.node(index)?;
+            matches!(node.kind, Kind::Run { .. }).then_some(Run { document, node })
+        })
+    }
+
     /// The paragraph properties written on the paragraph (its `w:pPr`), with those of
     /// its mark, without those of its style or the document defaults.
     pub fn properties(self) -> ParagraphProperties {

@@ -34,14 +34,14 @@ use officewright_font::{FontBook, FontOrigin};
 use officewright_layout::fuzzing::{check_lines, check_pages, check_paragraph};
 use officewright_layout::ir::{
     Alignment, AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Bevel, Border,
-    BorderSide, Cell, CompatMode, Document, DocumentSettings, Field, FieldKind, FontHint,
-    HeaderFooterSet, HorizontalAnchor, HorizontalPlacement, HorizontalReference, ImageData,
-    ImageFormat, ImageId, Indent, Inline, Insets, Level, LevelAlignment, LevelTextPart, LineDash,
-    LineSpacing, LinkTarget, ListDefinition, ListInstance, ListItem, Margins, NumberFormat,
-    ObjectContent, PageSetup, Paragraph, ParagraphProps, Picture, Row, RunFonts, RunStyle,
-    RunStyleId, Section, SectionStart, Shape, ShapeGeometry, ShapeLine, Size, Spacing, Suffix,
-    TabKind, TabStop, Table, TableBorders, TableProps, TextBox, TextBoxAnchor, VerticalAnchor,
-    VerticalPlacement, VerticalReference, Wrap, WrapSide,
+    BorderSide, Cell, CompatMode, Document, DocumentSettings, Field, FieldCase, FieldKind,
+    FontHint, HeaderFooterSet, HorizontalAnchor, HorizontalPlacement, HorizontalReference,
+    ImageData, ImageFormat, ImageId, Indent, Inline, Insets, Level, LevelAlignment, LevelTextPart,
+    LineDash, LineSpacing, LinkTarget, ListDefinition, ListInstance, ListItem, Margins,
+    NumberFormat, ObjectContent, PageSetup, Paragraph, ParagraphProps, Picture, Row, RunFonts,
+    RunStyle, RunStyleId, Section, SectionStart, Shape, ShapeGeometry, ShapeLine, Size, Spacing,
+    Suffix, TabKind, TabStop, Table, TableBorders, TableProps, TextBox, TextBoxAnchor,
+    VerticalAnchor, VerticalPlacement, VerticalReference, Wrap, WrapSide,
 };
 
 const FAMILIES: [&str; 8] = [
@@ -466,7 +466,8 @@ fuzz_target!(|data: &[u8]| {
     };
     let mut section = Section::new(setup).with_blocks(blocks);
     if flags & 64 != 0 {
-        // A footer of the page fields, in a number format byte 12 gives; a title page and
+        // A footer of the page fields, in a number format byte 12 gives and a case byte 13
+        // gives; a title page and
         // even pages with their own frames when its bits say so.
         let formats = [
             NumberFormat::Decimal,
@@ -479,7 +480,20 @@ fuzz_target!(|data: &[u8]| {
             NumberFormat::Other("hebrew1".to_owned()),
         ];
         let format = formats[usize::from(byte(12)) % formats.len()].clone();
-        let field = |kind| Inline::Field(Field::new(kind, first).with_format(Some(format.clone())));
+        let cases = [
+            FieldCase::AsWritten,
+            FieldCase::Upper,
+            FieldCase::Lower,
+            FieldCase::FirstCap,
+            FieldCase::Caps,
+            FieldCase::LowerFirstCap,
+            FieldCase::LowerCaps,
+        ];
+        let case = cases[usize::from(byte(13)) % cases.len()];
+        let field = |kind| {
+            let field = Field::new(kind, first).with_format(Some(format.clone()));
+            Inline::Field(field.with_case(case))
+        };
         let numbers = Paragraph::new(first).with_inlines([
             field(FieldKind::Page),
             field(FieldKind::NumPages),

@@ -28,7 +28,7 @@ use crate::paragraph::{self, ParagraphLayout};
 use crate::report::{Location, ReportKind, Step};
 use crate::shape::Shaper;
 use crate::tables::{self, Context, Drawn, Prepared};
-use crate::wrap::{Around, Exclusion, MAX_EXCLUSIONS};
+use crate::wrap::{Around, Exclusion, MAX_EXCLUSIONS, MAX_PAGE_OUTLINE_POINTS};
 
 mod footnotes;
 #[cfg(test)]
@@ -2001,8 +2001,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .exclusions
             .iter()
             .filter(|exclusion| exclusion.bottom > top + EPSILON)
-            .copied()
+            .cloned()
             .collect();
+        // The outline points the page has left, spent on the paragraph's objects in the
+        // order it lays them out, as painting spends them (`Painting::float`).
+        let mut points = outline_points_left(&page.exclusions);
         let setup = self
             .document
             .sections()
@@ -2037,8 +2040,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     || object.vertical().relative_to() == VerticalReference::Line;
                 let anchor = (body.left.0, (top, top + height), top - space);
                 let at = display::float_position(object, &page_box, anchor);
-                if let Some(exclusion) = Exclusion::of(object, at) {
+                if let Some(exclusion) = Exclusion::within(object, at, points) {
                     if exclusions.len() < MAX_EXCLUSIONS {
+                        points = points.saturating_sub(exclusion.outline_points());
                         exclusions.push(exclusion);
                     } else {
                         left_out = true;
@@ -2229,7 +2233,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             leaders: &mut self.leaders,
             page,
             floats: Vec::new(),
-            exclusions: Some(Vec::new()),
+            exclusions: Some((
+                Vec::new(),
+                self.pages.last().map_or(MAX_PAGE_OUTLINE_POINTS, |page| {
+                    outline_points_left(&page.exclusions)
+                }),
+            )),
             bar_reach: (above, below),
         };
         // The top border where the part starts the paragraph's box, the bottom one, or the
@@ -2283,7 +2292,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         ) + border;
         painting.paint_with_space_before(lines.clone(), origin, space, &mut items);
         let floats = painting.floats;
-        let exclusions = painting.exclusions.unwrap_or_default();
+        let exclusions = painting
+            .exclusions
+            .map(|(exclusions, _)| exclusions)
+            .unwrap_or_default();
         // The lines above the paragraph on its page stay as they were placed, where the band
         // of an object reaches up to them: Word moves them aside or below it
         // (`E-wrap-square` case 08 and `E-wrap-top-bottom` case 02, whose distance above
@@ -3730,6 +3742,11 @@ fn line_from(layout: &ParagraphLayout, from: usize, item: usize) -> usize {
 
 /// Whether `line` starts at item `item` or after it, so that every floating object in it
 /// and after it has an item from `item` on.
+/// The outline points a page with `exclusions` has left of [`MAX_PAGE_OUTLINE_POINTS`].
+fn outline_points_left(exclusions: &[Exclusion]) -> usize {
+    MAX_PAGE_OUTLINE_POINTS.saturating_sub(exclusions.iter().map(Exclusion::outline_points).sum())
+}
+
 fn starts_from(line: &crate::lines::Line, item: usize) -> bool {
     line.pieces
         .first()
@@ -10083,6 +10100,76 @@ mod tests {
             report_note_numbers(&notes, &mut fonts);
             assert_eq!(messages(&fonts.into_report()), [message]);
         }
+    }
+
+    #[test]
+    fn page_fields_write_their_value_in_the_case_their_switch_gives() {
+        use crate::ir::{Field, FieldCase, FieldKind, Language, NumberFormat, PageNumbering};
+        // #700: Word writes "Twenty-Seven" for `PAGE \* CardText \* Caps` and
+        // "TWENTY-SEVENTH" for `PAGE \* OrdText \* Upper`
+        // (word-rules/E-number-formats-limits.docx, page 16).
+        let mut document = Document::default();
+        let english = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0))
+                .with_language(Language::default().with_latin(Some("en-US".into()))),
+        );
+        let field = |kind, format, case| -> Block {
+            let field = Field::new(kind, english);
+            Paragraph::new(english)
+                .with_props(spacing(0.0, 0.0))
+                .with_inlines([Inline::Field(field.with_format(format).with_case(case))])
+                .into()
+        };
+        let paragraph = |format, case| field(FieldKind::Page, Some(format), case);
+        document.add_section(
+            Section::new(setup())
+                .with_page_numbering(PageNumbering::default().with_start(Some(27)))
+                .with_blocks(vec![
+                    paragraph(NumberFormat::CardinalText, FieldCase::Caps),
+                    paragraph(NumberFormat::OrdinalText, FieldCase::Upper),
+                    paragraph(NumberFormat::CardinalText, FieldCase::FirstCap),
+                    paragraph(NumberFormat::UpperLetter, FieldCase::Lower),
+                    paragraph(NumberFormat::OrdinalText, FieldCase::AsWritten),
+                ]),
+        );
+        // Word's error text for a number the format cannot represent keeps its own case.
+        document.add_section(
+            Section::new(setup())
+                .with_page_numbering(PageNumbering::default().with_start(Some(781)))
+                .with_blocks(vec![paragraph(NumberFormat::UpperLetter, FieldCase::Lower)]),
+        );
+        // The other counts, and a page number in the section's own format.
+        let words = Some(NumberFormat::CardinalText);
+        document.add_section(
+            Section::new(setup())
+                .with_page_numbering(
+                    PageNumbering::default()
+                        .with_start(Some(27))
+                        .with_format(NumberFormat::CardinalText),
+                )
+                .with_blocks(vec![
+                    field(FieldKind::NumPages, words.clone(), FieldCase::Upper),
+                    field(FieldKind::SectionPages, words, FieldCase::Caps),
+                    field(FieldKind::Page, None, FieldCase::Upper),
+                ]),
+        );
+        let (result, _) = laid(&document, 100);
+        let paginated = result.expect("pages");
+        let text: Vec<String> = paginated
+            .pages
+            .iter()
+            .map(|page| texts(page).concat())
+            .collect();
+        assert_eq!(
+            text,
+            [
+                "Twenty-SevenTWENTY-SEVENTHTwenty-sevenaatwenty-seventh",
+                "Error! Number cannot be represented in specified format.",
+                "THREEOneTWENTY-SEVEN",
+            ]
+        );
     }
 
     #[test]

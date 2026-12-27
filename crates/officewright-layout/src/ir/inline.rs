@@ -363,8 +363,63 @@ ir_struct! {
         /// How a computed number is written, from the field's `\*` switch; `None` takes the
         /// section's page number format.
         ref format: Option<NumberFormat> => with_format;
+        /// The case a computed value is written in, from the field's case switches.
+        copy case: FieldCase => with_case;
         /// The formatting of a computed value.
         copy style: RunStyleId => with_style;
+    }
+}
+
+/// The case a field's general formatting switches give the value the layout computes
+/// (ECMA-376 Part 1, §17.16.4.3): `\* Upper`, `\* Lower`, `\* FirstCap` or `\* Caps`, or
+/// what several of them make of it in turn ([`then`](Self::then)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FieldCase {
+    /// As the number format writes it.
+    #[default]
+    AsWritten,
+    /// All in capitals (`\* Upper`).
+    Upper,
+    /// All in small letters (`\* Lower`).
+    Lower,
+    /// The first letter a capital (`\* FirstCap`).
+    FirstCap,
+    /// The first letter of each word a capital (`\* Caps`).
+    Caps,
+    /// The first letter a capital, all others small (`\* Lower \* FirstCap`).
+    LowerFirstCap,
+    /// The first letter of each word a capital, all others small (`\* Lower \* Caps`).
+    LowerCaps,
+}
+
+impl FieldCase {
+    /// The case text has that is put into this case and then into `next`, as a field with
+    /// several case switches applies them in their order. A case that sets every letter
+    /// replaces the one before it, so "ß" stays under [`Upper`](Self::Upper) and then
+    /// [`Lower`](Self::Lower), though capitals write it "SS"; what Word writes there is not
+    /// known.
+    ///
+    /// ```
+    /// use officewright_layout::ir::FieldCase;
+    ///
+    /// assert_eq!(FieldCase::Lower.then(FieldCase::FirstCap), FieldCase::LowerFirstCap);
+    /// assert_eq!(FieldCase::Lower.then(FieldCase::Upper), FieldCase::Upper);
+    /// ```
+    #[must_use]
+    pub fn then(self, next: Self) -> Self {
+        match (self, next) {
+            (_, Self::AsWritten) => self,
+            // These two set every letter, and capitals stay capitals under the others.
+            (_, Self::Upper | Self::Lower | Self::LowerFirstCap | Self::LowerCaps) => next,
+            (Self::AsWritten, _) => next,
+            (Self::Upper, _) => self,
+            (Self::Lower, Self::FirstCap) => Self::LowerFirstCap,
+            (Self::Lower | Self::LowerFirstCap | Self::LowerCaps, Self::Caps) => Self::LowerCaps,
+            // Each word's capital takes in that of the first one.
+            (Self::FirstCap | Self::Caps, Self::Caps) | (Self::Caps, Self::FirstCap) => Self::Caps,
+            (Self::FirstCap | Self::LowerFirstCap | Self::LowerCaps, Self::FirstCap) => self,
+        }
     }
 }
 
@@ -375,6 +430,7 @@ impl Field {
             kind,
             result: Vec::new(),
             format: None,
+            case: FieldCase::AsWritten,
             style,
         }
     }
@@ -440,4 +496,4 @@ pub enum FieldKind {
     Other(String),
 }
 
-no_rules!(BreakKind, BreakClear, FieldKind);
+no_rules!(BreakKind, BreakClear, FieldKind, FieldCase);
