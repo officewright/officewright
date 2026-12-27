@@ -464,6 +464,9 @@ class Doc:
     # even_and_odd_headers, pages of even numbers take the sections' even headers.
     headers: tuple[tuple[str, str], ...] = ()
     even_and_odd_headers: bool = False
+    # What the font table says of fonts, as (name, the children of its w:font), or (name, None)
+    # for a font the table leaves out; the other fonts the document names get an empty entry.
+    font_entries: tuple[tuple[str, str | None], ...] = ()
     # The last section's w:sectPr, when it is not sect_pr()'s.
     last_section: str = ""
     # Pictures under word/media/, as (file name, PNG, EMF or WMF bytes); the body, a header,
@@ -12664,7 +12667,7 @@ MULTIPLE_PICTURES = (("image1.png", 12, 6), ("image2.png", 40, 60))
 MULTIPLE_MEDIA = (("image1.png", grey_png(24, 12, 96)), ("image2.png", grey_png(80, 120, 160)))
 
 
-def line_multiple_picture(mode: int) -> Doc:
+def line_multiple_picture(mode: int, no_leading: bool = False) -> Doc:
     body, n = "", 0
     for in_cell in (False, True):
         for value in MULTIPLE_LINES:
@@ -12692,14 +12695,16 @@ def line_multiple_picture(mode: int) -> Doc:
                 else:
                     body += line
                 body += para(run(f"After case {n:02d}."))
-    suffix = "" if mode == 15 else f"-{mode}"
+    suffix = ("-noleading" if no_leading else "") + ("" if mode == 15 else f"-{mode}")
     return Doc(
         f"E-line-multiple-picture{suffix}",
         "How tall Word makes a line with an inline picture 6 or 60 pt tall, alone and beside "
         "text of Calibri 11 pt, in paragraphs of 0.8, 1, 1.15, 2 and 3 lines, in the body and "
-        f"in a table cell; label lines in single spacing; in compatibility mode {mode}",
+        f"in a table cell; label lines in single spacing; in compatibility mode {mode}"
+        + (" with the w:compat option noLeading" if no_leading else ""),
         body + para(run("End of the document.")),
         mode=mode,
+        compat_flags=("noLeading",) if no_leading else (),
         media=MULTIPLE_MEDIA,
     )
 
@@ -13605,6 +13610,314 @@ def picture_turned(mode: int = 15) -> Doc:
     )
 
 
+# The font Word takes for one that is missing (#843). Word's references show two cases: the
+# other name the font table gives (w:altName; Calibri for Public Sans in
+# tests/corpus/business/form-gsa-dira-dias-template), and Times New Roman for a font of unknown
+# design (w:family auto; Helvetica Neue in contract-hhs-teaming-agreement). Every font here but
+# the names of real ones is invented, one for each case; the fonts of Word's PDF answer.
+MISSING_SAMPLE = "ABCXYZ 0123456789 mill"
+CYRILLIC_SAMPLE = "АБВГДЖЩ 0123456789 жщю"
+CHINESE_SAMPLE = "中文字体测试 ABC 0123456789"
+PANOSE = {
+    "Arial": "020B0604020202020204", "Times New Roman": "02020603050405020304",
+    "Courier New": "02070309020205020404", "Calibri": "020F0502020204030204",
+    "Georgia": "02040502050405020303", "Comic Sans MS": "030F0702030302020204",
+    "no font (all 0)": "00000000000000000000",
+}
+
+
+def font_entry(family: str | None = None, pitch: str | None = "variable", *,
+               alt: str | None = None, panose: str | None = None,
+               charset: str | None = "00") -> str:
+    """The children of a w:font in the order of CT_Font."""
+    values = (("altName", alt), ("panose1", panose and PANOSE[panose]), ("charset", charset),
+              ("family", family), ("pitch", pitch))
+    return "".join(f'<w:{name} w:val="{attr(value)}"/>' for name, value in values
+                   if value is not None)
+
+
+def said_of(family: str | None, pitch: str | None) -> str:
+    return f"w:family {family or 'not written'}, w:pitch {pitch or 'not written'}"
+
+
+def missing_font_cases() -> list[tuple[str, str | None, str | None, str]]:
+    """(what the label says, the font's name or None for an invented one, the children of its
+    entry or None for no entry, the text)."""
+    cases: list[tuple[str, str | None, str | None, str]] = []
+
+    def add(said: str, entry: str | None, name: str | None = None,
+            sample: str = MISSING_SAMPLE) -> None:
+        cases.append((said, name, entry, sample))
+
+    # The design the table gives.
+    for family in ("swiss", "roman", "modern", "script", "decorative", "auto"):
+        for pitch in ("variable", "fixed", "default"):
+            add(said_of(family, pitch), font_entry(family, pitch))
+    add(said_of(None, "variable"), font_entry(None))
+    add(said_of("swiss", None), font_entry("swiss", None))
+    add(said_of("swiss", "variable") + ", no w:charset", font_entry("swiss", charset=None))
+    add("an empty entry", "")
+    add("no entry in the font table", None)
+    # Another name beside the design.
+    for family, alt in (
+            ("roman", "Arial"), ("swiss", "Times New Roman"), ("swiss", "Courier New"),
+            ("swiss", "Absent Other"), ("roman", "Absent Other"), ("auto", "Absent Other"),
+            ("auto", "Calibri"), ("auto", "Absent Other,Arial"), ("auto", "Absent Other, Arial"),
+            ("auto", "Arial,Courier New"), ("swiss", "Absent Other;Courier New")):
+        add(f'{said_of(family, "variable")}, w:altName "{alt}"', font_entry(family, alt=alt))
+    # The shape PANOSE describes, of a font Windows has.
+    for family, of in (
+            ("swiss", "Arial"), ("swiss", "Times New Roman"), ("swiss", "Calibri"),
+            ("roman", "Arial"), ("roman", "Georgia"), ("auto", "Arial"),
+            ("auto", "Times New Roman"), ("auto", "Courier New"), ("script", "Comic Sans MS"),
+            ("auto", "no font (all 0)"), (None, "Arial")):
+        add(f'{said_of(family, "variable")}, w:panose1 of {of}', font_entry(family, panose=of))
+    # The character set, and text the font may not have.
+    for family, charset in (("swiss", "CC"), ("roman", "CC"), ("swiss", "00"), ("roman", "00"),
+                            ("auto", "00")):
+        add(f'{said_of(family, "variable")}, w:charset {charset}, Cyrillic text',
+            font_entry(family, charset=charset), sample=CYRILLIC_SAMPLE)
+    add("no entry in the font table, Cyrillic text", None, sample=CYRILLIC_SAMPLE)
+    add(said_of("swiss", "variable") + ", w:charset 02 (symbol)", font_entry("swiss", charset="02"))
+    # Names of real fonts, as other systems and PDF converters write them.
+    for name in ("Helvetica", "Helvetica Neue", "Times", "Courier", "Open Sans", "Roboto",
+                 "Arial Italic", "ArialMT", "Arial-BoldMT", "TimesNewRomanPSMT", "Calibri-Bold",
+                 "Myriad Pro"):
+        add(f'"{name}", no entry in the font table', None, name)
+    for name, family in (("Arial Bold", "roman"), ("Helvetica LT", "swiss"),
+                         ("Times LT", "roman"), ("Times New Roman Bold", "swiss")):
+        add(f'"{name}", {said_of(family, "variable")}', font_entry(family), name)
+    # East Asian text.
+    for family, pitch, charset in (("auto", "variable", "86"), ("modern", "fixed", "86"),
+                                   ("swiss", "variable", "86"), ("roman", "variable", "86"),
+                                   ("swiss", "variable", "00")):
+        add(f"{said_of(family, pitch)}, w:charset {charset}, Chinese text",
+            font_entry(family, pitch, charset=charset), sample=CHINESE_SAMPLE)
+    add('w:family auto, w:charset 86, w:altName "宋体", Chinese text',
+        font_entry("auto", alt="宋体", charset="86"), sample=CHINESE_SAMPLE)
+    add("no entry in the font table, Chinese text", None, sample=CHINESE_SAMPLE)
+    return cases
+
+
+def missing_fonts() -> Doc:
+    body, entries = "", []
+    for n, (said, name, entry, sample) in enumerate(missing_font_cases(), 1):
+        name = name or f"Absent Face {n:02d}"
+        entries.append((name, entry))
+        body += labelled_case(n, said) + para(run(sample, name))
+    return Doc(
+        "E-missing-fonts",
+        "The font Word takes for one that is missing, by what the font table says of it: "
+        "w:family and w:pitch, w:altName, w:panose1, w:charset, or no entry at all; with Latin, "
+        "Cyrillic and Chinese text, in fonts of invented names and in names of real fonts that "
+        "other systems and PDF converters write; labels in Calibri",
+        body,
+        font_entries=tuple(entries),
+    )
+
+
+# Lines of a list label and an inline picture, and lines of several low pictures (#845).
+LABEL_SIZES = (11, 12, 20)
+LOW_PICTURES = (5, 9, 10, 12, 14, 20)
+LOW_MEDIA = (("image1.png", grey_png(96, 16)),)
+
+
+def low_picture(n: int, height: float, across: float = 72, size: float | None = None) -> str:
+    """An inline picture in a run of its own, of this size when one is given."""
+    return picture_run(inline_drawing(n, across, height,
+                                      drawing_picture("image1.png", across, height)),
+                       props_of(None, size))
+
+
+def label_picture_line(mode: int) -> Doc:
+    numbering = "".join(
+        abstract_num(k, f"5C3A02{k:02X}", [label_level(props_of(None, size))])
+        for k, size in enumerate(LABEL_SIZES))
+    numbering += "".join(num(k + 1, k) for k in range(len(LABEL_SIZES)))
+    body, n, pictures = "", 0, 0
+    for in_cell in (False, True):
+        for k, size in enumerate(LABEL_SIZES):
+            for height in LOW_PICTURES:
+                n += 1
+                pictures += 1
+                where = "in a cell" if in_cell else "in the body"
+                item = para(low_picture(pictures, height), list_item=(k + 1, 0), keep_next=True)
+                body += labelled_case(n, f"{where}, a label of {size} pt, a picture {height} pt "
+                                         "tall and no text")
+                if in_cell:
+                    item = rule_table([[cell(item, width(TEXT_W // 2, "dxa"))]], [TEXT_W // 2],
+                                      tbl_w=(TEXT_W // 2, "dxa"), fixed=True)
+                body += item + para(run(f"After case {n:02d}."))
+    # Two pictures of 200 pt fill a line of 451 pt.
+    for height in (5, 10, 14):
+        for said, gap in (("that wrap, two to a line", ""),
+                          ("each but the last before a line break", line_break_run())):
+            n += 1
+            content = gap.join(low_picture(pictures + k, height, 200) for k in range(1, 5))
+            pictures += 4
+            body += labelled_case(n, f"four pictures {height} pt tall {said}")
+            body += para(content, keep_next=True) + para(run(f"After case {n:02d}."))
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-label-picture-line{suffix}",
+        "How tall Word makes a line that holds a list label of 11, 12 or 20 pt and an inline "
+        "picture 5 to 20 pt tall and no text, in the body and in a table cell, and lines of "
+        "several low pictures that wrap or end with a line break; Liberation Sans 11 pt; in "
+        f"compatibility mode {mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+        numbering=numbering,
+        run_default_fonts=LIBERATION_FONTS,
+        media=LOW_MEDIA,
+    )
+
+
+# Multiple line spacing where several runs make the line (#859): two pictures in runs of other
+# sizes, and text lowered further than its font's ascent. One picture is in
+# E-line-multiple-picture.
+MIXED_LINES = (240, 276, 480)
+MIXED_PICTURES = (
+    # (the first picture's height and its run's size, the second's)
+    ((12, 36), (40, 11)), ((40, 36), (12, 11)), ((40, 11), (12, 36)), ((12, 11), (16, 36)),
+)
+LOWERED = 14
+
+
+def line_multiple_mixed(mode: int) -> Doc:
+    body, n, pictures = "", 0, 0
+
+    def add(said: str, content: str, value: int, mark: str | None = None) -> None:
+        nonlocal body, n
+        n += 1
+        body += labelled_case(n, f"w:line {value} auto ({value / 240:g} lines), {said}")
+        body += para(content, space=spacing(line=("auto", value)), keep_next=True, mark=mark)
+        body += para(run(f"After case {n:02d}."))
+
+    for value in MIXED_LINES:
+        for first, second in MIXED_PICTURES:
+            content = low_picture(pictures + 1, first[0], size=first[1])
+            content += low_picture(pictures + 2, second[0], size=second[1])
+            pictures += 2
+            add(f"pictures {first[0]} pt tall (run {first[1]} pt), {second[0]} pt tall "
+                f"(run {second[1]} pt)", content, value)
+        for font in ("Liberation Sans", "Times New Roman"):
+            family = props_of(font)
+            low = f'{family}<w:position w:val="{-half_points(LOWERED)}"/>'
+            for said, props, mark in (
+                    ("not lowered (to compare)", family, family),
+                    (f"lowered {LOWERED} pt", low, family),
+                    (f"lowered {LOWERED} pt with its mark", low, low)):
+                add(f"{font} 11 pt, {said}", styled_run("Hxgp", props), value, mark)
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-line-multiple-mixed{suffix}",
+        "How tall Word makes lines of 1, 1.15 and 2 lines that hold two inline pictures of other "
+        "heights in runs of 11 and 36 pt, or text lowered by w:position further than its font's "
+        f"ascent; Liberation Sans 11 pt; in compatibility mode {mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+        run_default_fonts=LIBERATION_FONTS,
+        media=LOW_MEDIA,
+    )
+
+
+# Double, thick and heavy underlines at more sizes and in more fonts (#798). E-underline and
+# E-underline-24 show them at 11 and 24 pt in Calibri alone.
+UNDERLINE_SIZES = (6, 8, 9, 10, 12, 14, 16, 18, 20, 28, 36, 48, 72)
+UNDERLINE_KINDS = ("double", "thick", "wavyDouble")
+HEAVY_KINDS = ("dottedHeavy", "dashedHeavy", "dashLongHeavy", "dashDotHeavy",
+               "dashDotDotHeavy", "wavyHeavy")
+# The space after each sample, in points, which keeps its strokes off the next label.
+UNDERLINE_ROOM = 18
+
+
+def underline_sizes() -> Doc:
+    body, n = "", 0
+
+    def add(said: str, kinds: tuple[str, ...], font: str, size: float) -> None:
+        nonlocal body, n
+        n += 1
+        plain = props_of(font, size)
+        samples = styled_run(" ", plain).join(
+            styled_run("Hxg", plain + underline_props(kind)) for kind in kinds)
+        body += labelled_case(n, f"{said} at {size} pt in {font}")
+        body += para(samples, space=spacing(after=UNDERLINE_ROOM))
+
+    three = ", ".join(UNDERLINE_KINDS)
+    for size in UNDERLINE_SIZES:
+        add(three, UNDERLINE_KINDS, "Calibri", size)
+    for font in ("Liberation Sans", "Noto Sans"):
+        for size in (11, 24, 48):
+            add(three, UNDERLINE_KINDS, font, size)
+    for size in (8, 16, 36):
+        for kinds in (HEAVY_KINDS[:3], HEAVY_KINDS[3:]):
+            add(", ".join(kinds), kinds, "Calibri", size)
+    for kind in ("double", "thick"):
+        n += 1
+        body += labelled_case(n, f"{kind} across runs of 11, 24 and 11 pt in Calibri")
+        body += para("".join(styled_run(value, props_of("Calibri", size) + underline_props(kind))
+                             for value, size in (("Hxg", 11), ("Hxg", 24), ("Hxg", 11))),
+                     space=spacing(after=UNDERLINE_ROOM))
+    return Doc(
+        "E-underline-sizes",
+        "Where Word draws double, thick and double wave underlines and how thick, at 6 to 72 pt "
+        "in Calibri and at 11, 24 and 48 pt in Liberation Sans and Noto Sans; the heavy kinds at "
+        "8, 16 and 36 pt; double and thick underline across runs of 11 and 24 pt",
+        body,
+    )
+
+
+# Two readings the references of batch 14 leave open (#740): whether a line ends inside a run of
+# a symbol font longer than a line, and in which font Word draws Greek and Cyrillic of a run
+# with w:hint eastAsia.
+def symbol_run_long() -> Doc:
+    words = "ABC xyz 0123 !?& "
+    cases = [
+        ("a run of the symbol font with spaces, longer than two lines", "", words * 11, True),
+        ("the same after a word in Calibri", "Before ", words * 11, True),
+        ("a run that fits on a line of its own, after a word in Calibri", "Here is some text before ",
+         words * 4, True),
+        ("a run of the symbol font without spaces, longer than two lines", "",
+         words.replace(" ", "") * 12, True),
+        ("the text of case 01 in Noto Sans (to compare)", "", words * 11, False),
+    ]
+    body = "".join(
+        labelled_case(n, said) + para((run(before) if before else "")
+                                      + run(value.rstrip(), SYMBOL_FONT if symbol else "Noto Sans"))
+        for n, (said, before, value, symbol) in enumerate(cases, 1))
+    return Doc(
+        "E-symbol-run-long",
+        "Where Word ends the lines of a run in a symbol font (Officewright Test Symbol) that is "
+        "longer than a line, with and without spaces, alone and after a word in Calibri, and of "
+        "the same text in Noto Sans",
+        body,
+    )
+
+
+HINT_TEXT = "Ελληνικά Кириллица"
+
+
+def hint_east_asian_font() -> Doc:
+    body = ""
+    n = 0
+    for east in ("SimSun", "Malgun Gothic", "Times New Roman"):
+        for hint in ("eastAsia", None):
+            n += 1
+            slots = {"ascii": "Calibri", "hAnsi": "Calibri", "eastAsia": east, "cs": "Calibri"}
+            if hint:
+                slots["hint"] = hint
+            said = f'w:hint="{hint}"' if hint else "no w:hint"
+            body += labelled_case(n, f'w:eastAsia="{east}", {said}')
+            body += para(slot_run(HINT_TEXT, slots))
+    return Doc(
+        "E-hint-east-asian-font",
+        "The font and the width in which Word draws Greek and Cyrillic text of a run with and "
+        "without w:hint eastAsia whose East Asian font is SimSun, Malgun Gothic or Times New "
+        "Roman and whose other fonts are Calibri",
+        body,
+    )
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -13961,6 +14274,17 @@ def documents() -> list[Doc]:
         anchor_inside_strip(True),
         picture_turned(15),
         picture_turned(14),
+        missing_fonts(),
+        label_picture_line(15),
+        label_picture_line(14),
+        line_multiple_picture(12),
+        line_multiple_picture(11),
+        line_multiple_picture(14, no_leading=True),
+        line_multiple_mixed(15),
+        line_multiple_mixed(14),
+        underline_sizes(),
+        symbol_run_long(),
+        hint_east_asian_font(),
     ]
 
 
@@ -14671,17 +14995,24 @@ def settings_xml(doc: Doc) -> str:
     )
 
 
-def font_table_xml(fonts: list[str], embedded: tuple[EmbeddedFont, ...] = ()) -> str:
+def font_table_xml(fonts: list[str], embedded: tuple[EmbeddedFont, ...] = (),
+                   described: tuple[tuple[str, str | None], ...] = ()) -> str:
     """The font table: one w:font per font. The symbol font has the symbol character set
     (w:charset 02), as Word writes it for Symbol and Wingdings; the nth embedded font names
     its part through the relationship rIdn of word/_rels/fontTable.xml.rels, which parts()
-    writes, and gives its w:fontKey, the faces of a font in the order of CT_Font."""
+    writes, and gives its w:fontKey, the faces of a font in the order of CT_Font. described is
+    Doc.font_entries."""
+    entries_of = dict(described)
+    if len(entries_of) != len(described) or not entries_of.keys() <= set(fonts):
+        raise ValueError("a font described twice, or one the document does not name")
+    fonts = [f for f in fonts if entries_of.get(f, "") is not None]
     for font in embedded:
         if font.name not in fonts:
             raise ValueError(f"the embedded font {font.name} is not one the document names")
 
     def entry(f: str) -> str:
-        children = '<w:charset w:val="02"/>' if f == SYMBOL_FONT else ""
+        children = entries_of.get(f) or (
+            '<w:charset w:val="02"/>' if f == SYMBOL_FONT else "")
         faces = sorted(enumerate(embedded, 1), key=lambda e: list(FONT_FACES).index(e[1].face))
         for n, font in faces:
             if font.name == f:
@@ -14825,7 +15156,8 @@ def parts(doc: Doc) -> list[tuple[str, bytes]]:
         ("word/document.xml", xml_part(document)),
         ("word/styles.xml", xml_part(styles_xml(doc))),
         ("word/settings.xml", xml_part(settings_xml(doc))),
-        ("word/fontTable.xml", xml_part(font_table_xml(fonts, doc.embedded_fonts))),
+        ("word/fontTable.xml", xml_part(font_table_xml(fonts, doc.embedded_fonts,
+                                                       doc.font_entries))),
     ]
     if numbering:
         result.append(("word/numbering.xml", xml_part(numbering)))
