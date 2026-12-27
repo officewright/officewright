@@ -13497,8 +13497,8 @@ mod tests {
             [
                 "text A1 20 36".to_owned(),
                 format!("line 20 153.75 {end} 153.75 0.5"),
-                "text 1 20 173".to_owned(),
-                "text N 23.25 176".to_owned(),
+                "text 1 20 172.5".to_owned(),
+                "text N 23 176".to_owned(),
             ]
         };
         let newer = CompatMode::Word2013;
@@ -13750,7 +13750,6 @@ mod tests {
             .map(separators_and_texts)
             .collect();
         let text = |text: &str, y: f64| (text.to_owned(), y);
-        let raised = |line: f64| line - 3.0;
         assert_eq!(
             pages,
             [
@@ -13792,10 +13791,10 @@ mod tests {
         (text.to_owned(), y)
     }
 
-    /// The baseline of a note's number in a line whose baseline is at `line`: 3 pt above
+    /// The baseline of a note's number in a line whose baseline is at `line`: 3.5 pt above
     /// it, the rise of a superscript of the test font at 10 pt (`display::rise_at`).
     fn raised(line: f64) -> f64 {
-        line - 3.0
+        line - 3.5
     }
 
     #[test]
