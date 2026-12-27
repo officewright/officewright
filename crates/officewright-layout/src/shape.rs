@@ -9,6 +9,7 @@
 #![cfg_attr(not(any(test, feature = "fuzzing")), allow(dead_code))]
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -497,21 +498,33 @@ thread_local! {
     pub(crate) static HARFRUST_STOPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The most characters HarfRust is given at once: a longer run is shaped in pieces, each
-/// counted against the work it may take before the next is shaped, so that a face whose
-/// lookups each apply to glyphs it multiplies costs one piece, not a run of 4,096 bytes
-/// (#405). Each piece is shaped with the characters around it as context; where HarfRust
-/// says glyphs at a cut would have come out otherwise had the text been shaped whole, the
-/// words on either side are shaped again together. Measured with HarfRust 0.16.0 on the
-/// sample texts of 37 scripts in every face of 954 font files that covers them
-/// (2026-12-14), runs shaped in pieces of 256 characters came out as shaped whole.
+/// The characters of a piece of a long run ([`pieces`]). Each piece is counted against the
+/// work it may take before the next is shaped, so that a face whose lookups each apply to
+/// glyphs it multiplies costs one piece, not a run of 4,096 bytes (#405).
 const PIECE_CHARACTERS: usize = 256;
+
+/// The characters of the run on either side that a piece is shaped with, so that ligatures,
+/// kerning, marks and joined letters at its ends come out as in the whole run; the glyphs
+/// of only one of two neighbouring pieces are kept there ([`agreement`]).
+const PIECE_MARGIN: usize = 32;
+
+/// The most lookups of a face whose runs are shaped whole however long they are: HarfRust
+/// keeps at most 256 glyphs a character of a long run, which so many lookups cannot take
+/// past [`WORK_PER_CHARACTER`]. The fonts of `tests/fonts` have at most 64 lookups, Times
+/// New Roman has 225.
+const WHOLE_RUN_LOOKUPS: u64 = WORK_PER_CHARACTER / 256;
 
 /// Shapes without the cache of runs: nominally for a face that is refused, and refusing a
 /// face the run of which HarfRust shapes into more glyphs than the layout keeps, has one
 /// cluster of more glyphs than that for its characters, or does not fit in HarfRust's
-/// room. A run longer than [`PIECE_CHARACTERS`] is shaped in pieces; a piece refused
-/// makes the whole run nominal.
+/// room.
+///
+/// A long run in a face of more than [`WHOLE_RUN_LOOKUPS`] lookups is shaped in pieces, and
+/// nominally when its face is refused at one of them. The pieces are joined where both have
+/// the same glyphs ([`agreement`]). Where they have none, as in a font whose glyphs depend on
+/// text farther away than [`PIECE_MARGIN`], the clusters that lie across the cut are shaped
+/// once more, by themselves, so that every character is drawn once and the run costs its
+/// pieces, not the whole.
 fn shape(
     face: &ShapingFace,
     text: &str,
@@ -525,201 +538,238 @@ fn shape(
     let Some(font) = face.font.as_ref() else {
         return shape_nominal(&face.face, text, Nominal::Tables);
     };
-    let pieces = pieces(text);
-    let several = pieces.len() > 1;
-    // A code that is not a script would keep the script from being guessed from the text;
-    // the pieces of a run take the script guessed from the whole of it.
+    // A code that is not a script would keep the script from being guessed from the text.
     let mut script = request
         .script
         .and_then(|code| Script::from_iso15924_tag(Tag::new(&code)))
         .filter(|script| *script != Script::UNKNOWN);
-    if several && script.is_none() {
+    let parts = if face.lookups > WHOLE_RUN_LOOKUPS {
+        pieces(text)
+    } else {
+        vec![Part::whole(text)]
+    };
+    let long = parts.len() > 1;
+    if long && script.is_none() {
+        // The pieces take the script guessed from the whole run.
         let mut buffer = Buffer::new();
         buffer.push_str(text);
         buffer.guess_segment_properties();
         script = buffer.script();
     }
-    let mut glyphs = Vec::new();
-    let mut replaced = 0;
-    let mut edges = Vec::new();
-    for range in &pieces {
-        match shape_piece(
-            face,
-            font,
-            text,
-            range.clone(),
-            (request, script, several),
-            plans,
-            work,
-        ) {
-            Ok(piece) => {
-                if glyphs.is_empty() {
-                    glyphs = piece.glyphs;
-                } else {
-                    glyphs.extend(piece.glyphs);
-                }
-                replaced += piece.replaced;
-                edges.push(piece.unsafe_edges);
+    // Shapes a part. A run shaped whole is kept when its face is refused for it, since
+    // HarfRust has done the work; the other parts of a run are not to cost as much.
+    let mut shape_part = |part: Part| {
+        shape_part(face, font, text, part, (request, script), plans, work).and_then(|shaped| {
+            match face.refused() {
+                Some(why) if long => Err(why),
+                _ => Ok(shaped),
             }
+        })
+    };
+    let mut run = Shaped::default();
+    // The text up to here is shaped for good: the glyphs of later joins are after it.
+    let mut settled = 0;
+    for part in parts {
+        let Range { start: cut, .. } = part.kept;
+        let end = part.shaped.end;
+        let next = match shape_part(part) {
+            Ok(next) => next,
             Err(why) => return shape_nominal(&face.face, text, why),
-        }
-    }
-    // Where a glyph at either side of a cut is unsafe to put next to the other piece's,
-    // the last word before the cut and the first after it are shaped again together.
-    for (index, pair) in pieces.windows(2).enumerate() {
-        let (Some(left), Some(right)) = (pair.first(), pair.get(1)) else {
-            continue;
         };
-        let unsafe_cut = edges.get(index).is_some_and(|(_, last)| *last)
-            || edges.get(index + 1).is_some_and(|(first, _)| *first);
-        if !unsafe_cut {
+        if cut == 0 {
+            run = next;
             continue;
         }
-        let window = seam(text, left.clone(), right.clone());
-        let Ok(again) = shape_piece(
-            face,
-            font,
-            text,
-            window.clone(),
-            (request, script, true),
-            plans,
-            work,
-        ) else {
-            continue;
-        };
-        let from = glyphs.partition_point(|glyph: &ShapedGlyph| glyph.cluster < window.start);
-        let to = glyphs.partition_point(|glyph: &ShapedGlyph| glyph.cluster < window.end);
-        glyphs.splice(from..to, again.glyphs);
+        let (left, right) = agreement(&run, &next, text, cut).map_or_else(
+            || {
+                let left = run.start_before(cut).map_or(settled, |at| at.max(settled));
+                (left, next.start_from(cut.max(left)).unwrap_or(end))
+            },
+            |place| (place, place),
+        );
+        run.keep_before(left);
+        if left < right {
+            let across = Part {
+                shaped: left..right,
+                kept: left..left,
+            };
+            match shape_part(across) {
+                Ok(across) => run.append(across),
+                Err(why) => return shape_nominal(&face.face, text, why),
+            }
+        }
+        run.append(next.keep_from(right));
+        settled = right;
     }
+    let Shaped {
+        mut glyphs,
+        replaced,
+    } = run;
+    hyphen_minus_for_non_breaking_hyphens(&face.face, text, &mut glyphs);
     // The run may be kept as long as the layout; the spare room its pieces were gathered in
     // is given back.
-    if several {
-        glyphs.shrink_to_fit();
-    }
+    glyphs.shrink_to_fit();
     ShapedRun {
         glyphs,
         nominal: None,
-        replaced,
+        replaced: replaced.len(),
     }
 }
 
-/// The byte ranges of `text` shaped at once: the whole text, or pieces of at most
-/// [`PIECE_CHARACTERS`] characters, each ending after its last white space that a
-/// character which does not attach follows, else before its last such character; a piece
-/// is longer only where no such character comes sooner. Characters that attach are those
-/// the itemizer keeps with the one before ([`crate::itemize::attaches`]) and those of the
-/// line-break class of combining marks, such as the vowel signs of Indic scripts; a cut
-/// is never made after a zero-width joiner.
-fn pieces(text: &str) -> Vec<std::ops::Range<usize>> {
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let cuttable = |at: usize| {
-        let (Some(&(_, before)), Some(&(_, next))) = (chars.get(at.wrapping_sub(1)), chars.get(at))
-        else {
-            return false;
-        };
-        before != '\u{200D}'
-            && !crate::itemize::attaches(next)
-            && unicode_linebreak::break_property(u32::from(next))
-                != unicode_linebreak::BreakClass::CombiningMark
-    };
-    let mut ranges = Vec::new();
-    let mut start = 0;
-    while chars.len().saturating_sub(start) > PIECE_CHARACTERS {
-        let limit = start + PIECE_CHARACTERS;
-        let mut after_space = None;
-        let mut any = None;
-        for at in (start + 1)..=limit {
-            if !cuttable(at) {
-                continue;
-            }
-            any = Some(at);
-            if chars.get(at - 1).is_some_and(|(_, ch)| ch.is_whitespace()) {
-                after_space = Some(at);
-            }
+/// A part of a run given to HarfRust at once, in bytes of the run's text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Part {
+    /// The text HarfRust is given.
+    shaped: Range<usize>,
+    /// The text whose characters count for the work the layout may take: those of the piece
+    /// without its margins, which count for the pieces beside it.
+    kept: Range<usize>,
+}
+
+impl Part {
+    fn whole(text: &str) -> Self {
+        Self {
+            shaped: 0..text.len(),
+            kept: 0..text.len(),
         }
-        let Some(at) = after_space
-            .or(any)
-            .or_else(|| (limit..chars.len()).find(|&at| cuttable(at)))
-        else {
-            break;
-        };
-        let (Some(&(from, _)), Some(&(to, _))) = (chars.get(start), chars.get(at)) else {
-            break;
-        };
-        ranges.push(from..to);
-        start = at;
     }
-    ranges.push(chars.get(start).map_or(text.len(), |(at, _)| *at)..text.len());
-    ranges
 }
 
-/// The bytes shaped again at the cut between pieces `left` and `right`: from the start of
-/// the last word of `left` to the end of the first word of `right`, words being parted by
-/// white space; the whole of a piece that has none.
-fn seam(
-    text: &str,
-    left: std::ops::Range<usize>,
-    right: std::ops::Range<usize>,
-) -> std::ops::Range<usize> {
-    let before = text.get(left.clone()).unwrap_or_default();
-    let trimmed = before.trim_end_matches(char::is_whitespace);
-    let start = trimmed
-        .char_indices()
-        .rev()
-        .find(|(_, ch)| ch.is_whitespace())
-        .map_or(left.start, |(at, ch)| left.start + at + ch.len_utf8());
-    let after = text.get(right.clone()).unwrap_or_default();
-    let leading = after.len() - after.trim_start_matches(char::is_whitespace).len();
-    let end = after
-        .get(leading..)
-        .unwrap_or_default()
-        .char_indices()
-        .find(|(_, ch)| ch.is_whitespace())
-        .map_or(right.end, |(at, _)| right.start + leading + at);
-    start..end
+/// The pieces of `text` for shaping: every [`PIECE_CHARACTERS`] characters with
+/// [`PIECE_MARGIN`] more on either side, the last piece longer by at most a margin. A text
+/// that one piece holds is one part.
+fn pieces(text: &str) -> Vec<Part> {
+    let mut starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+    let characters = starts.len();
+    starts.push(text.len());
+    // The byte where character `at` starts, or the end of the text.
+    let byte = |at: usize| starts.get(at).copied().unwrap_or(text.len());
+    let mut parts = Vec::new();
+    let mut start = 0;
+    while characters - start > PIECE_CHARACTERS + PIECE_MARGIN {
+        let end = start + PIECE_CHARACTERS;
+        parts.push(Part {
+            shaped: byte(start.saturating_sub(PIECE_MARGIN))..byte(end + PIECE_MARGIN),
+            kept: byte(start)..byte(end),
+        });
+        start = end;
+    }
+    parts.push(Part {
+        shaped: byte(start.saturating_sub(PIECE_MARGIN))..text.len(),
+        kept: byte(start)..text.len(),
+    });
+    parts
 }
 
-/// A piece of a run as HarfRust shapes it.
-struct Piece {
+/// The glyphs HarfRust shaped a part of a run into, in the order of their clusters, which
+/// are places in the run's text.
+#[derive(Default)]
+struct Shaped {
     glyphs: Vec<ShapedGlyph>,
-    replaced: usize,
-    /// Whether its first and its last glyph are unsafe to put next to another piece's.
-    unsafe_edges: (bool, bool),
+    /// The cluster of each glyph that became the missing-glyph shape because the face does
+    /// not have it.
+    replaced: Vec<usize>,
 }
 
-/// Shapes the bytes `range` of `text` with the characters around them as context, the
-/// run's beginning or end where it is one, counting HarfRust's work in `work`; `several`
-/// when the run is shaped in pieces. `Err` says why the piece, and so its run, is shaped
-/// nominally.
-fn shape_piece(
+impl Shaped {
+    /// How many glyphs are of clusters before `place`.
+    fn count_before(&self, place: usize) -> usize {
+        self.glyphs.partition_point(|glyph| glyph.cluster < place)
+    }
+
+    /// The last cluster that starts before `place`.
+    fn start_before(&self, place: usize) -> Option<usize> {
+        let glyphs = self.glyphs.get(..self.count_before(place))?;
+        glyphs.last().map(|glyph| glyph.cluster)
+    }
+
+    /// The first cluster that starts at `place` or after it.
+    fn start_from(&self, place: usize) -> Option<usize> {
+        let glyph = self.glyphs.get(self.count_before(place))?;
+        Some(glyph.cluster)
+    }
+
+    /// Drops the clusters that start at `place` or after it.
+    fn keep_before(&mut self, place: usize) {
+        self.glyphs.truncate(self.count_before(place));
+        self.replaced.retain(|&cluster| cluster < place);
+    }
+
+    /// Without the clusters that start before `place`.
+    fn keep_from(mut self, place: usize) -> Self {
+        self.glyphs.drain(..self.count_before(place));
+        self.replaced.retain(|&cluster| cluster >= place);
+        self
+    }
+
+    fn append(&mut self, mut next: Self) {
+        self.glyphs.append(&mut next.glyphs);
+        self.replaced.append(&mut next.replaced);
+    }
+}
+
+/// Where `before`, shaped to a margin past the byte `cut` of `text`, and `after`, shaped
+/// from a margin before it, can be joined: the cluster nearest to the cut that both start,
+/// with the same glyphs in it and in the cluster before it. Only the half of the margins
+/// next to the cut is looked at, so that both had the text around that place. `None` when
+/// they agree nowhere there.
+fn agreement(before: &Shaped, after: &Shaped, text: &str, cut: usize) -> Option<usize> {
+    let (left, right) = text.split_at_checked(cut)?;
+    let near = PIECE_MARGIN / 2;
+    let from = left.char_indices().rev().take(near).last()?.0;
+    let to = cut + right.chars().take(near).map(char::len_utf8).sum::<usize>();
+    after
+        .glyphs
+        .iter()
+        .map(|glyph| glyph.cluster)
+        .filter(|place| (from..=to).contains(place))
+        .filter(|&place| {
+            let old = around(&before.glyphs, place);
+            old.is_some() && old == around(&after.glyphs, place)
+        })
+        .min_by_key(|place| place.abs_diff(cut))
+}
+
+/// The glyphs of the cluster of `glyphs` that starts at `place` and of the one before it;
+/// `None` when either is not there.
+fn around(glyphs: &[ShapedGlyph], place: usize) -> Option<&[ShapedGlyph]> {
+    let start = glyphs.partition_point(|glyph| glyph.cluster < place);
+    let end = glyphs.partition_point(|glyph| glyph.cluster <= place);
+    let previous = glyphs.get(start.checked_sub(1)?)?.cluster;
+    let from = glyphs.partition_point(|glyph| glyph.cluster < previous);
+    (end > start).then(|| glyphs.get(from..end)).flatten()
+}
+
+/// Shapes `part` of `text`, counting HarfRust's work in `work`. `Err` says why the part,
+/// and so its run, is shaped nominally.
+fn shape_part(
     face: &ShapingFace,
     font: &harfrust::Font,
     text: &str,
-    range: std::ops::Range<usize>,
-    (request, script, several): (&ShapeRequest, Option<Script>, bool),
+    part: Part,
+    (request, script): (&ShapeRequest, Option<Script>),
     plans: &mut Plans,
     work: &mut Work,
-) -> Result<Piece, Nominal> {
-    if let Some(why) = face.refused() {
-        return Err(why);
-    }
+) -> Result<Shaped, Nominal> {
     if work.over {
         return Err(Nominal::DocumentWork);
     }
+    let count = |range: &Range<usize>| {
+        let part = text.get(range.clone()).unwrap_or_default();
+        u64::try_from(part.chars().count()).unwrap_or(u64::MAX)
+    };
+    let (characters, kept) = (count(&part.shaped), count(&part.kept));
+    let range = part.shaped;
     let part = text.get(range.clone()).unwrap_or_default();
     // Before HarfRust runs: every character makes a glyph at least, which each lookup may
-    // visit, so a piece that would take more than its allowance even so is not given to
+    // visit, so a part that would take more than its allowance even so is not given to
     // HarfRust, nor one that would take the layout past its own.
-    let characters = u64::try_from(part.chars().count()).unwrap_or(u64::MAX);
     let least = characters.saturating_mul(face.lookups);
     if least > allowance(characters, RUN_WORK_FLOOR) {
         face.refuse(Nominal::FaceWork);
         return Err(Nominal::FaceWork);
     }
-    let layout = allowance(
-        work.characters.saturating_add(characters),
-        DOCUMENT_WORK_FLOOR,
-    );
+    let layout = allowance(work.characters.saturating_add(kept), DOCUMENT_WORK_FLOOR);
     if work.done.saturating_add(least) > layout {
         work.over = true;
         return Err(Nominal::DocumentWork);
@@ -728,20 +778,13 @@ fn shape_piece(
     buffer.push_str(part);
     buffer.set_direction(Direction::LeftToRight);
     // The layout splits text into runs where the face, script or formatting changes, and
-    // shapes each one with no context beyond it; a piece has the run's text around it.
+    // shapes each one with no context beyond it.
     let mut flags = BufferFlags::empty();
     if range.start == 0 {
         flags |= BufferFlags::BEGINNING_OF_TEXT;
-    } else {
-        buffer.set_pre_context(text.get(..range.start).unwrap_or_default());
     }
     if range.end >= text.len() {
         flags |= BufferFlags::END_OF_TEXT;
-    } else {
-        buffer.set_post_context(text.get(range.end..).unwrap_or_default());
-    }
-    if several {
-        flags |= BufferFlags::PRODUCE_UNSAFE_TO_CONCAT;
     }
     buffer.set_flags(flags);
     let language = request
@@ -774,7 +817,7 @@ fn shape_piece(
         .unwrap_or(u64::MAX)
         .saturating_mul(face.lookups);
     work.done = work.done.saturating_add(done);
-    work.characters = work.characters.saturating_add(characters);
+    work.characters = work.characters.saturating_add(kept);
     if work.done > allowance(work.characters, DOCUMENT_WORK_FLOOR) {
         work.over = true;
     }
@@ -796,27 +839,19 @@ fn shape_piece(
         face.refuse(Nominal::Tables);
         return Err(Nominal::Tables);
     }
-    // One cluster past the bound: the piece is kept, as it is within the bound on
+    // One cluster past the bound: a run shaped whole is kept, as it is within the bound on
     // average, but HarfRust has done that work for it, so the face's later runs are shaped
     // without HarfRust.
     if crowded_cluster(buffer.glyph_infos(), part) {
         face.refuse(Nominal::Tables);
     }
-    // A piece past its allowance is kept, as HarfRust has done its work, but the face's
-    // later runs and pieces are shaped without HarfRust.
+    // A run shaped whole that passes its allowance is kept, as HarfRust has done its work,
+    // but the face's later runs are shaped without HarfRust.
     if done > allowance(characters, RUN_WORK_FLOOR) {
         face.refuse(Nominal::FaceWork);
     }
-    let infos = buffer.glyph_infos();
-    let unsafe_edges = (
-        infos
-            .first()
-            .is_some_and(harfrust::GlyphInfo::unsafe_to_concat),
-        infos
-            .last()
-            .is_some_and(harfrust::GlyphInfo::unsafe_to_concat),
-    );
-    let raw = infos
+    let raw = buffer
+        .glyph_infos()
         .iter()
         .zip(buffer.glyph_positions())
         .map(|(info, position)| RawGlyph {
@@ -827,16 +862,14 @@ fn shape_piece(
             y_offset: position.y_offset,
             unsafe_to_break: info.unsafe_to_break(),
         });
-    let (mut glyphs, replaced) = place(raw, face.face.glyph_count(), part.len());
+    let (mut glyphs, mut replaced) = place(raw, face.face.glyph_count(), part.len());
     for glyph in &mut glyphs {
         glyph.cluster += range.start;
     }
-    hyphen_minus_for_non_breaking_hyphens(&face.face, text, &mut glyphs);
-    Ok(Piece {
-        glyphs,
-        replaced,
-        unsafe_edges,
-    })
+    for cluster in &mut replaced {
+        *cluster += range.start;
+    }
+    Ok(Shaped { glyphs, replaced })
 }
 
 /// Whether a cluster of `infos`, shaped from `text`, has more glyphs than
@@ -871,30 +904,32 @@ struct RawGlyph {
 }
 
 /// Turns HarfRust's glyphs into the run's: a glyph id the face does not have becomes the
-/// missing-glyph shape and is counted, and a cluster stays within the text.
+/// missing-glyph shape, whose cluster is in the second list, and a cluster stays within the
+/// text.
 fn place(
     raw: impl Iterator<Item = RawGlyph>,
     glyph_count: u16,
     text_len: usize,
-) -> (Vec<ShapedGlyph>, usize) {
-    let mut replaced = 0;
+) -> (Vec<ShapedGlyph>, Vec<usize>) {
+    let mut replaced = Vec::new();
     let glyphs = raw
         .map(|raw| {
+            let cluster = usize::try_from(raw.cluster)
+                .unwrap_or(text_len)
+                .min(text_len);
             let glyph = u16::try_from(raw.id)
                 .ok()
                 .filter(|id| *id < glyph_count)
                 .map_or_else(
                     || {
-                        replaced += 1;
+                        replaced.push(cluster);
                         GlyphId::NOTDEF
                     },
                     GlyphId::new,
                 );
             ShapedGlyph {
                 glyph,
-                cluster: usize::try_from(raw.cluster)
-                    .unwrap_or(text_len)
-                    .min(text_len),
+                cluster,
                 x_advance: raw.x_advance,
                 x_offset: raw.x_offset,
                 y_offset: raw.y_offset,
@@ -1423,177 +1458,237 @@ mod tests {
     }
 
     #[test]
-    fn a_long_run_is_cut_after_white_space_and_never_before_a_mark() {
-        // Issue #405: a run of up to `PIECE_CHARACTERS` is one piece.
-        let short = "a".repeat(PIECE_CHARACTERS);
-        assert_eq!(pieces(&short), vec![0..short.len()]);
-        // Words of nine letters and a space: each piece ends after its last space.
-        let words = "abcdefghi ".repeat(60);
-        let cuts = pieces(&words);
-        assert!(cuts.len() > 1, "{cuts:?}");
-        for range in &cuts {
-            let piece = &words[range.clone()];
-            assert!(piece.chars().count() <= PIECE_CHARACTERS, "{range:?}");
-            if range.end < words.len() {
-                assert!(piece.ends_with(' '), "{range:?}");
-            }
-        }
-        assert_eq!(cuts.last().map(|range| range.end), Some(words.len()));
-        assert!(cuts.windows(2).all(|pair| pair[0].end == pair[1].start));
-        // No white space: a cut comes before a letter, never before a combining mark or a
-        // Devanagari vowel sign (a spacing mark of combining class 0), nor after a
-        // zero-width joiner.
-        let marks = "a\u{200D}ab\u{301}\u{93F}".repeat(200);
-        let cuts = pieces(&marks);
-        assert!(cuts.len() > 1, "{cuts:?}");
-        for range in cuts.iter().skip(1) {
-            let first = marks[range.clone()].chars().next();
-            assert!(matches!(first, Some('a' | 'b')), "{range:?}");
-            assert!(!marks[..range.start].ends_with('\u{200D}'), "{range:?}");
-        }
-        // Letters each after a zero-width joiner, as in a long emoji sequence: no cut.
-        assert_eq!(pieces(&"a\u{200D}".repeat(300)).len(), 1);
-        // A cut is never made inside a sequence with no place to cut: it comes after it.
-        let attached = format!("a{}b", "\u{301}".repeat(400));
-        assert_eq!(pieces(&attached).len(), 2);
-        assert_eq!(&attached[pieces(&attached)[1].clone()], "b");
+    fn a_long_run_is_parted_every_256_characters_with_a_margin_on_either_side() {
+        // Issue #405. A run that a piece and one margin hold is one part.
+        let short = "é".repeat(PIECE_CHARACTERS + PIECE_MARGIN);
+        assert_eq!(pieces(&short), [Part::whole(&short)]);
+        // In bytes, two for each `é`.
+        let part = |shaped, kept| Part { shaped, kept };
+        assert_eq!(
+            pieces(&"é".repeat(600)),
+            [
+                part(0..2 * 288, 0..2 * 256),
+                part(2 * 224..2 * 544, 2 * 256..2 * 512),
+                part(2 * 480..2 * 600, 2 * 512..2 * 600),
+            ]
+        );
+        assert_eq!(pieces(&"é".repeat(289)).len(), 2);
+    }
+
+    /// `text` shaped whole, and in pieces as in a face of more lookups than
+    /// [`WHOLE_RUN_LOOKUPS`], with how many times HarfRust was called for the pieces.
+    fn whole_and_in_pieces(
+        font: Vec<u8>,
+        text: &str,
+        request: &ShapeRequest,
+    ) -> (ShapedRun, ShapedRun, usize) {
+        let mut face = ShapingFace::new(FontFace::from_bytes(font, 0).expect("the test font"));
+        assert!(face.lookups <= WHOLE_RUN_LOOKUPS);
+        let shaped = |face: &ShapingFace| {
+            let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
+            let mut work = Work::default();
+            let run = shape(face, text, request, &mut Plans::default(), &mut work);
+            assert_eq!(run.nominal(), None);
+            // Each character counts once for the layout's allowance, though the margins are
+            // shaped twice, and the run holds no more room than its glyphs take.
+            assert_eq!(
+                work.characters,
+                u64::try_from(text.chars().count()).expect("few")
+            );
+            assert_eq!(run.glyphs.capacity(), run.glyphs.len());
+            (run, HARFRUST_CALLS.with(std::cell::Cell::get) - calls)
+        };
+        let (whole, calls) = shaped(&face);
+        assert_eq!(calls, 1);
+        face.lookups = WHOLE_RUN_LOOKUPS + 1;
+        let (parted, calls) = shaped(&face);
+        (whole, parted, calls)
     }
 
     #[test]
-    fn kerning_across_a_cut_is_kept() {
-        // Issue #405: in a face that kerns `A` after a space, a long run of `A ` shaped in
-        // pieces, which are cut between a space and an `A`, has every pair kerned as a
-        // short run has: the words at each cut are shaped again together.
-        let data = crate::testing::with_kerned_space(crate::testing::minimal(), -100);
-        let face = ShapingFace::new(FontFace::from_bytes(data, 0).expect("the test font"));
-        let request = ShapeRequest {
+    fn a_run_in_pieces_comes_out_as_the_run_shaped_whole() {
+        let minimal = crate::testing::minimal;
+        let kerning = ShapeRequest {
             features: Features {
                 kerning: true,
                 ..Features::default()
             },
             ..ShapeRequest::default()
         };
-        let pair = shape(
-            &face,
-            "A A",
-            &request,
-            &mut Plans::default(),
-            &mut Work::default(),
-        );
-        let kerned = ids(&pair)[1];
-        let text = "A ".repeat(400) + "A";
-        assert!(pieces(&text).len() > 2);
-        let run = shape(
-            &face,
-            &text,
-            &request,
-            &mut Plans::default(),
-            &mut Work::default(),
-        );
-        assert_eq!(run.nominal(), None);
-        let spaces: Vec<(u16, i32)> = ids(&run)
-            .into_iter()
-            .filter(|(glyph, _, _)| *glyph == 1)
-            .map(|(glyph, _, advance)| (glyph, advance))
-            .collect();
-        assert_eq!(spaces.len(), 400);
-        assert!(
-            spaces.iter().all(|&space| space == (kerned.0, kerned.2)),
-            "{spaces:?}"
-        );
-    }
-
-    /// The Mongolian letter A, which joins on both sides, in a script written left to right.
-    const LETTER: char = '\u{1820}';
-
-    /// A face in which [`LETTER`] takes its initial, medial and final forms (glyphs 1, 2
-    /// and 3); the letter alone is glyph 4.
-    fn joining_face() -> ShapingFace {
-        let data = crate::testing::with_joining_letter(crate::testing::minimal(), 0x1820, b"mong");
-        ShapingFace::new(FontFace::from_bytes(data, 0).expect("the test font"))
-    }
-
-    /// The glyphs of a run of `letters` [`LETTER`]s shaped whole: the first initial, the
-    /// last final and every other medial.
-    fn joined(letters: usize) -> Vec<u16> {
-        let mut glyphs = vec![2; letters];
-        glyphs[0] = 1;
-        glyphs[letters - 1] = 3;
-        glyphs
-    }
-
-    #[test]
-    fn letters_joined_across_the_cuts_of_a_long_run_keep_their_forms() {
-        // Issue #405: a run of 600 letters that join, without a space, is cut between two
-        // of them; each letter takes the form it takes in the run shaped whole, those at
-        // the cuts included, as the characters around each piece and each cut shaped again
-        // are its context. HarfRust marks the first glyph of each piece unsafe to put next
-        // to another, so every cut is shaped again, from the start of the piece before it
-        // to the end of the piece after it: the text before the second cut's pieces counts
-        // here, the text after a piece only where a cut is not shaped again (next test).
-        let face = joining_face();
-        let request = ShapeRequest::default();
-        let short = shape(
-            &face,
-            &LETTER.to_string().repeat(3),
-            &request,
-            &mut Plans::default(),
-            &mut Work::default(),
-        );
-        let forms: Vec<u16> = ids(&short).iter().map(|glyph| glyph.0).collect();
-        assert_eq!(forms, vec![1, 2, 3]);
-        let alone = shape(
-            &face,
-            &LETTER.to_string(),
-            &request,
-            &mut Plans::default(),
-            &mut Work::default(),
-        );
-        assert_eq!(ids(&alone)[0].0, 4);
-        let text = LETTER.to_string().repeat(600);
-        assert_eq!(pieces(&text).len(), 3);
-        let run = shape(
-            &face,
-            &text,
-            &request,
-            &mut Plans::default(),
-            &mut Work::default(),
-        );
-        assert_eq!(run.nominal(), None);
-        let glyphs: Vec<u16> = ids(&run).iter().map(|glyph| glyph.0).collect();
-        assert_eq!(glyphs, joined(600));
-        let clusters: Vec<usize> = ids(&run).iter().map(|glyph| glyph.1).collect();
-        assert_eq!(clusters, (0..600).map(|at| 3 * at).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn letters_at_a_cut_not_shaped_again_take_their_forms_from_the_text_around_it() {
-        // Issue #405: when shaping the words at the cuts again would take the layout past
-        // its work, the pieces of a run stay as they were shaped, each with the characters
-        // before and after it as its context: the letters on either side of each cut are
-        // medial, as in the run shaped whole. The face's lookups count as one more than a
-        // character's allowance, and the layout starts 600 short of its floor: its three
-        // pieces fit, the first cut's 512 characters do not.
-        let mut face = joining_face();
-        face.lookups = WORK_PER_CHARACTER + 1;
-        let text = LETTER.to_string().repeat(600);
-        let mut work = Work {
-            done: DOCUMENT_WORK_FLOOR - 600,
-            ..Work::default()
+        let ligatures = ShapeRequest {
+            features: Features {
+                ligatures: Ligatures::default().with_standard(true),
+                ..Features::default()
+            },
+            ..ShapeRequest::default()
         };
-        let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
-        let run = shape(
+        // Ligatures of `A` and `Á`, one of them across every cut; a pair of a space and an
+        // `A` that is kerned, on either side of the cuts; letters that join; and a
+        // non-breaking hyphen drawn with the font's hyphen-minus.
+        let ligature = || crate::testing::with_ligature(minimal(), 3);
+        let kerned = || crate::testing::with_kerned_space(minimal(), -100);
+        let joining = || crate::testing::with_joining_letter(minimal(), 0x1820, b"mong");
+        for shift in 0..3 {
+            for (font, unit, request) in [
+                (ligature(), "AÁ", &ligatures),
+                (kerned(), " A", &kerning),
+                (kerned(), "A  A", &kerning),
+                (joining(), "\u{1820}", &ShapeRequest::default()),
+                (
+                    joining(),
+                    "\u{1820}\u{1820}\u{1820} ",
+                    &ShapeRequest::default(),
+                ),
+                (
+                    crate::testing::with_hyphen(minimal()),
+                    "A\u{2011}",
+                    &ShapeRequest::default(),
+                ),
+            ] {
+                let text = "A".repeat(shift) + &unit.repeat(900 / unit.chars().count());
+                let (whole, parted, calls) = whole_and_in_pieces(font, &text, request);
+                assert_eq!(parted.glyphs(), whole.glyphs(), "{shift} {unit:?}");
+                assert_eq!(calls, pieces(&text).len(), "{shift} {unit:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_pieces_of_a_run_take_the_script_of_the_whole() {
+        // Kerning is off, but a script beyond the standard ones keeps it: the run is
+        // Mongolian by its first letter, which only its first piece holds.
+        let font = crate::testing::with_kerned_space(crate::testing::minimal(), -100);
+        let text = "\u{1820}".to_owned() + &" A".repeat(400);
+        let (whole, parted, _) = whole_and_in_pieces(font, &text, &ShapeRequest::default());
+        assert_eq!(whole.glyphs()[1].x_advance, 150);
+        assert_eq!(parted.glyphs(), whole.glyphs());
+    }
+
+    #[test]
+    fn where_pieces_do_not_agree_every_character_is_still_drawn_once() {
+        // Ligatures of two `A`s: which are joined depends on how many come before, so a
+        // piece that starts at an odd one pairs them otherwise than the run does. The `A`
+        // between the pairs of two such pieces is shaped by itself.
+        let font = crate::testing::with_ligature_of_two(crate::testing::minimal(), 3);
+        let request = ShapeRequest {
+            features: Features {
+                ligatures: Ligatures::default().with_standard(true),
+                ..Features::default()
+            },
+            ..ShapeRequest::default()
+        };
+        // The pieces start at 0, 224, 480 and 736; the space puts the pairs of the first
+        // at odd places, and the others pair from even ones.
+        let text = format!(" {}", "A".repeat(999));
+        let (whole, parted, calls) = whole_and_in_pieces(font, &text, &request);
+        assert_eq!(whole.glyphs().len(), 1 + 500);
+        assert_eq!(calls, 4 + 1);
+        let clusters: Vec<(u16, usize)> = parted
+            .glyphs()
+            .iter()
+            .map(|glyph| (glyph.glyph.to_u16(), glyph.cluster))
+            .collect();
+        let pairs = |range: Range<usize>| range.step_by(2).map(|at| (3, at));
+        let mut expected = vec![(1, 0)];
+        expected.extend(pairs(1..255));
+        expected.push((2, 255));
+        expected.extend(pairs(256..1000));
+        assert_eq!(clusters, expected);
+    }
+
+    #[test]
+    fn a_cluster_longer_than_the_pieces_is_drawn_once_and_costs_its_length() {
+        // An `A` with 699 marks is one cluster, which no two pieces both start: the first
+        // cut shapes both pieces beside it as one part, and the next only what is left.
+        // The font has a dotted circle (glyph 4), which HarfRust draws before a mark that
+        // starts a text; none of the pieces does.
+        let drawn = |run: &ShapedRun| -> Vec<(u16, i32)> {
+            let glyphs = run.glyphs().iter();
+            glyphs.map(|g| (g.glyph.to_u16(), g.x_advance)).collect()
+        };
+        let font = || crate::testing::with_dotted_circle(crate::testing::minimal());
+        let marks = "\u{301}".repeat(699);
+        let text = format!("A{marks}");
+        let (whole, parted, calls) = whole_and_in_pieces(font(), &text, &ShapeRequest::default());
+        assert_eq!(whole.glyphs().len(), 700);
+        assert_eq!(drawn(&parted), drawn(&whole));
+        assert_eq!(calls, 3 + 2);
+        let mut clusters: Vec<usize> = parted.glyphs().iter().map(|g| g.cluster).collect();
+        clusters.dedup();
+        // In bytes, two for each mark: 544 characters are the first piece with the second.
+        assert_eq!(clusters, [0, 1 + 2 * 543]);
+        // The text itself starts with a mark.
+        let (whole, parted, _) = whole_and_in_pieces(font(), &marks, &ShapeRequest::default());
+        assert_eq!(whole.glyphs()[0].glyph.to_u16(), 4);
+        assert_eq!(drawn(&parted), drawn(&whole));
+    }
+
+    #[test]
+    fn pieces_are_joined_at_the_nearest_cluster_they_agree_on() {
+        // Glyphs by cluster: `before` holds the text up to 320, `after` from 224.
+        let shaped = |range: Range<usize>, other: &[usize]| Shaped {
+            glyphs: range
+                .map(|cluster| ShapedGlyph {
+                    glyph: GlyphId::new(if other.contains(&cluster) { 2 } else { 1 }),
+                    cluster,
+                    x_advance: 0,
+                    x_offset: 0,
+                    y_offset: 0,
+                    unsafe_to_break: false,
+                })
+                .collect(),
+            replaced: Vec::new(),
+        };
+        let text = " ".repeat(600);
+        let after = shaped(224..544, &[]);
+        let join = |other: &[usize]| agreement(&shaped(0..288, other), &after, &text, 256);
+        assert_eq!(join(&[]), Some(256));
+        // A cluster that differs is neither at the place nor before it.
+        assert_eq!(join(&[256]), Some(255));
+        assert_eq!(join(&[255, 256]), Some(254));
+        assert_eq!(join(&[254, 255]), Some(257));
+        // Only half of the margin is looked at: beyond it, the pieces' ends are near.
+        let all = |from: usize, to: usize| (from..=to).collect::<Vec<_>>();
+        assert_eq!(join(&all(240, 270)), Some(272));
+        assert_eq!(join(&all(241, 271)), Some(240));
+        assert_eq!(join(&all(240, 271)), None);
+    }
+
+    #[test]
+    fn a_missing_glyph_beside_a_cut_is_counted_once() {
+        // The ligature names a glyph the face does not have; one of them is across the
+        // first cut, and others are in the margins on both sides of it.
+        let font = crate::testing::with_ligature(crate::testing::minimal(), 999);
+        let request = ShapeRequest {
+            features: Features {
+                ligatures: Ligatures::default().with_standard(true),
+                ..Features::default()
+            },
+            ..ShapeRequest::default()
+        };
+        let text = format!("{}{}{}", " ".repeat(235), "AÁ".repeat(21), " ".repeat(400));
+        let (whole, parted, calls) = whole_and_in_pieces(font, &text, &request);
+        assert_eq!(whole.replaced_glyphs(), 21);
+        assert_eq!(parted.replaced_glyphs(), 21);
+        assert_eq!(parted.glyphs(), whole.glyphs());
+        assert_eq!(calls, pieces(&text).len());
+    }
+
+    #[test]
+    fn the_margins_of_pieces_do_not_count_as_characters() {
+        // The document's allowance grows with its characters, each counted once.
+        let face = counted_face(1, WHOLE_RUN_LOOKUPS + 1);
+        let mut work = Work::default();
+        let text = " ".repeat(1000);
+        shape(
             &face,
             &text,
             &ShapeRequest::default(),
             &mut Plans::default(),
             &mut work,
         );
-        assert_eq!(HARFRUST_CALLS.with(std::cell::Cell::get) - calls, 3);
-        assert!(work.over, "{work:?}");
-        assert_eq!(run.nominal(), None);
-        let glyphs: Vec<u16> = ids(&run).iter().map(|glyph| glyph.0).collect();
-        assert_eq!(glyphs, joined(600));
+        assert_eq!(work.characters, 1000);
+        assert_eq!(work.done, (1000 + 6 * 32) * face.lookups);
     }
 
     #[test]
@@ -1601,19 +1696,39 @@ mod tests {
         // Issue #405: `A` makes three glyphs in a face of 16,383 lookups: the first piece
         // of a long run is shaped, passes its allowance, and the run is drawn nominally,
         // without HarfRust shaping its other pieces.
-        let face = counted_face(3, 16_383);
-        let text = "A".repeat(4 * PIECE_CHARACTERS);
-        let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
-        let run = shape(
-            &face,
-            &text,
-            &ShapeRequest::default(),
-            &mut Plans::default(),
-            &mut Work::default(),
-        );
-        assert_eq!(run.nominal(), Some(Nominal::FaceWork));
-        assert_eq!(HARFRUST_CALLS.with(std::cell::Cell::get) - calls, 1);
-        assert_eq!(ids(&run).len(), text.len());
+        let shaped = |text: &str| {
+            let face = counted_face(3, 16_383);
+            let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
+            let run = shape(
+                &face,
+                text,
+                &ShapeRequest::default(),
+                &mut Plans::default(),
+                &mut Work::default(),
+            );
+            assert_eq!(run.nominal(), Some(Nominal::FaceWork));
+            assert_eq!(ids(&run).len(), text.len());
+            HARFRUST_CALLS.with(std::cell::Cell::get) - calls
+        };
+        assert_eq!(shaped(&"A".repeat(4 * PIECE_CHARACTERS)), 1);
+        // The same where only the last piece passes it.
+        assert_eq!(shaped(&(" ".repeat(600) + &"A".repeat(40))), 3);
+    }
+
+    #[test]
+    fn a_face_of_few_lookups_shapes_long_runs_whole() {
+        for (lookups, calls) in [(WHOLE_RUN_LOOKUPS, 1), (WHOLE_RUN_LOOKUPS + 1, 4)] {
+            let face = counted_face(1, lookups);
+            let before = HARFRUST_CALLS.with(std::cell::Cell::get);
+            shape(
+                &face,
+                &" ".repeat(1000),
+                &ShapeRequest::default(),
+                &mut Plans::default(),
+                &mut Work::default(),
+            );
+            assert_eq!(HARFRUST_CALLS.with(std::cell::Cell::get) - before, calls);
+        }
     }
 
     #[test]
@@ -1817,7 +1932,7 @@ mod tests {
             .collect();
         // 5 is beyond a face of five glyphs, 70000 beyond any; a cluster stays in the text.
         assert_eq!(ids, [(4, 0), (0, 1), (0, 2), (1, 10)]);
-        assert_eq!(replaced, 2);
+        assert_eq!(replaced, [1, 2]);
         assert!(glyphs.iter().all(|glyph| glyph.x_advance == 10
             && (glyph.x_offset, glyph.y_offset) == (1, 2)
             && glyph.unsafe_to_break));

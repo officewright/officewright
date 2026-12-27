@@ -208,6 +208,13 @@ pub(crate) fn with_combining_acute(font: Vec<u8>) -> Vec<u8> {
     remapped(font, 3, 0xC1, 0x301)
 }
 
+/// `font` (the test font) with its glyph of `Á` mapped from the dotted circle (U+25CC)
+/// instead, as [`with_period`] does, which HarfRust draws before a mark without a base.
+pub(crate) fn with_dotted_circle(font: Vec<u8>) -> Vec<u8> {
+    // The fourth segment is `Á` alone.
+    remapped(font, 3, 0xC1, 0x25CC)
+}
+
 /// `font`, a TrueType font with long `loca` offsets such as the test font, with glyph
 /// `glyph` damaged: its `loca` entry starts it past the end of `glyf`, so that it, and the
 /// glyph before it, which ends there, cannot be subset (#217).
@@ -428,6 +435,35 @@ pub(crate) fn with_joining_letter(font: Vec<u8>, letter: u16, script: &[u8; 4]) 
     }
     gsub[6..8].copy_from_slice(&feature_list.to_be_bytes());
     gsub[8..10].copy_from_slice(&lookup_list.to_be_bytes());
+    with_table(font, b"GSUB", &gsub)
+}
+
+/// `font` (the test font) with a `GSUB` table whose `liga` feature joins an `A` (glyph 2)
+/// and an `Á` (glyph 4) into glyph `ligature`.
+pub(crate) fn with_ligature(font: Vec<u8>, ligature: u16) -> Vec<u8> {
+    ligature_of_a(font, 4, ligature)
+}
+
+/// As [`with_ligature`], but of two `A`s.
+pub(crate) fn with_ligature_of_two(font: Vec<u8>, ligature: u16) -> Vec<u8> {
+    ligature_of_a(font, 2, ligature)
+}
+
+/// `font` with a `GSUB` table of a `DFLT` script, the feature `liga` and one lookup, which
+/// joins glyph 2 and glyph `second` into glyph `ligature`.
+fn ligature_of_a(font: Vec<u8>, second: u16, ligature: u16) -> Vec<u8> {
+    let be = |values: &[u16]| -> Vec<u8> { values.iter().flat_map(|v| v.to_be_bytes()).collect() };
+    let mut gsub = be(&[1, 0, 10, 30, 44]);
+    gsub.extend(be(&[1]));
+    gsub.extend(b"DFLT");
+    gsub.extend(be(&[8, 4, 0, 0, 0xFFFF, 1, 0]));
+    gsub.extend(be(&[1]));
+    gsub.extend(b"liga");
+    gsub.extend(be(&[8, 0, 1, 0]));
+    // One lookup of type 4 with one subtable: a coverage of glyph 2 and one set of one
+    // ligature.
+    gsub.extend(be(&[1, 4, 4, 0, 1, 8]));
+    gsub.extend(be(&[1, 8, 1, 14, 1, 1, 2, 1, 4, ligature, 2, second]));
     with_table(font, b"GSUB", &gsub)
 }
 
