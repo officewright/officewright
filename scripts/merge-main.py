@@ -8,8 +8,9 @@ reviewer when three conditions hold (CLAUDE.md, Review process, step 3). This sc
 them with one command, run on the branch with a clean working tree, on Linux:
 
 1. It merges main (origin/main, fetched first, or COMMIT) without committing, takes main's
-   baseline and lets one run of the corpus runner on the merge rewrite it. A conflict in any
-   other file ends the merge and leaves the branch as it was.
+   baseline and lets one run of the corpus runner on the merge update it, which records only
+   the scores that moved by more than 0.01. A conflict in any other file ends the merge and
+   leaves the branch as it was.
 2. It compares the new baseline with main's: no document may lose more than 0.01, but those
    the branch already lowered, by no more than it lowered them.
 3. It measures main too and writes the release gate table from the same run, which must mark
@@ -38,7 +39,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = "tests/corpus/baseline.json"
-# How far a score may move before check.sh, too, takes it as changed.
+# How far a score may move before the corpus runner takes it as changed: a baseline it updates
+# keeps main's value for every score that moved by no more.
 TOLERANCE = 0.01
 MARK = "**(worse than main)**"
 # The row of times and memory, which another run on a busy machine marks by itself.
@@ -270,7 +272,7 @@ def note(main, conflict, covered, explained):
     listed = "but those this pull request already lists, none lower than accepted there"
     marks = f" but those explained here (rows {', '.join(map(str, explained))})" if explained else ""
     return (
-        f"Merged main {main}: {where}. The baseline is main's, rewritten by one "
+        f"Merged main {main}: {where}. The baseline is main's, updated by one "
         f"`corpus-runner --update-baseline` run on the merge; no document is more than {TOLERANCE} "
         f"below main{', ' + listed if covered else ''}; the release gate table in the description "
         f'is from the same run and has no "worse than main" mark{marks}. No re-check (CLAUDE.md, '
