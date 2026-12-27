@@ -101,7 +101,7 @@ class MergeMain(unittest.TestCase):
         out, refusal = io.StringIO(), ""
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             try:
-                MERGE_MAIN.main(["--main", "main", *arguments])
+                MERGE_MAIN.run(["--main", "main", *arguments])
             except MERGE_MAIN.Refused as refused:
                 refusal = str(refused)
         return out.getvalue(), refusal
@@ -131,7 +131,7 @@ class MergeMain(unittest.TestCase):
         self.git("remote", "add", "origin", str(self.tree))
         with contextlib.redirect_stdout(io.StringIO()) as out:
             with contextlib.redirect_stderr(io.StringIO()):
-                MERGE_MAIN.main([])
+                MERGE_MAIN.run([])
         self.assertIn(self.of_main, out.getvalue())
 
     def test_a_conflict_elsewhere_leaves_the_branch_as_it_was(self):
@@ -197,6 +197,40 @@ class MergeMain(unittest.TestCase):
         printed, refusal = self.run_script("--explained", "4,10")
         self.assertEqual(refusal, "")
         self.assertIn("(rows 10)", printed)
+
+    def test_a_mark_is_explained_later_without_measuring_again(self):
+        self.table = ROW.format(9, "") + ROW.format(10, " " + MERGE_MAIN.MARK)
+        build = self.tree / "target/merge-main/main"
+        self.assertIn("row 10", self.run_script()[1])
+        # Main's build stays for a comparison of the times, and goes once they are explained.
+        self.assertTrue(build.is_dir())
+        self.git("branch", "--force", "main", "main~1")
+        printed, refusal = self.run_script("--explained", "10")
+        self.assertEqual(refusal, "")
+        self.assertIn(f"Merged main {self.of_main}: the only conflict was in", printed)
+        self.assertEqual(self.measured, [("main", None), ("merge", None)])
+        self.assertFalse(build.exists())
+        # A mark on another row leaves no build behind.
+        self.git("branch", "--force", "main", self.of_main)
+        self.git("merge", "--abort")
+        self.table = ROW.format(9, " " + MERGE_MAIN.MARK)
+        self.assertIn("row 9", self.run_script()[1])
+        self.assertFalse(build.exists())
+
+    def test_takes_only_the_merge_it_measured(self):
+        # One begun by hand, with and without its conflict solved.
+        subprocess.run(["git", "merge", "--no-commit", "main"], cwd=self.tree, capture_output=True)
+        self.assertIn("has not measured", self.run_script()[1])
+        self.git("checkout", "main", "--", MERGE_MAIN.BASELINE)
+        self.assertIn("has not measured", self.run_script()[1])
+        self.git("merge", "--abort")
+        # One changed after it was measured.
+        self.assertEqual(self.run_script()[1], "")
+        (self.tree / "code.txt").write_text("two\n", encoding="utf-8")
+        self.assertIn("have changed since", self.run_script()[1])
+        self.git("add", "code.txt")
+        self.assertIn("has not measured", self.run_script()[1])
+        self.assertEqual(len(self.measured), 2)
 
     def test_a_gate_without_a_table_is_refused(self):
         self.table = ""

@@ -19,10 +19,14 @@ them with one command, run on the branch with a clean working tree, on Linux:
 It ends with the merge staged, the table for the description in target/merge-main/gate.md and
 the line for the pull request on standard output; commit the merge with `git commit --no-edit`.
 When a condition does not hold it says which and exits with 1: the merge stays staged, and
-goes to the reviewer.
+goes to the reviewer, unless the mark can be explained. Run again on that staged merge, such
+as with --explained 10, it takes the measurements it made.
 
-Main is measured in a worktree of its own under target/, which is removed again. That costs a
-build; FILE is the report of an earlier run on the same commit of main with the same options.
+Main is measured in a worktree of its own, target/merge-main/main, which is removed again. A
+mark on row 10 leaves it there, so that its build and the branch's can lay out the slow
+documents in turn: the times of two whole runs differ with what else the machine does. FILE
+is the report of an earlier run on the same commit of main with the same options, and spares
+its build.
 """
 
 import argparse
@@ -37,6 +41,8 @@ BASELINE = "tests/corpus/baseline.json"
 # How far a score may move before check.sh, too, takes it as changed.
 TOLERANCE = 0.01
 MARK = "**(worse than main)**"
+# The row of times and memory, which another run on a busy machine marks by itself.
+TIMES = 10
 
 
 class Refused(Exception):
@@ -187,15 +193,67 @@ def check_main_report(path, main):
                 )
 
 
-def measure_main(main, folder, jobs):
-    """The report of a run on `main`, in a worktree of its own."""
-    tree, report = folder / "main", folder / "main.json"
-    git("worktree", "add", "--quiet", "--detach", str(tree), main)
-    try:
-        measure(tree, report, folder / "main-pdf", jobs, update=False)
-    finally:
-        git("worktree", "remove", "--force", str(tree))
-    return report
+def remove_main(folder):
+    """Removes main's worktree, if there is one."""
+    if (folder / "main").exists():
+        git("worktree", "remove", "--force", str(folder / "main"))
+
+
+def take_merge(options, folder):
+    """Merges and measures: what the checks need to know of it."""
+    if not options.main:
+        git("fetch", "--quiet", "origin", "main")
+    main = git("rev-parse", "--verify", f"{options.main or 'origin/main'}^{{commit}}").strip()
+    of_main = baseline_of(main)
+    if options.main_report:
+        check_main_report(options.main_report, of_main)
+    conflict = merge(main)
+
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "merge.json").unlink(missing_ok=True)
+    main_report = options.main_report
+    if not main_report:
+        remove_main(folder)
+        tree, main_report = folder / "main", folder / "main.json"
+        git("worktree", "add", "--quiet", "--detach", str(tree), main)
+        measure(tree, main_report, folder / "main-pdf", options.jobs, update=False)
+        check_main_report(main_report, of_main)
+    measure(ROOT, folder / "branch.json", folder / "branch-pdf", options.jobs, update=True)
+    git("add", "--", BASELINE)
+    taken = {
+        "head": git("rev-parse", "HEAD").strip(),
+        "main": main,
+        "tree": git("write-tree").strip(),
+        "conflict": conflict,
+        "main_report": str(main_report.resolve()),
+    }
+    (folder / "merge.json").write_text(json.dumps(taken), encoding="utf-8")
+    return taken
+
+
+def merge_taken(folder):
+    """What an earlier run of this script measured of the merge that is staged now, or none
+    when no merge is under way."""
+    under_way = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if not under_way:
+        return None
+    path = folder / "merge.json"
+    taken = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    unmerged = git("ls-files", "--unmerged")
+    if unmerged or (taken.get("main"), taken.get("head"), taken.get("tree")) != (
+        under_way,
+        git("rev-parse", "HEAD").strip(),
+        git("write-tree").strip(),
+    ):
+        raise Refused("a merge is under way that this script has not measured as it is staged")
+    if git("diff", "--name-only").strip():
+        raise Refused("files have changed since the merge was measured")
+    return taken
 
 
 def rows_marked(table):
@@ -220,7 +278,7 @@ def note(main, conflict, covered, explained):
     )
 
 
-def main(arguments=None):
+def run(arguments=None):
     parser = argparse.ArgumentParser(usage=__doc__.split("\n\n")[1].strip())
     parser.add_argument("--main", metavar="COMMIT")
     parser.add_argument("--main-report", metavar="FILE", type=Path)
@@ -229,47 +287,32 @@ def main(arguments=None):
     options = parser.parse_args(arguments)
     explained = {int(row) for row in options.explained.split(",") if row}
 
-    if not options.main:
-        git("fetch", "--quiet", "origin", "main")
-    commit = git("rev-parse", "--verify", f"{options.main or 'origin/main'}^{{commit}}").strip()
-    base = git("merge-base", "HEAD", commit).strip()
-    of_main = baseline_of(commit)
-    accepted = accepted_before(baseline_of(base), baseline_of("HEAD"))
-    if options.main_report:
-        check_main_report(options.main_report, of_main)
-    conflict = merge(commit)
-
     folder = ROOT / "target/merge-main"
-    folder.mkdir(parents=True, exist_ok=True)
-    main_report = options.main_report
-    if not main_report:
-        main_report = measure_main(commit, folder, options.jobs)
-        check_main_report(main_report, of_main)
-    report = folder / "branch.json"
-    measure(ROOT, report, folder / "branch-pdf", options.jobs, update=True)
-    git("add", "--", BASELINE)
+    taken = merge_taken(folder) or take_merge(options, folder)
+    main = taken["main"]
+    base = git("merge-base", "HEAD", main).strip()
+    accepted = accepted_before(baseline_of(base), baseline_of("HEAD"))
 
-    table = gate(main_report.resolve(), report)
+    table = gate(Path(taken["main_report"]), folder / "branch.json")
     (folder / "gate.md").write_text(table, encoding="utf-8")
     marked = rows_marked(table)
     new = json.loads((ROOT / BASELINE).read_text(encoding="utf-8"))
-    refused, covered = compare(of_main, new, accepted)
-    refused += [
-        f"row {row} of the release gate is marked worse than main"
-        for row in marked
-        if row not in explained
-    ]
+    refused, covered = compare(baseline_of(main), new, accepted)
+    unexplained = [row for row in marked if row not in explained]
+    refused += [f"row {row} of the release gate is marked worse than main" for row in unexplained]
     for line in covered:
         print(f"accepted in this pull request: {line}", file=sys.stderr)
+    if TIMES not in unexplained:
+        remove_main(folder)
     if refused:
         raise Refused("the merge is staged and goes to the reviewer:\n  " + "\n  ".join(refused))
-    print(note(commit, conflict, covered, [row for row in marked if row in explained]))
+    print(note(main, taken["conflict"], covered, [row for row in marked if row in explained]))
 
 
 if __name__ == "__main__":
     if not sys.platform.startswith("linux"):
         sys.exit("merge-main.py: scores are measured on Linux only, as in check.sh")
     try:
-        main()
+        run()
     except Refused as refusal:
         sys.exit(f"merge-main.py: {refusal}")
