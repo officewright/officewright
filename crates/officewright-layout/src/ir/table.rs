@@ -138,7 +138,8 @@ ir_struct! {
         /// the others).
         copy distances: Insets = Insets::default() => with_distances,
             check insets_non_negative;
-        /// Whether it may overlap other floating tables (`w:tblOverlap`).
+        /// Whether it may overlap other floating tables (`w:tblOverlap`). Not laid out yet:
+        /// one that may not and does is reported.
         copy allow_overlap: bool = true => with_allow_overlap;
     }
 }

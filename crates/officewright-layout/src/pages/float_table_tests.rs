@@ -24,6 +24,10 @@ use crate::testing::{book, minimal};
 const IN_THE_TEXT: &str = "floating tables are laid out in the text where they are anchored";
 const NOT_AROUND: &str = "text does not wrap around the floating objects of headers, footers and \
                           notes yet: it runs over or under them";
+const NOT_APART: &str = "floating tables that may not overlap others are not moved apart yet \
+                         (w:tblOverlap): they run over each other where their places meet";
+const NOTE_OVER: &str = "the text of footnotes does not wrap around the floating objects and \
+                         tables of the body yet: it runs over or under them";
 
 fn setup() -> PageSetup {
     PageSetup::new(PageSize::new(Pt(300.0), Pt(200.0))).with_margins(
@@ -487,22 +491,33 @@ fn a_floating_table_without_a_paragraph_after_it_is_laid_out_in_the_text() {
 #[test]
 fn text_beside_a_floating_table_of_a_header_is_reported_and_only_that() {
     // The header's line is from 10 to 30: a table from 30 on touches it, one whose text
-    // keeps 5 pt from its top is within 5 pt of it, and one that ends at 10 is above it.
-    let reports = |y: f64, distances: Insets| {
-        header_page(CompatMode::Word2013, |style| {
-            let position = on_page(100.0, y).with_distances(distances);
-            vec![floating(style, (50.0, 10.0), position), line(style, "A")]
-        })
-        .1
-        .iter()
-        .any(|(_, message)| message == NOT_AROUND)
+    // keeps 5 pt from its top is within 5 pt of it, and one that ends at 10 is above it. The
+    // body's line is 60 pt further down.
+    let reported = |x: f64, y: f64, distances: Insets| {
+        let document = document(CompatMode::Word2013, |style| {
+            let position = on_page(x, y).with_distances(distances);
+            let header = vec![floating(style, (20.0, 10.0), position), line(style, "A")];
+            vec![
+                Section::new(setup())
+                    .with_headers(HeaderFooterSet::default().with_primary(header))
+                    .with_blocks([text(style, "B", spaced(60.0, 0.0))]),
+            ]
+        });
+        messages(&lay(&document).1)
+            .iter()
+            .any(|(_, message)| message == NOT_AROUND)
     };
+    let reports = |y: f64, distances: Insets| reported(100.0, y, distances);
     let none = Insets::default();
     assert!(reports(20.0, none));
     assert!(!reports(30.0, none));
     assert!(reports(30.0, none.with_top(Pt(5.0))));
     assert!(!reports(0.0, none));
     assert!(reports(0.0, none.with_bottom(Pt(5.0))));
+    // In the margins there is no text beside it.
+    assert!(!reported(0.0, 20.0, none));
+    assert!(!reported(280.0, 20.0, none));
+    assert!(reported(0.0, 20.0, none.with_right(Pt(5.0))));
     // Beside an empty paragraph there is no text to lay out around it.
     let (_, report) = header_page(CompatMode::Word2013, |style| {
         vec![
@@ -1027,6 +1042,30 @@ fn a_floating_table_of_the_body_without_a_paragraph_of_its_own_is_in_the_text() 
 }
 
 #[test]
+fn a_floating_table_in_a_cell_is_laid_out_in_the_cell_and_reported() {
+    // With a paragraph after it in the cell: of a table of the text and of one that floats.
+    for outer in [None, Some(on_page(20.0, 20.0))] {
+        let (pages, report) = body(|style| {
+            let inner = floating(style, (50.0, 20.0), on_page(200.0, 150.0));
+            let cell = Cell::default().with_blocks([inner, line(style, "A")]);
+            let rows = vec![Row::default().with_cells([cell])];
+            vec![table_of(rows, 100.0, outer).into(), words(style, 1)]
+        });
+        let boxes = tables(&pages[0]);
+        let nested: Vec<_> = boxes.iter().filter(|table| table[0] > 20.0).collect();
+        assert_eq!(nested, [&[25.0, 20.0, 75.0, 40.0]], "{boxes:?}");
+        assert_eq!(starts(&pages[0], "A"), [(25.0, 56.0)]);
+        assert_eq!(
+            report,
+            [(
+                "sections[0].blocks[0].rows[0].cells[0].blocks[0]".to_owned(),
+                IN_THE_TEXT.to_owned()
+            )]
+        );
+    }
+}
+
+#[test]
 fn paragraphs_around_a_floating_table_in_the_body_are_neighbours() {
     // A table in the page's margin, beside no line, changes nothing: the space between them is the larger of
     // theirs, or none for paragraphs of one style that say so, they share one box, the
@@ -1495,4 +1534,151 @@ fn floating_tables_of_no_size_and_far_places_leave_every_line_on_the_page() {
             }
         }
     }
+}
+
+#[test]
+fn floating_tables_that_may_not_overlap_and_do_are_reported() {
+    // `contract-usds-agile-task-order` and `report-gsa-csp-capabilities` have tables with
+    // `w:tblOverlap` of `never`. The first table is from 100 to 150 across and from 60 to
+    // 80 down; the second starts where `at` says, in the same paragraph's tables or in those
+    // of the next paragraph.
+    let alone = |position: TablePosition, may: bool| position.with_allow_overlap(may);
+    let blocks = |style, at: (f64, f64), (first, second): (bool, bool), apart: bool| {
+        let mut blocks = vec![floating(
+            style,
+            (50.0, 20.0),
+            alone(on_page(100.0, 60.0), first),
+        )];
+        if apart {
+            blocks.push(line(style, "A"));
+        }
+        blocks.push(floating(
+            style,
+            (50.0, 20.0),
+            alone(on_page(at.0, at.1), second),
+        ));
+        blocks.push(line(style, "A"));
+        blocks
+    };
+    let reports = |at, may, apart| {
+        let (pages, in_body) = body(|style| blocks(style, at, may, apart));
+        // Both are drawn at their places all the same.
+        assert_eq!(tables(&pages[0]).len(), 2);
+        assert_eq!(tables(&pages[0])[1][..2], [at.0, at.1]);
+        let (_, in_header) =
+            header_page(CompatMode::Word2013, |style| blocks(style, at, may, apart));
+        let has = |report: &[(String, String)]| report.iter().any(|(_, m)| m == NOT_APART);
+        assert_eq!(has(&in_body), has(&in_header), "{at:?} {may:?} {apart}");
+        has(&in_body)
+    };
+    for apart in [false, true] {
+        assert!(reports((120.0, 70.0), (false, true), apart));
+        assert!(reports((120.0, 70.0), (true, false), apart));
+        assert!(!reports((120.0, 70.0), (true, true), apart));
+        // Beside it and under it, edge to edge.
+        assert!(!reports((150.0, 70.0), (false, false), apart));
+        assert!(!reports((50.0, 70.0), (false, false), apart));
+        assert!(!reports((120.0, 80.0), (false, false), apart));
+        assert!(!reports((120.0, 40.0), (false, false), apart));
+    }
+}
+
+#[test]
+fn text_of_the_body_over_a_floating_table_of_a_header_is_reported() {
+    // The header's line is from 10 to 30 and the body's, under it, from 30 to 50: a table of
+    // the header from 30 on is over the second only, and over nothing from 50 on or in the
+    // margins, left of 20 and right of 280.
+    let reports = |(x, y): (f64, f64), distances: Insets| {
+        header_page(CompatMode::Word2013, |style| {
+            let position = on_page(x, y).with_distances(distances);
+            vec![floating(style, (20.0, 10.0), position), line(style, "A")]
+        })
+        .1
+    };
+    let none = Insets::default();
+    let at = "sections[0].headers.primary[0]".to_owned();
+    assert_eq!(
+        reports((100.0, 30.0), none),
+        [(at.clone(), NOT_AROUND.to_owned())]
+    );
+    assert_eq!(reports((100.0, 50.0), none), []);
+    assert_eq!(
+        reports((100.0, 52.0), none.with_top(Pt(5.0))),
+        [(at, NOT_AROUND.to_owned())]
+    );
+    assert_eq!(reports((0.0, 32.0), none), []);
+    assert_eq!(reports((280.0, 32.0), none), []);
+    // One of a footer, over the body's line, from 20 to 40 without a header.
+    let footer = |y: f64| {
+        let document = document(CompatMode::Word2013, |style| {
+            let footer = [
+                floating(style, (20.0, 10.0), on_page(100.0, y)),
+                line(style, "A"),
+            ];
+            vec![
+                Section::new(setup())
+                    .with_footers(HeaderFooterSet::default().with_primary(footer))
+                    .with_blocks([line(style, "B")]),
+            ]
+        });
+        messages(&lay(&document).1)
+    };
+    assert_eq!(
+        footer(25.0),
+        [(
+            "sections[0].footers.primary[0]".to_owned(),
+            NOT_AROUND.to_owned()
+        )]
+    );
+    assert_eq!(footer(100.0), []);
+}
+
+#[test]
+fn footnotes_over_a_floating_table_are_reported() {
+    // One line of a note, at the bottom of the body, from 160 to 180.
+    use crate::ir::{Note, NoteKind};
+    let report = |table: Option<f64>, header: Option<f64>| {
+        let mut document = document(CompatMode::Word2013, |_| Vec::new());
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let note = document.add_note(Note::new(NoteKind::Footnote, [line(style, "A")]));
+        let at = |y: f64| floating(style, (50.0, 20.0), on_page(100.0, y));
+        let mut blocks: Vec<Block> = table.map(at).into_iter().collect();
+        blocks.push(
+            Paragraph::new(style)
+                .with_props(spaced(0.0, 0.0))
+                .with_inlines([
+                    Inline::text("B", style),
+                    Inline::note_reference(note, false, style),
+                ])
+                .into(),
+        );
+        let mut frame: Vec<Block> = header.map(at).into_iter().collect();
+        frame.push(Paragraph::new(style).with_props(spaced(0.0, 0.0)).into());
+        document.add_section(
+            Section::new(setup())
+                .with_headers(HeaderFooterSet::default().with_primary(frame))
+                .with_blocks(blocks),
+        );
+        let (laid, report) = lay(&document);
+        assert_eq!(starts(&laid.pages[0], "A").len(), 1);
+        messages(&report)
+    };
+    assert_eq!(report(None, None), []);
+    assert_eq!(report(Some(120.0), None), []);
+    assert_eq!(
+        report(Some(150.0), None),
+        [("notes[0]".to_owned(), NOTE_OVER.to_owned())]
+    );
+    assert_eq!(report(None, Some(120.0)), []);
+    assert_eq!(
+        report(None, Some(150.0)),
+        [(
+            "sections[0].headers.primary[0]".to_owned(),
+            NOT_AROUND.to_owned()
+        )]
+    );
 }

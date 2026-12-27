@@ -14,12 +14,13 @@
 //! the paragraph, which it moves down, so that they keep their order. Hypotheses, as no
 //! reference shows such a table: Word cuts it too, but may have text beside its last rows.
 
-use super::{Flowed, PageSink, Pager, Repeats, page_box};
+use super::{Body, Flowed, Page, PageSink, Pager, Repeats, page_box};
 use crate::display::{self, PageBox};
 use crate::error::Result;
 use crate::ir::{PageSetup, TablePosition, VerticalReference};
+use crate::report::{Location, ReportKind};
 use crate::tables::{self, Context, Drawn, Prepared};
-use crate::wrap::Exclusion;
+use crate::wrap::{Exclusion, MAX_EXCLUSIONS};
 
 /// A floating table laid out for the page of the paragraph after it.
 pub(super) struct FloatingTable {
@@ -39,6 +40,69 @@ pub(super) struct TablePlace {
     pub(super) at: (f64, f64),
     /// What it keeps text out of.
     pub(super) exclusion: Exclusion,
+    pub(super) frame: TableFrame,
+}
+
+/// Where the edges of a floating table are on its page, and whether other floating tables
+/// may be there too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TableFrame {
+    /// Its left and right edges.
+    sides: (f64, f64),
+    /// Its top and bottom.
+    ends: (f64, f64),
+    may_overlap: bool,
+}
+
+/// Whether the spans `a` and `b` have more than an edge in common.
+fn meet(a: (f64, f64), b: (f64, f64)) -> bool {
+    a.0 < b.1 - super::EPSILON && a.1 > b.0 + super::EPSILON
+}
+
+impl TableFrame {
+    /// The frame of a table at `position`, drawn from `at`, with its edges at `edges` from
+    /// there and `height` high.
+    pub(super) fn new(
+        position: &TablePosition,
+        at: (f64, f64),
+        edges: (f64, f64),
+        height: f64,
+    ) -> Self {
+        Self {
+            sides: (at.0 + edges.0, at.0 + edges.1),
+            ends: (at.1, at.1 + height),
+            may_overlap: position.allow_overlap(),
+        }
+    }
+
+    /// Whether it and `other` overlap where one of them may not.
+    fn overlaps(&self, other: &Self) -> bool {
+        !(self.may_overlap && other.may_overlap)
+            && meet(self.sides, other.sides)
+            && meet(self.ends, other.ends)
+    }
+}
+
+/// A floating table of the body on a page, by the place of what it keeps text out of in the
+/// page's exclusions.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PageTable {
+    pub(super) exclusion: usize,
+    pub(super) frame: TableFrame,
+}
+
+/// A floating table of a header or footer on a page, with the distances text keeps from it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FrameTable {
+    pub(super) location: Location,
+    pub(super) band: Exclusion,
+}
+
+impl FrameTable {
+    /// Whether text in the area `across` and `down` the page may run over it.
+    pub(super) fn reaches_into(&self, across: (f64, f64), down: (f64, f64)) -> bool {
+        meet((self.band.left, self.band.right), across) && self.band.meets(down.0, down.1)
+    }
 }
 
 impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
@@ -160,6 +224,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         (at.1, at.1 + height),
                         table.position.distances(),
                     ),
+                    frame: TableFrame::new(&table.position, at, (left, right), height),
                 }
             })
             .collect()
@@ -250,7 +315,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let (left, right) = (page.body.left.0 + edges.0, page.body.left.0 + edges.1);
         page.tables
             .iter()
-            .filter_map(|&index| page.exclusions.get(index))
+            .filter_map(|table| page.exclusions.get(table.exclusion))
             .find(|table| {
                 table.meets(top, bottom)
                     && left < table.right - super::EPSILON
@@ -258,4 +323,61 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             })
             .map(|table| table.bottom)
     }
+
+    /// Reports, once, where one of `tables`, floating tables of one page and story in the
+    /// order they are drawn, may not overlap others and does: Word moves such a table
+    /// (`w:tblOverlap`, ECMA-376 Part 1, §17.4.56). As text goes around the first
+    /// [`MAX_EXCLUSIONS`] objects of a page only, the first as many are looked at. That one
+    /// of the body and one of a header or footer may overlap all the same is a hypothesis,
+    /// as no reference shows them.
+    pub(super) fn report_overlap<'t>(
+        &mut self,
+        location: &Location,
+        tables: impl Iterator<Item = &'t TableFrame>,
+    ) {
+        let tables: Vec<&TableFrame> = tables.take(MAX_EXCLUSIONS).collect();
+        let overlap = tables.iter().enumerate().any(|(at, table)| {
+            tables
+                .iter()
+                .skip(at + 1)
+                .any(|other| table.overlaps(other))
+        });
+        if overlap {
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                location,
+                "floating tables that may not overlap others are not moved apart yet \
+                 (w:tblOverlap): they run over each other where their places meet"
+                    .to_owned(),
+            );
+        }
+    }
+
+    /// Reports, once, a floating table of the header or footer of `page` that its text from
+    /// `top` to `bottom`, of the body or its footnotes, runs over.
+    pub(super) fn report_over_frame_tables(&mut self, page: &Page, (top, bottom): (f64, f64)) {
+        if let Some(table) = page
+            .frame_tables
+            .iter()
+            .find(|table| table.band.meets(top, bottom))
+        {
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                &table.location,
+                display::NOT_AROUND_FRAME_FLOATS.to_owned(),
+            );
+        }
+    }
+}
+
+/// Those of `tables`, floating tables of the header or footer of a page, that reach into
+/// `body`, where its text may run over them: the first [`MAX_EXCLUSIONS`], as many as text
+/// goes around on a page.
+pub(super) fn in_body(tables: Vec<FrameTable>, body: &Body) -> impl Iterator<Item = FrameTable> {
+    let across = (body.left.0, body.left.0 + body.width.0);
+    let down = (body.top.0, body.bottom.0);
+    tables
+        .into_iter()
+        .filter(move |table| table.reaches_into(across, down))
+        .take(MAX_EXCLUSIONS)
 }

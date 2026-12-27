@@ -1444,6 +1444,18 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             NotePosition::BeneathText => text_bottom(false).min(at_bottom),
             _ => at_bottom,
         };
+        let texts = notes.notes.iter().filter(|placed| !placed.is_empty());
+        let reach = texts.fold(None, |reach: Option<(NoteId, f64, f64)>, placed| {
+            let (from, to) = (top + placed.top, top + placed.bottom);
+            Some(match reach {
+                Some((note, above, below)) => (note, above.min(from), below.max(to)),
+                None => (placed.note, from, to),
+            })
+        });
+        if let Some((note, above, below)) = reach {
+            self.report_note_over_floats(page, note, (above, below));
+            self.report_over_frame_tables(page, (above, below));
+        }
         let setup = section.map_or_else(PageSetup::default, |section| *section.page());
         let page_box = page_box(&setup, page.number);
         let x = page.body.left;
@@ -1568,6 +1580,22 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
                 (FramePart::Paragraph(..), Content::Table(..)) => {}
             }
+        }
+    }
+
+    /// Reports, once, that the footnotes of `page`, the first of them `note`, whose text goes
+    /// from `top` to `bottom`, run over a floating object or table of its body that text
+    /// wraps around.
+    fn report_note_over_floats(&mut self, page: &Page, note: NoteId, (top, bottom): (f64, f64)) {
+        let mut around = page.exclusions.iter();
+        if around.any(|exclusion| exclusion.meets(top, bottom)) {
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                &note_location(note),
+                "the text of footnotes does not wrap around the floating objects and tables of \
+                 the body yet: it runs over or under them"
+                    .to_owned(),
+            );
         }
     }
 

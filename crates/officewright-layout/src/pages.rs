@@ -40,7 +40,7 @@ mod footnotes;
 #[cfg(test)]
 mod wrap_tests;
 
-use float_tables::{FloatingTable, TablePlace};
+use float_tables::{FloatingTable, FrameTable, PageTable, TableFrame, TablePlace};
 use footnotes::{NoteLayouts, PageNotes, Specials, Waiting};
 
 /// Lengths closer than this are equal, so that lines that reach the bottom of the body
@@ -74,8 +74,10 @@ pub(crate) struct Page {
     /// What those of them that text wraps around keep the body's text out of, in the order
     /// their paragraphs were placed.
     pub(crate) exclusions: Vec<Exclusion>,
-    /// Which of `exclusions` are those of floating tables.
-    pub(crate) tables: Vec<usize>,
+    /// The floating tables among them.
+    pub(crate) tables: Vec<PageTable>,
+    /// The floating tables of its header and footer that reach into its body.
+    pub(crate) frame_tables: Vec<FrameTable>,
     /// Whether it is a blank page an odd- or even-page section start put in, which has
     /// no header or footer.
     pub(crate) blank: bool,
@@ -2472,7 +2474,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         painting.paint_with_space_before(lines.clone(), origin, space, &mut items);
         let floats = painting.floats;
         let own = painting.exclusions.map(|(exclusions, _)| exclusions);
-        let table_count = places.len();
+        let frames: Vec<TableFrame> = places.iter().map(|place| place.frame).collect();
+        if !frames.is_empty() {
+            let placed = self.pages.last().map(|page| page.tables.clone());
+            let placed = placed.iter().flatten().map(|table| &table.frame);
+            self.report_overlap(&flowed.location, placed.chain(&frames));
+        }
         let exclusions: Vec<Exclusion> = places
             .into_iter()
             .map(|table| table.exclusion)
@@ -2505,7 +2512,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             page.items.extend(items);
             page.floats.extend(floats);
             let from = page.exclusions.len();
-            page.tables.extend(from..from + table_count.min(room));
+            page.tables.extend(
+                frames
+                    .into_iter()
+                    .take(room)
+                    .enumerate()
+                    .map(|(at, frame)| PageTable {
+                        exclusion: from + at,
+                        frame,
+                    }),
+            );
             page.exclusions.extend(exclusions.into_iter().take(room));
             page.fragments.push(Fragment {
                 paragraph: index,
@@ -2570,7 +2586,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let width = self.body()?.width;
         if self.pages.last().is_some_and(|page| {
             page.exclusions.iter().enumerate().any(|(at, exclusion)| {
-                exclusion.bottom > self.cursor + EPSILON && !page.tables.contains(&at)
+                exclusion.bottom > self.cursor + EPSILON
+                    && !page.tables.iter().any(|table| table.exclusion == at)
             })
         }) {
             self.report_table_over_object(&flowed.location);
@@ -3042,6 +3059,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let mut body = body(setup);
         let mut items = Vec::new();
         let mut floats = Vec::new();
+        let mut frame_tables = Vec::new();
         if !blank {
             self.report_margins(section, setup, number);
         }
@@ -3130,25 +3148,26 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
             }
             let page = page_box(setup, number);
-            self.paint_frame(
+            let mut tables = self.paint_frame(
                 &header,
                 Point {
                     x: body.left,
                     y: Pt(header_top),
                 },
                 (&mut items, &mut floats),
-                (page, header_cut),
+                (page, body.width, header_cut),
             );
             let footer_top = footer_bottom - footer_cut.map_or(footer.height, |cut| cut.bottom);
-            self.paint_frame(
+            tables.extend(self.paint_frame(
                 &footer,
                 Point {
                     x: body.left,
                     y: Pt(footer_top),
                 },
                 (&mut items, &mut floats),
-                (page, footer_cut),
-            );
+                (page, body.width, footer_cut),
+            ));
+            frame_tables.extend(float_tables::in_body(tables, &body));
         }
         // The header's and footer's floating objects are stacked at once with them: nothing
         // adds to their layer.
@@ -3165,6 +3184,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             floats: Vec::new(),
             exclusions: Vec::new(),
             tables: Vec::new(),
+            frame_tables,
             blank,
         });
         self.footnotes.push(PageNotes::default());
@@ -3228,6 +3248,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 *taken = taken.saturating_add(1);
             }
             self.taken += 1;
+            let text = page.fragments.iter().map(|fragment| {
+                let top = fragment.top.0;
+                (top, top + fragment.height.0)
+            });
+            if let Some(reach) = text.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) {
+                self.report_over_frame_tables(&page, reach);
+            }
             // Its footnotes, now that nothing can add to them; their layouts are not needed
             // again.
             if let Some(notes) = notes.next() {
@@ -3661,21 +3688,24 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }
     }
 
-    /// Adds to `items` what `frame` draws, its top left corner at `origin`, down to where
-    /// `cut` ends it, and as far as the budget of what frames draw goes: a part that would
-    /// take more than is left is not drawn, nor is anything of a frame after it. A
+    /// Adds to `items` what `frame` draws, its top left corner at `origin` and `width` wide,
+    /// down to where `cut` ends it, and as far as the budget of what frames draw goes: a
+    /// part that would take more than is left is not drawn, nor is anything of a frame after
+    /// it. A
     /// paragraph costs what it draws, or the pieces painting walks where those are more.
+    /// Returns the floating tables it draws.
     fn paint_frame(
         &mut self,
         frame: &Frame<'d>,
         origin: Point,
         (items, floats): (&mut Vec<DisplayItem>, &mut Vec<Float>),
-        (page, cut): (PageBox, Option<FrameCut>),
-    ) {
+        (page, width, cut): (PageBox, Pt, Option<FrameCut>),
+    ) -> Vec<FrameTable> {
         // From where to where what is drawn in the frame reaches, its floating objects left
-        // out, and so each floating table, with the distances text keeps from it.
+        // out.
         let mut reach: Option<(f64, f64)> = None;
-        let mut tables: Vec<(&Location, f64, f64)> = Vec::new();
+        let mut tables: Vec<FrameTable> = Vec::new();
+        let mut frames: Vec<TableFrame> = Vec::new();
         // The part above, past floating tables.
         let mut above_part: Option<&Flowed<'d>> = None;
         for (at_part, (index, laid, top)) in frame.parts.iter().enumerate() {
@@ -3786,12 +3816,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         let mut table = drawn.items.clone();
                         tables::shift(&mut table, x, y);
                         items.extend(table);
-                        let distances = position.distances();
-                        tables.push((
-                            &part.location,
-                            y - distances.top().0,
-                            y + height + distances.bottom().0,
-                        ));
+                        frames.push(TableFrame::new(&position, (x, y), (left, right), height));
+                        tables.push(FrameTable {
+                            location: part.location.clone(),
+                            band: Exclusion::around_table(
+                                (x + left, x + right),
+                                (y, y + height),
+                                position.distances(),
+                            ),
+                        });
                     }
                     (FramePart::Paragraph(..), None) => {}
                 }
@@ -3822,17 +3855,20 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             self.report_frames_left_out();
             break;
         }
-        let Some((top, bottom)) = reach else {
-            return;
-        };
-        let beside = |(_, above, below): &&(_, f64, f64)| *above < bottom && *below > top;
-        if let Some((location, _, _)) = tables.iter().find(beside) {
+        if let Some(first) = tables.first() {
+            self.report_overlap(&first.location, frames.iter());
+        }
+        let across = (origin.x.0, origin.x.0 + width.0);
+        let beside =
+            reach.and_then(|down| tables.iter().find(|table| table.reaches_into(across, down)));
+        if let Some(table) = beside {
             self.fonts.report_once(
                 ReportKind::FeatureUnsupported,
-                location,
+                &table.location,
                 display::NOT_AROUND_FRAME_FLOATS.to_owned(),
             );
         }
+        tables
     }
 
     /// Reports, once, that headers and footers are left out past what they may draw or lay
@@ -3910,7 +3946,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             page.fragments.truncate(checkpoint.fragments);
             page.floats.truncate(checkpoint.floats);
             page.exclusions.truncate(checkpoint.exclusions);
-            page.tables.retain(|&table| table < checkpoint.exclusions);
+            page.tables
+                .retain(|table| table.exclusion < checkpoint.exclusions);
         }
         if let Some(notes) = self.footnotes.last_mut() {
             for note in notes.truncate(checkpoint.notes) {
