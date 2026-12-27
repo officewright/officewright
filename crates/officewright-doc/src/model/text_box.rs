@@ -9,7 +9,9 @@ use officewright_core::Pt;
 use super::color::{
     Paint, VmlColor, color_element, color_of_element, drawing_color, read_color, resolve, vml_color,
 };
-use super::drawing::{self, Anchor, Offsets, attribute, boolean, child, coordinate, value};
+use super::drawing::{
+    self, Anchor, Offsets, WrapPolygon, attribute, boolean, child, coordinate, value,
+};
 use super::properties::xml_enum;
 use super::theme::{StyleFill, StyleLine};
 use super::views::{Block, blocks};
@@ -190,6 +192,23 @@ impl<'a> TextBox<'a> {
                 Some(drawing::anchor(frame, names, &mut |_, _, _| {}))
             }
             Place::Vml(_, false) => vml::anchor(self.shape, names, &mut |_, _, _| {}),
+            Place::Vml(_, true) => None,
+        }
+    }
+
+    /// The outline text goes around when a floating box is wrapped tight or through: its
+    /// drawing's `wp:wrapPolygon` or its VML shape's `wrapcoords`, read as
+    /// [`Drawing::wrap_polygon`](super::Drawing::wrap_polygon) and
+    /// [`VmlPicture::wrap_polygon`](super::VmlPicture::wrap_polygon) read a picture's.
+    /// None for a box in the line, and for a VML shape in a group.
+    pub fn wrap_polygon(self) -> Option<WrapPolygon> {
+        let names = &self.document.names;
+        match self.place {
+            Place::Drawing(frame) => {
+                let frame = frame.filter(|frame| frame.is(&names.wp, "anchor"))?;
+                drawing::wrap_polygon(frame, names, &mut |_, _, _| {})
+            }
+            Place::Vml(_, false) => vml::wrap_polygon(self.shape, names, &mut |_, _, _| {}),
             Place::Vml(_, true) => None,
         }
     }
@@ -652,6 +671,7 @@ pub(crate) fn check(holder: Element<'_>, names: &Names, report: Report<'_>) {
                         style.read("width", vml::size, report);
                         style.read("height", vml::size, report);
                         vml::anchor(shape, names, report);
+                        vml::wrap_polygon(shape, names, report);
                     }
                 }
             }
