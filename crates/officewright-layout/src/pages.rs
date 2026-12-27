@@ -28,7 +28,7 @@ use crate::paragraph::{self, ParagraphLayout};
 use crate::report::{Location, ReportKind, Step};
 use crate::shape::Shaper;
 use crate::tables::{self, BandEnd, Context, Drawn, Prepared};
-use crate::wrap::{Around, Exclusion, MAX_EXCLUSIONS};
+use crate::wrap::{Around, Exclusion, MAX_EXCLUSIONS, MAX_PAGE_OUTLINE_POINTS};
 
 mod footnotes;
 #[cfg(test)]
@@ -775,17 +775,15 @@ const MAX_FRAME_LAID: usize = 1 << 20;
 const MAX_WRAP_LAID: usize = 1 << 20;
 
 /// The room under which the header and footer of a page leave its body no room, and are
-/// cut to [`FRAME_CUT_SHARE`] of the page's height. Word cut them with 14.5 pt of room left
-/// (case 01 of `E-header-cut-distance.docx`, A4, a header and a footer of 33 lines), with
-/// 7.9 pt (case 17 of `E-header-cut-threshold.docx` and case 5 of `E-header-cut.docx`,
-/// A5) and with none (`E-header-no-room.docx`, `E-header-taller-than-page.docx`), but not
-/// with 19.9 pt (case 16 of `E-header-cut-threshold.docx`, A5, a header alone), under body
-/// lines of 12 pt and of 24 pt alike (`E-header-cut-threshold-24.docx`), so not with one
-/// line of the body. Where between 14.5 and 19.9 pt it lies, and whether it is a fixed
-/// amount, a share of the page's height or depends on the footer, is a hypothesis until
-/// Word's render of `E-header-cut-room.docx`: 18 pt, the line pitch of the document grid
-/// Word writes by default (`w:linePitch` 360, #723).
-const LEAST_BODY_ROOM: f64 = 18.0;
+/// cut to [`FRAME_CUT_SHARE`] of the page's height. Word cut them with 15 to 19 pt of room
+/// left, by whole points, on A3, A4 and A5, with a footer and without one, under a document
+/// grid of 18 pt and of 24 pt (`E-header-cut-room.docx`), and with less (case 01 of
+/// `E-header-cut-distance.docx`, case 17 of `E-header-cut-threshold.docx`,
+/// `E-header-no-room.docx`), but not with 19.9 pt (case 16 of
+/// `E-header-cut-threshold.docx`, A5, a header alone), under body lines of 12 pt and of
+/// 24 pt alike (`E-header-cut-threshold-24.docx`, #723). Where between 19 and 19.9 pt the
+/// limit lies is a hypothesis: 19.5 pt.
+const LEAST_BODY_ROOM: f64 = 19.5;
 
 /// How much of the page's height a header and a footer that leave the body no room are
 /// each drawn down to, in whole lines: 28 lines of 12 pt on A4 and 19 on A5 in Word's
@@ -2017,8 +2015,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .exclusions
             .iter()
             .filter(|exclusion| exclusion.bottom > top + EPSILON)
-            .copied()
+            .cloned()
             .collect();
+        // The outline points the page has left, spent on the paragraph's objects in the
+        // order it lays them out, as painting spends them (`Painting::float`).
+        let mut points = outline_points_left(&page.exclusions);
         let setup = self
             .document
             .sections()
@@ -2053,8 +2054,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     || object.vertical().relative_to() == VerticalReference::Line;
                 let anchor = (body.left.0, (top, top + height), top - space);
                 let at = display::float_position(object, &page_box, anchor);
-                if let Some(exclusion) = Exclusion::of(object, at) {
+                if let Some(exclusion) = Exclusion::within(object, at, points) {
                     if exclusions.len() < MAX_EXCLUSIONS {
+                        points = points.saturating_sub(exclusion.outline_points());
                         exclusions.push(exclusion);
                     } else {
                         left_out = true;
@@ -2245,7 +2247,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             leaders: &mut self.leaders,
             page,
             floats: Vec::new(),
-            exclusions: Some(Vec::new()),
+            exclusions: Some((
+                Vec::new(),
+                self.pages.last().map_or(MAX_PAGE_OUTLINE_POINTS, |page| {
+                    outline_points_left(&page.exclusions)
+                }),
+            )),
             bar_reach: (above, below),
         };
         // The top border where the part starts the paragraph's box, the bottom one, or the
@@ -2299,7 +2306,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         ) + border;
         painting.paint_with_space_before(lines.clone(), origin, space, &mut items);
         let floats = painting.floats;
-        let exclusions = painting.exclusions.unwrap_or_default();
+        let exclusions = painting
+            .exclusions
+            .map(|(exclusions, _)| exclusions)
+            .unwrap_or_default();
         // The lines above the paragraph on its page stay as they were placed, where the band
         // of an object reaches up to them: Word moves them aside or below it
         // (`E-wrap-square` case 08 and `E-wrap-top-bottom` case 02, whose distance above
@@ -3795,6 +3805,11 @@ fn line_from(layout: &ParagraphLayout, from: usize, item: usize) -> usize {
 
 /// Whether `line` starts at item `item` or after it, so that every floating object in it
 /// and after it has an item from `item` on.
+/// The outline points a page with `exclusions` has left of [`MAX_PAGE_OUTLINE_POINTS`].
+fn outline_points_left(exclusions: &[Exclusion]) -> usize {
+    MAX_PAGE_OUTLINE_POINTS.saturating_sub(exclusions.iter().map(Exclusion::outline_points).sum())
+}
+
 fn starts_from(line: &crate::lines::Line, item: usize) -> bool {
     line.pieces
         .first()
@@ -4420,7 +4435,11 @@ mod tests {
         // A cell that has ended still takes its margins on the pages its row goes on to: a
         // line with margins of 50 pt above and below, beside thirty lines, after a page of
         // a header row of seven lines and a row. The header row is left off every page of
-        // the row, as it and the ended cell's margins leave no room for a line.
+        // the row, as it and the ended cell's margins leave no room for a line. The top
+        // margin is the row's, so the thirty lines start 50 pt down on every page too, as
+        // Word moves the text of every cell of a row down by one cell's top margin
+        // (`tables::Prepared::lay_out_cell`; that it does so on every page of a row cut
+        // over pages is a hypothesis until a Word render).
         let ended = laid(&|style| {
             use crate::ir::CellMargins;
 
@@ -4444,7 +4463,7 @@ mod tests {
                 ]),
             ]
         });
-        assert_eq!(ended, (vec![2, 1, 1, 1, 1], 0, true));
+        assert_eq!(ended, (vec![2, 1, 1, 1, 1, 1, 1], 0, true));
         // Each cell's first piece is measured from where it goes on, down to where a page
         // may end there: two cells, a line of 100 pt then ten lines, and a line of 100 pt
         // then one of 120 pt, below a header row of four lines.
@@ -4990,8 +5009,9 @@ mod tests {
     fn header_rows_tied_to_a_body_row_are_not_repeated() {
         // A header row merged vertically with the row below, which is no header row, makes
         // a band that is not all header rows: Word repeats only header rows, so nothing is
-        // repeated on page 2. The merged cell's line, then ten rows: eight on page 1, three
-        // on page 2.
+        // repeated on page 2. The merged cell's line and a line for the row that holds
+        // only its rest (Word's render of `E-table-vmerge-heights.docx`, case 10), then ten
+        // rows: the band and six rows on page 1, four rows on page 2.
         let document = document(|style| {
             let cell = |merge| {
                 Cell::default()
@@ -5008,7 +5028,7 @@ mod tests {
             one_section(vec![table_with(rows, 0.0).into()])
         });
         let counts: Vec<usize> = pages(&document).iter().map(Vec::len).collect();
-        assert_eq!(counts, [8, 3]);
+        assert_eq!(counts, [7, 4]);
     }
 
     #[test]
@@ -7824,15 +7844,16 @@ mod tests {
 
     #[test]
     fn links_that_a_row_of_exact_height_cuts_off_are_reported() {
-        use crate::ir::{Alignment, Indent, LinkTarget, RowHeight};
+        use crate::ir::{Alignment, CellMargins, Indent, LinkTarget, RowHeight};
         const CUT: &str =
             "links of text and pictures that a table row of exact height cuts off are left out";
         // A row of an exact `height` holding two 20 pt lines, the link over `linked`, spaced
         // by `letters`, between two `A` on line `on`, its paragraph with `props`: reported
         // where the row leaves none of the link, below it or beside it, as an overflow; not
         // where it is inside the row, nor where the row cuts it only in part, nor where the
-        // link is too small to be one anywhere.
-        let reported = |height: f64, on: usize, props: ParagraphProps, (linked, letters)| {
+        // link is too small to be one anywhere. `margined` gives its cell a bottom margin
+        // `bottom` pt, `reported` none.
+        let margined = |(height, bottom), on: usize, props: ParagraphProps, (linked, letters)| {
             let mut document = Document::default();
             let font = RunStyle::default()
                 .with_fonts(RunFonts::new("Officewright Test"))
@@ -7857,10 +7878,12 @@ mod tests {
             }
             let row = Row::default()
                 .with_height(RowHeight::Exact(Pt(height)))
-                .with_cells([Cell::default().with_blocks([Paragraph::new(style)
-                    .with_props(props)
-                    .with_inlines(inlines)
-                    .into()])]);
+                .with_cells([Cell::default()
+                    .with_margins(Some(CellMargins::default().with_bottom(Pt(bottom))))
+                    .with_blocks([Paragraph::new(style)
+                        .with_props(props)
+                        .with_inlines(inlines)
+                        .into()])]);
             document.add_section(
                 Section::new(setup()).with_blocks(vec![table_with(vec![row], 0.0).into()]),
             );
@@ -7872,10 +7895,22 @@ mod tests {
                 .find(|entry| entry.message() == CUT)
                 .map(crate::report::ReportEntry::kind)
         };
+        let reported =
+            |height: f64, on: usize, props: ParagraphProps, linked: (&'static str, f64)| {
+                margined((height, 0.0), on, props, linked)
+            };
         let plain = || spacing(0.0, 0.0);
         let a = ("A", 0.0);
         assert_eq!(reported(20.0, 2, plain(), a), Some(ReportKind::Overflow));
         assert_eq!(reported(20.0, 1, plain(), a), None);
+        // Line 2, from 20 to 40, in a row of 20 whose cell's bottom margin of 20 pt makes it
+        // 40 pt tall: in the margin, where the row cuts the text off (Word's renders of
+        // `E-table-row-exact-margins.docx`).
+        assert_eq!(
+            margined((20.0, 20.0), 2, plain(), a),
+            Some(ReportKind::Overflow)
+        );
+        assert_eq!(margined((20.0, 20.0), 1, plain(), a), None);
         // Line 2, from 20 to 40, in a row of 30: cut in part, and kept as far as the row.
         assert_eq!(reported(30.0, 2, plain(), a), None);
         // Line 1 inside a row of 30, but 60 pt left of the cell, which the row clips to,
@@ -9653,10 +9688,10 @@ mod tests {
     }
 
     #[test]
-    fn a_header_that_leaves_the_body_15_pt_is_cut_and_one_that_leaves_20_is_not() {
-        // Issue #723: from 10 pt, 10 lines of exact 15.5 pt end at 165 and leave the body
-        // 15 pt down to 180: cut to the 5 lines within 80 pt, as Word cut a header and a
-        // footer that left 14.5 pt (case 01 of `E-header-cut-distance.docx`). Lines of
+    fn a_header_that_leaves_the_body_19_pt_is_cut_and_one_that_leaves_20_is_not() {
+        // Issue #723: from 10 pt, 10 lines of exact 15.1 pt end at 161 and leave the body
+        // 19 pt down to 180: cut to the 5 lines within 80 pt, as Word cut the headers that
+        // left 19 pt (cases 05, 10, 15, 20, 25 and 30 of `E-header-cut-room.docx`). Lines of
         // exact 15.01 pt end at 160.1 and leave 19.9 pt: drawn whole, as Word drew a header
         // that left 19.9 pt (case 16 of `E-header-cut-threshold.docx`).
         let drawn = |height: f64| {
@@ -9672,7 +9707,7 @@ mod tests {
                 ]
             }) - 1
         };
-        assert_eq!(drawn(15.5), 5);
+        assert_eq!(drawn(15.1), 5);
         assert_eq!(drawn(15.01), 10);
     }
 
