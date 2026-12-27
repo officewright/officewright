@@ -461,6 +461,7 @@ fn spans_a_rule_after_a_text_box_or_a_cell_by_its_own_place() {
     };
     assert!((shape(&inside.inlines()[0]).1.width().0 - 164.0).abs() < 1e-9);
     assert!((shape(&holder.inlines()[1]).1.width().0 - 451.3).abs() < 1e-9);
+    assert!((room(&holder.inlines()[1]) - 451.3).abs() < 1e-9);
     let ir::Block::Table(table) = &blocks[1] else {
         panic!("a table after it");
     };
@@ -904,4 +905,33 @@ fn makes_a_rule_in_a_table_as_wide_as_the_column_note_or_text_box_around_it() {
         [185.0, -25.9, -25.9],
     );
     assert_rule(rule_in(&cell[1]), [451.3, -87.05, -87.05]);
+}
+
+#[test]
+fn keeps_the_width_of_a_cell_after_a_note_referred_to_in_it() {
+    // A note is as wide as the section's text; the rule in the paragraph after its
+    // reference stands in the cell again.
+    let centred = format!(
+        "<w:p>{}</w:p>",
+        rule("width:0;height:1pt", r#"o:hralign="center""#)
+    );
+    let cell = format!(r#"<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>{centred}"#);
+    let footnotes = format!(
+        r#"<w:footnotes xmlns:w="{W}"><w:footnote w:id="1">{centred}</w:footnote></w:footnotes>"#
+    );
+    let document = with_parts(
+        &format!("{}<w:p/>{SECTION}", table_of(2880, &cell)),
+        &[("footnotes", "footnotes.xml", footnotes)],
+    );
+    let translation = translate(&document);
+    let blocks = first_cell(&translation.document().sections()[0].blocks()[0]);
+    let ir::Block::Paragraph(reference) = &blocks[0] else {
+        panic!("a paragraph with the reference");
+    };
+    let Some(ir::Inline::NoteReference { note, .. }) = reference.inlines().first() else {
+        panic!("a note reference: {:?}", reference.inlines());
+    };
+    let note = translation.document().note(*note).unwrap();
+    assert_rule(rule_in(&note.blocks()[0]), [451.3, 0.0, 0.0]);
+    assert_rule(rule_in(&blocks[1]), [451.3, -159.05, -159.05]);
 }
