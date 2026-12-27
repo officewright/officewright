@@ -372,7 +372,9 @@ impl Settings {
         self.footnotes.as_ref()
     }
 
-    /// The document's endnote placement and numbering (`w:endnotePr`).
+    /// The document's endnote placement and numbering (`w:endnotePr`), which
+    /// sections may change. Word takes the numbering from the sections only, as its
+    /// render of `E-endnote-numbering-settings` shows (#699).
     pub fn endnotes(&self) -> Option<&NoteProperties> {
         self.endnotes.as_ref()
     }

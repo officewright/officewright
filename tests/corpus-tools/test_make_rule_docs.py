@@ -11566,10 +11566,28 @@ class HeaderCutRoom(unittest.TestCase):
             # The label one line of its section, with 12 pt to spare.
             sides = int(mar.get(f"{W}left")) + int(mar.get(f"{W}right"))
             self.assertLess(carlito_width(label) + 12, (width - sides) / 20, label)
-            self.assertEqual(set(stories), {"header", "footer"} if footer else {"header"}, label)
+            # Every section has a footer of its own: one without a footer an empty one, so
+            # that it does not show the previous section's (#763).
+            self.assertEqual(set(stories), {"header", "footer"}, label)
             self.assertEqual(self.lines(stories["header"], "header"), count, label)
             if footer:
                 self.assertEqual(self.lines(stories["footer"], "footer"), footer, label)
+            else:
+                # The empty footer: one paragraph and nothing else, of one exact 12 pt line
+                # with no space or border around it, so that it ends within the bottom
+                # margin and leaves the body's room as the label gives it.
+                (empty,) = list(stories["footer"])
+                self.assertEqual(empty.tag, f"{W}p", label)
+                self.assertEqual(b14_text(empty), "", label)
+                self.assertEqual([e.tag for e in empty.iter()
+                                  if e.tag in (f"{W}r", f"{W}drawing", f"{W}pict")], [], label)
+                spacing = empty.find(f"{W}pPr/{W}spacing")
+                self.assertEqual((spacing.get(f"{W}line"), spacing.get(f"{W}lineRule")),
+                                 ("240", "exact"), label)
+                self.assertEqual({spacing.get(f"{W}before"), spacing.get(f"{W}after")} - {"0"},
+                                 {None}, label)
+                self.assertIsNone(empty.find(f"{W}pPr/{W}pBdr"), label)
+                self.assertLessEqual(708 + 240, bottom, label)
             # The room: from the header's end to the footer's top, or to the bottom margin.
             body_end = height - (708 + 240 * footer if footer else bottom)
             self.assertEqual(body_end - round(distance * 20) - 240 * count, room * 20, label)
@@ -11596,7 +11614,8 @@ class HeaderCutRoom(unittest.TestCase):
                       "footer", "on A5 without a footer and under a footer of 20 lines",
                       "on A3 without a footer, under a document grid of 18 pt (w:linePitch "
                       "360)", "on A4 without a footer under a grid of 24 pt (w:linePitch 480)",
-                      "exact 12 pt lines", "a grid other than 18 pt"):
+                      "exact 12 pt lines", "a grid other than 18 pt",
+                      "a section without a footer has an empty one of its own"):
             self.assertIn(claim, purpose)
         self.assertEqual(compat(self.doc), ([], 15))
 

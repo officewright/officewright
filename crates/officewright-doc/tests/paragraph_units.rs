@@ -1,6 +1,7 @@
-//! Indents in character units and spacing in line units, as Word's render of
-//! `word-rules/E-paragraph-units.docx` places its eight cases. It reads `tests/corpus` at
-//! the root of the repository, so it is left out of the published crate.
+//! Indents in character units and spacing in line units, as Word's renders of
+//! `word-rules/E-paragraph-units.docx`, `E-paragraph-units-normal.docx` and
+//! `E-paragraph-units-sizes.docx` place them. It reads `tests/corpus` at the root of the
+//! repository, so it is left out of the published crate.
 #![cfg(feature = "pdf")]
 
 use std::path::Path;
@@ -44,4 +45,54 @@ fn converts_character_and_line_units_as_words_render_shows() {
         "{:?}",
         translation.left_out()
     );
+}
+
+#[test]
+fn measures_characters_in_normal_s_font_size_as_word_does() {
+    // #696: word-rules/E-paragraph-units-normal.docx: Normal is 16 pt over defaults of
+    // 11 pt, and each paragraph of cases 01 to 05 has w:leftChars 200. Word's lines start
+    // at 104.1 pt in all five, 32 pt past the 72 pt margin: 2 × Normal's 16 pt, whatever
+    // the mark's and the text's size (11 or 20 pt, Latin or East Asian, w:sz or w:szCs).
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/corpus/word-rules/E-paragraph-units-normal.docx");
+    let document = Document::open(path).unwrap();
+    let translation = document.to_layout_ir();
+    let indents: Vec<Pt> = translation.document().sections()[0]
+        .blocks()
+        .iter()
+        .filter_map(|block| match block {
+            ir::Block::Paragraph(paragraph) => Some(paragraph.props().indent().start()),
+            _ => None,
+        })
+        .filter(|indent| *indent != Pt(0.0))
+        .collect();
+    assert_eq!(indents.len(), 5, "{indents:?}");
+    assert!(
+        indents.iter().all(|indent| *indent == Pt(32.0)),
+        "{indents:?}"
+    );
+}
+
+#[test]
+fn starts_the_first_line_of_a_hanging_indent_in_characters_where_word_does() {
+    // word-rules/E-paragraph-units-sizes.docx, cases 01 to 04: w:leftChars 300 and
+    // w:hangingChars 100, with Normal 11 pt and styles, marks and text of 10 to 14 pt. Word
+    // starts every first line 33 pt past the margin, 3 × Normal's 11 pt. The other lines
+    // start as far past it as the paragraph hangs, which is the text's size in Word and the
+    // mark's here (#761).
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/corpus/word-rules/E-paragraph-units-sizes.docx");
+    let document = Document::open(path).unwrap();
+    let translation = document.to_layout_ir();
+    let first_lines: Vec<Pt> = translation.document().sections()[0]
+        .blocks()
+        .iter()
+        .filter_map(|block| match block {
+            ir::Block::Paragraph(paragraph) => Some(paragraph.props().indent()),
+            _ => None,
+        })
+        .filter(|indent| indent.first_line() < Pt(0.0))
+        .map(|indent| Pt(indent.start().0 + indent.first_line().0))
+        .collect();
+    assert_eq!(first_lines, [Pt(33.0); 4]);
 }

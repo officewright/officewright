@@ -3,8 +3,14 @@
 use crate::ir::NumberFormat;
 
 /// The marks of [`NumberFormat::Chicago`], in order; after the last they start again,
-/// doubled, then tripled.
+/// doubled, then tripled, up to [`CHICAGO_REPEATS`] times.
 const CHICAGO: [char; 4] = ['*', '\u{2020}', '\u{2021}', '\u{00A7}'];
+
+/// The most times a Chicago mark is repeated: after 120, thirty `§`, Word starts again at
+/// one `*`, so that 121 is `*`, 200 twenty `§`, 257 five `*` and 1000 ten `§`, as Word's
+/// reference `E-number-formats-limits` shows (#708). MS-OI29500 2.1.548 k says Word
+/// writes no sequence number past 116, but its references show the marks go on.
+const CHICAGO_REPEATS: u32 = 30;
 
 /// The longest a letter number is written: Word repeats one letter for each 26 past the
 /// first round, up to 30 letters (780 is `ZZZ…Z`, 781 cannot be represented, as Word's
@@ -12,15 +18,16 @@ const CHICAGO: [char; 4] = ['*', '\u{2020}', '\u{2021}', '\u{00A7}'];
 const MAX_LETTERS: u32 = 30;
 
 /// The most thousands a Roman numeral writes, as repeated `M`, so that no number makes a
-/// long text. Word writes 10000 as ten `M` (`E-number-formats-letters`); where it stops
-/// is not known.
+/// long text. Word writes 10000 as ten `M` (`E-number-formats-letters`) and 64999, 65000
+/// and 100000 as its error text (`E-number-formats-limits`, #707); where between 10001
+/// and 64999 it stops no reference shows yet, so the layout writes every number as a
+/// numeral, cut at this many thousands.
 const MAX_THOUSANDS: u32 = 64;
 
-/// The most times a Chicago mark is repeated, so that no number makes a long text. Word
-/// writes page 117 as thirty `*` (`E-number-formats`), so the marks go on past 116,
-/// although MS-OI29500 2.1.548 k says Word writes no sequence number past it; how far is
-/// not known.
-const MAX_MARKS: u32 = 64;
+/// The largest number written in hex. Word writes 32768 as `8000` and 65536 as its error
+/// text (`E-number-formats-limits`, #707); that it stops after `FFFF`, the largest number
+/// of four hex digits, is a hypothesis until a reference shows a number between them.
+const MAX_HEX: u32 = 0xFFFF;
 
 /// The largest number written in words. A hypothesis from Microsoft's knowledge base
 /// article Q97591 (Word 97), whose limits for letters and Roman numerals Word's
@@ -159,8 +166,7 @@ pub(crate) fn written(number: u32, format: &NumberFormat, words: Words) -> Writt
             };
             format!("{} {and} 00/100", in_words(number, false, words))
         }
-        // Word 97 wrote no hex number past 32,767 (Q97591); whether Word still stops there
-        // is not known.
+        NumberFormat::Hex if number > MAX_HEX => return Written::Unrepresentable,
         NumberFormat::Hex => format!("{number:X}"),
         NumberFormat::Chicago => chicago(number),
         NumberFormat::Bullet | NumberFormat::None => String::new(),
@@ -229,13 +235,15 @@ fn ordinal(number: u32) -> String {
 }
 
 /// `number` in Chicago marks: *, †, ‡, §, then the same doubled, tripled, up to
-/// [`MAX_MARKS`] times; 0 as decimal.
+/// [`CHICAGO_REPEATS`] times, and from one `*` again after that; 0 as decimal.
 fn chicago(number: u32) -> String {
     if number == 0 {
         return number.to_string();
     }
-    let index = ((number - 1) % 4) as usize;
-    let repeats = ((number - 1) / 4 + 1).min(MAX_MARKS);
+    let cycle = CHICAGO.len() as u32 * CHICAGO_REPEATS;
+    let place = (number - 1) % cycle;
+    let index = (place % 4) as usize;
+    let repeats = place / 4 + 1;
     let mark = CHICAGO.get(index).copied().unwrap_or('*');
     std::iter::repeat_n(mark, repeats as usize).collect()
 }
@@ -389,9 +397,15 @@ fn german_inner(number: u32) -> &'static str {
 }
 
 /// `number` in German words as one word with a capital, as Word writes them
-/// (`Siebenundzwanzig`, `Siebenundzwanzigste`). Word's references show only 27; the
-/// forms of hundreds and thousands (`einhundert`, `eintausend`) and the ordinals of 1 to
-/// 19 follow German grammar, a hypothesis until a reference shows Word's.
+/// (`Siebenundzwanzig`, `Siebenundzwanzigste`). Word's references `E-number-formats` and
+/// `E-number-formats-languages` show 0, 1, 3, 7, 8, 16, 17, 21, 27, 100, 101, 1000, 1001,
+/// 1665 and 999999: 100 and 101 as `Hundert` and `Hunderteins`, not `Einhundert…`, but
+/// 1000 as `Eintausend`, and the ordinal of 7 as `Siebente` (#709). The rest follows
+/// German grammar, a hypothesis until a reference shows Word's: the other numbers from 100
+/// to 199 as `Hundert…` too (`Hundertsieben`); a hundred after thousands and a hundred
+/// thousand as `einhundert` (`Eintausendeinhundert`, `Einhunderttausend`); the ordinals of
+/// 2, 4 to 6, 9 to 15, 18 and 19, and of 7 at the end of a longer number
+/// (`Hundertsiebente`).
 fn german(number: u32, ordinal: bool) -> String {
     fn below_hundred(number: u32, text: &mut String) {
         if number < 20 {
@@ -410,10 +424,16 @@ fn german(number: u32, ordinal: bool) -> String {
                 .unwrap_or_default(),
         );
     }
-    fn below_thousand(number: u32, text: &mut String) {
+    /// `number` below 1000; `alone` when it is the whole number, not the thousands of a
+    /// larger one: one hundred is then `hundert`, not `einhundert`, as Word writes it
+    /// (`E-number-formats-languages`, #709). In the thousands, as in 100 000, it stays
+    /// `einhundert`: a hypothesis until a reference shows one.
+    fn below_thousand(number: u32, alone: bool, text: &mut String) {
         let (hundreds, rest) = (number / 100, number % 100);
         if hundreds > 0 {
-            below_hundred(hundreds, text);
+            if !(alone && hundreds == 1) {
+                below_hundred(hundreds, text);
+            }
             text.push_str("hundert");
         }
         if rest > 0 {
@@ -423,10 +443,10 @@ fn german(number: u32, ordinal: bool) -> String {
     let mut text = String::new();
     let (thousands, rest) = (number / 1000, number % 1000);
     if thousands > 0 {
-        below_thousand(thousands, &mut text);
+        below_thousand(thousands, false, &mut text);
         text.push_str("tausend");
     }
-    below_thousand(rest, &mut text);
+    below_thousand(rest, thousands == 0, &mut text);
     let last = number % 100;
     if number == 0 {
         text.push_str(if ordinal { "nullte" } else { "null" });
@@ -441,7 +461,7 @@ fn german(number: u32, ordinal: bool) -> String {
                 match last {
                     1 => text.push_str("erste"),
                     3 => text.push_str("dritte"),
-                    7 => text.push_str("siebte"),
+                    7 => text.push_str("siebente"),
                     8 => text.push_str("achte"),
                     _ => {
                         text.push_str(one);
@@ -608,10 +628,13 @@ mod tests {
 
     #[test]
     fn large_numbers_stay_short() {
-        // 64 thousands and 64 marks at most.
+        // 64 thousands and 30 marks at most: 4294967295 is the 15th place of the 120 marks.
         assert!(text(u32::MAX, NumberFormat::UpperRoman).len() < 100);
-        assert_eq!(text(u32::MAX, NumberFormat::Chicago), "\u{2021}".repeat(64));
-        assert_eq!(text(u32::MAX, NumberFormat::Hex), "FFFFFFFF");
+        assert_eq!(text(u32::MAX, NumberFormat::Chicago), "\u{2021}".repeat(4));
+        assert_eq!(
+            written(u32::MAX, &NumberFormat::Hex, Words::English),
+            Written::Unrepresentable
+        );
         assert_eq!(
             written(u32::MAX, &NumberFormat::UpperLetter, Words::English),
             Written::Unrepresentable
@@ -707,6 +730,63 @@ mod tests {
         }
     }
 
+    /// Hex as Word's reference `E-number-formats-limits` writes it, cases 03 to 05 (#707):
+    /// 32767 and 32768 in hex digits, 65536 not at all; 65535 as `FFFF` follows `MAX_HEX`,
+    /// whose limit between them is a hypothesis.
+    #[test]
+    fn hex_stops_after_four_digits() {
+        let hex = |number| written(number, &NumberFormat::Hex, Words::English);
+        assert_eq!(hex(32767), Written::Text("7FFF".to_owned()));
+        assert_eq!(hex(32768), Written::Text("8000".to_owned()));
+        assert_eq!(hex(65535), Written::Text("FFFF".to_owned()));
+        assert_eq!(hex(65536), Written::Unrepresentable);
+        // A list label or a note writes such a number in decimal and says so.
+        assert_eq!(
+            number_text(65536, &NumberFormat::Hex, None),
+            (
+                "65536".to_owned(),
+                Departures {
+                    unrepresentable: true,
+                    ..Departures::default()
+                }
+            )
+        );
+    }
+
+    /// Chicago marks as Word writes them: 116 and 117 in its reference `E-number-formats`,
+    /// 118 to 1000 in `E-number-formats-limits`, pages 6 to 12 (#708); after 120, thirty
+    /// `§`, the marks start again at one `*`, and 240 ends the second round.
+    #[test]
+    fn chicago_marks_start_again_after_120() {
+        let cases: [(u32, char, usize); 13] = [
+            (1, '*', 1),
+            (4, '\u{a7}', 1),
+            (5, '*', 2),
+            (116, '\u{a7}', 29),
+            (117, '*', 30),
+            (118, '\u{2020}', 30),
+            (120, '\u{a7}', 30),
+            (121, '*', 1),
+            (200, '\u{a7}', 20),
+            (240, '\u{a7}', 30),
+            (256, '\u{a7}', 4),
+            (257, '*', 5),
+            (1000, '\u{a7}', 10),
+        ];
+        for (number, mark, repeats) in cases {
+            assert_eq!(
+                written(number, &NumberFormat::Chicago, Words::English),
+                Written::Text(mark.to_string().repeat(repeats)),
+                "{number}"
+            );
+        }
+        // A list label or a note in Chicago marks departs from nothing.
+        assert_eq!(
+            number_text(121, &NumberFormat::Chicago, None),
+            ("*".to_owned(), Departures::default())
+        );
+    }
+
     #[test]
     fn german_ordinals_and_words_are_written_as_word_writes_them() {
         // E-number-formats, case 02.
@@ -724,36 +804,68 @@ mod tests {
         );
     }
 
+    /// Each German case of Word's reference `E-number-formats-languages` (#709): a number
+    /// and Word's CardText and OrdText of it.
     #[test]
-    fn german_words_follow_german_grammar() {
-        let words: Vec<(String, String)> = [
-            0, 1, 3, 7, 8, 11, 16, 17, 20, 21, 30, 100, 101, 1000, 1665, 999_999,
-        ]
-        .into_iter()
-        .map(|n| (german(n, false), german(n, true)))
-        .collect();
-        let expected = [
-            ("Null", "Nullte"),
-            ("Eins", "Erste"),
-            ("Drei", "Dritte"),
-            ("Sieben", "Siebte"),
-            ("Acht", "Achte"),
-            ("Elf", "Elfte"),
-            ("Sechzehn", "Sechzehnte"),
-            ("Siebzehn", "Siebzehnte"),
-            ("Zwanzig", "Zwanzigste"),
-            ("Einundzwanzig", "Einundzwanzigste"),
-            ("Dreißig", "Dreißigste"),
-            ("Einhundert", "Einhundertste"),
-            ("Einhunderteins", "Einhunderterste"),
-            ("Eintausend", "Eintausendste"),
+    fn german_words_are_written_as_word_writes_them() {
+        let cases: [(u32, &str, &str); 14] = [
+            (0, "Null", "Nullte"),
+            (1, "Eins", "Erste"),
+            (3, "Drei", "Dritte"),
+            (7, "Sieben", "Siebente"),
+            (8, "Acht", "Achte"),
+            (16, "Sechzehn", "Sechzehnte"),
+            (17, "Siebzehn", "Siebzehnte"),
+            (21, "Einundzwanzig", "Einundzwanzigste"),
+            (100, "Hundert", "Hundertste"),
+            (101, "Hunderteins", "Hunderterste"),
+            (1000, "Eintausend", "Eintausendste"),
+            (1001, "Eintausendeins", "Eintausenderste"),
             (
+                1665,
                 "Eintausendsechshundertfünfundsechzig",
                 "Eintausendsechshundertfünfundsechzigste",
             ),
             (
+                999_999,
                 "Neunhundertneunundneunzigtausendneunhundertneunundneunzig",
                 "Neunhundertneunundneunzigtausendneunhundertneunundneunzigste",
+            ),
+        ];
+        for (number, cardinal, ordinal) in cases {
+            for (format, word) in [
+                (NumberFormat::CardinalText, cardinal),
+                (NumberFormat::OrdinalText, ordinal),
+            ] {
+                assert_eq!(
+                    written(number, &format, Words::German),
+                    Written::Text(word.to_owned()),
+                    "{number} in {format:?}"
+                );
+            }
+        }
+    }
+
+    /// German words no reference of Word shows yet, which follow German grammar: a
+    /// hypothesis until one does.
+    #[test]
+    fn german_words_follow_german_grammar() {
+        let words: Vec<(String, String)> = [11, 20, 30, 107, 199, 200, 1100, 100_000, 100_100]
+            .into_iter()
+            .map(|n| (german(n, false), german(n, true)))
+            .collect();
+        let expected = [
+            ("Elf", "Elfte"),
+            ("Zwanzig", "Zwanzigste"),
+            ("Dreißig", "Dreißigste"),
+            ("Hundertsieben", "Hundertsiebente"),
+            ("Hundertneunundneunzig", "Hundertneunundneunzigste"),
+            ("Zweihundert", "Zweihundertste"),
+            ("Eintausendeinhundert", "Eintausendeinhundertste"),
+            ("Einhunderttausend", "Einhunderttausendste"),
+            (
+                "Einhunderttausendeinhundert",
+                "Einhunderttausendeinhundertste",
             ),
         ];
         let expected: Vec<(String, String)> = expected

@@ -687,8 +687,12 @@ pub(super) fn attribute<'a, T>(
     taken
 }
 
-/// The text of `element`, without the whitespace around it, as `read` takes it; text it
-/// does not take is reported and read as not written.
+/// The text of `element` as `read` takes it; text it does not take is reported and read
+/// as not written. Whitespace around the value is not taken, as for attributes: Office
+/// takes atomic content only with its whitespace already normalized ([MS-OI29500]
+/// 2.1.1 a), and Word does not open `word-rules/E-whitespace-align` or
+/// `E-whitespace-pos-offset`, whose `wp:align` and `wp:posOffset` have whitespace around
+/// their values (#243).
 fn text<T>(
     element: Element<'_>,
     names: &Names,
@@ -696,10 +700,9 @@ fn text<T>(
     report: Report<'_>,
 ) -> Option<T> {
     let text = element.text();
-    let text = text.trim();
-    let taken = read(text);
+    let taken = read(&text);
     if taken.is_none() {
-        report(&qualified_name(element, names), "", text);
+        report(&qualified_name(element, names), "", &text);
     }
     taken
 }
@@ -886,9 +889,6 @@ fn position<R, A>(
     let reference = value(position, names, "relativeFrom", reference, report);
     let align = child(position, names, &names.wp, "align")
         .and_then(|element| text(element, names, align, report));
-    // Element text, unlike the attributes, is still read with its whitespace trimmed:
-    // tdf123163-1.docx of LibreOffice's tests writes a line feed before its offsets, and
-    // whether Word places those pictures is not known yet (#243).
     let offset = child(position, names, &names.wp, "posOffset")
         .and_then(|element| text(element, names, coordinate, report));
     (reference, align, offset)
