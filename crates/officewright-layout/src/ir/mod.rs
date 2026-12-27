@@ -38,9 +38,9 @@ pub use image::{
     AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Crop, HorizontalAnchor,
     HorizontalPlacement, HorizontalReference, ImageData, ImageFormat, InlineObject, Insets,
     ObjectContent, Picture, Size, TextBox, TextBoxAnchor, VerticalAnchor, VerticalPlacement,
-    VerticalReference, Wrap, WrapSide,
+    VerticalReference, Wrap, WrapPoint, WrapSide,
 };
-pub use inline::{BreakClear, BreakKind, Field, FieldKind, Inline, LinkTarget};
+pub use inline::{BreakClear, BreakKind, Field, FieldCase, FieldKind, Inline, LinkTarget};
 pub use list::{
     Level, LevelAlignment, LevelOverride, LevelTextPart, ListDefinition, ListInstance, ListItem,
     Restart, Suffix,

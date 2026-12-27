@@ -1272,8 +1272,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                         // then the word or the inline object that would start it, stays
                         // empty, without what takes no room before that, such as an anchor:
                         // the line goes on in the next part, so that a word is not cut
-                        // across the parts and an object is not drawn over the floating
-                        // one beside the part (a hypothesis until a Word render, #662).
+                        // across the parts (`E-wrap-parts` case 01) and an object is not
+                        // drawn over the floating one beside the part (for an object that
+                        // would start the part a hypothesis until a Word render, #662).
                         if self.part_follows {
                             return wrap(start, false, false, None, None, 0.0);
                         }
@@ -3684,6 +3685,7 @@ mod tests {
             left: 0.0,
             right: 110.0,
             side: Some(crate::ir::WrapSide::BothSides),
+            outline: None,
         }]
     }
 
@@ -3786,6 +3788,7 @@ mod tests {
             left: 100.0,
             right: 160.0,
             side: Some(crate::ir::WrapSide::BothSides),
+            outline: None,
         }]
     }
 
@@ -3903,7 +3906,7 @@ mod tests {
         // two words after it, where the line starts.
         let object = [crate::wrap::Exclusion {
             left: 25.0,
-            ..object_in_the_middle()[0]
+            ..object_in_the_middle()[0].clone()
         }];
         let make = |small, _| vec![Inline::text("AAAAAA ".to_owned() + &words(2), small)];
         let (layout, messages) = lay_around(make, &object, Vec::new());
@@ -3935,7 +3938,7 @@ mod tests {
         let band = |left: f64| crate::wrap::Exclusion {
             left,
             right: left + 20.0,
-            ..object_in_the_middle()[0]
+            ..object_in_the_middle()[0].clone()
         };
         let make = |small, _| vec![Inline::text(words(7), small)];
         let (layout, messages) = lay_around(make, &[band(100.0), band(140.0)], Vec::new());
@@ -3963,7 +3966,7 @@ mod tests {
         };
 
         // An anchor, which takes no room, then an inline picture 50 wide, which the part of
-        // 25 pt left of the object does not hold: the part stays empty, without the anchor,
+        // 40 pt left of the object does not hold: the part stays empty, without the anchor,
         // and both start the part right of the object, at 160, the picture whole, with
         // nothing reported; the second line's left part takes the next word. With a hanging
         // indent of 170, the right part is still fitted as the paragraph's first line, which
@@ -3986,8 +3989,8 @@ mod tests {
             ]
         };
         let object = [crate::wrap::Exclusion {
-            left: 25.0,
-            ..object_in_the_middle()[0]
+            left: 40.0,
+            ..object_in_the_middle()[0].clone()
         }];
         // The first two pieces of each part: where each starts, how wide it is, and what it
         // is.
@@ -4172,6 +4175,7 @@ mod tests {
             left,
             right,
             side: Some(crate::ir::WrapSide::BothSides),
+            outline: None,
         };
         let objects = [band((26.5, 0.0, 60.0)), band((41.5, 180.0, 260.0))];
         let paragraph = (minimal(), ParagraphProps::default(), make);
@@ -4250,6 +4254,7 @@ mod tests {
             left,
             right,
             side: Some(crate::ir::WrapSide::BothSides),
+            outline: None,
         };
         let objects = [band((100.0, 160.0, 0.0)), band((0.0, 30.0, 30.0))];
         let font = crate::testing::with_kerned_space(minimal(), -100);
@@ -4296,7 +4301,7 @@ mod tests {
         // laid out again with its first three lines kept, the third keeps it.
         let below = [crate::wrap::Exclusion {
             side: None,
-            ..object_from_30()[0]
+            ..object_from_30()[0].clone()
         }];
         let make = |small, _| vec![Inline::text(words(30), small)];
         let (layout, _) = lay_around(make, &below, Vec::new());
@@ -4604,7 +4609,7 @@ mod tests {
         let at_the_end = [crate::wrap::Exclusion {
             left: 160.0,
             right: 260.0,
-            ..object_in_the_middle()[0]
+            ..object_in_the_middle()[0].clone()
         }];
         let (layout, _) = lay_around(make(End), &at_the_end, Vec::new());
         assert_eq!(
@@ -4626,7 +4631,7 @@ mod tests {
             let beside = [crate::wrap::Exclusion {
                 left,
                 right,
-                ..object_in_the_middle()[0]
+                ..object_in_the_middle()[0].clone()
             }];
             let indent = crate::ir::Indent::default().with_end(Pt(30.0));
             let indented = ParagraphProps::default().with_indent(indent);
@@ -4641,7 +4646,7 @@ mod tests {
         let below = [crate::wrap::Exclusion {
             top: 500.0,
             bottom: 600.0,
-            ..object_in_the_middle()[0]
+            ..object_in_the_middle()[0].clone()
         }];
         let indented =
             ParagraphProps::default().with_indent(crate::ir::Indent::default().with_end(Pt(30.0)));

@@ -2124,11 +2124,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-number-formats-limits.docx": {
-      "line_agreement": 0.9057,
+      "line_agreement": 0.9434,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9943,
+      "ssim_mean": 0.9944,
       "ssim_min": 0.9767,
-      "text_score": 0.9054
+      "text_score": 0.9123
     },
     "tests/corpus/word-rules/E-number-formats-roman.docx": {
       "line_agreement": 0.8056,
@@ -3286,10 +3286,10 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-wrap-tight.docx": {
-      "line_agreement": 0.5321,
+      "line_agreement": 0.9872,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.8517,
-      "ssim_min": 0.7539,
+      "ssim_mean": 0.9685,
+      "ssim_min": 0.956,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-wrap-top-bottom.docx": {
@@ -3307,10 +3307,10 @@
       "text_score": 0.9684
     },
     "tests/corpus/word-rules/E-wrap-vml.docx": {
-      "line_agreement": 0.7215,
+      "line_agreement": 0.9557,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9252,
-      "ssim_min": 0.8081,
+      "ssim_mean": 0.9441,
+      "ssim_min": 0.8183,
       "text_score": 1.0
     }
   }

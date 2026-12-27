@@ -15,7 +15,7 @@ use crate::model::{
     Anchor, AnchorHorizontalAlign, AnchorVerticalAlign, CompoundLine, Crop, Drawing,
     EmbeddedObject, FillKind, HorizontalReference, Image, LineAlignment, LineDash, Offsets,
     ShapeFill, ShapeOutline, TextBox, TextBoxAnchor, TextBoxDirection, VerticalReference,
-    VmlDrawing, VmlPicture, WrapKind, WrapSide,
+    VmlDrawing, VmlPicture, WrapKind, WrapPolygon, WrapSide,
 };
 
 /// What a text box may have that the IR does not hold: what is listed once for it,
@@ -39,6 +39,10 @@ fn wraps(anchor: Option<Anchor>) -> bool {
 /// text box take none. That it is the same for other fonts, sizes and boxes is a
 /// hypothesis until Word renders `E-textbox-vml-inline-shapes`.
 const VML_INLINE_TEXT_BOX_ROOM: (Pt, Pt) = (Pt(1.5), Pt(1.6));
+
+/// The width and height of the space Office reads a wrapping polygon's points in
+/// ([`WrapPolygon`]): a point's coordinates over it are its shares of the frame.
+const WRAP_SPACE: f64 = 21_600.0;
 
 /// The PNG file signature.
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -147,7 +151,8 @@ impl<'a> Translator<'a> {
             );
         };
         Some(ir::Inline::anchored(
-            anchored(content, size, &anchor).with_effect_extent(effect_extent),
+            anchored(content, size, &anchor, drawing.wrap_polygon().as_ref())
+                .with_effect_extent(effect_extent),
         ))
     }
 
@@ -261,7 +266,8 @@ impl<'a> Translator<'a> {
         let effect_extent = insets(effect_extent);
         Some(match text_box.anchor() {
             Some(anchor) => ir::Inline::anchored(
-                anchored(content, size, &anchor).with_effect_extent(effect_extent),
+                anchored(content, size, &anchor, text_box.wrap_polygon().as_ref())
+                    .with_effect_extent(effect_extent),
             ),
             None => ir::InlineObject::new(content, size)
                 .with_effect_extent(effect_extent)
@@ -576,7 +582,12 @@ impl<'a> Translator<'a> {
         );
         let size = ir::Size::new(width, height);
         Some(match picture.anchor() {
-            Some(anchor) => ir::Inline::anchored(anchored(content, size, &anchor)),
+            Some(anchor) => ir::Inline::anchored(anchored(
+                content,
+                size,
+                &anchor,
+                picture.wrap_polygon().as_ref(),
+            )),
             None => ir::InlineObject::new(content, size).into(),
         })
     }
@@ -685,15 +696,27 @@ fn crop(crop: Crop) -> ir::Crop {
         .with_bottom(crop.bottom())
 }
 
-/// A floating object placed by its anchor.
+/// A floating object placed by its anchor, with the polygon text wrapped tight or through
+/// goes around, if it has one.
 pub(super) fn anchored(
     content: ir::ObjectContent,
     size: ir::Size,
     anchor: &Anchor,
+    polygon: Option<&WrapPolygon>,
 ) -> ir::AnchoredObject {
     ir::AnchoredObject::new(content, size, horizontal(anchor), vertical(anchor))
         .with_wrap(wrap(anchor.wrap()))
         .with_wrap_side(wrap_side(anchor.wrap_side()))
+        .with_wrap_polygon(
+            polygon
+                .map_or(&[][..], WrapPolygon::points)
+                .iter()
+                .map(|&(x, y)| {
+                    ir::WrapPoint::default()
+                        .with_x(x as f64 / WRAP_SPACE)
+                        .with_y(y as f64 / WRAP_SPACE)
+                }),
+        )
         .with_behind_text(anchor.behind_text())
         .with_layout_in_cell(anchor.layout_in_cell())
         .with_allow_overlap(anchor.allow_overlap())

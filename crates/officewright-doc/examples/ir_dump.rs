@@ -216,9 +216,10 @@ fn describe(ir: &ir::Document, inline: &ir::Inline) -> String {
                 .map(|inline| describe(ir, inline))
                 .collect();
             format!(
-                "field {:?} format {:?} [{}]",
+                "field {:?} format {:?} case {:?} [{}]",
                 field.kind(),
                 field.format(),
+                field.case(),
                 result.join("; ")
             )
         }

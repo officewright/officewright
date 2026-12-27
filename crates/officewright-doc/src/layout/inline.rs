@@ -16,7 +16,7 @@ use super::{Once, Translator, is_marker, links};
 use crate::model::properties::{Color, TextFill};
 use crate::model::{
     BreakClear, BreakKind, CharacterFormat, ColorValue, FieldCharKind, FieldInstruction,
-    HyperlinkField, Inline, Paragraph, RevisionKind, Run, RunContent,
+    FieldToken, HyperlinkField, Inline, Paragraph, RevisionKind, Run, RunContent,
 };
 
 /// The longest part of a field's instruction read: far more than the name and switches
@@ -446,6 +446,7 @@ enum Frame {
     Result {
         kind: ir::FieldKind,
         format: Option<ir::NumberFormat>,
+        case: ir::FieldCase,
         start: usize,
         style: ir::RunStyleId,
         link: bool,
@@ -579,8 +580,10 @@ impl Content {
             // A separator outside an instruction is stray; Word ignores it.
             return Separated::Other;
         };
-        let (kind, format) = parse(text);
-        let separated = match FieldInstruction::parse(text).hyperlink() {
+        let instruction = FieldInstruction::parse(text);
+        let (kind, format) = computed(&instruction);
+        let case = case_of(&instruction);
+        let separated = match instruction.hyperlink() {
             Some(_) if *cut => Separated::CutLink,
             Some(link) => Separated::Link(link),
             None => Separated::Other,
@@ -591,6 +594,7 @@ impl Content {
             *top = Frame::Result {
                 kind,
                 format,
+                case,
                 start,
                 style,
                 link: false,
@@ -611,17 +615,19 @@ impl Content {
 
     fn end(&mut self) {
         let at = self.fields.len().saturating_sub(1);
-        let (kind, format, start, style) = match self.fields.pop() {
+        let (kind, format, case, start, style) = match self.fields.pop() {
             // An end without a beginning is stray.
             None => return,
             Some(Frame::Instruction { text, style, .. }) => {
                 self.instructions.pop();
-                let (kind, format) = parse(&text);
-                (kind, format, None, style)
+                let instruction = FieldInstruction::parse(&text);
+                let (kind, format) = computed(&instruction);
+                (kind, format, case_of(&instruction), None, style)
             }
             Some(Frame::Result {
                 kind,
                 format,
+                case,
                 start,
                 style,
                 link,
@@ -633,7 +639,7 @@ impl Content {
                 if link {
                     self.results.push(ir::Inline::link_end());
                 }
-                (kind, format, Some(start), style)
+                (kind, format, case, Some(start), style)
             }
         };
         match self.fields.last() {
@@ -662,7 +668,8 @@ impl Content {
                 self.out.push(ir::Inline::Field(
                     ir::Field::new(kind, style)
                         .with_result(result)
-                        .with_format(format),
+                        .with_format(format)
+                        .with_case(case),
                 ));
                 self.out.extend(marks);
             }
@@ -714,31 +721,85 @@ fn style_of(inline: &ir::Inline) -> Option<ir::RunStyleId> {
     }
 }
 
-/// What a field is and the number format its `\*` switch gives, from its instruction:
-/// the name first, case-insensitive (`PAGE`, `NUMPAGES`, `SECTIONPAGES` are computed by
-/// the layout), then switches. Of the format switches, the case of `ROMAN` and
-/// `ALPHABETIC` gives the case of the result; MERGEFORMAT, CHARFORMAT and the case
-/// switches are not number formats.
-fn parse(instruction: &str) -> (ir::FieldKind, Option<ir::NumberFormat>) {
-    let mut words = instruction.split_whitespace();
-    let name = words.next().unwrap_or_default();
+/// The arguments of the general formatting switches (`\*`) of a field, in their order.
+///
+/// Word asks for white space after the field's name only (MS-OI29500 2.1.453 a), so
+/// `\*Lower\*MERGEFORMAT`, which [`FieldInstruction`] keeps as one argument, is read as two
+/// switches here, and a format's name ends where another switch or a quote starts.
+fn formats(instruction: &FieldInstruction) -> impl Iterator<Item = &str> {
+    // Whether the token before is a `\*` that has no argument yet.
+    let mut open = false;
+    instruction
+        .tokens()
+        .iter()
+        .filter_map(move |token| match token {
+            FieldToken::Switch(switch) => {
+                open = switch == "*";
+                None
+            }
+            FieldToken::Argument(argument) => {
+                let read = open;
+                open = read && argument.ends_with("\\*");
+                read.then_some(argument)
+            }
+        })
+        .flat_map(|argument| {
+            let mut parts = argument.split("\\*");
+            let first = parts.next();
+            // A `\*` right before another one, or at the end, has no argument here.
+            first
+                .into_iter()
+                .chain(parts.filter(|part| !part.is_empty()))
+        })
+        .map(|part| {
+            let name = part.trim_start_matches('"');
+            name.split(['\\', '"']).next().unwrap_or(name)
+        })
+}
+
+/// The case the argument of a general formatting switch gives, if it is one of the case
+/// switches.
+fn case_named(argument: &str) -> Option<ir::FieldCase> {
+    match argument.to_ascii_lowercase().as_str() {
+        "upper" => Some(ir::FieldCase::Upper),
+        "lower" => Some(ir::FieldCase::Lower),
+        "firstcap" => Some(ir::FieldCase::FirstCap),
+        "caps" => Some(ir::FieldCase::Caps),
+        _ => None,
+    }
+}
+
+/// The case a field's general formatting switches give the value the layout computes, before
+/// or after the number format (ECMA-376 Part 1, §17.16.4.3). Word writes "Twenty-Seven" for
+/// `PAGE \* CardText \* Caps` and "TWENTY-SEVENTH" for `PAGE \* OrdText \* Upper`
+/// (word-rules/E-number-formats-limits.docx, page 16, #700). Several apply in turn, as
+/// Microsoft's knowledge base has it for merge fields (Q118481, Q196724); for the fields
+/// the layout computes that is a hypothesis until a reference shows it.
+fn case_of(instruction: &FieldInstruction) -> ir::FieldCase {
+    formats(instruction)
+        .filter_map(case_named)
+        .fold(ir::FieldCase::AsWritten, ir::FieldCase::then)
+}
+
+/// What a field is and the number format its `\*` switch gives: its name,
+/// case-insensitive (`PAGE`, `NUMPAGES`, `SECTIONPAGES` are computed by the layout), then
+/// the first of its general formatting switches that is a number format. The case of
+/// `ROMAN` and `ALPHABETIC` gives the case of the result; MERGEFORMAT, MERGEFORMATINET,
+/// which Word reads as MERGEFORMAT on these fields (MS-OI29500 2.1.459), CHARFORMAT and the
+/// case switches are not number formats.
+fn computed(instruction: &FieldInstruction) -> (ir::FieldKind, Option<ir::NumberFormat>) {
+    let name = instruction.name();
     let kind = match name.to_ascii_uppercase().as_str() {
         "PAGE" => ir::FieldKind::Page,
         "NUMPAGES" => ir::FieldKind::NumPages,
         "SECTIONPAGES" => ir::FieldKind::SectionPages,
         _ => ir::FieldKind::Other(name.to_owned()),
     };
-    let mut format = None;
-    while let Some(word) = words.next() {
-        if word != "\\*" {
-            continue;
-        }
-        let Some(argument) = words.next() else {
-            break;
-        };
+    let format = formats(instruction).find_map(|argument| {
         let upper = argument.chars().next().is_some_and(char::is_uppercase);
-        let found = match argument.to_ascii_lowercase().as_str() {
-            "mergeformat" | "charformat" | "upper" | "lower" | "firstcap" | "caps" => continue,
+        Some(match argument.to_ascii_lowercase().as_str() {
+            "mergeformat" | "mergeformatinet" | "charformat" => return None,
+            _ if case_named(argument).is_some() => return None,
             "arabic" => ir::NumberFormat::Decimal,
             "roman" if upper => ir::NumberFormat::UpperRoman,
             "roman" => ir::NumberFormat::LowerRoman,
@@ -751,10 +812,8 @@ fn parse(instruction: &str) -> (ir::FieldKind, Option<ir::NumberFormat>) {
             "dollartext" => ir::NumberFormat::DollarText,
             "hex" => ir::NumberFormat::Hex,
             _ => ir::NumberFormat::Other(argument.to_owned()),
-        };
-        format = Some(found);
-        break;
-    }
+        })
+    });
     (kind, format)
 }
 
@@ -827,11 +886,120 @@ mod tests {
                 ir::FieldKind::Other("DATE".into()),
                 None,
             ),
+            // Without a space, in quotes, and after a switch without an argument.
+            (
+                "PAGE \\*roman",
+                ir::FieldKind::Page,
+                Some(ir::NumberFormat::LowerRoman),
+            ),
+            (
+                "PAGE \\* \"CardText\" \\* MERGEFORMAT",
+                ir::FieldKind::Page,
+                Some(ir::NumberFormat::CardinalText),
+            ),
+            (
+                "PAGE \\* \\*Hex",
+                ir::FieldKind::Page,
+                Some(ir::NumberFormat::Hex),
+            ),
+            (
+                "PAGE \\* MERGEFORMATINET \\* Hex",
+                ir::FieldKind::Page,
+                Some(ir::NumberFormat::Hex),
+            ),
+            // Without a space between two switches.
+            ("PAGE \\*Lower\\*MERGEFORMAT", ir::FieldKind::Page, None),
+            ("PAGE \\*MERGEFORMAT\\*Lower", ir::FieldKind::Page, None),
+            (
+                "PAGE \\*MERGEFORMAT\\*CHARFORMAT",
+                ir::FieldKind::Page,
+                None,
+            ),
+            ("PAGE \\*Lower\\* MERGEFORMAT", ir::FieldKind::Page, None),
+            ("PAGE \\*Lower\\#0", ir::FieldKind::Page, None),
+            ("PAGE \\*Lower\"0\"", ir::FieldKind::Page, None),
+            (
+                "PAGE \\*MERGEFORMAT\\*roman",
+                ir::FieldKind::Page,
+                Some(ir::NumberFormat::LowerRoman),
+            ),
+            (
+                "PAGE \\*Lower\\*\\*\"Hex\"\\*roman",
+                ir::FieldKind::Page,
+                Some(ir::NumberFormat::Hex),
+            ),
+            (
+                "PAGE \\*Lower\\* Hex",
+                ir::FieldKind::Page,
+                Some(ir::NumberFormat::Hex),
+            ),
+            // The switch after an argument takes the next one from it.
+            ("PAGE \\*Lower Hex", ir::FieldKind::Page, None),
+            ("PAGE \\*Lower\\* \\# Hex", ir::FieldKind::Page, None),
+            // Text in quotes that belongs to another switch opens none.
+            ("PAGE \\# \"0\\*\" Hex", ir::FieldKind::Page, None),
+            // A case switch is no number format.
+            (
+                "PAGE \\* Lower \\* ROMAN",
+                ir::FieldKind::Page,
+                Some(ir::NumberFormat::UpperRoman),
+            ),
+            ("PAGE \\* FirstCap", ir::FieldKind::Page, None),
+            // The first number format counts, and a word without a switch is none.
+            (
+                "PAGE \\* roman \\* Hex",
+                ir::FieldKind::Page,
+                Some(ir::NumberFormat::LowerRoman),
+            ),
+            ("PAGE roman", ir::FieldKind::Page, None),
             ("PAGE \\*", ir::FieldKind::Page, None),
             ("", ir::FieldKind::Other(String::new()), None),
         ];
         for (instruction, kind, format) in cases {
-            assert_eq!(parse(instruction), (kind, format), "{instruction}");
+            let read = computed(&FieldInstruction::parse(instruction));
+            assert_eq!(read, (kind, format), "{instruction}");
+        }
+    }
+
+    #[test]
+    fn reads_the_case_switch_of_a_field_before_or_after_its_number_format() {
+        // #700: E-number-formats-limits.docx writes the case after the number format.
+        let cases = [
+            ("PAGE \\* CardText \\* Caps", ir::FieldCase::Caps),
+            ("PAGE \\* OrdText \\* Upper", ir::FieldCase::Upper),
+            ("PAGE \\* Lower \\* ROMAN", ir::FieldCase::Lower),
+            ("PAGE \\* FIRSTCAP \\* MERGEFORMAT", ir::FieldCase::FirstCap),
+            // In turn, as Microsoft's knowledge base has it (Q118481, Q196724).
+            ("PAGE \\* Upper \\* Lower", ir::FieldCase::Lower),
+            (
+                "PAGE \\* ROMAN \\*lower \\*firstcap",
+                ir::FieldCase::LowerFirstCap,
+            ),
+            (
+                "PAGE \\* Lower \\* ROMAN \\* Caps",
+                ir::FieldCase::LowerCaps,
+            ),
+            // Without a space, and in quotes.
+            ("PAGE \\* CardText \\*Caps", ir::FieldCase::Caps),
+            ("PAGE \\* CardText \\* \"Caps\"", ir::FieldCase::Caps),
+            // Without a space between two switches.
+            ("PAGE \\*CardText\\*Caps", ir::FieldCase::Caps),
+            ("PAGE \\*CardText\\*\"Caps\"", ir::FieldCase::Caps),
+            ("PAGE \\*Lower\\*MERGEFORMAT", ir::FieldCase::Lower),
+            ("PAGE \\*MERGEFORMAT\\* Upper", ir::FieldCase::Upper),
+            ("PAGE \\*Lower\\*Caps", ir::FieldCase::LowerCaps),
+            ("PAGE \\*Upper\\#0", ir::FieldCase::Upper),
+            // Not the argument of a general formatting switch.
+            ("PAGE Upper", ir::FieldCase::AsWritten),
+            ("PAGE \\# Upper", ir::FieldCase::AsWritten),
+            ("PAGE \\* Arabic \\* MERGEFORMAT", ir::FieldCase::AsWritten),
+            ("Caps \\* Arabic", ir::FieldCase::AsWritten),
+            ("PAGE \\*", ir::FieldCase::AsWritten),
+            ("", ir::FieldCase::AsWritten),
+        ];
+        for (instruction, case) in cases {
+            let read = case_of(&FieldInstruction::parse(instruction));
+            assert_eq!(read, case, "{instruction}");
         }
     }
 }
