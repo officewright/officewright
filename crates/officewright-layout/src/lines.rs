@@ -53,7 +53,8 @@ pub(crate) const EPSILON: f64 = 1e-9;
 /// `generated/contract-ru` («суммы»), and breaks before it at 25.1 % in
 /// `business/form-gsa-pacs-series-form` («products.») and at 25.7 % in `E-justify-narrow`
 /// (case 04). In modes 11 to 14 Word never narrows them (`E-justify-narrow-11`, `-12` and
-/// `-14`).
+/// `-14`). Hypotheses: the share itself between 24.8 % and 25.1 %, and that two spaces in a
+/// row, no-break spaces and spaces of another size count as any others.
 const SPACE_SHRINK: f64 = 0.25;
 
 /// The share of the width of the next word, with the spaces before it, that may reach past
@@ -65,7 +66,9 @@ const SPACE_SHRINK: f64 = 0.25;
 /// held at 32.7 %, and «з» in `generated/letter-uk`, not held at 38.2 %. A hypothesis:
 /// that the share does not depend on the number of spaces. The cases near it all have 14
 /// spaces, and they fit as well a rule that holds the word while its spaces narrow by at
-/// most half the share by which they would widen without it.
+/// most half the share by which they would widen without it. Hypotheses too: that a word
+/// ends at a hyphen or a soft hyphen within it, so that its part up to there is weighed
+/// alone and the line may end there, and that a word after a tab is weighed as any other.
 const WORD_PAST_END: f64 = 0.35;
 
 /// How many clusters after a cut are shaped again at most when HarfRust marks none of
