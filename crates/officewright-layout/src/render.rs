@@ -11,6 +11,7 @@ use officewright_core::{Color, PageSize, Pt};
 use officewright_font::{FaceId, FontBook, FontOrigin, GlyphId};
 use officewright_pdf as pdf;
 
+use self::images::{Cropped, Images, Uncut};
 use crate::display::{DisplayItem, DrawnGlyph, GlyphItem, ImageItem, LineItem, LineStyle, Point};
 use crate::error::{Error, Result};
 use crate::fonts::Fonts;
@@ -18,6 +19,8 @@ use crate::ir::{Crop, Document, ImageFormat, ImageId, LinkTarget};
 use crate::pages::{self, Page, PageSink};
 use crate::report::{LayoutReport, Location, ReportKind};
 use crate::shape::Shaper;
+
+mod images;
 
 /// The most pages a document is laid out on unless [`RenderOptions`] say otherwise.
 pub const DEFAULT_MAX_PAGES: usize = 100_000;
@@ -283,7 +286,7 @@ fn render(
 struct PdfPages<'a> {
     document: &'a Document,
     pdf_fonts: HashMap<(FaceId, bool), Option<pdf::Font>>,
-    images: HashMap<ImageId, Option<pdf::Image>>,
+    images: Images,
     pdf: pdf::Document,
     /// What painting reported, for the report of the layout pass whose PDF this is.
     notes: Notes,
@@ -405,7 +408,7 @@ impl<'a> PdfPages<'a> {
         Self {
             document,
             pdf_fonts: HashMap::new(),
-            images: HashMap::new(),
+            images: Images::default(),
             pdf,
             notes: Notes::default(),
             links: Links::default(),
@@ -451,8 +454,8 @@ struct Painter<'a, 'f, 'b> {
     /// the substitute of a font Word writes with its typographic ascent (`true`); `None`
     /// for one that cannot be embedded.
     pdf_fonts: HashMap<(FaceId, bool), Option<pdf::Font>>,
-    /// The PDF image of every picture drawn so far; `None` for one that cannot be drawn.
-    images: HashMap<ImageId, Option<pdf::Image>>,
+    /// The PDF images of the pictures drawn so far.
+    images: Images,
     pdf: pdf::Document,
     /// What painting reported.
     notes: Notes,
@@ -842,10 +845,13 @@ impl Painter<'_, '_, '_> {
         font
     }
 
-    /// What picture `item` draws: the image, cropped, or a grey box of the part of its
-    /// frame on the page when its format cannot be drawn or the frame is larger than a PDF
-    /// holds, which is reported; nothing when it has no width or height or is wholly off
-    /// the page. A rotation or mirroring is not drawn yet, and is reported.
+    /// What picture `item` draws: the part of its image that its crop leaves, stretched over
+    /// the frame, with empty strips where the crop adds room, as Word draws it
+    /// (`word-rules/E-vml-crop-rotate.docx`, cases 02 to 07); a grey box of the part of its
+    /// frame on the page when its format cannot be drawn, or when the frame or the image is
+    /// larger than a PDF holds, which is reported; nothing when it has no width or height or
+    /// is wholly off the page. A crop that leaves nothing is not followed, and is reported. A
+    /// rotation or mirroring is not drawn yet, and is reported.
     fn image(&mut self, item: &ImageItem, flip: impl Fn(Pt) -> Pt, page: Area) -> Vec<Drawn> {
         let (left, width, height) = (item.at.x.0, item.width.0, item.height.0);
         let bottom = flip(Pt(item.at.y.0 + height)).0;
@@ -855,114 +861,104 @@ impl Painter<'_, '_, '_> {
             return Vec::new();
         }
         if item.rotation != 0.0 || item.flip_horizontal || item.flip_vertical {
-            self.note(
-                ReportKind::FeatureUnsupported,
-                &Location::default(),
-                "turned or mirrored pictures are drawn upright and not mirrored".to_owned(),
-            );
+            self.unsupported("turned or mirrored pictures are drawn upright and not mirrored");
         }
-        let image = match self.images.get(&item.image) {
-            Some(image) => image.clone(),
-            None => {
-                let image = self.load_image(item.image);
-                self.images.insert(item.image, image.clone());
-                image
-            }
-        };
         let frame = (Pt(left), Pt(bottom), Pt(width), Pt(height));
         let visible = page.clip(left, bottom, width, height);
-        match image {
-            Some(image) if pdf_holds(frame) => self.cropped(image, frame, item.crop, visible),
-            image => {
-                if image.is_some() {
-                    self.note(
-                        ReportKind::FeatureUnsupported,
-                        &Location::default(),
-                        format!(
-                            "pictures larger than {PDF_LIMIT} pt or reaching farther from the \
-                             page's corner, more than a PDF holds, are drawn as grey boxes"
-                        ),
-                    );
+        // The box of the whole image: `None` when the crop leaves nothing of it.
+        let whole = item.crop.map_or(Some(frame), |crop| uncropped(frame, crop));
+        let cuts = item.crop.filter(|crop| {
+            let sides = [crop.left(), crop.top(), crop.right(), crop.bottom()];
+            sides.iter().any(|side| *side > 0.0)
+        });
+        let (document, notes) = (self.document, &mut self.notes);
+        let load = || load_image(document, notes, item.image);
+        let (image, at, uncut) = match (cuts, whole) {
+            (Some(crop), Some(whole)) => match self.images.cropped(item.image, crop, load) {
+                Cropped::Part(image, pixels) => (Some(image), pixels.within(whole), None),
+                Cropped::Whole(image, why) => (Some(image), whole, Some(why)),
+                Cropped::Nothing => return Vec::new(),
+                Cropped::Failed => (None, frame, None),
+            },
+            (_, whole) => {
+                let image = self.images.whole(item.image, load);
+                if image.is_some() && whole.is_none() {
+                    self.unsupported("pictures cropped to nothing are drawn whole");
                 }
-                visible
-                    .map(|(x, y, w, h)| {
-                        Drawn::Fill(pdf::GraphicsPath::rect(x, y, w, h), PLACEHOLDER)
-                    })
-                    .into_iter()
-                    .collect()
+                (image, whole.unwrap_or(frame), None)
             }
-        }
-    }
-
-    /// What `image` draws in `frame`, whose part on the page is `visible`: the part of it
-    /// that `crop` leaves, stretched over the frame, with empty strips where the crop adds
-    /// room, as Word draws it (`word-rules/E-vml-crop-rotate.docx`, cases 02 to 07). An
-    /// image whose crop leaves nothing, or enlarges it past what a PDF holds, is drawn
-    /// whole, and reported.
-    fn cropped(
-        &mut self,
-        image: pdf::Image,
-        frame: Bounds,
-        crop: Option<Crop>,
-        visible: Option<Bounds>,
-    ) -> Vec<Drawn> {
-        let Some(crop) = crop else {
-            return vec![Drawn::Image(image, frame)];
         };
-        let Some(whole) = uncropped(frame, crop).filter(|whole| pdf_holds(*whole)) else {
-            self.note(
-                ReportKind::FeatureUnsupported,
-                &Location::default(),
-                "pictures cropped to nothing, or enlarged by their crop past what a PDF holds, \
-                 are drawn whole"
-                    .to_owned(),
-            );
-            return vec![Drawn::Image(image, frame)];
+        let Some(image) = image.filter(|_| pdf_holds(frame) && pdf_holds(at)) else {
+            if !pdf_holds(frame) {
+                self.unsupported(format!(
+                    "pictures larger than {PDF_LIMIT} pt or reaching farther from the page's \
+                     corner, more than a PDF holds, are drawn as grey boxes"
+                ));
+            } else if !pdf_holds(at) {
+                self.unsupported(
+                    "pictures enlarged by their crop past what a PDF holds are drawn as grey \
+                     boxes",
+                );
+            }
+            return visible
+                .map(|(x, y, w, h)| Drawn::Fill(pdf::GraphicsPath::rect(x, y, w, h), PLACEHOLDER))
+                .into_iter()
+                .collect();
         };
-        if whole.2.0 < MIN_PICTURE || whole.3.0 < MIN_PICTURE {
+        if at.2.0 < MIN_PICTURE || at.3.0 < MIN_PICTURE {
             return Vec::new();
         }
-        let sides = [crop.left(), crop.top(), crop.right(), crop.bottom()];
-        if sides.iter().all(|side| *side <= 0.0) {
-            return vec![Drawn::Image(image, whole)];
+        match uncut {
+            Some(Uncut::Jpeg) => self.unsupported(
+                "the parts cut off cropped JPEG pictures are hidden, but stay in the PDF",
+            ),
+            Some(Uncut::TooMany) => self.unsupported(
+                "the parts cut off pictures cropped in very many ways are hidden, but stay in \
+                 the PDF",
+            ),
+            None => {}
+        }
+        if !reaches_past(at, frame) {
+            return vec![Drawn::Image(image, at)];
         }
         visible.map_or_else(Vec::new, |(x, y, w, h)| {
             vec![
                 Drawn::PushClip(pdf::GraphicsPath::rect(x, y, w, h)),
-                Drawn::Image(image, whole),
+                Drawn::Image(image, at),
                 Drawn::PopClip,
             ]
         })
     }
 
-    /// The PDF image of picture `id`; `None`, reported, when its format or its data
-    /// cannot be drawn.
-    fn load_image(&mut self, id: ImageId) -> Option<pdf::Image> {
-        let data = self.document.image(id)?;
-        match data.format() {
-            ImageFormat::Png | ImageFormat::Jpeg => {
-                match pdf::Image::from_bytes(data.bytes().clone()) {
-                    Ok(image) => Some(image),
-                    Err(err) => {
-                        self.note(
-                            ReportKind::FeatureUnsupported,
-                            &Location::default(),
-                            format!("a picture is drawn as a grey box: {err}"),
-                        );
-                        None
-                    }
-                }
-            }
-            ImageFormat::Other(name) => {
-                self.note(
-                    ReportKind::FeatureUnsupported,
-                    &Location::default(),
-                    format!("pictures in {name} format are drawn as grey boxes"),
-                );
-                None
+    /// Notes that something of the document is not drawn as Word draws it, wherever it is.
+    fn unsupported(&mut self, message: impl Into<String>) {
+        self.note(
+            ReportKind::FeatureUnsupported,
+            &Location::default(),
+            message.into(),
+        );
+    }
+}
+
+/// The PDF image of picture `id` of `document`; `None`, noted, when its format or its data
+/// cannot be drawn.
+fn load_image(document: &Document, notes: &mut Notes, id: ImageId) -> Option<pdf::Image> {
+    let data = document.image(id)?;
+    let problem = match data.format() {
+        ImageFormat::Png | ImageFormat::Jpeg => {
+            match pdf::Image::from_bytes(data.bytes().clone()) {
+                Ok(image) => return Some(image),
+                Err(err) => format!("a picture is drawn as a grey box: {err}"),
             }
         }
-    }
+        ImageFormat::Other(name) => format!("pictures in {name} format are drawn as grey boxes"),
+    };
+    notes.add(
+        ReportKind::FeatureUnsupported,
+        &Location::default(),
+        problem,
+    );
+    None
 }
 
 /// What the painter draws on a page, made before the page is borrowed.
@@ -991,6 +987,15 @@ fn pdf_holds((left, bottom, width, height): Bounds) -> bool {
         && [left.0, bottom.0, left.0 + width.0, bottom.0 + height.0]
             .iter()
             .all(|value| value.abs() <= PDF_LIMIT)
+}
+
+/// Whether a box reaches past `frame` by more than rounding does.
+fn reaches_past(at: Bounds, frame: Bounds) -> bool {
+    const ROUNDING: f64 = 1e-6;
+    at.0.0 < frame.0.0 - ROUNDING
+        || at.1.0 < frame.1.0 - ROUNDING
+        || at.0.0 + at.2.0 > frame.0.0 + frame.2.0 + ROUNDING
+        || at.1.0 + at.3.0 > frame.1.0 + frame.3.0 + ROUNDING
 }
 
 /// The box of a whole image of which `crop` leaves the part that fills `frame`; `None` when
@@ -1618,7 +1623,7 @@ mod tests {
             document: &document,
             fonts: &mut fonts,
             pdf_fonts: HashMap::new(),
-            images: HashMap::new(),
+            images: Images::default(),
             pdf: pdf::Document::new(),
             notes: Notes::default(),
             links: Links::default(),
@@ -1663,7 +1668,7 @@ mod tests {
             document: &document,
             fonts: &mut fonts,
             pdf_fonts: HashMap::new(),
-            images: HashMap::new(),
+            images: Images::default(),
             pdf: pdf::Document::new(),
             notes: Notes::default(),
             links: Links::default(),
@@ -1700,7 +1705,7 @@ mod tests {
             document: &document,
             fonts: &mut fonts,
             pdf_fonts: HashMap::new(),
-            images: HashMap::new(),
+            images: Images::default(),
             pdf: pdf::Document::new(),
             notes: Notes::default(),
             links: Links::default(),
@@ -1837,7 +1842,7 @@ mod tests {
             document,
             fonts: &mut fonts,
             pdf_fonts: HashMap::new(),
-            images: HashMap::new(),
+            images: Images::default(),
             pdf: pdf::Document::new(),
             notes: Notes::default(),
             links: Links::default(),
@@ -2014,7 +2019,7 @@ mod tests {
             document: &document,
             fonts: &mut fonts,
             pdf_fonts: HashMap::new(),
-            images: HashMap::new(),
+            images: Images::default(),
             pdf: pdf::Document::new(),
             notes: Notes::default(),
             links: Links::default(),
@@ -2237,34 +2242,143 @@ mod tests {
     }
 
     #[test]
-    fn a_crop_that_leaves_nothing_or_enlarges_too_far_draws_the_image_whole_and_is_reported() {
+    fn a_crop_that_leaves_nothing_draws_the_image_whole_and_is_reported() {
         let mut document = Document::default();
         let png = document.add_image(crate::ir::ImageData::new(ImageFormat::Png, PIXEL.to_vec()));
         let none = Crop::default();
         let crops = [
             none.with_left(0.5).with_right(0.5),
             none.with_top(0.8).with_bottom(0.7),
-            // A thousandth of the image left: 40,000 pt wide.
-            none.with_left(0.999),
             none.with_left(f64::NAN),
         ];
         for crop in crops {
-            let item = ImageItem {
-                crop: Some(crop),
-                ..picture(png, 10.0, 20.0, 40.0, 40.0)
-            };
-            let (drawn, report) = painted(
-                &document,
-                crate::testing::minimal(),
-                &[DisplayItem::Image(item)],
-            );
+            let (drawn, all) = cropped(&document, png, crop);
             assert_eq!(clipped(&drawn), ["image 10.00 140.00 40.00 40.00"]);
-            let all = messages(&report);
-            assert!(
-                all.iter().any(|m| m.contains("cropped to nothing")),
-                "{crop:?}: {all:?}"
+            assert_eq!(
+                all,
+                ["pictures cropped to nothing are drawn whole"],
+                "{crop:?}"
             );
         }
+    }
+
+    /// What picture `image` draws in the frame from 10 pt on and 140 to 180 pt up, cropped,
+    /// and the messages of the report.
+    fn cropped(document: &Document, image: ImageId, crop: Crop) -> (Vec<Drawn>, Vec<String>) {
+        let item = ImageItem {
+            crop: Some(crop),
+            ..picture(image, 10.0, 20.0, 40.0, 40.0)
+        };
+        let (drawn, report) = painted(
+            document,
+            crate::testing::minimal(),
+            &[DisplayItem::Image(item)],
+        );
+        let all = messages(&report).iter().map(ToString::to_string).collect();
+        (drawn, all)
+    }
+
+    /// A greyscale JPEG file of 8 by 8 pixels, without its scan's meaning: the PDF takes it
+    /// as it is.
+    const JPEG: &[u8] = b"\xFF\xD8\xFF\xC0\x00\x0B\x08\x00\x08\x00\x08\x01\x01\x11\x00\
+        \xFF\xC4\x00\x03\x00\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00\x12\x34\xFF\xD9";
+
+    #[test]
+    fn a_crop_that_enlarges_past_what_a_pdf_holds_shows_a_grey_box_and_nothing_cut_off() {
+        // A thousandth of an image of one pixel, or of a JPEG file: 40,000 pt wide.
+        for (format, data) in [
+            (ImageFormat::Png, PIXEL.to_vec()),
+            (ImageFormat::Jpeg, JPEG.to_vec()),
+        ] {
+            let mut document = Document::default();
+            let image = document.add_image(crate::ir::ImageData::new(format, data));
+            let (drawn, all) = cropped(&document, image, Crop::default().with_left(0.999));
+            assert_eq!(clipped(&drawn), ["other"]);
+            assert_eq!(
+                fills(&drawn),
+                [(
+                    pdf::GraphicsPath::rect(Pt(10.0), Pt(140.0), Pt(40.0), Pt(40.0)),
+                    PLACEHOLDER
+                )]
+            );
+            assert_eq!(
+                all,
+                ["pictures enlarged by their crop past what a PDF holds are drawn as grey boxes"]
+            );
+        }
+    }
+
+    /// The sizes in pixels of the images of `drawn`.
+    fn sizes(drawn: &[Drawn]) -> Vec<(u32, u32)> {
+        drawn
+            .iter()
+            .filter_map(|item| match item {
+                Drawn::Image(image, _) => Some((image.width(), image.height())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_cropped_png_image_keeps_only_the_pixels_its_crop_leaves() {
+        let mut document = Document::default();
+        let png = document.add_image(crate::ir::ImageData::new(
+            ImageFormat::Png,
+            images::tests::png(20, 10),
+        ));
+        let none = Crop::default();
+        // Sides on the edges of pixels: the part fills the frame, and needs no clip.
+        for (crop, size) in [
+            (none.with_left(0.1), (18, 10)),
+            (none.with_right(0.1), (18, 10)),
+            (none.with_top(0.1), (20, 9)),
+            (none.with_bottom(0.3).with_left(0.45), (11, 7)),
+        ] {
+            let (drawn, all) = cropped(&document, png, crop);
+            assert_eq!(sizes(&drawn), [size], "{crop:?}");
+            assert_eq!(clipped(&drawn), ["image 10.00 140.00 40.00 40.00"]);
+            assert_eq!(all, [""; 0]);
+        }
+        // Between them: the pixels left in part stay, 14 of the 20, and the frame clips them.
+        // The 13.5 left fill its 40 pt, so the part starts half a pixel before it.
+        let (drawn, _) = cropped(&document, png, none.with_left(0.125).with_right(0.2));
+        assert_eq!(sizes(&drawn), [(14, 10)]);
+        assert_eq!(
+            clipped(&drawn),
+            [
+                clip(10.0, 140.0, 40.0, 40.0),
+                "image 8.52 140.00 41.48 40.00".to_owned(),
+                "end".to_owned()
+            ]
+        );
+        // Room beside what is left: the part keeps its place, and the rest stays empty.
+        let (drawn, _) = cropped(&document, png, none.with_top(0.5).with_bottom(-0.5));
+        assert_eq!(sizes(&drawn), [(20, 5)]);
+        assert_eq!(clipped(&drawn), ["image 10.00 160.00 40.00 20.00"]);
+        // Only room is left: nothing of the image shows.
+        let (drawn, all) = cropped(&document, png, none.with_left(1.5).with_right(-1.0));
+        assert_eq!((drawn.len(), all.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_cropped_jpeg_image_is_clipped_and_what_stays_hidden_in_the_pdf_is_reported() {
+        let mut document = Document::default();
+        let jpeg = document.add_image(crate::ir::ImageData::new(ImageFormat::Jpeg, JPEG.to_vec()));
+        let (drawn, all) = cropped(&document, jpeg, Crop::default().with_left(0.5));
+        assert_eq!(sizes(&drawn), [(8, 8)]);
+        assert_eq!(
+            clipped(&drawn),
+            [
+                clip(10.0, 140.0, 40.0, 40.0),
+                "image -30.00 140.00 80.00 40.00".to_owned(),
+                "end".to_owned()
+            ]
+        );
+        let hidden = "the parts cut off cropped JPEG pictures are hidden, but stay in the PDF";
+        assert_eq!(all, [hidden]);
+        // Nothing is cut off a picture whose crop only adds room.
+        let (drawn, all) = cropped(&document, jpeg, Crop::default().with_left(-0.5));
+        assert_eq!((sizes(&drawn), all.len()), (vec![(8, 8)], 0));
     }
 
     #[test]
@@ -2495,7 +2609,7 @@ mod tests {
             document: &document,
             fonts: &mut fonts,
             pdf_fonts: HashMap::new(),
-            images: HashMap::new(),
+            images: Images::default(),
             pdf: pdf::Document::new(),
             notes: Notes::default(),
             links: Links::default(),
@@ -2885,7 +2999,7 @@ mod tests {
             document: &document,
             fonts: &mut fonts,
             pdf_fonts: HashMap::new(),
-            images: HashMap::new(),
+            images: Images::default(),
             pdf: pdf::Document::new(),
             notes: Notes::default(),
             links: Links::default(),
