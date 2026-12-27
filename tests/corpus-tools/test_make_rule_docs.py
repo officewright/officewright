@@ -9994,7 +9994,7 @@ class InlineVmlBoxPlaces(unittest.TestCase):
 
 class InlineVmlBoxContexts(unittest.TestCase):
     """Batch 15 (#650): an inline VML text box in a paragraph with space before, in a table
-    cell, inside a link and inside a text box; each case's label read against its markup."""
+    cell and inside a link; each case's label read against its markup."""
 
     BEFORE = re.compile(r"(\d+) pt space before")
 
@@ -10098,33 +10098,6 @@ class InlineVmlBoxContexts(unittest.TestCase):
         for name, p in marks.items():
             self.assertGreaterEqual(paragraphs.index(p), last_page, name)
         self.assertEqual(b14_text(marks["Target_05"]), "Target of case 05's link.")
-        self.shapetype_first(body)
-
-    def test_in_box(self):
-        body = self.body("E-textbox-vml-inline-in-box")
-        paragraphs = body.findall(f"{W}p")
-        labels = [p for p in paragraphs if re.match(r"Case \d\d: ", b14_text(p))]
-        self.assertEqual(len(labels), 2)
-        for n, label_p in enumerate(labels, 1):
-            label = b14_text(label_p)
-            holder = paragraphs[paragraphs.index(label_p) + 1]
-            self.assertEqual(b14_text(paragraphs[paragraphs.index(label_p) + 2]),
-                             f"The paragraph after case {n:02d}.")
-            # The outer box: an inline DrawingML text box of 324 x 108 pt, alone in its
-            # paragraph.
-            (outer,) = holder.iter(f"{WP}inline")
-            extent = outer.find(f"{WP}extent")
-            self.assertEqual((int(extent.get("cx")), int(extent.get("cy"))),
-                             (324 * EMU_PT, 108 * EMU_PT))
-            self.assertIn("inside an inline DrawingML text box of 324 x 108 pt", label)
-            self.assertIn("inline VML text box of 144 x 36 pt", label)
-            # The outer box's own content comes first; the VML box's is inside it.
-            content = next(outer.iter(f"{W}txbxContent"))
-            (inner,) = content.findall(f"{W}p")
-            (points,) = self.BEFORE.findall(label)
-            self.assertEqual(self.before(inner), str(int(points) * 20), label)
-            self.box(inner, "VML text box", (144, 36))
-            self.assertEqual(self.order(inner), [f"Case {n:02d} ", "BOX", " after."])
         self.shapetype_first(body)
 
 
