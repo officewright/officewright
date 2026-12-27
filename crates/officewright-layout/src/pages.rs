@@ -2478,7 +2478,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     measured: &mut measured,
                 };
                 let budget = &mut self.table_budget;
-                current.joins = closing.is_some();
+                current.above = if closing.is_some() {
+                    band.checked_sub(1)
+                } else {
+                    header.checked_sub(1).filter(|_| repeated)
+                }
+                .and_then(|above| prepared.last_row(above));
                 prepared.piece(current, (Some(piece_room), budget), flags, &mut context)
             };
             let Some(piece) = piece else {
@@ -5085,6 +5090,66 @@ mod tests {
         });
         let counts: Vec<usize> = pages(&tall).iter().map(Vec::len).collect();
         assert_eq!(counts, [1, 1, 4, 8]);
+    }
+
+    #[test]
+    fn the_borders_below_repeated_header_rows_are_those_below_the_header_rows() {
+        // Double borders below a header row, all round the cells or only round the table:
+        // on page 2 they meet the borders of the header row repeated above them as on page 1
+        // they meet those of the header row, and at the top of a page without header rows
+        // they are the frame of what the page shows.
+        use crate::ir::{Border, BorderSide, BorderStyle, TableBorders};
+        let side =
+            |style| BorderSide::Line(Border::default().with_style(style).with_width(Pt(1.0)));
+        let (single, double) = (side(BorderStyle::Single), side(BorderStyle::Double));
+        let borders = |lines: &Page, below: f64| -> Vec<[f64; 4]> {
+            let mut lines: Vec<_> = lines
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    DisplayItem::Line(line) => {
+                        Some([line.from.x.0, line.from.y.0, line.to.x.0, line.to.y.0])
+                    }
+                    _ => None,
+                })
+                .filter(|[_, _, _, to]| *to < below)
+                .collect();
+            lines.sort_by(|a, b| a.partial_cmp(b).expect("numbers"));
+            lines
+        };
+        for inside in [single, double] {
+            let on_pages = |header: bool| {
+                let document = document(|style| {
+                    let row = |header| row_of(style, &[1, 1], false).with_header(header);
+                    let rows = (0..12).map(|index| row(header && index == 0)).collect();
+                    let table = table_with(rows, 0.0);
+                    let props = table.props().clone().with_borders(
+                        TableBorders::default()
+                            .with_top(double)
+                            .with_start(double)
+                            .with_bottom(double)
+                            .with_end(double)
+                            .with_inside_horizontal(inside)
+                            .with_inside_vertical(inside),
+                    );
+                    one_section(vec![table.with_props(props).into()])
+                });
+                laid(&document, 100).0.expect("pages").pages
+            };
+            // The header row and the row after it, on each page.
+            let pages = on_pages(true);
+            let first = borders(&pages[0], 60.0);
+            assert!(first.len() > 6, "{first:?}");
+            assert_eq!(borders(&pages[1], 60.0), first);
+            // Without header rows double borders at the top of page 2 are the frame's at the
+            // top of page 1.
+            if inside == double {
+                let pages = on_pages(false);
+                let first = borders(&pages[0], 60.0);
+                assert!(first.len() > 6, "{first:?}");
+                assert_eq!(borders(&pages[1], 60.0), first);
+            }
+        }
     }
 
     #[test]
