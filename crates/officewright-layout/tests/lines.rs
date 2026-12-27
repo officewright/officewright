@@ -1347,7 +1347,8 @@ fn a_line_of_text_keeps_its_height_and_an_empty_line_has_the_mark_s() -> TestRes
 #[test]
 fn hidden_text_superscripts_and_objects() -> TestResult {
     use officewright_layout::ir::{
-        ImageData, ImageFormat, InlineObject, ObjectContent, Picture, Size, VerticalPosition,
+        ImageData, ImageFormat, InlineObject, ObjectContent, Picture, PositionTab, Size,
+        VerticalPosition,
     };
 
     let book = book()?;
@@ -1356,11 +1357,12 @@ fn hidden_text_superscripts_and_objects() -> TestResult {
     let hidden = document.add_run_style(base.clone().with_hidden(true));
     let superscript =
         document.add_run_style(base.clone().with_vertical(VerticalPosition::Superscript));
-    // Hidden text, and the tab of a hidden run, take no room.
+    // Hidden text, and the tabs of a hidden run, take no room.
     let inlines = vec![
         Inline::text("seen ", style),
         Inline::text("unseen ", hidden),
         Inline::tab(hidden),
+        Inline::position_tab(PositionTab::default(), hidden),
         Inline::text("seen", style),
     ];
     let laid = fuzzing::lay_out(

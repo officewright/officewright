@@ -2052,8 +2052,8 @@ fn border_rect(border: &Border, at: (f64, f64), size: (f64, f64)) -> Option<Disp
 mod tests {
     use super::*;
     use crate::ir::{
-        ImageData, ImageFormat, InlineObject, ParagraphProps, RunFonts, Size, TabKind, TabStop,
-        Underline,
+        ImageData, ImageFormat, InlineObject, ParagraphProps, PositionTab, PositionTabAlignment,
+        RunFonts, Size, TabKind, TabStop, Underline,
     };
     use crate::paragraph::lay_out;
     use crate::report::LayoutReport;
@@ -2434,10 +2434,24 @@ mod tests {
         // test font has neither character; copies of it with each stand in.
         let dots = renamed(with_period(minimal()), "Officewright Dots");
         let hyphens = renamed(with_hyphen(minimal()), "Officewright Dash");
-        for (leader, character) in [(TabLeader::Dot, "."), (TabLeader::Hyphen, "-")] {
+        for (leader, character, absolute) in [
+            (TabLeader::Dot, ".", false),
+            (TabLeader::Hyphen, "-", false),
+            // So it is with an absolute position tab.
+            (TabLeader::Dot, ".", true),
+        ] {
             let fonts = vec![minimal(), dots.clone(), hyphens.clone()];
             let (items, _) = painted_with(fonts, &[RunStyle::default()], |ids, _| {
-                leader_paragraph(ids, leader, 0)
+                let (props, mut inlines) = leader_paragraph(ids, leader, 0);
+                if absolute {
+                    let tab = PositionTab::default()
+                        .with_alignment(PositionTabAlignment::End)
+                        .with_leader(leader);
+                    let style = ids.first().copied().expect("a style");
+                    inlines.pop();
+                    inlines.push(Inline::position_tab(tab, style));
+                }
+                (props, inlines)
             });
             let runs = glyph_runs(&items);
             let leader_run = runs

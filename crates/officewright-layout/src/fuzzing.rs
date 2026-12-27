@@ -6,7 +6,7 @@ use officewright_core::Pt;
 use officewright_font::{FontBook, FontFace};
 
 use crate::fonts::Fonts;
-use crate::ir::{Document, Inline, Ligatures, LineDash, RunStyle};
+use crate::ir::{Document, Inline, Ligatures, LineDash, PositionTabBase, RunStyle};
 use crate::itemize::{Item, TextRun, itemize, shape_runs};
 use crate::metrics::{self, TypoRule};
 use crate::report::{LayoutReport, Location};
@@ -970,10 +970,10 @@ pub fn check_lines(
         let room = if line.pieces.iter().any(|piece| {
             matches!(
                 layout.itemized.items.get(piece_item(piece)),
-                Some(Item::PositionTab(..))
+                Some(Item::PositionTab(tab, _)) if tab.base() == PositionTabBase::Margins
             )
         }) {
-            line.end_edge.0 - line.start.0
+            room + indent.end().0.max(0.0)
         } else {
             room
         };
