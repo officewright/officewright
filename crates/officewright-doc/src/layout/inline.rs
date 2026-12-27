@@ -708,16 +708,38 @@ fn style_of(inline: &ir::Inline) -> Option<ir::RunStyleId> {
 }
 
 /// The arguments of the general formatting switches (`\*`) of a field, in their order.
+///
+/// Word asks for white space after the field's name only (MS-OI29500 2.1.453 a), so
+/// `\*Lower\*MERGEFORMAT`, which [`FieldInstruction`] keeps as one argument, is read as two
+/// switches here, and a format's name ends where another switch or a quote starts.
 fn formats(instruction: &FieldInstruction) -> impl Iterator<Item = &str> {
-    let tokens = instruction.tokens();
-    tokens
+    // Whether the token before is a `\*` that has no argument yet.
+    let mut open = false;
+    instruction
+        .tokens()
         .iter()
-        .zip(tokens.iter().skip(1))
-        .filter_map(|pair| match pair {
-            (FieldToken::Switch(switch), FieldToken::Argument(argument)) if switch == "*" => {
-                Some(argument.as_str())
+        .filter_map(move |token| match token {
+            FieldToken::Switch(switch) => {
+                open = switch == "*";
+                None
             }
-            _ => None,
+            FieldToken::Argument(argument) => {
+                let read = open;
+                open = read && argument.ends_with("\\*");
+                read.then_some(argument)
+            }
+        })
+        .flat_map(|argument| {
+            let mut parts = argument.split("\\*");
+            let first = parts.next();
+            // A `\*` right before another one, or at the end, has no argument here.
+            first
+                .into_iter()
+                .chain(parts.filter(|part| !part.is_empty()))
+        })
+        .map(|part| {
+            let name = part.trim_start_matches('"');
+            name.split(['\\', '"']).next().unwrap_or(name)
         })
 }
 
@@ -871,6 +893,37 @@ mod tests {
                 ir::FieldKind::Page,
                 Some(ir::NumberFormat::Hex),
             ),
+            // Without a space between two switches.
+            ("PAGE \\*Lower\\*MERGEFORMAT", ir::FieldKind::Page, None),
+            ("PAGE \\*MERGEFORMAT\\*Lower", ir::FieldKind::Page, None),
+            (
+                "PAGE \\*MERGEFORMAT\\*CHARFORMAT",
+                ir::FieldKind::Page,
+                None,
+            ),
+            ("PAGE \\*Lower\\* MERGEFORMAT", ir::FieldKind::Page, None),
+            ("PAGE \\*Lower\\#0", ir::FieldKind::Page, None),
+            ("PAGE \\*Lower\"0\"", ir::FieldKind::Page, None),
+            (
+                "PAGE \\*MERGEFORMAT\\*roman",
+                ir::FieldKind::Page,
+                Some(ir::NumberFormat::LowerRoman),
+            ),
+            (
+                "PAGE \\*Lower\\*\\*\"Hex\"\\*roman",
+                ir::FieldKind::Page,
+                Some(ir::NumberFormat::Hex),
+            ),
+            (
+                "PAGE \\*Lower\\* Hex",
+                ir::FieldKind::Page,
+                Some(ir::NumberFormat::Hex),
+            ),
+            // The switch after an argument takes the next one from it.
+            ("PAGE \\*Lower Hex", ir::FieldKind::Page, None),
+            ("PAGE \\*Lower\\* \\# Hex", ir::FieldKind::Page, None),
+            // Text in quotes that belongs to another switch opens none.
+            ("PAGE \\# \"0\\*\" Hex", ir::FieldKind::Page, None),
             // A case switch is no number format.
             (
                 "PAGE \\* Lower \\* ROMAN",
@@ -915,6 +968,13 @@ mod tests {
             // Without a space, and in quotes.
             ("PAGE \\* CardText \\*Caps", ir::FieldCase::Caps),
             ("PAGE \\* CardText \\* \"Caps\"", ir::FieldCase::Caps),
+            // Without a space between two switches.
+            ("PAGE \\*CardText\\*Caps", ir::FieldCase::Caps),
+            ("PAGE \\*CardText\\*\"Caps\"", ir::FieldCase::Caps),
+            ("PAGE \\*Lower\\*MERGEFORMAT", ir::FieldCase::Lower),
+            ("PAGE \\*MERGEFORMAT\\* Upper", ir::FieldCase::Upper),
+            ("PAGE \\*Lower\\*Caps", ir::FieldCase::LowerCaps),
+            ("PAGE \\*Upper\\#0", ir::FieldCase::Upper),
             // Not the argument of a general formatting switch.
             ("PAGE Upper", ir::FieldCase::AsWritten),
             ("PAGE \\# Upper", ir::FieldCase::AsWritten),

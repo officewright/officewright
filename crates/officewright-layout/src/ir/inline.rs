@@ -395,7 +395,10 @@ pub enum FieldCase {
 
 impl FieldCase {
     /// The case text has that is put into this case and then into `next`, as a field with
-    /// several case switches applies them in their order.
+    /// several case switches applies them in their order. A case that sets every letter
+    /// replaces the one before it, so "ß" stays under [`Upper`](Self::Upper) and then
+    /// [`Lower`](Self::Lower), though capitals write it "SS"; what Word writes there is not
+    /// known.
     ///
     /// ```
     /// use officewright_layout::ir::FieldCase;
