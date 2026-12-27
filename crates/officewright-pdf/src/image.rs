@@ -12,7 +12,7 @@ use std::{fmt, fs};
 use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_zlib_with_limit};
 
 use crate::document::number;
-use crate::stream::stream_object;
+use crate::stream::{Kept, stream_object};
 use crate::{Compression, Error, Result};
 
 /// The most bytes of pixel data a PNG may have once decompressed, and once decoded: 256
@@ -156,10 +156,12 @@ enum Encoding {
         mask: Option<(u8, u8)>,
     },
     /// Decoded samples, 8 bits each, and the alpha of each pixel unless all are opaque.
+    /// They are kept compressed: a document may show a hundred screenshots of 4 million
+    /// pixels each, which would take over a gigabyte until it is written (#834).
     Decoded {
-        samples: Vec<u8>,
+        samples: Kept,
         space: ColorSpace,
-        alpha: Option<Vec<u8>>,
+        alpha: Option<Kept>,
     },
 }
 
@@ -390,10 +392,10 @@ impl Image {
                     "{size} /ColorSpace {} /BitsPerComponent 8{smask}",
                     space.entry()
                 );
-                let mut objects = vec![stream_object(&entries, samples, compression)];
+                let mut objects = vec![samples.stream_object(&entries, compression)];
                 if let Some(alpha) = alpha {
                     let entries = format!("{size} /ColorSpace /DeviceGray /BitsPerComponent 8");
-                    objects.push(stream_object(&entries, alpha, compression));
+                    objects.push(alpha.stream_object(&entries, compression));
                 }
                 objects
             }
@@ -1338,6 +1340,8 @@ fn read_png(data: &[u8]) -> std::result::Result<(u32, u32, Encoding), Problem> {
         ));
     }
     let (samples, alpha) = decode(header, &rows, palette.as_deref(), transparency.as_deref());
+    // Compressing takes room of its own, so what is read is given back first.
+    drop(rows);
     let space = match space {
         ColorSpace::Indexed(_) => ColorSpace::Rgb,
         space => space,
@@ -1347,9 +1351,9 @@ fn read_png(data: &[u8]) -> std::result::Result<(u32, u32, Encoding), Problem> {
         header.width,
         header.height,
         Encoding::Decoded {
-            samples,
+            samples: Kept::new(samples),
             space,
-            alpha,
+            alpha: alpha.map(Kept::new),
         },
     ))
 }
@@ -1904,13 +1908,19 @@ pub(crate) mod tests {
         }
     }
 
-    fn decoded(image: &Image) -> (&[u8], &ColorSpace, Option<&[u8]>) {
+    fn decoded(image: &Image) -> (Vec<u8>, &ColorSpace, Option<Vec<u8>>) {
         match &image.inner.encoding {
             Encoding::Decoded {
                 samples,
                 space,
                 alpha,
-            } => (samples, space, alpha.as_deref()),
+            } => (
+                samples.data().unwrap().into_owned(),
+                space,
+                alpha
+                    .as_ref()
+                    .map(|alpha| alpha.data().unwrap().into_owned()),
+            ),
             other => panic!("not decoded: {other:?}"),
         }
     }
@@ -2003,7 +2013,7 @@ pub(crate) mod tests {
                             "{case}"
                         );
                         let transparent = expected_alpha.iter().any(|&a| a != 255);
-                        assert_eq!(alpha, transparent.then_some(&expected_alpha[..]), "{case}");
+                        assert_eq!(alpha, transparent.then_some(expected_alpha), "{case}");
                         assert!(!image.needs_pdf_15());
                     }
                 }
@@ -2021,7 +2031,7 @@ pub(crate) mod tests {
             let (expected, expected_alpha) = png.expected();
             assert_eq!(
                 (samples, alpha),
-                (&expected[..], Some(&expected_alpha[..])),
+                (expected, Some(expected_alpha)),
                 "filter {filter}"
             );
         }
@@ -2099,7 +2109,7 @@ pub(crate) mod tests {
         png.transparency = Some(vec![0x12, 0x34, 0, 5, 0, 6]);
         let image = Image::from_bytes(png.encode()).unwrap();
         // The high bytes are equal, but only the first pixel is the key.
-        assert_eq!(decoded(&image).2, Some(&[0, 255][..]));
+        assert_eq!(decoded(&image).2, Some(vec![0, 255]));
     }
 
     #[test]
@@ -2131,7 +2141,7 @@ pub(crate) mod tests {
         png.transparency = Some(vec![0, 0]);
         let image = Image::from_bytes(png.encode()).unwrap();
         let (_, expected_alpha) = png.expected();
-        assert_eq!(decoded(&image).2, Some(&expected_alpha[..]));
+        assert_eq!(decoded(&image).2, Some(expected_alpha));
     }
 
     /// The message of the error reading `data`.
@@ -2586,6 +2596,27 @@ pub(crate) mod tests {
         ));
         let object = String::from_utf8_lossy(&image.objects(1, Compression::Flate)[0]).into_owned();
         assert!(!object.contains("/Decode"), "{object}");
+    }
+
+    #[test]
+    fn a_decoded_image_takes_little_memory_until_it_is_written() {
+        // Two pictures of one colour, one half transparent and one opaque: 4 and 3 MB of
+        // samples.
+        for (alpha, masks) in [(128, 1), (255, 0)] {
+            let mut png = Png::new(1000, 1000, 6, 8);
+            png.pixels.fill(vec![200, 10, 10, alpha]);
+            let image = Image::from_bytes(png.encode()).unwrap();
+            let Encoding::Decoded { samples, alpha, .. } = &image.inner.encoding else {
+                panic!("not decoded: {image:?}");
+            };
+            assert_eq!(samples.len(), 3_000_000);
+            assert!(samples.room() < 10_000, "{}", samples.room());
+            assert_eq!(
+                alpha.iter().map(Kept::len).sum::<usize>(),
+                masks * 1_000_000
+            );
+            assert!(alpha.iter().all(|alpha| alpha.room() < 10_000));
+        }
     }
 
     #[test]

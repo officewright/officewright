@@ -1,6 +1,9 @@
 //! Stream objects and their compression.
 
+use std::borrow::Cow;
+
 use miniz_oxide::deflate::compress_to_vec_zlib;
+use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 
 /// How a [`Document`](crate::Document) stores the data of its streams: the content of
 /// its pages, the programs and ToUnicode maps of its embedded fonts, and the samples and
@@ -36,24 +39,92 @@ fn digits(n: usize) -> usize {
 /// starts with a space.
 pub(crate) fn stream_object(entries: &str, data: &[u8], compression: Compression) -> Vec<u8> {
     let compressed = match compression {
-        // Kept only when the whole object gets smaller: the filter entry and the digits of
-        // `/Length` count too.
-        Compression::Flate => Some(compress_to_vec_zlib(data, LEVEL)).filter(|compressed| {
-            compressed.len() + FLATE_FILTER.len() + digits(compressed.len())
-                < data.len() + digits(data.len())
-        }),
+        Compression::Flate => compressed(data),
         Compression::None => None,
     };
-    let (filter, data) = match &compressed {
-        Some(compressed) => (FLATE_FILTER, compressed.as_slice()),
-        None => ("", data),
-    };
+    match &compressed {
+        Some(compressed) => object(FLATE_FILTER, entries, compressed),
+        None => object("", entries, data),
+    }
+}
+
+/// `data` compressed, if that makes the whole stream object smaller: the filter entry and
+/// the digits of `/Length` count too.
+fn compressed(data: &[u8]) -> Option<Vec<u8>> {
+    Some(compress_to_vec_zlib(data, LEVEL)).filter(|compressed| {
+        compressed.len() + FLATE_FILTER.len() + digits(compressed.len())
+            < data.len() + digits(data.len())
+    })
+}
+
+/// A stream object of `data` as it is, with the entry `filter` that says how it is
+/// compressed.
+fn object(filter: &str, entries: &str, data: &[u8]) -> Vec<u8> {
     let mut object =
         format!("<< /Length {}{filter}{entries} >>\nstream\n", data.len()).into_bytes();
     object.extend_from_slice(data);
     // The end-of-line before `endstream` is not part of /Length (ISO 32000-1, 7.3.8.1).
     object.extend_from_slice(b"\nendstream");
     object
+}
+
+/// The data of a stream object, kept until the document is written, which may be long: as
+/// the file stores it with [`Compression::Flate`], so that data that compresses well takes
+/// little memory until then.
+pub(crate) struct Kept {
+    data: Vec<u8>,
+    /// How long the data is decompressed, if it is kept compressed.
+    decompressed: Option<usize>,
+}
+
+impl Kept {
+    pub(crate) fn new(data: Vec<u8>) -> Self {
+        let length = data.len();
+        let (mut data, decompressed) = match compressed(&data) {
+            Some(compressed) => (compressed, Some(length)),
+            None => (data, None),
+        };
+        // The compressor starts with room for half of what it is given.
+        data.shrink_to_fit();
+        Self { data, decompressed }
+    }
+
+    /// The bytes of the data, decompressed.
+    pub(crate) fn len(&self) -> usize {
+        self.decompressed.unwrap_or(self.data.len())
+    }
+
+    /// The bytes of memory the data takes.
+    #[cfg(test)]
+    pub(crate) fn room(&self) -> usize {
+        self.data.capacity()
+    }
+
+    /// The data, decompressed; `None` if it does not decompress, which what
+    /// [`new`](Self::new) compressed always does.
+    pub(crate) fn data(&self) -> Option<Cow<'_, [u8]>> {
+        match self.decompressed {
+            Some(length) => decompress_to_vec_zlib_with_limit(&self.data, length)
+                .ok()
+                .map(Cow::Owned),
+            None => Some(Cow::Borrowed(&self.data)),
+        }
+    }
+
+    /// The stream object [`stream_object`] makes of the data.
+    pub(crate) fn stream_object(&self, entries: &str, compression: Compression) -> Vec<u8> {
+        let decompressed = match compression {
+            Compression::None => self.data(),
+            Compression::Flate => None,
+        };
+        match decompressed {
+            Some(data) => object("", entries, &data),
+            None => {
+                let filter = self.decompressed.map_or("", |_| FLATE_FILTER);
+                object(filter, entries, &self.data)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -158,6 +229,25 @@ mod tests {
                 "{zeros} zeros"
             );
         }
+    }
+
+    #[test]
+    fn kept_data_gives_the_stream_objects_of_the_data() {
+        // No data, data that is stored either way, and data that compresses.
+        for data in [&b""[..], b"BT (a) Tj ET", &[7; 5000]] {
+            let kept = Kept::new(data.to_vec());
+            assert_eq!(kept.len(), data.len());
+            assert_eq!(kept.data().unwrap(), data);
+            for compression in [Compression::Flate, Compression::None] {
+                assert_eq!(
+                    kept.stream_object(" /Length1 7", compression),
+                    stream_object(" /Length1 7", data, compression),
+                    "{} bytes, {compression:?}",
+                    data.len()
+                );
+            }
+        }
+        assert!(Kept::new(vec![7; 1_000_000]).room() < 2000);
     }
 
     #[test]
