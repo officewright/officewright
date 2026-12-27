@@ -1189,11 +1189,14 @@ impl<'d, 'l> Prepared<'d, 'l> {
                     // 50 pt tall with that margin, Word shows the lines that end within
                     // 40 pt of the row's top. Hypotheses until a Word render: a cell whose
                     // bottom margin is smaller than another's of its row is cut at the top
-                    // of its own (in those renders the cut cell has the row's largest), the
-                    // box is cut across at the cell's grid lines, and the pictures of a
-                    // nested table are drawn whole too.
+                    // of its own (in those renders the cut cell has the row's largest), a
+                    // merge over rows of exact height is cut at the border below it, over
+                    // its bottom margin, as far as its text reaches where it is not cut (in
+                    // `E-table-vmerge-heights.docx`, case 15, it has no margins), the box is
+                    // cut across at the cell's grid lines, and the pictures of a nested table
+                    // are drawn whole too.
                     let clip_top = top + self.thickness(row);
-                    let clip_bottom = content_top + room;
+                    let clip_bottom = content_top + reach;
                     let (pictures, rest): (Vec<_>, Vec<_>) = content
                         .into_iter()
                         .partition(|item| matches!(item, DisplayItem::Image(_)));
@@ -3765,20 +3768,44 @@ mod tests {
         let (_, bands) = laid(&document, &cut, (400.0, &[]));
         let heights: Vec<f64> = bands.iter().map(|band| band.height.0).collect();
         assert_eq!(heights, [60.0]);
-        let clips: Vec<(f64, f64)> = bands[0]
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                DisplayItem::PushClip { at, height, .. } => Some((at.y.0, height.0)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(clips, [(0.0, 60.0)]);
+        let clips = |band: &Drawn| -> Vec<(f64, f64)> {
+            band.items
+                .iter()
+                .filter_map(|item| match item {
+                    DisplayItem::PushClip { at, height, .. } => Some((at.y.0, height.0)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(clips(&bands[0]), [(0.0, 60.0)]);
         let notes = reported(&document, &cut, 400.0);
         assert!(
             notes.iter().any(|note| note.contains("cut off")),
             "{notes:?}"
         );
+        // A merge's bottom margin is no edge of its text, which reaches down to the border
+        // below it where it is not cut (case 07), so it is cut there too: with a bottom
+        // margin of 8 pt, which the first row adds to its height, at 68 pt, not at 60.
+        let margins = CellMargins::default().with_bottom(Pt(8.0));
+        let exact = RowHeight::Exact(Pt(30.0));
+        let spaced = Table::default()
+            .with_grid([Pt(100.0), Pt(100.0)])
+            .with_rows(vec![
+                row(vec![
+                    merged(VerticalMerge::Restart, 5).with_margins(Some(margins)),
+                    cell(vec![lines(style, 1, "D")]),
+                ])
+                .with_height(exact),
+                row(vec![
+                    merged(VerticalMerge::Continue, 1),
+                    cell(vec![lines(style, 1, "E")]),
+                ])
+                .with_height(exact),
+            ]);
+        let (_, bands) = laid(&document, &spaced, (400.0, &[]));
+        let heights: Vec<f64> = bands.iter().map(|band| band.height.0).collect();
+        assert_eq!(heights, [68.0]);
+        assert_eq!(clips(&bands[0]), [(0.0, 68.0)]);
         // Under a last row of no exact height the merge makes that row taller, as in
         // case 13, and nothing is cut off.
         let grown = table(RowHeight::Auto);
