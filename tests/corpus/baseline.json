@@ -974,14 +974,14 @@
     "tests/corpus/business/report-hhs-usability-test-report.docx": {
       "line_agreement": 0.7491,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.751,
+      "ssim_mean": 0.7509,
       "ssim_min": 0.5781,
       "text_score": 0.9814
     },
     "tests/corpus/business/report-usds-tech-challenge-playbook.docx": {
       "line_agreement": 0.4648,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.7571,
+      "ssim_mean": 0.7572,
       "ssim_min": 0.6005,
       "text_score": 0.9714
     },
@@ -3213,7 +3213,7 @@
     "tests/corpus/word-rules/E-vml-crop-rotate.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9394,
+      "ssim_mean": 0.966,
       "ssim_min": 0.9039,
       "text_score": 1.0
     },
