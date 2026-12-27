@@ -10085,6 +10085,76 @@ mod tests {
     }
 
     #[test]
+    fn page_fields_write_their_value_in_the_case_their_switch_gives() {
+        use crate::ir::{Field, FieldCase, FieldKind, Language, NumberFormat, PageNumbering};
+        // #700: Word writes "Twenty-Seven" for `PAGE \* CardText \* Caps` and
+        // "TWENTY-SEVENTH" for `PAGE \* OrdText \* Upper`
+        // (word-rules/E-number-formats-limits.docx, page 16).
+        let mut document = Document::default();
+        let english = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0))
+                .with_language(Language::default().with_latin(Some("en-US".into()))),
+        );
+        let field = |kind, format, case| -> Block {
+            let field = Field::new(kind, english);
+            Paragraph::new(english)
+                .with_props(spacing(0.0, 0.0))
+                .with_inlines([Inline::Field(field.with_format(format).with_case(case))])
+                .into()
+        };
+        let paragraph = |format, case| field(FieldKind::Page, Some(format), case);
+        document.add_section(
+            Section::new(setup())
+                .with_page_numbering(PageNumbering::default().with_start(Some(27)))
+                .with_blocks(vec![
+                    paragraph(NumberFormat::CardinalText, FieldCase::Caps),
+                    paragraph(NumberFormat::OrdinalText, FieldCase::Upper),
+                    paragraph(NumberFormat::CardinalText, FieldCase::FirstCap),
+                    paragraph(NumberFormat::UpperLetter, FieldCase::Lower),
+                    paragraph(NumberFormat::OrdinalText, FieldCase::AsWritten),
+                ]),
+        );
+        // Word's error text for a number the format cannot represent keeps its own case.
+        document.add_section(
+            Section::new(setup())
+                .with_page_numbering(PageNumbering::default().with_start(Some(781)))
+                .with_blocks(vec![paragraph(NumberFormat::UpperLetter, FieldCase::Lower)]),
+        );
+        // The other counts, and a page number in the section's own format.
+        let words = Some(NumberFormat::CardinalText);
+        document.add_section(
+            Section::new(setup())
+                .with_page_numbering(
+                    PageNumbering::default()
+                        .with_start(Some(27))
+                        .with_format(NumberFormat::CardinalText),
+                )
+                .with_blocks(vec![
+                    field(FieldKind::NumPages, words.clone(), FieldCase::Upper),
+                    field(FieldKind::SectionPages, words, FieldCase::Caps),
+                    field(FieldKind::Page, None, FieldCase::Upper),
+                ]),
+        );
+        let (result, _) = laid(&document, 100);
+        let paginated = result.expect("pages");
+        let text: Vec<String> = paginated
+            .pages
+            .iter()
+            .map(|page| texts(page).concat())
+            .collect();
+        assert_eq!(
+            text,
+            [
+                "Twenty-SevenTWENTY-SEVENTHTwenty-sevenaatwenty-seventh",
+                "Error! Number cannot be represented in specified format.",
+                "THREEOneTWENTY-SEVEN",
+            ]
+        );
+    }
+
+    #[test]
     fn page_fields_write_numbers_in_words_dashes_and_the_language_of_their_style() {
         use crate::ir::{Field, FieldKind, Language, NumberFormat, PageNumbering};
         // Each field a paragraph of its own: in English, German and French, and a number

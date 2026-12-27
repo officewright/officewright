@@ -40,7 +40,7 @@ pub use image::{
     ObjectContent, Picture, Size, TextBox, TextBoxAnchor, VerticalAnchor, VerticalPlacement,
     VerticalReference, Wrap, WrapSide,
 };
-pub use inline::{BreakClear, BreakKind, Field, FieldKind, Inline, LinkTarget};
+pub use inline::{BreakClear, BreakKind, Field, FieldCase, FieldKind, Inline, LinkTarget};
 pub use list::{
     Level, LevelAlignment, LevelOverride, LevelTextPart, ListDefinition, ListInstance, ListItem,
     Restart, Suffix,
