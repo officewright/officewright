@@ -251,7 +251,7 @@ fn render(
     document.validate()?;
     let mut document = document.clone();
     let mut report = document.clamp();
-    let mut layout_fonts = Fonts::new(fonts);
+    let mut layout_fonts = Fonts::for_document(fonts, &document);
     let mut shaper = Shaper::new();
     // Each page is painted as soon as it is laid out, and dropped (#332).
     let mut painted = pages::paginate_into(
