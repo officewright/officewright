@@ -630,10 +630,18 @@ const FALLBACKS: [(GenericFamily, [&str; 6]); 3] = [
 /// does, also where the document's font table has no entry for it or a wrong one, as other
 /// programs write (LibreOffice gives Segoe UI and Tahoma as serif fonts). The symbol fonts
 /// are among those without serifs, as which text in them is drawn.
+///
+/// They are the families of Microsoft's lists of the fonts of Windows 10 and 11 and of the
+/// cloud fonts of Office whose Latin letters clearly have serifs, have none or are all of one
+/// width. Scripts, handwriting and ornamental fonts have no fallback of their kind, and of
+/// the fonts for East Asian and other scripts only some are listed.
 const KNOWN_FAMILIES: [(GenericFamily, &[&str]); 3] = [
     (
         GenericFamily::SansSerif,
         &[
+            "abadi",
+            "abadi extra light",
+            "agency fb",
             "aptos",
             "aptos display",
             "aptos light",
@@ -641,46 +649,133 @@ const KNOWN_FAMILIES: [(GenericFamily, &[&str]); 3] = [
             "aptos semibold",
             "arial black",
             "arial narrow",
+            "arial nova",
+            "arial nova cond",
+            "arial nova cond light",
+            "arial nova light",
+            "arial rounded mt bold",
+            "avenir next lt pro",
+            "avenir next lt pro demi",
+            "avenir next lt pro light",
             "bahnschrift",
+            "bahnschrift condensed",
+            "bahnschrift light",
+            "bahnschrift light condensed",
+            "bahnschrift light semicondensed",
+            "bahnschrift semibold",
+            "bahnschrift semibold condensed",
+            "bahnschrift semicondensed",
+            "bahnschrift semilight",
+            "bahnschrift semilight condensed",
+            "berlin sans fb",
+            "berlin sans fb demi",
+            "bierstadt",
+            "bierstadt display",
+            "biome",
+            "biome light",
+            "britannic bold",
             "calibri light",
             "candara",
             "candara light",
             "century gothic",
             "comic sans ms",
+            "congenial",
+            "congenial light",
             "corbel",
             "corbel light",
+            "daytona",
+            "daytona condensed",
+            "daytona condensed light",
+            "daytona light",
             "dengxian",
             "dengxian light",
+            "dubai",
+            "dubai light",
+            "dubai medium",
             "ebrima",
+            "eras bold itc",
+            "eras demi itc",
+            "eras light itc",
+            "eras medium itc",
             "franklin gothic book",
             "franklin gothic demi",
             "franklin gothic demi cond",
             "franklin gothic heavy",
             "franklin gothic medium",
             "franklin gothic medium cond",
+            "gadugi",
             "gill sans mt",
+            "gill sans mt condensed",
+            "gill sans mt ext condensed bold",
+            "gill sans nova",
+            "gill sans nova cond",
+            "gill sans nova light",
+            "gill sans ultra bold",
+            "gill sans ultra bold condensed",
+            "grandview",
+            "grandview display",
+            "grotesque",
+            "grotesque light",
             "impact",
+            "leelawadee",
             "leelawadee ui",
+            "leelawadee ui semilight",
             "lucida sans",
             "lucida sans unicode",
+            "maiandra gd",
             "malgun gothic",
             "microsoft jhenghei",
+            "microsoft jhenghei light",
+            "microsoft jhenghei ui",
             "microsoft sans serif",
             "microsoft yahei",
             "microsoft yahei light",
             "microsoft yahei ui",
+            "ms reference sans serif",
             "ms sans serif",
+            "neue haas grotesk text pro",
+            "news gothic mt",
+            "nirmala text",
             "nirmala ui",
+            "nirmala ui semilight",
+            "posterama",
+            "quire sans",
+            "quire sans light",
+            "seaford",
+            "seaford display",
             "segoe ui",
             "segoe ui black",
+            "segoe ui emoji",
+            "segoe ui historic",
             "segoe ui light",
             "segoe ui semibold",
             "segoe ui semilight",
             "segoe ui symbol",
+            "segoe ui variable",
+            "selawik",
+            "skeena",
+            "skeena display",
+            "source sans pro",
+            "speak pro",
+            "speak pro light",
             "tahoma",
+            "tenorite",
+            "tenorite display",
+            "trade gothic next",
+            "trade gothic next cond",
+            "trade gothic next light",
             "trebuchet ms",
             "tw cen mt",
+            "tw cen mt condensed",
+            "tw cen mt condensed extra bold",
+            "univers",
+            "univers condensed",
+            "univers condensed light",
+            "univers light",
             "verdana",
+            "verdana pro",
+            "verdana pro cond",
+            "verdana pro light",
             "webdings",
             "wingdings 2",
             "wingdings 3",
@@ -691,17 +786,63 @@ const KNOWN_FAMILIES: [(GenericFamily, &[&str]); 3] = [
     (
         GenericFamily::Serif,
         &[
+            "amasis mt pro",
+            "amasis mt pro light",
+            "aptos serif",
+            "baskerville old face",
+            "bell mt",
+            "bernard mt condensed",
+            "bodoni mt",
+            "bodoni mt black",
+            "bodoni mt condensed",
+            "bodoni mt poster compressed",
             "book antiqua",
             "bookman old style",
+            "californian fb",
+            "calisto mt",
             "cambria math",
+            "centaur",
             "century",
             "century schoolbook",
             "constantia",
+            "cooper black",
+            "elephant",
+            "elephant pro",
+            "footlight mt light",
             "garamond",
             "georgia",
+            "georgia pro",
+            "georgia pro cond",
+            "georgia pro light",
+            "gloucester mt extra condensed",
+            "goudy old style",
+            "high tower text",
+            "lucida bright",
+            "lucida fax",
+            "modern no. 20",
             "ms serif",
             "palatino linotype",
+            "perpetua",
+            "perpetua titling mt",
+            "rockwell",
+            "rockwell condensed",
+            "rockwell extra bold",
+            "rockwell nova",
+            "rockwell nova cond",
+            "rockwell nova light",
+            "sabon next lt",
+            "sagona book",
+            "sitka banner",
+            "sitka display",
+            "sitka heading",
+            "sitka small",
+            "sitka subheading",
+            "sitka text",
             "sylfaen",
+            "tisa offc serif pro",
+            "walbaum display",
+            "walbaum heading",
+            "walbaum text",
         ],
     ),
     (
@@ -712,6 +853,9 @@ const KNOWN_FAMILIES: [(GenericFamily, &[&str]); 3] = [
             "cascadia mono",
             "consolas",
             "lucida console",
+            "lucida sans typewriter",
+            "ocr a extended",
+            "ocrb",
         ],
     ),
 ];
@@ -1837,8 +1981,46 @@ mod tests {
     }
 
     #[test]
+    fn a_known_family_falls_back_to_a_font_of_its_kind() {
+        let book = book(&[
+            system(TestFont::new("Liberation Sans")),
+            system(TestFont::new("Liberation Serif")),
+            system(TestFont::new("Liberation Mono")),
+        ]);
+        for (family, expected) in [
+            ("Arial Rounded MT Bold", "Liberation Sans"),
+            ("Comic Sans MS", "Liberation Sans"),
+            ("Tw Cen MT Condensed Extra Bold", "Liberation Sans"),
+            ("Rockwell", "Liberation Serif"),
+            ("Goudy Old Style", "Liberation Serif"),
+            ("Lucida Sans Typewriter", "Liberation Mono"),
+            // Handwriting is of no kind here.
+            ("Segoe Script", "Liberation Serif"),
+        ] {
+            // The layout asks for a serif font for a family it knows nothing about, and gives
+            // what the document's font table says only for those.
+            let request = FontRequest::new(family).generic_if_unknown(GenericFamily::Serif);
+            assert_eq!(book.resolve(&request).family(), Some(expected), "{family}");
+        }
+    }
+
+    #[test]
+    fn what_is_known_of_a_family_counts_for_the_names_windows_takes_for_it() {
+        // Neither Times New Roman nor its twin is there: a serif font all the same.
+        let book = book(&[
+            system(TestFont::new("Liberation Sans")),
+            system(TestFont::new("DejaVu Serif")),
+        ]);
+        let resolution = book.resolve(&FontRequest::new("Times New Roman CYR"));
+        assert_eq!(resolution.family(), Some("DejaVu Serif"));
+    }
+
+    #[test]
     fn the_known_families_are_in_one_list_each_and_written_as_they_are_looked_up() {
         let mut seen = std::collections::HashSet::new();
+        for (_, names) in KNOWN_FAMILIES {
+            assert!(names.is_sorted(), "{names:?}");
+        }
         for name in KNOWN_FAMILIES.iter().flat_map(|(_, names)| names.iter()) {
             assert_eq!(*name, name_key(name));
             assert!(seen.insert(*name), "{name} is listed twice");
