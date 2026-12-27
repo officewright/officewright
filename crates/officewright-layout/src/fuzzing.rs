@@ -1117,6 +1117,11 @@ fn display_text(items: &[crate::display::DisplayItem], fonts: &mut Fonts<'_>) ->
                     glyphs.join(" ")
                 )
             }
+            DisplayItem::Leader(leader) => {
+                let run = leader.glyphs().map(DisplayItem::Glyphs);
+                text.push_str(&display_text(run.as_slice(), fonts));
+                Ok(())
+            }
             DisplayItem::Rect {
                 at,
                 width,
@@ -1641,6 +1646,10 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
             let finite = match item {
                 DisplayItem::Glyphs(run) => {
                     run.origin.x.0.is_finite() && run.origin.y.0.is_finite()
+                }
+                DisplayItem::Leader(leader) => {
+                    let at = leader.run.origin;
+                    at.x.0.is_finite() && at.y.0.is_finite() && leader.width.0.is_finite()
                 }
                 DisplayItem::Rect {
                     at, width, height, ..
