@@ -18,7 +18,7 @@ use crate::error::{Error, Result};
 use crate::fonts::Fonts;
 use crate::ir::{
     Block, Border, CompatFlag, CompatMode, Document, FieldKind, HorizontalReference, Inline,
-    MAX_TABLE_DEPTH, NoteId, PageSetup, PageVerticalAlign, Paragraph, ParagraphProps, Row, Section,
+    MAX_TABLE_DEPTH, PageSetup, PageVerticalAlign, Paragraph, ParagraphProps, Row, Section,
     SectionStart, Table, VerticalReference, Wrap,
 };
 use crate::itemize::{self, FieldValues, Item};
@@ -75,6 +75,8 @@ pub(crate) struct Page {
     /// Whether it is a blank page an odd- or even-page section start put in, which has
     /// no header or footer.
     pub(crate) blank: bool,
+    /// Whether the continuation separator of endnotes is at the top of its body.
+    pub(crate) under_separator: bool,
 }
 
 /// The area of a page the body text flows in, in points from the page's top left
@@ -133,14 +135,6 @@ impl<'a> Flowed<'a> {
         match self.content {
             Content::Paragraph(paragraph, _) => Some(paragraph),
             Content::Table(..) => None,
-        }
-    }
-
-    /// The endnote it is of, whose number it shows where it asks for it.
-    fn note(&self) -> Option<NoteId> {
-        match self.endnote {
-            Some(Endnote::Note(note)) => Some(note),
-            _ => None,
         }
     }
 
@@ -507,7 +501,8 @@ fn paginate_wrapping<S: PageSink>(
             frame_laid_budget: max_frame_laid,
             totals: totals.clone(),
             notes: Arc::clone(&notes),
-            note: None,
+            endnote: None,
+            notice: None,
             frames: HashMap::new(),
             footnotes: Vec::new(),
             placed: HashSet::new(),
@@ -1104,8 +1099,13 @@ struct Pager<'d, 'f, 'b, S> {
     totals: Totals,
     /// The numbers of the notes, which the references show.
     notes: Arc<NoteNumbers>,
-    /// The endnote that what of the flow is laid out is of, which shows its number.
-    note: Option<NoteId>,
+    /// What of the endnotes the paragraph or table of the flow being placed is, which shows
+    /// the number of its note and may go on to the next page under their continuation
+    /// separator.
+    endnote: Option<Endnote>,
+    /// The room kept at the bottom of the current page for the continuation notice of its
+    /// endnotes, with where in the flow those notes start.
+    notice: Option<(usize, f64)>,
     /// The last layout of each header and footer, by section, side and kind: kept while
     /// its `PAGE` fields show the same, and for its paragraphs without fields after.
     frames: HashMap<FrameKey, Rc<Frame<'d>>>,
@@ -1164,7 +1164,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // which keeps the paragraph mark on the page of the break.
         let mut pending_break = false;
         while let Some(flowed) = flow.get(index) {
-            self.note = flowed.note();
+            self.endnote = flowed.endnote;
             // The sections from the last one started up to this paragraph's, those
             // without paragraphs included.
             let mut kept_top = false;
@@ -1595,6 +1595,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             pending_break = ends_with_break;
             index += 1;
         }
+        self.endnote = None;
         // Sections after the last paragraph, with none of their own.
         let mut next = section_started.map_or(0, |started| started + 1);
         while let Some(section) = sections.get(next) {
@@ -1735,7 +1736,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// page. Returns the paragraph's last page.
     fn move_kept_lines(
         &mut self,
-        flow: &[Flowed<'_>],
+        flow: &[Flowed<'d>],
         kept: KeptLines,
         (layout, laid_for): (&mut ParagraphLayout, u32),
     ) -> Result<usize> {
@@ -1759,7 +1760,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// break, after which the next paragraph starts on a new page.
     fn place(
         &mut self,
-        flow: &[Flowed<'_>],
+        flow: &[Flowed<'d>],
         index: usize,
         (layout, laid_for): (&mut ParagraphLayout, u32),
         keeps_space: bool,
@@ -1773,7 +1774,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         else {
             return Ok((self.page_count().saturating_sub(1), false));
         };
-        self.note = flowed.note();
+        self.endnote = flowed.endnote;
         let props = paragraph.props();
         let keep_lines = props.keep_lines();
         let widow_control = props.widow_control();
@@ -1829,6 +1830,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
             } else if keeps_space && index == 0 {
                 paragraph::first_space_before(self.document, props).0
+            } else if let Some(space) = self.space_under_continuation(flowed) {
+                space
             } else if keeps_space {
                 let above = index.checked_sub(1).and_then(|i| flow.get(i));
                 let above = above.and_then(Flowed::paragraph).map(Paragraph::props);
@@ -1840,6 +1843,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             if layout.lines.len() <= first {
                 return Ok((first_page.unwrap_or(here), false));
             }
+            self.keep_notice_room(flow, index, Some((&layout.lines, first)), gap)?;
             // On an empty page, the space above never pushes the first line off the body:
             // it shrinks to the room the line leaves. Ours, not Word's.
             let bottom = self.text_bottom()?;
@@ -2545,6 +2549,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 paragraph::space_after(self.document, above.props()).0
             });
             let top = self.cursor + gap;
+            if pieces == 0 {
+                self.keep_notice_room(flow, index, None, gap)?;
+            }
             let room = self.text_bottom()? - top;
             let block = if pieces == 0 && header > 0 && !empty {
                 Some(self.lay_out_header(&prepared, &mut repeats, flowed.section))
@@ -2762,7 +2769,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             return Ok(false);
         }
         let body = self.body()?;
-        let room = body.bottom.0 - body.top.0 + EPSILON;
+        // From the top of the body, or from under the separator of endnotes going on.
+        let room = body.bottom.0 - self.cursor + EPSILON;
         let section = self.pages.last().map_or(0, |page| page.section);
         if repeats.laid.is_none() {
             self.lay_out_header(prepared, repeats, section);
@@ -2897,7 +2905,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// Adds a page of section `section` with `setup`, and moves the cursor to the top of
     /// its body.
     fn new_page(&mut self, section: usize, setup: &PageSetup) -> Result<()> {
-        self.add_page(section, setup, false)
+        if !self.endnotes_go_on() {
+            return self.add_page(section, setup, false);
+        }
+        self.put_continuation_notice(section)?;
+        self.add_page(section, setup, false)?;
+        self.put_continuation_separator(section)
     }
 
     /// Reports, once, the margins of page `number` of section `section` with `setup` that
@@ -3074,6 +3087,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             floats: Vec::new(),
             exclusions: Vec::new(),
             blank,
+            under_separator: false,
         });
         self.footnotes.push(PageNotes::default());
         if !blank {
@@ -3083,6 +3097,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         self.next_number = self.next_number.saturating_add(1);
         self.cursor = body.top.0;
         self.above = None;
+        self.notice = None;
         self.release()
     }
 
@@ -3175,7 +3190,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             pages: self.totals.pages,
             section_pages: self.totals.section(section),
             notes: Arc::clone(&self.notes),
-            note: self.note,
+            note: self.endnote.and_then(Endnote::note),
         }
     }
 
@@ -3763,6 +3778,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         self.reset_continued_footnotes();
         self.cursor = checkpoint.cursor;
         self.above = checkpoint.above;
+        self.notice = None;
         self.frame_budget = checkpoint.frame_budget;
         self.frame_laid_budget = checkpoint.frame_laid_budget;
         self.next_number = checkpoint.next_number;
