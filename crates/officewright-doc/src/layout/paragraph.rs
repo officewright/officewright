@@ -64,12 +64,14 @@ pub(super) fn paragraph<'a>(
     let props = props(t, &format, first_line_size).with_style_key(t.style_key(paragraph));
     let props = t.shared_props(props);
     let indent = props.indent();
-    let width = Pt(t.text_width.0 - indent.start().0 - indent.end().0);
-    let outer = std::mem::replace(&mut t.paragraph_width, width);
+    let between = |width: Pt| Pt(width.0 - indent.start().0 - indent.end().0);
+    let widths = (between(t.text_width), between(t.column_width));
+    let outer = (t.paragraph_width, t.rule_width);
+    (t.paragraph_width, t.rule_width) = widths;
     t.path.push(super::Step::Field("inlines"));
     let inlines = t.inlines(paragraph, mark);
     t.path.pop();
-    t.paragraph_width = outer;
+    (t.paragraph_width, t.rule_width) = outer;
     let paragraph = ir::Paragraph::new(mark)
         .with_props(props)
         .with_inlines(inlines)

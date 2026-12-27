@@ -294,12 +294,19 @@ struct Translator<'a> {
     /// That of a cell is its columns' in the table's grid, which Word may widen or narrow
     /// as it fits the table.
     text_width: Pt,
+    /// The width of the text column or the text box the blocks being translated stand in:
+    /// [`text_width`](Self::text_width), but in a table cell that of the text its table
+    /// stands in, however deep the table is nested.
+    column_width: Pt,
     /// The width of the text of the section being translated: [`text_width`](Self::text_width)
     /// in its body, and that of its notes, wherever their references are.
     section_width: Pt,
     /// The width of the lines of the paragraph being translated: [`text_width`](Self::text_width)
     /// less its indents at the start and the end.
     paragraph_width: Pt,
+    /// The width of a horizontal rule that fills the text of the paragraph being
+    /// translated: [`column_width`](Self::column_width) less the same indents.
+    rule_width: Pt,
 }
 
 /// The most bytes of distinct link targets the translation makes: one target in the
@@ -429,11 +436,21 @@ impl<'a> Translator<'a> {
             last_body: false,
             link_keys: HashMap::new(),
             text_width: Pt(0.0),
+            column_width: Pt(0.0),
             section_width: Pt(0.0),
             paragraph_width: Pt(0.0),
+            rule_width: Pt(0.0),
             link_targets: HashSet::new(),
             link_bytes: 0,
         }
+    }
+
+    /// Makes `width` that of the text column or text box the next blocks stand in, and
+    /// gives the widths it replaces, `text_width` and `column_width`.
+    fn enter_column(&mut self, width: Pt) -> (Pt, Pt) {
+        let outer = (self.text_width, self.column_width);
+        (self.text_width, self.column_width) = (width, width);
+        outer
     }
 
     fn translate(mut self) -> Translation {

@@ -184,10 +184,19 @@ impl<'a> Translator<'a> {
             return None;
         };
         let room = self.paragraph_width.0.max(0.0);
-        let width = rule
-            .width()
-            .map_or_else(|| room * rule.share().unwrap_or(1.0), |width| width.0);
-        let free = (room - width).max(0.0);
+        // In a table cell a rule without a width of its own is as wide as the text its
+        // table stands in, and a centred one sticks out of a narrower cell on both sides,
+        // as Word draws it in its reference of `word-rules/E-rule-hmerge.docx`. The room it
+        // takes in its line stays the cell's. Hypotheses until a Word render: a rule
+        // aligned to one side sticks out on the other, a share is one of that same width,
+        // and a rule with a width of its own that does not fit starts where the text does.
+        let (width, free) = match rule.width() {
+            Some(width) => (width.0, (room - width.0).max(0.0)),
+            None => {
+                let width = self.rule_width.0.max(0.0) * rule.share().unwrap_or(1.0);
+                (width, room - width)
+            }
+        };
         let left = match rule.align() {
             AnchorHorizontalAlign::Center => free / 2.0,
             AnchorHorizontalAlign::Right => free,

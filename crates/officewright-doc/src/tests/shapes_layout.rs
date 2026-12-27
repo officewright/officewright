@@ -46,6 +46,16 @@ fn shape(inline: &ir::Inline) -> (ir::Shape, ir::Size) {
     }
 }
 
+/// The width of the room a horizontal rule takes in its line, that of its paragraph's
+/// text: its own width with what is left free beside it, or without what sticks out.
+fn room(inline: &ir::Inline) -> f64 {
+    let ir::Inline::Object(object) = inline else {
+        panic!("not an object in the line: {inline:?}");
+    };
+    let extent = object.effect_extent();
+    extent.left().0 + object.size().width().0 + extent.right().0
+}
+
 #[test]
 fn translates_lines_as_shapes_in_the_line_and_floating() {
     let body = format!(
@@ -320,7 +330,9 @@ fn spans_a_rule_across_the_cell_or_text_box_it_is_in() {
         let ir::Block::Paragraph(paragraph) = &table.rows()[row].cells()[0].blocks()[0] else {
             panic!("a paragraph");
         };
-        width(&paragraph.inlines()[0])
+        // As wide as the text the table stands in (#803), in the room of the cell.
+        assert!((width(&paragraph.inlines()[0]) - 451.3).abs() < 1e-9);
+        room(&paragraph.inlines()[0])
     };
     // Its grid columns after the one before it, 144 and 36 pt, less the table's margins of
     // 5 and 7 pt; in the first column, 72 pt, less the cell's own left margin of 0 and the
@@ -455,8 +467,10 @@ fn spans_a_rule_after_a_text_box_or_a_cell_by_its_own_place() {
     let ir::Block::Paragraph(second) = &table.rows()[0].cells()[1].blocks()[0] else {
         panic!("a paragraph in the second cell");
     };
-    // 144 pt less the default margins of 5.4 pt on each side.
-    assert!((shape(&second.inlines()[0]).1.width().0 - (144.0 - 10.8)).abs() < 1e-9);
+    // As wide as the text the table stands in, in the room of the cell: 144 pt less the
+    // default margins of 5.4 pt on each side.
+    assert!((shape(&second.inlines()[0]).1.width().0 - 451.3).abs() < 1e-9);
+    assert!((room(&second.inlines()[0]) - (144.0 - 10.8)).abs() < 1e-9);
 }
 
 #[test]
@@ -484,7 +498,7 @@ fn finds_cell_widths_in_steps_in_proportion_to_the_grid_and_the_cells() {
         panic!("a paragraph in the last row");
     };
     // 200 columns of 5 pt, less the default margins of 5.4 pt on each side.
-    assert!((shape(&paragraph.inlines()[0]).1.width().0 - (1000.0 - 10.8)).abs() < 1e-9);
+    assert!((room(&paragraph.inlines()[0]) - (1000.0 - 10.8)).abs() < 1e-9);
 }
 
 #[test]
@@ -511,16 +525,16 @@ fn starts_the_cells_after_a_horizontal_merge_past_the_columns_it_covers() {
     let ir::Block::Paragraph(first) = &cells[0].blocks()[0] else {
         panic!("a paragraph in the merged cell");
     };
-    // The merged cell's rule spans both its columns, 150 pt, less the default margins
-    // (#683).
-    assert!((shape(&first.inlines()[0]).1.width().0 - (150.0 - 10.8)).abs() < 1e-9);
+    // The room of the merged cell's rule is that of both its columns, 150 pt, less the
+    // default margins (#683).
+    assert!((room(&first.inlines()[0]) - (150.0 - 10.8)).abs() < 1e-9);
     let ir::Block::Paragraph(last) = &cells[1].blocks()[0] else {
         panic!("a paragraph in the last cell");
     };
     // The third column, 200 pt, less the default margins.
-    assert!((shape(&last.inlines()[0]).1.width().0 - (200.0 - 10.8)).abs() < 1e-9);
+    assert!((room(&last.inlines()[0]) - (200.0 - 10.8)).abs() < 1e-9);
 
-    // From the re-check of #668: the width of the rule in the last cell of a row of
+    // From the re-check of #668: the room of the rule in the last cell of a row of
     // `cells` over a grid of these widths in twips.
     let last_rule = |grid: &[u32], cells: &str| {
         let columns: String = grid
@@ -538,7 +552,7 @@ fn starts_the_cells_after_a_horizontal_merge_past_the_columns_it_covers() {
         let ir::Block::Paragraph(last) = &cells[cells.len() - 1].blocks()[0] else {
             panic!("a paragraph in the last cell");
         };
-        shape(&last.inlines()[0]).1.width().0
+        room(&last.inlines()[0])
     };
     // A continuing cell that spans two columns moves the next cell past both: the fourth
     // column, 300 pt.
@@ -557,7 +571,7 @@ fn starts_the_cells_after_a_horizontal_merge_past_the_columns_it_covers() {
     assert!((width - (150.0 - 10.8)).abs() < 1e-9, "{width}");
 }
 
-/// The widths of the horizontal rules at full width in the cells the translation builds of
+/// The room of the horizontal rules at full width in the cells the translation builds of
 /// one row of `cells` over a grid of these widths in twips, in the order of the cells; none
 /// for a cell without a rule.
 fn rules_in_row(grid: &[u32], cells: &[String]) -> Vec<Option<f64>> {
@@ -577,10 +591,7 @@ fn rules_in_row(grid: &[u32], cells: &[String]) -> Vec<Option<f64>> {
         .cells()
         .iter()
         .map(|cell| match cell.blocks().first() {
-            Some(ir::Block::Paragraph(paragraph)) => paragraph
-                .inlines()
-                .first()
-                .map(|inline| shape(inline).1.width().0),
+            Some(ir::Block::Paragraph(paragraph)) => paragraph.inlines().first().map(room),
             _ => None,
         })
         .collect()
@@ -595,8 +606,8 @@ fn cell_with(properties: &str, content: &str) -> String {
 fn gives_a_cell_merged_by_h_merge_the_text_width_of_all_its_columns() {
     // #683: a cell that starts a horizontal merge (w:hMerge) gave its blocks the text width
     // of its own columns only, as its blocks were translated before the cells that continue
-    // it were read; a rule at full width in it took that width. It takes the width of all
-    // the columns the merged cell covers, as the same merge written with w:gridSpan does,
+    // it were read; a rule in it took that room. It takes the room of all the columns the
+    // merged cell covers, as the same merge written with w:gridSpan does,
     // and the cells after it keep theirs. Columns of 50, 100, 200 and 400 pt, less the
     // default margins of 5.4 pt on each side.
     let grid = [1000, 2000, 4000, 8000];
@@ -701,5 +712,196 @@ fn finds_the_width_of_a_cell_merged_by_h_merge_in_one_step() {
         panic!("a paragraph in the last row");
     };
     // 100 columns of 5 pt, less the default margins of 5.4 pt on each side.
-    assert!((shape(&paragraph.inlines()[0]).1.width().0 - (500.0 - 10.8)).abs() < 1e-9);
+    assert!((room(&paragraph.inlines()[0]) - (500.0 - 10.8)).abs() < 1e-9);
+}
+
+/// The width of the rule that is all the paragraph `block` holds, and what is left free, or
+/// sticks out where negative, at its left and its right.
+fn rule_in(block: &ir::Block) -> [f64; 3] {
+    let ir::Block::Paragraph(paragraph) = block else {
+        panic!("a paragraph");
+    };
+    let [ir::Inline::Object(object)] = paragraph.inlines() else {
+        panic!("one object: {:?}", paragraph.inlines());
+    };
+    let extent = object.effect_extent();
+    [
+        shape(&paragraph.inlines()[0]).1.width().0,
+        extent.left().0,
+        extent.right().0,
+    ]
+}
+
+/// The blocks of the first cell of the table `block`.
+fn first_cell(block: &ir::Block) -> &[ir::Block] {
+    let ir::Block::Table(table) = block else {
+        panic!("a table");
+    };
+    table.rows()[0].cells()[0].blocks()
+}
+
+/// A table of one cell `width` twips wide that holds `content`, blocks.
+fn table_of(width: u32, content: &str) -> String {
+    format!(
+        r#"<w:tbl><w:tblGrid><w:gridCol w:w="{width}"/></w:tblGrid><w:tr><w:tc>{content}</w:tc></w:tr></w:tbl>"#
+    )
+}
+
+#[track_caller]
+fn assert_rule(found: [f64; 3], expected: [f64; 3]) {
+    let near = found
+        .iter()
+        .zip(expected)
+        .all(|(found, expected)| (found - expected).abs() < 1e-9);
+    assert!(near, "{found:?} for {expected:?}");
+}
+
+#[test]
+fn makes_a_rule_in_a_table_cell_as_wide_as_the_text_its_table_stands_in() {
+    // #803: a rule without a width of its own was as wide as its cell. Word makes it as
+    // wide as the page's text, 451.3 pt here, centred on the cell where it is centred, as
+    // its reference of word-rules/E-rule-hmerge.docx shows. The cell has room for 133.2 pt:
+    // 144 pt less the default margins of 5.4 pt on each side.
+    let cases = [
+        // Style, attributes, the paragraph's properties; width, free at the left and right.
+        (
+            "width:0;height:1pt",
+            r#"o:hralign="center""#,
+            "",
+            [451.3, -159.05, -159.05],
+        ),
+        (
+            "width:0;height:1pt",
+            r#"o:hralign="right""#,
+            "",
+            [451.3, -318.1, 0.0],
+        ),
+        (
+            "width:0;height:1pt",
+            r#"o:hralign="left""#,
+            "",
+            [451.3, 0.0, -318.1],
+        ),
+        ("width:0;height:1pt", "", "", [451.3, 0.0, -318.1]),
+        // Between the paragraph's indents: 54 pt less on both.
+        (
+            "width:0;height:1pt",
+            r#"o:hralign="center""#,
+            r#"<w:pPr><w:ind w:left="720" w:right="360"/></w:pPr>"#,
+            [397.3, -159.05, -159.05],
+        ),
+        // Half and a tenth of that width.
+        (
+            "width:0;height:1pt",
+            r#"o:hrpct="500" o:hralign="center""#,
+            "",
+            [225.65, -46.225, -46.225],
+        ),
+        (
+            "width:0;height:1pt",
+            r#"o:hrpct="100" o:hralign="right""#,
+            "",
+            [45.13, 88.07, 0.0],
+        ),
+        // A width of its own, more than the cell has room for and less.
+        (
+            "width:200pt;height:1pt",
+            r#"o:hralign="center""#,
+            "",
+            [200.0, 0.0, 0.0],
+        ),
+        (
+            "width:50pt;height:1pt",
+            r#"o:hralign="right""#,
+            "",
+            [50.0, 83.2, 0.0],
+        ),
+    ];
+    for (style, attributes, properties, expected) in cases {
+        let cell = format!("<w:p>{properties}{}</w:p>", rule(style, attributes));
+        let translation = translate(&open(&format!("{}<w:p/>{SECTION}", table_of(2880, &cell))));
+        let blocks = translation.document().sections()[0].blocks();
+        assert_rule(rule_in(&first_cell(&blocks[0])[0]), expected);
+    }
+    // A cell wider than the text: 600 pt, with room for 589.2.
+    let centred = format!(
+        "<w:p>{}</w:p>",
+        rule("width:0;height:1pt", r#"o:hralign="center""#)
+    );
+    let translation = translate(&open(&format!(
+        "{}<w:p/>{SECTION}",
+        table_of(12000, &centred)
+    )));
+    let blocks = translation.document().sections()[0].blocks();
+    assert_rule(rule_in(&first_cell(&blocks[0])[0]), [451.3, 68.95, 68.95]);
+}
+
+#[test]
+fn makes_a_rule_in_a_table_as_wide_as_the_column_note_or_text_box_around_it() {
+    // #803, for tables that stand in something else than the page's only text column.
+    let centred = format!(
+        "<w:p>{}</w:p>",
+        rule("width:0;height:1pt", r#"o:hralign="center""#)
+    );
+    let small = table_of(2880, &centred);
+    // Two columns of (451.3 - 36) / 2 pt. A table in a cell of 288 pt stands in the same
+    // column as the table around it, and so does the paragraph after it in that cell.
+    let columns = SECTION.replace(
+        "</w:sectPr>",
+        r#"<w:cols w:num="2" w:space="720"/></w:sectPr>"#,
+    );
+    assert_ne!(columns, SECTION);
+    let outer = table_of(5760, &format!("{small}{centred}"));
+    let body = format!(r#"{outer}<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>{columns}"#);
+    // A table in a note is as wide as the notes, the section's first column.
+    let footnotes = format!(
+        r#"<w:footnotes xmlns:w="{W}"><w:footnote w:id="1">{small}<w:p/></w:footnote></w:footnotes>"#
+    );
+    let document = with_parts(&body, &[("footnotes", "footnotes.xml", footnotes)]);
+    let translation = translate(&document);
+    let blocks = translation.document().sections()[0].blocks();
+    let cell = first_cell(&blocks[0]);
+    let column = (451.3 - 36.0) / 2.0;
+    let sides = |room: f64| (room - column) / 2.0;
+    assert_rule(
+        rule_in(&first_cell(&cell[0])[0]),
+        [column, sides(133.2), sides(133.2)],
+    );
+    assert_rule(rule_in(&cell[1]), [column, sides(277.2), sides(277.2)]);
+    let ir::Block::Paragraph(holder) = &blocks[1] else {
+        panic!("a paragraph with the reference");
+    };
+    let Some(ir::Inline::NoteReference { note, .. }) = holder.inlines().first() else {
+        panic!("a note reference: {:?}", holder.inlines());
+    };
+    let note = translation.document().note(*note).unwrap();
+    assert_rule(
+        rule_in(&first_cell(&note.blocks()[0])[0]),
+        [column, sides(133.2), sides(133.2)],
+    );
+
+    // A text box in a cell, 200 pt wide less its insets of 15: the rule in it, and the one
+    // of a table in it. After the box, in the same cell, the page's text again.
+    let boxed = pict(&format!(
+        r#"<v:shape style="width:200pt;height:50pt" stroked="f"><v:textbox inset="10pt,0,5pt,0"><w:txbxContent>{centred}{small}<w:p/></w:txbxContent></v:textbox></v:shape>"#
+    ));
+    let cell = format!("<w:p>{boxed}</w:p>{centred}");
+    let translation = translate(&open(&format!("{}<w:p/>{SECTION}", table_of(5760, &cell))));
+    let blocks = translation.document().sections()[0].blocks();
+    let cell = first_cell(&blocks[0]);
+    let ir::Block::Paragraph(holder) = &cell[0] else {
+        panic!("a paragraph holding the box");
+    };
+    let Some(ir::Inline::Object(object)) = holder.inlines().first() else {
+        panic!("a box in the line: {:?}", holder.inlines());
+    };
+    let ir::ObjectContent::TextBox(text_box) = object.content() else {
+        panic!("a text box");
+    };
+    assert_rule(rule_in(&text_box.blocks()[0]), [185.0, 0.0, 0.0]);
+    assert_rule(
+        rule_in(&first_cell(&text_box.blocks()[1])[0]),
+        [185.0, -25.9, -25.9],
+    );
+    assert_rule(rule_in(&cell[1]), [451.3, -87.05, -87.05]);
 }
