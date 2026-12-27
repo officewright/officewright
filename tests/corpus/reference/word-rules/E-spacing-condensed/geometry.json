@@ -1,8 +1,8 @@
 {
 "format": 1,
 "document": "word-rules/E-spacing-condensed.docx",
-"pdf_sha256": "50a9ef1617f3a51501e4b55a8568aeb6c3c771e55950878b0caa55dc07bc4a59",
-"made_with": "pdftotext 24.02.0 -bbox-layout",
+"pdf_sha256": "2f2d471235f9c21784b27b84001550bd1915b36e4455d4a26aef2cfd2790c349",
+"made_with": "pdftotext 26.11.0 -bbox-layout",
 "units": "points, origin at the top left of the page, y downwards",
 "page_count": 1,
 "fonts_not_embedded": [],
@@ -11,7 +11,17 @@
 "compat_flags_added": [
 "useWord2013TrackBottomHyphenation=1"
 ],
+"styles_changed": [
+"- docDefaults: pPrDefault/pPr/spacing after=0",
+"- docDefaults: pPrDefault/pPr/spacing line=240",
+"- docDefaults: pPrDefault/pPr/spacing lineRule=auto",
+"- docDefaults: pPrDefault/pPr/widowControl"
+],
+"numbering_changed": [],
+"paragraph_styles_changed": [],
 "page_breaks": [],
+"links": [],
+"destinations": [],
 "pages": [
 {
 "number": 1,
@@ -149,7 +159,7 @@
 ]
 },
 {
-"text": "word with soft hyphens: extraordinar y il extraordi-",
+"text": "word with soft hyphens: extraordinarilyextraordi-",
 "box": [
 72.024,
 101.06,
@@ -194,36 +204,9 @@
 ]
 },
 {
-"text": "extraordinar",
+"text": "extraordinarilyextraordi-",
 "box": [
 183.14,
-101.06,
-206.468,
-112.1
-]
-},
-{
-"text": "y",
-"box": [
-203.449,
-101.06,
-208.45,
-112.1
-]
-},
-{
-"text": "il",
-"box": [
-203.45,
-101.06,
-205.989,
-112.1
-]
-},
-{
-"text": "extraordi-",
-"box": [
-205.49,
 101.06,
 223.268,
 112.1
@@ -232,7 +215,7 @@
 ]
 },
 {
-"text": "nar y il extraordinar y il extraordinar y il extraordinar y il extraordinar y il extraordinar y il extraordinar y il ex-",
+"text": "narilyextraordinarilyextraordinarilyextraordinarilyextraordinarilyextraordinarilyextraordinarilyex-",
 "box": [
 72.024,
 114.5,
@@ -241,198 +224,9 @@
 ],
 "words": [
 {
-"text": "nar",
+"text": "narilyextraordinarilyextraordinarilyextraordinarilyextraordinarilyextraordinarilyextraordinarilyex-",
 "box": [
 72.024,
-114.5,
-80.922,
-125.54
-]
-},
-{
-"text": "y",
-"box": [
-77.903,
-114.5,
-82.904,
-125.54
-]
-},
-{
-"text": "il",
-"box": [
-77.904,
-114.5,
-80.443,
-125.54
-]
-},
-{
-"text": "extraordinar",
-"box": [
-79.944,
-114.5,
-103.242,
-125.54
-]
-},
-{
-"text": "y",
-"box": [
-100.219,
-114.5,
-105.22,
-125.54
-]
-},
-{
-"text": "il",
-"box": [
-100.22,
-114.5,
-102.759,
-125.54
-]
-},
-{
-"text": "extraordinar",
-"box": [
-102.26,
-114.5,
-125.558,
-125.54
-]
-},
-{
-"text": "y",
-"box": [
-122.539,
-114.5,
-127.54,
-125.54
-]
-},
-{
-"text": "il",
-"box": [
-122.54,
-114.5,
-125.079,
-125.54
-]
-},
-{
-"text": "extraordinar",
-"box": [
-124.58,
-114.5,
-147.878,
-125.54
-]
-},
-{
-"text": "y",
-"box": [
-144.859,
-114.5,
-149.86,
-125.54
-]
-},
-{
-"text": "il",
-"box": [
-144.86,
-114.5,
-147.399,
-125.54
-]
-},
-{
-"text": "extraordinar",
-"box": [
-146.9,
-114.5,
-170.078,
-125.54
-]
-},
-{
-"text": "y",
-"box": [
-167.059,
-114.5,
-172.06,
-125.54
-]
-},
-{
-"text": "il",
-"box": [
-167.06,
-114.5,
-169.599,
-125.54
-]
-},
-{
-"text": "extraordinar",
-"box": [
-169.1,
-114.5,
-192.398,
-125.54
-]
-},
-{
-"text": "y",
-"box": [
-189.409,
-114.5,
-194.41,
-125.54
-]
-},
-{
-"text": "il",
-"box": [
-189.41,
-114.5,
-191.949,
-125.54
-]
-},
-{
-"text": "extraordinar",
-"box": [
-191.45,
-114.5,
-214.868,
-125.54
-]
-},
-{
-"text": "y",
-"box": [
-211.849,
-114.5,
-216.85,
-125.54
-]
-},
-{
-"text": "il",
-"box": [
-211.85,
-114.5,
-214.389,
-125.54
-]
-},
-{
-"text": "ex-",
-"box": [
-213.89,
 114.5,
 221.588,
 125.54
@@ -441,7 +235,7 @@
 ]
 },
 {
-"text": "traordinar y il extraordinar y il",
+"text": "traordinarilyextraordinarily",
 "box": [
 72.024,
 127.82,
@@ -450,56 +244,11 @@
 ],
 "words": [
 {
-"text": "traordinar",
+"text": "traordinarilyextraordinarily",
 "box": [
 72.024,
 127.82,
-91.122,
-138.86
-]
-},
-{
-"text": "y",
-"box": [
-88.103,
-127.82,
-93.104,
-138.86
-]
-},
-{
-"text": "il",
-"box": [
-88.104,
-127.82,
-90.643,
-138.86
-]
-},
-{
-"text": "extraordinar",
-"box": [
-90.144,
-127.82,
-113.438,
-138.86
-]
-},
-{
-"text": "y",
-"box": [
-110.419,
-127.82,
 115.42,
-138.86
-]
-},
-{
-"text": "il",
-"box": [
-110.42,
-127.82,
-112.959,
 138.86
 ]
 }
@@ -1235,56 +984,18 @@
 ]
 },
 {
-"text": "narilyextraord n",
+"text": "narilyextraordinarilyextraordinarilyex-",
 "box": [
 72.024,
-267.29,
-139.82,
-291.29
-],
-"words": [
-{
-"text": "narilyextraord",
-"box": [
-72.024,
-267.29,
-133.34,
-291.29
-]
-},
-{
-"text": "n",
-"box": [
-127.22,
-267.29,
-139.82,
-291.29
-]
-}
-]
-},
-{
-"text": "i arilyextraordinarilyex-",
-"box": [
-127.22,
 267.29,
 219.554,
 291.29
 ],
 "words": [
 {
-"text": "i",
+"text": "narilyextraordinarilyextraordinarilyex-",
 "box": [
-127.22,
-267.29,
-132.74,
-291.29
-]
-},
-{
-"text": "arilyextraordinarilyex-",
-"box": [
-133.82,
+72.024,
 267.29,
 219.554,
 291.29
@@ -1313,56 +1024,18 @@
 ]
 },
 {
-"text": "narilyextraord n",
+"text": "narilyextraordinarilyextraordinarily",
 "box": [
 72.024,
-325.85,
-139.82,
-349.85
-],
-"words": [
-{
-"text": "narilyextraord",
-"box": [
-72.024,
-325.85,
-133.34,
-349.85
-]
-},
-{
-"text": "n",
-"box": [
-127.22,
-325.85,
-139.82,
-349.85
-]
-}
-]
-},
-{
-"text": "i arilyextraordinarily",
-"box": [
-127.22,
 325.85,
 207.842,
 349.85
 ],
 "words": [
 {
-"text": "i",
+"text": "narilyextraordinarilyextraordinarily",
 "box": [
-127.22,
-325.85,
-132.74,
-349.85
-]
-},
-{
-"text": "arilyextraordinarily",
-"box": [
-133.82,
+72.024,
 325.85,
 207.842,
 349.85
@@ -1371,7 +1044,7 @@
 ]
 },
 {
-"text": "Case 07: condensed by 6 pt, characters after spaces: a b",
+"text": "Case 07: condensed by 6 pt, characters after spaces: f c a e b",
 "box": [
 72.024,
 352.49,
@@ -1461,11 +1134,38 @@
 ]
 },
 {
+"text": "f",
+"box": [
+307.85,
+352.49,
+311.217,
+363.53
+]
+},
+{
+"text": "c",
+"box": [
+307.85,
+352.49,
+312.52,
+363.53
+]
+},
+{
 "text": "a",
 "box": [
 307.85,
 352.49,
 313.138,
+363.53
+]
+},
+{
+"text": "e",
+"box": [
+307.85,
+352.49,
+313.348,
 363.53
 ]
 },
@@ -1481,36 +1181,7 @@
 ]
 },
 {
-"text": "e f",
-"box": [
-307.85,
-352.49,
-313.348,
-363.53
-],
-"words": [
-{
-"text": "e",
-"box": [
-307.85,
-352.49,
-313.348,
-363.53
-]
-},
-{
-"text": "f",
-"box": [
-307.85,
-352.49,
-311.217,
-363.53
-]
-}
-]
-},
-{
-"text": "c d",
+"text": "d",
 "box": [
 307.85,
 352.49,
@@ -1518,15 +1189,6 @@
 363.53
 ],
 "words": [
-{
-"text": "c",
-"box": [
-307.85,
-352.49,
-312.52,
-363.53
-]
-},
 {
 "text": "d",
 "box": [
@@ -1539,7 +1201,7 @@
 ]
 },
 {
-"text": "Case 08: condensed by 6 pt, zero-width spaces (U+200B) between letters: f b",
+"text": "Case 08: condensed by 6 pt, zero-width spaces (U+200B) between letters: f c a e b",
 "box": [
 72.024,
 365.93,
@@ -1656,6 +1318,33 @@
 ]
 },
 {
+"text": "c",
+"box": [
+403.39,
+365.93,
+408.06,
+376.97
+]
+},
+{
+"text": "a",
+"box": [
+403.39,
+365.93,
+408.678,
+376.97
+]
+},
+{
+"text": "e",
+"box": [
+403.39,
+365.93,
+408.888,
+376.97
+]
+},
+{
 "text": "b",
 "box": [
 403.388,
@@ -1681,44 +1370,6 @@
 403.39,
 365.93,
 409.186,
-376.97
-]
-}
-]
-},
-{
-"text": "e c a",
-"box": [
-403.39,
-365.93,
-408.888,
-376.97
-],
-"words": [
-{
-"text": "e",
-"box": [
-403.39,
-365.93,
-408.888,
-376.97
-]
-},
-{
-"text": "c",
-"box": [
-403.39,
-365.93,
-408.06,
-376.97
-]
-},
-{
-"text": "a",
-"box": [
-403.39,
-365.93,
-408.678,
 376.97
 ]
 }
@@ -1947,7 +1598,7 @@
 ]
 },
 {
-"text": "e n",
+"text": "n",
 "box": [
 523.42,
 379.37,
@@ -1955,15 +1606,6 @@
 390.41
 ],
 "words": [
-{
-"text": "e",
-"box": [
-523.42,
-379.37,
-528.918,
-390.41
-]
-},
 {
 "text": "n",
 "box": [
@@ -1976,7 +1618,7 @@
 ]
 },
 {
-"text": "at h",
+"text": "t a e h",
 "box": [
 523.42,
 379.37,
@@ -1985,11 +1627,29 @@
 ],
 "words": [
 {
-"text": "at",
+"text": "t",
+"box": [
+523.42,
+379.37,
+527.118,
+390.41
+]
+},
+{
+"text": "a",
 "box": [
 523.42,
 379.37,
 528.708,
+390.41
+]
+},
+{
+"text": "e",
+"box": [
+523.42,
+379.37,
+528.918,
 390.41
 ]
 },
