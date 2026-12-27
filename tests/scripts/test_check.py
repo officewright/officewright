@@ -88,40 +88,57 @@ class CorpusJobs(unittest.TestCase):
 
 
 # Stands for every tool: logs its call, and fails when it starts as the pattern in FAKE_FAILURE
-# says. The steps check.sh runs beside others print two lines, a moment apart, and log their end.
+# says, once FAKE_STEPS steps beside others have logged what FAKE_UNTIL says. Those print a line
+# and, a moment later, one to stderr, where unittest writes; they log "started", and "ended" or
+# "stopped".
 STUB = r"""#!/bin/sh
 call="${0##*/} $*"
+[ "${0##*/}" != taplo ] || call="$call, RUST_LOG=$RUST_LOG"
 echo "$call" >> "$FAKE_LOG"
 case $call in
 typos* | "taplo fmt"* | shellcheck* | actionlint* | check-added-files.sh* | \
 	python*" scripts/check-corpus-size.py" | python*" tests/scripts -v" | \
 	python*" tests/corpus-tools -v" | powershell.exe*)
+	trap 'kill $!; sleep 0.2; echo "stopped $call" >> "$FAKE_LOG"; exit 1' TERM
 	echo "first line of $call"
-	sleep "$FAKE_SECONDS"
-	echo "last line of $call"
-	echo "end of $call" >> "$FAKE_LOG"
+	echo "started $call" >> "$FAKE_LOG"
+	sleep "$FAKE_SECONDS" &
+	wait $!
+	echo "last line of $call" >&2
+	echo "ended $call" >> "$FAKE_LOG"
 	;;
 esac
-case $call in $FAKE_FAILURE*) echo "broken on purpose"; exit 3 ;; esac
+case $call in $FAKE_FAILURE*)
+	while [ "$(grep -c "^$FAKE_UNTIL " "$FAKE_LOG")" -lt "$FAKE_STEPS" ]; do sleep 0.1; done
+	# A step that has logged its end is gone a moment later.
+	[ "$FAKE_UNTIL" = started ] || sleep 1
+	echo "broken on purpose"
+	exit 3
+	;;
+esac
 """
 TOOLS = """cargo typos taplo shellcheck actionlint python3 python git cp qpdf pdftotext pdffonts
 pdftoppm pdfinfo pdftohtml cc c++ nm readelf cl dumpbin cygpath powershell.exe""".split()
-# The steps beside others, by the start of their names, and how each calls its tool.
+# The steps beside others, by the start of their names, and the whole call of each.
 BESIDE = {
-    "typos": "typos",
-    "taplo": "taplo fmt",
-    "shellcheck": "shellcheck",
-    "actionlint": "actionlint",
+    "typos": "typos ",
+    "taplo": "taplo fmt --check, RUST_LOG=warn",
+    "shellcheck": "shellcheck scripts/*check.sh scripts/*.sh .githooks/pre-commit",
+    "actionlint": "actionlint ",
     "committed corpus": "python* -B scripts/check-corpus-size.py",
-    "committed files": "check-added-files.sh",
-    "tests of the scripts": "python* -B -m unittest discover -s tests/scripts",
-    "corpus tools": "python* -B -m unittest discover -s tests/corpus-tools",
+    "committed files": "check-added-files.sh ",
+    "tests of the scripts": "python* -B -m unittest discover -s tests/scripts -v",
+    "corpus tools": "python* -B -m unittest discover -s tests/corpus-tools -v",
 }
+POWERSHELL = (
+    "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass "
+    "-File tests/corpus-tools/test_make_reference.ps1"
+)
 LINUX = "x86_64-unknown-linux-gnu"
 HOSTS = {LINUX: BESIDE}
 # Git Bash cannot run a script by the name powershell.exe.
 if os.name != "nt":
-    HOSTS["x86_64-pc-windows-msvc"] = {**BESIDE, "make-reference.ps1": "powershell.exe"}
+    HOSTS["x86_64-pc-windows-msvc"] = {**BESIDE, "make-reference.ps1": POWERSHELL}
 CORPUS = "cargo run --quiet -p corpus-runner"
 
 
@@ -144,7 +161,7 @@ class Beside(unittest.TestCase):
         path.write_bytes(text.encode("utf-8"))
         path.chmod(0o755)
 
-    def run_script(self, host, failure="nothing", seconds="0.2"):
+    def run_script(self, host, failure="nothing", seconds="0.2", until=("started", 0)):
         """The script's exit status, what it prints, its errors, and the calls it made."""
         self.write("bin/rustc", f"#!/bin/sh\nprintf 'host: {host}\\n'\n")
         self.log.unlink(missing_ok=True)
@@ -155,6 +172,8 @@ class Beside(unittest.TestCase):
             "FAKE_LOG": self.log.as_posix(),
             "FAKE_FAILURE": failure,
             "FAKE_SECONDS": seconds,
+            "FAKE_UNTIL": until[0],
+            "FAKE_STEPS": str(until[1]),
         }
         env.pop("CORPUS_JOBS", None)
         done = subprocess.run(
@@ -177,10 +196,10 @@ class Beside(unittest.TestCase):
                     (title,) = [line for line in out.splitlines() if line.startswith(f"==> {name}")]
                     text = out.split(f"{title}\n")[1].split("\n==> ")[0].splitlines()
                     self.assertEqual(len(text), 2, text)
-                    self.assertTrue(fnmatch.fnmatch(text[0], f"first line of {call}*"), text)
+                    self.assertTrue(fnmatch.fnmatch(text[0], f"first line of {call}"), text)
                     self.assertEqual(text[1], text[0].replace("first", "last", 1))
                     ends = [i for i, line in enumerate(log)
-                            if fnmatch.fnmatch(line, f"end of {call}*")]
+                            if fnmatch.fnmatch(line, f"ended {call}")]
                     self.assertEqual(len(ends), 1, log)
                     self.assertLess(ends[0], corpus)
 
@@ -208,13 +227,32 @@ class Beside(unittest.TestCase):
         named = [r"tests of the scripts \(tests/scripts\)", r"corpus tools \(tests/corpus-tools\)"]
         self.assertRegex(err, r" \(exit status 3\), ".join(named) + r" \(exit status 3\)\n$")
 
-    def test_a_failure_of_the_build_stops_the_steps_beside_it(self):
-        failure = "cargo test --workspace"
-        status, out, _, log = self.run_script(LINUX, failure=failure, seconds="20")
+    def test_a_failure_of_the_build_stops_and_names_the_steps_beside_it(self):
+        status, out, _, log = self.run_script(
+            LINUX, failure="cargo test --workspace", seconds="300",
+            until=("started", len(BESIDE)),
+        )
         self.assertEqual(status, 3)
-        self.assertIn("broken on purpose", out)
         self.assertIn("cargo test --workspace --all-features", log)
-        self.assertFalse([line for line in log if line.startswith("end of ")], log)
+        after = out.split("broken on purpose\n")[1]
+        for name, call in BESIDE.items():
+            with self.subTest(name):
+                # What it had written, and it is gone before the script is.
+                (title,) = [line for line in after.splitlines() if line.startswith(f"==> {name}")]
+                self.assertTrue(title.endswith(", stopped before its end"), title)
+                text = after.split(f"{title}\n")[1].split("\n==> ")[0].splitlines()
+                self.assertEqual(len(text), 1, text)
+                self.assertTrue(fnmatch.fnmatch(text[0], f"first line of {call}"), text)
+                stopped = [line for line in log if fnmatch.fnmatch(line, f"stopped {call}")]
+                self.assertEqual(len(stopped), 1, log)
+
+    def test_a_step_that_has_ended_is_neither_stopped_nor_named_when_the_build_fails(self):
+        status, out, _, log = self.run_script(
+            LINUX, failure="cargo test --workspace", until=("ended", len(BESIDE))
+        )
+        self.assertEqual(status, 3)
+        self.assertTrue(out.endswith("broken on purpose\n"), out)
+        self.assertFalse([line for line in log if line.startswith("stopped ")], log)
 
 
 if __name__ == "__main__":

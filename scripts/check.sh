@@ -14,7 +14,8 @@ step() { printf '\n==> %s\n' "$1"; }
 
 # Steps that run beside the others: `beside NAME COMMAND [ARGUMENT]...` starts one, with its
 # output kept aside, and `finish_beside` waits for all of them, prints what each wrote as a
-# step of its own, those that failed last, and fails if any did. Ending early stops them.
+# step of its own, those that failed last, and fails if any did. Ending early stops them, and
+# names those that still ran with the last lines of each, which show where one hung.
 beside_names=() beside_pids=()
 beside_logs=$(mktemp -d)
 beside() {
@@ -45,8 +46,16 @@ finish_beside() {
 	[ -z "$failed" ] || fail "failed: $failed"
 }
 stop_beside() {
-	local i
+	local i running
+	# Only those: the number of a step that has ended may be another process's by now.
+	running=$'\n'$(jobs -pr)$'\n'
 	for ((i = 0; i < ${#beside_pids[@]}; i++)); do
+		case $running in
+		*$'\n'"${beside_pids[i]}"$'\n'*) ;;
+		*) continue ;;
+		esac
+		step "${beside_names[i]}, stopped before its end"
+		tail -n 5 "$beside_logs/$i" || true
 		kill "${beside_pids[i]}" 2>/dev/null || true
 	done
 	wait
