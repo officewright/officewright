@@ -431,8 +431,8 @@ pub(crate) struct Input<'p> {
     pub(crate) width: Pt,
     /// The paragraph's place, for the report.
     pub(crate) location: &'p Location,
-    /// Whether the paragraph is in a table cell, where its paragraph mark and breaks count
-    /// in the height of a line of an inline picture or text box alone (see `set_height`).
+    /// Whether the paragraph is in a table cell, which decides what a tab to a stop past
+    /// the end of its line does (see `past_end`).
     pub(crate) cell: bool,
     /// The floating objects its lines go around, if any.
     pub(crate) around: Option<&'p Around<'p>>,
@@ -1927,7 +1927,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         let mut extent = Extent::default();
         let mut text = false;
         let mut label = false;
-        let mut object = false;
+        // The metrics of the runs that hold the line's inline objects.
+        let mut objects = Vec::new();
         let mut breaks = Vec::new();
         // The list label and its suffix add no descent to the line: a 20 pt label on 11 pt
         // text makes a line of 21.96 pt, the ascent of 20 pt Calibri and the descent of
@@ -1940,8 +1941,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // rule that puts each run's leading on its own ascent gives too (#657). The label is
         // not the line's text, so a line of a label alone takes the height an empty line
         // takes, its break's or else the paragraph mark's; a line of a label and an inline
-        // picture or text box takes what a line of the picture alone takes, or the label's
-        // ascent and leading where that is more: hypotheses until a Word render.
+        // picture or text box takes what a line of the picture alone takes, raised to the
+        // label's ascent and leading where they reach higher: hypotheses until a Word render.
         let label_end = self.label_end();
         let no_descent = |metrics: LineMetrics| LineMetrics {
             descent: Pt(0.0),
@@ -1992,7 +1993,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 }
                 PieceKind::Object { item, height } => {
                     if let Some(height) = height {
-                        object = true;
+                        let style = self.object_style(*item);
+                        objects.push(self.style_metrics(style));
                         extent.raise(height.0);
                     } else if let Some(style) = item_style(self.itemized, *item) {
                         let metrics = self.style_metrics(style);
@@ -2012,35 +2014,40 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // and 20 pt); in modes 11 and 12 too, and on a line of text with an inline picture
         // or text box in a cell, hypotheses until Word renders them. A line with none of
         // them has the height of its break, and the last line of a paragraph that of the
-        // mark too, such as an empty line. In a table cell a line of an inline picture or
-        // text box alone takes them too, though Word's pictures in the cells of
-        // form-gsa-reseller-form and form-gsa-pacs-series-form sit 1.3 pt lower than ours:
-        // a hypothesis until E-cell-mark-height-picture has a render.
-        if !(text || object) || (self.cell && !text) {
+        // mark too, such as an empty line.
+        if !text && objects.is_empty() {
             let broken = !breaks.is_empty();
             for metrics in breaks {
                 extent.add(metrics, Pt(0.0));
             }
-            if last || extent.empty || (label && !broken && !object) {
+            if last || extent.empty || (label && !broken) {
                 let metrics = self.style_metrics(self.paragraph.mark());
                 extent.add(metrics, Pt(0.0));
             }
-        } else if object && !text && last {
-            // The last line of a paragraph of inline objects alone is as tall as the taller
-            // of them and of the mark's line: Word's reference of
-            // `word-rules/E-cut-lines-shapes.docx` lays out a line of 0 pt and a horizontal
-            // rule of 1.5 pt, each alone in a paragraph of Calibri 11 pt, in a line as tall
-            // as an empty one, the line and the rule on the mark's baseline, while taller
-            // pictures and text boxes take only their own height (above). An object taller
-            // than the mark's ascent stands on a baseline as low as its height, the descent
-            // below it shrinking to what the mark's line leaves: a hypothesis between the
-            // two, which keeps a taller object's line no lower than a shorter one's.
-            let metrics = self.style_metrics(self.paragraph.mark());
-            let line = metrics.ascent.0 + metrics.descent.0 + metrics.leading.0;
-            if extent.ascent <= metrics.ascent.0 {
-                extent.add(metrics, Pt(0.0));
-            } else if extent.ascent < line {
-                extent.descent = extent.descent.max(line - extent.ascent);
+        }
+        // A line of inline objects alone is as tall as the tallest of them, and no lower than
+        // an empty line in the font of the run that holds them: Word's reference of
+        // E-object-line-height gives pictures of 1 to 12.6 pt the 12.65 pt of Liberation Sans
+        // 11 pt, and those of 13 pt and more their own height; that of E-cell-mark-height-picture
+        // gives pictures of 20 pt in runs of 11 pt their own height beside marks of 9, 11 and
+        // 20 pt, whose empty line is 23 pt, in the body and in a cell (#729). With
+        // `w:noLeading` in the modes that read it the empty line has no leading
+        // (E-object-line-height-noleading-14, #684). Objects no taller than the font's ascent
+        // stand on its baseline (E-cut-lines-shapes: a line of 0 pt and a horizontal rule of
+        // 1.5 pt), a taller one on a baseline as low as its height, where Word draws pictures
+        // at the bottom of the line (#802). Hypotheses until a Word render: a run of another
+        // font or size than Word's references have, text boxes and shapes between the ascent
+        // and the empty line, objects whose line a break ends or the next object that does
+        // not fit, that beside text the objects' runs add nothing, and that a list label's
+        // height above an object taller than the ascent takes the room below it.
+        let mut least: f64 = 0.0;
+        if !text {
+            for metrics in objects {
+                let leading = if no_leading { 0.0 } else { metrics.leading.0 };
+                least = least.max(metrics.ascent.0 + metrics.descent.0 + leading);
+                if extent.objects <= metrics.ascent.0 {
+                    extent.add(metrics, Pt(0.0));
+                }
             }
         }
         let top = if no_leading {
@@ -2048,6 +2055,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         } else {
             extent.top()
         };
+        extent.descent = extent.descent.max(least - top);
         let natural = top + extent.descent;
         let (height, baseline, below_text) = match self.line_spacing() {
             // The room multiple lines add goes below the text, and at the foot of a page
@@ -2141,6 +2149,20 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             Some(face) => line_metrics(face.face(), size, TypoRule::default()),
             None => no_font(size),
         }
+    }
+
+    /// The style of the run that holds the inline object `item`, or the paragraph mark's
+    /// where the IR names none.
+    fn object_style(&self, item: usize) -> RunStyleId {
+        let object = match self.itemized.items.get(item) {
+            Some(Item::Object(path)) => inline_at(self.paragraph.inlines(), path),
+            _ => None,
+        };
+        match object {
+            Some(Inline::Object(object)) => object.style(),
+            _ => None,
+        }
+        .unwrap_or(self.paragraph.mark())
     }
 
     /// Whether the font of run style `id` is a symbol font.
@@ -3350,6 +3372,70 @@ mod tests {
         let line = layout.lines.first().expect("a line");
         assert_eq!(line.baseline, Pt(30.0));
         assert!(line.height.0 > 30.0 && line.height.0 < 35.0, "{line:?}");
+    }
+
+    #[test]
+    fn a_line_of_a_low_object_without_leading_is_as_tall_as_an_empty_one() {
+        use crate::ir::{
+            CompatFlag, DocumentSettings, ImageData, ImageFormat, InlineObject, ObjectContent,
+            Picture, Size,
+        };
+        use crate::testing::patched;
+        // Word's render of E-object-line-height-noleading-14 (#684): with `noLeading` the line
+        // of a low picture is 12.29 pt in Liberation Sans 11 pt, as an empty one; with the
+        // leading both are 12.65 pt. The test font with a line gap of 300, at 10 pt: ascent
+        // 9 pt, descent 2.5 pt, leading 1.5 pt.
+        let book = book(vec![patched(minimal(), b"hhea", 8, &300i16.to_be_bytes())]);
+        for (flags, empty, low) in [
+            (vec![], 13.0, 10.5),
+            (vec![CompatFlag::NoLeading], 11.5, 9.0),
+        ] {
+            let mut document =
+                Document::new(DocumentSettings::default().with_compat_flags(flags.clone()));
+            let style = |size| {
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(size))
+            };
+            let (small, big) = (
+                document.add_run_style(style(10.0)),
+                document.add_run_style(style(20.0)),
+            );
+            let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            // One no taller than the ascent stands on the empty line's baseline.
+            for (height, expected, baseline) in [
+                (0.0, empty, low),
+                (9.0, empty, low),
+                (9.5, empty, 9.5),
+                (11.25, empty, 11.25),
+                (12.5, f64::max(empty, 12.5), 12.5),
+                (14.0, 14.0, 14.0),
+            ] {
+                let object = InlineObject::new(
+                    ObjectContent::Picture(Picture::new(image)),
+                    Size::new(Pt(40.0), Pt(height)),
+                );
+                let paragraph = Paragraph::new(big)
+                    .with_inlines([Inline::Object(object.with_style(Some(small)))]);
+                let location = Location::default();
+                let layout = lay_out(
+                    &document,
+                    &paragraph,
+                    Pt(200.0),
+                    &mut fonts,
+                    &mut shaper,
+                    &location,
+                );
+                let line = layout.lines.first().expect("a line");
+                assert!(
+                    (line.height.0 - expected).abs() < 1e-6
+                        && (line.baseline.0 - baseline).abs() < 1e-6,
+                    "{flags:?}, {height} pt: {line:?}"
+                );
+            }
+        }
     }
 
     #[test]
