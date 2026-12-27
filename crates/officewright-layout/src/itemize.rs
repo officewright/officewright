@@ -2579,7 +2579,11 @@ mod tests {
                     Item::Tab(_) => ">",
                     Item::Break(BreakKind::Line(_), _) => "l",
                     Item::Break(..) => "p",
-                    Item::Anchored(_) => "f",
+                    // Its path leads to it, past the breaks before it.
+                    Item::Anchored(path) => match crate::lines::inline_at(inlines, path) {
+                        Some(Inline::Anchored(_)) => "f",
+                        _ => "!",
+                    },
                     _ => "?",
                 })
                 .collect();
