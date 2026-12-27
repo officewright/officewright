@@ -14,7 +14,9 @@ use std::ops::Range;
 use officewright_core::{Color, Pt};
 
 use crate::autofit::{self, Column, Target};
-use crate::display::{self, DisplayItem, LeaderBudget, LineItem, LineStyle, Painting, Point};
+use crate::display::{
+    self, DisplayItem, LeaderBudget, LeaderItem, LineItem, LineStyle, Painting, Point,
+};
 use crate::fonts::Fonts;
 use crate::ir::{
     Block, Border, BorderSide, BorderStyle, Cell, CellMargins, CellVerticalAlign, ColorValue,
@@ -2778,7 +2780,9 @@ pub(crate) fn shift(items: &mut [DisplayItem], dx: f64, dy: f64) {
     };
     for item in items {
         match item {
-            DisplayItem::Glyphs(run) => moved(&mut run.origin),
+            DisplayItem::Glyphs(run) | DisplayItem::Leader(LeaderItem { run, .. }) => {
+                moved(&mut run.origin);
+            }
             DisplayItem::Rect { at, .. } => moved(at),
             DisplayItem::Line(line) => {
                 moved(&mut line.from);

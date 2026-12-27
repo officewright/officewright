@@ -610,6 +610,7 @@ fn drawn(item: &DisplayItem) -> usize {
             .iter()
             .map(|cluster| cluster.glyphs.len().max(cluster.text.chars().count()))
             .fold(1, usize::saturating_add),
+        DisplayItem::Leader(leader) => leader.most().saturating_add(1),
         _ => 1,
     }
 }
@@ -7704,6 +7705,89 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_leader_stands_on_the_page_s_grid_wherever_a_table_puts_it() {
+        use crate::ir::{Indent, TabKind, TabLeader, TabStop};
+        use crate::testing::{renamed, with_period};
+
+        // Word's references of generated/contract-ru, -uk and -de: the glyphs of a leader in
+        // a table cell stand at whole multiples of their pitch from the page's left edge
+        // (#789). The cell starts at 20 pt and the period is 6 pt wide at 10 pt. A tab 45 pt
+        // wide at the cell's start holds the six cells of the page's grid from 24 to 60, where
+        // a grid from the cell's edge has seven from 20. One 7 pt into the cell holds seven
+        // from 30, where a grid from the cell's edge has six from 32.
+        let leaders = |start: f64, nested: bool, in_header: bool| {
+            let document = document(|style| {
+                let line = || {
+                    let stop = TabStop::default()
+                        .with_position(Pt(start + 45.0))
+                        .with_kind(TabKind::Start)
+                        .with_leader(TabLeader::Dot);
+                    let props = spacing(0.0, 0.0)
+                        .with_indent(Indent::default().with_start(Pt(start)))
+                        .with_tabs([stop]);
+                    Block::from(
+                        Paragraph::new(style)
+                            .with_props(props)
+                            .with_inlines([Inline::tab(style), Inline::text("A", style)]),
+                    )
+                };
+                let table = |block: Block, header: bool| {
+                    let cell =
+                        Cell::default().with_blocks([block, lines(style, 1, spacing(0.0, 0.0))]);
+                    let mut rows = vec![Row::default().with_header(header).with_cells(vec![cell])];
+                    if header {
+                        // They take the table over the pages after.
+                        rows.extend((0..30).map(|_| row_of(style, &[1], false)));
+                    }
+                    table_with(rows, 0.0)
+                };
+                let inner = if nested {
+                    let row =
+                        Row::default().with_cells(vec![Cell::default().with_blocks([line()])]);
+                    table_with(vec![row], 0.0).into()
+                } else {
+                    line()
+                };
+                let table = table(inner, !in_header);
+                if in_header {
+                    vec![
+                        Section::new(setup())
+                            .with_headers(HeaderFooterSet::default().with_primary([table.into()]))
+                            .with_blocks(vec![lines(style, 1, spacing(0.0, 0.0))]),
+                    ]
+                } else {
+                    one_section(vec![table.into()])
+                }
+            });
+            let book = book(vec![
+                minimal(),
+                renamed(with_period(minimal()), "Officewright Dots"),
+            ]);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            let laid = paginate(&document, &mut fonts, &mut shaper, 100).expect("pages");
+            laid.pages
+                .iter()
+                .flat_map(|page| &page.items)
+                .filter_map(|item| match item {
+                    DisplayItem::Leader(leader) => leader.glyphs(),
+                    _ => None,
+                })
+                .map(|run| (run.origin.x.0, run.clusters.len()))
+                .collect::<Vec<_>>()
+        };
+        for nested in [false, true] {
+            for (start, expected) in [(0.0, (24.0, 6)), (7.0, (30.0, 7))] {
+                assert_eq!(leaders(start, nested, true), [expected], "nested: {nested}");
+                // In a header row, which is drawn again on each page the table goes on to.
+                let repeated = leaders(start, nested, false);
+                assert!(repeated.len() > 2, "{repeated:?}");
+                assert!(repeated.iter().all(|at| *at == expected), "{repeated:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_floating_picture_in_a_link_takes_the_link_over_its_frame() {
         use crate::ir::{HorizontalPlacement, HorizontalReference, LinkTarget};
         use crate::ir::{VerticalPlacement, VerticalReference};
@@ -11985,6 +12069,10 @@ mod tests {
                 DisplayItem::Glyphs(run) => {
                     let text: String = run.clusters.iter().map(|c| c.text.as_str()).collect();
                     format!("text {text} {} {}", run.origin.x.0, run.origin.y.0)
+                }
+                DisplayItem::Leader(leader) => {
+                    let at = leader.run.origin;
+                    format!("leader {} {} {}", at.x.0, at.y.0, leader.width.0)
                 }
                 DisplayItem::Line(line) => format!(
                     "line {} {} {} {} {}",

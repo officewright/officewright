@@ -596,6 +596,11 @@ impl Painter<'_, '_, '_> {
                 DisplayItem::Glyphs(run) => {
                     drawn.extend(self.glyphs(run, flip, page).into_iter().map(Drawn::Glyphs));
                 }
+                DisplayItem::Leader(leader) => {
+                    if let Some(run) = leader.glyphs() {
+                        drawn.extend(self.glyphs(&run, flip, page).into_iter().map(Drawn::Glyphs));
+                    }
+                }
                 DisplayItem::Rect {
                     at,
                     width,
