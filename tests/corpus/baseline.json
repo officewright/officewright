@@ -907,14 +907,14 @@
     "tests/corpus/business/form-gsa-pacs-series-form.docx": {
       "line_agreement": 0.9543,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.7714,
+      "ssim_mean": 0.7722,
       "ssim_min": 0.0,
       "text_score": 0.8115
     },
     "tests/corpus/business/form-gsa-reseller-form.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.8386,
+      "ssim_mean": 0.841,
       "ssim_min": 0.7234,
       "text_score": 1.0
     },
@@ -1082,14 +1082,14 @@
     },
     "tests/corpus/generated/cv-en-sidebar-open.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9497,
-      "ssim_min": 0.9497,
+      "ssim_mean": 0.9737,
+      "ssim_min": 0.9737,
       "text_score": 1.0
     },
     "tests/corpus/generated/cv-en-sidebar.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9461,
-      "ssim_min": 0.9461,
+      "ssim_mean": 0.969,
+      "ssim_min": 0.969,
       "text_score": 1.0
     },
     "tests/corpus/generated/invoice-de-open.docx": {
@@ -1448,8 +1448,8 @@
     },
     "tests/corpus/word-rules/E-cell-mark-height-picture.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9732,
-      "ssim_min": 0.9732,
+      "ssim_mean": 0.9978,
+      "ssim_min": 0.9978,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-cell-mark-height.docx": {
@@ -2152,14 +2152,14 @@
     },
     "tests/corpus/word-rules/E-object-line-height-noleading-14.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.906,
-      "ssim_min": 0.906,
+      "ssim_mean": 0.9827,
+      "ssim_min": 0.9827,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-object-line-height-noleading.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.7816,
-      "ssim_min": 0.7816,
+      "ssim_mean": 0.7751,
+      "ssim_min": 0.7751,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-object-line-height.docx": {
@@ -2408,10 +2408,10 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-spacing-condensed.docx": {
-      "line_agreement": 0.5667,
+      "line_agreement": 1.0,
       "ssim_mean": 0.9859,
       "ssim_min": 0.9859,
-      "text_score": 0.9407
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-strike.docx": {
       "line_agreement": 1.0,
