@@ -173,7 +173,8 @@ def measure(params: dict, pages: list[Page]) -> dict:
     if "mark" in params:
         if len(lines) < 2:
             raise ValueError("fewer than two lines")
-        result["held"] = params["mark"] in text
+        # The comma inside is the same character: the mark is the one after BEFORE_MARK others.
+        result["held"] = params["mark"] in text[BEFORE_MARK:]
         result["chars"] = len(text)
         result["second"] = "".join(g.char for g in lines[1].glyphs if g.char.strip())[:3]
     return result

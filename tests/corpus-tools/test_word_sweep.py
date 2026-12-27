@@ -713,6 +713,12 @@ class Markup(unittest.TestCase):
             base = family.DE if p["document"] == "de" else family.EL
             have = {**base, **family.CHANGES[p["change"]]}
             seen.add(p["change"])
+            counted = re.fullmatch(r"(note|para)_(\d)_lines?(?:_ref_(\d))?", p["change"])
+            if counted:
+                kind, count, line = counted.groups()
+                self.assertEqual(have[f"{kind}_lines"], int(count), p)
+                self.assertEqual(have["ref_line"], int(line) if line else
+                                 base["ref_line"] if kind == "note" else 1, p)
             tested = next(b for b in blocks if "Body" in self.words(b))
             place = blocks.index(tested)
             self.assertEqual((self.points(tested, "before"), self.points(tested, "after"),
@@ -785,6 +791,8 @@ class Markup(unittest.TestCase):
                 marks = [k for k, c in enumerate(text[:21]) if not run.family(6).han(c)]
                 self.assertEqual((marks, text[20]), ([p["inner"], 20] if "inner" in p else [20],
                                                      p["mark"]))
+                # The comma inside is the mark's own character.
+                self.assertEqual({text[k] for k in marks}, {p["mark"]})
                 # 21 characters of 12 pt, on a line of 9026 twips less the indent.
                 self.assertEqual(21 * 240 - (9026 - right), p["over"], p)
             else:
@@ -802,11 +810,32 @@ class Markup(unittest.TestCase):
                     value(settings, "characterSpacingControl"))
         self.assertEqual(found, {"size": {"doNotCompress"}, "hang": {"doNotCompress"},
                                  "just": {"doNotCompress"}, "squeeze": {"compressPunctuation"}})
-        overs = {p["over"] for _, p, *_ in self.cases(6, 1) if "inner" in p}
+        inner = [p for _, p, *_ in self.cases(6, 1) if "inner" in p]
+        self.assertEqual({(p["hang"], p["jc"]) for p in inner},
+                         {(hang, jc) for hang in (True, False) for jc in ("left", "both")})
+        overs = {p["over"] for p in inner}
         # A half and a whole mark, and one and a half and two with the comma inside.
         for limit in (120, 240, 360, 480):
             self.assertTrue(any(limit - 13 < v < limit for v in overs), limit)
             self.assertTrue(any(limit < v < limit + 13 for v in overs), limit)
+
+    def test_the_mode_a_groups_name_ends_with(self):
+        for number in (5, 6, 7, 8):
+            read = {}
+            for _, _, items, options in sweep.documents(number, run.family(number).groups()):
+                group = items[0].group
+                if group in read:
+                    continue
+                package = zipfile.ZipFile(io.BytesIO(
+                    sweep.rules.package(sweep.document("S", "test", items[:1], options))))
+                settings = ET.fromstring(package.read("word/settings.xml"))
+                read[group] = [e.get(f"{W}val") for e in settings.iter(f"{W}compatSetting")
+                               if e.get(f"{W}name") == "compatibilityMode"]
+            for group, modes in read.items():
+                named = re.search(r"1[1245]$", group)
+                # A document without the setting is in mode 12.
+                self.assertIn(modes, [[named[0]]] + [[]] * (named[0] == "12") if named
+                              else [["14"], ["15"]], group)
 
     def test_family_7(self):
         for group, p, blocks, *_ in self.cases(7, 5):
@@ -916,6 +945,17 @@ class Markup(unittest.TestCase):
                 top = {"text": above, "margin": y, "page": y - 1440}[p["v"]]
                 self.assertEqual(top + sum(heights) - 13958, p["past"], p)
 
+    def test_family_8_distances_above_and_below(self):
+        found = set()
+        for group, p, blocks, *_ in self.cases(8, 1):
+            if p["series"] == "a" and p["top"] != p["bottom"]:
+                place = next(b for b in blocks if b.tag == f"{W}tbl").find(
+                    f"{W}tblPr/{W}tblpPr")
+                self.assertEqual([int(place.get(f"{W}{n}FromText", 0)) for n in ("top", "bottom")],
+                                 [p["top"], p["bottom"]], p)
+                found.add((p["top"], p["bottom"]))
+        self.assertGreater(len(found), 1)
+
     def test_family_8_tells_the_plausible_limits_apart(self):
         items = [dict(i.case.params) for group in
                  sweep.place_cache(8, run.family(8).groups()).values() for i in group]
@@ -970,8 +1010,10 @@ class Markup(unittest.TestCase):
             if p["side"] == "both":
                 self.assertEqual(left - dists[0], p["other"])
             ind = paragraph.find(f"{W}pPr/{W}ind")
-            self.assertEqual(sum(map(int, ind.attrib.values())) if ind is not None else 0,
-                             p["ind"])
+            # The indent is on the side the text has room on.
+            side = "right" if p["side"] == "right" else "left"
+            self.assertEqual({} if ind is None else dict(ind.attrib),
+                             {f"{W}{side}": str(p["ind"])} if p["ind"] else {}, p)
             texts = [t.text for t in paragraph.findall(f"{W}r/{W}t")]
             self.assertEqual("".join(texts).split()[0], p["word"])
             self.assertAlmostEqual(
@@ -1064,7 +1106,17 @@ class Measuring(unittest.TestCase):
         self.assertEqual((found["han_latin"], found["latin_han"], found["gap"]),
                          ([3], [2], [3, 2, 0]))
         self.assertEqual((found["held"], found["chars"], found["end"], found["second"]),
-                         (True, 4, 101, "\u6d4b\u8bd5"))
+                         (False, 4, 101, "\u6d4b\u8bd5"))
+
+    def test_family_6_the_mark_that_is_held(self):
+        """Twenty characters, a comma among them, then the mark: the last comma counts."""
+        head = "\u4e2d" * 10 + "\uff0c" + "\u6587" * 9
+        for first, second, held in ((head, "\uff0c\u6d4b", False), (head + "\uff0c", "\u6d4b", True),
+                                    (head + "\uff0c\u6d4b", "\u8bd5", True),
+                                    (head[:19], "\u6587\uff0c", False)):
+            found = self.measure(6, {"mark": "\uff0c"},
+                                 self.at(72, 100, first) + self.at(72, 116, second + " "))
+            self.assertEqual((found["held"], found["chars"]), (held, len(first)), first)
 
     def test_family_7(self):
         found = self.measure(7, {}, self.at(72, 90, "Aline talo "),
@@ -1097,6 +1149,27 @@ class Measuring(unittest.TestCase):
                           ((page,), (self.at(72, 90, "no", 11), page))], [1, 0])
         with self.assertRaisesRegex(ValueError, "no picture on"):
             self.measure(8, {"series": "b", "obj": "picture"}, page)
+
+    def test_family_8_lines_and_colours(self):
+        params = {"series": "b", "obj": "table"}
+        table = self.bar(172, 80, 272, 120)
+        # Lines above and below the object are not beside it, on whichever side they are.
+        around = self.at(300, 79, "no", 11) + self.at(72, 121, "no", 11)
+        found = self.measure(8, params, table + around)
+        self.assertEqual((found["beside_left"], found["beside_right"]), (False, False))
+        found = self.measure(8, params, table + around + self.at(72, 100, "no", 11))
+        self.assertEqual((found["beside_left"], found["beside_right"], found["first_left"]),
+                         (True, False, [100, 72, 83]))
+        # Glyphs up to half a point apart in height are one line.
+        for apart, count in ((0.4, 1), (0.6, 2)):
+            found = self.measure(8, params, table + self.at(72, 100, "no", 11)
+                                 + self.at(300, 100 + apart, "no", 11))
+            self.assertEqual(len(found["lines"][0]), count, apart)
+        # The second table's borders are red.
+        found = self.measure(8, {"series": "d"}, table + self.bar(300, 90, 400, 130, "1 0 0")
+                             + self.at(72, 140, "no", 11))
+        self.assertEqual({k: v for k, v in found["objects"][0].items() if "_" not in k},
+                         {"black": [172, 80, 272, 120], "red": [300, 90, 400, 130]})
 
 
 class Families(unittest.TestCase):
