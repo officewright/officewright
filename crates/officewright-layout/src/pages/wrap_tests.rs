@@ -2682,7 +2682,7 @@ fn a_page_goes_around_an_object_at_the_first_item_it_left_out() {
 fn many_short_lines_beside_many_outlines_take_time_in_proportion_to_the_page() {
     use crate::ir::WrapPoint;
 
-    // From the re-check of #678: 32 pictures stacked 30 pt from the margin, 100 pt wide,
+    // From the re-check of #678: 32 pictures stacked 16 pt from the margin, 100 pt wide,
     // each wrapped through around a comb of 1023 points (a bar along its top and 255
     // teeth), beside 3200 lines of exact spacing of 0.05 pt, each in the part right of the
     // combs. Each line went around every point of every comb, which took a minute; the

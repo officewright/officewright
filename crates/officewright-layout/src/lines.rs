@@ -1247,8 +1247,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                         // then the word or the inline object that would start it, stays
                         // empty, without what takes no room before that, such as an anchor:
                         // the line goes on in the next part, so that a word is not cut
-                        // across the parts and an object is not drawn over the floating
-                        // one beside the part (a hypothesis until a Word render, #662).
+                        // across the parts (`E-wrap-parts` case 01) and an object is not
+                        // drawn over the floating one beside the part (for an object that
+                        // would start the part a hypothesis until a Word render, #662).
                         if self.part_follows {
                             return wrap(start, false, false, None, None, 0.0);
                         }

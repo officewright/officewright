@@ -49,10 +49,12 @@
 //! where the word or the inline object that would start it does not fit in it, it stays
 //! empty, without what takes no room before that (an anchor, a note's mark), and the line
 //! goes on in the next part, so that a word is not cut across the parts and an inline
-//! object is not drawn over the object beside a part narrower than it; the line's last part
+//! object is not drawn over the object beside a part narrower than it (`E-wrap-parts` case
+//! 01: a side of 20 pt is empty beside each word wider than it; that an inline object which
+//! would start a part leaves it empty too is a hypothesis); the line's last part
 //! is filled as any line, a word wider than it cut between its characters and an object or
-//! a character wider than it reaching past its end, which is reported (no Word render shows
-//! a part too narrow for what would start it; #662 asks for rule documents); a break of any
+//! a character wider than it reaching past its end, which is reported (a hypothesis: no Word
+//! render shows a last part too narrow for what would start it, #662); a break of any
 //! kind or the paragraph's end ends the line in the part it is in, and the parts after it
 //! stay empty; where several objects meet a line, it takes every part they leave it, from
 //! left to right; a side narrower than [`LEAST_ROOM`] takes no text, and a line with no wider
@@ -715,8 +717,8 @@ mod tests {
             .collect();
         let started = std::time::Instant::now();
         let mut lines = Vec::new();
-        for n in 0..20 {
-            lines.push(room(&combs, 40.0 + 13.0 * f64::from(n), 12.0, (0.0, 500.0)));
+        for n in 0..100 {
+            lines.push(room(&combs, 40.0 + 2.5 * f64::from(n), 12.0, (0.0, 500.0)));
         }
         let elapsed = started.elapsed();
         assert!(elapsed.as_secs_f64() < 5.0, "{elapsed:?}");
