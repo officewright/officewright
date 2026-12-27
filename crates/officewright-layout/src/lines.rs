@@ -23,7 +23,7 @@ use crate::metrics::{LineMetrics, TypoRule, line_metrics};
 use crate::report::{Location, ReportKind};
 use crate::shape::{ShapedRun, Shaper, ShapingFace};
 use crate::tabs::{Stop, TabStops};
-use crate::wrap::{self, Around};
+use crate::wrap::{self, Around, KeptRoom};
 
 /// Where the baseline of a line of exact height is, as a share of the height from its
 /// top: Word's renders of `E-line-exact.docx` (Calibri 11 in lines of 8, 12, 20 and 30
@@ -168,9 +168,22 @@ pub(crate) struct Line {
     /// The parts of the column that floating objects beside the line leave it, from left
     /// to right, which narrow its edges; empty where none is beside it.
     pub(crate) parts: Vec<Part>,
+    /// Where the column's room past the end indent ends at a floating object that stands
+    /// there, for the text after an absolute position tab from the margins; `None` where
+    /// none does, or the paragraph has no such tab.
+    pub(crate) clear: Option<Pt>,
 }
 
 impl Line {
+    /// The room the line had, for laying it out again as it is.
+    pub(crate) fn kept(&self) -> KeptRoom {
+        KeptRoom {
+            above: self.above,
+            parts: self.rooms(),
+            clear: self.clear,
+        }
+    }
+
     /// How far down the page the line takes room: its height, and the room above it.
     pub(crate) fn advance(&self) -> f64 {
         self.above.0 + self.height.0
@@ -474,6 +487,12 @@ pub(crate) struct Breaker<'p, 'f, 'b> {
     /// Whether a later part of the same line follows the part being fitted, which then
     /// stays empty where what starts it does not fit (`Breaker::fit`).
     part_follows: bool,
+    /// Whether the paragraph has an absolute position tab from the margins, after which a
+    /// line goes on past the end indent.
+    passes_indent: bool,
+    /// Where a floating object ends the room of the line being fitted past the end indent
+    /// ([`Line::clear`]).
+    clear: Option<Pt>,
     /// Whether the paragraph is in a text box.
     in_box: bool,
     /// Whether the lines are measured for the width of a table's column, not laid out
@@ -525,6 +544,10 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             around,
             room: None,
             part_follows: false,
+            passes_indent: itemized.items.iter().any(|item| {
+                matches!(item, Item::PositionTab(tab, _) if tab.base() == PositionTabBase::Margins)
+            }),
+            clear: None,
             in_box,
             measures: false,
         };
@@ -884,25 +907,43 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         mut make: impl FnMut(&mut Self, usize, bool) -> (usize, Line, bool),
     ) -> (usize, Line, bool) {
         self.room = None;
+        self.clear = None;
         let Some(around) = self.around else {
             return make(self, start, first);
         };
         // The cuts that shaped the units at the end of a part again: those of the line
         // before stay, those of a round given up are undone, the last first.
         let mut splices = Vec::new();
-        if let Some((above, rooms)) = around.kept.get(index) {
-            let (end, mut line, last) = self.row(rooms, (start, first), &mut splices, &mut make);
-            line.above = *above;
+        if let Some(kept) = around.kept.get(index) {
+            self.clear = kept.clear;
+            let (end, mut line, last) =
+                self.row(&kept.parts, (start, first), &mut splices, &mut make);
+            line.above = kept.above;
             return (end, line, last);
         }
         let (column, top) = (around.origin.0, y.unwrap_or(around.origin.1));
         let (from, to) = self.edges(first);
         let edges = (column + from.0, column + to.0);
+        // The room of a line `height` high, and where an object in the end indent ends what
+        // a tab from the margins adds to it.
+        let (passes_indent, edge) = (self.passes_indent, column + self.width.0);
+        let measure = |height: f64| {
+            let room = wrap::room(around.exclusions, top, height, edges);
+            let clear = passes_indent
+                .then(|| {
+                    let line = (top + room.above, top + room.above + height);
+                    wrap::clear(around.exclusions, line, edges.1, edge)
+                })
+                .filter(|&clear| clear < edge - EPSILON && edges.1 < edge)
+                .map(|clear| Pt(clear - column));
+            (room, clear)
+        };
         let mut height = before.unwrap_or(around.estimate);
         let mut tallest: f64 = 0.0;
         let mut round = 0;
         loop {
-            let room = wrap::room(around.exclusions, top, height, edges);
+            let (room, clear) = measure(height);
+            self.clear = clear;
             for splice in splices.drain(..).rev() {
                 self.undo(splice, 0);
             }
@@ -914,7 +955,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             let (end, mut line, last) = self.row(&rooms, (start, first), &mut splices, &mut make);
             line.above = Pt(room.above);
             tallest = tallest.max(line.height.0);
-            let settled = wrap::room(around.exclusions, top, line.height.0, edges) == room;
+            let settled = measure(line.height.0) == (room, clear);
             round += 1;
             if settled || round > WRAP_ROUNDS {
                 if !settled {
@@ -998,6 +1039,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         if joined {
             self.set_height(&mut line, last);
         }
+        line.clear = self.clear;
         self.room = None;
         self.part_follows = false;
         (end, line, last)
@@ -1479,8 +1521,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     ///
     /// Hypotheses until Word renders `E-ptab` (#785): the first line's indent does not
     /// count; the column of a table cell or a text box is its own; and in the last part of
-    /// a line beside floating objects, a place past the part's end is its end, while an
-    /// object that reaches only into the end indent leaves the place as it is.
+    /// a line beside floating objects, a place past the part's end is its end, as the start
+    /// of an object that stands in the end indent is.
     fn position_stop(&self, tab: PositionTab, x: Pt, right: Pt) -> (Stop, Pt) {
         let stop = |position: f64, kind: TabKind| Stop {
             position: Pt(position),
@@ -1500,6 +1542,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             right.0
         } else {
             to.max(right.0)
+                .min(self.clear.map_or(f64::INFINITY, |clear| clear.0))
         };
         let stop = match tab.alignment() {
             PositionTabAlignment::Start => stop(from, TabKind::Start),
@@ -1869,6 +1912,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             overflow: fit.overflow,
             above: Pt(0.0),
             parts: Vec::new(),
+            clear: None,
         }
     }
 
@@ -3816,7 +3860,7 @@ mod tests {
     fn lay_around(
         make: impl Fn(RunStyleId, RunStyleId) -> Vec<Inline>,
         exclusions: &[crate::wrap::Exclusion],
-        kept: Vec<(Pt, Vec<(Pt, Pt)>)>,
+        kept: Vec<KeptRoom>,
     ) -> (ParagraphLayout, Vec<String>) {
         lay_around_with(ParagraphProps::default(), make, exclusions, kept)
     }
@@ -3826,7 +3870,7 @@ mod tests {
         props: ParagraphProps,
         make: impl Fn(RunStyleId, RunStyleId) -> Vec<Inline>,
         exclusions: &[crate::wrap::Exclusion],
-        kept: Vec<(Pt, Vec<(Pt, Pt)>)>,
+        kept: Vec<KeptRoom>,
     ) -> (ParagraphLayout, Vec<String>) {
         let make = |small, big, _: &mut Document| make(small, big);
         lay_around_full((minimal(), props, make), exclusions, kept)
@@ -3841,7 +3885,7 @@ mod tests {
             impl FnOnce(RunStyleId, RunStyleId, &mut Document) -> Vec<Inline>,
         ),
         exclusions: &[crate::wrap::Exclusion],
-        kept: Vec<(Pt, Vec<(Pt, Pt)>)>,
+        kept: Vec<KeptRoom>,
     ) -> (ParagraphLayout, Vec<String>) {
         let book = book(vec![font]);
         let mut document = Document::default();
@@ -3970,12 +4014,7 @@ mod tests {
         let make = |small, _| vec![Inline::text(words(30), small)];
         let (before, _) = lay_around(make, &object_from_30(), Vec::new());
         assert_eq!(widths(&before), [236.0, 236.0, 130.0, 130.0, 50.5]);
-        let kept: Vec<_> = before
-            .lines
-            .iter()
-            .take(3)
-            .map(|line| (line.above, line.rooms()))
-            .collect();
+        let kept: Vec<_> = before.lines.iter().take(3).map(Line::kept).collect();
         let (again, _) = lay_around(make, &[], kept);
         assert_eq!(again.lines.get(..3), before.lines.get(..3));
         let rooms: Vec<_> = again.lines.iter().map(Line::rooms).collect();
@@ -4339,13 +4378,8 @@ mod tests {
         // lays out the 4 words left on one line of the whole column.
         let make = |small, _| vec![Inline::text(words(10), small)];
         let (before, _) = lay_around(make, &object_in_the_middle(), Vec::new());
-        let kept: Vec<_> = before
-            .lines
-            .iter()
-            .take(1)
-            .map(|line| (line.above, line.rooms()))
-            .collect();
-        assert_eq!(kept.first().map(|kept| kept.1.len()), Some(2));
+        let kept: Vec<_> = before.lines.iter().take(1).map(Line::kept).collect();
+        assert_eq!(kept.first().map(|kept| kept.parts.len()), Some(2));
         let (again, _) = lay_around(make, &[], kept);
         assert_eq!(again.lines.get(..1), before.lines.get(..1));
         let rooms: Vec<usize> = again.lines.iter().map(|line| line.parts.len()).collect();
@@ -4514,12 +4548,7 @@ mod tests {
         let above: Vec<f64> = layout.lines.iter().map(|line| line.above.0).collect();
         assert_eq!(above, [0.0, 0.0, 77.0, 0.0]);
         assert_eq!(layout.height(), Pt(4.0 * 11.5 + 77.0));
-        let kept = layout
-            .lines
-            .iter()
-            .take(3)
-            .map(|line| (line.above, line.rooms()))
-            .collect();
+        let kept = layout.lines.iter().take(3).map(Line::kept).collect();
         let (again, _) = lay_around(make, &[], kept);
         assert_eq!(again.lines.get(2).map(|line| line.above), Some(Pt(77.0)));
         assert_eq!(again.height(), layout.height());
@@ -4860,9 +4889,15 @@ mod tests {
         };
         let (layout, _) = lay_around(start, &object_in_the_middle(), Vec::new());
         assert_eq!(extents(&layout), [[(0.0, 0.0), (0.0, 6.0)]]);
-        // An object that reaches only into the end indent of 30, and one at the column's
-        // start, leave the place as it is.
-        for (left, right, starts) in [(240.0, 260.0, 0.0), (0.0, 40.0, 40.0)] {
+        // An object that stands in the end indent of 30, up to the column's edge or not, ends
+        // the line, so that the text is not drawn over it, and so does one that starts before
+        // the indent; one at the column's start leaves the place as it is.
+        for (left, right, starts, ends) in [
+            (240.0, 260.0, 0.0, 240.0),
+            (245.0, 250.0, 0.0, 245.0),
+            (220.0, 260.0, 0.0, 220.0),
+            (0.0, 40.0, 40.0, 260.0),
+        ] {
             let beside = [crate::wrap::Exclusion {
                 left,
                 right,
@@ -4870,12 +4905,14 @@ mod tests {
             }];
             let indent = crate::ir::Indent::default().with_end(Pt(30.0));
             let indented = ParagraphProps::default().with_indent(indent);
-            let (layout, _) = lay_around_with(indented, make(End), &beside, Vec::new());
+            let (layout, _) = lay_around_with(indented.clone(), make(End), &beside, Vec::new());
             let text = starts + 6.0;
-            assert_eq!(
-                extents(&layout),
-                [[(starts, text), (text, 254.0), (254.0, 260.0)]]
-            );
+            let places = [[(starts, text), (text, ends - 6.0), (ends - 6.0, ends)]];
+            assert_eq!(extents(&layout), places);
+            // A line kept as it was laid out keeps its end, whatever is beside it now.
+            let kept = layout.lines.iter().map(Line::kept).collect();
+            let (again, _) = lay_around_with(indented, make(End), &[], kept);
+            assert_eq!(extents(&again), places);
         }
         // Below the object the line ends at the column's edge, past the end indent of 30.
         let below = [crate::wrap::Exclusion {

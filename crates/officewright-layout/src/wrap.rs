@@ -90,9 +90,8 @@ const EPSILON: f64 = 1e-6;
 
 /// What the lines of a paragraph go around: the floating objects of its page.
 pub(crate) struct Around<'a> {
-    /// The first lines as laid out before, which stay as they are: the room above each,
-    /// and the parts of the column it had (`Line::above`, `Line::parts`).
-    pub(crate) kept: Vec<(Pt, Vec<(Pt, Pt)>)>,
+    /// The first lines as laid out before, which stay as they are.
+    pub(crate) kept: Vec<KeptRoom>,
     /// What the floating objects keep text out of.
     pub(crate) exclusions: &'a [Exclusion],
     /// Where the column's start edge is across the page, and the top of the first line
@@ -100,6 +99,17 @@ pub(crate) struct Around<'a> {
     pub(crate) origin: (f64, f64),
     /// The height of that line as laid out before, which fitting it starts from.
     pub(crate) estimate: f64,
+}
+
+/// The room of a line laid out before.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct KeptRoom {
+    /// The room above it (`Line::above`).
+    pub(crate) above: Pt,
+    /// The parts of the column it had (`Line::parts`).
+    pub(crate) parts: Vec<(Pt, Pt)>,
+    /// Where an object in the end indent ended it (`Line::clear`).
+    pub(crate) clear: Option<Pt>,
 }
 
 /// The narrowest room beside a floating object that takes text. Word fills a side of 20 pt
@@ -507,6 +517,18 @@ pub(crate) fn room(exclusions: &[Exclusion], y: f64, height: f64, edges: (f64, f
         above: top - y,
         spans: Vec::new(),
     }
+}
+
+/// How far a line from `line.0` to `line.1` down the page is clear of `exclusions` from
+/// `from` on to the right, up to `to`.
+pub(crate) fn clear(exclusions: &[Exclusion], line: (f64, f64), from: f64, to: f64) -> f64 {
+    exclusions
+        .iter()
+        .filter(|exclusion| exclusion.meets(line.0, line.1))
+        .flat_map(|exclusion| exclusion.kept_out(line))
+        .filter(|&(_, right)| right > from + EPSILON)
+        .map(|(left, _)| left.max(from))
+        .fold(to, f64::min)
 }
 
 #[cfg(test)]

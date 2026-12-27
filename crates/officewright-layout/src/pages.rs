@@ -21,7 +21,7 @@ use crate::ir::{
     SectionStart, Table, VerticalReference, Wrap,
 };
 use crate::itemize::{self, FieldValues, Item};
-use crate::lines::{LineEnd, PieceKind, inline_at};
+use crate::lines::{Line, LineEnd, PieceKind, inline_at};
 use crate::lists::{Counters, Label};
 use crate::notes::NoteNumbers;
 use crate::paragraph::{self, ParagraphLayout};
@@ -2060,7 +2060,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let mut meets = false;
         for line in layout.lines.iter().skip(first) {
             count_walked();
-            stale |= line.above.0 != 0.0 || !line.parts.is_empty();
+            stale |= line.above.0 != 0.0 || !line.parts.is_empty() || line.clear.is_some();
             let line_top = y + line.above.0;
             if line_top >= body.bottom.0 - EPSILON && y > top {
                 break;
@@ -2104,12 +2104,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             );
         }
         let around = Around {
-            kept: layout
-                .lines
-                .iter()
-                .take(first)
-                .map(|line| (line.above, line.rooms()))
-                .collect(),
+            kept: layout.lines.iter().take(first).map(Line::kept).collect(),
             exclusions: &exclusions,
             origin: (body.left.0, top),
             estimate: height,
