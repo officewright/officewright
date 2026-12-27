@@ -2829,6 +2829,7 @@ mod tests {
                 width: Pt(2.0),
                 bottom: Pt(2.0),
             },
+            areas: Vec::new(),
             fragments: Vec::new(),
             frame_items: 0,
             floats: Vec::new(),
