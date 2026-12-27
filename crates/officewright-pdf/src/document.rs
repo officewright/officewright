@@ -774,8 +774,8 @@ impl Page {
     /// - [`Error::InvalidFontSize`] for a size outside [`Font::MIN_SIZE`] to
     ///   [`Font::MAX_SIZE`]; [`Error::InvalidPosition`] if the origin, a glyph's offset
     ///   or a glyph's position is outside -32767 to 32767 pt; and [`Error::OutOfRange`]
-    ///   for a horizontal scale outside 0.01 to 10, a skew outside -1 to 1, or a stroke
-    ///   width outside 0 to 32767 pt.
+    ///   for a horizontal scale outside 0.01 to 10, a skew outside -1 to 1, a rotation
+    ///   outside -360 to 360 degrees, or a stroke width outside 0 to 32767 pt.
     ///
     /// On error the page is unchanged.
     pub fn draw_glyphs(&mut self, run: &GlyphRun) -> Result<()> {
