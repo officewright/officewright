@@ -1131,14 +1131,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     break;
                 };
                 if self.start_section(next, section, pending_break)? {
-                    // Word 2013 and later keep the space above the first paragraph of a
-                    // section that starts a page (`E-space-before-top.docx`, mode 15);
-                    // Word 2010 drops it, as at the top of any other page
-                    // (contract-ec-data-processing-clauses-el, mode 14: the first
-                    // paragraph after its cover's next-page section break sits at the
-                    // top margin). Modes 11 and 12 as mode 14: a hypothesis until Word
-                    // renders them.
-                    kept_top = self.document.settings().compat_mode() >= CompatMode::Word2013;
+                    // The first paragraph of a section that starts a page keeps its space
+                    // above there (`E-space-before-top.docx`, `-11`, `-12` and `-14`), before
+                    // Word 2013 less the space below the paragraph before it
+                    // (`paragraph::space_at_page_start`).
+                    kept_top = true;
                     broke_page = true;
                     pending_break = false;
                 }
@@ -1293,11 +1290,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 None => break,
             };
             // Before Word 2013, a paragraph whose page break before starts a new page keeps
-            // its space above there; Word 2013 and later drop it, as at the top of any other
-            // page (`E-table-vmerge-heights-14.docx`, mode 14, against `-heights.docx`, mode
-            // 15: pages 2 and 3, each after a table, #714). Modes 11 and 12 as mode 14, and a
-            // page break before that makes no new page (at a section's start, or after a page
-            // break) dropping the space as before: hypotheses until Word renders them.
+            // its space above there, less the space below the paragraph before it
+            // (`paragraph::space_at_page_start`); Word 2013 and later drop it, as at the top
+            // of any other page (`E-space-before-top.docx` case 3 against `-11`, `-12` and
+            // `-14`; `E-table-vmerge-heights.docx` against `-14`, #714). That a page break
+            // before after a page break, which makes no new page, drops the space in every
+            // mode is a hypothesis until a Word render.
             let break_kept =
                 break_before_made && self.document.settings().compat_mode() < CompatMode::Word2013;
             let keeps_space = kept_top || index == 0 || break_kept;
@@ -1735,9 +1733,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // hypothesis, see `footnotes`).
             let bare = empty && !self.holds_continued_notes();
             // Space above: between this paragraph and the one above it on the page, or
-            // its own below a table; at the top of a page only at the start of the
-            // document, or of a section in mode 15 (`keeps_space`). Word's render of
-            // `E-space-before-top.docx`: dropped after flowing and after page breaks alike.
+            // its own below a table; at the top of a page only at the start of the document
+            // or of a section, or after a page break before in modes before 15
+            // (`keeps_space`). Word's renders of `E-space-before-top.docx` in each mode:
+            // dropped after flowing and after page breaks alike.
             let gap = if first > 0 {
                 0.0
             } else if let Some(above) = self.above.filter(|_| !empty).and_then(|i| flow.get(i)) {
@@ -1748,7 +1747,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             } else if keeps_space && index == 0 {
                 paragraph::first_space_before(self.document, props).0
             } else if keeps_space {
-                paragraph::space_before(self.document, props).0
+                let above = index.checked_sub(1).and_then(|i| flow.get(i));
+                let above = above.and_then(Flowed::paragraph).map(Paragraph::props);
+                paragraph::space_at_page_start(self.document, above, props).0
             } else {
                 0.0
             };
@@ -6867,13 +6868,12 @@ mod tests {
 
     #[test]
     fn space_above_at_the_top_of_a_page_is_kept_by_the_mode_and_what_starts_the_page() {
-        // Word's render of `E-space-before-top.docx` (mode 15): kept at the start of the
-        // document and of a section on a new page; dropped after flowing, after a page
-        // break, and for a page break before. Before mode 15 it is dropped at the start of
-        // a section too (contract-ec-data-processing-clauses-el, mode 14), and kept for a
-        // page break before that starts a new page, here after a table as in
-        // `E-table-vmerge-heights-14.docx` (mode 14, #714). A page break before that makes
-        // no new page, after a page break or at a section's start, drops it as before.
+        // Word's renders of `E-space-before-top.docx` in modes 11, 12, 14 and 15: kept at the
+        // start of the document and of a section on a new page; dropped after flowing and
+        // after a page break, and for a page break before in mode 15. Before mode 15 it is
+        // kept for a page break before that starts a new page, here after a table as in
+        // `E-table-vmerge-heights-14.docx` (#714), and dropped for one that makes no new page
+        // after a page break.
         let sections = |style| {
             let mut first = vec![lines(style, 1, spacing(24.0, 0.0))];
             first.extend((0..7).map(|_| lines(style, 1, spacing(0.0, 0.0))));
@@ -6909,11 +6909,11 @@ mod tests {
                 )]),
             ]
         };
-        for (mode, break_top, section_top) in [
-            (CompatMode::Word2003, 44.0, 20.0),
-            (CompatMode::Word2007, 44.0, 20.0),
-            (CompatMode::Word2010, 44.0, 20.0),
-            (CompatMode::Word2013, 20.0, 44.0),
+        for (mode, break_top) in [
+            (CompatMode::Word2003, 44.0),
+            (CompatMode::Word2007, 44.0),
+            (CompatMode::Word2010, 44.0),
+            (CompatMode::Word2013, 20.0),
         ] {
             let mut document =
                 Document::new(crate::ir::DocumentSettings::default().with_compat_mode(mode));
@@ -6929,7 +6929,7 @@ mod tests {
             let tops: Vec<f64> = laid.iter().map(|page| page[0].2).collect();
             assert_eq!(
                 tops,
-                [44.0, 20.0, break_top, 20.0, section_top],
+                [44.0, 20.0, break_top, 20.0, 44.0],
                 "{mode:?}: {laid:?}"
             );
             // The paragraph that ends in a page break shares page 3 with the one before it.
@@ -6938,12 +6938,69 @@ mod tests {
     }
 
     #[test]
+    fn before_mode_15_the_space_above_a_page_takes_off_the_space_below_the_page_before() {
+        // #804: before mode 15 the space above a paragraph that starts a page by a page break
+        // before or by its section is what its space before has more than the space after of
+        // the paragraph before it: none of 6 pt after 6 (contract-ec-data-processing-clauses,
+        // mode 14) and of 12 after 12 (`E-wrap-parts-tab-12` case 03), 24 after none
+        // (`E-space-before-top-14`); 14 of 24 after 10, and none of 10 after 24. In mode 15 a
+        // section's first paragraph keeps all of it, and a page break before drops it.
+        let tops = |mode, after: f64, before: f64| {
+            let mut document =
+                Document::new(crate::ir::DocumentSettings::default().with_compat_mode(mode));
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let broken = spacing(before, after).with_page_break_before(true);
+            document.add_section(Section::new(setup()).with_blocks(vec![
+                lines(style, 1, spacing(0.0, after)),
+                lines(style, 1, broken),
+            ]));
+            document.add_section(Section::new(setup()).with_blocks(vec![lines(
+                style,
+                1,
+                spacing(before, 0.0),
+            )]));
+            let laid = pages(&document);
+            assert_eq!(laid.len(), 3, "{laid:?}");
+            [laid[1][0].2, laid[2][0].2]
+        };
+        for (after, before, space) in [
+            (6.0, 6.0, 0.0),
+            (0.0, 24.0, 24.0),
+            (10.0, 24.0, 14.0),
+            (24.0, 10.0, 0.0),
+        ] {
+            for mode in [
+                CompatMode::Word2003,
+                CompatMode::Word2007,
+                CompatMode::Word2010,
+            ] {
+                let top = 20.0 + space;
+                assert_eq!(
+                    tops(mode, after, before),
+                    [top; 2],
+                    "{mode:?} {after} {before}"
+                );
+            }
+            let kept = [20.0, 20.0 + before];
+            assert_eq!(
+                tops(CompatMode::Word2013, after, before),
+                kept,
+                "{after} {before}"
+            );
+        }
+    }
+
+    #[test]
     fn no_automatic_space_stands_above_the_document_s_first_paragraph() {
         // Word's render of `business/letter-cfo-controller-alert` (mode 14, #833): its first
         // paragraph, with automatic spacing over 5 pt before, starts at the top margin. The
         // paragraph after it has its automatic space, 14 pt, and so has the first of a
-        // section on a new page in mode 15. Where the document turns automatic spacing off,
-        // the 5 pt stand.
+        // section on a new page. Where the document turns automatic spacing off, the 5 pt
+        // stand.
         let tops = |mode, flags: Vec<crate::ir::CompatFlag>| {
             let settings = crate::ir::DocumentSettings::default()
                 .with_compat_mode(mode)
@@ -6965,7 +7022,7 @@ mod tests {
             tops.collect::<Vec<f64>>()
         };
         let off = vec![crate::ir::CompatFlag::DoNotUseHTMLParagraphAutoSpacing];
-        assert_eq!(tops(CompatMode::Word2010, vec![]), [20.0, 54.0, 20.0]);
+        assert_eq!(tops(CompatMode::Word2010, vec![]), [20.0, 54.0, 34.0]);
         assert_eq!(tops(CompatMode::Word2013, vec![]), [20.0, 54.0, 34.0]);
         assert_eq!(tops(CompatMode::Word2013, off), [25.0, 50.0, 25.0]);
     }
