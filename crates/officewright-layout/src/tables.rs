@@ -527,6 +527,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// at the column's start edge.
     pub(crate) fn band(&self, band: usize, context: &mut Context<'d, '_, '_>) -> Drawn {
         let mut laid = self.lay_out(band, context);
+        laid.joins = band > 0;
         let mut redraw = usize::MAX;
         self.piece(&mut laid, (None, &mut redraw), (true, false), context)
             .map_or_else(Drawn::default, |piece| piece.drawn)
@@ -611,6 +612,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             cells,
             continued,
             put: None,
+            joins: false,
         }
     }
 
@@ -736,6 +738,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
         let mut content = Vec::new();
         let mut lines = Vec::new();
         self.paint_table_shading((above + height, bottom), closed, &mut behind, context.fonts);
+        let tops = [0.0, above + height];
+        self.paint_lower_strokes((rows.clone(), &tops, closed, laid.joins), &mut behind);
         let row = rows.start;
         let placed_cells = self.rows.get(row).into_iter().flatten();
         let laid_cells = laid.cells.first().into_iter().flatten();
@@ -763,7 +767,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             );
             content.extend(drawn.items);
         }
-        self.paint_borders((rows, &[0.0, above + height], bottom, closed), &mut lines);
+        self.paint_borders((rows, &tops, bottom, closed, laid.joins), &mut lines);
         // A later piece draws the cells' shading and borders again, within `redraw`.
         let cost = behind.len() + lines.len();
         let decorated = !continued || cost <= *redraw;
@@ -1013,8 +1017,10 @@ impl<'d, 'l> Prepared<'d, 'l> {
         let height = self.thickness(rows.end);
         let mut items = Vec::new();
         self.paint_table_shading((0.0, height), true, &mut items, fonts);
-        self.paint_horizontal(rows.end, 0.0, &mut items);
-        self.paint_vertical(rows.end.saturating_sub(1), (0.0, height), &mut items);
+        let row = rows.end.saturating_sub(1);
+        self.paint_horizontal((rows.end, 0.0), (Some(row), None), true, &mut items);
+        self.paint_horizontal((rows.end, 0.0), (Some(row), None), false, &mut items);
+        self.paint_vertical(row, (0.0, 0.0, height), (None, false), &mut items);
         Drawn {
             height: Pt(height),
             items,
@@ -1195,6 +1201,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         tops.push(y);
         let mut items = Vec::new();
         self.paint_table_shading((y, bottom), last, &mut items, context.fonts);
+        self.paint_lower_strokes((rows.clone(), &tops, last, laid.joins), &mut items);
         // Shading, then content, cell by cell.
         for (offset, row) in rows.clone().enumerate() {
             let row_cells = self.rows.get(row).into_iter().flatten();
@@ -1321,7 +1328,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 }
             }
         }
-        self.paint_borders((rows, &tops, bottom, last), &mut items);
+        self.paint_borders((rows, &tops, bottom, last, laid.joins), &mut items);
         Drawn {
             height: Pt(bottom),
             items,
@@ -1343,6 +1350,19 @@ impl<'d, 'l> Prepared<'d, 'l> {
             .cell(row, placed.cell)
             .and_then(Cell::shading)
             .and_then(|shading| display::fill_color(&shading, fonts, &self.location));
+        // The gap of a double border stays white: the shading starts at the near stroke,
+        // over the one above the row (`paint_lower_strokes`). That it does so at the sides
+        // too is a hypothesis.
+        let (start, end) = (placed.columns.start, placed.columns.end);
+        let top = self
+            .double_across(row, Some(start))
+            .map_or(top, |width| top + self.thickness(row) / 2.0 + width / 2.0);
+        let gap = |at: usize| {
+            self.vertical_border(row, at)
+                .filter(|border| border.style() == BorderStyle::Double)
+                .map_or(0.0, |border| border.width().0 / 2.0)
+        };
+        let (left, right) = (left + gap(start), right - gap(end));
         if let Some(color) = color {
             if right > left && below > top {
                 items.push(DisplayItem::Rect {
@@ -1621,48 +1641,249 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// The borders of `rows`, whose tops are `tops` from the band's top (one more for
     /// the bottom of the last), and, when `closed`, the line below the last row, through
     /// which the vertical borders of that row run to `bottom`: the table's bottom border
-    /// where the band ends it, or the line that closes it at the end of a page.
+    /// where the band ends it, or the line that closes it at the end of a page. `joins`
+    /// says whether the row above the first is right above it on the page. The lower
+    /// strokes of double borders across are drawn before ([`Self::paint_lower_strokes`]).
     fn paint_borders(
         &self,
-        (rows, tops, bottom, closed): (Range<usize>, &[f64], f64, bool),
+        (rows, tops, bottom, closed, joins): (Range<usize>, &[f64], f64, bool, bool),
         items: &mut Vec<DisplayItem>,
     ) {
-        for (offset, row) in rows.clone().enumerate() {
-            let top = tops.get(offset).copied().unwrap_or(0.0);
-            self.paint_horizontal(row, top, items);
-        }
-        if closed {
-            let top = tops.last().copied().unwrap_or(0.0);
-            self.paint_horizontal(rows.end, top, items);
+        for (line, beside) in lines_across(&rows, closed, joins) {
+            let top = tops.get(line - rows.start).copied().unwrap_or(0.0);
+            self.paint_horizontal((line, top), beside, false, items);
         }
         for (offset, row) in rows.clone().enumerate() {
             let top = tops.get(offset).copied().unwrap_or(0.0);
-            let below = if closed && row + 1 == rows.end {
-                bottom
-            } else {
-                tops.get(offset + 1).copied().unwrap_or(bottom)
-            };
-            self.paint_vertical(row, (top, below), items);
+            let line = tops.get(offset + 1).copied().unwrap_or(bottom);
+            let closes = closed && row + 1 == rows.end;
+            let below = if closes { bottom } else { line };
+            let above = offset > 0 || joins;
+            self.paint_vertical(row, (top, line, below), (Some(above), !closes), items);
         }
     }
 
-    /// The borders along grid line `line`, the line's top at `top`.
-    fn paint_horizontal(&self, line: usize, top: f64, items: &mut Vec<DisplayItem>) {
-        let x = |line: usize| self.lines.get(line).copied().unwrap_or(0.0);
+    /// The lower strokes of the double borders across that `rows` draw, the lines and the
+    /// tops as [`Self::paint_borders`] takes them. They are drawn before the shading of the
+    /// cells below them, which starts at their top and covers them, and leaves the gap of
+    /// the border white: so Word draws the shaded row of `E-table-style-header-rows-format`
+    /// case 01 (#825).
+    fn paint_lower_strokes(
+        &self,
+        (rows, tops, closed, joins): (Range<usize>, &[f64], bool, bool),
+        items: &mut Vec<DisplayItem>,
+    ) {
+        for (line, beside) in lines_across(&rows, closed, joins) {
+            let top = tops.get(line - rows.start).copied().unwrap_or(0.0);
+            self.paint_horizontal((line, top), beside, true, items);
+        }
+    }
+
+    /// The borders along grid line `line`, the line's top at `top`, between the rows
+    /// `beside` it that the page shows, above and below: the lower strokes of the double
+    /// ones, where `lower` says so, or else all the others.
+    ///
+    /// A double border is the frames of the cells on its two sides, each a stroke, with
+    /// the gap between them: a stroke breaks where the gap of a double border down the
+    /// page crosses it, and turns into that border's stroke at a corner. Word's render of
+    /// `E-table-style-header-rows-format` case 01 shows the ends at single borders, which
+    /// are not drawn in the gap; how two double borders meet is a hypothesis until a Word
+    /// render.
+    fn paint_horizontal(
+        &self,
+        (line, top): (usize, f64),
+        (above, below): (Option<usize>, Option<usize>),
+        lower: bool,
+        items: &mut Vec<DisplayItem>,
+    ) {
         let segments = self.horizontal.get(line).map_or(&[][..], Vec::as_slice);
-        let y = top + self.thickness(line) / 2.0;
-        for segment in segments {
-            let (from, to) = (x(segment.columns.start), x(segment.columns.end));
-            border_line(&segment.border, (from, y), (to, y), items);
+        let middle = top + self.thickness(line) / 2.0;
+        for (index, segment) in segments.iter().enumerate() {
+            let border = &segment.border;
+            let (start, end) = (segment.columns.start, segment.columns.end);
+            let neighbour = |index: Option<usize>, at: usize| {
+                index
+                    .and_then(|index| segments.get(index))
+                    .is_some_and(|other| other.columns.start == at || other.columns.end == at)
+            };
+            let goes_on = (
+                neighbour(index.checked_sub(1), start),
+                neighbour(index.checked_add(1), end),
+            );
+            if border.style() != BorderStyle::Double {
+                if !lower {
+                    let from = self.reach(start, -1.0, goes_on.0, (above, below));
+                    let to = self.reach(end, 1.0, goes_on.1, (above, below));
+                    border_line(border, (from, middle), (to, middle), items);
+                }
+                continue;
+            }
+            // The row the stroke frames, and the one across the gap.
+            let (y, near, far) = if lower {
+                (middle + border.width().0, below, above)
+            } else {
+                (middle - border.width().0, above, below)
+            };
+            // Columns narrower than the strokes beside them leave a stroke no length.
+            let mut stroke = |from: f64, to: f64| {
+                if to > from {
+                    border_line(border, (from, y), (to, y), items);
+                }
+            };
+            let mut from = self.stroke_end(start, -1.0, goes_on.0, (near, far));
+            for (at, width) in self.doubles_down(near, start + 1..end) {
+                let x = self.line_x(at);
+                stroke(from, x - width / 2.0);
+                from = x + width / 2.0;
+            }
+            let to = self.stroke_end(end, 1.0, goes_on.1, (near, far));
+            stroke(from, to);
         }
     }
 
-    /// The borders beside row `row`, from `y.0` down to `y.1`.
-    fn paint_vertical(&self, row: usize, (top, below): (f64, f64), items: &mut Vec<DisplayItem>) {
-        for (line, border) in self.vertical.get(row).into_iter().flatten() {
-            let x = self.lines.get(*line).copied().unwrap_or(0.0);
-            border_line(border, (x, top), (x, below), items);
+    /// Where a stroke of a double border across that frames row `near` ends at grid line
+    /// `at`, `far` the row across the gap, `toward` -1 for the stroke's start and 1 for its
+    /// end: at the near stroke of a double border down beside `near`; at the grid line where
+    /// the border goes on past it; or at the far edge of the border it meets there.
+    fn stroke_end(
+        &self,
+        at: usize,
+        toward: f64,
+        goes_on: bool,
+        (near, far): (Option<usize>, Option<usize>),
+    ) -> f64 {
+        let border = near.and_then(|row| self.vertical_border(row, at));
+        match border.filter(|border| border.style() == BorderStyle::Double) {
+            Some(border) => self.line_x(at) - toward * border.width().0 / 2.0,
+            None if goes_on => self.line_x(at),
+            None => {
+                let half = [near, far]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|row| self.vertical_border(row, at))
+                    .map(|border| across(border) / 2.0)
+                    .fold(0.0, f64::max);
+                self.line_x(at) + toward * half
+            }
         }
+    }
+
+    /// Where a border across of one line ends at grid line `at`, its arguments those of
+    /// [`Self::stroke_end`]: at the grid line, where the border down there closes the
+    /// corner; at the near stroke of a double one that passes; or at the far edge of a
+    /// double one that starts or ends there, whose corner it closes.
+    fn reach(
+        &self,
+        at: usize,
+        toward: f64,
+        goes_on: bool,
+        (above, below): (Option<usize>, Option<usize>),
+    ) -> f64 {
+        let border = |row: Option<usize>| row.and_then(|row| self.vertical_border(row, at));
+        let (above, below) = (border(above), border(below));
+        let passes = above.is_some() && below.is_some();
+        let width = [above, below]
+            .into_iter()
+            .flatten()
+            .filter(|border| !goes_on && border.style() == BorderStyle::Double)
+            .map(|border| border.width().0)
+            .fold(0.0, f64::max);
+        self.line_x(at) + toward * width * if passes { -0.5 } else { 1.5 }
+    }
+
+    /// The borders beside row `row`, from `top`, the top of the line above the row, or of
+    /// what is drawn of them where `above` is `None`, down to `below`; `line` is the top of
+    /// the line below the row. `above` says whether the page shows the row above it, and
+    /// `next` whether the row after it goes on below the line. They leave the gap of a
+    /// double border across free, and their strokes turn into its strokes at a corner, as
+    /// [`Self::paint_horizontal`] says.
+    fn paint_vertical(
+        &self,
+        row: usize,
+        (top, line, below): (f64, f64, f64),
+        (above, next): (Option<bool>, bool),
+        items: &mut Vec<DisplayItem>,
+    ) {
+        let beside = |row: Option<usize>, at: usize| {
+            row.and_then(|row| self.vertical_border(row, at)).is_some()
+        };
+        for (at, border) in self.vertical.get(row).into_iter().flatten() {
+            let (left, right) = (at.checked_sub(1), Some(*at));
+            let width = border.width().0;
+            let strokes: &[_] = if border.style() == BorderStyle::Double {
+                &[(-width, left, right), (width, right, left)]
+            } else {
+                &[(0.0, left, right)]
+            };
+            for &(aside, near, far) in strokes {
+                let arms = |line: usize| {
+                    let far = self.double_across(line, far);
+                    match self.double_across(line, near) {
+                        // A border of one line stops at the gap on either side of it.
+                        None if aside == 0.0 => (far, None),
+                        near => (near, far),
+                    }
+                };
+                let from = match above {
+                    None => top,
+                    Some(above) => {
+                        let middle = top + self.thickness(row) / 2.0;
+                        let goes_on = above && beside(row.checked_sub(1), *at);
+                        match arms(row) {
+                            (Some(near), _) => middle + near / 2.0,
+                            (None, Some(far)) if !goes_on => middle - far * 1.5,
+                            _ => top,
+                        }
+                    }
+                };
+                let middle = line + self.thickness(row + 1) / 2.0;
+                let goes_on = next && beside(row.checked_add(1), *at);
+                let to = match arms(row + 1) {
+                    (Some(_), _) => line,
+                    (None, Some(far)) if !goes_on => middle + far * 1.5,
+                    _ => below,
+                };
+                if to > from {
+                    let x = self.line_x(*at) + aside;
+                    border_line(border, (x, from), (x, to), items);
+                }
+            }
+        }
+    }
+
+    /// The x of grid line `at`.
+    fn line_x(&self, at: usize) -> f64 {
+        self.lines.get(at).copied().unwrap_or(0.0)
+    }
+
+    /// The width of a stroke of the double border along grid line `line` over column
+    /// `column`, if there is one.
+    fn double_across(&self, line: usize, column: Option<usize>) -> Option<f64> {
+        let (segments, column) = (self.horizontal.get(line)?, column?);
+        let index = segments.partition_point(|segment| segment.columns.end <= column);
+        segments
+            .get(index)
+            .filter(|segment| segment.columns.contains(&column))
+            .filter(|segment| segment.border.style() == BorderStyle::Double)
+            .map(|segment| segment.border.width().0)
+    }
+
+    /// The double borders beside row `row` on the grid lines `lines`, each with the width
+    /// of its strokes.
+    fn doubles_down(
+        &self,
+        row: Option<usize>,
+        lines: Range<usize>,
+    ) -> impl Iterator<Item = (usize, f64)> {
+        let borders = row.and_then(|row| self.vertical.get(row));
+        let borders = borders.map_or(&[][..], Vec::as_slice);
+        let first = borders.partition_point(|(at, _)| *at < lines.start);
+        borders
+            .iter()
+            .skip(first)
+            .take_while(move |(at, _)| *at < lines.end)
+            .filter(|(_, border)| border.style() == BorderStyle::Double)
+            .map(|(at, border)| (*at, border.width().0))
     }
 
     /// Resolves the borders between and around the cells. Each row's cells are taken
@@ -1853,6 +2074,9 @@ pub(crate) struct LaidBand<'d> {
     /// The height of the pieces of its row already put on pages, below their top
     /// borders; `None` while none is.
     put: Option<f64>,
+    /// Whether the band above it in the table is right above it on its page, so that the
+    /// borders of the two are one.
+    pub(crate) joins: bool,
 }
 
 /// A cell's content laid out, with its margins, and the first of its units no page has
@@ -2931,6 +3155,21 @@ fn weight(border: &Border) -> f64 {
     border.width().0 * 8.0 * number
 }
 
+/// The lines across that a band of `rows` draws, each with the rows above and below it that
+/// the page shows: the one above each row and, where the band is `closed`, the one below the
+/// last; `joins` as in [`Prepared::paint_borders`].
+fn lines_across(
+    rows: &Range<usize>,
+    closed: bool,
+    joins: bool,
+) -> impl Iterator<Item = (usize, (Option<usize>, Option<usize>))> {
+    let (start, end) = (rows.start, rows.end);
+    (start..end + usize::from(closed)).map(move |line| {
+        let above = line.checked_sub(1).filter(|_| joins || line > start);
+        (line, (above, (line < end).then_some(line)))
+    })
+}
+
 /// How far `border` reaches across its line: its width, and three of them for a double
 /// border, two lines and the gap between them. Word's render of
 /// `E-table-style-header-rows-format` case 01 puts all text below a double top border of
@@ -2944,10 +3183,10 @@ fn across(border: &Border) -> f64 {
     }
 }
 
-/// Adds the line of `border` from `from` to `to`, down or across the page, centred on them:
-/// two lines for a double border, each as wide as the border, with a gap of that width
-/// between them (Word's render of the sums of `report-hhs-usability-test-report`, #825).
-/// Other lines of several strokes are drawn as one, as thick as the border.
+/// Adds the line of `border` from `from` to `to`, centred on them. A border of several
+/// strokes is drawn as one, as thick as the border: the outline of a text box, whose width
+/// is that of all its strokes, and the other borders of several strokes (#862); the
+/// strokes of a table's double border are drawn one by one ([`Prepared::paint_horizontal`]).
 pub(crate) fn border_line(
     border: &Border,
     from: (f64, f64),
@@ -2969,30 +3208,19 @@ pub(crate) fn border_line(
     if from == to {
         return;
     }
-    let width = border.width().0;
-    let strokes: &[f64] = match border.style() {
-        BorderStyle::Double => &[-1.0, 1.0],
-        _ => &[0.0],
-    };
-    for stroke in strokes {
-        // Beside the line: above and below one across the page, left and right of one down.
-        let (dx, dy) = if from.1 == to.1 {
-            (0.0, stroke * width)
-        } else {
-            (stroke * width, 0.0)
-        };
-        let point = |(x, y): (f64, f64)| Point {
-            x: Pt(x + dx),
-            y: Pt(y + dy),
-        };
-        items.push(DisplayItem::Line(LineItem {
-            from: point(from),
-            to: point(to),
-            width: border.width(),
-            style,
-            color,
-        }));
-    }
+    items.push(DisplayItem::Line(LineItem {
+        from: Point {
+            x: Pt(from.0),
+            y: Pt(from.1),
+        },
+        to: Point {
+            x: Pt(to.0),
+            y: Pt(to.1),
+        },
+        width: border.width(),
+        style,
+        color,
+    }));
 }
 
 /// Moves `items` by `dx` across and `dy` down.
@@ -3486,7 +3714,8 @@ mod tests {
     fn a_double_border_takes_three_widths_and_draws_two_lines() {
         // #825, `E-table-style-header-rows-format` case 01: under a double top border the text
         // is two of its widths lower than under a single one, and the border is two lines,
-        // the first at the row's top, with a gap of a width between them. A double border at
+        // the first at the row's top, with a gap of a width between them; the lower is drawn
+        // first, under the shading that Word draws over it. A double border at
         // a side is two lines beside each other, the first with its outer edge at the
         // column's start in Word 2013's mode.
         let (document, style) = document(CompatMode::Word2013);
@@ -3514,7 +3743,7 @@ mod tests {
         assert_eq!(top[0].height.0 - plain[0].height.0, 6.0);
         assert_eq!(
             drawn_lines(&top[0]),
-            [(0.0, 1.0, 100.0, 1.0, 2.0), (0.0, 5.0, 100.0, 5.0, 2.0)]
+            [(0.0, 5.0, 100.0, 5.0, 2.0), (0.0, 1.0, 100.0, 1.0, 2.0)]
         );
         let side = bands(CellBorders::default().with_start(double(2.0)));
         let height = side[0].height.0;
@@ -3527,6 +3756,257 @@ mod tests {
         let centred = fixed_props().with_alignment(TableAlignment::Center);
         let (columns, _) = laid_in(centred, CellBorders::default().with_start(double(2.0)));
         assert!((columns[0] - 151.5).abs() < 1e-9, "{columns:?}");
+    }
+
+    #[test]
+    fn double_borders_that_meet_close_their_corners_and_keep_their_gap_free() {
+        let (document, style) = document(CompatMode::Word2013);
+        let line = |style: BorderStyle| {
+            BorderSide::Line(Border::default().with_style(style).with_width(Pt(1.0)))
+        };
+        let (single, double) = (line(BorderStyle::Single), line(BorderStyle::Double));
+        let frame = |around: BorderSide, inside: BorderSide| {
+            TableBorders::default()
+                .with_top(around)
+                .with_start(around)
+                .with_bottom(around)
+                .with_end(around)
+                .with_inside_horizontal(inside)
+                .with_inside_vertical(inside)
+        };
+        // Two rows of two cells, the cells of the first shaded where `shaded`.
+        let table = |borders: TableBorders, shaded: bool| {
+            let make = |shaded: bool| {
+                let shading = shaded
+                    .then(|| Shading::default().with_fill(ColorValue::Rgb(Color::rgb(9, 9, 9))));
+                let one = || cell(vec![lines(style, 1, "A")]).with_shading(shading);
+                row(vec![one(), one()]).with_height(RowHeight::Exact(Pt(5.0)))
+            };
+            Table::default()
+                .with_grid([Pt(6.0), Pt(6.0)])
+                .with_props(fixed_props().with_borders(borders))
+                .with_rows(vec![make(shaded), make(false)])
+        };
+        let shown = |table: &Table| {
+            let (_, bands) = laid(&document, table, (400.0, &[]));
+            picture(&bands.iter().collect::<Vec<_>>())
+        };
+        // The frame of each cell and that around the table, with the gap between them.
+        assert_eq!(
+            shown(&table(frame(double, double), false)),
+            [
+                "###############",
+                "#.............#",
+                "#.#####.#####.#",
+                "#.#...#.#...#.#",
+                "#.#...#.#...#.#",
+                "#.#####.#####.#",
+                "#.............#",
+                "#.#####.#####.#",
+                "#.#...#.#...#.#",
+                "#.#...#.#...#.#",
+                "#.#####.#####.#",
+                "#.............#",
+                "###############",
+            ]
+        );
+        // Single borders between the cells end at the inner stroke, and the shading of the
+        // first row covers that stroke above it and leaves the gap white, as in Word's
+        // render.
+        assert_eq!(
+            shown(&table(frame(double, single), true)),
+            [
+                "###############",
+                "#.............#",
+                "#.#::::#::::#.#",
+                "#.#::::#::::#.#",
+                "#.#::::#::::#.#",
+                "#.###########.#",
+                "#.#....#....#.#",
+                "#.#....#....#.#",
+                "#.#....#....#.#",
+                "#.#....#....#.#",
+                "#.###########.#",
+                "#.............#",
+                "###############",
+            ]
+        );
+        // Double borders between the cells of a single frame.
+        assert_eq!(
+            shown(&table(frame(single, double), false)),
+            [
+                "#############",
+                "#....#.#....#",
+                "#....#.#....#",
+                "#....#.#....#",
+                "#....#.#....#",
+                "######.######",
+                "",
+                "######.######",
+                "#....#.#....#",
+                "#....#.#....#",
+                "#############",
+            ]
+        );
+        // A second row that is a cell shorter turns the outer stroke in and down.
+        let whole = table(frame(double, double), true);
+        let last = row(vec![cell(vec![lines(style, 1, "A")])])
+            .with_grid_after(1)
+            .with_height(RowHeight::Exact(Pt(5.0)));
+        let rows = vec![whole.rows()[0].clone(), last];
+        assert_eq!(
+            shown(&whole.with_rows(rows)),
+            [
+                "###############",
+                "#.............#",
+                "#.#:::#.#:::#.#",
+                "#.#:::#.#:::#.#",
+                "#.#:::#.#:::#.#",
+                "#.#####.#####.#",
+                "#.............#",
+                "#.#####.#######",
+                "#.#...#.#",
+                "#.#...#.#",
+                "#.#####.#",
+                "#.......#",
+                "#########",
+            ]
+        );
+        // Single borders above and below double ones reach over the gap to the outer stroke.
+        let sides = TableBorders::default()
+            .with_top(single)
+            .with_start(double)
+            .with_bottom(single)
+            .with_end(double);
+        let one_row = table(sides, false);
+        let rows = vec![one_row.rows()[1].clone()];
+        assert_eq!(
+            shown(&one_row.with_rows(rows)),
+            [
+                "###############",
+                "#.#.........#.#",
+                "#.#.........#.#",
+                "#.#.........#.#",
+                "#.#.........#.#",
+                "###############",
+            ]
+        );
+        // Two double borders side by side in different colours meet at the grid line, whatever
+        // stands below them there.
+        let red = BorderSide::Line(
+            Border::default()
+                .with_style(BorderStyle::Double)
+                .with_width(Pt(1.0))
+                .with_color(ColorValue::Rgb(Color::rgb(200, 0, 0))),
+        );
+        let tops = |side: BorderSide| {
+            let borders = CellBorders::default().with_top(side).with_end(single);
+            cell(vec![lines(style, 1, "A")]).with_borders(borders)
+        };
+        let meeting = Table::default()
+            .with_grid([Pt(6.0), Pt(6.0)])
+            .with_props(fixed_props())
+            .with_rows(vec![row(vec![tops(double), tops(red)])]);
+        let (_, bands) = laid(&document, &meeting, (400.0, &[]));
+        let across: Vec<_> = drawn_lines(&bands[0])
+            .into_iter()
+            .filter(|line| line.1 == line.3)
+            .map(|line| (line.0, line.2, line.1))
+            .collect();
+        assert_eq!(
+            across,
+            [
+                (0.0, 6.0, 2.5),
+                (6.0, 12.5, 2.5),
+                (0.0, 6.0, 0.5),
+                (6.0, 12.5, 0.5)
+            ]
+        );
+        // A page that ends between the rows: the line that closes it and the one above the
+        // row on the next page close the frame of their page.
+        let whole = table(frame(double, double), false);
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let mut leaders = LeaderBudget::default();
+        let mut measured = Measured::new();
+        let mut context = Context {
+            document: &document,
+            fonts: &mut fonts,
+            shaper: &mut shaper,
+            leaders: &mut leaders,
+            values: None,
+            measured: &mut measured,
+        };
+        let location = Location::default();
+        let prepared = Prepared::new(&whole, &[], Pt(400.0), &location, &mut context);
+        let first = prepared.band(0, &mut context);
+        let closing = prepared.closing(0, context.fonts);
+        let mut second = prepared.lay_out(1, &mut context);
+        let flags = (true, false);
+        let second = prepared
+            .piece(&mut second, (None, &mut 100), flags, &mut context)
+            .expect("a piece");
+        let closed = [
+            "###############",
+            "#.............#",
+            "#.#####.#####.#",
+            "#.#...#.#...#.#",
+            "#.#...#.#...#.#",
+            "#.#####.#####.#",
+            "#.............#",
+            "###############",
+        ];
+        assert_eq!(picture(&[&first, &closing]), closed);
+        assert_eq!(picture(&[&second.drawn]), closed);
+    }
+
+    /// What the pieces `drawn` show, one below the other, in squares of a point: `#` where
+    /// a border is, `:` where shading is, whichever is drawn last, and `.` elsewhere.
+    fn picture(drawn: &[&Drawn]) -> Vec<String> {
+        let mut squares: Vec<Vec<char>> = Vec::new();
+        let mut top = 0.0;
+        for piece in drawn {
+            for item in &piece.items {
+                let (mark, x, y) = match item {
+                    DisplayItem::Line(line) => {
+                        let half = line.width.0 / 2.0;
+                        let (across, down) = if line.from.y == line.to.y {
+                            (0.0, half)
+                        } else {
+                            (half, 0.0)
+                        };
+                        let x = (line.from.x.0 - across, line.to.x.0 + across);
+                        ('#', x, (line.from.y.0 - down, line.to.y.0 + down))
+                    }
+                    DisplayItem::Rect {
+                        at, width, height, ..
+                    } => {
+                        let (x, y) = (at.x.0, at.y.0);
+                        (':', (x, x + width.0), (y, y + height.0))
+                    }
+                    _ => continue,
+                };
+                // A square is what holds its middle.
+                let squares_of = |(from, to): (f64, f64)| {
+                    let square = |at: f64| (at - 0.5).ceil().max(0.0) as usize;
+                    square(from)..square(to)
+                };
+                for y in squares_of((top + y.0, top + y.1)) {
+                    if squares.len() <= y {
+                        squares.resize(y + 1, Vec::new());
+                    }
+                    for x in squares_of(x) {
+                        if squares[y].len() <= x {
+                            squares[y].resize(x + 1, '.');
+                        }
+                        squares[y][x] = mark;
+                    }
+                }
+            }
+            top += piece.height.0;
+        }
+        squares.into_iter().map(String::from_iter).collect()
     }
 
     /// The lines `drawn` draws: from, to and width.

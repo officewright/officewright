@@ -2466,6 +2466,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     measured: &mut measured,
                 };
                 let budget = &mut self.table_budget;
+                current.joins = closing.is_some();
                 prepared.piece(current, (Some(piece_room), budget), flags, &mut context)
             };
             let Some(piece) = piece else {
@@ -12058,6 +12059,27 @@ mod tests {
                 "line 49.5 100 150.5 100 1",
                 "line 50 40 50 100 1",
                 "line 150 40 150 100 1",
+            ]
+        );
+        // A double outline is as wide as all its strokes together, and drawn as one line.
+        let doubled = document(|style| {
+            let outline = Border::default()
+                .with_style(crate::ir::BorderStyle::Double)
+                .with_width(Pt(6.0));
+            let text_box = text_box(Vec::new()).with_outline(Some(outline));
+            one_section(vec![holding(
+                style,
+                vec![floating_box(text_box, (100.0, 60.0), (50.0, 40.0))],
+            )])
+        });
+        let (pages, _) = laid(&doubled, 10);
+        assert_eq!(
+            drawing(&pages.expect("pages").pages[0]),
+            [
+                "line 47 40 153 40 6",
+                "line 47 100 153 100 6",
+                "line 50 40 50 100 6",
+                "line 150 40 150 100 6",
             ]
         );
         // Automatic text is white on a dark fill, as on dark shading.
