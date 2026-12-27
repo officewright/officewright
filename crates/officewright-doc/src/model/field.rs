@@ -18,8 +18,10 @@ use std::fmt;
 ///   starts an argument. A letter right after a switch's first letter is its second, so
 ///   `\lIntro` is the switch `\lI` and the argument `ntro`: what Word reads there is not
 ///   known, and no instruction of the corpora writes a switch against a word.
-/// - Word requires white space after the field's name (MS-OI29500 §17.16.1(a)), which
-///   the name therefore ends at.
+/// - Word requires white space after the field's name and nowhere else (MS-OI29500
+///   §17.16.1(a)). The name therefore ends at white space, and an argument without quotes
+///   also at a general formatting switch written against it: `\#0\*Upper` is the switch
+///   `\#` with the argument `0` and the switch `\*` with the argument `Upper`.
 /// - Word allows at most 10 formatting and 10 other switches in a field, and one picture
 ///   switch (`\@` or `\#`), before the others (MS-OI29500 §17.16.1(b), (c)). What it does
 ///   with an instruction past them is not known: it is read as written.
@@ -62,6 +64,12 @@ pub enum FieldToken {
     /// A switch: what follows its backslash, as written, such as `l` for `\l`, `co` for
     /// `\co` or `*` for `\*`.
     Switch(String),
+}
+
+/// Whether a general formatting switch (`\*`) comes next.
+fn formats_next(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    let mut ahead = chars.clone();
+    ahead.next() == Some('\\') && ahead.next() == Some('*')
 }
 
 impl FieldInstruction {
@@ -121,10 +129,11 @@ impl FieldInstruction {
                 }
             }
             let mut word = String::new();
-            while let Some(c) = chars.next_if(|c| !c.is_whitespace()) {
-                match c {
-                    '\\' => escaped(&mut chars, &mut word),
-                    c => word.push(c),
+            while first || !formats_next(&chars) {
+                match chars.next_if(|c| !c.is_whitespace()) {
+                    Some('\\') => escaped(&mut chars, &mut word),
+                    Some(c) => word.push(c),
+                    None => break,
                 }
             }
             if first {
