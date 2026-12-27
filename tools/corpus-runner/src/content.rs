@@ -54,8 +54,8 @@ pub const KINDS: [(&str, &[&str]); 21] = [
     ),
     ("line numbers", &["line numbers (w:lnnumtype)"]),
     ("page borders", &["page borders (w:pgborders)"]),
-    // Phase 1 lays out text frames as ordinary paragraphs, and floating tables in the text
-    // flow but for those of headers and footers that have a paragraph after them, and
+    // Phase 1 lays out text frames as ordinary paragraphs, and in the text flow the floating
+    // tables that have no paragraph after them or that hold the reference of a footnote, and
     // reports both.
     (
         "text frame",
@@ -725,12 +725,13 @@ enum Open {
     Object { preview: bool, drawing: bool },
     /// The paragraphs of a text box.
     TextBox,
-    /// A header or a footer, and whether a floating table of its text still waits for the
-    /// paragraph after it, which it is anchored to: past other floating tables only. The
-    /// layout puts such a table at its place, and one without a paragraph in the text.
-    HeaderFooter { waiting: bool },
-    /// A table of the text of a header or footer, and whether it floats.
-    HeaderTable { floats: bool },
+    /// The body, a header or a footer, and whether a floating table of its text still waits
+    /// for the paragraph after it, which it is anchored to: past other floating tables only.
+    /// The layout puts such a table at its place, and one without a paragraph in the text.
+    Story { waiting: bool },
+    /// A table of the text of the body, a header or a footer: whether it floats, and whether
+    /// it holds the reference of a footnote, with which the layout leaves it in the text.
+    StoryTable { floats: bool, note: bool },
     /// A table cell.
     Cell,
     /// A paragraph, which may be hidden whole.
@@ -1116,9 +1117,9 @@ fn start(
             "tblpPr" => match open
                 .iter_mut()
                 .rev()
-                .find(|e| matches!(e, Open::HeaderTable { .. } | Open::Cell))
+                .find(|e| matches!(e, Open::StoryTable { .. } | Open::Cell))
             {
-                Some(Open::HeaderTable { floats }) => *floats = true,
+                Some(Open::StoryTable { floats, .. }) => *floats = true,
                 _ => {
                     found.insert("floating table");
                 }
@@ -1177,10 +1178,22 @@ fn start(
                 found.insert("text box content");
             }
             "hdr" | "ftr" if open.is_empty() => {
-                return Step::Open(Open::HeaderFooter { waiting: false });
+                return Step::Open(Open::Story { waiting: false });
             }
-            "tbl" if in_header_text(open) => {
-                return Step::Open(Open::HeaderTable { floats: false });
+            "body" if open.len() == 1 => return Step::Open(Open::Story { waiting: false }),
+            "tbl" if in_story_text(open) => {
+                return Step::Open(Open::StoryTable {
+                    floats: false,
+                    note: false,
+                });
+            }
+            "footnoteReference" if !in_hidden_run(open, hiding) => {
+                if let Some(Open::StoryTable { note, .. }) = open
+                    .iter_mut()
+                    .find(|e| matches!(e, Open::StoryTable { .. }))
+                {
+                    *note = true;
+                }
             }
             "tc" => return Step::Open(Open::Cell),
             _ => {}
@@ -1495,23 +1508,24 @@ fn end(element: Open, open: &mut [Open], hiding: &Hiding, found: &mut BTreeSet<&
             if !paragraph.shown && hiding.hides(paragraph.style, paragraph.mark) {
                 *found = paragraph.before;
                 found.extend(paragraph.section);
-            } else if in_header_text(open) {
+            } else if in_story_text(open) {
                 // The paragraph after the floating tables that wait for one.
-                if let Some(Open::HeaderFooter { waiting }) = open.first_mut() {
+                if let Some(waiting) = waiting(open) {
                     *waiting = false;
                 }
             }
         }
-        Open::HeaderTable { floats } => {
-            if let Some(Open::HeaderFooter { waiting }) = open.first_mut() {
+        Open::StoryTable { floats, note } => {
+            if let Some(waiting) = waiting(open) {
                 // A table of the text comes between a floating one and its paragraph.
-                if *waiting && !floats {
+                let in_text = !floats || note;
+                if (*waiting && in_text) || (floats && note) {
                     found.insert("floating table");
                 }
-                *waiting = floats;
+                *waiting = !in_text;
             }
         }
-        Open::HeaderFooter { waiting: true } => {
+        Open::Story { waiting: true } => {
             found.insert("floating table");
         }
         Open::Section { outside } => {
@@ -1595,16 +1609,25 @@ fn end(element: Open, open: &mut [Open], hiding: &Hiding, found: &mut BTreeSet<&
     }
 }
 
-/// Whether what comes next is of the text of a header or footer, in none of its tables and
-/// text boxes.
-fn in_header_text(open: &[Open]) -> bool {
-    matches!(open.first(), Some(Open::HeaderFooter { .. }))
+/// Whether what comes next is of the text of the body, a header or a footer, in none of its
+/// tables and text boxes.
+fn in_story_text(open: &[Open]) -> bool {
+    open.iter().any(|e| matches!(e, Open::Story { .. }))
         && !open.iter().any(|element| {
             matches!(
                 element,
-                Open::HeaderTable { .. } | Open::Cell | Open::TextBox
+                Open::StoryTable { .. } | Open::Cell | Open::TextBox
             )
         })
+}
+
+/// Whether a floating table of the story being read, if it is one with such tables, waits
+/// for its paragraph.
+fn waiting(open: &mut [Open]) -> Option<&mut bool> {
+    open.iter_mut().find_map(|element| match element {
+        Open::Story { waiting } => Some(waiting),
+        _ => None,
+    })
 }
 
 /// Whether the innermost run being read is hidden.
@@ -2123,9 +2146,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn floating_tables_of_headers_are_found_where_no_paragraph_comes_after_them() {
-        // The layout puts a floating table of a header at its place when it has a paragraph
-        // after it to be anchored to, past other floating tables only, and reports the others.
+    fn floating_tables_are_found_where_no_paragraph_comes_after_them() {
+        // The layout puts a floating table of the body or a header at its place when it has a
+        // paragraph after it to be anchored to, past other floating tables only, and reports
+        // the others.
         let table = |position: &str, cell: &str| {
             format!("<w:tbl><w:tblPr>{position}</w:tblPr><w:tr><w:tc>{cell}</w:tc></w:tr></w:tbl>")
         };
@@ -2135,7 +2159,7 @@ pub(crate) mod tests {
             |content: &str| format!("<w:sdt><w:sdtContent>{content}</w:sdtContent></w:sdt>");
         let hidden = "<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr></w:p>";
         let in_header = |header: &str| scan_bytes(document("<w:p/>", header, "")).unwrap().kinds;
-        for header in [
+        for text in [
             format!("{floating}<w:p/>"),
             format!("{floating}{floating}<w:p/>{still}<w:p/>"),
             format!("{}<w:p/>", within(&floating)),
@@ -2143,9 +2167,10 @@ pub(crate) mod tests {
             format!("{floating}{hidden}<w:p/>"),
             format!("{still}{still}"),
         ] {
-            assert!(in_header(&header).is_empty(), "{header}");
+            assert!(in_header(&text).is_empty(), "{text}");
+            assert!(kinds(&text).is_empty(), "{text}");
         }
-        for header in [
+        for text in [
             floating.clone(),
             format!("<w:p/>{floating}"),
             format!("{floating}{still}<w:p/>"),
@@ -2155,10 +2180,33 @@ pub(crate) mod tests {
             // In a table cell, though a paragraph comes after both tables.
             format!("{}<w:p/>", table("", &format!("{floating}<w:p/>"))),
         ] {
-            assert_eq!(in_header(&header), ["floating table"], "{header}");
+            assert_eq!(in_header(&text), ["floating table"], "{text}");
+            assert_eq!(kinds(&text), ["floating table"], "{text}");
         }
-        // The body's are found with a paragraph after them too.
-        assert_eq!(kinds(&format!("{floating}<w:p/>")), ["floating table"]);
+        // With the reference of a footnote it stays in the text, in a nested table too, and
+        // so does a table before it, which it parts from the paragraph. Not with one in a
+        // hidden run, which the translation leaves out.
+        let reference = |props: &str| {
+            format!(r#"<w:p><w:r>{props}<w:footnoteReference w:id="1"/></w:r></w:p>"#)
+        };
+        let noted = |cell: &str| table(r#"<w:tblpPr w:tblpY="10"/>"#, cell);
+        let shown = noted(&reference(""));
+        for text in [
+            format!("{shown}<w:p/>"),
+            format!("{}<w:p/>", noted(&table("", &reference("")))),
+            format!("{floating}{}<w:p/>", table("", &reference(""))),
+        ] {
+            assert_eq!(kinds(&text), ["floating table"], "{text}");
+        }
+        let hidden = noted(&reference("<w:rPr><w:vanish/></w:rPr>"));
+        assert!(kinds(&format!("{hidden}<w:p/>")).is_empty());
+        assert!(
+            kinds(&format!(
+                "{floating}<w:p/>{}<w:p/>",
+                table("", &reference(""))
+            ))
+            .is_empty()
+        );
     }
 
     #[test]
