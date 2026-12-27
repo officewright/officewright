@@ -197,6 +197,9 @@ pub const CRITERIA: [(&str, &str, &str); 12] = [
     ),
 ];
 
+/// The least `text_score` criterion 5 allows a document.
+const TEXT_LIMIT: f64 = 0.99;
+
 /// The largest peak memory criterion 10 allows, in bytes (200 MB).
 const MEMORY_LIMIT: u64 = 200_000_000;
 
@@ -417,7 +420,7 @@ pub fn measure_against(report: &Report, main: Option<&Report>, same_fonts: bool)
     } else {
         let below = scored
             .iter()
-            .filter(|doc| doc.scores.text_score < 0.99)
+            .filter(|doc| doc.scores.text_score < TEXT_LIMIT)
             .count();
         let lowest = scored
             .iter()
@@ -913,10 +916,62 @@ pub fn degradations(report: &Report) -> Degradations {
     out
 }
 
-/// The lines above the table that name what rows 11 and 12 find, by the paths of the
-/// report, so that a miss can be read without opening the report.
+/// Of the documents row 5 fails, those Word set in fonts the run lacks, each with its
+/// `text_score` and those fonts, all of them named: a line above the table that keeps what
+/// only the release run with Word's fonts can show apart from faults of the layout. Row 5
+/// counts them all the same. A font is lacking when the layout reports that it drew another
+/// in its place that is no metric-compatible one.
+fn set_in_fonts_the_run_lacks(report: &Report) -> Option<String> {
+    let mut failing = 0;
+    let mut items = Vec::new();
+    for file in &report.files {
+        let Some(scores) = file.scores.as_ref() else {
+            continue;
+        };
+        if scores.text_score >= TEXT_LIMIT {
+            continue;
+        }
+        failing += 1;
+        let replaced: BTreeSet<String> = file
+            .layout_report
+            .iter()
+            .flatten()
+            .filter(|entry| {
+                entry.kind == "font-substituted" && entry.message.contains("\" (fallback")
+            })
+            .filter_map(|entry| substituted(&entry.message))
+            .map(str::to_lowercase)
+            .collect();
+        let fonts: Vec<&str> = scores
+            .word_fonts
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .filter(|font| replaced.contains(&font.to_lowercase()))
+            .collect();
+        if !fonts.is_empty() {
+            items.push(format!(
+                "{} {:.4} ({})",
+                file_name(&file.path),
+                scores.text_score,
+                fonts.join(", ")
+            ));
+        }
+    }
+    (!items.is_empty()).then(|| {
+        format!(
+            "Row 5, of {failing} documents below {TEXT_LIMIT}, {} set in fonts this run lacks: {}",
+            items.len(),
+            items.join(", ")
+        )
+    })
+}
+
+/// The lines above the table that name the documents of row 5 set in fonts the run lacks and
+/// what rows 11 and 12 find, by the paths of the report, so that a miss can be read without
+/// opening the report.
 pub fn findings(report: &Report) -> Vec<String> {
-    let mut lines = Vec::new();
+    let mut lines: Vec<String> = set_in_fonts_the_run_lacks(report).into_iter().collect();
     let silent = silences(report);
     if !silent.found.is_empty() {
         let items: Vec<String> = silent
@@ -2010,6 +2065,87 @@ mod tests {
         assert_eq!(branch.new_against(&fonts_only), 1);
         assert_eq!(branch.new_against(&content_only), 1);
         assert_eq!(branch.new_against(&Silences::default()), 0);
+    }
+
+    /// Row 5 counts a document set in fonts the run lacks, and the line above the table
+    /// names it with its value and those fonts, however many there are.
+    #[test]
+    fn documents_below_row_5_in_fonts_the_run_lacks_are_named() {
+        let mut report = good();
+        assert_eq!(findings(&report), Vec::<String>::new());
+        // Drawn in another font: Georgia and Cambria. Not lacking: Helvetica, whose twin is
+        // there; the test font, which is there but for some characters; Verdana, which Word's
+        // text does not use; Aptos, which another kind of entry names.
+        let poster = named(&mut report, "c/poster.docx");
+        poster.layout_report = Some(vec![
+            entry(
+                "font-substituted",
+                "\"Georgia\" bold → \"Liberation Sans\" (fallback; not installed)",
+            ),
+            entry(
+                "font-substituted",
+                "\"Cambria\" → \"Caladea\" (fallback of similar design; it is not \
+                 metric-compatible, so text may lay out differently)",
+            ),
+            entry(
+                "font-substituted",
+                "\"Helvetica\" → \"Liberation Sans\" (metric-compatible substitute)",
+            ),
+            entry(
+                "font-substituted",
+                "\"Test Symbol\" has no glyph for some characters, such as U+0416 'Ж'; they \
+                 are drawn in \"Noto Sans\"",
+            ),
+            entry(
+                "font-substituted",
+                "\"Verdana\" → \"Liberation Sans\" (fallback; not installed)",
+            ),
+            entry(
+                "font-embedding",
+                "\"Aptos\" → \"Liberation Sans\" (fallback; not installed)",
+            ),
+        ]);
+        let poster = scores_of(&mut report, "c/poster.docx");
+        poster.word_fonts = Some(
+            ["Aptos", "Cambria", "georgia", "Helvetica", "Test Symbol"]
+                .map(str::to_owned)
+                .into(),
+        );
+        // At the bound a document passes; below it one in fonts the run has is only counted.
+        poster.text_score = 0.99;
+        scores_of(&mut report, "c/letter.docx").text_score = 0.5;
+        assert_eq!(findings(&report), Vec::<String>::new());
+        scores_of(&mut report, "c/poster.docx").text_score = 0.98994;
+        assert_eq!(
+            findings(&report),
+            [
+                "Row 5, of 2 documents below 0.99, 1 set in fonts this run lacks: \
+                 poster.docx 0.9899 (Cambria, georgia)"
+            ]
+        );
+        assert!(
+            measure(&report, false)[4].text.starts_with("2 of 4"),
+            "{}",
+            measure(&report, false)[4].text
+        );
+        // Without Word's formatting export no font of its text is known.
+        scores_of(&mut report, "c/poster.docx").word_fonts = None;
+        assert_eq!(findings(&report), Vec::<String>::new());
+        // Every document is named, more than twenty too.
+        let many: Vec<FileResult> = (1..=23)
+            .map(|n| {
+                let scores = scores(2, 0.5, 10, 10, &["Verdana"]);
+                let mut one = file(&format!("c/d{n}.docx"), Status::Opened, Some(scores));
+                one.layout_report = Some(vec![entry(
+                    "font-substituted",
+                    "\"Verdana\" → \"Liberation Sans\" (fallback; not installed)",
+                )]);
+                one
+            })
+            .collect();
+        let lines = findings(&Report::new(many));
+        assert!(lines[0].starts_with("Row 5, of 23 documents below 0.99, 23 set in"));
+        assert_eq!(lines[0].matches(" 0.5000 (Verdana)").count(), 23);
     }
 
     #[test]
