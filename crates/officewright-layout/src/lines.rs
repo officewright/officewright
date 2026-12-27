@@ -4487,6 +4487,33 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_to_a_stop_past_the_end_starts_the_next_line_after_a_position_tab() {
+        use crate::ir::TabStop;
+        // As after another tab (`E-tab-margin`), in Word 2013 and later: a tab to the
+        // middle at 30, then one to the stop at 80, past the end at 60, which goes to the
+        // stop at 30 on the next line.
+        let stops = [30.0, 80.0].map(|at| TabStop::default().with_position(Pt(at)));
+        let props = ParagraphProps::default().with_tabs(stops);
+        for absolute in [true, false] {
+            let make = |style| {
+                let first = if absolute {
+                    position_tab(
+                        PositionTabAlignment::Center,
+                        PositionTabBase::Margins,
+                        style,
+                    )
+                } else {
+                    Inline::tab(style)
+                };
+                vec![first, Inline::tab(style), Inline::text("A", style)]
+            };
+            let (layout, _) =
+                lay_in_mode(minimal(), CompatMode::Word2013, make, props.clone(), 60.0);
+            assert_eq!(line_texts(&layout), ["\t", "\tA"], "{absolute}");
+        }
+    }
+
+    #[test]
     fn a_line_with_a_position_tab_from_the_margins_goes_on_to_the_columns_edge() {
         use crate::ir::Indent;
         use PositionTabAlignment::Start;
@@ -4513,6 +4540,16 @@ mod tests {
             let (layout, _) = lay(make, props.clone(), 60.0);
             assert_eq!(line_texts(&layout), lines, "{base:?}");
         }
+        // A later tab from the indents takes no room back from the line.
+        let make = |style| {
+            vec![
+                position_tab(Start, PositionTabBase::Margins, style),
+                position_tab(Start, PositionTabBase::Indents, style),
+                Inline::text("AA AA AA AA AA AA AA", style),
+            ]
+        };
+        let (layout, _) = lay(make, props, 60.0);
+        assert_eq!(line_texts(&layout), ["\t\tAA AA AA AA ", "AA AA ", "AA"]);
     }
 
     #[test]
@@ -4574,6 +4611,32 @@ mod tests {
             extents(&layout),
             [[(0.0, 6.0), (6.0, 154.0), (154.0, 160.0)]]
         );
+        // A place in the left part stays there, at the start of the line too.
+        let start = |small, _| {
+            vec![
+                position_tab(PositionTabAlignment::Start, PositionTabBase::Margins, small),
+                Inline::text("A", small),
+            ]
+        };
+        let (layout, _) = lay_around(start, &object_in_the_middle(), Vec::new());
+        assert_eq!(extents(&layout), [[(0.0, 0.0), (0.0, 6.0)]]);
+        // An object that reaches only into the end indent of 30, and one at the column's
+        // start, leave the place as it is.
+        for (left, right, starts) in [(240.0, 260.0, 0.0), (0.0, 40.0, 40.0)] {
+            let beside = [crate::wrap::Exclusion {
+                left,
+                right,
+                ..object_in_the_middle()[0]
+            }];
+            let indent = crate::ir::Indent::default().with_end(Pt(30.0));
+            let indented = ParagraphProps::default().with_indent(indent);
+            let (layout, _) = lay_around_with(indented, make(End), &beside, Vec::new());
+            let text = starts + 6.0;
+            assert_eq!(
+                extents(&layout),
+                [[(starts, text), (text, 254.0), (254.0, 260.0)]]
+            );
+        }
         // Below the object the line ends at the column's edge, past the end indent of 30.
         let below = [crate::wrap::Exclusion {
             top: 500.0,

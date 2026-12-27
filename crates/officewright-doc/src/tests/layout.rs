@@ -817,6 +817,26 @@ fn translates_absolute_position_tabs() {
         left_out,
         ["sections[0].blocks[1].inlines: an element in a run is left out (w:ptab)"]
     );
+    // A field whose result starts with one takes its style.
+    let field_char = |kind: &str| format!(r#"<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>"#);
+    let bold = tab("margin", "right", "none").replace("<w:r>", "<w:r><w:rPr><w:b/></w:rPr>");
+    let translation = translate(&open(&format!(
+        "<w:p>{}<w:r><w:instrText>PAGE</w:instrText></w:r>{}{bold}{}{}</w:p>",
+        field_char("begin"),
+        field_char("separate"),
+        text_run("7"),
+        field_char("end"),
+    )));
+    let ir::Inline::Field(page) = &paragraphs(&translation)[0].inlines()[0] else {
+        panic!("a field");
+    };
+    assert!(
+        translation
+            .document()
+            .run_style(page.style())
+            .unwrap()
+            .bold()
+    );
 }
 
 #[test]
