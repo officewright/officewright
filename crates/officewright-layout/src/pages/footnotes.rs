@@ -61,6 +61,11 @@
 //! room for one there. Where
 //! nothing moves the line further, on a page that holds nothing else, its notes that cannot
 //! start there go on the next page in every mode.
+//!
+//! In a section of several columns, all this holds for each column as for a page: the notes
+//! of the lines in a column are at its foot, as wide as it, under a separator of its own,
+//! and what does not fit goes on at the foot of the next column. Hypotheses until a Word
+//! render (#785).
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -68,7 +73,7 @@ use std::rc::Rc;
 use officewright_core::Pt;
 
 use super::{
-    Content, EPSILON, Flowed, FramePart, Page, PageSink, Pager, Walk, page_box,
+    Area, Content, EPSILON, Flowed, FramePart, Page, PageSink, Pager, Walk, page_box,
     report_list_formats, space_laid_above, stack_space, trailing_space,
 };
 use crate::display::{DisplayItem, Float, PageBox, Painting, Point};
@@ -213,9 +218,8 @@ impl<'d> NoteLayout<'d> {
             return (at, true);
         };
         let line = there
-            .iter()
-            .rposition(|line| line.range.start <= start)
-            .unwrap_or(0);
+            .partition_point(|line| line.range.start <= start)
+            .saturating_sub(1);
         let exact = there
             .get(line)
             .is_some_and(|line| line.range.start == start);
@@ -439,6 +443,13 @@ pub(super) struct Waiting<'d> {
     layout: Rc<NoteLayout<'d>>,
     from: At,
     continued: bool,
+}
+
+impl Waiting<'_> {
+    /// Which note it is.
+    pub(super) fn note(&self) -> NoteId {
+        self.note
+    }
 }
 
 /// The last note drawn in a page's notes: its layout, where what is drawn of it ends, its
@@ -1260,16 +1271,35 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }
         let mut waiting = std::mem::take(&mut self.pending);
         let body = self.body()?;
+        let number = self.field_values(section).page;
         // What goes on to a page of another width is laid out again at its width.
         for rest in &mut waiting {
             if rest.layout.width.to_bits() != body.width.0.to_bits() {
-                let laid = self.note_layout(rest.note, section)?;
+                let laid = self.note_layout_going_on(rest.note, section)?;
                 let (from, exact) = rest.layout.place_in(rest.from, &laid);
                 if !exact {
                     self.report_note_width(rest.note);
                 }
                 rest.layout = laid;
                 rest.from = from;
+            }
+            let of_another_page = |laid: &Vec<(u64, Option<u32>, Rc<NoteLayout<'d>>)>| {
+                laid.iter().any(|(_, page, laid)| {
+                    Rc::ptr_eq(laid, &rest.layout) && page.is_some_and(|page| page != number)
+                })
+            };
+            if self
+                .note_layouts
+                .get(&rest.note)
+                .is_some_and(of_another_page)
+            {
+                self.fonts.report_once(
+                    ReportKind::FeatureUnsupported,
+                    &note_location(rest.note),
+                    "a page number in a footnote that goes on to another page shows the number \
+                     of one page only"
+                        .to_owned(),
+                );
             }
         }
         let rules = Rules {
@@ -1290,6 +1320,23 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .area_notes()
             .map(AreaNotes::going_on)
             .unwrap_or_default();
+    }
+
+    /// Footnote `note` of section `section`, which goes on to the current area, laid out at
+    /// its width: in columns, the layout of it at that width from any page, so that a long
+    /// note is laid out once for each width of its section's columns, however many of them
+    /// it goes over; a `PAGE` field in it shows the number of the page that was for.
+    fn note_layout_going_on(&mut self, note: NoteId, section: usize) -> Result<Rc<NoteLayout<'d>>> {
+        let width = self.body()?.width.0.to_bits();
+        let laid = self
+            .column_edges()
+            .and_then(|_| self.note_layouts.get(&note))
+            .and_then(|laid| laid.iter().find(|(at, ..)| *at == width))
+            .map(|(.., laid)| Rc::clone(laid));
+        match laid {
+            Some(laid) => Ok(laid),
+            None => self.note_layout(note, section),
+        }
     }
 
     /// The content of footnote `note`, referenced in section `section`, laid out at the
@@ -1400,14 +1447,14 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     }
 
     /// Adds to `page` what `notes`, the footnotes of its area `area`, draw: at the bottom
-    /// of the area, or beneath its text where the page's section places them so, under the
+    /// of the area, or beneath its text where the area's section places them so, under the
     /// separator; never above its text nor the top of the area, so that a line or table of a
     /// note too tall for the area runs past its bottom, where the pager reported it.
     pub(super) fn paint_footnotes(&mut self, page: &mut Page, area: usize, notes: &AreaNotes<'d>) {
         if notes.last_drawn().is_none() {
             return;
         }
-        let Some(body) = page.areas.get(area).map(|area| area.body) else {
+        let Some(&Area { body, section, .. }) = page.areas.get(area) else {
             return;
         };
         // Where the text ends: below the room multiple line spacing adds under the text of
@@ -1421,7 +1468,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 })
                 .fold(body.top.0, f64::max)
         };
-        let section = self.document.sections().get(page.section);
+        let section = self.document.sections().get(section);
         let position = section.map_or(NotePosition::PageBottom, |section| {
             section.footnotes().position()
         });

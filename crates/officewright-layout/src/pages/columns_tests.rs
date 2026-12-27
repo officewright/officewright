@@ -13,11 +13,12 @@ use super::{Page, Paginated, paginate, paginate_wrapping};
 use crate::display::DisplayItem;
 use crate::fonts::Fonts;
 use crate::ir::{
-    AnchoredObject, Block, BreakClear, Cell, Column, Columns, CompatMode, Document,
+    AnchoredObject, Block, BreakClear, Cell, Column, Columns, CompatFlag, CompatMode, Document,
     DocumentSettings, Field, FieldKind, HorizontalAnchor, HorizontalPlacement, HorizontalReference,
-    ImageData, ImageFormat, Inline, LineSpacing, Margins, ObjectContent, PageSetup, Paragraph,
-    ParagraphProps, Picture, Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size,
-    Spacing, Table, VerticalAnchor, VerticalPlacement, VerticalReference, Wrap,
+    ImageData, ImageFormat, Inline, LineSpacing, Margins, Note, NoteId, NoteKind, NotePosition,
+    NoteProps, NoteSeparators, ObjectContent, PageSetup, Paragraph, ParagraphProps, Picture, Row,
+    RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size, Spacing, Table, VerticalAnchor,
+    VerticalPlacement, VerticalReference, Wrap,
 };
 use crate::report::LayoutReport;
 use crate::shape::Shaper;
@@ -128,9 +129,16 @@ fn in_columns(columns: Columns, make: impl FnOnce(RunStyleId) -> Vec<Block>) -> 
 /// `document` laid out, which must hold what the layout relies on
 /// (`fuzzing::check_pages`), and the messages of the report.
 fn lay(document: &Document) -> (Paginated, Vec<String>) {
-    let book = book(vec![minimal()]);
     #[cfg(feature = "fuzzing")]
-    crate::fuzzing::check_pages(&book, document, 10_000).expect("pages as they should be");
+    crate::fuzzing::check_pages(&book(vec![minimal()]), document, 10_000)
+        .expect("pages as they should be");
+    lay_unchecked(document)
+}
+
+/// [`lay`] for a document whose footnotes go on over pages without text, which
+/// `check_pages` does not count.
+fn lay_unchecked(document: &Document) -> (Paginated, Vec<String>) {
+    let book = book(vec![minimal()]);
     let mut fonts = Fonts::new(&book);
     let mut shaper = Shaper::new();
     let laid = paginate(document, &mut fonts, &mut shaper, 10_000).expect("pages");
@@ -863,3 +871,378 @@ fn columns_narrower_than_a_letter_or_of_no_width_take_time_in_proportion() {
 
 /// The longest a document of the tests above may take, far more than it does.
 const LINEAR: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A document of Word 2013 and later with the sections `make` gives from the text's style:
+/// its footnotes, whose texts are `notes` lines long each, are under an exact 20 pt line of
+/// the separator, and going on under one of the continuation separator.
+fn with_notes(
+    notes: &[usize],
+    make: impl FnOnce(RunStyleId, &[NoteId]) -> Vec<Section>,
+) -> Document {
+    document(|style, document| {
+        let special = |inline| [paragraph(style, vec![inline], exact())];
+        document.set_note_separators(
+            NoteKind::Footnote,
+            NoteSeparators::default()
+                .with_separator(special(Inline::separator(style)))
+                .with_continuation_separator(special(Inline::continuation_separator(style))),
+        );
+        let ids: Vec<NoteId> = notes
+            .iter()
+            .map(|&count| {
+                document.add_note(Note::new(
+                    NoteKind::Footnote,
+                    [lines(style, count, exact())],
+                ))
+            })
+            .collect();
+        make(style, &ids)
+    })
+}
+
+/// A line that references `note`, with a custom mark, which draws nothing.
+fn referencing(style: RunStyleId, note: NoteId) -> Block {
+    let inlines = vec![
+        Inline::text("A", style),
+        Inline::note_reference(note, true, style),
+    ];
+    paragraph(style, inlines, exact())
+}
+
+/// The lines `page` draws, by where they start and end across and where they are down it.
+fn drawn_lines(page: &Page) -> Vec<(f64, f64, f64)> {
+    page.items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Line(line) => Some((line.from.x.0, line.to.x.0, line.from.y.0)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Where the lines of text `page` draws start, by column and down it.
+fn places(page: &Page) -> Vec<(f64, f64)> {
+    let mut places: Vec<(f64, f64)> = texts(page).iter().map(|&(_, x, y)| (x, y)).collect();
+    places.sort_by(|a, b| a.partial_cmp(b).expect("finite places"));
+    places
+}
+
+/// `count` baselines from that of the line whose top is `top`, across at `x`.
+fn down(x: f64, top: f64, count: usize) -> Vec<(f64, f64)> {
+    (0..count)
+        .map(|n| (x, top + 16.0 + 20.0 * n as f64))
+        .collect()
+}
+
+#[test]
+fn footnotes_are_at_the_foot_of_their_column() {
+    // A line with a note of one line in each of two columns, the second after a column
+    // break: each note at the foot of its own column, under a separator as wide as that.
+    let document = with_notes(&[1, 2], |style, notes| {
+        let blocks = vec![
+            referencing(style, notes[0]),
+            paragraph(style, vec![Inline::column_break(style)], exact()),
+            referencing(style, notes[1]),
+        ];
+        vec![
+            Section::new(setup())
+                .with_columns(two())
+                .with_blocks(blocks),
+        ]
+    });
+    let (laid, messages) = lay(&document);
+    assert_eq!(laid.pages.len(), 1);
+    let page = &laid.pages[0];
+    assert_eq!(
+        drawn_lines(page),
+        [(20.0, 140.0, 153.75), (160.0, 280.0, 133.75)]
+    );
+    let expected = [
+        down(20.0, 20.0, 1),
+        down(20.0, 160.0, 1),
+        down(160.0, 20.0, 1),
+        down(160.0, 140.0, 2),
+    ];
+    assert_eq!(places(page), expected.concat());
+    assert!(messages.is_empty(), "{messages:?}");
+}
+
+#[test]
+fn a_footnote_goes_on_in_the_next_column_and_on_the_next_page() {
+    // A line with a note of 20 lines, then a line: the note takes six lines below its line
+    // and seven of the second column, under a continuation separator each, and goes on
+    // beside the next line on page 2.
+    let document = with_notes(&[20], |style, notes| {
+        let blocks = vec![referencing(style, notes[0]), lines(style, 1, exact())];
+        vec![
+            Section::new(setup())
+                .with_columns(two())
+                .with_blocks(blocks),
+        ]
+    });
+    let (laid, _) = lay(&document);
+    let [first, second] = &laid.pages[..] else {
+        panic!("{} pages", laid.pages.len());
+    };
+    let expected = [
+        down(20.0, 20.0, 1),
+        down(20.0, 60.0, 6),
+        down(160.0, 40.0, 7),
+    ];
+    assert_eq!(places(first), expected.concat());
+    assert_eq!(filled(first), [run_of(0, 1, 20.0), vec![]]);
+    assert_eq!(filled(second), [vec![], run_of(1, 1, 20.0)]);
+    let expected = [down(20.0, 40.0, 7), down(160.0, 20.0, 1)];
+    assert_eq!(places(second), expected.concat());
+}
+
+#[test]
+fn a_footnote_is_fitted_to_the_column_it_goes_on_to() {
+    // Columns of 80 and 160, of 3 and of 6 words a line, no separators, and a note of 39
+    // words below `before` lines. Below two lines, six lines of it, 18 words, are in the
+    // first column, and the 21 left take four of the second. Below one, seven, 21 words: the
+    // note goes on from the start of the line of the second column that holds the next, which
+    // is reported.
+    let case = |before: usize| {
+        let document = document(|style, document| {
+            let note = document.add_note(Note::new(
+                NoteKind::Footnote,
+                [paragraph(style, vec![words(39, style)], exact())],
+            ));
+            let mut blocks = one_line_each(style, before - 1);
+            blocks.push(referencing(style, note));
+            vec![
+                Section::new(setup())
+                    .with_columns(wide(&[80.0, 160.0]))
+                    .with_blocks(blocks),
+            ]
+        });
+        let (laid, messages) = lay(&document);
+        assert_eq!(laid.pages.len(), 1);
+        let mut rows: Vec<f64> = places(&laid.pages[0])
+            .iter()
+            .filter(|(x, _)| *x >= 120.0)
+            .map(|&(_, y)| y)
+            .collect();
+        rows.sort_by(f64::total_cmp);
+        rows.dedup();
+        assert_eq!(rows, [116.0, 136.0, 156.0, 176.0]);
+        let letters: usize = texts(&laid.pages[0])
+            .iter()
+            .map(|(text, ..)| text.matches("AAAA").count())
+            .sum();
+        let reported = messages.iter().any(|m| m.contains("of another width"));
+        (letters, reported)
+    };
+    assert_eq!(case(2), (39, false));
+    assert_eq!(case(1), (39 + 3, true));
+}
+
+#[test]
+fn a_row_s_footnotes_are_at_the_foot_of_its_column() {
+    // Six lines, then a row of a line that references a note: it goes to the second column,
+    // with the note at its foot.
+    let document = with_notes(&[1], |style, notes| {
+        let row = Row::default().with_cells(vec![
+            Cell::default().with_blocks([referencing(style, notes[0])]),
+        ]);
+        let mut blocks = one_line_each(style, 6);
+        blocks.push(
+            Table::default()
+                .with_grid([Pt(100.0)])
+                .with_rows(vec![row])
+                .into(),
+        );
+        vec![
+            Section::new(setup())
+                .with_columns(two())
+                .with_blocks(blocks),
+        ]
+    });
+    let (laid, _) = lay(&document);
+    assert_eq!(laid.pages.len(), 1);
+    assert_eq!(drawn_lines(&laid.pages[0]), [(160.0, 280.0, 153.75)]);
+    let counts: Vec<usize> = filled(&laid.pages[0]).iter().map(Vec::len).collect();
+    assert_eq!(counts, [6, 1]);
+}
+
+#[test]
+fn a_footnote_over_many_columns_takes_time_in_proportion() {
+    // A note of 30,000 words over columns of 80 and of 160, seven lines of it a column: laid
+    // out once for each width, not for each column, also with the page's number in it.
+    const WORDS: usize = 30_000;
+    let started = std::time::Instant::now();
+    for number in [false, true] {
+        let document = document(|style, document| {
+            let mut inlines = vec![words(WORDS, style)];
+            if number {
+                inlines.push(Inline::Field(Field::new(FieldKind::Page, style)));
+            }
+            let note = document.add_note(Note::new(
+                NoteKind::Footnote,
+                [paragraph(style, inlines, exact())],
+            ));
+            vec![
+                Section::new(setup())
+                    .with_columns(wide(&[80.0, 160.0]))
+                    .with_blocks(vec![referencing(style, note)]),
+            ]
+        });
+        let (laid, _) = lay_unchecked(&document);
+        assert!(laid.pages.len() > WORDS / 80, "{} pages", laid.pages.len());
+    }
+    assert!(
+        started.elapsed() < LINEAR,
+        "{WORDS} words of a note took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn columns_a_continuous_section_follows_are_reported_as_not_balanced() {
+    let report =
+        |columns: Columns, blocks: &dyn Fn(RunStyleId) -> Vec<Block>, start, flag: bool| {
+            let mut settings = DocumentSettings::default().with_compat_mode(CompatMode::Word2013);
+            if flag {
+                let other = CompatFlag::Other("noColumnBalance".to_owned());
+                settings = settings.with_compat_flags([other]);
+            }
+            let mut document = Document::new(settings);
+            let style = document
+                .add_run_style(RunStyle::default().with_fonts(RunFonts::new("Officewright Test")));
+            document.add_section(
+                Section::new(setup())
+                    .with_columns(columns)
+                    .with_blocks(blocks(style)),
+            );
+            document.add_section(
+                Section::new(setup())
+                    .with_start(start)
+                    .with_blocks(one_line_each(style, 1)),
+            );
+            let (_, messages) = lay(&document);
+            messages.iter().any(|m| m.contains("not balanced"))
+        };
+    let four = |style| one_line_each(style, 4);
+    let broken = |style| {
+        vec![
+            paragraph(
+                style,
+                vec![Inline::text("A", style), Inline::column_break(style)],
+                exact(),
+            ),
+            lines(style, 2, exact()),
+        ]
+    };
+    let below = SectionStart::Continuous;
+    assert!(report(two(), &four, below, false));
+    assert!(report(
+        two(),
+        &|style| vec![lines(style, 2, exact())],
+        below,
+        false
+    ));
+    // One column, one line, columns a break ends, another start, or the option against it:
+    // Word balances nothing.
+    assert!(!report(Columns::default(), &four, below, false));
+    assert!(!report(
+        two(),
+        &|style| one_line_each(style, 1),
+        below,
+        false
+    ));
+    assert!(!report(two(), &broken, below, false));
+    assert!(!report(two(), &four, SectionStart::NextPage, false));
+    assert!(!report(two(), &four, below, true));
+}
+
+#[test]
+fn footnotes_beneath_the_text_of_a_column_are_so_as_its_section_says() {
+    // A line in the first column, then a next-column section of the same columns with a line
+    // that references a note of one line: right below its line, or at the foot of its
+    // column, as its own section says, whatever that of the page does.
+    let case = |beneath: [bool; 2]| {
+        let document = with_notes(&[1], |style, notes| {
+            let section = |beneath: bool, block: Block| {
+                let position = if beneath {
+                    NotePosition::BeneathText
+                } else {
+                    NotePosition::PageBottom
+                };
+                Section::new(setup())
+                    .with_columns(two())
+                    .with_footnotes(NoteProps::footnotes().with_position(position))
+                    .with_blocks(vec![block])
+            };
+            vec![
+                section(beneath[0], lines(style, 1, exact())),
+                section(beneath[1], referencing(style, notes[0]))
+                    .with_start(SectionStart::NextColumn),
+            ]
+        });
+        drawn_lines(&lay(&document).0.pages[0])
+    };
+    assert_eq!(case([false, true]), [(160.0, 280.0, 53.75)]);
+    assert_eq!(case([true, false]), [(160.0, 280.0, 153.75)]);
+}
+
+#[test]
+fn a_page_number_in_a_footnote_that_goes_on_to_another_page_is_reported() {
+    // A note of `words` words and the number of its page, in lines of four words: six lines of
+    // it are below its line, seven in the second column, and what is left is on page 2.
+    let case = |count: usize, number: bool| {
+        let document = document(|style, document| {
+            let mut inlines = vec![words(count, style)];
+            if number {
+                inlines.push(Inline::Field(Field::new(FieldKind::Page, style)));
+            }
+            let note = document.add_note(Note::new(
+                NoteKind::Footnote,
+                [paragraph(style, inlines, exact())],
+            ));
+            vec![
+                Section::new(setup())
+                    .with_columns(two())
+                    .with_blocks(vec![referencing(style, note)]),
+            ]
+        });
+        let (laid, messages) = lay(&document);
+        let reported = messages
+            .iter()
+            .any(|m| m.contains("a page number in a footnote"));
+        (laid.pages.len(), reported)
+    };
+    assert_eq!(case(80, true), (2, true));
+    assert_eq!(case(80, false), (2, false));
+    // Over the columns of one page alone, the number is that page's.
+    assert_eq!(case(40, true), (1, false));
+}
+
+#[test]
+fn a_continuous_section_in_or_after_columns_starts_a_new_page_and_is_reported() {
+    // A line, then a continuous section of a line, in the columns given. One column after
+    // another goes on; any other starts a page, also in the same columns.
+    let case = |first: Columns, second: Columns| {
+        let document = document(|style, _| {
+            vec![
+                Section::new(setup())
+                    .with_columns(first)
+                    .with_blocks(one_line_each(style, 1)),
+                Section::new(setup())
+                    .with_start(SectionStart::Continuous)
+                    .with_columns(second)
+                    .with_blocks(one_line_each(style, 1)),
+            ]
+        });
+        let (laid, messages) = lay(&document);
+        let reported = messages
+            .iter()
+            .any(|m| m.contains("or after columns, starts on a new page"));
+        (laid.pages.len(), reported)
+    };
+    let one = Columns::default;
+    assert_eq!(case(one(), one()), (1, false));
+    assert_eq!(case(one(), two()), (2, true));
+    assert_eq!(case(two(), one()), (2, true));
+    assert_eq!(case(two(), two()), (2, true));
+}

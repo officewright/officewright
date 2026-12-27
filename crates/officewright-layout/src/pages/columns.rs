@@ -20,11 +20,11 @@ use officewright_core::Pt;
 use super::{Area, AreaNotes, Body, EPSILON, Flowed, PageSink, Pager, body, paragraph_cost};
 use crate::display::PageBox;
 use crate::error::Result;
-use crate::ir::{MAX_COLUMNS, Paragraph, Section, WORD_MAX_LENGTH};
+use crate::ir::{CompatFlag, MAX_COLUMNS, Paragraph, Section, WORD_MAX_LENGTH};
 use crate::itemize::FieldValues;
 use crate::lists::Label;
 use crate::paragraph::{self, ParagraphLayout};
-use crate::report::ReportKind;
+use crate::report::{Location, ReportKind, Step};
 use crate::wrap::{Around, Exclusion, Kept};
 
 /// How often the text of the body may be laid out again in all, besides
@@ -64,6 +64,55 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
         self.cursor = area.body.top.0;
         self.above = None;
         self.continue_footnotes(section)
+    }
+
+    /// Reports the columns of the current page, which a continuous section follows, where
+    /// Word would balance them: put as much text in each as in the others. A column break
+    /// that ends one of them keeps Word from that, as the letters
+    /// `business/letter-cfpb-validation-notice` and `-es` show, and so does the option
+    /// `noColumnBalance`.
+    pub(super) fn report_unbalanced(&mut self) {
+        let Some((page, area)) = self
+            .pages
+            .last()
+            .and_then(|page| Some((page, page.areas.last()?)))
+        else {
+            return;
+        };
+        let section = area.section;
+        let columns = self
+            .document
+            .sections()
+            .get(section)
+            .map_or(1, column_count);
+        let lines: usize = page
+            .fragments
+            .iter()
+            .rev()
+            .take_while(|fragment| {
+                let area = page.areas.get(fragment.area);
+                area.is_some_and(|area| area.section == section)
+            })
+            .take(2)
+            .map(|fragment| fragment.lines.len())
+            .sum();
+        let settings = self.document.settings();
+        let wanted = !settings
+            .compat_flags()
+            .iter()
+            .any(|flag| matches!(flag, CompatFlag::Other(name) if name == "noColumnBalance"));
+        if columns > 1 && lines > 1 && !self.column_broken && wanted {
+            let mut location = Location::default();
+            location.push(Step::Field("sections"));
+            location.push(Step::Index(section));
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                &location,
+                "columns that a continuous section follows are not balanced: each is filled \
+                 before the next"
+                    .to_owned(),
+            );
+        }
     }
 
     /// Lays out the lines of the paragraph of `flowed`, laid out as `layout` for the page

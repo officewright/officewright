@@ -515,6 +515,7 @@ fn paginate_wrapping<S: PageSink>(
             headers_copied: 0,
             cursor: 0.0,
             above: None,
+            column_broken: false,
             last_piece: None,
             next_number: 1,
             leaders: LeaderBudget::default(),
@@ -985,6 +986,7 @@ struct Checkpoint {
     notes: usize,
     cursor: f64,
     above: Option<usize>,
+    column_broken: bool,
     next_number: u32,
     /// The leader glyphs the run could still draw.
     leaders: LeaderBudget,
@@ -1100,6 +1102,8 @@ struct Pager<'d, 'f, 'b, S> {
     /// The paragraph of the flow above on this page, whose space below meets the space
     /// above the next one.
     above: Option<usize>,
+    /// Whether a column break ended one of the columns of the current page.
+    column_broken: bool,
     /// Where the last piece of lines [`Pager::place`] put begins: what was laid out
     /// before it, and its first line.
     last_piece: Option<(Checkpoint, usize)>,
@@ -1714,11 +1718,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // After a page break, the break makes the new page, when a paragraph follows.
             SectionStart::Continuous if after_break || goes_on => Ok(false),
             SectionStart::Continuous => {
+                self.report_unbalanced();
                 self.fonts.report_once(
                     ReportKind::FeatureUnsupported,
                     &location,
-                    "a continuous section with another page size, other margins or columns \
-                     starts on a new page"
+                    "a continuous section with another page size, other margins or several \
+                     columns, or after columns, starts on a new page"
                         .to_owned(),
                 );
                 self.new_page(index)?;
@@ -2048,6 +2053,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .checked_sub(1)
                     .and_then(|last| lines.get(last))
                     .and_then(|line| Break::after(line.end));
+                self.column_broken |= ends == Some(Break::Area);
                 if first == count {
                     if ends.is_some() {
                         self.report_mark_after_break(flowed);
@@ -3113,6 +3119,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         self.next_number = self.next_number.saturating_add(1);
         self.cursor = body.top.0;
         self.above = None;
+        self.column_broken = false;
         self.release()
     }
 
@@ -3153,6 +3160,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .drain(..count.min(self.footnotes.len()))
             .collect();
         let mut notes = notes.into_iter();
+        let going_on: HashSet<crate::ir::NoteId> = if pages.is_empty() {
+            HashSet::new()
+        } else {
+            self.pending.iter().map(Waiting::note).collect()
+        };
         for mut page in pages {
             // A page counts for its own section, and for every continuous one that starts
             // on it: Word's render of `E-section-continuous-title.docx` counts the page a
@@ -3172,7 +3184,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 for (area, notes) in notes.iter().enumerate() {
                     self.paint_footnotes(&mut page, area, notes);
                     for note in notes.notes() {
-                        self.note_layouts.remove(&note);
+                        // One that still goes on keeps its layouts, for the columns of each
+                        // width it goes on to.
+                        if !going_on.contains(&note) {
+                            self.note_layouts.remove(&note);
+                        }
                     }
                 }
                 self.noted
@@ -3778,6 +3794,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             notes: self.area_notes().map_or(0, AreaNotes::len),
             cursor: self.cursor,
             above: self.above,
+            column_broken: self.column_broken,
             next_number: self.next_number,
             leaders: self.leaders,
             frame_budget: self.frame_budget,
@@ -3825,6 +3842,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         self.reset_continued_footnotes();
         self.cursor = checkpoint.cursor;
         self.above = checkpoint.above;
+        self.column_broken = checkpoint.column_broken;
         self.frame_budget = checkpoint.frame_budget;
         self.frame_laid_budget = checkpoint.frame_laid_budget;
         self.next_number = checkpoint.next_number;
