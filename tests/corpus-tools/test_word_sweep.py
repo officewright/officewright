@@ -502,11 +502,13 @@ class Markup(unittest.TestCase):
         for group in family.groups():
             for item in group.cases:
                 p = dict(item.params)
-                if group.name == "quart":
-                    scans[p["n"]].append(p["over"])
-        # A space of Liberation Sans is 569/2048 em: each scan holds a quarter of its spaces.
-        self.assertEqual(sorted(scans), sorted(family.NUMBERS))
-        for n, overs in scans.items():
+                if group.name == "quart" or group.name == "share" and p["n"] < 5:
+                    scans[group.name, p["n"], p["word"]].append(p["over"])
+        # A space of Liberation Sans is 569/2048 em: each scan holds a quarter of its spaces,
+        # and so do the scans of a short word after two or three, where the share is larger.
+        self.assertEqual({n for name, n, _ in scans if name == "quart"}, set(family.NUMBERS))
+        self.assertEqual({n for name, n, _ in scans if name == "share"}, {2, 3})
+        for (_, n, _), overs in scans.items():
             limit = 0.25 * n * 12 * 569 / 2048 * 20
             self.assertTrue(min(overs) < limit < max(overs), (n, limit, overs))
 
@@ -625,6 +627,7 @@ class Measuring(unittest.TestCase):
         self.assertEqual((found["text"], found["size"], found["below"]),
                          (["H", "2222", "H"], [12, 7.92, 12], [0, -4, 0]))
         self.assertEqual(found["baseline"], [100, 96, 100])
+        self.assertEqual(found["glyph_below"], [0, -4, -4, -4, -4, 0])
 
 
 class Families(unittest.TestCase):
