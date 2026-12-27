@@ -1118,11 +1118,98 @@ mod tests {
     }
 
     #[test]
-    fn a_paragraph_is_measured_by_its_widest_word_and_its_widest_line() {
+    fn a_line_with_position_tabs_is_measured_by_the_width_that_holds_it() {
         use crate::fonts::Fonts;
         use crate::ir::{
-            BreakClear, Indent, Inline, PositionTab, PositionTabAlignment, RunFonts, RunStyle,
+            Indent, Inline, PositionTab, PositionTabAlignment, PositionTabBase, RunFonts, RunStyle,
         };
+        use crate::testing::{book, minimal};
+        use PositionTabAlignment::{Center, End, Start};
+        // The test font at 10 pt: `A` 6 pt.
+        let book = book(vec![minimal()]);
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let none = Indent::default();
+        let start = none.with_start(Pt(10.0)).with_end(Pt(4.0));
+        let end = none.with_end(Pt(20.0));
+        let (margins, indents) = (PositionTabBase::Margins, PositionTabBase::Indents);
+        type Tabbed<'a> = (PositionTabAlignment, &'a str);
+        // The text before the first tab, the tabs, each with the text after it, their base
+        // and the indents; the width, and the lines the paragraph takes in it.
+        let cases: [(&str, &[Tabbed<'_>], _, _, f64, usize); 11] = [
+            // A tab to the end takes no room of its own.
+            ("AA", &[(End, "A")], margins, none, 18.0, 1),
+            // The middle of the column is not before the end of the text before the tab.
+            ("AAAAA", &[(Center, "A")], margins, none, 60.0, 1),
+            ("A", &[(Center, "AAAAA")], margins, none, 36.0, 1),
+            // Centred text leaves the text at the end its room, on both sides alike.
+            ("AA", &[(Center, "AA"), (End, "A")], margins, none, 30.0, 1),
+            (
+                "A",
+                &[(Center, "A"), (End, "AAAAA")],
+                margins,
+                none,
+                66.0,
+                1,
+            ),
+            // Between indents of 10 and 4: the middle is 3 pt right of the column's, and the
+            // text ends 4 pt before its edge.
+            ("AAAAA", &[(Center, "A")], indents, start, 74.0, 1),
+            ("A", &[(End, "A")], indents, start, 26.0, 1),
+            // Text after a tab from the margins goes on past the end indent, before one not.
+            ("AAAA", &[(End, "AAAA")], margins, end, 48.0, 1),
+            ("AAAA", &[(End, "AAAA")], indents, end, 68.0, 1),
+            // Past the start, and past the end after text at the end, a tab goes to the next
+            // line in every column: the widest line counts.
+            ("AA", &[(Start, "AAA")], margins, none, 18.0, 2),
+            ("A", &[(End, "AA"), (Center, "A")], margins, none, 18.0, 2),
+        ];
+        for (before, tabs, base, indent, width, lines) in cases {
+            let mut inlines = vec![Inline::text(before, style)];
+            for &(alignment, text) in tabs {
+                let tab = PositionTab::default()
+                    .with_alignment(alignment)
+                    .with_base(base);
+                inlines.push(Inline::position_tab(tab, style));
+                inlines.push(Inline::text(text, style));
+            }
+            let paragraph = Paragraph::new(style)
+                .with_props(ParagraphProps::default().with_indent(indent))
+                .with_inlines(inlines);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            let location = Location::default();
+            let measured = content_widths(
+                &document,
+                (&paragraph, None),
+                (&mut fonts, &mut shaper),
+                &location,
+                None,
+            );
+            let mut count = |width: f64| {
+                let (fonts, shaper) = (&mut fonts, &mut shaper);
+                lay_out(&document, &paragraph, Pt(width), fonts, shaper, &location)
+                    .lines
+                    .len()
+            };
+            let case = (before, tabs, base);
+            assert_eq!(measured.1.0, width, "{case:?}");
+            assert_eq!(count(width), lines, "{case:?}");
+            assert_eq!(count(1000.0), lines, "{case:?}");
+            if lines == 1 {
+                assert_eq!(count(width - 0.5), 2, "{case:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_paragraph_is_measured_by_its_widest_word_and_its_widest_line() {
+        use crate::fonts::Fonts;
+        use crate::ir::{BreakClear, Indent, Inline, RunFonts, RunStyle};
         use crate::testing::{book, minimal};
         // The test font at 10 pt: `A` 6 pt, a space 2.5 pt.
         let book = book(vec![minimal()]);
@@ -1157,16 +1244,6 @@ mod tests {
             Inline::text("A A", style),
         ];
         assert_eq!(measure(broken, Indent::default()), (24.0, 24.0));
-        // An absolute position tab takes no room, and ends no line.
-        let ends = PositionTab::default().with_alignment(PositionTabAlignment::End);
-        for tab in [PositionTab::default(), ends] {
-            let tabbed = vec![
-                Inline::text("AA", style),
-                Inline::position_tab(tab, style),
-                Inline::text("A", style),
-            ];
-            assert_eq!(measure(tabbed, Indent::default()).1, 18.0, "{tab:?}");
-        }
         // Indents count, the first line's for the first word and line.
         let indent = Indent::default()
             .with_start(Pt(10.0))

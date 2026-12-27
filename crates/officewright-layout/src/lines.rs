@@ -809,8 +809,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// The width the paragraph takes with no line wrapped, in a column as wide as the
     /// breaker's: its widest line, from the column's start edge to the line's end, and on
     /// to the end indent. For a column wider than any line, so that only its breaks end
-    /// lines. An absolute position tab takes no room, as its place depends on the width
-    /// asked for: a hypothesis until a Word render.
+    /// lines, and the absolute position tabs past a place no width moves, which go to it on
+    /// the next line in every column. A line with such tabs to the middle or the end takes
+    /// the width in which each still finds its place ([`Breaker::least_width`]).
     pub(crate) fn max_width(&mut self) -> Pt {
         self.measures = true;
         let end_indent = self.paragraph.props().indent().end().0;
@@ -822,11 +823,75 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             fit.end = fit.end.max(start + 1);
             let end = fit.end;
             let line = self.place(start, fit, first);
-            widest = widest.max(line.start.0 + line.width.0 + end_indent);
+            widest = widest.max(self.least_width(&line, end_indent));
             start = end;
             first = false;
         }
         Pt(widest)
+    }
+
+    /// The least width of a column that holds `line`, measured with no room for its absolute
+    /// position tabs to the middle or the end (`Breaker::position_stop`), without a wrap:
+    /// each of these tabs starts no later than its place, and the text ends within the
+    /// column or `end_indent` before its edge. That Word fits a column so is a hypothesis
+    /// until a Word render.
+    fn least_width(&self, line: &Line, mut end_indent: f64) -> f64 {
+        let indent = self.paragraph.props().indent();
+        let end = line.start.0 + line.width.0;
+        let mut tabs = Vec::new();
+        for piece in &line.pieces {
+            let PieceKind::Tab { item, .. } = piece.kind else {
+                continue;
+            };
+            let Some(tab) = self.position_tab(item) else {
+                continue;
+            };
+            let (from, to) = match tab.base() {
+                PositionTabBase::Margins => {
+                    end_indent = end_indent.min(0.0);
+                    (0.0, 0.0)
+                }
+                PositionTabBase::Indents => (indent.start().0, -indent.end().0),
+            };
+            // The place is at `offset` and as many halves of the column's width.
+            let (halves, offset) = match tab.alignment() {
+                PositionTabAlignment::Start => continue,
+                PositionTabAlignment::Center => (1, (from + to) / 2.0),
+                PositionTabAlignment::End => (2, to),
+            };
+            tabs.push((piece.x.0, halves, offset));
+        }
+        // In a column `width` wide the text so far ends at the last of three places: the
+        // first, the second and half of `width`, and the third and all of it.
+        let first = tabs.first().map_or(end, |&(x, ..)| x);
+        let mut ends = [first, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let mut least: f64 = 0.0;
+        // The width from which on the text, where it ends at a place of fewer than `halves`
+        // halves, ends no later than `offset` and `halves` halves.
+        let within = |ends: &[f64; 3], halves: usize, offset: f64| {
+            let ends = ends.iter().take(halves).enumerate();
+            ends.map(|(half, end)| (end - offset) * 2.0 / (halves - half) as f64)
+                .fold(0.0, f64::max)
+        };
+        for (index, &(x, halves, offset)) in tabs.iter().enumerate() {
+            // Text that ends at more halves, or at as many and later, passes the place in
+            // any wide column: the tab goes to it on the next line.
+            let mut later = ends.iter().enumerate().skip(halves);
+            if later.any(|(half, &end)| end > offset + EPSILON || half > halves && end.is_finite())
+            {
+                least = least.max(within(&ends, 2, -end_indent));
+                ends = [indent.start().0, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            }
+            least = least.max(within(&ends, halves, offset));
+            let text = tabs.get(index + 1).map_or(end, |&(next, ..)| next) - x;
+            for end in &mut ends {
+                *end += text;
+            }
+            if let Some(end) = ends.get_mut(halves) {
+                *end = end.max(offset + if halves == 1 { text / 2.0 } else { 0.0 });
+            }
+        }
+        least.max(within(&ends, 2, -end_indent))
     }
 
     /// Breaks the paragraph into lines, around the floating objects it goes around.
@@ -1530,7 +1595,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             leader: tab.leader(),
             automatic: false,
         };
-        if self.measures {
+        // Where a tab to the middle or the end goes depends on the width asked for.
+        if self.measures && tab.alignment() != PositionTabAlignment::Start {
             return (stop(x.0, TabKind::Start), right);
         }
         let indent = self.paragraph.props().indent();
