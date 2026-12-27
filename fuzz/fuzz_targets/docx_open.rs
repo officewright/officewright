@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use libfuzzer_sys::fuzz_target;
 use officewright_doc::{
     Block, BookmarkEnd, BookmarkStart, FieldInstruction, HeaderFooterKind, HorizontalRule, Inline,
-    Limits, LineShape, LoadOptions, RowContent, RunContent, TableContent, TextBox,
+    Limits, LineShape, LoadOptions, RowContent, RunContent, TableContent, TextBox, WrapPolygon,
 };
 use officewright_opc::xml::Input;
 
@@ -136,6 +136,7 @@ fuzz_target!(|data: &[u8]| {
                                         let _ = (drawing.is_inline(), drawing.width());
                                         let _ = (drawing.height(), drawing.effect_extent());
                                         let _ = drawing.anchor();
+                                        read_polygon(drawing.wrap_polygon());
                                         if let Some(picture) = drawing.picture() {
                                             let _ = (picture.crop(), picture.rotation());
                                             let _ = (
@@ -174,6 +175,7 @@ fuzz_target!(|data: &[u8]| {
                                                 picture.is_hidden(),
                                             );
                                             let _ = picture.anchor();
+                                            read_polygon(picture.wrap_polygon());
                                             let _ =
                                                 picture.image().map(|image| image.bytes().len());
                                         }
@@ -189,6 +191,7 @@ fuzz_target!(|data: &[u8]| {
                                                 preview.is_hidden(),
                                             );
                                             let _ = preview.anchor();
+                                            read_polygon(preview.wrap_polygon());
                                             let _ =
                                                 preview.image().map(|image| image.bytes().len());
                                         }
@@ -320,6 +323,14 @@ fn check(xml: &str) {
     {}
 }
 
+/// Reads a wrapping polygon, which has between 3 and 4096 points.
+fn read_polygon(polygon: Option<WrapPolygon>) {
+    if let Some(polygon) = polygon {
+        assert!((3..=4096).contains(&polygon.points().len()));
+        let _ = polygon.edited();
+    }
+}
+
 /// Reads every property of a text box, whose blocks are walked like the body's: a text box
 /// in a text box is left out as the document opens, so each is walked once.
 fn read_text_box(text_box: TextBox<'_>) {
@@ -333,6 +344,7 @@ fn read_text_box(text_box: TextBox<'_>) {
     );
     let _ = (text_box.fill(), text_box.outline());
     let _ = (text_box.width(), text_box.height(), text_box.anchor());
+    read_polygon(text_box.wrap_polygon());
     let _ = (text_box.is_in_group(), text_box.is_hidden());
 }
 
