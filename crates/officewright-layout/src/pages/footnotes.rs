@@ -1524,7 +1524,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         bar_reach: (0.0, 0.0),
                     };
                     let lines = first..last;
-                    painting.paint_shading(lines.clone(), at, (None, None), items);
+                    let above = index
+                        .checked_sub(1)
+                        .filter(|_| first == 0 && index > from.part)
+                        .and_then(|at| note.parts.get(at))
+                        .and_then(|(above, laid_above, above_top)| {
+                            let gap = part_top - above_top - laid_above.height();
+                            Some((above.paragraph()?.props(), gap))
+                        });
+                    painting.paint_shading(lines.clone(), at, (None, None), above, items);
                     painting.paint_with_space_before(lines, at, space, items);
                     floats.extend(painting.floats);
                 }

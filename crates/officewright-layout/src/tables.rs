@@ -2019,6 +2019,11 @@ impl<'d> Stacked<'d> {
                     );
                 }
             }
+            let above = first.part.checked_sub(1).and_then(|at| self.parts.get(at));
+            let above = above.and_then(|part| match part {
+                Part::Paragraph { paragraph, .. } => Some(paragraph.props()),
+                Part::Table { .. } => None,
+            });
             match self.parts.get_mut(first.part) {
                 Some(Part::Paragraph {
                     paragraph,
@@ -2065,6 +2070,7 @@ impl<'d> Stacked<'d> {
                         lines.clone(),
                         origin,
                         (top_border, bottom_border),
+                        above.map(|above| (above, joined)),
                         &mut items,
                     );
                     painting.paint_borders(

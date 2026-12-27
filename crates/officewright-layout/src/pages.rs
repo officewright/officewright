@@ -2265,6 +2265,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             lines.clone(),
             origin,
             (top_border, bottom_border),
+            neighbours.0.map(|above| (above, joined)),
             &mut items,
         );
         painting.paint_borders(
@@ -3407,6 +3408,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             lines.clone(),
                             at,
                             (top_border, bottom_border),
+                            above.map(|above| (above, joined)),
                             items,
                         );
                         painting.paint_borders(
@@ -9362,6 +9364,136 @@ mod tests {
         assert_eq!(fill.len(), 1, "{fill:?}");
         assert!((fill[0].1 - 20.48).abs() < 1e-9, "{fill:?}");
         assert!((fill[0].3 - (3.96 + 20.0 + 3.96)).abs() < 1e-9, "{fill:?}");
+    }
+
+    #[test]
+    fn the_space_between_shaded_paragraphs_of_one_box_is_filled() {
+        use crate::ir::{ColorValue, Indent, Shading};
+        // Word's renders of `E-autospacing`, `E-autospacing-nohtml` and `E-paragraph-units`
+        // (#823): the space between two shaded paragraphs takes the colour of the one whose
+        // space it is, the upper one's where both ask for the same, and stays white where
+        // their indents differ. Exact lines of 20 pt from the top margin at 20 pt; each
+        // paragraph with its space before and after and its fill.
+        let (dark, light) = (
+            officewright_core::Color::rgb(191, 191, 191),
+            officewright_core::Color::rgb(217, 217, 217),
+        );
+        type Shaded = (f64, f64, Option<officewright_core::Color>, f64);
+        let bands = |paragraphs: &[Shaded]| {
+            let document = document(|style| {
+                let shaded = |&(before, after, fill, indent): &Shaded| {
+                    let shading =
+                        fill.map(|fill| Shading::default().with_fill(ColorValue::Rgb(fill)));
+                    let props = spacing(before, after)
+                        .with_indent(Indent::default().with_start(Pt(indent)))
+                        .with_shading(shading);
+                    lines(style, 1, props)
+                };
+                one_section(paragraphs.iter().map(shaded).collect())
+            });
+            [dark, light].map(|color| tops_and_bands(&document, color).1)
+        };
+        let (dark_fill, light_fill) = (Some(dark), Some(light));
+        // The lower paragraph's space before, joined to its own band.
+        let lower = bands(&[(0.0, 0.0, light_fill, 0.0), (14.0, 0.0, dark_fill, 0.0)]);
+        assert_eq!(lower, [vec![(40.0, 34.0)], vec![(20.0, 20.0)]]);
+        // The upper paragraph's space after.
+        let upper = bands(&[(0.0, 14.0, light_fill, 0.0), (6.0, 0.0, dark_fill, 0.0)]);
+        assert_eq!(
+            upper,
+            [vec![(54.0, 20.0)], vec![(20.0, 20.0), (40.0, 14.0)]]
+        );
+        // Both ask for the same: the upper one's.
+        let same = bands(&[(0.0, 14.0, light_fill, 0.0), (14.0, 0.0, dark_fill, 0.0)]);
+        assert_eq!(same, upper);
+        // Other indents, and a paragraph without a fill above or below: white.
+        let indented = bands(&[(0.0, 12.0, dark_fill, 0.0), (0.0, 0.0, dark_fill, 18.0)]);
+        assert_eq!(indented[0], [(20.0, 20.0), (52.0, 20.0)]);
+        let plain = bands(&[
+            (0.0, 12.0, None, 0.0),
+            (0.0, 12.0, dark_fill, 0.0),
+            (0.0, 0.0, None, 0.0),
+        ]);
+        assert_eq!(plain[0], [(52.0, 20.0)]);
+    }
+
+    #[test]
+    fn the_space_between_shaded_paragraphs_is_filled_in_every_story() {
+        use crate::ir::{ColorValue, Note, NoteKind, NotePosition};
+        // A hypothesis, as Word's renders show it in the body only (#823): in a table cell, a
+        // note, a text box and a header the 14 pt after the upper paragraph take its colour, and
+        // those before a third one with another indent stay white.
+        let (dark, light) = (
+            officewright_core::Color::rgb(191, 191, 191),
+            officewright_core::Color::rgb(217, 217, 217),
+        );
+        let pair = |style: RunStyleId| {
+            let shaded = |after: f64, indent: f64, fill| {
+                let shading = crate::ir::Shading::default().with_fill(ColorValue::Rgb(fill));
+                let props = spacing(0.0, after)
+                    .with_indent(crate::ir::Indent::default().with_start(Pt(indent)))
+                    .with_shading(Some(shading));
+                lines(style, 1, props)
+            };
+            vec![
+                shaded(14.0, 0.0, light),
+                shaded(14.0, 0.0, dark),
+                shaded(0.0, 6.0, dark),
+            ]
+        };
+        let cell = document(|style| {
+            let cell = Cell::default().with_blocks(pair(style));
+            one_section(vec![
+                table_with(vec![Row::default().with_cells([cell])], 0.0).into(),
+            ])
+        });
+        let in_box = document(|style| {
+            let inline = floating_box(text_box(pair(style)), (200.0, 120.0), (20.0, 20.0));
+            one_section(vec![Paragraph::new(style).with_inlines([inline]).into()])
+        });
+        let header = document(|style| {
+            let headers = HeaderFooterSet::default().with_primary(pair(style));
+            vec![
+                Section::new(close_frames())
+                    .with_headers(headers)
+                    .with_blocks([lines(style, 1, spacing(0.0, 0.0))]),
+            ]
+        });
+        let page = setup().with_size(PageSize::new(Pt(300.0), Pt(400.0)));
+        let note = with_notes(
+            page,
+            NotePosition::PageBottom,
+            Inline::separator,
+            |document, style, _| {
+                let note = document.add_note(Note::new(NoteKind::Footnote, pair(style)));
+                let reference = Inline::note_reference(note, false, style);
+                let text = Paragraph::new(style).with_inlines([reference]);
+                vec![text.into()]
+            },
+        );
+        for (story, document) in [
+            ("cell", cell),
+            ("text box", in_box),
+            ("header", header),
+            ("note", note),
+        ] {
+            let (laid, _) = laid(&document, 10);
+            let laid = laid.expect("pages");
+            let bands = [dark, light].map(|color| {
+                let rects = rects_of(&laid.pages[0], color);
+                let mut bands: Vec<_> = rects.iter().map(|r| (r.1, r.3)).collect();
+                bands.sort_by(|a, b| a.0.total_cmp(&b.0));
+                bands
+            });
+            let [[(below, 20.0), (last, 20.0)], [(first, 20.0), (gap, 14.0)]] =
+                [&bands[0][..], &bands[1][..]]
+            else {
+                panic!("{story}: {bands:?}");
+            };
+            assert!((first + 20.0 - gap).abs() < 1e-9, "{story}: {bands:?}");
+            assert!((gap + 14.0 - below).abs() < 1e-9, "{story}: {bands:?}");
+            assert!((below + 34.0 - last).abs() < 1e-9, "{story}: {bands:?}");
+        }
     }
 
     #[test]

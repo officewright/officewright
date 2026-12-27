@@ -16,14 +16,17 @@ use crate::fonts::{Choice, Fonts};
 use crate::ir::{
     AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Block, Border, BorderStyle,
     ColorValue, CompatFlag, Crop, Document, HorizontalPlacement, HorizontalReference, Inline,
-    LineDash, LinkTarget, ObjectContent, Paragraph, RunStyle, Shading, ShadingPattern, Shape,
-    ShapeGeometry, Size, TabKind, TabLeader, TextBox, TextBoxAnchor, UnderlineKind,
-    VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
+    LineDash, LinkTarget, ObjectContent, Paragraph, ParagraphProps, RunStyle, Shading,
+    ShadingPattern, Shape, ShapeGeometry, Size, TabKind, TabLeader, TextBox, TextBoxAnchor,
+    UnderlineKind, VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
 };
 use crate::itemize::{Item, Itemized, TextRun, drawn_size};
 use crate::lines::{EPSILON, Piece, PieceKind, PlacedGlyph, inline_at, no_font};
 use crate::metrics::{TypoRule, line_metrics};
-use crate::paragraph::{ParagraphLayout, border_lines, border_measure, border_room};
+use crate::paragraph::{
+    ParagraphLayout, border_lines, border_measure, border_room, own_space_after, own_space_before,
+    same_border_box,
+};
 use crate::report::{Location, ReportKind};
 use crate::shape::ShapingFace;
 use crate::tables::border_line;
@@ -650,13 +653,23 @@ impl Painting<'_, '_, '_> {
     /// reference of `E-para-shading.docx` shows it. Where the paragraph has borders, the fill
     /// reaches them: up and down through the space of the `top` and `bottom` borders it
     /// draws, and out through the space of its side borders, as Word's references of
-    /// `E-para-shading-borders` and `-sides` show (#597). Open until a Word render: whether
-    /// two shaded paragraphs with space between them are joined across it.
+    /// `E-para-shading-borders` and `-sides` show (#597).
+    ///
+    /// `joined` is the paragraph above, where the lines start this one below it in the same
+    /// story, and the space laid out between the two: Word fills that space where both are
+    /// shaded and share one box ([`same_border_box`]), and leaves it white where their
+    /// indents differ (`E-paragraph-units` cases 04 to 08). It takes the colour of the
+    /// paragraph whose space it is, the upper one's where both ask for the same
+    /// (`E-autospacing`, `E-autospacing-nohtml`; #823). Hypotheses until a Word render: the
+    /// lower one's where its space before is the larger of two that are not 0; that borders
+    /// that differ leave the space white; and the same in table cells, notes, text boxes,
+    /// headers and footers.
     pub(crate) fn paint_shading(
         &mut self,
         lines: Range<usize>,
         origin: Point,
         (top, bottom): (Option<Border>, Option<Border>),
+        joined: Option<(&ParagraphProps, f64)>,
         out: &mut Vec<DisplayItem>,
     ) {
         let props = self.paragraph.props();
@@ -696,19 +709,41 @@ impl Painting<'_, '_, '_> {
             .iter()
             .map(crate::lines::Line::advance)
             .sum();
-        let (above, below) = (space(top), space(bottom));
-        let height = above + lines_height + below;
-        if end > start && lines_height > 0.0 {
-            out.push(DisplayItem::Rect {
-                at: Point {
-                    x: Pt(origin.x.0 + start),
-                    y: Pt(origin.y.0 - above),
-                },
-                width: Pt(end - start),
-                height: Pt(height),
-                color,
-            });
+        let (mut above, below) = (space(top), space(bottom));
+        if end <= start || lines_height <= 0.0 {
+            return;
         }
+        let joined = joined.filter(|(upper, gap)| *gap > 0.0 && same_border_box(upper, props));
+        if let Some((upper, gap)) = joined {
+            // What the upper paragraph's shading leaves out is reported with that paragraph.
+            if let Some(upper_color) = upper.shading().as_ref().and_then(tint) {
+                let after = own_space_after(self.document, upper, Some(props));
+                let before = own_space_before(self.document, props, Some(upper));
+                if before.0 > after.0 || upper_color == color {
+                    above += gap;
+                } else {
+                    out.push(DisplayItem::Rect {
+                        at: Point {
+                            x: Pt(origin.x.0 + start),
+                            y: Pt(origin.y.0 - above - gap),
+                        },
+                        width: Pt(end - start),
+                        height: Pt(gap),
+                        color: upper_color,
+                    });
+                }
+            }
+        }
+        let height = above + lines_height + below;
+        out.push(DisplayItem::Rect {
+            at: Point {
+                x: Pt(origin.x.0 + start),
+                y: Pt(origin.y.0 - above),
+            },
+            width: Pt(end - start),
+            height: Pt(height),
+            color,
+        });
     }
 
     /// The paragraph's borders around `lines` of it, the first with its top at `origin.y`,
@@ -1586,7 +1621,13 @@ impl Painting<'_, '_, '_> {
                     }
                     None => 0.0,
                 };
-                painting.paint_shading(lines.clone(), origin, (top_border, bottom_border), out);
+                painting.paint_shading(
+                    lines.clone(),
+                    origin,
+                    (top_border, bottom_border),
+                    above.map(|above| (above, joined)),
+                    out,
+                );
                 painting.paint_borders(
                     lines.clone(),
                     origin,
@@ -2003,6 +2044,18 @@ pub(crate) fn fill_color(
     fonts: &mut Fonts<'_>,
     location: &Location,
 ) -> Option<Color> {
+    if let Share::Approximate(_) = pattern_share(shading.pattern()) {
+        fonts.report_once(
+            ReportKind::FeatureUnsupported,
+            location,
+            "a shading pattern of stripes or crosses is drawn as an even tint".to_owned(),
+        );
+    }
+    tint(shading)
+}
+
+/// The colour [`fill_color`] gives, with nothing reported.
+fn tint(shading: &Shading) -> Option<Color> {
     let color = match shading.color() {
         ColorValue::Rgb(color) => color,
         ColorValue::Auto => Color::BLACK,
@@ -2011,17 +2064,7 @@ pub(crate) fn fill_color(
         ColorValue::Rgb(fill) => Some(fill),
         ColorValue::Auto => None,
     };
-    let share = match pattern_share(shading.pattern()) {
-        Share::Exact(share) => share,
-        Share::Approximate(share) => {
-            fonts.report_once(
-                ReportKind::FeatureUnsupported,
-                location,
-                "a shading pattern of stripes or crosses is drawn as an even tint".to_owned(),
-            );
-            share
-        }
-    };
+    let (Share::Exact(share) | Share::Approximate(share)) = pattern_share(shading.pattern());
     if share <= 0.0 {
         return fill;
     }
