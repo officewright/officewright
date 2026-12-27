@@ -3763,13 +3763,13 @@ fn line_from(layout: &ParagraphLayout, from: usize, item: usize) -> usize {
     layout.lines.len()
 }
 
-/// Whether `line` starts at item `item` or after it, so that every floating object in it
-/// and after it has an item from `item` on.
 /// The outline points a page with `exclusions` has left of [`MAX_PAGE_OUTLINE_POINTS`].
 fn outline_points_left(exclusions: &[Exclusion]) -> usize {
     MAX_PAGE_OUTLINE_POINTS.saturating_sub(exclusions.iter().map(Exclusion::outline_points).sum())
 }
 
+/// Whether `line` starts at item `item` or after it, so that every floating object in it
+/// and after it has an item from `item` on.
 fn starts_from(line: &crate::lines::Line, item: usize) -> bool {
     line.pieces
         .first()
