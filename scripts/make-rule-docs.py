@@ -464,6 +464,8 @@ class Doc:
     # even_and_odd_headers, pages of even numbers take the sections' even headers.
     headers: tuple[tuple[str, str], ...] = ()
     even_and_odd_headers: bool = False
+    # How Word may squeeze full-width punctuation (w:characterSpacingControl).
+    character_spacing: str = "doNotCompress"
     # The last section's w:sectPr, when it is not sect_pr()'s.
     last_section: str = ""
     # Pictures under word/media/, as (file name, PNG, EMF or WMF bytes); the body, a header,
@@ -14658,7 +14660,7 @@ def settings_xml(doc: Doc) -> str:
         + ("<w:mirrorMargins/>" if doc.mirror_margins else "")
         + '<w:defaultTabStop w:val="720"/>'
         + ("<w:evenAndOddHeaders/>" if doc.even_and_odd_headers else "")
-        + '<w:characterSpacingControl w:val="doNotCompress"/>'
+        + f'<w:characterSpacingControl w:val="{doc.character_spacing}"/>'
         f"{note_settings(doc)}"
         f"<w:compat>{flags}{settings}</w:compat>"
         # The languages and number format are set, so that a re-saved copy that names the
