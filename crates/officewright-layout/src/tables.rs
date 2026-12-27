@@ -4309,6 +4309,38 @@ mod tests {
     }
 
     #[test]
+    fn a_stroke_meets_the_single_border_of_its_cell_where_the_double_one_changes_its_width() {
+        // Between two columns a double border of 1 pt goes on below as one of 4 pt; the line
+        // between the rows, 3 pt high, is single on the left, where the left stroke ends at
+        // its lower edge, and double on the right, where the right stroke ends at the near
+        // one.
+        let (document, style) = document(CompatMode::Word2013);
+        let make = |borders| cell(vec![lines(style, 1, "A")]).with_borders(borders);
+        let none = CellBorders::default();
+        let double = |width| side(BorderStyle::Double, width);
+        let single = side(BorderStyle::Single, 1.0);
+        let rows = [
+            vec![
+                make(none.with_end(double(1.0)).with_bottom(single)),
+                make(none.with_bottom(double(1.0))),
+            ],
+            vec![make(none.with_end(double(4.0))), make(none)],
+        ];
+        let rows = rows.map(|cells| row(cells).with_height(RowHeight::Exact(Pt(40.0))));
+        let table = Table::default()
+            .with_grid([Pt(50.0); 2])
+            .with_props(fixed_props())
+            .with_rows(rows);
+        let (columns, bands) = laid(&document, &table, (400.0, &[]));
+        let down: Vec<_> = drawn_lines(&bands[0])
+            .into_iter()
+            .filter(|line| line.0 == line.2)
+            .map(|line| (line.0 - columns[1], line.1, line.3))
+            .collect();
+        assert_eq!(down, [(-1.0, 0.0, 42.0), (1.0, 0.0, 41.0)]);
+    }
+
+    #[test]
     fn the_shading_of_a_cell_leaves_only_the_gaps_of_its_own_double_borders_white() {
         let none = CellBorders::default();
         let double = side(BorderStyle::Double, 1.0);
