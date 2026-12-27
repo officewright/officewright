@@ -23,7 +23,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-26.04, macos-latest, windows-latest]
+        # macOS runs in nightly.yml, while GitHub's hosted macOS runners are often not
+        # assigned (#771, #778).
+        os: [ubuntu-26.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -36,12 +38,14 @@ jobs:
         # has its own ref) and only pushes main's caches out of the repository's quota.
         with:
           save-if: ${{ github.event_name != 'merge_group' }}
+      # nightly.yml's macOS job installs the same tools (these, cargo-c and actionlint) at the
+      # same versions: a change here goes there too.
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-deny@0.20.2,cargo-machete@0.9.2,typos@1.50.3,taplo@0.10.0,shellcheck@0.11.0
           fallback: none
       # Not packaged by install-action: release archives, pinned by SHA-256. cargo-c's
-      # pins are shared with release.yml in scripts/install-cargo-c.sh.
+      # pins are shared with nightly.yml and release.yml in scripts/install-cargo-c.sh.
       - name: Install actionlint and cargo-c
         shell: bash
         run: |
@@ -52,10 +56,6 @@ jobs:
             Linux)
               file=actionlint_1.7.12_linux_amd64.tar.gz
               sha256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
-              ;;
-            macOS)
-              file=actionlint_1.7.12_darwin_arm64.tar.gz
-              sha256=aba9ced2dee8d27fecca3dc7feb1a7f9a52caefa1eb46f3271ea66b6e0e6953f
               ;;
             Windows)
               file=actionlint_1.7.12_windows_amd64.zip
@@ -73,17 +73,14 @@ jobs:
             *) tar -xzf "$file" -C "$tools" ;;
           esac
           echo "$tools" >> "$GITHUB_PATH"
-      # check.sh validates generated PDFs with them on Linux and macOS.
+      # check.sh validates generated PDFs with them on Linux (Windows has no official
+      # poppler build).
       - name: Install qpdf and poppler
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         shell: bash
         run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends qpdf poppler-utils
-          else
-            brew install qpdf poppler
-          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qpdf poppler-utils
           # Not pinned (see CLAUDE.md), so the log records which versions ran. No pipe:
           # under pipefail, `| head` can kill the command with SIGPIPE and fail the step.
           qpdf --version
