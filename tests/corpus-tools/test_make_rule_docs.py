@@ -9,6 +9,7 @@ import dataclasses
 import hashlib
 import importlib.util
 import json
+import math
 import re
 import shutil
 import struct
@@ -15353,6 +15354,323 @@ class TableVmergeRows(NoteAndMergeCases, unittest.TestCase):
         for bottom in (44, 30):
             self.assertGreater(min(bottom % 12, 12 - bottom % 12), 0.8)
             self.assertNotEqual(bottom // 12, (bottom - 10) // 12)
+
+
+class PictureTurned(unittest.TestCase):
+    """#785, for #788: E-picture-turned and its twin of mode 14, read from their XML: every
+    case's label against its markup, and, under every reading of where a turned picture
+    stands, what it can reach."""
+
+    NAMES = {"E-picture-turned": 15, "E-picture-turned-14": 14}
+    TB = "floating, top and bottom, "
+    # number: (label, kind, a:xfrm's rot and flips, cropped, effect extent t and b, page)
+    CASES = {
+        "01": (TB + "rot 5400000 (90 degrees)", "tb", {"rot": "5400000"}, False, 0, 1),
+        "02": (TB + "rot 1800000 (30 degrees)", "tb", {"rot": "1800000"}, False, 0, 1),
+        "03a": (TB + "rot 16200000 (270 degrees)", "tb", {"rot": "16200000"}, False, 0, 2),
+        "03b": (TB + "rot -5400000 (-90 degrees)", "tb", {"rot": "-5400000"}, False, 0, 2),
+        "04a": (TB + "flipH", "tb", {"flipH": "1"}, False, 0, 3),
+        "04b": (TB + "flipH and rot 1800000 (30 degrees)", "tb",
+                {"rot": "1800000", "flipH": "1"}, False, 0, 3),
+        "05": (TB + "flipV and rot 5400000 (90 degrees)", "tb",
+               {"rot": "5400000", "flipV": "1"}, False, 0, 4),
+        "06": (TB + 'a:srcRect l="10000" and flipH', "tb", {"flipH": "1"}, True, 0, 4),
+        "07": (TB + 'a:srcRect l="10000" and rot 5400000 (90 degrees)', "tb",
+               {"rot": "5400000"}, True, 0, 5),
+        "08": ("in line, rot 5400000, effectExtent t and b 457200 (36 pt)", "line",
+               {"rot": "5400000"}, False, 36, 5),
+        "09": ("in line, rot 5400000, effectExtent all 0", "line", {"rot": "5400000"},
+               False, 0, 6),
+        "10": ("in line, rot 1800000 (30 degrees), effectExtent all 0", "line",
+               {"rot": "1800000"}, False, 0, 6),
+        "11": ("floating, wrap square, rot 5400000 (90 degrees)", "square",
+               {"rot": "5400000"}, False, 0, 7),
+        "12": ("floating, wrap square, rot 1800000 (30 degrees)", "square",
+               {"rot": "1800000"}, False, 0, 7),
+        "13": ("VML, floating, not wrapped, flip:x;rotation:30", "vml",
+               {"flip": "x", "rotation": "30"}, False, 0, 8),
+        "14": ('VML, floating, not wrapped, cropleft "0.1" and flip:x', "vml",
+               {"flip": "x"}, True, 0, 8),
+        "15": (TB + "rot 5400000, effectExtent t and b 457200 (36 pt)", "tb",
+               {"rot": "5400000"}, False, 36, 9),
+        "16": ("floating, wrap square, rot 5400000, effectExtent t and b 457200 (36 pt)",
+               "square", {"rot": "5400000"}, False, 36, 9),
+    }
+    # Liberation Sans 11 pt as Word sets it in E-line-fonts.
+    PITCH = 12.65
+
+    def cases(self, name):
+        """number: (page, label paragraph, the paragraphs after it up to the next label)."""
+        body = doc_part(doc_named(name), "word/document.xml").find(f"{W}body")
+        pages = b14_pages(body)
+        self.assertEqual(b14_text(pages[-1][1]), "End of the document.")
+        found, number = {}, None
+        for page, p in pages[:-1]:
+            label = re.match(r"Case (\d\d[ab]?): (?!anchor|the )", b14_text(p))
+            if label:
+                number = label[1]
+                self.assertNotIn(number, found)
+                found[number] = (page, p, [])
+            else:
+                found[number][2].append(p)
+        return found
+
+    def spacing(self, p):
+        """The space after a paragraph; its lines are single, without space before."""
+        element = p.find(f"{W}pPr/{W}spacing")
+        if element is None:
+            return 0
+        self.assertEqual(element.attrib.keys(), {f"{W}after"})
+        return int(element.get(f"{W}after")) / 20
+
+    def test_settings(self):
+        other = dict(rules.parts(doc_named("E-vml-crop-rotate")))["word/media/image1.png"]
+        for name, mode in self.NAMES.items():
+            with self.subTest(name=name):
+                doc = doc_named(name)
+                self.assertEqual(doc.mode, mode)
+                self.assertEqual(compat(doc), ([], mode))
+                self.assertEqual(run_defaults(doc), ({"Liberation Sans"}, 11))
+                defaults = doc_part(doc, "word/styles.xml").find(
+                    f"{W}docDefaults/{W}pPrDefault/{W}pPr/{W}spacing")
+                self.assertEqual({k[len(W):]: v for k, v in defaults.attrib.items()},
+                                 {"after": "0", "line": "240", "lineRule": "auto"})
+                body = doc_part(doc, "word/document.xml").find(f"{W}body")
+                self.assertEqual(b14_geometry(body.find(f"{W}sectPr")),
+                                 (612, 792, 72, 72, 72, 72))
+                self.assertEqual(dict(rules.parts(doc))["word/media/image1.png"], other)
+                self.assertLessEqual(len(doc.purpose), 600)
+                self.assertTrue(doc.purpose.endswith(f"compatibility mode {mode}"))
+        first, second = (dict(rules.parts(doc_named(n)))["word/document.xml"]
+                         for n in self.NAMES)
+        self.assertEqual(first, second)
+
+    def test_labels_pages_and_paragraphs(self):
+        for name in self.NAMES:
+            found = self.cases(name)
+            self.assertEqual(list(found), list(self.CASES))
+            for number, (page, label, after) in found.items():
+                text_, kind, *_, expected_page = self.CASES[number]
+                with self.subTest(name=name, case=number):
+                    case = f"Case {number}: "
+                    self.assertEqual(b14_text(label), case + text_)
+                    self.assertLess(carlito_width(case + text_, font=LIBERATION), 456)
+                    self.assertEqual(page, expected_page)
+                    self.assertIsNotNone(label.find(f"{W}pPr/{W}keepNext"))
+                    self.assertEqual(self.spacing(label), 0)
+                    lines_ = [[line for line, _ in b14_lines(p)] for p in after]
+                    spaces = [self.spacing(p) for p in after]
+                    if kind == "tb":
+                        self.assertEqual(lines_, [
+                            [f"{case}anchor paragraph, line {k}" for k in (1, 2, 3)],
+                            [f"{case}the line below"]])
+                        self.assertEqual(spaces, [0, 72])
+                        self.assertEqual(len(b14_lines(after[0])[0][1]), 1, "on line 1")
+                    elif kind == "line":
+                        self.assertEqual(lines_, [
+                            [f"{case}the line above", "Before the picture  after it.",
+                             f"{case}the line below it"], [f"{case}the paragraph below"]])
+                        self.assertEqual(spaces, [0, 36])
+                        order = [e.tag for e in after[0].iter()
+                                 if e.tag in (f"{W}t", f"{W}br", f"{WP}inline")]
+                        t, br = f"{W}t", f"{W}br"
+                        self.assertEqual(order, [t, br, t, f"{WP}inline", t, br, t])
+                    elif kind == "square":
+                        self.assertEqual(lines_, [[rules.wrap_text(int(number), 28)],
+                                                  [f"{case}the paragraph below"]])
+                        self.assertEqual(spaces, [0, 24])
+                        first = after[0].find(f"{W}r")
+                        self.assertIsNotNone(first.find(f"{W}drawing"), "before the text")
+                    else:
+                        self.assertEqual(lines_, [[f"{case}the anchor paragraph"],
+                                                  [f"{case}the line below"]])
+                        self.assertEqual(spaces, [168, 24])
+
+    def test_drawingml(self):
+        for name in self.NAMES:
+            ids = []
+            for number, (_, _, after) in self.cases(name).items():
+                _, kind, turn, crop, effect, _ = self.CASES[number]
+                if kind == "vml":
+                    continue
+                with self.subTest(name=name, case=number):
+                    tag = f"{WP}inline" if kind == "line" else f"{WP}anchor"
+                    (drawing,) = [e for p in after for e in p.iter()
+                                  if e.tag in (f"{WP}inline", f"{WP}anchor")]
+                    self.assertEqual(drawing.tag, tag)
+                    ids.append(drawing.find(f"{WP}docPr").get("id"))
+                    extent = drawing.find(f"{WP}extent")
+                    self.assertEqual((extent.get("cx"), extent.get("cy")),
+                                     (str(144 * EMU_PT), str(72 * EMU_PT)))
+                    effects = drawing.find(f"{WP}effectExtent")
+                    reach = str(effect * EMU_PT)
+                    self.assertEqual(effects.attrib,
+                                     {"l": "0", "t": reach, "r": "0", "b": reach})
+                    xfrm = drawing.find(f".//{PIC}spPr/{DML}xfrm")
+                    self.assertEqual(xfrm.attrib, turn)
+                    self.assertEqual(xfrm.find(f"{DML}off").attrib, {"x": "0", "y": "0"})
+                    self.assertEqual(xfrm.find(f"{DML}ext").attrib, extent.attrib)
+                    fill = drawing.find(f".//{PIC}blipFill")
+                    self.assertEqual([c.tag[len(DML):] for c in fill],
+                                     ["blip", "srcRect", "stretch"] if crop
+                                     else ["blip", "stretch"])
+                    if crop:
+                        self.assertEqual(fill.find(f"{DML}srcRect").attrib, {"l": "10000"})
+                    if kind == "line":
+                        self.assertEqual(drawing.attrib, dict.fromkeys(
+                            ("distT", "distB", "distL", "distR"), "0"))
+                        continue
+                    facts = b14_anchor(drawing)
+                    self.assertEqual(
+                        (facts["across"], facts["down"], facts["wrap"], facts["behind"]),
+                        (("margin", 72), ("paragraph", 40),
+                         "wrapSquare" if kind == "square" else "wrapTopAndBottom", False))
+                    self.assertEqual([drawing.get(f"dist{s}") for s in "TBLR"],
+                                     ["0", "0", str(9 * EMU_PT), str(9 * EMU_PT)])
+                    if kind == "square":
+                        self.assertEqual(drawing.find(f"{WP}wrapSquare").get("wrapText"),
+                                         "bothSides")
+            self.assertEqual(len(ids), len(set(ids)))
+
+    def test_vml(self):
+        for name in self.NAMES:
+            found = self.cases(name)
+            for number in ("13", "14"):
+                _, _, turn, crop, _, _ = self.CASES[number]
+                with self.subTest(name=name, case=number):
+                    (shape,) = [s for p in found[number][2] for s in p.iter(f"{VML}shape")]
+                    css = b14_css(shape)
+                    self.assertEqual({k: css[k] for k in ("flip", "rotation") if k in css},
+                                     turn)
+                    self.assertEqual(
+                        [css[k] for k in ("position", "width", "height", "margin-left",
+                                          "margin-top", "mso-position-horizontal-relative",
+                                          "mso-position-vertical-relative")],
+                        ["absolute", "144pt", "72pt", "72pt", "40pt", "margin", "text"])
+                    data = shape.find(f"{VML}imagedata")
+                    cropped = {k: v for k, v in data.attrib.items() if k.startswith("crop")}
+                    self.assertEqual(cropped, {"cropleft": "0.1"} if crop else {})
+                    self.assertEqual(data.get(f"{REL_ID}id"), "rIdimage1")
+                    wraps = [c.get("type") for c in shape if c.tag.endswith("}wrap")]
+                    self.assertEqual(wraps, ["none"])
+
+    @staticmethod
+    def boxes(kind, turn):
+        """Every reading of the box a floating picture takes, in points from the margin and
+        from its paragraph's top: its frame of 144 x 72 pt at (72, 40); the bounding box of
+        the turned frame about the frame's centre; and that box with its corner at
+        (72, 40)."""
+        angle = turn.get("rot", turn.get("rotation", "0"))
+        degrees = int(angle) if kind == "vml" else int(angle) / 60000
+        c, s = (abs(f(math.radians(degrees))) for f in (math.cos, math.sin))
+        width, height = 144 * c + 72 * s, 144 * s + 72 * c
+        return [(72, 40, 216, 112),
+                (144 - width / 2, 76 - height / 2, 144 + width / 2, 76 + height / 2),
+                (72, 40, 72 + width, 40 + height)]
+
+    def flow(self, texts, pitch, box, square):
+        """Word's flow of paragraphs beside a box: the lines of each paragraph's line texts
+        as (top, left edge), the text set greedily in the parts of the 468 pt the box
+        leaves, 9 pt from it, or below it where it wraps top and bottom; and the bottom."""
+        y, found = 0, []
+        for value in texts:
+            words = value.split()
+            while words:
+                parts = [(0, 468)]
+                if box and y < box[3] and y + pitch > box[1]:
+                    if not square:
+                        y = box[3]
+                        continue
+                    parts = [(0, box[0] - 9), (box[2] + 9, 468)]
+                for left, right in parts:
+                    taken = []
+                    while words and carlito_width(" ".join(taken + words[:1]),
+                                                  font=LIBERATION) <= right - left:
+                        taken.append(words.pop(0))
+                    if taken:
+                        found.append((y, left))
+                y += pitch
+        return found, y
+
+    def test_floating_cases_under_every_reading(self):
+        for name in self.NAMES:
+            found = self.cases(name)
+            pages = {}
+            for number, (page, label, after) in found.items():
+                _, kind, turn, _, effect, _ = self.CASES[number]
+                texts = [[line for line, _ in b14_lines(p)] for p in after]
+                pitch = self.PITCH
+                with self.subTest(name=name, case=number):
+                    above, below = [], []
+                    if kind == "line":
+                        # The picture's line is as tall as its frame, its effect extent
+                        # or its turned box, with a descent below; the picture stands
+                        # in the middle of it or reaches half past its frame.
+                        height = self.boxes(kind, turn)[1]
+                        height = height[3] - height[1]
+                        line = max(72, height, 72 + 2 * effect) + pitch / 4
+                        reach = max(height - 72, 0) / 2
+                        above.append(reach - 2 * pitch)
+                        below.append(reach - 2 * pitch - self.spacing(after[-1]))
+                        total = pitch + 2 * pitch + line + pitch
+                        space = self.spacing(after[-1])
+                    else:
+                        boxes = self.boxes(kind, turn)
+                        for box in boxes:
+                            # No reading reaches the label or lies on a line's edge.
+                            self.assertGreaterEqual(box[1], 0.8)
+                            for edge in (box[1], box[3]):
+                                off = edge % pitch
+                                if kind != "vml":
+                                    self.assertGreater(min(off, pitch - off), 0.8, edge)
+                        space = self.spacing(after[-1])
+                        if kind == "vml":
+                            top = pitch + self.spacing(after[0])
+                            ends = [top + pitch]
+                            self.assertGreater(top, max(b[3] for b in boxes) + 0.8)
+                        else:
+                            flowed = [sum(texts, [])]
+                            ends = [self.flow(flowed[0], pitch, box, kind == "square")[1]
+                                    for box in boxes]
+                        # The next case's label stays below the picture, drawn by any
+                        # reading, wherever any reading puts the lines.
+                        self.assertGreaterEqual(min(ends) + space,
+                                                max(b[3] for b in boxes) + 0.8)
+                        total = pitch + max(ends)
+                    pages.setdefault(page, []).append((total, space, above, below))
+            for page, cases in pages.items():
+                with self.subTest(name=name, page=page):
+                    height = sum(t + s for t, s, _, _ in cases) - cases[-1][1]
+                    self.assertLessEqual(height, 648)
+                    for (_, space, _, _), (_, _, above, _) in zip(cases, cases[1:]):
+                        self.assertLessEqual(sum(a for a in above if a > 0) + 0.8, space)
+                    for _, _, _, below in cases:
+                        self.assertTrue(all(b <= 0 for b in below))
+
+    def test_readings_told_apart(self):
+        for name in self.NAMES:
+            for number, (_, _, after) in self.cases(name).items():
+                _, kind, turn, *_ = self.CASES[number]
+                if kind not in ("tb", "square"):
+                    continue
+                texts = sum(([line for line, _ in b14_lines(p)] for p in after), [])
+                frame, turned, _ = self.boxes(kind, turn)
+                if turned == frame:
+                    continue
+                with self.subTest(name=name, case=number):
+                    square = kind == "square"
+                    before = self.flow(texts, self.PITCH, frame, square)[0]
+                    then = self.flow(texts, self.PITCH, turned, square)[0]
+                    self.assertNotEqual(before, then)
+                    if square:
+                        # Eight lines or more; those beside the box differ in number and
+                        # in where they start.
+                        rows = sorted({y for y, _ in before})
+                        self.assertGreaterEqual(len(rows), 8)
+                        beside = [{(y, x) for y, x in f if x > 0} for f in (before, then)]
+                        self.assertNotEqual(len(beside[0]), len(beside[1]))
+                        self.assertNotEqual({x for _, x in beside[0]},
+                                            {x for _, x in beside[1]})
 
 
 if __name__ == "__main__":

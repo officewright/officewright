@@ -4521,16 +4521,18 @@ def wps_shape(
     return graphic(WPS_NS, f"<wps:wsp>{kind}{sp_pr}{style}{box}{body}</wps:wsp>")
 
 
-def drawing_picture(name: str, width: float, height: float, effects: str = "") -> str:
+def drawing_picture(name: str, width: float, height: float, effects: str = "",
+                    turn: str = "", crop: str = "") -> str:
     """The graphic of a picture (pic:pic) of width x height pt, showing the media part name,
-    with the effects of an a:effectLst after its geometry (such as a shadow)."""
+    with the effects of an a:effectLst after its geometry (such as a shadow); turn is the
+    attributes of its a:xfrm (rot, flipH, flipV), crop an a:srcRect of its blip fill."""
     size = f'<a:ext cx="{emu(width)}" cy="{emu(height)}"/>'
     return graphic(
         PIC_NS,
         f'<pic:pic xmlns:pic="{PIC_NS}"><pic:nvPicPr><pic:cNvPr id="0" name="{name}"/>'
         f'<pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{media_id(name)}"/>'
-        "<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr>"
-        f'<a:xfrm><a:off x="0" y="0"/>{size}</a:xfrm><a:prstGeom prst="rect"><a:avLst/>'
+        f"{crop}<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr>"
+        f'<a:xfrm{turn}><a:off x="0" y="0"/>{size}</a:xfrm><a:prstGeom prst="rect"><a:avLst/>'
         f"</a:prstGeom>{effects}</pic:spPr></pic:pic>",
     )
 
@@ -4551,10 +4553,11 @@ def doc_pr(n: int, hidden: bool = False) -> str:
 
 
 def inline_drawing(n: int, width: float, height: float, graphic_xml: str,
-                   hidden: bool = False) -> str:
+                   hidden: bool = False,
+                   effects: tuple[float, float, float, float] = (0, 0, 0, 0)) -> str:
     """An inline drawing (wp:inline) of width x height pt; n is its docPr id, unique in the
-    document."""
-    return (f'<wp:inline distT="0" distB="0" distL="0" distR="0">{extent(width, height)}'
+    document; the reach of its effects (extent())."""
+    return (f'<wp:inline distT="0" distB="0" distL="0" distR="0">{extent(width, height, effects)}'
             f"{doc_pr(n, hidden)}<wp:cNvGraphicFramePr/>{graphic_xml}"
             "</wp:inline>")
 
@@ -13352,6 +13355,125 @@ def table_vmerge_rows() -> Doc:
     )
 
 
+# Pictures turned and mirrored in DrawingML (#785, for #788): rot, flipH and flipV of the
+# picture's a:xfrm, rot in units of 1/60000 degree. A frame placed 40 pt below its paragraph
+# takes 40 to 112 pt down; turned, under any reading, it reaches no higher than 4 pt and no
+# lower than 184 pt, so it stays below the case's label, and whether it takes the lines of
+# 12.65 pt above its frame shows which of those readings Word follows.
+TURNED_DOWN = 40
+TURNED_ACROSS = 72
+# The effect extent Word writes for a turn by 90 degrees of a picture of 144 x 72 pt.
+TURNED_EFFECTS = (0, 36, 0, 36)
+
+
+def picture_turned(mode: int = 15) -> Doc:
+    width, height = PATTERN_SIZE
+
+    def graphic_of(turn: str, crop: bool) -> str:
+        return drawing_picture("image1.png", width, height, turn=turn,
+                               crop='<a:srcRect l="10000"/>' if crop else "")
+
+    def floating(n: int, turn: str = "", crop: bool = False, wrap: str = TOP_AND_BOTTOM,
+                 effects: tuple[float, float, float, float] = (0, 0, 0, 0)) -> str:
+        return picture_run(anchored_drawing(
+            n, width, height, graphic_of(turn, crop), across=("margin", TURNED_ACROSS),
+            down=("paragraph", TURNED_DOWN), wrap=wrap, effects=effects))
+
+    def label(number: str, what: str, new_page: bool) -> str:
+        return para(run(f"Case {number}: {what}"), keep_next=True,
+                    page_break_before=new_page)
+
+    def block(number: str, what: str, drawing: str, new_page: bool = False) -> str:
+        # Three lines fit above a frame 40 pt down; the paragraph below meets its top.
+        anchor = drawing + lines([f"Case {number}: anchor paragraph, line {k}"
+                                  for k in (1, 2, 3)])
+        return (label(number, what, new_page) + para(anchor)
+                + para(run(f"Case {number}: the line below"), space=spacing(after=72)))
+
+    def tb(number: str, what: str, drawing: str, new_page: bool = False) -> str:
+        return block(number, f"floating, top and bottom, {what}", drawing, new_page)
+
+    def in_line(number: str, what: str, n: int, turn: str,
+                effects: tuple[float, float, float, float] = (0, 0, 0, 0),
+                new_page: bool = False) -> str:
+        picture = picture_run(inline_drawing(n, width, height, graphic_of(turn, False),
+                                             effects=effects))
+        content = (run(f"Case {number}: the line above") + line_break_run()
+                   + run("Before the picture ") + picture + run(" after it.")
+                   + line_break_run() + run(f"Case {number}: the line below it"))
+        return (label(number, what, new_page) + para(content)
+                + para(run(f"Case {number}: the paragraph below"), space=spacing(after=36)))
+
+    def square(number: str, what: str, n: int, turn: str, new_page: bool = False,
+               effects: tuple[float, float, float, float] = (0, 0, 0, 0)) -> str:
+        text_of = wrap_text(int(number), 28)
+        return (label(number, what, new_page)
+                + para(floating(n, turn, wrap=wrap_square(), effects=effects) + run(text_of))
+                + para(run(f"Case {number}: the paragraph below"), space=spacing(after=24)))
+
+    def vml(number: str, what: str, n: int, extra: str, image_attrs: str = "",
+            new_page: bool = False) -> str:
+        picture = vml_floating("image1.png", f"t{n}", PATTERN_SIZE, n,
+                               ("margin", TURNED_ACROSS), ("text", TURNED_DOWN), extra,
+                               first=n == 15, image_attrs=image_attrs)
+        # Not wrapped: the space after the anchor paragraph keeps the lines clear of it.
+        return (label(number, what, new_page)
+                + para(picture + run(f"Case {number}: the anchor paragraph"),
+                       space=spacing(after=168))
+                + para(run(f"Case {number}: the line below"), space=spacing(after=24)))
+
+    body = "".join((
+        tb("01", "rot 5400000 (90 degrees)", floating(1, ' rot="5400000"')),
+        tb("02", "rot 1800000 (30 degrees)", floating(2, ' rot="1800000"')),
+        tb("03a", "rot 16200000 (270 degrees)",
+              floating(3, ' rot="16200000"'), True),
+        tb("03b", "rot -5400000 (-90 degrees)", floating(4, ' rot="-5400000"')),
+        tb("04a", "flipH", floating(5, ' flipH="1"'), True),
+        tb("04b", "flipH and rot 1800000 (30 degrees)",
+              floating(6, ' rot="1800000" flipH="1"')),
+        tb("05", "flipV and rot 5400000 (90 degrees)",
+              floating(7, ' rot="5400000" flipV="1"'), True),
+        tb("06", 'a:srcRect l="10000" and flipH',
+              floating(8, ' flipH="1"', True)),
+        tb("07", 'a:srcRect l="10000" and rot 5400000 (90 degrees)',
+              floating(9, ' rot="5400000"', True), True),
+        in_line("08", "in line, rot 5400000, effectExtent t and b 457200 (36 pt)", 10,
+                ' rot="5400000"', TURNED_EFFECTS),
+        in_line("09", "in line, rot 5400000, effectExtent all 0", 11, ' rot="5400000"',
+                new_page=True),
+        in_line("10", "in line, rot 1800000 (30 degrees), effectExtent all 0", 12,
+                ' rot="1800000"'),
+        square("11", "floating, wrap square, rot 5400000 (90 degrees)", 13,
+               ' rot="5400000"', True),
+        square("12", "floating, wrap square, rot 1800000 (30 degrees)", 14,
+               ' rot="1800000"'),
+        vml("13", "VML, floating, not wrapped, flip:x;rotation:30", 15,
+            ";flip:x;rotation:30", new_page=True),
+        vml("14", 'VML, floating, not wrapped, cropleft "0.1" and flip:x', 16, ";flip:x",
+            ' cropleft="0.1"'),
+        # As Word saves a picture turned by 90 degrees.
+        tb("15", "rot 5400000, effectExtent t and b 457200 (36 pt)",
+           floating(17, ' rot="5400000"', effects=TURNED_EFFECTS), True),
+        square("16", "floating, wrap square, rot 5400000, effectExtent t and b 457200 (36 pt)",
+               18, ' rot="5400000"', effects=TURNED_EFFECTS),
+    ))
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-picture-turned{suffix}",
+        "Where Word draws a turned or mirrored picture of 144 x 72 pt, how large and which way "
+        "round, and where lines go: DrawingML rot (30, 90, 270, -90 degrees), flipH, flipV and "
+        "a crop with them, floating (wrap top and bottom or square, 72 pt from the margin, "
+        "40 pt below the paragraph) and in line, effectExtent 0 and, turned by 90 degrees, the "
+        "36 pt above and below that Word writes; VML "
+        f"flip:x with rotation or cropleft; compatibility mode {mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+        run_default_fonts=LIBERATION_FONTS,
+        media=(PATTERN_PICTURE,),
+        last_section=section(size=LETTER),
+    )
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -13706,6 +13828,8 @@ def documents() -> list[Doc]:
         anchor_stack_equal(),
         anchor_inside_strip(False),
         anchor_inside_strip(True),
+        picture_turned(15),
+        picture_turned(14),
     ]
 
 

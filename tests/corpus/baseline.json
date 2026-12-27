@@ -676,6 +676,8 @@
     "tests/corpus/word-rules/E-paragraph-units-normal.docx": "opened",
     "tests/corpus/word-rules/E-paragraph-units-sizes.docx": "opened",
     "tests/corpus/word-rules/E-paragraph-units.docx": "opened",
+    "tests/corpus/word-rules/E-picture-turned-14.docx": "opened",
+    "tests/corpus/word-rules/E-picture-turned.docx": "opened",
     "tests/corpus/word-rules/E-ptab.docx": "opened",
     "tests/corpus/word-rules/E-raised-below-picture-12.docx": "opened",
     "tests/corpus/word-rules/E-raised-below-picture.docx": "opened",
