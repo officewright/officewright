@@ -13,14 +13,15 @@
 //! top of a column is as the top of a page for the space above a paragraph; the keep rules
 //! take a column for a page; the lines of a paragraph that goes on to a column of another
 //! width are fitted to that; a table that goes on to one keeps its widths; a floating object
-//! keeps text out of the columns it reaches into only.
+//! keeps text out of the columns it reaches into only; the line between columns, where a
+//! section asks for it, is as [`separators`] says.
 
-use officewright_core::Pt;
+use officewright_core::{Color, Pt};
 
-use super::{Area, AreaNotes, Body, EPSILON, Flowed, PageSink, Pager, body, paragraph_cost};
-use crate::display::PageBox;
+use super::{Area, AreaNotes, Body, EPSILON, Flowed, Page, PageSink, Pager, body, paragraph_cost};
+use crate::display::{DisplayItem, LineItem, LineStyle, PageBox, Point};
 use crate::error::Result;
-use crate::ir::{CompatFlag, MAX_COLUMNS, Paragraph, Section, WORD_MAX_LENGTH};
+use crate::ir::{CompatFlag, Document, MAX_COLUMNS, Paragraph, Section, WORD_MAX_LENGTH};
 use crate::itemize::FieldValues;
 use crate::lists::Label;
 use crate::paragraph::{self, ParagraphLayout};
@@ -37,6 +38,9 @@ pub(super) const COLUMN_LAID_SHARE: usize = 4;
 /// The most that is laid out again there besides, by [`paragraph_cost`]: enough for a page
 /// of text over twenty columns, and little beside what laying out a small document takes.
 pub(super) const MAX_COLUMN_LAID: usize = 1 << 16;
+
+/// How wide the line between columns is: a hypothesis until a Word render (#785).
+const SEPARATOR_WIDTH: Pt = Pt(0.5);
 
 impl<S: PageSink> Pager<'_, '_, '_, S> {
     /// Moves the cursor to the top of the area that the text of section `section` goes on
@@ -190,6 +194,44 @@ impl PageBox {
             ..self
         }
     }
+}
+
+/// The lines between the columns of `page` where its section asks for them: in the middle of
+/// the gap before each column up to the last that text is in, from the top of the columns to
+/// the bottom of the text of the deepest, [`SEPARATOR_WIDTH`] wide and black, under the text.
+/// Hypotheses until a Word render (#785).
+pub(super) fn separators(document: &Document, page: &Page) -> Vec<DisplayItem> {
+    let Some(first) = page.areas.first().filter(|area| {
+        let section = document.sections().get(area.section);
+        section.is_some_and(|section| section.columns().separator())
+    }) else {
+        return Vec::new();
+    };
+    // The last column that holds text, and where the text of the deepest ends.
+    let mut last = 0;
+    let mut bottom = first.body.top.0;
+    for fragment in &page.fragments {
+        last = last.max(fragment.area);
+        bottom = bottom.max(fragment.top.0 + fragment.height.0);
+    }
+    let columns = page.areas.iter().take(last + 1);
+    columns
+        .clone()
+        .zip(columns.skip(1))
+        .map(|(left, right)| {
+            let x = Pt((left.body.left.0 + left.body.width.0 + right.body.left.0) / 2.0);
+            DisplayItem::Line(LineItem {
+                from: Point {
+                    x,
+                    y: first.body.top,
+                },
+                to: Point { x, y: Pt(bottom) },
+                width: SEPARATOR_WIDTH,
+                style: LineStyle::Solid,
+                color: Color::BLACK,
+            })
+        })
+        .collect()
 }
 
 /// How many columns the text of `section` is in, 1 to [`MAX_COLUMNS`].

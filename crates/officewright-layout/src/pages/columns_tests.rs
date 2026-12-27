@@ -6,11 +6,11 @@
 
 use std::ops::Range;
 
-use officewright_core::{PageSize, Pt};
+use officewright_core::{Color, PageSize, Pt};
 
 use super::columns::column_body;
 use super::{Page, Paginated, paginate, paginate_wrapping};
-use crate::display::DisplayItem;
+use crate::display::{DisplayItem, LineStyle};
 use crate::fonts::Fonts;
 use crate::ir::{
     AnchoredObject, Block, BreakClear, Cell, Column, Columns, CompatFlag, CompatMode, Document,
@@ -1245,4 +1245,69 @@ fn a_continuous_section_in_or_after_columns_starts_a_new_page_and_is_reported() 
     assert_eq!(case(one(), two()), (2, true));
     assert_eq!(case(two(), one()), (2, true));
     assert_eq!(case(two(), two()), (2, true));
+}
+
+#[test]
+fn a_line_between_columns_goes_down_to_the_deepest() {
+    // Columns of 120 with 20 between them on each page: where the section asks for it, half a
+    // point of black in the middle of the gap, from the top to the end of the deepest.
+    let case = |columns: Columns, blocks: &dyn Fn(RunStyleId) -> Vec<Block>| {
+        let document = document(|style, _| {
+            vec![
+                Section::new(setup())
+                    .with_columns(columns)
+                    .with_blocks(blocks(style)),
+            ]
+        });
+        let (laid, _) = lay(&document);
+        laid.pages
+            .iter()
+            .map(|page| {
+                page.items
+                    .iter()
+                    .filter_map(|item| match item {
+                        DisplayItem::Line(line) => {
+                            assert_eq!(
+                                (line.width, line.style, line.color),
+                                (Pt(0.5), LineStyle::Solid, Color::BLACK)
+                            );
+                            assert_eq!(line.from.x, line.to.x);
+                            Some((line.from.x.0, line.from.y.0, line.to.y.0))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let lined = || two().with_separator(true);
+    // Eight lines and three, then three and five after a column break.
+    assert_eq!(
+        case(lined(), &|style| one_line_each(style, 11)),
+        [[(150.0, 20.0, 180.0)]]
+    );
+    let deeper_second = |style| {
+        let mut blocks = one_line_each(style, 2);
+        blocks.push(paragraph(
+            style,
+            vec![Inline::text("A", style), Inline::column_break(style)],
+            exact(),
+        ));
+        blocks.extend(one_line_each(style, 5));
+        blocks
+    };
+    assert_eq!(case(lined(), &deeper_second), [[(150.0, 20.0, 120.0)]]);
+    assert_eq!(
+        case(lined(), &|style| one_line_each(style, 19)),
+        // The second page's text is in its first column alone.
+        [vec![(150.0, 20.0, 180.0)], vec![]]
+    );
+    // None unless the section asks, nor in one column.
+    assert_eq!(case(two(), &|style| one_line_each(style, 11)), [vec![]]);
+    let one = Columns::default().with_separator(true);
+    assert_eq!(case(one, &|style| one_line_each(style, 3)), [vec![]]);
+    // One in each gap of columns of their own widths, wherever that is.
+    let own = wide(&[50.0, 80.0, 60.0]).with_separator(true);
+    let gaps = case(own, &|style| one_line_each(style, 17));
+    assert_eq!(gaps, [[(80.0, 20.0, 180.0), (180.0, 20.0, 180.0)]]);
 }

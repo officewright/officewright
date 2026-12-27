@@ -41,7 +41,9 @@ mod wrap_tests;
 pub(crate) use columns::column_body;
 #[cfg(feature = "fuzzing")]
 pub(crate) use columns::narrowest_column;
-use columns::{COLUMN_LAID_SHARE, MAX_COLUMN_LAID, column_count, kept_lines, reaches_into};
+use columns::{
+    COLUMN_LAID_SHARE, MAX_COLUMN_LAID, column_count, kept_lines, reaches_into, separators,
+};
 use footnotes::{AreaNotes, NoteLayouts, Specials, Waiting};
 
 /// Lengths closer than this are equal, so that lines that reach the bottom of the body
@@ -3197,7 +3199,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // Its body's floating objects go behind or in front of the body's text, over the
             // header and footer, now that nothing can add to them.
             let mut items = std::mem::take(&mut page.items);
-            let body = items.split_off(page.frame_items.min(items.len()));
+            let mut body = separators(self.document, &page);
+            body.extend(items.split_off(page.frame_items.min(items.len())));
             let floats = std::mem::take(&mut page.floats);
             items.extend(display::stack(body, floats));
             page.items = items;
