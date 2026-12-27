@@ -11586,35 +11586,43 @@ mod tests {
             .next()
             .map(|(id, _)| id)
             .expect("the test font");
-        let run = |text: String, glyphs: usize| {
-            DisplayItem::Glyphs(crate::display::GlyphItem {
-                face,
-                size: Pt(10.0),
-                color: officewright_core::Color::BLACK,
-                h_scale: 1.0,
-                synthetic_bold: false,
-                synthetic_italic: false,
-                typographic_ascent: false,
-                origin: Point {
-                    x: Pt(0.0),
-                    y: Pt(0.0),
-                },
-                clusters: vec![crate::display::Cluster {
-                    text,
-                    glyphs: vec![
-                        crate::display::DrawnGlyph {
-                            glyph: officewright_font::GlyphId::new(1),
-                            x: Pt(0.0),
-                            y: Pt(0.0),
-                        };
-                        glyphs
-                    ],
-                }],
-            })
+        let glyphs = |text: String, glyphs: usize| crate::display::GlyphItem {
+            face,
+            size: Pt(10.0),
+            color: officewright_core::Color::BLACK,
+            h_scale: 1.0,
+            synthetic_bold: false,
+            synthetic_italic: false,
+            typographic_ascent: false,
+            origin: Point {
+                x: Pt(0.0),
+                y: Pt(0.0),
+            },
+            clusters: vec![crate::display::Cluster {
+                text,
+                glyphs: vec![
+                    crate::display::DrawnGlyph {
+                        glyph: officewright_font::GlyphId::new(1),
+                        x: Pt(0.0),
+                        y: Pt(0.0),
+                    };
+                    glyphs
+                ],
+            }],
         };
+        let run = |text: String, count: usize| DisplayItem::Glyphs(glyphs(text, count));
         assert_eq!(drawn(&run("\u{200b}".repeat(1000), 1)), 1001);
         assert_eq!(drawn(&run("fi".to_owned(), 1)), 3);
         assert_eq!(drawn(&run("A".to_owned(), 3)), 4);
+        // A leader costs its glyphs, each of which stands for one character.
+        let leader = DisplayItem::Leader(crate::display::LeaderItem {
+            run: glyphs(String::new(), 0),
+            width: Pt(40.0),
+            character: '.',
+            glyph: officewright_font::GlyphId::new(1),
+            pitch: 6.0,
+        });
+        assert_eq!(drawn(&leader), 7);
     }
 
     #[test]
