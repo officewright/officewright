@@ -1199,7 +1199,7 @@ pub(super) fn coordinate(value: &str) -> Option<Pt> {
     // Infinity and NaN are not in the range either.
     COORDINATES
         .contains(&emus)
-        .then(|| Pt(emus / EMU_PER_POINT))
+        .then_some(Pt(emus / EMU_PER_POINT))
 }
 
 /// The number of ST_UniversalMeasure and ST_Percentage: `-?[0-9]+(\.[0-9]+)?`.
