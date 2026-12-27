@@ -225,6 +225,8 @@ pub struct Resolution {
     synthetic_italic: bool,
     unrequested_bold: bool,
     typographic_ascent: bool,
+    /// The family whose line height the face takes, and that height.
+    line_height: Option<(&'static str, u16)>,
 }
 
 impl Resolution {
@@ -245,6 +247,7 @@ impl Resolution {
             synthetic_italic: face.is_some_and(|(_, info)| request.italic && !info.is_italic()),
             unrequested_bold: face.is_some_and(|(_, info)| !request.bold && info.is_bold()),
             typographic_ascent: false,
+            line_height: None,
         }
     }
 
@@ -343,6 +346,15 @@ impl Resolution {
     /// does.
     pub fn typographic_ascent(&self) -> bool {
         self.typographic_ascent
+    }
+
+    /// How high the lines of text in the face are to be on single line spacing, in
+    /// thousandths of the font size, in place of the face's own line height: for a
+    /// [`ResolutionKind::Fallback`] that stands for a family whose line height was measured
+    /// from Word's output, such as Georgia, so that the pages break where Word's do. `None`
+    /// for every other face, which keeps its own.
+    pub fn line_height(&self) -> Option<u16> {
+        self.line_height.map(|(_, height)| height)
     }
 
     /// Whether the output will differ from the document as its author saw it: another
@@ -456,6 +468,9 @@ impl fmt::Display for Resolution {
         if self.unrequested_bold {
             f.write_str(", in bold: the family has no regular face installed")?;
         }
+        if let Some((family, _)) = self.line_height {
+            write!(f, ", on lines as high as those of \"{family}\"")?;
+        }
         Ok(())
     }
 }
@@ -547,6 +562,30 @@ const TYPOGRAPHIC_ASCENT: [&str; 1] = ["calibri"];
 /// lines 12.90 pt apart.
 const SIMILAR_DESIGNS: [(&str, &str, GenericFamily); 1] =
     [("cambria", "Caladea", GenericFamily::Serif)];
+
+/// How far apart Word sets the lines of a family on single line spacing, by its normalized
+/// name, in thousandths of the font size. A font that stands in for one of these without its
+/// metrics takes this height ([`Resolution::line_height`]), so that a page holds as many
+/// lines as Word's does.
+///
+/// The numbers are measured from what Word shows, the baselines in the PDFs it exports, and
+/// never read from a font file. Each names the documents that show it:
+///
+/// - Georgia: `tests/corpus/word-rules/E-line-fonts.docx`, 12.51 pt at 11 pt and 13.64 pt at
+///   12 pt over nine lines each, and
+///   `tests/corpus/business/contract-usds-statement-of-objectives.docx`, 13.635 pt at 12 pt
+///   over 13 lines.
+const LINE_HEIGHTS: [(&str, &str, u16); 1] = [("georgia", "Georgia", 1136)];
+
+/// The family of [`LINE_HEIGHTS`] that the normalized name `key` stands for, by its name to
+/// show, and its line height.
+fn measured_line_height(key: &str) -> Option<(&'static str, u16)> {
+    let family = alias_of(key).map_or_else(|| key.to_owned(), name_key);
+    LINE_HEIGHTS
+        .iter()
+        .find(|(name, ..)| *name == family)
+        .map(|&(_, name, height)| (name, height))
+}
 
 /// The other font of a pair of [`METRIC_COMPATIBLE`] or [`SIMILAR_DESIGNS`] that a
 /// family belongs to, whichever side it is on.
@@ -929,24 +968,36 @@ impl FontBook {
         if key.is_empty() {
             return Resolution::new(request, None, ResolutionKind::Missing);
         }
-        if let Some(resolution) = self.resolve_name(&key, request) {
-            return resolution;
-        }
-        let alternative = request.alternative.as_deref().map(name_key);
-        let alternative = alternative.filter(|name| !name.is_empty() && *name != key);
-        if let Some(found) = alternative
-            .as_deref()
-            .and_then(|name| self.resolve_name(name, request))
-        {
+        let line_height = measured_line_height(&key);
+        if let Some(found) = self.resolve_name(&key, request) {
+            let line_height = line_height.filter(|_| found.kind == ResolutionKind::Fallback);
             return Resolution {
-                by_alternative: true,
-                kind: ResolutionKind::Fallback,
+                line_height,
                 ..found
             };
         }
         // Word has the common fonts, so the text looks there as the first of the two names
         // that is one of them does.
         let family = Known::of(&key, false);
+        let alternative = request.alternative.as_deref().map(name_key);
+        let alternative = alternative.filter(|name| !name.is_empty() && *name != key);
+        let other_line_height = alternative
+            .as_deref()
+            .filter(|_| family.generic.is_none())
+            .and_then(measured_line_height);
+        if let Some(found) = alternative
+            .as_deref()
+            .and_then(|name| self.resolve_name(name, request))
+        {
+            // The font of the other name, or one with its metrics, has its line height.
+            let stands_in = found.kind == ResolutionKind::Fallback;
+            return Resolution {
+                by_alternative: true,
+                kind: ResolutionKind::Fallback,
+                line_height: line_height.or(other_line_height.filter(|_| stands_in)),
+                ..found
+            };
+        }
         let other = alternative.map(|name| Known::of(&name, true));
         let generic = request
             .generic
@@ -965,6 +1016,7 @@ impl FontBook {
             if let Some(face) = self.find_any(name, request) {
                 return Resolution {
                     uninstalled_substitute: uninstalled,
+                    line_height: line_height.or(other_line_height),
                     ..Resolution::new(request, Some(face), ResolutionKind::Fallback)
                 };
             }
@@ -1352,6 +1404,53 @@ mod tests {
                 .resolve(&FontRequest::new("Calibri Light"))
                 .typographic_ascent()
         );
+    }
+
+    #[test]
+    fn a_stand_in_takes_the_line_height_word_shows_for_the_font_it_replaces() {
+        let fonts = book(&[
+            system(TestFont::new("Liberation Serif")),
+            system(TestFont::new("Liberation Sans")),
+        ]);
+        let georgia = fonts.resolve(&FontRequest::new("Georgia").bold(true));
+        assert_eq!(georgia.kind(), ResolutionKind::Fallback);
+        assert_eq!(georgia.line_height(), Some(1136));
+        assert_eq!(
+            georgia.to_string(),
+            "\"Georgia\" bold → \"Liberation Serif\" (fallback; not installed) with synthetic \
+             bold, on lines as high as those of \"Georgia\""
+        );
+        // Whatever the document gives as Georgia's other name, Word has Georgia.
+        let request = FontRequest::new("Georgia").alternative("Arial");
+        let georgia = fonts.resolve(&request);
+        assert_eq!(georgia.family(), Some("Liberation Sans"));
+        assert_eq!(georgia.line_height(), Some(1136));
+        // Georgia as the other name of a font nothing is known of, but not of one Word has.
+        let request = FontRequest::new("Nowhere Serif").alternative("Georgia");
+        let other = fonts.resolve(&request);
+        assert_eq!(other.line_height(), Some(1136));
+        assert!(
+            other
+                .to_string()
+                .ends_with("as high as those of \"Georgia\"")
+        );
+        let known = fonts.resolve(&FontRequest::new("Verdana").alternative("Georgia"));
+        assert_eq!(known.kind(), ResolutionKind::Fallback);
+        assert_eq!(known.line_height(), None);
+        // A metric-compatible substitute and a font without a measured height keep theirs.
+        for family in ["Arial", "Liberation Serif", "Nowhere Serif"] {
+            let resolution = fonts.resolve(&FontRequest::new(family));
+            assert_eq!(resolution.line_height(), None, "{family}");
+            assert!(!resolution.to_string().contains("lines"), "{resolution}");
+        }
+        // Georgia itself, under its own name and as another font's other name.
+        let fonts = book(&[system(TestFont::new("Georgia"))]);
+        let request = FontRequest::new("Nowhere Serif").alternative("Georgia");
+        for request in [FontRequest::new("Georgia"), request] {
+            let resolution = fonts.resolve(&request);
+            assert_eq!(resolution.family(), Some("Georgia"));
+            assert_eq!(resolution.line_height(), None);
+        }
     }
 
     #[test]

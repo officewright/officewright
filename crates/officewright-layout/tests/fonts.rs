@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use officewright_core::Pt;
-use officewright_font::{FontBook, FontFace};
+use officewright_font::{FontBook, FontFace, FontRequest};
 use officewright_layout::fuzzing::{self, TypoMetrics};
 use officewright_layout::ir::{Document, Inline, RunFonts, RunStyle};
 
@@ -98,6 +98,31 @@ fn line_heights_are_words_for_the_metric_twins() -> TestResult {
         }
     }
     assert_eq!(checked, 12);
+    Ok(())
+}
+
+/// The line heights that fonts standing in for Microsoft's take are those of Word's pages.
+#[test]
+fn line_heights_of_stand_ins_are_words_for_the_fonts_they_replace() -> TestResult {
+    let pitches = word_pitches()?;
+    let mut book = FontBook::new();
+    book.add_dir(repository().join("tests/fonts"))?;
+    for family in ["Georgia"] {
+        let resolution = book.resolve(&FontRequest::new(family));
+        let em = resolution.line_height().ok_or("no line height")?;
+        for size in [11.0, 12.0] {
+            let name = format!("{family} {size} pt");
+            let (_, word) = pitches
+                .iter()
+                .find(|(paragraph, _)| *paragraph == name)
+                .ok_or_else(|| format!("no paragraph {name}"))?;
+            let ours = f64::from(em) / 1000.0 * size;
+            assert!(
+                (ours - word).abs() < 0.02,
+                "{name}: ours {ours:.4}, Word {word:.4}"
+            );
+        }
+    }
     Ok(())
 }
 

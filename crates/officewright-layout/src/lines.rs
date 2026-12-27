@@ -2158,9 +2158,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         let Some(Item::Text(run)) = self.itemized.items.get(item) else {
             return no_font(Pt(10.0));
         };
-        let size = run.formatted_size;
+        let (size, line_height) = (run.formatted_size, run.line_height);
         match run.face.and_then(|id| self.fonts.face(id)) {
-            Some(face) => line_metrics(face.face(), size, TypoRule::default()),
+            Some(face) => {
+                line_metrics(face.face(), size, TypoRule::default()).standing_in(line_height, size)
+            }
             None => no_font(size),
         }
     }
@@ -2180,9 +2182,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
 
     /// The vertical metrics of text in run style `id`, in the face of its first font.
     fn style_metrics(&mut self, id: RunStyleId) -> LineMetrics {
-        let (face, size) = self.style_face(id);
+        let (face, size, line_height) = self.style_face(id);
         match face {
-            Some(face) => line_metrics(face.face(), size, TypoRule::default()),
+            Some(face) => {
+                line_metrics(face.face(), size, TypoRule::default()).standing_in(line_height, size)
+            }
             None => no_font(size),
         }
     }
@@ -2218,8 +2222,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 .is_some_and(|face| face.face().is_symbol())
     }
 
-    /// The face of run style `id`, chosen as for its text, and its size.
-    fn style_face(&mut self, id: RunStyleId) -> (Option<Arc<ShapingFace>>, Pt) {
+    /// The face of run style `id`, chosen as for its text, its size, and the line height of
+    /// the font it stands in for (`Choice::line_height`).
+    fn style_face(&mut self, id: RunStyleId) -> (Option<Arc<ShapingFace>>, Pt, Option<u16>) {
         let style = self.document.run_style(id).cloned().unwrap_or_default();
         let complex = style.complex_script() || style.rtl();
         let (family, size, bold, italic) = if complex {
@@ -2238,7 +2243,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             )
         };
         let choice = self.fonts.choose(family, bold, italic);
-        (choice.face.and_then(|id| self.fonts.face(id)), size)
+        let face = choice.face.and_then(|id| self.fonts.face(id));
+        (face, size, choice.line_height)
     }
 }
 
@@ -3326,6 +3332,44 @@ mod tests {
         let bottom = a.descent.0.max(b.descent.0);
         assert!((line.height.0 - (top + bottom)).abs() < 1e-9, "{line:?}");
         assert!((line.baseline.0 - top).abs() < 1e-9, "{line:?}");
+    }
+
+    #[test]
+    fn lines_in_a_stand_in_for_georgia_are_as_high_as_word_s_in_georgia() {
+        use crate::testing::with_family;
+        // Word sets lines in Georgia 1.136 em apart (`E-line-fonts.docx`): so do lines in
+        // the font that stands in for it, with text and without, while text in that font
+        // under its own name keeps the font's 1.15 em.
+        let book = book(vec![with_family(minimal(), "Liberation Serif")]);
+        for (family, text, height) in [
+            ("Georgia", "A", 13.632),
+            ("Georgia", "", 13.632),
+            ("Liberation Serif", "A", 13.8),
+        ] {
+            let mut document = Document::default();
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new(family))
+                    .with_size(Pt(12.0)),
+            );
+            let inlines = (!text.is_empty()).then(|| Inline::text(text, style));
+            let paragraph = Paragraph::new(style).with_inlines(inlines);
+            let layout = lay_out(
+                &document,
+                &paragraph,
+                Pt(200.0),
+                &mut Fonts::new(&book),
+                &mut Shaper::new(),
+                &Location::default(),
+            );
+            let line = layout.lines.first().expect("a line");
+            assert!((line.height.0 - height).abs() < 1e-9, "{family}: {line:?}");
+            // The baseline parts the line as the face's 0.9 em above it and 0.25 below do.
+            assert!(
+                (line.baseline.0 - height * 0.9 / 1.15).abs() < 1e-9,
+                "{family}: {line:?}"
+            );
+        }
     }
 
     #[test]

@@ -141,6 +141,9 @@ pub(crate) struct TextRun {
     /// The face stands in for a font whose PDF Word writes with its typographic ascent
     /// (`Choice::typographic_ascent`).
     pub(crate) typographic_ascent: bool,
+    /// How high its lines are where the face stands in for a font whose line height is
+    /// known (`Choice::line_height`).
+    pub(crate) line_height: Option<u16>,
     /// The script, as an ISO 15924 code such as `Latn`; `Zyyy` for text that only has
     /// characters common to scripts.
     pub(crate) script: [u8; 4],
@@ -159,6 +162,7 @@ struct Look {
     synthetic_bold: bool,
     synthetic_italic: bool,
     typographic_ascent: bool,
+    line_height: Option<u16>,
     /// Shared between the characters of a language, as each character has a look.
     language: Option<Arc<str>>,
 }
@@ -807,6 +811,7 @@ impl Builder<'_, '_, '_> {
             synthetic_bold: choice.synthetic_bold,
             synthetic_italic: choice.synthetic_italic,
             typographic_ascent: choice.typographic_ascent,
+            line_height: choice.line_height,
             language,
         }
     }
@@ -1159,6 +1164,7 @@ impl Builder<'_, '_, '_> {
                 synthetic_bold: first.look.synthetic_bold,
                 synthetic_italic: first.look.synthetic_italic,
                 typographic_ascent: first.look.typographic_ascent,
+                line_height: first.look.line_height,
                 script: iso15924(script),
                 formatted_size: first.look.formatted_size,
                 language: first.look.language.as_deref().map(str::to_owned),

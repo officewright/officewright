@@ -472,6 +472,7 @@ pub fn check_paragraph(
                 && before.synthetic_bold == run.synthetic_bold
                 && before.synthetic_italic == run.synthetic_italic
                 && before.typographic_ascent == run.typographic_ascent
+                && before.line_height == run.line_height
                 && before.script == run.script
                 && before.language == run.language;
             if cut {

@@ -35,6 +35,10 @@ pub(crate) struct Choice {
     /// own typographic ascent
     /// ([`Resolution::typographic_ascent`](officewright_font::Resolution::typographic_ascent)).
     pub(crate) typographic_ascent: bool,
+    /// How high its lines are in thousandths of the font size, where the face stands in for
+    /// a font whose line height is known
+    /// ([`Resolution::line_height`](officewright_font::Resolution::line_height)).
+    pub(crate) line_height: Option<u16>,
 }
 
 /// The fonts of a layout run.
@@ -156,6 +160,7 @@ impl<'a> Fonts<'a> {
                 ResolutionKind::Exact | ResolutionKind::Alias
             ),
             typographic_ascent: resolution.typographic_ascent(),
+            line_height: resolution.line_height(),
         }
     }
 
@@ -294,6 +299,7 @@ impl<'a> Fonts<'a> {
             synthetic_italic: italic && !is_italic,
             installed: false,
             typographic_ascent: false,
+            line_height: None,
         })
     }
 

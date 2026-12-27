@@ -42,6 +42,22 @@ impl LineMetrics {
     pub(crate) fn height(self) -> Pt {
         Pt(self.ascent.0 + self.descent.0 + self.leading.0)
     }
+
+    /// The metrics of a face that stands in for a font whose lines are `line_height`
+    /// thousandths of `size` high, if that is known: a line of that height without leading,
+    /// whose baseline parts it as the face's own ascent and descent do.
+    pub(crate) fn standing_in(self, line_height: Option<u16>, size: Pt) -> Self {
+        let own = self.ascent.0 + self.descent.0;
+        let Some(height) = line_height.filter(|_| own > 0.0) else {
+            return self;
+        };
+        let scale = f64::from(height) / 1000.0 * size.0 / own;
+        Self {
+            ascent: Pt(self.ascent.0 * scale),
+            descent: Pt(self.descent.0 * scale),
+            leading: Pt(0.0),
+        }
+    }
 }
 
 /// The line metrics of `face` at `size`, as Word takes them: from the `OS/2` table's
@@ -98,6 +114,26 @@ mod tests {
             round(metrics.descent),
             round(metrics.leading),
         )
+    }
+
+    #[test]
+    fn a_stand_in_takes_the_line_height_of_the_font_it_replaces() {
+        let own = LineMetrics {
+            ascent: Pt(9.0),
+            descent: Pt(3.0),
+            leading: Pt(2.0),
+        };
+        assert_eq!(own.standing_in(None, Pt(10.0)), own);
+        let stand_in = own.standing_in(Some(1600), Pt(10.0));
+        assert_eq!((stand_in.ascent, stand_in.descent), (Pt(12.0), Pt(4.0)));
+        assert_eq!((stand_in.leading, stand_in.height()), (Pt(0.0), Pt(16.0)));
+        // A face with no height of its own has no baseline to part a line at.
+        let none = LineMetrics {
+            ascent: Pt(0.0),
+            descent: Pt(0.0),
+            leading: Pt(0.0),
+        };
+        assert_eq!(none.standing_in(Some(1600), Pt(10.0)), none);
     }
 
     #[test]
