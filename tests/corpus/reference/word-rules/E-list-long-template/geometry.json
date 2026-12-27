@@ -1,0 +1,314 @@
+{
+"format": 1,
+"document": "word-rules/E-list-long-template.docx",
+"pdf_sha256": "647bef4bf4c0c4095c1172d8bd916622d1e9ea286f84ec2f58d13660f1b4e9e3",
+"made_with": "pdftotext 26.11.0 -bbox-layout",
+"units": "points, origin at the top left of the page, y downwards",
+"page_count": 1,
+"fonts_not_embedded": [
+"ArialMT"
+],
+"fonts_rasterized_with": [
+{
+"font": "ArialMT",
+"full_name": "Arial",
+"version": "Version 7.07",
+"sha256": "edfbd22a3d088fc2f5d7c79b8c9c732df6dc878a60f0a80be0f92a3c7a634404"
+}
+],
+"compat_flags_dropped": [],
+"compat_flags_added": [
+"useWord2013TrackBottomHyphenation=1"
+],
+"styles_changed": [
+"- docDefaults: pPrDefault/pPr/spacing after=0",
+"- docDefaults: pPrDefault/pPr/spacing line=240",
+"- docDefaults: pPrDefault/pPr/spacing lineRule=auto",
+"- docDefaults: pPrDefault/pPr/widowControl"
+],
+"numbering_changed": [
+"~ abstractNum 0 level 0: lvlText val=%1. --0010 -----0020 -----0030 -----0040 -----0050 -----0060 -----0070 -----0080 -----0090 -----0100 -----0110 -----0120 -----0130 -----0140 -----0150 -----0160 -----0170 -----0180 -----0190 -----0200 -----0210 -----0220 -----0230 -----0240 -----0250 -----0260 -----0270 -----0280 -----0290 -----0300 -> %1. --0010 -----0020 -----0030 -"
+],
+"paragraph_styles_changed": [],
+"page_breaks": [],
+"links": [],
+"destinations": [],
+"pages": [
+{
+"number": 1,
+"width": 595.32,
+"height": 841.92,
+"lines": [
+{
+"text": "1. --0010 -----0020 -----0030 -",
+"box": [
+90.024,
+74.16,
+219.188,
+85.2
+],
+"words": [
+{
+"text": "1.",
+"box": [
+90.024,
+74.16,
+98.436,
+85.2
+]
+},
+{
+"text": "--0010",
+"box": [
+100.94,
+74.16,
+129.928,
+85.2
+]
+},
+{
+"text": "-----0020",
+"box": [
+132.5,
+74.16,
+171.568,
+85.2
+]
+},
+{
+"text": "-----0030",
+"box": [
+174.14,
+74.16,
+213.238,
+85.2
+]
+},
+{
+"text": "-",
+"box": [
+215.81,
+74.16,
+219.188,
+85.2
+]
+}
+]
+},
+{
+"text": "300 characters",
+"box": [
+108.02,
+87.62,
+174.105,
+98.66
+],
+"words": [
+{
+"text": "300",
+"box": [
+108.02,
+87.62,
+124.768,
+98.66
+]
+},
+{
+"text": "characters",
+"box": [
+127.296,
+87.62,
+174.105,
+98.66
+]
+}
+]
+},
+{
+"text": "Case 02: a paragraph after the list",
+"box": [
+72.024,
+101.06,
+222.941,
+112.1
+],
+"words": [
+{
+"text": "Case",
+"box": [
+72.024,
+101.06,
+93.011,
+112.1
+]
+},
+{
+"text": "02:",
+"box": [
+95.429,
+101.06,
+109.538,
+112.1
+]
+},
+{
+"text": "a",
+"box": [
+112.066,
+101.06,
+117.354,
+112.1
+]
+},
+{
+"text": "paragraph",
+"box": [
+119.882,
+101.06,
+165.886,
+112.1
+]
+},
+{
+"text": "after",
+"box": [
+168.348,
+101.06,
+189.975,
+112.1
+]
+},
+{
+"text": "the",
+"box": [
+192.36,
+101.06,
+207.352,
+112.1
+]
+},
+{
+"text": "list",
+"box": [
+209.847,
+101.06,
+222.941,
+112.1
+]
+}
+]
+},
+{
+"text": "Case 01: the text of the item, whose level's w:lvlText has",
+"box": [
+252.05,
+74.16,
+504.016,
+85.2
+],
+"words": [
+{
+"text": "Case",
+"box": [
+252.05,
+74.16,
+273.037,
+85.2
+]
+},
+{
+"text": "01:",
+"box": [
+275.455,
+74.16,
+289.564,
+85.2
+]
+},
+{
+"text": "the",
+"box": [
+292.092,
+74.16,
+307.084,
+85.2
+]
+},
+{
+"text": "text",
+"box": [
+309.48,
+74.16,
+327.089,
+85.2
+]
+},
+{
+"text": "of",
+"box": [
+329.518,
+74.16,
+338.758,
+85.2
+]
+},
+{
+"text": "the",
+"box": [
+341.253,
+74.16,
+356.124,
+85.2
+]
+},
+{
+"text": "item,",
+"box": [
+358.652,
+74.16,
+381.792,
+85.2
+]
+},
+{
+"text": "whose",
+"box": [
+384.188,
+74.16,
+413.433,
+85.2
+]
+},
+{
+"text": "level's",
+"box": [
+415.961,
+74.16,
+443.671,
+85.2
+]
+},
+{
+"text": "w:lvlText",
+"box": [
+446.078,
+74.16,
+486.23,
+85.2
+]
+},
+{
+"text": "has",
+"box": [
+488.648,
+74.16,
+504.016,
+85.2
+]
+}
+]
+}
+]
+}
+]
+}
