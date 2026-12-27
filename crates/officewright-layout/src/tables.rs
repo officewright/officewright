@@ -129,8 +129,9 @@ pub(crate) struct Prepared<'d, 'l> {
     /// `E-table-autofit-*`, in both modes).
     lines: Vec<f64>,
     /// Whether the table's outer borders lie inside its indent and its column, as in
-    /// Word 2013's mode, or its first cell's text lines up with the paragraphs, as in
-    /// earlier modes.
+    /// Word 2013's mode and for a table nested in a cell in every mode
+    /// ([`Self::nested`]), or its first cell's text lines up with the paragraphs, as for
+    /// the other tables in earlier modes.
     borders_inside: bool,
     /// What each grid column needs, for a table that fits its columns to its content.
     needs: Vec<Column>,
@@ -163,6 +164,40 @@ impl<'d, 'l> Prepared<'d, 'l> {
         location: &Location,
         context: &mut Context<'d, '_, '_>,
     ) -> Self {
+        let borders_inside = context.document.settings().compat_mode() >= CompatMode::Word2013;
+        Self::prepare((table, labels), (width, borders_inside), location, context)
+    }
+
+    /// Prepares `table`, nested in a cell whose content is `width` wide, as
+    /// [`new`](Self::new) does a table that is not. Before Word 2013's mode Word does not
+    /// pull it out by its first cell's start margin, as it does those: its render of
+    /// `E-table-nested-empty-para-14.docx` puts the text of a table nested without an
+    /// indent 5.65 pt from the text of the outer cell, its start margin of 5.4 pt and half
+    /// its border of 0.5 pt, and that of `business/report-hhs-usability-test-report.docx`
+    /// (page 3, Word 2007's mode) the text of tables with an indent of 39.6 pt, a start
+    /// margin of 5.75 pt and no border at their start 45.35 pt from it. So it stands where
+    /// Word 2013's mode puts any table, the outer edge of its start border at its indent.
+    /// Hypotheses until a Word render: that it takes its room as in that mode too, and is
+    /// centred or put at the end so, its outer borders counted ([`Self::room`],
+    /// [`Self::outer`]).
+    fn nested(
+        table: &'d Table,
+        labels: &'l [Option<Label>],
+        width: Pt,
+        location: &Location,
+        context: &mut Context<'d, '_, '_>,
+    ) -> Self {
+        Self::prepare((table, labels), (width, true), location, context)
+    }
+
+    /// Prepares `table` with its `labels` for a column `width` wide, its outer borders
+    /// inside its indent and the column where `borders_inside`.
+    fn prepare(
+        (table, labels): (&'d Table, &'l [Option<Label>]),
+        (width, borders_inside): (Pt, bool),
+        location: &Location,
+        context: &mut Context<'d, '_, '_>,
+    ) -> Self {
         let settings = context.document.settings();
         report_unsupported(table, location, context.fonts);
         let rows = placements(table, location, context.fonts);
@@ -172,7 +207,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             table,
             location: location.clone(),
             lines: Vec::new(),
-            borders_inside: settings.compat_mode() >= CompatMode::Word2013,
+            borders_inside,
             needs: Vec::new(),
             // `growAutofit` is one of Word 2010's options, which Word 2013's mode leaves
             // out.
@@ -318,14 +353,21 @@ impl<'d, 'l> Prepared<'d, 'l> {
         needs.into_columns()
     }
 
-    /// The narrowest and the widest the table is laid out, from the outer edge of its
-    /// start border to that of its end border in Word 2013's mode: what a cell that holds
-    /// it needs for it. Word's render of case 7 of `E-table-autofit-15`: the outer column
-    /// is the inner grid, the inner borders and the outer cell's margins. In earlier
-    /// modes the grid alone, a hypothesis. A table that fits its columns to their content
-    /// is measured as it is laid out: one with a width in points takes that width,
-    /// whatever the room, or its minima where `growAutofit` keeps them wider, and one with
-    /// shares of a width in percent as wide as its shares need ([`autofit::natural`]);
+    /// The narrowest and the widest the table, nested in a cell, is laid out, from the
+    /// start of the cell's content to the outer edge of its end border: what the cell needs
+    /// for it. Word's render of case 7 of `E-table-autofit-15`: the outer column is the
+    /// inner grid, the inner borders and the outer cell's margins; that the borders count
+    /// in earlier modes too is a hypothesis. The indent counts: in Word's render of
+    /// `business/report-hhs-usability-test-report.docx` (page 3, Word 2007's mode) two
+    /// columns that want 234 and 239.4 pt share 437.4 pt, each cell, with margins of 10.8
+    /// pt, holding a table 143.6 pt wide at an indent of 39.6 pt, and the first is 217.15
+    /// pt wide, where minima without the indents would make it 216.6 pt. Hypotheses until a Word
+    /// render: it counts in Word 2013's mode too, one to the left of the cell's content
+    /// takes as much off, and a table centred or at the end needs its width alone. A table
+    /// that fits its columns to their content is measured as it is laid out: one with a
+    /// width in points takes that width, whatever the room (as those of that report do),
+    /// or its minima where `growAutofit` keeps them wider, and one with shares of a width
+    /// in percent as wide as its shares need ([`autofit::natural`]); the last two are
     /// hypotheses, as no render nests one.
     fn widths(&self) -> (f64, f64) {
         let outer = self.outer();
@@ -344,11 +386,13 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 - self.lines.first().copied().unwrap_or(0.0);
             (total, total)
         };
-        (min + outer, max + outer)
+        let beside = outer + self.start_indent();
+        (min + beside, max + beside)
     }
 
-    /// The room the table's outer borders take beyond its grid in Word 2013's mode: half
-    /// of each, at its start and at its end, in its first row.
+    /// The room the table's outer borders take beyond its grid where they lie inside its
+    /// indent and its column, as in Word 2013's mode: half of each, at its start and at
+    /// its end, in its first row.
     fn outer(&self) -> f64 {
         if !self.borders_inside {
             return 0.0;
@@ -1452,8 +1496,9 @@ impl<'d, 'l> Prepared<'d, 'l> {
         // `E-table-autofit-*`: a table aligned at the start sits at its indent, in Word
         // 2013's mode with the outer edge of its start border there, in earlier modes
         // pulled out by its first cell's start margin, so that its text lines up with the
-        // paragraphs'; a centred table is centred, its borders included in Word 2013's
-        // mode, whatever its indent. A table at the end is placed likewise, by hypothesis.
+        // paragraphs', unless it is nested in a cell (`Self::nested`); a centred table is
+        // centred, its borders included in Word 2013's mode, whatever its indent. A table
+        // at the end is placed likewise, by hypothesis.
         let edge = if self.borders_inside {
             self.vertical_border(0, 0)
                 .map_or(0.0, |border| border.width().0 / 2.0)
@@ -1487,20 +1532,33 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// taking `outer` beyond it: Word's renders of `E-table-autofit-*` (100 %), in Word
     /// 2013's mode the column less the indent and the outer borders, in earlier modes the
     /// column less the indent and with the first cell's start margin and the last cell's
-    /// end margin, by which the table reaches past it on either side. A centred table, or
-    /// one at the end, ignores the indent, and in earlier modes is not pulled out:
-    /// hypotheses.
+    /// end margin, by which the table reaches past it on either side, unless it is nested
+    /// in a cell ([`Self::nested`]). A centred table, or one at the end, ignores the
+    /// indent, and in earlier modes is not pulled out: hypotheses.
     fn room(&self, width: f64, outer: f64) -> f64 {
-        let props = self.table.props();
-        let start =
-            props.alignment() != TableAlignment::Center && props.alignment() != TableAlignment::End;
-        let indent = if start { props.indent().0 } else { 0.0 };
-        let margins = if self.borders_inside || !start {
+        let margins = if self.borders_inside || !self.at_start() {
             0.0
         } else {
             self.first_start_margin() + self.last_end_margin()
         };
-        width - indent - outer + margins
+        width - self.start_indent() - outer + margins
+    }
+
+    /// Whether the table is aligned at the start of its column, where its indent counts.
+    fn at_start(&self) -> bool {
+        !matches!(
+            self.table.props().alignment(),
+            TableAlignment::Center | TableAlignment::End
+        )
+    }
+
+    /// The indent of a table aligned at the start of its column; nothing for another.
+    fn start_indent(&self) -> f64 {
+        if self.at_start() {
+            self.table.props().indent().0
+        } else {
+            0.0
+        }
     }
 
     /// The end margin of the last cell of the first row.
@@ -2382,7 +2440,7 @@ fn stack<'d>(
                     height += paragraph::space_after(document, above.props()).0;
                 }
                 let rest = labels.list.get(labels.next..).unwrap_or(&[]);
-                let nested = Prepared::new(table, rest, width, location, context);
+                let nested = Prepared::nested(table, rest, width, location, context);
                 let mut bands = Vec::new();
                 let mut closings = Vec::new();
                 for band in 0..nested.band_count() {
@@ -2461,7 +2519,7 @@ fn block_widths<'d>(
                     None => {
                         let rest = labels.list.get(labels.next..).unwrap_or(&[]);
                         let widths =
-                            Prepared::new(table, rest, Pt(0.0), location, context).widths();
+                            Prepared::nested(table, rest, Pt(0.0), location, context).widths();
                         context.measured.insert(key, widths);
                         widths
                     }
@@ -5095,6 +5153,150 @@ mod tests {
             ])]);
         let (lines_x, _) = laid(&document, &table, (400.0, &[]));
         assert_eq!(lines_x, [26.0, 126.0]);
+    }
+
+    #[test]
+    fn a_nested_table_is_not_pulled_out_by_its_cell_margin_in_any_mode() {
+        // Where the text of the cells of a table nested in a cell starts, from where the
+        // text of the outer cell does, which is 200 pt wide; the outer table is pulled out
+        // before Word 2013's mode.
+        let side = |points: f64| BorderSide::Line(Border::default().with_width(Pt(points)));
+        let ruled = borders(0.5);
+        // Lines above and below the rows only, as in the report below.
+        let open = TableBorders::default()
+            .with_top(side(0.5))
+            .with_bottom(side(0.5))
+            .with_inside_horizontal(side(0.5));
+        let start = |points: f64| {
+            CellMargins::default()
+                .with_start(Pt(points))
+                .with_end(Pt(points))
+        };
+        let full = PreferredWidth::Percent(100.0);
+        let cases = [
+            // Word's render of E-table-nested-empty-para-14: columns of 75 pt, no indent.
+            (fixed_props().with_borders(ruled), [5.65, 5.65 + 75.0]),
+            // Word's render of business/report-hhs-usability-test-report (page 3, Word 2007's
+            // mode): an indent of 39.6 pt, margins of 5.75 pt and no border at the start.
+            (
+                fixed_props()
+                    .with_borders(open)
+                    .with_cell_margins(start(5.75))
+                    .with_indent(Pt(39.6)),
+                [45.35, 45.35 + 75.0],
+            ),
+            // Hypotheses: centred, at the end, and as wide as the cell, the borders of the
+            // table inside the 200 pt.
+            (
+                fixed_props()
+                    .with_borders(ruled)
+                    .with_alignment(TableAlignment::Center),
+                [30.4, 105.4],
+            ),
+            (
+                fixed_props()
+                    .with_borders(ruled)
+                    .with_alignment(TableAlignment::End),
+                [55.15, 130.15],
+            ),
+            (
+                fixed_props()
+                    .with_borders(ruled)
+                    .with_indent(Pt(10.0))
+                    .with_width(full),
+                [15.65, 15.65 + 189.5 / 2.0],
+            ),
+        ];
+        for mode in [
+            CompatMode::Word2007,
+            CompatMode::Word2010,
+            CompatMode::Word2013,
+        ] {
+            let (document, style) = document(mode);
+            for (props, expected) in &cases {
+                let inner = Table::default()
+                    .with_grid([Pt(75.0), Pt(75.0)])
+                    .with_props(props.clone())
+                    .with_rows(vec![row(vec![
+                        cell(vec![lines(style, 1, "A")]),
+                        cell(vec![lines(style, 1, "A")]),
+                    ])]);
+                let outer = Table::default()
+                    .with_grid([Pt(210.8)])
+                    .with_props(fixed_props())
+                    .with_rows(vec![row(vec![cell(vec![
+                        lines(style, 1, "A"),
+                        inner.into(),
+                        Paragraph::new(style).into(),
+                    ])])]);
+                let (_, bands) = laid(&document, &outer, (400.0, &[]));
+                let x: Vec<f64> = glyphs(&bands[0]).iter().map(|(x, _, _)| *x).collect();
+                let inner: Vec<f64> = x.iter().skip(1).map(|at| at - x[0]).collect();
+                assert!(at(&inner, expected), "{mode:?}: {inner:?} for {expected:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_nested_table_s_indent_and_borders_count_in_what_its_cell_needs() {
+        let nested = |style: RunStyleId, width: f64, props: TableProps| {
+            let inner = Table::default()
+                .with_grid([Pt(width)])
+                .with_props(props.with_width(PreferredWidth::Points(Pt(width))))
+                .with_rows(vec![row(vec![cell(vec![lines(style, 1, "A")])])]);
+            cell(vec![inner.into(), Paragraph::new(style).into()])
+        };
+        // Word's render of business/report-hhs-usability-test-report (page 3, Word 2007's
+        // mode): columns that want 234 and 239.4 pt in a room of 437.4 pt, each holding a
+        // table 143.6 pt wide at an indent of 39.6 pt, are 4343 and 4405 twips wide in the
+        // copy Word saved: each gives up of what it wants beyond 194 pt.
+        let (report, style) = document(CompatMode::Word2007);
+        let indented = |width: f64| {
+            nested(style, 143.6, TableProps::default().with_indent(Pt(39.6)))
+                .with_width(PreferredWidth::Points(Pt(width)))
+        };
+        let outer = Table::default()
+            .with_grid([Pt(217.15), Pt(220.25)])
+            .with_props(TableProps::default().with_indent(Pt(5.4)))
+            .with_rows(vec![row(vec![indented(234.0), indented(239.4)])]);
+        let (lines_x, _) = laid(&report, &outer, (432.0, &[]));
+        assert!(
+            at(&lines_x, &[0.0, 234.0 - 36.0 * 40.0 / 85.4, 437.4]),
+            "{lines_x:?}"
+        );
+        assert!((lines_x[1] - 217.15).abs() < 0.05, "{lines_x:?}");
+        // Hypotheses: the indent and the borders count in every mode, a table that starts
+        // left of its cell's content needs as much less, and the indent of a centred one
+        // does not count.
+        for mode in [CompatMode::Word2010, CompatMode::Word2013] {
+            let (document, style) = document(mode);
+            let props = || TableProps::default().with_borders(borders(1.0));
+            let cases = [
+                (props(), 100.0 + 1.0),
+                (props().with_indent(Pt(30.0)), 100.0 + 1.0 + 30.0),
+                (props().with_indent(Pt(-30.0)), 100.0 + 1.0 - 30.0),
+                (
+                    props()
+                        .with_indent(Pt(30.0))
+                        .with_alignment(TableAlignment::Center),
+                    100.0 + 1.0,
+                ),
+                // All of it left of the content: nothing but the outer cell's margins.
+                (props().with_indent(Pt(-200.0)), 0.0),
+            ];
+            for (props, needed) in cases {
+                let outer = Table::default()
+                    .with_grid([Pt(50.0)])
+                    .with_rows(vec![row(vec![nested(style, 100.0, props)])]);
+                let (lines_x, _) = laid(&document, &outer, (400.0, &[]));
+                let width = lines_x[1] - lines_x[0];
+                let expected = needed + 10.8;
+                assert!(
+                    (width - expected).abs() < 1e-9,
+                    "{mode:?}: {width} for {expected}"
+                );
+            }
+        }
     }
 
     #[test]
