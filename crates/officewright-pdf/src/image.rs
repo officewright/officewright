@@ -184,20 +184,12 @@ struct Plane {
 }
 
 impl Plane {
-    fn new(samples: Vec<u8>, channels: usize) -> Self {
+    fn new(data: Kept, channels: usize) -> Self {
         Self {
-            data: Kept::new(samples),
+            data,
             bits: 8,
             channels,
             filtered: false,
-        }
-    }
-
-    /// The alpha that `samples` of `bits` bits give.
-    fn alpha(samples: Vec<u8>, bits: u8) -> Self {
-        Self {
-            bits,
-            ..Self::new(samples, 1)
         }
     }
 
@@ -214,7 +206,7 @@ impl Plane {
             };
         }
         let rows = data.data().unwrap_or_default();
-        Self::new(unfiltered(&rows, width, channels), channels)
+        Self::new(Kept::new(unfiltered(&rows, width, channels)), channels)
     }
 
     /// The samples of a plane whose rows have `width` pixels.
@@ -334,6 +326,62 @@ impl ColorSpace {
     }
 }
 
+/// What the images of a document may take that are decoded, over what their files let
+/// expect: one for all the images of a document, given to [`Image::from_bytes_within`].
+///
+/// A PNG file that is interlaced, or whose palette has entries between opaque and
+/// transparent, is decoded, and its pixels are compressed again. For the files programs write
+/// that takes about as much as the file. A file made for it can hold a thousand times as
+/// much, since its filters turn a few bytes into noise; some such files together would take
+/// gigabytes and minutes. An image that needs more than is left is refused, and uses the
+/// rest up, since compressing it that far took the time already; then only images that take
+/// no more than their files let expect are read.
+///
+/// One of the drawing primitives the layout engine paints with: public, but exempt from
+/// semantic versioning until officewright 1.0 (feature `unstable-drawing`).
+#[derive(Debug)]
+pub struct ImageAllowance {
+    left: usize,
+}
+
+impl ImageAllowance {
+    /// The allowance of a document unless [`new`](Self::new) sets another: 64 MiB, more than
+    /// a hundred screenshots lose with their filters.
+    const DEFAULT: usize = 1 << 26;
+
+    /// How many times the data of its file a decoded image may take before the allowance
+    /// is touched.
+    const TIMES: usize = 4;
+
+    /// An allowance of `bytes` over four times the data of the files.
+    pub fn new(bytes: usize) -> Self {
+        Self { left: bytes }
+    }
+
+    /// `samples` as they are kept for an image whose file has `compressed` bytes of data,
+    /// and of which `taken` bytes are kept already.
+    fn keep(
+        &mut self,
+        samples: Vec<u8>,
+        compressed: usize,
+        taken: usize,
+    ) -> std::result::Result<Kept, Problem> {
+        let expected = compressed.saturating_mul(Self::TIMES).saturating_sub(taken);
+        let Some(kept) = Kept::within(samples, expected.saturating_add(self.left)) else {
+            self.left = 0;
+            return Err(Problem::AllowanceUsedUp);
+        };
+        self.left -= kept.room().saturating_sub(expected).min(self.left);
+        Ok(kept)
+    }
+}
+
+impl Default for ImageAllowance {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT)
+    }
+}
+
 impl Image {
     /// Reads a JPEG or PNG file.
     ///
@@ -349,7 +397,7 @@ impl Image {
             path: path.to_owned(),
             source,
         })?;
-        Self::read(data.into(), Some(path))
+        Self::read(data.into(), Some(path), &mut ImageAllowance::default())
     }
 
     /// Reads a JPEG or PNG file in memory.
@@ -365,14 +413,34 @@ impl Image {
     ///   of a critical PNG chunk, missing or invalid headers, or compressed data that
     ///   does not decompress to the size its header gives.
     /// - [`Error::ImageTooLarge`] for a PNG whose pixel data would exceed 256 MiB.
+    /// - [`Error::DecodedImagesTooLarge`] for a PNG that needs more than an
+    ///   [`ImageAllowance`] of its own.
     pub fn from_bytes(data: impl Into<Arc<[u8]>>) -> Result<Self> {
-        Self::read(data.into(), None)
+        Self::from_bytes_within(data, &mut ImageAllowance::default())
     }
 
-    fn read(source: Arc<[u8]>, path: Option<&Path>) -> Result<Self> {
+    /// Reads a JPEG or PNG file in memory for a document whose decoded images share
+    /// `allowance`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`from_bytes`](Self::from_bytes); [`Error::DecodedImagesTooLarge`] is for a
+    /// PNG that needs more than is left of `allowance`.
+    pub fn from_bytes_within(
+        data: impl Into<Arc<[u8]>>,
+        allowance: &mut ImageAllowance,
+    ) -> Result<Self> {
+        Self::read(data.into(), None, allowance)
+    }
+
+    fn read(
+        source: Arc<[u8]>,
+        path: Option<&Path>,
+        allowance: &mut ImageAllowance,
+    ) -> Result<Self> {
         let path = || path.map(Path::to_owned);
         let (width, height, encoding) = if source.starts_with(PNG_SIGNATURE) {
-            read_png(&source).map_err(|problem| problem.error(path()))?
+            read_png(&source, allowance).map_err(|problem| problem.error(path()))?
         } else if source.starts_with(b"\xFF\xD8") {
             read_jpeg(&source).map_err(|problem| problem.error(path()))?
         } else {
@@ -513,6 +581,8 @@ enum Problem {
     Malformed(String),
     Unsupported(String),
     TooLarge,
+    /// The decoded image needs more than is left of its [`ImageAllowance`].
+    AllowanceUsedUp,
 }
 
 impl Problem {
@@ -521,6 +591,7 @@ impl Problem {
             Self::Malformed(reason) => Error::MalformedImage { path, reason },
             Self::Unsupported(reason) => Error::UnsupportedImage { path, reason },
             Self::TooLarge => Error::ImageTooLarge { path },
+            Self::AllowanceUsedUp => Error::DecodedImagesTooLarge { path },
         }
     }
 }
@@ -1285,7 +1356,10 @@ struct Pass {
 /// Reads a PNG file (PNG specification, third edition): its header, palette, transparency
 /// and compressed data, checking the CRC of every critical chunk and that the data
 /// decompresses to the size the header gives.
-fn read_png(data: &[u8]) -> std::result::Result<(u32, u32, Encoding), Problem> {
+fn read_png(
+    data: &[u8],
+    allowance: &mut ImageAllowance,
+) -> std::result::Result<(u32, u32, Encoding), Problem> {
     let mut at = PNG_SIGNATURE.len();
     let mut header = None;
     let mut palette = None;
@@ -1435,6 +1509,14 @@ fn read_png(data: &[u8]) -> std::result::Result<(u32, u32, Encoding), Problem> {
     if pass_through {
         let alpha = keyed
             .and_then(|keyed| keyed_alpha(header, &rows, palette.as_deref(), keyed, alpha_bits));
+        drop(rows);
+        let alpha = match alpha {
+            Some(alpha) => Some(Plane {
+                bits: alpha_bits,
+                ..Plane::new(allowance.keep(alpha, compressed.len(), 0)?, 1)
+            }),
+            None => None,
+        };
         return Ok((
             header.width,
             header.height,
@@ -1463,7 +1545,11 @@ fn read_png(data: &[u8]) -> std::result::Result<(u32, u32, Encoding), Problem> {
         ColorSpace::Indexed(_) => ColorSpace::Rgb,
         space => space,
     };
-    let alpha = alpha.filter(|alpha| alpha.iter().any(|&a| a != 255));
+    let samples = allowance.keep(samples, compressed.len(), 0)?;
+    let alpha = match alpha.filter(|alpha| alpha.iter().any(|&a| a != 255)) {
+        Some(alpha) => Some(allowance.keep(alpha, compressed.len(), samples.room())?),
+        None => None,
+    };
     Ok((
         header.width,
         header.height,
@@ -1484,7 +1570,7 @@ fn keyed_alpha(
     palette: Option<&[u8]>,
     transparency: &[u8],
     bits: u8,
-) -> Option<Plane> {
+) -> Option<Vec<u8>> {
     let width = usize::try_from(header.width).unwrap_or(usize::MAX);
     let length = usize::try_from(header.row_bytes(header.width.into())).unwrap_or(usize::MAX);
     let pixel = usize::try_from(header.channels()).unwrap_or(1) * usize::from(header.bits);
@@ -1508,7 +1594,7 @@ fn keyed_alpha(
         }
         true
     });
-    (!opaque).then(|| Plane::alpha(samples, bits))
+    (!opaque).then_some(samples)
 }
 
 /// The colours and the alpha of the checked `rows` of an image that has both and is not
@@ -2978,6 +3064,101 @@ pub(crate) mod tests {
                 assert!(compress_to_vec_zlib(&samples, 6).len() > samples.len() / 4);
             }
         }
+    }
+
+    /// A square, interlaced RGBA file of `size` pixels a side whose rows all have the same
+    /// byte everywhere and the filter that makes noise of it, and the length of its data.
+    fn noise_once_decoded(size: u32) -> (Vec<u8>, usize) {
+        let mut png = Png::new(1, 1, 6, 8);
+        (png.width, png.height, png.interlaced) = (size, size, true);
+        let header = Header {
+            width: size,
+            height: size,
+            bits: 8,
+            color_type: 6,
+            interlaced: true,
+        };
+        let mut rows = Vec::new();
+        for pass in header.passes() {
+            for _ in 0..pass.height {
+                rows.push(3);
+                rows.resize(rows.len() + 4 * pass.width as usize, 50);
+            }
+        }
+        let data = compress_to_vec_zlib(&rows, 6);
+        (png.encode_with(&data), data.len())
+    }
+
+    #[test]
+    fn the_decoded_images_of_a_document_share_an_allowance() {
+        let (file, length) = noise_once_decoded(256);
+        assert!(file.len() < 4000, "{}", file.len());
+        let read = |allowance: &mut ImageAllowance| {
+            Image::from_bytes_within(file.clone(), allowance).map(|image| {
+                let Encoding::Decoded { samples, alpha, .. } = &image.inner.encoding else {
+                    panic!("not decoded: {image:?}");
+                };
+                samples.data.room() + alpha.as_ref().unwrap().data.room()
+            })
+        };
+        let mut allowance = ImageAllowance::default();
+        let room = read(&mut allowance).unwrap();
+        assert!(room > 100_000, "{room}");
+        // What it takes over four times its data is gone from the allowance.
+        let taken = ImageAllowance::DEFAULT - allowance.left;
+        assert_eq!(taken, room - 4 * length);
+        // Again and again, to the byte.
+        allowance.left = 2 * taken;
+        assert_eq!(read(&mut allowance).unwrap(), room);
+        assert_eq!(allowance.left, taken);
+        assert_eq!(read(&mut allowance).unwrap(), room);
+        assert_eq!(allowance.left, 0);
+        // A byte less is not enough, and the image that needs it uses up what is left.
+        allowance.left = taken - 1;
+        let err = read(&mut allowance).unwrap_err();
+        assert!(
+            matches!(err, Error::DecodedImagesTooLarge { path: None }),
+            "{err}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "image data is too large: decoded, the document's images would take far more \
+             room than their files"
+        );
+        assert_eq!(allowance.left, 0);
+        // Files whose pixels compress as they did are read all the same.
+        for (color_type, interlaced) in [(6, true), (6, false), (2, true), (0, false)] {
+            let mut png = Png::new(60, 60, color_type, 8);
+            let pixel = png.pixels[7].clone();
+            png.pixels.fill(pixel);
+            png.interlaced = interlaced;
+            Image::from_bytes_within(png.encode(), &mut allowance).unwrap();
+            assert_eq!(allowance.left, 0);
+        }
+    }
+
+    #[test]
+    fn the_alpha_of_a_palette_counts_against_the_allowance() {
+        // Indices that a filter makes noise of, each with an alpha of its own.
+        let mut png = Png::new(1, 1, 3, 8);
+        (png.width, png.height) = (300, 300);
+        png.palette = Some(vec![9; 768]);
+        png.transparency = Some((0..=255).rev().collect());
+        let row = [vec![3], vec![50; 300]].concat();
+        let file = png.encode_with(&compress_to_vec_zlib(&row.repeat(300), 6));
+        let mut allowance = ImageAllowance::default();
+        let image = Image::from_bytes_within(file.clone(), &mut allowance).unwrap();
+        assert!(matches!(
+            &image.inner.encoding,
+            Encoding::Png { alpha: Some(alpha), .. } if alpha.data.room() > 40_000
+        ));
+        let taken = ImageAllowance::DEFAULT - allowance.left;
+        assert!(taken > 30_000, "{taken}");
+        allowance.left = taken - 1;
+        assert!(matches!(
+            Image::from_bytes_within(file, &mut allowance),
+            Err(Error::DecodedImagesTooLarge { path: None })
+        ));
     }
 
     #[test]

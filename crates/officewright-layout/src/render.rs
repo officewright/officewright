@@ -283,7 +283,7 @@ fn render(
 struct PdfPages<'a> {
     document: &'a Document,
     pdf_fonts: HashMap<(FaceId, bool), Option<pdf::Font>>,
-    images: HashMap<ImageId, Option<pdf::Image>>,
+    images: Images,
     pdf: pdf::Document,
     /// What painting reported, for the report of the layout pass whose PDF this is.
     notes: Notes,
@@ -291,6 +291,15 @@ struct PdfPages<'a> {
     /// The pages painted, and the most pages laid out and not yet painted at once.
     painted: usize,
     most_waiting: usize,
+}
+
+/// The pictures drawn so far.
+#[derive(Default)]
+struct Images {
+    /// The PDF image of each; `None` for one that cannot be drawn.
+    drawn: HashMap<ImageId, Option<pdf::Image>>,
+    /// What those that had to be decoded may still take over the size of their files.
+    allowance: pdf::ImageAllowance,
 }
 
 /// The bookmarks painted so far, and the links, which wait for the last page: a page may
@@ -405,7 +414,7 @@ impl<'a> PdfPages<'a> {
         Self {
             document,
             pdf_fonts: HashMap::new(),
-            images: HashMap::new(),
+            images: Images::default(),
             pdf,
             notes: Notes::default(),
             links: Links::default(),
@@ -451,8 +460,7 @@ struct Painter<'a, 'f, 'b> {
     /// the substitute of a font Word writes with its typographic ascent (`true`); `None`
     /// for one that cannot be embedded.
     pdf_fonts: HashMap<(FaceId, bool), Option<pdf::Font>>,
-    /// The PDF image of every picture drawn so far; `None` for one that cannot be drawn.
-    images: HashMap<ImageId, Option<pdf::Image>>,
+    images: Images,
     pdf: pdf::Document,
     /// What painting reported.
     notes: Notes,
@@ -872,11 +880,11 @@ impl Painter<'_, '_, '_> {
                 "cropped, turned or mirrored pictures are drawn whole and upright".to_owned(),
             );
         }
-        let image = match self.images.get(&item.image) {
+        let image = match self.images.drawn.get(&item.image) {
             Some(image) => image.clone(),
             None => {
                 let image = self.load_image(item.image);
-                self.images.insert(item.image, image.clone());
+                self.images.drawn.insert(item.image, image.clone());
                 image
             }
         };
@@ -916,7 +924,8 @@ impl Painter<'_, '_, '_> {
         let data = self.document.image(id)?;
         match data.format() {
             ImageFormat::Png | ImageFormat::Jpeg => {
-                match pdf::Image::from_bytes(data.bytes().clone()) {
+                let allowance = &mut self.images.allowance;
+                match pdf::Image::from_bytes_within(data.bytes().clone(), allowance) {
                     Ok(image) => Some(image),
                     Err(err) => {
                         self.note(
@@ -1568,7 +1577,7 @@ mod tests {
             document: &document,
             fonts: &mut fonts,
             pdf_fonts: HashMap::new(),
-            images: HashMap::new(),
+            images: Images::default(),
             pdf: pdf::Document::new(),
             notes: Notes::default(),
             links: Links::default(),
@@ -1613,7 +1622,7 @@ mod tests {
             document: &document,
             fonts: &mut fonts,
             pdf_fonts: HashMap::new(),
-            images: HashMap::new(),
+            images: Images::default(),
             pdf: pdf::Document::new(),
             notes: Notes::default(),
             links: Links::default(),
@@ -1650,7 +1659,7 @@ mod tests {
             document: &document,
             fonts: &mut fonts,
             pdf_fonts: HashMap::new(),
-            images: HashMap::new(),
+            images: Images::default(),
             pdf: pdf::Document::new(),
             notes: Notes::default(),
             links: Links::default(),
@@ -1787,7 +1796,7 @@ mod tests {
             document,
             fonts: &mut fonts,
             pdf_fonts: HashMap::new(),
-            images: HashMap::new(),
+            images: Images::default(),
             pdf: pdf::Document::new(),
             notes: Notes::default(),
             links: Links::default(),
@@ -1964,7 +1973,7 @@ mod tests {
             document: &document,
             fonts: &mut fonts,
             pdf_fonts: HashMap::new(),
-            images: HashMap::new(),
+            images: Images::default(),
             pdf: pdf::Document::new(),
             notes: Notes::default(),
             links: Links::default(),
@@ -2060,6 +2069,59 @@ mod tests {
         let all = messages(&report);
         assert!(all.iter().any(|m| m.contains("emf")), "{all:?}");
         assert!(all.iter().any(|m| m.contains("cropped")), "{all:?}");
+    }
+
+    /// 32 by 32 pixels, interlaced: every row has the same byte everywhere, and the filter
+    /// that makes noise of it.
+    const NOISE: &[u8] = b"\
+        \x89PNG\x0D\x0A\x1A\x0A\0\0\0\x0DIHDR\0\0\0\x20\0\0\0\x20\x08\x06\0\0\x01\x04\x7DJb\
+        \0\0\x004IDATx\xDA\xED\xCE1\x0D\0\0\x08\x03\xC1\x01G\xF8\x17\xC7\x8E\0\xE8p\x1D\x09\
+        \xF9\x5C\xF5Z\x85\x1C\x3C\xE4\x3E\x08\x08\x08\x08\x08\x08\x5C\x0E\0\0\0\0\0\0\xE0\
+        \x1D0\x5F\xF5\x20\xE2\xD1\xC4\xE4M\0\0\0\0IEND\xAEB\x60\x82";
+
+    #[test]
+    fn the_decoded_pictures_of_a_document_share_an_allowance() {
+        // Three pictures that take about 2,000 bytes more, decoded, than their files let
+        // expect, where 3,000 are allowed, and one that takes no more than its file.
+        let mut document = Document::default();
+        let mut image = |data: &[u8]| {
+            document.add_image(crate::ir::ImageData::new(ImageFormat::Png, data.to_vec()))
+        };
+        let images = [image(NOISE), image(NOISE), image(NOISE), image(&PIXEL)];
+        let book = crate::testing::book(vec![crate::testing::minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let mut painter = Painter {
+            document: &document,
+            fonts: &mut fonts,
+            pdf_fonts: HashMap::new(),
+            images: Images {
+                allowance: pdf::ImageAllowance::new(3000),
+                ..Images::default()
+            },
+            pdf: pdf::Document::new(),
+            notes: Notes::default(),
+            links: Links::default(),
+        };
+        let mut left = 10.0;
+        let items = images.map(|image| {
+            left += 10.0;
+            DisplayItem::Image(picture(image, left, 20.0, 10.0, 10.0))
+        });
+        let drawn = painter.drawn(Pt(100.0), Pt(200.0), &items);
+        let at: Vec<f64> = image_boxes(&drawn)
+            .iter()
+            .map(|(left, ..)| left.0)
+            .collect();
+        assert_eq!(at, [20.0, 50.0]);
+        assert_eq!(fills(&drawn).len(), 2);
+        let notes: Vec<&str> = painter.notes.entries.iter().map(|(.., m)| &**m).collect();
+        assert_eq!(
+            notes,
+            [
+                "a picture is drawn as a grey box: image data is too large: decoded, the \
+                 document's images would take far more room than their files"
+            ]
+        );
     }
 
     #[test]
@@ -2257,7 +2319,7 @@ mod tests {
             document: &document,
             fonts: &mut fonts,
             pdf_fonts: HashMap::new(),
-            images: HashMap::new(),
+            images: Images::default(),
             pdf: pdf::Document::new(),
             notes: Notes::default(),
             links: Links::default(),
@@ -2647,7 +2709,7 @@ mod tests {
             document: &document,
             fonts: &mut fonts,
             pdf_fonts: HashMap::new(),
-            images: HashMap::new(),
+            images: Images::default(),
             pdf: pdf::Document::new(),
             notes: Notes::default(),
             links: Links::default(),
