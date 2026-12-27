@@ -942,7 +942,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// between its edges where there are none. Its text fills the parts in turn, going on
     /// to the next where a part wraps, or where what would start a part that is not the
     /// last does not fit in it, which leaves that part empty (`Breaker::fit`); a part after
-    /// one that ends otherwise, or after the paragraph's end, stays empty. While no part
+    /// one that ends otherwise, after the paragraph's end, or before an absolute position
+    /// tab whose place the text has passed, which goes to it on the next line, stays empty.
+    /// While no part
     /// holds any of the line's text, the next is fitted as the line is, the paragraph's
     /// first or not. The parts make one line, whose height is that of all their text (see
     /// [`Line`]). The cut each part ends at that is shaped again goes into `splices`, in
@@ -967,9 +969,10 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             });
         }
         let mut joined = false;
+        let mut passed = self.passed_place(start, end);
         while let Some(&room) = parts.next() {
             let from = line.pieces.len();
-            if !last && line.end == LineEnd::Wrap {
+            if !last && line.end == LineEnd::Wrap && !passed {
                 self.room = Some(room);
                 self.part_follows = parts.peek().is_some();
                 let (next, part, next_last) = make(self, end, first && end == start);
@@ -984,6 +987,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 line.width = Pt(part.start.0 + part.width.0 - line.start.0);
                 line.end = part.end;
                 line.overflow |= part.overflow;
+                passed = self.passed_place(end, next);
                 (end, last, joined) = (next, next_last, true);
             }
             line.parts.push(Part {
@@ -997,6 +1001,20 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         self.room = None;
         self.part_follows = false;
         (end, line, last)
+    }
+
+    /// Whether the text from unit `start` to `end`, which the line's current part holds, is
+    /// followed by an absolute position tab whose place that part or one before it holds, so
+    /// that no later part of the line does.
+    fn passed_place(&self, start: usize, end: usize) -> bool {
+        let tab = self
+            .units
+            .get(end)
+            .and_then(|unit| self.position_tab(unit.kind.item()));
+        let (Some(tab), Some((_, to))) = (tab, self.room) else {
+            return false;
+        };
+        end > start && self.position_stop(tab, to, to).0.position.0 <= to.0 + EPSILON
     }
 
     /// The line from unit `start` that first fit chose, placed: after shaping again the
@@ -1224,10 +1242,13 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     let tab = self.position_tab(*item).unwrap_or_default();
                     let (stop, end) = self.position_stop(tab, cursor.x, right);
                     // A line past the place ends before the tab, which goes to it on the
-                    // next line (ECMA-376 Part 1, §17.3.3.23), in an earlier part of a line
-                    // beside floating objects on the part that holds the place. A tab at
-                    // the start of the line, or after its list label alone, stays there and
-                    // takes no room: no later line would start before the place.
+                    // next line (ECMA-376 Part 1, §17.3.3.23). A part of a line beside
+                    // floating objects ends before a tab to a place in a later one. A tab at
+                    // the start of a line or a part, or after the list label alone, stays
+                    // there and takes no room, so that no line is left without text for it,
+                    // though the line after a first line with an indent of its own may start
+                    // before the place; and so does a tab right at its place. Hypotheses
+                    // until Word renders them (#785).
                     let past =
                         cursor.x.0 > stop.position.0 + EPSILON && cursor.x.0 > own.0 + EPSILON;
                     let later = self.part_follows && stop.position.0 > end.0 + EPSILON;
@@ -4869,6 +4890,62 @@ mod tests {
             extents(&layout),
             [[(0.0, 6.0), (6.0, 254.0), (254.0, 260.0)]]
         );
+    }
+
+    #[test]
+    fn beside_an_object_a_position_tab_past_its_place_goes_to_the_next_line() {
+        use PositionTabAlignment::{Center, Start};
+        let beside = |left, right| crate::wrap::Exclusion {
+            left,
+            right,
+            ..object_in_the_middle()[0].clone()
+        };
+        let lay = |before: &'static str, alignment, objects: &[crate::wrap::Exclusion]| {
+            let make = move |small, _| {
+                vec![
+                    Inline::text(before, small),
+                    position_tab(alignment, PositionTabBase::Margins, small),
+                    Inline::text("A", small),
+                ]
+            };
+            lay_around(make, objects, Vec::new()).0
+        };
+        // Past the start in the left part of two: not on to the right one.
+        let layout = lay("AAAAA", Start, &[beside(100.0, 160.0)]);
+        assert_eq!(
+            extents(&layout),
+            [vec![(0.0, 30.0)], vec![(0.0, 0.0), (0.0, 6.0)]]
+        );
+        // Past the middle at 130, in a left part up to 200.
+        let layout = lay("AAAAAAAAAAAAAAAAAAAAAAA", Center, &[beside(200.0, 230.0)]);
+        assert_eq!(
+            extents(&layout),
+            [vec![(0.0, 138.0)], vec![(0.0, 127.0), (127.0, 133.0)]]
+        );
+        // Past the start in the second part of three, 130 to 190, that the fourth word goes
+        // on in: not on to the third.
+        let objects = [beside(100.0, 130.0), beside(190.0, 220.0)];
+        let layout = lay("AAAA AAAA AAAA AAAA", Start, &objects);
+        assert_eq!(line_texts(&layout), ["AAAA AAAA AAAA AAAA", "\tA"]);
+        assert_eq!(
+            layout.lines.iter().map(part_extents).collect::<Vec<_>>(),
+            [vec![(0.0, 77.0), (130.0, 154.0)], vec![(0.0, 6.0)]]
+        );
+    }
+
+    #[test]
+    fn a_position_tab_counts_for_the_height_of_its_line() {
+        // A tab of 30 pt between texts of 10: a line of 34.5 pt, not 11.5.
+        let make = |small, big| {
+            vec![
+                Inline::text("A", small),
+                position_tab(PositionTabAlignment::End, PositionTabBase::Margins, big),
+                Inline::text("A", small),
+            ]
+        };
+        let (layout, _) = lay_around(make, &[], Vec::new());
+        let heights: Vec<f64> = layout.lines.iter().map(|line| line.height.0).collect();
+        assert_eq!(heights, [34.5]);
     }
 
     #[test]

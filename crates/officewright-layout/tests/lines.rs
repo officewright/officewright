@@ -1007,8 +1007,8 @@ fn a_position_tab_after_a_list_label_alone_stays_on_its_line() -> TestResult {
             .collect::<Vec<_>>()
     };
     let line = |text: &str, tabs: &[(f64, f64)]| (text.to_owned(), tabs.to_vec());
-    // To the start of the column, which the label has passed: no line after would start
-    // before it, so the tab stays, and takes no room.
+    // To the start of the column, which the label has passed: the tab stays, so that the
+    // label is not alone on its line, and takes no room.
     assert_eq!(
         lines("", PositionTabAlignment::Start, "Item"),
         [line("1.\t\tItem", &[(9.2, 36.0), (36.0, 36.0)])]
