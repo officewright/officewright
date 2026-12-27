@@ -15972,6 +15972,8 @@ class MissingFonts(unittest.TestCase):
     # The code pages of w:sig: Latin 1 (bit 0), Cyrillic (2), Simplified Chinese (18), symbols
     # (31), as OpenType's OS/2 numbers them.
     CODE_PAGES = {"00": 1, "CC": 1 | 1 << 2, "86": 1 | 1 << 18, "02": 1 << 31}
+    # Its Unicode ranges: Basic Latin and Latin-1 (0, 1), Cyrillic (9), CJK ideographs (59).
+    RANGES = {"00": 3, "CC": 3 | 1 << 9, "86": 3 | 1 << 59, "02": 0}
 
     def setUp(self):
         self.doc = doc_named("E-missing-fonts")
@@ -16032,6 +16034,9 @@ class MissingFonts(unittest.TestCase):
                 continue
             code = "00" if charset is None else charset.get(f"{W}val")
             self.assertEqual(int(sig.get(f"{W}csb0"), 16), self.CODE_PAGES[code])
+            ranges = [int(sig.get(f"{W}usb{k}"), 16) << 32 * k for k in range(4)]
+            self.assertEqual(sum(ranges), self.RANGES[code])
+            self.assertEqual(int(sig.get(f"{W}csb1"), 16), 0)
             self.assertEqual({len(sig.get(f"{W}{part}")) for part in
                               ("usb0", "usb1", "usb2", "usb3", "csb0", "csb1")}, {8})
         # No two cases give the same altName; an absent one carries its case's number.
@@ -16127,6 +16132,8 @@ class LabelPictureLine(unittest.TestCase):
                 breaks = 3 if "break" in how else 0
                 heights, across = [int(height)] * 4, 200
                 several.append((int(height), breaks))
+            # The height is read from the paragraph after it, so both stand on one page.
+            self.assertIsNotNone(p.find(f"{W}pPr/{W}keepNext"), said)
             extents = [(int(e.get("cx")) / 12700, int(e.get("cy")) / 12700)
                        for e in p.iter(f"{WP}extent")]
             self.assertEqual(extents, [(across, h) for h in heights], said)
@@ -16188,6 +16195,9 @@ class LineMultipleMixed(unittest.TestCase):
             value, lines_, rest = self.LABEL.fullmatch(said).groups()
             self.assertEqual(float(lines_), int(value) / 240)
             p = children[k + 1]
+            # The height is read from the paragraphs around it, so all stand on one page.
+            for kept in (children[k], p):
+                self.assertIsNotNone(kept.find(f"{W}pPr/{W}keepNext"), said)
             self.assertEqual((b19_spacing(p, "line"), b19_spacing(p, "lineRule")),
                              (value, "auto"))
             mark = p.find(f"{W}pPr/{W}rPr")
