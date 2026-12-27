@@ -11358,7 +11358,7 @@ def anchor_inside_strip(mirror: bool) -> Doc:
 # Text lowered and raised by w:position at the foot of a page and below a floating picture
 # (#680, for #677 and #676). The text is Noto Sans 10 pt, whose TrueType build, the one
 # installed for Word's renders, Word lays out by its typographic metrics (E-line-fonts-truetype:
-# lines of 14.98 pt at 11 pt): an ascent of 1069 and a descent of 293 of its 1000 units (OS/2
+# a pitch of 14.97 pt at 11 pt): an ascent of 1069 and a descent of 293 of its 1000 units (OS/2
 # sTypoAscender and sTypoDescender, no line gap), 10.69 and 2.93 pt, a single line of 13.62
 # pt. A line of exact height has its baseline at 0.8 of it (E-line-exact): 16 pt down a line
 # of 20 pt. Each case is one paragraph whose lines are broken by w:br and labelled, every run
@@ -11373,14 +11373,27 @@ POSITION_SINGLE = ("auto", 240)
 # font's OS/2 script size, ySuperscriptYSize 600 of 1000, 6 pt, raised until its top meets the
 # top of the text beside it, each measured in whole dots of 600 dpi and then to the half
 # point: the ascent at 10 pt, 89 dots (1.069 x 83, 10 pt to the whole dot), 10.68 pt, 10.5 to
-# the half point, less the ascent at 6 pt, 53 dots (1.069 x 50), 6.36 pt, 6.5: 4 pt.
-RAISED_SUPERSCRIPT_SIZE, RAISED_SUPERSCRIPT_RISE = 6, 4
+# the half point, less the ascent at 6 pt, 53 dots (1.069 x 50), 6.36 pt, 6.5: 4 pt. No
+# reference shows yet whether the font's ySuperscriptYOffset, 350 of 1000, holds a superscript
+# down as its subscript offset does a subscript (E-subscript-drop): the rise would then be
+# 3.5 pt, and the glyphs would end half a point lower.
+RAISED_SUPERSCRIPT_SIZE, RAISED_SUPERSCRIPT_RISES = 6, (4, 3.5)
 # The page of E-lowered-foot: A4 with a bottom margin of 20 pt, as #677's page has, and a top
-# margin of 80.9 pt, so that the body of 741 pt holds 37 lines of exactly 20 pt from its top,
-# the 37th ending 1 pt above the body's bottom.
+# margin of 100.9 pt, so that the body of 721 pt holds 36 lines of exactly 20 pt from its top,
+# the 36th from 800.9 to 820.9 pt, 1 pt above the body's bottom at 821.9 pt. Its baseline is
+# 16 pt down the line: lowered 30 pt at 846.9 pt, 5 pt past the page's edge at 841.9 pt, the
+# glyphs from 836.21 to 849.83 pt; lowered 10 pt at 826.9 pt, the glyphs from 816.21 to
+# 829.83 pt, in the bottom margin. No height a line of single spacing may take ends a line
+# within 0.8 pt of the body's bottom: 13.62 pt without the lowering (the 53rd line ends 0.86
+# pt past it), 32.93 pt from the line's baseline down to the lowered glyphs' bottom (the 22nd,
+# 3.46 pt past it) and 43.62 pt with the lowering added to the line (the 17th, 20.54 pt past
+# it).
 LOWERED_BOTTOM = 400
-LOWERED_LINES = 37
+LOWERED_LINES = 36
 LOWERED_TOP = PAGE_H - LOWERED_BOTTOM - twips(LOWERED_LINES * POSITION_EXACT + 1)
+# The page of E-raised-below-picture: A4 with a bottom margin of 10 pt, so that the body ends
+# at 831.9 pt and the first line below each picture starts inside it, as in #676.
+RAISED_BOTTOM = 200
 POSITION_PICTURE = WRAP_PICTURE
 
 
@@ -11418,38 +11431,14 @@ def lowered_foot(mode: int) -> Doc:
     ]
     body = "".join(position_case(n, label, count, position_props(position), line)
                    for n, (label, count, position, line) in enumerate(cases, 1))
-    top, page = LOWERED_TOP / 20, PAGE_H / 20
-    body_end = page - LOWERED_BOTTOM / 20
-    # The 37th line of exactly 20 pt from the body's top, and where its glyphs are drawn.
-    last = top + (LOWERED_LINES - 1) * POSITION_EXACT
-
-    def drawn(lowered: float) -> tuple[float, float, float]:
-        baseline = last + POSITION_BASELINE + lowered
-        return (baseline, baseline - NOTO_ASCENT * POSITION_SIZE,
-                baseline + NOTO_DESCENT * POSITION_SIZE)
-
-    (base_30, top_30, end_30), (base_10, top_10, end_10) = drawn(30), drawn(10)
-    single = (NOTO_ASCENT + NOTO_DESCENT) * POSITION_SIZE
-    suffix = "" if mode == 15 else f"-{mode}"
     return Doc(
-        f"E-lowered-foot{suffix}",
+        f"E-lowered-foot{'' if mode == 15 else f'-{mode}'}",
         "Where Word puts lines of Noto Sans 10 pt lowered by w:position at the foot of a page: "
-        "lowered 30 pt (w:position -60) in 40 lines of exactly 20 pt, lowered 30 pt in 60 lines "
-        "of single spacing, and lowered 10 pt (w:position -20), less than the bottom margin, in "
-        "40 lines of exactly 20 pt; each case a paragraph from the top of a page, every run and "
-        "the paragraph mark lowered, its lines broken by w:br, no space before or after, widow "
-        f"control off; A4 with a top margin of {top:g} pt and a bottom margin of "
-        f"{LOWERED_BOTTOM / 20:g} pt, a body of {body_end - top:g} pt that holds "
-        f"{LOWERED_LINES} lines of 20 pt, the {LOWERED_LINES}th from {last:g} to "
-        f"{last + POSITION_EXACT:g} pt, 1 pt above the body's bottom at {body_end:g} pt; its "
-        f"baseline {POSITION_BASELINE:g} pt down the line (0.8 of it, E-line-exact), so that "
-        f"lowered 30 pt it is at {base_30:g} pt, {base_30 - page:g} pt past the page's edge at "
-        f"{page:g} pt, the glyphs from {top_30:g} to {end_30:g} pt (Noto Sans's ascent of "
-        f"{NOTO_ASCENT * POSITION_SIZE:g} pt and descent of {NOTO_DESCENT * POSITION_SIZE:g} "
-        "pt, sTypoAscender 1069 and sTypoDescender 293 of 1000, by which Word lays out its "
-        f"TrueType build, E-line-fonts-truetype), and lowered 10 pt at {base_10:g} pt, the "
-        f"glyphs from {top_10:g} to {end_10:g} pt, ending in the bottom margin; 40 single lines "
-        f"of {single:g} pt would fit the body, 60 do not; in compatibility mode {mode}",
+        "lowered 30 pt, past the page's edge, in lines of exactly 20 pt and of single spacing, "
+        "and lowered 10 pt, into the bottom margin, in lines of exactly 20 pt; each case one "
+        "paragraph from the top of a page, its lines broken by w:br, widow control off, on A4 "
+        f"with a bottom margin of {LOWERED_BOTTOM / 20:g} pt, whose body holds {LOWERED_LINES} "
+        f"lines of 20 pt and 1 pt; in compatibility mode {mode}",
         body + para(run("End of the document.")),
         mode=mode,
         last_section=section(margins=(LOWERED_TOP, LOWERED_BOTTOM)),
@@ -11458,67 +11447,49 @@ def lowered_foot(mode: int) -> Doc:
 
 def raised_below_picture(mode: int) -> Doc:
     page, margin, column = PAGE_H / 20, MARGIN / 20, TEXT_W / 20
-    # How far below a line's top its glyphs end: raised text in a single line, whose ascent is
-    # the font's and the rise, ends its descent below a baseline raised by that rise; a
-    # superscript ends its descent at the size it is drawn below a baseline raised by its rise
-    # from the baseline of the line of exact height.
-    raised_end = (NOTO_ASCENT + NOTO_DESCENT) * POSITION_SIZE
-    superscript_end = (POSITION_BASELINE - RAISED_SUPERSCRIPT_RISE
-                       + NOTO_DESCENT * RAISED_SUPERSCRIPT_SIZE)
-    kinds = [
-        ("raised 20 pt, single spacing", position_props(20), POSITION_SINGLE, raised_end),
-        ("superscripts, exactly 20 pt", position_props(vert_align="superscript"),
-         ("exact", POSITION_EXACT), superscript_end),
-    ]
-    body, numbers, n = "", {}, 0
-    for kind, props, line, end in kinds:
-        for side, where in ((-1, "above"), (1, "past")):
-            n += 1
-            # The first line below the picture starts at its bottom, which a hundredth of a
-            # point places, as whole EMUs do.
-            line_top = round(page + side - end, 2)
-            height = round(line_top - margin, 2)
-            numbers[n] = (height, line_top + end)
-            picture = picture_run(anchored_drawing(
-                n, column, height, drawing_picture(POSITION_PICTURE[0], column, height),
-                across=("margin", 0), down=("margin", 0), wrap=TOP_AND_BOTTOM,
-                dist=(0, 0, 0, 0)), props)
-            body += position_case(n, f"{kind}, glyphs end 1 pt {where} the edge", 40, props,
-                                  line, objects=picture)
-
-    def ends(first: int) -> str:
-        (height_a, end_a), (height_b, end_b) = numbers[first], numbers[first + 1]
-        return (f"below pictures {height_a:g} and {height_b:g} pt tall, so that they end at "
-                f"{end_a:g} and {end_b:g} pt, {page - end_a:g} pt above and {end_b - page:g} "
-                "pt past the page's edge")
-
+    single = (NOTO_ASCENT + NOTO_DESCENT) * POSITION_SIZE
+    # How far below a line's top its glyphs end. Raised text in a single line: the line's
+    # ascent is the font's and the rise, and the glyphs end their descent below a baseline
+    # raised by that rise, 13.62 pt down, as those of plain text do, while the line's baseline
+    # is 30.69 pt down. A superscript: its descent at the size it is drawn below a baseline
+    # raised by its rise from the baseline of the line of exact height, 13.758 pt down, or
+    # 14.258 pt if its rise is the smaller one; the middle of the two is what is placed, so
+    # that the end is 0.75 to 1.25 pt from the edge meant whichever it is.
+    superscript = (POSITION_BASELINE - sum(RAISED_SUPERSCRIPT_RISES) / 2
+                   + NOTO_DESCENT * RAISED_SUPERSCRIPT_SIZE)
+    raised = ("raised 20 pt, single spacing, glyphs end 1 pt", position_props(20),
+              POSITION_SINGLE, single)
+    superscripts = ("superscripts, exactly 20 pt, glyphs end about 1 pt",
+                    position_props(vert_align="superscript"), ("exact", POSITION_EXACT),
+                    superscript)
+    plain = ("not raised, single spacing, glyphs end 1 pt", position_props(), POSITION_SINGLE,
+             single)
+    edges = {"the page's edge": page, "the body's bottom": page - RAISED_BOTTOM / 20}
+    cases = [(kind, edge, side) for kind in (raised, superscripts) for edge in edges
+             for side in ("above", "past")]
+    cases += [(plain, "the body's bottom", side) for side in ("above", "past")]
+    body = ""
+    for n, ((label, props, line, end), edge, side) in enumerate(cases, 1):
+        # The first line below the picture starts at the picture's bottom.
+        height = round(edges[edge] + (1 if side == "past" else -1) - end - margin, 2)
+        picture = picture_run(anchored_drawing(
+            n, column, height, drawing_picture(POSITION_PICTURE[0], column, height),
+            across=("margin", 0), down=("margin", 0), wrap=TOP_AND_BOTTOM, dist=(0, 0, 0, 0)),
+            props)
+        body += position_case(n, f"{label} {side} {edge}", 40, props, line, objects=picture)
     return Doc(
         f"E-raised-below-picture{'' if mode == 15 else f'-{mode}'}",
-        "Whether Word puts the first line below a floating picture there when the raised "
-        "glyphs of that line end just above or just past the page's edge: a picture as wide as "
-        f"the column, {column:g} pt, at the left and top margins, wrapped top and bottom with "
-        "no distances, anchored at the start of a paragraph of 40 lines of Noto Sans 10 pt "
-        "first on its page, every run and the paragraph mark raised, its lines broken by w:br, "
-        "no space before or after, widow control off; A4 with margins of 72 pt, the body "
-        f"ending at {page - margin:g} pt and the page at {page:g} pt; text raised 20 pt "
-        "(w:position 40) in single lines, whose glyphs end "
-        f"{raised_end:g} pt below the line's top (the line's ascent Noto Sans's "
-        f"{NOTO_ASCENT * POSITION_SIZE:g} pt and the rise, the glyphs' bottom its descent of "
-        f"{NOTO_DESCENT * POSITION_SIZE:g} pt below the baseline raised 20 pt; sTypoAscender "
-        "1069 and sTypoDescender 293 of 1000, by which Word lays out its TrueType build, "
-        f"E-line-fonts-truetype), {ends(1)}, while the line's baseline, "
-        f"{NOTO_ASCENT * POSITION_SIZE + 20:g} pt below its top, passes the edge in both; and "
-        "superscripts (w:vertAlign) in lines of exactly 20 pt, drawn at "
-        f"{RAISED_SUPERSCRIPT_SIZE:g} pt (OS/2 ySuperscriptYSize 600 of 1000) and raised "
-        f"{RAISED_SUPERSCRIPT_RISE:g} pt from the baseline {POSITION_BASELINE:g} pt down the "
-        "line (the ascent at 10 pt, 10.5 pt, less that at 6 pt, 6.5 pt, each in whole dots of "
-        f"600 dpi to the half point), whose glyphs end {superscript_end:g} pt below the line's "
-        f"top with their descent of {NOTO_DESCENT * RAISED_SUPERSCRIPT_SIZE:g} pt, {ends(3)}, "
-        f"while the line's baseline, {POSITION_BASELINE:g} pt below its top, passes the edge "
-        f"in both; in compatibility mode {mode}",
+        "Whether Word puts the first line below a floating picture there when its raised "
+        "glyphs end about 1 pt above or past the page's edge or the body's bottom and its "
+        "baseline is past that edge: Noto Sans 10 pt raised 20 pt in single lines, superscripts in "
+        "lines of exactly 20 pt, and, about the body's bottom only, text not raised; a picture "
+        "as wide as the column, wrapped top and bottom, anchored in a paragraph of 40 lines "
+        "first on its page, its lines broken by w:br, widow control off, on A4 with a bottom "
+        f"margin of {RAISED_BOTTOM / 20:g} pt; in compatibility mode {mode}",
         body + para(run("End of the document.")),
         mode=mode,
         media=(POSITION_PICTURE,),
+        last_section=section(margins=(MARGIN, RAISED_BOTTOM)),
     )
 
 
