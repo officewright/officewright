@@ -35,10 +35,12 @@ use crate::wrap::{Around, Exclusion, MAX_EXCLUSIONS, MAX_PAGE_OUTLINE_POINTS};
 
 #[cfg(test)]
 mod float_table_tests;
+mod float_tables;
 mod footnotes;
 #[cfg(test)]
 mod wrap_tests;
 
+use float_tables::{FloatingTable, TablePlace};
 use footnotes::{NoteLayouts, PageNotes, Specials, Waiting};
 
 /// Lengths closer than this are equal, so that lines that reach the bottom of the body
@@ -72,6 +74,8 @@ pub(crate) struct Page {
     /// What those of them that text wraps around keep the body's text out of, in the order
     /// their paragraphs were placed.
     pub(crate) exclusions: Vec<Exclusion>,
+    /// Which of `exclusions` are those of floating tables.
+    pub(crate) tables: Vec<usize>,
     /// Whether it is a blank page an odd- or even-page section start put in, which has
     /// no header or footer.
     pub(crate) blank: bool,
@@ -134,6 +138,14 @@ impl<'a> Flowed<'a> {
         match self.content {
             Content::Paragraph(paragraph, _) => Some(paragraph),
             Content::Table(..) => None,
+        }
+    }
+
+    /// The table with the labels of its paragraphs, unless it is a paragraph.
+    fn table(&self) -> Option<(&'a Table, &[Option<Label>])> {
+        match &self.content {
+            Content::Table(table, labels) => Some((*table, labels)),
+            Content::Paragraph(..) => None,
         }
     }
 }
@@ -496,6 +508,7 @@ fn paginate_wrapping<S: PageSink>(
             cursor: 0.0,
             above: None,
             last_piece: None,
+            tables_in_text: HashSet::new(),
             next_number: 1,
             leaders: LeaderBudget::default(),
             frame_budget: max_frame_drawn,
@@ -1090,6 +1103,10 @@ struct Pager<'d, 'f, 'b, S> {
     /// Where the last piece of lines [`Pager::place`] put begins: what was laid out
     /// before it, and its first line.
     last_piece: Option<(Checkpoint, usize)>,
+    /// The floating tables laid out in the text for want of room on the page of their
+    /// paragraph (`Pager::leave_in_text`), by their place in the flow. Not kept at
+    /// checkpoints: a table stays in the text once it is.
+    tables_in_text: HashSet<usize>,
     /// The number of the next page.
     next_number: u32,
     /// The leader glyphs the run may still draw.
@@ -1169,6 +1186,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // which keeps the paragraph mark on the page of the break.
         let mut pending_break = false;
         while let Some(flowed) = flow.get(index) {
+            // A floating table is placed with the paragraph after it.
+            if self.floats(flow, index) {
+                index += 1;
+                continue;
+            }
             // The sections from the last one started up to this paragraph's, those
             // without paragraphs included.
             let mut kept_top = false;
@@ -1225,8 +1247,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         !boundary && matches!(layouts.get(kept.index), Some(Some(_)))
                     });
                     let ends = chain.filter(|_| !boundary).map(|start| {
-                        let previous = index
-                            .checked_sub(1)
+                        let previous = self
+                            .item_before(flow, index)
                             .and_then(|i| placed.get(i).copied().flatten())
                             .map(|previous| previous.last_page);
                         (
@@ -1247,6 +1269,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             {
                                 let last_page =
                                     self.move_kept_lines(flow, kept, (before, *laid_for))?;
+                                // Laid out again around what floats there, the lines moved may be
+                                // fewer or more.
+                                if let Some(count) = line_counts.get_mut(kept.index) {
+                                    *count = before.lines.len();
+                                }
                                 if let Some(Some(before)) = placed.get_mut(kept.index) {
                                     before.last_page = last_page;
                                 }
@@ -1303,6 +1330,14 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
             };
             let props = paragraph.props();
+            // Placing goes back here, before a page break before the paragraph, when a
+            // floating table of it is laid out in the text after all.
+            let first_table = Self::first_table_of(flow, index);
+            let before_tables = (first_table < index)
+                .then(|| (self.checkpoint(first_table), broke_page || section_here));
+            if let Some((start, _)) = &before_tables {
+                self.keep_from = self.keep_from.min(start.pages.saturating_sub(1));
+            }
             // A page break before a paragraph that already starts a page makes no page.
             // Hypothesis until a Word render (`E-page-break-before-top.docx`).
             let break_before_made = props.page_break_before() && !self.page_is_empty();
@@ -1362,8 +1397,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // break) dropping the space as before: hypotheses until Word renders them.
             let break_kept =
                 break_before_made && self.document.settings().compat_mode() < CompatMode::Word2013;
-            let keeps_space = (kept_top || index == 0 || break_kept) && !moved_on;
-            let (mut first_page, mut ends_with_break) = self.place(
+            let keeps_space =
+                (kept_top || self.item_before(flow, index).is_none() || break_kept) && !moved_on;
+            let mut here = self.place(
                 flow,
                 index,
                 (&mut *layout, *laid_for),
@@ -1374,7 +1410,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // for the page it began on (or, kept from before a keep chain moved, the page it
             // was first placed on), a paragraph that lands on another page is laid out again
             // for that page, and placed again.
-            let landed = self.page_at(first_page).map(|page| page.number);
+            let landed = here
+                .and_then(|(first_page, _)| self.page_at(first_page))
+                .map(|page| page.number);
             if let Some(landed) = landed.filter(|&n| n != *laid_for && page_field) {
                 self.restore(checkpoint);
                 let values = FieldValues {
@@ -1390,14 +1428,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     &flowed.location,
                     Some(&values),
                 );
-                (first_page, ends_with_break) = self.place(
+                here = self.place(
                     flow,
                     index,
                     (&mut *layout, *laid_for),
                     keeps_space,
                     (0, None),
                 )?;
-                if self.page_at(first_page).map(|page| page.number) != Some(landed) {
+                if here.is_some_and(|(first_page, _)| {
+                    self.page_at(first_page).map(|page| page.number) != Some(landed)
+                }) {
                     self.fonts.report_once(
                         ReportKind::FieldCached,
                         &flowed.location,
@@ -1407,6 +1447,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     );
                 }
             }
+            let Some((first_page, ends_with_break)) = here else {
+                // The tables in the text first, then the paragraph again.
+                if let Some((start, broke)) = before_tables {
+                    self.restore(start);
+                    broke_page = broke;
+                }
+                index = first_table;
+                continue;
+            };
             // A paragraph split over pages is laid out once, for its first: a `PAGE` field
             // in its later lines shows that page's number, where Word shows the number of
             // the page the field is on.
@@ -1444,8 +1493,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // Hypothesis until a Word render (`E-keepnext-chain.docx`).
             let boundary = broke_page || section_here;
             if let Some(start) = chain.filter(|_| !boundary) {
-                let previous = index
-                    .checked_sub(1)
+                let previous = self
+                    .item_before(flow, index)
                     .and_then(|i| placed.get(i).copied().flatten());
                 let apart = previous.is_some_and(|previous| previous.last_page != here.first_page);
                 if apart {
@@ -1466,6 +1515,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         kept.map(|kept| (kept, layouts.get_mut(kept.index)))
                     {
                         let last_page = self.move_kept_lines(flow, kept, (before, *laid_for))?;
+                        if let Some(count) = line_counts.get_mut(kept.index) {
+                            *count = before.lines.len();
+                        }
                         if let Some(Some(before)) = placed.get_mut(kept.index) {
                             before.last_page = last_page;
                         }
@@ -1741,7 +1793,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// page. Returns the paragraph's last page.
     fn move_kept_lines(
         &mut self,
-        flow: &[Flowed<'_>],
+        flow: &[Flowed<'d>],
         kept: KeptLines,
         (layout, laid_for): (&mut ParagraphLayout, u32),
     ) -> Result<usize> {
@@ -1763,21 +1815,25 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// they go on (`Pager::wrap`), and `layout` is left as they were placed. Returns the
     /// page of the first line it places, and whether its last line ends in a page or column
     /// break, after which the next paragraph starts on a new page.
+    ///
+    /// Its floating tables go on the page of its first line, which goes around them with
+    /// the others. Where they do not fit there, it places nothing and returns `None`: they
+    /// are laid out in the text before it (`Pager::leave_in_text`).
     fn place(
         &mut self,
-        flow: &[Flowed<'_>],
+        flow: &[Flowed<'d>],
         index: usize,
         (layout, laid_for): (&mut ParagraphLayout, u32),
         keeps_space: bool,
         (from, cut): (usize, Option<usize>),
-    ) -> Result<(usize, bool)> {
+    ) -> Result<Option<(usize, bool)>> {
         let Some((flowed, paragraph, label)) =
             flow.get(index).and_then(|flowed| match &flowed.content {
                 Content::Paragraph(paragraph, label) => Some((flowed, *paragraph, label.as_ref())),
                 Content::Table(..) => None,
             })
         else {
-            return Ok((self.page_count().saturating_sub(1), false));
+            return Ok(Some((self.page_count().saturating_sub(1), false)));
         };
         let props = paragraph.props();
         let keep_lines = props.keep_lines();
@@ -1789,6 +1845,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .map_or_else(PageSetup::default, |section| *section.page());
         let mut first = from;
         let mut first_page = None;
+        let mut tables = None;
         loop {
             self.last_piece = Some((self.checkpoint(index), first));
             let empty = self.page_is_empty();
@@ -1836,7 +1893,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             };
             let here = self.page_count().saturating_sub(1);
             if layout.lines.len() <= first {
-                return Ok((first_page.unwrap_or(here), false));
+                return Ok(Some((first_page.unwrap_or(here), false)));
             }
             // On an empty page, the space above never pushes the first line off the body:
             // it shrinks to the room the line leaves. Ours, not Word's.
@@ -1853,7 +1910,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .and_then(|i| flow.get(i))
                     .and_then(|above| above.paragraph())
                     .map(Paragraph::props),
-                flow.get(index + 1)
+                self.item_after(flow, index)
                     .and_then(Flowed::paragraph)
                     .map(Paragraph::props),
             );
@@ -1870,6 +1927,21 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // Floating objects are positioned from the paragraph's top (`float_position`),
             // above its top border's room, as `put` draws them.
             let space = space_laid_above(self.document, neighbours.0, props, gap) + border;
+            // Its floating tables are positioned from there too, on the page the line fits on.
+            // Lines put again where they were (`cut`) have their tables where they were.
+            let mut places = Vec::new();
+            if first == 0 {
+                self.lay_out_floating(flow, index, &mut tables)?;
+                let tables = tables.as_deref().unwrap_or_default();
+                places = self.table_places(tables, top - space);
+                let line = layout.lines.first().map_or(0.0, |line| line.height.0);
+                if cut.is_none()
+                    && (bare || top + line <= bottom + EPSILON)
+                    && self.leave_in_text(flow, index, (tables, &places), bottom)
+                {
+                    return Ok(None);
+                }
+            }
             // The lines go around the objects of the lines that stay on the page, those the
             // page draws (`Painting::float`), and those of line `first` whatever happens to
             // it: where one they went around goes on to a later page with its line, they are
@@ -1895,10 +1967,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     (layout, laid_for),
                     first,
                     (top, space, limit, past_page.is_some()),
+                    if past_page.is_some() { &[] } else { &places },
                 );
                 let rest = layout.lines.len().saturating_sub(first);
                 if rest == 0 {
-                    return Ok((first_page.unwrap_or(here), false));
+                    return Ok(Some((first_page.unwrap_or(here), false)));
                 }
                 let (mut fit, mut breaks) =
                     self.fitting_with_notes((flowed.section, paragraph), layout, first, top)?;
@@ -2011,6 +2084,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     layout,
                     first..first + fit,
                     top,
+                    (tables.take(), std::mem::take(&mut places)),
                 )?;
                 first_page.get_or_insert(here);
                 first += fit;
@@ -2021,7 +2095,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     if ends {
                         self.report_mark_after_break(flowed);
                     }
-                    return Ok((first_page.unwrap_or(here), ends));
+                    return Ok(Some((first_page.unwrap_or(here), ends)));
                 }
                 // A page break inside the paragraph: the rest on the next page.
                 self.new_page(flowed.section, &section)?;
@@ -2050,11 +2124,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 layout,
                 first..first + take,
                 top,
+                (tables.take(), places),
             )?;
             first_page.get_or_insert(here);
             first += take;
             if first == count {
-                return Ok((first_page.unwrap_or(here), false));
+                return Ok(Some((first_page.unwrap_or(here), false)));
             }
             self.new_page(flowed.section, &section)?;
         }
@@ -2066,7 +2141,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// objects of the paragraphs above on the page, and those the paragraph anchors in
     /// these lines, positioned from its top (`float_position`), but for those of its items
     /// from `limit` on, if any, after line `first`, or with `first_too` in line `first` too
-    /// (see `Pager::place`). Its lines before
+    /// (see `Pager::place`), and `tables`, its floating tables. Its lines before
     /// `first` stay as they are. A layout whose lines from `first` on meet none of them, and
     /// went around none where they were placed before, stays as it is: a document without
     /// floating objects that text wraps around is laid out as without this.
@@ -2082,6 +2157,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         (layout, laid_for): (&mut ParagraphLayout, u32),
         first: usize,
         (top, space, limit, first_too): (f64, f64, Option<usize>, bool),
+        tables: &[TablePlace],
     ) {
         let Some(page) = self.pages.last() else {
             return;
@@ -2106,6 +2182,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let mut guessed = false;
         // Past the most a page wraps around, the paragraph's own objects are left out.
         let mut left_out = false;
+        exclusions.extend(
+            tables
+                .iter()
+                .take(MAX_EXCLUSIONS.saturating_sub(exclusions.len()))
+                .map(|table| table.exclusion.clone()),
+        );
         for (index, line) in layout.lines.iter().enumerate().skip(first) {
             // The lines from the one that starts at `limit` on hold no object to go around.
             let after = index > first || first_too;
@@ -2250,7 +2332,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     }
 
     /// Puts `lines` of paragraph `index` on the current page, the first with its top at
-    /// `top`, and with them the footnotes they reference that no page holds yet.
+    /// `top`, and with them the footnotes they reference that no page holds yet, and its
+    /// floating tables with where they go, under its text.
     fn put(
         &mut self,
         index: usize,
@@ -2258,6 +2341,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         layout: &ParagraphLayout,
         lines: Range<usize>,
         top: f64,
+        (tables, places): (Option<Vec<FloatingTable>>, Vec<TablePlace>),
     ) -> Result<()> {
         let Some(page) = self.pages.last() else {
             return Ok(());
@@ -2283,6 +2367,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         )?;
         let bottom = self.notes_top()?;
         let mut items = Vec::new();
+        for (table, place) in tables.into_iter().flatten().zip(&places) {
+            let mut drawn = table.drawn.items;
+            tables::shift(&mut drawn, place.at.0, place.at.1);
+            items.append(&mut drawn);
+        }
         tables::report_bar(paragraph, &flowed.location, self.fonts);
         let origin = Point {
             x: left,
@@ -2382,10 +2471,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         ) + border;
         painting.paint_with_space_before(lines.clone(), origin, space, &mut items);
         let floats = painting.floats;
-        let exclusions = painting
-            .exclusions
-            .map(|(exclusions, _)| exclusions)
-            .unwrap_or_default();
+        let own = painting.exclusions.map(|(exclusions, _)| exclusions);
+        let table_count = places.len();
+        let exclusions: Vec<Exclusion> = places
+            .into_iter()
+            .map(|table| table.exclusion)
+            .chain(own.into_iter().flatten())
+            .collect();
         // The lines above the paragraph on its page stay as they were placed, where the band
         // of an object reaches up to them: Word moves them aside or below it
         // (`E-wrap-square` case 08 and `E-wrap-top-bottom` case 02, whose distance above
@@ -2412,6 +2504,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         if let Some(page) = self.pages.last_mut() {
             page.items.extend(items);
             page.floats.extend(floats);
+            let from = page.exclusions.len();
+            page.tables.extend(from..from + table_count.min(room));
             page.exclusions.extend(exclusions.into_iter().take(room));
             page.fragments.push(Fragment {
                 paragraph: index,
@@ -2475,17 +2569,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .map_or_else(PageSetup::default, |section| *section.page());
         let width = self.body()?.width;
         if self.pages.last().is_some_and(|page| {
-            page.exclusions
-                .iter()
-                .any(|exclusion| exclusion.bottom > self.cursor + EPSILON)
+            page.exclusions.iter().enumerate().any(|(at, exclusion)| {
+                exclusion.bottom > self.cursor + EPSILON && !page.tables.contains(&at)
+            })
         }) {
-            self.fonts.report_once(
-                ReportKind::FeatureUnsupported,
-                &flowed.location,
-                "tables do not wrap around floating objects yet: a table that reaches one runs \
-                 over or under it"
-                    .to_owned(),
-            );
+            self.report_table_over_object(&flowed.location);
         }
         // A table that fits its columns to their content measures it once, with the field
         // values of the page it starts on.
@@ -2499,7 +2587,21 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             values: Some(&values),
             measured: &mut measured,
         };
-        let prepared = Prepared::new(table, labels, width, &flowed.location, &mut context);
+        let prepared = match table.props().position().filter(|_| flowed.floats) {
+            // A floating table laid out in the text for want of room keeps its place across
+            // the page.
+            Some(position) => {
+                let mut prepared =
+                    Prepared::floating(table, labels, width, &flowed.location, &mut context);
+                tables::report_in_text(&flowed.location, self.fonts);
+                self.move_across(&mut prepared, position)?;
+                prepared
+            }
+            None => Prepared::new(table, labels, width, &flowed.location, &mut context),
+        };
+        let edges = prepared.edges();
+        // Where the table starts below the floating tables it would run into.
+        let mut start = f64::NEG_INFINITY;
         let cell_notes = footnotes::has_footnote(self.document, table, 0);
         let count = prepared.band_count();
         let header = prepared.header_bands();
@@ -2527,7 +2629,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let gap = above.map_or(0.0, |above| {
                 paragraph::space_after(self.document, above.props()).0
             });
-            let top = self.cursor + gap;
+            let top = (self.cursor + gap).max(start);
             let room = self.text_bottom()? - top;
             let block = if pieces == 0 && header > 0 && !empty {
                 Some(self.lay_out_header(&prepared, &mut repeats, flowed.section))
@@ -2601,6 +2703,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
                 self.close_table_page(closing.take());
                 self.new_page(flowed.section, &setup)?;
+                start = f64::NEG_INFINITY;
                 repeated = self.repeat_header(
                     index,
                     (&prepared, band, header),
@@ -2609,6 +2712,18 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 )?;
                 continue;
             };
+            // A table whose start would run into a floating table starts below it, as those
+            // of `contract-usds-agile-task-order` after its floating tables would. A
+            // hypothesis, as no Word render shows one, as is that its later pieces, which run
+            // over a floating table further down, stay where they are.
+            if let Some(below) = self.floating_table_met((top, top + piece.drawn.height.0), edges) {
+                if pieces == 0 {
+                    start = below;
+                    laid = None;
+                    continue;
+                }
+                self.report_table_over_object(&flowed.location);
+            }
             if piece.drawn.height.0 > room + EPSILON {
                 self.fonts.report_once(
                     ReportKind::Overflow,
@@ -2672,6 +2787,17 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             pieces,
             repeats.too_tall,
         )))
+    }
+
+    /// Reports, once, that a table of the text runs over a floating object.
+    fn report_table_over_object(&mut self, location: &Location) {
+        self.fonts.report_once(
+            ReportKind::FeatureUnsupported,
+            location,
+            "tables do not wrap around floating objects yet: a table that reaches one runs \
+             over or under it"
+                .to_owned(),
+        );
     }
 
     /// Draws `closing`, the line below a table's last piece on the page, under it.
@@ -3038,6 +3164,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             items,
             floats: Vec::new(),
             exclusions: Vec::new(),
+            tables: Vec::new(),
             blank,
         });
         self.footnotes.push(PageNotes::default());
@@ -3783,6 +3910,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             page.fragments.truncate(checkpoint.fragments);
             page.floats.truncate(checkpoint.floats);
             page.exclusions.truncate(checkpoint.exclusions);
+            page.tables.retain(|&table| table < checkpoint.exclusions);
         }
         if let Some(notes) = self.footnotes.last_mut() {
             for note in notes.truncate(checkpoint.notes) {

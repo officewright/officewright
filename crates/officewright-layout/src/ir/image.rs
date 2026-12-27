@@ -577,10 +577,10 @@ pub enum AnchorVerticalAlign {
 }
 
 /// How text wraps around an anchored object: the lines of its paragraph and of the
-/// paragraphs after it on its page go beside it or below it, its distances away. Lines
-/// above its paragraph, tables, and the text of headers, footers and notes do not wrap
-/// around it yet, nor does text around the floating objects of headers, footers and notes:
-/// they run over or under it, and that is reported.
+/// paragraphs after it on its page go beside it or below it, its distances away, as beside
+/// a floating table. Lines above its paragraph, tables, and the text of headers, footers and
+/// notes do not wrap around it yet, nor does text around the floating objects of headers,
+/// footers and notes: they run over or under it, and that is reported.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Wrap {

@@ -120,9 +120,12 @@ ir_struct! {
     ///
     /// The table is anchored to the paragraph after it, past other floating tables between
     /// them: a position measured from a paragraph is measured from that one, and the table
-    /// is on its page. Laid out in the text where it stands, and reported: a floating table
+    /// is on its page. The body's text goes around it, at both sides where they have room.
+    /// Laid out in the text where it stands, and reported: a floating table
     /// with no such paragraph after it in its section, header or footer, one in a table
-    /// cell, a note or a text box, and one that holds the reference of a footnote.
+    /// cell, a note or a text box, one that holds the reference of a footnote, and in the
+    /// body one that the page of its paragraph has no room for: measured from the paragraph,
+    /// one that would end below the body, else one taller than the page.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct TablePosition {
         /// Where it is across the page. Its text or its edge is there, as in the text: in

@@ -58,9 +58,13 @@ crates/
                         between the lines of their cells and header rows repeated as Word does them,
                         and text taller than a row of exact height cut off at the top of its cell's
                         bottom margin, or at the bottom of a merged cell, its pictures drawn whole,
-                        as Word draws them, and floating tables of headers and footers drawn at
-                        their place, taking no room;
-                        not yet: other floating tables are laid out in the text, rows tied by a
+                        as Word draws them,
+                        and floating tables of the body, headers and footers drawn at their
+                        place with the paragraph after them, taking no room, the body's lines
+                        from that paragraph on going around them;
+                        not yet: a floating table the page of its paragraph has no room for,
+                        one without such a paragraph, in a table cell or with a footnote's
+                        reference is laid out in the text, rows tied by a
                         vertically merged cell are not cut, nor a nested
                         table's rows inside their lines, a nested table's header rows are not
                         repeated, and a PAGE field in repeated header rows or in a row cut over

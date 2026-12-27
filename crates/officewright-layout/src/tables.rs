@@ -167,6 +167,15 @@ pub(crate) struct Prepared<'d, 'l> {
     row_labels: Vec<usize>,
 }
 
+/// Reports, once, that a floating table is laid out in the text.
+pub(crate) fn report_in_text(location: &Location, fonts: &mut Fonts<'_>) {
+    fonts.report_once(
+        ReportKind::FeatureUnsupported,
+        location,
+        "floating tables are laid out in the text where they are anchored".to_owned(),
+    );
+}
+
 impl<'d, 'l> Prepared<'d, 'l> {
     /// Prepares `table` of the context's document for a column `width` wide; `labels` are
     /// the list labels of its paragraphs in reading order, `location` its place, for the
@@ -180,11 +189,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         context: &mut Context<'d, '_, '_>,
     ) -> Self {
         if table.props().position().is_some() {
-            context.fonts.report_once(
-                ReportKind::FeatureUnsupported,
-                location,
-                "floating tables are laid out in the text where they are anchored".to_owned(),
-            );
+            report_in_text(location, context.fonts);
         }
         Self::prepare(table, labels, (width, false), location, context)
     }
@@ -203,6 +208,13 @@ impl<'d, 'l> Prepared<'d, 'l> {
         context: &mut Context<'d, '_, '_>,
     ) -> Self {
         Self::prepare(table, labels, (width, true), location, context)
+    }
+
+    /// Moves the table `by` to the right.
+    pub(crate) fn move_by(&mut self, by: f64) {
+        for line in &mut self.lines {
+            *line += by;
+        }
     }
 
     fn prepare(

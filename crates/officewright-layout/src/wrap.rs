@@ -1,5 +1,6 @@
 //! Text wrapped around floating objects (#511): the band of the page each floating object
-//! of the body keeps text out of, and the room that leaves a line.
+//! of the body keeps text out of, and the room that leaves a line. A floating table keeps
+//! text out as an object wrapped square on both sides ([`Exclusion::around_table`]).
 //!
 //! Word's renders of `E-wrap-square.docx`, `E-wrap-top-bottom.docx`, `E-wrap-textbox.docx`
 //! and `E-wrap-vml.docx` show the rules here. A line meets an object when its box, from its
@@ -82,7 +83,7 @@ use officewright_core::Pt;
 
 use std::sync::Arc;
 
-use crate::ir::{AnchoredObject, Wrap, WrapSide};
+use crate::ir::{AnchoredObject, Insets, Wrap, WrapSide};
 
 /// Lengths closer than this are equal: a line that reaches a band only by rounding does
 /// not meet it.
@@ -313,6 +314,27 @@ impl Exclusion {
             side,
             outline: None,
         })
+    }
+
+    /// What a floating table keeps text out of, across the page from `left` to `right` and
+    /// down it from `top` to `bottom`, with its `distances` from the text at each side: text
+    /// goes on at both its sides, as beside an object wrapped square (Word's render of
+    /// `E-table-float-center-margins`).
+    pub(crate) fn around_table(
+        (left, right): (f64, f64),
+        (top, bottom): (f64, f64),
+        distances: Insets,
+    ) -> Self {
+        let (top, bottom) = band(top - distances.top().0, bottom + distances.bottom().0, top);
+        let (left, right) = band(left - distances.left().0, right + distances.right().0, left);
+        Self {
+            top,
+            bottom,
+            left,
+            right,
+            side: Some(WrapSide::BothSides),
+            outline: None,
+        }
     }
 
     /// How many outline points the object goes around (`MAX_PAGE_OUTLINE_POINTS`).

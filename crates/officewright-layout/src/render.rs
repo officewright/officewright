@@ -2833,6 +2833,7 @@ mod tests {
             frame_items: 0,
             floats: Vec::new(),
             exclusions: Vec::new(),
+            tables: Vec::new(),
             items: vec![DisplayItem::Rect {
                 at: Point {
                     x: Pt(0.0),

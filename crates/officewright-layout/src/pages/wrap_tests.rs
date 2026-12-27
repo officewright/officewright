@@ -186,7 +186,7 @@ fn words_per_line(page: &Page) -> Vec<usize> {
 /// where each starts across, its baseline, and its text. A part ends where the next glyph
 /// on its baseline is more than 20 pt further on, as no glyph and space of the test font
 /// are.
-fn parts(page: &Page) -> Vec<(f64, f64, String)> {
+pub(super) fn parts(page: &Page) -> Vec<(f64, f64, String)> {
     let mut clusters: Vec<(f64, f64, &str)> = Vec::new();
     for item in page.items.iter().skip(page.frame_items) {
         let DisplayItem::Glyphs(run) = item else {
@@ -214,7 +214,7 @@ fn parts(page: &Page) -> Vec<(f64, f64, String)> {
 }
 
 /// The words of each of `parts`.
-fn words_per_part(parts: &[(f64, f64, String)]) -> Vec<usize> {
+pub(super) fn words_per_part(parts: &[(f64, f64, String)]) -> Vec<usize> {
     parts
         .iter()
         .map(|part| part.2.split_whitespace().count())

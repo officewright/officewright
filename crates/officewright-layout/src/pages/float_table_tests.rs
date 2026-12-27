@@ -5,6 +5,7 @@
 
 use officewright_core::{Color, PageSize, Pt};
 
+use super::wrap_tests::{parts, words_per_part};
 use super::{Page, Paginated, paginate};
 use crate::display::DisplayItem;
 use crate::fonts::Fonts;
@@ -636,4 +637,821 @@ fn a_note_s_table_is_laid_out_in_the_note_whatever_its_position() {
     let floating = page(Some(on_page(100.0, 20.0)));
     assert_eq!(floating.0.len(), 1);
     assert_eq!(floating, page(None));
+}
+
+/// A paragraph of exact lines of 20 pt of `count` words `AAAA`, 26.5 pt each with the space
+/// after it: 9 fit the column's 260 pt, 3 fit 90 or 100.
+fn words(style: RunStyleId, count: usize) -> Block {
+    line(style, &vec!["AAAA"; count].join(" "))
+}
+
+/// A document of Word 2013's mode whose one section holds what `make` gives, laid out: its
+/// pages and its report.
+fn body(make: impl FnOnce(RunStyleId) -> Vec<Block>) -> (Vec<Page>, Vec<(String, String)>) {
+    let document = document(CompatMode::Word2013, |style| {
+        vec![Section::new(setup()).with_blocks(make(style))]
+    });
+    let (laid, report) = lay(&document);
+    (laid.pages, messages(&report))
+}
+
+/// The parts of the lines of `page`, those of the tables left out: where each starts
+/// across, its baseline and its words.
+fn body_parts(page: &Page) -> Vec<(f64, f64, usize)> {
+    let parts: Vec<_> = parts(page)
+        .into_iter()
+        .filter(|part| part.2 != "T")
+        .collect();
+    let counts = words_per_part(&parts);
+    parts
+        .iter()
+        .zip(counts)
+        .map(|(part, count)| (part.0, part.1, count))
+        .collect()
+}
+
+/// A table of `count` rows of 30 pt, `width` wide, at `position`.
+fn tall(style: RunStyleId, count: usize, width: f64, position: TablePosition) -> Block {
+    let rows = (0..count).map(|_| row(style, 30.0)).collect();
+    table_of(rows, width, Some(position)).into()
+}
+
+/// The report of a table laid out in the text, at this block of the body.
+fn in_the_text(block: usize) -> (String, String) {
+    (
+        format!("sections[0].blocks[{block}]"),
+        IN_THE_TEXT.to_owned(),
+    )
+}
+
+#[test]
+fn the_lines_of_the_body_go_on_at_both_sides_of_a_floating_table() {
+    // `E-table-float-center-margins`: the paragraph after the table and the next one take
+    // both sides of it, on the same lines. A table 60 by 50 from 120 to 180, 10 pt from the
+    // text at its sides: 90 pt at each, 3 words, down to 70, so beside three lines.
+    let (pages, report) = body(|style| {
+        let sides = Insets::default().with_left(Pt(10.0)).with_right(Pt(10.0));
+        vec![
+            floating(
+                style,
+                (60.0, 50.0),
+                on_page(120.0, 20.0).with_distances(sides),
+            ),
+            words(style, 4),
+            words(style, 14),
+        ]
+    });
+    let [page] = &pages[..] else {
+        panic!("{} pages", pages.len());
+    };
+    assert_eq!(tables(page), [[120.0, 20.0, 180.0, 70.0]]);
+    assert_eq!(
+        body_parts(page),
+        [
+            (20.0, 36.0, 3),
+            (190.0, 36.0, 1),
+            (20.0, 56.0, 3),
+            (190.0, 56.0, 3),
+            (20.0, 76.0, 3),
+            (190.0, 76.0, 3),
+            (20.0, 96.0, 2),
+        ]
+    );
+    assert_eq!(report, []);
+    // The table is under the text.
+    let first = |wanted: fn(&DisplayItem) -> bool| page.items.iter().position(wanted);
+    assert_eq!(
+        first(|item| matches!(item, DisplayItem::Rect { .. })),
+        Some(0)
+    );
+}
+
+#[test]
+fn a_floating_table_as_wide_as_the_text_stands_between_its_lines() {
+    // The GSA forms: a table 23.75 pt below the top of the paragraph after it, as wide as
+    // the text. The lines that end above it stay there; the others go below it, in the
+    // paragraph itself or in those after it. Here 25 pt, so from 45 to 75.
+    let place = |blocks: fn(RunStyleId) -> Vec<Block>| {
+        let (pages, report) = body(|style| {
+            let mut all = vec![floating(style, (260.0, 30.0), from_text(0.0, 25.0))];
+            all.extend(blocks(style));
+            all
+        });
+        assert_eq!(report, []);
+        assert_eq!(tables(&pages[0]), [[20.0, 45.0, 280.0, 75.0]]);
+        body_parts(&pages[0])
+    };
+    let expected = [
+        (20.0, 36.0, 9),
+        (20.0, 91.0, 9),
+        (20.0, 111.0, 9),
+        (20.0, 131.0, 9),
+    ];
+    assert_eq!(place(|style| vec![words(style, 36)]), expected);
+    // A line that ends within the table's distance above it goes below it.
+    let (pages, _) = body(|style| {
+        let above = from_text(0.0, 25.0).with_distances(Insets::default().with_top(Pt(6.0)));
+        vec![floating(style, (260.0, 30.0), above), words(style, 9)]
+    });
+    assert_eq!(tables(&pages[0]), [[20.0, 45.0, 280.0, 75.0]]);
+    assert_eq!(body_parts(&pages[0]), [(20.0, 91.0, 9)]);
+    assert_eq!(
+        place(|style| (0..4).map(|_| words(style, 9)).collect()),
+        expected
+    );
+}
+
+#[test]
+fn a_floating_table_measured_from_the_text_starts_at_its_paragraph_s_top() {
+    // Above the space before the paragraph, as a picture: the paragraph after the line from
+    // 20 to 40 has 12 pt before it, and its text starts at 52. Two tables have the same
+    // paragraph.
+    let (pages, report) = body(|style| {
+        vec![
+            words(style, 1),
+            floating(style, (50.0, 5.0), from_text(100.0, 0.0)),
+            floating(style, (50.0, 5.0), from_text(160.0, 7.0)),
+            text(style, "AA", spaced(12.0, 0.0)),
+        ]
+    });
+    assert_eq!(
+        tables(&pages[0]),
+        [[120.0, 40.0, 170.0, 45.0], [180.0, 47.0, 230.0, 52.0]]
+    );
+    assert_eq!(
+        body_parts(&pages[0]),
+        [(20.0, 36.0, 1), (20.0, 52.0 + 16.0, 1)]
+    );
+    assert_eq!(report, []);
+}
+
+#[test]
+fn text_above_the_paragraph_of_a_floating_table_runs_over_it_and_is_reported() {
+    // `E-table-float-align` case 02: a table at the top margin, whose paragraph comes after
+    // a heading that Word lays around it. The heading stays as it was placed.
+    let (pages, report) = body(|style| {
+        vec![
+            words(style, 9),
+            floating(style, (60.0, 30.0), on_page(120.0, 20.0)),
+            words(style, 9),
+        ]
+    });
+    assert_eq!(
+        body_parts(&pages[0]),
+        [
+            (20.0, 36.0, 9),
+            (20.0, 56.0, 3),
+            (180.0, 56.0, 3),
+            (20.0, 76.0, 3)
+        ]
+    );
+    let [(location, message)] = &report[..] else {
+        panic!("{report:?}");
+    };
+    assert_eq!(location, "sections[0].blocks[2]");
+    assert!(message.starts_with("text above the paragraph that anchors a floating object"));
+}
+
+#[test]
+fn a_floating_table_goes_to_the_page_of_its_paragraph() {
+    // Five lines, then one kept with the paragraph after it, whose three lines stay
+    // together: they go to the next page, and the table with them, from where it goes
+    // around it. The first page keeps nothing of it.
+    let kept = |style| {
+        let props = spaced(0.0, 0.0).with_keep_next(true);
+        text(style, "AA", props)
+    };
+    let together = |style| {
+        let props = spaced(0.0, 0.0).with_keep_lines(true);
+        text(style, &["AAAA"; 20].join(" "), props)
+    };
+    let (pages, report) = body(|style| {
+        let mut blocks: Vec<Block> = (0..5).map(|_| words(style, 9)).collect();
+        blocks.extend([
+            kept(style),
+            floating(style, (60.0, 30.0), on_page(120.0, 50.0)),
+            together(style),
+        ]);
+        blocks
+    });
+    assert_eq!(pages.len(), 2);
+    assert_eq!(tables(&pages[0]), [] as [[f64; 4]; 0]);
+    assert_eq!(body_parts(&pages[0]).len(), 5);
+    assert_eq!(pages[0].exclusions.len(), 0);
+    assert_eq!(tables(&pages[1]), [[120.0, 50.0, 180.0, 80.0]]);
+    assert_eq!(
+        body_parts(&pages[1]),
+        [
+            (20.0, 36.0, 1),
+            (20.0, 56.0, 3),
+            (180.0, 56.0, 3),
+            (20.0, 76.0, 3),
+            (180.0, 76.0, 3),
+            (20.0, 96.0, 8),
+        ]
+    );
+    assert_eq!(report, []);
+
+    // A page break before the paragraph takes the table along too.
+    let (pages, report) = body(|style| {
+        vec![
+            words(style, 1),
+            floating(style, (60.0, 30.0), from_text(100.0, 0.0)),
+            text(
+                style,
+                "AAAA AAAA AAAA AAAA",
+                spaced(0.0, 0.0).with_page_break_before(true),
+            ),
+        ]
+    });
+    assert_eq!(pages.len(), 2);
+    assert_eq!(tables(&pages[0]), [] as [[f64; 4]; 0]);
+    assert_eq!(tables(&pages[1]), [[120.0, 20.0, 180.0, 50.0]]);
+    assert_eq!(body_parts(&pages[1]), [(20.0, 36.0, 3), (180.0, 36.0, 1)]);
+    assert_eq!(report, []);
+}
+
+#[test]
+fn a_floating_table_goes_with_a_first_line_that_does_not_fit() {
+    // Eight lines fill the page: the paragraph after them starts the next, and its table,
+    // for which this page has no room, has it there. It is drawn once, with the first of
+    // the paragraph's ten lines, and the lines of the third page do not go around it.
+    let (pages, report) = body(|style| {
+        let mut blocks: Vec<Block> = (0..8).map(|_| words(style, 1)).collect();
+        blocks.push(tall(style, 4, 60.0, from_text(200.0, 0.0)));
+        blocks.push(words(style, 90));
+        blocks
+    });
+    let drawn: Vec<usize> = pages.iter().map(|page| tables(page).len()).collect();
+    assert_eq!(drawn, [0, 4, 0]);
+    assert_eq!(body_parts(&pages[1])[0], (20.0, 36.0, 7));
+    assert_eq!(body_parts(&pages[2])[0], (20.0, 36.0, 9));
+    assert_eq!(report, []);
+}
+
+#[test]
+fn a_floating_table_that_ends_below_the_text_is_laid_out_in_it_at_its_place_across() {
+    // Four lines end at 100, and a table of four rows of 30 pt measured from the paragraph
+    // after them would end at 220, below the body's bottom at 180: it is laid out in the
+    // text, cut between its rows, 100 pt from the margin on both pages, and the paragraph
+    // comes below it. A hypothesis: Word cuts it too, but may lay text beside it.
+    let blocks = |style: RunStyleId, count: usize| {
+        let mut blocks: Vec<Block> = (0..4).map(|_| words(style, 1)).collect();
+        blocks.push(tall(style, count, 60.0, from_text(100.0, 0.0)));
+        blocks.push(words(style, 9));
+        blocks
+    };
+    let (pages, report) = body(|style| blocks(style, 4));
+    let rows = |page: usize| tables(&pages[page]);
+    assert_eq!(
+        rows(0),
+        [[120.0, 100.0, 180.0, 130.0], [120.0, 130.0, 180.0, 160.0]]
+    );
+    assert_eq!(
+        rows(1),
+        [[120.0, 20.0, 180.0, 50.0], [120.0, 50.0, 180.0, 80.0]]
+    );
+    assert_eq!(body_parts(&pages[1]), [(20.0, 96.0, 9)]);
+    assert_eq!(pages.len(), 2);
+    assert_eq!(report, [in_the_text(4)]);
+
+    // One that ends above it floats: text goes on beside it.
+    let (pages, report) = body(|style| blocks(style, 2));
+    assert_eq!(pages.len(), 1);
+    assert_eq!(tables(&pages[0]).len(), 2);
+    assert_eq!(body_parts(&pages[0])[4], (20.0, 116.0, 3));
+    assert_eq!(report, []);
+}
+
+#[test]
+fn the_tables_measured_from_a_paragraph_stay_in_the_text_together() {
+    // The second of three does not fit below the paragraph's top, at 100: the first, which
+    // does, is laid out in the text before it, in their order. The one measured from the
+    // page keeps its place.
+    let (pages, report) = body(|style| {
+        let mut blocks: Vec<Block> = (0..4).map(|_| words(style, 1)).collect();
+        blocks.extend([
+            floating(style, (30.0, 20.0), from_text(0.0, 0.0)),
+            floating(style, (40.0, 20.0), on_page(200.0, 150.0)),
+            floating(style, (50.0, 50.0), from_text(0.0, 40.0)),
+            words(style, 1),
+        ]);
+        blocks
+    });
+    assert_eq!(
+        tables(&pages[0]),
+        [[20.0, 100.0, 50.0, 120.0], [20.0, 120.0, 70.0, 170.0],]
+    );
+    // The paragraph has no room below them: it goes to the next page with its table.
+    assert_eq!(tables(&pages[1]), [[200.0, 150.0, 240.0, 170.0]]);
+    assert_eq!(body_parts(&pages[1]), [(20.0, 36.0, 1)]);
+    assert_eq!(report, [in_the_text(4)]);
+}
+
+#[test]
+fn a_floating_table_taller_than_the_page_is_laid_out_in_the_text() {
+    // One measured from the page is as tall as the page at most: else it is cut in the
+    // text, 40 pt from the page's edge.
+    let laid = |height: f64| {
+        body(|style| {
+            let rows = (0..2).map(|_| row(style, height / 2.0)).collect();
+            vec![
+                table_of(rows, 30.0, Some(on_page(40.0, 0.0))).into(),
+                words(style, 1),
+            ]
+        })
+    };
+    let (pages, report) = laid(200.0);
+    assert_eq!(
+        tables(&pages[0]),
+        [[40.0, 0.0, 70.0, 100.0], [40.0, 100.0, 70.0, 200.0]]
+    );
+    assert_eq!(body_parts(&pages[0]), [(70.0, 36.0, 1)]);
+    assert_eq!(report, []);
+    let (pages, report) = laid(202.0);
+    assert_eq!(tables(&pages[0]), [[40.0, 20.0, 70.0, 121.0]]);
+    assert_eq!(tables(&pages[1]), [[40.0, 20.0, 70.0, 121.0]]);
+    assert_eq!(body_parts(&pages[1]), [(20.0, 137.0, 1)]);
+    assert_eq!(report, [in_the_text(0)]);
+}
+
+#[test]
+fn a_floating_table_of_the_body_without_a_paragraph_of_its_own_is_in_the_text() {
+    // At the end of a section, whatever the next one starts with; before a table of the
+    // text; and one with the reference of a footnote. Each is where its place in the text
+    // is, at the left margin.
+    use crate::ir::{Note, NoteKind};
+    let position = || on_page(200.0, 150.0);
+    let ends = document(CompatMode::Word2013, |style| {
+        let section = || Section::new(setup());
+        vec![
+            section().with_blocks([
+                words(style, 1),
+                floating(style, (50.0, 20.0), position()),
+                table_of(vec![row(style, 20.0)], 60.0, None).into(),
+                floating(style, (70.0, 20.0), position()),
+            ]),
+            section().with_blocks([words(style, 1)]),
+        ]
+    });
+    let (laid, report) = lay(&ends);
+    assert_eq!(
+        tables(&laid.pages[0]),
+        [
+            [20.0, 40.0, 70.0, 60.0],
+            [20.0, 60.0, 80.0, 80.0],
+            [20.0, 80.0, 90.0, 100.0],
+        ]
+    );
+    assert_eq!(messages(&report), [in_the_text(1)]);
+
+    let mut noted = document(CompatMode::Word2013, |_| Vec::new());
+    let style = noted.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Officewright Test"))
+            .with_size(Pt(10.0)),
+    );
+    let note = noted.add_note(Note::new(NoteKind::Footnote, [line(style, "A")]));
+    let reference: Block = Paragraph::new(style)
+        .with_props(spaced(0.0, 0.0))
+        .with_inlines([Inline::note_reference(note, false, style)])
+        .into();
+    let row = Row::default().with_cells([Cell::default().with_blocks([reference])]);
+    noted.add_section(Section::new(setup()).with_blocks([
+        table_of(vec![row], 50.0, Some(position())).into(),
+        words(style, 1),
+    ]));
+    let (laid, report) = lay(&noted);
+    assert_eq!(tables(&laid.pages[0]), [[20.0, 20.0, 70.0, 40.0]]);
+    assert_eq!(messages(&report), [in_the_text(0)]);
+}
+
+#[test]
+fn paragraphs_around_a_floating_table_in_the_body_are_neighbours() {
+    // A table in the page's margin, beside no line, changes nothing: the space between them is the larger of
+    // theirs, or none for paragraphs of one style that say so, they share one box, the
+    // first of the document keeps its space above, and one kept with the next does not
+    // stay behind it.
+    let border = Some(Border::default().with_width(Pt(1.0)));
+    let boxed = ParagraphBorders::default()
+        .with_top(border)
+        .with_bottom(border)
+        .with_start(border)
+        .with_end(border);
+    let laid = |mode: CompatMode, table: bool, props: [ParagraphProps; 2]| {
+        let [first, second] = props;
+        let document = document(mode, |style| {
+            let float = || floating(style, (15.0, 20.0), on_page(0.0, 180.0));
+            let mut blocks = Vec::new();
+            if table {
+                blocks.push(float());
+            }
+            blocks.push(text(style, &["AAAA"; 45].join(" "), first));
+            if table {
+                blocks.push(float());
+            }
+            blocks.push(text(style, &["AAAA"; 27].join(" "), second));
+            vec![Section::new(setup()).with_blocks(blocks)]
+        });
+        let (laid, report) = lay(&document);
+        assert_eq!(messages(&report), []);
+        let count: usize = laid.pages.iter().map(|page| tables(page).len()).sum();
+        assert_eq!(count, if table { 2 } else { 0 });
+        let others = |page: &Page| -> Vec<DisplayItem> {
+            page.items
+                .iter()
+                .filter(|item| match item {
+                    DisplayItem::Rect { color, .. } => *color != shade(),
+                    DisplayItem::Glyphs(run) => run.clusters.iter().all(|c| c.text != "T"),
+                    _ => true,
+                })
+                .cloned()
+                .collect()
+        };
+        laid.pages.iter().map(others).collect::<Vec<_>>()
+    };
+    for mode in [CompatMode::Word2010, CompatMode::Word2013] {
+        for props in [
+            [spaced(12.0, 6.0), spaced(10.0, 0.0)],
+            [
+                spaced(0.0, 6.0).with_contextual_spacing(true),
+                spaced(10.0, 0.0).with_contextual_spacing(true),
+            ],
+            [
+                spaced(0.0, 6.0).with_borders(boxed),
+                spaced(10.0, 0.0).with_borders(boxed),
+            ],
+            [
+                spaced(0.0, 0.0).with_keep_next(true),
+                spaced(0.0, 0.0).with_keep_lines(true),
+            ],
+            [
+                spaced(0.0, 0.0).with_keep_next(true).with_keep_lines(true),
+                spaced(0.0, 0.0).with_keep_lines(true),
+            ],
+        ] {
+            assert_eq!(
+                laid(mode, true, props.clone()),
+                laid(mode, false, props.clone()),
+                "{mode:?} {props:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_page_field_in_a_floating_table_of_the_body_shows_the_page_it_is_on() {
+    // The paragraph starts on page 1's last line, but keeps its lines together on page 2.
+    let (pages, report) = body(|style| {
+        let number: Block = Paragraph::new(style)
+            .with_props(spaced(0.0, 0.0))
+            .with_inlines([Inline::Field(Field::new(FieldKind::Page, style))])
+            .into();
+        let row = Row::default().with_cells([Cell::default().with_blocks([number])]);
+        let mut blocks: Vec<Block> = (0..7).map(|_| words(style, 1)).collect();
+        blocks.push(table_of(vec![row], 50.0, Some(on_page(200.0, 100.0))).into());
+        blocks.push(text(
+            style,
+            &["AAAA"; 27].join(" "),
+            spaced(0.0, 0.0).with_keep_lines(true),
+        ));
+        blocks
+    });
+    assert_eq!(pages.len(), 2);
+    assert_eq!(
+        starts(&pages[0], "2").len() + starts(&pages[0], "1").len(),
+        0
+    );
+    assert_eq!(starts(&pages[1], "2"), [(205.0, 116.0)]);
+    assert_eq!(report, []);
+}
+
+#[test]
+fn a_table_of_the_text_starts_below_a_floating_table_it_would_run_into() {
+    // `contract-usds-agile-task-order`: a floating table 1 twip below the top of a
+    // paragraph of one line, and a table of the text after that. It starts where the
+    // floating one ends with its distance to the text, at 75, or beside it where they
+    // are apart.
+    let laid = |x: f64, width: f64| {
+        let (pages, report) = body(|style| {
+            let below = Insets::default().with_bottom(Pt(5.0));
+            vec![
+                floating(
+                    style,
+                    (100.0, 50.0),
+                    from_text(x, 0.0).with_distances(below),
+                ),
+                words(style, 1),
+                table_of(vec![row(style, 20.0), row(style, 20.0)], width, None).into(),
+                words(style, 1),
+            ]
+        });
+        assert_eq!(report, []);
+        let parts = body_parts(&pages[0]);
+        let last = parts.last().map(|part| part.1);
+        (tables(&pages[0])[1..].to_vec(), last)
+    };
+    assert_eq!(
+        laid(160.0, 170.0),
+        (
+            vec![[20.0, 75.0, 190.0, 95.0], [20.0, 95.0, 190.0, 115.0]],
+            Some(131.0)
+        )
+    );
+    assert_eq!(
+        laid(160.0, 160.0),
+        (
+            vec![[20.0, 40.0, 180.0, 60.0], [20.0, 60.0, 180.0, 80.0]],
+            Some(96.0)
+        )
+    );
+    // One at its left, ending where it starts.
+    assert_eq!(
+        laid(-100.0, 160.0),
+        (
+            vec![[20.0, 40.0, 180.0, 60.0], [20.0, 60.0, 180.0, 80.0]],
+            Some(96.0)
+        )
+    );
+}
+
+#[test]
+fn a_table_of_the_text_that_a_floating_table_leaves_no_room_starts_the_next_page() {
+    // The floating table ends at 170, 10 pt above the body's bottom: the table of the text,
+    // whose first row takes 20, starts the next page, at its top.
+    let (pages, report) = body(|style| {
+        vec![
+            floating(style, (100.0, 150.0), from_text(160.0, 0.0)),
+            words(style, 1),
+            table_of(vec![row(style, 20.0)], 200.0, None).into(),
+        ]
+    });
+    assert_eq!(tables(&pages[0]), [[180.0, 20.0, 280.0, 170.0]]);
+    assert_eq!(tables(&pages[1]), [[20.0, 20.0, 220.0, 40.0]]);
+    assert_eq!(report, []);
+}
+
+#[test]
+fn a_table_of_the_text_that_runs_into_a_floating_table_further_down_is_reported() {
+    // The floating table is from 100 to 130, and the table of the text starts at 40: its
+    // rows from 100 on run over it. One that ends above it is not reported.
+    let laid = |rows: usize| {
+        body(|style| {
+            let rows = (0..rows).map(|_| row(style, 20.0)).collect();
+            vec![
+                floating(style, (100.0, 30.0), on_page(20.0, 100.0)),
+                words(style, 1),
+                table_of(rows, 50.0, None).into(),
+            ]
+        })
+    };
+    let (pages, report) = laid(4);
+    assert_eq!(tables(&pages[0])[4], [20.0, 100.0, 70.0, 120.0]);
+    let [(location, message)] = &report[..] else {
+        panic!("{report:?}");
+    };
+    assert_eq!(location, "sections[0].blocks[2]");
+    assert!(message.starts_with("tables do not wrap around floating objects yet"));
+    assert_eq!(laid(3).1, []);
+}
+
+#[test]
+fn a_line_goes_below_a_floating_table_as_tall_as_the_body_or_over_a_taller_one() {
+    // As around a picture (`wrap_tests`): on the page that draws the table, the first line
+    // of its paragraph goes below it, past the body's bottom, while it ends on the page,
+    // else it stays where it was, over the table, which is reported. The lines after it go
+    // to the next page.
+    let laid = |height: f64| {
+        let (pages, report) = body(|style| {
+            vec![
+                floating(style, (260.0, height), on_page(20.0, 20.0)),
+                words(style, 1),
+                words(style, 1),
+            ]
+        });
+        assert_eq!(pages.len(), 2);
+        assert_eq!(tables(&pages[0]), [[20.0, 20.0, 280.0, 20.0 + height]]);
+        assert_eq!(body_parts(&pages[1]), [(20.0, 36.0, 1)]);
+        (body_parts(&pages[0]), report)
+    };
+    assert_eq!(laid(160.0), (vec![(20.0, 196.0, 1)], Vec::new()));
+    let (parts, report) = laid(175.0);
+    assert_eq!(parts, [(20.0, 36.0, 1)]);
+    let [(_, message)] = &report[..] else {
+        panic!("{report:?}");
+    };
+    assert!(message.contains("runs over or under it"), "{message}");
+}
+
+#[test]
+fn a_page_draws_every_floating_table_and_goes_around_the_first_of_them() {
+    // Thousands of tables of one paragraph are each laid out and drawn once; its text goes
+    // around as many as around pictures, and the rest is reported.
+    let document = document(CompatMode::Word2013, |style| {
+        let mut blocks: Vec<Block> = (0..3000)
+            .map(|_| floating(style, (10.0, 10.0), on_page(20.0, 100.0)))
+            .collect();
+        blocks.push(floating(style, (100.0, 20.0), on_page(20.0, 20.0)));
+        blocks.push(words(style, 1));
+        vec![Section::new(setup()).with_blocks(blocks)]
+    });
+    let (laid, report) = lay(&document);
+    let [page] = &laid.pages[..] else {
+        panic!("{} pages", laid.pages.len());
+    };
+    assert_eq!(tables(page).len(), 3001);
+    assert_eq!(page.exclusions.len(), crate::wrap::MAX_EXCLUSIONS);
+    assert_eq!(body_parts(page)[0], (20.0, 36.0, 1));
+    assert!(report.entries().iter().any(|entry| {
+        entry.kind() == ReportKind::Overflow
+            && entry
+                .message()
+                .starts_with("text wraps around the first 32")
+    }));
+}
+
+#[test]
+fn the_tables_of_a_paragraph_go_to_the_text_at_once() {
+    // The second table fits where the paragraph is first placed, but the first, taller than
+    // the page, goes to the text and would leave it no room: both do then, and no row of
+    // either is drawn twice.
+    let (pages, report) = body(|style| {
+        vec![
+            table_of(
+                (0..7).map(|_| row(style, 30.0)).collect(),
+                30.0,
+                Some(on_page(40.0, 0.0)),
+            )
+            .into(),
+            floating(style, (50.0, 110.0), from_text(0.0, 0.0)),
+            words(style, 1),
+        ]
+    });
+    // Five rows, the bottom at 170; two to 80 and the second table does not go below.
+    let widths = |page: usize| -> Vec<f64> {
+        tables(&pages[page])
+            .iter()
+            .map(|[left, _, right, _]| right - left)
+            .collect()
+    };
+    assert_eq!(widths(0), [30.0; 5]);
+    assert_eq!(widths(1), [30.0; 2]);
+    assert_eq!(widths(2), [50.0]);
+    assert_eq!(body_parts(&pages[2]), [(20.0, 20.0 + 110.0 + 16.0, 1)]);
+    assert_eq!(pages.len(), 3);
+    assert_eq!(report, [in_the_text(0)]);
+}
+
+#[test]
+fn before_word_2013_text_goes_around_a_floating_table_s_edges_not_its_position() {
+    // `form-gsa-reseller-form` (Word 2007's mode): the text of the first cell is at the
+    // position, 5 pt inside the table's edge, from 120 to 180, and text keeps clear of the
+    // edges.
+    let document = document(CompatMode::Word2007, |style| {
+        vec![Section::new(setup()).with_blocks([
+            floating(style, (60.0, 20.0), on_page(125.0, 20.0)),
+            words(style, 6),
+        ])]
+    });
+    let (laid, _) = lay(&document);
+    let page = &laid.pages[0];
+    assert_eq!(tables(page), [[120.0, 20.0, 180.0, 40.0]]);
+    assert_eq!(page.exclusions.len(), 1);
+    let exclusion = &page.exclusions[0];
+    assert_eq!((exclusion.left, exclusion.right), (120.0, 180.0));
+    assert_eq!(body_parts(page), [(20.0, 36.0, 3), (180.0, 36.0, 3)]);
+}
+
+#[test]
+fn a_table_in_the_text_is_not_laid_out_again_for_one_that_grows() {
+    // On page 9 the first table is as tall as the page, 200 pt, and floats; the second,
+    // measured from the paragraph, goes to the text and takes the paragraph to page 10,
+    // where the number in the first takes two lines and the table 220 pt. It floats there
+    // all the same: the second is on pages already, and stays drawn once.
+    use crate::ir::PageNumbering;
+    let document = document(CompatMode::Word2013, |style| {
+        let number: Block = Paragraph::new(style)
+            .with_props(spaced(0.0, 0.0))
+            .with_inlines([Inline::Field(Field::new(FieldKind::Page, style))])
+            .into();
+        let mut rows = vec![Row::default().with_cells([Cell::default().with_blocks([number])])];
+        rows.extend((0..9).map(|_| row(style, 20.0)));
+        vec![
+            Section::new(setup())
+                .with_page_numbering(PageNumbering::default().with_start(Some(9)))
+                .with_blocks([
+                    table_of(rows, 18.0, Some(on_page(280.0, 0.0))).into(),
+                    tall(style, 7, 30.0, from_text(0.0, 0.0)),
+                    words(style, 1),
+                ]),
+        ]
+    });
+    let (laid, _) = lay(&document);
+    let count = |width: f64| -> Vec<usize> {
+        let wide = |[left, _, right, _]: &[f64; 4]| (right - left - width).abs() < 1e-9;
+        laid.pages
+            .iter()
+            .map(|page| tables(page).iter().filter(|table| wide(table)).count())
+            .collect()
+    };
+    assert_eq!(count(30.0), [5, 2]);
+    assert_eq!(count(18.0), [0, 10]);
+    let bottoms = tables(&laid.pages[1]).into_iter().map(|table| table[3]);
+    assert_eq!(bottoms.fold(0.0, f64::max), 220.0);
+}
+
+#[test]
+fn a_paragraph_kept_with_a_floating_table_left_in_the_text_moves_with_it() {
+    // The seventh line, from 140 to 160, is kept with the next: the table after it, which
+    // would end below the body, is laid out in the text, its first row does not fit below
+    // the line, and both go to the next page. So they do past a table that floats, and
+    // where the paragraph of the tables starts a page of its own, after the table. A
+    // section that starts between them ends the chain.
+    let laid = |before: bool, section: bool| {
+        let document = document(CompatMode::Word2013, |style| {
+            let mut first: Vec<Block> = (0..6).map(|_| words(style, 1)).collect();
+            first.push(text(style, "AA", spaced(0.0, 0.0).with_keep_next(true)));
+            let second = vec![
+                floating(style, (15.0, 20.0), on_page(0.0, 180.0)),
+                tall(style, 6, 30.0, from_text(0.0, 0.0)),
+                text(
+                    style,
+                    "AAA",
+                    spaced(0.0, 0.0).with_page_break_before(before),
+                ),
+            ];
+            if section {
+                return vec![
+                    Section::new(setup()).with_blocks(first),
+                    Section::new(setup())
+                        .with_start(crate::ir::SectionStart::Continuous)
+                        .with_blocks(second),
+                ];
+            }
+            first.extend(second);
+            vec![Section::new(setup()).with_blocks(first)]
+        });
+        let (laid, _) = lay(&document);
+        let kept: Vec<usize> = laid.pages.iter().map(|p| starts(p, "AA").len()).collect();
+        let rows: Vec<usize> = laid
+            .pages
+            .iter()
+            .map(|page| tables(page).iter().filter(|table| table[0] > 0.0).count())
+            .collect();
+        (kept, rows)
+    };
+    // Four rows below the line on the second page, two on the third.
+    assert_eq!(laid(false, false), (vec![0, 1, 0], vec![0, 4, 2]));
+    assert_eq!(laid(true, false), (vec![0, 1, 0, 0], vec![0, 4, 2, 0]));
+    assert_eq!(laid(false, true), (vec![1, 0, 0], vec![0, 5, 1]));
+}
+
+#[test]
+fn a_floating_table_left_in_the_text_comes_before_the_page_its_paragraph_starts() {
+    // The paragraph has a page break before it, and its table is taller than the body: it
+    // is laid out where it stands in the text, before the break, on the page above.
+    let (pages, report) = body(|style| {
+        vec![
+            words(style, 1),
+            tall(style, 6, 30.0, from_text(0.0, 0.0)),
+            text(style, "AAAA", spaced(0.0, 0.0).with_page_break_before(true)),
+        ]
+    });
+    let rows: Vec<usize> = pages.iter().map(|page| tables(page).len()).collect();
+    assert_eq!(rows, [4, 2, 0]);
+    assert_eq!(body_parts(&pages[2]), [(20.0, 36.0, 1)]);
+    assert_eq!(report, [in_the_text(1)]);
+}
+
+#[test]
+fn the_last_lines_of_a_kept_paragraph_leave_its_floating_table_behind() {
+    // Four lines of three words beside a table, from 100 to 180: the last two, kept with
+    // the line after them, go on to the next page, where nothing stands beside them and
+    // they are one line of six words. So they do before a table of the text.
+    for before_table in [false, true] {
+        let document = document(CompatMode::Word2013, |style| {
+            let kept = spaced(0.0, 0.0)
+                .with_keep_next(true)
+                .with_widow_control(true);
+            let mut blocks: Vec<Block> = (0..4).map(|_| words(style, 1)).collect();
+            blocks.push(floating(style, (160.0, 80.0), from_text(100.0, 0.0)));
+            blocks.push(text(style, &["AAAA"; 12].join(" "), kept));
+            blocks.push(if before_table {
+                table_of(vec![row(style, 20.0)], 50.0, None).into()
+            } else {
+                words(style, 1)
+            });
+            vec![Section::new(setup()).with_blocks(blocks)]
+        });
+        let (laid, _) = lay(&document);
+        assert_eq!(
+            body_parts(&laid.pages[0])[4..],
+            [(20.0, 116.0, 3), (20.0, 136.0, 3)]
+        );
+        assert_eq!(body_parts(&laid.pages[1])[0], (20.0, 36.0, 6));
+        assert_eq!(tables(&laid.pages[0]).len(), 1);
+        assert_eq!(tables(&laid.pages[1]).len(), usize::from(before_table));
+        // Four paragraphs of a line, the table's none, and three lines, not four.
+        assert_eq!(laid.lines, [1, 1, 1, 1, 0, 3, 1]);
+    }
 }
