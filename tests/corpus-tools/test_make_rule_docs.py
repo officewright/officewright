@@ -15456,7 +15456,7 @@ class TableVmergeRows(NoteAndMergeCases, unittest.TestCase):
         self.assertEqual(mode, ["15"])
         self.fonts(parts, 10)
         children = [e for e in body if e.tag != f"{W}sectPr"]
-        self.assertEqual(len(children), 3 * 18)
+        self.assertEqual(len(children), 3 * 24)
 
         def c(merge="own", lines_=1, height=12, after=0, margins=None, box=False):
             return (merge, lines_, height, after, margins or {}, box)
@@ -15493,13 +15493,27 @@ class TableVmergeRows(NoteAndMergeCases, unittest.TestCase):
         def exact_row(left, right):
             return [[c(lines_=5, margins={"bottom": m} if m else {}) for m in (left, right)]]
 
+        def exact_last():
+            return [[start(8), c()], [on(), c()], [on(), c()]]
+
+        def hidden(lines_):
+            return [[c(lines_=lines_, margins={"top": 10}), c()]]
+
+        def borders_start():
+            return [[start(box=True), c(), c()], [on(box=True), c(), c()],
+                    [on(box=True), start(), c()], [on(box=True), on(), c()]]
+
+        def cut():
+            return [[c(lines_=66, box=True), c(lines_=66, margins={"top": 10}, box=True)]]
+
         shapes = [space_after(1), space_after(2),
                   [[start()] * 3, [on(after=8)] * 3, [c()] * 3],
                   borders((True,) * 4), borders((False,) * 4),
                   borders((True, False, False, False)),
                   whose(12, 20), whose(20, 12), whose_start(12, 20), whose_start(20, 12),
                   top(True), top(False), exact_merge("start"), exact_merge("continuation"),
-                  exact_merge(""), exact_row(0, 10), exact_row(10, 0), exact_row(0, 0)]
+                  exact_merge(""), exact_row(0, 10), exact_row(10, 0), exact_row(0, 0),
+                  exact_last(), hidden(0), hidden(1), hidden(0), borders_start(), cut()]
         words = [
             "row 2 has merged cells only; B starts there, 1 line, 8 pt after",
             "row 2 has merged cells only; B starts there, 2 lines, 8 pt after",
@@ -15517,6 +15531,12 @@ class TableVmergeRows(NoteAndMergeCases, unittest.TestCase):
             "a row of exactly 30 pt; bottom margins 0 left, 10 pt right",
             "as case 16, bottom margins 10 pt left, 0 right",
             "as case 16, no bottom margins",
+            "8 lines merged over 3 rows, the last of exactly 24 pt",
+            "empty cell, 10 pt top margin, hidden end-of-cell mark; b beside",
+            "one line, 10 pt top margin, hidden end-of-cell mark; b beside",
+            "as case 20, the end-of-cell mark not hidden",
+            "as case 04, and a merge starting in row 3 of column 2",
+            "a row cut over pages, 66 lines a cell; top margins 0 left, 10 pt right",
         ]
         exact_heights = {13: 22, 14: 22, 15: 22, 16: 30, 17: 30, 18: 30}
         for n, (shape, text_) in enumerate(zip(shapes, words), 1):
@@ -15527,15 +15547,26 @@ class TableVmergeRows(NoteAndMergeCases, unittest.TestCase):
                 self.assertEqual(self.texts(under), f"Case {n:02d}: the line under the table")
                 self.assertEqual((self.exact(label), self.exact(under)), (12, 12))
                 self.assertEqual(label.find(f"{W}pPr/{W}pageBreakBefore") is not None,
-                                 n in (7, 13))
+                                 n in (7, 13, 19, 24))
                 self.assertEqual(self.cells(table), shape)
+                # Cases 20 and 21 hide the mark of the first cell, their end-of-cell mark;
+                # no other mark of the document is hidden.
+                hidden_marks = [p.find(f"{W}pPr/{W}rPr/{W}vanish") is not None
+                                for p in table.iter(f"{W}p")]
+                self.assertEqual(hidden_marks,
+                                 [n in (20, 21) and k == 0 for k in range(len(hidden_marks))])
                 rules_ = [(h.get(f"{W}hRule"), int(h.get(f"{W}val")) / 20)
                           for h in table.iter(f"{W}trHeight")]
                 height = exact_heights.get(n)
-                self.assertEqual(rules_, [("exact", height)] * len(shape) if height else [])
+                expected = [("exact", height)] * len(shape) if height else []
+                self.assertEqual(rules_, [("exact", 24)] if n == 19 else expected)
+                if n == 19:
+                    self.assertEqual(
+                        [tr.find(f"{W}trPr/{W}trHeight") is not None
+                         for tr in table.findall(f"{W}tr")], [False, False, True])
                 sides = table.find(f"{W}tblPr/{W}tblBorders")
                 self.assertEqual({e.get(f"{W}val") for e in sides},
-                                 {"nil"} if n in (4, 5, 6) else {"single"})
+                                 {"nil"} if n in (4, 5, 6, 23) else {"single"})
                 margins = table.find(f"{W}tblPr/{W}tblCellMar")
                 self.assertEqual([e.tag[len(W):] for e in margins], ["left", "right"])
         # Cases 13 to 15: a bottom margin of 10 pt cuts inside another line than the rows'
@@ -15543,6 +15574,56 @@ class TableVmergeRows(NoteAndMergeCases, unittest.TestCase):
         for bottom in (44, 30):
             self.assertGreater(min(bottom % 12, 12 - bottom % 12), 0.8)
             self.assertNotEqual(bottom // 12, (bottom - 10) // 12)
+        self.later_answers(children)
+
+    def later_answers(self, children):
+        """Cases 19 to 24: what each plausible answer of Word puts where, in points."""
+        def apart(*answers):
+            for k, one in enumerate(answers):
+                for other in answers[k + 1:]:
+                    self.assertGreaterEqual(max(abs(a - b) for a, b in zip(one, other)), 2,
+                                            (one, other))
+
+        def tops(heights):
+            return [sum(heights[:k]) for k in range(len(heights) + 1)]
+
+        def rows(case):
+            return self.cells(children[3 * case - 2])
+
+        # Case 19: the tops of the rows and the table's bottom. The text is cut, the first or
+        # the second row takes what is missing, the two share it, or the exact row grows.
+        line = rows(19)[0][0][2]
+        need = rows(19)[0][0][1] * line
+        exact = int(children[3 * 19 - 2].find(f".//{W}trHeight").get(f"{W}val")) / 20
+        short = need - 2 * line - exact
+        self.assertGreater(short, 0)
+        apart(*(tops(h) for h in (
+            [line, line, exact], [line + short, line, exact], [line, line + short, exact],
+            [line + short / 2, line + short / 2, exact], [line, line, exact + short])))
+        # Cases 20 to 22: where b stands below the row's top, and the row's height.
+        for case in (20, 21, 22):
+            (a, b), = rows(case)
+            margin = a[4]["top"]
+            apart([0, b[2]], [margin, margin + b[2]])
+        # Case 23: the tops of the four rows, each boundary 0, 4 or 8 pt further apart.
+        # Inside merge A only, where merge B starts, and inside both merges.
+        border = 4
+        answers = [tops([12 + extra for extra in (first, start, both)])
+                   for first in (0, border, 2 * border)
+                   for start in (0, border, 2 * border)
+                   for both in (0, border, 2 * border)]
+        apart(*answers)
+        # Case 24: below the next page's top, the text starts at the row's top or the margin
+        # below it, under no border or a repeated one. Both cells go on under every answer.
+        (left, right), = rows(24)
+        margin = right[4]["top"]
+        apart(*([border_ + down] for border_ in (0, border) for down in (0, margin)))
+        room = self.BODY - (24 + 12) - margin - 2 * border
+        self.assertGreater(left[1] * left[2] - self.BODY + 24 + 12, 2 * left[2])
+        self.assertLess(left[1] * left[2], room + self.BODY)
+        # No other case of the new pages is cut: their tallest answers fit one page.
+        tallest = [8 * 12 + 24, 22, 22, 22, 4 * 20]
+        self.assertLess(sum(24 + 12 + table + 12 for table in tallest), self.BODY)
 
 
 class PictureTurned(unittest.TestCase):

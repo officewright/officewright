@@ -13258,11 +13258,12 @@ def endnote_section_columns() -> Doc:
     )
 
 
-def v_para(value: str = "", count: int = 1, line: float = 12, after: float | None = None) -> str:
+def v_para(value: str = "", count: int = 1, line: float = 12, after: float | None = None,
+           mark: str | None = None) -> str:
     """A cell's paragraph of count lines of exactly line pt, "value, line k", or an empty one,
-    with after pt after it."""
+    with after pt after it; mark is the content of its mark's w:rPr."""
     content = lines([f"{value}, line {k}" for k in range(1, count + 1)]) if value else ""
-    return para(content, space=spacing(after=after, line=("exact", line)))
+    return para(content, space=spacing(after=after, line=("exact", line)), mark=mark)
 
 
 def v_margin(side: str, points: float) -> str:
@@ -13384,6 +13385,44 @@ def v_exact_row(n: int, margins: tuple[int, int]) -> str:
     return v_table([(cells, exact)], columns=2)
 
 
+def v_exact_last(n: int) -> str:
+    """A merge of eight lines over three rows, the last of them of exactly 24 pt."""
+    exact = '<w:trHeight w:val="480" w:hRule="exact"/>'
+    return v_table([
+        [v_start(v_para(f"C{n:02d} merge", 8)), v_own("Row 1 b")],
+        [v_on(), v_own("Row 2 b")],
+        ([v_on(), v_own("Row 3 b")], exact),
+    ], columns=2)
+
+
+def v_hidden_mark(n: int, text: bool, hidden: bool) -> str:
+    """One row: a cell with a 10 pt top margin, empty or with a line, whose only paragraph's
+    mark, its end-of-cell mark, is hidden where hidden says so, beside a cell of one line."""
+    content = v_para(f"C{n:02d} a" if text else "", mark=VANISH if hidden else None)
+    return v_table([[cell(content, v_margin("top", 10)), v_own("Row b")]], columns=2)
+
+
+def v_borders_start(n: int) -> str:
+    """As v_borders with every box, and beside it a merge that starts in row 3 of column 2;
+    column 3 has a cell of one line in each row."""
+    rows = []
+    for k in range(4):
+        first = (v_start(v_para(f"C{n:02d} merge A"), v_box()) if k == 0
+                 else v_on(None, v_box()))
+        second = (v_start(v_para("Merge B")) if k == 2
+                  else v_on() if k == 3 else v_own(f"Row {k + 1} b"))
+        rows.append([first, second, v_own(f"Row {k + 1} c")])
+    return v_table(rows, borders=False)
+
+
+def v_cut_margins(n: int) -> str:
+    """One row of two boxed cells of 66 lines each, the right one with a 10 pt top margin: at
+    the top of a page it holds more than the page does."""
+    return v_table([[cell(v_para(f"C{n:02d} left", 66), v_box()),
+                     cell(v_para(f"C{n:02d} right", 66), v_box() + v_margin("top", 10))]],
+                   columns=2)
+
+
 def table_vmerge_rows() -> Doc:
     cases = [
         ("row 2 has merged cells only; B starts there, 1 line, 8 pt after",
@@ -13417,10 +13456,20 @@ def table_vmerge_rows() -> Doc:
          lambda n: v_exact_row(n, (0, 10))),
         ("as case 16, bottom margins 10 pt left, 0 right", lambda n: v_exact_row(n, (10, 0))),
         ("as case 16, no bottom margins", lambda n: v_exact_row(n, (0, 0))),
+        ("8 lines merged over 3 rows, the last of exactly 24 pt", v_exact_last),
+        ("empty cell, 10 pt top margin, hidden end-of-cell mark; b beside",
+         lambda n: v_hidden_mark(n, False, True)),
+        ("one line, 10 pt top margin, hidden end-of-cell mark; b beside",
+         lambda n: v_hidden_mark(n, True, True)),
+        ("as case 20, the end-of-cell mark not hidden",
+         lambda n: v_hidden_mark(n, False, False)),
+        ("as case 04, and a merge starting in row 3 of column 2", v_borders_start),
+        ("a row cut over pages, 66 lines a cell; top margins 0 left, 10 pt right",
+         v_cut_margins),
     ]
     body = ""
     for n, (label, make) in enumerate(cases, 1):
-        body += (para(run(f"Case {n:02d}: {label}"), page_break_before=n in (7, 13),
+        body += (para(run(f"Case {n:02d}: {label}"), page_break_before=n in (7, 13, 19, 24),
                       space=spacing(before=24, line=("exact", 12)))
                  + make(n) + page_para(run(f"Case {n:02d}: the line under the table")))
     return Doc(
@@ -13428,8 +13477,9 @@ def table_vmerge_rows() -> Doc:
         "Rows tied by vertically merged cells (w:vMerge): space after in a row of merged "
         "cells; borders of the cells inside a merge; whose line sets the height of a row of "
         "continuations; a continuation's top margin; where a merge over rows of exact height "
-        "and cells of a row of exact height are cut by bottom margins; 10 pt Liberation Sans; "
-        "in compatibility mode 15",
+        "and cells of a row of exact height are cut by bottom margins; a merge whose last row "
+        "is exact; a hidden end-of-cell mark; borders beside a starting merge; top margins "
+        "where a row is cut over pages; 10 pt Liberation Sans; in compatibility mode 15",
         body,
         run_default_fonts=LIBERATION_FONTS,
         run_default_size=10,
