@@ -7,7 +7,8 @@ before its text ("br") or because A ends a full page ("flow"). Every line is exa
 that B's baseline on the second page tells the space Word left above it.
 
 The groups lead... (#791) put page and column breaks at the start of list items and indented
-paragraphs.
+paragraphs. The groups more... give modes 11 and 12, which repeat a third of the changed cases
+only, three pairs of spaces for each of the last changes.
 """
 
 from sweep import Group, Page, case, rules
@@ -60,8 +61,9 @@ def top_case(start: str, a: int, b: int, extra: str = "none"):
     b_space = space(before=b, auto_before=auto_b)
     body = ""
     if start == "flow":
-        # The label, the filler and A leave 4 pt: B's line cannot follow on the page.
-        used = LINE + LINE + 4
+        # The label, the filler and A leave 4 pt: B's line cannot follow on the page. In a
+        # table the space after A belongs to its row.
+        used = LINE + LINE + 4 + (a if extra == "table" else 0)
         body += line("", space=rules.spacing(before=0, after=0, line=("exact", BODY - used)))
     props = {}
     if start == "section":
@@ -109,6 +111,17 @@ def extras(autos: bool = True) -> list:
     return out
 
 
+def more_cases(known) -> list:
+    """Spaces that tell "none", the larger less the smaller and the space before alone apart,
+    where A is in a table or ends with the break, but for the cases that are known already."""
+    seen = {item.key() for item in known}
+    found = [top_case(start, a, b, extra)
+             for start, extra in (("pbb", "table"), ("br", "table"), ("flow", "table"),
+                                  ("br", "br_end"))
+             for a, b in ((0, 24), (10, 24), (24, 10))]
+    return [item for item in found if item.key() not in seen]
+
+
 # #791. Paragraph kinds: a list item with a literal label, one hanging indent without a list,
 # a first-line indent, and no indent.
 LABEL = "Q."
@@ -151,12 +164,14 @@ def groups() -> list[Group]:
     out = []
     for mode in (14, 15):
         out.append(Group(f"top{mode}", tuple(top_cases(PAIRS) + extras()), {"mode": mode}))
+    some = {mode: extras(autos=mode == 12)[::3] for mode in (11, 12)}
     for mode in (11, 12):
-        out.append(Group(f"top{mode}", tuple(top_cases(PAIRS)
-                                             + extras(autos=mode == 12)[::3]), {"mode": mode}))
+        out.append(Group(f"top{mode}", tuple(top_cases(PAIRS) + some[mode]), {"mode": mode}))
     for mode in (12, 14, 15):
         out.append(Group(f"lead{mode}", tuple(lead_cases()),
                          {"mode": mode, "numbering": NUMBERING}, per_document=100))
+    for mode in (11, 12):
+        out.append(Group(f"more{mode}", tuple(more_cases(some[mode])), {"mode": mode}))
     return out
 
 

@@ -6,7 +6,11 @@ Group size: one left-aligned line with three digits or letters (two at the large
 between Chinese characters, so three gaps before and three after; the size of one side varies
 with the other at 12 pt, or both together. Group hang: a line of 20 characters of 12 pt and a
 mark, with the right indent set so that the line up to the mark's end reaches `over` twips past
-it. Group just: a justified line with five gaps and right indents of 0 to 240 twips.
+it, in a document that does not compress punctuation. Group just: a justified line with five gaps
+and right indents of 0 to 240 twips. Group squeeze: the lines of hang, and lines with a comma
+inside as well, in a document that compresses punctuation (w:characterSpacingControl), as the
+Chinese business documents do: there a mark can be held because it hangs or because it is
+narrower, and its x tells which.
 
 The Chinese text is in SimSun, 1 em wide (w:eastAsia, language zh-CN).
 """
@@ -84,18 +88,36 @@ OFF = (-12, -4, 4, 12, 24, 48, 72, 96, 108, 116, 120, 124, 132, 168, 216, 232, 2
 BEFORE_MARK = 20
 
 
+def hang_case(mark: str, hang: bool, jc: str, over: int, inner: int | None = None):
+    """A line of BEFORE_MARK characters and the mark, `over` twips too long; inner is the place
+    of a comma among those characters."""
+    right = TEXT_TWIPS - ((BEFORE_MARK + 1) * 240 - over)
+    head = CHARS[:BEFORE_MARK]
+    if inner is not None:
+        head = head[:inner] + MARKS[0] + head[inner + 1:]
+    runs = run(head, 12) + run(mark, 12) + run(CHARS[BEFORE_MARK:] + CHARS[:10], 12)
+    more = {} if inner is None else {"inner": inner}
+    return case(paragraph(runs, right=right, jc=jc, hang=hang), mark=mark, hang=hang, jc=jc,
+                over=over, right=right, **more)
+
+
 def hang_cases():
     found = []
     for mark in MARKS:
         for hang in (True, False):
             for jc in ("left", "both"):
                 for over in (ON if hang else OFF):
-                    right = TEXT_TWIPS - ((BEFORE_MARK + 1) * 240 - over)
-                    runs = (run(CHARS[:BEFORE_MARK], 12) + run(mark, 12)
-                            + run(CHARS[BEFORE_MARK:] + CHARS[:10], 12))
-                    found.append(case(paragraph(runs, right=right, jc=jc, hang=hang),
-                                      mark=mark, hang=hang, jc=jc, over=over, right=right))
+                    found.append(hang_case(mark, hang, jc, over))
     return found
+
+
+def squeeze_cases():
+    """The lines of hang_cases(), and with a comma inside, which can give up half its width
+    too, so that up to one and a half marks could go."""
+    return hang_cases() + [
+        hang_case(MARKS[0], hang, jc, over, inner=10)
+        for hang in (True, False) for jc in ("left", "both")
+        for over in (*ON[::2], 356, 364, 420, 476, 484)]
 
 
 def just_cases():
@@ -108,8 +130,12 @@ def just_cases():
 
 
 def groups() -> list[Group]:
-    return [Group("size", tuple(size_cases())), Group("hang", tuple(hang_cases())),
-            Group("just", tuple(just_cases()))]
+    scan = ("over", "right")
+    return [Group("size", tuple(size_cases())),
+            Group("hang", tuple(hang_cases()), steps=scan),
+            Group("just", tuple(just_cases())),
+            Group("squeeze", tuple(squeeze_cases()), {"character_spacing": "compressPunctuation"},
+                  steps=scan)]
 
 
 def han(char: str) -> bool:

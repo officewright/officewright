@@ -175,8 +175,8 @@ def main_series() -> list:
 
 
 def older(items: list) -> list:
-    """The part of the main series that mode 14 repeats: one case in five, and the cases with
-    earlier notes."""
+    """The part of the main series that mode 14 repeats: one case in six, and one in three of
+    the cases with earlier notes."""
     return [item for i, item in enumerate(items)
             if i % 6 == 0 or (dict(item.params)["prior"] and i % 3 == 0)]
 
@@ -372,8 +372,8 @@ def groups() -> list[Group]:
         other.append(Group(name, tuple(ec_changes("footer", core)),
                            {**EC_DEFAULTS, **options, "headers": (FOOTER,)}, per_document=120))
     return [
-        Group("main15", tuple(main), per_document=120),
-        Group("main14", tuple(older(main)), {"mode": 14}, per_document=120),
+        Group("main15", tuple(main), per_document=120, steps=("room",)),
+        Group("main14", tuple(older(main)), {"mode": 14}, per_document=120, steps=("room",)),
         Group("ec14", tuple(ec), {**ec14, "headers": (FOOTER,)}, per_document=120),
         *other,
         Group("ecmargin", tuple(ec_changes("margin", core)), ec14, per_document=120),
@@ -381,7 +381,9 @@ def groups() -> list[Group]:
     ]
 
 
-MARK = re.compile(r"(Body|Note|Prior|After|Head|Pre|Next|Tail|Tall|Held)(\d*(?:\.\d+)?)")
+# The heading is in small capitals, which a PDF holds as capitals.
+MARK = re.compile(r"(Body|Note|Prior|After|Head|HEAD|Pre|Next|Tail|Tall|Held)"
+                  r"(\d*(?:\.\d+)?)")
 
 
 def measure(params: dict, pages: list[Page]) -> dict:
@@ -394,7 +396,7 @@ def measure(params: dict, pages: list[Page]) -> dict:
             found = MARK.search("".join(line.text.split()))
             if not found:
                 continue
-            name = found.group(1) + found.group(2)
+            name = found.group(1).capitalize() + found.group(2)
             if name in lines:
                 raise ValueError(f"the line {name} is shown twice")
             lines[name] = [number, line.y]

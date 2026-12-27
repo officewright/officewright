@@ -411,8 +411,12 @@ def _series_b() -> dict:
             add(_room(mode, free=pt * 20))
         for d in (-6, -3, -1, 0, 1, 3, 6, 9):
             add(_room(mode, obj="table", free=720 + d))
+    return _drawn(found, 0)
+
+
+def _drawn(found: list, number: int) -> dict:
+    """The cases of series b by mode, their drawings numbered from the number after this."""
     by_mode: dict = {}
-    number = 0
     for mode, (body, params) in found:
         if callable(body):
             # A docPr id of the case's own: documents hold cases in two orders.
@@ -421,6 +425,38 @@ def _series_b() -> dict:
                                   f'<wp:docPr id="{number}" name="Drawing {number}"/>')
         by_mode.setdefault(mode, []).append(case(body, **params))
     return by_mode
+
+
+def _series_b_low() -> dict:
+    """More of series b, below 23 pt: Word puts a word into 20 pt beside a picture
+    (E-wrap-parts), so the least room is looked for there with a distance from text, beside
+    text boxes, on the left and on both sides too. free leaves out the distance (180), so
+    that a limit on the room with it is reached 180 twips earlier than one on the room
+    without; the same tells whether a word may take the distance's room."""
+    found: list = []
+    low = range(100, 461, 20)
+    for free in low:
+        found.append(_room(free=free, dist=180))
+        found.append(_room(obj="textbox", free=free))
+        found.append(_room(side="left", free=free))
+        found.append(_room(side="both", free=free, other=2000))
+    for free in low[::2]:
+        found.append(_room(obj="table", free=free, dist=180))
+        found.append(_room(obj="table", side="left", free=free))
+        found.append(_room(obj="table", side="both", free=free, other=2000))
+        found.append(_room(side="both", free=free, other=free))
+    # Below the 10 pt where the other scans begin.
+    for free in range(110, 200, 10):
+        found.append(_room(free=free))
+        found.append(_room(obj="table", free=free))
+    # A first word about as wide as the room, with the distance (d from -180) or without it.
+    for target in (15, 30):
+        fit = round(_width_tw(_word(11, target), 11))
+        for obj in ("picture", "table"):
+            for d in (-240, -190, -170, -120, -60, -20, -4, 4, 20):
+                if fit + d > 0:
+                    found.append(_room(obj=obj, free=fit + d, target=target, dist=180))
+    return _drawn(found, 1000)
 
 
 # Series c.
@@ -557,17 +593,53 @@ def _series_d() -> dict:
     return by_mode
 
 
+def _series_d_edges() -> dict:
+    """More pairs of tables: the second one's offset about the first one's width (3000), that
+    and one distance from text (3180) and that and both (3360), and about the first one's
+    height (1200)."""
+    found = []
+    never, free = ("never", "never"), ("", "")
+    across = (2940, 2990, 2996, 3004, 3010, 3060, 3120, 3170, 3176, 3184, 3190, 3240, 3300,
+              3350, 3356, 3364, 3370, 3450)
+    down = (1100, 1160, 1190, 1196, 1204, 1210, 1220, 1240, 1300, 1370, 1390, 1500)
+    for dx in across:
+        found.append(_two(dx=dx, over_a=never[0], over_b=never[1]))
+    for dy in down:
+        found.append(_two(dx=0, dy=dy, over_a=never[0], over_b=never[1]))
+    for dx in (2990, 3100, 3270):
+        found.append(_two(dx=dx, over_a=free[0], over_b=free[1]))
+    for dy in (1190, 1300):
+        found.append(_two(dx=0, dy=dy, over_a=free[0], over_b=free[1]))
+    for dx in (2990, 3010, 3170, 3190, 3350, 3370):
+        found.append(_two(14, dx=dx, over_a=never[0], over_b=never[1]))
+    for dy in (1190, 1220):
+        found.append(_two(14, dx=0, dy=dy, over_a=never[0], over_b=never[1]))
+    by_mode: dict = {}
+    for mode, item in found:
+        by_mode.setdefault(mode, []).append(item)
+    return by_mode
+
+
 def groups() -> list[Group]:
     result = []
     a = _series_a()
     sided = a.pop("sided")
     media = (rules.WRAP_PICTURE,)
-    for prefix, series, options in (("a", a, {}), ("b", _series_b(), {"media": media}),
-                                    ("c", _series_c(), {}), ("d", _series_d(), {})):
+    scans = {"b": ("free", "other"), "low": ("free", "other"), "c": ("last", "y")}
+
+    def add(prefix: str, series: dict, options: dict) -> None:
         for mode in sorted(series):
             result.append(Group(f"{prefix}{mode}", tuple(series[mode]),
-                                {"mode": mode, **options}, per_document=150))
+                                {"mode": mode, **options}, per_document=150,
+                                steps=scans.get(prefix, ())))
+
+    add("a", a, {})
+    add("b", _series_b(), {"media": media})
+    add("c", _series_c(), {})
+    add("d", _series_d(), {})
     result.append(Group("asided", tuple(sided), {"mode": 15}, per_document=1))
+    add("low", _series_b_low(), {"media": media})
+    add("edge", _series_d_edges(), {})
     return result
 
 
@@ -655,9 +727,6 @@ def measure(params: dict, pages: list[Page]) -> dict:
     words of the first lines."""
     size = params.get("size", 11)
     out: dict = {"pages": len(pages), "objects": [], "cells": [], "lines": []}
-    if params.get("parity"):
-        # Only these stand alone in their documents, so that both copies have the same pages.
-        out["parity"] = pages[0].number % 2
     total = 0
     for page in pages:
         shapes = _shapes(page)
@@ -674,6 +743,11 @@ def measure(params: dict, pages: list[Page]) -> dict:
         out["lines"].append(_body_lines(page, size))
     if not total:
         raise ValueError("no table, picture or box on the case's pages")
+    if params.get("parity"):
+        # Of the table's page. Only these cases stand alone in their documents, so that both
+        # copies have the same pages.
+        out["parity"] = next(page.number for page, objects in zip(pages, out["objects"])
+                             if objects) % 2
     if not any(out["lines"]):
         raise ValueError("no line of body text")
     if params["series"] == "b":

@@ -52,6 +52,28 @@ class Placing(unittest.TestCase):
             self.assertEqual(4 < full < 18, whole, full)
             self.assertTrue(whole or full == 0)
 
+    def test_the_families_that_scan_name_their_steps(self):
+        """In a group with small steps some scans are held out whole, never the most of them;
+        the groups without steps are those of coarse values or of one scan."""
+        named = {}
+        for number in run.FAMILIES:
+            groups = run.family(number).groups()
+            for group in groups:
+                if group.steps:
+                    named.setdefault(number, set()).add(group.name)
+                    scans = {}
+                    for item in sweep.place_cache(number, groups)[group.name]:
+                        same = tuple(v for v in item.case.params if v[0] not in group.steps)
+                        scans.setdefault(same, set()).add(item.scan_held_out)
+                    self.assertTrue(all(len(v) == 1 for v in scans.values()), group.name)
+                    held = sum(True in v for v in scans.values())
+                    self.assertLessEqual(held, len(scans) / 2, group.name)
+                    if len(scans) > 6:
+                        self.assertGreater(held, 0, group.name)
+        self.assertEqual(named, {1: {"share", "quart", "size"}, 5: {"main14", "main15"},
+                                 6: {"hang", "squeeze"},
+                                 8: {"b12", "b14", "b15", "low15", "c14", "c15"}})
+
     def test_the_placement_is_of_the_groups_asked_for(self):
         for n in range(100):
             self.assertEqual(list(sweep.place_cache(9, [sweep.Group(f"g{n}", plain(1))])),
@@ -312,9 +334,8 @@ class Reading(unittest.TestCase):
             (self.pdfs / f"{name}.pdf").write_bytes(b"")
             self.record(name, json.dumps({"sha256": entry["sha256"]}))
 
-    def record(self, name, content):
-        # Windows PowerShell writes UTF-8 with a byte order mark.
-        (self.pdfs / f"{name}.json").write_text(content, "utf-8-sig")
+    def record(self, name, content, encoding="utf-8"):
+        (self.pdfs / f"{name}.json").write_text(content, encoding)
 
     def pages(self, pdf):
         if pdf.stem in self.damaged:
@@ -345,6 +366,7 @@ class Reading(unittest.TestCase):
                  "the PDF was made from another document than the manifest's"),
                 ("{", "the record beside the PDF cannot be read"),
                 ("[]", "the record beside the PDF cannot be read"),
+                ('{"name": "S9-one-b01"}', "the record beside the PDF cannot be read"),
                 (None, "the PDF has no record beside it")):
             if content is None:
                 (self.pdfs / "S9-one-b01.json").unlink()
@@ -354,6 +376,39 @@ class Reading(unittest.TestCase):
             self.assertEqual((code, self.errors(table)), (1, {f"S9-one-b01: {why}"}))
             self.assertFalse(any("measured" in row for row in table["cases"].values()))
         self.assertEqual(self.read(records=False)[0], 0)
+
+    def test_a_record_may_begin_with_a_byte_order_mark(self):
+        # make-reference.ps1 writes none; other programs of Windows do.
+        sha256 = self.manifest["documents"]["S9-one-b01"]["sha256"]
+        self.record("S9-one-b01", json.dumps({"sha256": sha256}), "utf-8-sig")
+        self.assertEqual(self.read()[0], 0)
+
+    def test_copies_that_differ_fail_the_command(self):
+        with mock.patch.object(self.Family, "measure",
+                               lambda params, pages, seen=[]: seen.append(1) or len(seen)):
+            code, table = self.read()
+        self.assertEqual(code, 1)
+        self.assertEqual({len(row["copies_differ"]) for row in table["cases"].values()}, {2})
+
+    def test_the_command_hands_on_what_it_is_given(self):
+        """main: the folders, the families (all unless named), those whose held-out numbers are
+        shown (none unless named) and whether the PDFs have records (yes unless told)."""
+        calls = []
+        for name in ("read", "write", "check"):
+            patch = mock.patch.object(run, name, lambda *a, name=name: calls.append((name, a)) or 7)
+            patch.start()
+            self.addCleanup(patch.stop)
+        every = list(run.FAMILIES)
+        for arguments, expected in (
+                (["read", "p", "t"], ("read", (Path("p"), Path("t"), every, set(), True))),
+                (["read", "p", "t", "--no-records", "--family", "3", "--family", "2",
+                  "--held-out", "2"], ("read", (Path("p"), Path("t"), [2, 3], {2}, False))),
+                (["write", "o"], ("write", (Path("o"), every))),
+                (["write", "o", "--family", "8"], ("write", (Path("o"), [8]))),
+                (["check", "t"], ("check", (Path("t"),)))):
+            with mock.patch.object(sys, "argv", ["run.py", *arguments]):
+                self.assertEqual(run.main(), 7)
+            self.assertEqual(calls.pop(), expected)
 
     def test_a_damaged_pdf_costs_its_own_cases_only(self):
         self.Family.made = [sweep.Group("one", plain(3)), sweep.Group("two", plain(2))]
@@ -407,6 +462,13 @@ class KnownHeight(unittest.TestCase):
         self.assertEqual(family2.check({"S2-1": self.row(single)}), (1, []))
         # The first and the last baseline may each be half a dot off, over eleven pitches.
         self.assertEqual(family2.check({"S2-1": self.row(single + 0.12 / 11)}), (1, []))
+        # The formula's height is known to a hundred and eighth of a dot in an em: at 72 pt that
+        # is a dot more over eleven pitches than the baselines' own.
+        height = family2.known_heights()["Calibri"]
+        slack = 0.12 / 11 + 0.12 / 9 / 12 * 72
+        for off, wrong in ((0.98, 0), (1.05, 1)):
+            row = self.row(height * 72 + slack * off, size=72)
+            self.assertEqual(len(family2.check({"S2-1": row})[1]), wrong, off)
         # Every line a dot too tall, or a quarter of one; a multiple that leaves the line gap, a
         # fifth, alone.
         for row in (self.row(single + 0.12), self.row(single + 0.03),
@@ -716,15 +778,35 @@ class Markup(unittest.TestCase):
                 pairs = text.count(p["sign"])
                 self.assertLess((pairs + 1) * p["han"] + pairs * p["other"] * 0.51
                                 + pairs * max(p["han"], p["other"]) / 2, 451.3, p)
-            elif group == "hang":
+            elif group in ("hang", "squeeze"):
                 self.assertEqual((flags, value(paragraph, "pPr/jc")),
                                  ([p["hang"], True, True], p["jc"]))
                 self.assertEqual(set(sizes.values()), {12})
-                self.assertEqual(text.index(p["mark"]), 20)
+                marks = [k for k, c in enumerate(text[:21]) if not run.family(6).han(c)]
+                self.assertEqual((marks, text[20]), ([p["inner"], 20] if "inner" in p else [20],
+                                                     p["mark"]))
                 # 21 characters of 12 pt, on a line of 9026 twips less the indent.
                 self.assertEqual(21 * 240 - (9026 - right), p["over"], p)
             else:
                 self.assertEqual((right, value(paragraph, "pPr/jc")), (p["right"], "both"))
+
+    def test_family_6_what_is_compressed(self):
+        """The groups with a mark at the line's end, by the document's setting."""
+        found = {}
+        for name, copy, items, options in sweep.documents(6, run.family(6).groups()):
+            if copy != "alone":
+                package = zipfile.ZipFile(io.BytesIO(
+                    sweep.rules.package(sweep.document("S", "test", items[:1], options))))
+                settings = ET.fromstring(package.read("word/settings.xml"))
+                found.setdefault(items[0].group, set()).add(
+                    value(settings, "characterSpacingControl"))
+        self.assertEqual(found, {"size": {"doNotCompress"}, "hang": {"doNotCompress"},
+                                 "just": {"doNotCompress"}, "squeeze": {"compressPunctuation"}})
+        overs = {p["over"] for _, p, *_ in self.cases(6, 1) if "inner" in p}
+        # A half and a whole mark, and one and a half and two with the comma inside.
+        for limit in (120, 240, 360, 480):
+            self.assertTrue(any(limit - 13 < v < limit for v in overs), limit)
+            self.assertTrue(any(limit < v < limit + 13 for v in overs), limit)
 
     def test_family_7(self):
         for group, p, blocks, *_ in self.cases(7, 5):
@@ -767,8 +849,22 @@ class Markup(unittest.TestCase):
                              (p["start"] == "pbb", ["page"] if p["start"] == "br" and not ends
                               else [], ["page"] if ends else [], p["start"] == "section"), p)
             if p["start"] == "flow":
-                self.assertAlmostEqual(12 + self.points(blocks[0], "line") + 12, 697.9 - 4,
-                                       delta=0.06)
+                # The space after a paragraph in a cell belongs to the table's row.
+                row = p["after"] if extra == "table" else 0
+                self.assertAlmostEqual(12 + self.points(blocks[0], "line") + 12 + row, 697.9 - 4,
+                                       delta=0.06, msg=p)
+
+    def test_family_7_asks_modes_11_and_12_with_unequal_spaces(self):
+        """A in a table and a break that ends A: "none" and "the larger less the smaller" both
+        give nothing where the spaces are equal."""
+        pairs = collections.defaultdict(set)
+        for group, items in sweep.place_cache(7, run.family(7).groups()).items():
+            for p in (dict(i.case.params) for i in items):
+                if group[-2:] in ("11", "12") and p.get("extra") in ("table", "br_end"):
+                    pairs[group[-2:], p["start"], p["extra"]].add((p["after"], p["before"]))
+        self.assertEqual(len(pairs), 8)
+        for key, found in pairs.items():
+            self.assertLessEqual({(0, 24), (10, 24), (24, 10)}, found, key)
 
     def test_family_8_tables(self):
         for group, p, blocks, *_ in self.cases(8, 3):
@@ -819,6 +915,41 @@ class Markup(unittest.TestCase):
                 y = int(place.get(f"{W}tblpY"))
                 top = {"text": above, "margin": y, "page": y - 1440}[p["v"]]
                 self.assertEqual(top + sum(heights) - 13958, p["past"], p)
+
+    def test_family_8_tells_the_plausible_limits_apart(self):
+        items = [dict(i.case.params) for group in
+                 sweep.place_cache(8, run.family(8).groups()).values() for i in group]
+        def near(values, limit, reach):
+            return any(limit - reach <= v < limit for v in values) \
+                and any(limit < v <= limit + reach for v in values)
+        # Two tables that may not overlap, the first 3000 wide and 1200 tall: its box, with
+        # one distance from text (180) and with both.
+        for mode, reach in ((15, 5), (14, 10)):
+            pairs = [p for p in items if p.get("kind") == "two" and p["mode"] == mode
+                     and p["v"] == "page" and p["wide"] == 3000
+                     and (p["over_a"], p["over_b"]) == ("never", "never")]
+            for limit in (3000, 3180, 3360):
+                self.assertTrue(near([p["dx"] for p in pairs if not p["dy"]], limit, reach), limit)
+            self.assertTrue(near([p["dy"] for p in pairs if not p["dx"]], 1200,
+                                 reach * 2), mode)
+        # The least room from 5 to 23 pt, in steps of 1 pt, 2 pt beside tables.
+        for obj, side, dist, step in (
+                ("picture", "right", 0, 20), ("picture", "right", 180, 20),
+                ("textbox", "right", 0, 20), ("picture", "left", 0, 20),
+                ("picture", "both", 0, 20), ("table", "right", 180, 40),
+                ("table", "left", 0, 40), ("table", "both", 0, 40)):
+            rooms = sorted({p["free"] for p in items if p["series"] == "b" and p["size"] == 11
+                            and (p["obj"], p["side"], p["dist"], p["mode"], p["ind"])
+                            == (obj, side, dist, 15, 0) and 90 <= p["free"] <= 460
+                            and p["word_tw"] < 100})
+            self.assertLessEqual(rooms[0], 110, (obj, side, dist))
+            self.assertLessEqual(max(b - a for a, b in zip(rooms, rooms[1:])), step,
+                                 (obj, side, dist))
+        # A word that fits the room only with the distance, and one that does not even so.
+        for obj in ("picture", "table"):
+            over = [p["word_tw"] - p["free"] for p in items if p["series"] == "b"
+                    and p["obj"] == obj and p["dist"] == 180 and p["word_tw"] > 300]
+            self.assertTrue(near(over, 0, 25) and near(over, 180, 15), obj)
 
     def test_family_8_the_room_beside_a_drawing(self):
         family = run.family(8)
@@ -918,6 +1049,10 @@ class Measuring(unittest.TestCase):
                           found["note_y"], found["pages"]), (0, 712, [0, 1], [745, 755], 2))
         self.assertEqual(found["separators"], [[0, 730, 72, 144], [1, 740, 72, 451]])
         self.assertIn(["After1", 1, 84], found["lines"])
+        # A heading in small capitals, which the PDF holds as capitals of two sizes.
+        heading = self.at(72, 100, "9.") + self.at(114, 100, "H") + self.at(120, 100, "EAD ULM", 9.6)
+        found = self.measure(5, {"ref_line": 2}, one, heading)
+        self.assertIn(["Head", 1, 100], found["lines"])
         with self.assertRaisesRegex(ValueError, "no line of the note"):
             self.measure(5, {"ref_line": 2}, one.split("<fill_path")[0])
 
@@ -956,6 +1091,10 @@ class Measuring(unittest.TestCase):
         self.assertEqual(found["lines"], [[[90, 180, 207.5], [134, 72, 116, 200, 211]]])
         self.assertEqual((found["beside_left"], found["beside_right"], found["first_right"]),
                          (False, True, [90, 180, 207.5]))
+        # The parity is that of the table's page.
+        params = {"series": "a", "parity": "even"}
+        self.assertEqual([self.measure(8, params, *pages)["parity"] for pages in
+                          ((page,), (self.at(72, 90, "no", 11), page))], [1, 0])
         with self.assertRaisesRegex(ValueError, "no picture on"):
             self.measure(8, {"series": "b", "obj": "picture"}, page)
 
