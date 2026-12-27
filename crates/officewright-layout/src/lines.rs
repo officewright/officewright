@@ -2005,8 +2005,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // 1.5 pt), a taller one on a baseline as low as its height, where Word draws pictures
         // at the bottom of the line (#802). Hypotheses until a Word render: a run of another
         // font or size than Word's references have, text boxes and shapes between the ascent
-        // and the empty line, objects whose line a break ends, and that beside text the
-        // objects' runs add nothing.
+        // and the empty line, objects whose line a break ends or the next object that does
+        // not fit, that beside text the objects' runs add nothing, and that a list label's
+        // height above an object taller than the ascent takes the room below it.
         let mut least: f64 = 0.0;
         if !text {
             for metrics in objects {

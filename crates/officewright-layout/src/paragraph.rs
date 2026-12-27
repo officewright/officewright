@@ -828,8 +828,8 @@ mod tests {
     fn a_large_mark_makes_a_line_of_text_no_taller_in_a_table_cell_either() {
         use crate::fonts::Fonts;
         use crate::ir::{
-            AnchoredObject, BreakClear, HorizontalAnchor, ImageData, ImageFormat, Inline,
-            InlineObject, ObjectContent, Picture, RunFonts, RunStyle, Size, VerticalAnchor,
+            AnchoredObject, BreakClear, Field, FieldKind, HorizontalAnchor, ImageData, ImageFormat,
+            Inline, InlineObject, ObjectContent, Picture, RunFonts, RunStyle, Size, VerticalAnchor,
         };
         use crate::testing::{book, minimal};
         // The test font: a line of 1.15 em. 10 pt text with a 20 pt mark and a 20 pt
@@ -875,6 +875,12 @@ mod tests {
         let turned = |first: f64, second: f64| {
             let first = Inline::Object(object(first).with_style(Some(big)));
             Paragraph::new(big).with_inlines([first, inline(second)])
+        };
+        // A picture in the result of a field takes the empty line of its run too.
+        let in_field = |height: f64| {
+            let field = Field::new(FieldKind::Other("INCLUDEPICTURE".into()), big)
+                .with_result([inline(height)]);
+            Paragraph::new(big).with_inlines([Inline::Field(field)])
         };
         // Beside text a picture's run adds nothing, however low the picture (a hypothesis).
         let low_beside = |height: f64| {
@@ -957,6 +963,8 @@ mod tests {
                 (two(24.0, 5.0), vec![24.0]),
                 (turned(5.0, 12.0), vec![23.0]),
                 (turned(19.0, 20.0), vec![23.0]),
+                (in_field(5.0), vec![11.5]),
+                (in_field(20.0), vec![20.0]),
                 (low_beside(5.0), vec![11.5]),
                 (broken(5.0), vec![11.5, 11.5]),
                 (broken(20.0), vec![20.0, 11.5]),
