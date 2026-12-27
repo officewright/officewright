@@ -47,6 +47,16 @@ pub(crate) struct ShapingFace {
 }
 
 impl ShapingFace {
+    /// The face with its long runs shaped in pieces, as if it had more than
+    /// [`WHOLE_RUN_LOOKUPS`] lookups.
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub(crate) fn in_pieces(self) -> Self {
+        Self {
+            lookups: self.lookups.max(WHOLE_RUN_LOOKUPS + 1),
+            ..self
+        }
+    }
+
     /// The face.
     pub(crate) fn face(&self) -> &FontFace {
         &self.face
@@ -580,21 +590,16 @@ fn shape(
             run = next;
             continue;
         }
-        let (left, right) = agreement(&run, &next, text, cut).map_or_else(
-            || {
-                let left = run.start_before(cut).map_or(settled, |at| at.max(settled));
-                (left, next.start_from(cut.max(left)).unwrap_or(end))
-            },
-            |place| (place, place),
-        );
+        let (left, right) = agreement(&run, &next, text, cut)
+            .map_or_else(|| across(&run, &next, cut, settled, end), |at| (at, at));
         run.keep_before(left);
         if left < right {
-            let across = Part {
+            let between = Part {
                 shaped: left..right,
                 kept: left..left,
             };
-            match shape_part(across) {
-                Ok(across) => run.append(across),
+            match shape_part(between) {
+                Ok(between) => run.append(between),
                 Err(why) => return shape_nominal(&face.face, text, why),
             }
         }
@@ -728,6 +733,22 @@ fn agreement(before: &Shaped, after: &Shaped, text: &str, cut: usize) -> Option<
             old.is_some() && old == around(&after.glyphs, place)
         })
         .min_by_key(|place| place.abs_diff(cut))
+}
+
+/// The text to shape by itself between `before` and `after`, which agree nowhere near
+/// `cut`: the clusters of either that lie across the cut, but nothing before `settled`,
+/// which is shaped for good. `after` ends at `end`.
+fn across(
+    before: &Shaped,
+    after: &Shaped,
+    cut: usize,
+    settled: usize,
+    end: usize,
+) -> (usize, usize) {
+    let left = before
+        .start_before(cut)
+        .map_or(settled, |at| at.max(settled));
+    (left, after.start_from(cut.max(left)).unwrap_or(end))
 }
 
 /// The glyphs of the cluster of `glyphs` that starts at `place` and of the one before it;
@@ -1482,7 +1503,7 @@ mod tests {
         text: &str,
         request: &ShapeRequest,
     ) -> (ShapedRun, ShapedRun, usize) {
-        let mut face = ShapingFace::new(FontFace::from_bytes(font, 0).expect("the test font"));
+        let face = ShapingFace::new(FontFace::from_bytes(font, 0).expect("the test font"));
         assert!(face.lookups <= WHOLE_RUN_LOOKUPS);
         let shaped = |face: &ShapingFace| {
             let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
@@ -1500,8 +1521,7 @@ mod tests {
         };
         let (whole, calls) = shaped(&face);
         assert_eq!(calls, 1);
-        face.lookups = WHOLE_RUN_LOOKUPS + 1;
-        let (parted, calls) = shaped(&face);
+        let (parted, calls) = shaped(&face.in_pieces());
         (whole, parted, calls)
     }
 
@@ -1623,22 +1643,44 @@ mod tests {
         assert_eq!(drawn(&parted), drawn(&whole));
     }
 
+    /// A glyph for each cluster of `clusters`: glyph 2 for those of `other`, else 1.
+    fn glyphs_at(clusters: impl IntoIterator<Item = usize>, other: &[usize]) -> Shaped {
+        let glyphs = clusters.into_iter().map(|cluster| ShapedGlyph {
+            glyph: GlyphId::new(if other.contains(&cluster) { 2 } else { 1 }),
+            cluster,
+            x_advance: 0,
+            x_offset: 0,
+            y_offset: 0,
+            unsafe_to_break: false,
+        });
+        Shaped {
+            glyphs: glyphs.collect(),
+            replaced: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn what_is_shaped_between_two_pieces_begins_and_ends_at_clusters_of_theirs() {
+        // The first piece ends in a cluster from 250 on, and the second has one up to 262.
+        let before = glyphs_at((0..=250).chain(270..288), &[]);
+        let after = glyphs_at([224].into_iter().chain(262..544), &[]);
+        assert_eq!(across(&before, &after, 256, 0, 544), (250, 262));
+        // All of the second piece is one cluster.
+        assert_eq!(
+            across(&before, &glyphs_at([224], &[]), 256, 0, 544),
+            (250, 544)
+        );
+        // One cluster has been drawn from 250 up to 544, past the next cut, where the next
+        // piece has a cluster for each character: those before 544 are not drawn again.
+        let before = glyphs_at(0..=250, &[]);
+        let after = glyphs_at(480..800, &[]);
+        assert_eq!(across(&before, &after, 512, 544, 800), (544, 544));
+    }
+
     #[test]
     fn pieces_are_joined_at_the_nearest_cluster_they_agree_on() {
-        // Glyphs by cluster: `before` holds the text up to 320, `after` from 224.
-        let shaped = |range: Range<usize>, other: &[usize]| Shaped {
-            glyphs: range
-                .map(|cluster| ShapedGlyph {
-                    glyph: GlyphId::new(if other.contains(&cluster) { 2 } else { 1 }),
-                    cluster,
-                    x_advance: 0,
-                    x_offset: 0,
-                    y_offset: 0,
-                    unsafe_to_break: false,
-                })
-                .collect(),
-            replaced: Vec::new(),
-        };
+        // `before` holds the text up to 288, `after` from 224.
+        let shaped = |range: Range<usize>, other: &[usize]| glyphs_at(range, other);
         let text = " ".repeat(600);
         let after = shaped(224..544, &[]);
         let join = |other: &[usize]| agreement(&shaped(0..288, other), &after, &text, 256);
