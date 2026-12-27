@@ -14832,11 +14832,13 @@ class RuleCellWidth(unittest.TestCase):
         doc = doc_named("E-rule-cell-width")
         body, children = b19_paragraphs(doc)
         found, ids, k = self.cases(children)
-        # The break between the sections, the text of the header's page and the end.
+        # The break between the sections, the header's page and the forms of #785.
         self.assertIsNotNone(children[k].find(f"{W}pPr/{W}sectPr"))
         self.assertIsNone(children[k].find(f"{W}pPr/{W}sectPr/{W}headerReference"))
-        self.assertEqual(b14_text(children[k + 1]), "End of the document.")
-        (ref,) = children[k + 2].findall(f"{W}headerReference")
+        header_end = children[k + 1].find(f"{W}pPr/{W}sectPr")
+        self.assertEqual(b14_text(children[k + 1]), "The page of the header's cases ends here.")
+        (ref,) = header_end.findall(f"{W}headerReference")
+        self.assertEqual(ref.get(f"{REL_ID}id"), "rIdheader1")
         header = list(doc_part(doc, "word/header1.xml"))
         self.assertEqual(header[-1].tag, f"{W}p")
         in_header, more, end = self.cases(header)
@@ -14853,11 +14855,150 @@ class RuleCellWidth(unittest.TestCase):
         self.assertEqual(len(ids + more), len(set(ids + more)))
         # The tables' indent: a rule of the text column's width centred on a 100 pt cell
         # stands clear of the column and within the page.
-        width, _, left, right, _, _ = b14_geometry(children[k + 2])
+        width, _, left, right, _, _ = b14_geometry(header_end)
         centre = left + 144 + 50
         column = width - left - right
         self.assertTrue(centre - column / 2 < left - 10 and centre - column / 2 > 10)
         self.assertEqual(compat(doc), ([], 15))
+
+    # #785's forms, after the cases above: what each label says after "Case NN: ".
+    FORM = re.compile(r"(?:in a cell of (?P<cell>\d+) pt|in an autofit table beside a long "
+                      r"text)(?P<box> in a text box of 300 pt)?(?P<columns> in the first of two "
+                      r"columns)?(?P<indent>, indented 36 pt left and 18 pt right)?(?P<row>, in a "
+                      r"row of exactly 20 pt)?, (?P<width>no width|o:hrpct 500 with a width of "
+                      r"225\.65 pt|o:hrpct 500 with no width|a width of (?:300|100) pt), aligned "
+                      r"(?P<align>left|centre|right)")
+    STYLES = {"no width": ("0", None), "o:hrpct 500 with a width of 225.65 pt":
+              ("225.65pt", "500"), "o:hrpct 500 with no width": ("0", "500"),
+              "a width of 300 pt": ("300pt", None), "a width of 100 pt": ("100pt", None)}
+
+    def forms(self):
+        """Each case after the header's page: its number, label match and table or box."""
+        doc = doc_named("E-rule-cell-width")
+        body, children = b19_paragraphs(doc)
+        k = next(i for i, c in enumerate(children)
+                 if b14_text(c) == "The page of the header's cases ends here.") + 1
+        found = []
+        while b14_text(children[k]).startswith("Case "):
+            number, label = b19_label(self, children[k])
+            match = self.FORM.fullmatch(label)
+            self.assertIsNotNone(match, label)
+            self.assertIsNotNone(children[k].find(f"{W}pPr/{W}keepNext"))
+            b19_one_line(self, b14_text(children[k]))
+            self.assertEqual(b14_text(children[k + 2]), f"After case {number:02d}.")
+            found.append((number, match, children[k], children[k + 1]))
+            k += 3
+        self.assertEqual(b14_text(children[k]), "End of the document.")
+        self.assertEqual(k + 2, len(children))
+        return doc, found, children[k + 1]
+
+    def test_forms(self):
+        doc, found, last = self.forms()
+        self.assertEqual(
+            [(n, m["cell"], bool(m["box"]), bool(m["columns"]), bool(m["indent"]),
+              bool(m["row"]), m["width"], m["align"]) for n, m, _, _ in found],
+            [(68, "200", False, False, False, False, "no width", "centre"),
+             (69, "200", False, False, False, False, "no width", "left"),
+             (70, "200", False, False, False, False, "no width", "right"),
+             (71, "200", False, False, False, False,
+              "o:hrpct 500 with a width of 225.65 pt", "centre"),
+             (72, "200", False, False, False, False, "o:hrpct 500 with no width", "centre"),
+             (73, "200", False, False, False, False, "a width of 300 pt", "centre"),
+             (74, "200", False, False, False, False, "a width of 100 pt", "centre"),
+             (75, "200", False, False, True, False, "no width", "centre"),
+             (76, "200", True, False, False, False, "no width", "centre"),
+             (77, None, False, False, False, False, "no width", "centre"),
+             (78, "200", False, False, False, True, "no width", "centre"),
+             (79, "100", False, True, False, False, "no width", "centre")])
+        ids = []
+        for number, m, label, element in found:
+            (rect,) = element.iter(f"{VML}rect")
+            ids.append(rect.get("id"))
+            css_width, share = self.STYLES[m["width"]]
+            self.assertEqual(b14_css(rect), {"width": css_width, "height": "1.5pt"}, number)
+            self.assertEqual(rect.get(f"{OFFICE}hrpct"), share, number)
+            self.assertEqual(rect.get(f"{OFFICE}hr"), "t")
+            self.assertEqual(rect.get(f"{OFFICE}hralign"),
+                             {"centre": "center"}.get(m["align"], m["align"]), number)
+            (table_,) = element.iter(f"{W}tbl")
+            (row,) = table_.findall(f"{W}tr")
+            rule_cell, *others = row.findall(f"{W}tc")
+            first, second = rule_cell.findall(f"{W}p")
+            self.assertEqual(len(list(first.iter(f"{VML}rect"))), 1, number)
+            self.assertEqual(b14_text(second), "Text of the cell")
+            ind = first.find(f"{W}pPr/{W}ind")
+            self.assertEqual(None if ind is None else (ind.get(f"{W}left"), ind.get(f"{W}right")),
+                             ("720", "360") if m["indent"] else None, number)
+            height = row.find(f"{W}trPr/{W}trHeight")
+            self.assertEqual(None if height is None else
+                             (height.get(f"{W}val"), height.get(f"{W}hRule")),
+                             ("400", "exact") if m["row"] else None, number)
+            boxes = list(element.iter(f"{W}txbxContent"))
+            self.assertEqual(len(boxes), bool(m["box"]), number)
+            if m["box"]:
+                (size,) = element.iter(f"{WP}extent")
+                self.assertEqual(int(size.get("cx")) / EMU_PT, 300)
+                self.assertIn(table_, list(boxes[0]))
+            else:
+                self.assertIs(element, table_)
+            widths = [c.find(f"{W}tcPr/{W}tcW") for c in [rule_cell, *others]]
+            layout = table_.find(f"{W}tblPr/{W}tblLayout")
+            if m["cell"]:
+                if not m["row"]:
+                    b19_cell(self, table_, int(m["cell"]) * 20)
+                self.assertEqual([c.get(f"{W}w") for c in table_.findall(
+                    f"{W}tblGrid/{W}gridCol")], [str(int(m["cell"]) * 20)])
+                self.assertEqual(layout.get(f"{W}type"), "fixed")
+                self.assertEqual(widths[0].get(f"{W}w"), str(int(m["cell"]) * 20))
+                self.assertEqual(others, [])
+            else:
+                self.assertIsNone(layout)
+                self.assertEqual([w.get(f"{W}type") for w in widths], ["auto", "auto"])
+                text_width = b14_geometry(last)
+                long_ = b14_text(others[0])
+                self.assertGreater(carlito_width(long_), text_width[0] - sum(text_width[2:4]))
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(compat(doc), ([], 15))
+
+    def test_answers_differ(self):
+        """The widths Word may take for each rule are clearly apart, in points."""
+        doc, found, last = self.forms()
+        page, _, left, right, _, _ = b14_geometry(last)
+        text_width = page - left - right
+        cols = last.find(f"{W}cols")
+        column = (text_width - int(cols.get(f"{W}space")) / 20) / int(cols.get(f"{W}num"))
+        self.assertEqual(last.find(f"{W}type").get(f"{W}val"), "continuous")
+        self.assertIsNone(last.find(f"{W}headerReference"))
+        for number, m, label, element in found:
+            if not m["cell"]:
+                continue
+            (table_,) = element.iter(f"{W}tbl")
+            cell_ = int(m["cell"])
+            margins = sum(int(side.get(f"{W}w")) / 20
+                          for side in table_.find(f"{W}tblPr/{W}tblCellMar"))
+            answers = {"page text": text_width, "cell": cell_, "cell less margins":
+                       cell_ - margins}
+            if m["indent"]:
+                answers["page text less indents"] = text_width - 54
+                answers["cell less margins and indents"] = cell_ - margins - 54
+            if m["box"]:
+                (body_pr,) = element.iter(f"{WPS}bodyPr")
+                self.assertIsNone(body_pr.get("lIns"))
+                # DrawingML's default insets, 7.2 pt at each side.
+                answers["box"] = 300
+                answers["box text"] = 300 - 14.4
+            if m["columns"]:
+                answers["column"] = column
+            if "225.65" in m["width"] or m["width"].endswith("with no width"):
+                answers = {key: value / 2 for key, value in answers.items()}
+            values = sorted(answers.values())
+            for low, high in zip(values, values[1:]):
+                self.assertGreater(high - low, 5, (number, answers))
+            if m["width"].startswith("a width of"):
+                own = int(m["width"].split()[3])
+                self.assertTrue(all(abs(own - value) > 5 for value in values), number)
+        # The second half of case 71's width is the page's text halved.
+        self.assertAlmostEqual(text_width / 2, 225.65, delta=0.05)
 
 
 class HeaderCutRoom2(unittest.TestCase):

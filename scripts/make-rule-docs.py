@@ -12781,6 +12781,10 @@ RULE_WIDTHS = [
 ]
 RULE_ALIGNS = (("left", "left"), ("centre", "center"), ("right", "right"))
 RULE_INDENT = 2880
+# The cell of #785's form, 200 pt, and the long text beside the autofit table's rule.
+RULE_CELL = 4000
+RULE_LONG_TEXT = ("A long text that takes as much of the table as autofit will give it, so that "
+                  "the column of the rule keeps only the room its own content asks for.")
 
 
 def aligned_rule(n: int, rule_width: int, align: str) -> str:
@@ -12834,15 +12838,77 @@ def rule_cell_width() -> Doc:
     for size in (2000, 5000):
         for i in range(len(RULE_WIDTHS)):
             header += case(f"in the header, a cell of {size / 20:g} pt", i, RULE_ALIGNS[1], size)
+
+    # The forms of #785 that the cases above leave open, each in a row with "Text of the cell"
+    # after the rule. A section without header references takes over the previous one's, so
+    # these sections name an empty header.
+    def form(label: str, build, **props) -> tuple[str, str]:
+        nonlocal n
+        n += 1
+        return (labelled_case(n, label, **props),
+                build(n) + para(run(f"After case {n:02d}.")))
+
+    def the_rule(k: int, style: str = "width:0;height:1.5pt", extra: str = "",
+                 align: str = "center", **props) -> str:
+        xml = vml_rule(f"_x0000_i{1024 + k}", style, extra)
+        return para(xml.replace('o:hralign="center"', f'o:hralign="{align}"'), **props)
+
+    after_rule = para(run("Text of the cell"))
+
+    def in_cell(size: int = RULE_CELL, ind: int | None = RULE_INDENT, **rule):
+        return lambda k: cell_table(the_rule(k, **rule) + after_rule, size, ind)
+
+    half = ' o:hrpct="500"'
+    cell_200 = f"in a cell of {RULE_CELL / 20:g} pt"
+    forms = [
+        form(f"{cell_200}, no width, aligned {name}", in_cell(align=align))
+        for name, align in (RULE_ALIGNS[1], RULE_ALIGNS[0], RULE_ALIGNS[2])
+    ] + [
+        form(f"{cell_200}, o:hrpct 500 with a width of 225.65 pt, aligned centre",
+             in_cell(style="width:225.65pt;height:1.5pt", extra=half)),
+        form(f"{cell_200}, o:hrpct 500 with no width, aligned centre", in_cell(extra=half)),
+        *(form(f"{cell_200}, a width of {points} pt, aligned centre",
+               in_cell(style=f"width:{points}pt;height:1.5pt")) for points in (300, 100)),
+        form(f"{cell_200}, indented 36 pt left and 18 pt right, no width, aligned centre",
+             lambda k: cell_table(the_rule(k, ind={"left": 720, "right": 360}) + after_rule,
+                                  RULE_CELL, RULE_INDENT),
+             page_break_before=True),
+        form(f"{cell_200} in a text box of 300 pt, no width, aligned centre",
+             lambda k: para(inline_box(k, 300, 90,
+                                       cell_table(the_rule(k) + after_rule, RULE_CELL, None)
+                                       + para()))),
+        form("in an autofit table beside a long text, no width, aligned centre",
+             lambda k: rule_table(
+                 [[cell(the_rule(k) + after_rule, width(0, "auto")),
+                   cell(para(run(RULE_LONG_TEXT)), width(0, "auto"))]],
+                 [TEXT_W // 2] * 2)),
+        form(f"{cell_200}, in a row of exactly 20 pt, no width, aligned centre",
+             lambda k: rule_table(
+                 [([cell(the_rule(k) + after_rule, width(RULE_CELL, "dxa"))],
+                   '<w:trHeight w:val="400" w:hRule="exact"/>')],
+                 [RULE_CELL], tbl_w=(RULE_CELL, "dxa"), fixed=True, ind=RULE_INDENT)),
+    ]
+    # The two columns come last, their label in the section before them: a label in a column
+    # would wrap.
+    columns_label, columns_table = form(
+        "in a cell of 100 pt in the first of two columns, no width, aligned centre",
+        in_cell(2000, 1440), sect=section(refs=(("headerReference", "default", "header2.xml"),)))
     return Doc(
         "E-rule-cell-width",
         "How wide Word draws a horizontal rule (VML o:hr) in a table cell of 100 and 250 pt, "
         "144 pt from the margin: without a width, with o:hrpct 500 and 250 and with widths of "
         "60 and 300 pt, aligned left, centre and right, in a nested table and in a table in "
-        "the header, and the same in the body",
-        body + para(run("End of the document.")),
-        headers=(header_part("header1.xml", header + para()),),
-        last_section=section(refs=(("headerReference", "default", "header1.xml"),)),
+        "the header, the same in the body; and in a cell of 200 pt with o:hrpct 500 and a "
+        "width, 100 pt wide, indented, in a text box, two columns, an autofit table and an "
+        "exact row",
+        body
+        + para(run("The page of the header's cases ends here."),
+               sect=section(refs=(("headerReference", "default", "header1.xml"),)))
+        + "".join(label + content for label, content in forms)
+        + columns_label + columns_table + para(run("End of the document.")),
+        headers=(header_part("header1.xml", header + para()),
+                 header_part("header2.xml", para())),
+        last_section=section(kind="continuous", cols=TWO_COLUMNS),
     )
 
 
