@@ -13614,7 +13614,11 @@ def picture_turned(mode: int = 15) -> Doc:
 # other name the font table gives (w:altName; Calibri for Public Sans in
 # tests/corpus/business/form-gsa-dira-dias-template), and Times New Roman for a font of unknown
 # design (w:family auto; Helvetica Neue in contract-hhs-teaming-agreement). Every font here but
-# the names of real ones is invented, one for each case; the fonts of Word's PDF answer.
+# the names of real ones is invented, one for each case, and so is every other name that no
+# font has. The PDF comes from the copy Word saves first, and Word may write another name of its
+# own into an entry: in the re-saved copies of those two documents it did so for the two missing
+# fonts whose entries have no w:sig, and for no other. So the entries here have one unless the
+# label says otherwise, and the re-saved copy's font table is read beside the PDF's fonts.
 MISSING_SAMPLE = "ABCXYZ 0123456789 mill"
 CYRILLIC_SAMPLE = "АБВГДЖЩ 0123456789 жщю"
 CHINESE_SAMPLE = "中文字体测试 ABC 0123456789"
@@ -13626,14 +13630,25 @@ PANOSE = {
 }
 
 
+# The Unicode ranges and code pages (w:sig) of a font of each character set: Latin; Cyrillic
+# besides; Chinese besides; the code page of symbols.
+SIGNATURES = {
+    "00": ("00000003", "00000000", "00000001"), "CC": ("00000203", "00000000", "00000005"),
+    "86": ("00000003", "08000000", "00040001"), "02": ("00000000", "00000000", "80000000"),
+}
+
+
 def font_entry(family: str | None = None, pitch: str | None = "variable", *,
                alt: str | None = None, panose: str | None = None,
-               charset: str | None = "00") -> str:
+               charset: str | None = "00", sig: bool = True) -> str:
     """The children of a w:font in the order of CT_Font."""
     values = (("altName", alt), ("panose1", panose and PANOSE[panose]), ("charset", charset),
               ("family", family), ("pitch", pitch))
+    usb0, usb1, csb0 = SIGNATURES[charset or "00"]
     return "".join(f'<w:{name} w:val="{attr(value)}"/>' for name, value in values
-                   if value is not None)
+                   if value is not None) + (
+        f'<w:sig w:usb0="{usb0}" w:usb1="{usb1}" w:usb2="00000000" w:usb3="00000000" '
+        f'w:csb0="{csb0}" w:csb1="00000000"/>' if sig else "")
 
 
 def said_of(family: str | None, pitch: str | None) -> str:
@@ -13656,15 +13671,23 @@ def missing_font_cases() -> list[tuple[str, str | None, str | None, str]]:
     add(said_of(None, "variable"), font_entry(None))
     add(said_of("swiss", None), font_entry("swiss", None))
     add(said_of("swiss", "variable") + ", no w:charset", font_entry("swiss", charset=None))
+    for family in ("swiss", "roman", "modern", "script", "decorative", "auto"):
+        add(said_of(family, "variable") + ", no w:sig", font_entry(family, sig=False))
+    add(said_of("auto", "default") + ", no w:sig", font_entry("auto", "default", sig=False))
     add("an empty entry", "")
     add("no entry in the font table", None)
     # Another name beside the design.
-    for family, alt in (
-            ("roman", "Arial"), ("swiss", "Times New Roman"), ("swiss", "Courier New"),
-            ("swiss", "Absent Other"), ("roman", "Absent Other"), ("auto", "Absent Other"),
-            ("auto", "Calibri"), ("auto", "Absent Other,Arial"), ("auto", "Absent Other, Arial"),
-            ("auto", "Arial,Courier New"), ("swiss", "Absent Other;Courier New")):
-        add(f'{said_of(family, "variable")}, w:altName "{alt}"', font_entry(family, alt=alt))
+    for family, alt, sig in (
+            ("roman", "Arial", True), ("swiss", "Times New Roman", True),
+            ("swiss", "Courier New", True), ("swiss", "Other Face {}", True),
+            ("roman", "Other Face {}", True), ("auto", "Other Face {}", True),
+            ("auto", "Calibri", True), ("auto", "Other Face {},Arial", True),
+            ("auto", "Other Face {}, Arial", True), ("auto", "Arial,Courier New", True),
+            ("swiss", "Other Face {};Courier New", True), ("auto", "Calibri", False),
+            ("roman", "Arial", False), ("swiss", "Other Face {}", False)):
+        alt = alt.format(f"{len(cases) + 1:02d}")
+        add(f'{said_of(family, "variable")}, w:altName "{alt}"' + ("" if sig else ", no w:sig"),
+            font_entry(family, alt=alt, sig=sig))
     # The shape PANOSE describes, of a font Windows has.
     for family, of in (
             ("swiss", "Arial"), ("swiss", "Times New Roman"), ("swiss", "Calibri"),
@@ -13693,7 +13716,7 @@ def missing_font_cases() -> list[tuple[str, str | None, str | None, str]]:
                                    ("swiss", "variable", "00")):
         add(f"{said_of(family, pitch)}, w:charset {charset}, Chinese text",
             font_entry(family, pitch, charset=charset), sample=CHINESE_SAMPLE)
-    add('w:family auto, w:charset 86, w:altName "宋体", Chinese text',
+    add(said_of("auto", "variable") + ', w:charset 86, w:altName "宋体", Chinese text',
         font_entry("auto", alt="宋体", charset="86"), sample=CHINESE_SAMPLE)
     add("no entry in the font table, Chinese text", None, sample=CHINESE_SAMPLE)
     return cases
@@ -13772,13 +13795,22 @@ def label_picture_line(mode: int) -> Doc:
     )
 
 
-# Multiple line spacing where several runs make the line (#859): two pictures in runs of other
-# sizes, and text lowered further than its font's ascent. One picture is in
-# E-line-multiple-picture.
+# Multiple line spacing where several sizes make the line (#859): two pictures in runs of other
+# sizes, a picture whose run and paragraph mark have other sizes or beside text of another one,
+# a picture taller than its font's ascent and lower than its empty line, and text lowered
+# further than its font's ascent. One picture of the text's size is in E-line-multiple-picture.
 MIXED_LINES = (240, 276, 480)
 MIXED_PICTURES = (
     # (the first picture's height and its run's size, the second's)
     ((12, 36), (40, 11)), ((40, 36), (12, 11)), ((40, 11), (12, 36)), ((12, 11), (16, 36)),
+)
+# (what the label says, the picture's height, its run's size, the paragraph mark's, the text
+# beside it)
+SINGLE_PICTURES = (
+    ("picture 12 pt tall (run 11 pt), mark 36 pt", 12, 11, 36, ""),
+    ("picture 12 pt tall (run 36 pt), mark 11 pt", 12, 36, 11, ""),
+    ("picture 11 pt tall (run 11 pt), mark 11 pt", 11, 11, 11, ""),
+    ("picture 40 pt tall (run 36 pt), text 11 pt", 40, 36, 11, "Hxgp"),
 )
 LOWERED = 14
 
@@ -13800,6 +13832,12 @@ def line_multiple_mixed(mode: int) -> Doc:
             pictures += 2
             add(f"pictures {first[0]} pt tall (run {first[1]} pt), {second[0]} pt tall "
                 f"(run {second[1]} pt)", content, value)
+        for said, height, size, mark, beside in SINGLE_PICTURES:
+            pictures += 1
+            content = low_picture(pictures, height, size=size)
+            if beside:
+                content += styled_run(beside, props_of(None, 11))
+            add(said, content, value, props_of(None, mark))
         for font in ("Liberation Sans", "Times New Roman"):
             family = props_of(font)
             low = f'{family}<w:position w:val="{-half_points(LOWERED)}"/>'
@@ -13812,7 +13850,8 @@ def line_multiple_mixed(mode: int) -> Doc:
     return Doc(
         f"E-line-multiple-mixed{suffix}",
         "How tall Word makes lines of 1, 1.15 and 2 lines that hold two inline pictures of other "
-        "heights in runs of 11 and 36 pt, or text lowered by w:position further than its font's "
+        "heights in runs of 11 and 36 pt, one picture with its run, the paragraph mark or the "
+        "text beside it of another size, or text lowered by w:position further than its font's "
         f"ascent; Liberation Sans 11 pt; in compatibility mode {mode}",
         body + para(run("End of the document.")),
         mode=mode,

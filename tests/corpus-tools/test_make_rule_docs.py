@@ -15968,7 +15968,10 @@ class MissingFonts(unittest.TestCase):
               "Courier New": "02070309020205020404", "Calibri": "020F0502020204030204",
               "Georgia": "02040502050405020303", "Comic Sans MS": "030F0702030302020204",
               "no font (all 0)": "0" * 20}
-    ORDER = ["altName", "panose1", "charset", "family", "pitch"]
+    ORDER = ["altName", "panose1", "charset", "family", "pitch", "sig"]
+    # The code pages of w:sig: Latin 1 (bit 0), Cyrillic (2), Simplified Chinese (18), symbols
+    # (31), as OpenType's OS/2 numbers them.
+    CODE_PAGES = {"00": 1, "CC": 1 | 1 << 2, "86": 1 | 1 << 18, "02": 1 << 31}
 
     def setUp(self):
         self.doc = doc_named("E-missing-fonts")
@@ -15993,7 +15996,10 @@ class MissingFonts(unittest.TestCase):
             return None
         if said == "an empty entry":
             return []
-        entry = {"charset": "00", "pitch": "variable"}
+        entry = {"charset": "00", "pitch": "variable", "sig": None}
+        if said.endswith(", no w:sig"):
+            said = said.removesuffix(", no w:sig")
+            del entry["sig"]
         no_charset = said.endswith(", no w:charset")
         said = said.removesuffix(", no w:charset").replace("02 (symbol)", "02")
         alt = re.search(r', w:altName "([^"]+)"$', said)
@@ -16010,15 +16016,29 @@ class MissingFonts(unittest.TestCase):
         if no_charset:
             del entry["charset"]
         return [(name, entry[name]) for name in self.ORDER
-                if entry.get(name) not in (None, "not written")]
+                if entry.get(name, "not written") != "not written"]
 
     def test_entries(self):
-        self.assertEqual(len(self.cases), 75)
+        self.assertEqual(len(self.cases), 85)
         for n, (said, font, _) in enumerate(self.cases, 1):
             with self.subTest(case=n, said=said):
                 self.assertEqual(self.table.get(font), self.expected(said))
                 named = re.match(r'"([^"]+)", ', said)
                 self.assertEqual(font, named.group(1) if named else f"Absent Face {n:02d}")
+        # w:sig is that of a font of the entry's character set.
+        for font in doc_part(self.doc, "word/fontTable.xml"):
+            sig, charset = font.find(f"{W}sig"), font.find(f"{W}charset")
+            if sig is None:
+                continue
+            code = "00" if charset is None else charset.get(f"{W}val")
+            self.assertEqual(int(sig.get(f"{W}csb0"), 16), self.CODE_PAGES[code])
+            self.assertEqual({len(sig.get(f"{W}{part}")) for part in
+                              ("usb0", "usb1", "usb2", "usb3", "csb0", "csb1")}, {8})
+        # An absent name given as another font's altName stands in no other case.
+        absent = re.findall(r"Other Face (\d\d)", " ".join(said for said, *_ in self.cases))
+        self.assertEqual(absent, [f"{n:02d}" for n, (said, *_) in enumerate(self.cases, 1)
+                                  if "Other Face" in said])
+        self.assertEqual(len(absent), 7)
         # Every case has a font of its own, so no entry answers for two.
         self.assertEqual(len({font for _, font, _ in self.cases}), len(self.cases))
         # No other font of the document is described.
@@ -16043,7 +16063,8 @@ class MissingFonts(unittest.TestCase):
                                                    "decorative", "auto")
                                     for pitch in ("variable", "fixed", "default")])
         said = [said for said, *_ in self.cases]
-        self.assertEqual(sum("w:altName" in s for s in said), 12)
+        self.assertEqual(sum("w:altName" in s for s in said), 15)
+        self.assertEqual(sum(s.endswith("no w:sig") for s in said), 10)
         self.assertEqual(sum("w:panose1" in s for s in said), 11)
         self.assertEqual(sum(s.startswith('"') for s in said), 16)
         self.assertEqual(len(set(said)), len(said))
@@ -16139,6 +16160,7 @@ class LineMultipleMixed(unittest.TestCase):
     LABEL = re.compile(r"w:line (\d+) auto \(([\d.]+) lines\), (.*)")
     PICTURES = re.compile(r"pictures (\d+) pt tall \(run (\d+) pt\), (\d+) pt tall "
                           r"\(run (\d+) pt\)")
+    ONE = re.compile(r"picture (\d+) pt tall \(run (\d+) pt\), (mark|text) (\d+) pt")
     TEXT = re.compile(r"(Liberation Sans|Times New Roman) 11 pt, "
                       r"(not lowered \(to compare\)|lowered 14 pt|"
                       r"lowered 14 pt with its mark)")
@@ -16178,6 +16200,19 @@ class LineMultipleMixed(unittest.TestCase):
                 self.assertEqual(b14_text(p), "")
                 found.append((int(value), tuple(shown)))
                 continue
+            one = self.ONE.fullmatch(rest)
+            if one:
+                height, size, kind, other = one.groups()
+                r, *beside = p.findall(f"{W}r")
+                (extent,) = r.iter(f"{WP}extent")
+                self.assertEqual(int(extent.get("cy")) / 12700, int(height))
+                sizes = [int(e.find(f"{W}sz").get(f"{W}val")) / 2
+                         for e in (r.find(f"{W}rPr"), *(b.find(f"{W}rPr") for b in beside), mark)]
+                text_sizes = [int(other)] if kind == "text" else []
+                self.assertEqual(sizes, [int(size), *text_sizes, int(other)])
+                self.assertEqual([b14_text(b) for b in beside], ["Hxgp"] * len(text_sizes))
+                found.append((int(value), (kind, *map(int, (height, size, other)))))
+                continue
             font, how = self.TEXT.fullmatch(rest).groups()
             (r,) = p.findall(f"{W}r")
             self.assertEqual(b14_text(p), "Hxgp")
@@ -16192,7 +16227,13 @@ class LineMultipleMixed(unittest.TestCase):
                              "lowered 14 pt with its mark")]
         self.assertEqual(found, [(value, case) for value in (240, 276, 480)
                                  for case in [(12, 36, 40, 11), (40, 36, 12, 11),
-                                              (40, 11, 12, 36), (12, 11, 16, 36), *texts]])
+                                              (40, 11, 12, 36), (12, 11, 16, 36),
+                                              ("mark", 12, 11, 36), ("mark", 12, 36, 11),
+                                              ("mark", 11, 11, 11), ("text", 40, 36, 11),
+                                              *texts]])
+        # The third single picture is taller than the font's ascent, lower than its line.
+        ascent, descent = win_metrics(LIBERATION, 11)
+        self.assertTrue(ascent < 11 < ascent + descent)
         # Lowered by more than the ascent: the text's top is below the line it was on.
         for font in (LIBERATION, LIBERATION_SERIF):
             ascent, _ = win_metrics(font, 11)[:2]
