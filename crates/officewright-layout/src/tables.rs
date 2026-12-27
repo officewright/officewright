@@ -398,10 +398,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             return 0.0;
         }
         let columns = self.table.grid().len();
-        let edge = |line: usize| {
-            self.vertical_border(0, line)
-                .map_or(0.0, |border| border.width().0)
-        };
+        let edge = |line: usize| self.vertical_border(0, line).map_or(0.0, across);
         (edge(0) + edge(columns)) / 2.0
     }
 
@@ -1501,7 +1498,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         // at the end is placed likewise, by hypothesis.
         let edge = if self.borders_inside {
             self.vertical_border(0, 0)
-                .map_or(0.0, |border| border.width().0 / 2.0)
+                .map_or(0.0, |border| across(border) / 2.0)
         } else {
             0.0
         };
@@ -1771,7 +1768,7 @@ fn horizontal_line(
             continue;
         };
         if !merged || only_merged {
-            room = room.max(border.width().0);
+            room = room.max(across(&border));
         }
         // No line inside a merged cell.
         if merged {
@@ -2934,9 +2931,23 @@ fn weight(border: &Border) -> f64 {
     border.width().0 * 8.0 * number
 }
 
-/// Adds the line of `border` from `from` to `to`, centred on them. Lines of several
-/// strokes are drawn as one, as thick as the border. Hypothesis until a Word reference
-/// (`E-table-borders-geometry.docx`): where the strokes of a double border go.
+/// How far `border` reaches across its line: its width, and three of them for a double
+/// border, two lines and the gap between them. Word's render of
+/// `E-table-style-header-rows-format` case 01 puts all text below a double top border of
+/// 0.5 pt 0.96 pt lower than one line would (#825). That a double border between columns or
+/// at a table's sides reaches as far is a hypothesis, and so is one width for the other
+/// styles of several lines, which are drawn as one line.
+fn across(border: &Border) -> f64 {
+    match border.style() {
+        BorderStyle::Double => border.width().0 * 3.0,
+        _ => border.width().0,
+    }
+}
+
+/// Adds the line of `border` from `from` to `to`, down or across the page, centred on them:
+/// two lines for a double border, each as wide as the border, with a gap of that width
+/// between them (Word's render of the sums of `report-hhs-usability-test-report`, #825).
+/// Other lines of several strokes are drawn as one, as thick as the border.
 pub(crate) fn border_line(
     border: &Border,
     from: (f64, f64),
@@ -2958,19 +2969,30 @@ pub(crate) fn border_line(
     if from == to {
         return;
     }
-    items.push(DisplayItem::Line(LineItem {
-        from: Point {
-            x: Pt(from.0),
-            y: Pt(from.1),
-        },
-        to: Point {
-            x: Pt(to.0),
-            y: Pt(to.1),
-        },
-        width: border.width(),
-        style,
-        color,
-    }));
+    let width = border.width().0;
+    let strokes: &[f64] = match border.style() {
+        BorderStyle::Double => &[-1.0, 1.0],
+        _ => &[0.0],
+    };
+    for stroke in strokes {
+        // Beside the line: above and below one across the page, left and right of one down.
+        let (dx, dy) = if from.1 == to.1 {
+            (0.0, stroke * width)
+        } else {
+            (stroke * width, 0.0)
+        };
+        let point = |(x, y): (f64, f64)| Point {
+            x: Pt(x + dx),
+            y: Pt(y + dy),
+        };
+        items.push(DisplayItem::Line(LineItem {
+            from: point(from),
+            to: point(to),
+            width: border.width(),
+            style,
+            color,
+        }));
+    }
 }
 
 /// Moves `items` by `dx` across and `dy` down.
@@ -3458,6 +3480,53 @@ mod tests {
         let (_, with_border, _) = glyphs(&bands[0])[0];
         let (_, no_border, _) = glyphs(&without[0])[0];
         assert!((with_border - no_border - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_double_border_takes_three_widths_and_draws_two_lines() {
+        // #825, `E-table-style-header-rows-format` case 01: under a double top border the text
+        // is two of its widths lower than under a single one, and the border is two lines,
+        // the first at the row's top, with a gap of a width between them. A double border at
+        // a side is two lines beside each other, the first with its outer edge at the
+        // column's start in Word 2013's mode.
+        let (document, style) = document(CompatMode::Word2013);
+        let double = |width: f64| {
+            BorderSide::Line(
+                Border::default()
+                    .with_style(BorderStyle::Double)
+                    .with_width(Pt(width)),
+            )
+        };
+        let laid_in = |props: TableProps, borders: CellBorders| {
+            let table = Table::default()
+                .with_grid([Pt(100.0)])
+                .with_props(props)
+                .with_rows(vec![row(vec![
+                    cell(vec![lines(style, 1, "A")]).with_borders(borders),
+                ])]);
+            laid(&document, &table, (400.0, &[]))
+        };
+        let bands = |borders: CellBorders| laid_in(fixed_props(), borders).1;
+        let plain = bands(CellBorders::default());
+        let top = bands(CellBorders::default().with_top(double(2.0)));
+        let below = |bands: &[Drawn]| glyphs(&bands[0])[0].1;
+        assert!((below(&top) - below(&plain) - 6.0).abs() < 1e-9);
+        assert_eq!(top[0].height.0 - plain[0].height.0, 6.0);
+        assert_eq!(
+            drawn_lines(&top[0]),
+            [(0.0, 1.0, 100.0, 1.0, 2.0), (0.0, 5.0, 100.0, 5.0, 2.0)]
+        );
+        let side = bands(CellBorders::default().with_start(double(2.0)));
+        let height = side[0].height.0;
+        assert_eq!(height, plain[0].height.0);
+        assert_eq!(
+            drawn_lines(&side[0]),
+            [(1.0, 0.0, 1.0, height, 2.0), (5.0, 0.0, 5.0, height, 2.0)]
+        );
+        // A centred table is centred with the 3 pt of the border beyond its grid.
+        let centred = fixed_props().with_alignment(TableAlignment::Center);
+        let (columns, _) = laid_in(centred, CellBorders::default().with_start(double(2.0)));
+        assert!((columns[0] - 151.5).abs() < 1e-9, "{columns:?}");
     }
 
     /// The lines `drawn` draws: from, to and width.
