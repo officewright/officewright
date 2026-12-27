@@ -12019,14 +12019,15 @@ def shading_joined() -> Doc:
             lambda n, a=after, b=before: table(
                 [pair(n, of(grey, after=a), of(dark, before=b))], [TEXT_W]),
         ))
-    # In mode 15 Word drops the space before after w:pageBreakBefore and keeps it at the
-    # start of a section (E-space-before-top).
+    # In mode 15 Word drops the space before after w:pageBreakBefore. At the start of a
+    # section it keeps it below a paragraph without space after (E-space-before-top), but not
+    # below one with as much (E-textbox-vml-inline-page-top, case 5).
     page_cases = len(cases) + 1
     cases.append(("24 pt after, then 24 pt before with w:pageBreakBefore",
                   lambda n: pair(n, of(grey, after=24),
                                  of(dark, before=24, page_break_before=True))))
-    cases.append(("24 pt after, the upper ending its section (next page), 24 pt before",
-                  lambda n: pair(n, of(grey, after=24, sect=sect_pr()), of(dark, before=24))))
+    cases.append(("0 pt after, the upper ending its section (next page), 24 pt before",
+                  lambda n: pair(n, of(grey, sect=sect_pr()), of(dark, before=24))))
     cases.append(("12 pt after, an empty unshaded paragraph, 24 pt before",
                   lambda n: shaded(f"Upper {n:02d}", grey, after=12)
                   + para(space=spacing(line=exact))
@@ -12044,7 +12045,7 @@ def shading_joined() -> Doc:
     on_page = 0
     for n, (label, content) in enumerate(cases, 1):
         new_page = n > 1 and (on_page == 6 or n == page_cases)
-        on_page = 1 if new_page or n in (1, page_cases + 1) else on_page + 1
+        on_page = 1 if new_page else on_page + 1
         body += p(f"Case {n:02d}: {label}", page_break_before=new_page) + content(n)
     return Doc(
         "E-shading-joined",
@@ -12266,7 +12267,7 @@ def space_before_unequal(mode: int) -> Doc:
 
     # Each case is (start, B, A, which of the two carries w:contextualSpacing).
     cases = [(start, before, after, None)
-             for start in ("section", "empty-0", "empty-A", "pageBreakBefore")
+             for start in ("section", "empty-0", "empty-A", "pageBreakBefore", "break")
              for before, after in UNEQUAL_PAIRS]
     cases += [(start, 24, 12, side) for start in ("section", "pageBreakBefore")
               for side in ("A", "B")]
@@ -12296,6 +12297,10 @@ def space_before_unequal(mode: int) -> Doc:
             body += p(f"{own} follows: {after} pt after here{context}", after=after, **first)
             second["page_break_before"] = True
             how = "w:pageBreakBefore"
+        elif start == "break":
+            body += para(run(f"{own} follows: {after} pt after here, then a page break")
+                         + f"<w:r>{PAGE_BREAK}</w:r>", space=spacing(after=after, line=exact))
+            how = f"a page break at the end of the one above, {after} pt after"
         else:
             # 33 lines and this one leave 17.9 pt of the body: the next line flows.
             fill = [f"Filler line {k}" for k in range(1, 34)]
@@ -12309,11 +12314,11 @@ def space_before_unequal(mode: int) -> Doc:
             how += f", {after} pt after above"
         body += p(f"{own}: {before} pt before; {how}", before=before, **second)
     return Doc(
-        f"E-space-before-unequal-{mode}",
+        f"E-space-before-unequal{'' if mode == 15 else f'-{mode}'}",
         "Space before B of a page's first paragraph where the paragraph before has A after: "
         "(B, A) of (24, 12), (12, 24), (24, 0), (24, 24), (36, 10) after a section break, an "
-        "empty section paragraph, w:pageBreakBefore and a flow, and (24, 12) with contextual "
-        "spacing; the first line is shaded, exact 20 pt; in compatibility mode "
+        "empty section paragraph, w:pageBreakBefore, a page break at the end of the paragraph "
+        "before and a flow, and (24, 12) with contextual spacing; the first line is shaded, exact 20 pt; in compatibility mode "
         f"{mode}",
         body + p("End of the document."),
         mode=mode,
@@ -12552,7 +12557,7 @@ BREAK_CASES = [
 BREAK_MIDDLE_LINES = 20
 BREAK_PLACES = {"": "", "middle": ", mid-page",
                 "top": ", at a page top",
-                "after": ", after 24 pt of space"}
+                "after": ", after 10 pt of space"}
 
 
 def list_break_first(mode: int) -> Doc:
@@ -12574,7 +12579,7 @@ def list_break_first(mode: int) -> Doc:
         elif place == "middle":
             body += filler(BREAK_MIDDLE_LINES, label)
         elif place == "after":
-            body += page_para(run(label), space=spacing(after=24, line=("exact", 12)))
+            body += page_para(run(label), space=spacing(after=10, line=("exact", 12)))
         else:
             body += page_para(run(label))
         content = (f"{runs}<w:r>{lead}{text(f'Text after the break of case {n:02d}.')}"
@@ -12588,7 +12593,7 @@ def list_break_first(mode: int) -> Doc:
         "Where Word puts the list label, the first-line or hanging indent and the space before "
         "of a paragraph that begins with one, two or three page breaks, a column break, a w:br "
         "without a type or spaces and a page break, beside paragraphs without label or indent, "
-        "in the middle and at the top of a page and after 24 pt of space after; in "
+        "in the middle and at the top of a page and after 10 pt of space after; in "
         f"compatibility mode {mode}",
         body + para(run("End of the document.")),
         mode=mode,
@@ -12614,6 +12619,7 @@ CELL_WIDOW_CASES = [
     ("2 and 2 lines, the first w:keepNext", (2, 2), {"keep_next": True}, 55),
     ("4 lines, widow control off", (4,), {"widow_control": False}, 57),
     ("4 lines, widow control off", (4,), {"widow_control": False}, 55),
+    ("2 lines, widow control off", (2,), {"widow_control": False}, 57),
 ]
 
 
@@ -12702,6 +12708,15 @@ def line_multiple_picture(mode: int) -> Doc:
 # E-textbox-vml-inline-shapes a text box alone gives a line of Times New Roman its height
 # above the baseline, without the font's line gap.
 GAP_FONTS = ("Times New Roman", "Arial", "Calibri", "Noto Sans")
+# (font, its size, the objects' height in points): objects 60 pt tall, far above the text, and
+# objects that end between the text's ascent and that ascent and the line gap, where the text
+# and its gap together may still make the line. At 40 pt the ascent, without the gap and with
+# it, is 35.64 and 37.34 pt in Times New Roman, 36.21 and 37.52 pt in Arial (the metrics of
+# Liberation Serif and Sans); Carlito and Noto Sans have no gap.
+GAP_SIZES = [
+    *((font, size, 60) for font in GAP_FONTS for size in (11, 20)),
+    ("Times New Roman", 40, 36.5), ("Arial", 40, 36.75),
+]
 GAP_OBJECTS = {
     "text": "text only (to compare)",
     "picture": "an inline picture",
@@ -12714,39 +12729,39 @@ GAP_PICTURE = ("image1.png", grey_png(80, 120, 160))
 def line_gap_object() -> Doc:
     body, n, first_vml = "", 0, True
     box_text = para(run("Box"))
-    for font in GAP_FONTS:
-        for size in (11, 20):
-            props = props_of(font, size)
-            for kind, said in GAP_OBJECTS.items():
-                for beside in ((False,) if kind == "text" else (False, True)):
-                    n += 1
-                    label = f"{font} {size} pt, {said}"
-                    if kind != "text":
-                        label += f" 60 pt tall, {'beside text' if beside else 'alone'}"
-                    if kind == "picture":
-                        obj = picture_run(inline_drawing(
-                            n, 40, 60, drawing_picture(GAP_PICTURE[0], 40, 60)), props)
-                    elif kind == "drawingml":
-                        obj = shape_run(inline_drawing(n, 60, 60, wps_shape(60, 60, box_text)),
-                                        props)
-                    elif kind == "vml":
-                        obj = vml_box(f"t{n}", "width:60pt;height:60pt", box_text,
-                                      first=first_vml).replace(
-                            "<w:r>", f"<w:r><w:rPr>{props}</w:rPr>", 1)
-                        first_vml = False
-                    else:
-                        obj = run("Hxg", font, size)
-                    content = obj
-                    if beside:
-                        content = run("Hxg ", font, size) + obj + run(" Hxg", font, size)
-                    body += (labelled_case(n, label)
-                             + para(content, mark=props, keep_next=True)
-                             + para(run(f"After case {n:02d}.")))
+    for font, size, height in GAP_SIZES:
+        props = props_of(font, size)
+        for kind, said in GAP_OBJECTS.items():
+            for beside in ((False,) if kind == "text" else (False, True)):
+                n += 1
+                label = f"{font} {size} pt, {said}"
+                if kind != "text":
+                    label += f" {height:g} pt tall, {'beside text' if beside else 'alone'}"
+                if kind == "picture":
+                    obj = picture_run(inline_drawing(
+                        n, 40, height, drawing_picture(GAP_PICTURE[0], 40, height)), props)
+                elif kind == "drawingml":
+                    obj = shape_run(inline_drawing(n, 60, height,
+                                                   wps_shape(60, height, box_text)), props)
+                elif kind == "vml":
+                    obj = vml_box(f"t{n}", f"width:60pt;height:{height:g}pt", box_text,
+                                  first=first_vml).replace(
+                        "<w:r>", f"<w:r><w:rPr>{props}</w:rPr>", 1)
+                    first_vml = False
+                else:
+                    obj = run("Hxg", font, size)
+                content = obj
+                if beside:
+                    content = run("Hxg ", font, size) + obj + run(" Hxg", font, size)
+                body += (labelled_case(n, label)
+                         + para(content, mark=props, keep_next=True)
+                         + para(run(f"After case {n:02d}.")))
     return Doc(
         "E-line-gap-object",
         "How tall Word makes a line of Times New Roman, Arial, Calibri or Noto Sans at 11 and "
         "20 pt that holds an inline picture, DrawingML text box or VML text box 60 pt tall, "
-        "alone and beside text, between lines of Calibri 11 pt",
+        "alone and beside text, between lines of Calibri 11 pt, and of the first two at 40 "
+        "pt with objects that end between the text's ascent and that ascent and the line gap",
         body + para(run("End of the document.")),
         media=(GAP_PICTURE,),
     )
@@ -12861,32 +12876,32 @@ def header_cut_room_2() -> Doc:
 
 
 # Line breaks inside Korean words (#806). In Word's reference of E-solidus-break case 20,
-# Word moves a whole Hangul word to the next line. No reference measures the advance of
-# Malgun Gothic's or Batang's Hangul, so each line's width gives the same picture for any
-# advance from 0.8 to 1 em; the Latin text is in Calibri (the w:ascii font), measured by
-# Carlito's advances.
+# Word moves a whole Hangul word to the next line. There a syllable of Malgun Gothic at 11 pt
+# is 11.03 pt wide ("한국/조선" 48.36 pt with a solidus of Calibri); no reference measures
+# Batang's. Each line ends about halfway into the syllable after the last one it holds. The
+# Latin text is in Calibri (the w:ascii font), measured by Carlito's advances.
 HANGUL_WORD = "도서관이용"
 HANGUL_CASES = [
     # (what the label says, font, language, the w:wordWrap value or None, the text after
     # "Case NN ", the line's width in twips)
-    ("a word", "Malgun Gothic", "ko-KR", None, HANGUL_WORD, 1421),
-    ("a word", "Malgun Gothic", "ko-KR", "0", HANGUL_WORD, 1421),
-    ("a word", "Malgun Gothic", "ko-KR", "1", HANGUL_WORD, 1421),
-    ("a long word", "Malgun Gothic", "ko-KR", None, "도서관이용안내문" * 2, 2000),
-    ("a long word", "Malgun Gothic", "ko-KR", "0", "도서관이용안내문" * 2, 2000),
+    ("a word", "Malgun Gothic", "ko-KR", None, HANGUL_WORD, 1512),
+    ("a word", "Malgun Gothic", "ko-KR", "0", HANGUL_WORD, 1512),
+    ("a word", "Malgun Gothic", "ko-KR", "1", HANGUL_WORD, 1512),
+    ("a long word", "Malgun Gothic", "ko-KR", None, "도서관이용안내문" * 2, 1910),
+    ("a long word", "Malgun Gothic", "ko-KR", "0", "도서관이용안내문" * 2, 1910),
     ("after a Latin word", "Malgun Gothic", "ko-KR", None, "library " + HANGUL_WORD,
-     2046),
+     2138),
     ("joined to Latin", "Malgun Gothic", "ko-KR", None, "library" + HANGUL_WORD,
-     1996),
-    ("after a solidus", "Malgun Gothic", "ko-KR", None, "이용안내/" + HANGUL_WORD, 2166),
+     2088),
+    ("after a solidus", "Malgun Gothic", "ko-KR", None, "이용안내/" + HANGUL_WORD, 2260),
     ("before a parenthesis", "Malgun Gothic", "ko-KR", None, HANGUL_WORD + "(별관)",
-     1931),
-    ("Hangul, then Han", "Malgun Gothic", "ko-KR", None, "도서관圖書館", 1421),
-    ("Han, then Hangul", "Malgun Gothic", "ko-KR", None, "圖書館도서관", 1421),
-    ("a word", "Malgun Gothic", "zh-CN", None, HANGUL_WORD, 1421),
-    ("a word", "Malgun Gothic", None, None, HANGUL_WORD, 1421),
-    ("a word", "Batang", "ko-KR", None, HANGUL_WORD, 1421),
-    ("a word", "Batang", "ko-KR", "0", HANGUL_WORD, 1421),
+     2020),
+    ("Hangul, then Han", "Malgun Gothic", "ko-KR", None, "도서관圖書館", 1512),
+    ("Han, then Hangul", "Malgun Gothic", "ko-KR", None, "圖書館도서관", 1512),
+    ("a word", "Malgun Gothic", "zh-CN", None, HANGUL_WORD, 1512),
+    ("a word", "Malgun Gothic", None, None, HANGUL_WORD, 1512),
+    ("a word", "Batang", "ko-KR", None, HANGUL_WORD, 1512),
+    ("a word", "Batang", "ko-KR", "0", HANGUL_WORD, 1512),
 ]
 
 
@@ -13810,7 +13825,7 @@ def documents() -> list[Doc]:
         shading_joined(),
         table_border_strokes(),
         form_fields(),
-        *(space_before_unequal(mode) for mode in (14, 12, 11)),
+        *(space_before_unequal(mode) for mode in (15, 14, 12, 11)),
         autospacing_first(15),
         autospacing_first(14),
         tab_decimal_cell(),

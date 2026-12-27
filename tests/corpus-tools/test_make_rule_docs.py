@@ -13622,7 +13622,7 @@ class ShadingJoined(Batch19C):
     FIXED = {
         "12 pt after, 24 pt before; a box border on the lower only": (12, 24),
         "24 pt after, then 24 pt before with w:pageBreakBefore": (24, 24),
-        "24 pt after, the upper ending its section (next page), 24 pt before": (24, 24),
+        "0 pt after, the upper ending its section (next page), 24 pt before": (0, 24),
         "12 pt after, an empty unshaded paragraph, 24 pt before": (12, 24),
     }
 
@@ -13740,7 +13740,7 @@ class ShadingJoined(Batch19C):
         self.assertEqual(starts, [7, 13, 19, 24])
         self.assertEqual([self.cases[k][0] for k in (23, 24)],
                          ["24 pt after, then 24 pt before with w:pageBreakBefore",
-                          "24 pt after, the upper ending its section (next page), 24 pt before"])
+                          "0 pt after, the upper ending its section (next page), 24 pt before"])
         # Each page's cases fit it: a line of 20 pt for the label and every paragraph, and
         # at most 24 pt between two paragraphs.
         bounds = [1, *starts, len(self.cases) + 1]
@@ -13973,7 +13973,7 @@ class SpaceBeforeUnequal(Batch19C):
     LABEL = re.compile(r"(\d+) pt before; (.*)")
 
     def read(self, mode):
-        doc = doc_named(f"E-space-before-unequal-{mode}")
+        doc = doc_named(f"E-space-before-unequal{'' if mode == 15 else f'-{mode}'}")
         body = b19c_body(doc)
         blocks = [e for e in body if e.tag == f"{W}p"]
         self.assertEqual(len(blocks), len(body) - 1)
@@ -13994,7 +13994,7 @@ class SpaceBeforeUnequal(Batch19C):
                 sect is not None, ppr.find(f"{W}pageBreakBefore") is not None)
 
     def test_cases(self):
-        _, blocks = self.read(14)
+        _, blocks = self.read(15)
         found = []
         for k, p in enumerate(blocks):
             label = b14_text(p)
@@ -14012,7 +14012,16 @@ class SpaceBeforeUnequal(Batch19C):
             second = self.facts(p)
             previous = blocks[k - 1]
             self.assert_one_line(b14_text(previous))
-            if how.startswith("empty section break"):
+            if how.startswith("a page break at the end of the one above, "):
+                # The break is the last thing of the paragraph before.
+                start = "break"
+                runs = previous.findall(f"{W}r")
+                self.assertEqual([[e.tag for e in r] for r in runs], [[f"{W}t"], [f"{W}br"]])
+                self.assertEqual(runs[1][0].attrib, {f"{W}type": "page"})
+                self.assertEqual(b14_text(previous), f"Case {n:02d} follows: {after} pt after "
+                                 "here, then a page break")
+                self.assertEqual(self.facts(previous), (0, after, False, None, False, False))
+            elif how.startswith("empty section break"):
                 empty, previous = previous, blocks[k - 2]
                 self.assert_one_line(b14_text(previous))
                 on_empty = how.startswith("empty section break with ")
@@ -14051,7 +14060,7 @@ class SpaceBeforeUnequal(Batch19C):
                 self.assertTrue(0.8 < room < 20 - 0.8, room)
             found.append((start, before, after, side))
         self.assertEqual(found, [(start, *pair, None) for start in
-                                 ("section", "empty-0", "empty-A", "pageBreakBefore")
+                                 ("section", "empty-0", "empty-A", "pageBreakBefore", "break")
                                  for pair in self.PAIRS]
                          + [(start, 24, 12, side) for start in ("section", "pageBreakBefore")
                             for side in ("upper", "lower")]
@@ -14059,7 +14068,7 @@ class SpaceBeforeUnequal(Batch19C):
 
     def test_twins(self):
         xml = set()
-        for mode in (14, 12, 11):
+        for mode in (15, 14, 12, 11):
             doc, _ = self.read(mode)
             parts = dict(rules.parts(doc))
             self.assertEqual(doc.mode, mode)
@@ -14435,7 +14444,7 @@ class ListBreakFirst(unittest.TestCase):
     LABEL = re.compile(
         r"(list item|first-line indent 36 pt|list item, first-line indent 36 pt|hanging indent "
         r"36 pt|no label or indent), (12|24) pt before, (.+?)(, mid-page|, at a page top|, after "
-        r"24 pt of space)?")
+        r"10 pt of space)?")
     KINDS = {"list item": (True, None),
              "first-line indent 36 pt": (False, {"firstLine": "720"}),
              "list item, first-line indent 36 pt": (True, {"left": "0", "firstLine": "720"}),
@@ -14498,7 +14507,7 @@ class ListBreakFirst(unittest.TestCase):
             after_pt = b19_spacing(label_p, "after")
             expected = {None: (False, 1, None), ", mid-page": (False, 20, None),
                         ", at a page top": (True, 58, None),
-                        ", after 24 pt of space": (False, 1, "480")}[place]
+                        ", after 10 pt of space": (False, 1, "200")}[place]
             self.assertEqual((page_break, len(lines_), after_pt), expected, label)
             b19_one_line(self, lines_[0])
             found.append((kind, int(before), brk, place))
@@ -14515,7 +14524,7 @@ class ListBreakFirst(unittest.TestCase):
                              ("720", "360"))
         breaks = list(self.BREAKS)
         places = [", mid-page", ", at a page top",
-                  ", after 24 pt of space"]
+                  ", after 10 pt of space"]
         list_, first, both, hanging, plain = self.KINDS
         self.assertEqual(found, [
             *((kind, 12, brk, None) for kind in (list_, first, plain) for brk in breaks),
@@ -14540,7 +14549,8 @@ class CellWidow(unittest.TestCase):
             "4 lines, w:keepLines": ((4,), [["keepLines"]]),
             "2 lines, w:keepLines": ((2,), [["keepLines"]]),
             "2 and 2 lines, the first w:keepNext": ((2, 2), [["keepNext"], []]),
-            "4 lines, widow control off": ((4,), [["widowControl 0"]])}
+            "4 lines, widow control off": ((4,), [["widowControl 0"]]),
+            "2 lines, widow control off": ((2,), [["widowControl 0"]])}
 
     def props(self, p):
         found = []
@@ -14601,7 +14611,7 @@ class CellWidow(unittest.TestCase):
         cases = [("4 lines", 1), ("4 lines", 3), ("2 lines", 1), ("4 lines, w:keepLines", 1),
                  ("4 lines, w:keepLines", 3), ("2 lines, w:keepLines", 1),
                  ("2 and 2 lines, the first w:keepNext", 3), ("4 lines, widow control off", 1),
-                 ("4 lines, widow control off", 3)]
+                 ("4 lines, widow control off", 3), ("2 lines, widow control off", 1)]
         self.assertEqual(found, [(where, *case) for where in ("in a cell", "in the body")
                                  for case in cases])
 
@@ -14668,11 +14678,12 @@ class LineMultiplePicture(unittest.TestCase):
 
 
 class LineGapObject(unittest.TestCase):
-    """#820: lines with inline objects 60 pt tall; each label read against its paragraph."""
+    """#820: lines with inline objects, 60 pt tall or about as tall as the text; each label
+    read against its paragraph."""
 
-    LABEL = re.compile(r"(Times New Roman|Arial|Calibri|Noto Sans) (11|20) pt, (text only "
-                       r"\(to compare\)|an inline (picture|DrawingML text box|VML text box) 60 "
-                       r"pt tall, (alone|beside text))")
+    LABEL = re.compile(r"(Times New Roman|Arial|Calibri|Noto Sans) (11|20|40) pt, (text only "
+                       r"\(to compare\)|an inline (picture|DrawingML text box|VML text box) "
+                       r"([\d.]+) pt tall, (alone|beside text))")
 
     def props(self, element, font, size):
         r_pr = element.find(f"{W}rPr")
@@ -14680,6 +14691,16 @@ class LineGapObject(unittest.TestCase):
         self.assertEqual({fonts.get(f"{W}{s}") for s in ("ascii", "hAnsi", "eastAsia", "cs")},
                          {font})
         self.assertEqual(r_pr.find(f"{W}sz").get(f"{W}val"), str(size * 2))
+
+    @staticmethod
+    def ascent_and_gap(path):
+        """hhea's ascender and line gap, in ems."""
+        data = path.read_bytes()
+        tables = {data[at:at + 4]: struct.unpack(">I", data[at + 8:at + 12])[0]
+                  for at in range(12, 12 + 16 * struct.unpack(">H", data[4:6])[0], 16)}
+        (units,) = struct.unpack(">H", data[tables[b"head"] + 18:tables[b"head"] + 20])
+        ascent, _, gap = struct.unpack(">hhh", data[tables[b"hhea"] + 4:tables[b"hhea"] + 10])
+        return ascent / units, gap / units
 
     def height(self, p):
         heights = [int(e.get("cy")) / 12700 for e in p.iter(f"{WP}extent")]
@@ -14700,8 +14721,8 @@ class LineGapObject(unittest.TestCase):
             self.assertIsNone(label_p.find(f"{W}pPr/{W}spacing"))
             match = self.LABEL.fullmatch(label)
             self.assertIsNotNone(match, label)
-            font, size, what, kind, how = match.groups()
-            size = int(size)
+            font, size, what, kind, tall, how = match.groups()
+            size, tall = int(size), tall and float(tall)
             self.props(p.find(f"{W}pPr"), font, size)
             self.assertIsNone(p.find(f"{W}pPr/{W}spacing"))
             runs = p.findall(f"{W}r")
@@ -14710,7 +14731,7 @@ class LineGapObject(unittest.TestCase):
             if kind is None:
                 self.assertEqual((self.height(p), b14_text(p)), ([], "Hxg"))
             else:
-                self.assertEqual(self.height(p), [60], label)
+                self.assertEqual(self.height(p), [tall], label)
                 self.assertEqual(b14_text(p), "" if how == "alone" else "Hxg  Hxg")
                 self.assertEqual(len(runs), 1 if how == "alone" else 3)
                 holds = (kind == "picture", kind == "DrawingML text box",
@@ -14720,7 +14741,7 @@ class LineGapObject(unittest.TestCase):
                                   p.find(f".//{VML}textbox") is not None), holds, label)
                 # The shape drawn is as tall as its frame.
                 for ext in p.iter(f"{DML}ext"):
-                    self.assertEqual(int(ext.get("cy")), 60 * 12700, label)
+                    self.assertEqual(int(ext.get("cy")), tall * 12700, label)
                 box = p.find(f".//{W}txbxContent")
                 self.assertEqual(box is None, kind == "picture")
                 if box is not None:
@@ -14728,13 +14749,24 @@ class LineGapObject(unittest.TestCase):
                 ids += [e.get("id") for e in p.iter(f"{WP}docPr")]
                 ids += [e.get("id") for e in p.iter(f"{VML}shape")]
             self.assertEqual(b14_text(after), f"After case {n:02d}.")
-            found.append((font, size, kind, how))
+            found.append((font, size, kind, tall, how))
+        sizes = [(font, size, 60) for font in ("Times New Roman", "Arial", "Calibri", "Noto Sans")
+                 for size in (11, 20)]
+        near = [("Times New Roman", 40, 36.5), ("Arial", 40, 36.75)]
         self.assertEqual(found, [
-            (font, size, *case) for font in ("Times New Roman", "Arial", "Calibri", "Noto Sans")
-            for size in (11, 20)
-            for case in [(None, None), *((kind, how) for kind in
-                                         ("picture", "DrawingML text box", "VML text box")
-                                         for how in ("alone", "beside text"))]])
+            (font, size, *case) for font, size, tall in sizes + near
+            for case in [(None, None, None),
+                         *((kind, tall, how) for kind in
+                           ("picture", "DrawingML text box", "VML text box")
+                           for how in ("alone", "beside text"))]])
+        # The low objects end 0.5 pt or more above the text's ascent and below that ascent
+        # and the font's line gap.
+        for (font, size, tall), face in zip(near, (LIBERATION_SERIF, LIBERATION)):
+            ascent, gap = self.ascent_and_gap(face)
+            self.assertGreater(tall, ascent * size + 0.5, font)
+            self.assertLess(tall, (ascent + gap) * size - 0.5, font)
+        self.assertEqual([self.ascent_and_gap(face)[1] for face in (CARLITO, NOTO_TRUETYPE)],
+                         [0, 0])
         self.assertEqual(len(ids), len(set(ids)))
         self.assertEqual((compat(doc), run_defaults(doc)), (([], 15), ({"Calibri"}, 11)))
 
@@ -14878,7 +14910,7 @@ class HeaderCutRoom2(unittest.TestCase):
 
 class HangulBreak(unittest.TestCase):
     """#806: line ends in words of Hangul syllables; each label read against its paragraph,
-    and each line's width against Hangul of 0.8 to 1 em."""
+    and each line's width against the width of Word's Hangul."""
 
     LABEL = re.compile(r"(.+?), (Malgun Gothic|Batang), (ko-KR|zh-CN|no w:lang), w:wordWrap "
                        r"(not written|0|1), a line of ([\d.]+) pt")
@@ -14888,7 +14920,7 @@ class HangulBreak(unittest.TestCase):
         _, children = b19_paragraphs(doc)
         paragraphs = children[:-2]
         found = []
-        em, low = 11, 8.8
+        em = self.syllable()
         for n, k in enumerate(range(0, len(paragraphs), 2), 1):
             label_p, p = paragraphs[k:k + 2]
             number, label = b19_label(self, label_p)
@@ -14915,7 +14947,7 @@ class HangulBreak(unittest.TestCase):
             value = b14_text(p)
             self.assertTrue(value.startswith(f"Case {n:02d} "))
             found.append((what, font, lang, wrap, value[8:]))
-            self.fits(what, value, width, em, low)
+            self.fits(what, value, width, em)
         word = "도서관이용"
         malgun, ko, none = "Malgun Gothic", "ko-KR", "not written"
         long_ = "도서관이용안내문" * 2
@@ -14935,36 +14967,42 @@ class HangulBreak(unittest.TestCase):
             ("a word", "Batang", ko, none, word), ("a word", "Batang", ko, "0", word)])
         self.assertEqual((compat(doc), run_defaults(doc)), (([], 15), ({"Calibri"}, 11)))
 
-    def fits(self, what, value, width, em, low):
-        """The line holds "Case NN " and part of the word, with 0.8 pt to spare either way."""
+    def syllable(self):
+        """The width of a syllable of Malgun Gothic at 11 pt in Word: "한국/조선" of case 20 in
+        its reference of E-solidus-break, less the solidus of Calibri."""
+        path = ROOT / "tests/corpus/reference/word-rules/E-solidus-break/geometry.json"
+        geometry = json.loads(path.read_text(encoding="utf-8"))
+        (box,) = [w["box"] for page in geometry["pages"] for line in page["lines"]
+                  for w in line["words"] if w["text"] == "한국/조선"]
+        em = (box[2] - box[0] - carlito_width("/")) / 4
+        self.assertAlmostEqual(em, 11.03, delta=0.02)
+        return em
+
+    def fits(self, what, value, width, em):
+        """The line holds "Case NN " and the text up to the character the case is about, and
+        ends 2.5 pt or more from the ends of the characters around its edge."""
         head, rest = value[:8], value[8:]
         start = carlito_width(head)
-        latin = lambda s: carlito_width("".join(c for c in s if ord(c) < 0x3000))
-        wide = lambda s, advance: latin(s) + advance * sum(ord(c) >= 0x3000 for c in s)
-        # The whole line never holds the text.
-        self.assertGreater(start + wide(rest, low), width + 0.8, what)
+        wide = lambda s: (carlito_width("".join(c for c in s if ord(c) < 0x3000))
+                          + em * sum(ord(c) >= 0x3000 for c in s))
+        ends = [start + wide(rest[:k]) for k in range(1, len(rest) + 1)]
+        self.assertGreater(min(abs(end - width) for end in ends), 2.5, what)
+        held = rest[:sum(end < width for end in ends)]
+        word = "도서관"
+        self.assertEqual(held, {
+            "a long word": "도서관이용", "after a Latin word": "library " + word,
+            "joined to Latin": "library" + word, "after a solidus": "이용안내/도서",
+            "before a parenthesis": "도서관이용(", "Han, then Hangul": "圖書館",
+        }.get(what, word), what)
+        # What Word may move to the next line fits there, but for the long word, which goes on
+        # on a third line; its second line ends as far from a syllable's end.
         if what == "a long word":
-            self.assertGreater(wide(rest, low), width + 0.8, what)
-            self.assertGreater(width - 0.8, start + em, what)
-            return
-        # The part after its first word, or its break, fits a line of its own.
-        if "Latin" not in what and "solidus" not in what:
-            self.assertLess(wide(rest, em) + 0.8, width, what)
-        if what == "after a solidus":
-            before = rest[:rest.index("/") + 1]
-            self.assertLess(start + wide(before + "도서", em) + 0.8, width)
-            self.assertGreater(start + wide(before + "도서관", em), width + 0.8)
-        elif what == "before a parenthesis":
-            word = rest[:rest.index("(")]
-            self.assertLess(start + wide(word + "(", em) + 0.8, width)
-            self.assertGreater(start + wide(word + "(별관", low), width + 0.8)
-        elif "Latin" in what:
-            latin_part = "library " if " " in rest else "library"
-            self.assertLess(start + wide(latin_part + "도서관", em) + 0.8, width, what)
-            self.assertLess(wide(rest.removeprefix("library "), em) + 0.8, width, what)
+            self.assertGreater(wide(rest), width + 2.5, what)
+            self.assertGreater(min(abs(wide(rest[:k]) - width) for k in range(1, 17)), 2.5)
+        elif what == "after a solidus":
+            self.assertLess(wide(rest[rest.index("/") + 1:]) + 2.5, width, what)
         else:
-            self.assertLess(start + 3 * em + 0.8, width, what)
-            self.assertGreater(start + 4 * low, width + 0.8, what)
+            self.assertLess(wide(rest.removeprefix("library ")) + 2.5, width, what)
 
 
 class NoteAndMergeCases:
