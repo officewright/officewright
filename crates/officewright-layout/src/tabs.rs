@@ -75,14 +75,24 @@ impl TabStops {
         }
     }
 
-    /// The stop a tab at `x` takes the text to: the first stop after `x` (a stop at `x`
-    /// itself is passed by, also when rounding leaves `x` a hair before it, as after
-    /// text that an end tab ends at the stop), then the automatic stops after the last
-    /// stop, at the multiples of the interval from the start edge of the column,
-    /// negative ones for text in the margin; that they go on into the margin is a
-    /// hypothesis until a Word render (`E-tab-margin.docx`). `None` when there is no
-    /// stop after `x`, which happens only when the interval is zero.
-    pub(crate) fn next(&self, x: Pt) -> Option<Stop> {
+    /// The stop a tab at `x` takes the text to, both from the start edge of the column, the
+    /// paragraph's stops counted from `origin`: the first stop after `x` (a stop at `x`
+    /// itself is passed by, also when rounding leaves `x` a hair before it, as after text
+    /// that an end tab ends at the stop), then the automatic stops after the last stop, at
+    /// the multiples of the interval from `origin`, negative ones for text in the margin;
+    /// that they go on into the margin is a hypothesis until a Word render
+    /// (`E-tab-margin.docx`). `None` when there is no stop after `x`, which happens only
+    /// when the interval is zero.
+    pub(crate) fn next(&self, x: Pt, origin: Pt) -> Option<Stop> {
+        let stop = self.after(Pt(x.0 - origin.0))?;
+        Some(Stop {
+            position: Pt(origin.0 + stop.position.0),
+            ..stop
+        })
+    }
+
+    /// [`next`](Self::next) with the stops counted from the start edge of the column.
+    fn after(&self, x: Pt) -> Option<Stop> {
         let x = Pt(x.0 + EPSILON);
         if let Some(stop) = self.stops.iter().find(|stop| stop.position.0 > x.0) {
             return Some(*stop);
@@ -125,7 +135,7 @@ mod tests {
 
     fn positions(stops: &TabStops, xs: &[f64]) -> Vec<Option<f64>> {
         xs.iter()
-            .map(|&x| stops.next(Pt(x)).map(|stop| stop.position.0))
+            .map(|&x| stops.after(Pt(x)).map(|stop| stop.position.0))
             .collect()
     }
 
@@ -158,14 +168,14 @@ mod tests {
             positions(&stops, &[49.99, 99.99, 107.99]),
             [Some(50.0), Some(100.0), Some(108.0)]
         );
-        let end = stops.next(Pt(0.0));
+        let end = stops.after(Pt(0.0));
         assert_eq!(
             end.map(|stop| (stop.kind, stop.leader)),
             Some((TabKind::End, TabLeader::Dot))
         );
         // Only the stops after the paragraph's own are automatic.
         assert_eq!(
-            [0.0, 60.0, 100.0].map(|x| stops.next(Pt(x)).map(|stop| stop.automatic)),
+            [0.0, 60.0, 100.0].map(|x| stops.after(Pt(x)).map(|stop| stop.automatic)),
             [Some(false), Some(false), Some(true)]
         );
     }
@@ -183,7 +193,10 @@ mod tests {
         let stops = TabStops::new(&hanging(100.0, 50.0), &settings, false);
         assert_eq!(positions(&stops, &[63.0]), [Some(100.0)]);
         // The indent's stop is the paragraph's own, not an automatic one.
-        assert_eq!(stops.next(Pt(63.0)).map(|stop| stop.automatic), Some(false));
+        assert_eq!(
+            stops.after(Pt(63.0)).map(|stop| stop.automatic),
+            Some(false)
+        );
         // Case D: a custom stop at 75 pt after the indent's stop at 50 pt.
         let props = hanging(50.0, 50.0).with_tabs([TabStop::default().with_position(Pt(75.0))]);
         let stops = TabStops::new(&props, &settings, false);

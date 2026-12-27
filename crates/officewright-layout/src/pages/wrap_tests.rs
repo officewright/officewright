@@ -2191,7 +2191,7 @@ fn before_word_2013_a_tab_past_the_end_of_a_part_beside_an_object_does_not_take_
     );
     // A part that ends at the paragraph's end indent, not at an object, still takes a start
     // stop past its end, as a line does: a picture at the margin, its room from 90 to 250
-    // with an end indent of 30, and a stop at 245 from the margin, at 265, past 250.
+    // with an end indent of 30, and a stop at 175 from the part's start, at 265, past 250.
     let indented = document(|style, document| {
         let object = picture(
             document,
@@ -2203,7 +2203,7 @@ fn before_word_2013_a_tab_past_the_end_of_a_part_beside_an_object_does_not_take_
         let props = exact()
             .with_indent(crate::ir::Indent::default().with_end(Pt(30.0)))
             .with_tabs([TabStop::default()
-                .with_position(Pt(245.0))
+                .with_position(Pt(175.0))
                 .with_kind(TabKind::Start)]);
         vec![
             Paragraph::new(style)

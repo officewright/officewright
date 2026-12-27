@@ -41,9 +41,12 @@
 //! with one top, baseline and height, those of all their text (Word's references have text
 //! of one size only), and widow and orphan control count it as one; each part is aligned
 //! and justified as a line of its own, the paragraph's last part not justified, the first
-//! line's indent and list label going in the first part that holds its text, and tab stops
-//! measured from the column's start edge as on any line, a tab to a stop past the end of
-//! a part that ends at an object reaching that end in every mode (`lines::PastEnd`); a part
+//! line's indent and list label going in the first part that holds its text (Word's render of
+//! `E-wrap-parts`, cases 11 and 12, leaves a part of 20 and of 40 pt empty that holds the
+//! label alone), and tab stops measured from the column's start edge as on any line, or
+//! before Word 2013's mode from the part's own start (`lines::Breaker::tab_origin`), a tab
+//! to a stop past the end of a part that ends at an object reaching that end in every mode
+//! (`lines::PastEnd`); a part
 //! is filled by first fit as a
 //! line is, but one that a later part of the line follows ends only where a line may end:
 //! where the word or the inline object that would start it does not fit in it, it stays

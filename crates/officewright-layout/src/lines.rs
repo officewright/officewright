@@ -1182,6 +1182,15 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// The edges of a line, from the start edge of the column: the paragraph's indents,
     /// narrowed to the room floating objects leave the line where they are past them.
     fn edges(&self, first: bool) -> (Pt, Pt) {
+        let (start, end) = self.indents(first);
+        match self.room {
+            Some((from, to)) => (Pt(start.0.max(from.0)), Pt(end.0.min(to.0))),
+            None => (start, end),
+        }
+    }
+
+    /// The edges of a line beside no floating object, from the start edge of the column.
+    fn indents(&self, first: bool) -> (Pt, Pt) {
         let indent = self.paragraph.props().indent();
         let start = indent.start().0
             + if first {
@@ -1189,11 +1198,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             } else {
                 0.0
             };
-        let end = self.width.0 - indent.end().0;
-        match self.room {
-            Some((from, to)) => (Pt(start.max(from.0)), Pt(end.min(to.0))),
-            None => (Pt(start), Pt(end)),
-        }
+        (Pt(start), Pt(self.width.0 - indent.end().0))
     }
 
     /// Where the line that starts at unit `start` ends, by first fit.
@@ -1235,9 +1240,14 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         let mut overflow = false;
         let mut hanging_tab: Option<usize> = None;
         let past_end = self.past_end();
+        let origin = self.tab_origin(first);
         // The items of the list label and its suffix: the label's tab keeps its line, and
         // takes no stop past the end (`Breaker::label_end`).
         let label_end = self.label_end();
+        let labelled = self
+            .units
+            .get(start)
+            .is_some_and(|unit| self.in_label(unit));
         // Whether the line holds anything of the paragraph's own that shows, before the unit
         // at hand: not spaces, floating objects or the list label. A tab counts, as text
         // does before a tab in `E-tab-margin`; that a line that holds only tabs ends before
@@ -1309,7 +1319,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                         hanging_tab.get_or_insert(index);
                     } else if past_end == PastEnd::Wrap
                         && shown
-                        && self.start_stop_past(cursor.x, right)
+                        && self.start_stop_past(cursor.x, origin, right)
                     {
                         // Word 2013 and later end the line before a tab to a start stop
                         // past its end, even where UAX #14 lets no line end, and the tab
@@ -1323,7 +1333,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     } else {
                         PastEnd::Reach
                     };
-                    cursor.tab(&self.tabs, right, rule, &self.objects);
+                    cursor.tab((&self.tabs, origin), right, rule, &self.objects);
                     if from.0 <= right.0 + EPSILON && cursor.x.0 > right.0 + EPSILON {
                         beyond.get_or_insert(index);
                     }
@@ -1415,13 +1425,19 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                             );
                         }
                     } else {
+                        let end = right.0 + EPSILON;
+                        // A list label is not left alone in a part that a later part of
+                        // the line follows: it goes on with its text, and the part stays
+                        // empty (`E-wrap-parts` cases 11 and 12, #808). That what does not
+                        // show after the label changes nothing is a hypothesis.
+                        let label_alone = self.part_follows && labelled && !shown;
                         // A line that ends at a soft hyphen draws the hyphen, which ends
                         // its last word.
                         let fits = !hyphen || {
                             let width = self.hyphen_width(index - 1).0;
-                            cursor.x.0 + width <= right.0 + EPSILON + reach(&cursor, word + width)
+                            cursor.x.0 + width <= end + reach(&cursor, word + width)
                         };
-                        if fits {
+                        if !label_alone && fits {
                             candidate = Some((index, hyphen, held(&cursor)));
                             word = cursor.last_spaces;
                         }
@@ -1537,10 +1553,32 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             .collect()
     }
 
-    /// Whether a tab at `x` goes to a start stop past `end`, the end of the line.
-    fn start_stop_past(&self, x: Pt, end: Pt) -> bool {
+    /// Where the tab stops of the line's current part are counted from: the column's start
+    /// edge, or before mode 15 the part's own start where a floating object is before it.
+    /// Word's render of `E-wrap-parts-tab-12` (Word 2007's mode, #809) puts the text after a
+    /// tab in a part from 327.7 pt at 447.7 for the paragraph's stop at 120 pt and at 363.7
+    /// for automatic stops every 36, that of `E-wrap-parts-tab` (mode 15) at 396 for both,
+    /// 324 from the margin. Hypotheses until a Word render: modes 11 and 14 count as mode 12
+    /// does; so do end, centred and decimal stops, the stop of a hanging indent and the tab
+    /// of a list label; and so does a line with one part, beside an object at its start.
+    fn tab_origin(&self, first: bool) -> Pt {
+        let (line, _) = self.indents(first);
+        match self.room {
+            Some((from, _))
+                if from.0 > line.0 + EPSILON
+                    && self.document.settings().compat_mode() < CompatMode::Word2013 =>
+            {
+                from
+            }
+            _ => Pt(0.0),
+        }
+    }
+
+    /// Whether a tab at `x` goes to a start stop past `end`, the end of the line, the stops
+    /// counted from `origin` ([`Breaker::tab_origin`]).
+    fn start_stop_past(&self, x: Pt, origin: Pt, end: Pt) -> bool {
         self.tabs
-            .next(x)
+            .next(x, origin)
             .is_some_and(|stop| stop.kind == TabKind::Start && stop.position.0 > end.0 + EPSILON)
     }
 
@@ -1809,7 +1847,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 } else {
                     PastEnd::Reach
                 };
-                let (x, width, leader) = cursor.tab(&self.tabs, right, rule, &self.objects);
+                let tabs = (&self.tabs, self.tab_origin(first));
+                let (x, width, leader) = cursor.tab(tabs, right, rule, &self.objects);
                 pieces.push(Piece {
                     x,
                     width,
@@ -2651,8 +2690,9 @@ impl Cursor {
         Some(origin)
     }
 
-    /// Adds a tab: the stop it goes to after the current place, given the end of the
-    /// line and what a tab to a stop past it does ([`PastEnd`]). Returns where the tab
+    /// Adds a tab: the stop it goes to after the current place, the stops counted from
+    /// `origin` ([`Breaker::tab_origin`]), given the end of the line and what a tab to a
+    /// stop past it does ([`PastEnd`]). Returns where the tab
     /// starts, its width so far and its leader.
     ///
     /// A tab whose stop is past the end of the line, or that has no stop, reaches the
@@ -2684,7 +2724,7 @@ impl Cursor {
     /// ends the text of an end tab at the right margin.
     fn tab(
         &mut self,
-        tabs: &TabStops,
+        (tabs, origin): (&TabStops, Pt),
         end: Pt,
         past_end: PastEnd,
         objects: &[(Pt, Pt)],
@@ -2697,7 +2737,7 @@ impl Cursor {
         // Justification stretches only the text after the last tab.
         self.inner_spaces = 0.0;
         self.last_spaces = 0.0;
-        let next = tabs.next(start);
+        let next = tabs.next(start, origin);
         let stop = next.and_then(|stop| {
             if stop.position.0 <= end.0 + EPSILON {
                 Some(stop)
@@ -4083,8 +4123,25 @@ mod tests {
         exclusions: &[crate::wrap::Exclusion],
         kept: Vec<Kept>,
     ) -> (ParagraphLayout, Vec<String>) {
+        let mode = crate::ir::DocumentSettings::default().compat_mode();
+        lay_around_in((mode, false), (font, props, make), exclusions, kept)
+    }
+
+    /// [`lay_around_full`] in Word's `mode`, with the list label `AA` and a tab after it
+    /// where `labelled`.
+    fn lay_around_in(
+        (mode, labelled): (crate::ir::CompatMode, bool),
+        (font, props, make): (
+            Vec<u8>,
+            ParagraphProps,
+            impl FnOnce(RunStyleId, RunStyleId, &mut Document) -> Vec<Inline>,
+        ),
+        exclusions: &[crate::wrap::Exclusion],
+        kept: Vec<crate::wrap::Kept>,
+    ) -> (ParagraphLayout, Vec<String>) {
+        use crate::ir::{DocumentSettings, LevelAlignment, Suffix};
         let book = book(vec![font]);
-        let mut document = Document::default();
+        let mut document = Document::new(DocumentSettings::default().with_compat_mode(mode));
         let [small, big] = [10.0, 30.0].map(|size| {
             document.add_run_style(
                 RunStyle::default()
@@ -4105,9 +4162,15 @@ mod tests {
             origin: (0.0, 0.0),
             estimate: 11.5,
         };
+        let label = labelled.then(|| crate::lists::Label {
+            text: "AA".into(),
+            style: small,
+            suffix: Suffix::Tab,
+            alignment: LevelAlignment::Start,
+        });
         let layout = crate::paragraph::lay_out_around(
             &document,
-            (&paragraph, None),
+            (&paragraph, label.as_ref()),
             Pt(260.0),
             (&mut fonts, &mut shaper),
             (&location, None),
@@ -4556,7 +4619,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_line_indent_goes_in_the_first_part_and_tab_stops_count_from_the_column() {
+    fn the_first_line_indent_goes_in_the_first_part_of_a_line() {
         // A first line indented by 20 starts its left part there, and takes 3 words up to
         // 97; its right part, and the second line's left part, start at their rooms.
         let indented = ParagraphProps::default()
@@ -4568,24 +4631,6 @@ mod tests {
             extents,
             [vec![(20.0, 97.0), (160.0, 237.0)], vec![(0.0, 24.0)]]
         );
-        // A tab after the first word of the right part, at 184, goes to the next default
-        // stop past it, every 36 pt from the column's start edge: 216.
-        let make = |small, _| {
-            vec![
-                Inline::text(words(4), small),
-                Inline::tab(small),
-                Inline::text(words(3), small),
-            ]
-        };
-        let (layout, _) = lay_around(make, &object_in_the_middle(), Vec::new());
-        let first = layout.lines.first().expect("a line");
-        let tab = first
-            .pieces
-            .iter()
-            .find(|piece| matches!(piece.kind, PieceKind::Tab { .. }))
-            .map(|piece| (piece.x.0, piece.x.0 + piece.width.0));
-        assert_eq!(tab, Some((184.0, 216.0)));
-        assert_eq!(part_extents(first), [(0.0, 77.0), (160.0, 240.0)]);
         // A hanging indent: the first line starts at 0, the others at 170. The first line's
         // right part is not its first part, and starts at the indent, past its room's start
         // at 160; the second line, between its indents, is past the object.
@@ -4606,6 +4651,118 @@ mod tests {
                 .lines
                 .get(1)
                 .is_some_and(|line| line.parts.is_empty())
+        );
+    }
+
+    #[test]
+    fn before_word_2013_tab_stops_count_from_the_start_of_a_part_beside_an_object() {
+        use crate::ir::TabStop;
+        // Word's renders of `E-wrap-parts-tab-12` and `E-wrap-parts-tab` (#809): a tab after
+        // the first word of the right part, which starts at 160, at 184. The paragraph's
+        // stop at 50, or 200, and the automatic ones every 36 pt, count from 160 in modes
+        // 11 (a hypothesis), 12 and 14 (a hypothesis) and from the column in mode 15.
+        let tab_in =
+            |indent, mode, stop: Option<f64>, objects: &[crate::wrap::Exclusion], before| {
+                let stops = stop.map(|at| {
+                    TabStop::default()
+                        .with_position(Pt(at))
+                        .with_kind(TabKind::Start)
+                });
+                let props = ParagraphProps::default()
+                    .with_indent(crate::ir::Indent::default().with_start(Pt(indent)))
+                    .with_tabs(stops);
+                let make = |small, _, _: &mut Document| {
+                    vec![
+                        Inline::text(words(before), small),
+                        Inline::tab(small),
+                        Inline::text(words(1), small),
+                    ]
+                };
+                let (layout, _) =
+                    lay_around_in((mode, false), (minimal(), props, make), objects, Vec::new());
+                let first = layout.lines.first().expect("a line");
+                first
+                    .pieces
+                    .iter()
+                    .find(|piece| matches!(piece.kind, PieceKind::Tab { .. }))
+                    .map(|piece| (piece.x.0, piece.x.0 + piece.width.0))
+            };
+        let tab = |mode, stop, objects: &[_], before| tab_in(0.0, mode, stop, objects, before);
+        let middle = object_in_the_middle();
+        for mode in [
+            CompatMode::Word2003,
+            CompatMode::Word2007,
+            CompatMode::Word2010,
+        ] {
+            assert_eq!(tab(mode, None, &middle, 4), Some((184.0, 196.0)));
+            assert_eq!(tab(mode, Some(50.0), &middle, 4), Some((184.0, 210.0)));
+            // In the left part, which starts at the column, and beside no object.
+            assert_eq!(tab(mode, Some(50.0), &middle, 1), Some((24.0, 50.0)));
+            assert_eq!(tab(mode, Some(50.0), &[], 1), Some((24.0, 50.0)));
+            // Nor from an indent, which no object is before.
+            let indented = tab_in(20.0, mode, Some(50.0), &middle, 1);
+            assert_eq!(indented, Some((44.0, 50.0)));
+        }
+        let mode = CompatMode::Word2013;
+        assert_eq!(tab(mode, None, &middle, 4), Some((184.0, 216.0)));
+        assert_eq!(tab(mode, Some(50.0), &middle, 4), Some((184.0, 216.0)));
+        assert_eq!(tab(mode, Some(200.0), &middle, 4), Some((184.0, 200.0)));
+        // Hypothesis: beside an object at its start a line has one part, which counts so too.
+        let [mut start] = object_in_the_middle();
+        start.left = 0.0;
+        let start = [start];
+        assert_eq!(
+            tab(CompatMode::Word2007, Some(50.0), &start, 1),
+            Some((184.0, 210.0))
+        );
+        assert_eq!(
+            tab(CompatMode::Word2013, Some(200.0), &start, 1),
+            Some((184.0, 200.0))
+        );
+    }
+
+    #[test]
+    fn a_list_label_goes_on_with_its_text_past_a_part_too_narrow_for_both() {
+        // Word's render of `E-wrap-parts`, cases 11 and 12 (#808): a part that holds the
+        // label but not the first word after it stays empty, and the label starts the next
+        // part, its tab going to the next automatic stop from the column, 144 or 180.
+        let laid = |objects: &[crate::wrap::Exclusion]| {
+            let make = |small, _, _: &mut Document| vec![Inline::text(words(2), small)];
+            let paragraph = (minimal(), ParagraphProps::default(), make);
+            let (layout, _) =
+                lay_around_in((CompatMode::Word2013, true), paragraph, objects, Vec::new());
+            layout
+                .lines
+                .iter()
+                .map(|line| {
+                    line.part_pieces()
+                        .map(|pieces| pieces.iter().map(|piece| piece.x.0).collect::<Vec<_>>())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let object = |left: f64, right: f64| {
+            let [object] = object_in_the_middle();
+            [crate::wrap::Exclusion {
+                left,
+                right,
+                ..object
+            }]
+        };
+        // The label is 12 pt wide and its tab goes to 36, the first word to 60.
+        assert_eq!(
+            laid(&object(40.0, 120.0)),
+            [[vec![], vec![120.0, 132.0, 144.0]]]
+        );
+        assert_eq!(
+            laid(&object(20.0, 150.0)),
+            [[vec![], vec![150.0, 162.0, 180.0]]]
+        );
+        // With room for the first word the label stays, and the second word goes on after the
+        // space at 60, which hangs.
+        assert_eq!(
+            laid(&object(60.0, 120.0)),
+            [[vec![0.0, 12.0, 36.0, 60.0], vec![120.0]]]
         );
     }
 
