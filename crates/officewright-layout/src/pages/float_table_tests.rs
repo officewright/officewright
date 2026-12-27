@@ -1455,3 +1455,44 @@ fn the_last_lines_of_a_kept_paragraph_leave_its_floating_table_behind() {
         assert_eq!(laid.lines, [1, 1, 1, 1, 0, 3, 1]);
     }
 }
+
+#[test]
+fn floating_tables_of_no_size_and_far_places_leave_every_line_on_the_page() {
+    // No width, no rows, places and distances far past the page: every number stays finite
+    // and the text is laid out once.
+    let far = 1e7;
+    let distant = from_text(-far, -far).with_distances(
+        Insets::default()
+            .with_left(Pt(far))
+            .with_right(Pt(far))
+            .with_top(Pt(far))
+            .with_bottom(Pt(far)),
+    );
+    for mode in [CompatMode::Word2007, CompatMode::Word2013] {
+        let document = document(mode, |style| {
+            vec![Section::new(setup()).with_blocks([
+                floating(style, (0.0, 0.0), from_text(0.0, 0.0)),
+                floating(style, (0.0, 20.0), on_page(100.0, 20.0)),
+                table_of(Vec::new(), 40.0, Some(on_page(100.0, 20.0))).into(),
+                floating(style, (30.0, 20.0), on_page(far, far)),
+                floating(style, (30.0, 20.0), distant),
+                words(style, 40),
+            ])]
+        });
+        let (laid, _) = lay(&document);
+        let words: usize = laid
+            .pages
+            .iter()
+            .flat_map(body_parts)
+            .map(|(_, _, words)| words)
+            .sum();
+        assert_eq!(words, 40, "{mode:?}");
+        for page in &laid.pages {
+            assert!(tables(page).iter().flatten().all(|edge| edge.is_finite()));
+            for (left, baseline, _) in body_parts(page) {
+                assert!((20.0..280.0).contains(&left), "{mode:?}: {left}");
+                assert!((20.0..200.0).contains(&baseline), "{mode:?}: {baseline}");
+            }
+        }
+    }
+}
