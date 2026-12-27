@@ -129,9 +129,8 @@ pub(crate) fn lay_out_around(
     )
 }
 
-/// [`lay_out_with`] for a paragraph in a table cell, whose lines of an inline picture or
-/// text box alone take the height of its paragraph mark and breaks too
-/// (`Breaker::set_height`).
+/// [`lay_out_with`] for a paragraph in a table cell, where a tab to a stop past the end of
+/// its line does otherwise than in the body before mode 15 (`Breaker::past_end`).
 pub(crate) fn lay_out_in_cell(
     document: &Document,
     paragraph: (&Paragraph, Option<&Label>),
@@ -865,8 +864,8 @@ mod tests {
     fn a_large_mark_makes_a_line_of_text_no_taller_in_a_table_cell_either() {
         use crate::fonts::Fonts;
         use crate::ir::{
-            AnchoredObject, BreakClear, HorizontalAnchor, ImageData, ImageFormat, Inline,
-            InlineObject, ObjectContent, Picture, RunFonts, RunStyle, Size, VerticalAnchor,
+            AnchoredObject, BreakClear, Field, FieldKind, HorizontalAnchor, ImageData, ImageFormat,
+            Inline, InlineObject, ObjectContent, Picture, RunFonts, RunStyle, Size, VerticalAnchor,
         };
         use crate::testing::{book, minimal};
         // The test font: a line of 1.15 em. 10 pt text with a 20 pt mark and a 20 pt
@@ -888,22 +887,53 @@ mod tests {
             Inline::line_break(BreakClear::None, big),
             Inline::text("A", small),
         ]);
-        // A line of an inline picture 30 pt high is as tall as the picture out of a cell,
-        // and taller in one.
+        // A line of an inline picture is as tall as the picture, and no lower than an empty
+        // line in the 10 pt font of its run, 11.5 pt, in a cell as out of one: Word's renders
+        // of E-object-line-height, and of E-cell-mark-height-picture, whose 20 pt marks add
+        // nothing to pictures of 20 pt in runs of 11 pt (#729). The font's ascent is 9 pt.
         let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
-        let picture = Paragraph::new(big).with_inlines([Inline::Object(InlineObject::new(
-            ObjectContent::Picture(Picture::new(image)),
-            Size::new(Pt(40.0), Pt(30.0)),
-        ))]);
+        let object = |height: f64| {
+            InlineObject::new(
+                ObjectContent::Picture(Picture::new(image)),
+                Size::new(Pt(40.0), Pt(height)),
+            )
+        };
+        let inline = |height: f64| Inline::Object(object(height).with_style(Some(small)));
+        let picture = |height: f64| Paragraph::new(big).with_inlines([inline(height)]);
+        // A picture without a style takes the mark's: an empty line is 23 pt.
+        let unnamed =
+            |height: f64| Paragraph::new(big).with_inlines([Inline::Object(object(height))]);
+        // The taller of two pictures in runs of 10 and 20 pt, and of the runs' empty lines.
+        let two = |first: f64, second: f64| {
+            let second = Inline::Object(object(second).with_style(Some(big)));
+            Paragraph::new(big).with_inlines([inline(first), second])
+        };
+        let turned = |first: f64, second: f64| {
+            let first = Inline::Object(object(first).with_style(Some(big)));
+            Paragraph::new(big).with_inlines([first, inline(second)])
+        };
+        // A picture in the result of a field takes the empty line of its run too.
+        let in_field = |height: f64| {
+            let field = Field::new(FieldKind::Other("INCLUDEPICTURE".into()), big)
+                .with_result([inline(height)]);
+            Paragraph::new(big).with_inlines([Inline::Field(field)])
+        };
+        // Beside text a picture's run adds nothing, however low the picture (a hypothesis).
+        let low_beside = |height: f64| {
+            let low = Inline::Object(object(height).with_style(Some(big)));
+            Paragraph::new(big).with_inlines([Inline::text("A", small), low])
+        };
+        // A 20 pt break ending the picture's line adds nothing to it either (a hypothesis).
+        let broken = |height: f64| {
+            Paragraph::new(big).with_inlines([
+                inline(height),
+                Inline::line_break(BreakClear::None, big),
+                Inline::text("A", small),
+            ])
+        };
         // A line of 10 pt text beside that picture is as tall in a cell as out of one: the
         // 20 pt mark adds nothing to it (a hypothesis for cells).
-        let beside = Paragraph::new(big).with_inlines([
-            Inline::text("A", small),
-            Inline::Object(InlineObject::new(
-                ObjectContent::Picture(Picture::new(image)),
-                Size::new(Pt(40.0), Pt(30.0)),
-            )),
-        ]);
+        let beside = Paragraph::new(big).with_inlines([Inline::text("A", small), inline(30.0)]);
         // A line holding only the anchor of a floating picture, which takes no room in it,
         // has the mark's height.
         let anchored = Paragraph::new(big).with_inlines([Inline::anchored(AnchoredObject::new(
@@ -952,16 +982,37 @@ mod tests {
             "{:?}",
             heights(&text, true)
         );
-        assert!(
-            close(&heights(&picture, false), &[30.0]),
-            "{:?}",
-            heights(&picture, false)
-        );
-        let in_cell = heights(&picture, true);
-        assert!(
-            !in_cell.is_empty() && in_cell.iter().all(|height| *height > 30.0),
-            "{in_cell:?}"
-        );
+        for cell in [false, true] {
+            for (paragraph, expected) in [
+                (picture(5.0), vec![11.5]),
+                (picture(9.0), vec![11.5]),
+                (picture(9.5), vec![11.5]),
+                (picture(11.25), vec![11.5]),
+                (picture(12.0), vec![12.0]),
+                (picture(20.0), vec![20.0]),
+                (picture(30.0), vec![30.0]),
+                (unnamed(5.0), vec![23.0]),
+                (unnamed(20.0), vec![23.0]),
+                (unnamed(24.0), vec![24.0]),
+                (two(12.0, 5.0), vec![23.0]),
+                (two(20.0, 19.0), vec![23.0]),
+                (two(24.0, 5.0), vec![24.0]),
+                (turned(5.0, 12.0), vec![23.0]),
+                (turned(19.0, 20.0), vec![23.0]),
+                (in_field(5.0), vec![11.5]),
+                (in_field(20.0), vec![20.0]),
+                (low_beside(5.0), vec![11.5]),
+                (broken(5.0), vec![11.5, 11.5]),
+                (broken(20.0), vec![20.0, 11.5]),
+            ] {
+                let found = heights(&paragraph, cell);
+                assert!(
+                    close(&found, &expected),
+                    "cell {cell}: {found:?}, not {expected:?}, of {:?}",
+                    paragraph.inlines()
+                );
+            }
+        }
         let out_of_cell = heights(&beside, false);
         assert!(
             out_of_cell.len() == 1 && close(&heights(&beside, true), &out_of_cell),
@@ -1041,6 +1092,65 @@ mod tests {
         assert_eq!(lines, 2);
         assert_eq!(labelled, first(&plain).1);
         assert_eq!(labelled, 30.0);
+    }
+
+    #[test]
+    fn a_list_label_leaves_a_low_picture_the_descent_of_its_run() {
+        use crate::fonts::Fonts;
+        use crate::ir::{
+            ImageData, ImageFormat, Inline, InlineObject, Level, LevelTextPart, ListDefinition,
+            ListInstance, ListItem, ObjectContent, Picture, RunFonts, RunStyle, Size, Suffix,
+        };
+        use crate::testing::{book, minimal};
+        // A picture 5 pt high in a run of 10 pt stands in an empty line of that run, ascent
+        // 9 pt and descent 2.5 pt, whatever the label before it: one of 10 pt changes nothing,
+        // one of 20 pt raises the line to its ascent, 18 pt (a hypothesis, as for text beside
+        // a taller label). The 20 pt mark adds nothing.
+        let book = book(vec![minimal()]);
+        let mut document = Document::default();
+        let style = |size: f64| {
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(size))
+        };
+        let (small, big) = (
+            document.add_run_style(style(10.0)),
+            document.add_run_style(style(20.0)),
+        );
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let level = Level::default()
+            .with_text([LevelTextPart::Literal("A".into())])
+            .with_suffix(Suffix::Tab);
+        let list = document.add_list(ListDefinition::default().with_levels([level]));
+        let instance = document.add_list_instance(ListInstance::new(list));
+        for (label, expected) in [(small, (11.5, 9.0)), (big, (20.5, 18.0))] {
+            let picture = InlineObject::new(
+                ObjectContent::Picture(Picture::new(image)),
+                Size::new(Pt(30.0), Pt(5.0)),
+            );
+            let paragraph = Paragraph::new(big)
+                .with_list(Some(ListItem::new(instance, 0, label)))
+                .with_inlines([Inline::Object(picture.with_style(Some(small)))]);
+            let mut fonts = Fonts::new(&book);
+            let location = Location::default();
+            let label = paragraph.list().and_then(|item| {
+                crate::lists::Counters::default().label(&document, &item, &location)
+            });
+            let layout = lay_out_in_cell(
+                &document,
+                (&paragraph, label.as_ref()),
+                Pt(200.0),
+                (&mut fonts, &mut Shaper::new()),
+                &location,
+                None,
+            );
+            let lines: Vec<_> = layout
+                .lines
+                .iter()
+                .map(|line| (line.height.0, line.baseline.0))
+                .collect();
+            assert_eq!(lines, [expected]);
+        }
     }
 
     #[test]
