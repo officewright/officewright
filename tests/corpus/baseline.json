@@ -1254,8 +1254,8 @@
     },
     "tests/corpus/word-rules/E-anchor-character-letter.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9748,
-      "ssim_min": 0.9748,
+      "ssim_mean": 0.9746,
+      "ssim_min": 0.9746,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-anchor-column-character.docx": {
@@ -1331,7 +1331,7 @@
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.9693,
-      "ssim_min": 0.9688,
+      "ssim_min": 0.9687,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-anchor-paragraph-header-note.docx": {
@@ -1359,7 +1359,7 @@
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.9933,
-      "ssim_min": 0.9922,
+      "ssim_min": 0.9923,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-anchor-stack.docx": {
@@ -1754,8 +1754,8 @@
     "tests/corpus/word-rules/E-header-cut-room.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.955,
-      "ssim_min": 0.9244,
+      "ssim_mean": 0.9547,
+      "ssim_min": 0.924,
       "text_score": 0.6298
     },
     "tests/corpus/word-rules/E-header-cut-table.docx": {
@@ -1842,8 +1842,8 @@
     },
     "tests/corpus/word-rules/E-highlight-spacing.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9522,
-      "ssim_min": 0.9522,
+      "ssim_mean": 0.9517,
+      "ssim_min": 0.9517,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-highlight-tall.docx": {
@@ -2034,8 +2034,8 @@
     },
     "tests/corpus/word-rules/E-list-label-mark-style.docx": {
       "line_agreement": 0.9444,
-      "ssim_mean": 0.9852,
-      "ssim_min": 0.9852,
+      "ssim_mean": 0.9853,
+      "ssim_min": 0.9853,
       "text_score": 0.9981
     },
     "tests/corpus/word-rules/E-list-label-rstyle.docx": {
@@ -2088,8 +2088,8 @@
     },
     "tests/corpus/word-rules/E-list-template-controls.docx": {
       "line_agreement": 0.4,
-      "ssim_mean": 0.9653,
-      "ssim_min": 0.9653,
+      "ssim_mean": 0.9651,
+      "ssim_min": 0.9651,
       "text_score": 0.9929
     },
     "tests/corpus/word-rules/E-list-template-deeper.docx": {
@@ -2102,7 +2102,7 @@
       "line_agreement": 0.5795,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.9849,
-      "ssim_min": 0.9357,
+      "ssim_min": 0.9355,
       "text_score": 0.8723
     },
     "tests/corpus/word-rules/E-number-formats-languages.docx": {
@@ -2130,7 +2130,7 @@
       "line_agreement": 0.8056,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.9956,
-      "ssim_min": 0.9864,
+      "ssim_min": 0.9863,
       "text_score": 0.8093
     },
     "tests/corpus/word-rules/E-number-formats.docx": {
@@ -2142,26 +2142,26 @@
     },
     "tests/corpus/word-rules/E-object-line-height-14.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9824,
-      "ssim_min": 0.9824,
+      "ssim_mean": 0.9829,
+      "ssim_min": 0.9829,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-object-line-height-noleading-14.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9053,
-      "ssim_min": 0.9053,
+      "ssim_mean": 0.906,
+      "ssim_min": 0.906,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-object-line-height-noleading.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.7817,
-      "ssim_min": 0.7817,
+      "ssim_mean": 0.7816,
+      "ssim_min": 0.7816,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-object-line-height.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9824,
-      "ssim_min": 0.9824,
+      "ssim_mean": 0.9829,
+      "ssim_min": 0.9829,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-opentype-12.docx": {
@@ -2282,8 +2282,8 @@
     "tests/corpus/word-rules/E-rule-hmerge.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9572,
-      "ssim_min": 0.949,
+      "ssim_mean": 0.9574,
+      "ssim_min": 0.9492,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-section-continuous-headers.docx": {
@@ -2364,35 +2364,35 @@
     "tests/corpus/word-rules/E-solidus-break-14.docx": {
       "line_agreement": 0.7065,
       "page_break_agreement": 0.5,
-      "ssim_mean": 0.9002,
-      "ssim_min": 0.7683,
+      "ssim_mean": 0.8999,
+      "ssim_min": 0.7679,
       "text_score": 0.6122
     },
     "tests/corpus/word-rules/E-solidus-break.docx": {
       "line_agreement": 0.7065,
       "page_break_agreement": 0.5,
-      "ssim_mean": 0.9003,
-      "ssim_min": 0.7688,
+      "ssim_mean": 0.9,
+      "ssim_min": 0.7684,
       "text_score": 0.6122
     },
     "tests/corpus/word-rules/E-space-before-top-11.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9896,
+      "ssim_mean": 0.9894,
       "ssim_min": 0.9682,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-space-before-top-12.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9896,
+      "ssim_mean": 0.9894,
       "ssim_min": 0.9682,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-space-before-top-14.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9896,
+      "ssim_mean": 0.9894,
       "ssim_min": 0.9682,
       "text_score": 1.0
     },
@@ -3235,29 +3235,29 @@
     },
     "tests/corpus/word-rules/E-whitespace-compat.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9859,
-      "ssim_min": 0.9859,
+      "ssim_mean": 0.986,
+      "ssim_min": 0.986,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-wrap-parts-tab-12.docx": {
       "line_agreement": 0.4615,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.8037,
-      "ssim_min": 0.773,
+      "ssim_mean": 0.8031,
+      "ssim_min": 0.7728,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-wrap-parts-tab.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9701,
-      "ssim_min": 0.9662,
+      "ssim_mean": 0.9693,
+      "ssim_min": 0.965,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-wrap-parts.docx": {
       "line_agreement": 0.9318,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9335,
-      "ssim_min": 0.819,
+      "ssim_mean": 0.9326,
+      "ssim_min": 0.8183,
       "text_score": 0.9994
     },
     "tests/corpus/word-rules/E-wrap-past-page.docx": {
