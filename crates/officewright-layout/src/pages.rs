@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use officewright_core::Pt;
 
-use crate::display::{self, DisplayItem, Float, LeaderBudget, PageBox, Painting, Point};
+use crate::display::{
+    self, DisplayItem, Float, LeaderBudget, PageBox, Painting, Point, table_position,
+};
 use crate::error::{Error, Result};
 use crate::fonts::Fonts;
 use crate::ir::{
@@ -31,6 +33,8 @@ use crate::shape::Shaper;
 use crate::tables::{self, BandEnd, Context, Drawn, Prepared};
 use crate::wrap::{Around, Exclusion, MAX_EXCLUSIONS, MAX_PAGE_OUTLINE_POINTS};
 
+#[cfg(test)]
+mod float_table_tests;
 mod footnotes;
 #[cfg(test)]
 mod wrap_tests;
@@ -119,6 +123,9 @@ pub(crate) struct Flowed<'a> {
     pub(crate) section: usize,
     pub(crate) content: Content<'a>,
     pub(crate) location: Location,
+    /// Whether it is a table laid out at its position ([`TablePosition`]), anchored to the
+    /// paragraph after it, and takes no room among the others.
+    pub(crate) floats: bool,
 }
 
 impl<'a> Flowed<'a> {
@@ -155,6 +162,28 @@ pub(crate) fn flow<'a>(document: &'a Document, fonts: &mut Fonts<'_>) -> Result<
     }
     report_list_formats(&counters, fonts);
     Ok(out)
+}
+
+/// Which of `blocks` are tables laid out at their positions: those with one that a
+/// paragraph follows, past other such tables, their anchor (ECMA-376 Part 1, §17.4.57: the
+/// next paragraph), and that hold no reference of a footnote. That a table in the text
+/// between them leaves a floating table without an anchor is our choice: such a table is
+/// laid out in the text and reported.
+fn floating(document: &Document, blocks: &[Block]) -> Vec<bool> {
+    let mut floats = vec![false; blocks.len()];
+    let mut anchored = false;
+    for (floats, block) in floats.iter_mut().zip(blocks).rev() {
+        match block {
+            Block::Paragraph(_) => anchored = true,
+            Block::Table(table) => {
+                anchored = anchored
+                    && table.props().position().is_some()
+                    && !footnotes::has_footnote(document, table, 0);
+                *floats = anchored;
+            }
+        }
+    }
+    floats
 }
 
 /// A walk over the blocks of a section for [`flow`].
@@ -208,7 +237,8 @@ pub(crate) fn report_list_formats(counters: &Counters, fonts: &mut Fonts<'_>) {
 impl<'a> Walk<'a, '_> {
     /// Adds the paragraphs and tables of `blocks`.
     fn blocks(&mut self, blocks: &'a [Block]) -> Result<()> {
-        for (index, block) in blocks.iter().enumerate() {
+        let floats = floating(self.document, blocks);
+        for ((index, block), floats) in blocks.iter().enumerate().zip(floats) {
             self.location.push(Step::Index(index));
             let content = match block {
                 Block::Paragraph(paragraph) => Content::Paragraph(paragraph, self.label(paragraph)),
@@ -222,6 +252,7 @@ impl<'a> Walk<'a, '_> {
                 section: self.section,
                 content,
                 location: self.location.clone(),
+                floats,
             });
             self.location.pop();
         }
@@ -802,7 +833,8 @@ struct Candidates<'d> {
 }
 
 /// A header or footer laid out for a page: its candidates; the paragraphs drawn, each by
-/// its place among the candidates, with its layout and its top from the frame's top; its
+/// its place among the candidates, with its layout and its top from the frame's top, which
+/// for a floating table is that of the paragraph it is anchored to, space before included; its
 /// height; when it has a `PAGE` field, the field values it was laid out with; and where
 /// it is cut on a page whose body it leaves no room, worked out once with the layout, as
 /// the frame is drawn on every page.
@@ -815,10 +847,12 @@ struct Frame<'d> {
 }
 
 /// A paragraph of a header or footer laid out, with the pieces painting it walks (one for
-/// each line that has none), or a table of it drawn, with where each of its bands ends.
+/// each line that has none), or a table of it drawn, with where each of its bands ends, or
+/// a floating table of it drawn, with its left and right edges ([`Prepared::edges`]).
 enum FramePart {
     Paragraph(Box<ParagraphLayout>, usize),
     Table(Drawn, Vec<BandEnd>),
+    Floating(Drawn, (f64, f64)),
 }
 
 /// Where a header or footer cut at a height ends: the parts drawn whole, by their place in
@@ -839,11 +873,12 @@ impl FramePart {
         Self::Paragraph(Box::new(layout), walked)
     }
 
-    /// Its height.
+    /// The height it takes among the others.
     fn height(&self) -> f64 {
         match self {
             Self::Paragraph(layout, _) => layout.height().0,
             Self::Table(drawn, _) => drawn.height.0,
+            Self::Floating(..) => 0.0,
         }
     }
 }
@@ -909,6 +944,19 @@ fn space_laid_above(
         paragraph::own_space_after(document, above, Some(props)).0
     });
     (gap - after).max(0.0)
+}
+
+/// [`space_laid_above`] for `part` of a stack below `above`, `gap` apart; none for a table.
+fn paragraph_space(
+    document: &Document,
+    above: Option<&Flowed<'_>>,
+    part: &Flowed<'_>,
+    gap: f64,
+) -> f64 {
+    let above = above.and_then(Flowed::paragraph).map(Paragraph::props);
+    part.paragraph().map_or(0.0, |paragraph| {
+        space_laid_above(document, above, paragraph.props(), gap)
+    })
 }
 
 /// The space below `last`, the last of a stack.
@@ -3292,7 +3340,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         for (index, (part, _)) in candidates.parts.iter().enumerate() {
             // The space between it and the part before, or before the first: a part that
             // would start past the page's height is not laid out, nor any after it.
-            let gap = stack_space(document, before, part);
+            let gap = if part.floats {
+                0.0
+            } else {
+                stack_space(document, before, part)
+            };
             if taken + gap >= page_height.0 {
                 self.report_cut(&candidates.location);
                 break;
@@ -3311,27 +3363,43 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
             };
             taken += gap + laid.height();
-            before = Some(part);
+            if !part.floats {
+                before = Some(part);
+            }
             kept.push((index, laid));
         }
-        let mut parts = Vec::new();
+        let part_at = |index: usize| candidates.parts.get(index).map(|(part, _)| part);
+        // A floating table goes with the paragraph after it, its anchor.
+        let anchored = |(index, _): &(usize, _)| part_at(*index).is_some_and(|part| !part.floats);
+        kept.truncate(kept.iter().rposition(anchored).map_or(0, |last| last + 1));
+        // The part below each, past the floating tables, which take no room.
+        let mut nexts = vec![None; kept.len()];
+        let mut next = None;
+        for (slot, (index, _)) in nexts.iter_mut().zip(&kept).rev() {
+            *slot = next;
+            next = part_at(*index).filter(|part| !part.floats).or(next);
+        }
+        let mut parts: Vec<(usize, Rc<FramePart>, f64)> = Vec::new();
         let mut height = 0.0;
         let mut above: Option<&Flowed<'d>> = None;
-        let nexts: Vec<Option<usize>> = kept
-            .iter()
-            .skip(1)
-            .map(|(index, _)| Some(*index))
-            .chain([None])
-            .collect();
-        for ((index, laid), next) in kept.into_iter().zip(nexts) {
-            let Some((part, _)) = candidates.parts.get(index) else {
+        // The first of the floating tables whose anchor comes next.
+        let mut floating = 0;
+        for ((index, laid), below) in kept.into_iter().zip(nexts) {
+            let Some(part) = part_at(index) else {
                 continue;
             };
-            let below = next
-                .and_then(|next| candidates.parts.get(next))
-                .map(|(below, _)| below);
+            if part.floats {
+                parts.push((index, laid, 0.0));
+                continue;
+            }
             let (top_border, bottom_border, _) = stack_borders(above, part, below);
-            height += stack_space(document, above, part);
+            let gap = stack_space(document, above, part);
+            let anchor = height + gap - paragraph_space(document, above, part, gap);
+            for (_, _, top) in parts.iter_mut().skip(floating) {
+                *top = anchor;
+            }
+            floating = parts.len() + 1;
+            height += gap;
             height += top_border.map_or(0.0, paragraph::border_room);
             let top = height;
             height += laid.height() + bottom_border.map_or(0.0, paragraph::border_room);
@@ -3357,11 +3425,20 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// limit: Word drew only the first line of exact 400 pt of a header and a footer, and
     /// only the first row of exact 400 pt of a table there (`E-header-cut-first-line.docx`),
     /// and the whole first line of a picture 400 pt tall (`E-header-cut-first-picture.docx`).
+    /// A floating table takes no room in it and is drawn whole where a line of the paragraph
+    /// it is anchored to is: a hypothesis, as no reference cuts a header with one.
     fn frame_cut(&mut self, parts: &[(usize, Rc<FramePart>, f64)], limit: f64) -> Option<FrameCut> {
         self.frames_cut += 1;
         let mut bottom = 0.0;
-        for (whole, (_, laid, top)) in parts.iter().enumerate() {
-            let first = whole == 0;
+        let mut first = true;
+        // The first of the floating tables anchored to the part, which go with it.
+        let mut floating = None;
+        for (at, (_, laid, top)) in parts.iter().enumerate() {
+            if matches!(laid.as_ref(), FramePart::Floating(..)) {
+                floating.get_or_insert(at);
+                continue;
+            }
+            let anchored = floating.take().unwrap_or(at);
             match laid.as_ref() {
                 FramePart::Paragraph(layout, _) => {
                     let mut end = *top;
@@ -3378,7 +3455,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             bottom = end;
                         }
                         return Some(FrameCut {
-                            whole,
+                            whole: if lines > 0 { at } else { anchored },
                             lines,
                             bottom,
                         });
@@ -3408,14 +3485,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     }
                     if bands < ends.len() {
                         return Some(FrameCut {
-                            whole,
+                            whole: at,
                             lines: bands,
                             bottom: end,
                         });
                     }
                     bottom = top + drawn.height.0;
                 }
+                FramePart::Floating(..) => {}
             }
+            first = false;
         }
         None
     }
@@ -3442,6 +3521,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     values: Some(values),
                     measured: &mut measured,
                 };
+                if part.floats {
+                    let prepared =
+                        Prepared::floating(table, labels, width, &part.location, &mut context);
+                    let (drawn, _) = prepared.whole(&mut context);
+                    return FramePart::Floating(drawn, prepared.edges());
+                }
                 let prepared = Prepared::new(table, labels, width, &part.location, &mut context);
                 let (drawn, ends) = prepared.whole(&mut context);
                 FramePart::Table(drawn, ends)
@@ -3460,6 +3545,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         (items, floats): (&mut Vec<DisplayItem>, &mut Vec<Float>),
         (page, cut): (PageBox, Option<FrameCut>),
     ) {
+        // From where to where what is drawn in the frame reaches, its floating objects left
+        // out, and so each floating table, with the distances text keeps from it.
+        let mut reach: Option<(f64, f64)> = None;
+        let mut tables: Vec<(&Location, f64, f64)> = Vec::new();
+        // The part above, past floating tables.
+        let mut above_part: Option<&Flowed<'d>> = None;
         for (at_part, (index, laid, top)) in frame.parts.iter().enumerate() {
             // The lines of a paragraph, or the bands of a table, drawn: all, or the first of
             // the one the cut crosses.
@@ -3473,15 +3564,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let Some((part, _)) = frame.candidates.parts.get(*index) else {
                 continue;
             };
-            // The paragraph above it, for the space laid out between them.
-            let above = at_part
-                .checked_sub(1)
-                .and_then(|at| frame.parts.get(at))
-                .and_then(|(above, _, _)| frame.candidates.parts.get(*above))
-                .and_then(|(above, _)| above.paragraph());
             let walked = match laid.as_ref() {
                 FramePart::Paragraph(_, walked) => *walked,
-                FramePart::Table(..) => 0,
+                FramePart::Table(..) | FramePart::Floating(..) => 0,
             };
             if self.frame_budget > 0 {
                 let start = items.len();
@@ -3496,14 +3581,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         tables::report_bar(paragraph, &part.location, self.fonts);
                         // Its borders, as the frame keeps room for them: the bottom one only
                         // where all its lines are drawn (#597).
-                        let part_at = |at: Option<usize>| {
-                            at.and_then(|at| frame.parts.get(at))
-                                .and_then(|(index, _, _)| frame.candidates.parts.get(*index))
-                                .map(|(part, _)| part)
-                        };
-                        let above_part = part_at(at_part.checked_sub(1));
+                        let below = frame
+                            .parts
+                            .iter()
+                            .skip(at_part + 1)
+                            .filter_map(|(index, _, _)| frame.candidates.parts.get(*index))
+                            .map(|(part, _)| part)
+                            .find(|part| !part.floats);
                         let (top_border, bottom_border, shares_above) =
-                            stack_borders(above_part, part, part_at(Some(at_part + 1)));
+                            stack_borders(above_part, part, below);
                         let bottom_border = bottom_border.filter(|_| drawn_lines.is_none());
                         let gap = stack_space(self.document, above_part, part);
                         let joined = if shares_above { gap } else { 0.0 };
@@ -3523,10 +3609,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             bar_reach: (0.0, 0.0),
                         };
                         let lines = 0..drawn_lines.unwrap_or(layout.lines.len());
-                        let above = above.map(Paragraph::props);
                         let border = top_border.map_or(0.0, paragraph::border_room);
-                        let space =
-                            space_laid_above(self.document, above, paragraph.props(), gap) + border;
+                        let space = paragraph_space(self.document, above_part, part, gap) + border;
                         painting.paint_shading(
                             lines.clone(),
                             at,
@@ -3562,7 +3646,36 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         tables::shift(&mut table, at.x.0, at.y.0);
                         items.extend(table);
                     }
+                    (FramePart::Floating(drawn, edges), _) => {
+                        let position = match &part.content {
+                            Content::Table(table, _) => table.props().position(),
+                            Content::Paragraph(..) => None,
+                        };
+                        let position = position.copied().unwrap_or_default();
+                        let (left, right) = *edges;
+                        let height = drawn.height.0;
+                        let (x, y) =
+                            table_position(&position, &page, (left, right, height), at.y.0);
+                        let mut table = drawn.items.clone();
+                        tables::shift(&mut table, x, y);
+                        items.extend(table);
+                        let distances = position.distances();
+                        tables.push((
+                            &part.location,
+                            y - distances.top().0,
+                            y + height + distances.bottom().0,
+                        ));
+                    }
                     (FramePart::Paragraph(..), None) => {}
+                }
+                if !part.floats {
+                    above_part = Some(part);
+                    if items.len() > start {
+                        let end = at.y.0 + laid.height();
+                        reach = Some(reach.map_or((at.y.0, end), |(top, bottom): (f64, f64)| {
+                            (top.min(at.y.0), bottom.max(end))
+                        }));
+                    }
                 }
                 let cost: usize = items
                     .iter()
@@ -3581,6 +3694,17 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             self.frame_budget = 0;
             self.report_frames_left_out();
             break;
+        }
+        let Some((top, bottom)) = reach else {
+            return;
+        };
+        let beside = |(_, above, below): &&(_, f64, f64)| *above < bottom && *below > top;
+        if let Some((location, _, _)) = tables.iter().find(beside) {
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                location,
+                display::NOT_AROUND_FRAME_FLOATS.to_owned(),
+            );
         }
     }
 

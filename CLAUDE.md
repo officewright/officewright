@@ -58,8 +58,10 @@ crates/
                         between the lines of their cells and header rows repeated as Word does them,
                         and text taller than a row of exact height cut off at the top of its cell's
                         bottom margin, or at the bottom of a merged cell, its pictures drawn whole,
-                        as Word draws them;
-                        not yet: rows tied by a vertically merged cell are not cut, nor a nested
+                        as Word draws them, and floating tables of headers and footers drawn at
+                        their place, taking no room;
+                        not yet: other floating tables are laid out in the text, rows tied by a
+                        vertically merged cell are not cut, nor a nested
                         table's rows inside their lines, a nested table's header rows are not
                         repeated, and a PAGE field in repeated header rows or in a row cut over
                         pages shows the number of one page only),
@@ -72,7 +74,7 @@ crates/
                         each side the object allows that leaves them room, a
                         line's text filling its parts from left to right, or top and bottom;
                         not yet: lines above the anchor paragraph, tables, and the objects of
-                        headers, footers and notes) and text boxes,
+                        headers, footers and notes, their floating tables included) and text boxes,
                         inline or floating, with their paragraphs (insets, anchoring down the box,
                         fill and outline), lines across their frames, inline or floating, in
                         DrawingML's preset dashes, and horizontal rules with bevelled edges, the

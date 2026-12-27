@@ -145,6 +145,9 @@ pub(crate) struct Prepared<'d, 'l> {
     /// Word 2013's mode, or its first cell's text lines up with the paragraphs, as in
     /// earlier modes.
     borders_inside: bool,
+    /// Whether it is laid out at a position of its own, which its alignment and its
+    /// indent have no part in.
+    floats: bool,
     /// What each grid column needs, for a table that fits its columns to its content.
     needs: Vec<Column>,
     /// Whether columns whose minima do not fit keep them (`growAutofit` in Word 2010's
@@ -176,6 +179,39 @@ impl<'d, 'l> Prepared<'d, 'l> {
         location: &Location,
         context: &mut Context<'d, '_, '_>,
     ) -> Self {
+        if table.props().position().is_some() {
+            context.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                location,
+                "floating tables are laid out in the text where they are anchored".to_owned(),
+            );
+        }
+        Self::prepare(table, labels, (width, false), location, context)
+    }
+
+    /// Prepares `table`, as [`new`](Self::new) does, to be laid out at its position
+    /// ([`display::table_position`]) beside a column `width` wide, which a width of its own
+    /// in percent, and one that fits its content, are measured by: Word's render of
+    /// `contract-hhs-sow-usability-testing`, whose header has a table 139.44 % wide in a
+    /// column of 432 pt, ends it at the page's edge or past it, 612 pt wide or more. Its
+    /// `x` run from that position.
+    pub(crate) fn floating(
+        table: &'d Table,
+        labels: &'l [Option<Label>],
+        width: Pt,
+        location: &Location,
+        context: &mut Context<'d, '_, '_>,
+    ) -> Self {
+        Self::prepare(table, labels, (width, true), location, context)
+    }
+
+    fn prepare(
+        table: &'d Table,
+        labels: &'l [Option<Label>],
+        (width, floats): (Pt, bool),
+        location: &Location,
+        context: &mut Context<'d, '_, '_>,
+    ) -> Self {
         let settings = context.document.settings();
         report_unsupported(table, location, context.fonts);
         let rows = placements(table, location, context.fonts);
@@ -186,6 +222,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             location: location.clone(),
             lines: Vec::new(),
             borders_inside: settings.compat_mode() >= CompatMode::Word2013,
+            floats,
             needs: Vec::new(),
             // `growAutofit` is one of Word 2010's options, which Word 2013's mode leaves
             // out.
@@ -1464,7 +1501,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             0.0
         };
         let start = edge
-            + match props.alignment() {
+            + match self.alignment() {
                 TableAlignment::Center => (width - total - outer) / 2.0,
                 TableAlignment::End => width - total - outer,
                 _ => {
@@ -1473,7 +1510,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                     } else {
                         self.first_start_margin()
                     };
-                    props.indent().0 - pulled
+                    self.indent() - pulled
                 }
             };
         let mut lines = Vec::with_capacity(columns + 1);
@@ -1486,6 +1523,40 @@ impl<'d, 'l> Prepared<'d, 'l> {
         lines
     }
 
+    /// Where the table is between the edges of its column.
+    fn alignment(&self) -> TableAlignment {
+        if self.floats {
+            TableAlignment::Start
+        } else {
+            self.table.props().alignment()
+        }
+    }
+
+    /// How far the table is from the start edge of its column.
+    fn indent(&self) -> f64 {
+        if self.floats {
+            0.0
+        } else {
+            self.table.props().indent().0
+        }
+    }
+
+    /// The left and right edges of the table: of its grid, and in Word 2013's mode of the
+    /// borders at its first row's ends, where a table in the text is placed by them.
+    pub(crate) fn edges(&self) -> (f64, f64) {
+        let columns = self.table.grid().len();
+        let reach = |line: usize| {
+            self.vertical_border(0, line)
+                .filter(|_| self.borders_inside)
+                .map_or(0.0, |border| border.width().0 / 2.0)
+        };
+        let at = |line: Option<&f64>| line.copied().unwrap_or(0.0);
+        (
+            at(self.lines.first()) - reach(0),
+            at(self.lines.last()) + reach(columns),
+        )
+    }
+
     /// The width the grid may take in a column `width` wide, the table's outer borders
     /// taking `outer` beyond it: Word's renders of `E-table-autofit-*` (100 %), in Word
     /// 2013's mode the column less the indent and the outer borders, in earlier modes the
@@ -1494,10 +1565,11 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// one at the end, ignores the indent, and in earlier modes is not pulled out:
     /// hypotheses.
     fn room(&self, width: f64, outer: f64) -> f64 {
-        let props = self.table.props();
-        let start =
-            props.alignment() != TableAlignment::Center && props.alignment() != TableAlignment::End;
-        let indent = if start { props.indent().0 } else { 0.0 };
+        let start = !matches!(
+            self.alignment(),
+            TableAlignment::Center | TableAlignment::End
+        );
+        let indent = if start { self.indent() } else { 0.0 };
         let margins = if self.borders_inside || !start {
             0.0
         } else {
@@ -2711,9 +2783,6 @@ fn report_unsupported(table: &Table, location: &Location, fonts: &mut Fonts<'_>)
     let mut notes = Vec::new();
     if props.cell_spacing().0 > 0.0 {
         notes.push("spacing between table cells is laid out as none");
-    }
-    if props.position().is_some() {
-        notes.push("floating tables are laid out in the text where they are anchored");
     }
     if props.bidi_visual() {
         notes.push("right-to-left tables are laid out left to right");

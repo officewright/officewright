@@ -148,7 +148,7 @@ impl<'d> NoteLayout<'d> {
                     .sum();
                 top + above
             }
-            Some((_, FramePart::Table(..), top)) => *top,
+            Some((_, FramePart::Table(..) | FramePart::Floating(..), top)) => *top,
             None => self.height,
         }
     }
@@ -257,7 +257,7 @@ impl<'d> NoteLayout<'d> {
             let first = if index == from.part { from.line } else { 0 };
             let last = index + 1 == count;
             match laid {
-                FramePart::Table(drawn, _) => {
+                FramePart::Table(drawn, _) | FramePart::Floating(drawn, _) => {
                     if top + drawn.height.0 - start > room + EPSILON {
                         return At {
                             part: index,
@@ -1386,7 +1386,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         };
         let mut parts: Vec<(Flowed<'d>, FramePart, f64)> = Vec::new();
         let mut height = 0.0;
-        for part in flowed {
+        for mut part in flowed {
+            // Word reads no position of a table in a note (MS-OI29500 §17.4.57(b)).
+            part.floats = false;
             if let Some((above, ..)) = parts.last() {
                 height += stack_space(self.document, Some(above), &part);
             }
@@ -1559,7 +1561,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     painting.paint_with_space_before(lines, at, space, items);
                     floats.extend(painting.floats);
                 }
-                (FramePart::Table(drawn, _), _) => {
+                (FramePart::Table(drawn, _) | FramePart::Floating(drawn, _), _) => {
                     let mut table = drawn.items.clone();
                     tables::shift(&mut table, at.x.0, at.y.0);
                     items.extend(table);
