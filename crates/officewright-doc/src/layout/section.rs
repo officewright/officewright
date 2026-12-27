@@ -268,10 +268,12 @@ pub(super) fn section<'a>(t: &mut Translator<'a>, section: Section<'a>) -> ir::S
             (properties.endnotes(), Gives::Numbering),
         ],
     );
-    t.text_width = text_width(&page, &columns);
-    t.section_width = t.text_width;
+    t.section_width = text_width(&page, &columns);
+    // Headers and footers span the page's text, whatever the section's columns.
+    t.text_width = text_width(&page, &ir::Columns::default());
     let headers = t.header_footer_set(section, true);
     let footers = t.header_footer_set(section, false);
+    t.text_width = t.section_width;
     let blocks = t.body_blocks(section.blocks());
     ir::Section::new(page)
         .with_columns(columns)

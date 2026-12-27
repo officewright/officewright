@@ -550,3 +550,46 @@ fn starts_the_cells_after_a_horizontal_merge_past_the_columns_it_covers() {
     let width = last_rule(&[1000, 2000], &cell(r#"<w:gridSpan w:val="5"/>"#, &full));
     assert!((width - (150.0 - 10.8)).abs() < 1e-9, "{width}");
 }
+
+#[test]
+fn spans_a_rule_in_a_header_or_footer_across_the_page_s_text_whatever_the_columns() {
+    // A half of the text's width: 451.3 pt between the margins in the header and the footer
+    // (#510), and in the body 100 pt, the first of its two columns.
+    let half = format!(
+        "<w:p>{}</w:p>",
+        rule("width:0;height:1.5pt", r#"o:hrpct="500""#)
+    );
+    let references = r#"<w:headerReference w:type="default" r:id="rId0"/><w:footerReference w:type="default" r:id="rId1"/>"#;
+    let columns = r#"<w:cols w:num="2" w:equalWidth="0"><w:col w:w="2000" w:space="1000"/><w:col w:w="6026"/></w:cols></w:sectPr>"#;
+    let section = SECTION
+        .replace("<w:sectPr>", &format!("<w:sectPr>{references}"))
+        .replace("</w:sectPr>", columns);
+    let translation = translate(&with_parts(
+        &format!("{half}{section}"),
+        &[
+            (
+                "header",
+                "header1.xml",
+                format!(r#"<w:hdr xmlns:w="{W}">{half}</w:hdr>"#),
+            ),
+            (
+                "footer",
+                "footer1.xml",
+                format!(r#"<w:ftr xmlns:w="{W}">{half}</w:ftr>"#),
+            ),
+        ],
+    ));
+    let section = &translation.document().sections()[0];
+    let width = |blocks: &[ir::Block]| match blocks {
+        [ir::Block::Paragraph(paragraph), ..] => shape(&paragraph.inlines()[0]).1.width().0,
+        other => panic!("no paragraph first: {other:?}"),
+    };
+    let widths = [
+        width(section.headers().primary()),
+        width(section.footers().primary()),
+        width(section.blocks()),
+    ];
+    for (width, expected) in widths.into_iter().zip([225.65, 225.65, 50.0]) {
+        assert!((width - expected).abs() < 1e-9, "{widths:?}");
+    }
+}
