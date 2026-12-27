@@ -1742,7 +1742,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // as mode 12: a hypothesis until a Word render.
             let text_first = text_first(layout);
             let gap = if text_first > 0 && first <= text_first {
-                let above = self.above.filter(|_| first == 0 && !empty);
+                let above = self.above.filter(|_| !empty);
                 match above.and_then(|i| flow.get(i)).and_then(Flowed::paragraph) {
                     Some(above) => {
                         paragraph::own_space_after(self.document, above.props(), Some(props)).0
@@ -8609,7 +8609,7 @@ mod tests {
         use crate::ir::{Indent, Level, LevelTextPart, ListDefinition, ListInstance, ListItem};
         // Six lines and 10 pt below them leave 30 pt of the page: room for the break's
         // line, but not with the 24 pt above the paragraph.
-        let texts = |mode: CompatMode, inlines: fn(RunStyleId) -> Vec<Inline>| {
+        let texts_after = |after: f64, mode: CompatMode, inlines: fn(RunStyleId) -> Vec<Inline>| {
             let mut document =
                 Document::new(crate::ir::DocumentSettings::default().with_compat_mode(mode));
             let style = document.add_run_style(
@@ -8628,7 +8628,7 @@ mod tests {
                 .with_inlines(inlines(style));
             document.add_section(
                 Section::new(setup())
-                    .with_blocks(vec![lines(style, 6, spacing(0.0, 10.0)), heading.into()]),
+                    .with_blocks(vec![lines(style, 6, spacing(0.0, after)), heading.into()]),
             );
             let (laid, _) = laid(&document, 10);
             laid.expect("pages")
@@ -8645,6 +8645,7 @@ mod tests {
                 })
                 .collect::<Vec<(Vec<f64>, Vec<String>)>>()
         };
+        let texts = |mode, inlines| texts_after(10.0, mode, inlines);
         let heading = |style| {
             vec![
                 Inline::page_break(style),
@@ -8700,6 +8701,13 @@ mod tests {
             ]
         );
         // A break alone keeps the space above it, and shows no label.
+        // At the top of a page the break's line has nothing above it: the six lines leave it
+        // no room on the first page once the space of the paragraph above, 100 pt, is there.
+        let top = texts_after(100.0, CompatMode::Word2013, |style| {
+            vec![Inline::page_break(style), Inline::text("A", style)]
+        });
+        let tops: Vec<&[f64]> = top.iter().map(|(tops, _)| tops.as_slice()).collect();
+        assert_eq!(tops, [&[20.0][..], &[20.0], &[20.0]]);
         let alone = texts(CompatMode::Word2013, |style| {
             vec![Inline::page_break(style)]
         });
