@@ -128,12 +128,15 @@ impl FieldInstruction {
                     continue;
                 }
             }
+            // Each pass takes a character, so the instruction always comes to its end.
             let mut word = String::new();
-            while first || !formats_next(&chars) {
-                match chars.next_if(|c| !c.is_whitespace()) {
-                    Some('\\') => escaped(&mut chars, &mut word),
-                    Some(c) => word.push(c),
-                    None => break,
+            while let Some(c) = chars.next_if(|c| !c.is_whitespace()) {
+                match c {
+                    '\\' => escaped(&mut chars, &mut word),
+                    c => word.push(c),
+                }
+                if !first && formats_next(&chars) {
+                    break;
                 }
             }
             if first {
