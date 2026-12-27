@@ -4,18 +4,22 @@
   scripts/merge-main.py [--main COMMIT] [--main-report FILE] [--jobs N] [--explained ROWS]
 
 A merge of main whose only conflict is in tests/corpus/baseline.json needs no re-check by the
-reviewer when three conditions hold (CLAUDE.md, Review process, step 3). This script meets
+reviewer when the conditions of CLAUDE.md (Review process, step 3) hold. This script meets
 them with one command, run on the branch with a clean working tree, on Linux:
 
-1. It merges main (origin/main, fetched first, or COMMIT) without committing, takes main's
-   baseline and lets one run of the corpus runner on the merge update it, which records only
-   the scores that moved by more than 0.01. A conflict in any other file ends the merge and
-   leaves the branch as it was.
-2. It compares the new baseline with main's: no document may lose more than 0.01, but those
-   the branch already lowered, by no more than it lowered them.
-3. It measures main too and writes the release gate table from the same run, which must mark
-   no row worse than main. ROWS (such as 10, or 4,10) names the rows whose mark the pull
-   request already explains.
+1. It merges main (origin/main, fetched first, or COMMIT, one of its commits) without
+   committing, takes main's baseline and lets one run of the corpus runner on the merge update
+   it, which records only the scores that moved by more than 0.01. A conflict in any other
+   file ends the merge and leaves the branch as it was.
+2. It compares the merge with main, both what the baselines record and what the two runs
+   measured: no score may be more than 0.01 lower, but those the branch had already lowered,
+   by no more than it lowered them. It compares the merge with the branch too: no score the
+   branch added or raised may be more than 0.01 below what the branch recorded. The same
+   holds for statuses.
+3. It writes the release gate table from the same runs, which must mark no row worse than
+   main. ROWS (such as 10, or 4,10) names the rows whose mark the pull request explains; the
+   line for the pull request gives the values of each but row 10, to compare with what the
+   explanation says. A branch that changes no crate, dependency or font needs no table.
 
 It ends with the merge staged, the table for the description in target/merge-main/gate.md and
 the line for the pull request on standard output; commit the merge with `git commit --no-edit`.
@@ -27,7 +31,8 @@ Main is measured in a worktree of its own, target/merge-main/main, which is remo
 mark on row 10 leaves it there, so that its build and the branch's can lay out the slow
 documents in turn: the times of two whole runs differ with what else the machine does. FILE
 is the report of an earlier run on the same commit of main with the same options, and spares
-its build.
+its build; its name is the commit's, <40 digits>.json, as this script names the one it writes
+to target/merge-main.
 """
 
 import argparse
@@ -45,6 +50,8 @@ TOLERANCE = 0.01
 MARK = "**(worse than main)**"
 # The row of times and memory, which another run on a busy machine marks by itself.
 TIMES = 10
+# What a branch changes that can change how a document is read, laid out or written.
+MEASURED = ("crates/", "Cargo.toml", "Cargo.lock", "tests/fonts", "scripts/check.sh")
 
 
 class Refused(Exception):
@@ -74,34 +81,37 @@ def corpus_options(check_sh):
     return [word for font in fonts for word in ("--font-dir", font)]
 
 
+def corpus_runner(tree, *arguments, **options):
+    """Builds the corpus runner of `tree` and runs it there."""
+    command = ["cargo", "run", "--quiet", "-p", "corpus-runner", "--", *arguments]
+    return subprocess.run(command, cwd=tree, **options)
+
+
 def measure(tree, report, renders, jobs, update):
-    """Builds the corpus runner of `tree` and runs it over the corpus there, as check.sh does,
-    writing its report and, with `update`, the baseline."""
-    command = ["cargo", "run", "--quiet", "-p", "corpus-runner", "--", "run"]
-    command += ["--expected", "tools/corpus-runner/expected-errors.tsv"]
-    command += ["--references", "tests/corpus/reference"]
-    command += ["--render", str(renders), "--report", str(report)]
-    command += corpus_options((tree / "scripts/check.sh").read_text(encoding="utf-8"))
+    """Runs the corpus runner of `tree` over the corpus there, as check.sh does, writing its
+    report and, with `update`, the baseline."""
+    arguments = ["run", "--expected", "tools/corpus-runner/expected-errors.tsv"]
+    arguments += ["--references", "tests/corpus/reference"]
+    arguments += ["--render", str(renders), "--report", str(report)]
+    arguments += corpus_options((tree / "scripts/check.sh").read_text(encoding="utf-8"))
     if update:
-        command += ["--baseline", BASELINE, "--update-baseline"]
+        arguments += ["--baseline", BASELINE, "--update-baseline"]
     if jobs:
-        command += ["--jobs", str(jobs)]
-    if subprocess.run([*command, "tests/corpus"], cwd=tree, stdout=sys.stderr).returncode != 0:
+        arguments += ["--jobs", str(jobs)]
+    if corpus_runner(tree, *arguments, "tests/corpus", stdout=sys.stderr).returncode != 0:
         raise Refused(f"the corpus run in {tree} failed")
 
 
 def gate(main_report, report):
     """The release gate table of `report` against `main_report`."""
-    command = ["cargo", "run", "--quiet", "-p", "corpus-runner", "--", "gate"]
     # It exits with 1 while a criterion is not met, so its output is what counts.
-    done = subprocess.run(
-        [*command, "--main", str(main_report), str(report)],
-        cwd=ROOT,
+    return corpus_runner(
+        ROOT,
+        *("gate", "--main", str(main_report), str(report)),
         stdout=subprocess.PIPE,
         text=True,
         encoding="utf-8",
-    )
-    return done.stdout
+    ).stdout
 
 
 def merge(main):
@@ -131,68 +141,98 @@ def merge(main):
     return bool(conflicts)
 
 
-def losses(old, new):
-    """What each score of `old` loses in `new`, by document and score."""
+def recorded(baseline):
+    """The scores of a baseline, by document and score."""
     return {
-        (path, score): round(value - new["scores"][path][score], 4)
-        for path, scores in old["scores"].items()
+        (path, score): value
+        for path, scores in baseline["scores"].items()
         for score, value in scores.items()
-        if new["scores"].get(path, {}).get(score) is not None
     }
 
 
-def compare(main, new, accepted):
-    """What is worse in `new` than in `main`: the lines that go to the reviewer, and those
-    `accepted` (the losses, statuses and missing scores the branch had before) covers."""
-    refused, covered = [], []
-    lost, had = losses(main, new), accepted["losses"]
-    for path, status in main["files"].items():
-        now = new["files"].get(path, "missing")
-        if now not in (status, "opened"):
-            line = f"{path}: {status} on main, {now} here"
-            (covered if accepted["files"].get(path, "missing") == now else refused).append(line)
-    for path, scores in main["scores"].items():
-        for score, value in scores.items():
-            loss = lost.get((path, score))
-            if loss is None:
-                line = f"{path}: {score} {value} on main, none here"
-                (covered if (path, score) in accepted["unscored"] else refused).append(line)
-            elif loss > TOLERANCE:
-                line = f"{path}: {score} {value} on main, {new['scores'][path][score]} here"
-                (covered if loss <= had.get((path, score), 0) else refused).append(line)
-    return refused, covered
+def measured(report, baseline):
+    """The scores a run measured, for those its baseline records."""
+    scores = {file["path"]: file.get("scores") or {} for file in report["files"]}
+    return {(path, score): scores.get(path, {}).get(score) for path, score in recorded(baseline)}
 
 
-def accepted_before(base, branch):
-    """What `branch` made worse than `base`, the main it last held."""
-    lost = losses(base, branch)
-    return {
-        "losses": lost,
-        "files": branch["files"],
-        "unscored": {
-            (path, score)
-            for path, scores in base["scores"].items()
-            for score in scores
-            if (path, score) not in lost
-        },
-    }
+def fall(old, new):
+    """How far a score falls, in the four decimals scores have."""
+    return round(old - new, 4)
 
 
-def check_main_report(path, main):
-    """Refuses a report that is not of a run on main: other files or other scores than its
-    baseline's."""
-    report = json.loads(Path(path).read_text(encoding="utf-8"))
-    files = {file["path"]: file for file in report["files"]}
-    if files.keys() != main["files"].keys():
-        raise Refused(f"{path} is not of this main: it has other files than its baseline")
-    for name, scores in main["scores"].items():
-        found = files[name].get("scores") or {}
-        for score, value in scores.items():
-            if found.get(score) is None or abs(found[score] - value) > TOLERANCE + 1e-9:
-                raise Refused(
-                    f"{path} is not of this main: {name} has {score} {found.get(score)}, "
-                    f"its baseline {value}"
+class Comparison:
+    """What is worse on the merge than on main or on the branch: `refused`, the lines that go
+    to the reviewer, and `covered`, those the branch had made worse before by as much. `base`
+    is the baseline of the main the branch last held, `reports` those of the runs on main and
+    on the merge."""
+
+    def __init__(self, base, branch, main, merged, reports):
+        self.refused, self.covered = [], []
+        self.statuses(base["files"], branch["files"], main["files"], merged["files"])
+        runs = [measured(report, of) for report, of in zip(reports, (main, merged))]
+        self.scores(*map(recorded, (base, branch, main, merged)), *runs)
+
+    def statuses(self, base, branch, main, merged):
+        for path, status in main.items():
+            now = merged.get(path, "missing")
+            if now not in (status, "opened"):
+                before = base.get(path, "missing"), branch.get(path, "missing")
+                accepted = now == before[1] != before[0]
+                (self.covered if accepted else self.refused).append(
+                    f"{path}: {status} on main, {now} here"
                 )
+        for path, status in branch.items():
+            now = merged.get(path, "missing")
+            if status != base.get(path, "missing") and now not in (status, "opened"):
+                self.refused.append(f"{path}: {status} on the branch before, {now} here")
+
+    def scores(self, base, branch, main, merged, main_run, merged_run):
+        for key, value in main.items():
+            name = " ".join((f"{key[0]}:", key[1]))
+            if key not in merged:
+                accepted = key in base and key not in branch
+                (self.covered if accepted else self.refused).append(
+                    f"{name} {value} on main, none here"
+                )
+                continue
+            lost, lost_in_runs = fall(value, merged[key]), fall(main_run[key], merged_run[key])
+            if max(lost, lost_in_runs) <= TOLERANCE:
+                continue
+            line = f"{name} {value} on main, {merged[key]} here"
+            if lost_in_runs > TOLERANCE:
+                line += f" (measured {main_run[key]} and {merged_run[key]})"
+            accepted = fall(base[key], branch[key]) if key in base and key in branch else 0
+            # A run differs from what is recorded by up to the tolerance.
+            if accepted >= max(lost, fall(lost_in_runs, TOLERANCE)):
+                self.covered.append(f"{line}, accepted from {base[key]} to {branch[key]}")
+            else:
+                self.refused.append(line)
+        for key, value in branch.items():
+            if key in base and fall(value, base[key]) <= TOLERANCE:
+                continue
+            now = merged_run.get(key)
+            if now is None or fall(value, now) > TOLERANCE:
+                name, now = " ".join((f"{key[0]}:", key[1])), "none" if now is None else now
+                self.refused.append(f"{name} {value} on the branch before, {now} here")
+
+
+def main_run(path, commit, baseline):
+    """The report of a run on main: named after its commit, with its baseline's documents,
+    statuses and scores."""
+    if path.stem != commit:
+        raise Refused(f"{path} is not of this main: its name is not {commit}.json")
+    report = json.loads(path.read_text(encoding="utf-8"))
+    if {file["path"]: file["status"] for file in report["files"]} != baseline["files"]:
+        raise Refused(f"{path} is not of this main: its baseline has other files or statuses")
+    found = measured(report, baseline)
+    for (name, score), value in recorded(baseline).items():
+        now = found[name, score]
+        if now is None or abs(fall(value, now)) > TOLERANCE:
+            raise Refused(
+                f"{path} is not of this main: {name} has {score} {now}, its baseline {value}"
+            )
+    return report
 
 
 def remove_main(folder):
@@ -201,14 +241,28 @@ def remove_main(folder):
         git("worktree", "remove", "--force", str(folder / "main"))
 
 
+def commit_of_main(name):
+    """The commit of origin/main that is merged: its head, or the one named."""
+    commit = name and git("rev-parse", "--verify", f"{name}^{{commit}}").strip()
+    if not commit or not on_main(commit):
+        git("fetch", "--quiet", "origin", "main")
+        commit = commit or git("rev-parse", "origin/main").strip()
+        if not on_main(commit):
+            raise Refused(f"{name} is not a commit of origin/main")
+    return commit
+
+
+def on_main(commit):
+    command = ["git", "merge-base", "--is-ancestor", commit, "origin/main"]
+    return subprocess.run(command, cwd=ROOT, capture_output=True).returncode == 0
+
+
 def take_merge(options, folder):
     """Merges and measures: what the checks need to know of it."""
-    if not options.main:
-        git("fetch", "--quiet", "origin", "main")
-    main = git("rev-parse", "--verify", f"{options.main or 'origin/main'}^{{commit}}").strip()
+    main = commit_of_main(options.main)
     of_main = baseline_of(main)
     if options.main_report:
-        check_main_report(options.main_report, of_main)
+        main_run(options.main_report, main, of_main)
     conflict = merge(main)
 
     folder.mkdir(parents=True, exist_ok=True)
@@ -216,10 +270,11 @@ def take_merge(options, folder):
     main_report = options.main_report
     if not main_report:
         remove_main(folder)
-        tree, main_report = folder / "main", folder / "main.json"
-        git("worktree", "add", "--quiet", "--detach", str(tree), main)
+        tree, main_report = folder / "main", folder / f"{main}.json"
+        # --force: a folder that `cargo clean` took is still registered.
+        git("worktree", "add", "--quiet", "--force", "--detach", str(tree), main)
         measure(tree, main_report, folder / "main-pdf", options.jobs, update=False)
-        check_main_report(main_report, of_main)
+        main_run(main_report, main, of_main)
     measure(ROOT, folder / "branch.json", folder / "branch-pdf", options.jobs, update=True)
     git("add", "--", BASELINE)
     taken = {
@@ -259,24 +314,38 @@ def merge_taken(folder):
 
 
 def rows_marked(table):
-    """The numbers of the table's rows that are marked worse than main."""
+    """The rows of the table that are marked worse than main: main's value and the branch's,
+    by number."""
     rows = re.findall(r"^\| (\d+) \|(.*)$", table, re.MULTILINE)
     if not rows:
         raise Refused("corpus-runner gate printed no table")
-    return [int(number) for number, text in rows if MARK in text]
+    marked = {}
+    for number, text in rows:
+        if MARK in text:
+            *_, main, here, _, _ = (cell.replace(MARK, "").strip() for cell in text.split("|"))
+            marked[int(number)] = main, here
+    return marked
 
 
-def note(main, conflict, covered, explained):
-    """The line for the pull request."""
-    where = f"the only conflict was in `{BASELINE}`" if conflict else "no file was in conflict"
-    listed = "but those this pull request already lists, none lower than accepted there"
-    marks = f" but those explained here (rows {', '.join(map(str, explained))})" if explained else ""
+def note(taken, covered, marked):
+    """The line for the pull request; `marked` is None when it needs no table."""
+    where = f"the only conflict was in `{BASELINE}`" if taken["conflict"] else "nothing conflicted"
+    listed = f", but those this pull request had accepted ({'; '.join(covered)})" if covered else ""
+    if marked is None:
+        table = "it changes no crate, dependency or font, so it needs no release gate table"
+    else:
+        table = "the release gate table in the description is from the same run and has "
+        table += 'no "worse than main" mark'
+        explained = [
+            f"row {row}" + ("" if row == TIMES else f": {values[0]} on main, {values[1]} here")
+            for row, values in marked.items()
+        ]
+        table += f" but those explained here ({'; '.join(explained)})" if explained else ""
     return (
-        f"Merged main {main}: {where}. The baseline is main's, updated by one "
-        f"`corpus-runner --update-baseline` run on the merge; no document is more than {TOLERANCE} "
-        f"below main{', ' + listed if covered else ''}; the release gate table in the description "
-        f'is from the same run and has no "worse than main" mark{marks}. No re-check (CLAUDE.md, '
-        "Review process, step 3)."
+        f"Merged main {taken['main']}: {where}. The baseline is main's, updated by "
+        "one `corpus-runner --update-baseline` run on the merge; no document is more than "
+        f"{TOLERANCE} below main{listed}, nor below what this pull request added or raised; "
+        f"{table}. No re-check (CLAUDE.md, Review process, step 3)."
     )
 
 
@@ -293,22 +362,31 @@ def run(arguments=None):
     taken = merge_taken(folder) or take_merge(options, folder)
     main = taken["main"]
     base = git("merge-base", "HEAD", main).strip()
-    accepted = accepted_before(baseline_of(base), baseline_of("HEAD"))
+    reports = [Path(taken["main_report"]), folder / "branch.json"]
+    comparison = Comparison(
+        *map(baseline_of, (base, "HEAD", main)),
+        json.loads((ROOT / BASELINE).read_text(encoding="utf-8")),
+        [json.loads(report.read_text(encoding="utf-8")) for report in reports],
+    )
+    refused = comparison.refused
 
-    table = gate(Path(taken["main_report"]), folder / "branch.json")
-    (folder / "gate.md").write_text(table, encoding="utf-8")
-    marked = rows_marked(table)
-    new = json.loads((ROOT / BASELINE).read_text(encoding="utf-8"))
-    refused, covered = compare(baseline_of(main), new, accepted)
-    unexplained = [row for row in marked if row not in explained]
+    (folder / "gate.md").unlink(missing_ok=True)
+    marked = None
+    changed = git("diff", "--name-only", base, "HEAD").splitlines()
+    if any(path.startswith(MEASURED) for path in changed):
+        table = gate(*reports)
+        (folder / "gate.md").write_text(table, encoding="utf-8")
+        marked = rows_marked(table)
+    unexplained = [row for row in marked or () if row not in explained]
     refused += [f"row {row} of the release gate is marked worse than main" for row in unexplained]
-    for line in covered:
-        print(f"accepted in this pull request: {line}", file=sys.stderr)
     if TIMES not in unexplained:
         remove_main(folder)
     if refused:
-        raise Refused("the merge is staged and goes to the reviewer:\n  " + "\n  ".join(refused))
-    print(note(main, taken["conflict"], covered, [row for row in marked if row in explained]))
+        accepted = [f"(accepted in this pull request) {line}" for line in comparison.covered]
+        raise Refused(
+            "the merge is staged and goes to the reviewer:\n  " + "\n  ".join(refused + accepted)
+        )
+    print(note(taken, comparison.covered, marked))
 
 
 if __name__ == "__main__":
