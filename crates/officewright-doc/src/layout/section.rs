@@ -168,18 +168,22 @@ pub(super) fn section<'a>(t: &mut Translator<'a>, section: Section<'a>) -> ir::S
     // A line unit of spacing is 12 pt without a document grid (E-paragraph-units, cases
     // 05 to 08), and the grid's pitch on a grid of lines, of lines and characters or of
     // characters: 24 pt in E-paragraph-units-line-grid, 18 pt in each grid of
-    // E-paragraph-units-grids (#761). A grid without a pitch keeps the points, and that is
+    // E-paragraph-units-grids (#761). A grid without a pitch, or with one of less than the
+    // twip a pitch has at least ([MS-DOC] sprmSDyaLinePitch), keeps the points, and that is
     // listed.
     let grid = properties.grid();
     let kind = grid.and_then(DocumentGrid::kind);
     t.line_unit = match kind {
         None | Some(DocumentGridKind::Default) => Some(Pt(12.0)),
-        Some(_) => grid.and_then(DocumentGrid::line_pitch),
+        Some(_) => grid
+            .and_then(DocumentGrid::line_pitch)
+            .filter(|pitch| pitch.0 >= 1.0 / 20.0),
     };
     // A character unit on a grid of characters is the grid's character: the Normal style's
     // size and the grid's w:charSpace divided by 4096, in points (ECMA-376 Part 1, §17.6.5),
-    // 11 and 10 pt in E-paragraph-units-char-grid (#761). A grid of characters only, which no
-    // render shows, is taken to measure them alike.
+    // 11 and 10 pt in E-paragraph-units-char-grid (#761). [MS-DOC] defines the pitch and the
+    // space of a grid of characters only alike (SClmOperand, clmEnforceGrid), so it is taken
+    // to measure characters alike too, which no render shows.
     t.char_pitch = match kind {
         Some(DocumentGridKind::LinesAndChars | DocumentGridKind::SnapToChars) => {
             let space = grid.and_then(DocumentGrid::character_space).unwrap_or(0);
@@ -304,7 +308,8 @@ pub(super) fn section<'a>(t: &mut Translator<'a>, section: Section<'a>) -> ir::S
 }
 
 impl<'a> Translator<'a> {
-    /// The headers or footers in effect for a section, each translated once and copied
+    /// The headers or footers in effect for a section, each translated once, with the
+    /// document grid and the text width of the first section that has it, and copied
     /// into every section that has it. The copies are bounded: past [`MAX_COPIED`] bytes
     /// as [`weight`] counts them, or the size of the document's XML if that is more, a
     /// section gets no more of them, and that is listed.

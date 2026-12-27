@@ -170,3 +170,40 @@ fn measures_lines_on_a_grid_of_lines_as_word_does() {
         ]
     );
 }
+
+#[test]
+fn measures_lines_on_every_kind_of_grid_as_word_does() {
+    // word-rules/E-paragraph-units-grids.docx: a section each on a grid of lines, of lines
+    // and characters, of characters and of the default type, all with a pitch of 18 pt.
+    // Word's formatting gives w:beforeLines 100 beside 6 pt 18, 18, 18 and 12 pt of space
+    // before, and 6 pt alone 6 pt in each (#761).
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/corpus/word-rules/E-paragraph-units-grids.docx");
+    let document = Document::open(path).unwrap();
+    let translation = document.to_layout_ir();
+    let before: Vec<Vec<Pt>> = translation
+        .document()
+        .sections()
+        .iter()
+        .map(|section| {
+            section
+                .blocks()
+                .iter()
+                .filter_map(|block| match block {
+                    ir::Block::Paragraph(paragraph) => Some(paragraph.props().spacing().before()),
+                    _ => None,
+                })
+                .filter(|before| *before != Pt(0.0))
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        before,
+        [
+            [Pt(18.0), Pt(6.0)],
+            [Pt(18.0), Pt(6.0)],
+            [Pt(18.0), Pt(6.0)],
+            [Pt(12.0), Pt(6.0)],
+        ]
+    );
+}

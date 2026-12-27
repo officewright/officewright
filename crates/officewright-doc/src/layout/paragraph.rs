@@ -204,29 +204,35 @@ fn fingerprint(props: &ir::ParagraphProps) -> u64 {
 }
 
 /// The size of a character of the paragraph's first-line or hanging indent in character
-/// units off a grid of characters. A hanging indent takes the size of the paragraph's first
-/// run with text: Word's render of word-rules/E-paragraph-units-sizes.docx hangs by the
-/// text's 10 or 14 pt beside marks of 11, 14 and 10 pt (cases 01 to 04, #761). A first-line
-/// indent, which no render shows, and a paragraph without text take the mark's size.
+/// units off a grid of characters: that of its first run whose text shows, neither deleted
+/// or moved away nor hidden, and the mark's in a paragraph without such text. Word's render
+/// of word-rules/E-paragraph-units-sizes.docx hangs by the text's 10 or 14 pt beside marks
+/// of 11, 14 and 10 pt (cases 01 to 04, #761). A first-line indent is the same property with
+/// the other sign ([MS-DOC] sprmPDxcLeft1), so it is taken to measure alike; the renders that
+/// have one (generated/contract-zh and notice-zh) have text and mark of one size. Which run
+/// counts when several sizes follow, and that a hidden one does not, no render shows (#452).
 fn first_line_size<'a>(
     t: &mut Translator<'a>,
     paragraph: Paragraph<'a>,
     format: &ParagraphFormat,
     mark_size: Pt,
 ) -> Pt {
-    if !format
-        .first_line_indent_chars()
-        .is_some_and(|chars| chars < 0)
+    if t.char_pitch.is_some()
+        || format
+            .first_line_indent_chars()
+            .is_none_or(|chars| chars == 0)
     {
         return mark_size;
     }
     paragraph
-        .runs()
-        .find(|run| {
+        .kept_runs()
+        .filter(|run| {
             run.content()
                 .any(|content| matches!(content, RunContent::Text(text) if !text.is_empty()))
         })
-        .map_or(mark_size, |run| t.formats.run(run).size())
+        .map(|run| t.formats.run(run))
+        .find(|format| !format.hidden())
+        .map_or(mark_size, |format| format.size())
 }
 
 /// The paragraph's properties in the IR. Indents in character units are hundredths of a
@@ -237,8 +243,10 @@ fn first_line_size<'a>(
 /// the size of the paragraph's mark and text, Latin or East Asian, 11 or 20 pt (cases 01
 /// to 05, #696), and that of E-paragraph-units-sizes.docx Normal's 11 pt in a paragraph
 /// style of 14 pt (cases 01 and 04). A character of a first-line or hanging indent is
-/// `first_line_size` ([`first_line_size`]). On a grid of characters every character is the
-/// grid's, 21 pt in E-paragraph-units-char-grid.docx (#761).
+/// `first_line_size` ([`first_line_size`]). On a grid of characters a character is the
+/// grid's, 21 pt in E-paragraph-units-char-grid.docx (#761); that render has Normal, mark and
+/// text of one size, so that a hanging or first-line indent takes the grid's character there
+/// too, whatever the text's size, is a hypothesis (#452).
 ///
 /// A hanging indent in characters starts the first line at the start indent in
 /// characters, and the other lines as far past it as the paragraph hangs
