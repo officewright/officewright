@@ -35,8 +35,8 @@ pub use book::{FaceId, FaceInfo, FontBook, FontOrigin, SkippedFont};
 pub use error::{Cause, Error, Result};
 pub use face::{EmbeddingLicense, EmbeddingPermissions, FontNames, OutlineFormat};
 pub use font::{
-    BoundingBox, CharMap, DecorationMetrics, FontFace, GlyphId, LineMetrics, VerticalMetrics,
-    WinMetrics,
+    BoundingBox, CharMap, DecorationMetrics, FontFace, GlyphId, LineMetrics, ScriptMetrics,
+    VerticalMetrics, WinMetrics,
 };
 pub use resolve::{FontRequest, FontResolver, GenericFamily, Resolution, ResolutionKind};
 pub use subset::{Subset, SubsetBudget};

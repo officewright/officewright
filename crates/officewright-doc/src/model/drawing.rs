@@ -98,6 +98,16 @@ impl<'a> Drawing<'a> {
             .is_some_and(|frame| frame.is(&self.document.names.wp, "inline"))
     }
 
+    /// Whether it is hidden (`wp:docPr`'s `hidden`, ECMA-376 Part 1, §20.4.2.5). Word's
+    /// reference of `word-rules/E-hidden-drawings.docx` shows no floating drawing so
+    /// marked, and moves no text around one; in the line it still draws a picture, and a
+    /// text box's text without its fill and outline, and gives a shape its room. The
+    /// frame's own `hidden` (on `wp:anchor`) changes nothing there.
+    pub fn is_hidden(self) -> bool {
+        self.frame()
+            .is_some_and(|frame| hidden(frame, &self.document.names, &mut |_, _, _| {}))
+    }
+
     /// The width of its frame (`wp:extent`'s `cx`).
     pub fn width(self) -> Option<Pt> {
         extent(self.frame()?, &self.document.names, "cx", &mut |_, _, _| {})
@@ -149,6 +159,18 @@ impl<'a> Drawing<'a> {
     /// `straightConnector1`, and which holds no text), if it shows one.
     pub fn line(self) -> Option<LineShape<'a>> {
         LineShape::in_drawing(self.document, self.document.element(self.element))
+    }
+
+    /// Whether it shows a DrawingML shape without text (`wps:wsp` without `wps:txbx` or
+    /// `wps:linkedTxbx`).
+    // reason: only the translation into the layout IR asks for it.
+    #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+    pub(crate) fn is_shape(self) -> bool {
+        let names = &self.document.names;
+        shape(self.document.element(self.element), names).is_some_and(|shape| {
+            child(shape, names, &[names.wps], "txbx").is_none()
+                && child(shape, names, &[names.wps], "linkedTxbx").is_none()
+        })
     }
 }
 
@@ -607,6 +629,7 @@ pub(crate) fn check(drawing: Element<'_>, names: &Names, report: Report<'_>) {
     extent(frame, names, "cx", report);
     extent(frame, names, "cy", report);
     effect_extent(frame, names, report);
+    hidden(frame, names, report);
     if frame.is(&names.wp, "anchor") {
         anchor(frame, names, report);
     }
@@ -664,8 +687,12 @@ pub(super) fn attribute<'a, T>(
     taken
 }
 
-/// The text of `element`, without the whitespace around it, as `read` takes it; text it
-/// does not take is reported and read as not written.
+/// The text of `element` as `read` takes it; text it does not take is reported and read
+/// as not written. Whitespace around the value is not taken, as for attributes: Office
+/// takes atomic content only with its whitespace already normalized ([MS-OI29500]
+/// 2.1.1 a), and Word does not open `word-rules/E-whitespace-align` or
+/// `E-whitespace-pos-offset`, whose `wp:align` and `wp:posOffset` have whitespace around
+/// their values (#243).
 fn text<T>(
     element: Element<'_>,
     names: &Names,
@@ -673,10 +700,9 @@ fn text<T>(
     report: Report<'_>,
 ) -> Option<T> {
     let text = element.text();
-    let text = text.trim();
-    let taken = read(text);
+    let taken = read(&text);
     if taken.is_none() {
-        report(&qualified_name(element, names), "", text);
+        report(&qualified_name(element, names), "", &text);
     }
     taken
 }
@@ -696,6 +722,14 @@ pub(super) fn qualified_name(element: Element<'_>, names: &Names) -> String {
     .find_map(|(prefix, namespaces)| element.local_in(namespaces).map(|_| prefix))
     .unwrap_or_default();
     format!("{prefix}{}", element.local_name())
+}
+
+/// Whether a frame's drawing is hidden ([`Drawing::is_hidden`]): its `wp:docPr`'s
+/// `hidden`.
+fn hidden(frame: Element<'_>, names: &Names, report: Report<'_>) -> bool {
+    child(frame, names, &names.wp, "docPr")
+        .and_then(|properties| value(properties, names, "hidden", boolean, report))
+        .unwrap_or(false)
 }
 
 /// A side of a frame (`wp:extent`'s `cx` or `cy`), which is not negative.
@@ -855,9 +889,6 @@ fn position<R, A>(
     let reference = value(position, names, "relativeFrom", reference, report);
     let align = child(position, names, &names.wp, "align")
         .and_then(|element| text(element, names, align, report));
-    // Element text, unlike the attributes, is still read with its whitespace trimmed:
-    // tdf123163-1.docx of LibreOffice's tests writes a line feed before its offsets, and
-    // whether Word places those pictures is not known yet (#243).
     let offset = child(position, names, &names.wp, "posOffset")
         .and_then(|element| text(element, names, coordinate, report));
     (reference, align, offset)

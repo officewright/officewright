@@ -1327,6 +1327,57 @@ fn follows_each_link_once_through_definitions_on_the_way() {
 }
 
 #[test]
+fn finds_a_paragraph_style_and_a_numbering_style_of_one_id_by_their_kinds() {
+    // From the review of #775: a paragraph style X, then a numbering style X. A w:pStyle X
+    // finds the paragraph style, centred, and a w:numStyleLink X the numbering style, whose
+    // list is definition 600: each kind keeps its own last style of an id (#690), so the
+    // numbering style after the paragraph style does not take the w:pStyle.
+    let mut numbering = definition(600, "");
+    numbering.push_str(
+        r#"<w:num w:numId="6000"><w:abstractNumId w:val="600"/></w:num><w:abstractNum w:abstractNumId="500"><w:numStyleLink w:val="X"/></w:abstractNum><w:num w:numId="5000"><w:abstractNumId w:val="500"/></w:num>"#,
+    );
+    let styles = [
+        defaults(""),
+        style("paragraph", "X", None, r#"<w:jc w:val="center"/>"#),
+        style(
+            "numbering",
+            "X",
+            None,
+            r#"<w:numPr><w:numId w:val="6000"/></w:numPr>"#,
+        ),
+    ]
+    .concat();
+    let body = [
+        paragraph("X", ""),
+        paragraph(
+            "",
+            r#"<w:numPr><w:ilvl w:val="0"/><w:numId w:val="5000"/></w:numPr>"#,
+        ),
+    ]
+    .concat();
+    let document = build_damaged(&body, &styles, &numbering);
+    assert_eq!(
+        messages(&document),
+        [
+            "/word/styles.xml, line 1, column 265: the style id X is repeated; a reference takes the last style with it of the kind it names"
+        ]
+    );
+    let mut formats = document.formats();
+    let found: Vec<(Justification, Option<i64>)> = paragraphs(&document)
+        .into_iter()
+        .map(|paragraph| {
+            let format = formats.paragraph(paragraph);
+            (
+                format.justification(),
+                format.list().and_then(|list| list.definition()),
+            )
+        })
+        .collect();
+    assert_eq!(found[0], (Justification::Center, None));
+    assert_eq!(found[1].1, Some(600));
+}
+
+#[test]
 fn takes_the_first_override_of_a_level_and_the_last_num_pr_of_a_numbering_style() {
     let numbering = [
         definition(10, ""),
@@ -2076,4 +2127,92 @@ fn looks_for_the_default_style_among_the_styles_the_resolver_uses() {
     assert_eq!(default_with(4091).as_deref(), Some("Late"));
     assert_eq!(default_with(4092).as_deref(), Some("Normal"));
     assert_eq!(default_with(4100).as_deref(), Some("Normal"));
+}
+
+#[test]
+fn reads_a_negative_line_spacing_as_word_does() {
+    // Word reads w:line with its sign, as [MS-DOC]'s LSPD keeps it: a negative auto or
+    // atLeast value is exactly its size, a negative exact value at least its size
+    // (word-rules/E-value-line-negative.docx, #693). The properties keep it as written.
+    let spacing = |line: &str, rule: &str| {
+        format!(r#"<w:p><w:pPr><w:spacing w:line="{line}" w:lineRule="{rule}"/></w:pPr></w:p>"#)
+    };
+    let body = [
+        spacing("-240", "auto"),
+        spacing("-480", "auto"),
+        spacing("-480", "exact"),
+        spacing("-480", "atLeast"),
+        // Not negative: as written.
+        spacing("360", "auto"),
+        spacing("480", "exact"),
+        spacing("0", "auto"),
+        spacing("0", "exact"),
+        spacing("0", "atLeast"),
+    ]
+    .concat();
+    let document = build(&body, "", None);
+    let in_effect: Vec<LineSpacing> = formats(&document)
+        .iter()
+        .map(ParagraphFormat::line_spacing)
+        .collect();
+    assert_eq!(
+        in_effect,
+        [
+            LineSpacing::Exact(Pt(12.0)),
+            LineSpacing::Exact(Pt(24.0)),
+            LineSpacing::AtLeast(Pt(24.0)),
+            LineSpacing::Exact(Pt(24.0)),
+            LineSpacing::Multiple(1.5),
+            LineSpacing::Exact(Pt(24.0)),
+            LineSpacing::Multiple(0.0),
+            LineSpacing::Exact(Pt(0.0)),
+            LineSpacing::AtLeast(Pt(0.0)),
+        ]
+    );
+    let written = paragraphs(&document)[2]
+        .properties()
+        .spacing()
+        .unwrap()
+        .line();
+    assert_eq!(written, Some(LineSpacing::Exact(Pt(-24.0))));
+}
+
+#[test]
+fn takes_a_space_of_minus_one_twip_over_the_style_as_none_as_word_does() {
+    // Word keeps w:before and w:after of -1 and lets them override the 24 pt of the
+    // paragraph's style; it lays them out as it does 0
+    // (word-rules/E-value-spacing-minus-one.docx, #694).
+    let styles = r#"<w:style w:type="paragraph" w:styleId="Spaced"><w:pPr><w:spacing w:before="480" w:after="480"/></w:pPr></w:style>"#;
+    let spaced =
+        |spacing: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="Spaced"/>{spacing}</w:pPr></w:p>"#);
+    let body = [
+        spaced(r#"<w:spacing w:before="-1"/>"#),
+        spaced(r#"<w:spacing w:after="-1"/>"#),
+        spaced(r#"<w:spacing w:before="-1" w:after="-1"/>"#),
+        spaced(r#"<w:spacing w:before="-2pt" w:after="-0.5in"/>"#),
+        spaced(""),
+    ]
+    .concat();
+    let document = build(&body, styles, None);
+    let in_effect: Vec<(f64, f64)> = formats(&document)
+        .iter()
+        .map(|format| (format.before_spacing().0, format.after_spacing().0))
+        .collect();
+    assert_eq!(
+        in_effect,
+        [
+            (0.0, 24.0),
+            (24.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 0.0),
+            (24.0, 24.0)
+        ]
+    );
+    // The properties keep the values as written.
+    let properties = paragraphs(&document)[2].properties();
+    let spacing = properties.spacing().unwrap();
+    assert_eq!(
+        (spacing.before(), spacing.after()),
+        (Some(Pt(-0.05)), Some(Pt(-0.05)))
+    );
 }
