@@ -1660,11 +1660,11 @@
       "text_score": 0.9945
     },
     "tests/corpus/word-rules/E-footnote-rest-beside-text.docx": {
-      "line_agreement": 0.9549,
-      "page_break_agreement": 0.6,
-      "ssim_mean": 0.9827,
-      "ssim_min": 0.9626,
-      "text_score": 0.8939
+      "line_agreement": 1.0,
+      "page_break_agreement": 1.0,
+      "ssim_mean": 0.9911,
+      "ssim_min": 0.9827,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-footnote-separator.docx": {
       "line_agreement": 1.0,
@@ -1674,11 +1674,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-footnote-space-after.docx": {
-      "line_agreement": 0.8182,
-      "page_break_agreement": 0.6667,
-      "ssim_mean": 0.9925,
-      "ssim_min": 0.9814,
-      "text_score": 0.7189
+      "line_agreement": 1.0,
+      "page_break_agreement": 1.0,
+      "ssim_mean": 0.9981,
+      "ssim_min": 0.9945,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-footnote-start-continuous.docx": {
       "line_agreement": 1.0,
@@ -1717,16 +1717,16 @@
     "tests/corpus/word-rules/E-header-cut-distance.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.981,
-      "ssim_min": 0.9702,
-      "text_score": 0.9522
+      "ssim_mean": 0.9867,
+      "ssim_min": 0.9856,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-header-cut-first-line.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9735,
-      "ssim_min": 0.9508,
-      "text_score": 0.8514
+      "ssim_mean": 0.9881,
+      "ssim_min": 0.98,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-header-cut-first-picture.docx": {
       "line_agreement": 1.0,
@@ -1742,11 +1742,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-header-cut-margins.docx": {
-      "line_agreement": 0.9524,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9956,
-      "ssim_min": 0.9928,
-      "text_score": 0.9707
+      "ssim_mean": 0.9969,
+      "ssim_min": 0.9955,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-header-cut-page-sizes.docx": {
       "line_agreement": 1.0,
@@ -1758,15 +1758,15 @@
     "tests/corpus/word-rules/E-header-cut-room.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9547,
-      "ssim_min": 0.924,
-      "text_score": 0.6298
+      "ssim_mean": 0.9913,
+      "ssim_min": 0.9802,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-header-cut-table.docx": {
-      "line_agreement": 0.7049,
-      "ssim_mean": 0.8644,
-      "ssim_min": 0.8644,
-      "text_score": 0.7204
+      "line_agreement": 1.0,
+      "ssim_mean": 0.9885,
+      "ssim_min": 0.9885,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-header-cut-threshold-24.docx": {
       "line_agreement": 1.0,
