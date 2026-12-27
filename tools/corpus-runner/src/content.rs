@@ -54,8 +54,9 @@ pub const KINDS: [(&str, &[&str]); 21] = [
     ),
     ("line numbers", &["line numbers (w:lnnumtype)"]),
     ("page borders", &["page borders (w:pgborders)"]),
-    // Phase 1 lays out text frames as ordinary paragraphs and floating tables in the text
-    // flow, and reports both.
+    // Phase 1 lays out text frames as ordinary paragraphs, and floating tables in the text
+    // flow but for those of headers and footers that have a paragraph after them, and
+    // reports both.
     (
         "text frame",
         &["a text frame (w:framepr)", "a drop cap (w:framepr)"],
@@ -724,6 +725,12 @@ enum Open {
     Object { preview: bool, drawing: bool },
     /// The paragraphs of a text box.
     TextBox,
+    /// A header or a footer, and whether a floating table of its text still waits for the
+    /// paragraph after it, which it is anchored to: past other floating tables only. The
+    /// layout puts such a table at its place, and one without a paragraph in the text.
+    HeaderFooter { waiting: bool },
+    /// A table of the text of a header or footer, and whether it floats.
+    HeaderTable { floats: bool },
     /// A table cell.
     Cell,
     /// A paragraph, which may be hidden whole.
@@ -1106,9 +1113,16 @@ fn start(
             "framePr" => {
                 found.insert("text frame");
             }
-            "tblpPr" => {
-                found.insert("floating table");
-            }
+            "tblpPr" => match open
+                .iter_mut()
+                .rev()
+                .find(|e| matches!(e, Open::HeaderTable { .. } | Open::Cell))
+            {
+                Some(Open::HeaderTable { floats }) => *floats = true,
+                _ => {
+                    found.insert("floating table");
+                }
+            },
             "textDirection" => {
                 if w_value(tag, names, "val").is_some_and(|value| !HORIZONTAL.contains(&value)) {
                     found.insert("vertical text");
@@ -1161,6 +1175,12 @@ fn start(
             "txbxContent" => return Step::Open(Open::TextBox),
             "tbl" if in_text_box => {
                 found.insert("text box content");
+            }
+            "hdr" | "ftr" if open.is_empty() => {
+                return Step::Open(Open::HeaderFooter { waiting: false });
+            }
+            "tbl" if in_header_text(open) => {
+                return Step::Open(Open::HeaderTable { floats: false });
             }
             "tc" => return Step::Open(Open::Cell),
             _ => {}
@@ -1475,7 +1495,24 @@ fn end(element: Open, open: &mut [Open], hiding: &Hiding, found: &mut BTreeSet<&
             if !paragraph.shown && hiding.hides(paragraph.style, paragraph.mark) {
                 *found = paragraph.before;
                 found.extend(paragraph.section);
+            } else if in_header_text(open) {
+                // The paragraph after the floating tables that wait for one.
+                if let Some(Open::HeaderFooter { waiting }) = open.first_mut() {
+                    *waiting = false;
+                }
             }
+        }
+        Open::HeaderTable { floats } => {
+            if let Some(Open::HeaderFooter { waiting }) = open.first_mut() {
+                // A table of the text comes between a floating one and its paragraph.
+                if *waiting && !floats {
+                    found.insert("floating table");
+                }
+                *waiting = floats;
+            }
+        }
+        Open::HeaderFooter { waiting: true } => {
+            found.insert("floating table");
         }
         Open::Section { outside } => {
             let own = std::mem::replace(found, outside);
@@ -1556,6 +1593,18 @@ fn end(element: Open, open: &mut [Open], hiding: &Hiding, found: &mut BTreeSet<&
         }
         _ => {}
     }
+}
+
+/// Whether what comes next is of the text of a header or footer, in none of its tables and
+/// text boxes.
+fn in_header_text(open: &[Open]) -> bool {
+    matches!(open.first(), Some(Open::HeaderFooter { .. }))
+        && !open.iter().any(|element| {
+            matches!(
+                element,
+                Open::HeaderTable { .. } | Open::Cell | Open::TextBox
+            )
+        })
 }
 
 /// Whether the innermost run being read is hidden.
@@ -2071,6 +2120,45 @@ pub(crate) mod tests {
         // Kinds come in the order of KINDS, each once.
         let both = format!("{}{}{}", section(r#"<w:cols w:num="3"/>"#), chart, chart);
         assert_eq!(kinds(&both), ["chart", "columns"]);
+    }
+
+    #[test]
+    fn floating_tables_of_headers_are_found_where_no_paragraph_comes_after_them() {
+        // The layout puts a floating table of a header at its place when it has a paragraph
+        // after it to be anchored to, past other floating tables only, and reports the others.
+        let table = |position: &str, cell: &str| {
+            format!("<w:tbl><w:tblPr>{position}</w:tblPr><w:tr><w:tc>{cell}</w:tc></w:tr></w:tbl>")
+        };
+        let floating = table(r#"<w:tblpPr w:tblpY="10"/>"#, "<w:p/>");
+        let still = table("", "<w:p/>");
+        let within =
+            |content: &str| format!("<w:sdt><w:sdtContent>{content}</w:sdtContent></w:sdt>");
+        let hidden = "<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr></w:p>";
+        let in_header = |header: &str| scan_bytes(document("<w:p/>", header, "")).unwrap().kinds;
+        for header in [
+            format!("{floating}<w:p/>"),
+            format!("{floating}{floating}<w:p/>{still}<w:p/>"),
+            format!("{}<w:p/>", within(&floating)),
+            format!("{floating}{}", within("<w:p/>")),
+            format!("{floating}{hidden}<w:p/>"),
+            format!("{still}{still}"),
+        ] {
+            assert!(in_header(&header).is_empty(), "{header}");
+        }
+        for header in [
+            floating.clone(),
+            format!("<w:p/>{floating}"),
+            format!("{floating}{still}<w:p/>"),
+            format!("{floating}<w:p/>{floating}"),
+            // A hidden paragraph shows nothing, and the translation leaves it out.
+            format!("{floating}{hidden}"),
+            // In a table cell, though a paragraph comes after both tables.
+            format!("{}<w:p/>", table("", &format!("{floating}<w:p/>"))),
+        ] {
+            assert_eq!(in_header(&header), ["floating table"], "{header}");
+        }
+        // The body's are found with a paragraph after them too.
+        assert_eq!(kinds(&format!("{floating}<w:p/>")), ["floating table"]);
     }
 
     #[test]
