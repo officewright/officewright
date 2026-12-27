@@ -39,6 +39,8 @@ def load(name):
 
 
 rules = load("make-rule-docs")
+# Building them takes a tenth of a second, which every test would spend again; they are frozen.
+DOCUMENTS = tuple(rules.documents())
 
 
 def part(parts, name):
@@ -110,7 +112,7 @@ def carlito_line_height(size):
 
 class CommittedDocuments(unittest.TestCase):
     def test_match_the_generator_and_sources(self):
-        self.assertEqual(rules.check(rules.documents()), [])
+        self.assertEqual(rules.check(DOCUMENTS), [])
 
 
 class Check(unittest.TestCase):
@@ -127,7 +129,7 @@ class Check(unittest.TestCase):
             original = getattr(rules, name)
             setattr(rules, name, value)
             self.addCleanup(setattr, rules, name, original)
-        self.docs = rules.documents()
+        self.docs = DOCUMENTS
 
     def sources_row(self, name: str) -> str:
         return next(line for line in self.sources.read_text(encoding="utf-8").splitlines()
@@ -291,7 +293,7 @@ class Check(unittest.TestCase):
 
 class Packages(unittest.TestCase):
     def setUp(self):
-        self.docs = rules.documents()
+        self.docs = DOCUMENTS
 
     def test_names_are_unique(self):
         names = [doc.name for doc in self.docs]
@@ -300,6 +302,16 @@ class Packages(unittest.TestCase):
     def test_bytes_do_not_depend_on_the_run(self):
         for doc in self.docs:
             self.assertEqual(rules.package(doc), rules.package(doc), doc.name)
+
+    def test_markup_that_is_not_well_formed_is_refused(self):
+        doc = DOCUMENTS[0]
+        other = f'xmlns:v="{W[1:-1]}"'
+        for markup in ("<w:p>", "<w:p w:a='1' w:a='2'/>", f"<w:p {other} w:a='1' v:a='2'/>",
+                       "<nowhere:p/>", "&nbsp;"):
+            with self.subTest(markup), self.assertRaisesRegex(
+                ValueError, r"word/document\.xml is not well-formed XML"
+            ):
+                rules.parts(dataclasses.replace(doc, body=doc.body + markup))
 
     def test_entries_are_stored_with_a_fixed_date(self):
         for doc in self.docs:
@@ -6180,7 +6192,7 @@ class Batch14A(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.docs = {doc.name: doc for doc in rules.documents()}
+        cls.docs = {doc.name: doc for doc in DOCUMENTS}
 
     def load(self, name):
         """A document's parts, its body and its compatibility mode."""
@@ -7302,7 +7314,7 @@ class PartRelationships(unittest.TestCase):
     picture its markup names."""
 
     def setUp(self):
-        self.docs = rules.documents()
+        self.docs = DOCUMENTS
 
     def test_every_story_has_a_relationship_for_each_picture_and_no_other(self):
         seen = set()
@@ -7382,7 +7394,7 @@ class FloatingObjectDocuments(unittest.TestCase):
     """The documents of batch 14 part B: every claim of a label or comment against the markup."""
 
     def setUp(self):
-        self.docs = {doc.name: doc for doc in rules.documents()}
+        self.docs = {doc.name: doc for doc in DOCUMENTS}
         self.bodies = {}
 
     def parts(self, name):
@@ -8391,7 +8403,7 @@ class EmbeddedFontDocument(unittest.TestCase):
     FONT = "Liberation Mono"
 
     def setUp(self):
-        self.doc = next(doc for doc in rules.documents() if doc.name == "E-embedded-font")
+        self.doc = next(doc for doc in DOCUMENTS if doc.name == "E-embedded-font")
         self.parts = dict(rules.parts(self.doc))
         self.font = LIBERATION_MONO.read_bytes()
 
@@ -8474,7 +8486,7 @@ class EmbeddedFontDocument(unittest.TestCase):
             if name.endswith(".rels") and name != "word/_rels/fontTable.xml.rels":
                 self.assertNotIn(b"/font\"", data, name)
         # No other document embeds a font.
-        for doc in rules.documents():
+        for doc in DOCUMENTS:
             if doc.name != self.doc.name:
                 names = [n for n, _ in rules.parts(doc)]
                 self.assertFalse([n for n in names if "fonts/" in n or n.endswith(".odttf")],
@@ -8589,7 +8601,7 @@ class BatchFourteen(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.docs = {doc.name: doc for doc in rules.documents()}
+        cls.docs = {doc.name: doc for doc in DOCUMENTS}
 
     def parts(self, name):
         return dict(rules.parts(self.docs[name]))
@@ -9733,7 +9745,7 @@ class SubscriptDropDerived(unittest.TestCase):
     }
 
     def setUp(self):
-        self.doc = next(doc for doc in rules.documents()
+        self.doc = next(doc for doc in DOCUMENTS
                         if doc.name == "E-subscript-drop-derived")
         self.parts = dict(rules.parts(self.doc))
         self.paragraphs = ElementTree.fromstring(self.parts["word/document.xml"]).findall(
@@ -9834,7 +9846,7 @@ class InlineVmlBoxPlaces(unittest.TestCase):
     BEFORE = re.compile(r"(\d+) pt space before")
 
     def body(self, name):
-        doc = next(doc for doc in rules.documents() if doc.name == name)
+        doc = next(doc for doc in DOCUMENTS if doc.name == name)
         self.assertEqual(doc.mode, 15)
         return ElementTree.fromstring(dict(rules.parts(doc))["word/document.xml"]).find(
             f"{W}body")
@@ -10001,7 +10013,7 @@ class InlineVmlBoxContexts(unittest.TestCase):
     BEFORE = re.compile(r"(\d+) pt space before")
 
     def body(self, name):
-        doc = next(doc for doc in rules.documents() if doc.name == name)
+        doc = next(doc for doc in DOCUMENTS if doc.name == name)
         self.assertEqual(doc.mode, 15)
         return ElementTree.fromstring(dict(rules.parts(doc))["word/document.xml"]).find(
             f"{W}body")
@@ -10109,7 +10121,7 @@ class WrapPastPage(unittest.TestCase):
     its markup and the page's geometry."""
 
     def setUp(self):
-        doc = next(doc for doc in rules.documents() if doc.name == "E-wrap-past-page")
+        doc = next(doc for doc in DOCUMENTS if doc.name == "E-wrap-past-page")
         self.assertEqual(doc.mode, 15)
         self.body = ElementTree.fromstring(dict(rules.parts(doc))["word/document.xml"]).find(
             f"{W}body")
@@ -10256,7 +10268,7 @@ class WrapParts(unittest.TestCase):
     SIZE = (60.0, 160.0)
 
     def doc(self, name):
-        return next(doc for doc in rules.documents() if doc.name == name)
+        return next(doc for doc in DOCUMENTS if doc.name == name)
 
     def cases(self, name):
         """Each case by number: its label and the paragraphs after it up to the next label
@@ -10657,7 +10669,7 @@ class SolidusBreak(unittest.TestCase):
     def test_cases(self):
         bodies = {}
         for name, mode in (("E-solidus-break", 15), ("E-solidus-break-14", 14)):
-            doc = next(doc for doc in rules.documents() if doc.name == name)
+            doc = next(doc for doc in DOCUMENTS if doc.name == name)
             parts = dict(rules.parts(doc))
             self.assertEqual((doc.mode, compat_mode(parts)), (mode, mode))
             self.assertTrue(doc.purpose.endswith(f"in compatibility mode {mode}"))
@@ -10798,7 +10810,7 @@ class SpaceBeforeTopTwins(unittest.TestCase):
     NOTE = " (in this mode the paragraph mark after the break may start this page)"
 
     def body(self, name):
-        doc = next(doc for doc in rules.documents() if doc.name == name)
+        doc = next(doc for doc in DOCUMENTS if doc.name == name)
         parts = dict(rules.parts(doc))
         return doc, parts, ElementTree.fromstring(parts["word/document.xml"]).find(f"{W}body")
 
@@ -10894,7 +10906,7 @@ class VmlRelativeValues(unittest.TestCase):
     def test_every_relative_position_is_one_word_takes(self):
         written = {"horizontal": set(), "vertical": set()}
         declaration = re.compile(rb"mso-position-(horizontal|vertical)-relative\s*:\s*([^;\"]*)")
-        for doc in rules.documents():
+        for doc in DOCUMENTS:
             for name, data in rules.parts(doc):
                 for axis, value in declaration.findall(data):
                     axis, value = axis.decode(), value.decode()
@@ -10909,7 +10921,7 @@ OFFICE = "{urn:schemas-microsoft-com:office:office}"
 
 
 def doc_named(name):
-    return next(doc for doc in rules.documents() if doc.name == name)
+    return next(doc for doc in DOCUMENTS if doc.name == name)
 
 
 def doc_part(doc, name):
@@ -11125,7 +11137,7 @@ class ObjectLineHeight(unittest.TestCase):
     LIBERATION = CARLITO.parents[1] / "liberation" / "LiberationSans-Regular.ttf"
 
     def docs(self):
-        found = [doc for doc in rules.documents() if doc.name.startswith("E-object-line-")]
+        found = [doc for doc in DOCUMENTS if doc.name.startswith("E-object-line-")]
         self.assertEqual({(doc.name, doc.mode, "noLeading" in doc.compat_flags)
                           for doc in found}, self.NAMES)
         return found
@@ -13006,7 +13018,7 @@ class AnchorOpenCases(unittest.TestCase):
             for _, p in self.cases(name).values():
                 self.assertLess(carlito_width(b14_text(p)) + 12, width - left - right,
                                 f"{name}: {b14_text(p)}")
-        self.assertEqual([doc.name for doc in rules.documents()][-len(self.NAMES):],
+        self.assertEqual([doc.name for doc in DOCUMENTS][-len(self.NAMES):],
                          list(self.NAMES))
 
     def anchored_after(self, name, label_p):
@@ -13295,7 +13307,7 @@ class PositionCases:
         self.assertEqual(gap, 0)
         self.ascent, self.descent, self.gap = ascent, descent, gap
         self.superscript, self.offset = superscript, offset
-        self.docs = [doc for doc in rules.documents()
+        self.docs = [doc for doc in DOCUMENTS
                      if doc.name in (self.PREFIX, f"{self.PREFIX}-12")]
         self.assertEqual({(doc.name, doc.mode) for doc in self.docs},
                          {(self.PREFIX, 15), (f"{self.PREFIX}-12", 12)})
