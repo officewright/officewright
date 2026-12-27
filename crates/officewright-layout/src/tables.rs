@@ -925,7 +925,9 @@ impl<'d, 'l> Prepared<'d, 'l> {
 
     /// The height of the piece that cuts `laid`'s row after `takes` of its cells, in
     /// `room`, between its borders: its content with the cells' margins, filled to the
-    /// row's least height by the last piece as far as `room` lets it.
+    /// row's least height ([`Self::least_height`]) by the last piece as far as `room` lets
+    /// it. That the pieces, each with its margins, make that height together is a
+    /// hypothesis: no Word render cuts such a row.
     fn cut_content(&self, laid: &LaidBand<'d>, takes: &[usize], room: f64) -> Option<f64> {
         let rows = laid.rows.clone();
         let (above, below) = (self.thickness(rows.start), self.thickness(rows.end));
@@ -946,7 +948,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 self.table.rows().get(rows.start).map(Row::height)
             {
                 let put = laid.put.unwrap_or(0.0);
-                height = height.max((least.0 - put).min(room - above - below));
+                let least = self.least_height(rows.start, least);
+                height = height.max((least - put).min(room - above - below));
             }
         }
         Some(height)
@@ -1073,7 +1076,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 .max(laid.continued.get(offset).copied().unwrap_or(0.0))
             };
             let height = match self.table.rows().get(row).map(Row::height) {
-                Some(RowHeight::AtLeast(least)) => content.max(least.0),
+                Some(RowHeight::AtLeast(least)) => content.max(self.least_height(row, least)),
                 // The height runs from the top of the row's top border to the top of the
                 // next row's (Word's render of `E-table-row-exact-height.docx`), and Word
                 // adds the row's largest bottom margin (MS-OI29500 2.1.180 d).
@@ -1331,6 +1334,24 @@ impl<'d, 'l> Prepared<'d, 'l> {
         MARGIN_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
         cell.margins()
             .unwrap_or_else(|| self.table.props().cell_margins())
+    }
+
+    /// The least height of row `row`, whose height rule says at least `least`, below its
+    /// top border: Word adds the cells' top and bottom margins to it, and the border, which
+    /// [`thickness`](Self::thickness) gives. Its render of
+    /// `business/form-gsa-dira-dias-template.docx` (page 2, Word 2013's mode, margins of
+    /// 5 pt above and below, borders of 1 pt) puts the next row's text 47.0 pt below that
+    /// of a row of at least 36 pt with one line, and 46.2 pt below that of one of at least
+    /// 35.25 pt with two; that of `business/report-hhs-usability-test-report.docx` (page 3,
+    /// Word 2007's mode, a top margin of 2.15 pt, borders of 0.5 pt) 14.7 pt below that of
+    /// a row of at least 12.1 pt with one line. In both the cells of a row have the same
+    /// margins. Hypotheses until a Word render: where they differ, the row's largest top and
+    /// largest bottom margin count, as the largest bottom margin does for an exact height
+    /// and as, in Word's render of `E-table-row-exact-margins.docx` (case 02), the largest
+    /// top margin does for where the text of every cell of the row starts; and the cells
+    /// merged into the cells above and those that hide their mark count with theirs.
+    fn least_height(&self, row: usize, least: Pt) -> f64 {
+        least.0 + self.largest_margin(row, CellMargins::top) + self.largest_bottom_margin(row)
     }
 
     /// The largest bottom margin of the cells of row `row`.
@@ -3815,6 +3836,25 @@ mod tests {
                 .expect("the text")
         };
         assert_eq!((y("C") - y("B"), y("D") - y("C")), (20.0, 20.0));
+        // Nor beside the first cell of another merge.
+        let merged = |merge| own("C").with_vertical_merge(merge);
+        let table = Table::default()
+            .with_grid([Pt(100.0), Pt(100.0)])
+            .with_rows(vec![
+                row(vec![boxed(VerticalMerge::Restart), own("B")]),
+                row(vec![
+                    boxed(VerticalMerge::Continue),
+                    merged(VerticalMerge::Restart),
+                ]),
+                row(vec![own("D"), merged(VerticalMerge::Continue)]),
+            ]);
+        let (_, bands) = laid(&document, &table, (400.0, &[]));
+        let baselines = glyphs(&bands[0]);
+        let y = |text: &str| baselines.iter().find(|(_, _, drawn)| drawn == text);
+        let (Some(b), Some(c)) = (y("B"), y("C")) else {
+            panic!("{baselines:?}");
+        };
+        assert_eq!(c.1 - b.1, 20.0);
     }
 
     #[test]
@@ -3887,6 +3927,23 @@ mod tests {
             ]),
             27.0
         );
+        // The row's largest top margin above that taller line, whichever cell has it.
+        let margins = CellMargins::default().with_top(Pt(7.0));
+        let spaced = |cell: Cell| cell.with_margins(Some(margins));
+        let taller = vec![spaced(go_on(30.0, 0.0)), start(1, 20.0, 0.0)];
+        assert_eq!(below(taller), 37.0);
+        let taller = vec![go_on(30.0, 0.0), spaced(start(1, 20.0, 0.0))];
+        assert_eq!(below(taller), 37.0);
+        // A merge that starts with a table counts with the table's first row and the line
+        // below it, whether the table ends there or goes on.
+        for rows in [1, 2] {
+            let nested = Table::default()
+                .with_grid([Pt(50.0)])
+                .with_props(fixed_props().with_borders(borders(2.0)))
+                .with_rows(vec![row(vec![cell(vec![lines(style, 1, "C")])]); rows]);
+            let nested = cell(vec![nested.into()]).with_vertical_merge(VerticalMerge::Restart);
+            assert_eq!(below(vec![go_on(20.0, 0.0), nested]), 24.0, "{rows}");
+        }
     }
 
     #[test]
@@ -4218,6 +4275,148 @@ mod tests {
                 text("D", first + 44.0),
             ]
         );
+    }
+
+    #[test]
+    fn a_row_s_least_height_leaves_room_for_its_cells_margins_and_its_border() {
+        // Word's renders of business/form-gsa-dira-dias-template (page 2, Word 2013's mode):
+        // a row of at least 36 pt with one line, margins of 5 pt above and below and a
+        // border of 1 pt is 47 pt high; and of business/report-hhs-usability-test-report
+        // (page 3, Word 2007's mode): one of at least 12.1 pt with a top margin of 2.15 pt
+        // and a border of 0.5 pt, 14.75 pt.
+        let margins = |top: f64, bottom: f64| {
+            Some(
+                CellMargins::default()
+                    .with_top(Pt(top))
+                    .with_bottom(Pt(bottom)),
+            )
+        };
+        // Each cell: its lines, how high each is, and its margins.
+        type Held = (usize, f64, Option<CellMargins>);
+        let height = |mode: CompatMode, (least, border): (f64, f64), cells: &[Held]| {
+            let (document, style) = document(mode);
+            let cells: Vec<Cell> = cells
+                .iter()
+                .map(|&(count, high, margins)| {
+                    let line = Paragraph::new(style)
+                        .with_props(ParagraphProps::default().with_spacing(
+                            Spacing::default().with_line(LineSpacing::Exact(Pt(high))),
+                        ))
+                        .with_inlines([Inline::text("A", style)]);
+                    cell(vec![line.into(); count]).with_margins(margins)
+                })
+                .collect();
+            // A row below, so that the band has its top border only.
+            let below = row(cells.iter().map(|_| cell(Vec::new())).collect());
+            let table = Table::default()
+                .with_grid(vec![Pt(100.0); cells.len()])
+                .with_props(fixed_props().with_borders(borders(border)))
+                .with_rows(vec![
+                    row(cells).with_height(RowHeight::AtLeast(Pt(least))),
+                    below,
+                ]);
+            let (_, bands) = laid(&document, &table, (400.0, &[]));
+            bands[0].height.0
+        };
+        let form = margins(5.0, 5.0);
+        let cases = [
+            // The form's row, and the report's, whose line is 11.5 pt high.
+            (
+                CompatMode::Word2013,
+                (36.0, 1.0),
+                vec![(1, 13.0, form)],
+                47.0,
+            ),
+            (
+                CompatMode::Word2007,
+                (12.1, 0.5),
+                vec![(1, 11.5, margins(2.15, 0.0))],
+                14.75,
+            ),
+            // Text higher than the least height, both with the margins, and text that is
+            // higher only with them.
+            (
+                CompatMode::Word2013,
+                (36.0, 1.0),
+                vec![(2, 20.0, form)],
+                51.0,
+            ),
+            (
+                CompatMode::Word2013,
+                (45.0, 1.0),
+                vec![(2, 20.0, form)],
+                56.0,
+            ),
+            // Hypothesis: of cells with different margins, the largest on each side.
+            (
+                CompatMode::Word2013,
+                (36.0, 1.0),
+                vec![(1, 13.0, margins(10.0, 1.0)), (1, 13.0, margins(2.0, 4.0))],
+                51.0,
+            ),
+        ];
+        for (mode, rule, cells, expected) in cases {
+            let height = height(mode, rule, &cells);
+            assert!(
+                (height - expected).abs() < 1e-9,
+                "{mode:?}, {rule:?}: {height} for {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_pieces_of_a_cut_row_fill_its_least_height_with_its_cells_margins() {
+        // Hypothesis, as no Word render cuts a row that its least height makes taller: the
+        // pieces of a row of at least 200 pt, with margins of 5 pt above and 3 pt below,
+        // make 208 pt together, as the row does whole.
+        let (document, style) = document(CompatMode::Word2013);
+        let table = Table::default()
+            .with_grid([Pt(100.0)])
+            .with_props(fixed_props())
+            .with_rows([row(vec![
+                cell(vec![lines(style, 6, "A")]).with_margins(Some(
+                    CellMargins::default()
+                        .with_top(Pt(5.0))
+                        .with_bottom(Pt(3.0)),
+                )),
+            ])
+            .with_height(RowHeight::AtLeast(Pt(200.0)))]);
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let mut leaders = LeaderBudget::default();
+        let mut measured = Measured::new();
+        let mut context = Context {
+            document: &document,
+            fonts: &mut fonts,
+            shaper: &mut shaper,
+            leaders: &mut leaders,
+            values: None,
+            measured: &mut measured,
+        };
+        let prepared = Prepared::new(&table, &[], Pt(200.0), &Location::default(), &mut context);
+        // The room of each piece in turn, and the heights: whole; three lines with the
+        // margins, and what is left of 208 pt; and that as far as the page leaves room.
+        let cases: [(&[Option<f64>], &[f64]); 3] = [
+            (&[None], &[208.0]),
+            (&[Some(70.0), Some(1000.0)], &[68.0, 140.0]),
+            (&[Some(70.0), Some(100.0)], &[68.0, 100.0]),
+        ];
+        let mut budget = usize::MAX;
+        for (rooms, expected) in cases {
+            let mut laid = prepared.lay_out(0, &mut context);
+            let mut heights = Vec::new();
+            for &room in rooms {
+                let flags = (false, true);
+                let trial = prepared.trial(&laid, room, flags).expect("a trial").height;
+                let piece = prepared
+                    .piece(&mut laid, (room, &mut budget), flags, &mut context)
+                    .expect("a piece");
+                assert!((piece.drawn.height.0 - trial).abs() < 1e-9, "{trial}");
+                heights.push(piece.drawn.height.0);
+            }
+            assert_eq!(heights, expected, "{rooms:?}");
+        }
     }
 
     #[test]
