@@ -242,8 +242,9 @@ fn underlines_strikes_and_highlights_follow_the_text() -> TestResult {
     let ((x1, y1), (x2, y2)) = ends(line);
     assert_eq!((x1, x2), (0, (width * 20.0).round() as i64));
     // Below the baseline, where Liberation Sans puts it: the top of the stroke 67 units
-    // of 2048 down (`underlinePosition`), 150 units thick, so its middle 0.76 pt down.
-    let middle = (((67.0 + 1854.0) + (67.0 + 75.0)) / 2048.0 * 11.0 * 20.0_f64).round() as i64;
+    // of 2048 down (`underlinePosition`), 150 units thick, 0.36 and 0.84 pt rounded to
+    // 1/600 in as Word rounds them (#309), so its middle 0.78 pt down.
+    let middle = (((67.0 + 1854.0) / 2048.0 * 11.0 + 0.36 + 0.42) * 20.0_f64).round() as i64;
     assert_eq!((y1, y2), (middle, middle));
     // Words only: two lines, the space left out.
     let painted = paint(&book, &document, &[paragraph(words)]);
@@ -1282,5 +1283,254 @@ fn the_leader_bound_is_shared_by_the_paragraphs_of_a_document() -> TestResult {
     );
     let together = leader_glyphs(&three);
     assert!(together <= 1 << 18, "{together}");
+    Ok(())
+}
+
+#[test]
+fn small_capitals_and_a_superscript_get_one_continuous_underline() -> TestResult {
+    use officewright_layout::ir::VerticalPosition;
+
+    // Word's reference of `E-underline.docx` (#309): small capitals and a superscript
+    // ("1st") get one continuous line at the run's formatted size and place, with no step:
+    // every piece's underline at the same height and of the same thickness as the plain
+    // text's.
+    let book = book()?;
+    let mut document = Document::default();
+    let underline = || Some(Underline::default());
+    let plain = document.add_run_style(base().with_underline(underline()));
+    let superscript = document.add_run_style(
+        base()
+            .with_underline(underline())
+            .with_vertical(VerticalPosition::Superscript),
+    );
+    let small = document.add_run_style(base().with_underline(underline()).with_small_caps(true));
+    let painted = paint(
+        &book,
+        &document,
+        &[one_paragraph(
+            plain,
+            vec![
+                Inline::text("1", plain),
+                Inline::text("st", superscript),
+                Inline::text(" Small Caps", small),
+            ],
+        )],
+    );
+    let lines = items(&painted, "line");
+    assert!(lines.len() >= 3, "{}", painted.text());
+    let ys: Vec<i64> = lines.iter().map(|line| ends(line).0.1).collect();
+    assert!(
+        ys.iter().all(|y| Some(y) == ys.first()),
+        "{}",
+        painted.text()
+    );
+    // The thickness, the fourth field of `line x1,y1 x2,y2 thickness style colour`.
+    let thicknesses: Vec<&str> = lines
+        .iter()
+        .map(|line| line.split_whitespace().nth(3).unwrap_or_default())
+        .collect();
+    assert!(
+        thicknesses.iter().all(|t| Some(t) == thicknesses.first()),
+        "{}",
+        painted.text()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_single_underline_is_placed_and_sized_by_the_face_on_word_s_grid() -> TestResult {
+    // Issue #309: Word places and sizes a single underline by the face's `post` table at
+    // the run's size, the distance of its top below the baseline and its thickness each
+    // rounded to 1/600 in (0.12 pt), as `E-underline.docx` (11 pt) and
+    // `E-underline-24.docx` (24 pt) show in Calibri. The test fonts' `post` tables:
+    // Liberation Sans -67 and 150 units of 2048, Carlito -103 and 194.
+    let book = book()?;
+    let cases = [
+        // The top below the baseline and the thickness drawn; the face's in comments.
+        ("Liberation Sans", 11.0, 0.36, 0.84), // 0.3599 and 0.8057 pt
+        ("Liberation Sans", 24.0, 0.84, 1.8),  // 0.7852 and 1.7578 pt
+        ("Carlito", 11.0, 0.6, 1.08),          // 0.5532 and 1.0420 pt
+        ("Carlito", 24.0, 1.2, 2.28),          // 1.2070 and 2.2734 pt
+    ];
+    let twips = |pt: f64| (pt * 20.0).round() as i64;
+    for (family, size, top, thickness) in cases {
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new(family))
+                .with_size(Pt(size))
+                .with_underline(Some(Underline::default())),
+        );
+        let paragraph = one_paragraph(style, vec![Inline::text("Underlined", style)]);
+        let baseline = fuzzing::lay_out(&book, &document, &paragraph, 300.0)
+            .lines()
+            .first()
+            .map(|line| line.baseline())
+            .ok_or("a line")?;
+        let painted = paint(&book, &document, &[paragraph]);
+        let lines = items(&painted, "line");
+        let [line] = lines.as_slice() else {
+            return Err(format!("{family} {size}: {}", painted.text()).into());
+        };
+        let ((_, y1), (_, y2)) = ends(line);
+        let middle = twips(baseline + top + thickness / 2.0);
+        assert_eq!((y1, y2), (middle, middle), "{family} {size}: {line}");
+        // The thickness, the fourth field of `line x1,y1 x2,y2 thickness style colour`.
+        let width: Option<i64> = line.split_whitespace().nth(3).and_then(|w| w.parse().ok());
+        assert_eq!(width, Some(twips(thickness)), "{family} {size}: {line}");
+    }
+    Ok(())
+}
+
+#[test]
+fn dotted_underlines_start_at_each_run_and_waves_keep_their_pen() -> TestResult {
+    // Issue #309: Word starts the dots of each run at its left edge, not where the run
+    // before left them, and draws a wave with a pen of 0.24 pt whatever the size.
+    let book = book()?;
+    let mut document = Document::default();
+    let mut underlined = |kind: UnderlineKind, size: f64| {
+        document.add_run_style(
+            base()
+                .with_size(Pt(size))
+                .with_underline(Some(Underline::default().with_kind(kind))),
+        )
+    };
+    let dotted = underlined(UnderlineKind::Dotted, 11.0);
+    let also_dotted = underlined(UnderlineKind::Dotted, 11.0);
+    let wavy = underlined(UnderlineKind::Wave, 24.0);
+    let painted = paint(
+        &book,
+        &document,
+        &[one_paragraph(
+            dotted,
+            vec![
+                Inline::text("One", dotted),
+                Inline::text("Two", also_dotted),
+                Inline::text("Wavy", wavy),
+            ],
+        )],
+    );
+    let lines = items(&painted, "line");
+    let [first, second, wave] = lines.as_slice() else {
+        return Err(painted.text().into());
+    };
+    assert!(first.contains(" underline-dotted "), "{first}");
+    assert!(second.contains(" underline-dotted "), "{second}");
+    // Each run its own line, the second from where the first ends.
+    let ((start, _), (end, _)) = ends(first);
+    assert_eq!(start, 0, "{first}");
+    assert_eq!(ends(second).0.0, end, "{second}");
+    // The wave at 24 pt: a pen of 0.24 pt, 5 twips.
+    assert!(wave.contains(" 5 underline-wave "), "{wave}");
+    Ok(())
+}
+
+#[test]
+fn a_superscript_underlined_alone_keeps_its_line_under_its_raised_text() -> TestResult {
+    use officewright_layout::ir::VerticalPosition;
+
+    // Review of #769: Word's reference of `E-underline-24`, case 19, underlines a superscript
+    // whose neighbours are not underlined under the raised superscript itself, at its drawn
+    // size, where "1st" with "1" underlined too gets one line on the baseline.
+    let book = book()?;
+    let mut document = Document::default();
+    let plain = document.add_run_style(base());
+    let superscript = document.add_run_style(
+        base()
+            .with_underline(Some(Underline::default()))
+            .with_vertical(VerticalPosition::Superscript),
+    );
+    let on_baseline = document.add_run_style(base().with_underline(Some(Underline::default())));
+    let line = |middle| -> TestResult<(i64, i64)> {
+        let painted = paint(
+            &book,
+            &document,
+            &[one_paragraph(
+                plain,
+                vec![
+                    Inline::text("base ", plain),
+                    Inline::text("123", middle),
+                    Inline::text(" base", plain),
+                ],
+            )],
+        );
+        let lines = items(&painted, "line");
+        let first = lines.first().ok_or("an underline")?;
+        let thickness = first
+            .split_whitespace()
+            .nth(3)
+            .and_then(|t| t.parse().ok())
+            .ok_or("a thickness")?;
+        Ok((ends(first).0.1, thickness))
+    };
+    let (alone, alone_thickness) = line(superscript)?;
+    let (beside, beside_thickness) = line(on_baseline)?;
+    // Twips from the top: the lone superscript's line is at least 2 pt higher, and thinner.
+    assert!(alone < beside - 40, "{alone} {beside}");
+    assert!(
+        alone_thickness < beside_thickness,
+        "{alone_thickness} {beside_thickness}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stretch_of_underlined_text_on_the_baseline_takes_its_superscripts_into_its_line() -> TestResult
+{
+    use officewright_layout::ir::VerticalPosition;
+
+    // Review of #769: Word draws one line along underlined text that holds text on the
+    // baseline (`E-underline`, "1st"). A superscript split over two runs joins that line
+    // whole, and so does one before the text; superscripts underlined beside each other
+    // with no text on the baseline keep their line under their raised text.
+    let book = book()?;
+    let mut document = Document::default();
+    let plain = document.add_run_style(base());
+    let underlined = || base().with_underline(Some(Underline::default()));
+    let on_baseline = document.add_run_style(underlined());
+    let superscript = || underlined().with_vertical(VerticalPosition::Superscript);
+    let (first, second) = (
+        document.add_run_style(superscript()),
+        document.add_run_style(superscript()),
+    );
+    // The height of every underline of a paragraph, in twips from the top.
+    let heights = |middle: Vec<Inline>| -> Vec<i64> {
+        let mut inlines = vec![Inline::text("base ", plain)];
+        inlines.extend(middle);
+        inlines.push(Inline::text(" base", plain));
+        let painted = paint(&book, &document, &[one_paragraph(plain, inlines)]);
+        items(&painted, "line")
+            .iter()
+            .map(|line| ends(line).0.1)
+            .collect()
+    };
+    let one_height =
+        |heights: &[i64]| heights.len() >= 2 && heights.iter().all(|y| *y == heights[0]);
+    let alone = heights(vec![Inline::text("st", first)]);
+    let beside = heights(vec![Inline::text("1", on_baseline)]);
+    let [raised] = alone.as_slice() else {
+        panic!("{alone:?}");
+    };
+    let [baseline] = beside.as_slice() else {
+        panic!("{beside:?}");
+    };
+    assert!(raised < &(baseline - 40), "{alone:?} {beside:?}");
+    // "1" on the baseline, then "s" and "t" in two runs of superscript: one line.
+    let split = heights(vec![
+        Inline::text("1", on_baseline),
+        Inline::text("s", first),
+        Inline::text("t", second),
+    ]);
+    assert!(one_height(&split) && split[0] == *baseline, "{split:?}");
+    // The superscript first, the text on the baseline after it: one line.
+    let before = heights(vec![
+        Inline::text("s", first),
+        Inline::text("t", second),
+        Inline::text("1", on_baseline),
+    ]);
+    assert!(one_height(&before) && before[0] == *baseline, "{before:?}");
+    // Two superscripts underlined beside each other and nothing on the baseline: raised.
+    let raised_only = heights(vec![Inline::text("s", first), Inline::text("t", second)]);
+    assert!(raised_only.iter().all(|y| y == raised), "{raised_only:?}");
     Ok(())
 }
