@@ -1393,8 +1393,8 @@
     },
     "tests/corpus/word-rules/E-color-hash.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9854,
-      "ssim_min": 0.9854,
+      "ssim_mean": 0.993,
+      "ssim_min": 0.993,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-cut-lines-shapes.docx": {
@@ -1456,11 +1456,11 @@
       "text_score": 0.7967
     },
     "tests/corpus/word-rules/E-endnote-numbering-settings.docx": {
-      "line_agreement": 0.2143,
+      "line_agreement": 0.4286,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9947,
+      "ssim_mean": 0.9948,
       "ssim_min": 0.9902,
-      "text_score": 0.7394
+      "text_score": 0.7652
     },
     "tests/corpus/word-rules/E-endnote-section-end-section.docx": {
       "line_agreement": 0.5556,
@@ -1852,10 +1852,10 @@
     },
     "tests/corpus/word-rules/E-keepnext-last-lines.docx": {
       "line_agreement": 1.0,
-      "page_break_agreement": 0.6875,
-      "ssim_mean": 0.899,
-      "ssim_min": 0.0,
-      "text_score": 0.6513
+      "page_break_agreement": 1.0,
+      "ssim_mean": 0.987,
+      "ssim_min": 0.9646,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-line-at-least.docx": {
       "line_agreement": 1.0,
@@ -1970,8 +1970,8 @@
     "tests/corpus/word-rules/E-number-formats-languages.docx": {
       "line_agreement": 0.9231,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9981,
-      "ssim_min": 0.9934,
+      "ssim_mean": 0.998,
+      "ssim_min": 0.9933,
       "text_score": 0.9927
     },
     "tests/corpus/word-rules/E-number-formats-letters.docx": {
@@ -1985,7 +1985,7 @@
       "line_agreement": 0.9057,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.9943,
-      "ssim_min": 0.9768,
+      "ssim_min": 0.9767,
       "text_score": 0.9054
     },
     "tests/corpus/word-rules/E-number-formats.docx": {
@@ -2066,14 +2066,14 @@
     },
     "tests/corpus/word-rules/E-paragraph-units-normal.docx": {
       "line_agreement": 0.9,
-      "ssim_mean": 0.8314,
-      "ssim_min": 0.8314,
+      "ssim_mean": 0.832,
+      "ssim_min": 0.832,
       "text_score": 0.9979
     },
     "tests/corpus/word-rules/E-paragraph-units-sizes.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.941,
-      "ssim_min": 0.941,
+      "ssim_mean": 0.9413,
+      "ssim_min": 0.9413,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-paragraph-units.docx": {
@@ -2212,14 +2212,14 @@
     },
     "tests/corpus/word-rules/E-style-id-missing.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9873,
-      "ssim_min": 0.9873,
+      "ssim_mean": 0.9946,
+      "ssim_min": 0.9946,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-style-id-repeated.docx": {
-      "line_agreement": 0.6,
-      "ssim_mean": 0.9856,
-      "ssim_min": 0.9856,
+      "line_agreement": 1.0,
+      "ssim_mean": 0.9919,
+      "ssim_min": 0.9919,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-style-toggles-defaults.docx": {
@@ -2311,8 +2311,8 @@
     },
     "tests/corpus/word-rules/E-tab-leader-no-underscore.docx": {
       "line_agreement": 0.5,
-      "ssim_mean": 0.8923,
-      "ssim_min": 0.8923,
+      "ssim_mean": 0.9793,
+      "ssim_min": 0.9793,
       "text_score": 0.7109
     },
     "tests/corpus/word-rules/E-tab-leader.docx": {
@@ -2931,27 +2931,27 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-value-hanging-negative.docx": {
-      "line_agreement": 0.8667,
-      "ssim_mean": 0.9759,
-      "ssim_min": 0.9759,
+      "line_agreement": 1.0,
+      "ssim_mean": 0.9865,
+      "ssim_min": 0.9865,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-value-line-negative.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.7901,
-      "ssim_min": 0.7901,
+      "ssim_mean": 0.9793,
+      "ssim_min": 0.9793,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-value-spacing-minus-one.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.8832,
-      "ssim_min": 0.8832,
+      "ssim_mean": 0.9943,
+      "ssim_min": 0.9943,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-value-theme-tint-short.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9897,
-      "ssim_min": 0.9897,
+      "ssim_mean": 0.9918,
+      "ssim_min": 0.9918,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-vml-anchor-align.docx": {

@@ -1531,7 +1531,7 @@ fn reads_the_properties_written_on_a_run() {
 #[test]
 fn reads_invalid_property_values_as_not_set() {
     let document = open(
-        r#"<w:p><w:r><w:rPr><w:b w:val="yes"/><w:sz w:val="big"/><w:color w:val="red" w:themeTint="1"/><w:u w:val="squiggly"/><w:w w:val="601"/><w:rFonts w:asciiTheme="majorLatin"/><w:i/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+        r#"<w:p><w:r><w:rPr><w:b w:val="yes"/><w:sz w:val="big"/><w:color w:val="red" w:themeTint="100"/><w:u w:val="squiggly"/><w:w w:val="601"/><w:rFonts w:asciiTheme="majorLatin"/><w:i/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
     );
     let properties = first_run(&document).properties();
     assert_eq!(properties.bold(), None);
@@ -1557,6 +1557,73 @@ fn reads_invalid_property_values_as_not_set() {
         messages[6]
             .ends_with(r#": w:rFonts w:asciiTheme="majorLatin" is not valid; it is ignored"#)
     );
+}
+
+#[test]
+fn reads_a_colour_with_a_hash_before_its_digits_as_word_does() {
+    // Word reads "#FF0000" as "FF0000" in the colour of text and of an underline and in
+    // the fill of run and paragraph shading (word-rules/E-color-hash.docx, #689).
+    let document = open(
+        r##"<w:p><w:pPr><w:shd w:val="clear" w:color="auto" w:fill="#BFBFBF"/></w:pPr><w:r><w:rPr><w:color w:val="#FF0000"/><w:u w:val="single" w:color="#00ff80"/><w:shd w:val="clear" w:color="auto" w:fill="#808080"/></w:rPr><w:t>x</w:t></w:r></w:p>"##,
+    );
+    assert!(messages(&document).is_empty(), "{:?}", messages(&document));
+    let run = first_run(&document).properties();
+    let read = [
+        run.color().and_then(Color::value),
+        run.underline()
+            .and_then(|underline| underline.color().value()),
+        run.shading().and_then(|shading| shading.fill().value()),
+        first_paragraph(&document)
+            .properties()
+            .shading()
+            .and_then(|shading| shading.fill().value()),
+    ];
+    assert_eq!(
+        read,
+        [
+            Some(ColorValue::Rgb(0xFF, 0, 0)),
+            Some(ColorValue::Rgb(0, 0xFF, 0x80)),
+            Some(ColorValue::Rgb(0x80, 0x80, 0x80)),
+            Some(ColorValue::Rgb(0xBF, 0xBF, 0xBF)),
+        ]
+    );
+    // One "#", before six digits, and nothing else.
+    for written in [
+        "##FF0000", "#F00", "#auto", "#FF00001", "FF0000#", "# FF0000",
+    ] {
+        let document = open(&format!(
+            r#"<w:p><w:r><w:rPr><w:color w:val="{written}"/></w:rPr><w:t>x</w:t></w:r></w:p>"#
+        ));
+        assert_eq!(first_run(&document).properties().color(), None, "{written}");
+        assert_eq!(messages(&document).len(), 1, "{written}");
+    }
+}
+
+#[test]
+fn reads_a_theme_tint_or_shade_of_one_digit_as_word_does() {
+    // Word reads w:themeTint "4" as "04" and w:themeShade "8" as "08", in w:color and in
+    // w:shd, and saves them with two digits (word-rules/E-value-theme-tint-short.docx,
+    // #695).
+    let document = open(
+        r#"<w:p><w:r><w:rPr><w:color w:val="000000" w:themeColor="accent1" w:themeTint="4" w:themeShade="F"/><w:shd w:val="clear" w:color="auto" w:fill="000000" w:themeFill="accent1" w:themeFillTint="a" w:themeFillShade="8"/></w:rPr><w:t>x</w:t></w:r></w:p>"#,
+    );
+    assert!(messages(&document).is_empty(), "{:?}", messages(&document));
+    let run = first_run(&document).properties();
+    let color = run.color().unwrap();
+    let fill = run.shading().unwrap().fill();
+    assert_eq!(
+        [color.tint(), color.shade(), fill.tint(), fill.shade()],
+        [Some(0x04), Some(0x0F), Some(0x0A), Some(0x08)]
+    );
+    // One or two hexadecimal digits, and nothing else.
+    for written in ["", "040", "100", "-1", "+4", " 4", "4 ", "g"] {
+        let document = open(&format!(
+            r#"<w:p><w:r><w:rPr><w:color w:val="000000" w:themeColor="accent1" w:themeTint="{written}"/></w:rPr><w:t>x</w:t></w:r></w:p>"#
+        ));
+        let tint = first_run(&document).properties().color().unwrap().tint();
+        assert_eq!(tint, None, "{written:?}");
+        assert_eq!(messages(&document).len(), 1, "{written:?}");
+    }
 }
 
 #[test]
@@ -1733,32 +1800,195 @@ fn reads_styles_and_the_document_defaults() {
 }
 
 #[test]
+fn takes_the_last_of_the_styles_with_one_id() {
+    // word-rules/E-style-id-repeated.docx, case 01 (#690): of two paragraph styles Twice,
+    // Word gives the paragraph that names Twice the second, right-aligned and italic, where
+    // ECMA-376 Part 1, §17.7.4.17 keeps the id for the first. A style based on Twice, and
+    // a run naming a repeated character style id, take the last too.
+    let styles = format!(
+        r#"<w:styles xmlns:w="{W}"><w:style w:type="paragraph" w:styleId="Twice"><w:name w:val="Twice first"/><w:pPr><w:jc w:val="center"/></w:pPr><w:rPr><w:b/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Twice"><w:name w:val="Twice second"/><w:pPr><w:jc w:val="right"/></w:pPr><w:rPr><w:i/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="OnTwice"><w:name w:val="On Twice"/><w:basedOn w:val="Twice"/></w:style><w:style w:type="character" w:styleId="Mark"><w:name w:val="Mark first"/><w:rPr><w:caps/></w:rPr></w:style><w:style w:type="character" w:styleId="Mark"><w:name w:val="Mark second"/><w:rPr><w:strike/></w:rPr></w:style><w:style w:type="character" w:styleId="Mark"><w:name w:val="Mark third"/><w:rPr><w:dstrike/></w:rPr></w:style></w:styles>"#
+    );
+    let body = r#"<w:p><w:pPr><w:pStyle w:val="Twice"/></w:pPr><w:r><w:rPr><w:rStyle w:val="Mark"/></w:rPr><w:t>x</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="OnTwice"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p>"#;
+    let document = with_styles(body, &styles);
+    assert_eq!(
+        document.styles().get("Twice").unwrap().name(),
+        Some("Twice second")
+    );
+    assert_eq!(
+        document.styles().get("Mark").unwrap().name(),
+        Some("Mark third")
+    );
+    let mut formats = document.formats();
+    let summary: Vec<_> = format::paragraphs(&document)
+        .into_iter()
+        .map(|paragraph| {
+            let run = formats.run(paragraph.runs().next().unwrap());
+            (
+                formats.paragraph(paragraph).justification(),
+                run.bold(),
+                run.italic(),
+                run.caps(),
+                run.strike(),
+                run.double_strike(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (Justification::Right, false, true, false, false, true),
+            (Justification::Right, false, true, false, false, false),
+        ]
+    );
+}
+
+#[test]
+fn takes_the_last_style_of_the_kind_a_reference_names() {
+    // A paragraph style X, then a character style X, a table style X and a second
+    // character style X: each reference finds the last style of its kind with the id,
+    // whatever styles of other kinds come after it, as WordPad does ([MS-WPE376]
+    // 2.1.243); one map for every kind would leave the w:pStyle without a style. The
+    // w:basedOn of a paragraph style finds the paragraph style X too, and
+    // Styles::get, which names no kind, the last style X.
+    let styles = format!(
+        r#"<w:styles xmlns:w="{W}"><w:style w:type="paragraph" w:styleId="X"><w:name w:val="X paragraph"/><w:pPr><w:jc w:val="center"/></w:pPr><w:rPr><w:b/></w:rPr></w:style><w:style w:type="character" w:styleId="X"><w:name w:val="X character first"/><w:rPr><w:caps/></w:rPr></w:style><w:style w:type="table" w:styleId="X"><w:name w:val="X table"/><w:rPr><w:strike/></w:rPr></w:style><w:style w:type="character" w:styleId="X"><w:name w:val="X character"/><w:rPr><w:i/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="OnX"><w:name w:val="On X"/><w:basedOn w:val="X"/></w:style></w:styles>"#
+    );
+    let body = r#"<w:p><w:pPr><w:pStyle w:val="X"/></w:pPr><w:r><w:rPr><w:rStyle w:val="X"/></w:rPr><w:t>x</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="OnX"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p><w:tbl><w:tblPr><w:tblStyle w:val="X"/></w:tblPr><w:tblGrid/><w:tr><w:tc><w:p><w:r><w:t>x</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/>"#;
+    let document = with_styles(body, &styles);
+    assert_eq!(
+        document.styles().get("X").unwrap().name(),
+        Some("X character")
+    );
+    let mut formats = document.formats();
+    let mut summary = Vec::new();
+    for block in document.sections().next().unwrap().blocks() {
+        let paragraph = match block {
+            Block::Paragraph(paragraph) => paragraph,
+            Block::Table(table) => {
+                let cell = table.rows().next().unwrap().cells().next().unwrap();
+                let Some(Block::Paragraph(paragraph)) = cell.blocks().next() else {
+                    panic!("no paragraph in the cell");
+                };
+                paragraph
+            }
+            _ => continue,
+        };
+        let Some(run) = paragraph.runs().next() else {
+            continue;
+        };
+        let run = formats.run(run);
+        summary.push((
+            formats.paragraph(paragraph).justification(),
+            run.bold(),
+            run.italic(),
+            run.caps(),
+            run.strike(),
+        ));
+    }
+    assert_eq!(
+        summary,
+        [
+            (Justification::Center, true, true, false, false),
+            (Justification::Center, true, false, false, false),
+            (Justification::Start, false, false, false, true),
+        ]
+    );
+    let messages: Vec<&str> = document
+        .diagnostics()
+        .iter()
+        .map(Diagnostic::message)
+        .collect();
+    assert_eq!(messages.len(), 3, "{messages:?}");
+}
+
+#[test]
+fn names_a_style_without_an_id_by_its_name() {
+    // word-rules/E-style-id-missing.docx (#691): Word keeps a style without w:styleId,
+    // and gives it, centred and bold, to the paragraph whose w:pStyle writes its name,
+    // not to the one that writes the name without its spaces. An empty id counts as none
+    // (word-rules/E-style-id-repeated.docx, case 02: the paragraph naming the empty id
+    // gets no style). A style based on the name takes the style too, by the same rule; a
+    // style with neither an id nor a name, or with an empty name, is left out.
+    let styles = format!(
+        r#"<w:styles xmlns:w="{W}"><w:style w:type="paragraph" w:customStyle="1"><w:name w:val="No Id Style"/><w:pPr><w:jc w:val="center"/></w:pPr><w:rPr><w:b/></w:rPr></w:style><w:style w:type="paragraph" w:styleId=""><w:name w:val="Empty id"/><w:pPr><w:jc w:val="right"/></w:pPr></w:style><w:style w:type="paragraph"><w:pPr><w:jc w:val="both"/></w:pPr></w:style><w:style w:type="paragraph"><w:name w:val=""/><w:pPr><w:jc w:val="distribute"/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="OnNoId"><w:name w:val="On"/><w:basedOn w:val="No Id Style"/><w:rPr><w:i/></w:rPr></w:style></w:styles>"#
+    );
+    let body: String = ["NoIdStyle", "No Id Style", "", "Empty id", "OnNoId"]
+        .iter()
+        .map(|style| {
+            format!(
+                r#"<w:p><w:pPr><w:pStyle w:val="{style}"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p>"#
+            )
+        })
+        .collect();
+    let document = with_styles(&body, &styles);
+    let mut formats = document.formats();
+    let summary: Vec<_> = format::paragraphs(&document)
+        .into_iter()
+        .map(|paragraph| {
+            let run = formats.run(paragraph.runs().next().unwrap());
+            (
+                formats.paragraph(paragraph).justification(),
+                run.bold(),
+                run.italic(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (Justification::Start, false, false),
+            (Justification::Center, true, false),
+            (Justification::Start, false, false),
+            (Justification::Right, false, false),
+            (Justification::Center, true, true),
+        ]
+    );
+    let styles = document.styles();
+    assert_eq!(styles.iter().len(), 3);
+    assert_eq!(styles.get("No Id Style").unwrap().id(), "No Id Style");
+    assert_eq!(
+        styles.get("No Id Style").unwrap().name(),
+        Some("No Id Style")
+    );
+    assert!(styles.get("NoIdStyle").is_none() && styles.get("").is_none());
+    let messages: Vec<&str> = document
+        .diagnostics()
+        .iter()
+        .map(Diagnostic::message)
+        .collect();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    for message in messages {
+        assert!(message.ends_with("a w:style without a w:styleId or a w:name is ignored"));
+    }
+}
+
+#[test]
 fn repairs_damaged_style_lists() {
     let styles = format!(
         r#"<w:styles xmlns:w="{W}"><w:style w:styleId="A"><w:name w:val="first"/></w:style><w:style w:styleId="A"><w:name w:val="second"/></w:style><w:style w:type="paragraph" w:styleId=""><w:name w:val="no id"/></w:style><w:style w:type="list" w:styleId="B"><w:rPr><w:sz w:val="x"/></w:rPr></w:style></w:styles>"#
     );
     let document = with_styles("<w:p/>", &styles);
     let styles = document.styles();
-    // The first style with an id is the one found by it; one without an id is dropped.
-    assert_eq!(styles.get("A").unwrap().name(), Some("first"));
-    assert_eq!(styles.iter().len(), 3);
+    // The last style with an id is the one found by it; one with an empty id is found by
+    // its name.
+    assert_eq!(styles.get("A").unwrap().name(), Some("second"));
+    assert_eq!(styles.iter().len(), 4);
+    assert_eq!(styles.get("no id").unwrap().id(), "no id");
     assert_eq!(styles.get("B").unwrap().kind(), StyleKind::Paragraph);
     let messages: Vec<&str> = document
         .diagnostics()
         .iter()
         .map(Diagnostic::message)
         .collect();
-    assert_eq!(messages.len(), 4, "{messages:?}");
+    assert_eq!(messages.len(), 3, "{messages:?}");
     assert!(messages[0].starts_with("/word/styles.xml, line 1, column "));
-    assert!(
-        messages[0]
-            .ends_with("a second style with id A is ignored where styles are looked up by id")
-    );
-    assert!(messages[1].ends_with("a w:style without a w:styleId is ignored"));
-    assert!(messages[2].ends_with(
+    assert!(messages[0].ends_with(
+        "the style id A is repeated; a reference takes the last style with it of the kind it names"
+    ));
+    assert!(messages[1].ends_with(
         r#"w:style w:type="list" is not valid; the style is read as a paragraph style"#
     ));
-    assert!(messages[3].ends_with(r#"w:sz w:val="x" is not valid; it is ignored"#));
+    assert!(messages[2].ends_with(r#"w:sz w:val="x" is not valid; it is ignored"#));
     // A styles part whose root is not w:styles is damage.
     let err = Document::from_bytes(package(
         DOCUMENT,
@@ -2004,7 +2234,7 @@ fn reads_line_spacing_rules_and_strict_indentation() {
 #[test]
 fn reads_invalid_paragraph_values_as_not_set() {
     let document = open(
-        r#"<w:p><w:pPr><w:jc w:val="middle"/><w:spacing w:before="much" w:line="240" w:lineRule="often"/><w:ind w:hanging="-5"/><w:outlineLvl w:val="twelve"/><w:tabs><w:tab w:val="left" w:pos="far"/><w:tab w:val="sideways" w:pos="10"/></w:tabs><w:pBdr><w:top w:val="zigzag" w:sz="-1"/></w:pBdr><w:keepNext w:val="maybe"/></w:pPr></w:p>"#,
+        r#"<w:p><w:pPr><w:jc w:val="middle"/><w:spacing w:before="much" w:line="240" w:lineRule="often"/><w:ind w:hanging="far"/><w:outlineLvl w:val="twelve"/><w:tabs><w:tab w:val="left" w:pos="far"/><w:tab w:val="sideways" w:pos="10"/></w:tabs><w:pBdr><w:top w:val="zigzag" w:sz="-1"/></w:pBdr><w:keepNext w:val="maybe"/></w:pPr></w:p>"#,
     );
     let properties = first_paragraph(&document).properties();
     assert_eq!(properties.justification(), None);
@@ -2025,6 +2255,33 @@ fn reads_invalid_paragraph_values_as_not_set() {
         .collect();
     assert_eq!(messages.len(), 10, "{messages:?}");
     assert!(messages[0].ends_with(r#": w:jc w:val="middle" is not valid; it is ignored"#));
+}
+
+#[test]
+fn reads_a_negative_hanging_indent_as_a_first_line_indent_as_word_does() {
+    // Word lays out w:left 1440 with w:hanging -360 as with w:firstLine 360: the first
+    // line starts 18 pt further in, and it saves it so
+    // (word-rules/E-value-hanging-negative.docx, #692).
+    let document = open(
+        r#"<w:p><w:pPr><w:ind w:left="1440" w:hanging="-360"/></w:pPr></w:p><w:p><w:pPr><w:ind w:left="1440" w:hanging="-0.25in"/></w:pPr></w:p>"#,
+    );
+    assert!(messages(&document).is_empty(), "{:?}", messages(&document));
+    let mut formats = document.formats();
+    let first_lines: Vec<(Option<Pt>, Pt)> = document
+        .sections()
+        .flat_map(|section| section.blocks())
+        .map(|block| {
+            let Block::Paragraph(paragraph) = block else {
+                panic!("not a paragraph");
+            };
+            let written = paragraph.properties().indentation().unwrap().hanging();
+            (written, formats.paragraph(paragraph).first_line_indent())
+        })
+        .collect();
+    assert_eq!(
+        first_lines,
+        [(Some(Pt(-18.0)), Pt(18.0)), (Some(Pt(-18.0)), Pt(18.0))]
+    );
 }
 
 #[test]
@@ -2987,6 +3244,23 @@ fn takes_word_2007_as_the_mode_of_a_document_without_one() {
         Some(CompatibilityMode::new(16))
     );
     assert!(CompatibilityMode::new(16) > CompatibilityMode::WORD_2013);
+    // A mode with whitespace around it is none (#243): Word lays out
+    // word-rules/E-whitespace-compat, whose mode is " 15 ", in mode 12 ([MS-OI29500]
+    // 2.1.1 a), and so does the translation; the value is reported.
+    let spaced = with_settings(&format!(
+        r#"<w:settings xmlns:w="{W}"><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val=" 15 "/></w:compat></w:settings>"#
+    ));
+    assert_eq!(spaced.settings().compatibility_mode(), None);
+    assert_eq!(
+        spaced.settings().effective_compatibility_mode(),
+        CompatibilityMode::WORD_2007
+    );
+    let messages = messages(&spaced);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(
+        messages[0].ends_with(r#"w:compatSetting w:val=" 15 " is not valid; it is ignored"#),
+        "{messages:?}"
+    );
 }
 
 #[test]
