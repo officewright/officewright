@@ -490,7 +490,14 @@ impl Painter<'_, '_, '_> {
     fn page(&mut self, page: &Page) -> Result<()> {
         let width = Pt(page.width.0.max(MIN_PAGE_SIDE));
         let height = Pt(page.height.0.max(MIN_PAGE_SIDE));
-        if (width, height) != (page.width, page.height) {
+        let clamped = (width, height) != (page.width, page.height);
+        // Word's pages are whole dots of its printer: A4 is 595.32 by 841.92 pt (#500).
+        // What is drawn keeps its distance from the page's top.
+        let (width, height) = (
+            crate::device::on_dots(width),
+            crate::device::on_dots(height),
+        );
+        if clamped {
             self.note(
                 ReportKind::ValueClamped,
                 &Location::default(),
@@ -751,7 +758,10 @@ impl Painter<'_, '_, '_> {
                 let Some(font) = &font else {
                     return Vec::new();
                 };
-                let mut glyphs = pdf::GlyphRun::new(font, run.size, Pt(start.0), Pt(start.1))
+                // Word writes each size on whole dots of its printer (11 pt as 11.04; #500);
+                // the glyphs stay where the layout put them at the run's own size.
+                let size = crate::device::on_dots(run.size);
+                let mut glyphs = pdf::GlyphRun::new(font, size, Pt(start.0), Pt(start.1))
                     .with_color(run.color)
                     .with_horizontal_scale(run.h_scale);
                 if run.synthetic_bold {
