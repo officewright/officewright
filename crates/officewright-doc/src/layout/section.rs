@@ -253,15 +253,20 @@ pub(super) fn section<'a>(t: &mut Translator<'a>, section: Section<'a>) -> ir::S
     // it by ECMA-376 Part 1 §17.11.11. Word's render of `E-footnote-numbering-settings`
     // numbers in decimal from 1 through the pages where the settings say lower-case
     // letters from 3, each page (#579). Endnotes are placed as the document says, not the
-    // section (§17.11.22); that their numbering comes from the settings where a section
-    // has none is a hypothesis until a Word render.
+    // section (§17.11.22), and numbered as the section says only: Word ignores the
+    // settings' number format, start and restart of endnotes too. Its render of
+    // `E-endnote-numbering-settings` numbers a section without its own in lower-case
+    // Roman from 1 where the settings say upper-case Roman from 3, each section (#699).
     let footnotes = notes(
         ir::NoteProps::footnotes(),
-        &[(properties.footnotes(), true)],
+        &[(properties.footnotes(), Gives::Both)],
     );
     let endnotes = notes(
         ir::NoteProps::endnotes(),
-        &[(settings.endnotes(), true), (properties.endnotes(), false)],
+        &[
+            (settings.endnotes(), Gives::Placement),
+            (properties.endnotes(), Gives::Numbering),
+        ],
     );
     t.text_width = text_width(&page, &columns);
     t.section_width = t.text_width;
@@ -428,21 +433,35 @@ fn content_weight(content: &ir::ObjectContent) -> usize {
     }
 }
 
+/// What a level of note properties gives the notes.
+#[derive(Clone, Copy, PartialEq)]
+enum Gives {
+    /// Their placement and their numbering.
+    Both,
+    /// Their placement only.
+    Placement,
+    /// Their numbering only.
+    Numbering,
+}
+
 /// Note properties: Word's defaults, then those of `levels` in turn, each over the ones
-/// before; the position only from the levels marked to give it.
-fn notes(defaults: ir::NoteProps, levels: &[(Option<&NoteProperties>, bool)]) -> ir::NoteProps {
+/// before, giving what each is marked to give.
+fn notes(defaults: ir::NoteProps, levels: &[(Option<&NoteProperties>, Gives)]) -> ir::NoteProps {
     let mut props = defaults;
-    for &(level, places) in levels {
+    for &(level, gives) in levels {
         let Some(level) = level else {
             continue;
         };
-        if let Some(position) = level.position().filter(|_| places) {
+        if let Some(position) = level.position().filter(|_| gives != Gives::Numbering) {
             props = props.with_position(match position {
                 NotePosition::PageBottom => ir::NotePosition::PageBottom,
                 NotePosition::BeneathText => ir::NotePosition::BeneathText,
                 NotePosition::SectionEnd => ir::NotePosition::SectionEnd,
                 NotePosition::DocumentEnd => ir::NotePosition::DocumentEnd,
             });
+        }
+        if gives == Gives::Placement {
+            continue;
         }
         if let Some(format) = level.number_format() {
             props = props.with_format(number_format(format));
