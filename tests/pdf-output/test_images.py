@@ -49,6 +49,7 @@ COLOURS = {
     "gray-key.png": [((0.25, 0.5), BACKGROUND), ((0.75, 0.5), images.BLACK)],
     "gray.jpg": [((0.25, 0.5), images.BLACK), ((0.75, 0.5), images.WHITE)],
     "ycbcr.jpg": [((0.25, 0.5), images.RED), ((0.75, 0.5), images.BLUE)],
+    "palette-alpha.png": [((0.25, 0.5), images.RED), ((0.75, 0.5), BACKGROUND)],
     "filtered.png": [],
     "filtered-decoded.png": [],
     "cmyk.jpg": [((0.25, 0.5), cyan), ((0.75, 0.5), magenta)],
@@ -132,10 +133,10 @@ class ImagesTest(unittest.TestCase):
                     filtered, decoded = map(cell, names_of_pair)
                     self.assertGreater(len(set(filtered)), 100)
                     self.assertEqual(filtered, decoded)
-            # The four PNG files PDF takes as they are keep their predictors (rgb, palette,
-            # gray16 and filtered), and so do the colours and the alpha of alpha-filtered;
-            # the two that were decoded have none.
-            self.assertEqual(pdf.read_bytes().count(b"/Predictor 15"), 6)
+            # The six PNG files whose colours PDF takes as they are keep their predictors (rgb,
+            # palette, gray16, gray-key, palette-alpha and filtered), and so do the colours
+            # and the alpha of alpha-filtered; the two that were decoded have none.
+            self.assertEqual(pdf.read_bytes().count(b"/Predictor 15"), 8)
 
     def test_the_fuzz_seeds_are_what_images_py_writes(self):
         with tempfile.TemporaryDirectory() as directory:

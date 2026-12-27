@@ -44,22 +44,22 @@ impl Rows<'_> {
     }
 }
 
-/// Calls `each` with each row of `plane`, whose pixels have `channels` bytes and whose rows
-/// have `width` pixels, once its filter is undone; stops when `each` returns false.
+/// Calls `each` with each of the filtered `rows`, which have `length` bytes after that of
+/// their filter type and `pixel` bytes a pixel (1 for less), once its filter is undone;
+/// stops when `each` returns false.
 pub(crate) fn unfiltered_rows(
-    plane: &[u8],
-    width: usize,
-    channels: usize,
+    rows: &[u8],
+    length: usize,
+    pixel: usize,
     mut each: impl FnMut(&[u8]) -> bool,
 ) {
-    let length = width * channels;
     let (mut row, mut previous) = (vec![0; length], vec![0; length]);
-    for filtered in plane.chunks_exact(1 + length) {
+    for filtered in rows.chunks_exact(1 + length) {
         let Some((&filter, bytes)) = filtered.split_first() else {
             return;
         };
         row.copy_from_slice(bytes);
-        crate::image::unfilter(filter, &mut row, &previous, channels);
+        crate::image::unfilter(filter, &mut row, &previous, pixel);
         if !each(&row) {
             return;
         }
@@ -87,7 +87,7 @@ mod tests {
 
     fn samples(plane: &[u8], width: usize, channels: usize) -> Vec<u8> {
         let mut samples = Vec::new();
-        unfiltered_rows(plane, width, channels, |row| {
+        unfiltered_rows(plane, width * channels, channels, |row| {
             samples.extend_from_slice(row);
             true
         });

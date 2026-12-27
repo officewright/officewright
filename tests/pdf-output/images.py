@@ -190,13 +190,20 @@ def samples():
         (
             "gray-key.png",
             png(2, 1, 0, 8, [[(0x80,), (0x00,)]], transparency=b"\x00\x80"),
-            [("image", 2, 1, "gray", 1, 8, "image"), ("smask", 2, 1, "gray", 1, 8, "image")],
+            [("image", 2, 1, "gray", 1, 8, "image"), ("smask", 2, 1, "gray", 1, 1, "image")],
         ),
         ("gray.jpg", jpeg(16, 8, [[(0,), (255,)]]), [("image", 16, 8, "gray", 1, 8, "jpeg")]),
         ("ycbcr.jpg", jpeg(16, 8, [[ycbcr(*RED), ycbcr(*BLUE)]]), [("image", 16, 8, "rgb", 3, 8, "jpeg")]),
+        # A palette with entries between opaque and transparent: the indices go into the PDF
+        # as they are, with an alpha of 8 bits.
+        (
+            "palette-alpha.png",
+            png(2, 1, 3, 2, [[(1,), (2,)]], palette=[GREEN, RED, BLUE, WHITE], transparency=b"\xff\xff\x00\x80"),
+            [("image", 2, 1, "index", 1, 2, "image"), ("smask", 2, 1, "gray", 1, 8, "image")],
+        ),
         # The same pixels with each filter type in turn: passed through, so poppler undoes the
-        # filters; and decoded by officewright, forced by a transparent colour that no pixel
-        # has. test_images.py compares the two renders.
+        # filters; and interlaced, so decoded by officewright. test_images.py compares the two
+        # renders.
         (
             "filtered.png",
             png(64, 63, 2, 8, noise, filters=(0, 1, 2, 3, 4)),
@@ -204,7 +211,7 @@ def samples():
         ),
         (
             "filtered-decoded.png",
-            png(64, 63, 2, 8, noise, transparency=b"\x00\x01\x00\x02\x00\x03", filters=(0, 1, 2, 3, 4)),
+            png(64, 63, 2, 8, noise, interlaced=True, filters=(0, 1, 2, 3, 4)),
             [("image", 64, 63, "rgb", 3, 8, "image")],
         ),
         (
