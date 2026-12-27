@@ -570,6 +570,19 @@ Exit-Stuck 'test' ''
         foreach ($key in $Changes.Keys) { $record[$key] = $Changes[$key] }
         Write-JsonFile $recordPath $record
     }
+    # A run that goes on leaves out what is rendered and, on request, what could not be.
+    Check 'a document never rendered is rendered' ((Get-SkipReason $recordPath 3 $true) -eq '')
+    Write-Record @{}
+    Check 'a rendered document is left out' ((Get-SkipReason $recordPath 3 $false) -like 'rendered before*')
+    Write-Record @{ status = 'failed' }
+    Check 'a document that failed is tried again' ((Get-SkipReason $recordPath 3 $false) -eq '')
+    Check 'but not with -SkipFailed' ((Get-SkipReason $recordPath 3 $true) -like 'failed before*')
+    Write-Record @{ script_version = 2 }
+    Check 'a result of an older format is made again' ((Get-SkipReason $recordPath 3 $true) -eq '')
+    [System.IO.File]::WriteAllText($recordPath, 'not JSON')
+    Check 'and so is one whose record cannot be read' ((Get-SkipReason $recordPath 3 $true) -eq '')
+    Remove-Item -LiteralPath $recordPath
+
     Check 'a document never rendered is skipped' ((Get-FormattingOnlyState $letter $results 3).Reason -like 'not rendered yet*')
     Write-Record @{}
     $state = Get-FormattingOnlyState $letter $results 3
