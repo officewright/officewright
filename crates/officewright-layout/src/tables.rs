@@ -4243,6 +4243,180 @@ mod tests {
     }
 
     #[test]
+    fn borders_at_a_page_s_edge_are_those_of_a_table_that_ends_there() {
+        // Three rows of three cells with random borders. What closes the first row where a
+        // page ends under it, and what stands above the second at the top of a page, does not
+        // depend on the borders down of the row on the other page; and a row of two lines cut
+        // after the first is drawn as one of one line is that the page ends under.
+        let (document, style) = document(CompatMode::Word2013);
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut pick = |count: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % count
+        };
+        let mut one = || match pick(5) {
+            0 => BorderSide::None,
+            1 | 2 => side(BorderStyle::Single, 1.0 + pick(2) as f64),
+            _ => side(BorderStyle::Double, 1.0 + pick(2) as f64),
+        };
+        let bare = |borders: CellBorders| {
+            borders
+                .with_start(BorderSide::None)
+                .with_end(BorderSide::None)
+        };
+        // In order, the pieces of a stroke down that meet joined.
+        let sorted = |mut lines: Vec<(f64, f64, f64, f64, f64)>| {
+            lines.sort_by(|a, b| a.partial_cmp(b).expect("numbers"));
+            let mut joined: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+            for line in lines {
+                let meets = |last: &&mut (f64, f64, f64, f64, f64)| {
+                    line.0 == line.2
+                        && (last.0, last.2, last.4) == (line.0, line.2, line.4)
+                        && line.1 <= last.3
+                };
+                match joined.iter_mut().find(meets) {
+                    Some(last) => last.3 = last.3.max(line.3),
+                    None => joined.push(line),
+                }
+            }
+            joined
+        };
+        let tables: Vec<[Table; 4]> = (0..60)
+            .map(|_| {
+                let borders: Vec<Vec<CellBorders>> = (0..3)
+                    .map(|_| {
+                        let one = |_| {
+                            CellBorders::default()
+                                .with_top(one())
+                                .with_start(one())
+                                .with_bottom(one())
+                                .with_end(one())
+                        };
+                        (0..3).map(one).collect()
+                    })
+                    .collect();
+                // The table with `count` lines in its first row, and without the borders down of
+                // row `without`.
+                let table = |count: usize, without: Option<usize>| {
+                    let rows = borders.iter().enumerate().map(|(index, cells)| {
+                        let count = if index == 0 { count } else { 1 };
+                        let cells = cells.iter().map(|&borders| {
+                            let borders = if without == Some(index) {
+                                bare(borders)
+                            } else {
+                                borders
+                            };
+                            cell(vec![lines(style, count, "A")]).with_borders(borders)
+                        });
+                        row(cells.collect())
+                    });
+                    Table::default()
+                        .with_grid([Pt(30.0); 3])
+                        .with_props(fixed_props())
+                        .with_rows(rows.collect::<Vec<_>>())
+                };
+                [
+                    table(1, None),
+                    table(1, Some(1)),
+                    table(1, Some(0)),
+                    table(2, None),
+                ]
+            })
+            .collect();
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let mut leaders = LeaderBudget::default();
+        let mut measured = Measured::new();
+        let mut context = Context {
+            document: &document,
+            fonts: &mut fonts,
+            shaper: &mut shaper,
+            leaders: &mut leaders,
+            values: None,
+            measured: &mut measured,
+        };
+        for (case, tables) in tables.iter().enumerate() {
+            let [whole, bare_below, bare_above, tall] = tables.each_ref().map(|table| {
+                Prepared::new(table, &[], Pt(400.0), &Location::default(), &mut context)
+            });
+            let closing = drawn_lines(&whole.closing(0, context.fonts));
+            assert_eq!(
+                closing,
+                drawn_lines(&bare_below.closing(0, context.fonts)),
+                "closing {case}"
+            );
+            let tops = [&whole, &bare_above].map(|prepared| {
+                let mut laid = prepared.lay_out(1, &mut context);
+                let all = (None, &mut usize::MAX.clone());
+                let piece = prepared.piece(&mut laid, all, (true, false), &mut context);
+                // From the table's start edge, which the first row's borders move.
+                let mut drawn = piece.expect("a piece").drawn;
+                shift(&mut drawn.items, -prepared.lines[0], 0.0);
+                drawn_lines(&drawn)
+            });
+            assert_eq!(tops[0], tops[1], "top {case}");
+            // The row of one line and the line that closes it.
+            let first = whole.band(0, &mut context);
+            let mut expected = drawn_lines(&first);
+            let down = first.height.0;
+            let moved = closing.iter().map(|line| {
+                let mut line = *line;
+                line.1 += down;
+                line.3 += down;
+                line
+            });
+            expected.extend(moved);
+            let mut laid = tall.lay_out(0, &mut context);
+            let room = down + whole.closing(0, context.fonts).height.0 + 1.0;
+            let piece = tall
+                .piece(
+                    &mut laid,
+                    (Some(room), &mut usize::MAX.clone()),
+                    (true, true),
+                    &mut context,
+                )
+                .expect("a piece");
+            assert!(!piece.done, "{case}");
+            assert_eq!(
+                sorted(drawn_lines(&piece.drawn)),
+                sorted(expected),
+                "cut {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_double_border_takes_no_notice_of_one_across_farther_on() {
+        // Between the first two of three columns a double border down the first row; below
+        // it only the third column has a border across. Both strokes end with the row, as
+        // they do without that border.
+        let double = side(BorderStyle::Double, 1.0);
+        let none = CellBorders::default();
+        let (document, style) = document(CompatMode::Word2013);
+        let make = |borders| cell(vec![lines(style, 1, "A")]).with_borders(borders);
+        let ends = |third: CellBorders| {
+            let rows = [
+                vec![make(none.with_end(double)), make(none), make(third)],
+                vec![make(none), make(none), make(none)],
+            ];
+            let rows = rows.map(|cells| row(cells).with_height(RowHeight::Exact(Pt(20.0))));
+            let table = Table::default()
+                .with_grid([Pt(30.0); 3])
+                .with_props(fixed_props())
+                .with_rows(rows);
+            let (_, bands) = laid(&document, &table, (400.0, &[]));
+            let lines = drawn_lines(&bands[0]).into_iter();
+            let down = lines.filter(|line| line.0 == line.2);
+            down.map(|line| line.3).collect::<Vec<_>>()
+        };
+        assert_eq!(ends(none), [20.0, 20.0]);
+        assert_eq!(ends(none.with_bottom(double)), [20.0, 20.0]);
+    }
+
+    #[test]
     fn a_border_that_ends_at_one_thinner_than_its_line_squares_the_corner() {
         // Below a boxed cell of the first row the line has the room of the border beside it,
         // 6 pt: the box ends at its own border of 2 pt, in the middle of that room.
