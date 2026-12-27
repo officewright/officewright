@@ -877,13 +877,9 @@ impl Painter<'_, '_, '_> {
         let visible = page.clip(left, bottom, width, height);
         // The box of the whole image: `None` when the crop leaves nothing of it.
         let whole = item.crop.map_or(Some(frame), |crop| uncropped(frame, crop));
-        let cuts = item.crop.filter(|crop| {
-            let sides = [crop.left(), crop.top(), crop.right(), crop.bottom()];
-            sides.iter().any(|side| *side > 0.0)
-        });
         let (document, notes) = (self.document, &mut self.notes);
         let load = || load_image(document, notes, item.image);
-        let (image, at, uncut) = match (cuts, whole) {
+        let (image, at, uncut) = match (item.crop, whole) {
             (Some(crop), Some(whole)) => match self.images.cropped(item.image, crop, load) {
                 Cropped::Part(image, pixels) => (Some(image), pixels.within(whole), None),
                 Cropped::Whole(image, why) => (Some(image), whole, Some(why)),

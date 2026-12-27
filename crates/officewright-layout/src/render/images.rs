@@ -80,7 +80,7 @@ impl Images {
         image
     }
 
-    /// What `crop`, which leaves a part of the image, leaves of image `id`.
+    /// What `crop` leaves of image `id`: all its pixels when it only adds room.
     pub(super) fn cropped(
         &mut self,
         id: ImageId,
@@ -105,6 +105,15 @@ impl Images {
             self.loaded.entry(id).or_insert(Loaded::Size(width, height));
             return Cropped::Nothing;
         };
+        if (pixels.width, pixels.height) == (width, height) {
+            if let Some(image) = image {
+                self.loaded.insert(id, Loaded::Whole(image));
+            }
+            return match self.whole(id, load) {
+                Some(image) => Cropped::Part(image, pixels),
+                None => Cropped::Failed,
+            };
+        }
         if let Some(part) = self.parts.get(&(id, pixels)) {
             return Cropped::Part(part.clone(), pixels);
         }
@@ -261,6 +270,9 @@ pub(super) mod tests {
                 );
             }
         }
+        // 0.29 of 100 is a little less than 29 in binary, and 0.57 of 100 less than 57.
+        assert_eq!(left_between(0.29, 0.0, 100), Some((29, 100)));
+        assert_eq!(left_between(0.57, 0.0, 100), Some((57, 100)));
         // Less than a pixel: the pixel it is in, the last one too.
         assert_eq!(left_between(0.51, 0.485, 10), Some((5, 6)));
         assert_eq!(left_between(1.0 - 1e-9, 0.0, 10), Some((9, 10)));
@@ -272,7 +284,7 @@ pub(super) mod tests {
 
     #[test]
     fn reads_an_image_once_for_each_part_of_it_and_keeps_no_whole_that_is_not_drawn() {
-        let [id, _] = ids();
+        let [id, other] = ids();
         let mut images = Images::default();
         let read = Cell::new(0);
         let load = || {
@@ -293,6 +305,14 @@ pub(super) mod tests {
         assert_eq!(left(&images.cropped(id, half.with_top(0.5), load)), Ok(10));
         assert!(matches!(images.loaded.get(&id), Some(Loaded::Whole(_))));
         assert_eq!(read.get(), 3);
+        // So is one whose crop cuts off nothing.
+        let wider = Crop::default().with_left(-0.5);
+        assert_eq!(left(&images.cropped(other, wider, load)), Ok(20));
+        assert_eq!(
+            images.whole(other, load).map(|image| image.width()),
+            Some(20)
+        );
+        assert_eq!(read.get(), 4);
     }
 
     #[test]
@@ -308,6 +328,9 @@ pub(super) mod tests {
             left(&images.cropped(id, cut(0.3), load)),
             Err(Some(Uncut::TooMany))
         );
+        // A crop that cuts off nothing leaves nothing to hide.
+        assert_eq!(left(&images.cropped(id, cut(-0.5), load)), Ok(20));
+        assert_eq!(left(&images.cropped(id, cut(1e-9), load)), Ok(20));
         // What is cut already stays cut, and so does the first part of another image.
         assert_eq!(left(&images.cropped(id, cut(0.2), load)), Ok(16));
         assert_eq!(left(&images.cropped(other, cut(0.3), load)), Ok(14));
