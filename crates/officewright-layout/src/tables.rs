@@ -1888,7 +1888,9 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 match (double(borders.0), double(borders.1)) {
                     (Some(near), Some(far)) if single => Some(-near.min(far) / 2.0),
                     (Some(near), _) if !single => Some(-near / 2.0),
-                    (None, Some(far)) if !single => double(ahead).is_none().then_some(far * 1.5),
+                    (None, Some(far)) if !single && double(ahead).is_none() => Some(far * 1.5),
+                    // Also where the double border goes on in one of another width.
+                    (None, Some(_)) if !single => borders.0.map(|near| near.width().0 / 2.0),
                     (Some(width), None) | (None, Some(width)) => {
                         // On the other side of the double border, that ends here.
                         let single = borders.0.is_some() && borders.1.is_some();
@@ -1899,16 +1901,14 @@ impl<'d, 'l> Prepared<'d, 'l> {
                         }
                     }
                     // Borders thinner than the thickest of their line are in the middle of
-                    // the room it takes: one that ends there reaches them.
+                    // the room it takes: one that ends there closes the corner with them.
                     _ => {
                         let widths = [borders.0, borders.1].into_iter().flatten();
                         let widths = widths.map(|border| border.width().0);
                         let (thin, thick) = widths.fold((f64::MAX, 0.0), |(thin, thick), width| {
                             (width.min(thin), width.max(thick))
                         });
-                        let goes_on = ahead.is_some() && double(ahead).is_none() == single;
-                        let short = self.thickness(line) > thin + EPSILON;
-                        (short && !goes_on).then_some(thick / 2.0)
+                        (self.thickness(line) > thin + EPSILON).then_some(thick / 2.0)
                     }
                 }
             };
@@ -4240,6 +4240,72 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_border_that_ends_at_one_thinner_than_its_line_squares_the_corner() {
+        // Below a boxed cell of the first row the line has the room of the border beside it,
+        // 6 pt: the box ends at its own border of 2 pt, in the middle of that room.
+        let (document, style) = document(CompatMode::Word2013);
+        let make = |borders| cell(vec![lines(style, 1, "A")]).with_borders(borders);
+        let none = CellBorders::default();
+        let top = none.with_top(side(BorderStyle::Single, 6.0));
+        let rows = [
+            vec![make(boxed(side(BorderStyle::Single, 2.0))), make(none)],
+            vec![make(none), make(top)],
+        ];
+        let rows = rows.map(|cells| row(cells).with_height(RowHeight::Exact(Pt(20.0))));
+        let table = Table::default()
+            .with_grid([Pt(50.0); 2])
+            .with_props(fixed_props())
+            .with_rows(rows);
+        let (columns, bands) = laid(&document, &table, (400.0, &[]));
+        let down: Vec<_> = drawn_lines(&bands[0])
+            .into_iter()
+            .filter(|line| line.0 == line.2)
+            .map(|line| (line.0, line.1, line.3))
+            .collect();
+        assert_eq!(down, [(columns[0], 0.0, 24.0), (columns[1], 0.0, 26.0)]);
+    }
+
+    #[test]
+    fn a_single_border_ends_at_the_thinner_of_two_double_borders() {
+        // Between two columns with double borders of 1 and 4 pt above them, and between two
+        // rows with the same at their ends: the border between ends where the thinner has
+        // its near stroke, half a point from the middle, and so meets both.
+        let (document, style) = document(CompatMode::Word2013);
+        let make = |borders| cell(vec![lines(style, 1, "A")]).with_borders(borders);
+        let none = CellBorders::default();
+        let double = |width| side(BorderStyle::Double, width);
+        let single = side(BorderStyle::Single, 1.0);
+        let rows = [
+            vec![
+                make(none.with_top(double(1.0)).with_end(single)),
+                make(
+                    none.with_top(double(4.0))
+                        .with_end(double(1.0))
+                        .with_bottom(single),
+                ),
+            ],
+            vec![make(none), make(none.with_end(double(4.0)))],
+        ];
+        let rows = rows.map(|cells| row(cells).with_height(RowHeight::Exact(Pt(40.0))));
+        let table = Table::default()
+            .with_grid([Pt(50.0); 2])
+            .with_props(fixed_props())
+            .with_rows(rows);
+        let (columns, bands) = laid(&document, &table, (400.0, &[]));
+        // The line above the table is 12 pt high.
+        assert!(
+            drawn_lines(&bands[0]).contains(&(columns[1], 6.5, columns[1], 40.0, 1.0)),
+            "{:?}",
+            drawn_lines(&bands[0])
+        );
+        assert!(
+            drawn_lines(&bands[1]).contains(&(columns[1], 0.5, columns[2] - 0.5, 0.5, 1.0)),
+            "{:?}",
+            drawn_lines(&bands[1])
+        );
     }
 
     #[test]
