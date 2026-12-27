@@ -158,6 +158,23 @@ pub(crate) fn with_symbol_cmap(font: Vec<u8>) -> Vec<u8> {
     with_low_symbol_cmap(with_codes_raised(font))
 }
 
+/// `font` (the test font) as a symbol font, as [`with_symbol_cmap`] makes it, with its glyph
+/// of the acute mapped from U+F0AD, the code of a soft hyphen, instead.
+pub(crate) fn with_symbol_soft_hyphen(font: Vec<u8>) -> Vec<u8> {
+    let font = [
+        (0x20, 0xF020),
+        (0x41, 0xF041),
+        (0xB4, 0xF0AD),
+        (0xC1, 0xF0C1),
+    ]
+    .into_iter()
+    .enumerate()
+    .fold(font, |font, (index, (from, to))| {
+        remapped(font, index, from, to)
+    });
+    with_low_symbol_cmap(font)
+}
+
 /// `font` (the test font) as a symbol font that maps its codes at U+0020 to U+00FF:
 /// both subtables of its `cmap` are Windows symbol ones (platform 3, encoding 0), and map
 /// each of its glyphs from its character.
@@ -313,6 +330,55 @@ pub(crate) fn with_multiplied_a_and_swaps(font: Vec<u8>, copies: u16, swaps: u16
     gsub.extend(list);
     for body in bodies {
         gsub.extend(body);
+    }
+    gsub[6..8].copy_from_slice(&feature_list.to_be_bytes());
+    gsub[8..10].copy_from_slice(&lookup_list.to_be_bytes());
+    with_table(font, b"GSUB", &gsub)
+}
+
+/// `font` (the test font) with a `GSUB` table whose `ccmp` feature turns `A` (glyph 2)
+/// into `copies` glyphs of `A`, then has `unused` lookups more, which substitute one
+/// glyph from 4 (`Á`) up alone, 4,000 of them sharing one table for each glyph, within the
+/// check of the layout tables: a face of many lookups that HarfRust skips for text
+/// without those glyphs, so that its work counts far more than it takes (#405).
+pub(crate) fn with_multiplied_a_and_unused_lookups(
+    font: Vec<u8>,
+    copies: u16,
+    unused: u16,
+) -> Vec<u8> {
+    let be = |values: &[u16]| -> Vec<u8> { values.iter().flat_map(|v| v.to_be_bytes()).collect() };
+    let lookups = unused.checked_add(1).expect("fewer lookups");
+    let mut gsub = be(&[1, 0, 10, 0, 0]);
+    // Script list: DFLT, whose default language system has feature 0 alone.
+    gsub.extend(be(&[1]));
+    gsub.extend(b"DFLT");
+    gsub.extend(be(&[8, 4, 0, 0, 0xFFFF, 1, 0]));
+    let feature_list = u16::try_from(gsub.len()).expect("small");
+    // Feature list: ccmp, with every lookup in order.
+    gsub.extend(be(&[1]));
+    gsub.extend(b"ccmp");
+    gsub.extend(be(&[8, 0, lookups]));
+    gsub.extend(be(&(0..lookups).collect::<Vec<u16>>()));
+    let lookup_list = u16::try_from(gsub.len()).expect("small");
+    // Lookup list: the offsets, the multiple substitution, then the one single
+    // substitution of glyph 4 that every other offset leads to.
+    let multiple = be(&[2, 0, 1, 8, 1, 8 + 2 + 2 * copies, 1, 8, copies])
+        .into_iter()
+        .chain(be(&vec![2; usize::from(copies)]))
+        .chain(be(&[1, 1, 2]))
+        .collect::<Vec<u8>>();
+    let first = 2 + 2 * u32::from(lookups);
+    let shared = first + u32::try_from(multiple.len()).expect("small");
+    let at = |offset: u32| u16::try_from(offset).expect("lookups within 64 KB");
+    let single = |glyph: u16| be(&[1, 0, 1, 8, 1, 6, 0, 1, 1, glyph]);
+    let size = u32::try_from(single(4).len()).expect("small");
+    gsub.extend(be(&[lookups, at(first)]));
+    for lookup in 0..unused {
+        gsub.extend(be(&[at(shared + size * u32::from(lookup / 4_000))]));
+    }
+    gsub.extend(multiple);
+    for group in 0..unused.div_ceil(4_000) {
+        gsub.extend(single(4 + group));
     }
     gsub[6..8].copy_from_slice(&feature_list.to_be_bytes());
     gsub[8..10].copy_from_slice(&lookup_list.to_be_bytes());

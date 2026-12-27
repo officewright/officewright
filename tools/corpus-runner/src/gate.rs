@@ -789,7 +789,7 @@ const STORIES_LEFT_OUT: [(&str, &[&str]); 4] = [
     (
         "footnotes",
         &[
-            "footnotes referenced in table cells are not laid out",
+            "footnotes referenced in tables nested in table cells are not laid out",
             "their notes are left out",
         ],
     ),
@@ -1892,6 +1892,95 @@ mod tests {
                 1,
                 "{story}"
             );
+        }
+    }
+
+    /// The `feature-unsupported` entries of the layout's report of a document whose body is
+    /// `body` and whose footnote 1 says "Note", rendered with the fonts of `tests/fonts`.
+    fn unsupported(body: &str) -> BTreeSet<String> {
+        let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let main = "application/vnd.openxmlformats-officedocument.wordprocessingml";
+        let w = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        let files = [
+            (
+                "[Content_Types].xml",
+                format!(
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{main}.document.main+xml"/><Override PartName="/word/footnotes.xml" ContentType="{main}.footnotes+xml"/></Types>"#
+                ),
+            ),
+            (
+                "_rels/.rels",
+                format!(
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{rel}/officeDocument" Target="word/document.xml"/></Relationships>"#
+                ),
+            ),
+            (
+                "word/_rels/document.xml.rels",
+                format!(
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{rel}/footnotes" Target="footnotes.xml"/></Relationships>"#
+                ),
+            ),
+            (
+                "word/document.xml",
+                format!(r#"<w:document {w}><w:body>{body}<w:p/></w:body></w:document>"#),
+            ),
+            (
+                "word/footnotes.xml",
+                format!(
+                    r#"<w:footnotes {w}><w:footnote w:id="1"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:footnote></w:footnotes>"#
+                ),
+            ),
+        ];
+        let files: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(name, data)| (*name, data.as_bytes()))
+            .collect();
+        let document = officewright_doc::Document::from_bytes(content::tests::zip(&files)).unwrap();
+        let options = officewright_doc::RenderOptions::new()
+            .with_system_fonts(false)
+            .with_font_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fonts"));
+        let (_, report) = document.save_pdf_bytes(&options).unwrap();
+        report
+            .entries()
+            .iter()
+            .filter(|entry| entry.kind().name() == "feature-unsupported")
+            .map(|entry| entry.message().to_owned())
+            .collect()
+    }
+
+    /// The layout leaves out the footnotes of references in tables nested in table cells,
+    /// and says so: row 12 classes its entry as degrading the notes, and row 11 leaves the
+    /// footnotes' fonts unchecked where it has one. The message is the layout's own, the one
+    /// entry that a reference in a nested table adds to one in a table cell.
+    #[test]
+    fn the_entry_about_footnotes_in_nested_tables_classes_them_and_leaves_them_unchecked() {
+        let table = |cell: &str| {
+            format!(
+                r#"<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>{cell}</w:tc></w:tr></w:tbl>"#
+            )
+        };
+        let reference =
+            r#"<w:p><w:r><w:t>Cell</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p>"#;
+        let in_cell = unsupported(&table(reference));
+        let nested = unsupported(&table(&format!("{}<w:p/>", table(reference))));
+        let added: Vec<&String> = nested.difference(&in_cell).collect();
+        let [message] = added[..] else {
+            panic!("{added:?}");
+        };
+        assert_eq!(
+            features::classify("feature-unsupported", message),
+            features::Class::Required("notes"),
+            "{message}"
+        );
+        let (_, words) = STORIES_LEFT_OUT
+            .iter()
+            .find(|(story, _)| *story == "footnotes")
+            .unwrap();
+        assert!(content::names(message, words), "{message}");
+        // A footnote referenced in a table cell is laid out: its entries name no left-out
+        // footnotes.
+        for message in &in_cell {
+            assert!(!content::names(message, words), "{message}");
         }
     }
 

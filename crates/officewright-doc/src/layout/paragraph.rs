@@ -201,19 +201,36 @@ fn fingerprint(props: &ir::ParagraphProps) -> u64 {
     hasher.finish()
 }
 
-/// The paragraph's properties in the IR. Indents in character units are hundredths of the
-/// paragraph mark's size, and spacing in line units hundredths of 12 pt without a document
-/// grid, as Word's render of word-rules/E-paragraph-units.docx shows for 11 pt text (a
-/// character of 11 pt, a line of 12 pt). Which size a character takes when the mark's
-/// differs from the text's or Normal's, and what a line is on a document grid, no render
-/// shows yet (#452): on a grid, spacing in line units keeps its value in points, and that
-/// is listed.
+/// The paragraph's properties in the IR. Indents in character units are hundredths of a
+/// character, and spacing in line units hundredths of 12 pt without a document grid: Word's
+/// render of word-rules/E-paragraph-units.docx shows a character of 11 pt and a line of
+/// 12 pt for 11 pt text. A start or end indent takes characters of Normal's font size: Word's
+/// render of E-paragraph-units-normal.docx shows Normal's 16 pt over defaults of 11 pt,
+/// whatever the size of the paragraph's mark and text, Latin or East Asian, 11 or 20 pt
+/// (cases 01 to 05, #696), and that of E-paragraph-units-sizes.docx Normal's 11 pt in a
+/// paragraph style of 14 pt (cases 01 and 04). There a hanging indent in characters
+/// starts the first line at the start indent in characters, and the other lines as far
+/// past it as it hangs (cases 01 to 04). A first-line or hanging indent takes characters
+/// of the paragraph mark's size: Word hangs by the text's size, and no render shows a
+/// first-line indent in characters. Off a document grid, a hanging indent in characters
+/// beside a start indent in points keeps that start indent, our choice, where Word drops it
+/// on a character grid. Word's renders on document grids show what a line and a character
+/// are there, where spacing in line units keeps its value in points, and that is listed
+/// (#761).
 fn props(t: &mut Translator<'_>, format: &ParagraphFormat, mark_size: Pt) -> ir::ParagraphProps {
     // As far as lengths in points go (`units::measure`); hundredths come from the file.
     let bound = f64::from(i32::MAX) / 20.0;
-    let in_chars = |chars: Option<i64>, points: Pt| {
+    // Normal's size, worked out only for a paragraph that has a start or end indent in
+    // characters.
+    let normal_size =
+        if format.start_indent_chars().is_some() || format.end_indent_chars().is_some() {
+            t.formats.default_mark().size()
+        } else {
+            Pt(0.0)
+        };
+    let in_chars = |chars: Option<i64>, points: Pt, size: Pt| {
         chars.map_or(points, |chars| {
-            Pt((chars as f64 / 100.0 * mark_size.0).clamp(-bound, bound))
+            Pt((chars as f64 / 100.0 * size.0).clamp(-bound, bound))
         })
     };
     let line_unit = t.line_unit;
@@ -246,13 +263,33 @@ fn props(t: &mut Translator<'_>, format: &ParagraphFormat, mark_size: Pt) -> ir:
             ir::Alignment::Both
         }
     };
+    let start = in_chars(
+        format.start_indent_chars(),
+        format.start_indent(),
+        normal_size,
+    );
+    let first_line = in_chars(
+        format.first_line_indent_chars(),
+        format.first_line_indent(),
+        mark_size,
+    );
+    // A hanging indent in characters beside a start indent in characters starts the first
+    // line at that start indent, and the other lines as far past it as it hangs.
+    let start = match (
+        format.start_indent_chars(),
+        format.first_line_indent_chars(),
+    ) {
+        (Some(_), Some(chars)) if chars < 0 => Pt((start.0 - first_line.0).clamp(-bound, bound)),
+        _ => start,
+    };
     let indent = ir::Indent::default()
-        .with_start(in_chars(format.start_indent_chars(), format.start_indent()))
-        .with_end(in_chars(format.end_indent_chars(), format.end_indent()))
-        .with_first_line(in_chars(
-            format.first_line_indent_chars(),
-            format.first_line_indent(),
-        ));
+        .with_start(start)
+        .with_end(in_chars(
+            format.end_indent_chars(),
+            format.end_indent(),
+            normal_size,
+        ))
+        .with_first_line(first_line);
     let line = match format.line_spacing() {
         LineSpacing::Multiple(factor) => ir::LineSpacing::Multiple(factor),
         LineSpacing::Exact(height) => ir::LineSpacing::Exact(height),
