@@ -21,7 +21,7 @@ pub enum Compression {
 
 /// zlib's own default level: close to the smallest output, at a fraction of the time of
 /// the highest level.
-const LEVEL: u8 = 6;
+pub(crate) const LEVEL: u8 = 6;
 
 /// What compressed data adds to a stream's dictionary.
 const FLATE_FILTER: &str = " /Filter /FlateDecode";

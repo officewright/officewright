@@ -5,7 +5,9 @@ code with it. The images are made by images.py and drawn by the example `images`
 - pdfimages lists each image with its size, colour space, bit depth and encoding: JPEG
   files and plain PNG files passed through, other PNG files decoded with a soft mask;
 - pdftoppm renders every image with its colours where the page puts it, and its
-  transparent parts show the green square behind it.
+  transparent parts show the green square behind it;
+- pdfimages takes parts cut out of PNG files back out of the PDF: they hold the pixels of
+  the part and no others.
 
 OW_IMAGES must point at the example's binary (scripts/check.sh sets it).
 """
@@ -53,6 +55,36 @@ COLOURS = {
     "filtered-decoded.png": [],
     "cmyk.jpg": [((0.25, 0.5), cyan), ((0.75, 0.5), magenta)],
 }
+
+
+# Parts of the PNG files to cut out: columns and rows to begin at, width and height.
+PARTS = {
+    "rgb.png": (1, 0, 1, 2),
+    "palette.png": (1, 0, 1, 1),
+    "rgba.png": (1, 0, 1, 1),
+    "gray16.png": (1, 0, 1, 1),
+    "adam7.png": (3, 2, 4, 5),
+    "gray-key.png": (0, 0, 1, 1),
+    "filtered.png": (5, 7, 50, 41),
+    "filtered-decoded.png": (5, 7, 50, 41),
+}
+
+
+def extracted(pdf, directory):
+    """The images pdfimages takes out of `pdf` on its first page, in order, each as its rows
+    of samples and the bytes a pixel has."""
+    root = Path(directory) / "taken"
+    root.mkdir()
+    subprocess.run(["pdfimages", str(pdf), str(root / "image")], check=True)
+    taken = []
+    for path in sorted(root.iterdir()):
+        kind, size, most, samples = path.read_bytes().split(b"\n", 3)
+        width, height = map(int, size.split())
+        assert most == b"255", path.name
+        pixel_bytes = {b"P5": 1, b"P6": 3}[kind]
+        stride = width * pixel_bytes
+        taken.append(([samples[y * stride : (y + 1) * stride] for y in range(height)], pixel_bytes))
+    return taken
 
 
 def draw(directory):
@@ -130,6 +162,30 @@ class ImagesTest(unittest.TestCase):
             # Only the four PNG files PDF takes as they are keep their predictors (rgb,
             # palette, gray16 and filtered); filtered-decoded was decoded.
             self.assertEqual(pdf.read_bytes().count(b"/Predictor 15"), 4)
+
+    def test_a_part_of_a_png_file_holds_its_pixels_and_no_others(self):
+        for name, data, listed in images.samples():
+            if name not in PARTS:
+                continue
+            with self.subTest(image=name), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / name
+                path.write_bytes(data)
+                left, top, width, height = PARTS[name]
+                taken = {}
+                for key, argument in (("whole", path), ("part", f"{path}@{left},{top},{width},{height}")):
+                    pdf = Path(directory) / f"{key}.pdf"
+                    subprocess.run([os.environ["OW_IMAGES"], str(pdf), str(argument)], check=True)
+                    result = subprocess.run(["qpdf", "--check", str(pdf)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    (Path(directory) / key).mkdir()
+                    taken[key] = extracted(pdf, Path(directory) / key)
+                # The image, and its soft mask if the whole has one.
+                self.assertEqual(len(taken["whole"]), len(listed))
+                self.assertEqual(len(taken["part"]), len(listed))
+                for (whole, size), (part, part_size) in zip(taken["whole"], taken["part"]):
+                    self.assertEqual(size, part_size)
+                    rows = [row[left * size : (left + width) * size] for row in whole[top : top + height]]
+                    self.assertEqual(part, rows)
 
     def test_the_fuzz_seeds_are_what_images_py_writes(self):
         with tempfile.TemporaryDirectory() as directory:

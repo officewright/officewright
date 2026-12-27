@@ -1,6 +1,7 @@
 //! Reads PNG files as `Image::from_bytes` does, and writes a PDF that draws them: the
 //! chunk reader, the decompression and its size checks, unfiltering, Adam7 interlacing
-//! and the split into colour and alpha.
+//! and the split into colour and alpha; and cuts a part out of them, which the last bytes of
+//! the input choose.
 //!
 //! Each chunk's CRC is written anew before reading, so that a mutation of a chunk reaches
 //! the code behind the CRC check; the unit tests check the CRC check itself.
@@ -61,14 +62,23 @@ fuzz_target!(|data: &[u8]| {
     if u64::from(image.width()) * u64::from(image.height()) > 1 << 20 {
         return;
     }
+    let number = |at: usize, below: u32| {
+        let byte = data.get(data.len().wrapping_sub(at)).copied().unwrap_or(0);
+        u32::from(byte) % below
+    };
+    let (x, y) = (number(1, image.width()), number(2, image.height()));
+    let (width, height) = (image.width() - x, image.height() - y);
+    let (width, height) = (width - number(3, width), height - number(4, height));
+    let part = image
+        .part(x, y, width, height)
+        .expect("a part of a PNG image");
+    assert_eq!((part.width(), part.height()), (width, height));
     let mut doc = Document::new();
     let Ok(page) = doc.add_page(PageSize::A4) else {
         return;
     };
-    if page
-        .draw_image(&image, Pt(0.0), Pt(0.0), Pt(100.0), Pt(100.0))
-        .is_ok()
-    {
+    let mut draw = |image| page.draw_image(image, Pt(0.0), Pt(0.0), Pt(100.0), Pt(100.0));
+    if draw(&image).is_ok() && draw(&part).is_ok() {
         let _ = doc.to_bytes();
     }
 });

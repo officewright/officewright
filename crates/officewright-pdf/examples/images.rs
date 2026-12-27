@@ -7,8 +7,9 @@
 //! Each image is drawn 100 pt square over a green square, so that its transparent parts
 //! show green, in a grid of four columns: image `i` (from 0) has its lower-left corner at
 //! x = 40 + 130 × (i mod 4), y = 680 − 130 × (i div 4). An image that cannot be read is
-//! reported and left out, its square stays green. tests/pdf-output/test_images.py checks
-//! the page at these positions.
+//! reported and left out, its square stays green. `IMAGE@X,Y,WIDTH,HEIGHT` draws only that
+//! part of an image, in pixels from its upper left corner. tests/pdf-output/test_images.py
+//! checks the page at these positions.
 
 use std::error::Error;
 
@@ -26,11 +27,35 @@ fn main() -> Result<(), Box<dyn Error>> {
             &GraphicsPath::rect(Pt(x), Pt(y), Pt(100.0), Pt(100.0)),
             Color::rgb(0, 128, 0),
         )?;
+        let text = path.to_string_lossy();
+        let (path, part) = match text.rsplit_once('@') {
+            Some((path, part)) => (path.into(), Some(numbers(part)?)),
+            None => (path, None),
+        };
         match Image::from_file(&path) {
-            Ok(image) => page.draw_image(&image, Pt(x), Pt(y), Pt(100.0), Pt(100.0))?,
+            Ok(image) => {
+                let image = match part {
+                    Some([x, y, width, height]) => image
+                        .part(x, y, width, height)
+                        .ok_or("no such part of the image")?,
+                    None => image,
+                };
+                page.draw_image(&image, Pt(x), Pt(y), Pt(100.0), Pt(100.0))?;
+            }
             Err(err) => eprintln!("error: {err}"),
         }
     }
     doc.save(out)?;
     Ok(())
+}
+
+/// The four numbers of `text`, between commas.
+fn numbers(text: &str) -> Result<[u32; 4], Box<dyn Error>> {
+    let numbers = text
+        .split(',')
+        .map(str::parse)
+        .collect::<Result<Vec<u32>, _>>()?;
+    numbers
+        .try_into()
+        .map_err(|_| "a part is X,Y,WIDTH,HEIGHT".into())
 }
