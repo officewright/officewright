@@ -545,7 +545,7 @@ impl Painting<'_, '_, '_> {
             itemized,
             &self.layout.lines,
             lines.clone(),
-            origin,
+            (origin, space_before),
             &mut front,
         );
         let lines = self.layout.lines.get(lines).unwrap_or(&[]);

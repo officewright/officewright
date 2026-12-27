@@ -8235,6 +8235,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_link_covers_the_space_before_its_paragraph_on_the_page() {
+        // #821: in the body and in a header a link on the first line of a paragraph starts at
+        // the 12 pt before it, and ends at the line's bottom, 20 pt below the space.
+        use crate::ir::LinkTarget;
+        let document = document(|style| {
+            let linked = |uri: &str| {
+                vec![
+                    lines(style, 1, spacing(0.0, 0.0)),
+                    Paragraph::new(style)
+                        .with_props(spacing(12.0, 0.0))
+                        .with_inlines([
+                            Inline::link_start(LinkTarget::Uri(uri.to_owned())),
+                            Inline::text("A", style),
+                            Inline::link_end(),
+                        ])
+                        .into(),
+                ]
+            };
+            let headers = HeaderFooterSet::default().with_primary(linked("header"));
+            vec![
+                Section::new(setup())
+                    .with_headers(headers)
+                    .with_blocks(linked("body")),
+            ]
+        });
+        let (laid, _) = laid(&document, 100);
+        let pages = laid.expect("pages").pages;
+        let mut boxes = Vec::new();
+        let mut baselines = Vec::new();
+        for item in &pages[0].items {
+            match item {
+                DisplayItem::Link { at, height, .. } => boxes.push((at.y.0, height.0)),
+                DisplayItem::Glyphs(run) => baselines.push(run.origin.y.0),
+                _ => {}
+            }
+        }
+        assert_eq!((boxes.len(), baselines.len()), (2, 4), "{boxes:?}");
+        // Each link's paragraph is the second of its story, a line of 20 pt below the first.
+        for (link, lines) in boxes.iter().zip(baselines.chunks(2)) {
+            assert!((link.1 - 32.0).abs() < 1e-9, "{boxes:?}");
+            assert!((lines[1] - lines[0] - 32.0).abs() < 1e-9, "{baselines:?}");
+            assert!(link.0 > lines[0] && link.0 + 12.0 < lines[1], "{boxes:?}");
+        }
+    }
+
     /// The baselines of the glyphs of `page` left of `x`, and of those right of it.
     fn baselines(page: &Page, x: f64) -> (Vec<f64>, Vec<f64>) {
         let mut sides = (Vec::new(), Vec::new());
