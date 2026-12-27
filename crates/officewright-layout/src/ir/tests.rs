@@ -2532,6 +2532,7 @@ fn drawing_defaults_are_neutral() {
         Size::new(Pt(10.0), Pt(20.0)),
     );
     assert_eq!(object.effect_extent(), Insets::default());
+    assert_eq!(object.style(), None);
     let insets = Insets::default();
     assert_eq!(
         (insets.left(), insets.top(), insets.right(), insets.bottom()),
