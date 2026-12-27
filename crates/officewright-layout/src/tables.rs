@@ -88,6 +88,17 @@ pub(crate) struct Drawn {
     pub(crate) items: Vec<DisplayItem>,
 }
 
+/// Where a band of a table laid out whole ([`Prepared::whole`]) ends: after how many of
+/// the table's display items, how far below its top, and the line that closes it where a
+/// header or footer is cut below it, empty for the last band, which draws the border below
+/// itself.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BandEnd {
+    pub(crate) items: usize,
+    pub(crate) bottom: f64,
+    pub(crate) closing: Drawn,
+}
+
 /// How a cell takes part in vertical merging.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Merge {
@@ -489,16 +500,27 @@ impl<'d, 'l> Prepared<'d, 'l> {
             .map_or_else(Drawn::default, |piece| piece.drawn)
     }
 
-    /// Lays out every band, one under the other.
-    pub(crate) fn whole(&self, context: &mut Context<'d, '_, '_>) -> Drawn {
+    /// Lays out every band, one under the other, with where each of them ends.
+    pub(crate) fn whole(&self, context: &mut Context<'d, '_, '_>) -> (Drawn, Vec<BandEnd>) {
         let mut drawn = Drawn::default();
+        let mut ends = Vec::with_capacity(self.bands.len());
         for band in 0..self.bands.len() {
             let mut next = self.band(band, context);
             shift(&mut next.items, 0.0, drawn.height.0);
             drawn.height = Pt(drawn.height.0 + next.height.0);
             drawn.items.extend(next.items);
+            let closing = if band + 1 < self.bands.len() {
+                self.closing(band, context.fonts)
+            } else {
+                Drawn::default()
+            };
+            ends.push(BandEnd {
+                items: drawn.items.len(),
+                bottom: drawn.height.0,
+                closing,
+            });
         }
-        drawn
+        (drawn, ends)
     }
 
     /// Lays out the content of the cells of band `band`, each at its width, for

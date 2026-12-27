@@ -27,7 +27,7 @@ use crate::notes::NoteNumbers;
 use crate::paragraph::{self, ParagraphLayout};
 use crate::report::{Location, ReportKind, Step};
 use crate::shape::Shaper;
-use crate::tables::{self, Context, Drawn, Prepared};
+use crate::tables::{self, BandEnd, Context, Drawn, Prepared};
 use crate::wrap::{Around, Exclusion, MAX_EXCLUSIONS};
 
 mod footnotes;
@@ -775,11 +775,17 @@ const MAX_FRAME_LAID: usize = 1 << 20;
 const MAX_WRAP_LAID: usize = 1 << 20;
 
 /// The room under which the header and footer of a page leave its body no room, and are
-/// cut to [`FRAME_CUT_SHARE`] of the page's height. Word cut them with 7.9 pt of room left
-/// (`E-header-cut.docx`, A5) and with none (`E-header-no-room.docx`,
-/// `E-header-taller-than-page.docx`), but not with 204 pt or more: a hypothesis of one
-/// line of the 12 pt its body text has there, until the rule documents of #548.
-const LEAST_BODY_ROOM: f64 = 12.0;
+/// cut to [`FRAME_CUT_SHARE`] of the page's height. Word cut them with 14.5 pt of room left
+/// (case 01 of `E-header-cut-distance.docx`, A4, a header and a footer of 33 lines), with
+/// 7.9 pt (case 17 of `E-header-cut-threshold.docx` and case 5 of `E-header-cut.docx`,
+/// A5) and with none (`E-header-no-room.docx`, `E-header-taller-than-page.docx`), but not
+/// with 19.9 pt (case 16 of `E-header-cut-threshold.docx`, A5, a header alone), under body
+/// lines of 12 pt and of 24 pt alike (`E-header-cut-threshold-24.docx`), so not with one
+/// line of the body. Where between 14.5 and 19.9 pt it lies, and whether it is a fixed
+/// amount, a share of the page's height or depends on the footer, is a hypothesis until
+/// Word's render of `E-header-cut-room.docx`: 18 pt, the line pitch of the document grid
+/// Word writes by default (`w:linePitch` 360, #723).
+const LEAST_BODY_ROOM: f64 = 18.0;
 
 /// How much of the page's height a header and a footer that leave the body no room are
 /// each drawn down to, in whole lines: 28 lines of 12 pt on A4 and 19 on A5 in Word's
@@ -809,15 +815,16 @@ struct Frame<'d> {
 }
 
 /// A paragraph of a header or footer laid out, with the pieces painting it walks (one for
-/// each line that has none), or a table of it drawn.
+/// each line that has none), or a table of it drawn, with where each of its bands ends.
 enum FramePart {
     Paragraph(ParagraphLayout, usize),
-    Table(Drawn),
+    Table(Drawn, Vec<BandEnd>),
 }
 
 /// Where a header or footer cut at a height ends: the parts drawn whole, by their place in
 /// the frame's parts, then the first lines of the next part when it is a paragraph that
-/// crosses the height, and the bottom of what is drawn.
+/// crosses the height, or its first bands when it is a table, and the bottom of what is
+/// drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FrameCut {
     whole: usize,
@@ -836,7 +843,7 @@ impl FramePart {
     fn height(&self) -> f64 {
         match self {
             Self::Paragraph(layout, _) => layout.height().0,
-            Self::Table(drawn) => drawn.height.0,
+            Self::Table(drawn, _) => drawn.height.0,
         }
     }
 }
@@ -2824,6 +2831,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let footer = self.cached_frame(ir, section, false, kind, &values, room)?;
             let header_top = margins.header().0;
             let footer_bottom = setup.size().height().0 - margins.footer().0;
+            // The body the margins alone leave.
+            let within_margins = body;
             // An empty header or footer takes no room (design 6.4).
             if margins.top().0 >= 0.0 && !header.parts.is_empty() {
                 body.top = Pt(body.top.0.max(header_top + header.height));
@@ -2839,12 +2848,21 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         .to_owned(),
                 );
             }
-            // Where they leave the body less room than a line, Word draws each only down to
-            // a share of the page's height, in whole lines, a cut footer ending at its
-            // distance from the bottom; the body stays where the uncut header puts it
+            // Where they leave the body less than `LEAST_BODY_ROOM`, Word draws each only
+            // down to a share of the page's height, in whole lines, a cut footer ending at
+            // its distance from the bottom; the body stays where the uncut header puts it
             // (`E-header-no-room.docx`, `E-header-taller-than-page.docx`, case 5 of
-            // `E-header-cut.docx`).
-            let (header_cut, footer_cut) = if body.bottom.0 - body.top.0 < LEAST_BODY_ROOM {
+            // `E-header-cut.docx`, case 01 of `E-header-cut-distance.docx`). Only where the
+            // header or the footer takes room the margins leave the body: Word drew all 30
+            // lines of a header taller than 0.4 of the page above fixed margins that left
+            // the body 6.9 pt (case 01 of `E-header-cut-margins.docx`, #725). Hypotheses
+            // until a Word render: positive margins that leave the body as little room,
+            // which neither reaches past, cut neither either; and where one of them takes
+            // room, both are cut.
+            let taken =
+                body.top.0 > within_margins.top.0 || body.bottom.0 < within_margins.bottom.0;
+            let (header_cut, footer_cut) = if taken && body.bottom.0 - body.top.0 < LEAST_BODY_ROOM
+            {
                 (header.cut, footer.cut)
             } else {
                 (None, None)
@@ -3258,10 +3276,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         })
     }
 
-    /// Where the frame of `parts` ends cut at `limit` below its top, in whole lines, or
-    /// `None` when all of it is within it. A table crossing the limit is left out whole. Its
-    /// first line, or its first table, is kept however tall: no reference shows Word cutting
-    /// a frame whose first line alone passes the limit (#548).
+    /// Where the frame of `parts` ends cut at `limit` below its top, in whole lines and
+    /// table rows, or `None` when all of it is within it. Its first line, or its first
+    /// table's first row, is kept however tall, and nothing after it where it passes the
+    /// limit: Word drew only the first line of exact 400 pt of a header and a footer, and
+    /// only the first row of exact 400 pt of a table there (`E-header-cut-first-line.docx`),
+    /// and the whole first line of a picture 400 pt tall (`E-header-cut-first-picture.docx`).
     fn frame_cut(&mut self, parts: &[(usize, Rc<FramePart>, f64)], limit: f64) -> Option<FrameCut> {
         self.frames_cut += 1;
         let mut bottom = 0.0;
@@ -3290,12 +3310,32 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     }
                     bottom = end;
                 }
-                FramePart::Table(drawn) => {
-                    if top + drawn.height.0 > limit + EPSILON && !first {
+                FramePart::Table(drawn, ends) => {
+                    // Its rows are kept while the line closing the last of them ends within
+                    // the limit, and that line is drawn below the last: Word kept 18 of 30
+                    // rows of exact 12 pt below 10 lines of a header, with a border below the
+                    // 18th (`E-header-cut-table.docx`, #724), and a cut footer's table ended
+                    // with that border at the footer's distance (case 02 of
+                    // `E-header-cut-first-line.docx`). Hypotheses until a Word render:
+                    // the border below a row counts in fitting it, as where a page ends
+                    // below it (`E-table-header-repeat.docx`), rows that a vertically merged
+                    // cell ties are kept or left out together, and a row is not cut between
+                    // its lines.
+                    let mut end = bottom;
+                    let mut bands = 0;
+                    for band in ends {
+                        let below = top + band.bottom + band.closing.height.0;
+                        if below > limit + EPSILON && !(first && bands == 0) {
+                            break;
+                        }
+                        end = below;
+                        bands += 1;
+                    }
+                    if bands < ends.len() {
                         return Some(FrameCut {
                             whole,
-                            lines: 0,
-                            bottom,
+                            lines: bands,
+                            bottom: end,
                         });
                     }
                     bottom = top + drawn.height.0;
@@ -3328,7 +3368,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     measured: &mut measured,
                 };
                 let prepared = Prepared::new(table, labels, width, &part.location, &mut context);
-                FramePart::Table(prepared.whole(&mut context))
+                let (drawn, ends) = prepared.whole(&mut context);
+                FramePart::Table(drawn, ends)
             }
         }
     }
@@ -3345,7 +3386,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         (page, cut): (PageBox, Option<FrameCut>),
     ) {
         for (at_part, (index, laid, top)) in frame.parts.iter().enumerate() {
-            // The lines of a paragraph drawn: all, or the first of the one the cut crosses.
+            // The lines of a paragraph, or the bands of a table, drawn: all, or the first of
+            // the one the cut crosses.
             let drawn_lines = match cut {
                 Some(cut) if at_part > cut.whole || (at_part == cut.whole && cut.lines == 0) => {
                     break;
@@ -3364,7 +3406,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 .and_then(|(above, _)| above.paragraph());
             let walked = match laid.as_ref() {
                 FramePart::Paragraph(_, walked) => *walked,
-                FramePart::Table(_) => 0,
+                FramePart::Table(..) => 0,
             };
             if self.frame_budget > 0 {
                 let start = items.len();
@@ -3425,8 +3467,23 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         painting.paint_with_space_before(lines, at, space, items);
                         anchored = painting.floats;
                     }
-                    (FramePart::Table(drawn), _) => {
-                        let mut table = drawn.items.clone();
+                    (FramePart::Table(drawn, ends), _) => {
+                        // The bands of a table the cut crosses, closed by the line below the
+                        // last.
+                        let last = drawn_lines
+                            .and_then(|bands| bands.checked_sub(1))
+                            .and_then(|last| ends.get(last));
+                        let mut table = match last {
+                            Some(last) => {
+                                let mut table =
+                                    drawn.items.get(..last.items).unwrap_or_default().to_vec();
+                                let mut closing = last.closing.items.clone();
+                                tables::shift(&mut closing, 0.0, last.bottom);
+                                table.extend(closing);
+                                table
+                            }
+                            None => drawn.items.clone(),
+                        };
                         tables::shift(&mut table, at.x.0, at.y.0);
                         items.extend(table);
                     }
@@ -9562,7 +9619,7 @@ mod tests {
     }
 
     #[test]
-    fn a_header_is_cut_only_where_it_leaves_the_body_less_room_than_a_line() {
+    fn a_header_is_cut_only_where_it_leaves_the_body_little_room() {
         // From 10 pt, 7 lines of 20 pt end at 150 and leave the body 30 pt down to 180:
         // drawn whole. 8 end at 170 and leave 10 pt: cut to 4 lines, as Word cut a header
         // that left 7.9 pt (case 5 of `E-header-cut.docx`) but not one that left 204 pt.
@@ -9595,6 +9652,63 @@ mod tests {
             .with_spacing(Spacing::default().with_line(LineSpacing::Exact(Pt(height))))
     }
 
+    #[test]
+    fn a_header_that_leaves_the_body_15_pt_is_cut_and_one_that_leaves_20_is_not() {
+        // Issue #723: from 10 pt, 10 lines of exact 15.5 pt end at 165 and leave the body
+        // 15 pt down to 180: cut to the 5 lines within 80 pt, as Word cut a header and a
+        // footer that left 14.5 pt (case 01 of `E-header-cut-distance.docx`). Lines of
+        // exact 15.01 pt end at 160.1 and leave 19.9 pt: drawn whole, as Word drew a header
+        // that left 19.9 pt (case 16 of `E-header-cut-threshold.docx`).
+        let drawn = |height: f64| {
+            runs_drawn(|style| {
+                vec![
+                    Section::new(close_frames())
+                        .with_headers(HeaderFooterSet::default().with_primary(vec![lines(
+                            style,
+                            10,
+                            exact(height),
+                        )]))
+                        .with_blocks(vec![lines(style, 1, spacing(0.0, 0.0))]),
+                ]
+            }) - 1
+        };
+        assert_eq!(drawn(15.5), 5);
+        assert_eq!(drawn(15.01), 10);
+    }
+
+    #[test]
+    fn a_header_is_not_cut_where_the_margins_alone_leave_the_body_little_room() {
+        // Issue #725: a header of 5 lines of 20 pt from 10 pt ends at 110 and is taller
+        // than the 80 pt a cut keeps of the 200 pt page.
+        let drawn = |top: f64, bottom: f64| {
+            let setup = setup().with_margins(
+                Margins::default()
+                    .with_top(Pt(top))
+                    .with_bottom(Pt(bottom))
+                    .with_left(Pt(20.0))
+                    .with_right(Pt(20.0))
+                    .with_header(Pt(10.0))
+                    .with_footer(Pt(10.0)),
+            );
+            runs_drawn(|style| {
+                vec![
+                    Section::new(setup)
+                        .with_headers(HeaderFooterSet::default().with_primary(frame_of(style, 5)))
+                        .with_blocks(vec![lines(style, 1, spacing(0.0, 0.0))]),
+                ]
+            }) - 1
+        };
+        // Fixed margins put the body from 120 to 130, 10 pt below the header: drawn
+        // whole, as Word drew a header of 30 lines above fixed margins that left the body
+        // 6.9 pt (case 01 of `E-header-cut-margins.docx`).
+        assert_eq!(drawn(-120.0, -70.0), 5);
+        // Positive margins that leave the body as little, which it does not reach past,
+        // do not cut it either (hypothesis).
+        assert_eq!(drawn(120.0, 70.0), 5);
+        // Past a top margin of 100 it leaves the body 15 pt, down to 125: cut to 4 lines.
+        assert_eq!(drawn(100.0, 75.0), 4);
+    }
+
     /// The number of glyph runs of the first page of `sections`.
     fn runs_drawn(sections: impl Fn(RunStyleId) -> Vec<Section>) -> usize {
         let (laid, _) = laid(&document(sections), 100);
@@ -9618,7 +9732,7 @@ mod tests {
     }
 
     #[test]
-    fn a_table_of_a_cut_frame_is_drawn_whole_or_left_out() {
+    fn a_table_of_a_cut_frame_keeps_its_rows_within_the_cut() {
         // Headers of 160 pt from 10 pt leave the body 10 pt: each is drawn down to 80 pt.
         let header = |style: RunStyleId, blocks: Vec<Block>| {
             vec![
@@ -9644,8 +9758,8 @@ mod tests {
             )
         });
         assert_eq!(within, 2 + 1 + 1 + 1);
-        // Three lines, then a table of two lines from 60 to 100, which crosses 80: left
-        // out, with what follows it.
+        // Three lines, then a table of a row of two lines from 60 to 100, which crosses 80:
+        // left out, with what follows it, as a row is not cut between its lines.
         let crossing = runs_drawn(|style| {
             header(
                 style,
@@ -9657,6 +9771,54 @@ mod tests {
             )
         });
         assert_eq!(crossing, 3 + 1);
+        // Issue #724: two lines, then a table of three rows of a line, from 40 to 60, 60
+        // to 80 and 80 to 100, then 4 lines: its first two rows are drawn, and nothing
+        // after them, as Word drew 18 of 30 rows (`E-header-cut-table.docx`).
+        let rows = runs_drawn(|style| {
+            header(
+                style,
+                vec![
+                    lines(style, 2, spacing(0.0, 0.0)),
+                    table_with((0..3).map(|_| row_of(style, &[1], false)).collect(), 0.0).into(),
+                    lines(style, 4, spacing(0.0, 0.0)),
+                ],
+            )
+        });
+        assert_eq!(rows, 2 + 2 + 1);
+    }
+
+    #[test]
+    fn a_table_cut_in_a_frame_is_closed_by_the_border_below_its_last_row() {
+        // Issue #724: a header and a footer each of a table of 4 rows of a line and 6 pt
+        // borders, 26 pt a row with the border above, 110 pt in all, leave no room. Of each,
+        // two rows and the border below them, 58 pt, are within 80 pt, where three would
+        // be only without that border: the header's from 10, its borders at 13, 39 and 65,
+        // the footer's ending with that border at its distance, at 190, from 132.
+        let document = document(|style| {
+            let table = || -> Vec<Block> {
+                vec![table_with((0..4).map(|_| row_of(style, &[1], false)).collect(), 6.0).into()]
+            };
+            vec![
+                Section::new(close_frames())
+                    .with_headers(HeaderFooterSet::default().with_primary(table()))
+                    .with_footers(HeaderFooterSet::default().with_primary(table()))
+                    .with_blocks(vec![lines(style, 1, spacing(0.0, 0.0))]),
+            ]
+        });
+        let (laid, _) = laid(&document, 100);
+        let page = &laid.expect("pages").pages[0];
+        let mut horizontal: Vec<f64> = page
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Line(line) if line.from.y == line.to.y => Some(line.from.y.0),
+                _ => None,
+            })
+            .collect();
+        horizontal.sort_by(f64::total_cmp);
+        assert_eq!(horizontal, [13.0, 39.0, 65.0, 135.0, 161.0, 187.0]);
+        // Two rows of each, and the body's line.
+        assert_eq!(run_baselines(page).len(), 2 + 2 + 1);
     }
 
     #[test]
@@ -9711,14 +9873,20 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_frame_keeps_its_first_table_however_tall() {
-        // A header of a table of one cell of 5 lines, from 0 to 100 past 80, then 4
-        // lines leaves the body no room: the table is kept whole, nothing after it.
+    fn a_cut_frame_keeps_the_first_row_of_its_first_table_however_tall() {
+        // A header of a table of a row of one cell of 5 lines, from 0 to 100 past 80, and
+        // a row of a line, then 4 lines, leaves the body no room: the first row is kept
+        // whole, nothing after it, as Word kept a row of exact 400 pt alone (case 02 of
+        // `E-header-cut-first-line.docx`, #724).
         let drawn = runs_drawn(|style| {
             vec![
                 Section::new(close_frames())
                     .with_headers(HeaderFooterSet::default().with_primary(vec![
-                        table_with(vec![row_of(style, &[5], false)], 0.0).into(),
+                        table_with(
+                            vec![row_of(style, &[5], false), row_of(style, &[1], false)],
+                            0.0,
+                        )
+                        .into(),
                         lines(style, 4, spacing(0.0, 0.0)),
                     ]))
                     .with_blocks(vec![lines(style, 1, spacing(0.0, 0.0))]),
