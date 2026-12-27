@@ -69,8 +69,8 @@ used instead.
 The re-saved DOCX goes to tests/corpus/resaved/<group>/<name>.docx (but for a copy that is not
 committed, whose SHA-256 the row gives), and the document's row to the "Reference renders"
 table of tests/corpus/SOURCES.md. Nothing is written unless every document passes. Needs
-pdfinfo, pdffonts, pdftoppm and pdftotext (poppler-utils) and qpdf 11 or later, which reads
-every PDF's links and embeds the fonts a PDF does not embed.
+pdfinfo, pdffonts, pdftoppm and pdftotext (poppler-utils) of poppler 26 (POPPLER_MAJOR) and
+qpdf 11 or later, which reads every PDF's links and embeds the fonts a PDF does not embed.
 """
 
 from __future__ import annotations
@@ -232,13 +232,39 @@ def qpdf_update(pdf: Path, update: Path, copy: Path) -> None:
     run_tool("qpdf", str(pdf), str(copy), f"--update-from-json={update}")
 
 
-def poppler_version() -> str:
+# The major version of poppler that reads references: that of the pdftotext with which CI's
+# corpus runner reads our PDFs. pdftotext 24.02 groups letters drawn over each other into other
+# words and lines than 26 does, so a reference read with another major version would differ
+# from our PDF where the two PDFs do not (#571).
+POPPLER_MAJOR = 26
+
+
+def tool_version(tool: str) -> str:
+    """The version a poppler tool prints, or "unknown"."""
     try:
-        done = subprocess.run(["pdftoppm", "-v"], capture_output=True, check=False)
+        done = subprocess.run([tool, "-v"], capture_output=True, check=False)
     except FileNotFoundError as error:
-        raise Refused("pdftoppm is not installed (apt install poppler-utils)") from error
+        raise Refused(f"{tool} is not installed (apt install poppler-utils)") from error
     match = re.search(r"version ([0-9.]+)", done.stderr.decode(errors="replace"))
     return match.group(1) if match else "unknown"
+
+
+def poppler_version() -> str:
+    """The version of the poppler tools: SOURCES.md and geometry.json name one for the text
+    and the rasters, so pdftotext and pdftoppm must be of the same."""
+    text, raster = tool_version("pdftotext"), tool_version("pdftoppm")
+    if text != raster:
+        raise Refused(f"pdftotext is of poppler {text}, but pdftoppm of poppler {raster}")
+    return text
+
+
+def check_poppler(version: str) -> None:
+    """Refuses a poppler of another major version than references are read with."""
+    if version.split(".")[0] != str(POPPLER_MAJOR):
+        raise Refused(
+            f"references are read with poppler {POPPLER_MAJOR}, the version CI reads our PDFs "
+            f"with, not with {version}"
+        )
 
 
 TOOLS = Tools(
@@ -3405,6 +3431,7 @@ def import_results(
 ) -> list[Checked]:
     if not (corpus / group).is_dir():
         raise Refused(f"tests/corpus/{group} does not exist")
+    check_poppler(tools.version())
     fonts = font_index(font_dirs or [])
     test_fonts = ofl_test_fonts()
     tails = font_tails(test_fonts)

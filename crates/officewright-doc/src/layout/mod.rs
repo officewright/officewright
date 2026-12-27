@@ -230,8 +230,13 @@ struct Translator<'a> {
     /// share one (#275).
     paragraph_props: paragraph::SharedProps,
     /// What a line of spacing in line units is in the section being translated: 12 pt
-    /// without a document grid, none on one, where the units keep their value in points.
+    /// without a document grid, the grid's pitch on one, none on a grid without a pitch,
+    /// where the units keep their value in points.
     line_unit: Option<Pt>,
+    /// What a character of an indent in character units is in the section being
+    /// translated on a grid of characters; none off one, where it is a size of the
+    /// paragraph's text.
+    char_pitch: Option<Pt>,
     lists: list::Lists,
     /// A key per paragraph style, by its place among the styles, for contextual spacing.
     style_keys: HashMap<usize, ir::StyleKey>,
@@ -400,6 +405,7 @@ impl<'a> Translator<'a> {
             run_styles: style::RunStyles::default(),
             paragraph_props: paragraph::SharedProps::default(),
             line_unit: Some(Pt(12.0)),
+            char_pitch: None,
             lists: list::Lists::default(),
             style_keys: HashMap::new(),
             left_out: Vec::new(),

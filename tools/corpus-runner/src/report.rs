@@ -621,6 +621,7 @@ mod tests {
             fonts_not_embedded: None,
             word_fonts: None,
             word_fonts_complete: None,
+            word_font_characters: None,
             word_text_fonts: None,
             pdf_fonts: None,
         });
