@@ -274,6 +274,44 @@ pub enum TabLeader {
 }
 
 ir_struct! {
+    /// Where an absolute position tab takes the text after it (`w:ptab`, ECMA-376 Part 1,
+    /// §17.3.3.23): a place in the line that the paragraph's tab stops do not move.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct PositionTab {
+        /// The place, and how the text after the tab aligns there.
+        copy alignment: PositionTabAlignment = PositionTabAlignment::Start => with_alignment;
+        /// What the place is measured from.
+        copy base: PositionTabBase = PositionTabBase::Margins => with_base;
+        /// What fills the space before the place.
+        copy leader: TabLeader = TabLeader::None => with_leader;
+    }
+}
+
+/// The place an absolute position tab goes to, and how the text after it aligns there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PositionTabAlignment {
+    /// The start of the base; the text starts there.
+    #[default]
+    Start,
+    /// The middle of the base; the text is centred on it.
+    Center,
+    /// The end of the base; the text ends there.
+    End,
+}
+
+/// What the place of an absolute position tab is measured from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PositionTabBase {
+    /// The edges of the column, whatever the paragraph's indents.
+    #[default]
+    Margins,
+    /// The paragraph's start and end indents.
+    Indents,
+}
+
+ir_struct! {
     /// The borders of a paragraph.
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
     pub struct ParagraphBorders {
@@ -485,6 +523,8 @@ no_rules!(
     Alignment,
     TabKind,
     TabLeader,
+    PositionTabAlignment,
+    PositionTabBase,
     BorderStyle,
     ShadingPattern,
     StyleKey

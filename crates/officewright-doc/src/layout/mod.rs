@@ -656,6 +656,7 @@ impl<'a> Translator<'a> {
         let text = |inline: &ir::Inline| match inline {
             ir::Inline::Text { style, .. }
             | ir::Inline::Tab { style, .. }
+            | ir::Inline::PositionTab { style, .. }
             | ir::Inline::Break { style, .. }
             | ir::Inline::Symbol { style, .. }
             | ir::Inline::SoftHyphen { style, .. }

@@ -957,6 +957,18 @@ pub fn check_lines(
                 0.0
             }
             + label_room;
+        // After an absolute position tab from the margins the line goes on past the end
+        // indent, to the column's edge.
+        let room = if line.pieces.iter().any(|piece| {
+            matches!(
+                layout.itemized.items.get(piece_item(piece)),
+                Some(Item::PositionTab(..))
+            )
+        }) {
+            line.end_edge.0 - line.start.0
+        } else {
+            room
+        };
         let wide = line.width.0 > room.max(0.0) + 1e-6 && line.width.0 > 0.0;
         let beyond = document.settings().compat_mode() < crate::ir::CompatMode::Word2013
             && line.pieces.iter().any(|piece| {

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::image::{AnchoredObject, InlineObject};
 use super::macros::{ir_struct, no_rules};
+use super::paragraph::PositionTab;
 use super::section::NumberFormat;
 use super::walk::{Check, Checker, Clamp, Clamper};
 use super::{NoteId, RunStyleId};
@@ -26,6 +27,15 @@ pub enum Inline {
     /// A tab character, which moves the text after it to the next tab stop.
     #[non_exhaustive]
     Tab {
+        /// The formatting, which the tab's leader is drawn with.
+        style: RunStyleId,
+    },
+    /// An absolute position tab, which moves the text after it to a place in the line that
+    /// no tab stop moves, on the next line where this one is already past it.
+    #[non_exhaustive]
+    PositionTab {
+        /// The place.
+        tab: PositionTab,
         /// The formatting, which the tab's leader is drawn with.
         style: RunStyleId,
     },
@@ -135,6 +145,11 @@ impl Inline {
     /// A tab character.
     pub fn tab(style: RunStyleId) -> Self {
         Self::Tab { style }
+    }
+
+    /// An absolute position tab.
+    pub fn position_tab(tab: PositionTab, style: RunStyleId) -> Self {
+        Self::PositionTab { tab, style }
     }
 
     /// A line break: the text after it starts a new line of the same paragraph, below
@@ -255,6 +270,7 @@ impl Check for Inline {
                 checker.visit("style", style)
             }
             Self::Tab { style }
+            | Self::PositionTab { style, .. }
             | Self::Break { style, .. }
             | Self::Symbol { style, .. }
             | Self::SoftHyphen { style }

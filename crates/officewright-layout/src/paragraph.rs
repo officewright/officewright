@@ -1120,7 +1120,9 @@ mod tests {
     #[test]
     fn a_paragraph_is_measured_by_its_widest_word_and_its_widest_line() {
         use crate::fonts::Fonts;
-        use crate::ir::{BreakClear, Indent, Inline, RunFonts, RunStyle};
+        use crate::ir::{
+            BreakClear, Indent, Inline, PositionTab, PositionTabAlignment, RunFonts, RunStyle,
+        };
         use crate::testing::{book, minimal};
         // The test font at 10 pt: `A` 6 pt, a space 2.5 pt.
         let book = book(vec![minimal()]);
@@ -1155,6 +1157,16 @@ mod tests {
             Inline::text("A A", style),
         ];
         assert_eq!(measure(broken, Indent::default()), (24.0, 24.0));
+        // An absolute position tab takes no room, and ends no line.
+        let ends = PositionTab::default().with_alignment(PositionTabAlignment::End);
+        for tab in [PositionTab::default(), ends] {
+            let tabbed = vec![
+                Inline::text("AA", style),
+                Inline::position_tab(tab, style),
+                Inline::text("A", style),
+            ];
+            assert_eq!(measure(tabbed, Indent::default()).1, 18.0, "{tab:?}");
+        }
         // Indents count, the first line's for the first word and line.
         let indent = Indent::default()
             .with_start(Pt(10.0))

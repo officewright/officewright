@@ -222,6 +222,99 @@ fn reads_paragraphs_runs_and_their_content() {
 }
 
 #[test]
+fn reads_absolute_position_tabs() {
+    let tab =
+        |attributes: &str| format!("<w:r><w:t>a</w:t><w:ptab {attributes}/><w:t>b</w:t></w:r>");
+    let read = |attributes: &str| {
+        let document = open(&format!("<w:p>{}</w:p>", tab(attributes)));
+        let section = document.sections().next().unwrap();
+        let content = match section.blocks().next().unwrap() {
+            Block::Paragraph(p) => {
+                p.runs()
+                    .next()
+                    .unwrap()
+                    .content()
+                    .nth(1)
+                    .map(|item| match item {
+                        RunContent::PositionTab(tab) => {
+                            format!("{:?} {:?} {:?}", tab.alignment(), tab.base(), tab.leader())
+                        }
+                        RunContent::Other(other) => format!("other {}", other.local_name()),
+                        other => format!("{other:?}"),
+                    })
+            }
+            other => panic!("{other:?}"),
+        };
+        let notes: Vec<String> = document
+            .diagnostics()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        (content.unwrap_or_default(), notes, document.text())
+    };
+    for (attributes, expected) in [
+        (
+            r#"w:relativeTo="margin" w:alignment="left" w:leader="none""#,
+            "Left Margin None",
+        ),
+        (
+            r#"w:relativeTo="margin" w:alignment="center" w:leader="dot""#,
+            "Center Margin Dot",
+        ),
+        (
+            r#"w:relativeTo="indent" w:alignment="right" w:leader="hyphen""#,
+            "Right Indent Hyphen",
+        ),
+        (
+            r#"w:relativeTo="indent" w:alignment="left" w:leader="underscore""#,
+            "Left Indent Underscore",
+        ),
+        (
+            r#"w:relativeTo="margin" w:alignment="right" w:leader="middleDot""#,
+            "Right Margin MiddleDot",
+        ),
+    ] {
+        let (content, notes, text) = read(attributes);
+        assert_eq!(content, expected);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(text, "a\tb\n");
+    }
+    // Each attribute is required, and takes its own values only: kept, and reported.
+    for (attributes, note) in [
+        (
+            r#"w:relativeTo="page" w:alignment="left" w:leader="none""#,
+            r#"w:ptab w:relativeTo="page" is not valid; it is ignored"#,
+        ),
+        (
+            r#"w:relativeTo="margin" w:alignment="end" w:leader="none""#,
+            r#"w:ptab w:alignment="end" is not valid; it is ignored"#,
+        ),
+        (
+            r#"w:relativeTo="margin" w:alignment="left" w:leader="heavy""#,
+            r#"w:ptab w:leader="heavy" is not valid; it is ignored"#,
+        ),
+        (
+            r#"w:relativeTo="margin" w:alignment="left""#,
+            r#"w:ptab w:leader="" is not valid; it is ignored"#,
+        ),
+        (
+            r#"w:alignment="left" w:leader="none""#,
+            r#"w:ptab w:relativeTo="" is not valid; it is ignored"#,
+        ),
+        (
+            r#"w:relativeTo="margin" w:leader="none""#,
+            r#"w:ptab w:alignment="" is not valid; it is ignored"#,
+        ),
+    ] {
+        let (content, notes, text) = read(attributes);
+        assert_eq!(content, "other ptab", "{attributes}");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].ends_with(note), "{notes:?}");
+        assert_eq!(text, "ab\n");
+    }
+}
+
+#[test]
 fn splits_the_body_into_sections() {
     let document = open(
         r#"<w:p><w:r><w:t>one</w:t></w:r></w:p><w:p><w:pPr><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:type w:val="continuous"/></w:sectPr></w:pPr><w:r><w:t>end of one</w:t></w:r></w:p><w:p><w:r><w:t>two</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="-1440" w:right="1440" w:bottom="1440" w:left="2.54cm" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>"#,

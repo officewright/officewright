@@ -11,6 +11,7 @@ use std::sync::Arc;
 use officewright_layout::ReportKind;
 use officewright_layout::ir;
 
+use super::paragraph::position_tab;
 use super::{Once, Translator, is_marker, links};
 use crate::model::properties::{Color, TextFill};
 use crate::model::{
@@ -142,6 +143,10 @@ impl<'a> Translator<'a> {
                     boxed = true;
                     content.push(ir::Inline::tab(style));
                 }
+                RunContent::PositionTab(tab) => {
+                    boxed = true;
+                    content.push(ir::Inline::position_tab(position_tab(tab), style));
+                }
                 RunContent::Break(brk) => content.push(match brk.kind() {
                     BreakKind::Line => ir::Inline::line_break(clear(brk.clear()), style),
                     BreakKind::Page => ir::Inline::page_break(style),
@@ -246,7 +251,6 @@ impl<'a> Translator<'a> {
                 }
                 RunContent::Other(other) => {
                     let message = match other.local_name() {
-                        "ptab" => "an absolute position tab is left out",
                         name if is_marker(name) => continue,
                         _ => "an element in a run is left out",
                     };
@@ -701,6 +705,7 @@ fn style_of(inline: &ir::Inline) -> Option<ir::RunStyleId> {
     match inline {
         ir::Inline::Text { style, .. }
         | ir::Inline::Tab { style, .. }
+        | ir::Inline::PositionTab { style, .. }
         | ir::Inline::Break { style, .. }
         | ir::Inline::Symbol { style, .. }
         | ir::Inline::SoftHyphen { style, .. }

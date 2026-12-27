@@ -190,6 +190,12 @@ fn describe(ir: &ir::Document, inline: &ir::Inline) -> String {
             text, style: id, ..
         } => format!("text {text:?} {}", style(ir, *id)),
         ir::Inline::Tab { .. } => "tab".to_owned(),
+        ir::Inline::PositionTab { tab, .. } => format!(
+            "position tab {:?} {:?} {:?}",
+            tab.alignment(),
+            tab.base(),
+            tab.leader()
+        ),
         ir::Inline::Break { kind, .. } => format!("break {kind:?}"),
         ir::Inline::Symbol { font, code, .. } => format!("symbol {font} {code:04X}"),
         ir::Inline::SoftHyphen { .. } => "soft hyphen".to_owned(),

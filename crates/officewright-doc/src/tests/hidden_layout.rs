@@ -86,6 +86,11 @@ fn leaves_out_a_paragraph_hidden_whole_but_the_last_of_its_blocks() {
     let body = [
         paragraph("Before", false, false, ""),
         paragraph("Hidden", true, true, ""),
+        // So is one that holds an absolute position tab.
+        paragraph("Hidden with a tab", true, true, "").replace(
+            "</w:t></w:r>",
+            r#"</w:t><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/></w:r>"#,
+        ),
         paragraph("After", false, false, ""),
         format!(
             "<w:tbl><w:tblGrid><w:gridCol w:w=\"2000\"/></w:tblGrid><w:tr><w:tc>{}{}{}</w:tc></w:tr></w:tbl>",
@@ -156,7 +161,7 @@ fn entries(body: &str) -> Vec<String> {
 fn keeps_a_hidden_paragraph_that_lists_what_it_leaves_out() {
     // From the review of #672: what the translation leaves out has no inline that shows
     // whether Word hides it, so a paragraph that lists something is kept with its entries:
-    // a text frame, an equation, an absolute position tab.
+    // a text frame, an equation, a date placeholder.
     let frame = r#"<w:framePr w:w="2000" w:hAnchor="page"/>"#;
     let hidden_mark = |content: &str| {
         format!(
@@ -169,14 +174,14 @@ fn keeps_a_hidden_paragraph_that_lists_what_it_leaves_out() {
             "</w:p>",
             r#"<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"/></w:p>"#,
         ),
-        hidden_mark("Hidden tab").replace(
+        hidden_mark("Hidden date").replace(
             "</w:t></w:r>",
-            r#"</w:t><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/></w:r>"#,
+            r#"</w:t><w:dayShort/></w:r>"#,
         ),
-        // The tab in a shown run of its own.
-        hidden_mark("Shown tab").replace(
+        // The placeholder in a shown run of its own.
+        hidden_mark("Shown date").replace(
             "</w:p>",
-            r#"<w:r><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/></w:r></w:p>"#,
+            r#"<w:r><w:dayShort/></w:r></w:p>"#,
         ),
         paragraph("Plain", false, false, ""),
     ]
@@ -187,8 +192,8 @@ fn keeps_a_hidden_paragraph_that_lists_what_it_leaves_out() {
         [
             "Hidden framed",
             "Hidden equation",
-            "Hidden tab",
-            "Shown tab",
+            "Hidden date",
+            "Shown date",
             "Plain"
         ]
     );
@@ -201,8 +206,14 @@ fn keeps_a_hidden_paragraph_that_lists_what_it_leaves_out() {
     for (entry, (at, what)) in entries.iter().zip([
         ("sections[0].blocks[0]", "a text frame"),
         ("sections[0].blocks[1].inlines", "an equation is left out"),
-        ("sections[0].blocks[2].inlines", "an absolute position tab"),
-        ("sections[0].blocks[3].inlines", "an absolute position tab"),
+        (
+            "sections[0].blocks[2].inlines",
+            "an element in a run is left out (w:dayShort)",
+        ),
+        (
+            "sections[0].blocks[3].inlines",
+            "an element in a run is left out (w:dayShort)",
+        ),
     ]) {
         assert!(
             entry.starts_with(&format!("{at}: ")) && entry.contains(what),

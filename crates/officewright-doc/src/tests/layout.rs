@@ -170,6 +170,12 @@ pub(super) fn describe(inline: &ir::Inline) -> String {
     match inline {
         ir::Inline::Text { text, .. } => format!("text {text}"),
         ir::Inline::Tab { .. } => "tab".to_owned(),
+        ir::Inline::PositionTab { tab, .. } => format!(
+            "position tab {:?} {:?} {:?}",
+            tab.alignment(),
+            tab.base(),
+            tab.leader()
+        ),
         ir::Inline::Break { kind, .. } => format!("break {kind:?}"),
         ir::Inline::Symbol { font, code, .. } => format!("symbol {font} {code:04X}"),
         ir::Inline::SoftHyphen { .. } => "soft hyphen".to_owned(),
@@ -769,9 +775,54 @@ fn takes_revisions_as_accepted_and_sees_through_containers() {
 }
 
 #[test]
+fn translates_absolute_position_tabs() {
+    let tab = |base: &str, alignment: &str, leader: &str| {
+        format!(
+            r#"<w:r><w:ptab w:relativeTo="{base}" w:alignment="{alignment}" w:leader="{leader}"/></w:r>"#
+        )
+    };
+    let body = format!(
+        "<w:p>{}{}{}{}{}</w:p><w:p>{}</w:p>",
+        tab("margin", "left", "none"),
+        tab("indent", "center", "dot"),
+        tab("margin", "right", "hyphen"),
+        tab("indent", "right", "underscore"),
+        tab("margin", "center", "middleDot"),
+        // Not valid, so left out and listed.
+        tab("page", "left", "none"),
+    );
+    let translation = translate(&open(&body));
+    let inlines: Vec<String> = paragraphs(&translation)[0]
+        .inlines()
+        .iter()
+        .map(describe)
+        .collect();
+    assert_eq!(
+        inlines,
+        [
+            "position tab Start Margins None",
+            "position tab Center Indents Dot",
+            "position tab End Margins Hyphen",
+            "position tab End Indents Underscore",
+            "position tab Center Margins MiddleDot",
+        ]
+    );
+    assert!(paragraphs(&translation)[1].inlines().is_empty());
+    let left_out: Vec<String> = translation
+        .left_out()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        left_out,
+        ["sections[0].blocks[1].inlines: an element in a run is left out (w:ptab)"]
+    );
+}
+
+#[test]
 fn lists_what_it_leaves_out() {
     let document = open(
-        r#"<w:p><w:r><w:drawing/></w:r><w:r><w:footnoteReference w:id="1"/><w:endnoteReference w:id="2"/><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/></w:r><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"/></w:p><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:altChunk r:id="rId9"/><w:p><w:pPr><w:ind w:leftChars="200"/></w:pPr></w:p><w:sectPr><w:headerReference w:type="default" r:id="rId8"/></w:sectPr>"#,
+        r#"<w:p><w:r><w:drawing/></w:r><w:r><w:footnoteReference w:id="1"/><w:endnoteReference w:id="2"/><w:dayShort/></w:r><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"/></w:p><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:altChunk r:id="rId9"/><w:p><w:pPr><w:ind w:leftChars="200"/></w:pPr></w:p><w:sectPr><w:headerReference w:type="default" r:id="rId8"/></w:sectPr>"#,
     );
     let translation = translate(&document);
     let left_out: Vec<String> = translation
@@ -785,7 +836,7 @@ fn lists_what_it_leaves_out() {
             "sections[0].blocks[0].inlines: a drawing that shows no picture (a shape, chart or group) is left out",
             "sections[0].blocks[0].inlines: a reference to footnote 1, which the document does not have, is left out",
             "sections[0].blocks[0].inlines: a reference to endnote 2, which the document does not have, is left out",
-            "sections[0].blocks[0].inlines: an absolute position tab is left out (w:ptab)",
+            "sections[0].blocks[0].inlines: an element in a run is left out (w:dayShort)",
             "sections[0].blocks[0].inlines: an equation is left out",
             "sections[0].blocks[2]: a block-level w:altChunk is left out",
         ]
@@ -919,6 +970,8 @@ fn lists_a_border_around_a_run_of_a_tab_and_the_glyph_features_of_symbols_and_re
     let embossed =
         "embossed text (w:emboss) is drawn plain, here and wherever else the document has it";
     assert_eq!(messages(&run(border, "<w:tab/>")), [bordered]);
+    let position_tab = r#"<w:ptab w:relativeTo="margin" w:alignment="center" w:leader="none"/>"#;
+    assert_eq!(messages(&run(border, position_tab)), [bordered]);
     assert_eq!(
         messages(&run(&format!("{border}<w:emboss/>"), "<w:tab/>")),
         [bordered]
@@ -3708,7 +3761,7 @@ fn translates_headers_and_footers_in_effect() {
                 "header1.xml",
                 story(
                     "hdr",
-                    r#"default header</w:t></w:r><w:r><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/></w:r><w:r><w:t>"#,
+                    r#"default header</w:t></w:r><w:r><w:dayShort/></w:r><w:r><w:t>"#,
                 ),
             ),
             ("header", "header2.xml", story("hdr", "first header")),
@@ -3717,7 +3770,7 @@ fn translates_headers_and_footers_in_effect() {
                 "footer1.xml",
                 story(
                     "ftr",
-                    r#"default footer</w:t></w:r><w:r><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/></w:r><w:r><w:t>"#,
+                    r#"default footer</w:t></w:r><w:r><w:dayShort/></w:r><w:r><w:t>"#,
                 ),
             ),
             ("footer", "footer2.xml", story("ftr", "even footer")),
@@ -3733,8 +3786,8 @@ fn translates_headers_and_footers_in_effect() {
     assert_eq!(
         left_out,
         [
-            "sections[0].headers.primary[0].inlines: an absolute position tab is left out (w:ptab)",
-            "sections[0].footers.primary[0].inlines: an absolute position tab is left out (w:ptab)",
+            "sections[0].headers.primary[0].inlines: an element in a run is left out (w:dayShort)",
+            "sections[0].footers.primary[0].inlines: an element in a run is left out (w:dayShort)",
         ]
     );
     let sections = translation.document().sections();
@@ -3798,7 +3851,7 @@ fn bounds_the_copies_of_headers_in_sections_by_their_memory() {
 fn translates_notes_where_the_text_refers_to_them() {
     let notes = |root: &str, note: &str, extra: &str| {
         format!(
-            r#"<w:{root} xmlns:w="{W}"><w:{note} w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r><w:r><w:ptab w:relativeTo="margin" w:alignment="right" w:leader="none"/></w:r></w:p></w:{note}><w:{note} w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:{note}>{extra}<w:{note} w:id="1"><w:p><w:r><w:{note}Ref/></w:r><w:r><w:t xml:space="preserve"> note one</w:t></w:r><w:r><w:footnoteReference w:id="2"/></w:r></w:p></w:{note}><w:{note} w:id="2"><w:p><w:r><w:t>note two</w:t></w:r></w:p></w:{note}></w:{root}>"#
+            r#"<w:{root} xmlns:w="{W}"><w:{note} w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r><w:r><w:dayShort/></w:r></w:p></w:{note}><w:{note} w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:{note}>{extra}<w:{note} w:id="1"><w:p><w:r><w:{note}Ref/></w:r><w:r><w:t xml:space="preserve"> note one</w:t></w:r><w:r><w:footnoteReference w:id="2"/></w:r></w:p></w:{note}><w:{note} w:id="2"><w:p><w:r><w:t>note two</w:t></w:r></w:p></w:{note}></w:{root}>"#
         )
     };
     let notice = r#"<w:footnote w:type="continuationNotice" w:id="3"><w:p><w:r><w:t>continued</w:t></w:r></w:p></w:footnote>"#;
@@ -3873,8 +3926,8 @@ fn translates_notes_where_the_text_refers_to_them() {
         [
             "sections[0].blocks[0].inlines: a reference to footnote -1, which is the separator, is left out",
             "notes[0].blocks[0].inlines: a reference to a footnote inside a note is left out",
-            "footnote_separators.separator[0].inlines: an absolute position tab is left out (w:ptab)",
-            "endnote_separators.separator[0].inlines: an absolute position tab is left out (w:ptab)",
+            "footnote_separators.separator[0].inlines: an element in a run is left out (w:dayShort)",
+            "endnote_separators.separator[0].inlines: an element in a run is left out (w:dayShort)",
         ]
     );
 }
@@ -4869,7 +4922,7 @@ fn translates_pictures_whose_lengths_are_out_of_range_into_valid_ir() {
 fn lists_a_cell_s_own_entries_before_those_of_its_content() {
     // A cell's properties are listed before its content, and the paragraph added to a
     // cell that ends with a table last, as a value the translation changed.
-    let body = r#"<w:tbl><w:tr><w:tc><w:tcPr><w:tcFitText/></w:tcPr><w:p><w:r><w:ptab w:relativeTo="margin" w:alignment="left" w:leader="none"/></w:r></w:p><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl></w:tc></w:tr></w:tbl><w:p/>"#;
+    let body = r#"<w:tbl><w:tr><w:tc><w:tcPr><w:tcFitText/></w:tcPr><w:p><w:r><w:dayShort/></w:r></w:p><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl></w:tc></w:tr></w:tbl><w:p/>"#;
     let translation = translate(&open(body));
     let entries: Vec<(String, ReportKind)> = translation
         .left_out()
@@ -4885,7 +4938,7 @@ fn lists_a_cell_s_own_entries_before_those_of_its_content() {
                 ReportKind::FeatureUnsupported
             ),
             (
-                format!("{cell}.blocks[0].inlines: an absolute position tab is left out (w:ptab)"),
+                format!("{cell}.blocks[0].inlines: an element in a run is left out (w:dayShort)"),
                 ReportKind::FeatureUnsupported
             ),
             (

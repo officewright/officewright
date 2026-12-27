@@ -1075,7 +1075,9 @@ impl Painting<'_, '_, '_> {
         bounds: (f64, f64),
         (behind, front): (&mut Vec<DisplayItem>, &mut Vec<DisplayItem>),
     ) {
-        let Some(Item::Tab(style_id)) = self.layout.itemized.items.get(item) else {
+        let Some(Item::Tab(style_id) | Item::PositionTab(_, style_id)) =
+            self.layout.itemized.items.get(item)
+        else {
             return;
         };
         let style = self

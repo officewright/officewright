@@ -48,7 +48,8 @@ pub use list::{
 pub use note::{Note, NoteKind, NotePosition, NoteProps, NoteRestart, NoteSeparators};
 pub use paragraph::{
     Alignment, Block, Border, BorderStyle, Indent, LineSpacing, Paragraph, ParagraphBorders,
-    ParagraphProps, Shading, ShadingPattern, Spacing, StyleKey, TabKind, TabLeader, TabStop,
+    ParagraphProps, PositionTab, PositionTabAlignment, PositionTabBase, Shading, ShadingPattern,
+    Spacing, StyleKey, TabKind, TabLeader, TabStop,
 };
 pub use section::{
     Column, Columns, HeaderFooterSet, Margins, NumberFormat, Orientation, PageNumbering, PageSetup,
