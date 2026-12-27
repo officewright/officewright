@@ -1699,6 +1699,39 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_font_is_drawn_in_what_the_document_says_of_it() {
+        use crate::ir::{
+            FontDescription, FontDesign, Inline, PageSetup, Paragraph, RunFonts, RunStyle, Section,
+        };
+
+        let fonts = ["Liberation Sans", "Liberation Serif", "Liberation Mono"];
+        let font = |name: &&str| crate::testing::with_family(crate::testing::minimal(), name);
+        let book = crate::testing::book(fonts.iter().map(font).collect());
+        for (design, expected) in [
+            (FontDesign::Unknown, "Liberation Serif"),
+            (FontDesign::SansSerif, "Liberation Sans"),
+            (FontDesign::Monospace, "Liberation Mono"),
+        ] {
+            let mut document = Document::default();
+            document.add_font(FontDescription::new("Nowhere").with_design(design));
+            let style =
+                document.add_run_style(RunStyle::default().with_fonts(RunFonts::new("Nowhere")));
+            document.add_section(
+                Section::new(PageSetup::new(PageSize::A4)).with_blocks([Paragraph::new(style)
+                    .with_inlines([Inline::text("A", style)])
+                    .into()]),
+            );
+            let rendered = render_pdf(&document, &book, &RenderOptions::new()).expect("a PDF");
+            assert_eq!(
+                messages(rendered.report()),
+                [format!(
+                    "\"Nowhere\" → \"{expected}\" (fallback; not installed)"
+                )]
+            );
+        }
+    }
+
+    #[test]
     fn what_painting_reports_comes_after_what_the_layout_reports() {
         use crate::ir::{
             Block, Border, ImageData, ImageFormat, Inline, InlineObject, ObjectContent, PageSetup,

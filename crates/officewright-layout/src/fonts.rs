@@ -112,7 +112,8 @@ impl<'a> Fonts<'a> {
     /// nothing about the design (Helvetica Neue in `contract-hhs-teaming-agreement`). That
     /// it takes Times New Roman for a font the table does not list too, and a common font
     /// of the design where the table gives one, are hypotheses: no reference has such a
-    /// font missing.
+    /// font missing. What is known of either name counts before the table's design, since
+    /// Word has the common fonts, and other programs give wrong designs for them.
     fn request(&self, family: &str, bold: bool, italic: bool) -> FontRequest {
         let request = FontRequest::new(family)
             .bold(bold)
@@ -129,9 +130,11 @@ impl<'a> Fonts<'a> {
         };
         let request = match font.design() {
             FontDesign::Unknown => request,
-            FontDesign::Serif => request.generic(GenericFamily::Serif),
-            FontDesign::SansSerif | FontDesign::Symbol => request.generic(GenericFamily::SansSerif),
-            FontDesign::Monospace => request.generic(GenericFamily::Monospace),
+            FontDesign::Serif => request.generic_if_unknown(GenericFamily::Serif),
+            FontDesign::SansSerif | FontDesign::Symbol => {
+                request.generic_if_unknown(GenericFamily::SansSerif)
+            }
+            FontDesign::Monospace => request.generic_if_unknown(GenericFamily::Monospace),
         };
         match font.alternative_name() {
             Some(name) => request.alternative(name),
@@ -423,7 +426,11 @@ mod tests {
             described("Unknown Sans", None, FontDesign::SansSerif),
             described("Unknown Serif", Some("Nowhere"), FontDesign::Serif),
             described("Unknown Mono", None, FontDesign::Monospace),
-            described("Wingdings 2", None, FontDesign::Symbol),
+            described("Unknown Symbols", None, FontDesign::Symbol),
+            // What is known of a name counts before the design, and before what is known
+            // of the other name.
+            described("Tahoma", Some("Georgia"), FontDesign::Serif),
+            described("Some Corbel", Some("Corbel"), FontDesign::Serif),
         ] {
             document.add_font(font);
         }
@@ -434,11 +441,14 @@ mod tests {
             ("Unknown Sans", "Liberation Sans"),
             ("Unknown Serif", "Liberation Serif"),
             ("Unknown Mono", "Liberation Mono"),
-            ("Wingdings 2", "Liberation Sans"),
+            ("Unknown Symbols", "Liberation Sans"),
+            ("Tahoma", "Liberation Sans"),
+            ("Some Corbel", "Liberation Sans"),
             // Not in the table: Times New Roman, unless the font is a common one.
             ("Nameless", "Liberation Serif"),
             ("Verdana", "Liberation Sans"),
             ("Symbol", "Liberation Sans"),
+            ("Wingdings 3", "Liberation Sans"),
             ("Arial", "Liberation Sans"),
         ] {
             assert_eq!(chosen(&mut fonts, family), expected, "{family}");

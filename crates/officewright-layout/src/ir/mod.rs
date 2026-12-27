@@ -72,8 +72,8 @@ use crate::{LayoutReport, Result};
 use walk::{Checker, Clamper};
 
 /// A document in the layout IR: its settings, what it says about the fonts it names, the
-/// run styles its text uses, its list definitions and their instances, its images, its footnotes and endnotes, and its
-/// sections.
+/// run styles its text uses, its list definitions and their instances, its images, its
+/// footnotes and endnotes, and its sections.
 ///
 /// ```
 /// use officewright_core::{PageSize, Pt};
