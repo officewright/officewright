@@ -3703,26 +3703,26 @@ mod tests {
 
     #[test]
     fn a_word_wider_than_a_part_goes_whole_to_a_later_part_and_is_cut_only_in_the_last() {
-        // A part of 40 pt left of the object, the least room (36 pt) and more, does not hold
-        // a word of seven letters, 42 pt: it stays empty, and the word starts the part right
-        // of the object whole, with the two words after it, where the line starts.
+        // A part of 25 pt left of the object does not hold a word of six letters, 36 pt: it
+        // stays empty, and the word starts the part right of the object whole, with the
+        // two words after it, where the line starts.
         let object = [crate::wrap::Exclusion {
-            left: 40.0,
+            left: 25.0,
             ..object_in_the_middle()[0].clone()
         }];
-        let make = |small, _| vec![Inline::text("AAAAAAA ".to_owned() + &words(2), small)];
+        let make = |small, _| vec![Inline::text("AAAAAA ".to_owned() + &words(2), small)];
         let (layout, messages) = lay_around(make, &object, Vec::new());
         let [line] = layout.lines.as_slice() else {
             panic!("one line: {:?}", layout.lines);
         };
-        assert_eq!(line.rooms(), [(Pt(0.0), Pt(40.0)), (Pt(160.0), Pt(260.0))]);
-        assert_eq!(part_extents(line), [(160.0, 255.0)]);
+        assert_eq!(line.rooms(), [(Pt(0.0), Pt(25.0)), (Pt(160.0), Pt(260.0))]);
+        assert_eq!(part_extents(line), [(160.0, 249.0)]);
         assert!(
             line.parts
                 .first()
                 .is_some_and(|part| part.pieces.is_empty())
         );
-        assert_eq!((line.start, line.width), (Pt(160.0), Pt(95.0)));
+        assert_eq!((line.start, line.width), (Pt(160.0), Pt(89.0)));
         assert!(!line.wraps());
         assert!(messages.is_empty(), "{messages:?}");
         // A word of twenty letters, 120 pt, is wider than both parts: the left part stays
@@ -3734,20 +3734,18 @@ mod tests {
         let extents: Vec<_> = layout.lines.iter().map(part_extents).collect();
         assert_eq!(extents, [vec![(160.0, 256.0)], vec![(0.0, 24.0)]]);
         assert!(messages.is_empty(), "{messages:?}");
-        // Two objects, from 60 to 100 and from 140 to 160, leave a part of 40 pt between
-        // them: words of eight letters, 48 pt, one fills the left part, the second does
-        // not fit in the middle one, which stays empty, and goes whole to the right part
-        // with the third.
-        let band = |(left, right): (f64, f64)| crate::wrap::Exclusion {
+        // Two objects, from 100 to 120 and from 140 to 160, leave a part of 20 pt between
+        // them: after 3 words in the left part, the fourth does not fit there, and goes
+        // whole to the right part, the middle one empty.
+        let band = |left: f64| crate::wrap::Exclusion {
             left,
-            right,
+            right: left + 20.0,
             ..object_in_the_middle()[0].clone()
         };
-        let make = |small, _| vec![Inline::text(["AAAAAAAA"; 4].join(" "), small)];
-        let objects = [band((60.0, 100.0)), band((140.0, 160.0))];
-        let (layout, messages) = lay_around(make, &objects, Vec::new());
+        let make = |small, _| vec![Inline::text(words(7), small)];
+        let (layout, messages) = lay_around(make, &[band(100.0), band(140.0)], Vec::new());
         let first = layout.lines.first().expect("a line");
-        assert_eq!(first.rooms().get(1), Some(&(Pt(100.0), Pt(140.0))));
+        assert_eq!(first.rooms().get(1), Some(&(Pt(120.0), Pt(140.0))));
         assert!(
             first
                 .parts
@@ -3757,7 +3755,7 @@ mod tests {
         let extents: Vec<_> = layout.lines.iter().map(part_extents).collect();
         assert_eq!(
             extents,
-            [vec![(0.0, 48.0), (160.0, 258.5)], vec![(0.0, 48.0)]]
+            [vec![(0.0, 77.0), (160.0, 237.0)], vec![(0.0, 24.0)]]
         );
         assert!(messages.is_empty(), "{messages:?}");
     }

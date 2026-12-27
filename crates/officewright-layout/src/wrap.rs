@@ -72,8 +72,7 @@
 //! 18 pt above and below the whole picture (case 06) keep the line above it and the line
 //! below it beside it; and through a U open at the top (case 08), each line beside its arms
 //! has a part in the opening, its distance from each arm, but the line that reaches its
-//! bottom bar. Case 05 leaves the 18 pt left of the polygon empty, and case 08 fills an
-//! opening of 63 pt, which bound [`LEAST_ROOM`]. Hypotheses: text goes into an opening only
+//! bottom bar. Hypotheses: text goes into an opening only
 //! where the object lets it go on both sides; effects do not widen a polygon; and a line
 //! with no room beside a polygon goes below the polygon's band, as beside a frame.
 
@@ -101,10 +100,10 @@ pub(crate) struct Around<'a> {
     pub(crate) estimate: f64,
 }
 
-/// The narrowest room beside a floating object that takes text. Word leaves the 18 pt left
-/// of the outline of `E-wrap-tight` case 05 empty and fills the opening of 63 pt between
-/// the arms of case 08; the value between is a hypothesis.
-pub(crate) const LEAST_ROOM: f64 = 36.0;
+/// The narrowest room beside a floating object that takes text. Word fills a side of 20 pt
+/// with a word of 19.8 pt (`E-wrap-parts` case 01); a narrower one no render shows: the 18 pt
+/// left of the outline of `E-wrap-tight` case 05 stay empty beside words that are all wider.
+pub(crate) const LEAST_ROOM: f64 = 18.0;
 
 /// The most floating objects of a page that text goes around; it runs over or under the
 /// others, which is reported. Beside the objects a line meets, [`room`] keeps at most one
@@ -1127,7 +1126,8 @@ mod tests {
         // The tenth line is below the triangle and takes the whole column.
         assert_eq!(line(&triangle, 9), []);
         // E-wrap-tight case 05: the middle half of the picture keeps out only the lines that
-        // reach from 27 to 81 pt down it, its distance past its right edge (162 pt).
+        // reach from 27 to 81 pt down it, its distance past its right edge (162 pt). The 18 pt
+        // left of it hold no word of the case, whose lines start at 162 pt.
         let middle = wrapped(
             72.0,
             &[
@@ -1143,7 +1143,8 @@ mod tests {
         let taken: Vec<Vec<(f64, f64)>> = (0..8).map(|n| line(&middle, n)).collect();
         assert_eq!(taken[..2], [vec![], vec![]]);
         for (n, found) in taken.iter().enumerate().take(7).skip(2) {
-            assert!(close(found, &[(162.0, 523.3)]), "line {n}: {found:?}");
+            let sides = [(72.0, 90.0), (162.0, 523.3)];
+            assert!(close(found, &sides), "line {n}: {found:?}");
         }
         assert_eq!(taken[7], []);
     }

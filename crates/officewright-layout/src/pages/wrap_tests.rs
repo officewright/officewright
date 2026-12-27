@@ -2721,7 +2721,7 @@ fn many_short_lines_beside_many_outlines_take_time_in_proportion_to_the_page() {
                             Size::new(Pt(100.0), Pt(160.0)),
                             HorizontalAnchor::default()
                                 .with_relative_to(HorizontalReference::Margin)
-                                .with_placement(at(30.0)),
+                                .with_placement(at(16.0)),
                             VerticalAnchor::default()
                                 .with_relative_to(VerticalReference::Margin)
                                 .with_placement(VerticalPlacement::Offset(Pt(0.0))),
@@ -2772,7 +2772,7 @@ fn many_short_lines_beside_many_outlines_take_time_in_proportion_to_the_page() {
         // The lines go beside the combs, right of them, on the first page.
         let beside = lines(&laid.pages[0])
             .iter()
-            .filter(|&&(x, _)| x >= 150.0)
+            .filter(|&&(x, _)| x >= 136.0)
             .count();
         assert!(beside > 3000, "{beside} lines beside the combs");
         let messages = messages(&report);
