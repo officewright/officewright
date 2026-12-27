@@ -102,32 +102,29 @@ fn shares_paragraph_properties_and_font_names_between_items_that_repeat_them() {
 }
 
 #[test]
-fn keeps_line_units_in_points_on_a_document_grid_and_bounds_units() {
-    // What a line is on a document grid no render shows yet: there the points count,
-    // and that is listed. Characters are converted on a grid as off it.
-    let body = r#"<w:p><w:pPr><w:spacing w:before="240" w:beforeLines="100"/><w:ind w:leftChars="100"/></w:pPr></w:p><w:sectPr><w:docGrid w:type="lines" w:linePitch="360"/></w:sectPr>"#;
+fn converts_line_units_on_a_document_grid_by_its_pitch_and_bounds_units() {
+    // On a grid of lines a line is the grid's pitch, 18 pt here, and the points written
+    // beside the lines do not count (#761: Word's renders of E-paragraph-units-line-grid
+    // and E-paragraph-units-grids). A grid of lines does not change characters.
+    let body = r#"<w:p><w:pPr><w:spacing w:before="300" w:beforeLines="100"/><w:ind w:leftChars="100"/></w:pPr></w:p><w:sectPr><w:docGrid w:type="lines" w:linePitch="360"/></w:sectPr>"#;
+    let listed = |translation: &Translation| {
+        translation.left_out().iter().any(|entry| {
+            entry.message() == "spacing in line units on a document grid keeps its value in points"
+        })
+    };
     let translation = translate(&with_parts(body, &[]));
     let props = paragraphs(&translation)[0].props();
-    assert_eq!(props.spacing().before(), Pt(12.0));
+    assert_eq!(props.spacing().before(), Pt(18.0));
     assert_eq!(props.indent().start(), Pt(11.0));
-    let left_out: Vec<String> = translation
-        .left_out()
-        .iter()
-        .map(|entry| entry.message().to_owned())
-        .collect();
-    assert!(
-        left_out.contains(
-            &"spacing in line units on a document grid keeps its value in points".to_owned()
-        ),
-        "{left_out:?}"
-    );
-    // The points, not the lines, count there: 15 pt beside a line (from the review of #448).
-    let fifteen = body.replace(r#"w:before="240""#, r#"w:before="300""#);
-    let translation = translate(&with_parts(&fifteen, &[]));
+    assert!(!listed(&translation), "{:?}", translation.left_out());
+    // A grid without a pitch keeps the points, 15 pt beside a line, and that is listed.
+    let unpitched = body.replace(r#" w:linePitch="360""#, "");
+    let translation = translate(&with_parts(&unpitched, &[]));
     assert_eq!(
         paragraphs(&translation)[0].props().spacing().before(),
         Pt(15.0)
     );
+    assert!(listed(&translation), "{:?}", translation.left_out());
     // The end indent in characters and the spacing after in lines are converted as the
     // others are, and a section without a grid after one with a grid has lines of 12 pt
     // again (from the review of #448).
@@ -151,8 +148,8 @@ fn keeps_line_units_in_points_on_a_document_grid_and_bounds_units() {
     assert!(props.spacing().after().0 <= bound);
     assert!(props.indent().start().0 <= bound);
     assert!(props.indent().first_line().0 >= -bound);
-    // A character of a first-line indent is the paragraph mark's size: two of a 16 pt mark
-    // are 32 pt, the first line of a Chinese paragraph (contract-zh and notice-zh). The grid
+    // A character of a first-line indent is the paragraph mark's size in a paragraph without
+    // text: two of a 16 pt mark are 32 pt. The grid
     // Word writes into every document, of the default type, is no grid: a line is 12 pt
     // there.
     let body = r#"<w:p><w:pPr><w:spacing w:beforeLines="100"/><w:ind w:firstLineChars="200"/><w:rPr><w:sz w:val="32"/></w:rPr></w:pPr></w:p><w:sectPr><w:docGrid w:linePitch="360"/></w:sectPr>"#;
@@ -209,9 +206,9 @@ fn style_of(inline: &ir::Inline) -> ir::RunStyleId {
 fn measures_start_and_end_indents_in_characters_of_normal_s_size() {
     // Word's render of word-rules/E-paragraph-units-sizes.docx: w:leftChars 300 starts the
     // first line at 33 pt, three characters of Normal's 11 pt, in a paragraph style of
-    // 14 pt (cases 01 and 04) as in Normal, whatever the mark's size (#696). A first-line
-    // or hanging indent in characters takes the paragraph mark's size here: Word hangs by
-    // the text's size, and no render shows a first-line indent in characters (#761).
+    // 14 pt (cases 01 and 04) as in Normal, whatever the mark's size (#696). In a paragraph
+    // without text, a first-line or hanging indent in characters takes the paragraph mark's
+    // size (#761).
     let styles = |normal: &str| {
         format!(
             r#"<w:styles xmlns:w="{W}"><w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/>{normal}</w:style><w:style w:type="paragraph" w:styleId="Size14"><w:name w:val="Size14"/><w:basedOn w:val="Normal"/><w:rPr><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr></w:style></w:styles>"#
@@ -250,10 +247,11 @@ fn measures_start_and_end_indents_in_characters_of_normal_s_size() {
         ),
         (16.0, 0.0, 0.0)
     );
-    // A hanging indent in characters takes the mark's size, 16 pt under a mark of 16 pt,
-    // and starts the first line at the start indent in characters: the others start that
-    // far past it. Beside a start indent in points, the hanging keeps that start indent:
-    // our choice off a document grid, where on a character grid Word drops it (#761).
+    // A hanging indent in characters in a paragraph without text takes the mark's size,
+    // 16 pt under a mark of 16 pt, and starts the first line at the start indent in
+    // characters: the others start that far past it. Beside a start indent in points, the
+    // hanging keeps that start indent: our choice off a document grid, where on a grid of
+    // characters Word drops it (#761).
     assert_eq!(
         indent(
             "",
@@ -276,6 +274,197 @@ fn measures_start_and_end_indents_in_characters_of_normal_s_size() {
         (36.0, 0.0, -16.0)
     );
 }
+
+#[test]
+fn measures_hanging_indents_by_the_text_and_characters_on_a_grid_by_its_pitch() {
+    // #761. Off a grid, a hanging indent in characters takes the size of the paragraph's
+    // first run with text, 14 pt here beside a mark of Normal's 11 pt
+    // (E-paragraph-units-sizes, cases 01 to 04). On a grid of lines and characters with
+    // w:charSpace 40960, every character is Normal's 11 pt and 10 pt, and a hanging indent in
+    // characters beside a start indent in points starts the first line at the margin
+    // (E-paragraph-units-char-grid, cases 01 and 02).
+    let indent = |grid: &str, ind: &str| {
+        let body = format!(
+            r#"<w:p><w:pPr><w:ind {ind}/></w:pPr><w:r><w:rPr><w:sz w:val="28"/></w:rPr><w:t>Text</w:t></w:r></w:p>{grid}"#
+        );
+        let translation = translate(&with_parts(&body, &[]));
+        let indent = paragraphs(&translation)[0].props().indent();
+        (indent.start().0, indent.end().0, indent.first_line().0)
+    };
+    assert_eq!(
+        indent("", r#"w:leftChars="300" w:hangingChars="100""#),
+        (47.0, 0.0, -14.0)
+    );
+    assert_eq!(
+        indent("", r#"w:left="1440" w:hangingChars="100""#),
+        (72.0, 0.0, -14.0)
+    );
+    let chars = r#"<w:sectPr><w:docGrid w:type="linesAndChars" w:linePitch="360" w:charSpace="40960"/></w:sectPr>"#;
+    assert_eq!(
+        indent(
+            chars,
+            r#"w:left="1440" w:leftChars="200" w:rightChars="100""#
+        ),
+        (42.0, 21.0, 0.0)
+    );
+    assert_eq!(
+        indent(
+            chars,
+            r#"w:left="1440" w:hanging="360" w:hangingChars="100""#
+        ),
+        (21.0, 0.0, -21.0)
+    );
+    // A grid of characters only, which no render shows, measures them alike; a grid of
+    // lines does not.
+    let snap = chars.replace("linesAndChars", "snapToChars");
+    assert_eq!(indent(&snap, r#"w:leftChars="200""#), (42.0, 0.0, 0.0));
+    let lines = chars.replace("linesAndChars", "lines");
+    assert_eq!(indent(&lines, r#"w:leftChars="200""#), (22.0, 0.0, 0.0));
+    // The first line's characters are the grid's too, not the text's 14 pt, and so is the
+    // hanging indent beside a start indent in characters.
+    assert_eq!(indent(chars, r#"w:firstLineChars="100""#), (0.0, 0.0, 21.0));
+    assert_eq!(
+        indent(chars, r#"w:leftChars="200" w:hangingChars="100""#),
+        (63.0, 0.0, -21.0)
+    );
+    // Without a space of its own the grid's character is Normal's size; one narrower than
+    // nothing has no width.
+    let plain = chars.replace(r#" w:charSpace="40960""#, "");
+    assert_eq!(indent(&plain, r#"w:leftChars="200""#), (22.0, 0.0, 0.0));
+    let narrow = chars.replace("40960", "-409600");
+    assert_eq!(indent(&narrow, r#"w:leftChars="200""#), (0.0, 0.0, 0.0));
+}
+
+#[test]
+fn measures_first_line_and_hanging_indents_by_the_first_run_whose_text_shows() {
+    // #761 and the review of #800. The run of 14 pt is the first whose text shows; the mark
+    // is 11 pt.
+    let run = |size: u32, content: &str| {
+        format!(r#"<w:r><w:rPr><w:sz w:val="{size}"/></w:rPr>{content}</w:r>"#)
+    };
+    let first_line = |ind: &str, runs: &str| {
+        let body = format!(r#"<w:p><w:pPr><w:ind {ind}/></w:pPr>{runs}</w:p>"#);
+        let translation = translate(&with_parts(&body, &[]));
+        paragraphs(&translation)[0].props().indent().first_line().0
+    };
+    let hanging = |runs: &str| first_line(r#"w:leftChars="300" w:hangingChars="100""#, runs);
+    let text = run(28, "<w:t>Text</w:t>");
+    let large = run(80, "<w:t>Large</w:t>");
+    let tracked = r#"w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z""#;
+    assert_eq!(hanging(&format!("{text}{large}")), -14.0);
+    // Runs before it whose text does not show.
+    for before in [
+        run(80, "<w:t></w:t>"),
+        run(80, "<w:tab/>"),
+        run(80, "<w:br/>"),
+        format!("<w:moveFrom {tracked}>{large}</w:moveFrom>"),
+        format!("<w:del {tracked}>{large}</w:del>"),
+        large.replace("<w:sz ", "<w:vanish/><w:sz "),
+    ] {
+        assert_eq!(hanging(&format!("{before}{text}")), -14.0, "{before}");
+    }
+    // The run inside what its text is part of.
+    for (open, close) in [
+        (format!("<w:ins {tracked}>"), "</w:ins>"),
+        (format!("<w:moveTo {tracked}>"), "</w:moveTo>"),
+        (r#"<w:hyperlink w:anchor="a">"#.to_owned(), "</w:hyperlink>"),
+        (
+            "<w:sdt><w:sdtContent>".to_owned(),
+            "</w:sdtContent></w:sdt>",
+        ),
+        (
+            r#"<w:fldSimple w:instr="AUTHOR">"#.to_owned(),
+            "</w:fldSimple>",
+        ),
+        (
+            r#"<w:smartTag w:uri="urn:x" w:element="date">"#.to_owned(),
+            "</w:smartTag>",
+        ),
+        (
+            r#"<w:customXml w:uri="urn:x" w:element="date">"#.to_owned(),
+            "</w:customXml>",
+        ),
+    ] {
+        assert_eq!(
+            hanging(&format!("{open}{text}{close}{large}")),
+            -14.0,
+            "{open}"
+        );
+    }
+    // No text that shows: the mark's size.
+    let hidden = large.replace("<w:sz ", "<w:vanish/><w:sz ");
+    assert_eq!(hanging(&hidden), -11.0);
+    // A first-line indent measures alike.
+    assert_eq!(first_line(r#"w:firstLineChars="200""#, &text), 28.0);
+}
+
+#[test]
+fn keeps_spacing_in_points_on_a_grid_whose_pitch_is_less_than_a_twip() {
+    // From the review of #800: [MS-DOC] sprmSDyaLinePitch requires a pitch of at least one
+    // twip, so 0 and less are no pitch, and the points count, as on a grid without one.
+    let before = |pitch: &str, lines: i32| {
+        let body = format!(
+            r#"<w:p><w:pPr><w:spacing w:before="240" w:beforeLines="{lines}"/></w:pPr></w:p><w:sectPr><w:docGrid w:type="lines"{pitch}/></w:sectPr>"#
+        );
+        let translation = translate(&with_parts(&body, &[]));
+        let listed = translation.left_out().iter().any(|entry| {
+            entry.message() == "spacing in line units on a document grid keeps its value in points"
+        });
+        (
+            paragraphs(&translation)[0].props().spacing().before(),
+            listed,
+        )
+    };
+    for pitch in ["", r#" w:linePitch="0""#, r#" w:linePitch="-360""#] {
+        for lines in [100, -100] {
+            assert_eq!(before(pitch, lines), (Pt(12.0), true), "{pitch} {lines}");
+        }
+    }
+    assert_eq!(before(r#" w:linePitch="1""#, 100), (Pt(0.05), false));
+    assert_eq!(before(r#" w:linePitch="360""#, 100), (Pt(18.0), false));
+}
+
+#[test]
+fn measures_units_by_the_grid_of_the_section_they_are_in() {
+    let paragraph = |section: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:spacing w:beforeLines="100"/><w:ind w:leftChars="200"/>{section}</w:pPr></w:p>"#
+        )
+    };
+    let grid = |attributes: &str| format!("<w:sectPr><w:docGrid {attributes}/></w:sectPr>");
+    let body = [
+        paragraph(&grid(
+            r#"w:type="linesAndChars" w:linePitch="480" w:charSpace="40960""#,
+        )),
+        paragraph(&grid(r#"w:type="lines" w:linePitch="360""#)),
+        paragraph(""),
+        "<w:sectPr/>".to_owned(),
+    ]
+    .concat();
+    let translation = translate(&with_parts(&body, &[]));
+    let measured: Vec<(Pt, Pt)> = translation
+        .document()
+        .sections()
+        .iter()
+        .flat_map(|section| section.blocks())
+        .filter_map(|block| match block {
+            ir::Block::Paragraph(paragraph) => {
+                let props = paragraph.props();
+                Some((props.spacing().before(), props.indent().start()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        measured,
+        [
+            (Pt(24.0), Pt(42.0)),
+            (Pt(18.0), Pt(22.0)),
+            (Pt(12.0), Pt(22.0)),
+        ]
+    );
+}
+
 #[test]
 fn translates_text_tabs_breaks_symbols_and_hyphens() {
     let document = open(
