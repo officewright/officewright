@@ -723,10 +723,10 @@ fn agreement(before: &Shaped, after: &Shaped, text: &str, cut: usize) -> Option<
     let near = PIECE_MARGIN / 2;
     let from = left.char_indices().rev().take(near).last()?.0;
     let to = cut + right.chars().take(near).map(char::len_utf8).sum::<usize>();
-    after
-        .glyphs
-        .iter()
-        .map(|glyph| glyph.cluster)
+    // Each cluster once, not once for each of its glyphs, of which a font can make very many.
+    let clusters = after.glyphs.chunk_by(|a, b| a.cluster == b.cluster);
+    clusters
+        .filter_map(|glyphs| Some(glyphs.first()?.cluster))
         .filter(|place| (from..=to).contains(place))
         .filter(|&place| {
             let old = around(&before.glyphs, place);
@@ -1694,6 +1694,20 @@ mod tests {
         assert_eq!(join(&all(240, 270)), Some(272));
         assert_eq!(join(&all(241, 271)), Some(240));
         assert_eq!(join(&all(240, 271)), None);
+    }
+
+    #[test]
+    fn a_cluster_of_many_glyphs_beside_a_cut_is_compared_once() {
+        // Two clusters of 20,000 glyphs, which both pieces have. Comparing them once for
+        // each glyph of the second takes 800 million comparisons, once for the cluster
+        // 40,000 (#405).
+        let clusters = || [vec![255; 20_000], vec![256; 20_000]].concat();
+        let (before, after) = (glyphs_at(clusters(), &[]), glyphs_at(clusters(), &[]));
+        let text = " ".repeat(600);
+        let start = std::time::Instant::now();
+        assert_eq!(agreement(&before, &after, &text, 256), Some(256));
+        let time = start.elapsed();
+        assert!(time < std::time::Duration::from_secs(1), "{time:?}");
     }
 
     #[test]
