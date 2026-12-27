@@ -805,7 +805,7 @@ fn mapping_modes_have_units_of_their_own() {
         draw(&after(&[&mapped], &[(kind, i32s(&ratio)), line]))
     };
     assert_eq!(scaled(32, [1, 2, 1, 4]), ["stroke #000000 1: M40,0 L80,40"]);
-    assert_eq!(scaled(31, [3, 2, 1, 2]), ["stroke #000000 1: M30,0 L60,5"]);
+    assert_eq!(scaled(31, [3, 2, 3, 2]), ["stroke #000000 1: M30,0 L60,15"]);
     for ratio in [[1, 0, 1, 1], [1, 1, 1, 0]] {
         assert_eq!(left_out(&open(&[(32, i32s(&ratio))])), ["damaged records"]);
     }
