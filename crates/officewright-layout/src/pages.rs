@@ -1266,8 +1266,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // fit beside the rest moves past that page, as from a page with text. Word's render
             // of `E-footnote-rest-beside-text.docx` (case 02, #728) moves six lines kept with
             // six more kept together from beside the rest of a note cut on the page before.
+            // The page it starts on is then neither its section's first nor that of its page
+            // break, and drops its space above as the top of any other page does.
+            let mut moved_on = false;
             while self.footnotes.last().is_some_and(PageNotes::closed) {
                 self.new_page(flowed.section, section.page())?;
+                moved_on = true;
             }
             let checkpoint = self.checkpoint(index);
             // Placing goes back here when the paragraph's `PAGE` fields land on another page
@@ -1308,7 +1312,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // break) dropping the space as before: hypotheses until Word renders them.
             let break_kept =
                 break_before_made && self.document.settings().compat_mode() < CompatMode::Word2013;
-            let keeps_space = kept_top || index == 0 || break_kept;
+            let keeps_space = (kept_top || index == 0 || break_kept) && !moved_on;
             let (mut first_page, mut ends_with_break) = self.place(
                 flow,
                 index,
@@ -2883,8 +2887,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         ReportKind::Overflow,
                         &frame.candidates.location,
                         format!(
-                            "a header or footer that leaves the body of its page no room is \
-                             drawn down to {FRAME_CUT_SHARE} of the page's height, as Word \
+                            "a header or footer that leaves the body of its page little room \
+                             is drawn down to {FRAME_CUT_SHARE} of the page's height, as Word \
                              draws it"
                         ),
                     );
@@ -9646,8 +9650,8 @@ mod tests {
         assert_eq!(within(110.0, 190.0), 5, "{baselines:?}");
         assert!(
             report.iter().any(|entry| entry.message()
-                == "a header or footer that leaves the body of its page no room is drawn \
-                    down to 0.4 of the page's height, as Word draws it"),
+                == "a header or footer that leaves the body of its page little room is \
+                    drawn down to 0.4 of the page's height, as Word draws it"),
             "{:?}",
             report.entries()
         );
@@ -13949,6 +13953,50 @@ mod tests {
     }
 
     #[test]
+    fn a_paragraph_that_starts_past_the_rest_of_a_footnote_drops_its_space_above() {
+        use crate::ir::NotePosition;
+        // A line referencing a note of fifteen lines: six on page 1, seven on page 2, two on
+        // page 3, which leave 100 pt there. A paragraph with 50 pt before it starts a section,
+        // or before Word 2013 a page, on page 2, which takes no text: it goes on page 3
+        // without that space, as at the top of any page that is not its section's first, and
+        // with the two paragraphs it is kept with, 60 pt in all.
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
+            let sections = mode == CompatMode::Word2013;
+            let mut chain = Vec::new();
+            let mut document = with_notes_in(
+                mode,
+                setup(),
+                NotePosition::PageBottom,
+                Inline::separator,
+                |document, style, mark| {
+                    let note = footnote(document, (style, mark), 15, spacing(0.0, 0.0));
+                    let first = spacing(50.0, 0.0).with_page_break_before(!sections);
+                    chain = vec![
+                        lines(style, 1, first.with_keep_next(true)),
+                        lines(style, 1, spacing(0.0, 0.0).with_keep_next(true)),
+                        lines(style, 1, spacing(0.0, 0.0)),
+                    ];
+                    let mut blocks = vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))];
+                    if !sections {
+                        blocks.append(&mut chain);
+                    }
+                    blocks
+                },
+            );
+            if sections {
+                document.add_section(Section::new(setup()).with_blocks(chain));
+            }
+            let (pages, _) = noted_pages(&document);
+            let texts = |page: &Separated| {
+                let text = page.1.iter().filter(|(text, _)| text == "A");
+                text.map(|(_, y)| *y).collect::<Vec<_>>()
+            };
+            let texts: Vec<_> = pages.iter().map(texts).collect();
+            assert_eq!(texts, [vec![], vec![], vec![36.0, 56.0, 76.0]], "{mode:?}");
+        }
+    }
+
+    #[test]
     fn a_note_that_goes_on_stays_placed_when_the_page_of_its_rest_is_dropped() {
         use crate::ir::NotePosition;
         // As above, with the last paragraph referencing the cut note again: when the chain
@@ -14772,6 +14820,54 @@ mod tests {
                 )),
                 "{after}"
             );
+        }
+    }
+
+    #[test]
+    fn footnotes_beneath_the_text_too_tall_for_the_body_start_at_its_top() {
+        use crate::ir::NotePosition;
+        // On page 1 a line and its note of one line; on page 2 the rest of the note, too
+        // tall for the body (20 to 180): a line of exact 180 pt, one of 20 pt with 170 pt
+        // after it, or a table of ten rows of 20 pt. Beneath the text it stands where it does
+        // at the bottom of the page: under its separator at the top of the body, never above.
+        let table = |style| -> Block {
+            let rows = (0..10).map(|_| row_of(style, &[1], false));
+            let rows = rows.map(|row| row.with_height(RowHeight::Exact(Pt(20.0))));
+            table_with(rows.collect(), 0.0).into()
+        };
+        let exact = |height: f64, after: f64| {
+            ParagraphProps::default().with_spacing(
+                Spacing::default()
+                    .with_line(LineSpacing::Exact(Pt(height)))
+                    .with_after(Pt(after)),
+            )
+        };
+        for case in 0..3 {
+            let lay = |position| {
+                let document = with_notes(
+                    setup(),
+                    position,
+                    Inline::separator,
+                    |document, style, _| {
+                        use crate::ir::{Note, NoteKind};
+                        let tall = match case {
+                            0 => lines(style, 1, exact(180.0, 0.0)),
+                            1 => lines(style, 1, exact(20.0, 170.0)),
+                            _ => table(style),
+                        };
+                        let first = lines(style, 1, spacing(0.0, 0.0));
+                        let note = Note::new(NoteKind::Footnote, [first, tall]);
+                        let note = document.add_note(note);
+                        vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))]
+                    },
+                );
+                noted_pages(&document).0
+            };
+            let beneath = lay(NotePosition::BeneathText);
+            assert_eq!(beneath.len(), 2, "{case}");
+            assert_eq!(beneath[1].0, [33.75], "{case}");
+            assert!(beneath[1].1.iter().all(|(_, y)| *y > 40.0), "{beneath:?}");
+            assert_eq!(beneath[1], lay(NotePosition::PageBottom)[1], "{case}");
         }
     }
 
@@ -16994,6 +17090,57 @@ mod tests {
             !messages.iter().any(|m| m.contains("footnote")),
             "{messages:?}"
         );
+    }
+
+    #[test]
+    fn the_space_after_a_footnote_goes_with_its_very_last_line_only() {
+        use crate::ir::{Note, NoteKind, NotePosition};
+        // A line alone (20 to 40) leaves its note 120 pt under the separator (40 to 60), six
+        // lines. Hypotheses until a Word render (#726).
+        let cut = |make: &dyn Fn(RunStyleId) -> Vec<Block>| {
+            let document = with_notes(
+                setup(),
+                NotePosition::PageBottom,
+                Inline::separator,
+                |document, style, _| {
+                    let note = document.add_note(Note::new(NoteKind::Footnote, make(style)));
+                    vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))]
+                },
+            );
+            let (pages, _) = noted_pages(&document);
+            let count = |page: &Separated| page.1.iter().filter(|(t, _)| t == "A").count();
+            pages.iter().map(count).collect::<Vec<_>>()
+        };
+        // Six lines fill it, and the space after the paragraph that follows on the next page
+        // takes none of them away.
+        let two = |style| {
+            vec![
+                lines(style, 6, spacing(0.0, 0.0)),
+                lines(style, 1, spacing(0.0, 10.0)),
+            ]
+        };
+        assert_eq!(cut(&two), [6, 1]);
+        // Of six lines with 30 pt after the last, five stay: only the last needs that space.
+        let loose = |style| {
+            vec![lines(
+                style,
+                6,
+                spacing(0.0, 30.0).with_widow_control(false),
+            )]
+        };
+        assert_eq!(cut(&loose), [5, 1]);
+        // Two lines of 60 pt that widow control would keep together go to page 2, 140 pt for
+        // them: there the first stays alone, as the second does not fit with its space.
+        let tall = |style| {
+            let spacing = Spacing::default()
+                .with_line(LineSpacing::Exact(Pt(60.0)))
+                .with_after(Pt(30.0));
+            let props = ParagraphProps::default()
+                .with_spacing(spacing)
+                .with_widow_control(true);
+            vec![lines(style, 2, props)]
+        };
+        assert_eq!(cut(&tall), [0, 1, 1]);
     }
 
     #[test]

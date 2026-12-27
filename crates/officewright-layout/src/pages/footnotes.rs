@@ -7,12 +7,14 @@
 //! after the last, as Word's render of `E-footnote-two-notes.docx` shows (case 03: two
 //! notes of 6 pt before and after end 6 pt above the bottom of the body, 6 pt apart and 6
 //! pt under the separator). The space after the last note is part of their room: a note
-//! fits below its line only with it, and the text after stays above it, as Word's render of
-//! `E-footnote-space-after.docx` shows (case 01: a note of one line with 12 pt after, whose
-//! line leaves room for the separator and the note's line but not for that space, moves
-//! with its line to the next page, where it ends 12 pt above the bottom of the body). That
-//! a note is cut as though that space were part of its last line, and that the space
-//! before the separator is not counted, are hypotheses until a Word render.
+//! fits below its line only with it, as Word's render of `E-footnote-space-after.docx`
+//! (mode 15) shows (case 01: a note of one line with 12 pt after, whose line leaves room for
+//! the separator and the note's line but not for that space, moves with its line to the next
+//! page, where it ends 12 pt above the bottom of the body). Hypotheses until a Word render:
+//! the text after the line stays above that space too; the space counts so before Word 2013
+//! as well, where the line stays and the note goes wholly to the next page; a note is cut as
+//! though the space were part of its last line; and the space before the separator is not
+//! counted.
 //!
 //! A footnote that does not fit whole below its line is cut, as Word's renders of
 //! `E-footnote-long.docx` and `E-footnote-no-room.docx` show: what fits stays under the
@@ -30,8 +32,9 @@
 //!
 //! Hypotheses until a Word render: in Word 2013 and later the later lines of the paragraph
 //! go on the page too, but one that references a note moves to the next page, as a line
-//! whose note cannot start; keep rules other than widow control do not hold inside notes; the notice follows the part cut with its own space before only, and is left out,
-//! and reported, where only the part fits on a page that holds nothing else; the rest of a
+//! whose note cannot start; keep rules other than widow control do not hold inside notes;
+//! the notice follows the part cut with its own space before only, and is left out, and
+//! reported, where only the part fits on a page that holds nothing else; the rest of a
 //! note on the next page is cut again only where it does not fit that page's whole body,
 //! its text taking what is left; a blank page that an odd or even section start puts in
 //! takes none of it; on a page of another width it is laid out again at that width, going
@@ -90,9 +93,8 @@ const SNAP: f64 = 1e-3;
 
 /// How a piece of a table goes on its page with its footnotes ([`Pager::table_room`]):
 /// the notes it references, the end of the room of the page's notes with them, the space
-/// after the last included, from the top of that room, the least room that puts it
-/// (`None` for a piece that puts nothing), and
-/// whether one of its notes is cut.
+/// after the last included, from the top of that room, the least room that puts it (`None`
+/// for a piece that puts nothing), and whether one of its notes is cut.
 struct TableFit {
     notes: Vec<NoteId>,
     end: f64,
@@ -245,10 +247,9 @@ impl<'d> NoteLayout<'d> {
     /// How far the content goes from `from` in `room`: to its end where the rest fits with
     /// `after`, the space after its last part where that is a paragraph, else to before the
     /// first table or line that does not, the last with that space, or, where `widow` keeps
-    /// the widow control of the
-    /// paragraph cut, never leaving fewer than two of its lines on either side, or than one
-    /// on this side where the paragraph goes on from before `from`, as the lines of the text
-    /// are kept. `from` where nothing fits.
+    /// the widow control of the paragraph cut, never leaving fewer than two of its lines on
+    /// either side, or than one on this side where the paragraph goes on from before `from`,
+    /// as the lines of the text are kept. `from` where nothing fits.
     fn cut(&self, from: At, room: f64, widow: bool, after: f64) -> At {
         let start = self.top(from);
         let count = self.parts.len();
@@ -1403,9 +1404,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
 
     /// Adds to `page` what its footnotes `notes` draw: at the bottom of its body, or
     /// beneath its text where its section places them so, under the separator; never
-    /// above its text, so that the space after the last note gives way to the text, and
-    /// a line or table of a note too tall for the page runs past the bottom of the body,
-    /// where the pager reported it.
+    /// above its text nor the top of its body, so that a line or table of a note too tall
+    /// for the page runs past the bottom of the body, where the pager reported it.
     pub(super) fn paint_footnotes(&mut self, page: &mut Page, notes: &PageNotes<'d>) {
         if notes.last_drawn().is_none() {
             return;
@@ -1434,11 +1434,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // under it. Beneath the text the notes go below that room where it leaves them room
         // in the body, and else where they would be at the bottom of the page, the room
         // reaching over them, and the text staying above them, as the pager keeps it above
-        // their room: a hypothesis until a Word render (#753).
+        // their room: a hypothesis until a Word render (#753). Notes taller than what the
+        // text leaves of the body start at the text's bottom in either place.
         let older = self.document.settings().compat_mode() < CompatMode::Word2013;
+        let at_bottom = (page.body.bottom.0 - notes.room()).max(text_bottom(older));
         let top = match position {
-            NotePosition::BeneathText => text_bottom(false).min(page.body.bottom.0 - notes.room()),
-            _ => (page.body.bottom.0 - notes.room()).max(text_bottom(older)),
+            NotePosition::BeneathText => text_bottom(false).min(at_bottom),
+            _ => at_bottom,
         };
         let setup = section.map_or_else(PageSetup::default, |section| *section.page());
         let page_box = page_box(&setup, page.number);
