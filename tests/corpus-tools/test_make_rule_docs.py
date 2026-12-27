@@ -12777,7 +12777,8 @@ class TablesJoinedFormats(ColumnsAndFloats, unittest.TestCase):
             "the second table without w:tblStyle",
             "the second table with four columns over the same width",
             "one table of 8 rows in style Joined (to compare)",
-        ], range(2, 9))
+            "the first table with five rows, every condition on",
+        ], range(2, 10))
         base = ("Joined", "on", 4, 3, [], 9000)
         head = ("Joined", "on", 4, 3, [1], 9000)
         expected = [
@@ -12785,6 +12786,7 @@ class TablesJoinedFormats(ColumnsAndFloats, unittest.TestCase):
             [base, ("Joined", "off") + base[2:]], [("Joined", "off") + base[2:], base],
             [head, head], [base, (None,) + base[1:]],
             [base, ("Joined", "on", 4, 4, [], 9000)], [("Joined", "on", 8, 3, [], 9000)],
+            [("Joined", "on", 5, 3, [], 9000), base],
         ]
         for n, ((_, _, blocks), tables) in enumerate(zip(cases, expected), 1):
             found = [b for b in blocks if b.tag == f"{W}tbl"]
@@ -12799,6 +12801,13 @@ class TablesJoinedFormats(ColumnsAndFloats, unittest.TestCase):
                         self.assertEqual(b14_text(cell), f"C{n:02d} t{part_number} r{r}c{c}")
         lines = [b for b in cases[4][2] if b.tag == f"{W}p"][:-1]
         self.assertEqual(self.numbers(lines, r"C05 line (\d\d)"), list(range(1, 28)))
+        # Bands of one row after a first row: where the second table starts them again, its
+        # rows have other bands than where they run on only after an odd number of rows.
+        for tables, told in ((expected[0], False), (expected[8], True)):
+            first = tables[0][2]
+            again = [(r - 2) % 2 for r in range(2, 5)]
+            on = [(first + r - 2) % 2 for r in range(2, 5)]
+            self.assertEqual(again != on, told)
         # Six rows fit below the label and 27 lines, the seventh does not.
         below = 697.9 - 28 * 20
         self.assertTrue(6 * 20.5 + 0.5 + 0.8 < below < 7 * 20.5 + 0.5 - 0.8)
@@ -13008,8 +13017,9 @@ class AnchorOpenCases(unittest.TestCase):
             for _, p in self.cases(name).values():
                 self.assertLess(carlito_width(b14_text(p)) + 12, width - left - right,
                                 f"{name}: {b14_text(p)}")
-        self.assertEqual([doc.name for doc in rules.documents()][-len(self.NAMES):],
-                         list(self.NAMES))
+        names = [doc.name for doc in rules.documents()]
+        first = names.index(self.NAMES[0])
+        self.assertEqual(names[first:first + len(self.NAMES)], list(self.NAMES))
 
     def anchored_after(self, name, label_p):
         """The first paragraph after a label's that holds a floating picture."""

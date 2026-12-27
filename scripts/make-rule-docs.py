@@ -14022,9 +14022,10 @@ def clear_break(kind: str) -> str:
 
 def break_clear() -> Doc:
     # #624: two pictures 100 pt wide whose bottoms differ, so that clearing the left one, the
-    # right one and both give other places for line 3. No edge of a picture lies on the edge
-    # of a line, wherever line 3 starts, so that a line beside a picture and one that only
-    # touches it cannot be taken for each other.
+    # right one and both give other places for line 3. But for the first picture's top, which
+    # is the top of line 1, no edge of a picture lies on the edge of a line, wherever line 3
+    # starts, so that a line beside a picture and one that only touches it cannot be taken for
+    # each other.
     def picture(n: int, side: str, top: float, height: float) -> str:
         across = ("margin", 0.0) if side == "left" else ("margin", "right")
         return picture_run(anchored_drawing(
@@ -14166,6 +14167,10 @@ def tables_joined_formats() -> Doc:
         ("the second table with four columns over the same width",
          joined_table(7, 1) + joined_table(7, 2, cols=4)),
         ("one table of 8 rows in style Joined (to compare)", joined_table(8, 1, rows=8)),
+        # After five rows a band that starts again in the second table falls on other rows
+        # than one that runs on.
+        ("the first table with five rows, every condition on",
+         joined_table(9, 1, rows=5) + joined_table(9, 2)),
     ]
     body = "".join(
         para(run(f"Case {n:02d}: {label}"), page_break_before=n > 1) + content + para()
@@ -14178,8 +14183,8 @@ def tables_joined_formats() -> Doc:
         "E-tables-joined-formats",
         "Two tables with nothing between them in a table style with first and last row and "
         "column and row band fills, the second in another style or none, with another "
-        "w:tblLook, header rows or four columns: which fill Word gives each cell of the "
-        "joined table",
+        "w:tblLook, header rows or four columns, or under a first table of five rows: "
+        "which fill Word gives each cell of the joined table",
         body + para(run("End of the document.")),
         styles=styles,
     )
