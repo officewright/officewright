@@ -376,6 +376,14 @@ fn measures_first_line_and_hanging_indents_by_the_first_run_whose_text_shows() {
             r#"<w:fldSimple w:instr="AUTHOR">"#.to_owned(),
             "</w:fldSimple>",
         ),
+        (
+            r#"<w:smartTag w:uri="urn:x" w:element="date">"#.to_owned(),
+            "</w:smartTag>",
+        ),
+        (
+            r#"<w:customXml w:uri="urn:x" w:element="date">"#.to_owned(),
+            "</w:customXml>",
+        ),
     ] {
         assert_eq!(
             hanging(&format!("{open}{text}{close}{large}")),
