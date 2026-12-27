@@ -415,8 +415,8 @@ pub(crate) struct Input<'p> {
     pub(crate) width: Pt,
     /// The paragraph's place, for the report.
     pub(crate) location: &'p Location,
-    /// Whether the paragraph is in a table cell, where its paragraph mark and breaks count
-    /// in the height of a line of an inline picture or text box alone (see `set_height`).
+    /// Whether the paragraph is in a table cell, which decides what a tab to a stop past
+    /// the end of its line does (see `past_end`).
     pub(crate) cell: bool,
     /// The floating objects its lines go around, if any.
     pub(crate) around: Option<&'p Around<'p>>,
@@ -1980,10 +1980,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // and 20 pt); in modes 11 and 12 too, and on a line of text with an inline picture
         // or text box in a cell, hypotheses until Word renders them. A line with none of
         // them has the height of its break, and the last line of a paragraph that of the
-        // mark too, such as an empty line. In a table cell a line of an inline picture or
-        // text box alone is as tall as in the body: Word's render of
-        // E-cell-mark-height-picture makes a row of a 20 pt picture alone 20.3 pt from
-        // border to border, whether its mark is of 9, 11 or 20 pt (#729).
+        // mark too, such as an empty line. In a table cell a line of an inline picture alone
+        // is as tall as in the body: Word's render of E-cell-mark-height-picture makes a row
+        // of 20 pt pictures alone, with marks of 9, 11 and 20 pt, 20.3 pt from border to
+        // border (#729). That a text box alone, and a picture whose line a break ends, take
+        // no more in a cell either are hypotheses until a Word render.
         if !(text || object) {
             let broken = !breaks.is_empty();
             for metrics in breaks {
@@ -1994,21 +1995,18 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 extent.add(metrics, Pt(0.0));
             }
         } else if object && !text && last {
-            // The last line of a paragraph of inline objects alone is as tall as the taller
-            // of them and of the mark's line: Word's reference of
-            // `word-rules/E-cut-lines-shapes.docx` lays out a line of 0 pt and a horizontal
-            // rule of 1.5 pt, each alone in a paragraph of Calibri 11 pt, in a line as tall
-            // as an empty one, the line and the rule on the mark's baseline, while taller
-            // pictures and text boxes take only their own height (above). An object taller
-            // than the mark's ascent stands on a baseline as low as its height, the descent
-            // below it shrinking to what the mark's line leaves: a hypothesis between the
-            // two, which keeps a taller object's line no lower than a shorter one's.
+            // On the last line of a paragraph of inline objects alone, objects no taller than
+            // the mark's ascent stand on the mark's baseline, in a line as tall as an empty
+            // one: Word's reference of `word-rules/E-cut-lines-shapes.docx` lays out a line
+            // of 0 pt and a horizontal rule of 1.5 pt so, each alone in a paragraph of
+            // Calibri 11 pt. A taller object makes the line as tall as itself, even where an
+            // empty line is taller: in E-cell-mark-height-picture a 20 pt picture with a
+            // 20 pt mark, whose ascent is 18.1 pt and whose empty line is 23 pt, takes 20 pt
+            // in the body and in a cell (#729). That the ascent is the bound, and that it is
+            // one for every kind of object, are hypotheses until a Word render.
             let metrics = self.style_metrics(self.paragraph.mark());
-            let line = metrics.ascent.0 + metrics.descent.0 + metrics.leading.0;
             if extent.ascent <= metrics.ascent.0 {
                 extent.add(metrics, Pt(0.0));
-            } else if extent.ascent < line {
-                extent.descent = extent.descent.max(line - extent.ascent);
             }
         }
         let top = if no_leading {

@@ -129,9 +129,8 @@ pub(crate) fn lay_out_around(
     )
 }
 
-/// [`lay_out_with`] for a paragraph in a table cell, whose lines of an inline picture or
-/// text box alone take the height of its paragraph mark and breaks too
-/// (`Breaker::set_height`).
+/// [`lay_out_with`] for a paragraph in a table cell, where a tab to a stop past the end of
+/// its line does otherwise than in the body before mode 15 (`Breaker::past_end`).
 pub(crate) fn lay_out_in_cell(
     document: &Document,
     paragraph: (&Paragraph, Option<&Label>),
@@ -852,22 +851,27 @@ mod tests {
             Inline::line_break(BreakClear::None, big),
             Inline::text("A", small),
         ]);
-        // A line of an inline picture 30 pt high is as tall as the picture, in a cell as out
-        // of one: Word's render of E-cell-mark-height-picture (#729).
+        // A line of an inline picture 20 pt high is as tall as the picture, in a cell as out
+        // of one, though the 20 pt mark's own line is 23 pt: Word's render of
+        // E-cell-mark-height-picture (#729). So is one of 30 pt. One of 18 pt, the mark's
+        // ascent, is as tall as an empty line (a hypothesis for pictures).
         let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
-        let picture = Paragraph::new(big).with_inlines([Inline::Object(InlineObject::new(
-            ObjectContent::Picture(Picture::new(image)),
-            Size::new(Pt(40.0), Pt(30.0)),
-        ))]);
-        // A line of 10 pt text beside that picture is as tall in a cell as out of one: the
-        // 20 pt mark adds nothing to it (a hypothesis for cells).
-        let beside = Paragraph::new(big).with_inlines([
-            Inline::text("A", small),
+        let inline = |height: f64| {
             Inline::Object(InlineObject::new(
                 ObjectContent::Picture(Picture::new(image)),
-                Size::new(Pt(40.0), Pt(30.0)),
-            )),
+                Size::new(Pt(40.0), Pt(height)),
+            ))
+        };
+        let picture = |height: f64| Paragraph::new(big).with_inlines([inline(height)]);
+        // A 20 pt break ending the picture's line adds nothing to it either (a hypothesis).
+        let broken = Paragraph::new(big).with_inlines([
+            inline(20.0),
+            Inline::line_break(BreakClear::None, big),
+            Inline::text("A", small),
         ]);
+        // A line of 10 pt text beside that picture is as tall in a cell as out of one: the
+        // 20 pt mark adds nothing to it (a hypothesis for cells).
+        let beside = Paragraph::new(big).with_inlines([Inline::text("A", small), inline(30.0)]);
         // A line holding only the anchor of a floating picture, which takes no room in it,
         // has the mark's height.
         let anchored = Paragraph::new(big).with_inlines([Inline::anchored(AnchoredObject::new(
@@ -916,13 +920,17 @@ mod tests {
             "{:?}",
             heights(&text, true)
         );
-        assert!(
-            close(&heights(&picture, false), &[30.0]),
-            "{:?}",
-            heights(&picture, false)
-        );
-        let in_cell = heights(&picture, true);
-        assert!(close(&in_cell, &[30.0]), "{in_cell:?}");
+        for cell in [false, true] {
+            for (height, line) in [(18.0, line(20.0)), (20.0, 20.0), (30.0, 30.0)] {
+                let found = heights(&picture(height), cell);
+                assert!(
+                    close(&found, &[line]),
+                    "cell {cell}, {height} pt: {found:?}"
+                );
+            }
+            let found = heights(&broken, cell);
+            assert!(close(&found, &[20.0, line(10.0)]), "cell {cell}: {found:?}");
+        }
         let out_of_cell = heights(&beside, false);
         assert!(
             out_of_cell.len() == 1 && close(&heights(&beside, true), &out_of_cell),
