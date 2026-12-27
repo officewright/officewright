@@ -204,7 +204,7 @@ impl<'a> Translator<'a> {
                     if let Some(object) = self.drawing(drawing, place) {
                         boxed |= drawing.is_inline();
                         in_line_object |= drawing.is_inline();
-                        content.push(object);
+                        content.push(in_run(object, style));
                     }
                 }
                 RunContent::VmlDrawing(drawing) => {
@@ -214,7 +214,7 @@ impl<'a> Translator<'a> {
                     if let Some(object) = self.vml_drawing(drawing, place) {
                         boxed |= matches!(object, ir::Inline::Object(_));
                         in_line_object |= matches!(object, ir::Inline::Object(_));
-                        content.push(object);
+                        content.push(in_run(object, style));
                     }
                 }
                 RunContent::Object(embedded) => {
@@ -224,7 +224,7 @@ impl<'a> Translator<'a> {
                     if let Some(object) = self.embedded_object(embedded) {
                         boxed |= matches!(object, ir::Inline::Object(_));
                         in_line_object |= matches!(object, ir::Inline::Object(_));
-                        content.push(object);
+                        content.push(in_run(object, style));
                     }
                 }
                 RunContent::CommentReference(_) | RunContent::LastRenderedPageBreak => {}
@@ -456,6 +456,15 @@ enum Separated {
     CutLink,
     /// Another field, or a stray separator.
     Other,
+}
+
+/// `object` in a run of `style`, which an object in the line takes its line's least height
+/// from; a floating one takes no room in a line.
+fn in_run(object: ir::Inline, style: ir::RunStyleId) -> ir::Inline {
+    match object {
+        ir::Inline::Object(object) => object.with_style(Some(style)).into(),
+        floating => floating,
+    }
 }
 
 /// Where an inline goes among the inlines of its paragraph: at `index` of them, or, with

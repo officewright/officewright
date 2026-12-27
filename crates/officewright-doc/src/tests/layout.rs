@@ -4828,6 +4828,40 @@ fn translates_the_preview_of_an_embedded_object_as_a_picture() {
 }
 
 #[test]
+fn gives_an_object_in_the_line_the_style_of_its_run() {
+    // A line of pictures alone is no lower than an empty line in the font of their run, not
+    // of the paragraph's mark: Word's render of E-cell-mark-height-picture (#729).
+    use super::drawing::{inline_picture, with_images};
+    use super::vml::{inline_vml_picture, object_preview};
+    let sized = |run: String, half_points: i32| {
+        run.replacen(
+            "<w:r>",
+            &format!(r#"<w:r><w:rPr><w:sz w:val="{half_points}"/></w:rPr>"#),
+            1,
+        )
+    };
+    let body = format!(
+        r#"<w:p><w:pPr><w:rPr><w:sz w:val="40"/></w:rPr></w:pPr>{}{}{}</w:p>"#,
+        sized(inline_picture("rIdPng"), 18),
+        sized(inline_vml_picture("rIdPng"), 22),
+        sized(object_preview("rIdEmf", "width:72pt;height:36pt"), 26),
+    );
+    let translation = translate(&with_images(&body));
+    let paragraph = paragraphs(&translation)[0];
+    let size = |style: ir::RunStyleId| translation.document().run_style(style).unwrap().size();
+    let sizes: Vec<Pt> = paragraph
+        .inlines()
+        .iter()
+        .map(|inline| match inline {
+            ir::Inline::Object(object) => size(object.style().unwrap()),
+            other => panic!("not an object in the line: {other:?}"),
+        })
+        .collect();
+    assert_eq!(sizes, [Pt(9.0), Pt(11.0), Pt(13.0)]);
+    assert_eq!(size(paragraph.mark()), Pt(20.0));
+}
+
+#[test]
 fn lists_a_picture_or_object_in_the_line_of_a_raised_or_lowered_run() {
     // From the review of #437: the IR places an object in the line on the baseline, so a
     // raise or a lowering of its run (w:position), which Word gives an equation's preview,
