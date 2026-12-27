@@ -8,7 +8,7 @@ use officewright_core::{Color, Pt};
 use super::macros::{ir_struct, no_rules};
 use super::rules;
 use super::walk::{Check, Checker, Clamp, Clamper};
-use super::{Block, Border, ImageId, Shape};
+use super::{Block, Border, ImageId, RunStyleId, Shape};
 use crate::Result;
 
 ir_struct! {
@@ -243,6 +243,11 @@ ir_struct! {
         /// be without it. In a table cell or a text box it is not raised either, though the
         /// space is laid out there: a hypothesis until a Word render shows such a box there.
         copy raised_by_space_before: bool => with_raised_by_space_before;
+        /// The style of the run that holds the object: a line of inline objects alone is no
+        /// lower than an empty line in that style (Word's render of
+        /// `word-rules/E-object-line-height.docx`, #729). `None` takes the style of the
+        /// paragraph's mark.
+        copy style: Option<RunStyleId> => with_style;
     }
 }
 
@@ -255,6 +260,7 @@ impl InlineObject {
             size,
             effect_extent: Insets::default(),
             raised_by_space_before: false,
+            style: None,
         }
     }
 }
