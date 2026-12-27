@@ -449,6 +449,20 @@ pub(crate) fn space_before(document: &Document, props: &ParagraphProps) -> Pt {
     }
 }
 
+/// The space above the first paragraph of the document, with `props`: its own, but no
+/// automatic space. Word's render of `business/letter-cfo-controller-alert` (mode 14),
+/// whose first paragraph has 5 pt before and automatic spacing, starts its first line at
+/// the top margin (#833). That the other modes do the same is a hypothesis until a Word
+/// render, as is that automatic space stays wherever else a page, a cell or a text box
+/// starts with such a paragraph.
+pub(crate) fn first_space_before(document: &Document, props: &ParagraphProps) -> Pt {
+    if auto_spacing(document) && props.spacing().before_auto() {
+        Pt(0.0)
+    } else {
+        space_before(document, props)
+    }
+}
+
 /// The space below a paragraph with `props`, with no paragraph below it to share it.
 pub(crate) fn space_after(document: &Document, props: &ParagraphProps) -> Pt {
     let spacing = props.spacing();

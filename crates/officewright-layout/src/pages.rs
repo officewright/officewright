@@ -1745,6 +1745,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     Some(above) => paragraph::space_between(self.document, above.props(), props).0,
                     None => paragraph::space_before(self.document, props).0,
                 }
+            } else if keeps_space && index == 0 {
+                paragraph::first_space_before(self.document, props).0
             } else if keeps_space {
                 paragraph::space_before(self.document, props).0
             } else {
@@ -6933,6 +6935,39 @@ mod tests {
             // The paragraph that ends in a page break shares page 3 with the one before it.
             assert_eq!(laid[2].iter().map(|f| f.0).collect::<Vec<_>>(), [10, 11]);
         }
+    }
+
+    #[test]
+    fn no_automatic_space_stands_above_the_document_s_first_paragraph() {
+        // Word's render of `business/letter-cfo-controller-alert` (mode 14, #833): its first
+        // paragraph, with automatic spacing over 5 pt before, starts at the top margin. The
+        // paragraph after it has its automatic space, 14 pt, and so has the first of a
+        // section on a new page in mode 15. Where the document turns automatic spacing off,
+        // the 5 pt stand.
+        let tops = |mode, flags: Vec<crate::ir::CompatFlag>| {
+            let settings = crate::ir::DocumentSettings::default()
+                .with_compat_mode(mode)
+                .with_compat_flags(flags);
+            let mut document = Document::new(settings);
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let auto = Spacing::default()
+                .with_before(Pt(5.0))
+                .with_before_auto(true)
+                .with_line(LineSpacing::Exact(Pt(20.0)));
+            let line = || lines(style, 1, ParagraphProps::default().with_spacing(auto));
+            document.add_section(Section::new(setup()).with_blocks(vec![line(), line()]));
+            document.add_section(Section::new(setup()).with_blocks(vec![line()]));
+            let tops = pages(&document).concat().into_iter().map(|f| f.2);
+            tops.collect::<Vec<f64>>()
+        };
+        let off = vec![crate::ir::CompatFlag::DoNotUseHTMLParagraphAutoSpacing];
+        assert_eq!(tops(CompatMode::Word2010, vec![]), [20.0, 54.0, 20.0]);
+        assert_eq!(tops(CompatMode::Word2013, vec![]), [20.0, 54.0, 34.0]);
+        assert_eq!(tops(CompatMode::Word2013, off), [25.0, 50.0, 25.0]);
     }
 
     #[test]
