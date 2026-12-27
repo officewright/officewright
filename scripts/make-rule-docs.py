@@ -22,6 +22,7 @@ neither on the platform's zlib nor on the time the script ran.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import re
 import struct
@@ -248,6 +249,8 @@ def section(
     grid: str = '<w:docGrid w:linePitch="360"/>',
     notes: str = "",
     gutter: int = 0,
+    cols: str = '<w:cols w:space="708"/>',
+    orient: str | None = None,
 ) -> str:
     """A section's properties: A4 portrait as sect_pr(), with a start type (w:type), header
     and footer references as (headerReference or footerReference, w:type, part name), a
@@ -255,7 +258,8 @@ def section(
     format of its page numbers (w:pgNumType w:fmt) and a title page (w:titlePg); another
     page size, left and right margins and distance of the header from the edge, in twips;
     another document grid (w:docGrid); the section's w:footnotePr and w:endnotePr
-    (section_notes()); a gutter, in twips."""
+    (section_notes()); a gutter, in twips; other columns (w:cols, columns()) and the page's
+    orientation (w:orient)."""
     references = "".join(
         f'<w:{element} w:type="{ref_type}" r:id="{part_id(name)}"/>'
         for element, ref_type, name in refs
@@ -270,10 +274,11 @@ def section(
     left, right = sides
     return (
         f"<w:sectPr>{references}{start}"
-        f'<w:pgSz w:w="{size[0]}" w:h="{size[1]}"/>'
+        f'<w:pgSz w:w="{size[0]}" w:h="{size[1]}"'
+        + (f' w:orient="{orient}"' if orient else "") + "/>"
         f'<w:pgMar w:top="{top}" w:right="{right}" w:bottom="{bottom}" w:left="{left}"'
         f' w:header="{header_distance}" w:footer="708" w:gutter="{gutter}"/>'
-        f'{numbers}<w:cols w:space="708"/>{title}{grid}'
+        f'{numbers}{cols}{title}{grid}'
         "</w:sectPr>"
     )
 
@@ -7802,7 +7807,10 @@ def foot_case(n: int, spaced: tuple, side: int, where: str, note_id: int) -> tup
     return first_line + exact_twips(room) + case_lines + after, note_xml
 
 
-def line_multiple_foot(mode: int) -> Doc:
+def line_multiple_foot(mode: int, beneath: bool = False) -> Doc:
+    # With beneath (#753, #785), the section's w:footnotePr places the footnotes beneath the
+    # text (w:pos beneathText, where MS-OI29500 2.1.309 a says Word reads it); the body and
+    # the notes are the same.
     # E-line-multiple (mode 15) keeps a line spaced 3 lines whose text fits, the room below
     # its text reaching 3.7 pt past the bottom margin. Here the text of the second of two
     # lines ends 1 pt above and 1 pt below the bottom margin, spaced 3 and 1.15 lines, then
@@ -7820,7 +7828,7 @@ def line_multiple_foot(mode: int) -> Doc:
                 if note_xml:
                     notes.append(note_xml)
     suffix = "" if mode == 15 else f"-{mode}"
-    return Doc(
+    doc = Doc(
         f"E-line-multiple-foot{suffix}",
         "The last of two lines spaced 3 and 1.15 lines whose text ends 1 pt above and 1 pt "
         "below the bottom margin: whether the room the spacing adds below the text may reach "
@@ -7830,6 +7838,17 @@ def line_multiple_foot(mode: int) -> Doc:
         body + page_para(run("End of the document."), widow_control=False),
         footnotes=tuple(notes),
         mode=mode,
+    )
+    if not beneath:
+        return doc
+    return dataclasses.replace(
+        doc,
+        name=f"E-line-multiple-foot-beneath{suffix}",
+        purpose="E-line-multiple-foot with its footnotes beneath the text (w:pos beneathText "
+        "in the section's w:footnotePr): whether the room that line spacing adds below a "
+        "line's text moves a footnote beneath the text; body and notes unchanged; widow "
+        f"control off; in compatibility mode {mode}",
+        last_section=section(notes=section_notes(note_props(pos="beneathText"))),
     )
 
 
@@ -11355,6 +11374,452 @@ def anchor_inside_strip(mirror: bool) -> Doc:
     )
 
 
+# #785: columns, the sections that start inside a page, note placement beneath the text and
+# absolute position tabs. The columns documents number every line with its case, so that the
+# column and page of each line can be read from the PDF's text. Their body is A4 with 72 pt
+# margins: 451.3 pt wide and 697.9 pt tall, which holds 34 lines of exact 20 pt.
+COLUMN_FONT = "Liberation Sans"
+COLUMN_FONTS = (f'w:ascii="{COLUMN_FONT}" w:hAnsi="{COLUMN_FONT}" '
+                f'w:eastAsia="{COLUMN_FONT}" w:cs="{COLUMN_FONT}"')
+ONE_COLUMN = '<w:cols w:space="708"/>'
+COLUMN_BREAK = '<w:r><w:br w:type="column"/></w:r>'
+# Explicit widths of 100 and 250 pt with 50 pt between.
+UNEQUAL_WIDTHS = ((2000, 1000), (5000, None))
+FILL_WORDS = ("plain words that run on across the width of a column so that the justified lines "
+              "show both of its edges ") * 3
+
+
+def columns(num: int, *, space: int = 708, sep: bool = False,
+            widths: tuple[tuple[int, int | None], ...] = (),
+            equal_width: bool | None = None) -> str:
+    """A section's w:cols: num columns, space twips between equal ones, a line between them
+    (w:sep), and w:col children as (w:w, w:space) pairs."""
+    attributes = f' w:num="{num}" w:space="{space}"'
+    if sep:
+        attributes += ' w:sep="1"'
+    if equal_width is not None:
+        attributes += f' w:equalWidth="{int(equal_width)}"'
+    cols = "".join(f'<w:col w:w="{w}"' + (f' w:space="{s}"' if s is not None else "") + "/>"
+                   for w, s in widths)
+    return f"<w:cols{attributes}>{cols}</w:cols>" if cols else f"<w:cols{attributes}/>"
+
+
+def col_line(value: str, lead: str = "", height: float = 20, **props) -> tuple[str, dict]:
+    """A paragraph of one line of exact height, without widow control, as (runs, properties);
+    lead is put before its text."""
+    props.setdefault("widow_control", False)
+    props.setdefault("space", spacing(before=0, after=0, line=("exact", height)))
+    return lead + run(value), props
+
+
+def col_lines(prefix: str, count: int, first: int = 1) -> list[tuple[str, dict]]:
+    return [col_line(f"{prefix} L{n:02d}") for n in range(first, first + count)]
+
+
+def broken_column(prefix: str, before: int, after: int) -> list[tuple[str, dict]]:
+    """before lines, then after lines of which the first starts with a column break."""
+    found = col_lines(prefix, before) + col_lines(prefix, after, before + 1)
+    found[before] = col_line(f"{prefix} L{before + 1:02d}", COLUMN_BREAK)
+    return found
+
+
+def section_paragraphs(paragraphs: list[tuple[str, dict]], sect: str | None) -> str:
+    """The paragraphs of a section; sect, its w:sectPr, goes into the last one."""
+    last = len(paragraphs) - 1
+    return "".join(para(content, **props, sect=sect if i == last else None)
+                   for i, (content, props) in enumerate(paragraphs))
+
+
+def labelled_sections(cases: list[tuple[str, list[dict]]]) -> tuple[str, tuple, str]:
+    """The body, header parts and last section of cases given as (label, sections). Each
+    section is a dict of "paragraphs" and options of section(); a case's first section starts
+    on a new page. The label is the one paragraph of the header every section of its case
+    refers to, or, for a case whose label is None, part of the body."""
+    body, parts, sections = "", [], []
+    for n, (label, found) in enumerate(cases, 1):
+        refs: tuple = ()
+        if label is not None:
+            name = f"header{n}.xml"
+            parts.append(header_part(name, para(run(label), widow_control=False,
+                                                space=EXACT_20)))
+            refs = (("headerReference", "default", name),)
+        for options in found:
+            options = dict(options)
+            paragraphs = options.pop("paragraphs")
+            options.setdefault("refs", refs)
+            sections.append((paragraphs, section(**options)))
+    for i, (paragraphs, properties) in enumerate(sections):
+        body += section_paragraphs(paragraphs, None if i == len(sections) - 1 else properties)
+    return body, tuple(parts), sections[-1][1]
+
+
+def columns_doc(name: str, purpose: str, cases: list, mode: int = 15, **options) -> Doc:
+    body, parts, last = labelled_sections(cases)
+    return Doc(name, purpose, body, mode=mode, run_default_fonts=COLUMN_FONTS,
+               headers=parts, last_section=last, **options)
+
+
+def one_column_after(prefix: str, kind: str | None = "continuous") -> dict:
+    return {"kind": kind, "paragraphs": [col_line(f"{prefix} after, one column")]}
+
+
+def in_columns(paragraphs: list, cols: str, kind: str | None = None) -> dict:
+    return {"kind": kind, "cols": cols, "paragraphs": paragraphs}
+
+
+def kept_paragraphs(prefix: str, sizes: tuple[int, ...], **props) -> list[tuple[str, dict]]:
+    """Paragraphs of so many lines each of exact 20 pt, numbered by paragraph and line."""
+    return [(lines([f"{prefix} p{p} line {n}" for n in range(1, size + 1)]),
+             {"space": EXACT_20, **props})
+            for p, size in enumerate(sizes, 1)]
+
+
+# Heights of the one-line paragraphs of E-columns-fill case 7, 220 pt in all: the boundary
+# nearest to half lies before the 60 pt line (100 and 120 pt), the first at or past half
+# after it (160 and 60), and half of the paragraphs by count are 4 (80 and 140).
+FILL_HEIGHTS = (20, 20, 20, 20, 20, 60, 40, 20)
+
+
+def columns_fill_first(label: str, prefix: str) -> tuple[str, list[dict]]:
+    return label, [in_columns(col_lines(prefix, 13), columns(2)), one_column_after(prefix)]
+
+
+def columns_fill(mode: int = 15) -> Doc:
+    two = columns(2)
+    cases = [
+        columns_fill_first("Case 01: 2 columns, 13 lines, continuous break, 1 column of 1 line",
+                           "c01"),
+        ("Case 02: 2 columns, 13 lines, next page break, 1 column of 1 line",
+         [in_columns(col_lines("c02", 13), two), one_column_after("c02", None)]),
+        ("Case 04: 3 columns, 10 lines, continuous break, 1 column of 1 line",
+         [in_columns(col_lines("c04", 10), columns(3)), one_column_after("c04")]),
+        ("Case 05: 2 columns, 81 lines, continuous break, 1 column of 1 line",
+         [in_columns(col_lines("c05", 81), two), one_column_after("c05")]),
+        ("Case 06a: 2 columns, paragraphs of 3, 3, 3, 3 and 1 lines, widow control on",
+         [in_columns(kept_paragraphs("c06a", (3, 3, 3, 3, 1), widow_control=True), two),
+          one_column_after("c06a")]),
+        ("Case 06b: 2 columns, paragraphs of 3, 3, 3, 3 and 1 lines, keep lines together",
+         [in_columns(kept_paragraphs("c06b", (3, 3, 3, 3, 1), widow_control=False,
+                                     keep_lines=True), two), one_column_after("c06b")]),
+        ("Case 07: 2 columns, one-line paragraphs of 20, 20, 20, 20, 20, 60, 40, 20 pt",
+         [in_columns([col_line(f"c07 L{n:02d} of {h} pt", height=h)
+                      for n, h in enumerate(FILL_HEIGHTS, 1)], two), one_column_after("c07")]),
+        # Last, since the case is about the document's last section.
+        ("Case 03: 2 columns, 13 lines, the last section of the document",
+         [in_columns(col_lines("c03", 13), two)]),
+    ]
+    suffix = "" if mode == 15 else f"-{mode}"
+    return columns_doc(
+        f"E-columns-fill{suffix}",
+        "How two and three columns fill and where Word balances them: 13 lines before a "
+        "continuous break, a next page break and at the end of the document, 10 lines in "
+        "three columns, more lines than a page, paragraphs of 3 lines with widow control and "
+        "with keep lines together, and lines of 20 to 60 pt; Liberation Sans, exact 20 pt "
+        f"lines; each case on its own page, named in its header; compatibility mode {mode}",
+        cases, mode)
+
+
+def columns_fill_no_balance(mode: int = 15) -> Doc:
+    suffix = "" if mode == 15 else f"-{mode}"
+    return columns_doc(
+        f"E-columns-fill-nobalance{suffix}",
+        "E-columns-fill case 01 with the compatibility flag w:noColumnBalance: two columns of "
+        f"13 lines before a continuous break to one column; in compatibility mode {mode}",
+        [columns_fill_first("Case 08: 2 columns, 13 lines, continuous break, w:noColumnBalance",
+                            "c08")],
+        mode, compat_flags=("noColumnBalance",))
+
+
+def start_case(n: str, label: str, second_taller: bool, spaced: bool) -> tuple:
+    """A page of one column, then two columns of 9 lines, then one column again, the three
+    parted by continuous breaks; with a column break before line 4 of the columns when the
+    second is to be the taller, and 12 pt around each break when spaced."""
+    before = [col_line(f"Case {n}: {label}")] + col_lines(f"c{n} above", 2, 2)
+    inside = (broken_column(f"c{n} cols", 3, 6) if second_taller
+              else col_lines(f"c{n} cols", 9))
+    after = col_lines(f"c{n} below", 3)
+    if spaced:
+        exact = ("exact", 20)
+        for found, index, value in ((before, -1, {"after": 12, "before": 0}),
+                                    (inside, 0, {"before": 12, "after": 0}),
+                                    (inside, -1, {"before": 0, "after": 12}),
+                                    (after, 0, {"before": 12, "after": 0})):
+            found[index][1]["space"] = spacing(**value, line=exact)
+    return None, [{"paragraphs": before},
+                  in_columns(inside, columns(2), "continuous"),
+                  {"kind": "continuous", "paragraphs": after}]
+
+
+def justified(prefix: str) -> tuple[str, dict]:
+    return (run(f"{prefix} justified: {FILL_WORDS.strip()}."),
+            {"widow_control": False, "space": EXACT_20, "jc": "both"})
+
+
+def page_case_sections(n: str, label: str, above: int, changed: dict,
+                       paragraphs: list) -> tuple:
+    """A page of the label and above lines in the document's usual section, then a
+    continuous section with the changed options."""
+    before = [col_line(f"Case {n}: {label}")] + col_lines(f"c{n} above", above, 2)
+    return None, [{"paragraphs": before},
+                  {"kind": "continuous", "paragraphs": paragraphs, **changed}]
+
+
+def columns_start(mode: int = 15) -> Doc:
+    landscape = {"size": (PAGE_H, PAGE_W), "orient": "landscape"}
+    cases = [
+        start_case("01a", "1, 2, 1 columns; 9 lines in the 2, balanced", False, False),
+        start_case("01b", "1, 2, 1 columns; 3 lines, column break, 6 lines", True, False),
+        start_case("02a", "as 01a, 12 pt after and before at each break", False, True),
+        start_case("02b", "as 01b, 12 pt after and before at each break", True, True),
+        page_case_sections(
+            "03", "continuous section, left margin 144 pt, right 36 pt", 4,
+            {"sides": (2880, 720)},
+            col_lines("c03 new", 3) + [justified("c03 first")]
+            + col_lines("c03 new", 34, 4) + [justified("c03 last")]),
+        page_case_sections(
+            "04", "continuous section, top margin 144 pt, bottom 216 pt", 9,
+            {"margins": (2880, 4320)}, col_lines("c04 new", 40)),
+        page_case_sections(
+            "05a", "continuous section on a Letter page (612 x 792 pt)", 4,
+            {"size": (12240, 15840)}, col_lines("c05a new", 5)),
+        page_case_sections(
+            "05b", "continuous section on a landscape A4 page", 4, landscape,
+            col_lines("c05b new", 5)),
+    ]
+    # Last, since a section without references of its own shows the previous one's.
+    _, found = page_case_sections(
+        "06", "continuous section with a header of 6 lines and a footer of 5", 4,
+        {"refs": (("headerReference", "default", "headerB.xml"),
+                  ("footerReference", "default", "footerB.xml"))},
+        col_lines("c06 new", 45))
+    found[0]["refs"] = (("headerReference", "default", "headerA.xml"),
+                        ("footerReference", "default", "footerA.xml"))
+    cases.append((None, found))
+    parts = tuple(
+        header_part(f"{kind}{which}.xml", para(
+            lines([f"c06 {kind} of section {which}, line {n}" for n in range(1, count + 1)]),
+            widow_control=False, space=EXACT_20))
+        for kind, which, count in (("header", "A", 1), ("footer", "A", 1),
+                                   ("header", "B", 6), ("footer", "B", 5)))
+    suffix = "" if mode == 15 else f"-{mode}"
+    doc = columns_doc(
+        f"E-columns-start{suffix}",
+        "Sections that start inside a page: one column to two and back, the first or the "
+        "second the taller, without and with 12 pt around the breaks; a continuous section "
+        "with other side margins, top and bottom margins, page size, orientation, or headers "
+        "and footers; Liberation Sans, exact 20 pt lines, each case on its own page; "
+        f"compatibility mode {mode}",
+        cases, mode)
+    return dataclasses.replace(doc, headers=parts)
+
+
+def columns_break() -> Doc:
+    two, three = columns(2), columns(3)
+    cases = [
+        ("Case 01: 2 columns, a column break before line 4 of 8 lines",
+         [in_columns(broken_column("c01", 3, 5), two)]),
+        ("Case 02a: as case 01, then a continuous break to 1 column",
+         [in_columns(broken_column("c02a", 3, 5), two), one_column_after("c02a")]),
+        ("Case 02b: 3 columns, a column break before line 4 of 13, continuous break",
+         [in_columns(broken_column("c02b", 3, 10), three), one_column_after("c02b")]),
+        ("Case 03: 2 columns, column breaks before lines 4 and 7 of 9 lines",
+         [in_columns(broken_column("c03", 3, 3)
+                     + [col_line("c03 L07", COLUMN_BREAK)] + col_lines("c03", 2, 8), two)]),
+        ("Case 04: 2 columns, a page break before line 4 of 6 lines",
+         [in_columns(col_lines("c04", 3) + [col_line("c04 L04", page_break_run())]
+                     + col_lines("c04", 2, 5), two)]),
+        ("Case 05: 2 columns of 5 lines, then a next column section of 3 lines",
+         [in_columns(col_lines("c05 first", 5), two),
+          in_columns(col_lines("c05 next", 3), two, "nextColumn")]),
+    ]
+    return columns_doc(
+        "E-columns-break",
+        "Breaks inside columns: a column break in the first column, without and with a "
+        "continuous break after it, in two and three columns, a column break in the last "
+        "column, a page break in the first, and a section that starts in the next column; "
+        "Liberation Sans, exact 20 pt lines; each case on its own page, named in its header; "
+        "compatibility mode 15",
+        cases)
+
+
+def width_columns(prefix: str, count: int) -> list[tuple[str, dict]]:
+    """count columns' content: two lines and a justified paragraph each, every column after
+    the first started by a column break."""
+    found = []
+    for k in range(1, count + 1):
+        column = [col_line(f"{prefix} col {k}", COLUMN_BREAK if k > 1 else ""),
+                  col_line(f"{prefix} k{k} L2"), justified(f"{prefix} k{k}")]
+        found += column
+    return found
+
+
+def half_rule(shape_id: str) -> str:
+    """A horizontal rule (o:hr) 1.5 pt tall at 50 % (o:hrpct 500), in a paragraph of its own."""
+    return vml_rule(shape_id, "width:0;height:1.5pt", ' o:hrpct="500"')
+
+
+def columns_shape() -> Doc:
+    unequal = columns(2, widths=UNEQUAL_WIDTHS, equal_width=False, sep=True)
+    exact = {"widow_control": False, "space": EXACT_20}
+    cases = [
+        ("Case 01: 2 columns of 100 and 250 pt, 50 pt between, w:sep",
+         [in_columns(width_columns("c01", 2), unequal)]),
+        ("Case 02: 3 equal columns, w:sep, of 10, 10 and 4 lines",
+         [in_columns(col_lines("c02", 10) + [col_line("c02 L11", COLUMN_BREAK)]
+                     + col_lines("c02", 9, 12) + [col_line("c02 L21", COLUMN_BREAK)]
+                     + col_lines("c02", 3, 22), columns(3, sep=True))]),
+        ("Case 03: 3 lines, then columns of 100 and 250 pt, w:sep, 13 lines, balanced",
+         [{"paragraphs": col_lines("c03 above", 3)},
+          in_columns(col_lines("c03", 13), unequal, "continuous"),
+          one_column_after("c03")]),
+        ("Case 04: 2 columns of 300 and 250 pt, 50 pt between, on 451.3 pt of text",
+         [in_columns(width_columns("c04", 2),
+                     columns(2, widths=((6000, 1000), (5000, None)), equal_width=False))]),
+        ("Case 06: w:col of 100 and 250 pt, w:num 2, no w:equalWidth",
+         [in_columns(width_columns("c06", 2), columns(2, widths=UNEQUAL_WIDTHS))]),
+        # Last, since its header holds a rule, which a later section without a header of its
+        # own would show. The header is its own part, the label above the rule.
+        (None, [{**in_columns([col_line("c07 col 1"), col_line("c07 col 2", COLUMN_BREAK),
+                               (half_rule("_x0000_i1026"), exact),
+                               col_line("c07 under the rule")],
+                              columns(2, widths=UNEQUAL_WIDTHS, equal_width=False)),
+                 "refs": (("headerReference", "default", "header7.xml"),)}]),
+    ]
+    body, parts, last = labelled_sections(cases)
+    label = "Case 07: a 50 % rule in column 2 (100 and 250 pt) and one in the header"
+    parts += (header_part("header7.xml", para(run(label), **exact)
+                          + para(half_rule("_x0000_i1025"), **exact)
+                          + para(run("c07 header line under the rule"), **exact)),)
+    return Doc(
+        "E-columns-shape",
+        "Widths, gaps and the line between columns: explicit widths with w:sep, three columns "
+        "of unequal length, balanced unequal columns, widths wider than the text, w:col "
+        "without w:equalWidth, and a 50 % horizontal rule in a column and in the header; "
+        "Liberation Sans, exact 20 pt lines; each case on its own page, named in its header; "
+        "compatibility mode 15",
+        body, run_default_fonts=COLUMN_FONTS, headers=parts, last_section=last)
+
+
+def columns_shape_count(name: str, num: int, widths: tuple, label: str, contents: int) -> Doc:
+    """A document of its own for a w:num that does not match the number of w:col, which Word
+    may refuse to open: contents columns' worth of text, parted by column breaks."""
+    return columns_doc(
+        name,
+        f"E-columns-shape case 05: w:cols of w:num {num} and w:equalWidth 0 with "
+        f"{len(widths)} w:col children, which MS-OI29500 2.1.213 c says must match; "
+        "Liberation Sans, exact 20 pt lines; compatibility mode 15",
+        [(label, [in_columns(width_columns("c05", contents),
+                             columns(num, widths=widths, equal_width=False))])])
+
+
+def columns_shape_fewer() -> Doc:
+    return columns_shape_count(
+        "E-columns-shape-fewer", 3, ((2000, 600), (3000, None)),
+        "Case 05a: w:num 3 and two w:col, of 100 and 150 pt, 30 pt between", 3)
+
+
+def columns_shape_more() -> Doc:
+    return columns_shape_count(
+        "E-columns-shape-more", 2, ((1600, 600), (2400, 600), (3000, None)),
+        "Case 05b: w:num 2 and three w:col, of 80, 120 and 150 pt, 30 pt between", 3)
+
+
+# Absolute position tabs (w:ptab, ECMA-376 Part 1, §17.3.3.23; #146, #785). The page is
+# Letter with 72 pt margins: 468 pt of text, the middle at 234.
+LETTER_SIDES = (1440, 1440)
+# A text whose end lies past the middle of the text's width, and one that leaves less than
+# the text after a right tab needs, in Calibri 11 pt.
+PTAB_PAST_CENTRE = "This text before the tab runs well past the middle of the line, far"
+PTAB_NO_ROOM = ("This longer text before the tab fills nearly the whole of the line and leaves "
+                "little")
+PTAB_AFTER_NO_ROOM = "Right side text that needs room"
+
+
+def ptab(alignment: str, relative_to: str = "margin", leader: str = "none") -> str:
+    return (f'<w:r><w:ptab w:relativeTo="{relative_to}" w:alignment="{alignment}" '
+            f'w:leader="{leader}"/></w:r>')
+
+
+def ptab_line(relative_to: str = "margin") -> str:
+    """Left, a centre tab, Centre, a right tab, Right."""
+    return (run("Left") + ptab("center", relative_to) + run("Centre")
+            + ptab("right", relative_to) + run("Right"))
+
+
+def ptab_tabbed(relative_to_first: bool) -> tuple[str, dict]:
+    """A, a tab, B, a right ptab, C; or A, a centre ptab, B, a tab, C: with left and right
+    tab stops at 100 and 300 pt."""
+    stops = {"tabs": [("left", 2000), ("right", 6000)]}
+    if relative_to_first:
+        return run("A") + tab() + run("B") + ptab("right") + run("C"), stops
+    return run("A") + ptab("center") + run("B") + tab() + run("C"), stops
+
+
+def ptab_cases() -> list[tuple[str, str, str, dict]]:
+    """(number, what the label says, runs, paragraph properties) of the cases in the body."""
+    indent = {"ind": {"left": 1440, "right": 720}}
+    left = {"ind": {"left": 1440}}
+    found = [
+        ("01", "centre and right ptabs, relative to the margin", ptab_line(), {}),
+        ("02a", "relative to the indent, indents of 72 pt left and 36 pt right",
+         ptab_line("indent"), indent),
+        ("02b", "relative to the margin, indents of 72 pt left and 36 pt right", ptab_line(),
+         indent),
+        ("03a", "a left ptab relative to the margin after Left, left indent 72 pt",
+         run("Left") + ptab("left") + run("After"), left),
+        ("03b", "a left ptab relative to the margin first, left indent 72 pt",
+         ptab("left") + run("After"), left),
+    ]
+    for letter, leader in zip("abcd", ("dot", "hyphen", "underscore", "middleDot")):
+        found.append((f"04{letter}", f"a right ptab with the leader {leader}",
+                      run("Left") + ptab("right", leader=leader) + run("Right"), {}))
+    found += [
+        ("05a", "a text past the middle before a centre ptab",
+         run(PTAB_PAST_CENTRE) + ptab("center") + run("Centre"), {}),
+        ("05b", "a text leaving too little room before a right ptab",
+         run(PTAB_NO_ROOM) + ptab("right") + run(PTAB_AFTER_NO_ROOM), {}),
+        ("06a", "tab stops 100 pt left, 300 pt right: a tab, then a right ptab",
+         *ptab_tabbed(True)),
+        ("06b", "tab stops 100 pt left, 300 pt right: a centre ptab, then a tab",
+         *ptab_tabbed(False)),
+        ("07a", "as case 01 in a centred paragraph", ptab_line(), {"jc": "center"}),
+        ("07b", "as case 01 in a justified paragraph", ptab_line(), {"jc": "both"}),
+    ]
+    return found
+
+
+def ptab_doc() -> Doc:
+    def labelled_line(number: str, label: str, runs: str, props: dict) -> str:
+        return para(run(f"Case {number}: {label}")) + para(runs, **props)
+
+    cases = ptab_cases()
+    body = "".join(labelled_line(*case) for case in cases)
+    body += (para(run("Case 08: as case 01 in a table cell 200 pt wide"))
+             + rule_table([[cell(para(ptab_line()))]], [4000], tbl_w=(4000, "dxa"),
+                          fixed=True))
+    header1 = "".join(labelled_line(number, f"in the header, {label}", runs, props)
+                      for number, label, runs, props in cases
+                      if number in ("01", "02a", "02b", "06a", "06b"))
+    page = {"size": LETTER, "margins": (1440, 1440)}
+    first = section(refs=(("headerReference", "default", "header1.xml"),), sides=LETTER_SIDES,
+                    **page)
+    body += para(run("End of the first section."), sect=first)
+    ninth = "as case 01, left margin 90 pt, right 54 pt"
+    body += labelled_line("09", ninth, ptab_line(), {})
+    header2 = labelled_line("09", f"in the header, {ninth}", ptab_line(), {})
+    return Doc(
+        "E-ptab",
+        "Where absolute position tabs (w:ptab) put text: relative to the margin and to the "
+        "indent, a left tab to a margin already passed, each leader, text past the tab's "
+        "place, beside tab stops, in centred and justified paragraphs, in a table cell, and "
+        "in the headers of sections with other side margins; Letter, 72 pt margins, Calibri "
+        "11 pt; compatibility mode 15",
+        body,
+        headers=(header_part("header1.xml", header1), header_part("header2.xml", header2)),
+        last_section=section(refs=(("headerReference", "default", "header2.xml"),),
+                             sides=(1800, 1080), **page))
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -11655,15 +12120,548 @@ def documents() -> list[Doc]:
         object_line_height(15, True),
         object_line_height(14, False),
         object_line_height(14, True),
+        break_clear(),
+        table_vmerge_exact_margins(),
+        columns_notes(),
+        columns_keep(15),
+        columns_keep(14),
+        columns_objects(),
+        tables_joined_formats(),
+        table_float_text(15),
+        table_float_text(14),
+        table_float_pages(15),
+        table_float_pages(14),
+        table_float_many(),
         tab_line_height(),
         header_cut_room(),
         number_formats_roman(),
+        *(columns_fill(mode) for mode in (15, 14)),
+        *(columns_fill_no_balance(mode) for mode in (15, 14)),
+        *(columns_start(mode) for mode in (15, 14)),
+        columns_break(),
+        columns_shape(),
+        columns_shape_fewer(),
+        columns_shape_more(),
+        *(line_multiple_foot(mode, beneath=True) for mode in (15, 14)),
+        ptab_doc(),
         anchor_character_letter(),
         anchor_paragraph_align(),
         anchor_stack_equal(),
         anchor_inside_strip(False),
         anchor_inside_strip(True),
     ]
+
+
+# Columns, floating tables, joined tables and line breaks that clear (#785). Every document
+# is set in Liberation Sans, its lines exactly 20 pt high, without space before or after and
+# without widow control unless a case names it, and numbers its lines, so that the column,
+# page and place of each can be read from the text. A4 with 1 inch margins leaves 697.9 pt
+# of body, 34 such lines.
+
+
+def exact_20_doc(name: str, purpose: str, body: str, **options) -> Doc:
+    fonts = " ".join(f'w:{slot}="Liberation Sans"'
+                     for slot in ("ascii", "hAnsi", "eastAsia", "cs"))
+    return Doc(
+        name, purpose, body, run_default_fonts=fonts,
+        normal_props=ppr(widow_control=False,
+                         space=spacing(before=0, after=0, line=("exact", 20))),
+        **options,
+    )
+
+
+def plain_lines(case: int, first: int, last: int, word: str = "line",
+               refs: dict[int, str] | None = None) -> str:
+    """One-line paragraphs Cnn <word> first ... last; refs end their lines with a note
+    reference."""
+    refs = refs or {}
+    return "".join(
+        para(run(f"C{case:02d} {word} {k:02d}" + (" holds a note" if k in refs else ""))
+             + refs.get(k, ""))
+        for k in range(first, last + 1))
+
+
+def block_lines(prefix: str, count: int, **props) -> str:
+    """One paragraph of count lines <prefix> line 1 ..., parted by line breaks."""
+    return para(lines([f"{prefix} line {k}" for k in range(1, count + 1)]), **props)
+
+
+# Two columns of 207.65 pt and three of 126.4 pt, each with 36 pt between.
+TWO_COLUMNS = '<w:cols w:num="2" w:space="720"/>'
+THREE_COLUMNS = '<w:cols w:num="3" w:space="720"/>'
+
+
+def ending_section(content: str, properties: str) -> str:
+    """content with properties, a w:sectPr, in its last paragraph, after that paragraph's
+    other properties."""
+    start = content.rindex("<w:p>") + len("<w:p>")
+    head, last = content[:start], content[start:]
+    if last.startswith("<w:pPr>"):
+        return head + last.replace("</w:pPr>", properties + "</w:pPr>", 1)
+    return f"{head}<w:pPr>{properties}</w:pPr>{last}"
+
+
+def column_cases(cases: list[tuple[str, str, str, str]]) -> tuple[str, tuple, str]:
+    """A section of columns for each (label, w:cols, content, content of a continuous
+    one-column section after it or ""). Each case's label is the header of its section,
+    which the continuous section takes over, so that the columns start at the top of the
+    page. Returns the body, the header parts and the last section's properties."""
+    sections, headers = [], []
+    for n, (label, cols, content, after) in enumerate(cases, 1):
+        name = f"header{n}.xml"
+        headers.append(header_part(name, para(run(f"Case {n:02d}: {label}"))))
+        sections.append((content, section(refs=(("headerReference", "default", name),),
+                                          cols=cols)))
+        if after:
+            sections.append((after, section(kind="continuous")))
+    body = "".join(ending_section(content, properties)
+                   for content, properties in sections[:-1])
+    content, last = sections[-1]
+    return body + content, tuple(headers), last
+
+
+def columns_notes() -> Doc:
+    def ref(note_id: int) -> str:
+        return note_reference(note_id)
+
+    cases = [
+        ("two columns; a 3-line note from line 05 and a 5-line note from line 45",
+         TWO_COLUMNS, plain_lines(1, 1, 50, refs={5: ref(1), 45: ref(2)}), ""),
+        ("two columns; a 40-line note from line 28, 137.9 pt above the foot of the body",
+         TWO_COLUMNS, plain_lines(2, 1, 70, refs={28: ref(3)}), ""),
+        ("13 lines in two columns, notes of 2 and 4 lines, then a continuous break",
+         TWO_COLUMNS, plain_lines(3, 1, 13, refs={3: ref(4), 10: ref(5)}),
+         plain_lines(3, 1, 5, word="after")),
+        ("three columns, 126.4 pt wide; a note of 2 lines from line 40",
+         THREE_COLUMNS, plain_lines(4, 1, 50, refs={40: ref(6)}), ""),
+    ]
+    body, headers, last = column_cases(cases)
+    exact = spacing(line=("exact", 12))
+    notes = tuple(note(note_lines(f"Note {n}", count), space=exact)
+                  for n, count in enumerate((3, 5, 40, 2, 4, 2), 1))
+    return exact_20_doc(
+        "E-columns-notes",
+        "Footnotes in columns: one referenced in each of two columns, a 40-line one "
+        "referenced low in the first column, two in columns balanced by a continuous break, "
+        "and one in three columns narrower than the usual separator: where each note stands, "
+        "how wide the separator is, how the notes are numbered and where a long one goes on",
+        body, headers=headers, last_section=last, footnotes=notes,
+    )
+
+
+def columns_keep(mode: int = 15) -> Doc:
+    before = spacing(before=12, after=0, line=("exact", 20))
+    cases = [
+        ("32 lines, paragraph A of 2 lines with keepNext, paragraph B of 2 lines",
+         plain_lines(1, 1, 32) + block_lines("C01 A", 2, keep_next=True)
+         + block_lines("C01 B", 2) + plain_lines(1, 1, 5, word="after")),
+        ("32 lines, then a paragraph of 4 lines with keepLines",
+         plain_lines(2, 1, 32) + block_lines("C02 P", 4, keep_lines=True)
+         + plain_lines(2, 1, 5, word="after")),
+        ("33 lines, then a paragraph of 4 lines with widow control",
+         plain_lines(3, 1, 33) + block_lines("C03 P", 4, widow_control=True)
+         + plain_lines(3, 1, 5, word="after")),
+        ("31 lines, then a paragraph of 4 lines with widow control",
+         plain_lines(4, 1, 31) + block_lines("C04 P", 4, widow_control=True)
+         + plain_lines(4, 1, 5, word="after")),
+        ("34 lines, then a line with 12 pt before, first in column 2",
+         plain_lines(5, 1, 34) + para(run("C05 spaced line"), space=before)
+         + plain_lines(5, 1, 5, word="after")),
+        ("68 lines, then a line with 12 pt before, first on page 2 (to compare)",
+         plain_lines(6, 1, 68) + para(run("C06 spaced line"), space=before)
+         + plain_lines(6, 1, 5, word="after")),
+    ]
+    body, headers, last = column_cases(
+        [(label, TWO_COLUMNS, content, "") for label, content in cases])
+    suffix = "" if mode == 15 else f"-{mode}"
+    return exact_20_doc(
+        f"E-columns-keep{suffix}",
+        "Keep rules at the foot of the first of two columns: keepNext, keepLines and widow "
+        "control, and a paragraph with 12 pt of space before at the top of the second column "
+        f"and at the top of a page; in compatibility mode {mode}",
+        body, headers=headers, last_section=last, mode=mode,
+    )
+
+
+def one_column_table(case: int, rows: int) -> str:
+    """A table of one column 200 pt wide and fixed, its first row a repeated header row."""
+    cells = [([cell(para(run(f"C{case:02d} header row")))], "<w:tblHeader/>")]
+    cells += [[cell(para(run(f"C{case:02d} row {k:02d}")))] for k in range(2, rows + 1)]
+    return rule_table(cells, [4000], tbl_w=(4000, "dxa"), fixed=True)
+
+
+def wide_table(case: int, fixed: bool) -> str:
+    """A table of 4 rows and two columns of 150 pt: fixed layout with a width of 300 pt, or
+    autofit with no table width, its cells asking 150 pt each."""
+    half = width(3000, "dxa")
+    rows = [[cell(para(run(f"C{case:02d} r{r} left")), half),
+             cell(para(run(f"C{case:02d} r{r} right")), half)] for r in range(1, 5)]
+    return rule_table(rows, [3000, 3000], tbl_w=(6000, "dxa") if fixed else (0, "auto"),
+                      fixed=fixed)
+
+
+def columns_objects() -> Doc:
+    wide = [
+        (f"3 lines, a {kind} table 300 pt wide, then 40 lines",
+         plain_lines(n, 1, 3, word="before") + wide_table(n, fixed)
+         + plain_lines(n, 1, 40))
+        for n, fixed, kind in ((2, True, "fixed"), (3, False, "autofit"))
+    ]
+    reach = picture_run(anchored_drawing(
+        1, 150, 100, drawing_picture("image1.png", 150, 100), across=("column", 120),
+        down=("paragraph", 100), wrap=wrap_square(), dist=(0, 0, 9, 9)))
+    zero = picture_run(anchored_drawing(
+        2, 100, 100, drawing_picture("image1.png", 100, 100), across=("column", 0),
+        down=("paragraph", 0), wrap=wrap_square(), dist=(0, 0, 9, 9)))
+    cases = [
+        ("28 lines, then 12 table rows with a repeated header row",
+         plain_lines(1, 1, 28) + one_column_table(1, 12) + plain_lines(1, 1, 3, word="after")),
+        *wide,
+        ("a square picture 150 pt wide, 120 pt from column 1, 100 pt down",
+         para(reach + run(wrap_text(4, 44)))),
+        ("a square picture 100 pt wide, 0 pt from its column, at line 39",
+         plain_lines(5, 1, 38) + para(zero + run("C05 line 39"))
+         + plain_lines(5, 40, 50)),
+    ]
+    body, headers, last = column_cases(
+        [(label, TWO_COLUMNS, content, "") for label, content in cases])
+    return exact_20_doc(
+        "E-columns-objects",
+        "Tables and floating pictures in two columns of 207.65 pt: a table with a repeated "
+        "header row going on in the second column, fixed and autofit tables 300 pt wide, a "
+        "square-wrapped picture reaching from the first column into the second, and one "
+        "placed 0 pt from its column in the second",
+        body, headers=headers, last_section=last, media=(WRAP_PICTURE,),
+    )
+
+
+def clear_break(kind: str) -> str:
+    return f'<w:r><w:br w:type="textWrapping" w:clear="{kind}"/></w:r>'
+
+
+def break_clear() -> Doc:
+    # #624: two pictures of 100 x 100 pt whose bottoms differ, so that clearing the left
+    # one, the right one and both give other places for line 3.
+    def picture(n: int, side: str, top: float, height: float = 100) -> str:
+        across = ("margin", 0.0) if side == "left" else ("margin", "right")
+        return picture_run(anchored_drawing(
+            n, 100, height, drawing_picture("image1.png", 100, height), across=across,
+            down=("paragraph", top), wrap=wrap_square(), dist=(0, 0, 9, 9)))
+
+    left_first = [("left", 0, 100), ("right", 40, 100)]
+    right_first = [("right", 0, 100), ("left", 40, 100)]
+    cases = [
+        ("left picture at 0 pt, right one at 40 pt; clear left", left_first, "left"),
+        ("left picture at 0 pt, right one at 40 pt; clear right", left_first, "right"),
+        ("left picture at 0 pt, right one at 40 pt; clear all", left_first, "all"),
+        ("left picture at 0 pt, right one at 40 pt; clear none", left_first, "none"),
+        ("right picture at 0 pt, left one at 40 pt; clear left", right_first, "left"),
+        ("right picture at 0 pt, left one at 40 pt; clear right", right_first, "right"),
+        ("left picture at 0 pt, right one at 60 pt, under the break; clear all",
+         [("left", 0, 100), ("right", 60, 100)], "all"),
+        ("left picture at 0 pt, right one at 120 pt, under the first; clear all",
+         [("left", 0, 100), ("right", 120, 60)], "all"),
+    ]
+    body, number = "", 0
+    for n, (label, pictures, kind) in enumerate(cases, 1):
+        anchors = ""
+        for side, top, height in pictures:
+            number += 1
+            anchors += picture(number, side, top, height)
+        first = f"C{n:02d} line 1"
+        rest = [f"C{n:02d} line {k}" for k in range(3, 10)]
+        body += (para(run(f"Case {n:02d}: {label}"), page_break_before=n > 1)
+                 + para(anchors + run(first) + line_break_run() + run(f"C{n:02d} line 2")
+                        + clear_break(kind) + lines(rest)))
+    return exact_20_doc(
+        "E-break-clear",
+        "Line breaks that clear (w:br w:clear left, right, all and none) after the second "
+        "line of a paragraph between square-wrapped pictures at the left and right margins "
+        "whose bottoms differ, and clear all when a picture starts below the break: where "
+        "the next line starts",
+        body + para(run("End of the document.")),
+        media=(WRAP_PICTURE,),
+    )
+
+
+def vmerge_margin_table(case: int, count: int, height: float, size: float | None,
+                        table_bottom: int = 0, restart: int = 0, continued: int = 0,
+                        others: int = 0) -> str:
+    """Rows 2 and 3 exactly 30 pt, their first cells merged and holding count lines of exact
+    height pt; bottom margins in points of the table, of the merge's first and continuing
+    cell and of the other cells of row 3."""
+    def mar(points: int) -> str:
+        return (f"<w:tcMar>{cell_margin('bottom', twips(points), 'dxa')}</w:tcMar>"
+                if points else "")
+
+    exact = '<w:trHeight w:val="600" w:hRule="exact"/>'
+    merged = "".join(
+        para(run(f"C{case:02d} m{k:02d}", size=size), space=spacing(line=("exact", height)))
+        for k in range(1, count + 1))
+    margins = ('<w:left w:w="108" w:type="dxa"/>'
+               + (cell_margin("bottom", twips(table_bottom), "dxa") if table_bottom else "")
+               + '<w:right w:w="108" w:type="dxa"/>')
+    return rule_table(
+        [row_cells([f"C{case:02d} row 1", "r1 b", "r1 c"]),
+         ([cell(merged, '<w:vMerge w:val="restart"/>' + mar(restart)),
+           cell(para(run("r2 b"))), cell(para(run("r2 c")))], exact),
+         ([cell(para(), "<w:vMerge/>" + mar(continued)),
+           cell(para(run("r3 b")), mar(others)), cell(para(run("r3 c")), mar(others))],
+          exact),
+         row_cells([f"C{case:02d} row 4", "r4 b", "r4 c"])],
+        EVEN_GRID, tbl_w=(TEXT_W, "dxa"), fixed=True, cell_margins=margins,
+    )
+
+
+def table_vmerge_exact_margins() -> Doc:
+    # #713, #730: Word cuts a merge's text at the bottom of rows of exact height, and a
+    # row's text at the top of its bottom margin, 40 pt into a row drawn 50 pt high. With 5
+    # lines of 20 pt the two cuts of a 60 pt span lie 8 pt apart in one line; lines of 7 pt
+    # tell them apart by whole lines.
+    five = (5, 20, None)
+    fine = (16, 7, 6)
+    cases = [
+        ("5 lines of 20 pt; the merge's cells have an 8 pt bottom margin", five,
+         {"restart": 8, "continued": 8}),
+        ("5 lines of 20 pt; no bottom margin", five, {}),
+        ("5 lines of 20 pt; the table's bottom margin is 8 pt", five, {"table_bottom": 8}),
+        ("16 lines of 7 pt; the merge's cells have an 8 pt bottom margin", fine,
+         {"restart": 8, "continued": 8}),
+        ("16 lines of 7 pt; no bottom margin", fine, {}),
+        ("16 lines of 7 pt; the merge's cells have a 20 pt bottom margin", fine,
+         {"restart": 20, "continued": 20}),
+        ("16 lines of 7 pt; the table's bottom margin is 20 pt", fine, {"table_bottom": 20}),
+        ("16 lines of 7 pt; only the other cells of row 3 have 20 pt at the bottom", fine,
+         {"others": 20}),
+        ("16 lines of 7 pt; only the continuing cell has a 20 pt bottom margin", fine,
+         {"continued": 20}),
+    ]
+    body = "".join(
+        para(run(f"Case {n:02d}: {label}"), page_break_before=n in (4, 7))
+        + vmerge_margin_table(n, *text_lines, **margins) + para()
+        for n, (label, text_lines, margins) in enumerate(cases, 1))
+    return exact_20_doc(
+        "E-table-vmerge-exact-margins",
+        "A cell merged over two rows of exactly 30 pt with more text than they hold and a "
+        "bottom margin of 8 or 20 pt, its own, the table's or a neighbour's: whether its "
+        "text is cut at the border below it or at the top of that margin, and how tall the "
+        "rows are",
+        body + para(run("End of the document.")),
+    )
+
+
+# The fills of the two table styles of E-tables-joined-formats, greys at least 8 levels
+# apart, so that a raster tells every format of each style from every other.
+JOINED_KINDS = ("firstRow", "lastRow", "firstCol", "lastCol", "band1Horz", "band2Horz")
+JOINED_FILLS = ("808080", "969696", "ACACAC", "BEBEBE", "D0D0D0", "E8E8E8")
+OTHER_FILLS = ("8C8C8C", "A2A2A2", "B4B4B4", "C7C7C7", "DCDCDC", "F4F4F4")
+
+
+def joined_table(case: int, part: int, style_id: str | None = "Joined", cols: int = 3,
+                 on: int = 1, header: int = 0, rows: int = 4) -> str:
+    """rows rows and cols columns over 450 pt, named Cnn t<part> r<row>c<column>, with a
+    w:tblLook of every condition on or off."""
+    cells = [[para(run(f"C{case:02d} t{part} r{r}c{c}")) for c in range(1, cols + 1)]
+             for r in range(1, rows + 1)]
+    return styled_table(style_id, cells, widths=[9000 // cols] * cols, header_rows=header,
+                        look_attributes=look(on, on, on, on, on, on))
+
+
+def tables_joined_formats() -> Doc:
+    cases = [
+        ("both tables in style Joined, every condition on",
+         joined_table(1, 1) + joined_table(1, 2)),
+        ("the second table in style Other",
+         joined_table(2, 1) + joined_table(2, 2, "Other")),
+        ("the second table's w:tblLook with every condition off",
+         joined_table(3, 1) + joined_table(3, 2, on=0)),
+        ("the first table's w:tblLook with every condition off",
+         joined_table(4, 1, on=0) + joined_table(4, 2)),
+        ("27 lines, then both tables with w:tblHeader on their first row",
+         plain_lines(5, 1, 27) + joined_table(5, 1, header=1)
+         + joined_table(5, 2, header=1)),
+        ("the second table without w:tblStyle",
+         joined_table(6, 1) + joined_table(6, 2, None)),
+        ("the second table with four columns over the same width",
+         joined_table(7, 1) + joined_table(7, 2, cols=4)),
+        ("one table of 8 rows in style Joined (to compare)", joined_table(8, 1, rows=8)),
+    ]
+    body = "".join(
+        para(run(f"Case {n:02d}: {label}"), page_break_before=n > 1) + content + para()
+        for n, (label, content) in enumerate(cases, 1))
+    styles = "".join(
+        table_style(style_id, [(kind, "000000", fill) for kind, fill in
+                               zip(JOINED_KINDS, fills)])
+        for style_id, fills in (("Joined", JOINED_FILLS), ("Other", OTHER_FILLS)))
+    return exact_20_doc(
+        "E-tables-joined-formats",
+        "Two tables with nothing between them in a table style with first and last row and "
+        "column and row band fills, the second in another style or none, with another "
+        "w:tblLook, header rows or four columns: which fill Word gives each cell of the "
+        "joined table",
+        body + para(run("End of the document.")),
+        styles=styles,
+    )
+
+
+FROM_TEXT = 'w:leftFromText="180" w:rightFromText="180"'
+
+
+def anchored_table(name: str, position: str, rows: int = 3, wide: int = 4000,
+                   overlap: str = "", header: bool = False) -> str:
+    """A table of one column wide twips wide, fixed, floated by w:tblpPr of position, its
+    rows exactly 20 pt high and reading <name> r01 ...; overlap is w:tblOverlap's value,
+    header repeats the first row."""
+    tbl_pr = f"<w:tblpPr {position}/>"
+    if overlap:
+        tbl_pr += f'<w:tblOverlap w:val="{overlap}"/>'
+    tbl_pr += (f'<w:tblW w:w="{wide}" w:type="dxa"/><w:tblBorders>'
+               + "".join(border(s) for s in
+                         ("top", "left", "bottom", "right", "insideH", "insideV"))
+               + '</w:tblBorders><w:tblLayout w:type="fixed"/>')
+    trs = ""
+    for k in range(1, rows + 1):
+        mark = "<w:tblHeader/>" if header and k == 1 else ""
+        trs += (f'<w:tr><w:trPr><w:trHeight w:val="400" w:hRule="exact"/>{mark}</w:trPr>'
+                f'<w:tc><w:tcPr><w:tcW w:w="{wide}" w:type="dxa"/></w:tcPr>'
+                f"{para(run(f'{name} r{k:02d}'))}</w:tc></w:tr>")
+    return (f"<w:tbl><w:tblPr>{tbl_pr}</w:tblPr><w:tblGrid>"
+            f'<w:gridCol w:w="{wide}"/></w:tblGrid>{trs}</w:tbl>')
+
+
+def beside_text(case: int) -> str:
+    """Five sentences, about three lines of the text's width, before a floating table."""
+    return " ".join(f"Before {k:02d} of case {case:02d} stands above the table."
+                    for k in range(1, 6))
+
+
+def table_float_text(mode: int = 15) -> Doc:
+    text = FROM_TEXT + ' w:vertAnchor="text"'
+    plain = text + ' w:tblpX="1" w:tblpY="1"'
+    cases = [
+        ("w:tblpX 1, w:tblpY 1, measured from the text", {"position": plain}),
+        ("w:tblpX 1, w:tblpY 475", {"position": text + ' w:tblpX="1" w:tblpY="475"'}),
+        ("as case 01, 12 pt before the paragraph after the table",
+         {"position": plain, "before": 12}),
+        ("w:horzAnchor margin, w:tblpXSpec center, w:tblpY 1",
+         {"position": text + ' w:horzAnchor="margin" w:tblpXSpec="center" w:tblpY="1"'}),
+        ("as case 01, the table as wide as the text, 451.3 pt",
+         {"position": plain, "wide": TEXT_W}),
+        ("as case 05, with w:topFromText and w:bottomFromText 200",
+         {"position": plain + ' w:topFromText="200" w:bottomFromText="200"',
+          "wide": TEXT_W}),
+        ("w:tblpX 1, w:tblpY -400", {"position": text + ' w:tblpX="1" w:tblpY="-400"'}),
+        ("as case 01, then an empty paragraph and a heading with keepNext",
+         {"position": plain, "heading": True}),
+    ]
+    body = ""
+    for n, (label, options) in enumerate(cases, 1):
+        heading = ""
+        if options.get("heading"):
+            heading = para() + para(run(f"C{n:02d} heading kept with the next"),
+                                    keep_next=True)
+        space = None
+        if "before" in options:
+            space = spacing(before=options["before"], after=0, line=("exact", 20))
+        body += (para(run(f"Case {n:02d}: {label}"), page_break_before=n > 1)
+                 + para(run(beside_text(n)))
+                 + anchored_table(f"C{n:02d}", options["position"],
+                                  wide=options.get("wide", 4000))
+                 + heading + para(run(wrap_text(n)), space=space))
+    suffix = "" if mode == 15 else f"-{mode}"
+    return exact_20_doc(
+        f"E-table-float-text{suffix}",
+        "Floating tables measured from the text (w:vertAnchor text), each between a "
+        "paragraph of three lines and one of about twelve: where the table and each line "
+        "stand with small, large and negative w:tblpY, space before, a centred table, a "
+        "table as wide as the text and a heading after it; in compatibility mode "
+        f"{mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+    )
+
+
+def table_float_pages(mode: int = 15) -> Doc:
+    text = FROM_TEXT + ' w:vertAnchor="text" w:tblpX="1" w:tblpY="1"'
+    page = FROM_TEXT + ' w:vertAnchor="page" w:horzAnchor="margin" w:tblpY="{}"'
+    cases = [
+        ("24 lines, then 20 rows of 20 pt measured from the text", 24,
+         {"position": text, "rows": 20}),
+        ("as case 01, with a repeated header row", 24,
+         {"position": text, "rows": 20, "header": True}),
+        ("3 lines, then 60 rows of 20 pt measured from the text", 3,
+         {"position": text, "rows": 60}),
+        ("3 rows 800 pt from the top of the page, past the page's edge", 3,
+         {"position": page.format(16000)}),
+        ("3 rows 740 pt from the top of the page, past the bottom margin", 3,
+         {"position": page.format(14800)}),
+    ]
+    body = "".join(
+        para(run(f"Case {n:02d}: {label}"), page_break_before=n > 1)
+        + plain_lines(n, 1, filler_lines)
+        + anchored_table(f"C{n:02d}", **options)
+        + para(run(f"C{n:02d} anchor paragraph")) + plain_lines(n, 1, 5, word="after")
+        for n, (label, filler_lines, options) in enumerate(cases, 1))
+    suffix = "" if mode == 15 else f"-{mode}"
+    return exact_20_doc(
+        f"E-table-float-pages{suffix}",
+        "Floating tables that do not fit on their page: 20 rows starting 198 pt above the "
+        "foot of the body, without and with a header row, 60 rows, and 3 rows measured "
+        "from the page that reach past its edge or past the bottom margin; in "
+        f"compatibility mode {mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+    )
+
+
+def table_float_many() -> Doc:
+    # 150 pt from the top of the page, at the left margin.
+    place = (FROM_TEXT + ' w:vertAnchor="page" w:horzAnchor="margin" w:tblpX="1"'
+             ' w:tblpY="3000"')
+
+    def pair(case: int, overlap: str, parted: bool) -> str:
+        return (anchored_table(f"C{case:02d} A", place, overlap=overlap)
+                + (para() if parted else "")
+                + anchored_table(f"C{case:02d} B", place, overlap=overlap))
+
+    def picture(n: int) -> str:
+        return picture_run(anchored_drawing(
+            n, 100, 100, drawing_picture("image1.png", 100, 100), across=("margin", 0),
+            down=("page", 150), wrap=wrap_square(), dist=(0, 0, 9, 9)))
+
+    inner = anchored_table(
+        "C06 inner", FROM_TEXT + ' w:vertAnchor="text" w:tblpXSpec="right" w:tblpY="1"',
+        wide=2000)
+    content = (para(run("C06 cell before the inner table")) + inner
+               + para(run(wrap_text(6, 8))))
+    outer = rule_table([[cell(content, width(6000, "dxa"))]], [6000],
+                       tbl_w=(6000, "dxa"), fixed=True)
+    cases = [
+        ("tables A and B at one place, w:tblOverlap never, a paragraph between",
+         pair(1, "never", True) + para(run(wrap_text(1)))),
+        ("as case 01, without w:tblOverlap", pair(2, "", True) + para(run(wrap_text(2)))),
+        ("as case 02, without the paragraph between the tables",
+         pair(3, "", False) + para(run(wrap_text(3)))),
+        ("a square picture and a table at one place, without w:tblOverlap",
+         anchored_table("C04", place)
+         + para(picture(1) + run(wrap_text(4)))),
+        ("as case 04, with w:tblOverlap never",
+         anchored_table("C05", place, overlap="never")
+         + para(picture(2) + run(wrap_text(5)))),
+        ("a table floating at the right of a cell 300 pt wide of another table",
+         outer + para(run("C06 after the outer table"))),
+    ]
+    body = "".join(
+        para(run(f"Case {n:02d}: {label}"), page_break_before=n > 1) + content_
+        for n, (label, content_) in enumerate(cases, 1))
+    return exact_20_doc(
+        "E-table-float-many",
+        "More than one floating object: two floating tables at one place with and without "
+        "w:tblOverlap never, parted by a paragraph or not, a floating table and a "
+        "square-wrapped picture at one place, and a table floating in a cell of another",
+        body + para(run("End of the document.")),
+        media=(WRAP_PICTURE,),
+    )
 
 
 # Package parts.
