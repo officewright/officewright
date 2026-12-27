@@ -14,7 +14,7 @@ use officewright_pdf as pdf;
 use crate::display::{DisplayItem, DrawnGlyph, GlyphItem, ImageItem, LineItem, LineStyle, Point};
 use crate::error::{Error, Result};
 use crate::fonts::Fonts;
-use crate::ir::{Document, ImageFormat, ImageId, LinkTarget};
+use crate::ir::{Crop, Document, ImageFormat, ImageId, LinkTarget};
 use crate::pages::{self, Page, PageSink};
 use crate::report::{LayoutReport, Location, ReportKind};
 use crate::shape::Shaper;
@@ -842,24 +842,23 @@ impl Painter<'_, '_, '_> {
         font
     }
 
-    /// What picture `item` draws: the image, or a grey box of the part of it on the page
-    /// when its format cannot be drawn or it is larger than a PDF holds, which is
-    /// reported; nothing when it has no width or height or is wholly off the page. A
-    /// crop, rotation or mirroring is not drawn yet, and is reported.
-    fn image(&mut self, item: &ImageItem, flip: impl Fn(Pt) -> Pt, page: Area) -> Option<Drawn> {
+    /// What picture `item` draws: the image, cropped, or a grey box of the part of its
+    /// frame on the page when its format cannot be drawn or the frame is larger than a PDF
+    /// holds, which is reported; nothing when it has no width or height or is wholly off
+    /// the page. A rotation or mirroring is not drawn yet, and is reported.
+    fn image(&mut self, item: &ImageItem, flip: impl Fn(Pt) -> Pt, page: Area) -> Vec<Drawn> {
         let (left, width, height) = (item.at.x.0, item.width.0, item.height.0);
         let bottom = flip(Pt(item.at.y.0 + height)).0;
         let corner = (left + width, bottom + height);
         if width < MIN_PICTURE || height < MIN_PICTURE || !page.reaches((left, bottom), corner, 0.0)
         {
-            return None;
+            return Vec::new();
         }
-        if item.crop.is_some() || item.rotation != 0.0 || item.flip_horizontal || item.flip_vertical
-        {
+        if item.rotation != 0.0 || item.flip_horizontal || item.flip_vertical {
             self.note(
                 ReportKind::FeatureUnsupported,
                 &Location::default(),
-                "cropped, turned or mirrored pictures are drawn whole and upright".to_owned(),
+                "turned or mirrored pictures are drawn upright and not mirrored".to_owned(),
             );
         }
         let image = match self.images.get(&item.image) {
@@ -870,16 +869,10 @@ impl Painter<'_, '_, '_> {
                 image
             }
         };
-        let fits = width <= PDF_LIMIT
-            && height <= PDF_LIMIT
-            && [left, bottom, corner.0, corner.1]
-                .iter()
-                .all(|value| value.abs() <= PDF_LIMIT);
+        let frame = (Pt(left), Pt(bottom), Pt(width), Pt(height));
+        let visible = page.clip(left, bottom, width, height);
         match image {
-            Some(image) if fits => Some(Drawn::Image(
-                image,
-                (Pt(left), Pt(bottom), Pt(width), Pt(height)),
-            )),
+            Some(image) if pdf_holds(frame) => self.cropped(image, frame, item.crop, visible),
             image => {
                 if image.is_some() {
                     self.note(
@@ -891,13 +884,55 @@ impl Painter<'_, '_, '_> {
                         ),
                     );
                 }
-                let (x, y, w, h) = page.clip(left, bottom, width, height)?;
-                Some(Drawn::Fill(
-                    pdf::GraphicsPath::rect(x, y, w, h),
-                    PLACEHOLDER,
-                ))
+                visible
+                    .map(|(x, y, w, h)| {
+                        Drawn::Fill(pdf::GraphicsPath::rect(x, y, w, h), PLACEHOLDER)
+                    })
+                    .into_iter()
+                    .collect()
             }
         }
+    }
+
+    /// What `image` draws in `frame`, whose part on the page is `visible`: the part of it
+    /// that `crop` leaves, stretched over the frame, with empty strips where the crop adds
+    /// room, as Word draws it (`word-rules/E-vml-crop-rotate.docx`, cases 02 to 07). An
+    /// image whose crop leaves nothing, or enlarges it past what a PDF holds, is drawn
+    /// whole, and reported.
+    fn cropped(
+        &mut self,
+        image: pdf::Image,
+        frame: Bounds,
+        crop: Option<Crop>,
+        visible: Option<Bounds>,
+    ) -> Vec<Drawn> {
+        let Some(crop) = crop else {
+            return vec![Drawn::Image(image, frame)];
+        };
+        let Some(whole) = uncropped(frame, crop).filter(|whole| pdf_holds(*whole)) else {
+            self.note(
+                ReportKind::FeatureUnsupported,
+                &Location::default(),
+                "pictures cropped to nothing, or enlarged by their crop past what a PDF holds, \
+                 are drawn whole"
+                    .to_owned(),
+            );
+            return vec![Drawn::Image(image, frame)];
+        };
+        if whole.2.0 < MIN_PICTURE || whole.3.0 < MIN_PICTURE {
+            return Vec::new();
+        }
+        let sides = [crop.left(), crop.top(), crop.right(), crop.bottom()];
+        if sides.iter().all(|side| *side <= 0.0) {
+            return vec![Drawn::Image(image, whole)];
+        }
+        visible.map_or_else(Vec::new, |(x, y, w, h)| {
+            vec![
+                Drawn::PushClip(pdf::GraphicsPath::rect(x, y, w, h)),
+                Drawn::Image(image, whole),
+                Drawn::PopClip,
+            ]
+        })
     }
 
     /// The PDF image of picture `id`; `None`, reported, when its format or its data
@@ -948,6 +983,31 @@ enum Drawn {
 
 /// A box on the page: left, bottom, width and height.
 type Bounds = (Pt, Pt, Pt, Pt);
+
+/// Whether a PDF holds an image drawn in `bounds`: its sides and corners.
+fn pdf_holds((left, bottom, width, height): Bounds) -> bool {
+    width.0 <= PDF_LIMIT
+        && height.0 <= PDF_LIMIT
+        && [left.0, bottom.0, left.0 + width.0, bottom.0 + height.0]
+            .iter()
+            .all(|value| value.abs() <= PDF_LIMIT)
+}
+
+/// The box of a whole image of which `crop` leaves the part that fills `frame`; `None` when
+/// it leaves nothing.
+fn uncropped((left, bottom, width, height): Bounds, crop: Crop) -> Option<Bounds> {
+    let across = 1.0 - crop.left() - crop.right();
+    let up = 1.0 - crop.top() - crop.bottom();
+    (across > 0.0 && up > 0.0).then(|| {
+        let (width, height) = (width.0 / across, height.0 / up);
+        (
+            Pt(left.0 - crop.left() * width),
+            Pt(bottom.0 - crop.bottom() * height),
+            Pt(width),
+            Pt(height),
+        )
+    })
+}
 
 /// The part of box `a` inside box `b`; `None` when none of it is.
 fn overlap(a: Bounds, b: Bounds) -> Option<Bounds> {
@@ -2017,7 +2077,7 @@ mod tests {
             vec![1, 2],
         ));
         let cropped = ImageItem {
-            crop: Some(crate::ir::Crop::default().with_left(0.1)),
+            crop: Some(Crop::default().with_left(0.1)),
             ..picture(emf, 60.0, 20.0, 10.0, 10.0)
         };
         let items = [
@@ -2029,6 +2089,7 @@ mod tests {
             DisplayItem::Image(picture(emf, 500.0, 500.0, 10.0, 10.0)),
             // Larger than a PDF holds: the part on the page.
             DisplayItem::Image(picture(emf, 10.0, 20.0, 40_000.0, 40_000.0)),
+            // Its crop takes nothing off the box that stands for it.
             DisplayItem::Image(cropped),
         ];
         let (drawn, report) = painted(&document, crate::testing::minimal(), &items);
@@ -2049,7 +2110,194 @@ mod tests {
         );
         let all = messages(&report);
         assert!(all.iter().any(|m| m.contains("emf")), "{all:?}");
-        assert!(all.iter().any(|m| m.contains("cropped")), "{all:?}");
+        assert!(!all.iter().any(|m| m.contains("cropped")), "{all:?}");
+    }
+
+    /// Boxes as text, to a hundredth of a point.
+    fn rounded(boxes: &[Bounds]) -> Vec<String> {
+        boxes
+            .iter()
+            .map(|(x, y, w, h)| format!("{:.2} {:.2} {:.2} {:.2}", x.0, y.0, w.0, h.0))
+            .collect()
+    }
+
+    /// The clips and images of `drawn` in their order, clips by their paths.
+    fn clipped(drawn: &[Drawn]) -> Vec<String> {
+        drawn
+            .iter()
+            .map(|item| match item {
+                Drawn::PushClip(path) => format!("clip {path:?}"),
+                Drawn::PopClip => "end".to_owned(),
+                Drawn::Image(_, at) => format!("image {}", rounded(&[*at]).concat()),
+                _ => "other".to_owned(),
+            })
+            .collect()
+    }
+
+    /// A clip to the box from (`x`, `y`), `w` by `h`, as `clipped` writes it.
+    fn clip(x: f64, y: f64, w: f64, h: f64) -> String {
+        format!(
+            "clip {:?}",
+            pdf::GraphicsPath::rect(Pt(x), Pt(y), Pt(w), Pt(h))
+        )
+    }
+
+    #[test]
+    fn cropped_images_fill_their_frame_with_the_part_left_as_word_draws_them() {
+        let mut document = Document::default();
+        let png = document.add_image(crate::ir::ImageData::new(ImageFormat::Png, PIXEL.to_vec()));
+        // A frame of 72 by 36 pt, 144 to 180 pt up, half that of E-vml-crop-rotate.
+        let draw = |crop: Crop| {
+            let item = ImageItem {
+                crop: Some(crop),
+                ..picture(png, 10.0, 20.0, 72.0, 36.0)
+            };
+            let (drawn, report) = painted(
+                &document,
+                crate::testing::minimal(),
+                &[DisplayItem::Image(item)],
+            );
+            assert_eq!(messages(&report), [""; 0]);
+            clipped(&drawn)
+        };
+        let frame = || clip(10.0, 144.0, 72.0, 36.0);
+        let none = Crop::default();
+        // Cases 02 to 06: a tenth off one side leaves nine tenths, which fill the frame.
+        let cases = [
+            (none.with_left(0.1), "image 2.00 144.00 80.00 36.00"),
+            (none.with_right(0.1), "image 10.00 144.00 80.00 36.00"),
+            (none.with_top(0.1), "image 10.00 144.00 72.00 40.00"),
+            (none.with_bottom(0.1), "image 10.00 140.00 72.00 40.00"),
+            // Both sides and both ends at once.
+            (
+                none.with_left(0.25)
+                    .with_right(0.15)
+                    .with_top(0.3)
+                    .with_bottom(0.2),
+                "image -20.00 129.60 120.00 72.00",
+            ),
+            // More off the left than the right adds: an empty strip at the right.
+            (
+                none.with_left(0.1).with_right(-0.3),
+                "image 4.00 144.00 60.00 36.00",
+            ),
+        ];
+        for (crop, image) in cases {
+            assert_eq!(
+                draw(crop),
+                [frame(), image.to_owned(), "end".to_owned()],
+                "{crop:?}"
+            );
+        }
+        // Case 07: Word draws the image 130.91 pt wide, 13.09 pt into its frame of 144 pt.
+        assert_eq!(
+            draw(none.with_left(-0.1)),
+            ["image 16.55 144.00 65.45 36.00"]
+        );
+        assert_eq!(draw(none), ["image 10.00 144.00 72.00 36.00"]);
+        // So much room around it that none of it would show.
+        assert_eq!(draw(none.with_top(-1e6)), [""; 0]);
+    }
+
+    #[test]
+    fn a_cropped_image_is_kept_to_the_page_and_to_the_clip_around_it() {
+        let mut document = Document::default();
+        let png = document.add_image(crate::ir::ImageData::new(ImageFormat::Png, PIXEL.to_vec()));
+        let half = |x: f64| {
+            DisplayItem::Image(ImageItem {
+                crop: Some(Crop::default().with_left(0.5)),
+                ..picture(png, x, 20.0, 40.0, 40.0)
+            })
+        };
+        let at = |x: f64, y: f64| Point { x: Pt(x), y: Pt(y) };
+        let items = [
+            half(80.0),
+            DisplayItem::PushClip {
+                at: at(0.0, 30.0),
+                width: Pt(50.0),
+                height: Pt(10.0),
+            },
+            half(10.0),
+            DisplayItem::PopClip,
+        ];
+        let (drawn, _) = painted(&document, crate::testing::minimal(), &items);
+        assert_eq!(
+            clipped(&drawn),
+            [
+                clip(80.0, 140.0, 20.0, 40.0),
+                "image 40.00 140.00 80.00 40.00".to_owned(),
+                "end".to_owned(),
+                clip(0.0, 160.0, 50.0, 10.0),
+                clip(10.0, 140.0, 40.0, 40.0),
+                "image -30.00 140.00 80.00 40.00".to_owned(),
+                "end".to_owned(),
+                "end".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_crop_that_leaves_nothing_or_enlarges_too_far_draws_the_image_whole_and_is_reported() {
+        let mut document = Document::default();
+        let png = document.add_image(crate::ir::ImageData::new(ImageFormat::Png, PIXEL.to_vec()));
+        let none = Crop::default();
+        let crops = [
+            none.with_left(0.5).with_right(0.5),
+            none.with_top(0.8).with_bottom(0.7),
+            // A thousandth of the image left: 40,000 pt wide.
+            none.with_left(0.999),
+            none.with_left(f64::NAN),
+        ];
+        for crop in crops {
+            let item = ImageItem {
+                crop: Some(crop),
+                ..picture(png, 10.0, 20.0, 40.0, 40.0)
+            };
+            let (drawn, report) = painted(
+                &document,
+                crate::testing::minimal(),
+                &[DisplayItem::Image(item)],
+            );
+            assert_eq!(clipped(&drawn), ["image 10.00 140.00 40.00 40.00"]);
+            let all = messages(&report);
+            assert!(
+                all.iter().any(|m| m.contains("cropped to nothing")),
+                "{crop:?}: {all:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_turned_or_mirrored_image_is_drawn_upright_and_reported() {
+        let mut document = Document::default();
+        let png = document.add_image(crate::ir::ImageData::new(ImageFormat::Png, PIXEL.to_vec()));
+        let plain = picture(png, 10.0, 20.0, 40.0, 40.0);
+        let items = [
+            ImageItem {
+                rotation: 90.0,
+                ..plain
+            },
+            ImageItem {
+                flip_horizontal: true,
+                ..plain
+            },
+            ImageItem {
+                flip_vertical: true,
+                ..plain
+            },
+        ];
+        for item in items {
+            let (drawn, report) = painted(
+                &document,
+                crate::testing::minimal(),
+                &[DisplayItem::Image(item)],
+            );
+            assert_eq!(clipped(&drawn), ["image 10.00 140.00 40.00 40.00"]);
+            assert_eq!(
+                messages(&report),
+                ["turned or mirrored pictures are drawn upright and not mirrored"]
+            );
+        }
     }
 
     #[test]

@@ -62,7 +62,9 @@ crates/
                         table's rows inside their lines, a nested table's header rows are not
                         repeated, and a PAGE field in repeated header rows or in a row cut over
                         pages shows the number of one page only),
-                        and draws floating pictures where they are anchored (stacked behind or in
+                        and draws the part of a picture its crop leaves over its whole frame, as Word
+                        does (not yet: turned and mirrored pictures, drawn upright),
+                        and floating pictures where they are anchored (stacked behind or in
                         front of the text, the body's lines from the anchor paragraph on going
                         around those of the body that wrap text: square, tight and through as
                         square around the frame, on each side the object allows that leaves
