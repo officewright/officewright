@@ -1,10 +1,13 @@
-"""Tests of the start of scripts/check.sh: what it makes of CORPUS_JOBS.
+"""Tests of scripts/check.sh: what it makes of CORPUS_JOBS, and the steps it runs beside others.
 
-The script runs in a copy of itself in a throwaway tree, with a fake rustc and a cargo that
-always fails, so it stops at its list of missing tools: nothing is built or run.
+The script runs in a copy of itself in a throwaway tree. For CORPUS_JOBS it has a fake rustc and
+a cargo that always fails, so it stops at its list of missing tools; for the steps every tool
+it uses is a stub that logs its call. Nothing is built or run.
 """
 
+import fnmatch
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -81,6 +84,137 @@ class CorpusJobs(unittest.TestCase):
                 self.assertNotIn(REFUSED, err)
                 self.assertEqual(status, 1)
                 self.assertIn("missing tools", err)
+
+
+
+# Stands for every tool: logs its call, and fails when it starts as the pattern in FAKE_FAILURE
+# says. The steps check.sh runs beside others print two lines, a moment apart, and log their end.
+STUB = r"""#!/bin/sh
+call="${0##*/} $*"
+echo "$call" >> "$FAKE_LOG"
+case $call in
+typos* | "taplo fmt"* | shellcheck* | actionlint* | check-added-files.sh* | \
+	python*" scripts/check-corpus-size.py" | python*" tests/scripts -v" | \
+	python*" tests/corpus-tools -v" | powershell.exe*)
+	echo "first line of $call"
+	sleep "$FAKE_SECONDS"
+	echo "last line of $call"
+	echo "end of $call" >> "$FAKE_LOG"
+	;;
+esac
+case $call in $FAKE_FAILURE*) echo "broken on purpose"; exit 3 ;; esac
+"""
+TOOLS = """cargo typos taplo shellcheck actionlint python3 python git cp qpdf pdftotext pdffonts
+pdftoppm pdfinfo pdftohtml cc c++ nm readelf cl dumpbin cygpath powershell.exe""".split()
+# The steps beside others, by the start of their names, and how each calls its tool.
+BESIDE = {
+    "typos": "typos",
+    "taplo": "taplo fmt",
+    "shellcheck": "shellcheck",
+    "actionlint": "actionlint",
+    "committed corpus": "python* -B scripts/check-corpus-size.py",
+    "committed files": "check-added-files.sh",
+    "tests of the scripts": "python* -B -m unittest discover -s tests/scripts",
+    "corpus tools": "python* -B -m unittest discover -s tests/corpus-tools",
+}
+LINUX = "x86_64-unknown-linux-gnu"
+HOSTS = {LINUX: BESIDE}
+# Git Bash cannot run a script by the name powershell.exe.
+if os.name != "nt":
+    HOSTS["x86_64-pc-windows-msvc"] = {**BESIDE, "make-reference.ps1": "powershell.exe"}
+CORPUS = "cargo run --quiet -p corpus-runner"
+
+
+class Beside(unittest.TestCase):
+    def setUp(self):
+        self.assertIsNotNone(BASH, "bash is needed to run scripts/check.sh")
+        self.tree = Path(tempfile.mkdtemp(prefix="check-"))
+        self.addCleanup(shutil.rmtree, self.tree, ignore_errors=True)
+        self.log = self.tree / "log.txt"
+        self.write("scripts/check.sh", SCRIPT.read_text(encoding="utf-8"))
+        for name in ("check-added-files.sh", "install-capi.sh", "check-capi.sh"):
+            self.write(f"scripts/{name}", STUB)
+        for name in TOOLS:
+            self.write(f"bin/{name}", STUB)
+        (self.tree / "temp").mkdir()
+
+    def write(self, name, text):
+        path = self.tree / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+        path.chmod(0o755)
+
+    def run_script(self, host, failure="nothing", seconds="0.2"):
+        """The script's exit status, what it prints, its errors, and the calls it made."""
+        self.write("bin/rustc", f"#!/bin/sh\nprintf 'host: {host}\\n'\n")
+        self.log.unlink(missing_ok=True)
+        env = {
+            **os.environ,
+            "PATH": str(self.tree / "bin") + os.pathsep + os.environ["PATH"],
+            "TMPDIR": (self.tree / "temp").as_posix(),
+            "FAKE_LOG": self.log.as_posix(),
+            "FAKE_FAILURE": failure,
+            "FAKE_SECONDS": seconds,
+        }
+        env.pop("CORPUS_JOBS", None)
+        done = subprocess.run(
+            [BASH, "scripts/check.sh"], cwd=self.tree, env=env,
+            capture_output=True, encoding="utf-8",
+        )
+        # It leaves none of the outputs it kept aside.
+        self.assertEqual(list((self.tree / "temp").iterdir()), [])
+        log = self.log.read_text(encoding="utf-8").splitlines()
+        return done.returncode, done.stdout, done.stderr, log
+
+    def test_each_step_runs_once_and_is_printed_whole_before_the_corpus_runner(self):
+        for host, beside in HOSTS.items():
+            with self.subTest(host):
+                status, out, err, log = self.run_script(host)
+                self.assertEqual((status, err), (0, ""))
+                self.assertTrue(out.endswith("All checks passed.\n"), out)
+                (corpus,) = [i for i, call in enumerate(log) if call.startswith(CORPUS)]
+                for name, call in beside.items():
+                    (title,) = [line for line in out.splitlines() if line.startswith(f"==> {name}")]
+                    text = out.split(f"{title}\n")[1].split("\n==> ")[0].splitlines()
+                    self.assertEqual(len(text), 2, text)
+                    self.assertTrue(fnmatch.fnmatch(text[0], f"first line of {call}*"), text)
+                    self.assertEqual(text[1], text[0].replace("first", "last", 1))
+                    ends = [i for i, line in enumerate(log)
+                            if fnmatch.fnmatch(line, f"end of {call}*")]
+                    self.assertEqual(len(ends), 1, log)
+                    self.assertLess(ends[0], corpus)
+
+    def test_a_step_that_fails_fails_the_run_and_is_named_at_its_end(self):
+        for host, beside in HOSTS.items():
+            for name, call in beside.items():
+                with self.subTest(host=host, step=name):
+                    status, out, err, log = self.run_script(host, failure=call)
+                    self.assertEqual(status, 1)
+                    said = rf"^check\.sh: failed: {re.escape(name)}.* \(exit status 3\)\n$"
+                    self.assertRegex(err, said)
+                    self.assertEqual(err.count("(exit status"), 1, err)
+                    # Its output is whole, and the last of all.
+                    last = out.split("\n==> ")[-1].splitlines()
+                    self.assertTrue(last[0].startswith(name), last)
+                    self.assertEqual(last[-1], "broken on purpose")
+                    self.assertEqual(len(last), 4, last)
+                    for other in beside:
+                        self.assertIn(f"==> {other}", out)
+                    self.assertFalse([line for line in log if line.startswith(CORPUS)])
+
+    def test_every_step_that_fails_is_named(self):
+        status, _, err, _ = self.run_script(LINUX, failure="python3 -B -m unittest")
+        self.assertEqual(status, 1)
+        named = [r"tests of the scripts \(tests/scripts\)", r"corpus tools \(tests/corpus-tools\)"]
+        self.assertRegex(err, r" \(exit status 3\), ".join(named) + r" \(exit status 3\)\n$")
+
+    def test_a_failure_of_the_build_stops_the_steps_beside_it(self):
+        failure = "cargo test --workspace"
+        status, out, _, log = self.run_script(LINUX, failure=failure, seconds="20")
+        self.assertEqual(status, 3)
+        self.assertIn("broken on purpose", out)
+        self.assertIn("cargo test --workspace --all-features", log)
+        self.assertFalse([line for line in log if line.startswith("end of ")], log)
 
 
 if __name__ == "__main__":

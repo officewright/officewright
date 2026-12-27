@@ -155,16 +155,16 @@ try {
 
     # A call that stays blocked after the process was stopped: the step reports 'stuck'. The
     # call is one PowerShell cannot interrupt, as a COM call into a hung Word is; it ends by
-    # itself after 30 seconds. The step is reported after the time-out and the grace period of
+    # itself after 45 seconds. The step is reported after the time-out and the grace period of
     # 15 seconds, without waiting for the call: disposing its PowerShell would wait until then.
     $worker = New-WordWorker $progress
     $dummy = Start-Dummy
     try {
         $clock = [System.Diagnostics.Stopwatch]::StartNew()
-        $result = Invoke-WordStep $worker '$progress.Step = ''saving''; [System.Threading.Thread]::Sleep(30000)' @() 2 { @($dummy.Id) } $progress
+        $result = Invoke-WordStep $worker '$progress.Step = ''saving''; [System.Threading.Thread]::Sleep(45000)' @() 2 { @($dummy.Id) } $progress
         $seconds = $clock.Elapsed.TotalSeconds
         Check 'a step still blocked after the stop is reported as stuck' ($result.Status -eq 'stuck') "$($result.Status): $($result.Message)"
-        Check 'being stuck is reported without waiting for the blocked call' ($seconds -lt 25) "$seconds s"
+        Check 'being stuck is reported without waiting for the blocked call' ($seconds -lt 40) "$seconds s"
     } finally {
         Stop-Dummy $dummy
         $worker.Runspace.Dispose()

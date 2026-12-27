@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Quality gate for every pull request. CI runs exactly this script on Linux and Windows
 # (Git Bash with the MSVC environment loaded) for every pull request and in the merge
-# queue, and on macOS every night (#778). It stops at the first failure.
+# queue, and on macOS every night (#778). It stops at the first failure; the steps that need
+# no build run beside the build and the tests, and their failures show when those are done.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -10,6 +11,48 @@ fail() {
 	exit 1
 }
 step() { printf '\n==> %s\n' "$1"; }
+
+# Steps that run beside the others: `beside NAME COMMAND [ARGUMENT]...` starts one, with its
+# output kept aside, and `finish_beside` waits for all of them, prints what each wrote as a
+# step of its own, those that failed last, and fails if any did. Ending early stops them.
+beside_names=() beside_pids=()
+beside_logs=$(mktemp -d)
+beside() {
+	local name=$1
+	shift
+	"$@" >"$beside_logs/${#beside_names[@]}" 2>&1 &
+	beside_pids+=($!)
+	beside_names+=("$name")
+}
+finish_beside() {
+	local i status failed='' logs=''
+	for ((i = 0; i < ${#beside_names[@]}; i++)); do
+		status=0
+		wait "${beside_pids[i]}" || status=$?
+		if [ "$status" -eq 0 ]; then
+			step "${beside_names[i]}"
+			cat "$beside_logs/$i"
+		else
+			failed+="${failed:+, }${beside_names[i]} (exit status $status)"
+			logs+=" $i"
+		fi
+	done
+	for i in $logs; do
+		step "${beside_names[i]}"
+		cat "$beside_logs/$i"
+	done
+	beside_names=() beside_pids=()
+	[ -z "$failed" ] || fail "failed: $failed"
+}
+stop_beside() {
+	local i
+	for ((i = 0; i < ${#beside_pids[@]}; i++)); do
+		kill "${beside_pids[i]}" 2>/dev/null || true
+	done
+	wait
+	rm -rf "$beside_logs" || true
+}
+trap stop_beside EXIT
 
 host=$(rustc -vV | sed -n 's/^host: //p')
 case $host in
@@ -96,6 +139,25 @@ fi
 step "rustfmt"
 cargo fmt --all --check
 
+beside "typos" typos
+beside "taplo" env RUST_LOG=warn taplo fmt --check
+beside "shellcheck" shellcheck scripts/*.sh .githooks/pre-commit
+beside "actionlint" actionlint
+beside "committed corpus: each file at most 1 MB, tests/corpus at most 100 MB" \
+	"$python" -B scripts/check-corpus-size.py
+beside "committed files: no Python bytecode, no home directory paths" scripts/check-added-files.sh
+beside "tests of the scripts (tests/scripts)" \
+	"$python" -B -m unittest discover -s tests/scripts -v
+# The committed rule documents must be what scripts/make-rule-docs.py writes.
+beside "corpus tools (tests/corpus-tools)" \
+	"$python" -B -m unittest discover -s tests/corpus-tools -v
+# make-reference.ps1 is written for Windows PowerShell 5.1, which exists only on Windows.
+if [ "$os" = windows ]; then
+	beside "make-reference.ps1 without Word (Windows PowerShell)" \
+		powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+		-File tests/corpus-tools/test_make_reference.ps1
+fi
+
 step "clippy"
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
@@ -145,34 +207,8 @@ if printf '%s\n' "$packaged" | grep -E '^tests/fonts\.rs$'; then
 	fail "officewright-cli would publish the file above"
 fi
 
-step "typos"
-typos
-
-step "taplo"
-RUST_LOG=warn taplo fmt --check
-
-step "shellcheck"
-shellcheck scripts/*.sh .githooks/pre-commit
-
-step "actionlint"
-actionlint
-
-step "committed corpus: each file at most 1 MB, tests/corpus at most 100 MB"
-"$python" -B scripts/check-corpus-size.py
-
-step "committed files: no Python bytecode, no home directory paths"
-scripts/check-added-files.sh
-"$python" -B -m unittest discover -s tests/scripts -v
-
-step "corpus tools (tests/corpus-tools)"
-# The committed rule documents must be what scripts/make-rule-docs.py writes.
-"$python" -B -m unittest discover -s tests/corpus-tools -v
-
-# make-reference.ps1 is written for Windows PowerShell 5.1, which exists only on Windows.
-if [ "$os" = windows ]; then
-	step "make-reference.ps1 without Word (Windows PowerShell)"
-	powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/corpus-tools/test_make_reference.ps1
-fi
+# The corpus runner has a time-out for each document, so nothing else runs beside it.
+finish_beside
 
 step "corpus runner over tests/corpus (against tests/corpus/baseline.json)"
 # Every committed Word document opens and is rendered into PDF in a child process, with the
