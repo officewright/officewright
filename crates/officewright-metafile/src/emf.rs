@@ -1,0 +1,527 @@
+//! Enhanced metafiles ([MS-EMF]).
+
+use std::collections::BTreeMap;
+
+use officewright_core::Color;
+
+use crate::bytes::Fields;
+use crate::dc::{
+    Arcs, Brush, Dc, Line, MAX_DASHES, Object, PenObject, color, draws_without_source, map_mode,
+    point, points,
+};
+use crate::geometry::{Rect, Transform};
+use crate::picture::{FillRule, Omission};
+use crate::{Error, Limits, Metafile, Point, Result};
+
+const HEADER: u32 = 1;
+const EOF: u32 = 14;
+/// `ENHMETA_SIGNATURE`, " EMF".
+const SIGNATURE: u32 = 0x464D_4520;
+/// The first bytes of a comment that holds EMF+ records.
+const EMF_PLUS: u32 = 0x2B46_4D45;
+const RECORD_HEADER: usize = 8;
+
+/// Whether `data` starts with the header of an enhanced metafile ([MS-EMF] 2.3.4.2).
+pub(crate) fn is_emf(data: &[u8]) -> bool {
+    let mut fields = Fields::new(data);
+    fields.u32() == Some(HEADER) && fields.take(36).is_some() && fields.u32() == Some(SIGNATURE)
+}
+
+/// What the header says of the picture and of the device it was made for.
+struct Header {
+    /// The picture's frame in the device's units.
+    frame: Rect,
+    /// The device's units in a millimetre, across and down.
+    per_millimetre: (f64, f64),
+}
+
+fn header(data: &[u8]) -> Option<Header> {
+    let mut fields = Fields::new(data);
+    fields.take(16)?; // the bounds of what is drawn
+    let frame = rect(&mut fields)?; // in hundredths of a millimetre
+    fields.take(32)?; // signature, version, sizes and description
+    let device = (fields.i32()?, fields.i32()?);
+    let millimetres = (fields.i32()?, fields.i32()?);
+    // The size in micrometres is there from the second extension on ([MS-EMF] 2.2.9).
+    let mut micrometres = None;
+    if fields.take(12).is_some() {
+        if let (Some(x), Some(y)) = (fields.u32(), fields.u32()) {
+            micrometres = (x > 0 && y > 0).then(|| (f64::from(x), f64::from(y)));
+        }
+    }
+    let (x, y) = micrometres.unwrap_or((
+        f64::from(millimetres.0) * 1000.0,
+        f64::from(millimetres.1) * 1000.0,
+    ));
+    if device.0 <= 0 || device.1 <= 0 || x <= 0.0 || y <= 0.0 {
+        return None;
+    }
+    let per_millimetre = (
+        f64::from(device.0) * 1000.0 / x,
+        f64::from(device.1) * 1000.0 / y,
+    );
+    Some(Header {
+        frame: Rect::new(
+            frame.left * per_millimetre.0 / 100.0,
+            frame.top * per_millimetre.1 / 100.0,
+            frame.right * per_millimetre.0 / 100.0,
+            frame.bottom * per_millimetre.1 / 100.0,
+        )
+        .sorted(),
+        per_millimetre,
+    })
+}
+
+pub(crate) fn read(data: &[u8], limits: &Limits) -> Result<Metafile> {
+    let mut records = Records { data, at: 0 };
+    let malformed = |message| Error::Malformed { offset: 0, message };
+    let header = records
+        .next()?
+        .and_then(|record| header(record.data))
+        .ok_or_else(|| malformed("a damaged EMF header"))?;
+    let (width, height) = (header.frame.width(), header.frame.height());
+    if width <= 0.0 || height <= 0.0 {
+        return Err(malformed("an EMF picture without a size"));
+    }
+    // Word fills a box from its left to its right and from its top to its bottom, as the
+    // record gives them (its reference of E-barcode-pictures).
+    let mut player = Player {
+        dc: Dc::new(limits, header.frame, 1.0, false),
+        objects: BTreeMap::new(),
+        per_millimetre: header.per_millimetre,
+    };
+    while let Some(record) = records.next()? {
+        if record.kind == EOF {
+            break;
+        }
+        player.dc.at = record.at;
+        if player.play(&record)?.is_none() {
+            player.dc.omit(Omission::Damaged);
+        }
+    }
+    let (steps, omissions) = player.dc.finish();
+    Ok(Metafile {
+        width,
+        height,
+        steps,
+        omissions,
+    })
+}
+
+struct Record<'a> {
+    kind: u32,
+    /// Its byte offset in the file.
+    at: usize,
+    /// What follows its type and its size.
+    data: &'a [u8],
+}
+
+struct Records<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Records<'a> {
+    fn next(&mut self) -> Result<Option<Record<'a>>> {
+        let at = self.at;
+        let rest = self.data.get(at..).unwrap_or_default();
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        let mut fields = Fields::new(rest);
+        let malformed = || Error::Malformed {
+            offset: at,
+            message: "an EMF record of a size it cannot have",
+        };
+        let (Some(kind), Some(size)) = (fields.u32(), fields.u32()) else {
+            return Err(malformed());
+        };
+        let data = usize::try_from(size)
+            .ok()
+            .and_then(|size| size.checked_sub(RECORD_HEADER))
+            .and_then(|size| fields.take(size))
+            .ok_or_else(malformed)?;
+        self.at = at + RECORD_HEADER + data.len();
+        Ok(Some(Record { kind, at, data }))
+    }
+}
+
+struct Player<'l> {
+    dc: Dc<'l>,
+    objects: BTreeMap<u32, Object>,
+    per_millimetre: (f64, f64),
+}
+
+impl Player<'_> {
+    /// Plays a record. `None` when it is damaged, and then it draws nothing.
+    fn play(&mut self, record: &Record<'_>) -> Result<Option<()>> {
+        let mut fields = Fields::new(record.data);
+        // The outer result ends the picture, `None` only the record.
+        macro_rules! field {
+            ($value:expr) => {
+                match $value {
+                    Some(value) => value,
+                    None => return Ok(None),
+                }
+            };
+        }
+        let dc = &mut self.dc;
+        match record.kind {
+            // Lines and polygons, in 32 and in 16 bits.
+            kind @ (2..=6 | 85..=89) => {
+                let short = kind >= 85;
+                field!(fields.take(16)); // bounds
+                let count = field!(fields.u32());
+                let points = field!(points(&mut fields, count, short));
+                match kind {
+                    2 | 85 => dc.curves(&points)?,
+                    3 | 86 => dc.polygon(&points)?,
+                    4 | 87 => dc.polyline(&points)?,
+                    5 | 88 => dc.draw_to(&points, true)?,
+                    _ => dc.draw_to(&points, false)?,
+                }
+            }
+            kind @ (7 | 8 | 90 | 91) => {
+                let short = kind >= 90;
+                field!(fields.take(16)); // bounds
+                let figures = field!(fields.u32());
+                let total = field!(fields.u32());
+                let size = field!((figures as usize).checked_mul(4));
+                let mut counts = Fields::new(field!(fields.take(size)));
+                let all = field!(points(&mut fields, total, short));
+                let mut rest = all.as_slice();
+                let mut split = Vec::new();
+                while let Some(count) = counts.u32() {
+                    let (figure, after) = field!(rest.split_at_checked(count as usize));
+                    split.push(figure);
+                    rest = after;
+                }
+                dc.many(&split, matches!(kind, 8 | 91))?;
+            }
+            kind @ (56 | 92) => {
+                field!(fields.take(16)); // bounds
+                let count = field!(fields.u32());
+                let points = field!(points(&mut fields, count, kind == 92));
+                let kinds = field!(fields.take(points.len()));
+                field!(dc.poly_draw(&points, kinds)?);
+            }
+            // The mapping of logical units.
+            9 => dc.state.window.1 = field!(point(&mut fields, false)),
+            10 => dc.state.window.0 = field!(point(&mut fields, false)),
+            11 => dc.state.viewport.1 = field!(point(&mut fields, false)),
+            12 => dc.state.viewport.0 = field!(point(&mut fields, false)),
+            17 => {
+                dc.state.mode = field!(map_mode(field!(fields.u32()), self.per_millimetre));
+            }
+            kind @ (31 | 32) => {
+                let [x, x_by, y, y_by] = field!(numbers(&mut fields));
+                if x_by == 0.0 || y_by == 0.0 {
+                    return Ok(None);
+                }
+                let extent = if kind == 31 {
+                    &mut dc.state.viewport.1
+                } else {
+                    &mut dc.state.window.1
+                };
+                *extent = Point::new(extent.x * x / x_by, extent.y * y / y_by);
+            }
+            35 => dc.state.world = field!(transform(&mut fields)),
+            36 => {
+                let change = field!(transform(&mut fields));
+                dc.state.world = match field!(fields.u32()) {
+                    1 => Transform::IDENTITY,
+                    2 => change.then(dc.state.world),
+                    3 => dc.state.world.then(change),
+                    4 => change,
+                    _ => return Ok(None),
+                };
+            }
+            // What drawing looks like.
+            19 => {
+                dc.state.rule = if field!(fields.u32()) == 2 {
+                    FillRule::NonZero
+                } else {
+                    FillRule::EvenOdd
+                };
+            }
+            20 => dc.state.mix = field!(fields.u32()),
+            25 => dc.state.background = field!(color(&mut fields)),
+            57 => dc.state.clockwise = field!(fields.u32()) == 2,
+            58 => {
+                // A whole number by the specification; Windows writes a floating-point one,
+                // whose bits are far above any limit a pen has.
+                let bits = field!(fields.u32());
+                let limit = if bits < 0x1_0000 {
+                    f64::from(bits)
+                } else {
+                    f64::from(f32::from_bits(bits))
+                };
+                if !(1.0..=1e6).contains(&limit) {
+                    return Ok(None);
+                }
+                dc.state.miter_limit = limit;
+            }
+            27 => dc.state.position = field!(point(&mut fields, false)),
+            33 => dc.save()?,
+            34 => dc.restore(field!(fields.i32())),
+            // Objects.
+            37 => {
+                let handle = field!(fields.u32());
+                match stock(handle) {
+                    Some(object) => dc.select(&object),
+                    None => dc.select(field!(self.objects.get(&handle))),
+                }
+            }
+            38 => {
+                let handle = field!(fields.u32());
+                let style = field!(fields.u32());
+                let width = field!(fields.i32());
+                field!(fields.i32());
+                let pen = PenObject::new(style, width.into(), field!(color(&mut fields)), &[]);
+                self.objects.insert(handle, Object::Pen(pen));
+            }
+            39 => {
+                let handle = field!(fields.u32());
+                let style = field!(fields.u32());
+                let brush = Brush::new(style, field!(color(&mut fields)));
+                self.objects.insert(handle, Object::Brush(brush));
+            }
+            40 => {
+                self.objects.remove(&field!(fields.u32()));
+            }
+            93 | 94 => {
+                self.objects
+                    .insert(field!(fields.u32()), Object::Brush(Brush::Pattern));
+            }
+            95 => {
+                let handle = field!(fields.u32());
+                field!(fields.take(16)); // the place of a bitmap
+                let pen = field!(self.extended_pen(&mut fields));
+                self.objects.insert(handle, Object::Pen(pen));
+            }
+            49 | 82 | 99 | 122 => {
+                self.objects.insert(field!(fields.u32()), Object::Other);
+            }
+            // Shapes.
+            15 => {
+                let at = field!(point(&mut fields, false));
+                dc.pixel(at, field!(color(&mut fields)))?;
+            }
+            41 => {
+                let center = field!(point(&mut fields, false));
+                let radius = field!(fields.u32());
+                let (start, sweep) = (field!(fields.f32()), field!(fields.f32()));
+                dc.angle_arc(center, radius.into(), start, sweep)?;
+            }
+            42 => dc.ellipse(field!(rect(&mut fields)))?,
+            43 => dc.rectangle(field!(rect(&mut fields)))?,
+            44 => {
+                let frame = field!(rect(&mut fields));
+                let corner = field!(point(&mut fields, false));
+                dc.round_rectangle(frame, corner.x, corner.y)?;
+            }
+            kind @ (45..=47 | 55) => {
+                let frame = field!(rect(&mut fields));
+                let start = field!(point(&mut fields, false));
+                let end = field!(point(&mut fields, false));
+                let arcs = match kind {
+                    45 => Arcs::Open,
+                    46 => Arcs::Chord,
+                    47 => Arcs::Pie,
+                    _ => Arcs::To,
+                };
+                dc.arc(frame, start, end, arcs)?;
+            }
+            54 => dc.draw_to(&[field!(point(&mut fields, false))], false)?,
+            // Paths.
+            59 => dc.begin_path(),
+            60 => dc.end_path(),
+            61 => dc.close_figure(),
+            62 => dc.draw_path(true, false)?,
+            63 => dc.draw_path(true, true)?,
+            64 => dc.draw_path(false, true)?,
+            67 => dc.clip_path(field!(fields.u32()))?,
+            68 => dc.abort_path(),
+            // Clips and regions.
+            26 => {
+                let by = field!(point(&mut fields, false));
+                dc.offset_clip(by.x, by.y)?;
+            }
+            28 => dc.set_meta_region(),
+            29 => dc.exclude_rect(field!(rect(&mut fields)))?,
+            30 => dc.clip_rect(field!(rect(&mut fields)))?,
+            75 => {
+                let size = field!(fields.u32());
+                let mode = field!(fields.u32());
+                if size == 0 {
+                    dc.clip_region(None, mode)?;
+                } else {
+                    dc.clip_region(Some(&field!(region(&mut fields))), mode)?;
+                }
+            }
+            71 => {
+                field!(fields.take(20)); // bounds and size
+                let brush = match self.objects.get(&field!(fields.u32())) {
+                    Some(&Object::Brush(brush)) => brush,
+                    _ => return Ok(None),
+                };
+                dc.fill_region(&field!(region(&mut fields)), Some(brush))?;
+            }
+            74 => {
+                field!(fields.take(20)); // bounds and size
+                dc.fill_region(&field!(region(&mut fields)), None)?;
+            }
+            73 => dc.omit(Omission::Mixing),
+            // Bitmaps, of which only fills without one are drawn.
+            76..=78 => {
+                field!(fields.take(16)); // bounds
+                let at = field!(point(&mut fields, false));
+                let size = field!(point(&mut fields, false));
+                let operation = field!(fields.u32());
+                field!(fields.take(44)); // of the source: place, transform, colours, offset
+                let bitmap = field!(fields.u32());
+                if bitmap == 0 || draws_without_source(operation) {
+                    dc.pattern(beside(at, size), operation)?;
+                } else {
+                    dc.omit(Omission::Bitmaps);
+                }
+            }
+            79..=81 | 114 | 116 => dc.omit(Omission::Bitmaps),
+            118 => dc.omit(Omission::Gradients),
+            // Text, of which only the box behind it is drawn.
+            83 | 84 => {
+                field!(fields.take(28)); // bounds, graphics mode and scales
+                field!(fields.take(8)); // where the text stands
+                let count = field!(fields.u32());
+                field!(fields.u32());
+                let options = field!(fields.u32());
+                if options & 2 != 0 {
+                    dc.fill_background(field!(rect(&mut fields)))?;
+                }
+                if count > 0 {
+                    dc.omit(Omission::Text);
+                }
+            }
+            96 | 97 | 108 => dc.omit(Omission::Text),
+            // A comment, which may hold the drawing in EMF+ records too. A picture in both
+            // forms says so in the flags of its first EMF+ record ([MS-EMFPLUS] 2.3.3.3),
+            // and its EMF records then draw all of it.
+            70 => {
+                fields.u32();
+                if fields.u32() == Some(EMF_PLUS)
+                    && fields.u16() == Some(0x4001)
+                    && fields.u16().is_some_and(|flags| flags & 1 == 0)
+                {
+                    dc.omit(Omission::EmfPlus);
+                }
+            }
+            115 => {
+                if field!(fields.u32()) & 1 != 0 {
+                    dc.omit(Omission::Other);
+                }
+            }
+            // The path's outline, a region's outline, a flood fill and OpenGL.
+            53 | 66 | 72 | 102 | 103 => dc.omit(Omission::Other),
+            // What changes nothing here: settings of brushes, bitmaps, text, palettes and
+            // colour management, flattened paths and messages to a printer.
+            13
+            | 16
+            | 18
+            | 21..=24
+            | 48
+            | 50..=52
+            | 65
+            | 98
+            | 100
+            | 101
+            | 104..=106
+            | 109..=113
+            | 119..=121 => {}
+            _ => dc.omit(Omission::Other),
+        }
+        Ok(Some(()))
+    }
+
+    /// A pen with ends, corners and dashes of its own ([MS-EMF] 2.2.20, LogPenEx).
+    fn extended_pen(&mut self, fields: &mut Fields<'_>) -> Option<PenObject> {
+        let style = fields.u32()?;
+        let width = fields.u32()?;
+        let brush = fields.u32()?;
+        let color = color(fields)?;
+        fields.u32()?; // the hatch
+        let count = usize::try_from(fields.u32()?).ok()?;
+        if count > MAX_DASHES {
+            return None;
+        }
+        let dashes = (0..count)
+            .map(|_| fields.u32().map(f64::from))
+            .collect::<Option<Vec<_>>>()?;
+        let mut pen = PenObject::new(style, width.into(), color, &dashes);
+        match Brush::new(brush, color) {
+            Brush::Solid(_) => {}
+            Brush::None => pen.line = Line::None,
+            Brush::Pattern => {
+                self.dc.omit(Omission::Patterns);
+                pen.line = Line::None;
+            }
+        }
+        Some(pen)
+    }
+}
+
+/// The objects Windows always has ([MS-EMF] 2.1.31, StockObject).
+fn stock(handle: u32) -> Option<Object> {
+    let grey = |level| Object::Brush(Brush::Solid(Color::rgb(level, level, level)));
+    let pen = |style, color| Object::Pen(PenObject::new(style, 0.0, color, &[]));
+    Some(match handle.checked_sub(0x8000_0000)? {
+        0 | 18 => grey(0xFF),
+        1 => grey(0xC0),
+        2 => grey(0x80),
+        3 => grey(0x40),
+        4 => grey(0),
+        5 => Object::Brush(Brush::None),
+        6 => pen(0, Color::WHITE),
+        7 | 19 => pen(0, Color::BLACK),
+        8 => pen(5, Color::BLACK),
+        _ => Object::Other,
+    })
+}
+
+fn numbers<const N: usize>(fields: &mut Fields<'_>) -> Option<[f64; N]> {
+    let mut numbers = [0.0; N];
+    for number in &mut numbers {
+        *number = fields.i32()?.into();
+    }
+    Some(numbers)
+}
+
+fn rect(fields: &mut Fields<'_>) -> Option<Rect> {
+    let [left, top, right, bottom] = numbers(fields)?;
+    Some(Rect::new(left, top, right, bottom))
+}
+
+/// The box with a corner at `at` that reaches `size` from it.
+fn beside(at: Point, size: Point) -> Rect {
+    Rect::new(at.x, at.y, at.x + size.x, at.y + size.y)
+}
+
+fn transform(fields: &mut Fields<'_>) -> Option<Transform> {
+    Some(Transform {
+        m11: fields.f32()?,
+        m12: fields.f32()?,
+        m21: fields.f32()?,
+        m22: fields.f32()?,
+        dx: fields.f32()?,
+        dy: fields.f32()?,
+    })
+}
+
+/// The boxes of a region ([MS-EMF] 2.2.24, RegionData).
+fn region(fields: &mut Fields<'_>) -> Option<Vec<Rect>> {
+    let size = usize::try_from(fields.u32()?).ok()?;
+    fields.u32()?;
+    let count = usize::try_from(fields.u32()?).ok()?;
+    fields.take(size.checked_sub(12)?)?; // the size of the boxes, and their bounds
+    let mut boxes = Fields::new(fields.take(count.checked_mul(16)?)?);
+    (0..count).map(|_| rect(&mut boxes)).collect()
+}

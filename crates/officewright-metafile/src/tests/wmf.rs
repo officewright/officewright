@@ -1,0 +1,367 @@
+//! Windows metafiles of the older kind: what each record draws.
+
+use super::{bare_wmf, bytes, i16s, left_out, steps, wmf};
+use crate::{Error, Limits, Metafile};
+
+type Record = (u16, Vec<u8>);
+
+const RED: u32 = 0xFF;
+
+/// A picture of 200 by 100 units at 144 units an inch, so that a pixel is a unit.
+fn open(records: &[Record]) -> Metafile {
+    Metafile::from_bytes(&wmf([0, 0, 200, 100], 144, records), &Limits::default())
+        .expect("a picture")
+}
+
+/// What `records` draw, with nothing left out.
+fn draw(records: &[Record]) -> Vec<String> {
+    let picture = open(records);
+    assert_eq!(left_out(&picture), [""; 0]);
+    steps(&picture)
+}
+
+fn select(place: i16) -> Record {
+    (0x012D, i16s(&[place]))
+}
+
+fn pen(style: i16, width: i16, color: u32) -> Record {
+    (0x02FA, bytes().i16(&[style, width, 0]).u32(&[color]).0)
+}
+
+fn brush(style: i16, color: u32) -> Record {
+    (0x02FC, bytes().i16(&[style]).u32(&[color]).i16(&[0]).0)
+}
+
+/// Draws without a line, filled with red.
+fn filled() -> [Record; 4] {
+    [pen(5, 0, 0), brush(0, RED), select(0), select(1)]
+}
+
+fn with(before: &[Record], records: &[Record]) -> Vec<Record> {
+    [before, records].concat()
+}
+
+#[test]
+fn a_box_is_a_pixel_smaller_at_its_right_and_bottom() {
+    // Word's PDF of E-barcode-pictures: with 1,440 units an inch, bars of 61 and 31 units
+    // are drawn 51 and 21 units wide.
+    let bars = with(
+        &filled(),
+        &[
+            (0x041B, i16s(&[500, 161, 0, 100])),
+            (0x041B, i16s(&[500, 231, 0, 200])),
+        ],
+    );
+    let picture = Metafile::from_bytes(&wmf([0, 0, 2000, 500], 1440, &bars), &Limits::default())
+        .expect("a picture");
+    assert_eq!((picture.width(), picture.height()), (2000.0, 500.0));
+    assert_eq!(
+        steps(&picture),
+        [
+            "fill #FF0000: M100,0 L151,0 L151,490 L100,490 Z",
+            "fill #FF0000: M200,0 L221,0 L221,490 L200,490 Z"
+        ]
+    );
+    // A box of less than a pixel shrinks to nothing, and not past it.
+    assert_eq!(
+        draw(&with(&filled(), &[(0x041B, bytes().i16(&[1, 1, 0, 0]).0)])),
+        ["fill #FF0000: M0,0 L0,0 L0,0 L0,0 Z"]
+    );
+}
+
+#[test]
+fn the_window_is_drawn_into_the_frame() {
+    let line = || (0x0213, i16s(&[50, 100]));
+    // Without a window of its own the frame is it, wherever it starts.
+    let file = wmf([-100, -50, 100, 50], 144, &[line()]);
+    let picture = Metafile::from_bytes(&file, &Limits::default()).expect("a picture");
+    assert_eq!(steps(&picture), ["stroke #000000 1: M100,50 L200,100"]);
+    // One twice as large is drawn at half its size.
+    let window = [(0x020B, i16s(&[0, 0])), (0x020C, i16s(&[200, 400]))];
+    assert_eq!(
+        draw(&with(&window, &[line()])),
+        ["stroke #000000 1: M0,0 L50,25"]
+    );
+    let moved = [
+        window[0].clone(),
+        window[1].clone(),
+        (0x020F, i16s(&[-40, 0])),
+        line(),
+    ];
+    assert_eq!(draw(&moved), ["stroke #000000 1: M0,20 L50,45"]);
+    let scaled = [(0x0410, i16s(&[1, 2, 1, 4])), line()];
+    assert_eq!(draw(&scaled), ["stroke #000000 1: M0,0 L25,25"]);
+    // Twentieths of a point, ten of which are a unit of 1/144 in here, growing upwards.
+    let twips = [(0x0103, i16s(&[6])), line()];
+    assert_eq!(draw(&twips), ["stroke #000000 1: M0,0 L10,-5"]);
+    // A viewport is not in the frame's units, and changes nothing.
+    let viewport = [(0x020D, i16s(&[9, 9])), (0x020E, i16s(&[9, 9])), line()];
+    assert_eq!(draw(&viewport), ["stroke #000000 1: M0,0 L100,50"]);
+}
+
+#[test]
+fn a_picture_without_a_place_takes_its_first_window() {
+    let records = [
+        (0x020B, i16s(&[10, 20])),
+        (0x020C, i16s(&[50, 100])),
+        (0x0214, i16s(&[10, 20])),
+        (0x0213, i16s(&[60, 120])),
+    ];
+    let read = |records: &[Record]| Metafile::from_bytes(&bare_wmf(records), &Limits::default());
+    let picture = read(&records).expect("a picture");
+    assert_eq!((picture.width(), picture.height()), (100.0, 50.0));
+    assert_eq!(steps(&picture), ["stroke #000000 1: M0,0 L100,50"]);
+    assert!(matches!(
+        read(&records[2..]),
+        Err(Error::Malformed { offset: 0, .. })
+    ));
+}
+
+#[test]
+fn a_new_object_takes_the_first_free_place() {
+    let line = |x| (0x0213, i16s(&[0, x]));
+    let records = [
+        pen(0, 1, 0x11),
+        pen(0, 1, 0x22),
+        pen(0, 1, 0x33),
+        (0x01F0, i16s(&[2])),
+        (0x01F0, i16s(&[0])),
+        pen(0, 1, 0x44),       // takes the first place
+        (0x02FB, vec![0; 18]), // a font, which takes the third
+        pen(0, 1, 0x55),       // the fourth
+        select(0),
+        line(1),
+        select(1),
+        line(2),
+        select(3),
+        line(3),
+    ];
+    let drawn = draw(&records);
+    let colours: Vec<_> = drawn.iter().map(|step| &step[7..14]).collect();
+    assert_eq!(colours, ["#440000", "#220000", "#550000"]);
+    // Deleted twice, or never made.
+    let picture = open(&[(0x01F0, i16s(&[0])), line(1)]);
+    assert_eq!(
+        (steps(&picture).len(), left_out(&picture)),
+        (1, vec!["damaged records".into()])
+    );
+}
+
+#[test]
+fn lines_polygons_and_round_shapes() {
+    let triangle = [3, 0, 0, 10, 0, 10, 10];
+    assert_eq!(
+        draw(&with(&filled(), &[(0x0324, i16s(&triangle))])),
+        ["fill #FF0000: M0,0 L10,0 L10,10 Z"]
+    );
+    assert_eq!(
+        draw(&[(0x0325, i16s(&triangle))]),
+        ["stroke #000000 1: M0,0 L10,0 L10,10"]
+    );
+    let two = i16s(&[2, 3, 2, 0, 0, 10, 0, 10, 10, 50, 50, 60, 60]);
+    let winding = [(0x0106, i16s(&[2])), (0x0538, two)];
+    assert_eq!(
+        draw(&with(&filled(), &winding)),
+        ["fill #FF0000 nonzero: M0,0 L10,0 L10,10 Z M50,50 L60,60 Z"]
+    );
+    // A pixel smaller, 21 units are 20.
+    let circle = draw(&with(&filled(), &[(0x0418, i16s(&[21, 21, 0, 0]))]));
+    assert_eq!(
+        circle,
+        [
+            "fill #FF0000: M20,10 C20,15.523 15.523,20 10,20 C4.477,20 0,15.523 0,10 \
+                         C0,4.477 4.477,0 10,0 C15.523,0 20,4.477 20,10 Z"
+        ]
+    );
+    // From the right, against the clock, to the top.
+    let quarter = i16s(&[0, 10, 10, 20, 21, 21, 0, 0]);
+    let arc = "M20,10 C20,4.477 15.523,0 10,0";
+    assert_eq!(
+        draw(&[(0x0817, quarter.clone())]),
+        [format!("stroke #000000 1: {arc}")]
+    );
+    let shape = |kind| draw(&with(&filled(), &[(kind, quarter.clone())]));
+    assert_eq!(shape(0x0830), [format!("fill #FF0000: {arc} Z")]);
+    assert_eq!(shape(0x081A), [format!("fill #FF0000: {arc} L10,10 Z")]);
+    let round = draw(&with(&filled(), &[(0x061C, i16s(&[10, 20, 31, 41, 0, 0]))]));
+    assert!(round[0].starts_with("fill #FF0000: M"), "{round:?}");
+    assert_eq!(round[0].matches('C').count(), 4);
+    let dot = (0x041F, bytes().u32(&[RED]).i16(&[7, 5]).0);
+    assert_eq!(
+        draw(&[dot]),
+        ["fill #FF0000 nonzero: M5,7 L6,7 L6,8 L5,8 Z"]
+    );
+}
+
+#[test]
+fn clips_and_saved_states() {
+    let line = || (0x0213, i16s(&[0, 50]));
+    let clip = (0x0416, i16s(&[40, 40, 0, 0]));
+    let records = [
+        (0x001E, Vec::new()),
+        clip.clone(),
+        line(),
+        (0x0127, i16s(&[-1])),
+        line(),
+    ];
+    assert_eq!(
+        draw(&records),
+        [
+            "clip nonzero: M0,0 L40,0 L40,40 L0,40 Z",
+            "stroke #000000 1: M0,0 L50,0",
+            "unclip",
+            "stroke #000000 1: M0,0 L50,0"
+        ]
+    );
+    let moved = draw(&[clip.clone(), (0x0220, i16s(&[7, 5])), line()]);
+    assert_eq!(moved[0], "clip nonzero: M5,7 L45,7 L45,47 L5,47 Z");
+    let hole = draw(&[(0x0415, i16s(&[20, 20, 10, 10])), line()]);
+    assert!(
+        hole[0].ends_with("Z M10,10 L20,10 L20,20 L10,20 Z"),
+        "{hole:?}"
+    );
+    // No region is no clip; one of its own is not read, and said so.
+    let none = [clip.clone(), (0x012C, i16s(&[9])), line()];
+    assert_eq!(draw(&none), ["stroke #000000 1: M0,0 L50,0"]);
+    let region = open(&[(0x06FF, vec![0; 20]), clip, (0x012C, i16s(&[0])), line()]);
+    assert_eq!(steps(&region), ["stroke #000000 1: M0,0 L50,0"]);
+    assert_eq!(left_out(&region), ["clips joined out of several areas"]);
+}
+
+#[test]
+fn fills_without_a_bitmap_and_boxes_behind_texts() {
+    let area = "M10,20 L40,20 L40,60 L10,60 Z";
+    let place = [40, 30, 20, 10];
+    let red = |record| draw(&with(&filled(), &[record]));
+    let brushed = [format!("fill #FF0000 nonzero: {area}")];
+    let copy = bytes().u32(&[0x00F0_0021]);
+    assert_eq!(red((0x061D, copy.clone().i16(&place).0)), brushed);
+    // Bitmap records without a bitmap, which hold a number more.
+    assert_eq!(
+        red((0x0940, copy.clone().i16(&[0, 0, 0]).i16(&place).0)),
+        brushed
+    );
+    assert_eq!(
+        red((0x0922, copy.clone().i16(&[0, 0, 0]).i16(&place).0)),
+        brushed
+    );
+    assert_eq!(
+        red((0x0B41, copy.clone().i16(&[0; 5]).i16(&place).0)),
+        brushed
+    );
+    // With one, for an operation that does not look at it, and for one that does.
+    let black = bytes()
+        .u32(&[0x0000_0042])
+        .i16(&[0, 0])
+        .i16(&place)
+        .raw(&[0; 44])
+        .0;
+    assert_eq!(
+        red((0x0940, black)),
+        [format!("fill #000000 nonzero: {area}")]
+    );
+    let copied = bytes()
+        .u32(&[0x00CC_0020])
+        .i16(&[0, 0])
+        .i16(&place)
+        .raw(&[0; 44])
+        .0;
+    let picture = open(&[(0x0940, copied)]);
+    assert_eq!(
+        (steps(&picture).len(), left_out(&picture)),
+        (0, vec!["bitmaps".into()])
+    );
+    // The box behind a text.
+    let text = |count: i16| {
+        let blue = (0x0201, bytes().u32(&[0xFF_0000]).0);
+        [
+            blue,
+            (0x0A32, i16s(&[0, 0, count, 2, 10, 20, 40, 60, 0x4141])),
+        ]
+    };
+    assert_eq!(draw(&text(0)), [format!("fill #0000FF nonzero: {area}")]);
+    assert_eq!(left_out(&open(&text(2))), ["text"]);
+    assert_eq!(
+        left_out(&open(&[(0x0521, i16s(&[2, 0x4141, 5, 5]))])),
+        ["text"]
+    );
+}
+
+#[test]
+fn what_is_left_out_is_named() {
+    let named = |record: Record| left_out(&open(&[record]));
+    assert_eq!(named((0x0F43, vec![0; 60])), ["bitmaps"]);
+    assert_eq!(
+        named((0x012A, i16s(&[0]))),
+        ["colours mixed with what lies under them"]
+    );
+    assert_eq!(named((0x0419, vec![0; 8])), ["some drawing records"]);
+    assert_eq!(named((0x7777, Vec::new())), ["some drawing records"]);
+    assert_eq!(named((0x041B, i16s(&[1, 1, 0]))), ["damaged records"]);
+    assert_eq!(named((0x0626, vec![0; 12])), [""; 0]);
+    let patterned = with(
+        &filled()[..1],
+        &[(0x0142, vec![0; 50]), select(0), select(1)],
+    );
+    let picture = open(&with(&patterned, &[(0x041B, i16s(&[9, 9, 0, 0]))]));
+    assert_eq!(
+        (steps(&picture).len(), left_out(&picture)),
+        (0, vec!["hatched and patterned fills".into()])
+    );
+}
+
+#[test]
+fn damaged_pictures_are_refused_and_never_panic() {
+    let read = |data: &[u8]| Metafile::from_bytes(data, &Limits::default());
+    let malformed = |data: &[u8], at: usize| match read(data) {
+        Err(Error::Malformed { offset, .. }) => assert_eq!(offset, at),
+        other => panic!("{other:?}"),
+    };
+    let records = with(
+        &filled(),
+        &[(0x041B, i16s(&[9, 9, 0, 0])), (0x0325, i16s(&[1, 5, 5]))],
+    );
+    let good = wmf([0, 0, 200, 100], 144, &records);
+    assert!(read(&good).is_ok());
+    let first = 22 + 18;
+    for words in [1_000_000_u32, u32::MAX, 2, 0] {
+        let mut data = good.clone();
+        data.splice(first..first + 4, words.to_le_bytes());
+        malformed(&data, first);
+    }
+    malformed(&good[..first + 3], first);
+    malformed(&good[..30], 0);
+    malformed(&wmf([0, 0, 0, 100], 144, &records), 0);
+    malformed(&wmf([0, 0, 200, 100], 0, &records), 0);
+    for at in 0..good.len() {
+        for byte in [0, 1, 0x7F, 0x80, 0xFF] {
+            let mut data = good.clone();
+            data[at] = byte;
+            let _ = read(&data);
+        }
+    }
+}
+
+#[test]
+fn errors_say_what_and_where() {
+    let refused = Metafile::from_bytes(b"GIF89a", &Limits::default()).expect_err("no metafile");
+    assert_eq!(
+        refused.to_string(),
+        "metafile: neither an EMF nor a WMF header at byte 0"
+    );
+    assert!(matches!(
+        officewright_core::Error::from(refused),
+        officewright_core::Error::Malformed(_)
+    ));
+    let limits = Limits::new().with_max_segments(1);
+    let file = wmf([0, 0, 200, 100], 144, &[(0x0213, i16s(&[0, 50]))]);
+    let limited = Metafile::from_bytes(&file, &limits).expect_err("two segments");
+    assert_eq!(
+        limited.to_string(),
+        "metafile: more than 1 path segments at byte 40, a limit of the reader"
+    );
+    assert!(matches!(
+        officewright_core::Error::from(limited),
+        officewright_core::Error::LimitExceeded(_)
+    ));
+}
