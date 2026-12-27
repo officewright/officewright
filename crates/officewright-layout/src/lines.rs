@@ -1885,12 +1885,20 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         if room <= 0.0 {
             return;
         }
-        // The text at an absolute position tab stays at its place in a centred or
-        // end-aligned paragraph: a hypothesis until Word renders `E-ptab` (#785).
-        if matches!(alignment, Alignment::Center | Alignment::End)
-            && line.pieces.iter().any(|piece| {
-                matches!(piece.kind, PieceKind::Tab { item, .. } if self.position_tab(item).is_some())
-            })
+        // The text at an absolute position tab to the middle or the end stays at its place in
+        // a centred or end-aligned paragraph: a hypothesis until Word renders `E-ptab`
+        // (#785). After one to the start alone the line moves as it does after any tab: in
+        // LibreOffice's test document `ptab.docx`, which Word saved, such a tab stands before
+        // the page number of an end-aligned footer, and the box anchored behind the number is
+        // at the end margin.
+        let aligns = |piece: &Piece| {
+            let PieceKind::Tab { item, .. } = piece.kind else {
+                return false;
+            };
+            self.position_tab(item)
+                .is_some_and(|tab| tab.alignment() != PositionTabAlignment::Start)
+        };
+        if matches!(alignment, Alignment::Center | Alignment::End) && line.pieces.iter().any(aligns)
         {
             return;
         }
@@ -4732,6 +4740,35 @@ mod tests {
         };
         let (layout, _) = lay(make, props, 60.0);
         assert_eq!(line_texts(&layout), ["\t\tAA AA AA AA ", "AA AA ", "AA"]);
+    }
+
+    #[test]
+    fn a_position_tab_to_the_start_moves_with_its_centred_or_end_aligned_line() {
+        // LibreOffice's `ptab.docx`: an end-aligned footer whose page number, after a tab to
+        // the start margin that its line has passed, stands at the end margin.
+        for (alignment, first, second) in [
+            (Alignment::Start, 0.0, 0.0),
+            (Alignment::Center, 24.0, 27.0),
+            (Alignment::End, 48.0, 54.0),
+        ] {
+            let props = ParagraphProps::default().with_alignment(alignment);
+            let make = |style| {
+                vec![
+                    Inline::text("AA", style),
+                    position_tab(PositionTabAlignment::Start, PositionTabBase::Margins, style),
+                    Inline::text("A", style),
+                ]
+            };
+            let (layout, _) = lay(make, props, 60.0);
+            assert_eq!(
+                extents(&layout),
+                [
+                    vec![(first, first + 12.0)],
+                    vec![(second, second), (second, second + 6.0)]
+                ],
+                "{alignment:?}"
+            );
+        }
     }
 
     #[test]
