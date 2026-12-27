@@ -576,6 +576,15 @@ fn limits_bound_paths_and_saved_states() {
     let back = (34, i32s(&[-1]));
     assert_eq!(limited(one.clone(), &[save(), back, save()]), None);
     assert_eq!(limited(one, &[save(), save()]), Some((1, 96)));
+    // Holes, which are not joined into one clip.
+    let holes = |count| vec![(29, i32s(&[10, 10, 20, 20])); count];
+    assert_eq!(limited(Limits::new(), &holes(64)), None);
+    assert_eq!(limited(Limits::new(), &holes(65)), Some((64, 88 + 64 * 24)));
+    let default = Limits::default();
+    assert_eq!(
+        (default.max_segments(), default.max_saved_states()),
+        (2_097_152, 1024)
+    );
 }
 
 #[test]
@@ -588,4 +597,498 @@ fn short_numbers_have_their_own_records() {
         draw(&[(90, two)]),
         ["stroke #000000 1: M0,0 L5,5 M6,6 L7,7"]
     );
+}
+
+/// A red pen as object 2, `width` wide with dashes of its own, selected.
+fn styled(width: i32, dashes: &[i32]) -> [Record; 2] {
+    let count = i32::try_from(dashes.len()).expect("few dashes");
+    let pen = bytes()
+        .i32(&[2, 0, 0, 0, 0, 0x1_0007, width, 0, RED, 0, count])
+        .i32(dashes);
+    [(95, pen.0), select(2)]
+}
+
+/// Sets the transform (kind 35), or changes it as the last number says (kind 36).
+fn world(kind: u32, numbers: [f32; 6], mode: &[i32]) -> Record {
+    (kind, bytes().f32(&numbers).i32(mode).0)
+}
+
+const DOUBLE: [f32; 6] = [2.0, 0.0, 0.0, 2.0, 0.0, 0.0];
+
+#[test]
+fn windows_has_pens_and_brushes_of_its_own() {
+    let own = after(&[&brush(RED), &pen(0, 3, BLUE)], &[]);
+    let box_with = |handle: i32| {
+        let shape = [select(i32::MIN + handle), (43, i32s(&[0, 0, 9, 9]))];
+        let drawn = draw(&after(&[&own], &shape));
+        let looks: Vec<_> = drawn
+            .iter()
+            .map(|step| step.split(": ").next().expect("a look").to_owned())
+            .collect();
+        looks.join(", ")
+    };
+    for (handle, fill) in [
+        (0, "#FFFFFF"),
+        (1, "#C0C0C0"),
+        (2, "#808080"),
+        (3, "#404040"),
+        (4, "#000000"),
+        (18, "#FFFFFF"),
+    ] {
+        assert_eq!(
+            box_with(handle),
+            format!("fill {fill}, stroke #0000FF 3"),
+            "{handle}"
+        );
+    }
+    assert_eq!(box_with(5), "stroke #0000FF 3");
+    for (handle, line) in [(6, "#FFFFFF"), (7, "#000000"), (19, "#000000")] {
+        assert_eq!(
+            box_with(handle),
+            format!("fill #FF0000, stroke {line} 1"),
+            "{handle}"
+        );
+    }
+    assert_eq!(box_with(8), "fill #FF0000");
+    // A font of Windows changes neither.
+    assert_eq!(box_with(13), "fill #FF0000, stroke #0000FF 3");
+}
+
+#[test]
+fn records_that_change_nothing_leave_nothing_out() {
+    let settings = [13, 16, 18, 48, 65, 98, 100, 101];
+    let ranges = [21..=24, 50..=52, 104..=106, 109..=113, 119..=121];
+    for kind in settings.into_iter().chain(ranges.into_iter().flatten()) {
+        assert_eq!(left_out(&open(&[(kind, Vec::new())])), [""; 0], "{kind}");
+    }
+    // Palettes, fonts and colour spaces are objects, which can be selected.
+    for kind in [49, 82, 99, 122] {
+        assert_eq!(
+            left_out(&open(&[(kind, i32s(&[3])), select(3)])),
+            [""; 0],
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn each_record_that_is_not_drawn_is_named() {
+    for (name, kinds) in [
+        ("bitmaps", &[79, 80, 81, 114, 116][..]),
+        ("text", &[96, 97, 108]),
+        ("colours mixed with what lies under them", &[73]),
+        ("some drawing records", &[53, 66, 72, 102, 103]),
+    ] {
+        for &kind in kinds {
+            assert_eq!(left_out(&open(&[(kind, vec![0; 100])])), [name], "{kind}");
+        }
+    }
+    // Brushes made of a bitmap.
+    for kind in [93, 94] {
+        let filled = [
+            (kind, i32s(&[3])),
+            select(3),
+            select(NULL_PEN),
+            (43, i32s(&[0, 0, 9, 9])),
+        ];
+        let picture = open(&filled);
+        assert_eq!(left_out(&picture), ["hatched and patterned fills"]);
+        assert_eq!(steps(&picture), [""; 0]);
+    }
+    // A layout from right to left; the other flags turn nothing around.
+    assert_eq!(
+        left_out(&open(&[(115, i32s(&[1]))])),
+        ["some drawing records"]
+    );
+    assert_eq!(left_out(&open(&[(115, i32s(&[2]))])), [""; 0]);
+}
+
+#[test]
+fn every_kind_of_polygon_and_line_is_drawn() {
+    let figures = [0, 0, 5, 5, 6, 6, 7, 7];
+    let lines = ["stroke #000000 1: M0,0 L5,5 M6,6 L7,7"];
+    let long = bytes().i32(&[0, 0, 0, 0, 2, 4, 2, 2]);
+    assert_eq!(draw(&[(7, long.clone().i32(&figures).0)]), lines);
+    let short = long.i16(&figures.map(|n| i16::try_from(n).expect("a small number")));
+    assert_eq!(draw(&[(90, short.clone().0)]), lines);
+    assert_eq!(
+        draw(&[select(NULL_PEN), (91, short.0)]),
+        ["fill #FFFFFF: M0,0 L5,5 Z M6,6 L7,7 Z"]
+    );
+    let three = bytes().i32(&[0, 0, 0, 0, 3]).i16(&[1, 2, 3, 4, 5, 6]).0;
+    assert_eq!(
+        draw(&[(88, three.clone())]),
+        ["stroke #000000 1: M0,0 C1,2 3,4 5,6"]
+    );
+    assert_eq!(
+        draw(&[(89, three)]),
+        ["stroke #000000 1: M0,0 L1,2 L3,4 L5,6"]
+    );
+    assert_eq!(
+        draw(&[(15, i32s(&[5, 7, RED]))]),
+        ["fill #FF0000 nonzero: M5,7 L6,7 L6,8 L5,8 Z"]
+    );
+}
+
+#[test]
+fn round_corners_are_quarters_of_an_ellipse() {
+    let round = |corner: [i32; 2]| {
+        let [across, down] = corner;
+        let shape = (44, i32s(&[0, 0, 40, 30, across, down]));
+        draw(&[select(NULL_BRUSH), shape])
+    };
+    assert_eq!(
+        round([20, 10]),
+        [
+            "stroke #000000 1: M10,0 L30,0 C35.523,0 40,2.239 40,5 L40,25 C40,27.761 35.523,30 \
+          30,30 L10,30 C4.477,30 0,27.761 0,25 L0,5 C0,2.239 4.477,0 10,0 Z"
+        ]
+    );
+    // Corners larger than the box are as large as it.
+    assert_eq!(
+        round([100, 200]),
+        [
+            "stroke #000000 1: M20,0 L20,0 C31.046,0 40,6.716 40,15 L40,15 C40,23.284 31.046,30 \
+          20,30 L20,30 C8.954,30 0,23.284 0,15 L0,15 C0,6.716 8.954,0 20,0 Z"
+        ]
+    );
+    // Corners without a width or without a height are none.
+    for corner in [[0, 10], [20, 0]] {
+        assert_eq!(
+            round(corner),
+            ["stroke #000000 1: M0,0 L40,0 L40,30 L0,30 Z"]
+        );
+    }
+}
+
+#[test]
+fn an_arc_starts_and_ends_on_the_rays_through_its_points() {
+    // With the clock from the ray to the lower right corner of the box to that to the lower
+    // left one, which cut the ellipse at 45 degrees of its own.
+    let clockwise = (57, i32s(&[2]));
+    let arc = (45, i32s(&[0, 0, 40, 20, 40, 20, 0, 20]));
+    assert_eq!(
+        draw(&[clockwise, arc]),
+        ["stroke #000000 1: M34.142,17.071 C26.332,20.976 13.668,20.976 5.858,17.071"]
+    );
+    // In a box without a width or a height there is none.
+    for flat in [[5, 5, 5, 20], [5, 5, 20, 5]] {
+        let arc = bytes().i32(&flat).i32(&[40, 20, 0, 20]).0;
+        assert_eq!(draw(&[(45, arc)]), [""; 0]);
+    }
+}
+
+#[test]
+fn mapping_modes_have_units_of_their_own() {
+    // On a device of 10 units a millimetre.
+    let far = |mode: i32| draw(&[(17, i32s(&[mode])), (54, i32s(&[100, -100]))]);
+    for (mode, end) in [
+        (1, "100,-100"),
+        (2, "100,100"),
+        (3, "10,10"),
+        (4, "254,254"),
+        (5, "25.4,25.4"),
+        (6, "17.639,17.639"),
+    ] {
+        assert_eq!(far(mode), [format!("stroke #000000 1: M0,0 L{end}")]);
+    }
+    assert_eq!(left_out(&open(&[(17, i32s(&[9]))])), ["damaged records"]);
+    // The extents of the window and of the viewport by a ratio for each axis.
+    let mapped = [
+        (17, i32s(&[8])),
+        (10, i32s(&[-100, 0])),
+        (9, i32s(&[1000, 1000])),
+        (11, i32s(&[200, 100])),
+    ];
+    let scaled = |kind, ratio: [i32; 4]| {
+        let line = (54, i32s(&[100, 100]));
+        draw(&after(&[&mapped], &[(kind, i32s(&ratio)), line]))
+    };
+    assert_eq!(scaled(32, [1, 2, 1, 4]), ["stroke #000000 1: M40,0 L80,40"]);
+    assert_eq!(scaled(31, [3, 2, 1, 2]), ["stroke #000000 1: M30,0 L60,5"]);
+    for ratio in [[1, 0, 1, 1], [1, 1, 1, 0]] {
+        assert_eq!(left_out(&open(&[(32, i32s(&ratio))])), ["damaged records"]);
+    }
+}
+
+#[test]
+fn transforms_are_applied_one_after_the_other() {
+    let line = || (54, i32s(&[10, 20]));
+    let first = world(35, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[]);
+    let change = |mode| world(36, [2.0, 1.0, -1.0, 1.0, 10.0, 20.0], &[mode]);
+    let drawn = |mode| draw(&[first.clone(), change(mode), line()]);
+    assert_eq!(
+        draw(&[first.clone(), line()]),
+        ["stroke #000000 1: M5,6 L75,106"]
+    );
+    assert_eq!(drawn(2), ["stroke #000000 1: M75,106 L165,226"]);
+    assert_eq!(drawn(3), ["stroke #000000 1: M14,31 L54,201"]);
+    // A pen is as wide as the root of the area a unit square becomes: 3 here.
+    let skewed = world(35, [2.0, 1.0, 1.0, 2.0, 0.0, 0.0], &[]);
+    assert_eq!(
+        draw(&after(&[&pen(0, 2, RED)], &[skewed, (54, i32s(&[10, 0]))])),
+        ["stroke #FF0000 3.464: M0,0 L20,10"]
+    );
+}
+
+#[test]
+fn dashes_of_a_pen_s_own_grow_with_the_picture() {
+    let line = |pen: &[Record]| {
+        let double = world(35, DOUBLE, &[]);
+        draw(&after(&[pen], &[double, (54, i32s(&[50, 0]))]))
+    };
+    assert_eq!(
+        line(&styled(2, &[5, 3])),
+        ["stroke #FF0000 4 [10 6]: M0,0 L100,0"]
+    );
+    // Those of a pen of one pixel are pixels.
+    assert_eq!(
+        line(&styled(0, &[5, 3])),
+        ["stroke #FF0000 1 [5 3]: M0,0 L100,0"]
+    );
+    assert_eq!(line(&styled(2, &[0, 0])), ["stroke #FF0000 4: M0,0 L100,0"]);
+    let most = format!("stroke #FF0000 4 [{}]: M0,0 L100,0", ["2"; 16].join(" "));
+    assert_eq!(line(&styled(2, &[1; 16])), [most]);
+    // Every other pixel.
+    assert_eq!(line(&pen(8, 0, 0)), ["stroke #000000 1 [1 1]: M0,0 L100,0"]);
+}
+
+#[test]
+fn a_pen_inside_the_frame_stays_in_it() {
+    // One wider than the box draws at its middle.
+    let shape = (43, i32s(&[0, 0, 20, 10]));
+    let wide = after(
+        &[&pen(6, 40, 0), &[select(NULL_BRUSH)]],
+        std::slice::from_ref(&shape),
+    );
+    assert_eq!(
+        draw(&wide),
+        ["stroke #000000 40: M10,5 L10,5 L10,5 L10,5 Z"]
+    );
+    // In a path there is only the box. What is drawn once the path is done is no part of it.
+    let path = after(
+        &[&pen(6, 4, 0)],
+        &[
+            (59, Vec::new()),
+            shape,
+            (60, Vec::new()),
+            (54, i32s(&[7, 0])),
+            (64, vec![0; 16]),
+        ],
+    );
+    assert_eq!(
+        draw(&path),
+        [
+            "stroke #000000 4: M0,0 L7,0",
+            "stroke #000000 4: M0,0 L20,0 L20,10 L0,10 Z"
+        ]
+    );
+}
+
+#[test]
+fn a_saved_state_comes_back_by_its_number() {
+    let at = |place: i32| (27, i32s(&[place, place]));
+    let start = |index: i32| {
+        let saved = [at(5), (33, Vec::new()), at(6), (33, Vec::new()), at(7)];
+        let line = [(34, i32s(&[index])), (54, i32s(&[9, 9]))];
+        draw(&after(&[&saved], &line))
+    };
+    for (index, place) in [(1, 5), (2, 6), (-1, 6), (-2, 5), (0, 7), (3, 7), (-3, 7)] {
+        let drawn = format!("stroke #000000 1: M{place},{place} L9,9");
+        assert_eq!(start(index), [drawn], "{index}");
+    }
+}
+
+#[test]
+fn mixes_that_ignore_what_lies_under_them() {
+    let mixed = |mix: i32| {
+        let line = [(20, i32s(&[mix])), (54, i32s(&[9, 0]))];
+        draw(&after(&[&pen(0, 1, RED)], &line))
+    };
+    for (mix, color) in [(1, "#000000"), (13, "#FF0000"), (16, "#FFFFFF")] {
+        assert_eq!(mixed(mix), [format!("stroke {color} 1: M0,0 L9,0")]);
+    }
+}
+
+#[test]
+fn clips_are_cut_and_moved_wherever_they_are() {
+    let line = || (54, i32s(&[50, 0]));
+    let clip = |rect: [i32; 4]| (30, i32s(&rect));
+    let first = |records: &[Record]| {
+        let drawn = draw(&after(&[records], &[line()]));
+        let clips: Vec<_> = drawn
+            .into_iter()
+            .take_while(|step| step.starts_with("clip"))
+            .collect();
+        clips
+    };
+    assert_eq!(
+        first(&[clip([0, 0, 40, 40]), clip([20, 10, 90, 90])]),
+        ["clip nonzero: M20,10 L40,10 L40,40 L20,40 Z"]
+    );
+    // Moved by a distance, wherever the origin is, and then cut by a larger one.
+    let moved = [
+        (12, i32s(&[20, 10])),
+        clip([0, 0, 40, 40]),
+        (26, i32s(&[5, 7])),
+        clip([-100, -100, 180, 180]),
+    ];
+    assert_eq!(
+        first(&moved),
+        ["clip nonzero: M25,17 L65,17 L65,57 L25,57 Z"]
+    );
+    // Turned by a quarter, rectangles are cut as rectangles still.
+    let turned = [
+        world(35, [0.0, 1.0, -1.0, 0.0, 50.0, 0.0], &[]),
+        clip([0, 0, 40, 40]),
+        clip([10, 0, 90, 90]),
+    ];
+    assert_eq!(
+        first(&turned),
+        ["clip nonzero: M10,10 L50,10 L50,40 L10,40 Z"]
+    );
+    // Skewed they are none.
+    for (skew, area) in [
+        ([1.0, 0.0, 1.0, 1.0], "M0,0 L10,0 L20,10 L10,10 Z"),
+        ([1.0, 1.0, 0.0, 1.0], "M0,0 L10,10 L10,20 L0,10 Z"),
+        ([0.0, 1.0, -1.0, 1.0], "M0,0 L0,10 L-10,20 L-10,10 Z"),
+        ([1.0, 1.0, -1.0, 0.0], "M0,0 L10,10 L0,10 L-10,0 Z"),
+    ] {
+        let [m11, m12, m21, m22] = skew;
+        let skewed = [
+            world(35, [m11, m12, m21, m22, 0.0, 0.0], &[]),
+            clip([0, 0, 10, 10]),
+        ];
+        assert_eq!(first(&skewed), [format!("clip nonzero: {area}")]);
+    }
+}
+
+#[test]
+fn regions_are_in_units_of_the_device_not_of_the_frame() {
+    let region = |before: &[i32]| {
+        let boxes = [20, 10, 30, 25];
+        bytes()
+            .i32(before)
+            .i32(&[32, 1, 1, 16, 20, 10, 30, 25])
+            .i32(&boxes)
+            .0
+    };
+    let area = "M0,0 L10,0 L10,15 L0,15 Z";
+    let framed = |records: &[Record]| {
+        let file = emf((20, 10), (200, 100), records);
+        steps(&Metafile::from_bytes(&file, &Limits::default()).expect("a picture"))
+    };
+    let painted = [select(BLACK_BRUSH), (74, region(&[0, 0, 0, 0, 48]))];
+    assert_eq!(framed(&painted), [format!("fill #000000 nonzero: {area}")]);
+    let clipped = [(75, region(&[48, 5])), (54, i32s(&[30, 10]))];
+    assert_eq!(framed(&clipped)[0], format!("clip nonzero: {area}"));
+}
+
+#[test]
+fn operations_that_need_no_bitmap_are_drawn_without_it() {
+    let blit = |operation: u32, bitmap: u32| {
+        let data = bytes()
+            .i32(&[0, 0, 0, 0, 10, 20, 30, 40])
+            .u32(&[operation])
+            .raw(&[0; 40])
+            .u32(&[0, bitmap, 0, 0]);
+        after(&[&brush(RED)], &[(76, data.0)])
+    };
+    let area = "M10,20 L40,20 L40,60 L10,60 Z";
+    for (operation, color) in [
+        (0x0000_0042, "#000000"),
+        (0x00F0_0021, "#FF0000"),
+        (0x00FF_0062, "#FFFFFF"),
+    ] {
+        for bitmap in [0, 40] {
+            let filled = [format!("fill {color} nonzero: {area}")];
+            assert_eq!(draw(&blit(operation, bitmap)), filled, "{operation:X}");
+        }
+    }
+    // One leaves everything as it was, one inverts it.
+    assert_eq!(draw(&blit(0x00AA_0029, 40)), [""; 0]);
+    assert_eq!(
+        left_out(&open(&blit(0x005A_0049, 0))),
+        ["colours mixed with what lies under them"]
+    );
+}
+
+#[test]
+fn a_text_has_a_box_only_when_it_says_so() {
+    let text = |kind: u32, count: i32, options: i32| {
+        let data = bytes()
+            .i32(&[0, 0, 0, 0, 1])
+            .f32(&[1.0, 1.0])
+            .i32(&[0, 0, count, 76, options, 10, 20, 40, 60, 0]);
+        open(&[(kind, data.0)])
+    };
+    for kind in [83, 84] {
+        let boxed = text(kind, 1, 2);
+        assert_eq!(
+            steps(&boxed),
+            ["fill #FFFFFF nonzero: M10,20 L40,20 L40,60 L10,60 Z"]
+        );
+        assert_eq!(left_out(&boxed), ["text"]);
+        // Cut to the box, which is not filled.
+        assert_eq!(steps(&text(kind, 1, 5)), [""; 0]);
+    }
+}
+
+#[test]
+fn drawing_too_large_for_numbers_is_left_out() {
+    let grown = |by: [f32; 2]| {
+        let [across, down] = by;
+        vec![world(36, [across, 0.0, 0.0, down, 0.0, 0.0], &[3]); 8]
+    };
+    let refused = |records: &[Record]| {
+        let picture = open(records);
+        assert_eq!(steps(&picture), [""; 0]);
+        assert_eq!(left_out(&picture), ["damaged records"]);
+    };
+    // A unit across is 1e304, so that 100,000 of them are more than a number holds.
+    let wide = grown([1e38, 1.0]);
+    refused(&after(&[&wide], &[poly(4, &[0, 0, 100_000, 1])]));
+    for far in 1..4 {
+        let mut points = [0, 0, 1, 1, 1, 1, 1, 1];
+        points[2 * far] = 100_000;
+        refused(&after(&[&wide], &[poly(2, &points)]));
+    }
+    // The line fits, its width does not.
+    let both = grown([1e38, 1e38]);
+    refused(&after(&[&pen(0, 2, 0), &both], &[(54, i32s(&[1, 0]))]));
+}
+
+#[test]
+fn the_header_says_how_large_the_device_is() {
+    let good = emf((0, 0), (200, 100), &[]);
+    let size = |data: &[u8]| {
+        Metafile::from_bytes(data, &Limits::default())
+            .map(|picture| (picture.width(), picture.height()))
+            .map_err(|error| error.to_string())
+    };
+    assert_eq!(size(&good), Ok((200.0, 100.0)));
+    // A longer header gives the size in micrometres too, which counts when it is one.
+    let micrometres = |across: i32, down: i32| {
+        let mut data = good.clone();
+        data[4] = 108;
+        data.splice(88..88, i32s(&[0, 0, 0, across, down]));
+        size(&data)
+    };
+    assert_eq!(micrometres(50_000, 400_000), Ok((400.0, 50.0)));
+    assert_eq!(micrometres(0, 400_000), Ok((200.0, 100.0)));
+    assert_eq!(micrometres(50_000, 0), Ok((200.0, 100.0)));
+    // Without pixels or millimetres, across or down.
+    let refused = |message: &str| Err(format!("metafile: {message} at byte 0"));
+    for at in [72, 76, 80, 84] {
+        let mut data = good.clone();
+        data[at..at + 4].fill(0);
+        assert_eq!(size(&data), refused("a damaged EMF header"), "{at}");
+    }
+    assert_eq!(
+        size(&emf((0, 0), (200, 0), &[])),
+        refused("an EMF picture without a size")
+    );
+    let mut unsigned = good;
+    unsigned[40] = 0;
+    assert_eq!(size(&unsigned), refused("neither an EMF nor a WMF header"));
 }

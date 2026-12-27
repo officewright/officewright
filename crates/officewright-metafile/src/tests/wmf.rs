@@ -365,3 +365,146 @@ fn errors_say_what_and_where() {
         officewright_core::Error::LimitExceeded(_)
     ));
 }
+
+#[test]
+fn records_that_change_nothing_leave_nothing_out() {
+    for kind in [
+        0x020D, 0x020E, 0x0211, 0x0412, 0x0035, 0x0037, 0x0102, 0x0105, 0x0107, 0x0108, 0x012E,
+        0x0139, 0x0209, 0x020A, 0x0231, 0x0234, 0x0436, 0x0626,
+    ] {
+        assert_eq!(left_out(&open(&[(kind, vec![0; 8])])), [""; 0], "{kind:X}");
+    }
+    // A layout from right to left; the other flags turn nothing around.
+    let layout = |flags| left_out(&open(&[(0x0149, i16s(&[flags, 0]))]));
+    assert_eq!(layout(1), ["some drawing records"]);
+    assert_eq!(layout(2), [""; 0]);
+}
+
+#[test]
+fn every_kind_of_object_takes_a_place() {
+    // A palette, a brush made of a bitmap, and a pen in the third place.
+    let records = [
+        (0x00F7, vec![0; 8]),
+        (0x01F9, vec![0; 40]),
+        pen(5, 0, 0),
+        select(2),
+        select(0),
+        select(1),
+        (0x041B, i16s(&[9, 9, 0, 0])),
+    ];
+    let picture = open(&records);
+    assert_eq!(steps(&picture), [""; 0]);
+    assert_eq!(left_out(&picture), ["hatched and patterned fills"]);
+}
+
+#[test]
+fn a_box_ends_a_pixel_early_whatever_the_window() {
+    let shape = |window: &[Record]| {
+        let shape = [(0x041B, i16s(&[40, 40, 0, 0]))];
+        draw(&[window, &filled(), &shape].concat())
+    };
+    // A quarter as large across, half as large down.
+    assert_eq!(
+        shape(&[(0x020C, i16s(&[200, 800]))]),
+        ["fill #FF0000: M0,0 L9,0 L9,19 L0,19 Z"]
+    );
+    // Turned around on both axes, the right and the bottom are those of the picture.
+    let around = [(0x020B, i16s(&[100, 200])), (0x020C, i16s(&[-100, -200]))];
+    assert_eq!(
+        shape(&around),
+        ["fill #FF0000: M199,99 L160,99 L160,60 L199,60 Z"]
+    );
+}
+
+#[test]
+fn a_window_moves_and_scales_on_each_axis() {
+    let line = || (0x0213, i16s(&[50, 100]));
+    assert_eq!(
+        draw(&[(0x020F, i16s(&[10, -20])), line()]),
+        ["stroke #000000 1: M20,-10 L120,40"]
+    );
+    assert_eq!(
+        draw(&[(0x0410, i16s(&[4, 1, 2, 3])), line()]),
+        ["stroke #000000 1: M0,0 L66.667,200"]
+    );
+    for ratio in [[0, 1, 1, 1], [1, 1, 0, 1]] {
+        assert_eq!(
+            left_out(&open(&[(0x0410, i16s(&ratio))])),
+            ["damaged records"]
+        );
+    }
+    // What is drawn before a picture without a place sets its window is in that window.
+    let early = [
+        line(),
+        (0x020B, i16s(&[10, 20])),
+        (0x020C, i16s(&[50, 100])),
+    ];
+    let picture = Metafile::from_bytes(&bare_wmf(&early), &Limits::default()).expect("a picture");
+    assert_eq!(steps(&picture), ["stroke #000000 1: M-20,-10 L80,40"]);
+}
+
+#[test]
+fn dashes_of_a_thin_pen_are_pixels() {
+    let records = [pen(1, 0, 0), select(0), (0x0213, i16s(&[0, 50]))];
+    let file = wmf([0, 0, 2000, 500], 1440, &records);
+    let picture = Metafile::from_bytes(&file, &Limits::default()).expect("a picture");
+    assert_eq!(steps(&picture), ["stroke #000000 10 [180 60]: M0,0 L50,0"]);
+}
+
+#[test]
+fn bitmaps_drawn_larger_or_smaller() {
+    let place = [40, 30, 20, 10];
+    let area = "M10,20 L40,20 L40,60 L10,60 Z";
+    // Without a bitmap, and with one the operation does not look at.
+    let brushed = bytes().u32(&[0x00F0_0021]).i16(&[0; 5]).i16(&place).0;
+    let black = bytes()
+        .u32(&[0x0000_0042])
+        .i16(&[0; 4])
+        .i16(&place)
+        .raw(&[0; 44])
+        .0;
+    for kind in [0x0B23, 0x0B41] {
+        let drawn = |data: &[u8]| draw(&with(&filled(), &[(kind, data.to_vec())]));
+        assert_eq!(drawn(&brushed), [format!("fill #FF0000 nonzero: {area}")]);
+        assert_eq!(drawn(&black), [format!("fill #000000 nonzero: {area}")]);
+    }
+    for kind in [0x0D33, 0x0F43] {
+        assert_eq!(left_out(&open(&[(kind, vec![0; 60])])), ["bitmaps"]);
+    }
+}
+
+#[test]
+fn a_text_counts_from_its_first_character() {
+    let plain = |count| left_out(&open(&[(0x0521, i16s(&[count, 0x41, 5, 5]))]));
+    assert_eq!(plain(0), [""; 0]);
+    assert_eq!(plain(1), ["text"]);
+    // Cut to a box, which is not filled.
+    let cut = open(&[(0x0A32, i16s(&[0, 0, 1, 5, 10, 20, 40, 60, 0x41]))]);
+    assert_eq!(steps(&cut), [""; 0]);
+    assert_eq!(left_out(&cut), ["text"]);
+}
+
+#[test]
+fn the_header_is_that_of_a_metafile() {
+    let good = bare_wmf(&[(0x020C, i16s(&[50, 100]))]);
+    let read = |at: usize, value: i16| {
+        let mut data = good.clone();
+        data[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        Metafile::from_bytes(&data, &Limits::default())
+            .map(|picture| (picture.width(), picture.height()))
+            .map_err(|error| error.to_string())
+    };
+    // In memory or on a disk, of Windows 1 or 3.
+    for (at, value) in [(0, 1), (0, 2), (4, 0x100), (4, 0x300)] {
+        assert_eq!(read(at, value), Ok((100.0, 50.0)), "{at} {value}");
+    }
+    let refused = "metafile: neither an EMF nor a WMF header at byte 0";
+    for (at, value) in [(0, 0), (0, 3), (2, 8), (4, 0x200)] {
+        assert_eq!(read(at, value), Err(refused.into()), "{at} {value}");
+    }
+    let flat = Metafile::from_bytes(&wmf([0, 0, 200, 0], 144, &[]), &Limits::default());
+    assert_eq!(
+        flat.expect_err("no height").to_string(),
+        "metafile: a WMF picture without a size at byte 0"
+    );
+}
