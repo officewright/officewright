@@ -811,7 +811,7 @@ struct Frame<'d> {
 /// A paragraph of a header or footer laid out, with the pieces painting it walks (one for
 /// each line that has none), or a table of it drawn.
 enum FramePart {
-    Paragraph(ParagraphLayout, usize),
+    Paragraph(Box<ParagraphLayout>, usize),
     Table(Drawn),
 }
 
@@ -829,7 +829,7 @@ impl FramePart {
     /// A paragraph's part of `layout`.
     fn paragraph(layout: ParagraphLayout) -> Self {
         let walked = walked(&layout);
-        Self::Paragraph(layout, walked)
+        Self::Paragraph(Box::new(layout), walked)
     }
 
     /// Its height.
@@ -1732,7 +1732,29 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // its own below a table; at the top of a page only at the start of the
             // document, or of a section in mode 15 (`keeps_space`). Word's render of
             // `E-space-before-top.docx`: dropped after flowing and after page breaks alike.
-            let gap = if first > 0 {
+            // The space above a paragraph that begins with a page or column break goes with its
+            // text, to the top of the next page: from Word 2013 on it is dropped there, as after
+            // any page break, and before it is kept, as that of a paragraph with a page break
+            // before it is (`Pager::run`). Word's references: `business/form-gsa-pacs-series-form`,
+            // mode 15, whose heading with 24 pt above it leaves its break on a page with 26.5 pt
+            // to go and starts the next at its top; `business/report-hhs-usability-test-plan` and
+            // `-report`, mode 12, whose headings are 4 and 10 pt below it (#791). Modes 11 and 14
+            // as mode 12: a hypothesis until a Word render.
+            let text_first = text_first(layout);
+            let gap = if text_first > 0 && first <= text_first {
+                let above = self.above.filter(|_| first == 0 && !empty);
+                match above.and_then(|i| flow.get(i)).and_then(Flowed::paragraph) {
+                    Some(above) => {
+                        paragraph::own_space_after(self.document, above.props(), Some(props)).0
+                    }
+                    None if first == text_first
+                        && self.document.settings().compat_mode() < CompatMode::Word2013 =>
+                    {
+                        paragraph::space_before(self.document, props).0
+                    }
+                    None => 0.0,
+                }
+            } else if first > 0 {
                 0.0
             } else if let Some(above) = self.above.filter(|_| !empty).and_then(|i| flow.get(i)) {
                 match above.paragraph() {
@@ -3706,6 +3728,15 @@ fn beyond(layout: &ParagraphLayout, first: usize, top: f64, bottom: f64) -> Opti
         y += line.advance();
     }
     None
+}
+
+/// The line of `layout` its paragraph's text starts on, after the page and column breaks the
+/// paragraph begins with (`Itemized::leading`).
+pub(crate) fn text_first(layout: &ParagraphLayout) -> usize {
+    match layout.itemized.leading {
+        0 => 0,
+        leading => line_from(layout, 0, leading),
+    }
 }
 
 /// Whether `line` ends in a page or column break, after which the next line starts the
@@ -8571,6 +8602,108 @@ mod tests {
                 vec![(0, 2..3, 20.0)]
             ]
         );
+    }
+
+    #[test]
+    fn a_paragraph_that_begins_with_a_page_break_starts_with_the_text_after_it() {
+        use crate::ir::{Indent, Level, LevelTextPart, ListDefinition, ListInstance, ListItem};
+        // Six lines and 10 pt below them leave 30 pt of the page: room for the break's
+        // line, but not with the 24 pt above the paragraph.
+        let texts = |mode: CompatMode, inlines: fn(RunStyleId) -> Vec<Inline>| {
+            let mut document =
+                Document::new(crate::ir::DocumentSettings::default().with_compat_mode(mode));
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let level = Level::default().with_text([LevelTextPart::Literal("Á".into())]);
+            let list = document.add_list(ListDefinition::default().with_levels([level]));
+            let instance = document.add_list_instance(ListInstance::new(list));
+            let heading = Paragraph::new(style)
+                .with_props(
+                    spacing(24.0, 0.0).with_indent(Indent::default().with_first_line(Pt(30.0))),
+                )
+                .with_list(Some(ListItem::new(instance, 0, style)))
+                .with_inlines(inlines(style));
+            document.add_section(
+                Section::new(setup())
+                    .with_blocks(vec![lines(style, 6, spacing(0.0, 10.0)), heading.into()]),
+            );
+            let (laid, _) = laid(&document, 10);
+            laid.expect("pages")
+                .pages
+                .iter()
+                .map(|page| {
+                    let tops = page.fragments.iter().map(|f| f.top.0).collect();
+                    let mut texts = drawing(page);
+                    // The six lines of the paragraph above.
+                    if page.number == 1 {
+                        texts.drain(..6);
+                    }
+                    (tops, texts)
+                })
+                .collect::<Vec<(Vec<f64>, Vec<String>)>>()
+        };
+        let heading = |style| {
+            vec![
+                Inline::page_break(style),
+                Inline::text("A", style),
+                Inline::line_break(BreakClear::None, style),
+                Inline::text("A", style),
+            ]
+        };
+        // The break stays on the first page, which shows no label; the label, the tab after
+        // it and the first-line indent are on the next, at its top from Word 2013 on, and 24
+        // pt below it before.
+        for (mode, down) in [
+            (CompatMode::Word2013, 0.0),
+            (CompatMode::Word2010, 24.0),
+            (CompatMode::Word2007, 24.0),
+            (CompatMode::Word2003, 24.0),
+        ] {
+            // The baseline of a line of exactly 20 pt is 16 pt below its top.
+            let (first, second) = (36.0 + down, 56.0 + down);
+            assert_eq!(
+                texts(mode, heading),
+                [
+                    (vec![20.0, 150.0], vec![]),
+                    (
+                        vec![20.0 + down],
+                        vec![
+                            format!("text Á 50 {first}"),
+                            format!("text A 92 {first}"),
+                            format!("text A 20 {second}"),
+                        ]
+                    )
+                ],
+                "{mode:?}"
+            );
+        }
+        // Two breaks: an empty page, and the text on the one after it.
+        let twice = texts(CompatMode::Word2010, |style| {
+            vec![
+                Inline::page_break(style),
+                Inline::page_break(style),
+                Inline::text("A", style),
+            ]
+        });
+        assert_eq!(
+            twice,
+            [
+                (vec![20.0, 150.0], vec![]),
+                (vec![20.0], vec![]),
+                (
+                    vec![44.0],
+                    vec!["text Á 50 60".to_owned(), "text A 92 60".to_owned()]
+                )
+            ]
+        );
+        // A break alone keeps the space above it, and shows no label.
+        let alone = texts(CompatMode::Word2013, |style| {
+            vec![Inline::page_break(style)]
+        });
+        assert_eq!(alone, [(vec![20.0], vec![]), (vec![20.0], vec![])]);
     }
 
     #[test]
