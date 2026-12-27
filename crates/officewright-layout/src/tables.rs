@@ -2712,7 +2712,7 @@ fn report_unsupported(table: &Table, location: &Location, fonts: &mut Fonts<'_>)
     if props.cell_spacing().0 > 0.0 {
         notes.push("spacing between table cells is laid out as none");
     }
-    if props.floating() {
+    if props.position().is_some() {
         notes.push("floating tables are laid out in the text where they are anchored");
     }
     if props.bidi_visual() {

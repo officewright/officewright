@@ -297,6 +297,18 @@ impl<T: Clamp> Clamp for Vec<T> {
     }
 }
 
+impl<T: Check> Check for Box<T> {
+    fn check(&self, checker: &mut Checker<'_>) -> Result<()> {
+        T::check(self, checker)
+    }
+}
+
+impl<T: Clamp> Clamp for Box<T> {
+    fn clamp(&mut self, clamper: &mut Clamper) {
+        T::clamp(self, clamper);
+    }
+}
+
 impl<T: Check> Check for Arc<T> {
     fn check(&self, checker: &mut Checker<'_>) -> Result<()> {
         T::check(self, checker)

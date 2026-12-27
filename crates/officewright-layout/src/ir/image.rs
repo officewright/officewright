@@ -435,7 +435,7 @@ ir_struct! {
     }
 }
 
-fn insets_non_negative(insets: &Insets, checker: &mut Checker<'_>) -> Result<()> {
+pub(super) fn insets_non_negative(insets: &Insets, checker: &mut Checker<'_>) -> Result<()> {
     for (side, value) in [
         ("left", insets.left),
         ("top", insets.top),

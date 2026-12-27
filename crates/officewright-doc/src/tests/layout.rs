@@ -2990,7 +2990,7 @@ fn translates_tables_with_their_rows_and_cells() {
     assert_eq!(props.indent(), Pt(18.0));
     assert_eq!(props.alignment(), ir::TableAlignment::Center);
     assert_eq!(props.cell_spacing(), Pt(2.0));
-    assert!(props.floating() && props.bidi_visual());
+    assert!(props.position().is_some() && props.bidi_visual());
     // A margin in percent is 0 (MS-OI29500 2.1.146 a; from Copilot's review of #159).
     assert_eq!(
         props.cell_margins(),
@@ -3504,7 +3504,10 @@ fn floats_tables_as_word_does() {
         let body = format!(
             "<w:tbl><w:tblPr>{position}</w:tblPr><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/>"
         );
-        tables(&translate(&open(&body)))[0].props().floating()
+        tables(&translate(&open(&body)))[0]
+            .props()
+            .position()
+            .is_some()
     };
     // Word ignores a w:tblpPr without attributes, and one at 0, 0 from the text
     // horizontally and from anything but the text vertically, with the anchors Word
@@ -3532,6 +3535,117 @@ fn floats_tables_as_word_does() {
     ] {
         assert!(floats(kept), "{kept}");
     }
+}
+
+#[test]
+fn translates_where_a_table_floats() {
+    use ir::{AnchorHorizontalAlign as Across, AnchorVerticalAlign as Down};
+    use ir::{HorizontalPlacement, HorizontalReference, VerticalPlacement, VerticalReference};
+
+    let position = |attributes: &str, more: &str| {
+        let body = format!(
+            "<w:tbl><w:tblPr><w:tblpPr {attributes}/>{more}</w:tblPr><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/>"
+        );
+        *tables(&translate(&open(&body)))[0]
+            .props()
+            .position()
+            .expect("a floating table")
+    };
+    let place = |attributes: &str| {
+        let position = position(attributes, "");
+        let (across, down) = (position.horizontal(), position.vertical());
+        (
+            (across.relative_to(), across.placement()),
+            (down.relative_to(), down.placement()),
+        )
+    };
+    let across = |points| HorizontalPlacement::Offset(Pt(points));
+    let down = |points| VerticalPlacement::Offset(Pt(points));
+    // The header of business/contract-hhs-sow-usability-testing.docx; 1 twip is 0
+    // (MS-OI29500 §17.4.57(e)).
+    assert_eq!(
+        place(r#"w:vertAnchor="page" w:horzAnchor="page" w:tblpX="85" w:tblpY="1""#),
+        (
+            (HorizontalReference::Page, across(4.25)),
+            (VerticalReference::Page, down(0.0))
+        )
+    );
+    assert_eq!(
+        place(r#"w:vertAnchor="text" w:horzAnchor="margin" w:tblpX="1" w:tblpY="475""#),
+        (
+            (HorizontalReference::Margin, across(0.0)),
+            (VerticalReference::Paragraph, down(23.75))
+        )
+    );
+    // Without anchors: from the text across and from the margin down (§17.4.57(c)).
+    assert_eq!(
+        place(r#"w:tblpX="-40" w:tblpY="2""#),
+        (
+            (HorizontalReference::Column, across(-2.0)),
+            (VerticalReference::Margin, down(0.1))
+        )
+    );
+    // An alignment wins over a distance, but not down from the text, where there is none.
+    for (name, across, down) in [
+        ("center", Across::Center, Down::Center),
+        ("inside", Across::Inside, Down::Inside),
+        ("outside", Across::Outside, Down::Outside),
+    ] {
+        assert_eq!(
+            place(&format!(
+                r#"w:tblpX="40" w:tblpY="40" w:tblpXSpec="{name}" w:tblpYSpec="{name}""#
+            )),
+            (
+                (
+                    HorizontalReference::Column,
+                    HorizontalPlacement::Align(across)
+                ),
+                (VerticalReference::Margin, VerticalPlacement::Align(down))
+            ),
+            "{name}"
+        );
+    }
+    for (name, align) in [("left", Across::Left), ("right", Across::Right)] {
+        let ((_, placement), _) = place(&format!(r#"w:tblpXSpec="{name}""#));
+        assert_eq!(placement, HorizontalPlacement::Align(align), "{name}");
+    }
+    for (name, align) in [("top", Down::Top), ("bottom", Down::Bottom)] {
+        let (_, (_, placement)) = place(&format!(r#"w:tblpYSpec="{name}""#));
+        assert_eq!(placement, VerticalPlacement::Align(align), "{name}");
+    }
+    assert_eq!(
+        place(r#"w:vertAnchor="text" w:tblpY="40" w:tblpYSpec="bottom""#).1,
+        (VerticalReference::Paragraph, down(2.0))
+    );
+    assert_eq!(
+        place(r#"w:vertAnchor="page" w:tblpY="40" w:tblpYSpec="inline""#).1,
+        (VerticalReference::Paragraph, down(0.0))
+    );
+
+    // The distances from the text, and whether it may overlap others.
+    let position = |attributes: &str, more: &str| {
+        let position = position(attributes, more);
+        let around = position.distances();
+        (
+            [around.left(), around.top(), around.right(), around.bottom()].map(|side| side.0),
+            position.allow_overlap(),
+        )
+    };
+    assert_eq!(
+        position(
+            r#"w:leftFromText="180" w:rightFromText="20" w:topFromText="40" w:bottomFromText="60" w:tblpY="1""#,
+            r#"<w:tblOverlap w:val="never"/>"#
+        ),
+        ([9.0, 2.0, 1.0, 3.0], false)
+    );
+    assert_eq!(position(r#"w:tblpY="1""#, ""), ([0.0; 4], true));
+    assert_eq!(
+        position(
+            r#"w:leftFromText="-20" w:tblpY="1""#,
+            r#"<w:tblOverlap w:val="overlap"/>"#
+        ),
+        ([0.0; 4], true)
+    );
 }
 
 #[test]
@@ -3931,7 +4045,7 @@ fn keeps_tables_in_notes_from_floating() {
     let body = format!(r#"{table}<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>"#);
     let document = with_parts(&body, &[("footnotes", "footnotes.xml", footnotes)]);
     let translation = translate(&document);
-    assert!(tables(&translation)[0].props().floating());
+    assert!(tables(&translation)[0].props().position().is_some());
     let ir = translation.document();
     let ir::Block::Paragraph(paragraph) = &ir.sections()[0].blocks()[1] else {
         panic!("a paragraph");
@@ -3942,7 +4056,7 @@ fn keeps_tables_in_notes_from_floating() {
     let ir::Block::Table(in_note) = &ir.note(*note).unwrap().blocks()[0] else {
         panic!("a table");
     };
-    assert!(!in_note.props().floating());
+    assert!(!in_note.props().position().is_some());
 }
 
 /// How many of 31 sections, the first naming the header `header` and the others
