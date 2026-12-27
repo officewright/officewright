@@ -50,7 +50,11 @@ crates/
                         but exempt from semver until 1.0 and hidden in the docs unless feature `unstable-ir`;
                         chooses each character's font by Word's rule (MS-OI29500 2.1.88 b) with fallback,
                         shapes with HarfRust, breaks lines first fit by UAX #14 (unicode-linebreak) with
-                        Word's rules on top, and flows paragraphs onto the pages of each section with Word's
+                        Word's rules on top, and flows paragraphs onto the pages of each section, column
+                        after column where it has several, equal or of their own widths, each paragraph
+                        fitted to the width of every column it is in (not yet: columns balanced where a
+                        continuous section follows them, and such a section with other margins or
+                        columns on the page of the one before), with Word's
                         keep and widow rules, headers, footers, page numbers, list labels (counted per
                         list definition, as Word counts) and tables (columns fitted to their content
                         as Word fits them, or the grid's widths for fixed layout, merged cells,

@@ -52,6 +52,8 @@ pub use paragraph::{
     Alignment, Block, Border, BorderStyle, Indent, LineSpacing, Paragraph, ParagraphBorders,
     ParagraphProps, Shading, ShadingPattern, Spacing, StyleKey, TabKind, TabLeader, TabStop,
 };
+pub(crate) use rules::WORD_MAX_LENGTH;
+pub(crate) use section::MAX_COLUMNS;
 pub use section::{
     Column, Columns, HeaderFooterSet, Margins, NumberFormat, Orientation, PageNumbering, PageSetup,
     PageVerticalAlign, Section, SectionStart,

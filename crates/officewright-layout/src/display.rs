@@ -298,6 +298,8 @@ pub(crate) struct PageBox {
     /// The left, top, right and bottom edges of the area inside the margins its section
     /// sets.
     pub(crate) margins: [f64; 4],
+    /// The left and right edges of the column the paragraph is in.
+    pub(crate) column: [f64; 2],
     pub(crate) odd: bool,
 }
 
@@ -332,8 +334,9 @@ pub(crate) fn stack(items: Vec<DisplayItem>, mut floats: Vec<Float>) -> Vec<Disp
 /// its paragraph on this page.
 ///
 /// Across, the references follow ECMA-376 Part 1, ST_RelFromH and ST_AlignH: the inside
-/// margin is the left one on odd pages and the right one on even pages; a column is the
-/// area inside the margins, as every section is laid out in one column. Word's renders
+/// margin is the left one on odd pages and the right one on even pages; a column is the one
+/// the anchor's line is in: that it is so in a section of more than one is a hypothesis
+/// until a Word render (#785). Word's renders
 /// confirm the page down and the column across, with a negative offset
 /// (`letter-cfpb-validation-notice`), and that the offset positions the frame, not the box
 /// its effects reach (the header logo of `report-hhs-usability-test-plan`). A paragraph's
@@ -372,7 +375,8 @@ pub(crate) fn float_position(
         HorizontalReference::InsideMargin => (right, page.width),
         HorizontalReference::OutsideMargin if page.odd => (right, page.width),
         HorizontalReference::OutsideMargin => (0.0, left),
-        HorizontalReference::Margin | HorizontalReference::Column => (left, right),
+        HorizontalReference::Margin => (left, right),
+        HorizontalReference::Column => (page.column[0], page.column[1]),
     };
     let across = match horizontal.placement() {
         HorizontalPlacement::Offset(offset) => start + offset.0,
@@ -2362,6 +2366,7 @@ mod tests {
             width: 600.0,
             height: 800.0,
             margins: [72.0, 72.0, 528.0, 728.0],
+            column: [72.0, 528.0],
             odd,
         };
         let at = |across: (HorizontalReference, HorizontalPlacement),

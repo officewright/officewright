@@ -1443,7 +1443,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             _ => at_bottom,
         };
         let setup = section.map_or_else(PageSetup::default, |section| *section.page());
-        let page_box = page_box(&setup, page.number);
+        let page_box = page_box(&setup, page.number).in_column(&body);
         let x = body.left;
         let mut items = Vec::new();
         let mut floats = Vec::new();

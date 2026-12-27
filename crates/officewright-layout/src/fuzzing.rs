@@ -1441,14 +1441,17 @@ pub fn paginate(
 ///   table as the most pieces it may be cut into, could not take that many;
 /// - every paragraph has a line, and every line is on exactly one page, in reading order,
 ///   a table's lines being the pieces it is put on pages in;
-/// - lines are inside the body of their page, but for a single line that nothing could
-///   move further, at the top of its page or below its table's header rows repeated
+/// - the areas of a page are columns of its sections, inside the page's body down the page,
+///   and are filled in order;
+/// - lines are inside their area down the page, but for a single line that nothing could
+///   move further, at the top of its area or below its table's header rows repeated
 ///   there, and for the room multiple line spacing adds below the text of the last line
-///   of a paragraph's lines on the page, and lines on a page do not overlap;
-/// - a table's header rows are repeated only at the top of a page, and only above more of
+///   of a paragraph's lines in the area, and lines in an area do not overlap;
+/// - a table's header rows are repeated only at the top of an area, and only above more of
 ///   that table;
-/// - each paragraph is on a page with its section's setup, and the first paragraph of a
-///   section that starts on a new page starts its page, a page of that section;
+/// - each paragraph is on a page with its section's setup, in the column of its section that
+///   its area is, and the first paragraph of a section that starts on a new page or in a
+///   new column starts its page, a page of that section, or its area;
 /// - page numbers grow by one within a section, and what pages draw is at finite places;
 /// - each clip a page starts ends on that page, and nothing ends a clip it did not start.
 pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Result<(), String> {
@@ -1468,8 +1471,9 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
             // values fields show on pages.
             let mut lines = 0;
             for flowed in &flow {
-                let setup = setup_of(flowed.section).unwrap_or_default();
-                let width = crate::pages::body(&setup).width;
+                let width = sections
+                    .get(flowed.section)
+                    .map_or(officewright_core::Pt(0.0), crate::pages::narrowest_column);
                 lines += match &flowed.content {
                     crate::pages::Content::Paragraph(paragraph, label) => {
                         crate::paragraph::lay_out_with(
@@ -1544,23 +1548,21 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
         }
     };
     for (number, page) in laid.pages.iter().enumerate() {
-        // Repeated header rows start the page, and more of their table follows them.
-        let repeated = page.fragments.iter().take_while(|f| f.repeated).count();
-        let misplaced = page.fragments.iter().skip(repeated).any(|f| f.repeated);
-        let alone = repeated > 0
-            && page.fragments.get(repeated).is_none_or(|after| {
-                page.fragments
-                    .first()
-                    .is_some_and(|first| first.paragraph != after.paragraph)
-            });
-        if misplaced || alone {
-            return Err(format!(
-                "page {number}: header rows repeated other than at its top above more of \
-                 their table"
-            ));
+        if let Some(problem) = areas_problem(page, sections) {
+            return Err(format!("page {number}: {problem}"));
         }
         let mut bottom = f64::NEG_INFINITY;
+        let mut above = None;
         for (position, fragment) in page.fragments.iter().enumerate() {
+            // Lines in another area than those above are at its top.
+            let starts_area = above.replace(fragment.area) != Some(fragment.area);
+            if starts_area {
+                bottom = f64::NEG_INFINITY;
+            }
+            let area = page
+                .areas
+                .get(fragment.area)
+                .ok_or_else(|| format!("page {number}: no area {}", fragment.area))?;
             skip_empty(&mut next);
             if (fragment.paragraph, fragment.lines.start) != next {
                 return Err(format!(
@@ -1593,6 +1595,16 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
                     page.section, fragment.paragraph, flowed.section
                 ));
             }
+            let column = sections.get(flowed.section).and_then(|section| {
+                crate::pages::column_body(section, area.column, (area.body.top, area.body.bottom))
+            });
+            if column != Some(area.body) {
+                return Err(format!(
+                    "page {number}: paragraph {} of section {} is in {:?}, which is not \
+                     column {} of its section",
+                    fragment.paragraph, flowed.section, area.body, area.column
+                ));
+            }
             let starts_section = fragment.lines.start == 0
                 && flowed.section > 0
                 && fragment
@@ -1600,34 +1612,43 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
                     .checked_sub(1)
                     .and_then(|before| flow.get(before))
                     .is_none_or(|before| before.section != flowed.section);
-            let continuous = sections
+            let start = sections
                 .get(flowed.section)
-                .is_some_and(|section| section.start() == SectionStart::Continuous);
-            if starts_section && !continuous && position != 0 {
+                .map(crate::ir::Section::start)
+                .unwrap_or_default();
+            let at_top = match start {
+                SectionStart::Continuous => true,
+                SectionStart::NextColumn => starts_area,
+                _ => position == 0 && fragment.area == 0,
+            };
+            if starts_section && !at_top {
                 return Err(format!(
                     "page {number}: section {} starts below paragraph {} of its page",
                     flowed.section,
                     fragment.paragraph - 1
                 ));
             }
-            if starts_section && !continuous && page.section != flowed.section {
+            let next_page = !matches!(start, SectionStart::Continuous | SectionStart::NextColumn);
+            if starts_section && next_page && page.section != flowed.section {
                 return Err(format!(
                     "page {number} of section {} holds the start of section {}",
                     page.section, flowed.section
                 ));
             }
-            // At the top of the page, or below the header rows its table repeats there.
+            // At the top of the area, or below the header rows its table repeats there.
             let forced = fragment.lines.len() == 1
                 && page.fragments.get(..position).is_some_and(|above| {
                     above
                         .iter()
+                        .rev()
+                        .take_while(|f| f.area == fragment.area)
                         .all(|f| f.repeated && f.paragraph == fragment.paragraph)
                 });
             let text_end = end - fragment.below_text.0;
-            if top < page.body.top.0 - 1e-6 || (text_end > page.body.bottom.0 + 1e-6 && !forced) {
+            if top < area.body.top.0 - 1e-6 || (text_end > area.body.bottom.0 + 1e-6 && !forced) {
                 return Err(format!(
-                    "page {number}: lines from {top} to {end} outside the body from {} to {}",
-                    page.body.top.0, page.body.bottom.0
+                    "page {number}: lines from {top} to {end} outside their area from {} to {}",
+                    area.body.top.0, area.body.bottom.0
                 ));
             }
         }
@@ -1698,6 +1719,63 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
         ));
     }
     Ok(())
+}
+
+/// What is wrong with the areas of `page` as columns of `sections`, and with where the header
+/// rows repeated on it are, if anything is: see [`check_pages`].
+fn areas_problem(page: &crate::pages::Page, sections: &[crate::ir::Section]) -> Option<String> {
+    if page.areas.is_empty() {
+        return Some("no area".to_owned());
+    }
+    let mut before: Option<crate::pages::Area> = None;
+    for (index, area) in page.areas.iter().enumerate() {
+        let column = sections.get(area.section).and_then(|section| {
+            crate::pages::column_body(section, area.column, (area.body.top, area.body.bottom))
+        });
+        if column != Some(area.body) {
+            return Some(format!(
+                "area {index} is no column of its section: {area:?}"
+            ));
+        }
+        // A page whose margins and frames leave no room has a body that ends above its top.
+        if area.body.top.0 < page.body.top.0 - 1e-6
+            || area.body.bottom.0 > page.body.bottom.0 + 1e-6
+        {
+            return Some(format!("area {index} is outside the body: {area:?}"));
+        }
+        // The first column of a section, or the one after the area before.
+        let follows = before.map_or(area.column == 0, |before| {
+            area.column == before.column + 1 && area.body.top == before.body.top
+        });
+        if !follows {
+            return Some(format!(
+                "area {index} does not follow the one before: {area:?}"
+            ));
+        }
+        before = Some(*area);
+        // Repeated header rows start the area, and more of their table follows them.
+        let fragments = page.area_fragments(index);
+        let repeated = fragments.iter().take_while(|f| f.repeated).count();
+        let misplaced = fragments.iter().skip(repeated).any(|f| f.repeated);
+        let alone = repeated > 0
+            && fragments.get(repeated).is_none_or(|after| {
+                fragments
+                    .first()
+                    .is_some_and(|first| first.paragraph != after.paragraph)
+            });
+        if misplaced || alone {
+            return Some(format!(
+                "header rows repeated other than at the top of area {index} above more of \
+                 their table"
+            ));
+        }
+    }
+    // The areas are filled in order, so that `area_fragments` finds them.
+    let mut filled = page.fragments.iter().map(|fragment| fragment.area);
+    let mut last = 0;
+    filled
+        .any(|area| std::mem::replace(&mut last, area) > area)
+        .then(|| "lines in an area before those above".to_owned())
 }
 
 /// Whether each clip that `items` start ends among them, and no clip ends that they did not
