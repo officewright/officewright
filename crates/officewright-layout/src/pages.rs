@@ -18,7 +18,7 @@ use crate::error::{Error, Result};
 use crate::fonts::Fonts;
 use crate::ir::{
     Block, Border, CompatFlag, CompatMode, Document, FieldKind, HorizontalReference, Inline,
-    MAX_TABLE_DEPTH, PageSetup, PageVerticalAlign, Paragraph, ParagraphProps, Row, Section,
+    MAX_TABLE_DEPTH, NoteId, PageSetup, PageVerticalAlign, Paragraph, ParagraphProps, Row, Section,
     SectionStart, Table, VerticalReference, Wrap,
 };
 use crate::itemize::{self, FieldValues, Item};
@@ -31,10 +31,14 @@ use crate::shape::Shaper;
 use crate::tables::{self, BandEnd, Context, Drawn, Prepared};
 use crate::wrap::{Around, Exclusion, MAX_EXCLUSIONS, MAX_PAGE_OUTLINE_POINTS};
 
+mod endnotes;
+#[cfg(test)]
+mod endnotes_tests;
 mod footnotes;
 #[cfg(test)]
 mod wrap_tests;
 
+use endnotes::{Endnote, Endnotes};
 use footnotes::{NoteLayouts, PageNotes, Specials, Waiting};
 
 /// Lengths closer than this are equal, so that lines that reach the bottom of the body
@@ -119,6 +123,8 @@ pub(crate) struct Flowed<'a> {
     pub(crate) section: usize,
     pub(crate) content: Content<'a>,
     pub(crate) location: Location,
+    /// What of the endnotes it is, none for the body's text.
+    pub(crate) endnote: Option<Endnote>,
 }
 
 impl<'a> Flowed<'a> {
@@ -129,15 +135,33 @@ impl<'a> Flowed<'a> {
             Content::Table(..) => None,
         }
     }
+
+    /// The endnote it is of, whose number it shows where it asks for it.
+    fn note(&self) -> Option<NoteId> {
+        match self.endnote {
+            Some(Endnote::Note(note)) => Some(note),
+            _ => None,
+        }
+    }
+
+    /// Whether it is kept with what follows it: where its paragraph asks for it, and the
+    /// separator of endnotes with their first lines (a hypothesis, see `endnotes`).
+    fn keeps_next(&self) -> bool {
+        self.endnote == Some(Endnote::Separator)
+            || self
+                .paragraph()
+                .is_some_and(|paragraph| paragraph.props().keep_next())
+    }
 }
 
 /// The paragraphs and tables of the body of every section of `document`, in reading
-/// order.
+/// order, and the endnotes after them.
 pub(crate) fn flow<'a>(document: &'a Document, fonts: &mut Fonts<'_>) -> Result<Vec<Flowed<'a>>> {
     let mut out = Vec::new();
     let mut location = Location::default();
     // The lists of the body count on from section to section.
     let mut counters = Counters::default();
+    let mut endnotes = Endnotes::default();
     location.push(Step::Field("sections"));
     for (index, section) in document.sections().iter().enumerate() {
         location.push(Step::Index(index));
@@ -152,7 +176,10 @@ pub(crate) fn flow<'a>(document: &'a Document, fonts: &mut Fonts<'_>) -> Result<
         walk.blocks(section.blocks())?;
         location.pop();
         location.pop();
+        endnotes.collect(document, index);
     }
+    let last = document.sections().len().saturating_sub(1);
+    endnotes.put(document, last, &mut out, fonts)?;
     report_list_formats(&counters, fonts);
     Ok(out)
 }
@@ -222,6 +249,7 @@ impl<'a> Walk<'a, '_> {
                 section: self.section,
                 content,
                 location: self.location.clone(),
+                endnote: None,
             });
             self.location.pop();
         }
@@ -479,6 +507,7 @@ fn paginate_wrapping<S: PageSink>(
             frame_laid_budget: max_frame_laid,
             totals: totals.clone(),
             notes: Arc::clone(&notes),
+            note: None,
             frames: HashMap::new(),
             footnotes: Vec::new(),
             placed: HashSet::new(),
@@ -1075,6 +1104,8 @@ struct Pager<'d, 'f, 'b, S> {
     totals: Totals,
     /// The numbers of the notes, which the references show.
     notes: Arc<NoteNumbers>,
+    /// The endnote that what of the flow is laid out is of, which shows its number.
+    note: Option<NoteId>,
     /// The last layout of each header and footer, by section, side and kind: kept while
     /// its `PAGE` fields show the same, and for its paragraphs without fields after.
     frames: HashMap<FrameKey, Rc<Frame<'d>>>,
@@ -1133,6 +1164,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // which keeps the paragraph mark on the page of the break.
         let mut pending_break = false;
         while let Some(flowed) = flow.get(index) {
+            self.note = flowed.note();
             // The sections from the last one started up to this paragraph's, those
             // without paragraphs included.
             let mut kept_top = false;
@@ -1290,7 +1322,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // here later, unless it starts at the top of a page, from where a chain does not
             // move: its first page stays until then.
             let page_field = has_page_field(paragraph);
-            let starts_chain = props.keep_next() && !checkpoint.at_top;
+            let starts_chain = flowed.keeps_next() && !checkpoint.at_top;
             if page_field || starts_chain {
                 self.keep_from = self.keep_from.min(checkpoint.pages.saturating_sub(1));
             }
@@ -1455,7 +1487,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
             }
             chain = match chain {
-                _ if !props.keep_next() => None,
+                _ if !flowed.keeps_next() => None,
                 // Its last lines, kept with the next paragraph, start a page after the
                 // break inside it: the chain starts there, at the top of a page, and
                 // moving it would only take the lines before the break along.
@@ -1741,6 +1773,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         else {
             return Ok((self.page_count().saturating_sub(1), false));
         };
+        self.note = flowed.note();
         let props = paragraph.props();
         let keep_lines = props.keep_lines();
         let widow_control = props.widow_control();
@@ -2947,6 +2980,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             };
             let values = FieldValues {
                 page: number,
+                note: None,
                 ..self.field_values(section)
             };
             let margins = setup.margins();
@@ -3123,7 +3157,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         Ok(())
     }
 
-    /// The values of the fields of section `section` on the current page.
+    /// The values of the fields of section `section` on the current page, for what of the
+    /// flow is laid out.
     fn field_values(&self, section: usize) -> FieldValues {
         let format = self
             .document
@@ -3140,7 +3175,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             pages: self.totals.pages,
             section_pages: self.totals.section(section),
             notes: Arc::clone(&self.notes),
-            note: None,
+            note: self.note,
         }
     }
 
@@ -19086,24 +19121,42 @@ mod tests {
     }
 
     #[test]
-    fn an_endnote_s_text_is_not_placed_with_its_reference() {
+    fn an_endnote_goes_under_the_text_and_not_among_its_page_s_footnotes() {
         use crate::ir::{Note, NoteKind, NotePosition};
+        // A line referencing an endnote and a footnote, then another: the footnote goes to
+        // the bottom of the page, and the endnote, without a separator here, under the text.
         let document = with_notes(
             setup(),
             NotePosition::PageBottom,
             Inline::separator,
-            |document, style, _| {
-                let note = document.add_note(Note::new(
+            |document, style, mark| {
+                let end = document.add_note(Note::new(
                     NoteKind::Endnote,
                     [holding(style, vec![Inline::text("E", style)])],
                 ));
-                vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))]
+                let foot = footnote(document, (style, mark), 1, spacing(0.0, 0.0));
+                vec![
+                    referencing(style, (0, 1), &[end, foot], spacing(0.0, 0.0)),
+                    lines(style, 1, spacing(0.0, 0.0)),
+                ]
             },
         );
-        let (laid, _) = laid(&document, 10);
-        let (separators, texts) = separators_and_texts(&laid.expect("pages").pages[0]);
-        assert_eq!(separators, [0.0; 0]);
-        assert_eq!(texts, [("Ai".to_owned(), 36.0)]);
+        let (pages, _) = noted_pages(&document);
+        assert_eq!(
+            pages,
+            [(
+                vec![153.75],
+                vec![
+                    at("Ai", 36.0),
+                    at("1", 36.0),
+                    at("A", 56.0),
+                    at("A", 76.0),
+                    at("E", 96.0),
+                    at("1", raised(176.0)),
+                    at("N", 176.0)
+                ]
+            )]
+        );
     }
 
     #[test]
