@@ -131,8 +131,9 @@ fn text_is_drawn_on_its_baseline_with_its_source_text() -> TestResult {
         first.starts_with("glyphs Liberation Sans 220 #000000 @0,"),
         "{first}"
     );
-    // The capitals are drawn, the text as written is what they stand for.
-    assert!(second.contains("\"world\""), "{second}");
+    // The capitals are drawn, and they stand for themselves in the text, as in Word's
+    // PDF (#768).
+    assert!(second.contains("\"WORLD\""), "{second}");
     // Both on the baseline.
     assert_eq!(at(first).1, BASELINE);
     assert_eq!(at(second).1, BASELINE);
@@ -141,8 +142,9 @@ fn text_is_drawn_on_its_baseline_with_its_source_text() -> TestResult {
 
 #[test]
 fn capitals_that_draw_more_characters_keep_their_text_on_the_line_that_draws_it() -> TestResult {
-    // In capitals, `ß` is drawn `SS`. Broken into lines, each line's glyph runs stand for
-    // its own words as written, so that copying a page gives the text on it.
+    // In capitals, `ß` is drawn `SS`, which the text has too. Broken into lines, each
+    // line's glyph runs stand for its own words, so that copying a page gives the text on
+    // it.
     let book = book()?;
     let mut document = Document::default();
     let caps = document.add_run_style(base().with_caps(true));
@@ -158,7 +160,7 @@ fn capitals_that_draw_more_characters_keep_their_text_on_the_line_that_draws_it(
     // One word a line, the space after it hanging past the end in a run of its own.
     assert_eq!(
         texts,
-        ["straße", " ", "maße", " ", "fuß", " ", "groß"],
+        ["STRASSE", " ", "MASSE", " ", "FUSS", " ", "GROSS"],
         "{}",
         painted.text()
     );
@@ -1206,18 +1208,19 @@ fn a_tab_in_complex_script_text_has_the_complex_script_font() -> TestResult {
 
 #[test]
 fn text_whose_drawn_and_source_bytes_differ_keeps_its_text() -> TestResult {
-    // In capitals, `ı` (two bytes) is drawn `I` (one) and `ſ` (two) `S` (one): as many
-    // characters, fewer bytes.
+    // In Symbol, which is not installed, its code U+F061 (three bytes) is drawn `α` (two),
+    // U+F031 (three) `1` (one) and `x` (one) `ξ` (two): as many characters, other bytes.
     let book = book()?;
     let mut document = Document::default();
-    let caps = document.add_run_style(base().with_caps(true));
+    let symbol = document.add_run_style(base().with_fonts(RunFonts::new("Symbol")));
     let plain = document.add_run_style(base());
-    // A run after it, of plain text, has its own text too.
+    // A run after it, of plain text, has its own text too. The dump writes the codes
+    // escaped.
     let inlines = vec![
-        Inline::text("ıſxyz ıſ", caps),
+        Inline::text("\u{F061}\u{F062}xyz \u{F031}\u{F032}", symbol),
         Inline::text(" and plain words after", plain),
     ];
-    let paragraph = one_paragraph(caps, inlines);
+    let paragraph = one_paragraph(plain, inlines);
     let painted = paint(&book, &document, &[paragraph]);
     let texts: Vec<&str> = items(&painted, "glyphs")
         .iter()
@@ -1225,7 +1228,7 @@ fn text_whose_drawn_and_source_bytes_differ_keeps_its_text() -> TestResult {
         .collect();
     assert_eq!(
         texts.concat(),
-        "ıſxyz ıſ and plain words after",
+        r"\u{f061}\u{f062}xyz \u{f031}\u{f032} and plain words after",
         "{}",
         painted.text()
     );
