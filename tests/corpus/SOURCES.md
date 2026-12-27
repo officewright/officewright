@@ -529,22 +529,23 @@ Made from PDFs exported by Microsoft Word, Excel or PowerPoint from the document
 and says so in the Application column.
 
 The PDFs are not committed: they hold subsets of the fonts the application used,
-Microsoft's among them. The maintainer keeps them; each row gives the PDF's SHA-256. For
-every document `scripts/corpus-import.py` writes a folder `reference/<group>/<name>/` with
+Microsoft's among them. The maintainer keeps them, but for those read with poppler
+24.02.0, which are lost (below); each row gives the PDF's SHA-256. For every document
+`scripts/corpus-import.py` writes a folder `reference/<group>/<name>/` with
 `page-001.png`, ... (every page rasterized by poppler's `pdftoppm` at 110 dpi in 8-bit
-grey) and `geometry.json` (page sizes, the boxes of every line and word from
-`pdftotext -bbox-layout` in points from the top left of the page, the page count, and Word's
-page breaks). Fonts the PDF only references without embedding them are embedded into a
-temporary copy of it before rasterizing, from the maintainer's own installed font files, so
-the PNG files show Word's glyphs; the Notes name each such font by version and SHA-256, never
-by path. No Windows font is named Helvetica: Windows draws Helvetica and Helvetica,Bold with
-Arial and Arial Bold, and so do the rasters, with a note "drawn with ArialMT as Windows
-substitutes it".
+grey) and `geometry.json` (page sizes, the boxes of every line and word from `pdftotext
+-bbox-layout` in points from the top left of the page, the page count, and Word's page
+breaks). Fonts the PDF only references without embedding them are embedded into a
+temporary copy of it before rasterizing, from the maintainer's own installed font files,
+so the PNG files show Word's glyphs; the Notes name each such font by version and
+SHA-256, never by path. No Windows font is named Helvetica: Windows draws Helvetica and
+Helvetica,Bold with Arial and Arial Bold, and so do the rasters, with a note "drawn with
+ArialMT as Windows substitutes it".
 
-The PDFs are read with poppler 26, the major version whose `pdftotext` reads our PDFs in CI's
-corpus runner; `corpus-import.py` refuses another, since `pdftotext` 24.02 groups letters drawn
-over each other into other words and lines (#571). The references whose rows name poppler
-24.02.0 were read before that rule, and their PDFs are lost. Our own PDFs of those documents
+The PDFs are read with poppler 26, the major version whose `pdftotext` reads our PDFs in
+CI's corpus runner; `corpus-import.py` refuses another, since `pdftotext` 24.02 groups
+letters drawn over each other into other words and lines (#571). The references whose
+rows name poppler 24.02.0 were read before that rule. Our own PDFs of those documents
 read the same with 24.02.0 and 26.11.0.
 
 Word saves each document again before it exports it, and the PDF is made from that saved
