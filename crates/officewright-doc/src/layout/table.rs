@@ -5,6 +5,9 @@
 //! exceptions and, but for the cell margins, of a style's conditional formats, and the
 //! properties the IR has no place for yet are not applied; each is listed.
 
+use std::iter::Peekable;
+use std::ops::Range;
+
 use officewright_core::Pt;
 use officewright_layout::ReportKind;
 use officewright_layout::ir;
@@ -48,16 +51,10 @@ impl<'a> Translator<'a> {
         let props = &parts.first()?.props;
         self.table_depth += 1;
         let mut rows = Vec::new();
-        let count = parts.len();
-        for (index, (&table, part)) in tables.iter().zip(&parts).enumerate() {
-            // The place of the last table's last row with cells, so that the joined table's
-            // last row ends with the bottom border of its table or its own exceptions.
-            let last_row = if index + 1 == count {
-                last_row_with_cells(table)
-            } else {
-                0
-            };
-            let mut own_rows = 0;
+        // The row with cells before the one translated, and those from it on.
+        let mut previous = None;
+        let mut ahead = rows_with_cells(&tables);
+        for (&table, part) in tables.iter().zip(&parts) {
             for content in table.content() {
                 // A bookmark between rows starts at the next paragraph, the row's first.
                 let row = match content {
@@ -68,19 +65,19 @@ impl<'a> Translator<'a> {
                     }
                     _ => continue,
                 };
-                own_rows += 1;
                 self.path
                     .extend([Step::Field("rows"), Step::Index(rows.len())]);
-                let top = rows.is_empty();
-                let exceptional = self.row_table_props(row, &part.props, props, top);
+                let first = rows.is_empty();
+                let exceptional = self.row_table_props(row, &part.props, props, first);
                 let own = exceptional.as_deref().unwrap_or(&part.props);
-                let join = (count > 1 || exceptional.is_some()).then(|| Join {
-                    edges: &part.edges,
-                    own,
-                    joined: props,
-                    top,
-                    bottom: own_rows == last_row,
+                let this = ahead.next_if(|(_, next)| next.place().1 == row.place().1);
+                let join = (parts.len() > 1 || exceptional.is_some()).then(|| {
+                    // A row without cells, which is left out, has nothing to place.
+                    let next = this.and_then(|_| ahead.peek().copied());
+                    let previous = this.and(previous);
+                    Join::new(part, own, &parts, [previous, next])
                 });
+                previous = this.or(previous);
                 if let Some(row) = self.row(row, own, &part.starts, join.as_ref()) {
                     rows.push(row);
                 }
@@ -435,19 +432,13 @@ impl<'a> Translator<'a> {
             },
             None => ir::RowHeight::Auto,
         };
-        // A negative count, or one too large, is 0.
-        let count = |value: Option<i64>| {
-            value
-                .and_then(|value| u16::try_from(value).ok())
-                .unwrap_or(0)
-        };
         ir::Row::default()
             .with_height(height)
             .with_cant_split(properties.cant_split().unwrap_or(false))
             .with_header(properties.header().unwrap_or(false))
-            .with_grid_before(count(properties.grid_before()))
+            .with_grid_before(column_count(properties.grid_before()))
             .with_width_before(preferred(properties.width_before()))
-            .with_grid_after(count(properties.grid_after()))
+            .with_grid_after(column_count(properties.grid_after()))
             .with_width_after(preferred(properties.width_after()))
     }
 
@@ -609,6 +600,14 @@ impl<'a> Translator<'a> {
     }
 }
 
+/// How many columns a row leaves before or after its cells; a negative count, or one too
+/// large, is 0.
+fn column_count(value: Option<i64>) -> u16 {
+    value
+        .and_then(|value| u16::try_from(value).ok())
+        .unwrap_or(0)
+}
+
 /// A cell's span, 1 for none or one out of range, and whether it continues a horizontal
 /// merge, from its `w:gridSpan` and `w:hMerge`.
 fn span_and_continues(grid_span: Option<i64>, merge: Option<CellMerge>) -> (u16, bool) {
@@ -697,6 +696,23 @@ fn finish_row(head: ir::Row, cells: Vec<ir::Cell>, join: Option<&Join<'_>>, end:
     head.with_cells(cells)
 }
 
+/// A row with cells, with the place of its table among those joined.
+type PlacedRow<'a> = (usize, TableRow<'a>);
+
+/// The rows with cells of tables joined, or of one, in order: a row without cells is left
+/// out ([`Translator::row`]). Boxed, so that it takes little room in the frame of
+/// [`Translator::tables`], which every nested table repeats (#187).
+#[inline(never)]
+fn rows_with_cells<'t, 'a: 't>(
+    tables: &'t [Table<'a>],
+) -> Peekable<Box<dyn Iterator<Item = PlacedRow<'a>> + 't>> {
+    let rows = tables.iter().enumerate();
+    let rows = rows.flat_map(|(index, table)| table.rows().map(move |row| (index, row)));
+    let rows: Box<dyn Iterator<Item = PlacedRow<'a>> + 't> =
+        Box::new(rows.filter(|(_, row)| row.cells().next().is_some()));
+    rows.peekable()
+}
+
 /// Where a row goes whose table properties may be others than those of the IR's table: a
 /// row of a table joined into another (#701), or one with table property exceptions
 /// (`w:tblPrEx`), as Word writes the former when it saves the document.
@@ -710,27 +726,65 @@ struct Join<'j> {
     own: &'j ir::TableProps,
     /// The properties of the joined table, the first table's.
     joined: &'j ir::TableProps,
-    /// Whether the row is the joined table's first, whose top is the table's edge.
-    top: bool,
-    /// Whether the row is the joined table's last, whose bottom is the table's edge.
-    bottom: bool,
+    /// The columns of the joined grid that the cells of the row above cover, none for the
+    /// first row; found only for a row whose borders are not the joined table's.
+    above: Range<usize>,
+    /// Those that the cells of the row below cover, none for the last row.
+    below: Range<usize>,
 }
 
-impl Join<'_> {
-    /// The joined grid's edge at edge `own` of the row's own grid; past its end, as far
-    /// past the joined grid's edge at its end: the cells a row has past its own grid take
-    /// the joined grid's next columns, and lie past its end where it has no more.
-    fn edge(&self, own: usize) -> usize {
-        let last = self.edges.len().saturating_sub(1);
-        match self.edges.get(own) {
-            Some(edge) => *edge,
-            None => self
-                .edges
-                .last()
-                .copied()
+/// The joined grid's edge at edge `own` of the grid of a table with these `edges`; past its
+/// end, as far past the joined grid's edge at its end: the cells a row has past its own grid
+/// take the joined grid's next columns, and lie past its end where it has no more.
+fn joined_edge(edges: &[usize], own: usize) -> usize {
+    let last = edges.len().saturating_sub(1);
+    match edges.get(own) {
+        Some(edge) => *edge,
+        None => edges
+            .last()
+            .copied()
+            .unwrap_or_default()
+            .saturating_add(own.saturating_sub(last)),
+    }
+}
+
+/// The columns of the joined grid that a row's cells cover, from the first cell's to the
+/// last's, which follow each other without a gap; `edges` are its table's.
+fn covered(row: TableRow<'_>, edges: &[usize]) -> Range<usize> {
+    let before = usize::from(column_count(row.properties().grid_before()));
+    let spans = merged_spans(row).into_iter().map(usize::from);
+    let end = spans.fold(before, usize::saturating_add);
+    joined_edge(edges, before)..joined_edge(edges, end)
+}
+
+impl<'j> Join<'j> {
+    /// The place of a row of `part`, one of `parts`, with the properties `own`, between the
+    /// rows with cells before and after it.
+    #[inline(never)]
+    fn new(
+        part: &'j Part,
+        own: &'j ir::TableProps,
+        parts: &'j [Part],
+        beside: [Option<PlacedRow<'_>>; 2],
+    ) -> Self {
+        let joined = parts.first().map_or(&part.props, |first| &first.props);
+        let [above, below] = beside.map(|row| {
+            row.filter(|_| own.borders() != joined.borders())
+                .and_then(|(table, row)| Some(covered(row, &parts.get(table)?.edges)))
                 .unwrap_or_default()
-                .saturating_add(own.saturating_sub(last)),
+        });
+        Self {
+            edges: &part.edges,
+            own,
+            joined,
+            above,
+            below,
         }
+    }
+
+    /// The joined grid's edge at edge `own` of the row's own grid.
+    fn edge(&self, own: usize) -> usize {
+        joined_edge(self.edges, own)
     }
 
     /// How many columns of the joined grid lie where `count` columns of the own grid lie
@@ -755,11 +809,12 @@ impl Join<'_> {
     /// joined grid; `first` and `last` say whether it is the row's first and last.
     fn cell(&self, cell: ir::Cell, from: usize, first: bool, last: bool) -> ir::Cell {
         let span = self.columns(from, usize::from(cell.grid_span())).max(1);
-        let sides = if self.own.borders() == self.joined.borders() {
-            cell.borders()
-        } else {
-            self.sides(cell.borders(), first, last)
-        };
+        let end = from.saturating_add(usize::from(cell.grid_span()));
+        let sides = self.sides(
+            cell.borders(),
+            self.edge(from)..self.edge(end),
+            [first, last],
+        );
         // What differs from the joined table's, for a cell without its own.
         let margins = Some(self.own.cell_margins());
         let margins = margins.filter(|own| *own != self.joined.cell_margins());
@@ -773,43 +828,43 @@ impl Join<'_> {
             .with_shading(shading)
     }
 
-    /// The sides of a cell with those it has none of from its row's own borders: an inner
-    /// edge's but at the row's ends and the joined table's top and bottom, as Word takes a
-    /// row's exceptions. A table's border that is not written is none. That the top of the
-    /// first row is the exceptions' top border is a hypothesis: no reference has exceptions
-    /// with borders there.
-    fn sides(&self, sides: ir::CellBorders, first: bool, last: bool) -> ir::CellBorders {
-        let borders = self.own.borders();
-        let side = |written: ir::BorderSide, table: ir::BorderSide| match (written, table) {
-            (ir::BorderSide::Inherit, ir::BorderSide::Inherit) => ir::BorderSide::None,
-            (ir::BorderSide::Inherit, table) => table,
-            (written, _) => written,
+    /// The sides of a cell over these columns of the joined grid with those it has none of
+    /// from its row's own borders; `ends` says whether it is the row's first and last cell.
+    /// A side whose border is the joined table's too is left to the layout, which takes it
+    /// from there. A border that is not written is none.
+    ///
+    /// As the layout does with a table's, a side takes the row's outer border where no cell
+    /// lies across from it, and its inside one elsewhere: at the top and bottom of the
+    /// joined table and where the row above or below it is shorter. That Word does so with a
+    /// row's exceptions is a hypothesis: no reference has their borders in a first row or
+    /// beside a shorter one. A cell with others across from a part of a side alone is taken
+    /// as one with others across from all of it, since the IR's cell has one border a side.
+    fn sides(
+        &self,
+        sides: ir::CellBorders,
+        columns: Range<usize>,
+        ends: [bool; 2],
+    ) -> ir::CellBorders {
+        type Side = fn(&ir::TableBorders) -> ir::BorderSide;
+        let (own, joined) = (self.own.borders(), self.joined.borders());
+        let side = |written: ir::BorderSide, outer: bool, edge: Side, inside: Side| {
+            let taken = if outer { edge } else { inside };
+            match (written, taken(&own)) {
+                (ir::BorderSide::Inherit, border) if border == taken(&joined) => written,
+                (ir::BorderSide::Inherit, ir::BorderSide::Inherit) => ir::BorderSide::None,
+                (ir::BorderSide::Inherit, border) => border,
+                _ => written,
+            }
         };
-        let top = if self.top {
-            borders.top()
-        } else {
-            borders.inside_horizontal()
-        };
-        let bottom = if self.bottom {
-            borders.bottom()
-        } else {
-            borders.inside_horizontal()
-        };
-        let start = if first {
-            borders.start()
-        } else {
-            borders.inside_vertical()
-        };
-        let end = if last {
-            borders.end()
-        } else {
-            borders.inside_vertical()
-        };
+        let apart = |cells: &Range<usize>| columns.end <= cells.start || cells.end <= columns.start;
+        let (above, below) = (apart(&self.above), apart(&self.below));
+        let [first, last] = ends;
+        let (across, down): (Side, Side) = (|b| b.inside_horizontal(), |b| b.inside_vertical());
         sides
-            .with_top(side(sides.top(), top))
-            .with_bottom(side(sides.bottom(), bottom))
-            .with_start(side(sides.start(), start))
-            .with_end(side(sides.end(), end))
+            .with_top(side(sides.top(), above, |b| b.top(), across))
+            .with_bottom(side(sides.bottom(), below, |b| b.bottom(), across))
+            .with_start(side(sides.start(), first, |b| b.start(), down))
+            .with_end(side(sides.end(), last, |b| b.end(), down))
     }
 }
 
@@ -846,25 +901,6 @@ fn rows_of(table: Table<'_>) -> usize {
         .content()
         .filter(|content| matches!(content, TableContent::Row(_)))
         .count()
-}
-
-/// The place among a table's rows, from 1, of its last row with a cell, or 0: a row
-/// without cells is left out ([`Translator::row`]).
-fn last_row_with_cells(table: Table<'_>) -> usize {
-    let rows = table.content().filter_map(|content| match content {
-        TableContent::Row(row) => Some(row),
-        _ => None,
-    });
-    let mut last = 0;
-    for (place, row) in rows.enumerate() {
-        if row
-            .content()
-            .any(|content| matches!(content, RowContent::Cell(_)))
-        {
-            last = place + 1;
-        }
-    }
-    last
 }
 
 /// Whether the rows of a table of properties `own` lose nothing by taking those of the

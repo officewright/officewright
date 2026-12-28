@@ -2,8 +2,8 @@
 //! the rows of tables it joins, and the cell margins of a table style's conditional
 //! formats.
 
-use super::joined_formats::{OFF, ON, in_style, parts, styles};
-#[cfg(feature = "pdf")]
+use super::joined_formats::{OFF, ON, body_tables, in_style, parts, styles};
+use super::table_styles::open_with;
 use super::*;
 
 /// A row of `cells` cells with these exceptions, none when empty, and these `w:trPr`
@@ -104,9 +104,9 @@ fn gives_a_row_the_row_properties_of_the_formats_its_own_options_turn_on() {
     for (own, header) in [("", Some(true)), (OFF, None)] {
         let rows = [row(own, "", 1), row("", "", 1)];
         let body = format!("{}<w:p/>", table(&in_style("Heads", ON), &rows));
-        let document = super::table_styles::open_with(&styles, &body);
+        let document = open_with(&styles, &body);
         let mut formats = document.formats();
-        let tables = super::joined_formats::body_tables(&document);
+        let tables = body_tables(&document);
         let first = tables[0].rows().next().unwrap();
         assert_eq!(formats.row_properties(first).header(), header);
     }
@@ -121,7 +121,6 @@ mod translated {
 
     use super::super::joined_tables::{borders, joined, sides};
     use super::super::layout::translate;
-    use super::super::table_styles::open_with;
     use super::*;
 
     const INHERIT: [&str; 4] = ["inherit"; 4];
@@ -220,25 +219,151 @@ mod translated {
         }
     }
 
+    /// The sides of every cell of a table's row.
+    fn row_sides(translation: &Translation, at: usize) -> Vec<[String; 4]> {
+        let row = &joined(translation).rows()[at];
+        row.cells().iter().map(sides).collect()
+    }
+
+    #[test]
+    fn leaves_the_sides_where_a_row_has_its_table_s_borders_to_the_table() {
+        // A table with lines around it alone, whose middle row is longer than the others and
+        // sets its left border: the layout draws the table's top and bottom border over and
+        // under its last cell, which has none above or below it, and no line elsewhere.
+        let rows = [
+            row("", "", 2),
+            row(&borders([0, 16, 0, 0, 0, 0]), "", 3),
+            row("", "", 2),
+        ];
+        let translation = translated("", &table(&borders([8, 8, 8, 8, 0, 0]), &rows));
+        let mut first = INHERIT;
+        first[1] = "2";
+        assert_eq!(row_sides(&translation, 1), [first, INHERIT, INHERIT]);
+    }
+
+    #[test]
+    fn takes_a_row_s_outer_borders_where_no_cell_lies_across() {
+        let own = borders([2, 4, 12, 16, 20, 24]);
+        let sides_of = |rows: &[String], at: usize| {
+            row_sides(&translated("", &table(&borders([8; 6]), rows)), at)
+        };
+        let (short, long) = (row("", "", 2), row("", "", 3));
+        let excepted = row(&own, "", 3);
+        // The top 0.25 pt and the bottom 1.5 pt beside a shorter row, insideH 2.5 pt else.
+        let last = |above: &str, below: &str| [above, "3", below, "2"].map(str::to_owned);
+        for (above, below, top, bottom) in [
+            (&short, &short, "0.25", "1.5"),
+            (&short, &long, "0.25", "2.5"),
+            (&long, &short, "2.5", "1.5"),
+            (&long, &long, "2.5", "2.5"),
+        ] {
+            let rows = [above.clone(), excepted.clone(), below.clone()];
+            let sides = sides_of(&rows, 1);
+            assert_eq!(sides[0], ["2.5", "0.5", "2.5", "3"]);
+            assert_eq!(sides[1], ["2.5", "3", "2.5", "3"]);
+            assert_eq!(sides[2], last(top, bottom));
+        }
+        // A row without cells is left out, so the one after it is the next.
+        let empty = "<w:tr/>".to_owned();
+        let rows = [
+            short.clone(),
+            empty.clone(),
+            excepted.clone(),
+            empty.clone(),
+            short.clone(),
+        ];
+        let sides = sides_of(&rows, 1);
+        assert_eq!(sides[1], ["2.5", "3", "2.5", "3"]);
+        assert_eq!(sides[2], last("0.25", "1.5"));
+        // Rows that start later, by a column the excepted row has a cell in.
+        let later = row("", r#"<w:gridBefore w:val="1"/>"#, 2);
+        let sides = sides_of(&[later.clone(), excepted.clone(), later], 1);
+        assert_eq!(sides[0], ["0.25", "0.5", "1.5", "3"]);
+        assert_eq!(sides[1], ["2.5", "3", "2.5", "3"]);
+        // A cell with others across from a part of it alone has one border there: insideH.
+        let wide = row(&own, "", 2).replace(
+            "</w:tc><w:tc>",
+            r#"</w:tc><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr>"#,
+        );
+        let sides = sides_of(&[short.clone(), wide.clone(), short], 1);
+        assert_eq!(sides[1], last("2.5", "2.5"));
+        let far = row("", r#"<w:gridBefore w:val="2"/>"#, 1);
+        let sides = sides_of(&[far.clone(), wide.clone(), far], 1);
+        assert_eq!(sides[1], last("2.5", "2.5"));
+        // The span counts of a cell above and below too.
+        let covering = wide.replace(&format!("<w:tblPrEx>{own}</w:tblPrEx>"), "");
+        let sides = sides_of(&[covering.clone(), excepted, covering], 1);
+        assert_eq!(sides[2], last("2.5", "2.5"));
+    }
+
+    #[test]
+    fn gives_a_joined_table_s_cells_past_the_one_above_an_outer_border() {
+        // The second table is wider than the first: 150 pt in columns of 50 pt after 75 pt in
+        // one. Its second cell has the first table's across from a part of it, its third none.
+        let sides_after = |columns: &[u32], second: [u32; 6]| {
+            let grid: String = columns
+                .iter()
+                .map(|width| format!(r#"<w:gridCol w:w="{width}"/>"#))
+                .collect();
+            let first = table(&borders([8, 8, 8, 8, 0, 0]), &[row("", "", columns.len())])
+                .replace(&r#"<w:gridCol w:w="1000"/>"#.repeat(3), &grid);
+            let second = table(&borders(second), &[row("", "", 3), row("", "", 3)]);
+            let translation = translated("", &format!("{first}{second}"));
+            [1, 2].map(|at| row_sides(&translation, at))
+        };
+        let sides_under = |second: [u32; 6]| sides_after(&[1500], second);
+        // Borders as the first table's are left to the layout, which draws the outer border
+        // over the third cell; they are so too where the left one alone is another.
+        assert_eq!(
+            sides_under([8, 8, 8, 8, 0, 0]),
+            [vec![INHERIT; 3], vec![INHERIT; 3]]
+        );
+        let mut start = INHERIT;
+        start[1] = "2";
+        let rows = vec![start, INHERIT, INHERIT];
+        assert_eq!(sides_under([8, 16, 8, 8, 0, 0]), [rows.clone(), rows]);
+        // Borders of its own throughout: the top over the third cell alone.
+        assert_eq!(
+            sides_under([2, 4, 12, 16, 20, 24]),
+            [
+                [
+                    ["2.5", "0.5", "2.5", "3"],
+                    ["2.5", "3", "2.5", "3"],
+                    ["0.25", "3", "2.5", "2"]
+                ],
+                [
+                    ["2.5", "0.5", "1.5", "3"],
+                    ["2.5", "3", "1.5", "3"],
+                    ["2.5", "3", "1.5", "2"]
+                ]
+            ]
+        );
+        // After a table of 50 pt in two columns, only the first cell has cells above it.
+        let [under, _] = sides_after(&[500, 500], [2, 4, 12, 16, 20, 24]);
+        let tops: Vec<&str> = under.iter().map(|sides| sides[0].as_str()).collect();
+        assert_eq!(tops, ["2.5", "0.25", "0.25"]);
+    }
+
     #[test]
     fn lays_a_row_s_borders_over_its_table_s_and_its_style_s() {
-        // The style gives the right border, the table the left and insideV, the row insideH.
+        // The style gives the right border, the table the left, the row the inside ones.
         let style = format!(
             r#"<w:style w:type="table" w:styleId="Lines"><w:name w:val="Lines"/><w:tblPr>{}</w:tblPr></w:style>"#,
             borders([8, 8, 8, 16, 8, 8])
         );
-        let own = borders([0, 0, 0, 0, 24, 0]);
+        let own = borders([0, 0, 0, 0, 24, 12]);
         let properties = format!(
             r#"<w:tblStyle w:val="Lines"/>{}"#,
-            borders([0, 4, 0, 0, 0, 12])
+            borders([0, 4, 0, 0, 0, 0])
         );
         let body = table(
             &properties,
             &[row("", "", 2), row(&own, "", 2), row("", "", 2)],
         );
         let edges = edges(&translated(&style, &body));
-        assert_eq!(edges[1][0], ["3", "0.5", "3", "1.5"]);
-        assert_eq!(edges[1][1], ["3", "1.5", "3", "2"]);
+        // The sides the row leaves out stay the table's.
+        assert_eq!(edges[1][0], ["3", "inherit", "3", "1.5"]);
+        assert_eq!(edges[1][1], ["3", "1.5", "3", "inherit"]);
         assert_eq!(edges[2][0], INHERIT);
     }
 
@@ -364,10 +489,10 @@ mod translated {
     #[test]
     fn lays_the_exceptions_of_a_joined_table_s_row_over_its_own_table_s() {
         // The first table's borders are 1 pt, the second's 2 pt; the last row of each sets
-        // insideH to 0.5 pt, and its left margin.
+        // its inside ones to 0.5 pt, and its left margin.
         let own = format!(
             "{}{}",
-            borders([0, 0, 0, 0, 4, 0]),
+            borders([0, 0, 0, 0, 4, 4]),
             margins(&[("left", 100)])
         );
         let rows = [row("", "", 1), row(&own, "", 1)];
@@ -382,7 +507,7 @@ mod translated {
             .map(|[first, _]| first)
             .collect();
         assert_eq!(edges[0], INHERIT);
-        assert_eq!(edges[1], ["0.5", "1", "0.5", "1"]);
+        assert_eq!(edges[1], ["0.5", "inherit", "0.5", "inherit"]);
         assert_eq!(edges[2], ["2"; 4]);
         assert_eq!(edges[3], ["0.5", "2", "2", "2"]);
         assert_eq!(
