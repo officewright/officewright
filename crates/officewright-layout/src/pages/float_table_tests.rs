@@ -1833,3 +1833,26 @@ fn a_floating_table_wider_than_the_page_with_text_past_its_edge_is_reported() {
     let (_, report) = lay(&document);
     assert!(report.entries().iter().any(|entry| entry.message() == past));
 }
+
+#[test]
+fn a_floating_table_of_a_chain_that_moves_leaves_nothing_on_the_page_it_left() {
+    // The paragraph after the table is kept with the next one, which does not fit below
+    // it: both go to the next page, and the first page keeps no record of the table.
+    let (pages, _) = body(|style| {
+        let mut blocks: Vec<Block> = (0..6).map(|_| words(style, 1)).collect();
+        blocks.push(floating(style, (100.0, 20.0), from_text(100.0, 0.0)));
+        let kept = spaced(0.0, 0.0).with_keep_next(true);
+        blocks.push(text(style, "AAAA", kept));
+        let whole = spaced(0.0, 0.0).with_keep_lines(true);
+        blocks.push(text(style, &["AAAA"; 27].join(" "), whole));
+        blocks
+    });
+    assert_eq!(pages.len(), 2);
+    assert_eq!(
+        pages
+            .iter()
+            .map(|page| page.tables.len())
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+}
