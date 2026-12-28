@@ -93,10 +93,12 @@ crates/
                         PDF, hidden, and is reported (not yet: what a crop cuts off a JPEG image
                         that is damaged or of a rare kind stays in the PDF, hidden, and is
                         reported, and turned and mirrored EMF and WMF pictures are drawn upright,
-                        each reported), a picture turned by about a quarter taking the room of
-                        its turned frame in its line and from the text around it, as Word gives it
-                        in the modes of Word 2010 and later (from which angle on, and that it takes
-                        that of its upright frame in older modes, are hypotheses), EMF and
+                        in the room of that frame, each reported), a picture turned by about a
+                        quarter taking the room of its turned frame in its line and from the text
+                        around it, as Word gives it in the modes of Word 2010 and later (from
+                        which angle on, and that it takes that of its upright frame in older
+                        modes, are hypotheses, the second reported where the turned frame reaches
+                        past that room), EMF and
                         WMF pictures as the vector graphics officewright-metafile reads in them,
                         their lines and shapes cut at the edge of what shows, and of their text
                         only the letters whose ink shows in part, so that of what the crop, the

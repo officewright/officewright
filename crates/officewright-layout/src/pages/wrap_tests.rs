@@ -3826,6 +3826,20 @@ fn effects([left, top, right, bottom]: [f64; 4]) -> Insets {
         .with_bottom(Pt(bottom))
 }
 
+/// What is reported of a turned picture that may cover the text around it.
+const MAY_COVER: &str = "text leaves pictures turned by about 90 or 270 degrees the room of their \
+                         upright frame in the compatibility modes of Word 2007 and older: they may \
+                         cover text";
+
+/// The messages for a picture turned by a quarter in the compatibility mode `mode`, which has the
+/// room of its upright frame in the older ones.
+fn of_upright_room(mode: CompatMode) -> Vec<&'static str> {
+    match mode {
+        CompatMode::Word2003 | CompatMode::Word2007 => vec![MAY_COVER],
+        _ => vec![],
+    }
+}
+
 #[test]
 fn text_goes_around_the_turned_frame_of_a_picture_turned_by_a_quarter() {
     // `E-picture-turned` cases 01, 11, 15 and 16. A picture of 60 by 30, 40 right of the
@@ -3849,7 +3863,8 @@ fn text_goes_around_the_turned_frame_of_a_picture_turned_by_a_quarter() {
             vec![paragraph(style, vec![Inline::anchored(object)], count)]
         });
         let (laid, report) = lay(&document);
-        assert_eq!(messages(&report), [""; 0], "{mode:?} {rotation} {wrap:?}");
+        let expected = of_upright_room(mode);
+        assert_eq!(messages(&report), expected, "{mode:?} {rotation} {wrap:?}");
         // The picture is drawn where the document puts it whatever its room.
         assert_eq!(drawn_picture(&laid.pages[0]), ((60.0, 55.0), (60.0, 30.0)));
         laid
@@ -3952,7 +3967,12 @@ fn a_picture_turned_by_a_quarter_takes_its_turned_frame_s_room_in_its_line() {
             (picture_at, (60.0, 30.0)),
             "{mode:?} {rotation} {around:?}"
         );
-        assert_eq!(messages(&report), [""; 0], "{mode:?} {rotation} {around:?}");
+        let expected = of_upright_room(mode);
+        assert_eq!(
+            messages(&report),
+            expected,
+            "{mode:?} {rotation} {around:?}"
+        );
     }
 }
 
@@ -3961,14 +3981,26 @@ fn an_aligned_picture_turned_by_a_quarter_stands_by_its_turned_frame() {
     // A picture of 60 by 30 at the right margin, at 280, and 35 below its paragraph: turned by a
     // quarter its frame is from 250 to 280 across and 40 to 100 down, 10 pt of which the text
     // keeps, so that lines of 220 beside it take 8 words, those of its own paragraph and of the
-    // next one.
-    for (mode, drawn_at, counts) in [
-        (CompatMode::Word2013, (235.0, 55.0), Some([9, 8, 8, 8, 9])),
-        (CompatMode::Word2010, (235.0, 55.0), Some([9, 8, 8, 8, 9])),
-        (CompatMode::Word2007, (220.0, 55.0), None),
+    // next one. An EMF picture is drawn upright, from 220 on.
+    let (png, emf) = (ImageFormat::Png, ImageFormat::Emf);
+    for (mode, format, drawn_at, counts) in [
+        (
+            CompatMode::Word2013,
+            &png,
+            (235.0, 55.0),
+            Some([9, 8, 8, 8, 9]),
+        ),
+        (
+            CompatMode::Word2010,
+            &png,
+            (235.0, 55.0),
+            Some([9, 8, 8, 8, 9]),
+        ),
+        (CompatMode::Word2007, &png, (220.0, 55.0), None),
+        (CompatMode::Word2013, &emf, (220.0, 55.0), None),
     ] {
         let document = document_in(mode, |style, document| {
-            let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+            let image = document.add_image(ImageData::new(format.clone(), &b"not read here"[..]));
             let object = AnchoredObject::new(
                 ObjectContent::Picture(Picture::new(image).with_rotation(90.0)),
                 Size::new(Pt(60.0), Pt(30.0)),
@@ -3986,7 +4018,11 @@ fn an_aligned_picture_turned_by_a_quarter_stands_by_its_turned_frame() {
         });
         let (laid, _) = lay(&document);
         let page = &laid.pages[0];
-        assert_eq!(drawn_picture(page), (drawn_at, (60.0, 30.0)), "{mode:?}");
+        assert_eq!(
+            drawn_picture(page),
+            (drawn_at, (60.0, 30.0)),
+            "{mode:?} {format:?}"
+        );
         if let Some(counts) = counts {
             let words: Vec<usize> = parts(page)
                 .iter()
@@ -4002,13 +4038,16 @@ fn the_link_of_a_floating_picture_turned_by_a_quarter_is_over_its_turned_frame()
     use crate::ir::LinkTarget;
 
     // The frame of 60 by 30 from 60 across and 55 down.
-    for (mode, rotation, expected) in [
-        (CompatMode::Word2013, 90.0, (75.0, 40.0, 30.0, 60.0)),
-        (CompatMode::Word2013, 30.0, (60.0, 55.0, 60.0, 30.0)),
-        (CompatMode::Word2007, 90.0, (60.0, 55.0, 60.0, 30.0)),
+    let (png, emf) = (ImageFormat::Png, ImageFormat::Emf);
+    for (mode, format, rotation, expected) in [
+        (CompatMode::Word2013, &png, 90.0, (75.0, 40.0, 30.0, 60.0)),
+        (CompatMode::Word2013, &png, 30.0, (60.0, 55.0, 60.0, 30.0)),
+        (CompatMode::Word2007, &png, 90.0, (60.0, 55.0, 60.0, 30.0)),
+        // Drawn upright.
+        (CompatMode::Word2013, &emf, 90.0, (60.0, 55.0, 60.0, 30.0)),
     ] {
         let document = document_in(mode, |style, document| {
-            let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+            let image = document.add_image(ImageData::new(format.clone(), &b"not read here"[..]));
             let object = AnchoredObject::new(
                 ObjectContent::Picture(Picture::new(image).with_rotation(rotation)),
                 Size::new(Pt(60.0), Pt(30.0)),
@@ -4036,6 +4075,166 @@ fn the_link_of_a_floating_picture_turned_by_a_quarter_is_over_its_turned_frame()
                 _ => None,
             })
             .collect();
-        assert_eq!(links, [expected], "{mode:?} {rotation}");
+        assert_eq!(links, [expected], "{mode:?} {format:?} {rotation}");
+    }
+}
+
+/// How a picture stands in the text of [`with_picture`].
+#[derive(Clone, Copy, Debug)]
+enum Stands {
+    InLine,
+    /// Floating, 40 right of the margin and 35 below its paragraph.
+    Wrapped(Wrap),
+}
+
+/// A document in the compatibility mode `mode` with a picture in `format` and of `size`, turned by
+/// `rotation` degrees, among words, with `distances` at its left, top, right and bottom where it
+/// floats. A polygon along its frame goes with text wrapped tight, and one around the middle
+/// half of it with text wrapped through.
+fn with_picture(
+    mode: CompatMode,
+    (format, rotation): (&ImageFormat, f64),
+    size: (f64, f64),
+    (stands, distances): (Stands, [f64; 4]),
+) -> Document {
+    use crate::ir::WrapPoint;
+
+    document_in(mode, |style, document| {
+        let image = document.add_image(ImageData::new(format.clone(), &b"not read here"[..]));
+        let content = ObjectContent::Picture(Picture::new(image).with_rotation(rotation));
+        let size = Size::new(Pt(size.0), Pt(size.1));
+        let Stands::Wrapped(wrap) = stands else {
+            let object = Inline::Object(InlineObject::new(content, size));
+            let inlines = [words(12, style), object, words(12, style)];
+            return vec![Paragraph::new(style).with_inlines(inlines).into()];
+        };
+        let (start, end) = match wrap {
+            Wrap::Through => (0.25, 0.75),
+            _ => (0.0, 1.0),
+        };
+        let corners = [(start, start), (start, end), (end, end), (end, start)];
+        let polygon = corners.map(|(x, y)| WrapPoint::default().with_x(x).with_y(y));
+        let outlined = matches!(wrap, Wrap::Tight | Wrap::Through);
+        let object = AnchoredObject::new(
+            content,
+            size,
+            HorizontalAnchor::default()
+                .with_relative_to(HorizontalReference::Margin)
+                .with_placement(at(40.0)),
+            VerticalAnchor::default().with_placement(VerticalPlacement::Offset(Pt(35.0))),
+        )
+        .with_wrap(wrap)
+        .with_distances(effects(distances))
+        .with_wrap_polygon(polygon.into_iter().filter(|_| outlined));
+        vec![paragraph(style, vec![Inline::anchored(object)], 60)]
+    })
+}
+
+/// The letters `page` draws, each with its left edge and its baseline.
+fn letters(page: &Page) -> Vec<(f64, f64)> {
+    page.items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Glyphs(run) => Some(run),
+            _ => None,
+        })
+        .flat_map(|run| {
+            let clusters = run.clusters.iter().filter(|cluster| cluster.text == "A");
+            let glyphs = clusters.flat_map(|cluster| &cluster.glyphs);
+            glyphs.map(|glyph| (run.origin.x.0 + glyph.x.0, run.origin.y.0))
+        })
+        .collect()
+}
+
+#[test]
+fn no_word_is_under_an_emf_or_wmf_picture_turned_by_a_quarter() {
+    // They are drawn upright, so that they have the room of that frame: the text stands as
+    // beside the same picture not turned. Under the upright frame of a PNG picture, which is
+    // drawn turned, there is text in each of these places.
+    let under = |page: &Page| {
+        let ((x, y), (width, height)) = drawn_picture(page);
+        letters(page)
+            .into_iter()
+            .filter(|&(left, baseline)| {
+                left + 6.0 > x && left < x + width && baseline > y && baseline - 7.0 < y + height
+            })
+            .count()
+    };
+    for (stands, size) in [
+        (Stands::InLine, (30.0, 60.0)),
+        (Stands::Wrapped(Wrap::Square), (60.0, 30.0)),
+        (Stands::Wrapped(Wrap::Tight), (60.0, 30.0)),
+        (Stands::Wrapped(Wrap::TopAndBottom), (30.0, 100.0)),
+    ] {
+        let laid = |mode: CompatMode, format: &ImageFormat, rotation: f64| {
+            let picture = (format, rotation);
+            lay(&with_picture(mode, picture, size, (stands, [0.0; 4])))
+        };
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
+            for (format, rotation) in [
+                (ImageFormat::Emf, 90.0),
+                (ImageFormat::Emf, -90.0),
+                (ImageFormat::Wmf, 90.0),
+            ] {
+                let (turned, report) = laid(mode, &format, rotation);
+                let (upright, _) = laid(mode, &format, 0.0);
+                let said = format!("{mode:?} {format:?} {rotation} {stands:?}");
+                assert_eq!(turned.pages.len(), upright.pages.len(), "{said}");
+                for (page, same) in turned.pages.iter().zip(&upright.pages) {
+                    assert_eq!(letters(page), letters(same), "{said}");
+                }
+                let page = &turned.pages[0];
+                assert_eq!(drawn_picture(page), drawn_picture(&upright.pages[0]));
+                assert!(letters(page).len() > 60, "{said}");
+                assert_eq!(under(page), 0, "{said}");
+                assert_eq!(messages(&report), [""; 0], "{said}");
+            }
+            let (turned, _) = laid(mode, &ImageFormat::Png, 90.0);
+            assert!(under(&turned.pages[0]) > 0, "{mode:?} {stands:?}");
+        }
+    }
+}
+
+#[test]
+fn a_turned_picture_past_its_room_in_an_older_mode_is_reported() {
+    // The frame of 60 by 30 turned by a quarter reaches 15 past the upright one above and
+    // below, that of 30 by 60 at the left and right.
+    let (wide, high) = ((60.0, 30.0), (30.0, 60.0));
+    let square = Stands::Wrapped(Wrap::Square);
+    let around = Stands::Wrapped(Wrap::TopAndBottom);
+    for (stands, size, distances, expected) in [
+        (Stands::InLine, wide, [0.0; 4], true),
+        (square, wide, [0.0; 4], true),
+        (square, high, [0.0; 4], true),
+        (around, wide, [0.0; 4], true),
+        // Its distances hold it, at each side.
+        (square, wide, [0.0, 15.0, 0.0, 15.0], false),
+        (square, wide, [15.0, 0.0, 15.0, 15.0], true),
+        (square, wide, [15.0, 15.0, 15.0, 0.0], true),
+        (square, high, [15.0, 0.0, 15.0, 0.0], false),
+        (square, high, [0.0, 15.0, 15.0, 15.0], true),
+        (square, high, [15.0, 15.0, 0.0, 15.0], true),
+        // No text goes beside it.
+        (around, high, [0.0; 4], false),
+        // Text goes around its polygon, which turns with it, over the edges of the picture
+        // where the polygon leaves them out; or keeps no room at all.
+        (Stands::Wrapped(Wrap::Tight), wide, [0.0; 4], false),
+        (Stands::Wrapped(Wrap::Through), wide, [0.0; 4], false),
+        (Stands::Wrapped(Wrap::None), wide, [0.0; 4], false),
+    ] {
+        for mode in [
+            CompatMode::Word2003,
+            CompatMode::Word2007,
+            CompatMode::Word2010,
+        ] {
+            let picture = (&ImageFormat::Png, 90.0);
+            let (_, report) = lay(&with_picture(mode, picture, size, (stands, distances)));
+            let named = messages(&report).iter().any(|it| it == MAY_COVER);
+            assert_eq!(
+                named,
+                expected && mode != CompatMode::Word2010,
+                "{mode:?} {stands:?} {size:?} {distances:?}"
+            );
+        }
     }
 }

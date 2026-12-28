@@ -66,7 +66,8 @@ ir_struct! {
         /// counter-clockwise; nothing brings it within a turn. What the crop leaves is
         /// mirrored first and turned then, about the centre of the frame. One turned by about a
         /// quarter takes the room of its turned frame, of the same centre, in its line and from
-        /// the text around it, in Word 2010's mode and later.
+        /// the text around it, in Word 2010's mode and later. An EMF or WMF picture is drawn
+        /// upright and not mirrored, and takes the room of its upright frame.
         copy rotation: f64 => with_rotation;
         /// Whether the picture is mirrored left to right.
         copy flip_horizontal: bool => with_flip_horizontal;
@@ -444,8 +445,8 @@ ir_struct! {
     /// as shares of the frame's width and height from its top left corner. Office reads a
     /// wrapping polygon's points in a space of 21600 by 21600 over the frame (MS-OI29500's
     /// notes on ECMA-376 Part 1, §20.4.2.9 and §20.4.2.14), so that the producer passes
-    /// `x / 21600` and `y / 21600`. A point may lie outside the frame. The outline of a turned
-    /// picture turns with it.
+    /// `x / 21600` and `y / 21600`. A point may lie outside the frame. The outline of a picture
+    /// turns as the picture is drawn turned.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct WrapPoint {
         /// Across, 0 at the frame's left edge and 1 at its right.

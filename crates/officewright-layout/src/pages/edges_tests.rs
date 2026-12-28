@@ -99,7 +99,12 @@ fn row(
 }
 
 fn picture(document: &mut Document, rotation: f64) -> ObjectContent {
-    let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+    picture_in(ImageFormat::Png, document, rotation)
+}
+
+/// [`picture`] in `format`.
+fn picture_in(format: ImageFormat, document: &mut Document, rotation: f64) -> ObjectContent {
+    let image = document.add_image(ImageData::new(format, &b"not read here"[..]));
     ObjectContent::Picture(Picture::new(image).with_rotation(rotation))
 }
 
@@ -759,5 +764,43 @@ fn a_floating_picture_wholly_outside_its_page_is_reported() {
         });
         let expected = if named { at_first("off") } else { vec![] };
         assert_eq!(past(&document), expected, "{at:?} {rotation}");
+    }
+}
+
+#[test]
+fn emf_and_wmf_pictures_are_measured_as_they_are_drawn_upright() {
+    for (format, in_line_at, in_cell, floats) in [
+        (ImageFormat::Png, "bottom", Some("bottom"), None),
+        (ImageFormat::Emf, "right", None, Some("off")),
+        (ImageFormat::Wmf, "right", None, Some("off")),
+    ] {
+        // 250 by 20 in a line: upright from 60 to 310 across, turned from 20 to 270 down.
+        let document = document_in(CompatMode::Word2013, 20.0, |style, document| {
+            let content = picture_in(format.clone(), document, 90.0);
+            vec![in_line((style, content), (250.0, 20.0), 40.0, [0.0; 4])]
+        });
+        assert_eq!(past(&document), at_first(in_line_at), "{format:?}");
+        // At the bottom of a row that ends 20 above the foot of the page, 52 wide and 10 high
+        // or, turned in the room of its upright frame, 52 high about the same middle.
+        let document = document_in(CompatMode::Word2007, 20.0, |style, document| {
+            let size = Size::new(Pt(52.0), Pt(10.0));
+            let object = InlineObject::new(picture_in(format.clone(), document, 90.0), size);
+            let content = vec![holding(
+                style,
+                ParagraphProps::default(),
+                Inline::Object(object),
+            )];
+            vec![row((0.0, 100.0, 160.0), CellVerticalAlign::Bottom, content).into()]
+        });
+        let expected = in_cell.map(at_first).unwrap_or_default();
+        assert_eq!(past(&document), expected, "{format:?}");
+        // 40 by 20, floating 12 below the page: a corner of it turned by 60 degrees shows.
+        let document = document_in(CompatMode::Word2013, 20.0, |style, document| {
+            let content = picture_in(format.clone(), document, 60.0);
+            let object = floating(content, (40.0, 20.0), (100.0, 212.0));
+            vec![holding(style, exact(), object)]
+        });
+        let expected = floats.map(at_first).unwrap_or_default();
+        assert_eq!(past(&document), expected, "{format:?}");
     }
 }

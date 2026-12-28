@@ -735,9 +735,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         match inline_at(self.paragraph.inlines(), path) {
             Some(Inline::Object(object)) => {
                 let size = object.size();
-                let mode = self.document.settings().compat_mode();
-                let extent =
-                    room_past_frame(mode, (object.content(), size), object.effect_extent());
+                let shown = (object.content(), size);
+                let extent = room_past_frame(self.document, shown, object.effect_extent());
                 (
                     Pt((size.width().0 + extent.left().0 + extent.right().0).max(0.0)),
                     Pt((size.height().0 + extent.top().0 + extent.bottom().0).max(0.0)),

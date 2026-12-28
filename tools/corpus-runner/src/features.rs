@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 159] = [
+pub const MESSAGES: [(&str, Option<&str>); 160] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -55,6 +55,7 @@ pub const MESSAGES: [(&str, Option<&str>); 159] = [
     // Pictures: cropping and rotation (phase 2, required), PNG and JPEG anchored or inline
     // (phase 1), also in table cells.
     ("turned or mirrored", Some("pictures")),
+    ("text leaves pictures turned by about", Some("pictures")),
     ("pictures cropped to nothing", Some("pictures")),
     ("pictures whose crop lies beside", Some("pictures")),
     ("pictures enlarged by their crop", Some("pictures")),
@@ -385,6 +386,11 @@ mod tests {
             ),
             (
                 "turned or mirrored EMF and WMF pictures are drawn upright and not mirrored",
+                Class::Required("pictures"),
+            ),
+            (
+                "text leaves pictures turned by about 90 or 270 degrees the room of their upright \
+                 frame in the compatibility modes of Word 2007 and older: they may cover text",
                 Class::Required("pictures"),
             ),
             (
