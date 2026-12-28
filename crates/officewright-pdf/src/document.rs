@@ -1,5 +1,6 @@
 use std::borrow::Borrow;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
@@ -10,6 +11,7 @@ use officewright_font::SubsetBudget;
 
 use officewright_core::Color;
 
+use crate::blocks::{Object, SideBySide};
 use crate::embed::{Codes, EXTRA_OBJECTS, Prepared, show};
 use crate::font::{SYNTHETIC_BOLD_STROKE, SYNTHETIC_ITALIC_SKEW, Synthetic, check_font_size};
 use crate::glyphs::MAX_STRING_BYTES;
@@ -18,10 +20,12 @@ use crate::link::{
     CheckedLinkTarget, Destination, Destinations, Link, LinkTargets, MAX_LINKS, Target,
 };
 use crate::numbered::Numbered;
+use crate::parts::Files;
 use crate::path::check_range;
-use crate::stream::stream_object;
+use crate::stream::{StreamObject, stream_object};
 use crate::{
-    Compression, Error, FillRule, Font, GlyphRun, GraphicsPath, Image, LinkTarget, Result, Stroke,
+    Compression, Error, FillRule, Font, GlyphRun, GraphicsPath, Image, ImageAllowance, LinkTarget,
+    Result, Stroke, UncutPart,
 };
 
 /// Pages smaller or larger than this are outside ISO 32000-1, Annex C.
@@ -35,6 +39,11 @@ pub(crate) const MAX_POSITION: f64 = 32767.0;
 /// The smallest side of an image on a page: smaller ones would round to 0 in the four
 /// decimals the file stores, and an image of no size cannot be drawn.
 const MIN_IMAGE_SIDE: f64 = 0.01;
+
+/// How many of the parts to cut out of one image file its first reading looks at, and how many
+/// a later one does at least ([`Document::write_images`]).
+const PARTS_LOOKED_AT: usize = 1024;
+const FEWEST_LOOKED_AT: usize = 64;
 
 /// The largest byte offset the 10-digit fields of a cross-reference table can hold.
 const MAX_XREF_OFFSET: u64 = 9_999_999_999;
@@ -63,6 +72,8 @@ pub struct Document {
     pages: Vec<Page>,
     compression: Compression,
     subset_budget: u64,
+    /// What cutting parts out of image files may take each time the document is written.
+    image_allowance: ImageAllowance,
     /// The CIDs of the embedded fonts' glyphs that the encoded pages show.
     codes: FontCodes,
     /// The page handed out last, by `add_page` or `page_mut`: the only page whose text
@@ -78,6 +89,10 @@ thread_local! {
     /// How many link targets the writer has hashed on this thread to find their actions,
     /// for the tests that bound that work.
     static TARGETS_HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+
+    /// How many parts of image files the readings of the files looked at on this thread, each
+    /// counted for every reading.
+    pub(crate) static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The identity of the next document made or cloned.
@@ -94,6 +109,7 @@ impl Default for Document {
             pages: Vec::new(),
             compression: Compression::default(),
             subset_budget: SUBSET_BUDGET,
+            image_allowance: ImageAllowance::default(),
             codes: FontCodes::default(),
             open: None,
             link_targets: LinkTargets::default(),
@@ -180,6 +196,7 @@ impl Clone for Document {
             pages,
             compression: self.compression,
             subset_budget: self.subset_budget,
+            image_allowance: self.image_allowance.clone(),
             codes: self.codes.clone(),
             open: self.open,
             link_targets: self.link_targets.clone(),
@@ -310,6 +327,13 @@ impl Document {
         self.subset_budget
     }
 
+    #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
+    /// Sets what cutting the parts of image files that the pages draw
+    /// ([`ImageFile::part`](crate::ImageFile::part)) may take, each time the document is written.
+    pub fn set_image_allowance(&mut self, allowance: ImageAllowance) {
+        self.image_allowance = allowance;
+    }
+
     /// Writes the document as a PDF file to `out`.
     ///
     /// Embedded fonts are reduced to the glyphs the document shows now, unless a font's
@@ -333,8 +357,22 @@ impl Document {
     /// and named destinations, which the layout engine draws, fail it when a link goes to
     /// a name that no page adds or two destinations have one name.
     pub fn write_to(&self, out: impl Write) -> Result<()> {
+        self.write_naming_uncut(out).map(drop)
+    }
+
+    #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
+    /// Writes the document as [`write_to`](Self::write_to) does, and names the parts of image
+    /// files ([`ImageFile::part`](crate::ImageFile::part)) that could not be cut out of them and
+    /// are a grey pixel in the PDF, each with the reason. Where the pages draw the whole image of
+    /// the file too ([`Image::from_bytes`] of the same `Arc`), such a part is drawn from that,
+    /// and is not named.
+    ///
+    /// # Errors
+    ///
+    /// As [`write_to`](Self::write_to).
+    pub fn write_naming_uncut(&self, out: impl Write) -> Result<Vec<UncutPart>> {
         let (images, page_images) = self.images();
-        self.write(images, &page_images, out, MAX_XREF_OFFSET)
+        self.write(images, &page_images, (out, |_| None), MAX_XREF_OFFSET)
     }
 
     /// The images of the pages, each once, in the order the pages first use it, and for each
@@ -350,14 +388,16 @@ impl Document {
     }
 
     /// [`write_to`](Self::write_to) with the document's [`images`](Self::images), each
-    /// dropped once it is written, and objects that start at byte `most` at the latest.
-    fn write<I: Borrow<Image>>(
+    /// dropped once it is written, and objects that start at byte `most` at the latest. If `out`
+    /// comes with the PDF in memory that it writes to, the parts of image files are written there
+    /// as they are cut.
+    fn write<I: Borrow<Image>, W: Write>(
         &self,
         images: Vec<I>,
         page_images: &[Vec<usize>],
-        out: impl Write,
+        out: (W, InMemory<W>),
         most: u64,
-    ) -> Result<()> {
+    ) -> Result<Vec<UncutPart>> {
         if self.pages.is_empty() {
             return Err(Error::NoPages);
         }
@@ -452,7 +492,8 @@ impl Document {
             }
         }
         // The images' objects are only numbered here: making them cannot fail, so each is
-        // made as it is written, and the images are never all copied at once.
+        // made as it is written, and the images are never all copied at once. A part that is cut
+        // out of its file only then has as many numbers as it may need.
         let mut image_objects = Vec::with_capacity(images.len());
         for image in &images {
             image_objects.push(next_object);
@@ -494,8 +535,7 @@ impl Document {
         let tree_object = next_object;
         next_object += destinations.object_count();
 
-        let mut out = CountingWriter::new(out);
-        let mut offsets = Vec::with_capacity(next_object);
+        let mut out = CountingWriter::new(out, next_object);
 
         // Replacement text in marked content (§14.9.4) and 16-bit image samples (§8.9.5.1)
         // need PDF 1.5; everything else PDF 1.4. The comment's bytes above 127 tell
@@ -505,29 +545,25 @@ impl Document {
         out.put(format!("%PDF-{version}\n").as_bytes())?;
         out.put(b"%\xE2\xE3\xCF\xD3\n")?;
 
-        offsets.push(out.written);
         let names = if destinations.object_count() == 0 {
             String::new()
         } else {
             format!(" /Names << /Dests {tree_object} 0 R >>")
         };
-        out.put(format!("1 0 obj\n<< /Type /Catalog /Pages 2 0 R{names} >>\nendobj\n").as_bytes())?;
+        let catalog = format!("<< /Type /Catalog /Pages 2 0 R{names} >>");
+        out.put_object(1, catalog.as_bytes())?;
 
-        offsets.push(out.written);
         let kids: Vec<String> = (0..self.pages.len())
             .map(|i| format!("{} 0 R", page_object(i)))
             .collect();
-        out.put(
-            format!(
-                "2 0 obj\n<< /Type /Pages /Kids [{}] /Count {} >>\nendobj\n",
-                kids.join(" "),
-                self.pages.len()
-            )
-            .as_bytes(),
-        )?;
+        let tree = format!(
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            kids.join(" "),
+            self.pages.len()
+        );
+        out.put_object(2, tree.as_bytes())?;
 
         for (i, dictionary) in font_dictionaries.iter().enumerate() {
-            offsets.push(out.written);
             out.put_object(font_object(i), dictionary)?;
         }
 
@@ -573,58 +609,46 @@ impl Document {
                 }
                 _ => String::new(),
             };
-            offsets.push(out.written);
-            out.put(
-                format!(
-                    "{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] \
-                     /Resources {resources} /Contents {} 0 R{annotations} >>\nendobj\n",
-                    number(page.size.width().0),
-                    number(page.size.height().0),
-                    page_id + 1
-                )
-                .as_bytes(),
-            )?;
+            let dictionary = format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources {resources} \
+                 /Contents {} 0 R{annotations} >>",
+                number(page.size.width().0),
+                number(page.size.height().0),
+                page_id + 1
+            );
+            out.put_object(page_id, dictionary.as_bytes())?;
 
             // One page's content stream at a time.
             let content = match encoded.iter().find(|(page, _)| *page == i) {
                 Some((_, stream)) => page.content_stream(stream),
                 None => page.content_stream(&[]),
             };
-            offsets.push(out.written);
             out.put_object(page_id + 1, &stream_object("", &content, self.compression))?;
         }
 
         let mut id = first_page + 2 * self.pages.len();
         for object in &font_objects {
-            offsets.push(out.written);
             out.put_object(id, object)?;
             id += 1;
         }
-        for (image, &first) in images.into_iter().zip(&image_objects) {
-            for object in image.borrow().objects(first, self.compression) {
-                offsets.push(out.written);
-                out.put_object(id, &object)?;
-                id += 1;
-            }
-        }
+        let uncut = self.write_images(images, &image_objects, &mut out)?;
+        id = link_objects.first().copied().unwrap_or(id);
         let links = self.pages.iter().flat_map(|page| &page.links);
         for (link, action) in links.zip(&link_actions) {
-            offsets.push(out.written);
             out.put_object(id, &link.dictionary(action_object + action))?;
             id += 1;
         }
         for action in &actions {
-            offsets.push(out.written);
             out.put_object(id, &action.action())?;
             id += 1;
         }
         for object in destinations.objects(tree_object, page_object) {
-            offsets.push(out.written);
             out.put_object(id, &object)?;
             id += 1;
         }
 
         let xref = out.written;
+        let offsets = std::mem::take(&mut out.offsets);
         let size = offsets.len() + 1;
         out.put(format!("xref\n0 {size}\n0000000000 65535 f\r\n").as_bytes())?;
         for offset in offsets {
@@ -639,7 +663,159 @@ impl Document {
                 .as_bytes(),
         )?;
         out.inner.flush()?;
-        Ok(())
+        Ok(uncut)
+    }
+
+    /// Writes the objects of `images`, whose first numbers are `first_objects`, and drops each
+    /// image once it is written. The parts that are to be cut out of one file are cut when the
+    /// first of them is due, in as many readings of it as keep what waits to be written small, or
+    /// if `out` is in memory, to its end. A part that is not cut is drawn from the whole image of
+    /// its file if that is one of `images`. Returns the other parts that were not cut.
+    fn write_images<I: Borrow<Image>>(
+        &self,
+        images: Vec<I>,
+        first_objects: &[usize],
+        out: &mut CountingWriter<impl Write>,
+    ) -> Result<Vec<UncutPart>> {
+        let mut parts_of: HashMap<*const u8, Vec<usize>> = HashMap::new();
+        // The object of the whole image of a file, and its size.
+        let mut whole_of: HashMap<*const u8, (usize, (u32, u32))> = HashMap::new();
+        let mut files = Files::default();
+        for (index, image) in images.iter().enumerate() {
+            let image = image.borrow();
+            if let Some(file) = image.file_to_cut() {
+                parts_of.entry(file).or_default().push(index);
+            } else if let Some(file) = image.whole_file() {
+                let first = first_objects.get(index).copied().unwrap_or_default();
+                let size = (image.width(), image.height());
+                if whole_of.insert(file, (first, size)).is_none() {
+                    files.whole = files.whole.saturating_add(image.file_len());
+                }
+            }
+        }
+        for (file, parts) in &parts_of {
+            if !whole_of.contains_key(file) {
+                let part = parts.first().and_then(|&index| images.get(index));
+                let length = part.map_or(0, |part| part.borrow().file_len());
+                let of_these = match parts.len() {
+                    1 => &mut files.in_one_part,
+                    _ => &mut files.in_parts,
+                };
+                *of_these = of_these.saturating_add(length);
+            }
+        }
+        let mut allowance = self.image_allowance.clone();
+        let in_memory = (out.memory)(&mut out.inner).is_some();
+        allowance.beside(files, in_memory);
+        let by_byte = allowance.room_by_byte();
+        let mut uncut = Vec::new();
+        // The files that parts are cut out of come first, those of the largest images before the
+        // others: what reading one takes of memory is beside as little of the PDF as can be.
+        let mut order: Vec<usize> = (0..images.len()).collect();
+        let pixels = |index: usize| images.get(index)?.borrow().pixels_to_cut();
+        order.sort_by_key(|&index| Reverse(pixels(index)));
+        let mut images: Vec<Option<I>> = images.into_iter().map(Some).collect();
+        for index in order {
+            // One already written with another part of its file is gone.
+            let Some(image) = images.get_mut(index).and_then(Option::take) else {
+                continue;
+            };
+            let file = image.borrow().file_to_cut();
+            let whole = file.and_then(|file| whole_of.get(&file).copied());
+            let Some(parts) = file.and_then(|file| parts_of.remove(&file)) else {
+                let first = first_objects.get(index).copied().unwrap_or_default();
+                let objects = image.borrow().objects(first, self.compression);
+                for (id, object) in (first..).zip(&objects) {
+                    out.put_stream(id, object)?;
+                }
+                continue;
+            };
+            let others = allowance.begin_file(by_byte, parts.len(), whole.is_some());
+            let mut due = vec![image];
+            due.extend(
+                (parts.iter().skip(1))
+                    .filter_map(|&part| images.get_mut(part).and_then(Option::take)),
+            );
+            let mut waiting: VecDeque<(usize, &Image)> = parts
+                .into_iter()
+                .zip(due.iter().map(Borrow::borrow))
+                .collect();
+            let mut again = false;
+            let mut most = PARTS_LOOKED_AT;
+            // Each reading of the file cuts some of the parts, the first that waits at least,
+            // and they are gone before the next. It looks at so many of them as twice those that
+            // the one before was the last for, so that all readings together look at each part
+            // some times, however many there are.
+            while !waiting.is_empty() {
+                let now: Vec<(usize, &Image)> = waiting.drain(..most.min(waiting.len())).collect();
+                let of_file: Vec<&Image> = now.iter().map(|&(_, part)| part).collect();
+                #[cfg(test)]
+                LOOKED_AT.with(|parts| parts.set(parts.get() + of_file.len()));
+                // What is not compressed is not written as it is kept.
+                let pdf = match self.compression {
+                    Compression::Flate => (out.memory)(&mut out.inner).map(std::mem::take),
+                    Compression::None => None,
+                };
+                let mut blocks = pdf.map(SideBySide::new);
+                let cut = Image::cut(&of_file, again, blocks.as_mut(), &mut allowance);
+                again = true;
+                let mut later = Vec::new();
+                let mut objects = blocks.is_some().then(Vec::new);
+                for ((index, part), cut) in now.into_iter().zip(cut) {
+                    let first = first_objects.get(index).copied().unwrap_or_default();
+                    let written = match &cut {
+                        None => {
+                            later.push((index, part));
+                            continue;
+                        }
+                        Some(Ok(cut)) => cut.objects(first, self.compression),
+                        Some(Err(why)) => {
+                            let clipped = whole.and_then(|(id, size)| part.clipped(size, id));
+                            if let Some(clipped) = clipped {
+                                vec![clipped]
+                            } else {
+                                let why = *why;
+                                let named = part.part().map(|part| UncutPart { part, why });
+                                uncut.extend(named.map(|part| (index, part)));
+                                part.objects(first, self.compression)
+                            }
+                        }
+                    };
+                    // The numbers the part did not need.
+                    let rest = first + written.len()..first + part.object_count();
+                    match &mut objects {
+                        Some(objects) => {
+                            let streams = (first..).zip(&written);
+                            objects.extend(streams.map(|(id, object)| object.numbered(id)));
+                            objects.extend(rest.map(Object::null));
+                        }
+                        None => {
+                            for (id, object) in (first..).zip(&written) {
+                                out.put_stream(id, object)?;
+                            }
+                            for id in rest {
+                                out.put_object(id, b"null")?;
+                            }
+                        }
+                    }
+                }
+                if let (Some(blocks), Some(objects)) = (blocks, objects) {
+                    let pdf = blocks.finish(&objects, |id, offset| out.starts(id, offset));
+                    out.written = pdf.len() as u64;
+                    if let Some(place) = (out.memory)(&mut out.inner) {
+                        *place = pdf;
+                    }
+                }
+                most = (2 * (of_file.len() - later.len())).max(FEWEST_LOOKED_AT);
+                for part in later.into_iter().rev() {
+                    waiting.push_front(part);
+                }
+            }
+            allowance.end_file(others);
+        }
+        // They are named in the order of the images, not in that of cutting.
+        uncut.sort_by_key(|&(index, _)| index);
+        Ok(uncut.into_iter().map(|(_, part)| part).collect())
     }
 
     /// Returns the document as a PDF file in memory.
@@ -654,8 +830,11 @@ impl Document {
     }
 
     #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
-    /// The document as a PDF file in memory, as [`to_bytes`](Self::to_bytes) returns it.
-    /// Each image is dropped once it is written, so that the images are not held twice.
+    /// The document as a PDF file in memory, as [`to_bytes`](Self::to_bytes) returns it, and the
+    /// parts of image files that [`write_naming_uncut`](Self::write_naming_uncut) names. Each
+    /// image is dropped once it is written, so that the images are not held twice, and the parts
+    /// are written to the end of the file as they are cut. Where cutting all parts would take
+    /// more than the document's allowance, others of them can be the ones that are not cut.
     ///
     /// # Errors
     ///
@@ -667,17 +846,19 @@ impl Document {
     /// let mut doc = Document::new();
     /// doc.add_page(PageSize::A4)?;
     /// let bytes = doc.to_bytes()?;
-    /// assert_eq!(doc.into_bytes()?, bytes);
+    /// let (written, uncut) = doc.into_bytes_naming_uncut()?;
+    /// assert_eq!(written, bytes);
+    /// assert!(uncut.is_empty());
     /// # Ok::<(), officewright_pdf::Error>(())
     /// ```
-    pub fn into_bytes(self) -> Result<Vec<u8>> {
+    pub fn into_bytes_naming_uncut(self) -> Result<(Vec<u8>, Vec<UncutPart>)> {
         let mut bytes = Vec::new();
-        self.write_dropping(&mut bytes)?;
-        Ok(bytes)
+        let uncut = self.write_dropping((&mut bytes, |bytes| Some(bytes)))?;
+        Ok((bytes, uncut))
     }
 
     /// [`write_to`](Self::write_to), with each image dropped once it is written.
-    fn write_dropping(mut self, out: impl Write) -> Result<()> {
+    fn write_dropping<W: Write>(mut self, out: (W, InMemory<W>)) -> Result<Vec<UncutPart>> {
         let (images, page_images) = self.images();
         let images = images.into_iter().cloned().collect();
         for page in &mut self.pages {
@@ -696,8 +877,19 @@ impl Document {
     ///
     /// As [`write_to`](Self::write_to), and [`Error::Write`] if the file cannot be written.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.save_naming_uncut(path).map(drop)
+    }
+
+    #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
+    /// Writes the document as [`save`](Self::save) does, and names the parts of image files that
+    /// [`write_naming_uncut`](Self::write_naming_uncut) names.
+    ///
+    /// # Errors
+    ///
+    /// As [`save`](Self::save).
+    pub fn save_naming_uncut(&self, path: impl AsRef<Path>) -> Result<Vec<UncutPart>> {
         let path = path.as_ref();
-        self.write_to(NewFile { path, file: None })
+        self.write_naming_uncut(NewFile { path, file: None })
             .map_err(|error| match error {
                 Error::Io(source) => Error::Write {
                     path: path.to_path_buf(),
@@ -1387,15 +1579,27 @@ impl Write for NewFile<'_> {
     }
 }
 
-/// Counts the bytes written, so object offsets can go into the cross-reference table.
+/// The PDF that a writer has written so far, if it is all in memory and nothing else.
+type InMemory<W> = fn(&mut W) -> Option<&mut Vec<u8>>;
+
+/// Counts the bytes written, and keeps where each object starts for the cross-reference table.
 struct CountingWriter<W> {
     inner: W,
+    memory: InMemory<W>,
     written: u64,
+    /// The offset of each object, the first that of object 1.
+    offsets: Vec<u64>,
 }
 
 impl<W: Write> CountingWriter<W> {
-    fn new(inner: W) -> Self {
-        Self { inner, written: 0 }
+    /// A writer of a file with objects numbered below `end`.
+    fn new((inner, memory): (W, InMemory<W>), end: usize) -> Self {
+        Self {
+            inner,
+            memory,
+            written: 0,
+            offsets: vec![0; end.saturating_sub(1)],
+        }
     }
 
     fn put(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -1404,10 +1608,33 @@ impl<W: Write> CountingWriter<W> {
         Ok(())
     }
 
-    /// Writes indirect object `id` with `body`, a dictionary or a stream.
+    /// Keeps that indirect object `id` starts at `offset`.
+    fn starts(&mut self, id: usize, at: u64) {
+        if let Some(offset) = self.offsets.get_mut(id.saturating_sub(1)) {
+            *offset = at;
+        }
+    }
+
+    /// Writes indirect object `id` with `body`, a dictionary, a stream or `null`.
     fn put_object(&mut self, id: usize, body: &[u8]) -> io::Result<()> {
+        self.put_pieces(id, [body])
+    }
+
+    /// Writes indirect object `id`, a stream none of whose data is in the PDF already.
+    fn put_stream(&mut self, id: usize, stream: &StreamObject<'_>) -> io::Result<()> {
+        self.put_pieces(id, stream.pieces())
+    }
+
+    fn put_pieces<'a>(
+        &mut self,
+        id: usize,
+        pieces: impl IntoIterator<Item = &'a [u8]>,
+    ) -> io::Result<()> {
+        self.starts(id, self.written);
         self.put(format!("{id} 0 obj\n").as_bytes())?;
-        self.put(body)?;
+        for piece in pieces {
+            self.put(piece)?;
+        }
         self.put(b"\nendobj\n")
     }
 }
@@ -2312,9 +2539,10 @@ mod tests {
             }
         }
         let bytes = doc.to_bytes().unwrap();
-        assert_eq!(doc.clone().into_bytes().unwrap(), bytes);
+        assert_eq!(doc.clone().into_bytes_naming_uncut().unwrap().0, bytes);
         let mut left = Vec::new();
-        doc.write_dropping(Watch(&images, &mut left)).unwrap();
+        let watch = Watch(&images, &mut left);
+        doc.write_dropping((watch, |_| None)).unwrap();
         assert_eq!(left, [3, 2, 1]);
     }
 
@@ -2346,7 +2574,7 @@ mod tests {
                 file: None,
             };
             let (images, page_images) = doc.images();
-            doc.write(images, &page_images, file, most)
+            doc.write(images, &page_images, (file, |_| None), most)
         };
         assert!(matches!(write(19_999), Err(Error::TooLarge)));
         assert_eq!(fs::read(&path).unwrap(), b"kept");

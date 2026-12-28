@@ -36,6 +36,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+mod blocks;
 mod document;
 mod embed;
 mod encoding;
@@ -63,7 +64,7 @@ pub use font::{SYNTHETIC_BOLD_STROKE, SYNTHETIC_ITALIC_SKEW};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
 pub use glyphs::{GlyphRun, PlacedGlyph};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
-pub use image::{Image, ImageAllowance};
+pub use image::{Image, ImageAllowance, ImageFile};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
 pub use link::{CheckedLinkTarget, LinkTarget};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
@@ -72,7 +73,7 @@ pub use officewright_core::{PageSize, Pt};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
 pub use officewright_font::GlyphId;
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
-pub use parts::{ImagePart, Uncut};
+pub use parts::{ImagePart, Uncut, UncutPart};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
 pub use path::{FillRule, GraphicsPath, LineCap, LineJoin, Stroke};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]

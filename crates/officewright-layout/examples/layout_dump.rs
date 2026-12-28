@@ -134,8 +134,7 @@ fn write_pdf(document: &Document, book: &FontBook, file: &str) -> Result<(), Box
     // a book.
     let options = officewright_layout::RenderOptions::new();
     let rendered = officewright_layout::render_pdf(document, book, &options)?;
-    rendered.pdf().save(file)?;
-    for entry in rendered.report() {
+    for entry in &rendered.save(file)? {
         eprintln!("{:?}: {}", entry.kind(), entry.message());
     }
     Ok(())

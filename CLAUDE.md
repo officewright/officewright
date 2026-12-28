@@ -89,15 +89,22 @@ crates/
                         repeated, and a PAGE field in repeated header rows or in a row cut over
                         pages shows the number of one page only),
                         and draws the part of a picture its crop leaves over its whole frame, as Word
-                        does, the PDF holding only the pixels left of a PNG or JPEG image, as long
-                        as cutting a document's images takes no more than `ImageAllowance` of
-                        officewright-pdf allows; past that the rest of a picture stays in the
-                        PDF, hidden, and is reported (not yet: what a crop cuts off a JPEG image
-                        that is damaged or of a rare kind stays in the PDF, hidden, and is
-                        reported, and turned and mirrored EMF and WMF pictures are drawn upright,
-                        in the room of that frame, each reported), a picture turned by about a
-                        quarter taking the room of its turned frame in its line and from the text
-                        around it, as Word gives it in the modes of Word 2010 and later (from
+                        does, the PDF never holding the pixels a crop cuts off a PNG or JPEG image
+                        (the palette of a cropped palette image stays whole): the parts are cut
+                        out of their files while the PDF is written, one file at a time
+                        (`ImageFile` of officewright-pdf), and an image of which its crop leaves
+                        nothing is a grey box, which the report that saving returns names, and so
+                        is, unless the document shows the whole picture too, from which the part is
+                        then drawn, a cropped image that is damaged, a JPEG image of a rare kind
+                        and a picture past what cutting a document's images may take, which grows
+                        with their files (`ImageAllowance`) and, for a PDF in memory, ends where
+                        the document would take more than 1 GiB or, with more than 300 MB of
+                        pictures, 1.3 GiB or twice their size, where a picture with one crop alone
+                        is cut all the same, however much memory that takes (not yet: turned and
+                        mirrored EMF and WMF pictures are drawn upright, in the room of that frame,
+                        each reported), a picture turned by about a quarter taking the room of its
+                        turned frame in its line and from the text around it, as Word gives it in
+                        the modes of Word 2010 and later (from
                         which angle on, and that it takes that of its upright frame in older
                         modes, are hypotheses, the second reported where the turned frame reaches
                         past that room), EMF and

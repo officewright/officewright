@@ -21,8 +21,7 @@ fn cut(
     parts: impl FnOnce(u32, u32) -> Vec<ImagePart>,
 ) -> Option<Vec<Result<Image, Uncut>>> {
     let mut allowance = ImageAllowance::default();
-    let read = Image::from_bytes_with_parts(data, &mut allowance, parts);
-    read.ok().map(|(_, parts)| parts)
+    Image::from_bytes_with_parts(data, &mut allowance, parts).ok()
 }
 
 /// A PDF that draws `image`.

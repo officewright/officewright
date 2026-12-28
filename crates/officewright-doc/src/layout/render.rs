@@ -63,8 +63,8 @@ impl Document {
     /// # }
     /// ```
     pub fn save_pdf(&self, out: impl Write, options: &RenderOptions) -> Result<LayoutReport> {
-        let (pdf, report) = self.render(options)?;
-        pdf.write_to(out)?;
+        let (rendered, mut report) = self.render(options)?;
+        report.extend(rendered.write_to(out)?);
         Ok(report)
     }
 
@@ -91,13 +91,18 @@ impl Document {
         path: impl AsRef<Path>,
         options: &RenderOptions,
     ) -> Result<LayoutReport> {
-        let (pdf, report) = self.render(options)?;
-        pdf.save(path)?;
+        let (rendered, mut report) = self.render(options)?;
+        report.extend(rendered.save(path)?);
         Ok(report)
     }
 
     /// Renders the document into PDF in memory, as [`save_pdf`](Self::save_pdf) does;
     /// returns the PDF's bytes and its report.
+    ///
+    /// A document with hundreds of megabytes of pictures is better saved with
+    /// [`save_pdf_path`](Self::save_pdf_path): in memory its PDF is beside the pictures, which
+    /// can take more than 1 GiB, and of several crops of one picture those that there is no
+    /// memory left to cut are drawn as grey boxes, which the report names.
     ///
     /// # Errors
     ///
@@ -118,23 +123,23 @@ impl Document {
     /// # }
     /// ```
     pub fn save_pdf_bytes(&self, options: &RenderOptions) -> Result<(Vec<u8>, LayoutReport)> {
-        let (pdf, report) = self.render(options)?;
-        Ok((pdf.into_bytes()?, report))
+        let (rendered, mut report) = self.render(options)?;
+        let (pdf, rendered) = rendered.into_bytes()?;
+        report.extend(rendered);
+        Ok((pdf, report))
     }
 
-    /// The document rendered into PDF, and the report of the translation, the embedded
-    /// fonts and the layout.
+    /// The document rendered into PDF, with the report of the layout, and the report of the
+    /// translation and the embedded fonts, which goes before it.
     fn render(
         &self,
         options: &RenderOptions,
-    ) -> Result<(officewright_pdf::Document, LayoutReport)> {
+    ) -> Result<(officewright_layout::Rendered, LayoutReport)> {
         let (document, mut report) = self.to_layout_ir().into_parts();
         let mut fonts = options.font_book()?;
         report.extend(self.add_embedded_fonts(&mut fonts));
-        let (pdf, rendered) =
-            officewright_layout::render_pdf(&document, &fonts, options)?.into_parts();
-        report.extend(rendered);
-        Ok((pdf, report))
+        let rendered = officewright_layout::render_pdf(&document, &fonts, options)?;
+        Ok((rendered, report))
     }
 
     /// Adds the programs of the fonts the document embeds to `fonts`, ahead of the
