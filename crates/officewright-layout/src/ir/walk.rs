@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use officewright_core::{Color, PageSize, Pt};
 
-use super::Document;
 use super::macros::no_rules;
+use super::{Crop, Document, ImageId};
 use crate::report::{LayoutReport, Location, ReportKind, Step};
 use crate::{Error, Result};
 
@@ -42,6 +42,8 @@ pub(crate) struct Checker<'a> {
     /// When the walk is inside a text box, whether it was inside the stored result of a
     /// field where it entered the box.
     text_box: Option<bool>,
+    /// The crops of the pictures checked so far, each with its image.
+    crops: Vec<(ImageId, Crop)>,
 }
 
 impl<'a> Checker<'a> {
@@ -53,6 +55,7 @@ impl<'a> Checker<'a> {
             table_depth: 0,
             in_note: false,
             text_box: None,
+            crops: Vec::new(),
         }
     }
 
@@ -139,6 +142,16 @@ impl<'a> Checker<'a> {
         if let Some(in_field_result) = self.text_box.take() {
             self.in_field_result = in_field_result;
         }
+    }
+
+    /// Notes that a picture shows `crop` of `image`.
+    pub(crate) fn add_crop(&mut self, image: ImageId, crop: Crop) {
+        self.crops.push((image, crop));
+    }
+
+    /// The crops of the pictures checked, each with its image, in the order of the document.
+    pub(crate) fn into_crops(self) -> Vec<(ImageId, Crop)> {
+        self.crops
     }
 
     /// The error for a problem with the value being checked.
