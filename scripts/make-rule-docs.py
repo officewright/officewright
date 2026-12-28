@@ -13009,7 +13009,8 @@ def han_run(value: str, size: float, lang: str | None = None, hint: bool = False
     fonts = 'w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="SimSun"'
     if hint:
         fonts += ' w:hint="eastAsia"'
-    props = f'<w:rFonts {fonts}/><w:sz w:val="{half_points(size)}"/><w:szCs w:val="{half_points(size)}"/>'
+    hp = half_points(size)
+    props = f'<w:rFonts {fonts}/><w:sz w:val="{hp}"/><w:szCs w:val="{hp}"/>'
     return solidus_run(value, props + (f'<w:lang w:eastAsia="{lang}"/>' if lang else ""))
 
 
@@ -13152,6 +13153,67 @@ def east_asian_hanging() -> Doc:
         "rooms from half an em too little to a whole one, at 12 and 16 pt; w:overflowPunct and "
         "w:kinsoku off; two marks in a row; and a mark that ends its paragraph",
         body,
+    )
+
+
+# Chinese counting (#794): the sources disagree about 0 and about 10 to 19 inside larger numbers
+# (ECMA-376 Part 1, §17.18.59 against [MS-DOCX] 2.4), and Word's references show 1 to 8 only.
+CHINESE_FORMATS = ("chineseCounting", "chineseCountingThousand", "chineseLegalSimplified")
+# The first number and the count of each run of list labels.
+CHINESE_COUNTS = ((0, 1), (9, 4), (19, 3), (30, 1), (99, 3), (105, 1), (110, 2), (119, 2),
+                  (1000, 2), (1010, 1), (1100, 2), (1110, 1), (9999, 2), (10005, 1), (10010, 1),
+                  (10100, 1), (11005, 1), (11111, 1), (20000, 1), (99999, 2), (100005, 1),
+                  (120000, 1), (999999, 2))
+CHINESE_LARGE_COUNTS = ((217483647, 2), (2147483647, 1))
+CHINESE_PAGES = (0, 10, 11, 20, 105, 110, 1010, 10000)
+
+
+def chinese_lists(formats: tuple[str, ...], counts: tuple[tuple[int, int], ...]) -> tuple[str, str]:
+    """The body and the numbering of lists in these formats, one for each run of numbers."""
+    body, definitions, numbers, n = "", "", "", 0
+    for k, fmt in enumerate(formats):
+        definitions += abstract_num(k, f"{0x14B00000 + k:08X}", [
+            level(0, fmt, "[%1]", left=0, hanging=0, suffix="space")])
+        body += para(run(f"Lists in {fmt}"), keep_next=True, space=spacing(before=6))
+        for start, count in counts:
+            n += 1
+            numbers += num(n, k, start_override=start)
+            body += "".join(para(run(f"{fmt} {start + i}", size=9), list_item=(n, 0))
+                            for i in range(count))
+    return body, definitions + numbers
+
+
+def number_formats_chinese() -> Doc:
+    body, numbering = chinese_lists(CHINESE_FORMATS, CHINESE_COUNTS)
+    pages, notes = [], []
+    for fmt in CHINESE_FORMATS:
+        for value in CHINESE_PAGES:
+            notes.append(note(run(" A footnote.")))
+            contents = [run(f"Page number and footnote {value} in {fmt}: [") + page_field()
+                        + run("], the note's reference") + note_reference(len(notes))]
+            pages.append(([contents], section(
+                page_start=value, page_format=fmt,
+                notes=section_notes(note_props(fmt=fmt, start=value, restart="eachSect")))))
+    return han_document(
+        "E-number-formats-chinese",
+        "Numbers in chineseCounting, chineseCountingThousand and chineseLegalSimplified: list "
+        "labels from 0 to 1000000, and page numbers and footnote references of 0, 10, 11, 20, "
+        "105, 110, 1010 and 10000",
+        body + note_pages([([[run("End of the lists")]], section())] + pages),
+        numbering=numbering,
+        footnotes=tuple(notes),
+        last_section=pages[-1][1],
+    )
+
+
+def number_formats_chinese_large() -> Doc:
+    body, numbering = chinese_lists(CHINESE_FORMATS, CHINESE_LARGE_COUNTS)
+    return han_document(
+        "E-number-formats-chinese-large",
+        "List labels of 217483647, 217483648 and 2147483647 in chineseCounting, "
+        "chineseCountingThousand and chineseLegalSimplified",
+        body,
+        numbering=numbering,
     )
 
 
@@ -14681,6 +14743,8 @@ def documents() -> list[Doc]:
           for theme in ("zh-CN", "en-US") for font in ("SimSun", "Calibri")),
         east_asian_latin_space(),
         east_asian_hanging(),
+        number_formats_chinese(),
+        number_formats_chinese_large(),
         hangul_break(),
         lowered_foot_measure(),
         anchor_character_letter(),
