@@ -49,10 +49,11 @@ pub(crate) fn stream_object(entries: &str, data: &[u8], compression: Compression
         Compression::Flate => compressed(data, usize::MAX, LEVEL),
         Compression::None => None,
     };
-    match &compressed {
-        Some(compressed) => object(FLATE_FILTER, entries, compressed),
-        None => object("", entries, data),
-    }
+    let object = match &compressed {
+        Some(compressed) => StreamObject::new(FLATE_FILTER, entries, compressed),
+        None => StreamObject::new("", entries, data),
+    };
+    object.pieces().collect::<Vec<_>>().concat()
 }
 
 /// `data` compressed, if that makes the whole stream object smaller, the filter entry and
@@ -70,7 +71,7 @@ fn compressed(data: &[u8], room: usize, level: u8) -> Option<Vec<u8>> {
 fn zlib(data: &[u8], room: usize, level: u8) -> Option<Vec<u8>> {
     let mut out = Zlib::new(level, room);
     out.write(data)?;
-    out.finish().map(Kept::into_kept)
+    Some(out.finish()?.data)
 }
 
 /// A zlib stream that is compressed as its data comes, in the room it is given.
@@ -156,15 +157,37 @@ impl Zlib {
     }
 }
 
-/// A stream object of `data` as it is, with the entry `filter` that says how it is
-/// compressed.
-fn object(filter: &str, entries: &str, data: &[u8]) -> Vec<u8> {
-    let mut object =
-        format!("<< /Length {}{filter}{entries} >>\nstream\n", data.len()).into_bytes();
-    object.extend_from_slice(data);
-    // The end-of-line before `endstream` is not part of /Length (ISO 32000-1, 7.3.8.1).
-    object.extend_from_slice(b"\nendstream");
-    object
+/// A stream object, without the object number: its dictionary and its data, which is not copied
+/// for it.
+pub(crate) struct StreamObject<'a> {
+    /// The dictionary, up to where the data begins.
+    head: Vec<u8>,
+    /// The data, in pieces.
+    data: Vec<Cow<'a, [u8]>>,
+}
+
+impl<'a> StreamObject<'a> {
+    /// The end-of-line before `endstream` is not part of /Length (ISO 32000-1, 7.3.8.1).
+    const END: &'static [u8] = b"\nendstream";
+
+    /// A stream object of `data` as it is, with the entry `filter` that says how it is
+    /// compressed.
+    pub(crate) fn new(filter: &str, entries: &str, data: impl Into<Cow<'a, [u8]>>) -> Self {
+        Self::of_pieces(filter, entries, vec![data.into()])
+    }
+
+    /// As [`new`](Self::new), of the pieces of `data`.
+    pub(crate) fn of_pieces(filter: &str, entries: &str, data: Vec<Cow<'a, [u8]>>) -> Self {
+        let length = data.iter().map(|data| data.len()).sum::<usize>();
+        let head = format!("<< /Length {length}{filter}{entries} >>\nstream\n").into_bytes();
+        Self { head, data }
+    }
+
+    /// The bytes of the object one after another.
+    pub(crate) fn pieces(&self) -> impl Iterator<Item = &[u8]> {
+        let data = self.data.iter().map(AsRef::as_ref);
+        [&self.head[..]].into_iter().chain(data).chain([Self::END])
+    }
 }
 
 /// The samples of a picture, kept until the document is written, which may be long: as the
@@ -201,12 +224,17 @@ impl Kept {
         self.decompressed.unwrap_or(self.data.len())
     }
 
-    /// The data as it is kept.
-    pub(crate) fn into_kept(self) -> Vec<u8> {
-        self.data
+    /// The bytes of the data as it is kept.
+    pub(crate) fn kept_len(&self) -> usize {
+        self.data.len()
     }
 
-    /// The bytes of memory the data takes.
+    /// The data as it is kept.
+    pub(crate) fn kept(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// The bytes of memory that the data takes.
     pub(crate) fn room(&self) -> usize {
         self.data.capacity()
     }
@@ -224,16 +252,21 @@ impl Kept {
 
     /// The stream object of the data, as [`stream_object`] makes it but for the level it is
     /// compressed with.
-    pub(crate) fn stream_object(&self, entries: &str, compression: Compression) -> Vec<u8> {
+    pub(crate) fn stream_object(
+        &self,
+        entries: &str,
+        compression: Compression,
+    ) -> StreamObject<'_> {
         let decompressed = match compression {
             Compression::None => self.data(),
             Compression::Flate => None,
         };
         match decompressed {
-            Some(data) => object("", entries, &data),
+            Some(data) => StreamObject::new("", entries, data),
             None => {
                 let filter = self.decompressed.map_or("", |_| FLATE_FILTER);
-                object(filter, entries, &self.data)
+                let data = vec![Cow::Borrowed(&self.data[..])];
+                StreamObject::of_pieces(filter, entries, data)
             }
         }
     }
@@ -246,6 +279,11 @@ mod tests {
 
     use super::*;
     use crate::parts::CUT_LEVEL;
+
+    /// The bytes of `object` one after another.
+    fn bytes(object: &StreamObject<'_>) -> Vec<u8> {
+        object.pieces().collect::<Vec<_>>().concat()
+    }
 
     /// The dictionary and the data of a stream object.
     fn split(object: &[u8]) -> (String, &[u8]) {
@@ -319,7 +357,7 @@ mod tests {
             assert_eq!(kept.len(), data.len());
             // The room to grow is given back, since the parts wait for the PDF to be written.
             assert!(kept.room() < kept.data.len() + kept.data.len() / 100);
-            let stream = kept.into_kept();
+            let stream = kept.data;
             assert_eq!(decompress_to_vec_zlib(&stream).unwrap(), data);
             // Too little room shows long before the end.
             let (fits, kept, left) = write(100_000);
@@ -441,13 +479,13 @@ mod tests {
             let kept = Kept::within(data.to_vec(), usize::MAX).unwrap();
             assert_eq!(kept.len(), data.len());
             assert_eq!(kept.data().unwrap(), data);
-            let object = kept.stream_object(" /Length1 7", Compression::None);
+            let object = bytes(&kept.stream_object(" /Length1 7", Compression::None));
             assert_eq!(
                 object,
                 stream_object(" /Length1 7", data, Compression::None)
             );
             // Compressed whenever `stream_object` compresses the data, at a level of its own.
-            let object = kept.stream_object(" /Length1 7", Compression::Flate);
+            let object = bytes(&kept.stream_object(" /Length1 7", Compression::Flate));
             let expected = stream_object(" /Length1 7", data, Compression::Flate);
             let ((entries, stored), (_, other)) = (split(&object), split(&expected));
             let compresses = other != data;

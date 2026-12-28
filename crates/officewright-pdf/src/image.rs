@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::{fmt, fs};
 
 use miniz_oxide::inflate::core::inflate_flags::{
-    TINFL_FLAG_PARSE_ZLIB_HEADER, TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY,
+    TINFL_FLAG_HAS_MORE_INPUT, TINFL_FLAG_PARSE_ZLIB_HEADER, TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY,
     TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
 };
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
@@ -23,7 +23,7 @@ use crate::parts::{
 };
 use crate::pixels::Pixels;
 use crate::planes::{Rows, unfiltered_rows};
-use crate::stream::{Kept, stream_object};
+use crate::stream::{Kept, StreamObject};
 use crate::{Compression, Error, Result, jpeg};
 
 /// The most bytes of pixel data a PNG may have once decompressed, and once decoded: 256
@@ -147,33 +147,35 @@ impl Inner {
         }
     }
 
-    /// The compressed data of a PNG file, joined; borrowed from the file when it is one
-    /// chunk, as it usually is, or from the copy.
-    fn png_data<'a>(&'a self, data: &'a PngData) -> Cow<'a, [u8]> {
-        match data {
-            PngData::Copied(data) => Cow::Borrowed(data),
-            PngData::InFile(chunks) => match chunks.as_slice() {
-                [chunk] => Cow::Borrowed(self.source.get(chunk.clone()).unwrap_or_default()),
-                chunks => Cow::Owned(
-                    chunks
-                        .iter()
-                        .filter_map(|chunk| self.source.get(chunk.clone()))
-                        .flatten()
-                        .copied()
-                        .collect(),
-                ),
-            },
-        }
+    /// The image object of the zlib stream of a PNG file, or of what was cut out of its rows.
+    fn png_object<'a>(&'a self, data: &'a PngData, entries: &str) -> StreamObject<'a> {
+        let data = match data {
+            PngData::Cut(kept) => vec![Cow::Borrowed(kept.kept())],
+            data => data.pieces(&self.source).map(Cow::Borrowed).collect(),
+        };
+        StreamObject::of_pieces("", entries, data)
+    }
+
+    /// The compressed data of a PNG file, joined.
+    #[cfg(test)]
+    fn png_data(&self, data: &PngData) -> Vec<u8> {
+        let pieces = match data {
+            PngData::Cut(kept) => vec![kept.kept()],
+            data => data.pieces(&self.source).collect(),
+        };
+        pieces.concat()
     }
 }
 
 /// The zlib stream of a PNG file's `IDAT` chunks: where the data of each non-empty chunk
 /// is in the file, which is kept anyway, or a copy, once the places of the chunks read so
 /// far would take more than a quarter of their data. That is decided as reading goes, so
-/// a file whose first chunks are small is copied even if its later ones are large.
+/// a file whose first chunks are small is copied even if its later ones are large. Or that of a
+/// part, which is cut out of the rows.
 enum PngData {
     InFile(Vec<Range<usize>>),
     Copied(Vec<u8>),
+    Cut(Kept),
 }
 
 impl PngData {
@@ -182,6 +184,39 @@ impl PngData {
         match self {
             Self::InFile(chunks) => chunks.iter().map(ExactSizeIterator::len).sum(),
             Self::Copied(data) => data.len(),
+            Self::Cut(kept) => kept.kept_len(),
+        }
+    }
+
+    /// The zlib stream in pieces, those of the PNG file `file`; none for a part.
+    fn pieces<'a>(&'a self, file: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        let (copy, chunks) = match self {
+            Self::InFile(chunks) => (None, chunks.as_slice()),
+            Self::Copied(data) => (Some(data.as_slice()), &[][..]),
+            Self::Cut(_) => (None, &[][..]),
+        };
+        let chunks = chunks.iter().filter_map(|chunk| file.get(chunk.clone()));
+        copy.into_iter().chain(chunks)
+    }
+
+    /// Adds the data of a chunk, which is `place` in `file`.
+    fn add(&mut self, file: &[u8], place: Range<usize>) {
+        let body = file.get(place.clone()).unwrap_or_default();
+        if let Self::Copied(data) = self {
+            data.extend_from_slice(body);
+            return;
+        }
+        if let (Self::InFile(chunks), false) = (&mut *self, body.is_empty()) {
+            chunks.push(place);
+        }
+    }
+
+    /// Copies the data once its places take more than a quarter of it.
+    fn copy_if_small(&mut self, file: &[u8], length: usize) {
+        if let Self::InFile(chunks) = self {
+            if 4 * size_of::<Range<usize>>() * chunks.len() > length {
+                *self = Self::Copied(self.pieces(file).collect::<Vec<_>>().concat());
+            }
         }
     }
 }
@@ -287,7 +322,7 @@ impl Format {
                 },
                 Cut::Planes { samples, alpha },
             ) => Encoding::Png {
-                data: PngData::Copied(samples?.data.into_kept()),
+                data: PngData::Cut(samples?.data),
                 space: space.clone(),
                 bits: *bits,
                 mask: *mask,
@@ -372,7 +407,7 @@ impl Plane {
     }
 
     /// The image object of the plane, whose rows have `width` pixels.
-    fn object(&self, entries: &str, width: usize, compression: Compression) -> Vec<u8> {
+    fn object(&self, entries: &str, width: usize, compression: Compression) -> StreamObject<'_> {
         if !self.filtered {
             return self.data.stream_object(entries, compression);
         }
@@ -386,7 +421,7 @@ impl Plane {
             }
             Compression::None => {
                 let samples = self.samples(width).unwrap_or_default();
-                stream_object(entries, &samples, compression)
+                StreamObject::new("", entries, samples)
             }
         }
     }
@@ -957,11 +992,25 @@ impl Image {
         }
     }
 
+    /// The bytes of the image's [`objects`](Self::objects), each without its number.
+    #[cfg(test)]
+    fn object_bytes(&self, first: usize, compression: Compression) -> Vec<Vec<u8>> {
+        let objects = self.objects(first, compression);
+        let bytes = objects
+            .iter()
+            .map(|object| object.pieces().collect::<Vec<_>>());
+        bytes.map(|pieces| pieces.concat()).collect()
+    }
+
     /// The image's objects, the first numbered `first`, which is what draws the image into
     /// the unit square: the image XObject and its soft mask, if any, or for a part of a JPEG
     /// file whose image begins before the part, a form XObject that clips it. For a part that is
     /// not cut it is a grey pixel, which hides nothing.
-    pub(crate) fn objects(&self, first: usize, compression: Compression) -> Vec<Vec<u8>> {
+    pub(crate) fn objects<'a>(
+        &'a self,
+        first: usize,
+        compression: Compression,
+    ) -> Vec<StreamObject<'a>> {
         let inner = &self.inner;
         let size = size_entries(inner.width, inner.height);
         let width = usize::try_from(inner.width).unwrap_or(usize::MAX);
@@ -969,7 +1018,7 @@ impl Image {
             Some(_) => format!(" /SMask {} 0 R", first + 1),
             None => String::new(),
         };
-        let mask_object = |alpha: &Plane| {
+        let mask_object = |alpha: &'a Plane| {
             let entries = format!(
                 "{size} /ColorSpace /DeviceGray /BitsPerComponent {}",
                 alpha.bits
@@ -983,15 +1032,12 @@ impl Image {
                 end,
             } => {
                 let entries = jpeg_entries(&size, *components, *adobe);
-                let cut;
-                let data = match end.and_then(|end| inner.source.get(..end)) {
-                    Some(scan) => {
-                        cut = [scan, b"\xFF\xD9"].concat();
-                        &cut[..]
-                    }
-                    None => &*inner.source,
+                let data: Vec<&[u8]> = match end.and_then(|end| inner.source.get(..end)) {
+                    Some(scan) => vec![scan, b"\xFF\xD9"],
+                    None => vec![&*inner.source],
                 };
-                vec![stream_object(&entries, data, Compression::None)]
+                let data = data.into_iter().map(Cow::Borrowed).collect();
+                vec![StreamObject::of_pieces("", &entries, data)]
             }
             Encoding::JpegPart {
                 components,
@@ -1000,7 +1046,8 @@ impl Image {
             } => {
                 let size = size_entries(cut.width, cut.height);
                 let entries = jpeg_entries(&size, *components, *adobe);
-                let image = stream_object(&entries, &cut.data, Compression::None);
+                let data = vec![Cow::Borrowed(&cut.data[..])];
+                let image = StreamObject::of_pieces("", &entries, data);
                 if (cut.left, cut.top) == (0, 0) {
                     return vec![image];
                 }
@@ -1023,10 +1070,7 @@ impl Image {
                     1.0 / height as f32,
                     first + 1
                 );
-                vec![
-                    stream_object(&entries, content.as_bytes(), Compression::None),
-                    image,
-                ]
+                vec![StreamObject::new("", &entries, content.into_bytes()), image]
             }
             Encoding::Png {
                 data,
@@ -1035,7 +1079,6 @@ impl Image {
                 mask,
                 alpha,
             } => {
-                let data = inner.png_data(data);
                 let mask =
                     mask.map_or_else(String::new, |(min, max)| format!(" /Mask [{min} {max}]"));
                 let entries = format!(
@@ -1047,7 +1090,7 @@ impl Image {
                     space.entry(),
                     mask_entry(alpha)
                 );
-                let mut objects = vec![stream_object(&entries, &data, Compression::None)];
+                let mut objects = vec![inner.png_object(data, &entries)];
                 objects.extend(alpha.as_ref().map(mask_object));
                 objects
             }
@@ -1070,7 +1113,7 @@ impl Image {
                     "{} /ColorSpace /DeviceGray /BitsPerComponent 8",
                     size_entries(1, 1)
                 );
-                vec![stream_object(&entries, &[UNCUT_GREY], Compression::None)]
+                vec![StreamObject::new("", &entries, &[UNCUT_GREY][..])]
             }
         }
     }
@@ -2087,9 +2130,7 @@ struct PngFile {
     pass_through: bool,
     /// The colour key that expresses a palette's transparency, if one does.
     key: Option<Option<(u8, u8)>>,
-    compressed: Vec<u8>,
-    /// Where the compressed data is in the file ([`PngData`]).
-    chunks: Option<Vec<Range<usize>>>,
+    compressed: PngData,
 }
 
 impl PngFile {
@@ -2112,10 +2153,8 @@ fn png_file(data: &[u8], checked: bool) -> std::result::Result<PngFile, Problem>
     let mut header = None;
     let mut palette = None;
     let mut transparency = None;
-    let mut compressed = Vec::new();
-    // Where the data of each chunk is, until those places would take more than a quarter
-    // of the data: the copy, which decompressing needs anyway, is kept then.
-    let mut chunks = Some(Vec::new());
+    let mut compressed = PngData::InFile(Vec::new());
+    let mut compressed_length = 0;
     loop {
         let length = u32_at(data, at).ok_or_else(|| malformed("the PNG file has no IEND chunk"))?;
         // A chunk's length is at most 2^31 - 1 (5.3).
@@ -2154,15 +2193,9 @@ fn png_file(data: &[u8], checked: bool) -> std::result::Result<PngFile, Problem>
             b"PLTE" => palette = Some(body.to_vec()),
             b"tRNS" => transparency = Some(body.to_vec()),
             b"IDAT" => {
-                compressed.extend_from_slice(body);
-                if let Some(places) = &mut chunks {
-                    if !body.is_empty() {
-                        places.push(end - body.len()..end);
-                    }
-                    if 4 * size_of::<Range<usize>>() * places.len() > compressed.len() {
-                        chunks = None;
-                    }
-                }
+                compressed.add(data, end - body.len()..end);
+                compressed_length += body.len();
+                compressed.copy_if_small(data, compressed_length);
             }
             b"IEND" => break,
             // A critical chunk this reader does not know (bit 5 of the first byte clear).
@@ -2241,7 +2274,6 @@ fn png_file(data: &[u8], checked: bool) -> std::result::Result<PngFile, Problem>
         pass_through,
         key,
         compressed,
-        chunks,
     };
     if file.taken_apart() {
         // Each pixel is taken apart, which takes far longer than its share of the data where
@@ -2280,7 +2312,6 @@ fn read_png(
         pass_through,
         key,
         compressed,
-        chunks,
     } = file;
     let keyed = transparency.as_deref().filter(|_| key.is_none());
     // An alpha of one bit is enough unless a palette has entries between.
@@ -2342,7 +2373,7 @@ fn read_png(
             bits: alpha_bits,
         });
         let blocks = &mut allowance.blocks;
-        cut_by_rows(header, &compressed, size, keyed, blocks, by_rows)?;
+        cut_by_rows(header, (data, &compressed), size, keyed, blocks, by_rows)?;
         let format = if pass_through {
             Format::Png {
                 space,
@@ -2355,7 +2386,7 @@ fn read_png(
         };
         return Ok(read(format, None, cuts));
     }
-    let (rows, blocks) = inflate(&compressed, size, allowance);
+    let (rows, blocks) = inflate((data, &compressed), size, allowance);
     cuts.read_blocks(blocks, &mut allowance.parts);
     let rows = rows?;
     check_filters(header, &rows)?;
@@ -2377,12 +2408,12 @@ fn read_png(
                 None => None,
             };
             Some(Encoding::Png {
-                data: match chunks {
-                    Some(mut places) => {
+                data: match compressed {
+                    PngData::InFile(mut places) => {
                         places.shrink_to_fit();
                         PngData::InFile(places)
                     }
-                    None => PngData::Copied(compressed),
+                    copied => copied,
                 },
                 space: space.clone(),
                 bits,
@@ -2441,13 +2472,13 @@ struct Keyed<'a> {
     bits: u8,
 }
 
-/// Cuts the parts of `by_rows` out of the PNG image without interlacing whose `size` bytes of
-/// rows the stream `compressed` holds, row by row as it is decompressed. The alpha is that of the
-/// file, or what `keyed` gives.
-/// The whole stream is read, and `blocks` counted, as [`inflate`] does.
+/// Cuts the parts of `by_rows` out of the PNG image without interlacing whose `size` bytes of rows
+/// the stream `compressed` of a file holds, row by row as it is decompressed. The alpha is that of
+/// the file, or what `keyed` gives. The whole stream is read, and `blocks` counted, as [`inflate`]
+/// does.
 fn cut_by_rows(
     header: Header,
-    compressed: &[u8],
+    compressed: (&[u8], &PngData),
     size: usize,
     keyed: Option<Keyed>,
     blocks: &mut usize,
@@ -2787,12 +2818,12 @@ thread_local! {
 /// less than the 32 KiB that a stream refers back to.
 const RING: usize = 1 << 16;
 
-/// Decompresses the zlib stream `compressed` and checks that it holds at least `size`
+/// Decompresses the zlib stream `compressed` of a file and checks that it holds at least `size`
 /// bytes; data after them is ignored, as decoders ignore it. Its blocks are counted, and those
 /// that are more than its length lets expect are taken off `allowance`. Returns the data and
 /// how many blocks were read, those of damaged data included.
 fn inflate(
-    compressed: &[u8],
+    compressed: (&[u8], &PngData),
     size: usize,
     allowance: &mut ImageAllowance,
 ) -> (std::result::Result<Vec<u8>, Problem>, usize) {
@@ -2807,7 +2838,7 @@ fn inflate(
 /// Calls `each` with each piece of the first `size` bytes, and the blocks before its end.
 /// Returns how many blocks were read, whether or not they are damaged.
 fn decompress_each(
-    compressed: &[u8],
+    (file, compressed): (&[u8], &PngData),
     size: usize,
     left: &mut usize,
     out: &mut [u8],
@@ -2824,11 +2855,14 @@ fn decompress_each(
     let most = expected.saturating_add(*left);
     let mut blocks = 0;
     let mut decompressor = Box::<DecompressorOxide>::default();
-    let (mut read, mut written, mut at) = (0, 0_usize, 0);
+    let (mut written, mut at) = (0_usize, 0);
+    let mut pieces = compressed.pieces(file).peekable();
+    let mut rest = pieces.next().unwrap_or_default();
     let result = loop {
-        let rest = compressed.get(read..).unwrap_or_default();
-        let (status, from, to) = decompress(&mut decompressor, rest, out, at, flags);
-        read += from;
+        let last = pieces.peek().is_none();
+        let more = if last { 0 } else { TINFL_FLAG_HAS_MORE_INPUT };
+        let (status, from, to) = decompress(&mut decompressor, rest, out, at, flags | more);
+        rest = rest.get(from..).unwrap_or_default();
         let piece = to.min(size.saturating_sub(written));
         each(out.get(at..at + piece).unwrap_or_default(), blocks);
         written = written.saturating_add(to);
@@ -2843,6 +2877,12 @@ fn decompress_each(
                 blocks += 1;
             }
             TINFLStatus::HasMoreOutput if ring => at = 0,
+            // The stream goes on in the next piece, if only with its end.
+            TINFLStatus::HasMoreOutput | TINFLStatus::NeedsMoreInput
+                if rest.is_empty() && !last =>
+            {
+                rest = pieces.next().unwrap_or_default();
+            }
             // The output is full: the stream holds more than `size` bytes, or as many.
             TINFLStatus::HasMoreOutput => break Ok(()),
             TINFLStatus::Done if written == size => break Ok(()),
@@ -3440,7 +3480,7 @@ pub(crate) mod tests {
                         panic!("type {color_type} at {bits} bits was not passed through");
                     };
                     assert_eq!(
-                        *image.inner.png_data(data),
+                        image.inner.png_data(data),
                         compress_to_vec_zlib(&png.rows(), 6)
                     );
                     assert_eq!((*written, *mask), (bits, None));
@@ -3571,7 +3611,7 @@ pub(crate) mod tests {
                         assert_eq!(alpha, (!opaque).then_some(opacity), "{what}");
                         assert_eq!(part.object_count(), if opaque { 1 } else { 2 });
                         // Written without compression too, and drawn from the same samples.
-                        let written = part.objects(5, Compression::None);
+                        let written = part.object_bytes(5, Compression::None);
                         assert_eq!(written.len(), part.object_count(), "{what}");
                     }
                 }
@@ -3818,6 +3858,57 @@ pub(crate) mod tests {
             let (some, times) = write(3000);
             assert!((2..=6).contains(&times), "{what}: {times}");
             assert_eq!(some, at_once, "{what}");
+        }
+    }
+
+    #[test]
+    fn data_in_chunks_is_decompressed_as_if_it_were_in_one() {
+        // Blocks that are stored, and of fixed and other codes.
+        let mut state = 7_u32;
+        let rows: Vec<u8> = (0..30_000_u32)
+            .map(|at| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let noise = (state >> 16) as u8;
+                [noise, noise & 3, 0][at as usize / 2000 % 3]
+            })
+            .collect();
+        let read = |data: &[u8], chunk: usize, ring: usize| {
+            let places = (0..data.len()).step_by(chunk);
+            let places = places.map(|at| at..data.len().min(at + chunk)).collect();
+            let mut read = Vec::new();
+            let mut out = vec![0; if ring > 0 { ring } else { rows.len() }];
+            let (blocks, result) = decompress_each(
+                (data, &PngData::InFile(places)),
+                rows.len(),
+                &mut { ImageAllowance::BLOCKS },
+                &mut out,
+                ring > 0,
+                |piece, _| read.extend_from_slice(piece),
+            );
+            (
+                read,
+                blocks,
+                result.map_err(|problem| format!("{problem:?}")),
+            )
+        };
+        for level in [0, 1, 6] {
+            let whole = compress_to_vec_zlib(&rows, level);
+            let mut damaged = whole.clone();
+            damaged[whole.len() / 2] ^= 0x55;
+            let mut longer = whole.clone();
+            longer.extend([7; 100]);
+            let short = &whole[..whole.len() - 3];
+            for (data, ring) in [&whole[..], &damaged, &longer, short]
+                .into_iter()
+                .flat_map(|data| [(data, 0), (data, 1 << 15)])
+            {
+                let at_once = read(data, data.len(), ring);
+                for chunk in (1..80).chain([1000]) {
+                    let in_chunks = read(data, chunk, ring);
+                    assert!(in_chunks == at_once, "{level} {chunk} {ring}");
+                }
+            }
+            assert_eq!(read(&whole, 64, 0).0, rows, "{level}");
         }
     }
 
@@ -4374,7 +4465,7 @@ pub(crate) mod tests {
     fn a_part_of_a_jpeg_file_is_drawn_from_its_own_corner() {
         let file = crate::jpeg::tests::file((70, 50), &COLOUR, 70, 0);
         let objects = |part: &Image| -> Vec<String> {
-            let objects = part.objects(8, Compression::Flate);
+            let objects = part.object_bytes(8, Compression::Flate);
             assert_eq!(objects.len(), part.object_count());
             let text = |object: &Vec<u8>| String::from_utf8_lossy(object).into_owned();
             objects.iter().map(text).collect()
@@ -4431,7 +4522,7 @@ pub(crate) mod tests {
             let mut file = crate::jpeg::tests::file((40, 20), &vec![(1, 1); count], 40, 0);
             file.splice(2..2, *b"\xFF\xEE\0\x0EAdobe\0\x64\0\0\0\0\0");
             let part = jpeg_part(&file, [8, 8, 9, 9]);
-            let object = part.objects(1, Compression::Flate).concat();
+            let object = part.object_bytes(1, Compression::Flate).concat();
             let object = String::from_utf8_lossy(&object);
             assert!(
                 object.contains(&format!("/ColorSpace /{space} ")),
@@ -4470,7 +4561,7 @@ pub(crate) mod tests {
     fn a_part_is_cut_out_of_the_only_scan_of_a_jpeg_file_whatever_follows_it() {
         let file = crate::jpeg::tests::file((40, 20), &COLOUR, 40, 0);
         let part = [9, 3, 20, 9];
-        let expected = jpeg_part(&file, part).objects(1, Compression::Flate);
+        let expected = jpeg_part(&file, part).object_bytes(1, Compression::Flate);
         // A second frame header, which libjpeg refuses when it comes to it.
         let more = [&file[..file.len() - 2], b"\xFF\xC0\0\x02\xFF\xD9"].concat();
         let image = Image::from_bytes(&more[..]).unwrap();
@@ -4478,7 +4569,7 @@ pub(crate) mod tests {
             image.inner.encoding,
             Encoding::Jpeg { end: Some(_), .. }
         ));
-        let cut = jpeg_part(&more, part).objects(1, Compression::Flate);
+        let cut = jpeg_part(&more, part).object_bytes(1, Compression::Flate);
         assert!(cut == expected);
     }
 
@@ -4518,7 +4609,8 @@ pub(crate) mod tests {
         let written = usize::MAX - allowance.parts.room;
         let size = png.rows().len();
         let data = compress_to_vec_zlib(&png.rows(), 6);
-        let (rows, blocks) = inflate(&data, size, &mut ImageAllowance::default());
+        let compressed = (&[][..], &PngData::Copied(data));
+        let (rows, blocks) = inflate(compressed, size, &mut ImageAllowance::default());
         assert!(rows.is_ok());
         let blocks = blocks as u64 * 43_000;
         let all = u64::MAX - allowance.parts.work;
@@ -4847,7 +4939,7 @@ pub(crate) mod tests {
             .collect();
         png.transparency = Some(vec![0, 7]);
         let image = Image::from_bytes(png.encode()).unwrap();
-        let objects = image.objects(5, Compression::None);
+        let objects = image.object_bytes(5, Compression::None);
         assert_eq!((objects.len(), image.object_count()), (2, 2));
         let colours = String::from_utf8_lossy(&objects[0]);
         assert!(colours.contains("/Predictor 15"), "{colours}");
@@ -4866,12 +4958,12 @@ pub(crate) mod tests {
         png.pixels = vec![vec![0], vec![1], vec![2]];
         png.transparency = Some(vec![0, 255, 0]);
         let image = Image::from_bytes(png.encode()).unwrap();
-        let mask = &image.objects(1, Compression::None)[1];
+        let mask = &image.object_bytes(1, Compression::None)[1];
         assert!(mask.ends_with(b"/BitsPerComponent 1 >>\nstream\n\x40\nendstream"));
         // With an entry between, it is not.
         png.transparency = Some(vec![0, 128, 255]);
         let image = Image::from_bytes(png.encode()).unwrap();
-        let mask = &image.objects(1, Compression::None)[1];
+        let mask = &image.object_bytes(1, Compression::None)[1];
         assert!(mask.ends_with(b"/BitsPerComponent 8 >>\nstream\n\x00\x80\xFF\nendstream"));
     }
 
@@ -5247,7 +5339,7 @@ pub(crate) mod tests {
         let mut png = Png::new(2, 2, 6, 8);
         png.pixels[0][3] = 9;
         let image = Image::from_bytes(png.encode()).unwrap();
-        for object in image.objects(1, Compression::Flate) {
+        for object in image.object_bytes(1, Compression::Flate) {
             let object = String::from_utf8_lossy(&object).into_owned();
             assert!(!object.contains("/Filter"), "{object}");
             assert!(!object.contains("/DecodeParms"), "{object}");
@@ -5543,7 +5635,8 @@ pub(crate) mod tests {
                 end: None
             }
         ));
-        let object = String::from_utf8_lossy(&image.objects(1, Compression::Flate)[0]).into_owned();
+        let object =
+            String::from_utf8_lossy(&image.object_bytes(1, Compression::Flate)[0]).into_owned();
         assert!(!object.contains("/Decode"), "{object}");
     }
 
@@ -5589,7 +5682,7 @@ pub(crate) mod tests {
             Png::chunk(&mut file, b"IEND", b"");
             let size = file.len();
             let image = Image::from_bytes(file).unwrap();
-            let objects = image.objects(1, Compression::Flate);
+            let objects = image.object_bytes(1, Compression::Flate);
             assert_eq!(objects.len(), 2);
             for object in &objects {
                 assert!(object.len() < size + 400, "{} of {size}", object.len());
@@ -5601,7 +5694,7 @@ pub(crate) mod tests {
             );
             assert!(object.contains(&parameters), "{object}");
             // Without compression there is no predictor either, and the noise is written.
-            let objects = image.objects(1, Compression::None);
+            let objects = image.object_bytes(1, Compression::None);
             let (samples, _, alpha) = decoded(&image);
             for (object, samples) in objects.iter().zip([samples, alpha.unwrap()]) {
                 let dictionary = String::from_utf8_lossy(object);
@@ -6134,7 +6227,7 @@ pub(crate) mod tests {
         let objects = |components, adobe| {
             let data = jpeg(0xC0, 8, 3, 2, components, adobe);
             let image = Image::from_bytes(data.clone()).unwrap();
-            let object = image.objects(7, Compression::Flate).concat();
+            let object = image.object_bytes(7, Compression::Flate).concat();
             let head =
                 String::from_utf8_lossy(&object[..object.len() - data.len() - 10]).into_owned();
             assert!(object.ends_with(&[&data[..], b"\nendstream"].concat()));
@@ -6691,7 +6784,7 @@ pub(crate) mod tests {
         // may have more scans.
         let written = |data: Vec<u8>| {
             let image = Image::from_bytes(data).unwrap();
-            let object = image.objects(1, Compression::None).concat();
+            let object = image.object_bytes(1, Compression::None).concat();
             let start = object.windows(7).position(|w| w == b"stream\n").unwrap() + 7;
             object[start..object.len() - b"\nendstream".len()].to_vec()
         };
@@ -7408,7 +7501,8 @@ pub(crate) mod tests {
         let mut png = Png::new(3, 2, 3, 2);
         png.transparency = Some(vec![255, 0, 0]);
         let image = Image::from_bytes(png.encode()).unwrap();
-        let object = String::from_utf8_lossy(&image.objects(1, Compression::None)[0]).into_owned();
+        let object =
+            String::from_utf8_lossy(&image.object_bytes(1, Compression::None)[0]).into_owned();
         assert!(
             object.contains("/BitsPerComponent 2 /Mask [1 2] >>"),
             "{object}"
@@ -7445,7 +7539,7 @@ pub(crate) mod tests {
                 ),
                 "{chunks:?}"
             );
-            let object = image.objects(1, Compression::Flate).concat();
+            let object = image.object_bytes(1, Compression::Flate).concat();
             // The stream's data is the zlib stream, however the file cut it.
             let head = format!(
                 "<< /Length {} /Filter /FlateDecode /DecodeParms",
@@ -7492,8 +7586,8 @@ pub(crate) mod tests {
                 panic!("not passed through");
             };
             assert_eq!(matches!(kept, PngData::Copied(_)), copied, "{size}");
-            assert_eq!(*image.inner.png_data(kept), data, "{size}");
-            let object = image.objects(1, Compression::Flate).concat();
+            assert_eq!(image.inner.png_data(kept), data, "{size}");
+            let object = image.object_bytes(1, Compression::Flate).concat();
             assert!(
                 object.ends_with(&[&data[..], b"\nendstream"].concat()),
                 "{size}"
@@ -7513,7 +7607,7 @@ pub(crate) mod tests {
         assert!(compress_to_vec_zlib(&data, 6).len() < data.len() / 2);
         let image = Image::from_bytes(png_in_chunks(&png, &data, data.len())).unwrap();
         for compression in [Compression::Flate, Compression::None] {
-            let object = image.objects(1, compression).concat();
+            let object = image.object_bytes(1, compression).concat();
             let text = String::from_utf8_lossy(&object);
             assert_eq!(text.matches("/Filter").count(), 1, "{compression:?}");
             assert!(
@@ -7529,7 +7623,7 @@ pub(crate) mod tests {
         png.palette = Some(vec![1, 2, 3, 4, 5, 6]);
         png.transparency = Some(vec![0]);
         let image = Image::from_bytes(png.encode()).unwrap();
-        let objects = image.objects(9, Compression::Flate);
+        let objects = image.object_bytes(9, Compression::Flate);
         assert_eq!(objects.len(), 1);
         let text = String::from_utf8_lossy(&objects[0]).into_owned();
         let palette = format!("010203040506{}", "000000".repeat(14));
@@ -7546,7 +7640,7 @@ pub(crate) mod tests {
 
         let png = Png::new(3, 2, 6, 8);
         let image = Image::from_bytes(png.encode()).unwrap();
-        let objects = image.objects(9, Compression::None);
+        let objects = image.object_bytes(9, Compression::None);
         let (samples, alpha) = png.expected();
         assert_eq!(
             objects,

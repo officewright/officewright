@@ -19,7 +19,7 @@ use crate::link::{
 };
 use crate::numbered::Numbered;
 use crate::path::check_range;
-use crate::stream::stream_object;
+use crate::stream::{StreamObject, stream_object};
 use crate::{
     Compression, Error, FillRule, Font, GlyphRun, GraphicsPath, Image, ImageAllowance, LinkTarget,
     Result, Stroke, UncutPart,
@@ -750,7 +750,7 @@ impl Document {
         let first = first.copied().unwrap_or_default();
         let objects = image.objects(first, self.compression);
         for (id, object) in (first..).zip(&objects) {
-            out.put_object(id, object)?;
+            out.put_stream(id, object)?;
         }
         Ok(objects.len())
     }
@@ -1540,11 +1540,26 @@ impl<W: Write> CountingWriter<W> {
 
     /// Writes indirect object `id` with `body`, a dictionary, a stream or `null`.
     fn put_object(&mut self, id: usize, body: &[u8]) -> io::Result<()> {
+        self.put_pieces(id, [body])
+    }
+
+    /// Writes indirect object `id`, a stream.
+    fn put_stream(&mut self, id: usize, stream: &StreamObject<'_>) -> io::Result<()> {
+        self.put_pieces(id, stream.pieces())
+    }
+
+    fn put_pieces<'a>(
+        &mut self,
+        id: usize,
+        pieces: impl IntoIterator<Item = &'a [u8]>,
+    ) -> io::Result<()> {
         if let Some(offset) = self.offsets.get_mut(id.saturating_sub(1)) {
             *offset = self.written;
         }
         self.put(format!("{id} 0 obj\n").as_bytes())?;
-        self.put(body)?;
+        for piece in pieces {
+            self.put(piece)?;
+        }
         self.put(b"\nendobj\n")
     }
 }
