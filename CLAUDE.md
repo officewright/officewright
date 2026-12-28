@@ -81,7 +81,9 @@ crates/
                         officewright-pdf allows; past that the rest of a picture stays in the
                         PDF, hidden, and is reported (not yet: what a crop cuts off a JPEG image
                         that is damaged or of a rare kind stays in the PDF, hidden, and is
-                        reported, and turned EMF and WMF pictures are drawn upright), EMF and
+                        reported, turned and mirrored EMF and WMF pictures are drawn upright, and
+                        text leaves a picture turned by a quarter the room of its upright
+                        frame, each reported), EMF and
                         WMF pictures as the vector graphics officewright-metafile reads in them (a
                         grey box for one that cannot be read, holds text, which is not drawn yet,
                         or only what is not drawn, or is past what such pictures may cost a
