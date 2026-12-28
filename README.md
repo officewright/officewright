@@ -90,9 +90,8 @@ things, what the document uses of the last two columns.
 [The full list](docs/docx-to-pdf.md#not-laid-out-yet) says for each what is drawn instead.
 
 Every change to the library is compared with Word's own pages of more than 400 documents. 26
-of them are business documents of public authorities: 20 pass all the checks that apply to
-them. For most of the 26 that is the text and its order alone, since the test machine lacks
-their fonts. 23 have as many pages as in Word.
+of them are business documents of public authorities. 19 of these have as many pages as in
+Word, the same text in the same order, and at least 95 % of the lines as Word breaks them.
 
 It also writes PDF files from plain text; see [docs/text-to-pdf.md](docs/text-to-pdf.md).
 
