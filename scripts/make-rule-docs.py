@@ -14785,6 +14785,7 @@ def documents() -> list[Doc]:
         columns_keep(14),
         columns_objects(),
         tables_joined_formats(),
+        tables_joined_bands(),
         table_float_text(15),
         table_float_text(14),
         table_float_pages(15),
@@ -15218,6 +15219,52 @@ def tables_joined_formats() -> Doc:
         "column and row band fills, the second in another style or none, with another "
         "w:tblLook, header rows or four columns, or under a first table of five rows: "
         "which fill Word gives each cell of the joined table",
+        body + para(run("End of the document.")),
+        styles=styles,
+    )
+
+
+# Column bands and more than two joined tables (#758), which E-tables-joined-formats leaves
+# out. The column bands' fills are their own; where a row format and a column band meet, the
+# row's is what a single table shows (case 05).
+JOINED_COLUMN_FILLS = (("band1Vert", "000000", "C4C4C4"), ("band2Vert", "000000", "EEEEEE"))
+
+
+def tables_joined_bands() -> Doc:
+    cases = [
+        ("three tables of 4 rows in style Joined",
+         "".join(joined_table(1, part) for part in (1, 2, 3))),
+        ("three tables, the second of one row",
+         joined_table(2, 1) + joined_table(2, 2, rows=1) + joined_table(2, 3)),
+        ("three tables, the second in style Columns",
+         joined_table(3, 1) + joined_table(3, 2, "Columns") + joined_table(3, 3)),
+        ("three tables, the last row of the joined table in one of a single row",
+         joined_table(4, 1) + joined_table(4, 2) + joined_table(4, 3, rows=1)),
+        ("one table of 5 columns in style Columns (to compare)",
+         joined_table(5, 1, "Columns", cols=5, rows=3)),
+        ("two tables in style Columns, of 5 and of 4 columns",
+         joined_table(6, 1, "Columns", cols=5, rows=3)
+         + joined_table(6, 2, "Columns", cols=4, rows=3)),
+        ("two tables in style Pairs, row bands of two rows, of 4 and 6 rows",
+         joined_table(7, 1, "Pairs") + joined_table(7, 2, "Pairs", rows=6)),
+        ("two tables in style Pairs, of 5 and 6 rows",
+         joined_table(8, 1, "Pairs", rows=5) + joined_table(8, 2, "Pairs", rows=6)),
+        ("two tables in style Pairs, the first one's w:tblLook with every condition off",
+         joined_table(9, 1, "Pairs", on=0, rows=5) + joined_table(9, 2, "Pairs", rows=6)),
+    ]
+    body = "".join(
+        para(run(f"Case {n:02d}: {label}"), page_break_before=n in (3, 5, 8)) + content + para()
+        for n, (label, content) in enumerate(cases, 1))
+    row_formats = [(kind, "000000", fill) for kind, fill in zip(JOINED_KINDS, JOINED_FILLS)]
+    styles = (table_style("Joined", row_formats, row_band=1)
+              + table_style("Columns", row_formats[:4] + list(JOINED_COLUMN_FILLS), col_band=1)
+              + table_style("Pairs", row_formats, row_band=2))
+    return exact_20_doc(
+        "E-tables-joined-bands",
+        "Three tables with nothing between them in a table style with fills for the first and "
+        "last row and column and row bands, one of them of a single row or in another style; "
+        "two of different columns in a style with column bands; and two in a style whose row "
+        "bands hold two rows: which fill Word gives each cell of the joined table",
         body + para(run("End of the document.")),
         styles=styles,
     )
