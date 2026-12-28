@@ -13,12 +13,15 @@ use officewright_core::Pt;
 use officewright_font::{FaceId, FontFace, ScriptMetrics};
 use unicode_script::{Script, UnicodeScript};
 
+use crate::east_asian::{self, Cell};
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
     BreakKind, CompatMode, Document, Field, FieldKind, Inline, LevelAlignment, LinkTarget, NoteId,
-    NoteKind, NumberFormat, RunFonts, RunStyle, RunStyleId, Suffix, VerticalPosition,
+    NumberFormat, PositionTab, RunFonts, RunStyle, RunStyleId, Suffix, VerticalPosition,
 };
+use crate::lines::no_font;
 use crate::lists::Label;
+use crate::metrics::{LineMetrics, StandInLine, TypoRule, line_metrics};
 use crate::notes::NoteNumbers;
 use crate::numbers::{UNREPRESENTABLE, Words, Written, cased, in_language, written};
 use crate::report::{Location, ReportKind};
@@ -103,6 +106,8 @@ pub(crate) struct LabelItems {
 pub(crate) enum Item {
     Text(TextRun),
     Tab(RunStyleId),
+    /// An absolute position tab.
+    PositionTab(PositionTab, RunStyleId),
     Break(BreakKind, RunStyleId),
     /// An inline object, by its path.
     Object(InlinePath),
@@ -110,9 +115,9 @@ pub(crate) enum Item {
     Anchored(InlinePath),
     /// A note reference, by its path.
     NoteReference(InlinePath, RunStyleId),
-    /// The line that separates notes from the text above them: the continuation
-    /// separator's (`true`) above notes continued from the page before, else the
-    /// separator's.
+    /// The line that separates notes from the text above them: as wide as the column
+    /// (`true`), as some continuation separators above notes continued from the page before
+    /// are, or as long as Word draws a separator.
     Separator(bool, RunStyleId),
 }
 
@@ -144,11 +149,50 @@ pub(crate) struct TextRun {
     /// The face stands in for a font whose PDF Word writes with its typographic ascent
     /// (`Choice::typographic_ascent`).
     pub(crate) typographic_ascent: bool,
+    /// How high its lines are where the face stands in for a font whose line height is
+    /// known (`Choice::line_height`).
+    pub(crate) line_height: Option<StandInLine>,
     /// The script, as an ISO 15924 code such as `Latn`; `Zyyy` for text that only has
     /// characters common to scripts.
     pub(crate) script: [u8; 4],
     /// The language, as a BCP 47 tag.
     pub(crate) language: Option<String>,
+    /// The text is that of an East Asian font the layout lacks.
+    pub(crate) cell: Option<Cell>,
+}
+
+impl TextRun {
+    /// The vertical metrics of the run at the size its formatting gives, which small
+    /// capitals, superscripts and subscripts do not change; `face` is its face.
+    pub(crate) fn line_metrics(&self, face: Option<&ShapingFace>) -> LineMetrics {
+        text_metrics(face, self.cell, self.line_height, self.formatted_size)
+    }
+
+    /// The horizontal scale of the run's glyphs in `face`, with the character scale of its
+    /// `style` (`w:w`).
+    pub(crate) fn h_scale(&self, style: Option<&RunStyle>, face: &ShapingFace) -> f64 {
+        let scale = style.map_or(1.0, |style| f64::from(style.scale()) / 100.0);
+        east_asian::h_scale(scale, self.cell, face.face())
+    }
+}
+
+/// The vertical metrics of text at `size` in `face`, or those of the font the face stands in
+/// for where they are known: in the `cell` of an East Asian font the layout lacks, or on lines
+/// as `line_height` says. Text in a cell that a stand-in for another font of its run draws
+/// has the line of the cell, since it is in the East Asian font that Word has it.
+pub(crate) fn text_metrics(
+    face: Option<&ShapingFace>,
+    cell: Option<Cell>,
+    line_height: Option<StandInLine>,
+    size: Pt,
+) -> LineMetrics {
+    match (cell, face) {
+        (Some(_), _) => Cell::line(size),
+        (None, Some(face)) => {
+            line_metrics(face.face(), size, TypoRule::default()).standing_in(line_height, size)
+        }
+        (None, None) => no_font(size),
+    }
 }
 
 /// What a character of the text is drawn with.
@@ -162,8 +206,21 @@ struct Look {
     synthetic_bold: bool,
     synthetic_italic: bool,
     typographic_ascent: bool,
+    line_height: Option<StandInLine>,
     /// Shared between the characters of a language, as each character has a look.
     language: Option<Arc<str>>,
+    cell: Option<Cell>,
+}
+
+impl Look {
+    /// Takes the face of `choice`.
+    fn take(&mut self, choice: Choice) {
+        self.face = choice.face;
+        self.synthetic_bold = choice.synthetic_bold;
+        self.synthetic_italic = choice.synthetic_italic;
+        self.typographic_ascent = choice.typographic_ascent;
+        self.line_height = choice.line_height;
+    }
 }
 
 /// A character on its way into a run.
@@ -193,6 +250,8 @@ pub(crate) struct FieldValues {
     pub(crate) notes: Arc<NoteNumbers>,
     /// The note whose content is laid out, whose number its own number shows.
     pub(crate) note: Option<NoteId>,
+    /// Whether what is laid out is a separator or the continuation notice of endnotes.
+    pub(crate) of_endnotes: bool,
 }
 
 // The values are compared by the fields that vary from page to page: the notes' numbers
@@ -203,6 +262,7 @@ impl PartialEq for FieldValues {
             == (other.page, &other.format, other.pages, other.section_pages)
             && Arc::ptr_eq(&self.notes, &other.notes)
             && self.note == other.note
+            && self.of_endnotes == other.of_endnotes
     }
 }
 
@@ -340,7 +400,7 @@ struct Builder<'d, 'f, 'a> {
 /// Garay scripts, the Arabic number signs, separators and percent signs, and Hebrew's
 /// alternative plus sign, of classes AN, EN, ET and ES. Left out are the Siyaq numbers of
 /// the Common script (class AL), which Word documents hardly hold.
-fn right_to_left(ch: char) -> bool {
+pub(crate) fn right_to_left(ch: char) -> bool {
     match ch {
         // ARABIC SEMICOLON, QUESTION MARK and TATWEEL; RIGHT-TO-LEFT MARK, EMBEDDING,
         // OVERRIDE and ISOLATE.
@@ -415,6 +475,12 @@ fn right_to_left(ch: char) -> bool {
 /// harakat, viramas). Spacing marks of combining class 0, such as Devanagari vowel signs,
 /// take the font chosen for them.
 pub(crate) fn attaches(ch: char) -> bool {
+    shows_nothing(ch) || ch.script() == Script::Inherited || combining_class(ch) > 0
+}
+
+/// Those of the characters that [`attaches`] names which show nothing themselves, so that
+/// it does not matter whether a face has a glyph for them.
+fn shows_nothing(ch: char) -> bool {
     matches!(
         ch,
         '\u{00AD}'
@@ -425,9 +491,13 @@ pub(crate) fn attaches(ch: char) -> bool {
             | '\u{2066}'..='\u{2069}'
             | '\u{FE00}'..='\u{FE0F}'
             | '\u{E0100}'..='\u{E01EF}'
-    ) || ch.script() == Script::Inherited
-        || combining_class(ch) > 0
+    )
 }
+
+/// The most characters that attach to one base which [`Builder::keep_together`] looks back
+/// over: those of the Stream-Safe Text Format (UAX #15, section 13), which no language
+/// needs more of.
+const MAX_MARKS: usize = 30;
 
 /// The text Word's PDF gives for symbol `code`, as written, of a symbol font that draws it
 /// with its code `drawn`: that code, but for a code of Symbol or Wingdings written at
@@ -497,6 +567,7 @@ impl Builder<'_, '_, '_> {
             Inline::NoBreakHyphen { style, .. } => self.text("\u{2011}", *style),
             Inline::Field(field) => self.field(field),
             Inline::Tab { style, .. } => self.item(Item::Tab(*style)),
+            Inline::PositionTab { tab, style, .. } => self.item(Item::PositionTab(*tab, *style)),
             Inline::Break { kind, style, .. } => self.item(Item::Break(*kind, *style)),
             Inline::Object(_) => self.item(Item::Object(path)),
             Inline::Anchored(_) => self.item(Item::Anchored(path)),
@@ -505,13 +576,6 @@ impl Builder<'_, '_, '_> {
                 custom_mark,
                 style,
             } => {
-                let endnote = self
-                    .document
-                    .note(*note)
-                    .is_some_and(|note| note.kind() == NoteKind::Endnote);
-                if endnote {
-                    self.unsupported("endnotes are not laid out yet: their texts are left out");
-                }
                 // The note's number, unless the text after it is the mark. A note that only
                 // headers and footers reference has none: its references show no number,
                 // and no page shows the note, as Word's render of
@@ -538,8 +602,17 @@ impl Builder<'_, '_, '_> {
                 }
             }
             Inline::Separator { style, .. } => self.item(Item::Separator(false, *style)),
+            // Word 2013 and later draw the continuation separator of footnotes as long as the
+            // separator (mode 15: Word's renders of `E-footnote-long.docx`,
+            // `E-footnote-long-notice.docx` and `E-footnote-no-room.docx`), but that of
+            // endnotes as wide as the column (`E-endnote-pages.docx`). Word 2010 (mode 14)
+            // draws both so wide (`business/form-ec-state-aid-notification-de` on its page 16,
+            // `-el` on its pages 15, 16 and 20; `E-endnote-pages-14.docx`), and so do the older
+            // modes here.
             Inline::ContinuationSeparator { style, .. } => {
-                self.item(Item::Separator(true, *style));
+                let wide = self.document.settings().compat_mode() < CompatMode::Word2013
+                    || self.fields.is_some_and(|values| values.of_endnotes);
+                self.item(Item::Separator(wide, *style));
             }
             Inline::LinkStart { target, .. } => {
                 self.end_link();
@@ -826,14 +899,7 @@ impl Builder<'_, '_, '_> {
             .and_then(|symbol| symbol.unicode(code));
         match unicode {
             Some(ch) => {
-                self.fonts.report_once(
-                    ReportKind::FontSubstituted,
-                    self.location,
-                    format!(
-                        "\"{font}\" is not installed: its symbols are drawn as the Unicode \
-                         characters they stand for"
-                    ),
-                );
+                self.fonts.report_symbols(font, self.location);
                 // No symbol stands for a character that attaches (the tables' tests).
                 let face = self.face_for(ch, choice, &style, bold, italic, font);
                 let size = self.size_in(face, &style, style.size(), false);
@@ -919,6 +985,8 @@ impl Builder<'_, '_, '_> {
             synthetic_bold: choice.synthetic_bold,
             synthetic_italic: choice.synthetic_italic,
             typographic_ascent: choice.typographic_ascent,
+            cell: choice.cell,
+            line_height: choice.line_height,
             language,
         }
     }
@@ -987,14 +1055,7 @@ impl Builder<'_, '_, '_> {
         let symbol = table.filter(|_| !choice.installed);
         let ch = match symbol.and_then(|symbol| symbol.unicode(u32::from(ch))) {
             Some(mapped) => {
-                self.fonts.report_once(
-                    ReportKind::FontSubstituted,
-                    self.location,
-                    format!(
-                        "\"{family}\" is not installed: its symbols are drawn as the Unicode \
-                         characters they stand for"
-                    ),
-                );
+                self.fonts.report_symbols(family, self.location);
                 mapped
             }
             None => ch,
@@ -1035,6 +1096,7 @@ impl Builder<'_, '_, '_> {
         if !attaches(ch) {
             return false;
         }
+        self.keep_together(ch);
         let Some(previous) = self.pending.last() else {
             return false;
         };
@@ -1043,10 +1105,72 @@ impl Builder<'_, '_, '_> {
         true
     }
 
-    /// The face that draws `ch`: the chosen one if it has the character, else another
-    /// of the run's four fonts, else any font that has it; else the chosen one, which
-    /// draws its missing-glyph shape. White space and control characters stay in the
-    /// chosen face, which gives them its width whether it has glyphs for them or not.
+    /// Moves the character before `ch`, a mark that [`attaches`] to it, and the marks it
+    /// has already, into the font for what their face lacks ([`Fonts::rest`]) where that
+    /// face lacks the mark and that font has them all: a letter is drawn in one face with
+    /// its marks.
+    fn keep_together(&mut self, ch: char) {
+        let Some(previous) = self.pending.last() else {
+            return;
+        };
+        let (id, Some(face)) = (previous.look.style, previous.look.face) else {
+            return;
+        };
+        if shows_nothing(ch) || self.fonts.has_glyph(face, ch) {
+            return;
+        }
+        // The base and its marks, with what else is drawn for the character of the source
+        // the base stands for.
+        let mut cluster = Vec::new();
+        let mut first = self.pending.len();
+        for (index, placed) in self.pending.iter().enumerate().rev().take(MAX_MARKS + 1) {
+            let Some(drawn) = self.out.text.get(placed.text.clone()) else {
+                return;
+            };
+            cluster.extend(drawn.chars());
+            first = index;
+            let same_source = index
+                .checked_sub(1)
+                .and_then(|before| self.pending.get(before))
+                .is_some_and(|before| before.source == placed.source);
+            if !cluster.last().copied().is_some_and(attaches) && !same_source {
+                break;
+            }
+        }
+        let Some(&base) = cluster.last().filter(|&&base| !attaches(base)) else {
+            return;
+        };
+        let style = self.style(id);
+        let (_, (bold, italic), family, chosen) = self.font_of(base, &style);
+        // Text in a font of its own, as a symbol's is, has no other for its rest.
+        if chosen.face != Some(face) {
+            return;
+        }
+        let Some(rest) = self.fonts.rest(family, bold, italic) else {
+            return;
+        };
+        let Some(other) = rest.face else {
+            return;
+        };
+        cluster.push(ch);
+        if !cluster
+            .iter()
+            .all(|&ch| shows_nothing(ch) || self.fonts.has_glyph(other, ch))
+        {
+            return;
+        }
+        for placed in self.pending.iter_mut().skip(first) {
+            placed.look.take(rest);
+        }
+        self.fonts.report_fallback(family, other, ch, self.location);
+    }
+
+    /// The face that draws `ch`: the chosen one if it has the character, else the font for
+    /// what that one lacks ([`Fonts::drawing`]), else another of the run's four fonts, else
+    /// any font that has it; else the chosen one, which draws its missing-glyph shape.
+    /// East Asian text that only a font Word has would draw keeps that font's room
+    /// ([`Cell`]). White space and control characters stay in the chosen face, which gives
+    /// them its width whether it has glyphs for them or not.
     ///
     /// A face that cannot be embedded at all puts nothing into the PDF, so there white
     /// space and control characters, like the letters around them, are drawn in the face
@@ -1074,9 +1198,13 @@ impl Builder<'_, '_, '_> {
             if let Some(face) = other.face {
                 self.fonts.report_fallback(family, face, ch, self.location);
             }
-            return other;
+            return Choice {
+                cell: choice.cell,
+                ..other
+            };
         }
-        if self.fonts.has_glyph(face, ch) {
+        let drawing = self.fonts.drawing(ch, choice, family, bold, italic);
+        if drawing.is_some_and(|drawing| drawing.face == choice.face) {
             return choice;
         }
         // Word draws a non-breaking hyphen of a font that has none with the font's
@@ -1093,22 +1221,48 @@ impl Builder<'_, '_, '_> {
         {
             return choice;
         }
-        if let Some(other) = self.fallback(ch, style, bold, italic, family) {
-            if let Some(face) = other.face {
-                self.fonts.report_fallback(family, face, ch, self.location);
+        let missing = choice.cell.is_some();
+        if let Some(other) = drawing.or_else(|| self.fallback(ch, style, bold, italic, family)) {
+            match other.face {
+                Some(other) if self.fonts.has_glyph(face, ch) => {
+                    self.fonts.report_script(family, other, ch, self.location);
+                }
+                Some(other) => {
+                    self.fonts.report_fallback(family, other, ch, self.location);
+                }
+                None => {}
             }
-            return other;
+            // Another font of the run that is installed is one Word has too, with its line,
+            // unless Word has the character in the font the layout lacks.
+            let cell = Cell::of(ch, missing, true).filter(|_| missing || !other.installed);
+            if cell.is_some() {
+                self.fonts.east_asian_line(family, bold, italic);
+            }
+            return Choice { cell, ..other };
         }
         self.fonts.missing(ch, self.location);
-        if self.fonts.embeds(face) {
-            return choice;
+        let choice = if self.fonts.embeds(face) {
+            choice
+        } else {
+            self.fallback(' ', style, bold, italic, family)
+                .unwrap_or(choice)
+        };
+        // A face that maps the character to a glyph it cannot embed is shaped with that glyph,
+        // not with the missing-glyph shape.
+        let mapped = choice
+            .face
+            .and_then(|face| self.fonts.face(face))
+            .is_some_and(|loaded| loaded.face().glyph_id(ch).is_some());
+        let cell = Cell::of(ch, missing, mapped);
+        if cell.is_some() {
+            self.fonts.east_asian_line(family, bold, italic);
         }
-        self.fallback(' ', style, bold, italic, family)
-            .unwrap_or(choice)
+        Choice { cell, ..choice }
     }
 
-    /// The face that draws `ch` in place of `family`, which lacks it: another of the
-    /// run's four fonts that has it, else any font that has it.
+    /// The face that draws `ch` in place of the one chosen for `family`, which lacks it: the
+    /// font for what that one lacks ([`Fonts::drawing`]), another of the run's four fonts
+    /// that has it, else any font that has it.
     fn fallback(
         &mut self,
         ch: char,
@@ -1117,16 +1271,17 @@ impl Builder<'_, '_, '_> {
         italic: bool,
         family: &str,
     ) -> Option<Choice> {
+        let chosen = self.fonts.choose(family, bold, italic);
+        if let Some(drawing) = self.fonts.drawing(ch, chosen, family, bold, italic) {
+            return Some(drawing);
+        }
         for other in Slot::ALL {
             let other_family = other.family(style.fonts());
             if crate::slot::same_family(other_family, family) {
                 continue;
             }
             let other = self.fonts.choose(other_family, bold, italic);
-            if other
-                .face
-                .is_some_and(|face| self.fonts.has_glyph(face, ch))
-            {
+            if let Some(other) = self.fonts.drawing(ch, other, other_family, bold, italic) {
                 return Some(other);
             }
         }
@@ -1311,6 +1466,8 @@ impl Builder<'_, '_, '_> {
                 synthetic_bold: first.look.synthetic_bold,
                 synthetic_italic: first.look.synthetic_italic,
                 typographic_ascent: first.look.typographic_ascent,
+                cell: first.look.cell,
+                line_height: first.look.line_height,
                 script: iso15924(script),
                 formatted_size: first.look.formatted_size,
                 language: first.look.language.as_deref().map(str::to_owned),
@@ -1450,6 +1607,7 @@ fn inline_style(inline: &Inline) -> Option<RunStyleId> {
         | Inline::SoftHyphen { style, .. }
         | Inline::NoBreakHyphen { style, .. }
         | Inline::Tab { style, .. }
+        | Inline::PositionTab { style, .. }
         | Inline::Break { style, .. }
         | Inline::NoteReference { style, .. }
         | Inline::NoteNumber { style, .. }
@@ -1651,9 +1809,11 @@ mod tests {
     use officewright_font::FontBook;
 
     use super::*;
-    use crate::ir::{BreakClear, Field, FieldKind, Language, RunFonts};
+    use crate::ir::{BreakClear, Field, FieldKind, FontDescription, Language, RunFonts};
     use crate::report::LayoutReport;
-    use crate::testing::{book, minimal, renamed, with_soft_hyphen};
+    use crate::testing::{
+        book, minimal, renamed, with_damaged_glyph, with_family, with_ideograph, with_soft_hyphen,
+    };
 
     const TEST: &str = "Officewright Test";
 
@@ -1703,7 +1863,7 @@ mod tests {
         }
 
         fn run(&self, inlines: &[Inline]) -> (Itemized, LayoutReport, Vec<String>) {
-            let mut fonts = Fonts::new(&self.book);
+            let mut fonts = Fonts::for_document(&self.book, &self.document);
             let itemized = itemize(&self.document, inlines, &mut fonts, &Location::default());
             let families = itemized
                 .items
@@ -2147,6 +2307,190 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// Each run's text and cell.
+    fn cells(itemized: &Itemized) -> Vec<(&str, Option<Cell>)> {
+        itemized
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Text(run) => Some((itemized.text.get(run.range.clone())?, run.cell)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_missing_east_asian_font_keeps_the_room_of_its_characters() {
+        // #893: the check boxes of the EC forms, in MS Gothic, which is not installed.
+        // Its text is drawn in the substitute for a font of unknown design.
+        let document = |east_asian| {
+            let mut setup = Setup::new(vec![with_family(minimal(), "Liberation Serif")]);
+            let font = FontDescription::new("MS Gothic").with_east_asian(east_asian);
+            setup.document.add_font(font);
+            setup
+        };
+        let mut setup = document(true);
+        // The name is compared as Word compares names.
+        let style = setup.style(plain(" ms gothic"));
+        let (itemized, _, _) = setup.run(&[Inline::text("A☐A", style)]);
+        assert_eq!(
+            cells(&itemized),
+            [
+                ("A", Some(Cell::Drawn)),
+                ("☐", Some(Cell::Full)),
+                ("A", Some(Cell::Drawn))
+            ]
+        );
+        // Symbols of the font (`w:sym`), as text in it.
+        let symbols = [
+            Inline::symbol("MS Gothic", 0x2610, style),
+            Inline::symbol("MS Gothic", 0x0041, style),
+        ];
+        let (itemized, _, _) = setup.run(&symbols);
+        assert_eq!(
+            cells(&itemized),
+            [("☐", Some(Cell::Full)), ("A", Some(Cell::Drawn))]
+        );
+        // A font the document does not call East Asian: ☐ has no cell, Chinese text has.
+        let mut setup = document(false);
+        let style = setup.style(plain("MS Gothic"));
+        let (itemized, _, _) = setup.run(&[Inline::text("☐中", style)]);
+        assert_eq!(cells(&itemized), [("☐", None), ("中", Some(Cell::Full))]);
+        // An installed font that lacks ☐: Word draws it in a font of its own choice.
+        let mut setup = Setup::new(vec![minimal()]);
+        let font = FontDescription::new(TEST).with_east_asian(true);
+        setup.document.add_font(font);
+        let style = setup.style(plain(TEST));
+        let (itemized, _, _) = setup.run(&[Inline::text("☐", style)]);
+        assert_eq!(cells(&itemized), [("☐", None)]);
+    }
+
+    #[test]
+    fn the_report_says_where_the_east_asian_text_of_a_missing_font_has_the_common_line() {
+        // The font table of `contract-zh.docx` does not say that SimHei and SimSun are East
+        // Asian: their Chinese text alone is on that line, since only such a font has it.
+        let han = "Officewright Hani";
+        let mut setup = Setup::new(vec![
+            with_family(minimal(), "Liberation Serif"),
+            with_ideograph(renamed(minimal(), han)),
+        ]);
+        let gothic = FontDescription::new("MS Gothic").with_east_asian(true);
+        setup.document.add_font(gothic);
+        let bold = |family: &str| plain(family).with_bold(true);
+        let texts = [
+            ("A中", plain("SimHei")),
+            ("中", bold("SimSun")),
+            // No East Asian text in the regular face.
+            ("A", plain("SimSun")),
+            // Two characters that no font has, one of them East Asian.
+            ("文", plain("FangSong")),
+            ("Б", plain("Absent Sans")),
+            ("中", plain("MS Gothic")),
+            ("中", plain("Georgia")),
+            // Installed, and in the report for its missing bold face.
+            ("中", bold("Liberation Serif")),
+            // Drawn by another font of the run that is installed, with its own line.
+            (
+                "中",
+                RunStyle::default().with_fonts(RunFonts::new("Absent Song").with_high_ansi(han)),
+            ),
+        ];
+        let inlines = texts.map(|(text, style)| Inline::text(text, setup.style(style)));
+        let (_, report, _) = setup.run(&inlines);
+        let substitutions: Vec<&str> = messages(&report)
+            .into_iter()
+            .map(|(_, message)| message)
+            .filter(|message| message.contains(" → "))
+            .collect();
+        assert_eq!(
+            substitutions,
+            [
+                "\"SimHei\" → \"Liberation Serif\" (fallback; not installed), East Asian text on \
+                 lines as high as those of \"SimSun\" and \"MS Gothic\", with the same baseline",
+                "\"SimSun\" bold → \"Liberation Serif\" (fallback; not installed) with synthetic \
+                 bold, East Asian text on lines as high as those of \"SimSun\" and \"MS Gothic\", \
+                 with the same baseline",
+                "\"SimSun\" → \"Liberation Serif\" (fallback; not installed)",
+                "\"FangSong\" → \"Liberation Serif\" (fallback; not installed), East Asian text on \
+                 lines as high as those of \"SimSun\" and \"MS Gothic\", with the same baseline",
+                "\"Absent Sans\" → \"Liberation Serif\" (fallback; not installed)",
+                "\"MS Gothic\" → \"Liberation Serif\" (fallback; not installed), on lines as high \
+                 as those of \"SimSun\" and \"MS Gothic\", with the same baseline",
+                "\"Georgia\" → \"Liberation Serif\" (fallback; metric-compatible substitute \
+                 \"Gelasio\" is not installed), on lines as high as those of \"Georgia\", with the \
+                 same baseline, East Asian text on lines as high as those of \"SimSun\" and \
+                 \"MS Gothic\", with the same baseline",
+                "\"Liberation Serif\" bold → \"Liberation Serif\" with synthetic bold",
+                "\"Absent Song\" → \"Liberation Serif\" (fallback; not installed)",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_east_asian_font_found_by_its_other_name_has_its_own_line() {
+        // The document's other name for a font that is not there names one that is, which Word
+        // draws the text in: the line is that font's, not the one of a missing font.
+        let mut setup = Setup::new(vec![minimal()]);
+        for (family, other) in [("Absent Gothic", TEST), ("Absent Song", "Absent Too")] {
+            setup.document.add_font(
+                FontDescription::new(family)
+                    .with_east_asian(true)
+                    .with_alternative_name(Some(other.into())),
+            );
+        }
+        let found = setup.style(plain("Absent Gothic"));
+        let missing = setup.style(plain("Absent Song"));
+        let (itemized, _, _) = setup.run(&[Inline::text("A", found), Inline::text("A", missing)]);
+        assert_eq!(cells(&itemized), [("A", None), ("A", Some(Cell::Drawn))]);
+    }
+
+    #[test]
+    fn east_asian_text_drawn_by_a_substitute_keeps_the_line_of_its_font() {
+        let other = "Officewright Hani";
+        let han = with_ideograph(renamed(minimal(), other));
+        let mut setup = Setup::new(vec![minimal(), han]);
+        let style = setup.style(plain(TEST));
+        let (itemized, _, families) = setup.run(&[Inline::text("中", style)]);
+        assert_eq!(families, [other]);
+        assert_eq!(cells(&itemized), [("中", Some(Cell::Drawn))]);
+        // A font that maps 中 to a glyph the PDF cannot embed is shaped with that glyph, not
+        // with the missing-glyph shape, so nothing is stretched.
+        let mut damaged = Setup::new(vec![with_damaged_glyph(with_ideograph(minimal()), 4)]);
+        let style = damaged.style(plain(TEST));
+        let (itemized, _, _) = damaged.run(&[Inline::text("中", style)]);
+        assert_eq!(cells(&itemized), [("中", Some(Cell::Drawn))]);
+        // Named by the run and installed, it is a font of Word's too, with its own line.
+        let fonts = RunFonts::new(TEST).with_complex_script(other);
+        let style = setup.style(RunStyle::default().with_fonts(fonts));
+        let (itemized, _, families) = setup.run(&[Inline::text("中", style)]);
+        assert_eq!(families, [other]);
+        assert_eq!(cells(&itemized), [("中", None)]);
+    }
+
+    #[test]
+    fn text_of_a_missing_east_asian_font_keeps_its_line_in_whatever_font_draws_it() {
+        let gothic = || FontDescription::new("MS Gothic").with_east_asian(true);
+        let hani = "Officewright Hani";
+        let fonts = || RunFonts::new("MS Gothic").with_complex_script(hani);
+        // 中 by an installed font of the run: Word has it in MS Gothic.
+        let han = with_ideograph(renamed(minimal(), hani));
+        let substitute = with_family(minimal(), "Liberation Serif");
+        let mut setup = Setup::new(vec![substitute, han.clone()]);
+        setup.document.add_font(gothic());
+        let style = setup.style(RunStyle::default().with_fonts(fonts()));
+        let (itemized, _, families) = setup.run(&[Inline::text("中", style)]);
+        assert_eq!(families, [hani]);
+        assert_eq!(cells(&itemized), [("中", Some(Cell::Drawn))]);
+        // A space by that font too, since the substitute's glyphs cannot be embedded.
+        let substitute = with_damaged_glyph(with_family(minimal(), "Liberation Serif"), 0);
+        let mut setup = Setup::new(vec![substitute, han]);
+        setup.document.add_font(gothic());
+        let style = setup.style(RunStyle::default().with_fonts(fonts()));
+        let (itemized, _, families) = setup.run(&[Inline::text(" ", style)]);
+        assert_eq!(families, [hani]);
+        assert_eq!(cells(&itemized), [(" ", Some(Cell::Drawn))]);
     }
 
     #[test]

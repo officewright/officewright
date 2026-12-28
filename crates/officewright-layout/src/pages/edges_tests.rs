@@ -14,7 +14,7 @@ use crate::ir::{
     HorizontalPlacement, HorizontalReference, ImageData, ImageFormat, Indent, Inline, InlineObject,
     Insets, LineSpacing, Margins, Note, NoteKind, ObjectContent, PageSetup, Paragraph,
     ParagraphProps, Picture, Row, RowHeight, RunFonts, RunStyle, RunStyleId, Section, Size,
-    Spacing, Table, TableLayout, TableProps, TextBox, VerticalAnchor, VerticalPlacement,
+    Spacing, Table, TableLayout, TableProps, TextBox, Underline, VerticalAnchor, VerticalPlacement,
     VerticalReference,
 };
 use crate::shape::Shaper;
@@ -272,6 +272,51 @@ fn tables_of_every_story_are_measured_nested_ones_too() {
         vec![holding(style, exact(), mark)]
     });
     assert_eq!(past(&note), [("right", "notes[0].blocks[0]".to_owned())]);
+}
+
+#[test]
+fn a_blank_of_a_form_and_a_turned_picture_in_a_table_are_measured() {
+    // `A` and 20 spaces in a cell from 270: the line under the spaces shows, up to 326 or 40
+    // points before; spaces alone show nothing.
+    for (start, underlined, edge) in [
+        (250.0, true, Some("right")),
+        (210.0, true, None),
+        (250.0, false, None),
+    ] {
+        let document = document(20.0, |_, document| {
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0))
+                    .with_underline(underlined.then(Underline::default)),
+            );
+            let content = vec![text(style, &format!("A{}", "\u{A0}".repeat(20)))];
+            vec![row((start, 100.0, 20.0), CellVerticalAlign::Top, content).into()]
+        });
+        let expected = edge.map(at_first).unwrap_or_default();
+        assert_eq!(past(&document), expected, "{start} {underlined}");
+    }
+    // A picture 10 high at the bottom of a row, from 170 to 180: turned upright it reaches
+    // half its width below its middle, at 175.
+    for (width, rotation, named) in [
+        (52.0, 90.0, true),
+        (48.0, 90.0, false),
+        (52.0, 180.0, false),
+        (52.0, 0.0, false),
+    ] {
+        let document = document(20.0, |style, document| {
+            let size = Size::new(Pt(width), Pt(10.0));
+            let object = InlineObject::new(picture(document, rotation), size);
+            let content = vec![holding(
+                style,
+                ParagraphProps::default(),
+                Inline::Object(object),
+            )];
+            vec![row((0.0, 100.0, 160.0), CellVerticalAlign::Bottom, content).into()]
+        });
+        let expected = if named { at_first("bottom") } else { vec![] };
+        assert_eq!(past(&document), expected, "{width} {rotation}");
+    }
 }
 
 #[test]

@@ -1474,6 +1474,39 @@ fn resolves_families_and_reports_the_substitutions() -> TestResult {
 }
 
 #[test]
+fn text_in_one_font_that_asks_for_georgia_gets_a_font_with_all_its_letters() -> TestResult {
+    // Gelasio, which the layout engine takes for Georgia, has no Cyrillic letters, few Greek
+    // ones and no bullet, and a Font draws nothing in another font.
+    let book = test_fonts()?;
+    for (bold, name, report) in [
+        (
+            false,
+            "LiberationSerif",
+            "\"Georgia\" → \"Liberation Serif\" (fallback; not installed)",
+        ),
+        (
+            true,
+            "LiberationSerif-Bold",
+            "\"Georgia\" bold → \"Liberation Serif\" (fallback; not installed)",
+        ),
+    ] {
+        let mut resolver = FontResolver::new(&book);
+        let georgia = Font::resolve(&mut resolver, &FontRequest::new("Georgia").bold(bold))?;
+        assert_eq!(georgia.name(), name);
+        for text in ["Contract", "Договір № 25", "Συμφωνία", "●"] {
+            assert!(georgia.text_width(text, Pt(12.0))?.0 > 0.0, "{text}");
+        }
+        let [substitution] = resolver.substitutions() else {
+            return Err(format!("{:?}", resolver.substitutions()).into());
+        };
+        assert_eq!(substitution.to_string(), report);
+        assert_eq!(substitution.line_height(), None);
+        assert_eq!(substitution.uninstalled_substitute(), None);
+    }
+    Ok(())
+}
+
+#[test]
 fn reports_a_family_nothing_stands_in_for() -> TestResult {
     let book = FontBook::new();
     let mut resolver = FontResolver::new(&book);

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -37,6 +37,7 @@ pub struct FontRequest {
     generic: Option<GenericFamily>,
     alternative: Option<String>,
     unknown_generic: GenericFamily,
+    character_fallback: bool,
 }
 
 impl FontRequest {
@@ -49,6 +50,7 @@ impl FontRequest {
             generic: None,
             alternative: None,
             unknown_generic: GenericFamily::default(),
+            character_fallback: false,
         }
     }
 
@@ -102,6 +104,30 @@ impl FontRequest {
         self
     }
 
+    /// Says that the caller lays text out character by character: it draws the characters
+    /// the chosen face lacks in other fonts, and sets lines of the height
+    /// [`Resolution::line_height`] gives, with the baseline of
+    /// [`Resolution::line_baseline`]. `false` unless this says otherwise.
+    ///
+    /// Only for such a caller does a font stand in that has the advance widths of the
+    /// requested one but not all its characters, nor its line height: Gelasio for Georgia,
+    /// which has no Cyrillic letters and few Greek ones. A caller that sets all its text in
+    /// the one face it gets, as `officewright_pdf::Font::resolve` does, gets a font for
+    /// Georgia that has those letters too. The characters the face lacks are best drawn in
+    /// the font the same request leads to without this.
+    ///
+    /// ```
+    /// use officewright_font::FontRequest;
+    ///
+    /// let request = FontRequest::new("Georgia");
+    /// assert!(!request.has_character_fallback());
+    /// assert!(request.character_fallback(true).has_character_fallback());
+    /// ```
+    pub fn character_fallback(mut self, fallback: bool) -> Self {
+        self.character_fallback = fallback;
+        self
+    }
+
     /// The requested family.
     pub fn family(&self) -> &str {
         &self.family
@@ -127,6 +153,12 @@ impl FontRequest {
         self.alternative.as_deref()
     }
 
+    /// Whether the caller draws the characters a face lacks in other fonts
+    /// ([`character_fallback`](Self::character_fallback)).
+    pub fn has_character_fallback(&self) -> bool {
+        self.character_fallback
+    }
+
     /// The request as it is compared: family names without regard to case.
     fn key(&self) -> RequestKey {
         RequestKey {
@@ -136,6 +168,7 @@ impl FontRequest {
             generic: self.generic,
             alternative: self.alternative.as_deref().map(name_key),
             unknown_generic: self.unknown_generic,
+            character_fallback: self.character_fallback,
         }
     }
 }
@@ -149,6 +182,21 @@ struct RequestKey {
     generic: Option<GenericFamily>,
     alternative: Option<String>,
     unknown_generic: GenericFamily,
+    character_fallback: bool,
+}
+
+/// What the report says of a [`Resolution`].
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Outcome {
+    family: String,
+    bold: bool,
+    italic: bool,
+    face: Option<FaceId>,
+    kind: ResolutionKind,
+    synthetic_bold: bool,
+    synthetic_italic: bool,
+    unrequested_bold: bool,
+    line_height: Option<&'static MeasuredLine>,
 }
 
 /// How a [`FontRequest`] was resolved.
@@ -171,7 +219,10 @@ pub enum ResolutionKind {
     /// or width differs.
     VariableInstance,
     /// The requested family is not available; a font with the same advance widths
-    /// replaces it, so text lays out the same.
+    /// replaces it, so text lays out the same. Where that font lacks characters of the
+    /// requested one, which only a request with a
+    /// [character fallback](FontRequest::character_fallback) gets, this holds for the
+    /// characters it has.
     MetricCompatible,
     /// Neither the requested family nor a metric-compatible substitute is available; a
     /// font of similar design (Caladea for Cambria), the font of the request's
@@ -185,7 +236,8 @@ pub enum ResolutionKind {
 /// What a substitute has in common with the family it stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Likeness {
-    /// The same advance widths and line height: [`METRIC_COMPATIBLE`].
+    /// The same advance widths and line height: [`METRIC_COMPATIBLE`], and [`SAME_WIDTHS`]
+    /// with a line height given.
     Metrics,
     /// A similar design with other metrics: [`SIMILAR_DESIGNS`].
     Design,
@@ -225,6 +277,8 @@ pub struct Resolution {
     synthetic_italic: bool,
     unrequested_bold: bool,
     typographic_ascent: bool,
+    /// The lines the face takes: those of the family it stands in for.
+    line_height: Option<&'static MeasuredLine>,
 }
 
 impl Resolution {
@@ -245,6 +299,7 @@ impl Resolution {
             synthetic_italic: face.is_some_and(|(_, info)| request.italic && !info.is_italic()),
             unrequested_bold: face.is_some_and(|(_, info)| !request.bold && info.is_bold()),
             typographic_ascent: false,
+            line_height: None,
         }
     }
 
@@ -345,6 +400,26 @@ impl Resolution {
         self.typographic_ascent
     }
 
+    /// How high the lines of text in the face are to be on single line spacing, in
+    /// ten-thousandths of the font size, in place of the face's own line height: for a font that
+    /// stands in for a family whose line height was measured from Word's output, such as
+    /// Georgia, as its [`ResolutionKind::MetricCompatible`] substitute or a
+    /// [`ResolutionKind::Fallback`], so that the pages break where Word's do. `None` for
+    /// every other face, which keeps its own, and for a request without a
+    /// [character fallback](FontRequest::character_fallback), whose caller does not say
+    /// that it takes the height.
+    pub fn line_height(&self) -> Option<u16> {
+        self.line_height.map(|line| line.height)
+    }
+
+    /// How far below the top of a line of [`line_height`](Self::line_height) its baseline is,
+    /// in ten-thousandths of the font size, where that was measured from Word's output too, so
+    /// that the text stands where Word's does. `None` where only the height is known: the
+    /// baseline then parts the line as the face's own ascent and descent do.
+    pub fn line_baseline(&self) -> Option<u16> {
+        self.line_height.and_then(|line| line.baseline)
+    }
+
     /// Whether the output will differ from the document as its author saw it: another
     /// family, another instance, a synthesized style, or a face bolder than requested.
     pub fn is_substitution(&self) -> bool {
@@ -354,16 +429,19 @@ impl Resolution {
             || self.unrequested_bold
     }
 
-    /// Whether two resolutions report the same thing.
-    fn same_outcome(&self, other: &Self) -> bool {
-        name_key(&self.request.family) == name_key(&other.request.family)
-            && self.request.bold == other.request.bold
-            && self.request.italic == other.request.italic
-            && self.face == other.face
-            && self.kind == other.kind
-            && self.synthetic_bold == other.synthetic_bold
-            && self.synthetic_italic == other.synthetic_italic
-            && self.unrequested_bold == other.unrequested_bold
+    /// What it has in common with every resolution that reports the same thing.
+    fn outcome(&self) -> Outcome {
+        Outcome {
+            family: name_key(&self.request.family),
+            bold: self.request.bold,
+            italic: self.request.italic,
+            face: self.face,
+            kind: self.kind,
+            synthetic_bold: self.synthetic_bold,
+            synthetic_italic: self.synthetic_italic,
+            unrequested_bold: self.unrequested_bold,
+            line_height: self.line_height,
+        }
     }
 }
 
@@ -456,6 +534,12 @@ impl fmt::Display for Resolution {
         if self.unrequested_bold {
             f.write_str(", in bold: the family has no regular face installed")?;
         }
+        if let Some(line) = self.line_height {
+            write!(f, ", on lines as high as those of \"{}\"", line.family)?;
+            if line.baseline.is_some() {
+                f.write_str(", with the same baseline")?;
+            }
+        }
         Ok(())
     }
 }
@@ -519,6 +603,22 @@ const METRIC_COMPATIBLE: [(&str, &str, GenericFamily); 4] = [
     ("courier new", "Liberation Mono", GenericFamily::Monospace),
 ];
 
+/// Families of Microsoft fonts and free fonts with the same advance widths for the
+/// characters of the free font, which has fewer, and with other line heights. The free font
+/// lays out as the Microsoft one does on lines of the height [`LINE_HEIGHTS`] gives for
+/// that, with its missing characters drawn in another font, so it stands in for it as a
+/// metric-compatible substitute where the request says that the caller does both
+/// ([`FontRequest::character_fallback`]); the Microsoft font stands in for the free one,
+/// whose line height it does not have, as a font of similar design, for such a request too.
+/// For every other request a pair says only what kind of font its two are.
+///
+/// `tests/metric_compatible.rs` measures the pairs as those of [`METRIC_COMPATIBLE`], by
+/// Word's render of `tests/corpus/word-rules/E-line-fonts.docx`: Gelasio's own lines are
+/// 12 % further apart than Word sets Georgia's. Gelasio has no Cyrillic letters, no small
+/// Greek ones but π and μ, and no bullets such as ● and ▪.
+const SAME_WIDTHS: [(&str, &str, GenericFamily); 1] =
+    [("georgia", "Gelasio", GenericFamily::Serif)];
+
 /// The Microsoft fonts of [`METRIC_COMPATIBLE`] whose PDF Word writes with their
 /// typographic ascent as the font descriptor's `/Ascent`, as their `USE_TYPO_METRICS`
 /// asks; Word gives a font without that flag its Windows ascent. Their free counterparts
@@ -548,8 +648,63 @@ const TYPOGRAPHIC_ASCENT: [&str; 1] = ["calibri"];
 const SIMILAR_DESIGNS: [(&str, &str, GenericFamily); 1] =
     [("cambria", "Caladea", GenericFamily::Serif)];
 
-/// The other font of a pair of [`METRIC_COMPATIBLE`] or [`SIMILAR_DESIGNS`] that a
-/// family belongs to, whichever side it is on.
+/// How Word sets the lines of a family on single line spacing, in ten-thousandths of the
+/// font size.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct MeasuredLine {
+    /// The family's normalized name.
+    key: &'static str,
+    /// Its name to show.
+    family: &'static str,
+    /// How far apart the lines are.
+    height: u16,
+    /// How far the baseline is below the top of the line, where that was measured.
+    baseline: Option<u16>,
+}
+
+/// How far apart Word sets the lines of a family on single line spacing, and where in them
+/// their baseline is. A font that stands in for one of these without its metrics takes this
+/// height ([`Resolution::line_height`]), so that a page holds as many lines as Word's does,
+/// and the baseline ([`Resolution::line_baseline`]), so that the text stands where Word's
+/// does, where the request says that the caller sets lines of it
+/// ([`FontRequest::character_fallback`]).
+///
+/// The numbers are measured from what Word shows, the baselines in the PDFs it exports and
+/// the shading of its lines, and never read from a font file. The fourth digit of a height
+/// counts: on a page of 47 lines of 12 pt, half a thousandth adds up to 0.3 pt, and less can
+/// decide whether a line still fits. Each names the documents that show it:
+///
+/// - Georgia: `tests/corpus/word-rules/E-line-fonts.docx`, 12.51 pt at 11 pt and 13.64 pt at
+///   12 pt over nine lines each, and
+///   `tests/corpus/business/contract-usds-statement-of-objectives.docx`, 13.635 pt at 12 pt
+///   over 13 lines. The value is the least-squares one of the eight shown cases of Georgia
+///   in the group `named` of family 2 of `tools/word-sweep`, twelve lines each at 8, 9, 10,
+///   10.5, 11, 12, 14 and 36 pt. Word puts baselines on the dots of the printer it lays out
+///   for, 0.12 pt apart; one dot over the eleven steps of a case allows 1.13588 em at least by
+///   the case of 36 pt and 1.13636 em at most by that of 12 pt, and all eight allow what is
+///   between.
+///
+///   Its baseline, 0.918 em below the top of the line: `E-line-fonts.docx`, whose shading
+///   shows that top on page 7 of the reference. By the pixel rows of the letters' feet and
+///   the distances of the lines, the first baseline is 10.07 to 10.12 pt below it at 11 pt and
+///   10.89 to 11.07 pt at 12 pt, which allows 0.9155 to 0.9195 em, give or take the 0.01 em
+///   of a dot. The same cases of the sweep, whose text begins 84 pt down the page, allow
+///   0.914 to 0.921 em, each within a dot.
+const LINE_HEIGHTS: [MeasuredLine; 1] = [MeasuredLine {
+    key: "georgia",
+    family: "Georgia",
+    height: 11361,
+    baseline: Some(9180),
+}];
+
+/// The lines of the family of [`LINE_HEIGHTS`] that the normalized name `key` stands for.
+fn measured_line_height(key: &str) -> Option<&'static MeasuredLine> {
+    let family = alias_of(key).map_or_else(|| key.to_owned(), name_key);
+    LINE_HEIGHTS.iter().find(|line| line.key == family)
+}
+
+/// The other font of a pair of [`METRIC_COMPATIBLE`], [`SAME_WIDTHS`] or
+/// [`SIMILAR_DESIGNS`] that a family belongs to, whichever side it is on.
 #[derive(Clone, Copy)]
 struct Pair {
     /// The other font: a free font's family name, or a Microsoft font's normalized
@@ -561,6 +716,22 @@ struct Pair {
 }
 
 impl Pair {
+    /// The pair whose other font sets the text of `family` as `family` does, for a request
+    /// that has a character fallback or not.
+    fn with_metrics(family: &str, character_fallback: bool) -> Option<Self> {
+        Self::of(&METRIC_COMPATIBLE, family).or_else(|| {
+            Self::of(&SAME_WIDTHS, family).filter(|pair| character_fallback && pair.other_is_free)
+        })
+    }
+
+    /// The pair whose other font looks like `family` but sets its text otherwise, for a
+    /// request that has a character fallback or not.
+    fn with_design(family: &str, character_fallback: bool) -> Option<Self> {
+        Self::of(&SIMILAR_DESIGNS, family).or_else(|| {
+            Self::of(&SAME_WIDTHS, family).filter(|pair| character_fallback && !pair.other_is_free)
+        })
+    }
+
     /// The pair of `pairs` that the family with the normalized name `family` is in.
     fn of(pairs: &[(&'static str, &'static str, GenericFamily)], family: &str) -> Option<Self> {
         pairs.iter().find_map(|&(microsoft, free, generic)| {
@@ -653,7 +824,6 @@ const KNOWN_FAMILIES: [(GenericFamily, &[&str]); 3] = [
             "bierstadt",
             "biome",
             "britannic bold",
-            "calibri light",
             "candara",
             "century gothic",
             "comic sans ms",
@@ -744,7 +914,6 @@ const KNOWN_FAMILIES: [(GenericFamily, &[&str]); 3] = [
             "elephant pro",
             "footlight mt light",
             "garamond",
-            "georgia",
             "georgia pro",
             "gloucester mt extra condensed",
             "goudy old style",
@@ -828,21 +997,34 @@ const STYLE_WORDS: [&str; 35] = [
 /// is in.
 fn known_generic(family: &str) -> Option<GenericFamily> {
     let mut family = family;
+    // Word lets one type 31 characters of a font's name (MS-OI29500 §17.8.3.10(a)), though it
+    // keeps longer names it reads, so the last word of a name that long may be cut: "Segoe UI
+    // Variable Display Semib".
+    let mut cut = family.encode_utf16().count() == LONGEST_NAME;
     loop {
         let generic = listed_generic(family);
         if generic.is_some() {
             return generic;
         }
         let (rest, word) = family.rsplit_once(' ')?;
-        if !STYLE_WORDS.contains(&word) {
+        let is_word = |style: &&str| *style == word || (cut && style.starts_with(word));
+        if !STYLE_WORDS.iter().any(is_word) {
             return None;
         }
+        cut = false;
         family = rest;
     }
 }
 
-/// The generic family of the list that has the normalized name `family`.
+/// The most UTF-16 code units of a font's name one can type in Word.
+const LONGEST_NAME: usize = 31;
+
+/// The generic family of the pair or list that has the normalized name `family`.
 fn listed_generic(family: &str) -> Option<GenericFamily> {
+    let pairs = [&METRIC_COMPATIBLE[..], &SAME_WIDTHS, &SIMILAR_DESIGNS];
+    if let Some(pair) = pairs.iter().find_map(|pairs| Pair::of(pairs, family)) {
+        return Some(pair.generic);
+    }
     let fallback = FALLBACKS
         .iter()
         .find(|(_, names)| names.iter().any(|name| name_key(name) == family));
@@ -863,11 +1045,11 @@ struct Known {
 
 impl Known {
     /// Of the family that the normalized name `key` stands for: the font Windows takes for
-    /// it, or the name itself.
-    fn of(key: &str, of_alternative: bool) -> Self {
+    /// it, or the name itself, for a request that has a character fallback or not.
+    fn of(key: &str, of_alternative: bool, character_fallback: bool) -> Self {
         let family = alias_of(key).map_or_else(|| key.to_owned(), name_key);
-        let metrics = Pair::of(&METRIC_COMPATIBLE, &family);
-        let design = Pair::of(&SIMILAR_DESIGNS, &family);
+        let metrics = Pair::with_metrics(&family, character_fallback);
+        let design = Pair::with_design(&family, character_fallback);
         let free = |pair: Option<Pair>, likeness| {
             pair.filter(|pair| pair.other_is_free)
                 .map(|pair| Uninstalled {
@@ -877,10 +1059,7 @@ impl Known {
                 })
         };
         Self {
-            generic: metrics
-                .or(design)
-                .map(|pair| pair.generic)
-                .or_else(|| known_generic(&family)),
+            generic: known_generic(&family),
             free: free(metrics, Likeness::Metrics).or(free(design, Likeness::Design)),
         }
     }
@@ -911,8 +1090,13 @@ impl FontBook {
     /// 5. The metric-compatible substitute: Carlito for Calibri, Liberation Sans, Serif
     ///    and Mono for Arial, Times New Roman and Courier New, and the other way round,
     ///    so a document written in Carlito uses Calibri where only Calibri is installed.
+    ///    For a request with a [character fallback](FontRequest::character_fallback) also
+    ///    Gelasio for Georgia, on lines of Georgia's height and baseline
+    ///    ([`line_height`](Resolution::line_height),
+    ///    [`line_baseline`](Resolution::line_baseline)).
     /// 6. A font of similar design that lays out differently: Caladea for Cambria, and
-    ///    Cambria for Caladea. It is reported as a fallback.
+    ///    Cambria for Caladea; for a request with a character fallback also Georgia for
+    ///    Gelasio. It is reported as a fallback.
     /// 7. The font of the request's [alternative name](FontRequest::alternative), found by
     ///    the steps above, a substitute for it included. It is reported as a fallback.
     /// 8. A common font of the request's generic family, or of the family's own if it
@@ -929,25 +1113,46 @@ impl FontBook {
         if key.is_empty() {
             return Resolution::new(request, None, ResolutionKind::Missing);
         }
-        if let Some(resolution) = self.resolve_name(&key, request) {
-            return resolution;
-        }
-        let alternative = request.alternative.as_deref().map(name_key);
-        let alternative = alternative.filter(|name| !name.is_empty() && *name != key);
-        if let Some(found) = alternative
-            .as_deref()
-            .and_then(|name| self.resolve_name(name, request))
-        {
+        let line_height_of =
+            |name: &str| measured_line_height(name).filter(|_| request.character_fallback);
+        let line_height = line_height_of(&key);
+        if let Some(found) = self.resolve_name(&key, request) {
+            let stands_in = matches!(
+                found.kind,
+                ResolutionKind::Fallback | ResolutionKind::MetricCompatible
+            );
+            let line_height = line_height.filter(|_| stands_in);
             return Resolution {
-                by_alternative: true,
-                kind: ResolutionKind::Fallback,
+                line_height,
                 ..found
             };
         }
         // Word has the common fonts, so the text looks there as the first of the two names
         // that is one of them does.
-        let family = Known::of(&key, false);
-        let other = alternative.map(|name| Known::of(&name, true));
+        let family = Known::of(&key, false, request.character_fallback);
+        let alternative = request.alternative.as_deref().map(name_key);
+        let alternative = alternative.filter(|name| !name.is_empty() && *name != key);
+        let other_line_height = alternative
+            .as_deref()
+            .filter(|_| family.generic.is_none())
+            .and_then(line_height_of);
+        if let Some(found) = alternative
+            .as_deref()
+            .and_then(|name| self.resolve_name(name, request))
+        {
+            // The font of the other name, or one with its metrics, has its line height.
+            let stands_in = matches!(
+                found.kind,
+                ResolutionKind::Fallback | ResolutionKind::MetricCompatible
+            );
+            return Resolution {
+                by_alternative: true,
+                kind: ResolutionKind::Fallback,
+                line_height: line_height.or(other_line_height.filter(|_| stands_in)),
+                ..found
+            };
+        }
+        let other = alternative.map(|name| Known::of(&name, true, request.character_fallback));
         let generic = request
             .generic
             .or(family.generic)
@@ -965,6 +1170,7 @@ impl FontBook {
             if let Some(face) = self.find_any(name, request) {
                 return Resolution {
                     uninstalled_substitute: uninstalled,
+                    line_height: line_height.or(other_line_height),
                     ..Resolution::new(request, Some(face), ResolutionKind::Fallback)
                 };
             }
@@ -1000,14 +1206,14 @@ impl FontBook {
         }
         // The family the name stands for: the alias target, or the name itself.
         let family = alias.map_or_else(|| key.to_owned(), name_key);
-        let known = Pair::of(&METRIC_COMPATIBLE, &family);
+        let known = Pair::with_metrics(&family, request.character_fallback);
         if let Some(face) = known.and_then(|pair| self.find_other(pair, request)) {
             return Some(Resolution {
                 typographic_ascent: TYPOGRAPHIC_ASCENT.contains(&family.as_str()),
                 ..Resolution::new(request, Some(face), ResolutionKind::MetricCompatible)
             });
         }
-        let similar_design = Pair::of(&SIMILAR_DESIGNS, &family);
+        let similar_design = Pair::with_design(&family, request.character_fallback);
         let face = similar_design.and_then(|pair| self.find_other(pair, request))?;
         Some(Resolution {
             similar_design: true,
@@ -1156,6 +1362,8 @@ pub struct FontResolver<'a> {
     book: BookRef<'a>,
     cache: HashMap<RequestKey, Resolution>,
     substitutions: Vec<Resolution>,
+    /// The outcomes of `substitutions`.
+    reported: HashSet<Outcome>,
 }
 
 /// The book of a [`FontResolver`], borrowed or shared.
@@ -1208,6 +1416,7 @@ impl<'a> FontResolver<'a> {
             book,
             cache: HashMap::new(),
             substitutions: Vec::new(),
+            reported: HashSet::new(),
         }
     }
 
@@ -1221,13 +1430,10 @@ impl<'a> FontResolver<'a> {
     /// substitution is added to the report the first time it is resolved.
     pub fn resolve(&mut self, request: &FontRequest) -> &Resolution {
         let book = &*self.book;
-        let substitutions = &mut self.substitutions;
+        let (substitutions, reported) = (&mut self.substitutions, &mut self.reported);
         self.cache.entry(request.key()).or_insert_with(|| {
             let resolution = book.resolve(request);
-            let reported = substitutions
-                .iter()
-                .any(|known| known.same_outcome(&resolution));
-            if resolution.is_substitution() && !reported {
+            if resolution.is_substitution() && reported.insert(resolution.outcome()) {
                 substitutions.push(resolution.clone());
             }
             resolution
@@ -1253,6 +1459,12 @@ mod tests {
             book.add_bytes(font.build(), *origin).unwrap();
         }
         book
+    }
+
+    /// A request of a caller that draws missing characters in other fonts, as the layout
+    /// engine does.
+    fn by_character(family: &str) -> FontRequest {
+        FontRequest::new(family).character_fallback(true)
     }
 
     fn system(font: TestFont) -> (TestFont, FontOrigin) {
@@ -1352,6 +1564,73 @@ mod tests {
                 .resolve(&FontRequest::new("Calibri Light"))
                 .typographic_ascent()
         );
+    }
+
+    #[test]
+    fn a_stand_in_takes_the_line_height_word_shows_for_the_font_it_replaces() {
+        let fonts = book(&[
+            system(TestFont::new("Liberation Serif")),
+            system(TestFont::new("Liberation Sans")),
+        ]);
+        let georgia = fonts.resolve(&by_character("Georgia").bold(true));
+        assert_eq!(georgia.kind(), ResolutionKind::Fallback);
+        assert_eq!(georgia.line_height(), Some(11361));
+        assert_eq!(georgia.line_baseline(), Some(9180));
+        assert_eq!(
+            georgia.to_string(),
+            "\"Georgia\" bold → \"Liberation Serif\" (fallback; metric-compatible substitute \
+             \"Gelasio\" is not installed) with synthetic bold, on lines as high as those of \
+             \"Georgia\", with the same baseline"
+        );
+        // The report names no baseline where only the height was measured.
+        let height_only = Resolution {
+            line_height: Some(&MeasuredLine {
+                key: "georgia",
+                family: "Georgia",
+                height: 11361,
+                baseline: None,
+            }),
+            ..georgia
+        };
+        assert_eq!(height_only.line_height(), Some(11361));
+        assert_eq!(height_only.line_baseline(), None);
+        assert!(
+            height_only
+                .to_string()
+                .ends_with(", on lines as high as those of \"Georgia\"")
+        );
+        // Whatever the document gives as Georgia's other name, Word has Georgia.
+        let request = by_character("Georgia").alternative("Arial");
+        let georgia = fonts.resolve(&request);
+        assert_eq!(georgia.family(), Some("Liberation Sans"));
+        assert_eq!(georgia.line_height(), Some(11361));
+        // Georgia as the other name of a font nothing is known of, but not of one Word has.
+        let request = by_character("Nowhere Serif").alternative("Georgia");
+        let other = fonts.resolve(&request);
+        assert_eq!(other.line_height(), Some(11361));
+        assert!(
+            other
+                .to_string()
+                .ends_with("as high as those of \"Georgia\", with the same baseline")
+        );
+        let known = fonts.resolve(&by_character("Verdana").alternative("Georgia"));
+        assert_eq!(known.kind(), ResolutionKind::Fallback);
+        assert_eq!(known.line_height(), None);
+        // A metric-compatible substitute and a font without a measured height keep theirs.
+        for family in ["Arial", "Liberation Serif", "Nowhere Serif"] {
+            let resolution = fonts.resolve(&by_character(family));
+            assert_eq!(resolution.line_height(), None, "{family}");
+            assert_eq!(resolution.line_baseline(), None, "{family}");
+            assert!(!resolution.to_string().contains("lines"), "{resolution}");
+        }
+        // Georgia itself, under its own name and as another font's other name.
+        let fonts = book(&[system(TestFont::new("Georgia"))]);
+        let request = by_character("Nowhere Serif").alternative("Georgia");
+        for request in [by_character("Georgia"), request] {
+            let resolution = fonts.resolve(&request);
+            assert_eq!(resolution.family(), Some("Georgia"));
+            assert_eq!(resolution.line_height(), None);
+        }
     }
 
     #[test]
@@ -1738,6 +2017,112 @@ mod tests {
         // font in a Word reference render and its free font in tests/fonts there first.
         let measured = ["calibri", "arial", "times new roman", "courier new"];
         assert_eq!(METRIC_COMPATIBLE.map(|(family, _, _)| family), measured);
+        assert_eq!(SAME_WIDTHS.map(|(family, _, _)| family), ["georgia"]);
+        // One of the same widths lays out as the Microsoft font only on lines of its height.
+        for (family, _, _) in SAME_WIDTHS {
+            assert!(measured_line_height(family).is_some(), "{family}");
+        }
+    }
+
+    #[test]
+    fn a_font_of_the_same_widths_stands_in_on_the_other_s_lines_one_way_only() {
+        let fonts = book(&[system(TestFont::new("Gelasio"))]);
+        let georgia = fonts.resolve(&by_character("Georgia"));
+        assert_eq!(georgia.kind(), ResolutionKind::MetricCompatible);
+        assert_eq!(georgia.line_height(), Some(11361));
+        assert_eq!(
+            georgia.to_string(),
+            "\"Georgia\" → \"Gelasio\" (metric-compatible substitute), on lines as high as \
+             those of \"Georgia\", with the same baseline"
+        );
+        // As the other name of a font nothing is known of, too.
+        let other = fonts.resolve(&by_character("Nowhere Serif").alternative("Georgia"));
+        assert_eq!(other.family(), Some("Gelasio"));
+        assert_eq!(other.line_height(), Some(11361));
+        // Gelasio itself keeps its own lines, and Georgia, whose lines are lower, is only
+        // like it.
+        let gelasio = fonts.resolve(&by_character("Gelasio"));
+        assert_eq!(gelasio.kind(), ResolutionKind::Exact);
+        assert_eq!(gelasio.line_height(), None);
+        let fonts = book(&[system(TestFont::new("Georgia"))]);
+        let gelasio = fonts.resolve(&by_character("Gelasio"));
+        assert_eq!(gelasio.family(), Some("Georgia"));
+        assert_eq!(gelasio.kind(), ResolutionKind::Fallback);
+        assert_eq!(gelasio.line_height(), None);
+        assert!(
+            gelasio.to_string().contains("of similar design"),
+            "{gelasio}"
+        );
+    }
+
+    #[test]
+    fn a_font_with_fewer_characters_stands_in_only_where_others_draw_the_rest() {
+        let fonts = book(&[
+            system(TestFont::new("Liberation Sans")),
+            system(TestFont::new("Liberation Serif")),
+            system(TestFont::new("Gelasio")),
+        ]);
+        let named = |name: &str| FontRequest::new("Nowhere").alternative(name);
+        // A caller that sets all its text in one font gets one with all the letters, and is
+        // told neither to install Gelasio nor of a line height.
+        let resolution = fonts.resolve(&FontRequest::new("Georgia"));
+        assert_eq!(resolution.uninstalled_substitute(), None);
+        assert_eq!(
+            resolution.to_string(),
+            "\"Georgia\" → \"Liberation Serif\" (fallback; not installed)"
+        );
+        for (request, by_character) in [
+            (FontRequest::new("Georgia"), "Gelasio"),
+            (named("Georgia"), "Gelasio"),
+        ] {
+            let one_font = fonts.resolve(&request);
+            assert_eq!(one_font.family(), Some("Liberation Serif"), "{request:?}");
+            assert_eq!(one_font.line_height(), None, "{request:?}");
+            let resolution = fonts.resolve(&request.character_fallback(true));
+            assert_eq!(resolution.family(), Some(by_character), "{resolution}");
+            assert_eq!(resolution.line_height(), Some(11361), "{resolution}");
+        }
+        // The other way round too: whether Georgia has all of Gelasio's characters is not
+        // known.
+        let georgia = book(&[
+            system(TestFont::new("Georgia")),
+            system(TestFont::new("Liberation Serif")),
+        ]);
+        let gelasio = FontRequest::new("Gelasio");
+        assert_eq!(georgia.resolve(&gelasio).family(), Some("Liberation Serif"));
+        // The other pairs are the same for both callers.
+        let twins = book(&[
+            system(TestFont::new("Carlito")),
+            system(TestFont::new("Caladea")),
+            system(TestFont::new("Times New Roman")),
+        ]);
+        for family in ["Calibri", "Cambria", "Liberation Serif"] {
+            let one_font = twins.resolve(&FontRequest::new(family));
+            let other = twins.resolve(&by_character(family));
+            assert_eq!(one_font.face(), other.face(), "{family}");
+            assert_eq!(one_font.kind(), other.kind(), "{family}");
+            assert_eq!(one_font.to_string(), other.to_string(), "{family}");
+        }
+        // One resolver keeps the two requests apart, and its report has both.
+        let mut resolver = FontResolver::new(&fonts);
+        for (request, family) in [
+            (by_character("Georgia"), "Gelasio"),
+            (FontRequest::new("Georgia"), "Liberation Serif"),
+        ] {
+            assert_eq!(resolver.resolve(&request).family(), Some(family));
+        }
+        assert_eq!(resolver.substitutions().len(), 2);
+        // So it does where both lead to one face, on lines of another height.
+        let serif = book_with_serif_and_sans();
+        let mut resolver = FontResolver::new(&serif);
+        resolver.resolve(&FontRequest::new("Georgia"));
+        resolver.resolve(&by_character("Georgia"));
+        let heights: Vec<_> = resolver
+            .substitutions()
+            .iter()
+            .map(Resolution::line_height)
+            .collect();
+        assert_eq!(heights, [None, Some(11361)]);
     }
 
     #[test]
@@ -2018,6 +2403,41 @@ mod tests {
     }
 
     #[test]
+    fn a_style_word_after_a_family_with_a_substitute_or_cut_short_hides_no_kind() {
+        let generic = |name: &str| Known::of(&name_key(name), false, false).generic;
+        for (name, kind) in [
+            ("Cambria Bold", Some(GenericFamily::Serif)),
+            ("Georgia Bold", Some(GenericFamily::Serif)),
+            ("Gelasio Medium", Some(GenericFamily::Serif)),
+            ("Caladea Bold", Some(GenericFamily::Serif)),
+            ("Calibri Light", Some(GenericFamily::SansSerif)),
+            ("Carlito Bold", Some(GenericFamily::SansSerif)),
+            ("Courier New Bold", Some(GenericFamily::Monospace)),
+            // The first 31 characters of Segoe UI Variable Display Semibold, as Word takes
+            // them, and of a name of two style words; not of a word that is none, nor the
+            // beginning of a style word before the last word, nor in a longer or a shorter
+            // name.
+            (
+                "Segoe UI Variable Display Semib",
+                Some(GenericFamily::SansSerif),
+            ),
+            (
+                "Century Schoolbook Cond Semibol",
+                Some(GenericFamily::Serif),
+            ),
+            ("Segoe UI Variable Display Signs", None),
+            ("Segoe UI Variable Disp Semibold", None),
+            ("Segoe UI Variable Display Semibo", None),
+            ("Segoe UI Semib", None),
+        ] {
+            assert_eq!(generic(name), kind, "{name}");
+        }
+        // A request that gives no kind gets a font of that kind.
+        let resolution = book_with_serif_and_sans().resolve(&FontRequest::new("Cambria Bold"));
+        assert_eq!(resolution.family(), Some("Liberation Serif"));
+    }
+
+    #[test]
     fn the_known_families_are_in_one_list_each_and_written_as_they_are_looked_up() {
         let mut seen = std::collections::HashSet::new();
         for (_, names) in KNOWN_FAMILIES {
@@ -2027,6 +2447,7 @@ mod tests {
             assert_eq!(*name, name_key(name));
             assert!(seen.insert(*name), "{name} is listed twice");
             assert!(Pair::of(&METRIC_COMPATIBLE, name).is_none(), "{name}");
+            assert!(Pair::of(&SAME_WIDTHS, name).is_none(), "{name}");
             assert!(Pair::of(&SIMILAR_DESIGNS, name).is_none(), "{name}");
             // One that follows from another by its style words needs no entry.
             let mut rest = *name;
@@ -2206,5 +2627,19 @@ mod tests {
                 "\"Test Sans\" bold → \"Test Sans\" with synthetic bold",
             ]
         );
+    }
+
+    #[test]
+    fn the_report_of_many_families_is_made_in_time() {
+        let book = book(&[system(TestFont::new("Liberation Sans"))]);
+        let mut resolver = FontResolver::new(&book);
+        let start = std::time::Instant::now();
+        for number in 0..40_000 {
+            resolver.resolve(&FontRequest::new(format!("Family {number}")));
+        }
+        let taken = start.elapsed();
+        assert_eq!(resolver.substitutions().len(), 40_000);
+        // A tenth of what a file may take. Comparing each with all before it takes minutes.
+        assert!(taken.as_secs() < 3, "{taken:?}");
     }
 }

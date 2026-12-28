@@ -5,7 +5,7 @@
 //! 2.5 pt: a word `AAAA` is 24 pt, `k` words are `26.5 k - 2.5`, so 9 fit the column's
 //! 260, 5 fit 150 and 3 fit 100. A line's baseline is 16 pt below its top.
 
-use officewright_core::{PageSize, Pt};
+use officewright_core::{Color, PageSize, Pt};
 
 use super::{Page, Paginated, paginate};
 use crate::display::DisplayItem;
@@ -13,9 +13,10 @@ use crate::fonts::Fonts;
 use crate::ir::{
     AnchorHorizontalAlign, AnchoredObject, Block, Cell, Document, HeaderFooterSet,
     HorizontalAnchor, HorizontalPlacement, HorizontalReference, ImageData, ImageFormat, Inline,
-    Insets, LineSpacing, ListItem, Margins, ObjectContent, PageSetup, Paragraph, ParagraphProps,
-    Picture, Row, RunFonts, RunStyle, RunStyleId, Section, Size, Spacing, TabLeader, TabStop,
-    Table, VerticalAnchor, VerticalPlacement, VerticalPosition, VerticalReference, Wrap, WrapSide,
+    InlineObject, Insets, LineSpacing, ListItem, Margins, ObjectContent, PageSetup, Paragraph,
+    ParagraphProps, Picture, Row, RunFonts, RunStyle, RunStyleId, Section, Size, Spacing,
+    TabLeader, TabStop, Table, VerticalAnchor, VerticalPlacement, VerticalPosition,
+    VerticalReference, Wrap, WrapSide,
 };
 use crate::report::LayoutReport;
 use crate::shape::Shaper;
@@ -187,7 +188,7 @@ fn words_per_line(page: &Page) -> Vec<usize> {
 /// where each starts across, its baseline, and its text. A part ends where the next glyph
 /// on its baseline is more than 20 pt further on, as no glyph and space of the test font
 /// are.
-fn parts(page: &Page) -> Vec<(f64, f64, String)> {
+pub(super) fn parts(page: &Page) -> Vec<(f64, f64, String)> {
     let mut clusters: Vec<(f64, f64, &str)> = Vec::new();
     for item in page.items.iter().skip(page.frame_items) {
         let DisplayItem::Glyphs(run) = item else {
@@ -215,7 +216,7 @@ fn parts(page: &Page) -> Vec<(f64, f64, String)> {
 }
 
 /// The words of each of `parts`.
-fn words_per_part(parts: &[(f64, f64, String)]) -> Vec<usize> {
+pub(super) fn words_per_part(parts: &[(f64, f64, String)]) -> Vec<usize> {
     parts
         .iter()
         .map(|part| part.2.split_whitespace().count())
@@ -695,7 +696,10 @@ fn laying_paragraphs_out_again_around_objects_is_bounded() {
         let book = book(vec![minimal()]);
         let mut fonts = Fonts::new(&book);
         let mut shaper = Shaper::new();
-        let budgets = ((MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN), budget);
+        let budgets = (
+            (MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN),
+            (budget, 0),
+        );
         let laid = paginate_wrapping(&document, (&mut fonts, &mut shaper), 100, budgets, Vec::new)
             .expect("pages");
         let page = laid.sink.first().expect("a page");
@@ -750,7 +754,10 @@ fn a_line_laid_out_as_before_once_the_budget_is_spent_is_drawn_on_its_page() {
         let book = book(vec![minimal()]);
         let mut fonts = Fonts::new(&book);
         let mut shaper = Shaper::new();
-        let budgets = ((MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN), budget);
+        let budgets = (
+            (MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN),
+            (budget, 0),
+        );
         let laid = paginate_wrapping(&document, (&mut fonts, &mut shaper), 100, budgets, Vec::new)
             .expect("pages");
         for (n, page) in laid.sink.iter().enumerate() {
@@ -805,7 +812,10 @@ fn second_page_once_the_budget_is_spent(height: f64, position: f64) -> Option<f6
     let book = book(vec![minimal()]);
     let mut fonts = Fonts::new(&book);
     let mut shaper = Shaper::new();
-    let budgets = ((MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN), cost);
+    let budgets = (
+        (MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN),
+        (cost, 0),
+    );
     let laid = paginate_wrapping(&document, (&mut fonts, &mut shaper), 100, budgets, Vec::new)
         .expect("pages");
     laid.sink
@@ -1909,20 +1919,26 @@ fn what_else_a_raised_line_draws_is_measured_and_what_draws_nothing_is_not() {
 }
 
 #[test]
-fn a_line_of_an_inline_picture_alone_is_measured_by_the_picture_not_the_mark() {
-    // An inline picture 5 pt square alone in its paragraph, in a line as tall as the mark's
+fn a_line_of_an_inline_object_alone_is_measured_by_the_object_not_the_mark() {
+    use crate::ir::{InlineObject, Shape, ShapeGeometry};
+    // An inline object 5 pt wide alone in its paragraph, in a line as tall as the mark's
     // (11.5 pt, its baseline 9 pt below its top), below a picture as wide as the column
     // that wraps top and bottom. The mark draws nothing, so the line's lowest point is the
-    // bottom of the inline picture, on the baseline (#676): below a picture of 170 pt it is
-    // at 199, on the page, though the mark's descent would end at 201.5; of 172 pt it would
-    // be at 201, and the line runs over the picture.
-    let below = |height| {
+    // bottom of the inline object (#676). A rule 1.5 pt high stands on the baseline: below a
+    // picture of 170 pt it ends at 199, on the page, though the mark's descent would end at
+    // 201.5; of 172 pt it would end at 201, and the line runs over the picture. A picture
+    // 5 pt high stands at the bottom of the line (#802): below one of 168 pt it ends at
+    // 199.5; of 170 pt it would end at 201.5.
+    let below = |rule: bool, height| {
         let document = document(|style, document| {
             let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
-            let small = crate::ir::InlineObject::new(
-                ObjectContent::Picture(Picture::new(image)),
-                Size::new(Pt(5.0), Pt(5.0)),
-            );
+            let small = if rule {
+                let shape = Shape::new(ShapeGeometry::Rectangle).with_fill(Some(Color::BLACK));
+                InlineObject::new(ObjectContent::Shape(shape), Size::new(Pt(5.0), Pt(1.5)))
+            } else {
+                let picture = ObjectContent::Picture(Picture::new(image));
+                InlineObject::new(picture, Size::new(Pt(5.0), Pt(5.0)))
+            };
             let wrapping = Wrapping {
                 wrap: Wrap::TopAndBottom,
                 side: WrapSide::BothSides,
@@ -1956,6 +1972,7 @@ fn a_line_of_an_inline_picture_alone_is_measured_by_the_picture_not_the_mark() {
                 DisplayItem::Image(image) if image.width == Pt(5.0) => {
                     Some(image.at.y.0 + image.height.0)
                 }
+                DisplayItem::Rect { at, height, .. } => Some(at.y.0 + height.0),
                 _ => None,
             })
             .collect();
@@ -1964,8 +1981,10 @@ fn a_line_of_an_inline_picture_alone_is_measured_by_the_picture_not_the_mark() {
             .any(|m| m.contains("going below it would take the line past the bottom"));
         (bottoms, over)
     };
-    assert_eq!(below(170.0), (vec![199.0], false));
-    assert_eq!(below(172.0), (vec![29.0], true));
+    assert_eq!(below(true, 170.0), (vec![199.0], false));
+    assert_eq!(below(true, 172.0), (vec![29.0], true));
+    assert_eq!(below(false, 168.0), (vec![199.5], false));
+    assert_eq!(below(false, 170.0), (vec![31.5], true));
 }
 
 #[test]
@@ -3774,4 +3793,48 @@ fn the_outline_points_of_a_page_are_spent_across_its_paragraphs() {
             "own {own}: text in the U's opening at {in_opening:?}"
         );
     }
+}
+
+#[test]
+fn a_picture_turned_by_a_quarter_that_keeps_its_upright_room_is_reported() {
+    let said = "text leaves pictures turned by about 90 or 270 degrees the room of their upright \
+                frame, not of the turned one: they may cover text";
+    // The report of a picture of `size` turned by `rotation` degrees: floating, wrapped as
+    // `wrap` says, or in line.
+    let report = |size: (f64, f64), rotation: f64, wrap: Option<Wrap>| {
+        let document = document(|style, document| {
+            let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+            let content = ObjectContent::Picture(Picture::new(image).with_rotation(rotation));
+            let size = Size::new(Pt(size.0), Pt(size.1));
+            let object = match wrap {
+                Some(wrap) => Inline::anchored(
+                    AnchoredObject::new(
+                        content,
+                        size,
+                        HorizontalAnchor::default(),
+                        VerticalAnchor::default(),
+                    )
+                    .with_wrap(wrap),
+                ),
+                None => Inline::Object(InlineObject::new(content, size)),
+            };
+            vec![paragraph(style, vec![object], 3)]
+        });
+        let (_, report) = lay(&document);
+        messages(&report)
+    };
+    let wide = (60.0, 30.0);
+    let placed = [None, Some(Wrap::Square), Some(Wrap::TopAndBottom)];
+    for wrap in placed {
+        for rotation in [45.0, 90.0, 134.9, 225.0, 270.0, 450.0, -90.0, -135.0] {
+            assert_eq!(report(wide, rotation, wrap), [said], "{rotation} {wrap:?}");
+        }
+        // Word gives these the room of the upright frame too, or the two are the same.
+        for rotation in [0.0, 30.0, 44.9, 135.0, 180.0, 315.0, 360.0, -44.9] {
+            assert_eq!(report(wide, rotation, wrap), [""; 0], "{rotation} {wrap:?}");
+        }
+        assert_eq!(report((30.0, 30.0), 90.0, wrap), [""; 0], "{wrap:?}");
+    }
+    // No text goes around it.
+    assert_eq!(report(wide, 90.0, Some(Wrap::None)), [""; 0]);
 }

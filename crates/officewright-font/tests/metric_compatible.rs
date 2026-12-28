@@ -5,7 +5,7 @@
 //! word as pdftotext reads them from Word's PDF. For each Microsoft font in it that the
 //! resolver replaces with a metric-compatible font from tests/fonts, the free font must
 //! set every word and line of that font as wide as Word set it, and space the lines as
-//! far apart.
+//! far apart: by its own metrics, or by the line height the resolver gives it for that font.
 //!
 //! How close is close enough comes from the render itself: Word also set Liberation Sans
 //! and Noto Sans, which are in tests/fonts, and how far their boxes are from what their
@@ -25,11 +25,12 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 /// The Microsoft fonts the resolver replaces with a metric-compatible font, with the
 /// font it takes. `resolve.rs` checks that its table lists the same pairs.
-const PAIRS: [(&str, &str); 4] = [
+const PAIRS: [(&str, &str); 5] = [
     ("Calibri", "Carlito"),
     ("Arial", "Liberation Sans"),
     ("Times New Roman", "Liberation Serif"),
     ("Courier New", "Liberation Mono"),
+    ("Georgia", "Gelasio"),
 ];
 
 /// Word places lines on a grid of 1/600 inch in its PDF: the distances between the lines
@@ -154,11 +155,15 @@ fn line_height(face: &FontFace, size: f64) -> TestResult<f64> {
     Ok(f64::from(win + external_leading) * size / f64::from(face.units_per_em()))
 }
 
+/// The request of a caller that draws the characters a font lacks in other fonts: that
+/// gets every pair, Georgia's too.
+fn request(family: &str) -> FontRequest {
+    FontRequest::new(family).character_fallback(true)
+}
+
 /// The face the resolver takes for `family` from tests/fonts, and how it took it.
 fn resolve(book: &FontBook, family: &str) -> TestResult<(ResolutionKind, FontFace)> {
-    let resolution = FontResolver::new(book)
-        .resolve(&FontRequest::new(family))
-        .clone();
+    let resolution = FontResolver::new(book).resolve(&request(family)).clone();
     let face = book.load(resolution.face().ok_or("no face")?)?;
     Ok((resolution.kind(), face))
 }
@@ -215,7 +220,7 @@ fn the_resolver_takes_the_measured_fonts() -> TestResult {
     // substitute for is measured: its substitute is in tests/fonts and in PAIRS.
     let mut resolver = FontResolver::new(&book);
     for family in rows()?.keys() {
-        let resolution = resolver.resolve(&FontRequest::new(family.as_str()));
+        let resolution = resolver.resolve(&request(family));
         assert_eq!(
             resolution.uninstalled_substitute(),
             None,
@@ -303,11 +308,12 @@ fn substitutes_space_lines_as_word_spaced_the_original() -> TestResult {
     let measured = substitutes.chain([("Liberation Sans", false), ("Noto Sans", false)]);
     for (family, substitute) in measured {
         let (_, face) = resolve(&book, family)?;
+        let given = book.resolve(&request(family)).line_height();
         let name = face.names().family().unwrap_or("?").to_owned();
         // Word honours USE_TYPO_METRICS for some fonts and not for others, so the line
-        // height of a substitute that sets it cannot be compared yet.
+        // height of a substitute that sets it cannot be compared yet, unless it is given.
         assert!(
-            !(substitute && face.metrics().use_typo_metrics()),
+            !(substitute && given.is_none() && face.metrics().use_typo_metrics()),
             "{name}, the substitute for {family}, sets USE_TYPO_METRICS: its line height \
              cannot be compared with Word's until it is known whether Word honours that flag \
              for it"
@@ -342,7 +348,10 @@ fn substitutes_space_lines_as_word_spaced_the_original() -> TestResult {
                 .first()
                 .zip(lines.last())
                 .ok_or_else(|| format!("{family} at {size} pt: no lines"))?;
-            let ours = line_height(&face, f64::from(size))?;
+            let ours = match given {
+                Some(em) => f64::from(em) / 10_000.0 * f64::from(size),
+                None => line_height(&face, f64::from(size))?,
+            };
             let intervals = f64::from(LINES - 1);
             let words = (last.top - first.top) / intervals;
             let limit = (GRID + OFF_GRID) / intervals;

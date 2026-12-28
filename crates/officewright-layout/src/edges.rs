@@ -10,9 +10,9 @@
 
 use std::ops::Range;
 
-use crate::display::{DisplayItem, GlyphItem, Point, rise_at};
+use crate::display::{DisplayItem, GlyphItem, LeaderItem, Point, rise_at};
 use crate::fonts::Fonts;
-use crate::ir::Document;
+use crate::ir::{AnchoredObject, Document, ObjectContent};
 use crate::itemize::Item;
 use crate::lines::PieceKind;
 use crate::metrics::{TypoRule, line_metrics};
@@ -50,6 +50,11 @@ impl PastEdges {
         for (past, reaches) in self.0.iter_mut().zip(reaches) {
             *past |= reaches;
         }
+    }
+
+    /// Whether anything is drawn past an edge.
+    pub(crate) fn any(self) -> bool {
+        self.0.contains(&true)
     }
 
     /// Reports each of the edges, once.
@@ -142,8 +147,9 @@ fn letters_top(
 }
 
 /// Moves `items`, what a table draws, by `by` onto a page of size `page`, and returns the
-/// edges of it that their text and pictures are drawn past: as far as the clips of rows of
-/// exact height leave them, since what those cut off is not drawn at all.
+/// edges of it that their text, the lines under and through it, its tab leaders and pictures
+/// are drawn past: as far as the clips of rows of exact height leave them, since what those
+/// cut off is not drawn at all.
 pub(crate) fn put_on_page(
     items: &mut [DisplayItem],
     by: Point,
@@ -166,12 +172,22 @@ pub(crate) fn put_on_page(
                 None
             }
             DisplayItem::Glyphs(run) => run_bounds(run, page, fonts),
-            DisplayItem::Image(image) => Some([
-                image.at.x.0,
-                image.at.y.0,
-                image.at.x.0 + image.width.0,
-                image.at.y.0 + image.height.0,
-            ]),
+            DisplayItem::Leader(leader) => leader_bounds(leader, page, fonts),
+            // The line under spaces shows, as the blank of a form does.
+            DisplayItem::Line(line) if line.of_text => {
+                let half = (line.width.0 / 2.0).max(EPSILON);
+                Some([
+                    line.from.x.0.min(line.to.x.0),
+                    line.from.y.0.min(line.to.y.0) - half,
+                    line.from.x.0.max(line.to.x.0),
+                    line.from.y.0.max(line.to.y.0) + half,
+                ])
+            }
+            DisplayItem::Image(image) => Some(turned(
+                (image.at.x.0, image.at.y.0),
+                (image.width.0, image.height.0),
+                image.rotation,
+            )),
             _ => None,
         };
         let shown = bounds.map(|bounds| clips.last().map_or(bounds, |clip| common(bounds, *clip)));
@@ -184,39 +200,84 @@ pub(crate) fn put_on_page(
     past
 }
 
+/// The least box around a frame of size `size` with its top left corner at `at`, turned by
+/// `rotation` degrees about its middle.
+fn turned(at: (f64, f64), (width, height): (f64, f64), rotation: f64) -> Bounds {
+    let (sin, cos) = rotation.to_radians().sin_cos();
+    let across = (width * cos.abs() + height * sin.abs()) / 2.0;
+    let down = (width * sin.abs() + height * cos.abs()) / 2.0;
+    let (x, y) = (at.0 + width / 2.0, at.1 + height / 2.0);
+    [x - across, y - down, x + across, y + down]
+}
+
+/// Whether `object`, its frame's top left corner at `at`, is wholly outside a page of size
+/// `page`, a turned picture as it is turned.
+pub(crate) fn off_page(object: &AnchoredObject, at: (f64, f64), page: (f64, f64)) -> bool {
+    let size = (object.size().width().0, object.size().height().0);
+    let rotation = match object.content() {
+        ObjectContent::Picture(picture) => picture.rotation(),
+        _ => 0.0,
+    };
+    let [left, top, right, bottom] = turned(at, size, rotation);
+    right <= EPSILON || bottom <= EPSILON || left >= page.0 - EPSILON || top >= page.1 - EPSILON
+}
+
 /// What `first` and `second` have in common; its edges cross where that is nothing.
 fn common(first: Bounds, second: Bounds) -> Bounds {
     let ([left, top, right, bottom], [x, y, end, foot]) = (first, second);
     [left.max(x), top.max(y), right.min(end), bottom.min(foot)]
 }
 
-/// Where the glyphs of `run` are, from the first that is no space, and from the height of
-/// their letters ([`LETTERS`]) to the descent of their face; `None` for a run of spaces, as
-/// those at the end of a line are, and for one far enough from the edges of a page of size
-/// `page`, whose face then need not be looked up.
+/// Where the glyphs of `run` that are no spaces are, from the height of their letters
+/// ([`LETTERS`]) to the descent of their face; `None` for a run of spaces, as those at the
+/// end of a line are, those of a symbol font (U+F020) too, and for one far enough from the
+/// edges of a page of size `page`, whose face then need not be looked up.
 fn run_bounds(run: &GlyphItem, page: (f64, f64), fonts: &mut Fonts<'_>) -> Option<Bounds> {
     let (x, y) = (run.origin.x.0, run.origin.y.0);
-    // No glyph is drawn farther than four times its size from its place, as the PDF's
-    // painter has it (`render.rs`).
-    let reach = 4.0 * run.size.0;
-    let across = reach * run.h_scale.max(1.0);
-    let end = x + run.clusters.last()?.glyphs.last()?.x.0;
-    if x >= across && end + across <= page.0 && y >= reach && y + reach <= page.1 {
+    let last = run.clusters.iter().rev().find_map(|it| it.glyphs.last())?;
+    if far_inside(run, x + last.x.0, page) {
         return None;
     }
-    let first = run.clusters.iter().find(|cluster| {
-        cluster.text.is_empty() || !cluster.text.chars().all(char::is_whitespace)
-    })?;
-    let (first, last) = (first.glyphs.first()?, run.clusters.last()?.glyphs.last()?);
+    let space = |ch: char| ch.is_whitespace() || ch == '\u{F020}';
     let face = fonts.face(run.face)?;
     let face = face.face();
-    let metrics = line_metrics(face, run.size, TypoRule::default());
     let units = f64::from(face.units_per_em().max(1));
-    let advance = f64::from(face.advance_width(last.glyph).unwrap_or(0));
+    let shown = run
+        .clusters
+        .iter()
+        .filter(|cluster| cluster.text.is_empty() || !cluster.text.chars().all(space))
+        .flat_map(|cluster| &cluster.glyphs)
+        .map(|glyph| {
+            let advance = f64::from(face.advance_width(glyph.glyph).unwrap_or(0));
+            let from = x + glyph.x.0;
+            (from, from + advance * run.size.0 / units * run.h_scale)
+        });
+    let (left, right) =
+        shown.reduce(|(left, right), (from, to)| (left.min(from), right.max(to)))?;
+    let metrics = line_metrics(face, run.size, TypoRule::default());
     Some([
-        x + first.x.0,
+        left,
         y - metrics.ascent.0 * LETTERS,
-        x + last.x.0 + advance * run.size.0 / units * run.h_scale,
+        right,
         y + metrics.descent.0,
     ])
+}
+
+/// Where the glyphs of `leader` are, as [`run_bounds`] has them. A leader draws whole glyphs
+/// only, so it may end before its tab does.
+fn leader_bounds(leader: &LeaderItem, page: (f64, f64), fonts: &mut Fonts<'_>) -> Option<Bounds> {
+    if far_inside(&leader.run, leader.run.origin.x.0 + leader.width.0, page) {
+        return None;
+    }
+    run_bounds(&leader.glyphs()?, page, fonts)
+}
+
+/// Whether `run`, whose last glyph is at `end`, is too far from the edges of a page of size
+/// `page` to reach past one: no glyph is drawn farther than four times its size from its
+/// place, as the PDF's painter has it (`render.rs`).
+fn far_inside(run: &GlyphItem, end: f64, (width, height): (f64, f64)) -> bool {
+    let (x, y) = (run.origin.x.0, run.origin.y.0);
+    let down = 4.0 * run.size.0;
+    let across = down * run.h_scale.max(1.0);
+    x >= across && end + across <= width && y >= down && y + down <= height
 }

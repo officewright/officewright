@@ -228,6 +228,16 @@ impl Location {
         self
     }
 
+    /// Whether it is in a footnote, an endnote or a separator of theirs.
+    pub(crate) fn in_note(&self) -> bool {
+        matches!(
+            self.steps.first(),
+            Some(Step::Field(
+                "notes" | "footnote_separators" | "endnote_separators"
+            ))
+        )
+    }
+
     pub(crate) fn push(&mut self, step: Step) {
         self.steps.push(step);
     }
