@@ -46,8 +46,9 @@ struct Parts {
 pub(super) enum Cropped {
     /// The pixels it leaves, and where in the image they are.
     Part(pdf::Image, Pixels),
-    /// The whole image, which is to be clipped: the part cut off stays in it.
-    Whole(pdf::Image, pdf::Uncut),
+    /// The pixels it leaves, and why they are not cut out: the PDF does not hold the image, since
+    /// it would hold what is cut off with it.
+    Uncut(Pixels, pdf::Uncut),
     /// None of its pixels, only room the crop adds.
     Nothing,
 }
@@ -92,7 +93,7 @@ impl Images {
         &mut self,
         id: ImageId,
         crop: Crop,
-        load: impl Fn() -> Result<Arc<[u8]>, String>,
+        load: impl FnOnce() -> Result<Arc<[u8]>, String>,
     ) -> Result<Cropped, String> {
         let crops = &mut self.crops;
         let allowance = &mut self.allowance;
@@ -104,12 +105,11 @@ impl Images {
         let Some(pixels) = Pixels::left_by(crop, of.0, of.1) else {
             return Ok(Cropped::Nothing);
         };
-        let why = match parts.get(&pixels) {
-            Some(Ok(part)) => return Ok(Cropped::Part(part.clone(), pixels)),
-            Some(Err(why)) => *why,
-            None => pdf::Uncut::Outside,
-        };
-        Ok(Cropped::Whole(self.whole(id, load)?, why))
+        Ok(match parts.get(&pixels) {
+            Some(Ok(part)) => Cropped::Part(part.clone(), pixels),
+            Some(Err(why)) => Cropped::Uncut(pixels, *why),
+            None => Cropped::Uncut(pixels, pdf::Uncut::Outside),
+        })
     }
 }
 
@@ -207,6 +207,26 @@ pub(super) mod tests {
 
     /// A greyscale PNG file of `width` by `height` pixels, all black.
     pub(in crate::render) fn png(width: u32, height: u32) -> Vec<u8> {
+        let size = (width as usize + 1) * height as usize;
+        png_of(width, height, 0, vec![0; size])
+    }
+
+    /// A PNG file of `width` by `height` grey pixels with an alpha, all opaque: `left` in the
+    /// left half and `right` in the other. A PDF without compression has the pixels of a part
+    /// of it as they are.
+    pub(in crate::render) fn png_of_halves(
+        width: u32,
+        height: u32,
+        left: u8,
+        right: u8,
+    ) -> Vec<u8> {
+        let pixel = |x: u32| [if x < width / 2 { left } else { right }, 255];
+        let row: Vec<u8> = [0].into_iter().chain((0..width).flat_map(pixel)).collect();
+        png_of(width, height, 4, row.repeat(height as usize))
+    }
+
+    /// A PNG file with 8 bits a sample whose filtered rows are `rows`.
+    fn png_of(width: u32, height: u32, color_type: u8, rows: Vec<u8>) -> Vec<u8> {
         fn crc(data: &[u8]) -> u32 {
             !data.iter().fold(!0u32, |crc, &byte| {
                 (0..8).fold(crc ^ u32::from(byte), |crc, _| {
@@ -215,15 +235,18 @@ pub(super) mod tests {
             })
         }
         let mut header = [width.to_be_bytes(), height.to_be_bytes()].concat();
-        header.extend([8, 0, 0, 0, 0]);
-        // The rows in one stored block of a zlib stream (RFC 1950 and 1951): the checksum of
-        // `size` zeros is `size` in its upper half and 1 in its lower.
-        let size = (width as u16 + 1) * height as u16;
+        header.extend([8, color_type, 0, 0, 0]);
+        // The rows in one stored block of a zlib stream (RFC 1950 and 1951).
+        let size = u16::try_from(rows.len()).unwrap();
+        let (low, high) = rows.iter().fold((1_u32, 0_u32), |(low, high), &byte| {
+            let low = (low + u32::from(byte)) % 65_521;
+            (low, (high + low) % 65_521)
+        });
         let mut data = vec![0x78, 0x01, 0x01];
         data.extend(size.to_le_bytes());
         data.extend((!size).to_le_bytes());
-        data.resize(data.len() + usize::from(size), 0);
-        data.extend((u32::from(size) << 16 | 1).to_be_bytes());
+        data.extend(rows);
+        data.extend((high << 16 | low).to_be_bytes());
         let mut file = b"\x89PNG\r\n\x1a\n".to_vec();
         for (kind, body) in [(b"IHDR", header), (b"IDAT", data), (b"IEND", Vec::new())] {
             let chunk = [&kind[..], &body].concat();
@@ -262,7 +285,7 @@ pub(super) mod tests {
     fn left(cropped: Result<Cropped, String>) -> Result<u32, pdf::Uncut> {
         match cropped.unwrap() {
             Cropped::Part(image, _) => Ok(image.width()),
-            Cropped::Whole(_, why) => Err(why),
+            Cropped::Uncut(_, why) => Err(why),
             Cropped::Nothing => panic!("nothing left"),
         }
     }

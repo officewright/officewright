@@ -68,12 +68,11 @@ crates/
                         repeated, and a PAGE field in repeated header rows or in a row cut over
                         pages shows the number of one page only),
                         and draws the part of a picture its crop leaves over its whole frame, as Word
-                        does, the PDF holding only the pixels left of a PNG or JPEG image, as long
-                        as cutting a document's images takes no more than `ImageAllowance` of
-                        officewright-pdf allows; past that the rest of a picture stays in the
-                        PDF, hidden, and is reported (not yet: what a crop cuts off a JPEG image
-                        that is damaged or of a rare kind stays in the PDF, hidden, and is
-                        reported, and turned and mirrored pictures are drawn upright), EMF and
+                        does, the PDF never holding what a crop cuts off a PNG or JPEG image: a
+                        picture past what cutting a document's images may take, which grows with
+                        their files (`ImageAllowance` of officewright-pdf), and a cropped JPEG
+                        image that is damaged or of a rare kind are grey boxes, and reported (not
+                        yet: turned and mirrored pictures are drawn upright), EMF and
                         WMF pictures as the vector graphics officewright-metafile reads in them (a
                         grey box for one that cannot be read, holds only what is not drawn, or is
                         past what such pictures may cost a document, each reported),
