@@ -45,10 +45,10 @@ crates/
                         system font index and font substitution with a report
   officewright-opc      ZIP, XML, OPC packages and Markup Compatibility (ECMA-376 Parts 2 and 3) shared
                         by the OOXML readers; ZIP and XML are our own code, DEFLATE is miniz_oxide
-  officewright-metafile  EMF and WMF pictures ([MS-EMF], [MS-WMF]) as steps to draw: paths filled and stroked
-                        inside clips, in the picture's own units, with what a picture holds and the
-                        steps leave out named (not yet: text, bitmaps, hatched and patterned fills,
-                        gradients, clips joined out of several areas, EMF+)
+  officewright-metafile  EMF and WMF pictures ([MS-EMF], [MS-WMF]) as steps to draw: paths filled and stroked and
+                        lines of text inside clips, in the picture's own units, with what a picture
+                        holds and the steps leave out named (not yet: bitmaps, hatched and patterned
+                        fills, gradients, clips joined out of several areas, EMF+)
   officewright-layout   page layout engine (shaping, text flow, line breaking, tables) — the core of DOCX→PDF;
                         its input is the layout IR (module `ir`), which the format crates build: public,
                         but exempt from semver until 1.0 and hidden in the docs unless feature `unstable-ir`;
@@ -83,8 +83,9 @@ crates/
                         that is damaged or of a rare kind stays in the PDF, hidden, and is
                         reported, and turned and mirrored pictures are drawn upright), EMF and
                         WMF pictures as the vector graphics officewright-metafile reads in them (a
-                        grey box for one that cannot be read, holds only what is not drawn, or is
-                        past what such pictures may cost a document, each reported),
+                        grey box for one that cannot be read, holds text, which is not drawn yet,
+                        or only what is not drawn, or is past what such pictures may cost a
+                        document, each reported),
                         and floating pictures where they are anchored (stacked behind or in
                         front of the text, the body's lines from the anchor paragraph on going
                         around those of the body that wrap text: square around the frame,

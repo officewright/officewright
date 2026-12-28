@@ -13,7 +13,8 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// The default limits: 2,097,152 segments in all paths together and 1,024 saved states.
+    /// The default limits: 2,097,152 segments of paths and characters of text together and
+    /// 1,024 saved states.
     pub const fn new() -> Self {
         Self {
             segments: 1 << 21,
@@ -22,7 +23,7 @@ impl Limits {
     }
 
     /// The most segments the paths of all steps may have together, clips included. A clip
-    /// counts each time it is set.
+    /// counts each time it is set, and each character of a text counts as a segment.
     pub const fn max_segments(&self) -> usize {
         self.segments
     }
