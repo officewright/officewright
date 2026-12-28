@@ -1682,3 +1682,21 @@ fn footnotes_over_a_floating_table_are_reported() {
         )]
     );
 }
+
+#[test]
+fn a_table_that_started_below_a_floating_table_starts_at_the_top_of_later_pages() {
+    // The floating table is from 20 to 120, beside the paragraph's line, and the table of the
+    // text, too wide to stand beside it, starts at 120: its row of twelve lines is cut, and
+    // goes on at the top of the next page.
+    let (pages, _) = body(|style| {
+        let lines: Vec<Block> = (0..12).map(|_| line(style, "T")).collect();
+        let cut = Row::default().with_cells([Cell::default().with_blocks(lines)]);
+        vec![
+            floating(style, (100.0, 100.0), from_text(160.0, 0.0)),
+            words(style, 1),
+            table_of(vec![cut], 200.0, None).into(),
+        ]
+    });
+    assert_eq!(tables(&pages[0])[1][1], 120.0);
+    assert_eq!(tables(&pages[1])[0][1], 20.0);
+}

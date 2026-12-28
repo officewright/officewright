@@ -2788,6 +2788,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             } else {
                 closing = None;
                 self.new_page(flowed.section, &setup)?;
+                // The floating tables it started below are on the page before.
+                start = f64::NEG_INFINITY;
                 repeated = self.repeat_header(
                     index,
                     (&prepared, band, header),
