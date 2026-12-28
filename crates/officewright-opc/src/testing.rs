@@ -12,6 +12,7 @@ pub(crate) struct TestEntry {
     data_descriptor: bool,
     descriptor_signature: bool,
     trailing: Vec<u8>,
+    padding: usize,
 }
 
 impl TestEntry {
@@ -24,6 +25,7 @@ impl TestEntry {
             data_descriptor: false,
             descriptor_signature: true,
             trailing: Vec::new(),
+            padding: 0,
         }
     }
 
@@ -65,6 +67,14 @@ impl TestEntry {
             ..self
         }
     }
+
+    /// Puts `quads` times four empty blocks before the entry's deflated data.
+    pub(crate) fn padded(self, quads: usize) -> Self {
+        Self {
+            padding: quads,
+            ..self
+        }
+    }
 }
 
 /// A built archive and the offsets of its records, for tests that patch them.
@@ -88,7 +98,11 @@ pub(crate) fn build(entries: &[TestEntry], comment: &[u8]) -> Layout {
     let mut stored = Vec::new();
     for entry in entries {
         let mut data = if entry.deflate {
-            miniz_oxide::deflate::compress_to_vec(&entry.data, 6)
+            // An empty block of fixed codes is the bits 0, 10 and 0000000: four of them take
+            // five bytes, so the blocks after them start at a byte's edge as before.
+            let mut data = [0x02, 0x08, 0x20, 0x80, 0x00].repeat(entry.padding);
+            data.extend(miniz_oxide::deflate::compress_to_vec(&entry.data, 6));
+            data
         } else {
             entry.data.clone()
         };

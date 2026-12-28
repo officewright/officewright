@@ -20,7 +20,9 @@
 //!
 //! An entry is decompressed only when it is [read](Entry::read), never past its declared
 //! size or [`Limits::max_part_size`], and its data must decompress to exactly the
-//! declared size, fill exactly the declared compressed size and match its CRC-32.
+//! declared size, fill exactly the declared compressed size and match its CRC-32. The
+//! entries of an archive may have only so many DEFLATE blocks more than their data needs,
+//! since a block takes time even when it is empty.
 //!
 //! ```
 //! use officewright_opc::{Limits, zip::Archive};
@@ -37,6 +39,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
@@ -69,11 +72,25 @@ const FLAG_STRONG_ENCRYPTION: u16 = 1 << 6;
 /// entry that declares more is lying about its size.
 const MAX_DEFLATE_RATIO: u64 = 1032;
 
+/// The bytes of an entry, compressed and decompressed together, for each of which it may
+/// have a DEFLATE block that does not count against [`EXTRA_BLOCKS`]: a block takes 2 to
+/// 4 µs to start, whatever it holds, so the time grows with these bytes.
+const BYTES_PER_BLOCK: u64 = 64;
+
+/// The blocks beyond those that the entries of an archive may have together, about a
+/// second's work. Empty blocks take ten bits each and hold nothing, so without a bound a
+/// file of 20 MB takes about half a minute (#968). No entry of the 6462 archives in the test
+/// corpora has more than 3 such blocks, and a writer that flushes its data after each
+/// 20 bytes of a document of 2 MB, with two blocks each time, stays below the bound too.
+const EXTRA_BLOCKS: i64 = 1 << 18;
+
 /// A ZIP archive held in memory, with its central directory read and checked.
 pub struct Archive {
     data: Vec<u8>,
     records: Vec<Record>,
     max_entry_size: u64,
+    /// The blocks left of [`EXTRA_BLOCKS`], below zero once an entry asked for more.
+    extra_blocks: AtomicI64,
 }
 
 /// One entry of an [`Archive`], borrowed from it.
@@ -166,6 +183,7 @@ impl Archive {
             data,
             records,
             max_entry_size: limits.max_part_size(),
+            extra_blocks: AtomicI64::new(EXTRA_BLOCKS),
         })
     }
 
@@ -217,7 +235,8 @@ impl<'a> Entry<'a> {
     /// # Errors
     ///
     /// [`Error::LimitExceeded`] if the entry is larger than [`Limits::max_part_size`],
-    /// [`Error::Entry`] if its data is corrupt, and [`Error::Unsupported`] for a
+    /// [`Error::Entry`] if its data is corrupt or the entries read so far have far more
+    /// DEFLATE blocks than their data needs, and [`Error::Unsupported`] for a
     /// compression method other than stored or deflated.
     pub fn read(&self) -> Result<Vec<u8>> {
         let record = self.record;
@@ -248,7 +267,7 @@ impl<'a> Entry<'a> {
                 }
                 raw.to_vec()
             }
-            DEFLATED => inflate(record, raw)?,
+            DEFLATED => inflate(record, raw, &self.archive.extra_blocks)?,
             method => {
                 return Err(Error::Unsupported(format!(
                     "zip entry {} uses compression method {method}; OOXML packages use only \
@@ -651,8 +670,9 @@ fn check_overlaps(spans: &mut [Span], records: &[Record]) -> Result<()> {
 }
 
 /// Inflates an entry's raw DEFLATE data, which must end exactly at its compressed size
-/// and produce exactly its declared size.
-fn inflate(record: &Record, raw: &[u8]) -> Result<Vec<u8>> {
+/// and produce exactly its declared size. Its blocks beyond one for each
+/// [`BYTES_PER_BLOCK`] are taken from `extra_blocks`.
+fn inflate(record: &Record, raw: &[u8], extra_blocks: &AtomicI64) -> Result<Vec<u8>> {
     if record.size == 0 && raw.is_empty() {
         // Some writers store an empty file as a deflated entry without any data; two
         // spreadsheets in LibreOffice's test documents have such entries.
@@ -673,9 +693,12 @@ fn inflate(record: &Record, raw: &[u8]) -> Result<Vec<u8>> {
     // really holds.
     let mut out = vec![0; raw.len().saturating_mul(2).min(size)];
     let mut decompressor = Box::<DecompressorOxide>::default();
-    let flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+    let flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF
+        | inflate_flags::TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY;
     let mut input = raw;
     let mut written = 0;
+    let bytes = record.size.saturating_add(record.compressed_size);
+    let mut blocks = bytes / BYTES_PER_BLOCK;
     loop {
         let (status, consumed, produced) =
             decompress(&mut decompressor, input, &mut out, written, flags);
@@ -683,6 +706,13 @@ fn inflate(record: &Record, raw: &[u8]) -> Result<Vec<u8>> {
         input = input.get(consumed..).unwrap_or_default();
         match status {
             TINFLStatus::Done => break,
+            TINFLStatus::BlockBoundary if blocks > 0 => blocks -= 1,
+            TINFLStatus::BlockBoundary => {
+                if extra_blocks.fetch_sub(1, Ordering::Relaxed) <= 0 {
+                    let message = "has far more deflate blocks than its data needs";
+                    return Err(entry_error(record, message));
+                }
+            }
             TINFLStatus::HasMoreOutput if out.len() < size => {
                 out.resize(out.len().saturating_mul(2).max(1).min(size), 0);
             }

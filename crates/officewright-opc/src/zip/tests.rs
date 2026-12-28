@@ -573,6 +573,44 @@ fn rejects_corrupt_and_truncated_deflate_data() {
 }
 
 #[test]
+fn reads_only_so_many_blocks_more_than_the_data_needs() {
+    let too_many = "has far more deflate blocks than its data needs";
+    // Of the 267,352 empty blocks 5,221 are free, one for each 64 of the entry's 334,190
+    // bytes and more, which leaves 262,131 of the archive's 262,144; four more blocks take
+    // three or four of these.
+    let archive = open(&zip(&[TestEntry::deflated("a", TEXT).padded(66_838)])).unwrap();
+    assert_eq!(archive.entry(0).unwrap().read().unwrap(), TEXT);
+    let bytes = zip(&[TestEntry::deflated("a", TEXT).padded(66_845)]);
+    assert_eq!(entry_message(read_first(&bytes)), too_many);
+
+    // The entries share them, and an entry with no more blocks than its data needs is read
+    // when none is left.
+    let half = TestEntry::deflated("half", TEXT).padded(40_000);
+    let other = TestEntry::deflated("other", TEXT).padded(40_000);
+    let plain = TestEntry::deflated("plain", TEXT);
+    let archive = open(&zip(&[half, other, plain])).unwrap();
+    assert_eq!(archive.entry(0).unwrap().read().unwrap(), TEXT);
+    assert_eq!(entry_message(archive.entry(1).unwrap().read()), too_many);
+    assert_eq!(archive.entry(2).unwrap().read().unwrap(), TEXT);
+}
+
+#[test]
+fn reads_many_blocks_that_hold_data() {
+    // Each block of random bytes is stored, and holds about 64 KB at most: far fewer
+    // blocks than are free.
+    let mut state = 1_u32;
+    let noise: Vec<u8> = std::iter::repeat_with(|| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 24) as u8
+    })
+    .take(1 << 20)
+    .collect();
+    let archive = open(&zip(&[TestEntry::deflated("a", &noise)])).unwrap();
+    assert!(archive.entry(0).unwrap().read().unwrap() == noise);
+    assert_eq!(archive.extra_blocks.into_inner(), EXTRA_BLOCKS);
+}
+
+#[test]
 fn rejects_stored_entries_with_two_sizes() {
     let mut layout = build(&[TestEntry::stored("a", b"ab")], b"");
     set_sizes(&mut layout, 0, 2, 1);
