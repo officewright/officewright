@@ -13,12 +13,13 @@
 
 use std::error::Error;
 
-use officewright_pdf::{Color, Document, GraphicsPath, Image, PageSize, Pt};
+use officewright_pdf::{Color, Document, GraphicsPath, Image, ImageAllowance, PageSize, Pt};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
     let out = args.next().ok_or("usage: images OUT.pdf IMAGE...")?;
     let mut doc = Document::new();
+    let mut allowance = ImageAllowance::default();
     let page = doc.add_page(PageSize::A4)?;
     for (i, path) in args.enumerate() {
         let x = 40.0 + 130.0 * (i % 4) as f64;
@@ -35,9 +36,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         match Image::from_file(&path) {
             Ok(image) => {
                 let image = match part {
-                    Some([x, y, width, height]) => image
-                        .part(x, y, width, height)
-                        .ok_or("no such part of the image")?,
+                    Some([x, y, width, height]) => {
+                        image.part(x, y, width, height, &mut allowance)?
+                    }
                     None => image,
                 };
                 page.draw_image(&image, Pt(x), Pt(y), Pt(100.0), Pt(100.0))?;

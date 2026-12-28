@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 147] = [
+pub const MESSAGES: [(&str, Option<&str>); 146] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -54,8 +54,7 @@ pub const MESSAGES: [(&str, Option<&str>); 147] = [
     ("pictures cropped to nothing", Some("pictures")),
     ("pictures whose crop lies beside", Some("pictures")),
     ("pictures enlarged by their crop", Some("pictures")),
-    ("the parts cut off cropped jpeg pictures", Some("pictures")),
-    ("the parts cut off pictures cropped", Some("pictures")),
+    ("the parts cut off cropped", Some("pictures")),
     ("a picture is drawn as a grey box:", Some("pictures")),
     (
         "floating objects in table cells are not drawn",
@@ -320,12 +319,12 @@ mod tests {
                 Class::Required("pictures"),
             ),
             (
-                "pictures whose crop lies beside their image are left out",
+                "the parts cut off cropped pictures that would take too long to cut are hidden, \
+                 but stay in the PDF",
                 Class::Required("pictures"),
             ),
             (
-                "the parts cut off pictures cropped in very many ways are hidden, but stay in \
-                 the PDF",
+                "pictures whose crop lies beside their image are left out",
                 Class::Required("pictures"),
             ),
             (

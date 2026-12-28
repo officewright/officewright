@@ -1,6 +1,7 @@
 //! Rendering into PDF: a document of the layout IR laid out on pages, and every page
 //! painted with `officewright-pdf`.
 
+use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -11,7 +12,7 @@ use officewright_core::{Color, PageSize, Pt};
 use officewright_font::{FaceId, FontBook, FontOrigin, GlyphId};
 use officewright_pdf as pdf;
 
-use self::images::{Cropped, Images, Uncut};
+use self::images::{Cropped, Images};
 use crate::display::{
     DisplayItem, DrawnGlyph, GlyphItem, ImageItem, LineItem, LineStyle, Point, UnderlineDashes,
 };
@@ -264,13 +265,14 @@ fn render(
     let mut report = document.clamp();
     let mut layout_fonts = Fonts::for_document(fonts, &document);
     let mut shaper = Shaper::new();
+    let images = RefCell::default();
     // Each page is painted as soon as it is laid out, and dropped (#332).
     let mut painted = pages::paginate_into(
         &document,
         &mut layout_fonts,
         &mut shaper,
         options.max_pages,
-        || PdfPages::new(&document, options.compression),
+        || PdfPages::new(&document, &images, options.compression),
     )?;
     painted.add_links();
     // Only the last pass's painting is reported, after what the layout reported, as when
@@ -294,7 +296,7 @@ fn render(
 struct PdfPages<'a> {
     document: &'a Document,
     pdf_fonts: HashMap<(FaceId, bool), Option<pdf::Font>>,
-    images: Images,
+    images: &'a RefCell<Images>,
     pdf: pdf::Document,
     /// What painting reported, for the report of the layout pass whose PDF this is.
     notes: Notes,
@@ -410,13 +412,17 @@ struct Notes {
 }
 
 impl<'a> PdfPages<'a> {
-    fn new(document: &'a Document, compression: pdf::Compression) -> Self {
+    fn new(
+        document: &'a Document,
+        images: &'a RefCell<Images>,
+        compression: pdf::Compression,
+    ) -> Self {
         let mut pdf = pdf::Document::new();
         pdf.set_compression(compression);
         Self {
             document,
             pdf_fonts: HashMap::new(),
-            images: Images::default(),
+            images,
             pdf,
             notes: Notes::default(),
             links: Links::default(),
@@ -439,14 +445,14 @@ impl PageSink for PdfPages<'_> {
             document: self.document,
             fonts,
             pdf_fonts: std::mem::take(&mut self.pdf_fonts),
-            images: std::mem::take(&mut self.images),
+            images: self.images.take(),
             pdf: std::mem::take(&mut self.pdf),
             notes: std::mem::take(&mut self.notes),
             links: std::mem::take(&mut self.links),
         };
         let painted = painter.page(&page);
         self.pdf_fonts = painter.pdf_fonts;
-        self.images = painter.images;
+        self.images.replace(painter.images);
         self.pdf = painter.pdf;
         self.notes = painter.notes;
         self.links = painter.links;
@@ -885,26 +891,27 @@ impl Painter<'_, '_, '_> {
         let visible = page.clip(left, bottom, width, height);
         // The box of the whole image: `None` when the crop leaves nothing of it.
         let whole = item.crop.map_or(Some(frame), |crop| uncropped(frame, crop));
-        let (document, notes) = (self.document, &mut self.notes);
-        let load = || load_image(document, notes, item.image);
+        let document = self.document;
+        let load = || load_image(document, item.image);
         let (image, at, uncut) = match (item.crop, whole) {
             (Some(crop), Some(whole)) => match self.images.cropped(item.image, crop, load) {
-                Cropped::Part(image, pixels) => (Some(image), pixels.within(whole), None),
-                Cropped::Whole(image, why) => (Some(image), whole, Some(why)),
-                Cropped::Nothing => {
+                Ok(Cropped::Part(image, pixels)) => (Ok(image), pixels.within(whole), None),
+                Ok(Cropped::Whole(image, why)) => (Ok(image), whole, Some(why)),
+                Ok(Cropped::Nothing) => {
                     self.unsupported("pictures whose crop lies beside their image are left out");
                     return Vec::new();
                 }
-                Cropped::Failed => (None, frame, None),
+                Err(why) => (Err(why), frame, None),
             },
             (_, whole) => {
                 let image = self.images.whole(item.image, load);
-                if image.is_some() && whole.is_none() {
+                if image.is_ok() && whole.is_none() {
                     self.unsupported("pictures cropped to nothing are drawn whole");
                 }
                 (image, whole.unwrap_or(frame), None)
             }
         };
+        let image = image.map_err(|why| self.unsupported(why)).ok();
         let Some(image) = image.filter(|_| pdf_holds(frame) && pdf_holds(at)) else {
             if !pdf_holds(frame) {
                 self.unsupported(format!(
@@ -926,12 +933,12 @@ impl Painter<'_, '_, '_> {
             return Vec::new();
         }
         match uncut {
-            Some(Uncut::Jpeg) => self.unsupported(
+            Some(pdf::Uncut::Jpeg) => self.unsupported(
                 "the parts cut off cropped JPEG pictures are hidden, but stay in the PDF",
             ),
-            Some(Uncut::TooMany) => self.unsupported(
-                "the parts cut off pictures cropped in very many ways are hidden, but stay in \
-                 the PDF",
+            Some(_) => self.unsupported(
+                "the parts cut off cropped pictures that would take too long to cut are hidden, \
+                 but stay in the PDF",
             ),
             None => {}
         }
@@ -957,25 +964,27 @@ impl Painter<'_, '_, '_> {
     }
 }
 
-/// The PDF image of picture `id` of `document`; `None`, noted, when its format or its data
-/// cannot be drawn.
-fn load_image(document: &Document, notes: &mut Notes, id: ImageId) -> Option<pdf::Image> {
-    let data = document.image(id)?;
-    let problem = match data.format() {
-        ImageFormat::Png | ImageFormat::Jpeg => {
-            match pdf::Image::from_bytes(data.bytes().clone()) {
-                Ok(image) => return Some(image),
-                Err(err) => format!("a picture is drawn as a grey box: {err}"),
-            }
+#[cfg(test)]
+thread_local! {
+    /// How many images [`load_image`] has read on this thread, for the tests that bound that.
+    static IMAGES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The PDF image of picture `id` of `document`, or how it is drawn when its format or its data
+/// cannot be, for the report.
+fn load_image(document: &Document, id: ImageId) -> std::result::Result<pdf::Image, String> {
+    #[cfg(test)]
+    IMAGES_READ.with(|read| read.set(read.get() + 1));
+    let data = document
+        .image(id)
+        .ok_or("a picture the document does not have is drawn as a grey box")?;
+    match data.format() {
+        ImageFormat::Png | ImageFormat::Jpeg => pdf::Image::from_bytes(data.bytes().clone())
+            .map_err(|error| format!("a picture is drawn as a grey box: {error}")),
+        ImageFormat::Other(name) => {
+            Err(format!("pictures in {name} format are drawn as grey boxes"))
         }
-        ImageFormat::Other(name) => format!("pictures in {name} format are drawn as grey boxes"),
-    };
-    notes.add(
-        ReportKind::FeatureUnsupported,
-        &Location::default(),
-        problem,
-    );
-    None
+    }
 }
 
 /// What the painter draws on a page, made before the page is borrowed.
@@ -1693,13 +1702,14 @@ mod tests {
             Section::new(PageSetup::new(PageSize::A4)).with_blocks([paragraph.into()]),
         );
         let copy = document.clone();
+        let images = RefCell::default();
         let mut fonts = Fonts::new(&book);
         let painted = pages::paginate_into(
             &copy,
             &mut fonts,
             &mut Shaper::new(),
             DEFAULT_MAX_PAGES,
-            || PdfPages::new(&copy, pdf::Compression::None),
+            || PdfPages::new(&copy, &images, pdf::Compression::None),
         )
         .expect("the pages");
         let pages: HashSet<usize> = painted
@@ -2557,6 +2567,104 @@ mod tests {
         // Nothing is cut off a picture whose crop only adds room.
         let (drawn, all) = cropped(&document, jpeg, Crop::default().with_left(-0.5));
         assert_eq!((sizes(&drawn), all.len()), (vec![(8, 8)], 0));
+    }
+
+    #[test]
+    fn a_png_image_left_whole_by_the_allowance_is_clipped_and_reported() {
+        let mut document = Document::default();
+        let png = document.add_image(crate::ir::ImageData::new(
+            ImageFormat::Png,
+            images::tests::png(20, 10),
+        ));
+        let book = crate::testing::book(vec![crate::testing::minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let mut kept = Images::default();
+        kept.allowance = pdf::ImageAllowance::default().with_cutting(100);
+        let mut painter = Painter {
+            document: &document,
+            fonts: &mut fonts,
+            pdf_fonts: HashMap::new(),
+            images: kept,
+            pdf: pdf::Document::new(),
+            notes: Notes::default(),
+            links: Links::default(),
+        };
+        let item = DisplayItem::Image(ImageItem {
+            crop: Some(Crop::default().with_left(0.5)),
+            ..picture(png, 10.0, 20.0, 40.0, 40.0)
+        });
+        let drawn = painter.drawn(Pt(100.0), Pt(200.0), &[item]);
+        assert_eq!(sizes(&drawn), [(20, 10)]);
+        assert_eq!(
+            clipped(&drawn),
+            [
+                clip(10.0, 140.0, 40.0, 40.0),
+                "image -30.00 140.00 80.00 40.00".to_owned(),
+                "end".to_owned()
+            ]
+        );
+        let notes: Vec<&str> = painter.notes.entries.iter().map(|(.., m)| &**m).collect();
+        assert_eq!(
+            notes,
+            [
+                "the parts cut off cropped pictures that would take too long to cut are \
+                 hidden, but stay in the PDF"
+            ]
+        );
+    }
+
+    #[test]
+    fn pictures_are_read_once_and_reported_by_the_last_of_the_passes_that_numpages_makes() {
+        use crate::ir::{Field, FieldKind, ImageData, Inline, InlineObject, ObjectContent};
+
+        // Three pages, laid out twice (see above): a cropped picture and one that cannot be
+        // drawn, on each.
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            crate::ir::RunStyle::default()
+                .with_fonts(crate::ir::RunFonts::new("Officewright Test")),
+        );
+        let good = document.add_image(ImageData::new(ImageFormat::Png, images::tests::png(20, 10)));
+        let bad = document.add_image(ImageData::new(ImageFormat::Png, vec![1]));
+        let object = |image| {
+            let picture =
+                crate::ir::Picture::new(image).with_crop(Some(Crop::default().with_left(0.5)));
+            let size = crate::ir::Size::new(Pt(8.0), Pt(5.0));
+            Inline::Object(InlineObject::new(ObjectContent::Picture(picture), size))
+        };
+        let pages: Vec<crate::ir::Block> = (0..3)
+            .map(|page| {
+                let props = crate::ir::ParagraphProps::default().with_page_break_before(page > 0);
+                crate::ir::Paragraph::new(style)
+                    .with_props(props)
+                    .with_inlines([
+                        Inline::Field(Field::new(FieldKind::NumPages, style)),
+                        object(good),
+                        object(bad),
+                    ])
+                    .into()
+            })
+            .collect();
+        let setup = crate::ir::PageSetup::new(PageSize::A4);
+        document.add_section(crate::ir::Section::new(setup).with_blocks(pages));
+        let book = crate::testing::book(vec![crate::testing::minimal()]);
+        let read = IMAGES_READ.with(std::cell::Cell::get);
+        let options = RenderOptions::new().with_compression(pdf::Compression::None);
+        let rendered = render_pdf(&document, &book, &options).expect("a PDF");
+        assert_eq!(IMAGES_READ.with(std::cell::Cell::get) - read, 2);
+        assert_eq!(rendered.pdf().page_count(), 3);
+        let bytes = rendered.pdf().to_bytes().expect("the bytes");
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(
+            text.matches("/Subtype /Image /Width 10 /Height 10").count(),
+            1
+        );
+        assert_eq!(text.matches("/Subtype /Image").count(), 1);
+        let notes = messages(rendered.report());
+        let boxes = notes
+            .iter()
+            .filter(|note| note.starts_with("a picture is drawn as a grey box: "));
+        assert_eq!(boxes.count(), 1, "{notes:?}");
     }
 
     #[test]

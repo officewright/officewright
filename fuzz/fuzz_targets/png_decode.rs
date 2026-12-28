@@ -8,7 +8,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use officewright_pdf::{Document, Image, PageSize, Pt};
+use officewright_pdf::{Document, Image, ImageAllowance, PageSize, Pt};
 
 const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -70,7 +70,7 @@ fuzz_target!(|data: &[u8]| {
     let (width, height) = (image.width() - x, image.height() - y);
     let (width, height) = (width - number(3, width), height - number(4, height));
     let part = image
-        .part(x, y, width, height)
+        .part(x, y, width, height, &mut ImageAllowance::default())
         .expect("a part of a PNG image");
     assert_eq!((part.width(), part.height()), (width, height));
     let mut doc = Document::new();

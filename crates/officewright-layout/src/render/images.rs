@@ -3,7 +3,8 @@
 //! (`word-rules/E-vml-crop-rotate.docx`: a tenth off an image of 200 by 100 pixels leaves one
 //! of 180 by 100 in Word's PDF).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use officewright_core::Pt;
 use officewright_pdf as pdf;
@@ -11,34 +12,20 @@ use officewright_pdf as pdf;
 use super::Bounds;
 use crate::ir::{Crop, ImageId};
 
-/// The most pixels of images that are read again for crops after the first one of each: about
-/// eleven more crops of a photo of 12 million pixels. Every crop reads its image anew, so a
-/// document of a few kilobytes could otherwise ask for any amount of work.
-const MAX_PIXELS_AGAIN: u64 = 1 << 27;
-
 /// How far off a pixel's edge a side of a crop still counts as on it, in pixels: Word writes
 /// crops in hundred thousandths of the image, and their shares are not exact in binary.
 const ON_EDGE: f64 = 1e-6;
 
-/// What is known of a picture's image.
-enum Loaded {
-    Whole(pdf::Image),
-    /// Its width and height in pixels: only parts of it are drawn so far, so the whole, which
-    /// may be large, is not kept.
-    Size(u32, u32),
-    /// Its format or its data cannot be drawn.
-    Failed,
-}
-
-/// The images drawn so far.
+/// The pictures drawn so far, in all the passes of the layout: a document that shows its
+/// number of pages is laid out and painted more than once, and its pictures are read and cut
+/// once.
 #[derive(Default)]
 pub(super) struct Images {
-    loaded: HashMap<ImageId, Loaded>,
+    /// The PDF image of each, or why it cannot be drawn.
+    whole: HashMap<ImageId, Result<pdf::Image, String>>,
     parts: HashMap<(ImageId, Pixels), pdf::Image>,
-    /// The images a crop has cut.
-    cut: HashSet<ImageId>,
-    /// The pixels read for crops after the first of their image.
-    again: u64,
+    /// What cutting the pictures may still take.
+    pub(super) allowance: pdf::ImageAllowance,
 }
 
 /// What a crop leaves of an image.
@@ -46,38 +33,23 @@ pub(super) enum Cropped {
     /// The pixels it leaves, and where in the image they are.
     Part(pdf::Image, Pixels),
     /// The whole image, which is to be clipped: the part cut off stays in it.
-    Whole(pdf::Image, Uncut),
+    Whole(pdf::Image, pdf::Uncut),
     /// None of its pixels, only room the crop adds.
     Nothing,
-    /// The image cannot be drawn.
-    Failed,
-}
-
-/// Why a cropped image is not cut.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Uncut {
-    /// It is a JPEG file, which goes into the PDF without being decoded.
-    Jpeg,
-    /// The document crops its images in too many ways ([`MAX_PIXELS_AGAIN`]).
-    TooMany,
 }
 
 impl Images {
-    /// Image `id` whole, which `load` reads if it is not kept; `None` if it cannot be drawn.
+    /// Image `id` whole, which `load` reads the first time; the error says why it cannot be
+    /// drawn.
     pub(super) fn whole(
         &mut self,
         id: ImageId,
-        load: impl FnOnce() -> Option<pdf::Image>,
-    ) -> Option<pdf::Image> {
-        match self.loaded.get(&id) {
-            Some(Loaded::Whole(image)) => return Some(image.clone()),
-            Some(Loaded::Failed) => return None,
-            Some(Loaded::Size(..)) | None => {}
+        load: impl FnOnce() -> Result<pdf::Image, String>,
+    ) -> Result<pdf::Image, String> {
+        match self.whole.entry(id) {
+            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Vacant(entry) => entry.insert(load()).clone(),
         }
-        let image = load();
-        self.loaded
-            .insert(id, image.clone().map_or(Loaded::Failed, Loaded::Whole));
-        image
     }
 
     /// What `crop` leaves of image `id`: all its pixels when it only adds room.
@@ -85,67 +57,27 @@ impl Images {
         &mut self,
         id: ImageId,
         crop: Crop,
-        mut load: impl FnMut() -> Option<pdf::Image>,
-    ) -> Cropped {
-        let (image, (width, height)) = match self.loaded.get(&id) {
-            Some(Loaded::Failed) => return Cropped::Failed,
-            Some(Loaded::Whole(image)) => (Some(image.clone()), (image.width(), image.height())),
-            Some(Loaded::Size(width, height)) => (None, (*width, *height)),
-            None => {
-                let Some(image) = load() else {
-                    self.loaded.insert(id, Loaded::Failed);
-                    return Cropped::Failed;
-                };
-                let size = (image.width(), image.height());
-                (Some(image), size)
-            }
+        load: impl FnOnce() -> Result<pdf::Image, String>,
+    ) -> Result<Cropped, String> {
+        let image = self.whole(id, load)?;
+        let Some(pixels) = Pixels::left_by(crop, image.width(), image.height()) else {
+            return Ok(Cropped::Nothing);
         };
-        let Some(pixels) = Pixels::left_by(crop, width, height) else {
-            // The image itself is dropped: nothing needs it yet.
-            self.loaded.entry(id).or_insert(Loaded::Size(width, height));
-            return Cropped::Nothing;
+        let entry = match self.parts.entry((id, pixels)) {
+            Entry::Occupied(entry) => return Ok(Cropped::Part(entry.get().clone(), pixels)),
+            Entry::Vacant(entry) => entry,
         };
-        if (pixels.width, pixels.height) == (width, height) {
-            if let Some(image) = image {
-                self.loaded.insert(id, Loaded::Whole(image));
-            }
-            return match self.whole(id, load) {
-                Some(image) => Cropped::Part(image, pixels),
-                None => Cropped::Failed,
-            };
-        }
-        if let Some(part) = self.parts.get(&(id, pixels)) {
-            return Cropped::Part(part.clone(), pixels);
-        }
-        if self.cut.contains(&id) {
-            let again = self.again + u64::from(width) * u64::from(height);
-            if again > MAX_PIXELS_AGAIN {
-                return match image.or_else(|| self.whole(id, &mut load)) {
-                    Some(image) => {
-                        self.loaded.insert(id, Loaded::Whole(image.clone()));
-                        Cropped::Whole(image, Uncut::TooMany)
-                    }
-                    None => Cropped::Failed,
-                };
-            }
-            self.again = again;
-        }
-        let Some(image) = image.or_else(load) else {
-            self.loaded.insert(id, Loaded::Failed);
-            return Cropped::Failed;
-        };
-        match image.part(pixels.x, pixels.y, pixels.width, pixels.height) {
-            Some(part) => {
-                self.loaded.entry(id).or_insert(Loaded::Size(width, height));
-                self.cut.insert(id);
-                self.parts.insert((id, pixels), part.clone());
-                Cropped::Part(part, pixels)
-            }
-            None => {
-                self.loaded.insert(id, Loaded::Whole(image.clone()));
-                Cropped::Whole(image, Uncut::Jpeg)
-            }
-        }
+        let Pixels {
+            x,
+            y,
+            width,
+            height,
+            ..
+        } = pixels;
+        Ok(match image.part(x, y, width, height, &mut self.allowance) {
+            Ok(part) => Cropped::Part(entry.insert(part).clone(), pixels),
+            Err(why) => Cropped::Whole(image, why),
+        })
     }
 }
 
@@ -242,12 +174,12 @@ pub(super) mod tests {
         [1, 2].map(|byte| document.add_image(ImageData::new(ImageFormat::Png, vec![byte])))
     }
 
-    /// The width of what `left` cut off leaves, or why it is not cut.
-    fn left(cropped: &Cropped) -> Result<u32, Option<Uncut>> {
-        match cropped {
+    /// The width of what a crop leaves, or why it is not cut.
+    fn left(cropped: Result<Cropped, String>) -> Result<u32, pdf::Uncut> {
+        match cropped.unwrap() {
             Cropped::Part(image, _) => Ok(image.width()),
-            Cropped::Whole(_, why) => Err(Some(*why)),
-            Cropped::Nothing | Cropped::Failed => Err(None),
+            Cropped::Whole(_, why) => Err(why),
+            Cropped::Nothing => panic!("nothing left"),
         }
     }
 
@@ -283,74 +215,54 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn reads_an_image_once_for_each_part_of_it_and_keeps_no_whole_that_is_not_drawn() {
-        let [id, other] = ids();
-        let mut images = Images::default();
+    fn reads_an_image_once_and_cuts_each_part_of_it_once() {
+        let [id, _] = ids();
+        // A part of 18 by 10 pixels reads 210 bytes and compresses 190, one of 10 by 10 reads
+        // as many and compresses 110: room for both and twenty times their compressed bytes.
+        let mut images = Images {
+            allowance: pdf::ImageAllowance::default().with_cutting(1900),
+            ..Images::default()
+        };
         let read = Cell::new(0);
         let load = || {
             read.set(read.get() + 1);
-            pdf::Image::from_bytes(png(20, 10)).ok()
+            pdf::Image::from_bytes(png(20, 10)).map_err(|error| error.to_string())
         };
         let tenth = Crop::default().with_left(0.1);
         let half = Crop::default().with_left(0.5);
-        assert_eq!(left(&images.cropped(id, tenth, load)), Ok(18));
-        assert_eq!(left(&images.cropped(id, tenth, load)), Ok(18));
+        for _ in 0..20 {
+            assert_eq!(left(images.cropped(id, tenth, load)), Ok(18));
+            assert_eq!(left(images.cropped(id, half, load)), Ok(10));
+            assert_eq!(images.whole(id, load).map(|image| image.width()), Ok(20));
+            // Crops that cut off nothing.
+            let wider = Crop::default().with_left(-0.5);
+            assert_eq!(left(images.cropped(id, wider, load)), Ok(20));
+        }
         assert_eq!(read.get(), 1);
-        assert!(matches!(images.loaded.get(&id), Some(Loaded::Size(20, 10))));
-        assert_eq!(left(&images.cropped(id, half, load)), Ok(10));
-        assert_eq!((read.get(), images.again), (2, 200));
-        // Drawn whole, it is kept, and later crops cut it without reading it again.
-        assert_eq!(images.whole(id, load).map(|image| image.width()), Some(20));
-        assert_eq!(images.whole(id, load).map(|image| image.width()), Some(20));
-        assert_eq!(left(&images.cropped(id, half.with_top(0.5), load)), Ok(10));
-        assert!(matches!(images.loaded.get(&id), Some(Loaded::Whole(_))));
-        assert_eq!(read.get(), 3);
-        // So is one whose crop cuts off nothing.
-        let wider = Crop::default().with_left(-0.5);
-        assert_eq!(left(&images.cropped(other, wider, load)), Ok(20));
+        // Another part is more than what is left.
+        let third = half.with_top(0.3);
         assert_eq!(
-            images.whole(other, load).map(|image| image.width()),
-            Some(20)
+            left(images.cropped(id, third, load)),
+            Err(pdf::Uncut::Allowance)
         );
-        assert_eq!(read.get(), 4);
+        assert_eq!(left(images.cropped(id, half, load)), Ok(10));
     }
 
     #[test]
-    fn crops_an_image_only_so_often() {
-        let [id, other] = ids();
-        let mut images = Images::default();
-        let load = || pdf::Image::from_bytes(png(20, 10)).ok();
-        let cut = |share: f64| Crop::default().with_left(share);
-        assert_eq!(left(&images.cropped(id, cut(0.1), load)), Ok(18));
-        images.again = MAX_PIXELS_AGAIN - 200;
-        assert_eq!(left(&images.cropped(id, cut(0.2), load)), Ok(16));
-        assert_eq!(
-            left(&images.cropped(id, cut(0.3), load)),
-            Err(Some(Uncut::TooMany))
-        );
-        // A crop that cuts off nothing leaves nothing to hide.
-        assert_eq!(left(&images.cropped(id, cut(-0.5), load)), Ok(20));
-        assert_eq!(left(&images.cropped(id, cut(1e-9), load)), Ok(20));
-        // What is cut already stays cut, and so does the first part of another image.
-        assert_eq!(left(&images.cropped(id, cut(0.2), load)), Ok(16));
-        assert_eq!(left(&images.cropped(other, cut(0.3), load)), Ok(14));
-    }
-
-    #[test]
-    fn an_image_that_cannot_be_drawn_is_read_once() {
+    fn an_image_that_cannot_be_drawn_is_read_once_and_says_why_each_time() {
         let [id, other] = ids();
         let mut images = Images::default();
         let read = Cell::new(0);
         let load = || {
             read.set(read.get() + 1);
-            None
+            Err("damaged".to_owned())
         };
         let half = Crop::default().with_left(0.5);
         for _ in 0..2 {
-            assert!(matches!(images.cropped(id, half, load), Cropped::Failed));
-            assert!(images.whole(id, load).is_none());
-            assert!(images.whole(other, load).is_none());
-            assert!(matches!(images.cropped(other, half, load), Cropped::Failed));
+            for id in [id, other] {
+                assert_eq!(images.cropped(id, half, load).err().unwrap(), "damaged");
+                assert_eq!(images.whole(id, load), Err("damaged".to_owned()));
+            }
         }
         assert_eq!(read.get(), 2);
     }

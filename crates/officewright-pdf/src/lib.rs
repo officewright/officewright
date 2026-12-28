@@ -58,7 +58,7 @@ pub use font::{SYNTHETIC_BOLD_STROKE, SYNTHETIC_ITALIC_SKEW};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
 pub use glyphs::{GlyphRun, PlacedGlyph};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
-pub use image::Image;
+pub use image::{Image, ImageAllowance, Uncut};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
 pub use link::{CheckedLinkTarget, LinkTarget};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
