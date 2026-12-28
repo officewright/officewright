@@ -21710,6 +21710,24 @@ mod tests {
             budgets,
         );
         assert_eq!(above_an_empty_row, (21, true));
+        // So do those of a cell merged into the one above, in a row with no cell of its own,
+        // which is laid out only to measure the row.
+        let merged = headed_by(
+            |document, style| {
+                use crate::ir::VerticalMerge;
+                let row = |merge, blocks: Vec<Block>| {
+                    let cell = Cell::default().with_vertical_merge(merge);
+                    Row::default().with_cells([cell.with_blocks(blocks)])
+                };
+                let rows = vec![
+                    row(VerticalMerge::Restart, empties(style, (1, 0.1))),
+                    row(VerticalMerge::Continue, items(document)),
+                ];
+                vec![table_with(rows, 0.0).into()]
+            },
+            budgets,
+        );
+        assert_eq!(merged, (21, true));
         let floating = headed_by(
             |document, style| {
                 let row = Row::default().with_cells([Cell::default().with_blocks(items(document))]);

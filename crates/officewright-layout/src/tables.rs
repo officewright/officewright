@@ -698,6 +698,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         };
         let mut cells = Vec::new();
         let mut continued = Vec::new();
+        let mut measured_only: usize = 0;
         for row in rows.clone() {
             let mut laid = Vec::new();
             let placed_cells = self.rows.get(row).into_iter().flatten();
@@ -741,6 +742,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                                 context,
                             );
                             line = line.max(measured.first_line());
+                            measured_only = measured_only.saturating_add(measured.held());
                         }
                         None
                     }
@@ -754,6 +756,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             rows,
             cells,
             continued,
+            measured_only,
             put: None,
             above: Above::default(),
         }
@@ -2467,6 +2470,9 @@ pub(crate) struct LaidBand<'d> {
     /// into the cells above, of their own content with their margins, which is not
     /// drawn; 0 for other rows.
     continued: Vec<f64>,
+    /// The characters those cells hold laid out ([`LaidCell::held`]), which cost as much to
+    /// lay out as those drawn.
+    measured_only: usize,
     /// The height of the pieces of its row already put on pages, below their top
     /// borders; `None` while none is.
     put: Option<f64>,
@@ -2499,14 +2505,25 @@ impl LaidBand<'_> {
         self.put.is_some()
     }
 
-    /// The characters its cells' paragraphs hold laid out ([`pages::held`]), those of
-    /// nested tables included.
+    /// The characters its cells hold laid out ([`LaidCell::held`]), those of cells that are
+    /// only measured included.
     fn held(&self) -> usize {
         self.cells
             .iter()
             .flatten()
             .flatten()
-            .flat_map(|cell| &cell.content.parts)
+            .map(LaidCell::held)
+            .fold(self.measured_only, usize::saturating_add)
+    }
+}
+
+impl LaidCell<'_> {
+    /// The characters its paragraphs hold laid out ([`pages::held`]), those of nested tables
+    /// included.
+    fn held(&self) -> usize {
+        self.content
+            .parts
+            .iter()
             .map(|part| match part {
                 Part::Paragraph { layout, .. } => pages::held(layout),
                 Part::Table { bands, .. } => bands
@@ -2516,9 +2533,7 @@ impl LaidBand<'_> {
             })
             .fold(0, usize::saturating_add)
     }
-}
 
-impl LaidCell<'_> {
     /// The height the cell takes whole, with its margins.
     fn height(&self) -> f64 {
         self.margins.top().0 + self.content.height + self.margins.bottom().0
