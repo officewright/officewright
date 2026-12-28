@@ -4,7 +4,8 @@
     run.py write DIR [--family N]...        the documents and DIR/manifest.json
     run.py read PDFS TABLES [--family N]... [--held-out N]... [--no-records]
                                             TABLES/S<N>.json from the PDFs of the documents
-    run.py check TABLES                     whether family 2 gives the known height of a line
+    run.py check TABLES                     whether family 2 gives the known height of a line,
+                                            and family 9, if read, the lines of family 2 again
 
 A table names the builds of Word that made the PDFs and lists every case, on a line of its own,
 with its parameters and, unless the case is held out, what the family measures on its pages.
@@ -30,7 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sweep  # noqa: E402
 
-FAMILIES = (1, 2, 3, 4, 5, 6, 7, 8)
+FAMILIES = (1, 2, 3, 4, 5, 6, 7, 8, 9)
 
 
 def family(number: int):
@@ -193,11 +194,15 @@ def read(pdfs: Path, tables: Path, numbers: list[int], shown: set[int],
 
 
 def check(tables: Path) -> int:
-    table = json.loads((tables / "S2.json").read_text("utf-8"))
-    count, wrong = family(2).check(table["cases"])
-    print("\n".join(wrong[:20]))
-    print(f"the known height of a line: {count - len(wrong)} of {count} cases shown agree")
-    return 1 if wrong or not count else 0
+    known = json.loads((tables / "S2.json").read_text("utf-8"))["cases"]
+    checks = [("the known height of a line", *family(2).check(known))]
+    if (tables / "S9.json").exists():
+        rows = json.loads((tables / "S9.json").read_text("utf-8"))["cases"]
+        checks.append(("the control of family 9", *family(9).check(rows, known)))
+    for what, count, wrong in checks:
+        print("\n".join(wrong[:20]))
+        print(f"{what}: {count - len(wrong)} of {count} cases shown agree")
+    return 1 if any(wrong or not count for _, count, wrong in checks) else 0
 
 
 def main() -> int:

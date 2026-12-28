@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "word-swe
 import family2  # noqa: E402
 import run  # noqa: E402
 import sweep  # noqa: E402
+from test_make_rule_docs import carlito_width  # noqa: E402
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
@@ -101,6 +102,26 @@ class Placing(unittest.TestCase):
         self.assertEqual(held, {i.case.key() for i in later["one"] if i.held_out})
         alone = sum(item.alone for item in items)
         self.assertTrue(35 < alone < 90, alone)
+
+
+    def test_a_case_of_two_groups_is_held_out_in_both_or_in_neither(self):
+        """From family 9 on (#940); the earlier families draw for each group anew."""
+        cases = tuple(sweep.case("<w:p/>", word=word, over=over)
+                      for word in range(30) for over in range(10))
+        for family, alike in ((8, False), (9, True)):
+            groups = [sweep.Group(f"mode{mode}", cases, {"mode": mode}, steps=("over",))
+                      for mode in (14, 15)]
+            one, two = sweep.place(family, groups).values()
+            for held in (lambda i: i.digest % 5 == 0, lambda i: i.scan_held_out):
+                self.assertEqual([held(i) for i in one] == [held(i) for i in two], alike, family)
+                self.assertEqual({held(i) for i in one}, {True, False})
+        for number in (n for n in run.FAMILIES if n >= 9):
+            held = collections.defaultdict(set)
+            for items in sweep.place_cache(number, run.family(number).groups()).values():
+                for item in items:
+                    held[item.case.key()].add(item.held_out)
+            self.assertEqual([key for key, found in held.items() if len(found) > 1], [])
+            self.assertEqual(set.union(*held.values()), {True, False})
 
 
 class Documents(unittest.TestCase):
@@ -579,6 +600,55 @@ class KnownHeight(unittest.TestCase):
                 self.assertEqual(run.check(Path(folder)), code)
 
 
+class Control(unittest.TestCase):
+    """The control of family 9: SimSun must stand on the lines family 2 has."""
+
+    PITCH = 1.297
+
+    def row(self, size: float = 12, off: float = 0, sample: str = "Hxgp", font: str = "SimSun",
+            **more) -> dict:
+        row = KnownHeight.row(self.PITCH * size + off, font, size, **{"group": "lines15", **more})
+        return {**row, "params": {**row["params"], "sample": sample}}
+
+    def known(self) -> dict:
+        return {"S2-1": KnownHeight.row(13.428),
+                "S2-2": self.row(group="named"), "S2-3": self.row(18, group="named"),
+                "S2-4": self.row(24, group="named", held_out=True, measured="held out")}
+
+    def check(self, *rows: dict) -> tuple[int, list[str]]:
+        return run.family(9).check({f"S9-{n}": row for n, row in enumerate(rows, 1)},
+                                   self.known())
+
+    def test_the_lines_of_family_2_agree_and_others_do_not(self):
+        self.assertEqual(self.check(self.row(), self.row(18)), (2, []))
+        # A dot more on the last of twelve lines; the lines of another font.
+        other = "S9-2: SimSun at 12 pt has other lines than in family 2"
+        for wrong in (self.row(off=0.12 / 11), self.row(off=-0.12 / 11),
+                      {**self.row(), "measured": self.row(font="SimHei")["measured"]}):
+            self.assertEqual(self.check(self.row(18), wrong), (2, [other]))
+
+    def test_a_case_without_a_number_or_of_one_copy_does_not_agree(self):
+        failed = self.row()
+        del failed["measured"]
+        for row in (failed, self.row(copies=1)):
+            self.assertEqual(self.check(row), (1, ["S9-1: not measured in two copies"]))
+
+    def test_only_cases_shown_in_both_families_count(self):
+        held = self.row(held_out=True, measured="held out")
+        self.assertEqual(self.check(held, self.row(24), self.row(sample="永国东高", off=1),
+                                    self.row(font="KaiTi", off=1),
+                                    self.row(group="lines14", off=1)), (0, []))
+
+    def test_the_command_fails_with_the_control(self):
+        for rows, code in ((None, 0), ({"S9-1": self.row()}, 0), ({"S9-1": self.row(off=1)}, 1),
+                           ({}, 1)):
+            with tempfile.TemporaryDirectory() as folder, mock.patch("builtins.print"):
+                for name, cases in (("S2", self.known()), ("S9", rows)):
+                    if cases is not None:
+                        Path(folder, f"{name}.json").write_text(json.dumps({"cases": cases}))
+                self.assertEqual(run.check(Path(folder)), code, rows)
+
+
 WP = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
 VML = "{urn:schemas-microsoft-com:vml}"
 
@@ -895,7 +965,7 @@ class Markup(unittest.TestCase):
             self.assertTrue(any(limit < v < limit + 13 for v in overs), limit)
 
     def test_the_mode_a_groups_name_ends_with(self):
-        for number in (5, 6, 7, 8):
+        for number in (5, 6, 7, 8, 9):
             read = {}
             for _, _, items, options in sweep.documents(number, run.family(number).groups()):
                 group = items[0].group
@@ -1099,6 +1169,59 @@ class Markup(unittest.TestCase):
         self.assertEqual(family.TEXT_TW, 9026)
 
 
+    def test_family_9(self):
+        """Every case is asked for once, and its markup says what its parameters say; a page of
+        Georgia is as full as the known height of its lines lets it be, with a line of room."""
+        fonts, han = ("SimHei", "FangSong", "KaiTi", "SimSun"), "永国东高"
+        self.assertEqual(len(han.encode("gb2312")), 8)  # characters every Chinese font has
+        expected = {("lines15", font, size, sample) for font in fonts for sample in ("Hxgp", han)
+                    for size in (8, 9, 10, 10.5, 11, 12, 14, 18, 24, 36)}
+        expected |= {(f"lines{mode}", font, size, han) for mode in (12, 14) for font in fonts
+                     for size in (11, 12)}
+        expected |= {("pages", "Georgia", size, 1)
+                     for size in (8, 9, 10, 10.5, 11, 12, 14, 16, 18, 20, 24, 28, 36)}
+        expected |= {("pages", "Georgia", size, 2) for size in (10, 11, 12)}
+        asked, texts = [], collections.defaultdict(set)
+        for group, p, blocks, section, _ in self.cases(9, 1):
+            asked.append((group, p["font"], p["size"], p["text"] if group == "pages"
+                          else p["sample"]))
+            said = [t.text for b in blocks for t in b.iter(f"{W}t")]
+            marks = [f for b in blocks for f in b.iter(f"{W}rFonts")]
+            slots = dict.fromkeys(("ascii", "hAnsi", "eastAsia", "cs"), p["font"])
+            if p.get("sample") == han:
+                slots["hint"] = "eastAsia"
+            for mark in marks:
+                self.assertEqual({k.removeprefix(W): v for k, v in mark.items()}, slots, p)
+            for name in ("sz", "szCs"):
+                self.assertEqual([e.get(f"{W}val") for b in blocks for e in b.iter(W + name)],
+                                 [f"{p['size'] * 2:g}"] * len(marks), p)
+            for block in blocks:
+                space = block.find(f"{W}pPr/{W}spacing")
+                self.assertEqual({k.removeprefix(W): v for k, v in space.items()},
+                                 {"before": "0", "after": "0", "line": str(p["line"]),
+                                  "lineRule": p["rule"]}, p)
+            page = [value(section, "pgSz", "w"), value(section, "pgSz", "h")]
+            if group != "pages":
+                self.assertEqual((said, len(blocks), len(marks)), ([p["sample"]] * 12, 1, 1), p)
+                self.assertEqual(page, ["11906", "16838"])
+                continue
+            self.assertEqual(page, ["12240", "15840"])
+            # A paragraph for each line, whose mark has the text's font and size too.
+            self.assertEqual((len(said), len(blocks), len(marks)),
+                             (p["lines"], p["lines"], 2 * p["lines"]), p)
+            self.assertEqual([line.split()[0] for line in said],
+                             [str(n) for n in range(1, p["lines"] + 1)])
+            texts[p["text"]] |= {line.split(maxsplit=1)[1] for line in said}
+            height, room = 1.1361 * p["size"], 648 - 12
+            self.assertTrue((p["lines"] + 1) * height <= room < (p["lines"] + 2) * height, p)
+            # Gelasio has Georgia's widths; the lines keep a tenth of the 468 pt free.
+            gelasio = sweep.ROOT / "tests/fonts/gelasio/Gelasio-Regular.ttf"
+            self.assertLess(max(carlito_width(line, p["size"], gelasio) for line in said), 421, p)
+        self.assertEqual((sorted(asked, key=str), len(expected)), (sorted(expected, key=str), 112))
+        self.assertEqual([len(texts[n]) for n in (1, 2)], [1, 1])
+        self.assertNotEqual(texts[1], texts[2])
+
+
 class Measuring(unittest.TestCase):
     """What each family makes of a page as Word's PDFs have it: y in points from the top."""
 
@@ -1261,6 +1384,22 @@ class Measuring(unittest.TestCase):
                          {"black": [172, 80, 272, 120], "red": [300, 90, 400, 130]})
 
 
+    def test_family_9(self):
+        lines = [self.at(72, 100, "1 Hxgp"), self.at(72, 113.5, "2 Hxgp"),
+                 self.at(72, 127, "3 Hxgp ")]
+        found = {"y": [[100, 113.5, 127]], "font": "LiberationSans", "size": 12}
+        self.assertEqual(self.measure(9, {"lines": 3}, "".join(lines)), found)
+        # A line broken in two, one that is missing, one too many; and one that the next page has.
+        for wrong in ([*lines, self.at(72, 140, "gp")], lines[:2], [lines[0], *lines[2:]],
+                      [*lines, self.at(72, 140, "4 Hxgp")]):
+            with self.assertRaisesRegex(ValueError, "the lines are not 1 to 3, each once"):
+                self.measure(9, {"lines": 3}, "".join(wrong))
+        self.assertEqual(self.measure(9, {"lines": 3}, "".join(lines[:2]), lines[2])["y"],
+                         [[100, 113.5], [127]])
+        self.assertEqual(self.measure(9, {"sample": "Hxgp"}, self.at(72, 100, "Hxgp"))["y"],
+                         [[100]])
+
+
 class Families(unittest.TestCase):
     def test_every_family_writes_documents_word_can_read(self):
         for number in run.FAMILIES:
@@ -1270,7 +1409,7 @@ class Families(unittest.TestCase):
                 groups = module.groups()
                 items = [i for group in sweep.place_cache(number, groups).values()
                          for i in group]
-                self.assertGreater(len(items), 500)
+                self.assertGreater(len(items), 100 if number == 9 else 500)
                 for item in items:
                     json.dumps(dict(item.case.params))
                 first = {}
@@ -1315,6 +1454,8 @@ class Families(unittest.TestCase):
 class CommittedTables(unittest.TestCase):
     """The tables of tests/corpus/word-sweep: whole, of the cases the families write today."""
 
+    # Word has not rendered family 9 yet: it has no table and no row in SOURCES.md.
+    FAMILIES = tuple(number for number in run.FAMILIES if number != 9)
     FOLDER = Path(__file__).resolve().parents[1] / "corpus" / "word-sweep"
     # The rows of SOURCES.md: table, question, cases, held out, SHA-256 of the table and of the
     # list of the family's documents.
@@ -1324,17 +1465,17 @@ class CommittedTables(unittest.TestCase):
     def recorded(self):
         text = (self.FOLDER.parent / "SOURCES.md").read_text("utf-8")
         rows = {int(number): row for number, *row in self.ROW.findall(text)}
-        self.assertEqual(list(rows), list(run.FAMILIES))
+        self.assertEqual(list(rows), list(self.FAMILIES))
         return rows
 
     def tables(self):
-        for number in run.FAMILIES:
+        for number in self.FAMILIES:
             text = (self.FOLDER / f"S{number}.json").read_text("utf-8")
             yield number, text, json.loads(text)
 
     def test_there_is_a_table_for_each_family_and_nothing_else(self):
         self.assertEqual({path.name for path in self.FOLDER.iterdir()},
-                         {f"S{number}.json" for number in run.FAMILIES})
+                         {f"S{number}.json" for number in self.FAMILIES})
 
     def test_a_table_is_of_one_word_and_of_every_document(self):
         for number, text, table in self.tables():
@@ -1359,8 +1500,8 @@ class CommittedTables(unittest.TestCase):
         # documents, Word's PDFs of them and a new table.
         recorded = self.recorded()
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(run.write(Path(folder), list(run.FAMILIES)), 0)
-            for number in run.FAMILIES:
+            self.assertEqual(run.write(Path(folder), list(self.FAMILIES)), 0)
+            for number in self.FAMILIES:
                 listed = "".join(
                     f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
                     for path in sorted(Path(folder).glob(f"S{number}-*.docx"),
