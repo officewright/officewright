@@ -983,6 +983,52 @@ fn a_page_ends_below_the_gap_and_the_next_starts_with_one() {
 }
 
 #[test]
+#[test]
+fn a_nested_table_has_the_gap_shaded_where_it_goes_on_to_a_page() {
+    // The bands of a table in a cell are drawn before the page cuts them, so that the gap at the
+    // top of a page is one the band before has shaded, on its own page. Rows of a line, a page
+    // to each: over both columns, over the second alone, over both again, and over the first
+    // alone. The gap is as it is between the two rows, the outline round the wider.
+    let (_, style) = document(CompatMode::Word2013);
+    let cells = |count: usize| row((0..count).map(|_| bare(style, "A")).collect());
+    let shaded = table(
+        &[14.0, 16.0],
+        spaced(1.0).with_borders(borders(1.0)).with_shading(grey(9)),
+        vec![cells(2), cells(1).with_grid_before(1), cells(2), cells(1)],
+    );
+    let margins = CellMargins::default().with_start(Pt(0.0)).with_end(Pt(0.0));
+    let around = cell(vec![shaded.into()]).with_margins(Some(margins));
+    let nested = table(&[60.0], fixed_props(), vec![row(vec![around])]);
+    let pages = pages(&mut document(CompatMode::Word2013).0, nested, 30.0);
+    let pictures: Vec<_> = pages.chunks(1).map(picture).collect();
+    let gap = (2, "#::::::::::::::::::::::::::::#");
+    let both = [
+        (1, "#::##########::############::#"),
+        (20, "#::#........#::#..........#::#"),
+        (1, "#::##########::############::#"),
+        gap,
+    ];
+    let edge = (1, "##############################");
+    let first = [&[edge, gap][..], &both].concat();
+    let third = [&[gap][..], &both].concat();
+    let second = [
+        gap,
+        (1, "###############::##########::#"),
+        (20, "..............#::#........#::#"),
+        (1, "..............#::##########::#"),
+        (2, "..............#::::::::::::::#"),
+    ];
+    let last = [
+        gap,
+        (1, "#::########::#################"),
+        (20, "#::#......#::#"),
+        (1, "#::########::#"),
+        (2, "#::::::::::::#"),
+        (1, "##############"),
+    ];
+    assert_eq!(pictures, [&first[..], &second, &third, &last].map(drawing));
+}
+
 fn no_shading_is_drawn_after_a_border_it_touches() {
     // A viewer colours every pixel a filled area touches, so shading drawn after a border that
     // ends where it starts can hide a thin one. A header row and rows that start and end

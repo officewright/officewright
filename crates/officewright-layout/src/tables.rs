@@ -2759,11 +2759,13 @@ enum Part<'d> {
         /// side borders reach where the paragraph above shares its box (#597).
         borders: Box<(Option<Border>, Option<Border>, f64)>,
     },
-    /// A nested table: what each of its bands draws, and the line below each, which
-    /// closes it where a page ends under it; with whether it has a `PAGE` field.
+    /// A nested table: what each of its bands draws, the line below each, which closes it
+    /// where a page ends under it, and the shading above each that the band before draws, for
+    /// where a page starts with it; with whether it has a `PAGE` field.
     Table {
         bands: Vec<Drawn>,
         closings: Vec<Drawn>,
+        openings: Vec<Option<DisplayItem>>,
         /// Whether it has header rows, which a page it goes on to does not repeat.
         header: bool,
         location: Location,
@@ -3051,10 +3053,14 @@ impl<'d> Stacked<'d> {
                 }
                 Some(Part::Table {
                     bands,
+                    openings,
                     header,
                     location,
                     ..
                 }) => {
+                    // Only where this piece starts with a later band of the table: the first
+                    // has none above it.
+                    items.extend(openings.get(first.index).cloned().flatten());
                     for unit in self.units.get(at..end).unwrap_or(&[]) {
                         if let Some(band) = bands.get_mut(unit.index) {
                             let mut drawn = std::mem::take(&mut band.items);
@@ -3230,9 +3236,11 @@ fn stack<'d>(
                 let nested = Prepared::nested(table, rest, width, location, context);
                 let mut bands = Vec::new();
                 let mut closings = Vec::new();
+                let mut openings = Vec::new();
                 for band in 0..nested.band_count() {
                     let drawn = nested.band(band, context);
                     closings.push(nested.closing(band, context.fonts));
+                    openings.push(nested.opening(band, context.fonts));
                     stacked.units.push(Unit {
                         part: stacked.parts.len(),
                         index: band,
@@ -3248,6 +3256,7 @@ fn stack<'d>(
                 stacked.parts.push(Part::Table {
                     bands,
                     closings,
+                    openings,
                     header: has_header_rows(table),
                     location: location.clone(),
                     page_field: has_page_field(blocks.get(index..=index).unwrap_or(&[])),

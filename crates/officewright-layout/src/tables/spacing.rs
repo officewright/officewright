@@ -386,12 +386,7 @@ impl<'d> Prepared<'d, '_> {
             return;
         };
         let outline = self.outline();
-        let edges = |columns: &Range<usize>| {
-            (
-                self.line_x(columns.start) + near(outline.start),
-                self.line_x(columns.end) - near(outline.end),
-            )
-        };
+        let edges = |columns: &Range<usize>| self.inside_outline(columns);
         let top = |offset: usize| tops.get(offset).copied().unwrap_or(bottom);
         // The boxes of merged cells, by their first columns: in the rows below its first, which
         // may start and end elsewhere, a merged cell has the box of the first.
@@ -467,6 +462,28 @@ impl<'d> Prepared<'d, '_> {
             above.row
         }
     }
+    /// The table's shading in the gap above band `band` as the band before it draws it
+    /// ([`Self::paint_gaps`]), from the top of `band`: what a page that starts with `band` lacks
+    /// where the bands are drawn before pages cut them. None for the first band and in a table
+    /// without spacing or shading.
+    pub(super) fn opening(&self, band: usize, fonts: &mut Fonts<'_>) -> Option<DisplayItem> {
+        let above = self.last_row(band.checked_sub(1)?)?;
+        let color = self.table_background(fonts)?;
+        let mut items = Vec::new();
+        let across = self.inside_outline(&self.extent(above));
+        fill(color, across, (0.0, self.gap()), &mut items);
+        items.pop()
+    }
+
+    /// The inner edges of the outline beside a row over `columns`.
+    fn inside_outline(&self, columns: &Range<usize>) -> (f64, f64) {
+        let outline = self.outline();
+        (
+            self.line_x(columns.start) + near(outline.start),
+            self.line_x(columns.end) - near(outline.end),
+        )
+    }
+
 
     /// The frames of the boxes of the rows `shown`, and the outline beside them, above them
     /// and, where they are closed, below them.
