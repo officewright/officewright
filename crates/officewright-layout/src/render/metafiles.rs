@@ -28,9 +28,17 @@ const MIN_DASHES: f64 = 0.05;
 
 /// The EMF and WMF pictures read so far, and what they may still draw.
 pub(super) struct Metafiles {
-    /// Each with the segments of its steps; `None` for one that is drawn as a grey box.
-    read: HashMap<ImageId, Option<(Arc<Metafile>, usize)>>,
+    read: HashMap<ImageId, Picture>,
     left: usize,
+}
+
+/// A picture that was read.
+#[derive(Clone)]
+struct Picture {
+    /// What it draws, with the segments of its steps; `None` for one to draw as a grey box.
+    metafile: Option<(Arc<Metafile>, usize)>,
+    /// What the report says of it wherever it is used.
+    messages: Arc<[String]>,
 }
 
 impl Default for Metafiles {
@@ -55,11 +63,22 @@ impl Metafiles {
         notes: &mut Notes,
     ) -> Option<Vec<Drawn>> {
         let left = self.left;
-        let (picture, segments) = self
+        let picture = self
             .read
             .entry(id)
-            .or_insert_with(|| read(data, left, notes))
-            .clone()?;
+            .or_insert_with(|| {
+                let mut messages = Vec::new();
+                let metafile = read(data, left, &mut messages);
+                Picture {
+                    metafile,
+                    messages: messages.into(),
+                }
+            })
+            .clone();
+        for message in picture.messages.iter() {
+            unsupported(notes, message.clone());
+        }
+        let (picture, segments) = picture.metafile?;
         let Some(left) = self.left.checked_sub(segments) else {
             unsupported(notes, too_many());
             return None;
@@ -89,22 +108,21 @@ fn unsupported(notes: &mut Notes, message: String) {
     );
 }
 
-/// The picture in `data` and the number of its segments, at most `left`; `None`, noted, for
-/// one to draw as a grey box.
-fn read(data: &[u8], left: usize, notes: &mut Notes) -> Option<(Arc<Metafile>, usize)> {
+/// The picture in `data` and the number of its segments, at most `left`; `None` for one
+/// to draw as a grey box. What the report says of it goes into `messages`.
+fn read(data: &[u8], left: usize, messages: &mut Vec<String>) -> Option<(Arc<Metafile>, usize)> {
     let own = Limits::default();
     let most = own.max_segments();
     let picture = match Metafile::from_bytes(data, &own.with_max_segments(most.min(left))) {
         Ok(picture) => picture,
         Err(metafile::Error::LimitExceeded { maximum, .. }) if maximum == left && left < most => {
-            unsupported(notes, too_many());
+            messages.push(too_many());
             return None;
         }
         Err(err) => {
-            unsupported(
-                notes,
-                format!("EMF and WMF pictures that cannot be read are drawn as grey boxes: {err}"),
-            );
+            messages.push(format!(
+                "EMF and WMF pictures that cannot be read are drawn as grey boxes: {err}"
+            ));
             return None;
         }
     };
@@ -123,12 +141,11 @@ fn read(data: &[u8], left: usize, notes: &mut Notes) -> Option<(Arc<Metafile>, u
     let mut left_out = false;
     for omission in picture.omissions() {
         left_out = true;
-        unsupported(notes, left_out_of_it(omission));
+        messages.push(left_out_of_it(omission));
     }
     // A grey box shows that there is a picture, which an empty frame would not.
     if nothing_drawn && left_out {
-        unsupported(
-            notes,
+        messages.push(
             "EMF and WMF pictures that hold only what is not drawn are drawn as grey boxes"
                 .to_owned(),
         );
@@ -738,7 +755,7 @@ mod tests {
         let (lines, notes) = in_frame(&emf(100, 100, &[]));
         assert_eq!((lines.map(|lines| lines.len()), notes.len()), (Some(2), 0));
 
-        // One that cannot be read, asked for twice, is read and named once.
+        // One that cannot be read, asked for twice, is read once and named each time.
         let mut metafiles = Metafiles::default();
         let [id] = ids();
         let frame = bounds(0.0, 0.0, 10.0, 10.0);
@@ -746,7 +763,7 @@ mod tests {
         assert_eq!(lines, None);
         assert!(notes.concat().contains("cannot be read"), "{notes:?}");
         let again = drawn(&mut metafiles, id, &emf(1, 1, &[]), frame, frame);
-        assert_eq!(again, (None, Vec::new()));
+        assert_eq!(again, (None, notes));
     }
 
     #[test]

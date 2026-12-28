@@ -2614,6 +2614,70 @@ mod tests {
         }
     }
 
+    /// Three pages, the first with the EMF pictures `files`, laid out once; twice with
+    /// `field`, which shows the number of pages.
+    fn metafiles_on_three_pages(files: &[Vec<u8>], field: bool) -> Document {
+        use crate::ir::{
+            Field, FieldKind, ImageData, Inline, InlineObject, ObjectContent, PageSetup, Paragraph,
+            ParagraphProps, Picture, RunFonts, RunStyle, Section, Size,
+        };
+
+        let mut document = Document::default();
+        let style = document
+            .add_run_style(RunStyle::default().with_fonts(RunFonts::new("Officewright Test")));
+        let number = field.then(|| Inline::Field(Field::new(FieldKind::NumPages, style)));
+        let mut first: Vec<Inline> = Vec::from_iter(number);
+        for file in files {
+            let image = document.add_image(ImageData::new(ImageFormat::Emf, file.clone()));
+            let picture = ObjectContent::Picture(Picture::new(image));
+            let size = Size::new(Pt(10.0), Pt(10.0));
+            first.push(Inline::Object(InlineObject::new(picture, size)));
+        }
+        let next = ParagraphProps::default().with_page_break_before(true);
+        let empty = Paragraph::new(style).with_props(next);
+        document.add_section(Section::new(PageSetup::new(PageSize::A4)).with_blocks([
+            Paragraph::new(style).with_inlines(first).into(),
+            empty.clone().into(),
+            empty.into(),
+        ]));
+        document
+    }
+
+    #[test]
+    fn what_metafiles_leave_out_is_reported_however_often_the_document_is_laid_out() {
+        // A picture with a text and a box, one of a text alone, and one that cannot be read.
+        let text = [0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 76, 0, 0, 0, 0, 0, 0, 65];
+        let text: (u32, &[i32]) = (84, &text);
+        let files = [
+            crate::testing::emf(100, 100, &[text, (43, &[0, 0, 50, 50])]),
+            crate::testing::emf(100, 100, &[text]),
+            b"no picture".to_vec(),
+        ];
+        let book = crate::testing::book(vec![crate::testing::minimal()]);
+        for (number, starts) in [
+            (0, &["text in EMF and WMF pictures is not drawn"][..]),
+            (
+                1,
+                &[
+                    "text in EMF and WMF pictures is not drawn",
+                    "EMF and WMF pictures that hold only what is not drawn",
+                ],
+            ),
+            (2, &["EMF and WMF pictures that cannot be read"]),
+        ] {
+            for field in [false, true] {
+                let document = metafiles_on_three_pages(&files[number..=number], field);
+                let rendered = render_pdf(&document, &book, &RenderOptions::new());
+                let mut notes = messages(rendered.expect("a PDF").report());
+                notes.retain(|note| note.contains("EMF and WMF pictures"));
+                assert_eq!(notes.len(), starts.len(), "{notes:?}");
+                for (note, start) in notes.iter().zip(starts) {
+                    assert!(note.starts_with(start), "{notes:?}");
+                }
+            }
+        }
+    }
+
     /// The sizes in pixels of the images of `drawn`.
     fn sizes(drawn: &[Drawn]) -> Vec<(u32, u32)> {
         drawn
