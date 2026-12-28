@@ -398,7 +398,7 @@ struct Builder<'d, 'f, 'a> {
 /// Garay scripts, the Arabic number signs, separators and percent signs, and Hebrew's
 /// alternative plus sign, of classes AN, EN, ET and ES. Left out are the Siyaq numbers of
 /// the Common script (class AL), which Word documents hardly hold.
-fn right_to_left(ch: char) -> bool {
+pub(crate) fn right_to_left(ch: char) -> bool {
     match ch {
         // ARABIC SEMICOLON, QUESTION MARK and TATWEEL; RIGHT-TO-LEFT MARK, EMBEDDING,
         // OVERRIDE and ISOLATE.
@@ -896,14 +896,7 @@ impl Builder<'_, '_, '_> {
             .and_then(|symbol| symbol.unicode(code));
         match unicode {
             Some(ch) => {
-                self.fonts.report_once(
-                    ReportKind::FontSubstituted,
-                    self.location,
-                    format!(
-                        "\"{font}\" is not installed: its symbols are drawn as the Unicode \
-                         characters they stand for"
-                    ),
-                );
+                self.fonts.report_symbols(font, self.location);
                 // No symbol stands for a character that attaches (the tables' tests).
                 let face = self.face_for(ch, choice, &style, bold, italic, font);
                 let size = self.size_in(face, &style, style.size(), false);
@@ -1059,14 +1052,7 @@ impl Builder<'_, '_, '_> {
         let symbol = table.filter(|_| !choice.installed);
         let ch = match symbol.and_then(|symbol| symbol.unicode(u32::from(ch))) {
             Some(mapped) => {
-                self.fonts.report_once(
-                    ReportKind::FontSubstituted,
-                    self.location,
-                    format!(
-                        "\"{family}\" is not installed: its symbols are drawn as the Unicode \
-                         characters they stand for"
-                    ),
-                );
+                self.fonts.report_symbols(family, self.location);
                 mapped
             }
             None => ch,

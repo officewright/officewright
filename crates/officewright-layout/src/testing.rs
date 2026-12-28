@@ -297,7 +297,7 @@ pub(crate) fn with_hyphen(font: Vec<u8>) -> Vec<u8> {
 /// `font` with segment `index` of its format 4 `cmap`, character `from` alone, mapped
 /// from `to` instead, to the glyph its delta gives `from`; `to` must keep the segments
 /// in order.
-fn remapped(font: Vec<u8>, index: usize, from: u16, to: u16) -> Vec<u8> {
+pub(crate) fn remapped(font: Vec<u8>, index: usize, from: u16, to: u16) -> Vec<u8> {
     let cmap = table(&font, b"cmap");
     let subtable =
         cmap + u32::from_be_bytes(font[cmap + 8..cmap + 12].try_into().unwrap()) as usize;

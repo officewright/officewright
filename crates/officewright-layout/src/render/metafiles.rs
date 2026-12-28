@@ -1,6 +1,6 @@
 //! EMF and WMF pictures, drawn as vector graphics inside their frames, as Word draws them
 //! (`word-rules/E-barcode-pictures.docx`: each picture is one drawing in Word's PDF, scaled
-//! to the frame each way and cut to it).
+//! to the frame each way and cut to it), with their text in the fonts of the document (`text`).
 
 use std::collections::HashMap;
 
@@ -8,9 +8,11 @@ use officewright_core::Pt;
 use officewright_metafile::{self as metafile, Limits, Metafile, Omission, Segment, Step};
 use officewright_pdf as pdf;
 
-use super::{Bounds, Drawn, ENLARGED, MAX_LINE_WIDTH, Notes, PDF_LIMIT, too_thick};
+use super::{Bounds, Drawn, ENLARGED, MAX_LINE_WIDTH, Notes, PDF_LIMIT, Painter, too_thick};
 use crate::ir::ImageId;
 use crate::report::{Location, ReportKind};
+
+mod text;
 
 /// The most that the EMF and WMF pictures of a document [`cost`] together, each counted every
 /// time it is drawn. A picture of a few kilobytes in a header could otherwise make a PDF of any
@@ -21,6 +23,10 @@ const MAX_COST: usize = 1 << 20;
 /// What a path costs besides its segments: its settings and its place among what a page draws
 /// take about as much memory and time as this many of them.
 const PATH_COST: usize = 8;
+
+/// What a text costs besides its characters and its lines, and each of its characters, alike.
+const TEXT_COST: usize = 16;
+const CHARACTER_COST: usize = 3;
 
 /// The miter limit of every line in a PDF, which officewright-pdf leaves at the default.
 const MITER_LIMIT: f64 = 10.0;
@@ -76,15 +82,16 @@ impl Metafiles {
     }
 
     /// What picture `id`, the file `data`, draws in the box `whole`, of which only `visible`
-    /// shows; `None`, noted, for a picture to draw as a grey box: one that cannot be read, that
-    /// holds text or only what is not drawn yet, or one more than a document may draw.
+    /// shows; `None`, noted, for a picture to draw as a grey box: one that cannot be read, whose
+    /// text `painter` cannot draw, that holds only what is not drawn yet, or one more than a
+    /// document may draw.
     pub(super) fn draw(
         &mut self,
         id: ImageId,
         data: &[u8],
         whole: Bounds,
         visible: Bounds,
-        notes: &mut Notes,
+        painter: &mut Painter<'_, '_, '_>,
     ) -> Option<Vec<Drawn>> {
         let left = self.left;
         let picture = self
@@ -98,19 +105,31 @@ impl Metafiles {
         }
         let Some(left) = left.checked_sub(picture.cost) else {
             picture.metafile = None;
-            unsupported(notes, too_many());
+            unsupported(&mut painter.notes, too_many());
             return None;
         };
-        for message in &picture.messages {
-            unsupported(notes, message.clone());
-        }
-        let metafile = picture.metafile.as_ref()?;
+        let messages = || picture.messages.iter().cloned();
+        let Some(metafile) = &picture.metafile else {
+            messages().for_each(|message| unsupported(&mut painter.notes, message));
+            return None;
+        };
         let Some(place) = Place::new(metafile, whole) else {
-            unsupported(notes, ENLARGED.to_owned());
+            unsupported(&mut painter.notes, ENLARGED.to_owned());
             return None;
         };
+        // The room is taken even when the text then cannot be drawn, since the time is.
         self.left = left;
-        Some(steps(metafile, &place, visible, notes))
+        // Before anything else, so that nothing is left of a picture without its text.
+        let texts = match painter.texts(metafile, &place, visible) {
+            Ok(texts) => texts,
+            Err(why) => {
+                unsupported(&mut painter.notes, without_text(&why));
+                return None;
+            }
+        };
+        let notes = &mut painter.notes;
+        messages().for_each(|message| unsupported(notes, message));
+        Some(steps(metafile, &place, texts, visible, notes))
     }
 }
 
@@ -118,8 +137,8 @@ impl Metafiles {
 fn too_many() -> String {
     format!(
         "EMF and WMF pictures past the first {MAX_COST} units of drawing in a document (one \
-         for each line and dash, three for each curve, and {PATH_COST} more for each path) are \
-         drawn as grey boxes"
+         for each line and dash, three for each curve and {CHARACTER_COST} for each character, \
+         and {PATH_COST} more for each path and {TEXT_COST} for each text) are drawn as grey boxes"
     )
 }
 
@@ -129,6 +148,13 @@ fn unsupported(notes: &mut Notes, message: String) {
         &Location::default(),
         message,
     );
+}
+
+/// The message for a picture whose text cannot all be drawn, as `why` says: a chart without its
+/// numbers and a diagram without its labels look complete and tell something else, while a grey
+/// box shows that something is missing.
+fn without_text(why: &str) -> String {
+    format!("EMF and WMF pictures whose text cannot all be drawn are drawn as grey boxes: {why}")
 }
 
 /// What drawing `step` costs, in points of paths: most of the time goes into writing them and
@@ -142,6 +168,17 @@ fn cost(step: &Step) -> usize {
         Step::Fill { path, .. } => (path, 0),
         Step::Stroke { path, pen, .. } => (path, pen.dashes.len()),
         Step::PushClip { path, .. } => (&**path, 0),
+        Step::Text(text) => {
+            let font = &text.font;
+            let boxes = [
+                text.background.is_some(),
+                font.underline,
+                font.strikethrough,
+            ];
+            let boxes = boxes.into_iter().filter(|&drawn| drawn).count();
+            let characters = text.text.chars().count();
+            return TEXT_COST + CHARACTER_COST * characters + (PATH_COST + 4) * boxes;
+        }
         _ => return 0,
     };
     PATH_COST + dashes + path.segments().iter().map(points).sum::<usize>()
@@ -171,17 +208,16 @@ impl Picture {
                 return grey_box(0, vec![message]);
             }
         };
-        // A chart without its numbers and a diagram without its labels look complete and tell
-        // something else; a grey box shows that something is missing.
-        if metafile.steps().iter().any(shows_text)
-            || metafile
-                .omissions()
-                .any(|left_out| left_out == Omission::Text)
-        {
+        let without = |left_out| metafile.omissions().any(|omission| omission == left_out);
+        if without(Omission::Text) {
             return grey_box(0, vec![left_out_of_it(Omission::Text)]);
         }
         let mut messages: Vec<String> = metafile.omissions().map(left_out_of_it).collect();
-        let draws = |step: &Step| matches!(step, Step::Fill { .. } | Step::Stroke { .. });
+        let draws = |step: &Step| match step {
+            Step::Fill { .. } | Step::Stroke { .. } => true,
+            Step::Text(text) => shows(text),
+            _ => false,
+        };
         // A grey box shows that there is a picture, which an empty frame would not.
         if !messages.is_empty() && !metafile.steps().iter().any(draws) {
             messages.push(
@@ -198,12 +234,9 @@ impl Picture {
     }
 }
 
-/// Whether `step` is a text that one would see: more than spaces, or spaces on a box of their
-/// own or with a line under or through them.
-fn shows_text(step: &Step) -> bool {
-    let Step::Text(text) = step else {
-        return false;
-    };
+/// Whether one would see `text`: more than spaces, or spaces on a box of their own or with a
+/// line under or through them.
+fn shows(text: &metafile::Text) -> bool {
     let font = &text.font;
     !text.text.trim().is_empty()
         || text.background.is_some()
@@ -214,7 +247,9 @@ fn shows_text(step: &Step) -> bool {
 /// What the report says of something a picture holds and its steps leave out.
 fn left_out_of_it(omission: Omission) -> String {
     let what = match omission {
-        Omission::Text => "EMF and WMF pictures that hold text are drawn as grey boxes",
+        Omission::Text => {
+            return without_text("some of it cannot be read, is mirrored or is part of a path");
+        }
         Omission::Clips => {
             "some clips in EMF and WMF pictures, such as those joined out of several areas, cut \
              off nothing"
@@ -227,8 +262,16 @@ fn left_out_of_it(omission: Omission) -> String {
     what.to_owned()
 }
 
-/// The steps of `picture` drawn at `place` inside `visible`.
-fn steps(picture: &Metafile, place: &Place, visible: Bounds, notes: &mut Notes) -> Vec<Drawn> {
+/// The steps of `picture` drawn at `place` inside `visible`, with what each of its texts draws
+/// in `texts`.
+fn steps(
+    picture: &Metafile,
+    place: &Place,
+    texts: Vec<Vec<Drawn>>,
+    visible: Bounds,
+    notes: &mut Notes,
+) -> Vec<Drawn> {
+    let mut texts = texts.into_iter();
     let (x, y, width, height) = visible;
     let mut drawn = vec![Drawn::PushClip(pdf::GraphicsPath::rect(
         x, y, width, height,
@@ -282,6 +325,7 @@ fn steps(picture: &Metafile, place: &Place, visible: Bounds, notes: &mut Notes) 
                     drawn.push(Drawn::PopClip);
                 }
             }
+            Step::Text(_) => drawn.extend(texts.next().into_iter().flatten()),
             _ => {}
         }
     }
@@ -490,11 +534,13 @@ fn fill_rule(rule: metafile::FillRule) -> pdf::FillRule {
 
 #[cfg(test)]
 mod tests {
-    use officewright_core::PageSize;
+    use officewright_core::{Color, PageSize};
 
     use super::*;
+    use crate::fonts::Fonts;
     use crate::ir::{Document, ImageData, ImageFormat};
-    use crate::testing::emf;
+    use crate::render::{Images, Links};
+    use crate::testing::{book, emf, minimal};
 
     /// Selects the stock object `number`: 0 the white brush, 4 the black, 5 none, 7 the black
     /// pen, 8 none.
@@ -513,18 +559,17 @@ mod tests {
     /// A colour gradient, which is not drawn.
     const GRADIENT: (u32, &[i32]) = (118, &[]);
 
-    fn ids<const N: usize>() -> [ImageId; N] {
+    pub(super) fn ids<const N: usize>() -> [ImageId; N] {
         let mut document = Document::default();
         std::array::from_fn(|n| document.add_image(ImageData::new(ImageFormat::Emf, vec![n as u8])))
     }
 
-    fn bounds(left: f64, bottom: f64, width: f64, height: f64) -> Bounds {
+    pub(super) fn bounds(left: f64, bottom: f64, width: f64, height: f64) -> Bounds {
         (Pt(left), Pt(bottom), Pt(width), Pt(height))
     }
 
-    /// What the picture `file` draws in `whole` inside `visible`, a line for each item; `None`
-    /// for a grey box. With what the report says. Everything drawn is put into a PDF, which
-    /// takes no value past its limits.
+    /// What the picture `file` draws in `whole` inside `visible`, a line for each item, in the
+    /// test font alone; `None` for a grey box. With what the report says of the picture.
     fn drawn(
         metafiles: &mut Metafiles,
         id: ImageId,
@@ -532,26 +577,58 @@ mod tests {
         whole: Bounds,
         visible: Bounds,
     ) -> (Option<Vec<String>>, Vec<String>) {
-        let mut notes = Notes::default();
-        let drawn = metafiles.draw(id, file, whole, visible, &mut notes);
+        let book = book(vec![minimal()]);
+        let (lines, notes, _) =
+            drawn_with(Fonts::new(&book), metafiles, id, file, (whole, visible));
+        (lines, notes)
+    }
+
+    /// [`drawn`] in these fonts, with what the report says of them. Everything drawn is put into
+    /// a PDF, which takes no value past its limits.
+    pub(super) fn drawn_with(
+        mut fonts: Fonts<'_>,
+        metafiles: &mut Metafiles,
+        id: ImageId,
+        file: &[u8],
+        (whole, visible): (Bounds, Bounds),
+    ) -> (Option<Vec<String>>, Vec<String>, Vec<String>) {
+        let document = Document::default();
+        let mut painter = Painter {
+            document: &document,
+            fonts: &mut fonts,
+            pdf_fonts: HashMap::new(),
+            images: Images::default(),
+            pdf: pdf::Document::new(),
+            notes: Notes::default(),
+            links: Links::default(),
+        };
+        let drawn = metafiles.draw(id, file, whole, visible, &mut painter);
+        let notes = painter.notes.entries.into_iter();
+        let notes = notes.map(|(_, _, message)| message).collect();
         let mut pdf = pdf::Document::new();
         let page = pdf.add_page(PageSize::A4).expect("a page");
         // The display list may have set one clip around the picture.
         let around = pdf::GraphicsPath::rect(Pt(0.0), Pt(0.0), Pt(500.0), Pt(500.0));
         page.push_clip(&around).expect("a clip");
         let mut lines = drawn.as_ref().map(|_| Vec::new());
+        let round = |length: f64| (length * 1000.0).round() / 1000.0 + 0.0;
         for item in drawn.into_iter().flatten() {
             let line = match item {
                 Drawn::Fill(path, color) => {
                     page.fill_path(&path, color).expect("a fill");
-                    format!("fill {:?} {}", path.fill_rule(), outline(&path))
+                    format!(
+                        "fill {:?} {}{}",
+                        path.fill_rule(),
+                        outline(&path),
+                        named(color)
+                    )
                 }
                 Drawn::Stroke(path, stroke) => {
                     page.stroke_path(&path, &stroke).expect("a stroke");
-                    let round = |length: Pt| (length.0 * 1000.0).round() / 1000.0;
-                    let dashes: Vec<f64> = stroke.dash().iter().copied().map(round).collect();
+                    let dashes = stroke.dash().iter();
+                    let dashes: Vec<f64> = dashes.map(|length| round(length.0)).collect();
                     let (cap, join) = (stroke.cap(), stroke.join());
-                    let width = round(stroke.width());
+                    let width = round(stroke.width().0);
                     format!(
                         "stroke {width} {dashes:?} {cap:?} {join:?} {}",
                         outline(&path)
@@ -565,14 +642,43 @@ mod tests {
                     page.pop_clip().expect("a clip to end");
                     "end".to_owned()
                 }
-                _ => panic!("a metafile draws paths only"),
+                Drawn::Glyphs(run) => {
+                    page.draw_glyphs(&run).expect("glyphs");
+                    let text: String = run.clusters().map(|(text, _)| text).collect();
+                    let places = run.glyphs().iter();
+                    let places: Vec<f64> = places.map(|at| round(at.x().0)).collect();
+                    let (size, x, y) = (round(run.size().0), round(run.x().0), round(run.y().0));
+                    let mut line = format!("text {text:?} {size} at {x} {y} {places:?}");
+                    for (what, value, usual) in [
+                        ("wide", run.horizontal_scale(), 1.0),
+                        ("turned", run.rotation(), 0.0),
+                        ("leaning", run.skew(), 0.0),
+                        ("bolder", run.stroke().unwrap_or_default().0, 0.0),
+                    ] {
+                        if value != usual {
+                            line += &format!(" {what} {}", round(value));
+                        }
+                    }
+                    line + &named(run.color())
+                }
+                _ => panic!("a metafile draws paths and text only"),
             };
             lines.get_or_insert_default().push(line);
         }
         page.pop_clip()
             .expect("every clip of the picture has ended");
-        let notes = notes.entries.into_iter().map(|(_, _, message)| message);
-        (lines, notes.collect())
+        pdf.to_bytes().expect("a PDF");
+        let report = fonts.into_report();
+        let report = report.iter().map(|entry| entry.message().to_owned());
+        (lines, notes, report.collect())
+    }
+
+    /// ` red`, and nothing for the other colours.
+    fn named(color: Color) -> String {
+        match (color.red(), color.green(), color.blue()) {
+            (255, 0, 0) => " red".to_owned(),
+            _ => String::new(),
+        }
     }
 
     /// The numbers and operators of a path in one line.
@@ -955,7 +1061,7 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_with_text_is_a_grey_box_whatever_else_it_holds() {
+    fn a_picture_whose_text_cannot_be_drawn_is_a_grey_box_whatever_else_it_holds() {
         const BOX: (u32, &[i32]) = (RECTANGLE, &[0, 0, 10, 10]);
         // The text's own background is left out, unless a picture says otherwise.
         const CLEAR: (u32, &[i32]) = (18, &[1]);
@@ -966,7 +1072,8 @@ mod tests {
                 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 76, 0, 0, 0, 0, 0, 0, ch as i32,
             ]
         };
-        let (letter, space) = (text('A'), text(' '));
+        // The test font has no B.
+        let (letter, space) = (text('B'), text(' '));
         let (letter, space) = ((TEXT, &letter[..]), (TEXT, &space[..]));
         // A font of 10 units, underlined or struck out, selected.
         let font = |lines: i32| {
@@ -980,24 +1087,38 @@ mod tests {
         // A path around the text, which its letters would be a part of.
         let (begin, end) = ((59, &[][..]), (60, &[][..]));
 
-        let grey_box = (
-            None,
-            vec!["EMF and WMF pictures that hold text are drawn as grey boxes".to_owned()],
-        );
-        for records in [
-            &[CLEAR, BOX, letter][..],
-            &[CLEAR, letter, GRADIENT, BOX],
-            &[CLEAR, letter],
-            &[CLEAR, BOX, begin, letter, end],
-            &[OPAQUE, BOX, space],
-            &[CLEAR, BOX, under, select, space],
-            &[CLEAR, BOX, through, select, space],
+        let missing = "no font has some of its characters of the Latin script";
+        let path = "some of it cannot be read, is mirrored or is part of a path";
+        for (records, why) in [
+            (&[CLEAR, BOX, letter][..], missing),
+            (&[CLEAR, letter, GRADIENT, BOX], missing),
+            (&[CLEAR, letter], missing),
+            (&[CLEAR, BOX, begin, letter, end], path),
         ] {
+            let grey_box = (None, vec![without_text(why)]);
             assert_eq!(in_frame(&emf(100, 100, records)), grey_box, "{records:?}");
         }
-        // Spaces that show nothing take nothing away.
-        let (lines, notes) = inside(&[CLEAR, BOX, space]);
-        assert_eq!((lines.len(), notes.len()), (2, 0), "{lines:?} {notes:?}");
+        // Spaces are drawn with their background and the lines under and through them, or not at
+        // all.
+        for (records, count) in [
+            (&[OPAQUE, BOX, space][..], 4),
+            (&[CLEAR, BOX, under, select, space], 4),
+            (&[CLEAR, BOX, through, select, space], 4),
+            (&[CLEAR, BOX, space], 2),
+        ] {
+            let (lines, notes) = inside(records);
+            assert_eq!(
+                (lines.len(), notes.len()),
+                (count, 0),
+                "{lines:?} {notes:?}"
+            );
+        }
+        // A picture of a text alone holds something that is drawn, whatever else is not.
+        let (letter, clear) = (text('A'), [CLEAR, GRADIENT]);
+        let (lines, notes) = inside(&[clear[0], clear[1], (TEXT, &letter)]);
+        assert_eq!((lines.len(), notes.len()), (1, 1), "{lines:?} {notes:?}");
+        let (lines, notes) = in_frame(&emf(100, 100, &[CLEAR, GRADIENT, space]));
+        assert_eq!((lines, notes.len()), (None, 2));
     }
 
     #[test]

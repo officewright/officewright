@@ -1,0 +1,1323 @@
+//! The text of EMF and WMF pictures, in the fonts of the document as the text around the
+//! picture is: the picture says which font it asks for, how large, and where each text stands.
+//!
+//! A glyph for each character, as GDI puts them, without the ligatures and the kerning of the
+//! font. No reference of Word shows such text yet: what follows neither from [MS-EMF],
+//! [MS-WMF] nor from the documentation of GDI is a hypothesis until a Word render (#898).
+
+use std::sync::Arc;
+
+use officewright_core::Pt;
+use officewright_font::{FaceId, FontFace, GlyphId};
+use officewright_metafile::{self as metafile, FontSize, Metafile, Step, TextAlign, TextOrigin};
+use officewright_pdf as pdf;
+use unicode_script::{Script, UnicodeScript};
+
+use super::super::{
+    Bounds, Drawn, PDF_LIMIT, Painter, SYNTHETIC_BOLD_STROKE, SYNTHETIC_ITALIC_SKEW,
+};
+use super::{Place, Reached, shows};
+use crate::display::{Decoration, decoration};
+use crate::fonts::{Choice, PictureFont};
+use crate::ir::FontDesign;
+use crate::itemize::right_to_left;
+use crate::lines::default_ignorable;
+use crate::report::Location;
+use crate::symbol::SymbolFont;
+
+/// The least weight that is drawn in a bold face, that of FW_SEMIBOLD: a hypothesis.
+const BOLD: u16 = 600;
+
+/// How much narrower and wider than their own shapes glyphs are drawn at the most: what a PDF
+/// glyph run takes.
+const SCALES: (f64, f64) = (0.01, 10.0);
+
+/// The share of a line's height above the baseline in a font without metrics of its own.
+const ASCENT: f64 = 0.8;
+
+/// The farthest a glyph is drawn from its place, in sizes of its font.
+const REACH: f64 = 4.0;
+
+/// Why a text cannot be drawn, for the report.
+type Why = String;
+
+/// A character of a text and where it is, in points along the line from its start.
+struct Letter {
+    /// What the PDF gives as its text.
+    character: char,
+    glyph: GlyphId,
+    x: f64,
+    /// Which of the line's faces has the glyph.
+    face: usize,
+}
+
+/// A text set in its font.
+struct Line {
+    letters: Vec<Letter>,
+    faces: Vec<Choice>,
+    /// How far its end is from its start, and the leftmost and rightmost points between.
+    length: f64,
+    least: f64,
+    most: f64,
+}
+
+/// How `ch` of a text is drawn.
+struct Found {
+    /// What the PDF gives as its text, its glyph and the face that has it; `None` for a
+    /// character that shows nothing.
+    glyph: Option<(char, GlyphId, Choice)>,
+    /// The font's own width of it, in ems.
+    width: f64,
+}
+
+/// A font as large as a text asks for, in points.
+struct Sized {
+    size: f64,
+    /// How much wider than its own shapes its glyphs are drawn.
+    scale: f64,
+    /// Its line above and below the baseline.
+    ascent: f64,
+    descent: f64,
+}
+
+/// What the report says of the fonts of a text once it is drawn.
+#[derive(Clone)]
+enum Said<'t> {
+    Substituted(Arc<PictureFont>),
+    /// Symbols of this family are drawn as Unicode characters.
+    Symbols(&'t str),
+    /// This character of text in the family is drawn in another face, and whether the family's
+    /// own font has it but not all of its script.
+    Other(&'t str, FaceId, char, bool),
+}
+
+impl Painter<'_, '_, '_> {
+    /// What each text of `picture` at `place` draws, of which only what is in `visible` shows;
+    /// or why one that shows cannot be drawn, with nothing of the others in the report then,
+    /// but for what is wrong with the files of the fonts.
+    pub(super) fn texts(
+        &mut self,
+        picture: &Metafile,
+        place: &Place,
+        visible: Bounds,
+    ) -> Result<Vec<Vec<Drawn>>, Why> {
+        let before = std::mem::take(&mut self.notes);
+        let mut said = Vec::new();
+        let drawn = self.drawn_texts(picture, place, visible, &mut said);
+        let noted = std::mem::replace(&mut self.notes, before);
+        if drawn.is_ok() {
+            for (kind, location, message) in noted.entries {
+                self.notes.add(kind, &location, message);
+            }
+            let here = Location::default();
+            for said in said {
+                match said {
+                    Said::Substituted(font) => self.fonts.report_picture_font(&font),
+                    Said::Symbols(family) => self.fonts.report_symbols(family, &here),
+                    Said::Other(family, face, ch, true) => {
+                        self.fonts.report_script(family, face, ch, &here);
+                    }
+                    Said::Other(family, face, ch, false) => {
+                        self.fonts.report_fallback(family, face, ch, &here);
+                    }
+                }
+            }
+        }
+        drawn
+    }
+
+    fn drawn_texts<'t>(
+        &mut self,
+        picture: &'t Metafile,
+        place: &Place,
+        visible: Bounds,
+        said: &mut Vec<Said<'t>>,
+    ) -> Result<Vec<Vec<Drawn>>, Why> {
+        let texts = picture.steps().iter().filter_map(|step| match step {
+            Step::Text(text) => Some(&**text),
+            _ => None,
+        });
+        let mut texts = texts.peekable();
+        let mut all = Vec::new();
+        // Where the text before ended.
+        let mut end = Ok(None);
+        while let Some(text) = texts.next() {
+            let at = if text.follows { end? } else { None };
+            let at = at.unwrap_or(place.of(text.at));
+            let mut drawn = Vec::new();
+            end = Ok(None);
+            let goes_on = texts.peek().is_some_and(|next| next.follows);
+            if let Some(lie) = Lie::new(text, place, at).filter(|_| goes_on || shows(text)) {
+                match self.text(text, &lie, visible, (said, &mut drawn)) {
+                    // One that does not show takes nothing away, unless another goes on where
+                    // it would have ended.
+                    Err((why, false)) => end = Err(why),
+                    Err((why, true)) => return Err(why),
+                    Ok(ended) => end = Ok(Some(ended)),
+                }
+            }
+            all.push(drawn);
+        }
+        Ok(all)
+    }
+
+    /// Draws `text` where it lies and says where it ends: at its right end, or at its left one
+    /// when it is placed by the right. Else why it cannot be drawn, and whether it would show.
+    fn text<'t>(
+        &mut self,
+        text: &'t metafile::Text,
+        lie: &Lie,
+        visible: Bounds,
+        (said, drawn): (&mut Vec<Said<'t>>, &mut Vec<Drawn>),
+    ) -> Result<(f64, f64), (Why, bool)> {
+        let mut own = Vec::new();
+        let (family, design) = family(&text.font);
+        let (bold, italic) = (text.font.weight >= BOLD, text.font.italic);
+        let font = self.fonts.for_picture(family, bold, italic, design);
+        own.push(Said::Substituted(Arc::clone(&font)));
+        // Without a font for the family, not even a fallback, one that has its characters.
+        let face = font.choice.face.or_else(|| {
+            let mut characters = text.text.chars();
+            characters.find_map(|ch| {
+                let found = self.letter(ch, (family, &font), &mut Vec::new());
+                found.ok()?.glyph?.2.face
+            })
+        });
+        let face = face.and_then(|face| self.fonts.face(face));
+        let sized = Sized::new(text, face.as_ref().map(|face| face.face()), lie);
+        let (line, trouble) = self.line(text, (family, &font), &sized, lie, &mut own);
+        let left = match text.align {
+            TextAlign::Center => -line.length / 2.0,
+            TextAlign::Right => -line.length,
+            _ => 0.0,
+        };
+        let baseline = match text.origin {
+            TextOrigin::Baseline => 0.0,
+            TextOrigin::Bottom => sized.descent,
+            _ => -sized.ascent,
+        };
+        // Glyphs may reach a little past their line.
+        let low = (left + line.least, baseline - sized.descent);
+        let high = (left + line.most, baseline + sized.ascent);
+        let seen = shows(text) && lie.comes_within(low, high, sized.size, visible);
+        let too = |size: &str| {
+            let (least, most) = (pdf::Font::MIN_SIZE.0, pdf::Font::MAX_SIZE.0);
+            format!("some of it is {size}er than fonts of {least} to {most} pt, those of a PDF")
+        };
+        let trouble = if sized.size < pdf::Font::MIN_SIZE.0 {
+            Some(too("small"))
+        } else if sized.size > pdf::Font::MAX_SIZE.0 {
+            Some(too("larg"))
+        } else {
+            trouble
+        };
+        let face = match (trouble, face) {
+            (None, Some(face)) => face,
+            (why, _) => {
+                let why = why.unwrap_or_else(|| "there is no font that can be read".to_owned());
+                return Err((why, seen));
+            }
+        };
+        let ended = match text.align {
+            TextAlign::Center => 0.0,
+            TextAlign::Right => left,
+            _ => left + line.length,
+        };
+        let ended = lie.of((ended, 0.0));
+        if !seen {
+            return Ok(ended);
+        }
+        let within = lie.box_around(visible);
+        if let Some(color) = text.background {
+            let bar = ((left, low.1), (line.length, high.1 - low.1));
+            drawn.extend(lie.bar(bar, &within).map(|bar| Drawn::Fill(bar, color)));
+        }
+        let glyphs = self.runs(&line, (left, baseline), &sized, (lie, &within), text.color);
+        drawn.extend(glyphs.map_err(|why| (why, true))?);
+        let lines = [
+            (text.font.underline, Decoration::Underline),
+            (text.font.strikethrough, Decoration::Strikeout),
+        ];
+        let unit = sized.size / f64::from(face.face().units_per_em().max(1));
+        for (_, which) in lines.into_iter().filter(|(asked, _)| *asked) {
+            let (middle, thick) = decoration(face.face(), which, unit);
+            let bottom = baseline + middle - thick / 2.0;
+            let bar = lie.bar(((left, bottom), (line.length, thick)), &within);
+            drawn.extend(bar.map(|bar| Drawn::Fill(bar, text.color)));
+        }
+        said.append(&mut own);
+        Ok(ended)
+    }
+
+    /// `text` set in `font`, that of `family`, and why it cannot be drawn, if so.
+    fn line<'t>(
+        &mut self,
+        text: &metafile::Text,
+        (family, font): (&'t str, &PictureFont),
+        sized: &Sized,
+        lie: &Lie,
+        said: &mut Vec<Said<'t>>,
+    ) -> (Line, Option<Why>) {
+        let mut line = Line {
+            letters: Vec::new(),
+            faces: Vec::new(),
+            length: 0.0,
+            least: 0.0,
+            most: 0.0,
+        };
+        let mut trouble = None;
+        if text.right_to_left || text.text.chars().any(right_to_left) {
+            trouble = Some("some of it is right-to-left text".to_owned());
+        } else if family.starts_with('@') {
+            // GDI turns the East Asian characters of such a font in their places.
+            trouble = Some("some of it is in a font for vertical writing".to_owned());
+        }
+        for (index, ch) in text.text.chars().enumerate() {
+            let found = self.letter(ch, (family, font), said).unwrap_or_else(|why| {
+                trouble.get_or_insert(why);
+                // As wide as it may be, so that the text counts where it may show.
+                Found {
+                    glyph: None,
+                    width: 1.0,
+                }
+            });
+            if let Some((character, glyph, choice)) = found.glyph {
+                let known = line.faces.iter().position(|face| *face == choice);
+                let face = known.unwrap_or(line.faces.len());
+                if known.is_none() {
+                    line.faces.push(choice);
+                }
+                line.letters.push(Letter {
+                    character,
+                    glyph,
+                    x: line.length,
+                    face,
+                });
+            }
+            let own = found.width * sized.size * sized.scale;
+            line.most = line.most.max(line.length + own);
+            line.length += text.advances.get(index).map_or_else(
+                || {
+                    let space = if ch == ' ' { text.word_spacing } else { 0.0 };
+                    own + (text.character_spacing + space) * lie.along
+                },
+                |advance| advance * lie.along,
+            );
+            line.least = line.least.min(line.length);
+            line.most = line.most.max(line.length);
+        }
+        (line, trouble)
+    }
+
+    /// How `ch` of text in `font`, that of `family`, is drawn, or why it cannot be.
+    fn letter<'t>(
+        &mut self,
+        ch: char,
+        (family, font): (&'t str, &PictureFont),
+        said: &mut Vec<Said<'t>>,
+    ) -> Result<Found, Why> {
+        let nothing = Found {
+            glyph: None,
+            width: 0.0,
+        };
+        // GDI draws a soft hyphen as a hyphen wherever it is.
+        if ch.is_control() || default_ignorable(ch) && ch != '\u{AD}' {
+            return Ok(nothing);
+        }
+        if reordered(ch) {
+            let script = ch.script().full_name();
+            return Err(format!("the letters of the {script} script join there"));
+        }
+        let chosen = font.choice;
+        let mut says = |what: Said<'t>| {
+            // Once for a word in another font, not for each of its letters.
+            let same = match (&what, said.last()) {
+                (Said::Symbols(_), Some(Said::Symbols(_))) => true,
+                (Said::Other(_, face, _, some), Some(Said::Other(_, last, _, before))) => {
+                    (face, some) == (last, before)
+                }
+                _ => false,
+            };
+            if !same {
+                said.push(what);
+            }
+        };
+        let table = SymbolFont::of(family).filter(|_| !chosen.installed);
+        let mut shown = ch;
+        if let Some(symbol) = table.and_then(|table| table.unicode(u32::from(ch))) {
+            says(Said::Symbols(family));
+            shown = symbol;
+        }
+        let mut has = |ch| {
+            chosen
+                .face
+                .is_some_and(|face| self.fonts.has_glyph(face, ch))
+        };
+        if let Some(low) = low_byte(shown).filter(|_| !has(shown)) {
+            // A code of a symbol font in a font that is none is the character of its low byte,
+            // a hypothesis; a space is one in every font.
+            if chosen.installed && !chosen.symbol || low == ' ' {
+                shown = low;
+            }
+        }
+        if shown == '\u{A0}' && !has(shown) {
+            shown = ' ';
+        }
+        // Another font has other pictures for a code of a symbol font, if any.
+        let private = ('\u{E000}'..='\u{F8FF}').contains(&shown);
+        let drawing = if private {
+            has(shown).then_some(chosen)
+        } else {
+            self.fonts.drawing_picture(shown, font)
+        };
+        let Some(drawing) = drawing else {
+            if shown.is_whitespace() {
+                return Ok(nothing);
+            }
+            return Err(if private {
+                format!("the symbols of \"{family}\" are in no other font")
+            } else {
+                let script = shown.script().full_name();
+                format!("no font has some of its characters of the {script} script")
+            });
+        };
+        if let Some(other) = drawing.face.filter(|_| drawing.face != chosen.face) {
+            let own = chosen.face;
+            let some = own.is_some_and(|face| self.fonts.has_glyph(face, shown));
+            says(Said::Other(family, other, shown, some));
+        }
+        let face = drawing.face.and_then(|face| self.fonts.face(face));
+        let glyph = face.as_ref().and_then(|face| face.face().glyph_id(shown));
+        let (Some(face), Some(glyph)) = (face, glyph) else {
+            return Ok(nothing);
+        };
+        let face = face.face();
+        let width = f64::from(face.advance_width(glyph).unwrap_or_default());
+        Ok(Found {
+            glyph: Some((shown, glyph, drawing)),
+            width: width / f64::from(face.units_per_em().max(1)),
+        })
+    }
+
+    /// The glyphs of `line`, which starts at `start` as `lie` measures, that come near the box
+    /// `within`; or why they cannot be drawn.
+    fn runs(
+        &mut self,
+        line: &Line,
+        start: (f64, f64),
+        sized: &Sized,
+        (lie, within): (&Lie, &Reached),
+        color: officewright_core::Color,
+    ) -> Result<Vec<Drawn>, Why> {
+        let (up, across) = (
+            REACH * sized.size,
+            REACH * sized.size * sized.scale.max(1.0),
+        );
+        let near = |letter: &&Letter| {
+            let x = start.0 + letter.x;
+            let (right, top) = lie.of((x, start.1));
+            // Within what a PDF holds, with room for the rounding of a turn.
+            x + across >= within.least.0
+                && x - across <= within.most.0
+                && start.1 + up >= within.least.1
+                && start.1 - up <= within.most.1
+                && right.abs().max(top.abs()) < PDF_LIMIT - 1.0
+        };
+        let mut drawn = Vec::new();
+        for letters in line.letters.chunk_by(|a, b| a.face == b.face) {
+            let choice = letters.first().and_then(|first| line.faces.get(first.face));
+            let mut letters = letters.iter().filter(near).peekable();
+            let Some((choice, face)) = choice.and_then(|choice| Some((choice, choice.face?)))
+            else {
+                continue;
+            };
+            while let Some(first) = letters.peek().map(|first| first.x) {
+                let Some(font) = self.font(face, choice.typographic_ascent) else {
+                    let why = self.notes.entries.last().map(|(_, _, why)| why.clone());
+                    return Err(why.unwrap_or_default());
+                };
+                let (x, y) = lie.of((start.0 + first, start.1));
+                let mut run = pdf::GlyphRun::new(&font, Pt(sized.size), Pt(x), Pt(y))
+                    .with_color(color)
+                    .with_horizontal_scale(sized.scale)
+                    .with_rotation(lie.degrees);
+                if choice.synthetic_bold {
+                    run = run.with_stroke(Pt(sized.size * SYNTHETIC_BOLD_STROKE));
+                }
+                if choice.synthetic_italic {
+                    run = run.with_skew(SYNTHETIC_ITALIC_SKEW);
+                }
+                // Another run where a glyph would be too far from the start of this one.
+                let held = |letter: &&Letter| (letter.x - first).abs() < PDF_LIMIT;
+                while let Some(letter) = letters.next_if(held) {
+                    let placed = pdf::PlacedGlyph::new(letter.glyph, Pt(letter.x - first), Pt(0.0));
+                    let mut text = [0; 4];
+                    run.push_cluster(letter.character.encode_utf8(&mut text), [placed]);
+                }
+                drawn.push(Drawn::Glyphs(run));
+            }
+        }
+        Ok(drawn)
+    }
+}
+
+/// How a text lies on the page: from the point that places it along its line and up from it, at
+/// a right angle. A picture stretched more one way than the other makes turned text as long as
+/// the way it runs is stretched and as high as that keeps its area, but leans no letter: a
+/// hypothesis until a Word render (#898).
+struct Lie {
+    at: (f64, f64),
+    /// How far it is turned against the clock, with the sine and cosine of that.
+    degrees: f64,
+    sin: f64,
+    cos: f64,
+    /// How long a unit of the picture is along the line and up from it.
+    along: f64,
+    up: f64,
+}
+
+impl Lie {
+    /// That of `text` in a picture at `place`, from the point `at` of the page; `None` for one
+    /// past all numbers.
+    fn new(text: &metafile::Text, place: &Place, at: (f64, f64)) -> Option<Self> {
+        let (sin, cos) = text.angle.to_radians().sin_cos();
+        // Quarter turns are exact.
+        let exact = |side: f64| if side.abs() < 1e-9 { 0.0 } else { side };
+        let (x, y) = (exact(cos) * place.across, exact(sin) * place.down);
+        let along = x.hypot(y);
+        let lie = Self {
+            at,
+            degrees: y.atan2(x).to_degrees() + 0.0,
+            sin: y / along,
+            cos: x / along,
+            along,
+            up: place.across * place.down / along,
+        };
+        let numbers = [at.0, at.1, lie.sin, lie.cos, lie.along, lie.up];
+        numbers.into_iter().all(f64::is_finite).then_some(lie)
+    }
+
+    /// The point of the page `x` along the line and `y` up from it.
+    fn of(&self, (x, y): (f64, f64)) -> (f64, f64) {
+        (
+            self.at.0 + x * self.cos - y * self.sin,
+            self.at.1 + x * self.sin + y * self.cos,
+        )
+    }
+
+    /// The box around `bounds` of the page, along the line and up from it.
+    fn box_around(&self, (left, bottom, width, height): Bounds) -> Reached {
+        let mut around = Reached::default();
+        for x in [left.0, left.0 + width.0] {
+            for y in [bottom.0, bottom.0 + height.0] {
+                let (x, y) = (x - self.at.0, y - self.at.1);
+                around.add((x * self.cos + y * self.sin, y * self.cos - x * self.sin));
+            }
+        }
+        around
+    }
+
+    /// Whether the box from `low` to `high`, along the line and up from it, comes within `reach`
+    /// of `bounds` of the page: when it does so both ways, that of the line and that of the page.
+    fn comes_within(&self, low: (f64, f64), high: (f64, f64), reach: f64, bounds: Bounds) -> bool {
+        let (mut turned, mut level) = (Reached::default(), Reached::default());
+        for corner in [low, high, (low.0, high.1), (high.0, low.1)] {
+            turned.add(corner);
+            level.add(self.of(corner));
+        }
+        let around = self.box_around(bounds);
+        level.comes_within(reach, bounds)
+            && turned.most.0 >= around.least.0 - reach
+            && turned.least.0 <= around.most.0 + reach
+            && turned.most.1 >= around.least.1 - reach
+            && turned.least.1 <= around.most.1 + reach
+    }
+
+    /// The box from `corner`, `length` along the line and `height` up, cut to `within`; `None`
+    /// when nothing of it is left.
+    fn bar(
+        &self,
+        (corner, (length, height)): ((f64, f64), (f64, f64)),
+        within: &Reached,
+    ) -> Option<pdf::GraphicsPath> {
+        let (left, bottom) = (corner.0.max(within.least.0), corner.1.max(within.least.1));
+        let right = (corner.0 + length).min(within.most.0);
+        let top = (corner.1 + height).min(within.most.1);
+        if !(left < right && bottom < top) {
+            return None;
+        }
+        let point = |x, y| {
+            let (x, y) = self.of((x, y));
+            (Pt(x), Pt(y))
+        };
+        let (x, y) = point(left, bottom);
+        if self.degrees == 0.0 {
+            let (width, height) = (Pt(right - left), Pt(top - bottom));
+            return Some(pdf::GraphicsPath::rect(x, y, width, height));
+        }
+        let mut path = pdf::GraphicsPath::new(x, y);
+        for (x, y) in [point(right, bottom), point(right, top), point(left, top)] {
+            path.line_to(x, y);
+        }
+        path.close();
+        Some(path)
+    }
+}
+
+impl Sized {
+    /// The size of `face`, if there is one, for `text` that lies so.
+    fn new(text: &metafile::Text, face: Option<&FontFace>, lie: &Lie) -> Self {
+        // GDI's lines are as high as the font's `usWinAscent` and `usWinDescent`.
+        let line = face.map(|face| {
+            let em = f64::from(face.units_per_em().max(1));
+            let metrics = face.metrics();
+            let (ascent, descent) = metrics.win().map_or_else(
+                || {
+                    let line = metrics.hhea();
+                    (f64::from(line.ascender()), -f64::from(line.descender()))
+                },
+                |line| (f64::from(line.ascent()), f64::from(line.descent())),
+            );
+            (ascent / em, descent / em)
+        });
+        let line = line.filter(|(ascent, descent)| ascent + descent > 0.0);
+        let (ascent, descent) = line.unwrap_or((ASCENT, 1.0 - ASCENT));
+        let size = match text.size {
+            FontSize::Line(height) => height * lie.up / (ascent + descent),
+            FontSize::Em(size) => size * lie.up,
+            _ => 0.0,
+        };
+        let scale = match (text.average_width, face) {
+            (Some(width), Some(face)) => width * lie.along / (average_width(face) * size),
+            _ => text.stretch * lie.along / lie.up,
+        };
+        Self {
+            size,
+            // Of a font without widths none is known.
+            scale: if scale.is_nan() { 1.0 } else { scale }.clamp(SCALES.0, SCALES.1),
+            ascent: ascent * size,
+            descent: descent * size,
+        }
+    }
+}
+
+/// The average width of the characters of `face` in ems, as the first versions of the OS/2
+/// table define it (`xAvgCharWidth`): the small letters and the space, each counted as often as
+/// it comes in a thousand characters of English. Arial and Times New Roman still say that one.
+fn average_width(face: &FontFace) -> f64 {
+    const SHARES: [u16; 26] = [
+        64, 14, 27, 35, 100, 20, 14, 42, 63, 3, 6, 35, 20, 56, 56, 17, 4, 49, 56, 71, 31, 10, 18,
+        3, 18, 2,
+    ];
+    let characters = face.char_map();
+    let width = |ch: char| {
+        let glyph = characters.map(ch).unwrap_or(GlyphId::NOTDEF);
+        f64::from(face.advance_width(glyph).unwrap_or_default())
+    };
+    let letters = ('a'..='z').zip(SHARES);
+    let sum: f64 = letters
+        .map(|(letter, share)| f64::from(share) * width(letter))
+        .sum();
+    (sum + 166.0 * width(' ')) / 1000.0 / f64::from(face.units_per_em().max(1))
+}
+
+/// The family that `font` asks for and what is known of its design. GDI takes Arial for one it
+/// knows nothing of, and the common font of the design where no family is named: hypotheses.
+fn family(font: &metafile::Font) -> (&str, FontDesign) {
+    let (common, design) = match font.design {
+        metafile::FontDesign::Serif => ("Times New Roman", FontDesign::Serif),
+        metafile::FontDesign::Monospace => ("Courier New", FontDesign::Monospace),
+        _ => ("Arial", FontDesign::SansSerif),
+    };
+    match font.family.trim() {
+        "" => (common, design),
+        family => (family, design),
+    }
+}
+
+/// The character of the low byte of `code`, one of a symbol font.
+fn low_byte(code: char) -> Option<char> {
+    let code = u32::from(code);
+    (0xF020..=0xF0FF)
+        .contains(&code)
+        .then_some(code & 0xFF)
+        .and_then(char::from_u32)
+}
+
+/// Whether `ch` is of a script whose letters change their shapes and places beside each other,
+/// from the left to the right, so that a glyph for each character does not write it.
+fn reordered(ch: char) -> bool {
+    matches!(
+        ch.script(),
+        Script::Devanagari
+            | Script::Bengali
+            | Script::Gurmukhi
+            | Script::Gujarati
+            | Script::Oriya
+            | Script::Tamil
+            | Script::Telugu
+            | Script::Kannada
+            | Script::Malayalam
+            | Script::Sinhala
+            | Script::Tibetan
+            | Script::Myanmar
+            | Script::Khmer
+            | Script::Mongolian
+            | Script::Balinese
+            | Script::Javanese
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{bounds, drawn_with, ids};
+    use super::super::{MAX_COST, Metafiles};
+    use super::*;
+    use crate::fonts::Fonts;
+    use crate::ir::{Document, FontDescription};
+    use crate::testing::{
+        book, emf, minimal, patched, remapped, renamed, with_family, with_ideograph,
+        with_symbol_cmap,
+    };
+
+    const TEST: &str = "Officewright Test";
+
+    /// A record of an EMF picture.
+    type Record = (u32, Vec<i32>);
+
+    /// What a picture draws, `None` for a grey box, what the report says of it, and what it says
+    /// of the fonts.
+    type Said = (Option<Vec<String>>, Vec<String>, Vec<String>);
+
+    /// What a font record asks for ([MS-EMF] 2.2.13).
+    #[derive(Clone, Copy)]
+    struct Asked<'a> {
+        family: &'a str,
+        height: i32,
+        width: i32,
+        /// In tenths of a degree.
+        turned: i32,
+        weight: i32,
+        /// Italic, underlined, struck out, and the character set.
+        flags: [u8; 4],
+        /// Its pitch and family.
+        design: i32,
+    }
+
+    /// 20 units high.
+    const PLAIN: Asked<'_> = Asked {
+        family: TEST,
+        height: -20,
+        width: 0,
+        turned: 0,
+        weight: 400,
+        flags: [0; 4],
+        design: 0,
+    };
+
+    /// Makes a font and selects it.
+    fn font(asked: Asked<'_>) -> Vec<Record> {
+        let mut font = vec![0; 24];
+        (font[0], font[1], font[2]) = (1, asked.height, asked.width);
+        (font[3], font[5]) = (asked.turned, asked.weight);
+        (font[6], font[7]) = (i32::from_le_bytes(asked.flags), asked.design << 24);
+        for (at, unit) in asked.family.encode_utf16().enumerate() {
+            font[8 + at / 2] |= i32::from(unit) << (16 * (at % 2));
+        }
+        vec![(82, font), (37, vec![1])]
+    }
+
+    /// Writes `text` at `at` with these advances, or those of the font.
+    fn write(text: &str, at: [i32; 2], advances: &[i32]) -> Record {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let after = 76 + 4 * units.len().div_ceil(2) as i32;
+        let after = if advances.is_empty() { 0 } else { after };
+        let mut record = vec![0, 0, 0, 0, 1, 0, 0, at[0], at[1], units.len() as i32, 76];
+        record.extend([0, 0, 0, 0, 0, after]);
+        record.extend(units.chunks(2).map(|pair| {
+            let high = pair.get(1).copied().unwrap_or_default();
+            i32::from(pair[0]) | i32::from(high) << 16
+        }));
+        record.extend(advances);
+        (84, record)
+    }
+
+    /// Texts are placed as `mode` says ([MS-EMF] 2.1.32), and move the current position by 1.
+    fn align(mode: i32) -> Record {
+        (22, vec![mode])
+    }
+
+    /// The text's own background is left out, and its point is on the baseline.
+    fn on_the_baseline() -> Vec<Record> {
+        vec![(18, vec![1]), align(24)]
+    }
+
+    /// What `records` draw in a picture of 100 by 100 units, the part `visible` of which shows
+    /// of the box `whole`.
+    fn picture(fonts: Fonts<'_>, records: &[Record], whole: Bounds, visible: Bounds) -> Said {
+        let records: Vec<(u32, &[i32])> = records
+            .iter()
+            .map(|(kind, data)| (*kind, &data[..]))
+            .collect();
+        let file = emf(100, 100, &records);
+        let [id] = ids();
+        let mut metafiles = Metafiles::default();
+        let (lines, notes, report) = drawn_with(fonts, &mut metafiles, id, &file, (whole, visible));
+        // Without the clip to the picture's own box.
+        let lines = lines.map(|lines| lines[1..lines.len() - 1].to_vec());
+        (lines, notes, report)
+    }
+
+    /// The box of a picture whose unit is a point.
+    fn square() -> Bounds {
+        bounds(0.0, 0.0, 100.0, 100.0)
+    }
+
+    /// What `parts` draw on 100 by 100 pt from the page's corner on, in the test font, of which
+    /// the report has nothing to say.
+    fn drawn(parts: &[&[Record]]) -> Vec<String> {
+        drawn_over(square(), parts)
+    }
+
+    fn drawn_over(whole: Bounds, parts: &[&[Record]]) -> Vec<String> {
+        let book = book(vec![minimal()]);
+        let (lines, notes, report) = picture(Fonts::new(&book), &parts.concat(), whole, whole);
+        assert_eq!((notes, report), (Vec::new(), Vec::new()));
+        lines.expect("a drawing")
+    }
+
+    /// The reason why `parts` are a grey box of which nothing else is said.
+    fn refused(fonts: Vec<Vec<u8>>, parts: &[&[Record]]) -> String {
+        let book = book(fonts);
+        let said = picture(Fonts::new(&book), &parts.concat(), square(), square());
+        let (lines, notes, report) = said;
+        assert_eq!((lines, report), (None, Vec::new()));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        notes.concat()
+    }
+
+    #[test]
+    fn a_text_stands_where_the_picture_puts_it_in_the_font_it_asks_for() {
+        // A unit is a point across and two down.
+        let whole = bounds(0.0, 0.0, 100.0, 200.0);
+        let one = |asked, advances: &[i32]| {
+            let text = [write("AA A", [10, 50], advances)];
+            drawn_over(whole, &[&on_the_baseline(), &font(asked), &text])
+        };
+        // 20 units high are 40 pt, and half as wide as that: 12 pt for the letter's 600 of 1000
+        // and 5 for the space's 250.
+        let plain = "text \"AA A\" 40 at 10 100 [0.0, 12.0, 24.0, 29.0] wide 0.5";
+        assert_eq!(one(PLAIN, &[]), [plain]);
+        // The picture's own places, a point for each unit.
+        let placed = "text \"AA A\" 40 at 10 100 [0.0, 10.0, 30.0, 60.0] wide 0.5";
+        assert_eq!(one(PLAIN, &[10, 20, 30, 5]), [placed]);
+        // The height of the line, 1.15 of the size.
+        let line = Asked {
+            height: 23,
+            ..PLAIN
+        };
+        assert_eq!(one(line, &[]), [plain]);
+        // As wide on average as 10 units: the font's own average is 0.4585 of its size, since
+        // it shows the letters it lacks as its box of 500.
+        let wider = "text \"AA A\" 40 at 10 100 [0.0, 13.086, 26.172, 31.625] wide 0.545";
+        assert_eq!(one(Asked { width: 10, ..PLAIN }, &[]), [wider]);
+        // The lines 100 below the baseline and 250 above it, 50 thick.
+        let all = Asked {
+            flags: [0, 1, 1, 0],
+            ..PLAIN
+        };
+        let lines = ["fill Nonzero 10 94 41 2 re", "fill Nonzero 10 108 41 2 re"];
+        assert_eq!(one(all, &[]), [plain, lines[0], lines[1]]);
+        // By the top of its line, 900 above the baseline, on the box GDI paints behind it.
+        let text = [(25, vec![0xFF]), write("AA A", [10, 50], &[])];
+        assert_eq!(
+            drawn_over(whole, &[&font(PLAIN), &text]),
+            [
+                "fill Nonzero 10 54 41 46 re red",
+                "text \"AA A\" 40 at 10 64 [0.0, 12.0, 24.0, 29.0] wide 0.5",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_text_lies_by_its_alignment_whichever_way_it_is_turned() {
+        // 24 pt long, 18 above the baseline and 5 below it.
+        let one = |turned, mode: i32| {
+            let asked = Asked { turned, ..PLAIN };
+            let set = [vec![(18, vec![1]), align(mode)], font(asked)].concat();
+            drawn(&[&set, &[write("AA", [50, 50], &[])]]).concat()
+        };
+        let level = |x: f64, y: f64| format!("text \"AA\" 20 at {x} {y} [0.0, 12.0]");
+        for (mode, x, y) in [
+            (24, 50.0, 50.0),
+            (24 | 2, 26.0, 50.0),
+            (24 | 6, 38.0, 50.0),
+            (0, 50.0, 32.0),
+            (8, 50.0, 55.0),
+            (8 | 6, 38.0, 55.0),
+        ] {
+            assert_eq!(one(0, mode), level(x, y), "{mode}");
+            // A quarter turn against the clock: what was to the right is up, what was up is to
+            // the left.
+            let (across, up) = (x - 50.0, y - 50.0);
+            let quarter = level(50.0 - up, 50.0 + across) + " turned 90";
+            assert_eq!(one(900, mode), quarter, "{mode}");
+            let half = level(50.0 - across, 50.0 - up) + " turned 180";
+            assert_eq!(one(1800, mode), half, "{mode}");
+            let back = level(50.0 + up, 50.0 - across) + " turned -90";
+            assert_eq!(one(2700, mode), back, "{mode}");
+        }
+        // By 30 degrees, with the line's top at the point: 18 pt down from it, at a right angle.
+        let (x, y) = (50.0 + 9.0, 50.0 - 15.588);
+        assert_eq!(one(300, 0), level(x, y) + " turned 30");
+    }
+
+    #[test]
+    fn a_turned_text_takes_its_background_and_its_lines_along() {
+        let asked = Asked {
+            turned: 900,
+            flags: [0, 1, 0, 0],
+            ..PLAIN
+        };
+        let set = [vec![align(24), (24, vec![0xFF])], font(asked)].concat();
+        assert_eq!(
+            drawn(&[&set, &[write("AA", [50, 50], &[])]]),
+            [
+                // From 5 to the right of the baseline to 18 to its left, 24 pt up.
+                "fill Nonzero 55 50 m 55 74 l 32 74 l 32 50 l h",
+                "text \"AA\" 20 at 50 50 [0.0, 12.0] turned 90 red",
+                "fill Nonzero 53 50 m 53 74 l 52 74 l 52 50 l h red",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stretched_picture_makes_turned_text_as_long_as_its_way() {
+        // Two points a unit across, four down.
+        let whole = bounds(0.0, 0.0, 200.0, 400.0);
+        let one = |turned| {
+            let set = [on_the_baseline(), font(Asked { turned, ..PLAIN })].concat();
+            drawn_over(whole, &[&set, &[write("AA", [50, 50], &[10, 10])]]).concat()
+        };
+        assert_eq!(one(0), "text \"AA\" 80 at 100 200 [0.0, 20.0] wide 0.5");
+        // Up the page a unit is four points long, and the letters are 20 units of two high.
+        assert_eq!(
+            one(900),
+            "text \"AA\" 40 at 100 200 [0.0, 40.0] wide 2 turned 90"
+        );
+        // At 45 degrees the way is steeper on the page, and the area stays.
+        let long = 10_f64.sqrt();
+        let (size, step) = (20.0 * 8.0 / long, 10.0 * long);
+        let round = |length: f64| (length * 1000.0).round() / 1000.0;
+        assert_eq!(
+            one(450),
+            format!(
+                "text \"AA\" {} at 100 200 [0.0, {}] wide {} turned {}",
+                round(size),
+                round(step),
+                round(long * long / 8.0),
+                round(2_f64.atan().to_degrees())
+            )
+        );
+    }
+
+    #[test]
+    fn a_text_goes_on_where_the_one_before_it_ended() {
+        // At the current position, which each text moves by a length only its font knows.
+        let two = |turned, mode: i32, second: &str| {
+            let asked = Asked { turned, ..PLAIN };
+            let start = vec![(18, vec![1]), align(mode | 1), (27, vec![50, 50])];
+            let set = [start, font(asked)].concat();
+            let texts = [write("AA", [0, 0], &[]), write(second, [0, 0], &[])];
+            drawn(&[&set, &texts, &[write("A", [0, 0], &[])]])
+        };
+        let line = |text: &str, x: f64, y: f64, places: &str| {
+            format!("text \"{text}\" 20 at {x} {y} [{places}]")
+        };
+        assert_eq!(
+            two(0, 24, "A"),
+            [
+                line("AA", 50.0, 50.0, "0.0, 12.0"),
+                line("A", 74.0, 50.0, "0.0"),
+                line("A", 86.0, 50.0, "0.0"),
+            ]
+        );
+        // Spaces show nothing, but move it by 5 pt each.
+        let ends: Vec<String> = two(0, 24, "  ").into_iter().skip(1).collect();
+        assert_eq!(ends, [line("A", 84.0, 50.0, "0.0")]);
+        // To the left from a right end, not at all from a middle.
+        assert_eq!(two(0, 24 | 2, "A")[2], line("A", 2.0, 50.0, "0.0"));
+        assert_eq!(two(0, 24 | 6, "A")[2], line("A", 44.0, 50.0, "0.0"));
+        // Up the page.
+        let turned = line("A", 50.0, 86.0, "0.0") + " turned 90";
+        assert_eq!(two(900, 24, "A")[2], turned);
+    }
+
+    #[test]
+    fn what_the_picture_does_not_show_of_its_text_is_not_drawn() {
+        let long = "A".repeat(100);
+        let text = [write(&long, [-120, 50], &[])];
+        let set = [on_the_baseline(), font(PLAIN)].concat();
+        let records = [set.clone(), text.to_vec()].concat();
+        // From 600 to 700 pt of a picture of 1000, and the text begins 1200 before it: of its
+        // letters of 120 pt each those that may reach into that, by four times their size of
+        // 200 pt at the most.
+        let book = book(vec![minimal()]);
+        let (whole, visible) = (
+            bounds(-600.0, 0.0, 1000.0, 1000.0),
+            bounds(0.0, 0.0, 100.0, 1000.0),
+        );
+        let (lines, notes, _) = picture(Fonts::new(&book), &records, whole, visible);
+        let line = lines.expect("a drawing").concat();
+        assert!(
+            line.starts_with("text \"AAAAAAAAAAAAAA\" 200 at -720 500 "),
+            "{line}"
+        );
+        assert_eq!(notes, [""; 0]);
+
+        // Beside the picture on each side by more than a letter's size, whatever the text:
+        // nothing, and nothing in the report.
+        let other = Asked {
+            family: "Not There",
+            ..PLAIN
+        };
+        for asked in [PLAIN, other] {
+            for text in ["AA", "B\u{5D0}"] {
+                for at in [[-65, 50], [125, 50], [50, -30], [50, 145]] {
+                    let set = [vec![(18, vec![2]), align(24)], font(asked)].concat();
+                    assert_eq!(drawn(&[&set, &[write(text, at, &[])]]), [""; 0], "{at:?}");
+                }
+            }
+        }
+        // Turned beside the corner: the box around it on the page comes near the picture, but not
+        // its own.
+        let turned = Asked {
+            turned: 450,
+            ..PLAIN
+        };
+        let set = [on_the_baseline(), font(turned)].concat();
+        let shown = |at| drawn(&[&set, &[write("AAAA", at, &[])]]).len();
+        assert_eq!((shown([-10, 60]), shown([-50, 10])), (1, 0));
+    }
+
+    #[test]
+    fn a_background_is_cut_to_what_shows() {
+        let set = [vec![align(24)], font(PLAIN)].concat();
+        let text = [write("AA", [-10, 5], &[30_000_000, 30_000_000])];
+        let lines = drawn(&[&set, &text]);
+        // From the picture's left edge to its right, and at its upper edge.
+        assert_eq!(lines[0], "fill Nonzero 0 90 100 10 re");
+        assert_eq!(lines[1], "text \"A\" 20 at -10 95 [0.0]");
+    }
+
+    #[test]
+    fn a_text_that_cannot_be_drawn_makes_the_picture_a_grey_box_and_leaves_nothing_of_it() {
+        // Before it a text in a font that is not there, which the report would name.
+        let first = Asked {
+            family: "Not There",
+            ..PLAIN
+        };
+        let before = [
+            on_the_baseline(),
+            font(first),
+            vec![write("A", [5, 50], &[])],
+        ]
+        .concat();
+        let one = |asked, text: &str| {
+            let second = [font(asked), vec![write(text, [50, 50], &[])]].concat();
+            let fonts = vec![minimal(), renamed(minimal(), "Officewright Twin")];
+            refused(fonts, &[&before, &second])
+        };
+        for (text, why) in [
+            (
+                "AB",
+                "no font has some of its characters of the Latin script",
+            ),
+            ("A\u{5D0}", "right-to-left"),
+            ("A\u{627}", "right-to-left"),
+            ("A\u{915}", "the letters of the Devanagari script join"),
+            (
+                "A\u{E000}",
+                "the symbols of \"Officewright Test\" are in no other font",
+            ),
+        ] {
+            let said = one(PLAIN, text);
+            assert!(said.contains(why), "{said}");
+        }
+        let vertical = Asked {
+            family: "@Officewright Test",
+            ..PLAIN
+        };
+        assert!(one(vertical, "A").contains("vertical writing"));
+        for (height, why) in [(-40_000, "larger than"), (40_000_000, "larger than")] {
+            let said = one(Asked { height, ..PLAIN }, "A");
+            assert!(said.contains(why), "{said}");
+        }
+        // One that the picture says is read from the right.
+        let mut text = write("A", [50, 50], &[]);
+        text.1[11] = 0x80;
+        let said = refused(vec![minimal()], &[&before, &font(PLAIN), &[text]]);
+        assert!(said.contains("right-to-left"), "{said}");
+        // No font at all, and one whose license forbids to embed it.
+        assert!(refused(Vec::new(), &[&before]).contains("no font has some of its"));
+        let restricted = patched(minimal(), b"OS/2", 8, &2_u16.to_be_bytes());
+        let said = refused(vec![restricted], &[&before]);
+        assert!(
+            said.contains("the text in Officewright Test is not drawn: "),
+            "{said}"
+        );
+        // One too small for a PDF.
+        let book = book(vec![minimal()]);
+        let tiny = bounds(0.0, 0.0, 0.04, 0.04);
+        let (lines, notes, _) = picture(Fonts::new(&book), &before, tiny, tiny);
+        assert_eq!(lines, None);
+        assert!(notes.concat().contains("smaller than"), "{notes:?}");
+    }
+
+    #[test]
+    fn a_text_after_one_whose_length_is_not_known_cannot_be_drawn() {
+        // The first text is beside the picture and has a letter no font has; the second goes on
+        // from its end.
+        let start = |mode| {
+            let set = vec![(18, vec![1]), align(24 | mode), (27, vec![-200, 50])];
+            [set, font(PLAIN)].concat()
+        };
+        let texts = [write("AB", [-200, 50], &[]), write("A", [50, 50], &[])];
+        assert_eq!(drawn(&[&start(0), &texts]).len(), 1);
+        let said = refused(vec![minimal()], &[&start(1), &texts]);
+        assert!(said.contains("no font has"), "{said}");
+    }
+
+    #[test]
+    fn the_fonts_of_a_picture_are_those_of_the_document_and_in_the_report() {
+        let serif = with_family(minimal(), "Times New Roman");
+        let sans = with_family(minimal(), "Arial");
+        let mono = with_family(minimal(), "Courier New");
+        let book = book(vec![minimal(), serif, sans, mono]);
+        let write_in = |fonts: Fonts<'_>, family, design| {
+            let asked = Asked {
+                family,
+                design,
+                ..PLAIN
+            };
+            let set = [on_the_baseline(), font(asked)].concat();
+            let records = [set, vec![write("AA", [10, 50], &[])]].concat();
+            let (lines, notes, report) = picture(fonts, &records, square(), square());
+            assert_eq!(lines.map(|lines| lines.len()), Some(1));
+            assert_eq!(notes, [""; 0]);
+            report.concat()
+        };
+        // What the picture says of the design of a font that is not there: its family (serif,
+        // sans serif) or its pitch; Arial without that.
+        for (design, taken) in [
+            (0x10, "Times New Roman"),
+            (0x20, "Arial"),
+            (0x31, "Courier New"),
+            (0, "Arial"),
+        ] {
+            let report = write_in(Fonts::new(&book), "Not There", design);
+            assert!(
+                report.starts_with(&format!("\"Not There\" → \"{taken}\"")),
+                "{report}"
+            );
+            // A font without a name is the common one, and no substitute.
+            assert_eq!(write_in(Fonts::new(&book), "", design), "");
+        }
+        // The document's font table wins, and what a picture says of a font does not count for
+        // the document's own text in it.
+        let mut document = Document::default();
+        document.add_font(FontDescription::new("Not There").with_design(FontDesign::Monospace));
+        let listed = Fonts::for_document(&book, &document);
+        let report = write_in(listed, "Not There", 0x10);
+        assert!(
+            report.starts_with("\"Not There\" → \"Courier New\""),
+            "{report}"
+        );
+        let mut fonts = Fonts::new(&book);
+        let picture = fonts.for_picture("Not There", false, false, FontDesign::SansSerif);
+        let own = fonts.choose("Not There", false, false);
+        assert_ne!(picture.choice.face, own.face);
+    }
+
+    #[test]
+    fn a_character_the_font_lacks_is_drawn_in_another_that_has_it() {
+        let han = renamed(with_ideograph(minimal()), "Officewright Twin");
+        let book = book(vec![minimal(), han]);
+        let set = [on_the_baseline(), font(PLAIN)].concat();
+        let records = [set, vec![write("A\u{4E2D}A", [10, 50], &[])]].concat();
+        let (lines, notes, report) = picture(Fonts::new(&book), &records, square(), square());
+        assert_eq!(
+            lines.expect("a drawing"),
+            [
+                "text \"A\" 20 at 10 50 [0.0]",
+                "text \"\u{4E2D}\" 20 at 22 50 [0.0]",
+                "text \"A\" 20 at 34 50 [0.0]",
+            ]
+        );
+        assert_eq!((notes.len(), report.len()), (0, 1), "{report:?}");
+        assert!(report[0].contains("U+4E2D"), "{report:?}");
+    }
+
+    #[test]
+    fn a_style_the_font_lacks_is_made_of_the_plain_one() {
+        // FW_SEMIBOLD is bold, and less is not.
+        for (weight, italic, look, style) in [
+            (500, 0, "", ""),
+            (600, 0, " bolder 0.667", "synthetic bold"),
+            (400, 1, " leaning 0.333", "synthetic italic"),
+        ] {
+            let asked = Asked {
+                weight,
+                flags: [italic, 0, 0, 0],
+                ..PLAIN
+            };
+            let text = vec![write("A", [10, 50], &[])];
+            let records = [on_the_baseline(), font(asked), text].concat();
+            let book = book(vec![minimal()]);
+            let (lines, _, report) = picture(Fonts::new(&book), &records, square(), square());
+            let line = format!("text \"A\" 20 at 10 50 [0.0]{look}");
+            assert_eq!(lines, Some(vec![line]));
+            assert!(report.concat().ends_with(style), "{report:?}");
+            assert_eq!(report.len(), usize::from(!style.is_empty()));
+        }
+    }
+
+    #[test]
+    fn a_text_whose_font_has_no_fallback_is_drawn_in_any_that_has_it() {
+        // The book has none of the fonts that stand in for one that is not there.
+        let asked = Asked {
+            family: "Not There",
+            ..PLAIN
+        };
+        let text = vec![write("A", [10, 50], &[])];
+        let records = [on_the_baseline(), font(asked), text].concat();
+        let book = book(vec![minimal()]);
+        let (lines, _, report) = picture(Fonts::new(&book), &records, square(), square());
+        assert_eq!(
+            lines.expect("a drawing").concat(),
+            "text \"A\" 20 at 10 50 [0.0]"
+        );
+        assert!(report.concat().contains("Not There"), "{report:?}");
+    }
+
+    #[test]
+    fn symbols_are_those_of_their_font_or_the_characters_they_stand_for() {
+        let one = |fonts, family, text| {
+            let asked = Asked {
+                family,
+                // The character set of symbols.
+                flags: [0, 0, 0, 2],
+                ..PLAIN
+            };
+            let set = [on_the_baseline(), font(asked)].concat();
+            let records = [set, vec![write(text, [10, 50], &[])]].concat();
+            let book = book(fonts);
+            picture(Fonts::new(&book), &records, square(), square())
+        };
+        let drawn = |text: &str| Some(vec![format!("text {text:?} 20 at 10 50 [0.0]")]);
+        // A symbol font that is there has the code itself.
+        let symbols = || renamed(with_symbol_cmap(minimal()), "Officewright Twin");
+        for text in ["A", "\u{F041}"] {
+            let said = one(vec![minimal(), symbols()], "Officewright Twin", text);
+            assert_eq!(said, (drawn("\u{F041}"), Vec::new(), Vec::new()));
+        }
+        // Another font has the character of its low byte.
+        let said = one(vec![minimal()], TEST, "A");
+        assert_eq!(said, (drawn("A"), Vec::new(), Vec::new()));
+        // Symbol is not there, but its alpha has a character of its own.
+        let alpha = remapped(minimal(), 3, 0xC1, 0x391);
+        let (lines, notes, report) = one(vec![alpha], "Symbol", "A");
+        assert_eq!((lines, notes), (drawn("\u{391}"), Vec::new()));
+        let named = "\"Symbol\" is not installed: its symbols are drawn as";
+        assert!(
+            report.iter().any(|said| said.starts_with(named)),
+            "{report:?}"
+        );
+        // Another font of symbols that is not there: no letter in their place, nor what a third
+        // has for the code.
+        for fonts in [vec![minimal()], vec![minimal(), symbols()]] {
+            let (lines, notes, report) = one(fonts, "Webdings", "A");
+            assert_eq!((lines, report), (None, Vec::new()));
+            assert!(
+                notes.concat().contains("the symbols of \"Webdings\""),
+                "{notes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn characters_that_show_nothing_take_no_font() {
+        let set = [on_the_baseline(), font(PLAIN)].concat();
+        // A mark of direction, a tab, and a space of its own that the font has not.
+        let text = [write("A\u{200E}\tA\u{A0}A", [10, 50], &[])];
+        assert_eq!(
+            drawn(&[&set, &text]),
+            ["text \"AAA\" 20 at 10 50 [0.0, 12.0, 29.0]"].map(|line| line
+                .replace("AAA", "AA A")
+                .replace("12.0, 29", "12.0, 24.0, 29"))
+        );
+    }
+
+    #[test]
+    fn whatever_numbers_a_text_has_the_pdf_takes_it() {
+        // Each picture goes into a PDF, which refuses what is past its limits.
+        let far = i32::MAX;
+        for turned in [0, 1, 450, 900, 1799, far] {
+            for (height, width) in [(-20, 0), (-20, 1), (-20, far), (-30_000, 0), (far, 1)] {
+                for advances in [[far, -far, far], [-40_000, 80_000, 0], [0, 0, 0]] {
+                    let asked = Asked {
+                        height,
+                        width,
+                        turned,
+                        flags: [1, 1, 1, 0],
+                        weight: 700,
+                        ..PLAIN
+                    };
+                    for at in [[50, 50], [-32_000, 50], [far, -far]] {
+                        let text = vec![write("AAA", at, &advances)];
+                        let records = [font(asked), text].concat();
+                        for whole in [square(), bounds(0.0, 0.0, 1e300, 1e-3)] {
+                            let book = book(vec![minimal()]);
+                            picture(Fonts::new(&book), &records, whole, square());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_costs_its_characters_and_its_lines() {
+        let cost = |mode, flags, text| {
+            let set = [vec![(18, vec![mode])], font(Asked { flags, ..PLAIN })].concat();
+            let records = [set, vec![write(text, [10, 50], &[])]].concat();
+            let records: Vec<(u32, &[i32])> = records
+                .iter()
+                .map(|(kind, data)| (*kind, &data[..]))
+                .collect();
+            let [id] = ids();
+            let mut metafiles = Metafiles::default();
+            let book = book(vec![minimal()]);
+            let file = emf(100, 100, &records);
+            drawn_with(
+                Fonts::new(&book),
+                &mut metafiles,
+                id,
+                &file,
+                (square(), square()),
+            );
+            MAX_COST - metafiles.left
+        };
+        let (text, character, line) = (
+            super::super::TEXT_COST,
+            super::super::CHARACTER_COST,
+            super::super::PATH_COST + 4,
+        );
+        assert_eq!(cost(1, [0; 4], "A"), text + character);
+        assert_eq!(cost(1, [0; 4], "AAA A"), text + 5 * character);
+        // The background and the lines under and through it are paths.
+        assert_eq!(cost(2, [0, 1, 1, 0], "A"), text + character + 3 * line);
+        // The time is taken by a text that then cannot be drawn too.
+        assert_eq!(cost(1, [0; 4], "B"), text + character);
+    }
+}
