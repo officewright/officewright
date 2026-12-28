@@ -113,7 +113,8 @@ The main things not laid out yet:
   previews most embedded objects are shown by: their lines and filled shapes are drawn, and
   a picture that holds nothing else is a grey box;
 - fields other than page numbers and page counts, which show the result stored in the
-  document, and page numbers in table header rows repeated on later pages or in a table
+  document, but for the drop-down lists of legacy forms, which show their chosen entry, and
+  their check boxes, which are left out, and page numbers in table header rows repeated on later pages or in a table
   row cut across pages, which show the number of one page.
 
 Of this list, the report names everything but links

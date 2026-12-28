@@ -250,6 +250,7 @@ struct Face {
     strikeout: Option<DecorationMetrics>,
     subscript: Option<ScriptMetrics>,
     superscript: Option<ScriptMetrics>,
+    code_pages: Option<u64>,
     has_char_map: bool,
     symbol: bool,
 }
@@ -457,6 +458,26 @@ impl FontFace {
     pub fn superscript_metrics(&self) -> Option<ScriptMetrics> {
         self.0.face.superscript
     }
+
+    /// The code pages the font says it supports: `ulCodePageRange1` and `ulCodePageRange2`
+    /// from the `OS/2` table, as one set of bits with the specification's numbers, bit 32
+    /// being the lowest of the second field. Bits 17 to 21 stand for the code pages of
+    /// Japanese, Simplified Chinese, Korean (Wansung), Traditional Chinese and Korean
+    /// (Johab). `None` without an `OS/2` table and with one of version 0, which has no such
+    /// fields. The bits are as stored: what the font says, not which characters it maps.
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/minimal.ttf");
+    /// let font = officewright_font::FontFace::from_bytes(std::fs::read(path)?, 0)?;
+    /// let japanese = font.code_pages().is_some_and(|bits| bits & (1 << 17) != 0);
+    /// assert!(!japanese);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn code_pages(&self) -> Option<u64> {
+        self.0.face.code_pages
+    }
 }
 
 impl fmt::Debug for FontFace {
@@ -600,6 +621,10 @@ impl Face {
             superscript: os2.as_ref().map(|os2| ScriptMetrics {
                 size: os2.y_superscript_y_size(),
                 offset: os2.y_superscript_y_offset(),
+            }),
+            code_pages: os2.as_ref().and_then(|os2| {
+                let low = u64::from(os2.ul_code_page_range_1()?);
+                Some(low | u64::from(os2.ul_code_page_range_2()?) << 32)
             }),
             has_char_map: charmap.has_map(),
             symbol: charmap.is_symbol(),
@@ -1075,6 +1100,34 @@ mod tests {
         let win = metrics.win().unwrap();
         assert_eq!((win.ascent(), win.descent()), (900, 250));
         assert!(!metrics.use_typo_metrics());
+    }
+
+    #[test]
+    fn reads_the_code_pages_as_one_set_of_bits() {
+        // The test font says Latin 1, bit 0.
+        assert_eq!(
+            load(&TestFont::new("Test Sans")).unwrap().code_pages(),
+            Some(1)
+        );
+        // MS Gothic's bits as a font table gives them (csb0 0002009F): bit 17 is Japanese.
+        // The second field follows the first: its lowest bit is bit 32, its highest bit 63.
+        let mut data = TestFont::new("Test Sans").build();
+        let tables = usize::from(u16::from_be_bytes([data[4], data[5]]));
+        let record = (0..tables)
+            .map(|i| 12 + 16 * i)
+            .find(|&at| &data[at..at + 4] == b"OS/2")
+            .unwrap();
+        let table = u32::from_be_bytes(data[record + 8..record + 12].try_into().unwrap());
+        let at = table as usize + 78;
+        data[at..at + 4].copy_from_slice(&0x0002_009F_u32.to_be_bytes());
+        data[at + 4..at + 8].copy_from_slice(&0x8000_0001_u32.to_be_bytes());
+        let font = FontFace::from_bytes(data, 0).unwrap();
+        assert_eq!(font.code_pages(), Some(0x8000_0001_0002_009F));
+        // Version 0 of the table has no such fields, a font without the table no table.
+        let version_0 = load(&TestFont::new("Test Sans").fs_type(0, 0)).unwrap();
+        assert_eq!(version_0.code_pages(), None);
+        let without_os2 = load(&TestFont::new("Test Sans").without_table(b"OS/2")).unwrap();
+        assert_eq!(without_os2.code_pages(), None);
     }
 
     #[test]

@@ -2829,8 +2829,10 @@ impl<'d> Stacked<'d> {
 }
 
 /// Lays out `blocks`, a cell's content, one under the other, `width` wide, on
-/// `background`, as a header stacks its paragraphs: the space above the first, between
-/// each two, and below the last, all in its height; each nested table band by band.
+/// `background`, as a header stacks its paragraphs: the space above the first and below the
+/// last, but no automatic one ([`paragraph::first_space_before`],
+/// [`paragraph::last_space_after`]), and between each two, all in its height; each nested
+/// table band by band.
 /// The empty paragraph that ends a cell after a nested table takes no room (Word's
 /// renders of `E-table-autofit-15.docx` and `E-table-row-split-nested.docx`, in Word
 /// 2013's mode; a hypothesis for earlier modes).
@@ -2867,6 +2869,7 @@ fn stack<'d>(
                 let props = paragraph.props();
                 let space = match above {
                     Some(above) => paragraph::space_between(document, above.props(), props).0,
+                    None if index == 0 => paragraph::first_space_before(document, props).0,
                     None => paragraph::space_before(document, props).0,
                 };
                 height += space;
@@ -2988,7 +2991,7 @@ fn stack<'d>(
         location.pop();
     }
     if let Some(last) = above {
-        height += paragraph::space_after(document, last.props()).0;
+        height += paragraph::last_space_after(document, last.props()).0;
     }
     stacked.height = height;
     // Where a page may end next, from each unit on.
@@ -6325,6 +6328,140 @@ mod tests {
             "{rects:?}"
         );
         assert!(reported(&document, &table(true), 400.0).is_empty());
+    }
+
+    #[test]
+    fn no_automatic_space_stands_above_the_first_or_below_the_last_paragraph_of_a_cell() {
+        // #879. Word's renders of `business/form-ec-state-aid-notification-de`, `-el` and
+        // `-bg` (mode 14): in 17 rows the first paragraph of a cell, 5 pt and automatic
+        // spacing before and after, starts right below the row's top border, neither 14 nor
+        // 5 pt lower, and the next paragraph 14 pt below it. Lines of exactly 20 pt here.
+        let spaced = |style, (before_auto, after_auto): (bool, bool)| -> Block {
+            let spacing = Spacing::default()
+                .with_before(Pt(5.0))
+                .with_before_auto(before_auto)
+                .with_after(Pt(if after_auto { 5.0 } else { 0.0 }))
+                .with_after_auto(after_auto)
+                .with_line(LineSpacing::Exact(Pt(20.0)));
+            Paragraph::new(style)
+                .with_props(ParagraphProps::default().with_spacing(spacing))
+                .with_inlines([Inline::text("A", style)])
+                .into()
+        };
+        for (mode, html) in [
+            (CompatMode::Word2007, true),
+            (CompatMode::Word2010, true),
+            (CompatMode::Word2013, true),
+            (CompatMode::Word2010, false),
+        ] {
+            let flags = (!html).then_some(crate::ir::CompatFlag::DoNotUseHTMLParagraphAutoSpacing);
+            let settings = DocumentSettings::default()
+                .with_compat_mode(mode)
+                .with_compat_flags(flags);
+            let mut document = Document::new(settings);
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let plain = || lines(style, 1, "A");
+            let table = |blocks: Vec<Block>| {
+                Table::default()
+                    .with_grid([Pt(100.0)])
+                    .with_props(fixed_props())
+                    .with_rows(vec![row(vec![cell(blocks)])])
+            };
+            // Where the line of each paragraph of a cell of `blocks` starts, and the height
+            // of its row.
+            let drawn = |blocks: Vec<Block>| -> (Vec<f64>, f64) {
+                let (_, plain) = laid(&document, &table(vec![plain()]), (400.0, &[]));
+                let flush = glyphs(&plain[0])[0].1;
+                let (_, bands) = laid(&document, &table(blocks), (400.0, &[]));
+                let lines = glyphs(&bands[0]);
+                let top = |y: f64| ((y - flush) * 1e6).round() / 1e6;
+                let tops = lines.iter().map(|(_, y, _)| top(*y)).collect();
+                (tops, bands[0].height.0)
+            };
+            // What automatic spacing puts above the first paragraph and elsewhere: the
+            // explicit 5 pt where the document turns it off.
+            let (first, other) = if html { (0.0, 14.0) } else { (5.0, 5.0) };
+            let auto = |after| spaced(style, (true, after));
+            assert_eq!(
+                drawn(vec![auto(true), plain()]),
+                (
+                    vec![first, first + 20.0 + other],
+                    first + 20.0 + other + 20.0
+                ),
+                "{mode:?} {html}: before the first paragraph, and after it"
+            );
+            assert_eq!(
+                drawn(vec![auto(false)]),
+                (vec![first], first + 20.0),
+                "{mode:?} {html}: a paragraph alone"
+            );
+            assert_eq!(
+                drawn(vec![plain(), auto(false)]),
+                (vec![0.0, 20.0 + other], 40.0 + other),
+                "{mode:?} {html}: before the second paragraph"
+            );
+            // Explicit space stays above the first paragraph.
+            assert_eq!(
+                drawn(vec![spaced(style, (false, false))]),
+                (vec![5.0], 25.0),
+                "{mode:?} {html}: explicit space"
+            );
+            // None below the last paragraph either: `E-autospacing-first`, cases 16 (alone),
+            // 18 (both paragraphs with automatic space) and 14 (the last of two).
+            assert_eq!(
+                drawn(vec![auto(true)]),
+                (vec![first], first + 20.0 + first),
+                "{mode:?} {html}: a paragraph alone, after it"
+            );
+            assert_eq!(
+                drawn(vec![auto(true), auto(true)]),
+                (
+                    vec![first, first + 20.0 + other],
+                    first + 20.0 + other + 20.0 + first
+                ),
+                "{mode:?} {html}: two paragraphs"
+            );
+            assert_eq!(
+                drawn(vec![plain(), auto(true)]),
+                (vec![0.0, 20.0 + other], 40.0 + other + first),
+                "{mode:?} {html}: after the last paragraph"
+            );
+            // A hypothesis: automatic space stays below a paragraph before a nested table and
+            // above the first one after it.
+            assert_eq!(
+                drawn(vec![auto(true), table(vec![plain()]).into()]),
+                (vec![first, first + 20.0 + other], first + 40.0 + other),
+                "{mode:?} {html}: before a nested table"
+            );
+            assert_eq!(
+                drawn(vec![table(vec![plain()]).into(), auto(false)]),
+                (vec![0.0, 20.0 + other], 40.0 + other),
+                "{mode:?} {html}: after a nested table"
+            );
+            // The cells of the footers of `business/contract-hhs-sow-usability-testing` and
+            // `business/report-hhs-usability-test-plan` and `-report` (mode 12) are centred in
+            // a row of exact height, and the text of one that starts with automatic space
+            // stands level with that of one without it: the space is not in the height that
+            // is centred.
+            let centred = |blocks| cell(blocks).with_vertical_align(CellVerticalAlign::Center);
+            let footer = Table::default()
+                .with_grid([Pt(100.0), Pt(100.0)])
+                .with_props(fixed_props())
+                .with_rows(vec![
+                    row(vec![centred(vec![plain()]), centred(vec![auto(false)])])
+                        .with_height(RowHeight::Exact(Pt(60.0))),
+                ]);
+            let (_, bands) = laid(&document, &footer, (400.0, &[]));
+            let level = glyphs(&bands[0]);
+            assert!(
+                (level[1].1 - level[0].1 - first / 2.0).abs() < 1e-9,
+                "{mode:?} {html}: {level:?}"
+            );
+        }
     }
 
     #[test]
