@@ -55,5 +55,6 @@ Definition of done (CONTRIBUTING.md):
       `tests/ffi-python`.
 - [ ] No check is weakened to make it pass: no `#[allow]` without a `// reason:` comment, no
       skipped tests, no lowered lint levels.
-- [ ] A change of what DOCX to PDF lays out, or of what the PDF shows instead, changes its line
-      in `docs/docx-to-pdf.md`, and the table in README where the line moves to another column.
+- [ ] A change of what DOCX to PDF lays out, of what the PDF shows instead, or of whether the
+      report names it, changes its line in `docs/docx-to-pdf.md`, and the table in README where
+      the line moves to another column.

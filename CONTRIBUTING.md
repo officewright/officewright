@@ -74,9 +74,10 @@ Every change must meet all of these:
    `tests/ffi-python`.
 6. No check is weakened to make it pass: no `#[allow]` without a `// reason:`
    comment, no skipped tests, no lowered lint levels.
-7. A change that adds to what DOCX to PDF lays out, takes a limit away or changes what the
-   PDF shows instead changes its line in `docs/docx-to-pdf.md` in the same pull request,
-   and the table in README where the line moves from one column to another.
+7. A change that adds to what DOCX to PDF lays out, takes a limit away, or changes what the
+   PDF shows instead or whether the report names it, changes its line in
+   `docs/docx-to-pdf.md` in the same pull request, and the table in README where the line
+   moves from one column to another.
 
 ## Commits
 

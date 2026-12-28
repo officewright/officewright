@@ -139,7 +139,7 @@ text, which are drawn on the baseline.
 | EMF and WMF pictures with text that cannot all be drawn, such as right-to-left text, or with text in a font with CFF outlines at the edge of a crop | a grey box |
 | Pictures in formats other than PNG, JPEG, EMF and WMF | a grey box |
 | Pictures cut to a shape, such as a round portrait | the whole picture, as a rectangle |
-| Pictures that are linked and not in the document | a grey box |
+| Pictures that are linked and not in the document | a grey box; nothing for one in VML that names its file only by `r:href` or `src` |
 | Outlines and colour adjustments of pictures | the plain picture |
 | What a crop cuts off a JPEG picture that is damaged or of a rare kind, or off pictures that would take too much time or memory to cut | hidden, but it can still be taken out of the PDF |
 

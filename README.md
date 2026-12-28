@@ -20,12 +20,12 @@ PDF by Word and converted by Officewright.*
 > interface may change from one version to the next.
 >
 > **Free in production** for individuals with non-commercial purposes, non-profits,
-> educational institutions and organizations with less than USD 1M in annual revenue, as long
-> as they do not offer Officewright or its functionality to others as a document library,
-> SDK, API, command-line tool or hosted service, and their product credits it. Everyone else
-> needs a [commercial license](COMMERCIAL.md) for production, which is not on sale yet.
-> Developing, testing and evaluating with it is free for all. The terms are under
-> [License](#license).
+> educational institutions and organizations that, together with their affiliates, have less
+> than USD 1M in annual revenue, as long as they do not offer Officewright or its
+> functionality to others as a document library, SDK, API, command-line tool or hosted
+> service, and their product credits it. Everyone else needs a
+> [commercial license](COMMERCIAL.md) for production, which is not on sale yet. Developing,
+> testing and evaluating with it is free for all. The terms are under [License](#license).
 
 Officewright is a source-available alternative to Spire.Office and Aspose. It is not
 affiliated with, endorsed by or connected to the makers of either product; the
@@ -109,7 +109,8 @@ libraries need glibc 2.28 or newer; the musl libraries need musl and libgcc at r
 (`apk add libgcc` on Alpine), also when linked statically.
 
 The library of 0.1.0 writes PDF files from plain text only. For DOCX build it from source:
-`scripts/install-capi.sh /path/to/officewright` installs the same files.
+`scripts/install-capi.sh /path/to/officewright` installs the same files into that folder, which
+must be new or empty. The script needs [cargo-c](https://github.com/lu-zero/cargo-c).
 
 ```sh
 export PKG_CONFIG_PATH=/path/to/officewright/lib/pkgconfig
@@ -146,10 +147,10 @@ Officewright is source-available under the [Business Source License 1.1](LICENSE
 - Anyone may read, change and redistribute the code, and use it to develop, test and
   evaluate software.
 - Production use is free for individuals acting for non-commercial purposes,
-  non-profits, educational institutions and organizations with less than USD 1M in
-  annual revenue, as long as they do not offer Officewright or its functionality to
-  others as a document library, SDK, API, command-line tool or hosted service, and the
-  product that uses it credits Officewright.
+  non-profits, educational institutions and organizations that, together with their
+  affiliates, have less than USD 1M in annual revenue, as long as they do not offer
+  Officewright or its functionality to others as a document library, SDK, API,
+  command-line tool or hosted service, and the product that uses it credits Officewright.
 - Everyone else needs a [commercial license](COMMERCIAL.md).
 - Each version becomes available under the Apache License 2.0 four years after its
   first public release.
