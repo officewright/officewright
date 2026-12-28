@@ -126,7 +126,8 @@ pub enum Error {
     #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
     /// An image is damaged: truncated, with a wrong checksum of a critical PNG chunk,
     /// missing or invalid headers, or compressed data that does not decompress to the size
-    /// its header gives.
+    /// its header gives; or an image made of pixels has no pixels, or another number of
+    /// samples or alphas than its size asks for.
     MalformedImage {
         /// The image file, `None` for an image in memory.
         path: Option<PathBuf>,
@@ -142,14 +143,15 @@ pub enum Error {
         reason: String,
     },
     #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
-    /// A PNG image's pixel data would take more than 256 MiB.
+    /// The pixel data of a PNG image, or of one made of pixels, would take more than 256 MiB.
     ImageTooLarge {
         /// The image file, `None` for an image in memory.
         path: Option<PathBuf>,
     },
     #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
-    /// The PNG images of a document hold more, once their pixels are taken apart, than their
-    /// files and an [`ImageAllowance`](crate::ImageAllowance) let them.
+    /// The PNG images of a document and those made of pixels hold more, once their pixels are
+    /// taken apart, than their files and an [`ImageAllowance`](crate::ImageAllowance) let
+    /// them.
     DecodedImagesTooLarge {
         /// The image file, `None` for an image in memory.
         path: Option<PathBuf>,
