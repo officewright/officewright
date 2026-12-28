@@ -58,7 +58,7 @@ impl<'a> Translator<'a> {
                 match stack.pop() {
                     Some((_, Close::Fields(open))) => {
                         while content.fields.len() > open {
-                            self.end_field(&mut content);
+                            self.end_unmarked(&mut content);
                         }
                     }
                     Some((_, Close::Link)) => content.push(ir::Inline::link_end()),
@@ -121,7 +121,7 @@ impl<'a> Translator<'a> {
         // there.
         while !content.fields.is_empty() {
             content.keep_list_for_later();
-            self.end_field(&mut content);
+            self.end_unmarked(&mut content);
         }
         content.out
     }
@@ -179,11 +179,11 @@ impl<'a> Translator<'a> {
                 RunContent::FieldChar(FieldCharKind::Begin) => {
                     // A hidden form field shows nothing, whatever its data.
                     let forms = match detail {
-                        Detail::FormField(field) if !format.hidden() => Forms {
-                            kinds: field.kinds(),
-                            nested: self.nested_forms.contains(&field.element()),
-                            format: Some(Box::new(format.clone())),
-                        },
+                        Detail::FormField(field) if !format.hidden() => Forms::new(
+                            field.kinds(),
+                            self.nested_forms.contains(&field.element()),
+                            format.clone(),
+                        ),
                         _ => Forms::default(),
                     };
                     content.begin(style, forms);
@@ -301,6 +301,14 @@ impl<'a> Translator<'a> {
         if let Some(format) = content.end() {
             self.report_run_features(&format, true);
         }
+    }
+
+    /// The end of a field that no mark ends in its paragraph or in the simple field around it.
+    fn end_unmarked(&mut self, content: &mut Content) {
+        if let Some(format) = content.keep_result_of_check_box() {
+            self.report_run_features(&format, true);
+        }
+        self.end_field(content);
     }
 
     /// A field's separator: its result starts, as a link for a `HYPERLINK` field.
@@ -493,10 +501,24 @@ enum Frame {
 #[derive(Default)]
 struct Forms {
     kinds: Vec<FormKind>,
+    /// Whether one of them is a check box.
+    check_box: bool,
     /// Whether the mark is inside another field, in whatever paragraph that one begins.
     nested: bool,
     /// The format of the mark, in which a check box or the entry of a list is drawn.
     format: Option<Box<CharacterFormat>>,
+}
+
+impl Forms {
+    fn new(kinds: Vec<FormKind>, nested: bool, format: CharacterFormat) -> Self {
+        let check_box = |kind: &FormKind| matches!(kind, FormKind::CheckBox { .. });
+        Self {
+            check_box: kinds.iter().any(check_box),
+            kinds,
+            nested,
+            format: Some(Box::new(format)),
+        }
+    }
 }
 
 /// The form field that a field is.
@@ -511,13 +533,16 @@ struct Form {
 /// empty entry of a list whose default is past its entries is as wide is a hypothesis.
 const EMPTY_ENTRY: &str = "\u{2002}\u{2002}\u{2002}\u{2002}\u{2002}";
 
+/// The name of the field that is a check box of a form.
+const CHECK_BOX: &str = "FORMCHECKBOX";
+
 /// The first of `forms` that is the field `instruction` names. Word writes the data of that
 /// field alone; that it reads the data of no other is a hypothesis until a Word render.
 fn form_named(instruction: &FieldInstruction, forms: Forms) -> Option<Form> {
     let mut kinds = forms.kinds.into_iter();
     let kind = kinds.find(|kind| {
         instruction.name().eq_ignore_ascii_case(match kind {
-            FormKind::CheckBox { .. } => "FORMCHECKBOX",
+            FormKind::CheckBox { .. } => CHECK_BOX,
             FormKind::DropDown(_) => "FORMDROPDOWN",
         })
     })?;
@@ -560,7 +585,8 @@ impl Content {
     /// result is read, after the inlines of the result of the outermost field, which goes
     /// after the inlines so far when it ends. None inside a field's instruction, which
     /// shows nothing.
-    fn place(&self) -> Option<Place> {
+    fn place(&mut self) -> Option<Place> {
+        self.start_result_of_check_box();
         if !self.instructions.is_empty() {
             return None;
         }
@@ -581,6 +607,7 @@ impl Content {
     fn push(&mut self, inline: ir::Inline) {
         #[cfg(test)]
         super::work(|work| work.inlines += 1);
+        self.start_result_of_check_box();
         match self.fields.last() {
             None => self.out.push(inline),
             // Content between a field's beginning and its separator is its instruction,
@@ -646,6 +673,7 @@ impl Content {
     }
 
     fn begin(&mut self, style: ir::RunStyleId, forms: Forms) {
+        self.start_result_of_check_box();
         self.instructions.push(self.fields.len());
         self.fields.push(Frame::Instruction {
             text: String::new(),
@@ -658,6 +686,10 @@ impl Content {
     fn instruction(&mut self, more: &str) {
         if let Some(Frame::Instruction { text, cut, .. }) = self.fields.last_mut() {
             for c in more.chars() {
+                // The name comes first, whatever space is before it.
+                if text.is_empty() && c.is_whitespace() {
+                    continue;
+                }
                 if text.len() + c.len_utf8() > MAX_INSTRUCTION {
                     *cut = true;
                     break;
@@ -689,6 +721,14 @@ impl Content {
         let style = *style;
         let form = form_named(&instruction, std::mem::take(forms));
         let takes_style = form.is_none();
+        let check_box = match &form {
+            Some(Form {
+                kind: FormKind::CheckBox { checked, size },
+                nested: false,
+                ..
+            }) => Some(ir::Inline::check_box(*checked, *size, style)),
+            _ => None,
+        };
         let start = self.results.len();
         if let Some(top) = self.fields.last_mut() {
             *top = Frame::Result {
@@ -705,7 +745,28 @@ impl Content {
         if takes_style {
             self.unstyled.push(self.fields.len().saturating_sub(1));
         }
+        // The box stands before what follows it, for a field that no mark ends.
+        if let Some(check_box) = check_box {
+            self.push(check_box);
+        }
         separated
+    }
+
+    /// Starts the result of the innermost field if it is a check box whose name something
+    /// follows without a separator between them, so that a field that lacks both its marks
+    /// loses no text either: a hypothesis until a Word render.
+    fn start_result_of_check_box(&mut self) {
+        let Some(Frame::Instruction { text, forms, .. }) = self.fields.last() else {
+            return;
+        };
+        let named = |text: &str| {
+            let (name, rest) = text.split_at_checked(CHECK_BOX.len())?;
+            let ends = rest.chars().next().is_none_or(char::is_whitespace);
+            Some(ends && name.eq_ignore_ascii_case(CHECK_BOX))
+        };
+        if forms.check_box && named(text) == Some(true) {
+            self.separate();
+        }
     }
 
     /// Starts a link at the start of the result of the field just separated.
@@ -717,9 +778,8 @@ impl Content {
     }
 
     /// Makes the innermost field, which ends in a later paragraph, one of no form if it is a
-    /// drop-down list: it may hold its result there, where that is shown. A check box, which
-    /// shows no result, is drawn in the paragraph its field begins in: a hypothesis until a
-    /// Word render, as is where Word shows the list's entry.
+    /// drop-down list: it may hold its result there, where that is shown. Where Word shows the
+    /// list's entry is a hypothesis until a Word render.
     fn keep_list_for_later(&mut self) {
         let is_list = |kind: &FormKind| matches!(kind, FormKind::DropDown(_));
         match self.fields.last_mut() {
@@ -731,13 +791,32 @@ impl Content {
         }
     }
 
+    /// Makes the innermost field, which no mark ends in its paragraph or in the simple field
+    /// around it, one of no form if it is a check box that something follows. That may be text
+    /// of the document whose field lacks its end, so it stays, after the box, where a result up
+    /// to an end would be hidden. That Word draws the box there and shows this text is a
+    /// hypothesis until a Word render. Returns the format of the box, if it is drawn.
+    fn keep_result_of_check_box(&mut self) -> Option<Box<CharacterFormat>> {
+        let Some(Frame::Result { form, start, .. }) = self.fields.last_mut() else {
+            return None;
+        };
+        // The box is the first of the result, if there is one.
+        let boxed = form.as_ref().is_some_and(|form| !form.nested);
+        let after_box = *start + usize::from(boxed);
+        self.showing.last().filter(|&&at| at >= after_box)?;
+        let form = form.take_if(|form| matches!(form.kind, FormKind::CheckBox { .. }))?;
+        // In the instruction of a field that never ends it is not drawn.
+        form.format
+            .filter(|_| boxed && self.instructions.is_empty())
+    }
+
     /// Ends the innermost field, and returns the format of what it shows from its form field
     /// data, if anything. The drop-down list of a form shows its chosen entry, and a check box
-    /// its box, whatever the document stores as their result, as in Word
-    /// (`word-rules/E-form-fields.docx`, cases 22, 23 and 28 to 39); inside another field
-    /// neither shows anything (MS-OI29500 2.1.473 a, 2.1.474 a). The entry and the box have
-    /// the style the field began in, whatever that of a stored result: a hypothesis, since the
-    /// cases have one format throughout.
+    /// its box, whatever the document stores as their result up to the mark that ends them, as
+    /// in Word (`word-rules/E-form-fields.docx`, cases 22, 23 and 28 to 39); inside another
+    /// field neither shows anything (MS-OI29500 2.1.473 a, 2.1.474 a). The entry and the box
+    /// have the style the field began in, whatever that of a stored result: a hypothesis, since
+    /// the cases have one format throughout.
     fn end(&mut self) -> Option<Box<CharacterFormat>> {
         let at = self.fields.len().saturating_sub(1);
         let (kind, format, case, start, style, form) = match self.fields.pop() {

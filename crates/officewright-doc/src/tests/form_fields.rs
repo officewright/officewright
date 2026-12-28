@@ -407,7 +407,7 @@ fn a_check_box_that_ends_in_the_next_paragraph_is_drawn_where_it_begins() {
     };
     let (before, after) = (text_run("a"), text_run("b"));
     let body = format!("<w:p>{before}{open_field}{after}</w:p><w:p>{end}{after}</w:p>");
-    assert_eq!(texts(&body), ["a[off]", "b"]);
+    assert_eq!(texts(&body), ["a[off]b", "b"]);
     // So is one whose separator is there too, but not one in a field that ends there as well.
     let (begin, rest) = field
         .split_once(r#"<w:r><w:rPr></w:rPr><w:fldChar w:fldCharType="separate">"#)
@@ -422,6 +422,185 @@ fn a_check_box_that_ends_in_the_next_paragraph_is_drawn_where_it_begins() {
         let body =
             format!("<w:p>{outer_begin}{begin}</w:p><w:p>{rest}{outer_end}{outer_end}</w:p>");
         assert_eq!(texts(&body), ["", ""], "{body}");
+    }
+}
+
+/// The parts of the complex field `whole`: its beginning with its instruction, its separator,
+/// and its end.
+fn parts(whole: &str) -> [&str; 3] {
+    let mark = |kind: &str| whole.find(&format!(r#"w:fldCharType="{kind}""#)).unwrap();
+    let run = |at: usize| whole[..at].rfind("<w:r>").unwrap();
+    let (separator, end) = (run(mark("separate")), run(mark("end")));
+    [&whole[..separator], &whole[separator..end], &whole[end..]]
+}
+
+#[test]
+fn text_after_a_check_box_stays_where_no_mark_ends_the_field() {
+    let data = "<w:checkBox><w:checked/></w:checkBox>";
+    let field = form("FORMCHECKBOX", data, Some(""), "");
+    let [begin, separator, end] = parts(&field);
+    let whole = around("SPLIT");
+    let [outer_begin, outer_separator, _] = parts(&whole);
+    let (b, c, d) = (text_run("b"), text_run("c"), text_run("d"));
+    let paragraph = |inside: &str| format!("<w:p>{}{inside}</w:p>", text_run("a"));
+    let cell = |inside: &str| format!("<w:tc>{}</w:tc>", paragraph(inside));
+    let simple = |inside: &str| format!(r#"<w:fldSimple w:instr="QUOTE">{inside}</w:fldSimple>"#);
+    // With its separator or without it: what follows the box is no instruction.
+    for open_field in [format!("{begin}{separator}"), begin.to_owned()] {
+        for (body, expected) in [
+            // No mark ends it at all.
+            (paragraph(&format!("{open_field}{b}")), "a[on]b"),
+            (
+                paragraph(&format!("{open_field}{b}{open_field}{c}")),
+                "a[on]b[on]c",
+            ),
+            (
+                paragraph(&format!("{open_field}{open_field}{b}")),
+                "a[on][on]b",
+            ),
+            // The one that has a mark hides its result alone.
+            (
+                paragraph(&format!("{open_field}{b}{open_field}{c}{end}{d}")),
+                "a[on]b[on]d",
+            ),
+            (
+                paragraph(&format!("{open_field}{b}{field}{c}")),
+                "a[on]b[on]c",
+            ),
+            (
+                paragraph(&format!("{open_field}{b}{}{d}", around(&c))),
+                "a[on]bcd",
+            ),
+            (
+                paragraph(&format!("{open_field}{b}{}{d}", simple(&c))),
+                "a[on]bcd",
+            ),
+            // It ends in the next paragraph, or in the next cell.
+            (
+                paragraph(&format!("{open_field}{b}")) + &paragraph(&format!("{c}{end}{d}")),
+                "a[on]bacd",
+            ),
+            (
+                format!(
+                    "<w:tbl><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr>{}{}</w:tr></w:tbl><w:p/>",
+                    cell(&format!("{open_field}{b}")),
+                    cell(&format!("{c}{end}{d}"))
+                ),
+                "a[on]bacd",
+            ),
+            // Inside another field that nothing ends either, and in the result of one that ends
+            // with it, where Word draws no box.
+            (
+                paragraph(&format!("{outer_begin}{outer_separator}{b}{open_field}{c}")),
+                "ab[on]c",
+            ),
+            (
+                paragraph(&format!("{}{d}", simple(&format!("{b}{open_field}{c}")))),
+                "abcd",
+            ),
+            // But in the instruction of a field that nothing separates, it shows as little as
+            // other text there.
+            (paragraph(&format!("{outer_begin}{open_field}{b}")), "a"),
+        ] {
+            let (text, report) = text_with_report(&body);
+            assert_eq!((text.as_str(), report), (expected, vec![]), "{body}");
+        }
+    }
+}
+
+#[test]
+fn what_follows_the_name_of_a_check_box_is_its_result() {
+    let begin = |name: &str, data: &str| {
+        let field = form(name, data, Some(""), "");
+        parts(&field)[0].to_owned()
+    };
+    let shown = |inside: &str| shown_with_report(inside).0;
+    let data = "<w:checkBox/>";
+    // In any case, before a switch, and in pieces.
+    for name in ["formCheckBox", r"FORMCHECKBOX \* MERGEFORMAT"] {
+        assert_eq!(shown(&begin(name, data)), "a[off]b", "{name}");
+    }
+    let code = |text: &str| format!("<w:r><w:instrText>{text}</w:instrText></w:r>");
+    let pieces = begin("FORMCHECK", data).replace("CHECK ", "CHECK") + &code("BOX");
+    assert_eq!(shown(&pieces), "a[off]b");
+    // The instruction of a field of another name, or without the data, takes in what follows,
+    // and so does one whose name is not whole yet.
+    for (name, data) in [
+        ("FORMCHECKBOXES", data),
+        ("FORMTEXT", data),
+        ("FORMDROPDOWN", data),
+        ("FORMCHECKBOX", ""),
+        ("FORMCHECK", data),
+        ("", data),
+    ] {
+        assert_eq!(shown(&begin(name, data)), "a", "{name}");
+    }
+}
+
+#[test]
+fn a_check_box_that_no_mark_ends_keeps_what_follows_it_whole() {
+    // A link and a bookmark after the name, with no separator: both ends of the link stay.
+    let field = form("FORMCHECKBOX", "<w:checkBox/>", Some(""), "");
+    let [begin, separator, _] = parts(&field);
+    let mark = r#"<w:bookmarkStart w:id="0" w:name="Here"/><w:bookmarkEnd w:id="0"/>"#;
+    let link = r#"<w:hyperlink w:anchor="Here"><w:r><w:t>to</w:t></w:r></w:hyperlink>"#;
+    let translation = translate(&open(&format!("<w:p>{begin}{link}{mark}</w:p>")));
+    let [ir::Inline::Field(whole)] = paragraphs(&translation)[0].inlines() else {
+        panic!("one field");
+    };
+    assert!(matches!(
+        whole.result(),
+        [
+            ir::Inline::CheckBox { .. },
+            ir::Inline::LinkStart { .. },
+            ir::Inline::Text { .. },
+            ir::Inline::LinkEnd,
+            ir::Inline::Bookmark { .. }
+        ]
+    ));
+    // A text box after it is translated, and its report gives the place it has.
+    let reference = r#"<w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>"#;
+    let boxed = inline(&shape("", reference, ""));
+    for open_field in [begin.to_owned(), format!("{begin}{separator}")] {
+        let body = format!("<w:p>{open_field}{boxed}</w:p>");
+        let translation = translate(&open(&body));
+        let places: Vec<String> = translation
+            .left_out()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            places,
+            [
+                "sections[0].blocks[0].inlines[0].result[1].content.blocks[0].inlines: a reference to a footnote inside a text box is left out"
+            ],
+            "{body}"
+        );
+        let [ir::Inline::Field(whole)] = paragraphs(&translation)[0].inlines() else {
+            panic!("one field");
+        };
+        assert!(matches!(whole.result()[1], ir::Inline::Object(_)));
+    }
+    // A drop-down list in a simple field hides what follows it there.
+    let field = form("FORMDROPDOWN", &list("", &["Alpha"]), Some(""), "");
+    let [begin_list, separator_list, _] = parts(&field);
+    let simple = format!(
+        r#"<w:fldSimple w:instr="QUOTE">{begin_list}{separator_list}{}</w:fldSimple>"#,
+        text_run("q")
+    );
+    assert_eq!(shown_with_report(&simple).0, "ab");
+    // With nothing to keep, or only a bookmark, the box alone is drawn, and no result is said
+    // to be shown.
+    for after in ["", mark] {
+        let body = format!("<w:p>{begin}{separator}{after}</w:p>");
+        let translation = translate(&open(&body));
+        let inlines = paragraphs(&translation)[0].inlines();
+        assert!(
+            !inlines
+                .iter()
+                .any(|inline| matches!(inline, ir::Inline::Field(_)))
+        );
+        assert_eq!(shown(inlines), OFF);
     }
 }
 
@@ -668,21 +847,39 @@ fn a_check_box_has_the_style_of_its_field_and_loses_what_text_loses() {
     // Also of one that the paragraph ends, but not of one inside another field.
     let field = form("FORMCHECKBOX", "<w:checkBox/>", Some("SPLIT"), format);
     let (open_field, _) = field.split_once("SPLIT").unwrap();
-    let body = format!("<w:p>{open_field}</w:p><w:p/>");
-    assert_eq!(text_with_report(&body), (OFF.to_owned(), expected));
+    for (after, text) in [("", OFF), (&*text_run("b"), "[off]b")] {
+        let body = format!("<w:p>{open_field}{after}</w:p><w:p/>");
+        let reported = (text.to_owned(), expected.clone());
+        assert_eq!(text_with_report(&body), reported);
+    }
     let inside = around(&form("FORMCHECKBOX", "<w:checkBox/>", None, format));
     assert_eq!(shown_with_report(&inside), ("ab".to_owned(), Vec::new()));
+    // Nor of one that no mark ends in a simple field, or in the instruction of a field that
+    // never ends.
+    let open_field = open_field.to_owned() + &text_run("q");
+    let simple = format!(r#"<w:fldSimple w:instr="QUOTE">{open_field}</w:fldSimple>"#);
+    assert_eq!(shown_with_report(&simple), ("aqb".to_owned(), Vec::new()));
+    let whole = around("");
+    let endless = parts(&whole)[0].to_owned() + &open_field;
+    assert_eq!(shown_with_report(&endless), ("a".to_owned(), Vec::new()));
 }
 
 #[test]
 fn thousands_of_check_boxes_take_time_in_proportion() {
-    let work = |count: usize| {
-        let data = "<w:checkBox><w:sizeAuto/><w:checked/></w:checkBox>";
-        let boxes = form("FORMCHECKBOX", data, Some(""), "").repeat(count);
-        let document = open(&format!("<w:p>{boxes}</w:p>"));
-        let (translation, work) = work_of(|work| work.inlines, || translate(&document));
-        assert_eq!(paragraphs(&translation)[0].inlines().len(), count);
-        work
-    };
-    assert_eq!(work(3000), 10 * work(300));
+    let data = "<w:checkBox><w:sizeAuto/><w:checked/></w:checkBox>";
+    let field = form("FORMCHECKBOX", data, Some(""), "");
+    let [begin, separator, _] = parts(&field);
+    // Ended by a mark, and each inside the one before, since no mark ends any.
+    let endless = [begin.to_owned(), format!("{begin}{separator}")];
+    for one in [field.clone()].into_iter().chain(endless) {
+        let one = one + &text_run("b");
+        let work = |count: usize| {
+            let document = open(&format!("<w:p>{}</w:p>", one.repeat(count)));
+            let (translation, work) = work_of(|work| work.inlines, || translate(&document));
+            let text = shown(paragraphs(&translation)[0].inlines());
+            assert_eq!(text, "[on]b".repeat(count));
+            work
+        };
+        assert_eq!(work(3000), 10 * work(300));
+    }
 }
