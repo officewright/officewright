@@ -238,7 +238,16 @@ mod tests {
         // And before an object and Chinese text, whatever it starts with (cases 13 and 15 to
         // 19), but not before a closing bracket.
         let object = PLACEHOLDER_OBJECT.to_string();
-        for after in [object.as_str(), "京", "「京」", "（京）", "Ａ", "１", "￥"] {
+        for after in [
+            object.as_str(),
+            "京",
+            "「京」",
+            "（京）",
+            "︵京︶",
+            "Ａ",
+            "１",
+            "￥",
+        ] {
             let text = format!("東/{after}");
             assert_eq!(
                 allowed(&BreakMap::new(&text, true)).first(),
@@ -261,6 +270,9 @@ mod tests {
         for word in ["\u{1112}\u{1161}\u{1100}", "ㄱㄴ", "ﾡﾢ", "한a1국,조"] {
             assert!(allowed(&BreakMap::new(word, true)).is_empty(), "{word}");
         }
+        // A sign of the Hangul script that is no letter is not taken for one: a line ends
+        // between two circled letters, as UAX #14 has it (a hypothesis).
+        assert_eq!(allowed(&BreakMap::new("㉠㉡", true)), [3]);
         // With word wrap off, between any two syllables, after the solidus and after a comma.
         assert_eq!(allowed(&BreakMap::new("한국/조선", false)), [3, 7, 10]);
         assert_eq!(allowed(&BreakMap::new("국,조", false)), [4]);

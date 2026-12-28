@@ -3614,26 +3614,34 @@ mod tests {
 
     #[test]
     fn a_line_of_tabs_alone_is_as_tall_as_an_empty_one() {
+        use crate::ir::VerticalPosition;
         use crate::metrics::{TypoRule, line_metrics};
         use crate::testing::face;
         // Word's render of `E-tab-line-height.docx`, cases 13 to 15 (#801): a line that holds
         // only a tab is as tall as an empty line of the paragraph's mark. Here the mark has
         // 10 pt and the tab 20; with a dot leader the line draws as far down as its dots.
         let book = book(vec![minimal()]);
-        let line = |leader: TabLeader| {
+        let line = |leader: TabLeader, vertical: VerticalPosition, typed: bool| {
             let mut document = Document::default();
-            let [mark, tab] = [10.0, 20.0].map(|size| {
+            let mut style = |size, vertical| {
                 document.add_run_style(
                     RunStyle::default()
                         .with_fonts(RunFonts::new("Officewright Test"))
-                        .with_size(Pt(size)),
+                        .with_size(Pt(size))
+                        .with_vertical(vertical),
                 )
-            });
+            };
+            let mark = style(10.0, VerticalPosition::Baseline);
+            let tab = style(20.0, vertical);
             let stop = crate::ir::TabStop::default().with_position(Pt(100.0));
             let props = ParagraphProps::default().with_tabs([stop.with_leader(leader)]);
             let paragraph = Paragraph::new(mark)
                 .with_props(props)
-                .with_inlines([Inline::tab(tab)]);
+                .with_inlines([if typed {
+                    Inline::text("A", tab)
+                } else {
+                    Inline::tab(tab)
+                }]);
             let mut fonts = Fonts::new(&book);
             let mut shaper = Shaper::new();
             let location = Location::default();
@@ -3651,12 +3659,17 @@ mod tests {
         let of = |size| line_metrics(&face(minimal()), Pt(size), TypoRule::default());
         let (mark, tab) = (of(10.0), of(20.0));
         let empty = mark.ascent.0 + mark.leading.0 + mark.descent.0;
-        let (height, glyphs) = line(TabLeader::None);
+        let (height, glyphs) = line(TabLeader::None, VerticalPosition::Baseline, false);
         assert!((height - empty).abs() < 1e-9, "{height}");
         assert!((glyphs - mark.descent.0).abs() < 1e-9, "{glyphs}");
-        let (height, glyphs) = line(TabLeader::Dot);
+        let (height, glyphs) = line(TabLeader::Dot, VerticalPosition::Baseline, false);
         assert!((height - empty).abs() < 1e-9, "{height}");
         assert!((glyphs - tab.descent.0).abs() < 1e-9, "{glyphs}");
+        // The dots of a subscript's leader are drawn as small as its text is, and reach as
+        // far down.
+        let (_, dots) = line(TabLeader::Dot, VerticalPosition::Subscript, false);
+        let (_, typed) = line(TabLeader::None, VerticalPosition::Subscript, true);
+        assert!((dots - typed).abs() < 1e-9, "{dots} {typed}");
     }
 
     #[test]

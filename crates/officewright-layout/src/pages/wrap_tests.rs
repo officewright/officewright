@@ -2264,6 +2264,8 @@ fn before_word_2013_a_tab_takes_no_stop_past_the_end_of_a_line_over_an_object_it
         ((60.0, 50.0), 200.0, (210.0, 80.0)),
         // A picture in the right margin, from 290 to 300, with a stop at 275, at 295.
         ((10.0, 50.0), 270.0, (275.0, 0.0)),
+        // A stop on the object's left side is over it: at 200 from the margin, at 220.
+        ((60.0, 50.0), 200.0, (200.0, 80.0)),
     ];
     for (size, across, tab) in cases {
         let document = document(|style, document| {
@@ -2361,7 +2363,12 @@ fn before_word_2013_a_tab_takes_no_stop_past_the_end_of_a_line_over_an_object_it
     // end indent of 80, the line from 20 to 200: before a picture from 240 to 280, a stop
     // at 190 from the margin, at 210, whose word ends at 234; past a picture from 220 to
     // 240, a stop at 230, at 250.
-    for (size, across, stop) in [((40.0, 50.0), 220.0, 190.0), ((20.0, 50.0), 200.0, 230.0)] {
+    // One on the right side of a picture from 220 to 240, at 240, is past it.
+    for (size, across, stop) in [
+        ((40.0, 50.0), 220.0, 190.0),
+        ((20.0, 50.0), 200.0, 230.0),
+        ((20.0, 50.0), 200.0, 220.0),
+    ] {
         let document = document(|style, document| {
             let wrapping = Wrapping::square([0.0; 4]);
             let object = picture(document, size, at(across), from_paragraph(0.0), wrapping);

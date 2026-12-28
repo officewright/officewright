@@ -606,6 +606,23 @@ mod tests {
     }
 
     #[test]
+    fn a_substitution_is_reported_when_its_family_is_asked_for_in_another_case() {
+        // The resolver compares requests without regard to case, and keeps the first
+        // spelling; the report goes back over that one, and another asks again.
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let mark = fonts.mark();
+        fonts.choose("Gone Font", false, false);
+        fonts.rewind(&mark);
+        fonts.choose(" GONE FONT ", false, false);
+        let substituted = messages(fonts)
+            .iter()
+            .filter(|message| message.contains("Gone Font"))
+            .count();
+        assert_eq!(substituted, 1);
+    }
+
+    #[test]
     fn a_face_is_asked_once_for_a_character_it_has() {
         // Issue #799: a document asks for the same characters again and again. The test
         // font has a space and "A", not "B", nor the characters whose codes share the low
