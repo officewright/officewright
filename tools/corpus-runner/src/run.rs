@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::Options;
 use crate::content;
+use crate::features;
 use crate::metrics;
 use crate::report::{self, Baseline, ChildExit, FileResult, Report, Status};
 
@@ -448,6 +449,9 @@ fn run_all(
                     Ok(scanned) => {
                         result.content = Some(scanned.kinds);
                         result.stories_not_shown = Some(scanned.stories_not_shown);
+                        let entries = result.layout_report.as_deref().unwrap_or_default();
+                        result.broken_links =
+                            features::broken_links(entries, scanned.bookmarks.as_ref());
                     }
                     Err(error) => result.content_error = Some(error),
                 }

@@ -82,6 +82,10 @@ pub struct FileResult {
     /// and type no section of the document shows, whose fonts row 11 does not check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stories_not_shown: Option<Vec<String>>,
+    /// With `--render`: the messages of the layout's report about links to bookmarks the
+    /// document itself lacks (`features::broken_links`), which row 12 leaves out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broken_links: Vec<String>,
 }
 
 /// What a child process did: its exit, what it printed, and whether it was stopped.
@@ -119,6 +123,7 @@ pub fn classify(
         content: None,
         content_error: None,
         stories_not_shown: None,
+        broken_links: Vec::new(),
     };
     let first_line = |text: &str| {
         text.lines()
@@ -599,6 +604,7 @@ mod tests {
             content: None,
             content_error: None,
             stories_not_shown: None,
+            broken_links: Vec::new(),
         }
     }
 

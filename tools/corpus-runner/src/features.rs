@@ -1,9 +1,12 @@
 //! Which entries of the layout's report degrade a required feature, for gate row 12. The
 //! required features are those the release criterion of Milestone 4 names: all of phase 1
 //! of the plan and, of phase 2, footnotes and endnotes, picture cropping and rotation by
-//! 90 degrees, basic text boxes and hyperlinks. The rest of phase 2 and what the plan
-//! leaves for later degrade with an entry and are not required; nor is what phase 1 lays
-//! out otherwise on purpose and reports, such as floating tables laid out in the text.
+//! 90 degrees, basic text boxes and hyperlinks; but numbers in words and ordinals in
+//! languages other than English and German, and borders of paragraphs in styles other than
+//! single, thick and double, are not required of the first release. The rest of phase 2 and
+//! what the plan leaves for later degrade with an entry and are not required; nor is what
+//! phase 1 lays out otherwise on purpose and reports, such as floating tables laid out in
+//! the text.
 //!
 //! An entry is told by its kind, `feature-unsupported`, and by words of its message. An
 //! entry of that kind that no line below names is counted as degrading a required feature
@@ -13,6 +16,14 @@
 //! w:… is left out", "an inline … element is left out", "an element in a run is left out")
 //! and the note that more entries are not listed: text may be lost there, so they stay
 //! unclassed on purpose.
+//!
+//! A link to a bookmark the document itself lacks leads nowhere in Word either. Its entry has
+//! the words of one about a bookmark that is there and no page shows, so the run tells the two
+//! apart by the document's markup ([`broken_links`]), and row 12 leaves the first out.
+
+use std::collections::BTreeSet;
+
+use crate::child::LayoutEntry;
 
 /// What an entry of the layout's report does to the required features.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -30,6 +41,14 @@ pub enum Class {
 /// message contains classes it.
 pub const MESSAGES: [(&str, Option<&str>); 160] = [
     // Paragraphs: borders and shading (phase 1).
+    // Not required of the first release (decided 2026-12-28): phase 1 of the plan names single,
+    // thick and double borders only. Outside documents have others: of 2,286,
+    // thinThickSmallGap in 17, thickThinSmallGap in 16, dotted in 4, dashed in 1 (#1029).
+    (
+        "paragraph borders are not drawn yet in styles other than",
+        None,
+    ),
+    // Required: borders in notes and beside the paragraph (w:bar).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
     // Footnotes and endnotes (phase 2, required).
@@ -92,17 +111,12 @@ pub const MESSAGES: [(&str, Option<&str>); 160] = [
         "spacing between table cells is laid out as none",
         Some("tables"),
     ),
-    // Fields: PAGE, NUMPAGES and SECTIONPAGES (phase 1), and the formats of numbers;
-    // list and note numbers in words first, before the line that matches them all.
-    (
-        "list numbers in words and ordinals in languages",
-        Some("lists"),
-    ),
-    (
-        "note numbers in words and ordinals in languages",
-        Some("notes"),
-    ),
-    ("numbers in words and ordinals in languages", Some("fields")),
+    // Fields: PAGE, NUMPAGES and SECTIONPAGES (phase 1), and the formats of numbers.
+    // Not required of the first release: numbers in words and ordinals in languages other than
+    // English and German, in fields, lists and notes. Phase 1 of the plan names ordinals among
+    // the formats of lists and no language, so for them this is an exception, decided
+    // 2026-12-28; none of 2,286 outside documents has either.
+    ("numbers in words and ordinals in languages", None),
     (
         "a page field in the body text shows the number",
         Some("fields"),
@@ -246,6 +260,8 @@ pub const MESSAGES: [(&str, Option<&str>); 160] = [
     ("chapter numbers before page numbers", None),
     ("a page number (w:pgnum) inside a field", None),
     ("is laid out as justified", None),
+    // Links (phase 2, required), but for those `broken_links` finds.
+    (LINK_TO_BOOKMARK, Some("links")),
     // Not required: limits, and markup that is damaged or that Word does not make.
     ("bar tabs of a paragraph are drawn", None),
     ("a tab leader that would take more than", None),
@@ -294,6 +310,46 @@ pub const MESSAGES: [(&str, Option<&str>); 160] = [
     ),
 ];
 
+/// How the layout's entry about a link to a bookmark that no page shows starts; the name
+/// follows in quotes.
+const LINK_TO_BOOKMARK: &str = "a link to the bookmark";
+
+/// How much of a bookmark's name that entry quotes, as `render.rs` of the layout cuts it.
+const QUOTED_NAME: usize = 64;
+
+/// The messages of `entries` about links to bookmarks that are not among `bookmarks`, the names
+/// the document has: links that are broken in the document itself. None is when its bookmarks
+/// are not known. Names are compared without case, so that a link that may work counts as one;
+/// `_top`, which Word writes for the top of the document, needs no bookmark.
+pub fn broken_links(entries: &[LayoutEntry], bookmarks: Option<&BTreeSet<String>>) -> Vec<String> {
+    let Some(bookmarks) = bookmarks else {
+        return Vec::new();
+    };
+    let start = |name: &str| {
+        let mut quoted: String = name.chars().take(QUOTED_NAME).collect();
+        if quoted.len() < name.len() {
+            quoted.push('…');
+        }
+        format!("{LINK_TO_BOOKMARK} {quoted:?},").to_lowercase()
+    };
+    let there: Vec<String> = bookmarks
+        .iter()
+        .map(String::as_str)
+        .chain(["_top"])
+        .map(start)
+        .collect();
+    entries
+        .iter()
+        .map(|entry| &entry.message)
+        .filter(|message| {
+            let message = message.to_lowercase();
+            message.starts_with(LINK_TO_BOOKMARK)
+                && !there.iter().any(|start| message.starts_with(start))
+        })
+        .cloned()
+        .collect()
+}
+
 /// The class of a report entry.
 pub fn classify(kind: &str, message: &str) -> Class {
     if kind != "feature-unsupported" {
@@ -317,8 +373,17 @@ mod tests {
     fn the_messages_of_today_are_classed() {
         let cases = [
             (
-                "paragraph borders are not drawn yet",
+                "paragraph borders are not drawn yet in notes",
                 Class::Required("paragraph borders"),
+            ),
+            (
+                "paragraph borders are not drawn yet beside the paragraph (w:bar)",
+                Class::Required("paragraph borders"),
+            ),
+            (
+                "paragraph borders are not drawn yet in styles other than single, thick and \
+                 double: such a border is drawn as a plain line of its kind",
+                Class::NotRequired,
             ),
             (
                 "endnotes are not laid out yet: their texts are left out",
@@ -603,12 +668,17 @@ mod tests {
             (
                 "list numbers in words and ordinals in languages other than English and \
                  German are written in English",
-                Class::Required("lists"),
+                Class::NotRequired,
+            ),
+            (
+                "note numbers in words and ordinals in languages other than English and \
+                 German are written in English",
+                Class::NotRequired,
             ),
             (
                 "numbers in words and ordinals in languages other than English and German \
                  are written in English",
-                Class::Required("fields"),
+                Class::NotRequired,
             ),
             (
                 "right-to-left text is laid out from left to right, its characters in the \
@@ -662,6 +732,10 @@ mod tests {
                 "a VML drawing's shapes other than its first line or horizontal rule are left \
                  out (w:pict)",
                 Class::NotRequired,
+            ),
+            (
+                "a link to the bookmark \"Terms\", which no page shows, is left out",
+                Class::Required("links"),
             ),
             // Markup the translation does not know: possibly text that is lost.
             ("a block-level w:altChunk is left out", Class::Unclassified),
