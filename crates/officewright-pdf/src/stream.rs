@@ -8,6 +8,7 @@ use miniz_oxide::deflate::core::{
 use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 
 use crate::blocks::{Object, Placed, SideBySide};
+use crate::parts::CUT_LEVEL;
 
 /// How a [`Document`](crate::Document) stores the data of its streams: the content of
 /// its pages, the programs and ToUnicode maps of its embedded fonts, and the samples and
@@ -270,10 +271,11 @@ impl Kept {
         })
     }
 
-    /// Keeps `data` compressed, whether or not that makes it shorter; `None` if that takes more
-    /// than `room` bytes, which shows once that many are compressed.
+    /// Keeps `data`, filtered rows of a picture, compressed as parts cut out of such rows are,
+    /// whether or not that makes it shorter; `None` if that takes more than `room` bytes, which
+    /// shows once that many are compressed.
     pub(crate) fn compressed_within(data: &[u8], room: usize) -> Option<Self> {
-        let mut stream = Zlib::new(PICTURE_LEVEL, room);
+        let mut stream = Zlib::new(CUT_LEVEL, room);
         stream.write(data)?;
         stream.finish(None)
     }
@@ -347,7 +349,6 @@ mod tests {
     use miniz_oxide::inflate::decompress_to_vec_zlib;
 
     use super::*;
-    use crate::parts::CUT_LEVEL;
 
     /// The bytes of `object` one after another.
     fn bytes(object: &StreamObject<'_>) -> Vec<u8> {
