@@ -6139,6 +6139,8 @@ mod tests {
                 text("A"),
             ],
             vec![text("AA"), at(&mut document, character)],
+            // After a letter with a combining mark, which is one character with it.
+            vec![text("Aq\u{301}"), at(&mut document, character), text("A")],
         ];
         let expected = [
             vec![26.0],
@@ -6148,6 +6150,7 @@ mod tests {
             vec![26.0],
             vec![26.0, 26.0],
             vec![32.0, 32.0],
+            vec![26.0],
             vec![26.0],
         ];
         for (inlines, expected) in paragraphs.into_iter().zip(expected) {
@@ -9638,6 +9641,106 @@ mod tests {
                 assert!(*index < above.0, "{items:?}");
                 assert!((above.1 + 20.0 - top).abs() < 1e-9, "{items:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_note_that_goes_on_at_a_paragraph_fills_no_space_above_it() {
+        use crate::ir::{ColorValue, Note, NoteKind, NotePosition, Shading};
+        // Twelve shaded paragraphs of one line, 12 pt after each, in a note cut over pages:
+        // on the page it goes on, the space above its first paragraph there is not laid
+        // out, so nothing fills it; the spaces between those that follow are filled.
+        let fill = officewright_core::Color::rgb(217, 217, 217);
+        let document = with_notes(
+            setup(),
+            NotePosition::PageBottom,
+            Inline::separator,
+            |document, style, _| {
+                let paragraphs: Vec<Block> = (0..12)
+                    .map(|_| {
+                        let shading = Shading::default().with_fill(ColorValue::Rgb(fill));
+                        lines(style, 1, spacing(0.0, 12.0).with_shading(Some(shading)))
+                    })
+                    .collect();
+                let note = document.add_note(Note::new(NoteKind::Footnote, paragraphs));
+                let reference = Inline::note_reference(note, false, style);
+                vec![Paragraph::new(style).with_inlines([reference]).into()]
+            },
+        );
+        let (laid, _) = laid(&document, 10);
+        let pages = laid.expect("pages").pages;
+        assert!(pages.len() > 1, "{}", pages.len());
+        let mut rects = rects_of(&pages[1], fill);
+        rects.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let heights: Vec<f64> = rects.iter().map(|rect| rect.3).collect();
+        assert!(heights.len() > 2, "{rects:?}");
+        assert_eq!((heights[0], heights[1]), (20.0, 12.0), "{rects:?}");
+    }
+
+    #[test]
+    fn contextual_spacing_decides_whose_colour_the_space_between_shaded_paragraphs_takes() {
+        use crate::ir::{ColorValue, Shading};
+        // The space takes the lower paragraph's colour where its space before is the larger
+        // of the two as laid out, which contextual spacing between paragraphs of one style
+        // leaves out. A hypothesis, as no render has both.
+        let (dark, light) = (
+            officewright_core::Color::rgb(191, 191, 191),
+            officewright_core::Color::rgb(217, 217, 217),
+        );
+        let bands = |upper: ParagraphProps, lower: ParagraphProps| {
+            let document = document(|style| {
+                let shaded = |props: &ParagraphProps, fill| {
+                    let shading = Shading::default().with_fill(ColorValue::Rgb(fill));
+                    lines(style, 1, props.clone().with_shading(Some(shading)))
+                };
+                one_section(vec![shaded(&upper, light), shaded(&lower, dark)])
+            });
+            [dark, light].map(|color| tops_and_bands(&document, color).1)
+        };
+        // The upper paragraph's 14 pt after are left out: the 6 pt are the lower one's.
+        let upper_contextual = bands(
+            spacing(0.0, 14.0).with_contextual_spacing(true),
+            spacing(6.0, 0.0),
+        );
+        assert_eq!(
+            upper_contextual,
+            [vec![(40.0, 6.0), (46.0, 20.0)], vec![(20.0, 20.0)]]
+        );
+        // The lower paragraph's 14 pt before are left out: the 6 pt are the upper one's.
+        let lower_contextual = bands(
+            spacing(0.0, 6.0),
+            spacing(14.0, 0.0).with_contextual_spacing(true),
+        );
+        assert_eq!(
+            lower_contextual,
+            [vec![(46.0, 20.0)], vec![(20.0, 20.0), (40.0, 6.0)]]
+        );
+    }
+
+    #[test]
+    fn shaded_paragraphs_draw_no_rectangle_of_no_room() {
+        use crate::ir::{ColorValue, Indent, Shading};
+        // Two shaded paragraphs with no space between them draw their two fills only, and
+        // two whose indents leave them no width draw none.
+        let fill = officewright_core::Color::rgb(217, 217, 217);
+        for (indent, expected) in [(0.0, 2), (200.0, 0)] {
+            let document = document(|style| {
+                let paragraph = || {
+                    let shading = Shading::default().with_fill(ColorValue::Rgb(fill));
+                    let props = spacing(0.0, 0.0)
+                        .with_indent(
+                            Indent::default()
+                                .with_start(Pt(indent))
+                                .with_end(Pt(indent)),
+                        )
+                        .with_shading(Some(shading));
+                    lines(style, 1, props)
+                };
+                one_section(vec![paragraph(), paragraph()])
+            });
+            let (laid, _) = laid(&document, 10);
+            let rects = rects_of(&laid.expect("pages").pages[0], fill);
+            assert_eq!(rects.len(), expected, "{rects:?}");
         }
     }
 
