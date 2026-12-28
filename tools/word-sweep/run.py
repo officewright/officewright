@@ -86,11 +86,12 @@ def measure_document(job: tuple[int, str, str, list[str], dict]) -> tuple[str, d
     return name, results
 
 
-def table_rows(cases: dict, results: dict[str, list[tuple[str, dict]]], show: bool) -> dict:
+def table_rows(cases: dict, results: dict[str, list[tuple[str, dict]]], show: bool,
+               agree=sweep.agree) -> dict:
     """A row for each case: its entry of the manifest, how many copies were measured and what
-    they gave, or "errors" or "copies_differ" when they give no answer to use. Unless show is
-    set, what a case held out gave stays out of the row, numbers and the texts of errors,
-    which can quote them."""
+    they gave, or "errors" or "copies_differ" when they give no answer to use; agree says
+    whether two copies gave the same. Unless show is set, what a case held out gave stays out
+    of the row, numbers and the texts of errors, which can quote them."""
     rows = {}
     for label, found in sorted(results.items()):
         row = dict(cases[label])
@@ -99,7 +100,7 @@ def table_rows(cases: dict, results: dict[str, list[tuple[str, dict]]], show: bo
         bad = [name if hidden else f"{name}: {result['error']}"
                for name, result in found if "error" in result]
         row["copies"] = len(good)
-        if any(not sweep.agree(good[0][1], other) for _, other in good[1:]):
+        if any(not agree(good[0][1], other) for _, other in good[1:]):
             row["copies_differ"] = True if hidden else dict(good)
         if bad:
             row["errors"] = bad
@@ -163,7 +164,8 @@ def read(pdfs: Path, tables: Path, numbers: list[int], shown: set[int],
             for name, results in pool.map(measure_document, jobs):
                 for label, result in results.items():
                     by_case[label].append((name, result))
-        rows = table_rows(cases, by_case, number in shown)
+        rows = table_rows(cases, by_case, number in shown,
+                          getattr(family(number), "agree", sweep.agree))
         errors = [label for label, row in rows.items() if "errors" in row]
         unequal = [label for label, row in rows.items() if "copies_differ" in row]
         table = {"family": number, "missing_documents": missing, "cases": rows}
