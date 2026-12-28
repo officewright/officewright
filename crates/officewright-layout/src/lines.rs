@@ -1936,6 +1936,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             self.overflow_reported = true;
             let what = match kind {
                 UnitKind::Object { .. } => "an inline object",
+                UnitKind::CheckBox { .. } => "a check box",
                 _ => "a character",
             };
             self.fonts.report_once(

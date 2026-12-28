@@ -853,6 +853,23 @@ mod tests {
     }
 
     #[test]
+    fn the_report_names_a_box_wider_than_its_line() {
+        let report = |make: &dyn Fn(RunStyleId) -> Inline| {
+            let mut document = Document::default();
+            let style = document.add_run_style(plain());
+            let paragraph = Paragraph::new(style).with_inlines([make(style)]);
+            document.add_section(Section::new(setup(45.0)).with_blocks([paragraph.into()]));
+            page(&document).1
+        };
+        // The column is 5 pt wide; a box is 12.14 pt and "A" 6 pt.
+        let wider = |what| format!("{what} is wider than its line and reaches past its end");
+        let check_box = report(&|style| Inline::check_box(false, None, style));
+        assert_eq!(check_box, [wider("a check box")]);
+        let text = report(&|style| Inline::text("A", style));
+        assert_eq!(text, [wider("a character")]);
+    }
+
+    #[test]
     fn a_paragraph_of_thousands_of_boxes_is_laid_out() {
         let items = painted(
             |style| style,
