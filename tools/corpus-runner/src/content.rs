@@ -15,11 +15,12 @@
 //! reports it, and a paragraph hidden whole, its mark and every run hidden, with
 //! all it holds but its section's properties (of such a paragraph the translation still names
 //! its first text frame and right-to-left text and every ruby, which the scan does not ask
-//! for). Hidden is text whose `w:vanish` is on, as the translation reads it from the run, its
-//! character style, its paragraph's style and the document defaults. A table style's value is
-//! not read, though the translation applies it in cells: text a table style alone hides is
-//! still counted, and a drawing whose hiding a table style turns off in a cell is not.
-//! Transitional and Strict names are read alike.
+//! for). A paragraph mark's `w:rtl` is not asked for either: it reaches no text but that of a
+//! list label, which the layout reports where it draws one. Hidden is text whose `w:vanish`
+//! is on, as the translation reads it from the run, its character style, its paragraph's style
+//! and the document defaults. A table style's value is not read, though the translation
+//! applies it in cells: text a table style alone hides is still counted, and a drawing whose
+//! hiding a table style turns off in a cell is not. Transitional and Strict names are read alike.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1125,7 +1126,7 @@ fn start(
                 }
             }
             // A section's w:bidi turns its page setup, not its text.
-            "bidi" | "rtl" | "bidiVisual" if !parent_section => {
+            "bidi" | "bidiVisual" if !parent_section => {
                 if on(w_value(tag, names, "val")) {
                     found.insert("right-to-left text");
                 }
@@ -2233,9 +2234,19 @@ pub(crate) mod tests {
             let body = run(properties);
             assert_eq!(kinds(&body), ["right-to-left text"], "{body}");
         }
-        // A paragraph mark's w:rtl is counted as before, with no run of its own.
-        let mark = format!("<w:p><w:pPr><w:rPr><w:rtl/></w:rPr></w:pPr>{shown}</w:p>");
-        assert_eq!(kinds(&mark), ["right-to-left text"], "{mark}");
+        // #777: the layout reports a paragraph mark's w:rtl only for the text of a list label
+        // it draws; the paragraph's direction and its runs' count beside it.
+        let mark = |properties: &str, run: &str| {
+            format!("<w:p><w:pPr>{properties}<w:rPr><w:rtl/></w:rPr></w:pPr>{shown}{run}</w:p>")
+        };
+        let numbered = r#"<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>"#;
+        for body in [mark("", ""), mark(numbered, "")] {
+            assert!(kinds(&body).is_empty(), "{body}");
+        }
+        let turned = "<w:r><w:rPr><w:rtl/></w:rPr><w:t>b</w:t></w:r>";
+        for body in [mark("<w:bidi/>", ""), mark("", turned)] {
+            assert_eq!(kinds(&body), ["right-to-left text"], "{body}");
+        }
         // Hidden by its character style.
         let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
         let w = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
