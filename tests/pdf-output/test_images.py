@@ -70,6 +70,9 @@ PARTS = {
     "gray-key.png": (0, 0, 1, 1),
     "filtered.png": (5, 7, 50, 41),
     "filtered-decoded.png": (5, 7, 50, 41),
+    "palette-alpha.png": (1, 0, 1, 1),
+    "alpha-filtered.png": (5, 7, 50, 41),
+    "alpha-decoded.png": (5, 7, 50, 41),
 }
 
 
@@ -81,8 +84,15 @@ def extracted(pdf, directory):
     subprocess.run(["pdfimages", str(pdf), str(root / "image")], check=True)
     taken = []
     for path in sorted(root.iterdir()):
-        kind, size, most, samples = path.read_bytes().split(b"\n", 3)
+        kind, size, samples = path.read_bytes().split(b"\n", 2)
         width, height = map(int, size.split())
+        if kind == b"P4":
+            # A mask of one bit a pixel, eight to a byte: one byte for each here.
+            stride = (width + 7) // 8
+            rows = [samples[y * stride : (y + 1) * stride] for y in range(height)]
+            taken.append(([bytes(row[x // 8] >> (7 - x % 8) & 1 for x in range(width)) for row in rows], 1))
+            continue
+        most, samples = samples.split(b"\n", 1)
         assert most == b"255", path.name
         pixel_bytes = {b"P5": 1, b"P6": 3}[kind]
         stride = width * pixel_bytes
