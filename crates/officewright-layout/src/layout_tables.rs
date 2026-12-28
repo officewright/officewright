@@ -27,7 +27,7 @@
 //!
 //! It does not count the forms of these tables with glyph ids and offsets of 24 bits, for
 //! fonts of more than 65,536 glyphs, which HarfRust reads since 0.16.0: a face that has one
-//! is refused as one past the limits. None of 1,015 font files looked at has any.
+//! is refused as one past the limits. None of 992 font files measured has any.
 //!
 //! The limits were calibrated on 755 layout tables of 435 font files (`tests/fonts`, a
 //! Linux and a Windows installation, CJK and variable collections included): the most
