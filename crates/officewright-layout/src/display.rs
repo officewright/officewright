@@ -16,7 +16,7 @@ use crate::fonts::{Choice, Fonts};
 use crate::ir::{
     AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Block, Border, BorderStyle,
     ColorValue, CompatFlag, Crop, Document, HorizontalPlacement, HorizontalReference, Inline,
-    LineDash, LinkTarget, ObjectContent, Paragraph, ParagraphProps, RunStyle, Shading,
+    LineDash, LineSpacing, LinkTarget, ObjectContent, Paragraph, ParagraphProps, RunStyle, Shading,
     ShadingPattern, Shape, ShapeGeometry, Size, TabKind, TabLeader, TextBox, TextBoxAnchor,
     UnderlineKind, VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
 };
@@ -578,6 +578,11 @@ impl Painting<'_, '_, '_> {
         let lines = self.layout.lines.get(lines).unwrap_or(&[]);
         self.bars(lines, origin, &mut front);
         let mut tables = SourceTables::default();
+        // An exact height of 0 or less is laid out as single lines.
+        let exact = matches!(
+            self.paragraph.props().spacing().line(),
+            LineSpacing::Exact(height) if height.0 > 0.0
+        );
         // Word underlines the spaces at the end of a line only with this legacy option.
         let trailing = self
             .document
@@ -587,10 +592,14 @@ impl Painting<'_, '_, '_> {
             top += line.above.0;
             let baseline = top + line.baseline.0;
             // The box of a highlight or run shading on the line ([`background_of`]).
-            let bounds = (
-                (baseline - line.natural_top.0).max(top),
-                (baseline + line.descent.0).min(top + line.height.0),
-            );
+            let bounds = if exact {
+                (top, top + line.height.0)
+            } else {
+                (
+                    (baseline - line.natural_top.0).max(top),
+                    (baseline + line.descent.0).min(top + line.height.0),
+                )
+            };
             // The last anchor of the line and where it is anchored across ([`anchor_x`]).
             let mut anchored = None;
             let before_break = first_before_break(&line.pieces);
@@ -901,7 +910,10 @@ impl Painting<'_, '_, '_> {
     ///
     /// The rectangle runs from `bounds.0` to `bounds.1` down the page: over the line as far
     /// as what it holds reaches, whatever the size and the position of the run, without the
-    /// room line spacing adds, cut to a line of exact height. Word's reference of
+    /// room line spacing adds. On a line of exact height it is the whole line, whether that
+    /// is higher or lower than the text (`E-highlight-tall` case 04, exactly 24 pt under
+    /// 11 pt text; `E-highlight`, a line lower than its text); that run shading does as the
+    /// highlight does there is a hypothesis until a Word render. Word's reference of
     /// `E-highlight-spacing` shows it for lines 1.15, 1.5 and 2 lines and at least 24 pt
     /// high (cases 01 to 08), for a 6 pt run among 11 pt ones and an 11 pt run beside one of
     /// 20 pt (09 to 12), beside a 20 pt paragraph mark, which counts in no line of text (13
@@ -2952,20 +2964,26 @@ mod tests {
     }
 
     #[test]
-    fn highlight_and_run_shading_are_cut_to_an_exact_line() {
+    fn highlight_and_run_shading_fill_an_exact_line() {
         // E-highlight case 05: under exact 9 pt line spacing the highlight is cut to the
-        // 9 pt line; run shading without a highlight is cut the same way.
+        // 9 pt line. E-highlight-tall case 04: under exact 24 pt it fills the whole line,
+        // higher than its text. Run shading without a highlight does the same.
         let marked = RunStyle::default().with_highlight(Some(Color::rgb(255, 255, 0)));
         let shaded = RunStyle::default().with_shading(Some(
             Shading::default().with_fill(ColorValue::Rgb(Color::rgb(0, 0, 255))),
         ));
-        for style in [marked, shaded] {
+        for (style, exact) in [
+            (marked.clone(), 9.0),
+            (shaded.clone(), 9.0),
+            (marked, 30.0),
+            (shaded, 30.0),
+        ] {
             let (items, _) = painted(&[style], |ids, _| {
                 let id = ids.first().copied().expect("a style");
                 (
                     ParagraphProps::default().with_spacing(
                         crate::ir::Spacing::default()
-                            .with_line(crate::ir::LineSpacing::Exact(Pt(9.0))),
+                            .with_line(crate::ir::LineSpacing::Exact(Pt(exact))),
                     ),
                     vec![Inline::text("A", id)],
                 )
@@ -2974,7 +2992,7 @@ mod tests {
             assert_eq!(boxes.len(), 1, "{items:?}");
             let (at, _, height, _) = boxes[0];
             assert!((at.y.0 - 20.0).abs() < 1e-9, "{boxes:?}");
-            assert!((height.0 - 9.0).abs() < 1e-9, "{boxes:?}");
+            assert!((height.0 - exact).abs() < 1e-9, "{boxes:?}");
         }
     }
 
