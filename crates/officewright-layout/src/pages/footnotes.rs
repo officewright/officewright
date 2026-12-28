@@ -76,11 +76,11 @@ use std::rc::Rc;
 
 use officewright_core::Pt;
 
-use super::columns::{MAX_COLUMN_LAID, NOTE_LAID_SHARE};
+use super::columns::{MAX_COLUMN_LAID, NOTE_LAID_SHARE, reaches_into};
 use super::{
-    Area, Content, EPSILON, Flowed, FramePart, Page, PageSink, Pager, Walk, drawn, last_page_field,
-    layout_cost, page_box, report_glyphs_past_edge, report_list_formats, space_laid_above,
-    stack_space, trailing_space,
+    Area, Body, Content, EPSILON, Flowed, FramePart, Page, PageSink, Pager, Walk, drawn,
+    last_page_field, layout_cost, page_box, report_glyphs_past_edge, report_list_formats,
+    space_laid_above, stack_space, trailing_space,
 };
 use crate::display::{DisplayItem, Float, PageBox, Painting, Point};
 use crate::error::Result;
@@ -1677,7 +1677,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             })
         });
         if let Some((note, above, below)) = reach {
-            self.report_note_over_floats(page, note, (above, below));
+            self.report_note_over_floats(page, note, &body, (above, below));
             self.report_over_frame_tables(page, (above, below));
         }
         let setup = section.map_or_else(PageSetup::default, |section| *section.page());
@@ -1869,12 +1869,19 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }
     }
 
-    /// Reports, once, that the footnotes of `page`, the first of them `note`, whose text goes
-    /// from `top` to `bottom`, run over a floating object or table of its body that text
-    /// wraps around.
-    fn report_note_over_floats(&mut self, page: &Page, note: NoteId, (top, bottom): (f64, f64)) {
+    /// Reports, once, that the footnotes in the area `area` of `page`, the first of them
+    /// `note`, whose text goes from `top` to `bottom`, run over a floating object or table of
+    /// its body that text wraps around.
+    fn report_note_over_floats(
+        &mut self,
+        page: &Page,
+        note: NoteId,
+        area: &Body,
+        (top, bottom): (f64, f64),
+    ) {
+        let edges = (area.left.0, area.left.0 + area.width.0);
         let mut around = page.exclusions.iter();
-        if around.any(|exclusion| exclusion.meets(top, bottom)) {
+        if around.any(|exclusion| exclusion.meets(top, bottom) && reaches_into(exclusion, edges)) {
             self.fonts.report_once(
                 ReportKind::FeatureUnsupported,
                 &note_location(note),

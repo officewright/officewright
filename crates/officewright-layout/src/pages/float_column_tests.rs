@@ -393,6 +393,37 @@ fn text_of_a_section_goes_around_a_floating_table_of_the_one_before_on_its_page(
     );
 }
 
+#[test]
+fn a_footnote_is_over_the_floating_tables_of_its_own_column_only() {
+    // The note's line is at the foot of the first column, from 160 to 180, the table there or
+    // in the second.
+    let report = |x: f64| {
+        let mut document = document(CompatMode::Word2013, |_| Vec::new());
+        let style = test_font(&mut document);
+        let note = document.add_note(Note::new(NoteKind::Footnote, [line(style, "N")]));
+        let inlines = [
+            Inline::text("B", style),
+            Inline::note_reference(note, false, style),
+        ];
+        let blocks = [
+            floating(style, (50.0, 20.0), on_page(x, 155.0)),
+            Paragraph::new(style)
+                .with_props(spaced(0.0, 0.0))
+                .with_inlines(inlines)
+                .into(),
+        ];
+        document.add_section(
+            Section::new(setup())
+                .with_columns(two())
+                .with_blocks(blocks),
+        );
+        let (_, report) = checked(&document);
+        report.iter().any(|(_, message)| message == NOTE_OVER)
+    };
+    assert!(report(50.0));
+    assert!(!report(200.0));
+}
+
 /// Numbers of a fixed sequence.
 struct Numbers(u64);
 
