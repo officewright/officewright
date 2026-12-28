@@ -116,13 +116,44 @@ fn line_heights_of_stand_ins_are_words_for_the_fonts_they_replace() -> TestResul
                 .iter()
                 .find(|(paragraph, _)| *paragraph == name)
                 .ok_or_else(|| format!("no paragraph {name}"))?;
-            let ours = f64::from(em) / 1000.0 * size;
+            let ours = f64::from(em) / 10_000.0 * size;
             assert!(
                 (ours - word).abs() < 0.02,
                 "{name}: ours {ours:.4}, Word {word:.4}"
             );
         }
     }
+    Ok(())
+}
+
+/// The line height of Georgia is the least-squares one of what Word shows.
+#[test]
+fn the_line_height_of_georgia_is_measured_to_its_fourth_digit() -> TestResult {
+    // How far the last of twelve lines is below the first, in pt, by size: the cases of
+    // Georgia that the group `named` of family 2 of `tools/word-sweep` shows. Word puts
+    // baselines on the dots of its printer, 0.12 pt apart.
+    let sweep = [
+        (8.0, 99.96),
+        (9.0, 112.44),
+        (10.0, 124.92),
+        (10.5, 131.28),
+        (11.0, 137.52),
+        (12.0, 149.88),
+        (14.0, 174.99),
+        (36.0, 449.93),
+    ];
+    let resolution = book()?.resolve(&FontRequest::new("Georgia").character_fallback(true));
+    let height = f64::from(resolution.line_height().ok_or("no line height")?);
+    let (mut products, mut squares) = (0.0, 0.0);
+    for (size, word) in sweep {
+        let ems = 11.0 * size;
+        let ours = height / 10_000.0 * ems;
+        assert!((ours - word).abs() < 0.12, "{size} pt: {ours:.3}, {word}");
+        products += ems * word;
+        squares += ems * ems;
+    }
+    let least_squares = products / squares * 10_000.0;
+    assert!((height - least_squares).abs() <= 0.5, "{least_squares:.2}");
     Ok(())
 }
 
@@ -335,9 +366,9 @@ fn a_line_that_mixes_gelasio_and_liberation_serif_is_as_high_as_one_in_georgia()
             let [line] = laid.lines() else {
                 return Err(format!("{text}: {} lines", laid.lines().len()).into());
             };
-            // 1.136 em (`E-line-fonts`), and the baseline where the Latin line has it.
+            // 1.1361 em, as Word sets Georgia, and the baseline where the Latin line has it.
             let height = line.height();
-            assert!((height - 13.632).abs() < 1e-9, "{text}, {bold}: {height}");
+            assert!((height - 13.6332).abs() < 1e-9, "{text}, {bold}: {height}");
             let first = *baseline.get_or_insert(line.baseline());
             assert!(
                 (line.baseline() - first).abs() < 1e-9,

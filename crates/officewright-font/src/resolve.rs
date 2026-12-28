@@ -386,7 +386,7 @@ impl Resolution {
     }
 
     /// How high the lines of text in the face are to be on single line spacing, in
-    /// thousandths of the font size, in place of the face's own line height: for a font that
+    /// ten-thousandths of the font size, in place of the face's own line height: for a font that
     /// stands in for a family whose line height was measured from Word's output, such as
     /// Georgia, as its [`ResolutionKind::MetricCompatible`] substitute or a
     /// [`ResolutionKind::Fallback`], so that the pages break where Word's do. `None` for
@@ -621,19 +621,26 @@ const SIMILAR_DESIGNS: [(&str, &str, GenericFamily); 1] =
     [("cambria", "Caladea", GenericFamily::Serif)];
 
 /// How far apart Word sets the lines of a family on single line spacing, by its normalized
-/// name, in thousandths of the font size. A font that stands in for one of these without its
+/// name, in ten-thousandths of the font size. A font that stands in for one of these without its
 /// metrics takes this height ([`Resolution::line_height`]), so that a page holds as many
 /// lines as Word's does, where the request says that the caller sets lines of it
 /// ([`FontRequest::character_fallback`]).
 ///
 /// The numbers are measured from what Word shows, the baselines in the PDFs it exports, and
-/// never read from a font file. Each names the documents that show it:
+/// never read from a font file. The fourth digit counts: on a page of 47 lines of 12 pt, half
+/// a thousandth adds up to 0.3 pt, and less can decide whether a line still fits. Each names
+/// the documents that show it:
 ///
 /// - Georgia: `tests/corpus/word-rules/E-line-fonts.docx`, 12.51 pt at 11 pt and 13.64 pt at
 ///   12 pt over nine lines each, and
 ///   `tests/corpus/business/contract-usds-statement-of-objectives.docx`, 13.635 pt at 12 pt
-///   over 13 lines.
-const LINE_HEIGHTS: [(&str, &str, u16); 1] = [("georgia", "Georgia", 1136)];
+///   over 13 lines. The value is the least-squares one of the eight shown cases of Georgia
+///   in the group `named` of family 2 of `tools/word-sweep`, twelve lines each at 8, 9, 10,
+///   10.5, 11, 12, 14 and 36 pt. Word puts baselines on the dots of the printer it lays out
+///   for, 0.12 pt apart; one dot over the eleven steps of a case allows 1.13588 em at least by
+///   the case of 36 pt and 1.13636 em at most by that of 12 pt, and all eight allow what is
+///   between.
+const LINE_HEIGHTS: [(&str, &str, u16); 1] = [("georgia", "Georgia", 11361)];
 
 /// The family of [`LINE_HEIGHTS`] that the normalized name `key` stands for, by its name to
 /// show, and its line height.
@@ -1515,7 +1522,7 @@ mod tests {
         ]);
         let georgia = fonts.resolve(&by_character("Georgia").bold(true));
         assert_eq!(georgia.kind(), ResolutionKind::Fallback);
-        assert_eq!(georgia.line_height(), Some(1136));
+        assert_eq!(georgia.line_height(), Some(11361));
         assert_eq!(
             georgia.to_string(),
             "\"Georgia\" bold → \"Liberation Serif\" (fallback; metric-compatible substitute \
@@ -1526,11 +1533,11 @@ mod tests {
         let request = by_character("Georgia").alternative("Arial");
         let georgia = fonts.resolve(&request);
         assert_eq!(georgia.family(), Some("Liberation Sans"));
-        assert_eq!(georgia.line_height(), Some(1136));
+        assert_eq!(georgia.line_height(), Some(11361));
         // Georgia as the other name of a font nothing is known of, but not of one Word has.
         let request = by_character("Nowhere Serif").alternative("Georgia");
         let other = fonts.resolve(&request);
-        assert_eq!(other.line_height(), Some(1136));
+        assert_eq!(other.line_height(), Some(11361));
         assert!(
             other
                 .to_string()
@@ -1951,7 +1958,7 @@ mod tests {
         let fonts = book(&[system(TestFont::new("Gelasio"))]);
         let georgia = fonts.resolve(&by_character("Georgia"));
         assert_eq!(georgia.kind(), ResolutionKind::MetricCompatible);
-        assert_eq!(georgia.line_height(), Some(1136));
+        assert_eq!(georgia.line_height(), Some(11361));
         assert_eq!(
             georgia.to_string(),
             "\"Georgia\" → \"Gelasio\" (metric-compatible substitute), on lines as high as \
@@ -1960,7 +1967,7 @@ mod tests {
         // As the other name of a font nothing is known of, too.
         let other = fonts.resolve(&by_character("Nowhere Serif").alternative("Georgia"));
         assert_eq!(other.family(), Some("Gelasio"));
-        assert_eq!(other.line_height(), Some(1136));
+        assert_eq!(other.line_height(), Some(11361));
         // Gelasio itself keeps its own lines, and Georgia, whose lines are lower, is only
         // like it.
         let gelasio = fonts.resolve(&by_character("Gelasio"));
@@ -2002,7 +2009,7 @@ mod tests {
             assert_eq!(one_font.line_height(), None, "{request:?}");
             let resolution = fonts.resolve(&request.character_fallback(true));
             assert_eq!(resolution.family(), Some(by_character), "{resolution}");
-            assert_eq!(resolution.line_height(), Some(1136), "{resolution}");
+            assert_eq!(resolution.line_height(), Some(11361), "{resolution}");
         }
         // The other way round too: whether Georgia has all of Gelasio's characters is not
         // known.
@@ -2044,7 +2051,7 @@ mod tests {
             .iter()
             .map(Resolution::line_height)
             .collect();
-        assert_eq!(heights, [None, Some(1136)]);
+        assert_eq!(heights, [None, Some(11361)]);
     }
 
     #[test]

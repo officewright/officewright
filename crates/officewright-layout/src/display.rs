@@ -3378,7 +3378,7 @@ mod tests {
     #[test]
     fn a_highlight_in_a_stand_in_is_as_high_as_the_lines_of_the_font_it_stands_in_for() {
         // Text and a tab at 10 pt in the font that stands in for Georgia, whose lines Word
-        // sets 1.136 em apart: both boxes are 11.36 pt high, not the 11.5 of the face.
+        // sets 1.1361 em apart: both boxes are 11.361 pt high, not the 11.5 of the face.
         let serif = with_family(minimal(), "Liberation Serif");
         let (items, _) = painted_with(vec![serif], &[RunStyle::default()], |_, document| {
             let georgia = RunStyle::default()
@@ -3393,7 +3393,7 @@ mod tests {
         assert_eq!(boxes.len(), 2, "{items:?}");
         for (at, _, height, _) in &boxes {
             assert!((at.y.0 - 20.0).abs() < 1e-9, "{boxes:?}");
-            assert!((height.0 - 11.36).abs() < 1e-9, "{boxes:?}");
+            assert!((height.0 - 11.361).abs() < 1e-9, "{boxes:?}");
         }
     }
 

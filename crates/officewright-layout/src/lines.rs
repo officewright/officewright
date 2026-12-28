@@ -3340,13 +3340,13 @@ mod tests {
     #[test]
     fn lines_in_a_stand_in_for_georgia_are_as_high_as_word_s_in_georgia() {
         use crate::testing::with_family;
-        // Word sets lines in Georgia 1.136 em apart (`E-line-fonts.docx`): so do lines in
+        // Word sets lines in Georgia 1.1361 em apart (`E-line-fonts.docx`): so do lines in
         // the font that stands in for it, with text and without, while text in that font
         // under its own name keeps the font's 1.15 em.
         let book = book(vec![with_family(minimal(), "Liberation Serif")]);
         for (family, text, height) in [
-            ("Georgia", "A", 13.632),
-            ("Georgia", "", 13.632),
+            ("Georgia", "A", 13.6332),
+            ("Georgia", "", 13.6332),
             ("Liberation Serif", "A", 13.8),
         ] {
             let mut document = Document::default();

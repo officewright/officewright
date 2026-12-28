@@ -49,7 +49,7 @@ pub(crate) struct StandInLine {
 }
 
 impl StandInLine {
-    /// Lines `height` thousandths of the font size high, whose baseline parts them as the
+    /// Lines `height` ten-thousandths of the font size high, whose baseline parts them as the
     /// ascent and descent of `face` do; `None` for a face that has no height of its own.
     pub(crate) fn parted_as(face: &FontFace, height: u16) -> Option<Self> {
         let own = line_metrics(face, Pt(1.0), TypoRule::default());
@@ -58,7 +58,7 @@ impl StandInLine {
 
     fn parted(own: LineMetrics, height: u16) -> Option<Self> {
         let sum = own.ascent.0 + own.descent.0;
-        let scale = f64::from(height) / 1000.0 / sum;
+        let scale = f64::from(height) / 10_000.0 / sum;
         (sum > 0.0).then_some(Self {
             ascent: own.ascent.0 * scale,
             descent: own.descent.0 * scale,
@@ -147,7 +147,7 @@ mod tests {
             leading: Pt(0.125),
         };
         assert_eq!(own.standing_in(None, Pt(10.0)), own);
-        let line = StandInLine::parted(own, 2000);
+        let line = StandInLine::parted(own, 20_000);
         assert!(line.is_some());
         // Any face that draws text of the font takes the same line.
         let other = LineMetrics {
@@ -165,7 +165,7 @@ mod tests {
             descent: Pt(0.0),
             leading: Pt(0.0),
         };
-        assert_eq!(StandInLine::parted(none, 2000), None);
+        assert_eq!(StandInLine::parted(none, 20_000), None);
     }
 
     #[test]

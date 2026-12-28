@@ -349,7 +349,7 @@ fn substitutes_space_lines_as_word_spaced_the_original() -> TestResult {
                 .zip(lines.last())
                 .ok_or_else(|| format!("{family} at {size} pt: no lines"))?;
             let ours = match given {
-                Some(em) => f64::from(em) / 1000.0 * f64::from(size),
+                Some(em) => f64::from(em) / 10_000.0 * f64::from(size),
                 None => line_height(&face, f64::from(size))?,
             };
             let intervals = f64::from(LINES - 1);
