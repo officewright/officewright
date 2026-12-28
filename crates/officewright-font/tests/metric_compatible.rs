@@ -463,7 +463,7 @@ fn lines_of_missing_fonts_are_as_word_shows_them() -> TestResult {
         );
         checked += 1;
     }
-    assert_eq!(checked, 31, "fonts with lines of their own");
+    assert_eq!(checked, 32, "fonts with lines of their own");
     Ok(())
 }
 

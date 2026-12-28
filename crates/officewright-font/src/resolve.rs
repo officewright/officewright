@@ -740,7 +740,7 @@ impl MeasuredLine {
 /// beside each row is what one dot over the lines of a case allows in all its cases. The
 /// baselines are the least-squares ones of the first lines of the same cases, whose text
 /// begins 84 pt down the page, each case within 0.13 pt; the fourth digit of a baseline says
-/// nothing. The 109 cases of these rows that the table holds out agree. The lines were measured
+/// nothing. The 112 cases of these rows that the table holds out agree. The lines were measured
 /// in the regular face: that those of a family's bold and italic faces are alike is a
 /// hypothesis.
 ///
@@ -757,7 +757,10 @@ impl MeasuredLine {
 /// and the distances of the lines, the first baseline is 10.07 to 10.12 pt below it at 11 pt and
 /// 10.89 to 11.07 pt at 12 pt, which allows 0.9155 to 0.9195 em, give or take the 0.01 em
 /// of a dot. The cases of the sweep allow 0.914 to 0.921 em, each within a dot.
-const LINE_HEIGHTS: [MeasuredLine; 32] = [
+///
+/// Symbol and Wingdings are drawn as the Unicode characters their codes stand for, in the fonts
+/// that have those; Word draws them from the fonts themselves, on these lines.
+const LINE_HEIGHTS: [MeasuredLine; 33] = [
     // 1.2206 to 1.2210 em.
     MeasuredLine::new("aptos", "Aptos", 12208, 9401),
     // 1.2205 to 1.2210 em.
@@ -816,6 +819,8 @@ const LINE_HEIGHTS: [MeasuredLine; 32] = [
     MeasuredLine::new("segoe ui light", "Segoe UI Light", 13301, 10808),
     // 1.3169 to 1.3175 em.
     MeasuredLine::new("sylfaen", "Sylfaen", 13171, 10080),
+    // 1.2247 to 1.2253 em.
+    MeasuredLine::new("symbol", "Symbol", 12250, 10073),
     // 1.2068 to 1.2073 em.
     MeasuredLine::new("tahoma", "Tahoma", 12070, 10016),
     // 1.1499 to 1.1501 em.
