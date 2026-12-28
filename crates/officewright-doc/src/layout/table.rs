@@ -829,7 +829,10 @@ impl<'j> Join<'j> {
 
     /// The cells of the row, the first at column `next` of the joined table, with what they
     /// take of its borders. The columns are counted as the layout counts them, cell after
-    /// cell: a cell over columns without a width takes one too.
+    /// cell: a cell over columns without a width takes one too. Those past the end of the
+    /// joined grid, where the layout cuts a cell off, count too: in a damaged table whose
+    /// row lies wholly past the grid, a cell beside it that also reaches past the end takes
+    /// the inside border, though the layout sees no cell across from it.
     fn bordered(&self, cells: Vec<ir::Cell>, mut next: usize) -> Vec<ir::Cell> {
         let last = cells.len().saturating_sub(1);
         let bordered = cells.into_iter().enumerate().map(|(index, cell)| {

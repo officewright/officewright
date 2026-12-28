@@ -404,6 +404,29 @@ mod translated {
     }
 
     #[test]
+    fn counts_the_columns_before_a_joined_table_s_row_in_the_joined_grid() {
+        // Each of the second table's two columns of 50 pt lies over two of the first's four
+        // of 25 pt, so its rows that leave out one start in the third column.
+        let of = |width: u32, count: usize, table: String| {
+            let columns = format!(r#"<w:gridCol w:w="{width}"/>"#).repeat(count);
+            table.replace(&r#"<w:gridCol w:w="1000"/>"#.repeat(3), &columns)
+        };
+        let first = of(500, 4, table(&borders([8; 6]), &[row("", "", 2)]));
+        let late = row("", r#"<w:gridBefore w:val="1"/>"#, 1);
+        let own = borders([2, 4, 12, 16, 20, 24]);
+        let second = table(&own, &[late.clone(), row("", "", 2), late]);
+        let translation = translated("", &format!("{first}{}", of(1000, 2, second)));
+        // The first table's cells end where the late row's cell starts: its top border.
+        assert_eq!(row_sides(&translation, 1), [["0.25", "0.5", "2.5", "2"]]);
+        // The rows beside this one leave its first cell alone.
+        assert_eq!(
+            row_sides(&translation, 2),
+            [["0.25", "0.5", "1.5", "3"], ["2.5", "3", "2.5", "2"]]
+        );
+        assert_eq!(row_sides(&translation, 3), [["2.5", "0.5", "1.5", "2"]]);
+    }
+
+    #[test]
     fn counts_the_cells_of_columns_without_a_width_in_joined_tables() {
         // Two columns of 75 pt in the first table, of 1 pt lines; the second's have no width
         // or one of them alone has, so that its cells take the first's columns one by one.
