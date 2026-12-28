@@ -829,10 +829,11 @@ impl Page {
     ///   [`Error::EmptyCluster`] if a cluster has no glyphs, and [`Error::ClusterTooLong`]
     ///   if a cluster's text has more than 16382 UTF-16 code units.
     /// - [`Error::InvalidFontSize`] for a size outside [`Font::MIN_SIZE`] to
-    ///   [`Font::MAX_SIZE`]; [`Error::InvalidPosition`] if the origin, a glyph's offset
-    ///   or a glyph's position is outside -32767 to 32767 pt; and [`Error::OutOfRange`]
-    ///   for a horizontal scale outside 0.01 to 10, a skew outside -1 to 1, a rotation
-    ///   outside -360 to 360 degrees, or a stroke width outside 0 to 32767 pt.
+    ///   [`Font::MAX_SIZE`]; [`Error::InvalidPosition`] if the origin, a glyph's offset,
+    ///   a glyph's position or, in a turned run, the point on the baseline that a glyph
+    ///   rises from is outside -32767 to 32767 pt; and [`Error::OutOfRange`] for a
+    ///   horizontal scale outside 0.01 to 10, a skew outside -1 to 1, a rotation outside
+    ///   -360 to 360 degrees, or a stroke width outside 0 to 32767 pt.
     ///
     /// On error the page is unchanged.
     pub fn draw_glyphs(&mut self, run: &GlyphRun) -> Result<()> {

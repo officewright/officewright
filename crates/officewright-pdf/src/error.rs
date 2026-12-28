@@ -41,7 +41,8 @@ pub enum Error {
     /// [`Font::MAX_SIZE`](crate::Font::MAX_SIZE).
     InvalidFontSize(Pt),
     /// A position is outside -32767 to 32767 pt: where text or a glyph is drawn, a glyph's
-    /// offset in its run, or a point of a path.
+    /// offset in its run, the point on the baseline of a turned run that a glyph rises
+    /// from, or a point of a path.
     InvalidPosition {
         /// Horizontal position.
         x: Pt,

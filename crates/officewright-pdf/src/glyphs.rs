@@ -302,9 +302,10 @@ impl GlyphRun {
                     });
                 }
                 // The vertical offset is written as it is, as the text rise, and the text
-                // matrix has the point on the baseline that the glyph rises from.
+                // matrix has the point on the baseline that the glyph rises from. The error
+                // names that point only where the glyph itself is in range.
                 check_position(placed.x, placed.y)?;
-                for rise in [0.0, placed.y.0] {
+                for rise in [placed.y.0, 0.0] {
                     let (x, y) = turn.point(placed.x.0, rise);
                     check_position(Pt(self.x.0 + x), Pt(self.y.0 + y))?;
                 }

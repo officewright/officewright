@@ -772,20 +772,38 @@ fn rejects_runs_that_cannot_be_drawn_and_leaves_the_page_unchanged() -> TestResu
     }
     // The same where only the glyph's height takes it out of the range, and where the height
     // brings it back from a point of the turned baseline that is outside: that point is
-    // what the text matrix has.
+    // what the text matrix has. The error names the glyph's position (#930), and the point
+    // on the baseline only where the glyph's is in range.
     let raised = |x: f64, y: f64, glyph_at: (f64, f64)| {
-        let mut run = run(10.0, x, y).with_rotation(45.0);
+        let mut run = run(10.0, x, y);
         run.push_cluster("x", [glyph(A, glyph_at.0, glyph_at.1)]);
         run
     };
-    for run in [
-        far,
-        high.clone().with_rotation(90.0),
-        raised(0.0, 32000.0, (0.0, 2000.0)),
-        raised(32000.0, 0.0, (2000.0, 2000.0)),
+    let turned = |x: f64, y: f64, glyph_at| raised(x, y, glyph_at).with_rotation(45.0);
+    let half = f64::sqrt(0.5);
+    for (run, at) in [
+        (far, (33000.0, 0.0)),
+        (high.clone().with_rotation(90.0), (0.0, 33000.0)),
+        (raised(32000.0, 0.0, (1000.0, 5.0)), (33000.0, 5.0)),
+        (
+            turned(0.0, 32000.0, (0.0, 2000.0)),
+            (-2000.0 * half, 32000.0 + 2000.0 * half),
+        ),
+        (
+            turned(32000.0, 0.0, (3000.0, 1000.0)),
+            (32000.0 + 2000.0 * half, 4000.0 * half),
+        ),
+        (
+            turned(32000.0, 0.0, (2000.0, 2000.0)),
+            (32000.0 + 2000.0 * half, 2000.0 * half),
+        ),
     ] {
         let err = page.draw_glyphs(&run).err().ok_or("far")?;
-        assert!(matches!(err, Error::InvalidPosition { .. }), "{err:?}");
+        let Error::InvalidPosition { x, y } = err else {
+            return Err(format!("{at:?}: {err:?}").into());
+        };
+        let close = (x.0 - at.0).abs() < 1e-6 && (y.0 - at.1).abs() < 1e-6;
+        assert!(close, "({x:?}, {y:?}) is not {at:?}");
     }
     // Nothing was drawn, and the font was not added.
     let pdf = pdf_text(&mut doc)?;
@@ -805,7 +823,9 @@ fn rejects_runs_that_cannot_be_drawn_and_leaves_the_page_unchanged() -> TestResu
     for (x, y, degrees) in [
         (32767.0, 0.0, 90.0),
         (32767.0, 0.0, -270.0),
+        (-32767.0, 0.0, -270.0),
         (0.0, 32767.0, 180.0),
+        (0.0, -32767.0, -180.0),
         (0.0, 32767.0, 360.0),
         (0.0, 32767.0, -360.0),
         (-32767.0, 0.0, -90.0),
