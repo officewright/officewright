@@ -158,6 +158,17 @@ ir_struct! {
         /// (`wps:bodyPr`'s `anchor`; in VML, `v-text-anchor` in the style of the
         /// `v:textbox` or, where Word writes it, of its shape).
         copy anchor: TextBoxAnchor = TextBoxAnchor::Top => with_anchor;
+        /// Whether the text wraps at the room inside the insets (`wps:bodyPr`'s `wrap`; in
+        /// VML, `mso-wrap-style` in the style of the shape or its `v:textbox`). Text that does
+        /// not wrap has a new line only after a break of its own, and runs past the sides of
+        /// the box: from the left inset to the right, on both sides where it is centred, and to
+        /// the left where it is aligned at the end; justified text is laid out as text aligned
+        /// at the start. The frame keeps the width the object says, and the shading and borders
+        /// of the paragraphs keep to the room. Hypotheses until Word renders
+        /// `word-rules/E-textbox-unwrapped.docx`: these places, that nothing is cut off at the
+        /// sides, and that a frame fitted to its text ([`TextBoxFit::ToText`]) is not as wide as
+        /// the text.
+        copy wraps_text: bool = true => with_wraps_text;
         /// How tall the frame is, and what becomes of text taller than it.
         copy fit: TextBoxFit = TextBoxFit::Cut => with_fit;
         /// The colour the box is filled with, behind its text; `None` for none.
@@ -198,7 +209,7 @@ pub enum TextBoxFit {
     ToText,
     /// The frame is as tall as the object says, and text taller than the room runs on past
     /// its bottom. For a box whose text is not laid out here as Word lays it out, such as
-    /// vertical text drawn across or text that Word does not wrap: to cut it off would hide text that Word shows.
+    /// vertical text drawn across: to cut it off would hide text that Word shows.
     RunsOn,
 }
 

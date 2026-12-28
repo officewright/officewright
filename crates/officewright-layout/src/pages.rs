@@ -49,6 +49,8 @@ mod float_table_tests;
 mod float_tables;
 mod footnotes;
 #[cfg(test)]
+mod unwrapped_tests;
+#[cfg(test)]
 mod wrap_tests;
 
 #[cfg(feature = "fuzzing")]

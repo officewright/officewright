@@ -488,6 +488,9 @@ pub(crate) struct Input<'p> {
     pub(crate) boxes: &'p [BoxLayout],
     /// Whether the paragraph is in a text box.
     pub(crate) in_box: bool,
+    /// Whether its lines wrap at the end of the column: not in a text box that does not wrap
+    /// its text (`TextBox::wraps_text`).
+    pub(crate) wraps: bool,
 }
 
 /// What the line breaker works with.
@@ -531,6 +534,8 @@ pub(crate) struct Breaker<'p, 'f, 'b> {
     objects: Vec<(Pt, Pt)>,
     /// Whether the paragraph is in a text box.
     in_box: bool,
+    /// Whether the lines wrap at the end of the column.
+    wraps: bool,
     /// Whether the lines are tried in a column's width, not laid out
     /// (`Breaker::fitted_width`): then they narrow no space.
     measures: bool,
@@ -555,6 +560,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             around,
             boxes,
             in_box,
+            wraps,
         } = input;
         let (text, starts) = break_text(itemized);
         let props = paragraph.props();
@@ -584,6 +590,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             part_follows: false,
             objects: Vec::new(),
             in_box,
+            wraps,
             measures: false,
         };
         breaker.scales = breaker.measure_items();
@@ -1462,9 +1469,18 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         }
     }
 
-    /// Where the line that starts at unit `start` ends, by first fit.
+    /// How far a tab that starts at `from` may go on a line that ends at `edge`: to that end,
+    /// but where lines do not wrap to its stop, past the end too.
+    fn tab_end(&self, from: Pt, edge: Pt) -> Pt {
+        let stop = self.tabs.next(from).filter(|_| !self.wraps);
+        stop.map_or(edge, |stop| Pt(stop.position.0.max(edge.0)))
+    }
+
+    /// Where the line that starts at unit `start` ends, by first fit; where lines do not wrap,
+    /// at its next break or the paragraph's end, however far past the column that is.
     fn fit(&mut self, start: usize, first: bool) -> Fit {
-        let (left, right) = self.edges(first);
+        let (left, edge) = self.edges(first);
+        let right = if self.wraps { edge } else { Pt(f64::INFINITY) };
         let mut cursor = Cursor::new(left);
         // How far past its end a justified line may reach: it narrows its spaces, from
         // Word 2013 on. Documents saved in earlier modes keep their spaces
@@ -1568,7 +1584,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 }
                 UnitKind::Tab { item } if self.position_tab(*item).is_some() => {
                     let tab = self.position_tab(*item).unwrap_or_default();
-                    let stop = self.position_stop(tab, right);
+                    let stop = self.position_stop(tab, edge);
                     // A line past the place ends before the tab, which goes to it on the
                     // next line (ECMA-376 Part 1, §17.3.3.23; `E-ptab`, cases 03a and 05a). A
                     // tab at the start of a line stays there and takes no room (cases 03a and
@@ -1578,8 +1594,10 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     // label alone, one at the start of a part of a line beside floating
                     // objects, and one right at its place; and such a part ends before a tab
                     // to a place in a later one.
-                    let past =
-                        cursor.x.0 > stop.position.0 + EPSILON && cursor.x.0 > own.0 + EPSILON;
+                    // Where lines do not wrap, a tab past its place takes no room.
+                    let past = self.wraps
+                        && cursor.x.0 > stop.position.0 + EPSILON
+                        && cursor.x.0 > own.0 + EPSILON;
                     let later = self.part_follows && stop.position.0 > right.0 + EPSILON;
                     if past || later {
                         return wrap(index, false, overflow, hanging_tab, beyond, held(&cursor));
@@ -1613,7 +1631,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     } else {
                         PastEnd::Reach
                     };
-                    cursor.tab(&self.tabs, right, rule, &self.objects);
+                    let end = self.tab_end(cursor.x, edge);
+                    cursor.tab(&self.tabs, end, rule, &self.objects);
                     if from.0 <= right.0 + EPSILON && cursor.x.0 > right.0 + EPSILON {
                         beyond.get_or_insert(index);
                     }
@@ -2163,7 +2182,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     } else {
                         PastEnd::Reach
                     };
-                    cursor.tab(&self.tabs, right, rule, &self.objects)
+                    let end = self.tab_end(cursor.x, right);
+                    cursor.tab(&self.tabs, end, rule, &self.objects)
                 };
                 pieces.push(Piece {
                     x,
@@ -2267,9 +2287,16 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// Aligns `line`: centred, at the end, or justified by widening its spaces (every
     /// line but the `last`, and a line that ends in a line break unless the document
     /// says otherwise) or by spacing out every cluster (every line).
+    ///
+    /// Where lines do not wrap, one longer than the column is centred on it, or ends at its
+    /// end, all the same, and no line is justified or spaced out, since the column's width is
+    /// not one the text fills. Hypotheses until Word renders `E-textbox-unwrapped.docx`.
     fn align(&mut self, line: &mut Line, last: bool) {
         let room = line.end_edge.0 - line.start.0 - line.width.0;
-        let alignment = self.paragraph.props().alignment();
+        let alignment = match self.paragraph.props().alignment() {
+            Alignment::Both | Alignment::Distribute if !self.wraps => Alignment::Start,
+            alignment => alignment,
+        };
         // A justified line that holds its last word by narrowing its spaces narrows
         // them, whichever line it is, from Word 2013 on (`Breaker::fit`); one that is too
         // wide for want of a place to end, or that a tab to a stop past its end takes past
@@ -2282,7 +2309,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             self.stretch(line, room, Stretch::Spaces);
             return;
         }
-        if room <= 0.0 {
+        if room <= 0.0 && self.wraps {
             return;
         }
         // The text at an absolute position tab to the middle or the end stays at its place in
@@ -3783,6 +3810,7 @@ mod tests {
             around: None,
             boxes: &[],
             in_box: false,
+            wraps: true,
         };
         let mut breaker = Breaker::new(input, &itemized, &shaped, &mut fonts, &mut shaper);
         // Ten units of `Á`, the space and the `A`: the cut before the `A` shapes it again.
@@ -5050,6 +5078,7 @@ mod tests {
                 around: None,
                 boxes: &[],
                 in_box,
+                wraps: true,
             };
             let laid = Breaker::new(input, &itemized, &shaped, &mut fonts, &mut shaper).lines();
             assert_eq!(laid.len(), lines, "cell {cell}, box {in_box}");
@@ -5083,6 +5112,7 @@ mod tests {
             around: None,
             boxes: &[],
             in_box: false,
+            wraps: true,
         };
         let starts = |breaker: &Breaker<'_, '_, '_>| -> Vec<usize> {
             breaker.units.iter().map(|unit| unit.range.start).collect()

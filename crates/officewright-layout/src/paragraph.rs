@@ -126,7 +126,7 @@ pub(crate) fn lay_out_with(
         width,
         tools,
         (location, fields),
-        (true, false, None),
+        (true, false, true, None),
     )
 }
 
@@ -145,7 +145,7 @@ pub(crate) fn lay_out_around(
         width,
         tools,
         (location, fields),
-        (true, false, Some(around)),
+        (true, false, true, Some(around)),
     )
 }
 
@@ -165,22 +165,22 @@ pub(crate) fn lay_out_in_cell(
         width,
         tools,
         (location, fields),
-        (true, true, None),
+        (true, true, true, None),
     )
 }
 
 /// [`lay_out_with`], laying out the text boxes of the paragraph's objects when `boxes`
 /// holds, as it does but in a text box: no box is laid out in a box, which
 /// `Document::validate` refuses, so that a document that was not validated cannot make the
-/// layout recurse without bound. `cell` says the paragraph is in a table cell, `around`
-/// what floating objects its lines go around.
+/// layout recurse without bound. `cell` says the paragraph is in a table cell, `wraps`
+/// whether its lines wrap at `width`, `around` what floating objects they go around.
 fn lay_out_paragraph(
     document: &Document,
     (paragraph, label): (&Paragraph, Option<&Label>),
     width: Pt,
     (fonts, shaper): (&mut Fonts<'_>, &mut Shaper),
     (location, fields): (&Location, Option<&FieldValues>),
-    (boxes, cell, around): (bool, bool, Option<&Around<'_>>),
+    (boxes, cell, wraps, around): (bool, bool, bool, Option<&Around<'_>>),
 ) -> ParagraphLayout {
     let itemized = itemize_with(
         document,
@@ -212,6 +212,7 @@ fn lay_out_paragraph(
         boxes: &laid,
         // Only a text box's paragraphs are laid out without their boxes.
         in_box: !boxes,
+        wraps,
     };
     let lines = Breaker::new(input, &itemized, &shaped, fonts, shaper).lines();
     // Word hyphenates only where a line wraps, in a paragraph that does not suppress it, in a
@@ -230,7 +231,8 @@ fn lay_out_paragraph(
         );
     }
     ParagraphLayout {
-        width,
+        // The width its shading and borders span: none is less than none.
+        width: Pt(width.0.max(0.0)),
         itemized,
         lines,
         boxes: laid,
@@ -279,9 +281,10 @@ pub(crate) fn text_box(inline: &Inline) -> Option<(&TextBox, Size)> {
 
 /// `text_box` laid out in a frame of `size`, inside its insets, as a story of its own: its
 /// paragraphs stacked with their spacing as in a header (a hypothesis, until Word renders
-/// `E-textbox-*.docx`), their list labels counted from the box's start. Tables in the box,
-/// and floating objects in its paragraphs, are left out and reported. `item` is that of the
-/// object that shows it.
+/// `E-textbox-*.docx`), their list labels counted from the box's start. Their lines wrap at
+/// the room inside the insets, or not at all, as the box says. Tables in the box, and floating
+/// objects in its paragraphs, are left out and reported. `item` is that of the object that
+/// shows it.
 fn lay_out_box(
     document: &Document,
     (item, text_box, size): (usize, &TextBox, Size),
@@ -289,7 +292,14 @@ fn lay_out_box(
     (location, fields): (&Location, Option<&FieldValues>),
 ) -> BoxLayout {
     let insets = text_box.insets();
-    let width = Pt((size.width().0 - insets.left().0 - insets.right().0).max(0.0));
+    let room = size.width().0 - insets.left().0 - insets.right().0;
+    // Lines that do not wrap need no room, only the places of the insets to be aligned by,
+    // also where the right one is left of the left one.
+    let width = Pt(if text_box.wraps_text() {
+        room.max(0.0)
+    } else {
+        room
+    });
     let mut counters = Counters::default();
     let mut paragraphs = Vec::new();
     let mut height = 0.0;
@@ -322,7 +332,7 @@ fn lay_out_box(
             width,
             (fonts, shaper),
             (location, fields),
-            (false, false, None),
+            (false, false, text_box.wraps_text(), None),
         );
         if layout
             .itemized
@@ -407,6 +417,7 @@ pub(crate) fn content_widths(
         around: None,
         boxes: &[],
         in_box: false,
+        wraps: true,
     };
     let mut breaker = Breaker::new(input, &itemized, &shaped, fonts, shaper);
     let min = breaker.min_width();
@@ -833,7 +844,7 @@ mod tests {
                 Pt(30.0),
                 (&mut fonts, &mut shaper),
                 (&location, None),
-                (boxes, false, None),
+                (boxes, false, true, None),
             );
             assert_eq!(layout.lines.len(), lines, "boxes {boxes}");
         }
