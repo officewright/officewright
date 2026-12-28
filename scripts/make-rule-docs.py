@@ -13858,6 +13858,167 @@ def hint_east_asian_font() -> Doc:
     )
 
 
+# Footnotes beside the text that goes on (#901). As in the other footnote documents, the page
+# holds 697.9 pt; the lines of the text are exactly 12 pt tall and those of the notes exactly
+# 13 pt, so that only the separators, a line of the 11 pt default text (about 13.4 pt), depend
+# on a font.
+NOTE_LINE_13, NOTE_SEPARATOR = 13, 13.4
+# The table of E-footnote-rest-header-rows: a first row of three lines of 18 pt and a second of
+# one line, each with a border of 0.5 pt above it.
+HEADER_LINE, HEADER_LINES = 18, 3
+FIRST_ROWS = HEADER_LINE * HEADER_LINES + 12 + 2 * 0.5
+# (lines of the note, whether the first row is a header row). The first page holds 8 lines of
+# the note and 6 pt more, the second 52 and nothing else, and the third the rest: 49, 48 and
+# 46 lines leave 47.5, 60.5 and 86.5 pt beside them, where the header row takes 54.5 pt.
+REST_HEADER_CASES = [(109, True), (108, True), (106, True), (109, False)]
+REST_FIRST_PAGE = 8
+
+
+def footnote_rest_header_rows(mode: int = 15) -> Doc:
+    room = NOTE_SEPARATOR + REST_FIRST_PAGE * NOTE_LINE_13 + 6
+    body, footnotes = "", []
+    for n, (count, header) in enumerate(REST_HEADER_CASES, 1):
+        name = "repeated header row" if header else "first row, not repeated"
+        first = para(lines([f"Case {n:02d} {name}, line {k}"
+                            for k in range(1, HEADER_LINES + 1)]),
+                     space=spacing(line=("exact", HEADER_LINE)), widow_control=False)
+        second = page_para(run(f"Case {n:02d} row 2 holds a reference") + note_reference(n),
+                           widow_control=False)
+        third = page_para(lines([f"Case {n:02d} row 3, line {k}" for k in range(1, 7)]),
+                          widow_control=False)
+        rows = [([cell(first)], "<w:tblHeader/>") if header else [cell(first)],
+                [cell(second)], [cell(third)]]
+        body += (page_para(run(f"Case {n:02d}: a {count}-line note from row 2; "
+                               + ("row 1 repeats as a header row" if header
+                                  else "row 1 is no header row")),
+                           page_break_before=n > 1)
+                 + spacer(round(BODY_HEIGHT - 12 - FIRST_ROWS - room, 2))
+                 + rule_table(rows, [TEXT_W], tbl_w=(TEXT_W, "dxa"), fixed=True)
+                 + page_para(run(f"Case {n:02d}: the line after the table")))
+        footnotes.append(note(note_lines(f"Footnote {n}", count), widow_control=False,
+                              space=spacing(line=("exact", NOTE_LINE_13))))
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-footnote-rest-header-rows{suffix}",
+        "A table whose second row references a footnote that goes on over the next two pages, "
+        "the first of them full of it: whether the rows after it go on beside the rest of the "
+        "note, and below a repeated header row, where the rest leaves less than the header "
+        "row, the header row alone, and the header row and two lines; and without a header "
+        f"row; in compatibility mode {mode}",
+        body + page_para(run("End of the document.")),
+        footnotes=tuple(footnotes),
+        mode=mode,
+    )
+
+
+# The cases of E-footnote-whole-then-line: (lines of the note, the room in points that the
+# reference line, the separator and the whole note leave, widow control of the paragraph).
+WHOLE_NOTE_CASES = [(4, 6, True), (4, 6, False), (4, 18, True), (1, 6, True)]
+
+
+def footnote_whole_then_line(mode: int = 15) -> Doc:
+    body, footnotes = "", []
+    for n, (count, left, widow) in enumerate(WHOLE_NOTE_CASES, 1):
+        br = line_break_run()
+        three = page_para(
+            run(f"Case {n:02d} paragraph, line 1") + br
+            + run(f"Case {n:02d} paragraph, line 2 holds a reference") + note_reference(n) + br
+            + run(f"Case {n:02d} paragraph, line 3"),
+            widow_control=None if widow else False)
+        body += (page_para(run(f"Case {n:02d}: a {count}-line note that leaves {left} pt below "
+                               f"line 2 of 3, widow control {'on' if widow else 'off'}"),
+                           page_break_before=n > 1)
+                 + spacer(round(BODY_HEIGHT - 3 * 12 - NOTE_SEPARATOR - count * NOTE_LINE_13 - left, 2))
+                 + three
+                 + tall_line(f"Case {n:02d}: after the paragraph, a line 48 pt tall"))
+        footnotes.append(note(note_lines(f"Footnote {n}", count),
+                              space=spacing(line=("exact", NOTE_LINE_13))))
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-footnote-whole-then-line{suffix}",
+        "A footnote from the second of three lines that fits whole below it with 6 pt left, "
+        "less than the third line: whether Word cuts the note to keep the third line, moves "
+        "the paragraph or lets the third line go on alone, with and without widow control; "
+        "with room for the third line, and with a note of one line, which cannot be cut; in "
+        f"compatibility mode {mode}",
+        body + page_para(run("End of the document.")),
+        footnotes=tuple(footnotes),
+        mode=mode,
+    )
+
+
+# The height of a line that holds an East Asian font (#897). Every line but the case's own is
+# Times New Roman 12 pt in single spacing, the label above the case and the line after it, so
+# that the room above and below the baseline can be read apart.
+BALLOT_BOX, SQUARE = "\u2610", "\u25a1"
+LINE_LATIN, LINE_CJK = "Hxgy 0123", "\u4e00\u5341\u56fd\u65e5"
+EAST_ASIAN_LINE_FONTS = ("MS Gothic", "SimSun", "Yu Gothic")
+# The document grid of the second section: one line of Times New Roman 12 pt (13.8 pt) fits
+# into its 15 pt, one 1.3 times its size (15.6 pt) does not.
+EAST_ASIAN_GRID = '<w:docGrid w:type="lines" w:linePitch="300"/>'
+
+
+def east_asian_line_cases(grid: bool) -> list[tuple[str, str | None, str, int, float]]:
+    """(label, font, sample, the first lines of three that hold the sample, size in points);
+    in the grid only the cases of MS Gothic."""
+    cases: list[tuple[str, str | None, str, int, float]] = []
+    where = " on the grid" if grid else ""
+    for size in (12, 24):
+        cases.append((f"{size} pt{where}, Times New Roman alone", None, "", 0, size))
+        samples = [("MS Gothic", BALLOT_BOX, "a ballot box")]
+        if not grid:
+            samples += [(font, SQUARE, "a square") for font in EAST_ASIAN_LINE_FONTS]
+        for font, sample, what in samples:
+            for held, lines_ in ((1, "line 1"), (3, "lines 1 to 3")):
+                cases.append((f"{size} pt{where}, {what} in {font} in {lines_}",
+                              font, sample, held, size))
+        for font in EAST_ASIAN_LINE_FONTS[:1] if grid else EAST_ASIAN_LINE_FONTS:
+            for sample, what in ((LINE_LATIN, "Latin"), (LINE_CJK, "Han")):
+                cases.append((f"{size} pt{where}, only {what} text in {font}",
+                              font, sample, 0, size))
+    return cases
+
+
+def line_east_asian_fonts(mode: int = 15) -> Doc:
+    times = dict.fromkeys(("ascii", "hAnsi", "eastAsia", "cs"), "Times New Roman")
+
+    def case(n: int, font: str | None, sample: str, held: int, size: float) -> str:
+        slots = dict.fromkeys(("ascii", "hAnsi", "eastAsia", "cs"), font or "")
+        slots["hint"] = "eastAsia"
+        alone = font is not None and held == 0
+        content = []
+        for k in range(1, 4):
+            here = slot_run(sample, slots, size=size) if alone or k <= held else ""
+            content.append(here if alone else here + slot_run(f" line {k}", times, size=size))
+        # The paragraph mark is in the last line, so it has the font of the line's text.
+        mark = rpr(font if alone else "Times New Roman", size)
+        return (para(line_break_run().join(content), keep_next=True, keep_lines=True,
+                     mark=mark.removeprefix("<w:rPr>").removesuffix("</w:rPr>"))
+                + para(run(f"After case {n:02d}.")))
+
+    plain, on_grid = east_asian_line_cases(False), east_asian_line_cases(True)
+    body = ""
+    for n, (label, font, sample, held, size) in enumerate(plain + on_grid, 1):
+        body += labelled_case(n, label) + case(n, font, sample, held, size)
+        if n == len(plain):
+            body += para(run("The next section has a document grid of lines of 15 pt."),
+                         sect=section())
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-line-east-asian-fonts{suffix}",
+        "The height of lines of single spacing that hold MS Gothic, SimSun or Yu Gothic, a "
+        "ballot box or a square beside Times New Roman in the first line of three or in all, "
+        "and lines of nothing else, at 12 and 24 pt, and those of MS Gothic on a document "
+        "grid of lines of 15 pt: how much taller than the font the line is, and how much of "
+        f"it is above the baseline; in compatibility mode {mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+        run_default_fonts=" ".join(f'w:{slot}="{font}"' for slot, font in times.items()),
+        run_default_size=12,
+        last_section=section(grid=EAST_ASIAN_GRID),
+    )
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -14221,6 +14382,12 @@ def documents() -> list[Doc]:
         underline_sizes(),
         symbol_run_long(),
         hint_east_asian_font(),
+        footnote_rest_header_rows(15),
+        footnote_rest_header_rows(14),
+        footnote_whole_then_line(15),
+        footnote_whole_then_line(14),
+        line_east_asian_fonts(15),
+        line_east_asian_fonts(14),
     ]
 
 
