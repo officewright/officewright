@@ -213,10 +213,7 @@ pub const MESSAGES: [(&str, Option<&str>); 144] = [
     // Not required: limits, and markup that is damaged or that Word does not make.
     ("bar tabs of a paragraph are drawn", None),
     ("a tab leader that would take more than", None),
-    (
-        "list labels, and the templates they are written from, longer than",
-        None,
-    ),
+    ("list labels longer than", None),
     ("pictures larger than", None),
     ("a picture's image is not in the package", None),
     ("a picture without a size", None),

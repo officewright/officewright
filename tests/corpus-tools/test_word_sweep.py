@@ -240,6 +240,44 @@ class Reader(unittest.TestCase):
             self.assertFalse(sweep.agree({"y": [1.0, 2.0], "t": "a"}, other), other)
         self.assertFalse(sweep.agree(True, 1))
 
+    def assert_agree(self, module, measured, same, others):
+        """The copy `same` agrees with what was measured, each of `others` does not."""
+        self.assertTrue(module.agree(measured, dict(measured, **same)))
+        for other in others:
+            self.assertFalse(module.agree(measured, dict(measured, **other)), other)
+
+    def test_words_of_a_justified_line_may_drift_along_it(self):
+        measured = {"held": True, "words": 3, "x": [72.0, 140.9, 172.5], "after": "",
+                    "end": 175.1, "last": "i", "second": ["and", 72.0]}
+        self.assert_agree(run.family(1), measured, {"x": [72.0, 141.4, 173.2], "end": 175.9}, (
+            {"x": [72.0, 140.9, 173.6]}, {"end": 176.2}, {"x": [72.0, 140.9]},
+            {"x": [72.1, 140.9, 172.5]}, {"x": []}, {"held": False}, {"words": 4}, {"second": ["and", 72.1]}))
+
+    def test_right_ends_of_lines_beside_an_object_may_drift(self):
+        measured = {"pages": 1, "objects": [{"black": [76.3, 126.0, 276.9, 186.6]}],
+                    "cells": [],
+                    "lines": [[[95.3, 72.0, 191.4], [109.2, 72.0, 191.4, 285.9, 512.5]]],
+                    "beside_left": True, "first_left": [109.2, 72.0, 191.4], "first_right": []}
+
+        def lines(*second):
+            return {"lines": [[[95.3, 72.0, 191.4], list(second)]]}
+
+        self.assert_agree(run.family(8), measured, dict(
+            lines(109.2, 72.0, 192.1, 285.9, 511.7), first_left=[109.2, 72.0, 192.1]), (
+            lines(109.3, 72.0, 191.4, 285.9, 512.5), lines(109.2, 72.1, 191.4, 285.9, 512.5),
+            lines(109.2, 72.0, 191.4, 286.0, 512.5), lines(109.2, 72.0, 191.4, 285.9, 511.4),
+            lines(109.2, 72.0, 191.4), {"first_left": [109.3, 72.0, 191.4]},
+            lines(109.2, 72.0, 192.5, 285.9, 512.5),
+            {"first_left": [109.2, 72.0, 192.5]}, {"first_left": []},
+            {"objects": [{"black": [76.4, 126.0, 276.9, 186.6]}]}))
+        # The text right of the object, and a case of a series that measures neither side.
+        right = dict(measured, first_left=[], first_right=[109.2, 285.9, 512.5])
+        self.assert_agree(run.family(8), right, {"first_right": [109.2, 285.9, 511.8]}, (
+            {"first_right": [109.2, 285.9, 511.4]}, {"first_right": [109.2, 286.0, 512.5]}))
+        plain = {k: v for k, v in measured.items() if not k.startswith("first_")}
+        self.assert_agree(run.family(8), plain, lines(109.2, 72.0, 191.9, 285.9, 512.5), (
+            lines(109.2, 72.0, 192.5, 285.9, 512.5),))
+
 
 class Tables(unittest.TestCase):
     def rows(self, show: bool) -> dict:
@@ -277,6 +315,11 @@ class Tables(unittest.TestCase):
             self.assertNotIn("measured", self.rows(show)["differ"])
             self.assertEqual(self.rows(show)["differ"]["copies_differ"],
                              {"a": {"y": 1.0}, "b": {"y": 2.0}})
+
+    def test_a_family_can_say_itself_when_copies_agree(self):
+        results = {"c": [("a", {"measured": {"y": 1.0}}), ("b", {"measured": {"y": 2.0}})]}
+        rows = run.table_rows({"c": {"held_out": False}}, results, False, lambda a, b: True)
+        self.assertEqual(rows["c"]["measured"], {"y": 1.0})
 
     def test_a_case_that_cannot_be_measured_says_why(self):
         pages = sweep.read_trace(trace(text(72, 760, "S9-0001", 8) + text(72, 740, "one")))
@@ -357,6 +400,28 @@ class Reading(unittest.TestCase):
         self.assertEqual({k: (r["measured"], r["copies"]) for k, r in table["cases"].items()},
                          {f"S9-000{n}": ({"text": f"text of S9-000{n}"}, 2) for n in (1, 2, 3)})
 
+    def test_the_table_names_word_s_build_and_has_a_line_for_each_case(self):
+        for (name, entry), build in zip(self.manifest["documents"].items(),
+                                        ("16.0.17932", "16.0.17928")):
+            self.record(name, json.dumps({"sha256": entry["sha256"], "word_build": build}))
+        _, table = self.read()
+        self.assertEqual(table["word_builds"], ["16.0.17928", "16.0.17932"])
+        lines = (self.tables / "S9.json").read_text("utf-8").splitlines()
+        rows = [json.loads("{" + line.rstrip(",") + "}") for line in lines[1:-1]]
+        self.assertEqual([list(row) for row in rows], [["S9-0001"], ["S9-0002"], ["S9-0003"]])
+        self.assertEqual({k: v for row in rows for k, v in row.items()}, table["cases"])
+        self.assertTrue(lines[0].endswith('"cases":{') and lines[-1] == "}}", lines)
+        self.assertEqual(len(rows), 3)
+        # A record without a build is told apart; a refused PDF and those of another program
+        # name none.
+        documents = list(self.manifest["documents"].items())
+        for (name, entry), build in zip(documents, (None, "16.0.17932")):
+            self.record(name, json.dumps({"sha256": entry["sha256"], "word_build": build}))
+        self.assertEqual(self.read()[1]["word_builds"], ["16.0.17932", "not recorded"])
+        self.record(documents[0][0], json.dumps({"sha256": "0" * 64, "word_build": "16.0.1"}))
+        self.assertEqual(self.read()[1]["word_builds"], ["16.0.17932"])
+        self.assertEqual(self.read(records=False)[1]["word_builds"], [])
+
     def errors(self, table):
         return {e for row in table["cases"].values() for e in row.get("errors", ())}
 
@@ -389,6 +454,14 @@ class Reading(unittest.TestCase):
             code, table = self.read()
         self.assertEqual(code, 1)
         self.assertEqual({len(row["copies_differ"]) for row in table["cases"].values()}, {2})
+
+    def test_copies_a_family_says_agree_pass_the_command(self):
+        with mock.patch.object(self.Family, "measure",
+                               lambda params, pages, seen=[]: seen.append(1) or len(seen)), \
+                mock.patch.object(self.Family, "agree", lambda a, b: True, create=True):
+            code, table = self.read()
+        self.assertEqual(code, 0)
+        self.assertTrue(all("measured" in row for row in table["cases"].values()))
 
     def test_the_command_hands_on_what_it_is_given(self):
         """main: the folders, the families (all unless named), those whose held-out numbers are

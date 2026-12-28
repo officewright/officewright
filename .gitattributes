@@ -4,11 +4,13 @@
 # otherwise treat them as text and normalize their line endings.
 *.doc binary
 *.docx binary
+*.emf binary
 *.pdf binary
 *.png binary
 *.ppt binary
 *.pptx binary
 *.rtf binary
+*.wmf binary
 *.xls binary
 *.xlsx binary
 

@@ -198,9 +198,9 @@ fn draws(ir: &ir::Document, instance: ir::ListInstanceId, index: u8) -> bool {
                         break 'text;
                     }
                     left -= 1;
-                    // The layout draws U+007F as a bullet, and no other control character
-                    // or line or paragraph separator.
-                    draws |= ch == '\u{7F}'
+                    // The layout draws a tab as a space, U+007F as a bullet, and no other
+                    // control character or line or paragraph separator.
+                    draws |= matches!(ch, '\t' | '\u{7F}')
                         || !(ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'));
                 }
             }

@@ -87,6 +87,26 @@ try {
     Check 'a name in the package is found' ($found -contains 'docProps/core.xml: the Office user name') ($found -join '; ')
     Check 'a UTF-16 name in the PDF is found' ($found -contains 'pdf: the Office user name') ($found -join '; ')
 
+    # The output folder is refused when it is OneDrive's folder or lies in it (#105).
+    $cloud = 'C:\Cloud\OneDrive'
+    foreach ($inside in @($cloud, "$cloud\", $cloud.ToLowerInvariant(), "$cloud\out")) {
+        $root = Get-OneDriveRoot $inside @($null, '', "$cloud\")
+        Check "$inside is in OneDrive" ($root -eq "$cloud\") $root
+    }
+    foreach ($outside in @('C:\Cloud', "$cloud-2", 'C:\out')) {
+        $root = Get-OneDriveRoot $outside @($null, '', $cloud)
+        Check "$outside is not in OneDrive" ($root -eq '') $root
+    }
+    $synced = Join-Path $temp 'OneDrive'
+    $knownFolder = $env:OneDriveConsumer
+    $env:OneDriveConsumer = $synced
+    try {
+        $said = & (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scriptPath -InputPath $docx -OutputDir $synced -DryRun | Out-String
+        Check 'the script refuses OneDrive''s own folder' ($LASTEXITCODE -eq 1 -and $said -match 'is in OneDrive') $said
+    } finally {
+        $env:OneDriveConsumer = $knownFolder
+    }
+
     # Which processes count as this script's Word: started since the given time, with the
     # marker on the command line. cmd.exe plays WINWORD.EXE, "rem /Automation" the marker.
     Check 'no Word process of this script exists yet' (@(Get-OwnWordProcess (Get-Date)).Count -eq 0)
@@ -365,6 +385,8 @@ Exit-Stuck 'test' ''
     Check 'the run reader fails its check when MoveEnd drops its unit, saying what it read' ($lost -like '*read 9 runs: 1 bold=False, 1 bold=False*') $lost
     $stuck = Get-RunReaderFault (New-Range $runs 0 9 99)
     Check 'the run reader fails its check when Word does not move, with the message' ($stuck -like 'reading failed: *did not move*') $stuck
+    $endless = Get-RunReaderFault (New-Range $runs 0 9) -1
+    Check 'the run reader fails its check when Word takes too long' ($endless -like 'reading took longer than*') $endless
     # Runs that differ from the scratch document's in one length or one bold flag each.
     function New-Runs($First, $FirstBold, $Second, $SecondBold) {
         return @(
@@ -468,6 +490,13 @@ Exit-Stuck 'test' ''
     $slow = New-Object PSObject -Property @{ Sections = @(); StoryRanges = @((New-Story 1 @((New-Paragraph ('Body' + [char]13) $runs $true '' 0 '' 13 1500)))) }
     $clipped = (Export-Formatting $slow 1 $theme $progress).Export
     Check 'runs cut short by the time budget say so' ($clipped.complete -eq $true -and $clipped.runs -eq $false -and $clipped.runs_note -eq 'left out: they did not fit in the time budget') "$($clipped.runs_note)"
+    # Three runs of 0.4 s each: longer than the paragraphs, which take a few milliseconds, but
+    # within the time budget, and within the floor of five seconds when it holds.
+    $plodding = New-Object PSObject -Property @{ Sections = @(); StoryRanges = @((New-Story 1 @((New-Paragraph ('Body' + [char]13) $runs $true '' 0 '' 13 400)))) }
+    $longer = (Export-Formatting $plodding 600 $theme $progress $true 0.05).Export
+    Check 'runs that take longer than the paragraphs are left out' ($longer.complete -eq $true -and $longer.runs -eq $false -and $longer.runs_note -eq 'left out: they took longer than the paragraphs') "$($longer.runs_note)"
+    $floored = (Export-Formatting $plodding 600 $theme $progress).Export
+    Check 'but not when they take less than five seconds' ($floored.runs -eq $true -and $floored.runs_note -eq '') "$($floored.runs_note)"
     $unresolved = @((Export-Formatting $document 600 $theme $progress).Unresolved)
     Check 'unresolved placeholders are reported apart' ($unresolved -contains '+Unbekannt' -and $unresolved -contains '+Kaputt' -and -not ($unresolved -contains '+Textkoerper'))
     # A header or footer type that only later sections have is read through the sections
@@ -576,6 +605,101 @@ Exit-Stuck 'test' ''
     $missing = @($called | Where-Object { $shipped -notcontains $_ })
     Check 'the formatting step parses' ($workerErrors.Count -eq 0 -and $called -contains 'Export-Formatting' -and $called -contains 'Get-RunReaderFault') ($called -join ', ')
     Check 'the worker gets every function its code calls' ($missing.Count -eq 0) ($missing -join ', ')
+    # A name that is neither, such as a misspelt function, fails only in Word, or not even
+    # there when a try is around it.
+    $names = @(@($shippedAst, $workerAst) | ForEach-Object { $_.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true) } | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ } | Sort-Object -Unique)
+    $strange = @($names | Where-Object { $shipped -notcontains $_ -and -not (Get-Command -Name $_ -CommandType Cmdlet, Alias -ErrorAction SilentlyContinue) })
+    Check 'its code calls nothing else but cmdlets' ($names -contains 'New-Object' -and $strange.Count -eq 0) ($strange -join ', ')
+
+    # The formatting step as a whole, in a stand-in for Word (#95, #125). Its scratch documents
+    # are numbered as they are added: 1 is that of the run reader's check, 2 that of the
+    # placeholder the first paragraph starts with, 3 that of the one only its second run has.
+    # -Stuck and -Refused number one that does not close or cannot be added.
+    function New-Word($ScratchRuns, [int] $Stuck = 0, [int] $Refused = 0) {
+        $documents = New-Object PSObject -Property @{ Count = 0; Added = 0; ScratchRuns = $ScratchRuns; Stuck = $Stuck; Refused = $Refused; Opened = $null }
+        $documents | Add-Member ScriptMethod Add {
+            $this.Added++
+            if ($this.Added -eq $this.Refused) { throw 'no more documents' }
+            $this.Count++
+            $scratch = New-Object PSObject -Property @{ Documents = $this; Number = $this.Added; Paragraphs = $null }
+            $scratch.Paragraphs = New-Object PSObject -Property @{ First = (New-Object PSObject -Property @{ Range = (New-Range $this.ScratchRuns 0 9) }) }
+            $scratch.Paragraphs | Add-Member ScriptMethod Item { param($Index) $this.First }
+            $scratch | Add-Member ScriptMethod Range {
+                param($From, $To)
+                $range = New-Object PSObject -Property @{ Font = (New-Object PSObject -Property @{ Name = ''; Bold = 0 }) }
+                $range | Add-Member ScriptMethod InsertAfter { param($Text) }
+                $range | Add-Member ScriptProperty WordOpenXML {
+                    $kind = @{ '+Textkoerper' = 'minorHAnsi'; '+Ueberschriften' = 'majorHAnsi' }[$this.Font.Name]
+                    "<pkg:part pkg:name=`"/word/document.xml`"><w:r><w:rPr><w:rFonts w:asciiTheme=`"$kind`"/></w:rPr><w:t>x</w:t></w:r></pkg:part>"
+                }
+                $range
+            }
+            $scratch | Add-Member ScriptMethod Close {
+                param($Save)
+                if ($this.Number -eq $this.Documents.Stuck) { throw 'a dialog is open' }
+                $this.Documents.Count--
+            }
+            $scratch
+        }
+        $documents | Add-Member ScriptMethod Open {
+            param($Path, $Confirm, $ReadOnly, $Recent)
+            $this.Count++
+            $themed = @(
+                (New-Object PSObject -Property @{ Length = 5; Font = (New-Font '+Textkoerper' 10) }),
+                (New-Object PSObject -Property @{ Length = 4; Font = (New-Font '+Ueberschriften' 10) }))
+            $opened = New-Object PSObject -Property @{ Documents = $this; Path = $Path; Sections = @(); StoryRanges = @((New-Story 1 @((New-Paragraph ('Body' + [char]13) $themed $true '')))) }
+            $fonts = @{}
+            foreach ($pair in @(@('MinorFont', 'Calibri'), @('MajorFont', 'Cambria'))) {
+                $fonts[$pair[0]] = New-Object PSObject -Property @{ Name = $pair[1] }
+                $fonts[$pair[0]] | Add-Member ScriptMethod Item { param($Index) $this }
+            }
+            $opened | Add-Member NoteProperty DocumentTheme (New-Object PSObject -Property @{ ThemeFontScheme = (New-Object PSObject -Property $fonts) })
+            $opened | Add-Member ScriptMethod Close { param($Save) $this.Documents.Count-- }
+            $this.Opened = $opened
+            $opened
+        }
+        return New-Object PSObject -Property @{ Documents = $documents }
+    }
+    function Invoke-FormattingStep($Word) {
+        # What the step gives, or the message it ends with, as Invoke-WordStep reports it.
+        $global:word = $Word
+        try {
+            return @(& ([ScriptBlock]::Create($assignment.Right.Expression.Value)) 'copy.docx' 600 (Get-FormattingFunctions))
+        } catch {
+            return "failed: $($_.Exception.Message)"
+        } finally {
+            Remove-Variable -Name word -Scope Global
+        }
+    }
+    $known = New-Runs 5 0 3 -1
+    $office = New-Word $known
+    $given = @(Invoke-FormattingStep $office)
+    $body = $given[0].Export.stories[0].paragraphs[0]
+    Check 'the formatting step gives the export alone' ($given.Count -eq 1 -and $given[0].Export.runs -eq $true -and $null -eq $given[0].RunError -and $office.Documents.Opened.Path -eq 'copy.docx') "$given"
+    Check 'the step names the theme fonts Word''s placeholders stand for' ($body.font.theme -eq 'minorHAnsi' -and $body.font.name -eq 'Calibri' -and $body.runs[1].font.theme -eq 'majorHAnsi' -and $body.runs[1].font.name -eq 'Cambria') (ConvertTo-Json $body.runs -Depth 5 -Compress)
+    Check 'the step closes the copy and its scratch documents' ($office.Documents.Added -eq 3 -and $office.Documents.Count -eq 0) "added $($office.Documents.Added), open $($office.Documents.Count)"
+    # The step's name is what the script says of a Word that stops answering.
+    $at = @{ Step = 'reading' }
+    $kind = Get-PlaceholderTheme (New-Word $known) '+Ueberschriften' @{} $at
+    Check 'after a placeholder the step goes on under its own name' ($kind -eq 'majorHAnsi' -and $at.Step -eq 'reading') "$kind, $($at.Step)"
+    $given = @(Invoke-FormattingStep (New-Word (New-Runs 4 0 3 -1)))
+    Check 'the step leaves the runs out when the run reader fails its check, and says why' ($given[0].Export.runs -eq $false -and $given[0].Export.runs_note -eq 'left out: Word failed the check of the run reader' -and $given[0].RunError -like 'check of the run reader: expected*') "$($given[0])"
+    $given = @(Invoke-FormattingStep (New-Word $known 0 1))
+    Check 'a check that cannot be made costs the runs, not the paragraphs' ($given[0].Export.complete -eq $true -and $given[0].Export.runs -eq $false -and $given[0].RunError -like '*could not be set up: *no more documents*') "$($given[0])"
+    $given = @(Invoke-FormattingStep (New-Word $known 0 2))
+    Check 'a placeholder without its scratch document is unresolved' ($given[0].Export.stories[0].paragraphs[0].font.theme -eq 'unresolved' -and $given[0].Unresolved -contains '+Textkoerper') "$($given[0])"
+    # Left open, a scratch document would stop the next document as one of the user's: the step
+    # must fail with the cause, in the pass over the paragraphs and in that over the runs.
+    foreach ($case in @(@(1, 'checking the run reader'), @(2, 'classifying a theme font'), @(3, 'classifying a theme font'))) {
+        $office = New-Word $known $case[0]
+        $given = @(Invoke-FormattingStep $office)
+        Check "a scratch document that does not close fails the step ($($case[0]))" ($given.Count -eq 1 -and "$($given[0])" -like "failed: the scratch document for $($case[1]) did not close: *a dialog is open*") "$($given[0])"
+        Check "and it adds no further one ($($case[0]))" ($office.Documents.Added -eq $case[0] -and $office.Documents.Count -eq 1) "added $($office.Documents.Added), open $($office.Documents.Count)"
+    }
+    $office = New-Word $known
+    $office.Documents.Count = 1
+    $given = @(Invoke-FormattingStep $office)
+    Check 'the step reads nothing while a document of the user''s is open' ($given[0].Foreign -eq $true -and $office.Documents.Added -eq 0) "$($given[0])"
     $json = ConvertTo-Json -InputObject $export -Depth 10 -Compress
     Check 'the export is JSON with the run lengths' ($json.Contains('"runs":[{"length":5') -and $json.Contains('"format":1'))
 

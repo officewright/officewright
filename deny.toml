@@ -54,6 +54,10 @@ crate = "officewright-layout"
 
 [[licenses.exceptions]]
 allow = ["BUSL-1.1"]
+crate = "officewright-metafile"
+
+[[licenses.exceptions]]
+allow = ["BUSL-1.1"]
 crate = "officewright-opc"
 
 [[licenses.exceptions]]
