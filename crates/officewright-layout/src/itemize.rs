@@ -1241,6 +1241,9 @@ impl Builder<'_, '_, '_> {
             // Another font of the run that is installed is one Word has too, with its line,
             // unless Word has the character in the font the layout lacks.
             let cell = Cell::of(ch, missing, true).filter(|_| missing || !other.installed);
+            if cell.is_some() {
+                self.fonts.east_asian_line(family, bold, italic);
+            }
             return Choice { cell, ..other };
         }
         self.fonts.missing(ch, self.location);
@@ -1257,6 +1260,9 @@ impl Builder<'_, '_, '_> {
             .and_then(|face| self.fonts.face(face))
             .is_some_and(|loaded| loaded.face().glyph_id(ch).is_some());
         let cell = Cell::of(ch, missing, mapped);
+        if cell.is_some() {
+            self.fonts.east_asian_line(family, bold, italic);
+        }
         Choice { cell, ..choice }
     }
 
@@ -2364,6 +2370,67 @@ mod tests {
         let style = setup.style(plain(TEST));
         let (itemized, _, _) = setup.run(&[Inline::text("☐", style)]);
         assert_eq!(cells(&itemized), [("☐", None)]);
+    }
+
+    #[test]
+    fn the_report_says_where_the_east_asian_text_of_a_missing_font_has_the_common_line() {
+        // The font table of `contract-zh.docx` does not say that SimHei and SimSun are East
+        // Asian: their Chinese text alone is on that line, since only such a font has it.
+        let han = "Officewright Hani";
+        let mut setup = Setup::new(vec![
+            with_family(minimal(), "Liberation Serif"),
+            with_ideograph(renamed(minimal(), han)),
+        ]);
+        let gothic = FontDescription::new("MS Gothic").with_east_asian(true);
+        setup.document.add_font(gothic);
+        let bold = |family: &str| plain(family).with_bold(true);
+        let texts = [
+            ("A中", plain("SimHei")),
+            ("中", bold("SimSun")),
+            // No East Asian text in the regular face.
+            ("A", plain("SimSun")),
+            // Two characters that no font has, one of them East Asian.
+            ("文", plain("FangSong")),
+            ("Б", plain("Absent Sans")),
+            ("中", plain("MS Gothic")),
+            ("中", plain("Georgia")),
+            // Installed, and in the report for its missing bold face.
+            ("中", bold("Liberation Serif")),
+            // Drawn by another font of the run that is installed, with its own line.
+            (
+                "中",
+                RunStyle::default().with_fonts(RunFonts::new("Absent Song").with_high_ansi(han)),
+            ),
+        ];
+        let inlines = texts.map(|(text, style)| Inline::text(text, setup.style(style)));
+        let (_, report, _) = setup.run(&inlines);
+        let substitutions: Vec<&str> = messages(&report)
+            .into_iter()
+            .map(|(_, message)| message)
+            .filter(|message| message.contains(" → "))
+            .collect();
+        assert_eq!(
+            substitutions,
+            [
+                "\"SimHei\" → \"Liberation Serif\" (fallback; not installed), East Asian text on \
+                 lines as high as those of \"SimSun\" and \"MS Gothic\", with the same baseline",
+                "\"SimSun\" bold → \"Liberation Serif\" (fallback; not installed) with synthetic \
+                 bold, East Asian text on lines as high as those of \"SimSun\" and \"MS Gothic\", \
+                 with the same baseline",
+                "\"SimSun\" → \"Liberation Serif\" (fallback; not installed)",
+                "\"FangSong\" → \"Liberation Serif\" (fallback; not installed), East Asian text on \
+                 lines as high as those of \"SimSun\" and \"MS Gothic\", with the same baseline",
+                "\"Absent Sans\" → \"Liberation Serif\" (fallback; not installed)",
+                "\"MS Gothic\" → \"Liberation Serif\" (fallback; not installed), on lines as high \
+                 as those of \"SimSun\" and \"MS Gothic\", with the same baseline",
+                "\"Georgia\" → \"Liberation Serif\" (fallback; metric-compatible substitute \
+                 \"Gelasio\" is not installed), on lines as high as those of \"Georgia\", with the \
+                 same baseline, East Asian text on lines as high as those of \"SimSun\" and \
+                 \"MS Gothic\", with the same baseline",
+                "\"Liberation Serif\" bold → \"Liberation Serif\" with synthetic bold",
+                "\"Absent Song\" → \"Liberation Serif\" (fallback; not installed)",
+            ]
+        );
     }
 
     #[test]

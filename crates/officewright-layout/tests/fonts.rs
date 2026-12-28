@@ -293,8 +293,12 @@ fn draws_each_character_in_a_font_that_has_it() -> TestResult {
         messages.contains(&"no font has 1 character of the Han script, such as U+4E2D '中'; the missing-glyph shape is drawn"),
         "{messages:?}"
     );
+    // Which font Word has 中 in, and on lines how high, the layout does not know.
     assert!(
-        messages.contains(&"\"Calibri\" → \"Carlito\" (metric-compatible substitute)"),
+        messages.contains(
+            &"\"Calibri\" → \"Carlito\" (metric-compatible substitute), East Asian text on lines \
+              as high as those of \"SimSun\" and \"MS Gothic\", with the same baseline"
+        ),
         "{messages:?}"
     );
     Ok(())

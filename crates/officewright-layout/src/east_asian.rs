@@ -61,8 +61,9 @@ pub(crate) fn raise(height: f64) -> f64 {
 ///
 /// Word has such a font, the one the document names or one of its own for a character that
 /// font lacks. The text keeps the room it has there, so that the lines and pages after it do
-/// not move: the line of an East Asian font ([`line`](Self::line)) in every case, and the
-/// width of its cell where only the missing-glyph shape stands for the character.
+/// not move: the line of an East Asian font in every case, measured for two and taken for all
+/// ([`line`](Self::line)), and the width of its cell where only the missing-glyph shape stands
+/// for the character.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cell {
     /// As wide as it is in the font that draws it.
@@ -77,6 +78,11 @@ pub(crate) enum Cell {
 }
 
 impl Cell {
+    /// What the report says of text on lines of [`line`](Self::line) in the entry of the
+    /// substitution of its font.
+    pub(crate) const LINE_REPORTED: &'static str =
+        "on lines as high as those of \"SimSun\" and \"MS Gothic\", with the same baseline";
+
     /// The cell of `ch`, whose font lacks it or is not there: of all text of an East Asian
     /// font that is not installed (`missing`), and of East Asian text in any font, since only
     /// an East Asian font has it. `drawn` says whether some font draws the character. One
@@ -94,9 +100,15 @@ impl Cell {
     }
 
     /// The line of the cell for text at `size`: that of SimSun and MS Gothic, whose ascent and
-    /// descent make 1 em ([`raise`]), 258 of 256 units above the baseline and 74 below. Other
-    /// East Asian fonts have higher ones, up to 1.73 em (Malgun Gothic): how high the lines of
-    /// a font are, the layout cannot know without it.
+    /// descent make 1 em ([`raise`]), 258 of 256 units above the baseline and 74 below.
+    ///
+    /// Those two were measured. That SimHei, FangSong, KaiTi and every other missing font
+    /// without a line height of its own
+    /// ([`Resolution::line_height`](officewright_font::Resolution::line_height)) has the same
+    /// line is a hypothesis: how high the lines of a font are, the layout cannot know without
+    /// it, and some have higher ones, up to 1.73 em (Malgun Gothic). The entry of the font's
+    /// substitution in the report says that its text, or its East Asian text, is on the lines
+    /// of the two ([`LINE_REPORTED`](Self::LINE_REPORTED)).
     pub(crate) fn line(size: Pt) -> LineMetrics {
         LineMetrics {
             ascent: Pt(size.0 * 258.0 / 256.0),
