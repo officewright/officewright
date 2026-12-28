@@ -432,14 +432,21 @@ fn past_page_edge(ends: (f64, f64), items: &[DisplayItem], page: &PageBox) -> bo
         }
         _ if clips.contains(&true) => false,
         DisplayItem::Glyphs(run) => {
-            let start = run.origin.x.0;
-            let end = run
+            // Spaces show nothing: those that end a line may be past the edge of a
+            // table that is all on the page.
+            let shown = run
                 .clusters
                 .iter()
+                .filter(|cluster| {
+                    cluster.text.is_empty() || !cluster.text.chars().all(char::is_whitespace)
+                })
                 .flat_map(|cluster| &cluster.glyphs)
-                .last()
-                .map_or(start, |glyph| start + glyph.x.0);
-            past((start, end), (run.origin.y.0, run.origin.y.0))
+                .map(|glyph| run.origin.x.0 + glyph.x.0);
+            let sides = shown.fold(None, |sides, x| {
+                let (start, end): (f64, f64) = sides.unwrap_or((x, x));
+                Some((start.min(x), end.max(x)))
+            });
+            sides.is_some_and(|sides| past(sides, (run.origin.y.0, run.origin.y.0)))
         }
         DisplayItem::Image(image) => {
             let sides = (image.at.x.0, image.at.x.0 + image.width.0);

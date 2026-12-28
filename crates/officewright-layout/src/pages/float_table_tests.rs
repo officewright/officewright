@@ -10,13 +10,13 @@ use super::{Page, Paginated, paginate};
 use crate::display::DisplayItem;
 use crate::fonts::Fonts;
 use crate::ir::{
-    AnchorHorizontalAlign, AnchorVerticalAlign, Block, Border, BorderSide, Cell, CellMargins,
-    ColorValue, CompatMode, Document, DocumentSettings, Field, FieldKind, HeaderFooterSet,
-    HorizontalAnchor, HorizontalPlacement, HorizontalReference, Inline, Insets, LineSpacing,
-    Margins, PageSetup, Paragraph, ParagraphBorders, ParagraphProps, PreferredWidth, Row,
-    RowHeight, RunFonts, RunStyle, RunStyleId, Section, Shading, Spacing, Table, TableAlignment,
-    TableBorders, TableLayout, TablePosition, TableProps, VerticalAnchor, VerticalPlacement,
-    VerticalReference,
+    Alignment, AnchorHorizontalAlign, AnchorVerticalAlign, Block, Border, BorderSide, Cell,
+    CellMargins, ColorValue, CompatMode, Document, DocumentSettings, Field, FieldKind,
+    HeaderFooterSet, HorizontalAnchor, HorizontalPlacement, HorizontalReference, Inline, Insets,
+    LineSpacing, Margins, PageSetup, Paragraph, ParagraphBorders, ParagraphProps, PreferredWidth,
+    Row, RowHeight, RunFonts, RunStyle, RunStyleId, Section, Shading, Spacing, Table,
+    TableAlignment, TableBorders, TableLayout, TablePosition, TableProps, VerticalAnchor,
+    VerticalPlacement, VerticalReference,
 };
 use crate::ir::{ImageData, ImageFormat, Indent, InlineObject, ObjectContent, Picture, Size};
 use crate::report::{LayoutReport, ReportKind};
@@ -2212,4 +2212,24 @@ fn neither_its_indent_nor_its_alignment_changes_the_width_of_a_floating_table() 
         let centred = |props: TableProps| props.with_alignment(TableAlignment::Center);
         assert_eq!(drawn(centred), plain, "{mode:?}");
     }
+}
+
+#[test]
+fn spaces_past_the_edge_of_the_page_are_not_text_past_it() {
+    // A column of 40 pt at the right edge of the page, its text from 265 to 295: the 20
+    // spaces after `A` end past 300, and so do those of a line aligned at the end.
+    let at = (40.0, on_page(260.0, 50.0));
+    let end = ParagraphProps::default().with_alignment(Alignment::End);
+    for props in [ParagraphProps::default(), end] {
+        assert!(!past_in_a_header(at, |_, style| {
+            let spaces = text(style, &format!("A{}", " ".repeat(20)), props);
+            vec![cell_row(40.0, vec![spaces])]
+        }));
+    }
+    // Text that starts past the edge is, spaces before it or not: in a column wider than
+    // the page, at its left edge, `A` after 125 spaces starts past 300.
+    assert!(past_in_a_header((400.0, on_page(0.0, 50.0)), |_, style| {
+        let spaces = line(style, &format!("{}A", " ".repeat(125)));
+        vec![cell_row(40.0, vec![spaces])]
+    }));
 }
