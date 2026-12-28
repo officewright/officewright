@@ -1220,10 +1220,9 @@ impl Painting<'_, '_, '_> {
         // installed, the glyphs stand for that code, as text in such a font does: Word's PDF
         // reads the leaders of a tab in Officewright Test Symbol as U+F05F, U+F02E, U+F02D
         // and U+F0B7 (E-tab-leader-no-underscore, cases 01 to 05), whatever font draws them.
-        let symbol = self.fonts.is_symbol(look.family, choice);
         let code = char::from_u32(0xF000 | u32::from(character)).filter(|&code| {
             let drawn = |id| self.fonts.has_glyph(id, code);
-            symbol && (!choice.installed || choice.face.is_some_and(drawn))
+            choice.symbol && (!choice.installed || choice.face.is_some_and(drawn))
         });
         let text = code.unwrap_or(character).to_string();
         let choice = match choice.face {

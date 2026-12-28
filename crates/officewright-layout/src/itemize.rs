@@ -665,7 +665,7 @@ impl Builder<'_, '_, '_> {
         let choice = self.fonts.choose(font, bold, italic);
         let written = char::from_u32(code);
         let table = SymbolFont::of(font);
-        let symbol = self.fonts.is_symbol(font, choice);
+        let symbol = choice.symbol;
         let low = code & 0xFF;
         let size = drawn_size(&style, style.size(), false);
         // Symbol 00AD of a font that is no symbol font is no soft hyphen: Word draws it as a
@@ -837,7 +837,7 @@ impl Builder<'_, '_, '_> {
     }
 
     /// Whether `ch` of a run in `style` is a code of a symbol font: a character of U+0020 to
-    /// U+00FF whose font, by Word's rule, is one ([`Fonts::is_symbol`]), which maps its codes
+    /// U+00FF whose font, by Word's rule, is one ([`Choice::symbol`]), which maps its codes
     /// there or at U+F020 to U+F0FF; but not a soft hyphen, which no symbol font draws. No
     /// reference has Symbol or Wingdings in capitals: that Word draws them as typed, as it
     /// does Officewright Test Symbol, is a hypothesis, and so is that a character outside
@@ -846,8 +846,8 @@ impl Builder<'_, '_, '_> {
         if !('\u{20}'..='\u{FF}').contains(&ch) || ch == '\u{AD}' {
             return false;
         }
-        let (_, _, family, choice) = self.font_of(ch, style);
-        self.fonts.is_symbol(family, choice)
+        let (_, _, _, choice) = self.font_of(ch, style);
+        choice.symbol
     }
 
     /// The font of `ch` in a run of `style` by Word's rule: its slot, whether it is bold and
@@ -919,10 +919,9 @@ impl Builder<'_, '_, '_> {
         // (`w:sym`, #509). Word's reference of `E-symbol-font.docx` keeps such a run whole
         // on its line (cases 01 and 07, #720). A soft hyphen stays one, a place to end a
         // line with a hyphen, as no reference shows one in a symbol font.
-        let is_symbol = self.fonts.is_symbol(family, choice);
         let code = choice
             .face
-            .filter(|_| choice.installed && is_symbol)
+            .filter(|_| choice.installed && choice.symbol)
             .filter(|_| ('\u{20}'..='\u{FF}').contains(&ch) && ch != '\u{AD}')
             .and_then(|face| {
                 char::from_u32(0xF000 | u32::from(ch))
@@ -931,7 +930,7 @@ impl Builder<'_, '_, '_> {
         // In the PDF's text, the characters of a symbol font read as Word's PDF reads them
         // ([`read_as_symbol`]): those it draws as codes, and all of a symbol font that is
         // not installed, which Word draws from the font itself.
-        let source = if is_symbol {
+        let source = if choice.symbol {
             let as_code = !choice.installed || code.is_some();
             self.read_source_as(source, |typed| read_as_symbol(typed, table, as_code))
         } else {
