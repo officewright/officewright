@@ -76,6 +76,51 @@ fn reads_a_row_s_options_as_a_table_s() {
 }
 
 #[test]
+fn takes_the_options_for_columns_a_row_sets_for_itself() {
+    // What each cell of the second of two rows is: the first or the last column, the bands
+    // A and B of columns of one, or `-`.
+    let columns = |options: &str, own: &str| {
+        let style = r#"<w:style w:type="table" w:styleId="Columns"><w:name w:val="Columns"/><w:tblPr><w:tblStyleColBandSize w:val="1"/></w:tblPr></w:style>"#;
+        let rows = [row("", "", 4), row(own, "", 4)];
+        let body = format!("{}<w:p/>", table(&in_style("Columns", options), &rows));
+        let document = open_with(style, &body);
+        let mut formats = document.formats();
+        let tables = body_tables(&document);
+        let row = tables[0].rows().nth(1).unwrap();
+        let cells: Vec<String> = row
+            .cells()
+            .map(|cell| {
+                let conditions = formats.cell_conditions(cell);
+                let names: String = conditions
+                    .iter()
+                    .filter_map(|condition| match condition {
+                        TableStyleCondition::FirstColumn => Some("first"),
+                        TableStyleCondition::LastColumn => Some("last"),
+                        TableStyleCondition::OddColumnBand => Some("A"),
+                        TableStyleCondition::EvenColumnBand => Some("B"),
+                        _ => None,
+                    })
+                    .collect();
+                if names.is_empty() { "-".into() } else { names }
+            })
+            .collect();
+        cells.join(" ")
+    };
+    let look = |first: u8, last: u8, no_bands: u8| {
+        format!(
+            r#"<w:tblLook w:firstRow="0" w:lastRow="0" w:firstColumn="{first}" w:lastColumn="{last}" w:noHBand="1" w:noVBand="{no_bands}"/>"#
+        )
+    };
+    assert_eq!(columns(ON, ""), "first A B last");
+    assert_eq!(columns(OFF, ""), "- - - -");
+    assert_eq!(columns(ON, OFF), "- - - -");
+    assert_eq!(columns(OFF, &look(1, 0, 1)), "first - - -");
+    assert_eq!(columns(OFF, &look(0, 1, 1)), "- - - last");
+    assert_eq!(columns(OFF, &look(0, 0, 0)), "A B A B");
+    assert_eq!(columns(ON, &look(1, 1, 1)), "first - - last");
+}
+
+#[test]
 fn takes_a_row_s_options_in_header_rows_and_joined_tables() {
     let properties = in_style("Joined", ON);
     // Two header rows, the second with no options on: still above the bands.
@@ -427,6 +472,18 @@ mod translated {
     }
 
     #[test]
+    fn keeps_a_joined_table_s_shading_in_a_row_with_exceptions() {
+        // The first table has none, so the second's goes to its cells.
+        let shading = r#"<w:shd w:val="clear" w:fill="FF0000"/>"#;
+        let rows = [row("", "", 1), row(&margins(&[("left", 0)]), "", 1)];
+        let body = format!("{}{}", table("", &rows), table(shading, &rows));
+        let translation = translated("", &body);
+        let rows = joined(&translation).rows().iter();
+        let shaded: Vec<bool> = rows.map(|row| row.cells()[0].shading().is_some()).collect();
+        assert_eq!(shaded, [false, false, true, true]);
+    }
+
+    #[test]
     fn lays_a_row_s_cell_margins_over_its_style_s() {
         // As Word's copy of word-rules/E-table-cell-margins-nil.docx has them, the table with
         // the same: the style's 10 pt on the other sides. The first and the last row, and a
@@ -572,6 +629,40 @@ mod translated {
         ] {
             assert_eq!(listed("", &[row(element, "", 1)]), [entry(0, name)]);
         }
+    }
+
+    #[test]
+    fn compares_the_exceptions_of_a_joined_table_s_row_with_the_first_table_s() {
+        // The IR's table is aligned as the first; the second is centred.
+        let [start, center] = ["left", "center"].map(|jc| format!(r#"<w:jc w:val="{jc}"/>"#));
+        let second = table(&center, &[row(&start, "", 1), row(&center, "", 1)]);
+        let body = format!("{}{second}", table(&start, &[row("", "", 1)]));
+        let listed = left_out(&translated("", &body));
+        let of_rows: Vec<&str> = listed
+            .iter()
+            .filter_map(|entry| entry.split_once(": the row's table property exceptions ("))
+            .map(|(place, _)| place)
+            .collect();
+        assert_eq!(of_rows, [".rows[2]"]);
+    }
+
+    #[test]
+    fn takes_the_first_row_with_cells_for_the_table_s_first() {
+        // Its top border is the table's, and its width would count.
+        let own = format!(
+            r#"<w:tblW w:w="5000" w:type="dxa"/>{}"#,
+            borders([2, 4, 12, 16, 20, 24])
+        );
+        let rows = ["<w:tr/>".to_owned(), row(&own, "", 1), row(&own, "", 1)];
+        let translation = translated("", &table(&borders([8; 6]), &rows));
+        assert_eq!(row_sides(&translation, 0), [["0.25", "0.5", "2.5", "2"]]);
+        assert_eq!(
+            left_out(&translation),
+            [
+                ".rows[0]: a row without cells is left out",
+                ".rows[0]: the row's table property exceptions (width) are not applied; the table's are used"
+            ]
+        );
     }
 
     /// The style Parts, based on Under: Under gives margins of 10 pt and, in the first row,
