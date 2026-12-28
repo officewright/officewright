@@ -232,6 +232,8 @@ pub(crate) struct Reading {
     pub(crate) file: usize,
     /// The bytes of its rows, decompressed.
     pub(crate) rows: usize,
+    /// How many rows the image has.
+    pub(crate) height: u32,
     /// The pixels that are taken apart, those that take longer counted more often.
     pub(crate) pixels: u64,
 }
@@ -360,12 +362,16 @@ impl Cuts {
 
     /// Takes the work of `reading` the PNG file off `allowance`, with what the file adds to it,
     /// if a part is to be cut out of its `rows`. When no part can be cut after it, none is, and
-    /// nothing is taken. `pixels` are those of the image if it may have an alpha.
+    /// nothing is taken. `planes` are the rows of the colours and of the alpha, if the image may
+    /// have one, and `pixels` those of the image.
+    ///
+    /// Of an image with an alpha, the parts that there may be no work for beside those before
+    /// them wait: one plane of all parts is cut before the other.
     pub(crate) fn read_png(
         &mut self,
         reading: Reading,
-        rows: PixelRows,
-        pixels: Option<u64>,
+        planes: [Option<PixelRows>; 2],
+        pixels: u64,
         allowance: &mut CutAllowance,
     ) {
         if !self.wanted() {
@@ -374,9 +380,11 @@ impl Cuts {
         if !self.turn.again {
             allowance.add_file(reading.file);
         }
-        let most = pixels.filter(|_| self.turn.held < usize::MAX);
-        let most = most.map_or(u64::MAX, |all| all.saturating_mul(Self::TIMES_WITH_ALPHA));
+        let [samples, alpha] = planes;
+        let alpha = alpha.filter(|_| self.turn.held < usize::MAX);
+        let most = alpha.map_or(u64::MAX, |_| pixels.saturating_mul(Self::TIMES_WITH_ALPHA));
         let mut before = 0_u64;
+        let mut together = reading.cost();
         let cuts = self.parts.iter_mut();
         let cuts = cuts.filter(|(_, cut)| matches!(cut, Cut::Planes { .. }));
         let mut any = false;
@@ -385,15 +393,33 @@ impl Cuts {
                 *cut = Cut::Waits;
                 continue;
             }
-            let cost = rows.cost(*part, false);
-            let needed = cost.map(|cost| cost.saturating_add(reading.cost()));
-            if needed.is_some_and(|needed| needed <= allowance.work) {
-                any = true;
-                let pixels = u64::from(part.width) * u64::from(part.height);
-                before = before.saturating_add(pixels);
-            } else {
+            let of_samples = samples.and_then(|rows| rows.cost(*part, false));
+            let of_alpha = alpha.map_or(Some(0), |rows| rows.cost(*part, true));
+            let Some((of_samples, of_alpha)) = of_samples.zip(of_alpha) else {
                 *cut = Cut::Uncut(Uncut::Allowance);
+                continue;
+            };
+            // Whether the alpha is opaque everywhere, and takes nothing, shows once it is read.
+            let known = if self.turn.again { of_alpha } else { 0 };
+            let alone = reading.cost().saturating_add(of_samples);
+            if alone.saturating_add(known) > allowance.work {
+                *cut = Cut::Uncut(Uncut::Allowance);
+                continue;
             }
+            // At least about half of what the file's own bytes let expect is written.
+            let written = Self::about(*part, planes, reading) / 2;
+            let written = written.saturating_mul(CutAllowance::WRITTEN);
+            let with_others = [of_samples, of_alpha, written]
+                .into_iter()
+                .fold(together, u64::saturating_add);
+            if alpha.is_some() && any && with_others > allowance.work {
+                *cut = Cut::Waits;
+                before = most;
+                continue;
+            }
+            (together, any) = (with_others, true);
+            let pixels = u64::from(part.width) * u64::from(part.height);
+            before = before.saturating_add(pixels);
         }
         if any {
             allowance.work = allowance.work.saturating_sub(reading.cost());
@@ -415,7 +441,8 @@ impl Cuts {
     }
 
     /// Whether the parts are to be cut row by row: when the rows of the image take more memory
-    /// than the parts that are held, and so do its parts, those before this reading included.
+    /// than the parts that are held, and so do its parts, those before this reading included, and
+    /// there are no more than [`ByRows::MOST_ROWS`] of them.
     pub(crate) fn go_by_rows(&self, planes: [Option<PixelRows>; 2], reading: Reading) -> bool {
         let wanted = self
             .parts
@@ -424,6 +451,7 @@ impl Cuts {
         let about = wanted.map(|(part, _)| Self::about(*part, planes, reading));
         let held = u64::try_from(self.turn.held).unwrap_or(u64::MAX);
         reading.rows > self.turn.held
+            && reading.height <= ByRows::MOST_ROWS
             && (self.turn.again || about.fold(0, u64::saturating_add) > held)
     }
 
@@ -863,6 +891,13 @@ impl ByRows<'_> {
     /// The most parts side by side: each has a compressor or two.
     const MOST: usize = 64;
 
+    /// The most rows of an image whose parts are cut row by row. Each row takes time however
+    /// short it is, which is little beside that of its bytes where it has a kilobyte or more:
+    /// as many rows of that length take what is held of the parts of a file
+    /// ([`CutAllowance::HELD`]). An image of more rows, and so of shorter ones, is cut from
+    /// memory.
+    const MOST_ROWS: u32 = 48 << 10;
+
     /// Cuts the next row of the image, given its colours and its alpha, after `blocks` of the
     /// file's compressed data.
     pub(crate) fn row(&mut self, samples: &[u8], alpha: Option<&[u8]>, blocks: usize) {
@@ -991,6 +1026,7 @@ mod tests {
         let reading = Reading {
             file: 950_000,
             rows: 2160 * (1 + 4 * 3840),
+            height: 2160,
             pixels: 3840 * 2160,
         };
         let part = ImagePart::new(384, 0, 3456, 2160);
@@ -1033,6 +1069,7 @@ mod tests {
         let reading = Reading {
             file: 1000,
             rows: 2048 * 1025,
+            height: 2048,
             pixels: 0,
         };
         let turn = Turn { held, ..Turn::ALL };
@@ -1069,6 +1106,40 @@ mod tests {
             [at_first, at_last],
             [cut, uncut, of(|cut| matches!(cut, Cut::Waits))],
         )
+    }
+
+    #[test]
+    fn parts_are_cut_row_by_row_only_where_a_row_takes_longer_than_getting_to_it() {
+        // Rows of `width` pixels of two bytes and their filter, half of them shown, of a file
+        // of a megabyte, by the limits of a document.
+        let by_rows = |width: u32, height: u32| {
+            let rows = PixelRows {
+                width,
+                bits_per_pixel: 8,
+                filtered: true,
+            };
+            let row = 1 + 2 * width as usize;
+            let reading = Reading {
+                file: 1_000_000,
+                rows: row * height as usize,
+                height,
+                pixels: 0,
+            };
+            assert!(reading.rows > CutAllowance::HELD && reading.rows <= 256 << 20);
+            let turn = Turn {
+                held: CutAllowance::HELD,
+                ..Turn::ALL
+            };
+            let part = ImagePart::new(0, 0, width, height / 2);
+            let cuts = Cuts::new(vec![part; 100], width, height, turn);
+            cuts.go_by_rows([Some(rows), Some(rows)], reading)
+        };
+        assert!(by_rows(10_000, 12_000));
+        assert!(by_rows(550, 48 << 10));
+        // A kilobyte each is the least.
+        assert!(!by_rows(511, 50_000));
+        assert!(!by_rows(100, 1_000_000));
+        assert!(!by_rows(1, 80_000_000));
     }
 
     #[test]

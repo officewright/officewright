@@ -599,7 +599,8 @@ impl ImageAllowance {
     /// Has about `bytes` of the compressed parts of one file in memory at a time while a document
     /// is written, or one part that takes more: the others wait for another reading of the file.
     /// The rows of a PNG image that take more than `bytes`, as its parts do, are not in memory
-    /// together either; its parts are then cut side by side, and take up to twice `bytes`.
+    /// together either, unless the image has more than 49,152 rows; its parts are then cut side
+    /// by side, and take up to twice `bytes`.
     #[must_use]
     pub fn with_held(mut self, bytes: usize) -> Self {
         self.parts.held = bytes;
@@ -2298,6 +2299,7 @@ fn read_png(
     let reading = Reading {
         file: data.len(),
         rows: size,
+        height,
         pixels: if taken_apart { header.work() } else { 0 },
     };
     // The colours of the parts are cut out of rows with the bits of the file, or of 8.
@@ -2312,8 +2314,13 @@ fn read_png(
         samples_of(channels, 8, !header.interlaced)
     };
     let with_alpha = header.has_alpha() || keyed.is_some();
-    let pixels = with_alpha.then(|| u64::from(width) * u64::from(height));
-    cuts.read_png(reading, samples, pixels, &mut allowance.parts);
+    let alpha = with_alpha.then(|| {
+        let bits = if header.has_alpha() { 8 } else { alpha_bits };
+        samples_of(1, bits, header.has_alpha() && !header.interlaced)
+    });
+    let planes = [Some(samples), alpha];
+    let pixels = u64::from(width) * u64::from(height);
+    cuts.read_png(reading, planes, pixels, &mut allowance.parts);
     let read = |format, whole, cuts| ReadImage {
         width,
         height,
@@ -2324,12 +2331,6 @@ fn read_png(
     if !cuts.whole() && !cuts.wanted() {
         return Ok(read(Format::Decoded { space }, None, cuts));
     }
-    let alpha = if header.has_alpha() {
-        Some(samples_of(1, 8, true))
-    } else {
-        keyed.map(|_| samples_of(1, alpha_bits, false))
-    };
-    let planes = [Some(samples), alpha];
     if !header.interlaced && !cuts.whole() && cuts.go_by_rows(planes, reading) {
         let by_rows = cuts.by_rows(planes, reading, &mut allowance.parts);
         let keyed = keyed.map(|transparency| Keyed {
@@ -2357,8 +2358,7 @@ fn read_png(
     if pass_through {
         cuts.cut_samples(samples, &rows, &mut allowance.parts);
         let alpha = keyed
-            .and_then(|keyed| keyed_alpha(header, &rows, palette.as_deref(), keyed, alpha_bits));
-        drop(rows);
+            .and_then(|keyed| keyed_alpha(header, rows, palette.as_deref(), keyed, alpha_bits));
         if let Some(alpha) = &alpha {
             let rows = samples_of(1, alpha_bits, false);
             cuts.cut_alpha(rows, alpha, &mut allowance.parts);
@@ -2461,6 +2461,8 @@ fn cut_by_rows(
     }
     let mut alpha_row = Vec::new();
     let mut cut_row = |row: &[u8], blocks: usize| {
+        #[cfg(test)]
+        ROWS_CUT.with(|rows| rows.set(rows.get() + 1));
         let Some((&filter, bytes)) = row.split_first() else {
             return;
         };
@@ -2569,10 +2571,10 @@ fn read_jpeg_parts(
 
 /// The alpha of each pixel, of `bits` bits, that the `transparency` of a file without an
 /// alpha channel and without interlacing gives its checked `rows`; `None` if every pixel is
-/// opaque.
+/// opaque. It is written over the rows, where it is no longer than they are.
 fn keyed_alpha(
     header: Header,
-    rows: &[u8],
+    mut rows: Vec<u8>,
     palette: Option<&[u8]>,
     transparency: &[u8],
     bits: u8,
@@ -2582,13 +2584,28 @@ fn keyed_alpha(
     let pixel = usize::try_from(header.channels()).unwrap_or(1) * usize::from(header.bits);
     let height = usize::try_from(header.height).unwrap_or(usize::MAX);
     let row_bytes = width.saturating_mul(bits.into()).div_ceil(8);
-    let mut samples = Vec::with_capacity(row_bytes.saturating_mul(height));
+    let size = row_bytes.saturating_mul(height);
+    let mut apart = (row_bytes > 1 + length).then(|| vec![0; size]);
+    let (mut row, mut previous) = (vec![0; length], vec![0; length]);
+    let mut samples = Vec::with_capacity(row_bytes);
     let mut opaque = true;
-    unfiltered_rows(rows, length, pixel.div_ceil(8), |row| {
-        opaque &= alpha_of_row(header, row, palette, transparency, bits, &mut samples);
-        true
-    });
-    (!opaque).then_some(samples)
+    for y in 0..height {
+        let filtered = rows.get(y * (1 + length)..)?.get(..1 + length)?;
+        let (&filter, bytes) = filtered.split_first()?;
+        row.copy_from_slice(bytes);
+        unfilter(filter, &mut row, &previous, pixel.div_ceil(8));
+        samples.clear();
+        opaque &= alpha_of_row(header, &row, palette, transparency, bits, &mut samples);
+        std::mem::swap(&mut row, &mut previous);
+        // The rows before the next begin where those of the alpha end, or after that.
+        let out = apart.as_mut().unwrap_or(&mut rows);
+        let out = out.get_mut(y * row_bytes..)?.get_mut(..row_bytes)?;
+        out.copy_from_slice(&samples);
+    }
+    let mut alpha = apart.unwrap_or(rows);
+    alpha.truncate(size);
+    alpha.shrink_to_fit();
+    (!opaque).then_some(alpha)
 }
 
 /// Adds the alpha of each pixel of `row`, whose filter is undone, to `samples`, as
@@ -2649,20 +2666,19 @@ fn split(
         opaque = row.iter().all(|&a| a == 255);
         opaque
     });
-    let alpha = if opaque {
-        None
-    } else {
-        cuts.cut_alpha(plane_of(1), &alpha, &mut allowance.parts);
-        Some(alpha)
-    };
-    let alpha = match alpha {
-        Some(alpha) if cuts.whole() => Some(Plane::filtered(
+    let alpha = (!opaque).then_some(alpha);
+    if let Some(alpha) = &alpha {
+        cuts.cut_alpha(plane_of(1), alpha, &mut allowance.parts);
+    }
+    // The parts need no more of it, and the colours take room of their own.
+    let alpha = match alpha.filter(|_| cuts.whole()) {
+        Some(alpha) => Some(Plane::filtered(
             alpha,
             (width, 1),
             allowance,
             (compressed, 0),
         )?),
-        _ => None,
+        None => None,
     };
     let taken = alpha.as_ref().map_or(0, |alpha| alpha.data.room());
     let samples = rows.plane(0..channels);
@@ -2759,6 +2775,9 @@ fn palette_mask(alpha: &[u8]) -> Option<Option<(u8, u8)>> {
 thread_local! {
     /// How many times the data of a PNG file was decompressed on this thread.
     static INFLATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+
+    /// How many rows of PNG files were cut one by one as they were decompressed on this thread.
+    static ROWS_CUT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// The bytes of a stream decompressed at a time where they are not kept: a power of two, and no
@@ -3874,6 +3893,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn parts_of_a_picture_of_very_many_rows_are_cut_out_of_rows_in_memory() {
+        for (height, one_by_one) in [(48 << 10, 48 << 10), ((48 << 10) + 1, 0)] {
+            let mut keyed = Png::new(1, height, 0, 8);
+            keyed.transparency = Some(vec![0, 1]);
+            for png in [Png::new(1, height, 6, 8), keyed] {
+                let images = parts_to_cut(&png.encode(), &[[0, 1, 1, height - 1]]);
+                let from_memory = drawn_holding(&images, ALL_HELD);
+                let before = ROWS_CUT.with(std::cell::Cell::get);
+                assert!(drawn_holding(&images, 1) == from_memory, "{height}");
+                let rows = ROWS_CUT.with(std::cell::Cell::get) - before;
+                assert_eq!(rows, one_by_one, "{height}");
+            }
+        }
+    }
+
+    #[test]
     fn what_a_file_is_refused_for_is_the_same_row_by_row() {
         for (color_type, keyed) in [(0, false), (2, true), (3, true), (6, false)] {
             let mut png = Png::new(200, 90, color_type, 8);
@@ -3973,6 +4008,28 @@ pub(crate) mod tests {
                 (alone..=alone + 1).contains(&from_file),
                 "{what}: {from_file}"
             );
+        }
+    }
+
+    #[test]
+    fn work_for_one_part_with_an_alpha_cuts_one_part() {
+        // An alpha channel, and an alpha of a transparent colour; the work of an alpha is about
+        // that of the colours.
+        let mut keyed = Png::new(2, 3000, 0, 8);
+        keyed.transparency = Some(vec![0, 1]);
+        for png in [Png::new(2, 3000, 6, 8), keyed] {
+            let parts = [[0, 1, 2, 2999], [0, 2, 2, 2998], [0, 3, 2, 2997]];
+            let mut all = ImageAllowance::default().with_cutting(u64::MAX, usize::MAX);
+            jpeg_parts(&png.encode(), &parts[..1], &mut all);
+            let one = u64::MAX - all.parts.work;
+            let images = parts_to_cut(&png.encode(), &parts);
+            let mut doc = document_with(&images.iter().collect::<Vec<_>>());
+            for work in [one + one / 10, one + one / 2] {
+                doc.set_image_allowance(ImageAllowance::default().with_cutting(work, usize::MAX));
+                let uncut = doc.write_naming_uncut(io::sink()).unwrap();
+                let uncut: Vec<u32> = uncut.iter().map(|part| part.part.y()).collect();
+                assert_eq!(uncut, [2, 3]);
+            }
         }
     }
 
