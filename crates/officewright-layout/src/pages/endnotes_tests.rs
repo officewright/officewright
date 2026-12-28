@@ -5,6 +5,7 @@
 
 use officewright_core::{Color, PageSize, Pt};
 
+use super::tests::{empties, labelled, unseen};
 use super::{Endnote, Page, Paginated, flow, paginate};
 use crate::display::DisplayItem;
 use crate::fonts::Fonts;
@@ -1675,6 +1676,102 @@ fn the_last_continuation_separator_that_fits_is_not_reported_as_left_out() {
     };
     assert_eq!(laid(34), (34, 33, Vec::new()));
     assert_eq!(laid(35), (35, 33, vec![LEFT_OUT.to_owned()]));
+}
+
+/// On how many of 40 pages the notes of the section that ends there are under the separator
+/// of endnotes, whose line is drawn after what `above` puts above it, and whether the report
+/// says that separators are left out.
+fn sections_under_separators(above: impl FnOnce(&mut Notes) -> Vec<Block>) -> (usize, bool) {
+    let mut notes = Notes::new();
+    let mut separator = above(&mut notes);
+    separator.push(notes.paragraph(vec![Inline::separator(notes.text)]).into());
+    notes.document.set_note_separators(
+        NoteKind::Endnote,
+        NoteSeparators::default().with_separator(separator),
+    );
+    let endnotes = NoteProps::endnotes().with_position(NotePosition::SectionEnd);
+    for _ in 0..40 {
+        let note = notes.endnote("E", 1);
+        let block = notes.referencing(&[note]);
+        notes.document.add_section(
+            Section::new(setup())
+                .with_endnotes(endnotes.clone())
+                .with_blocks([block]),
+        );
+    }
+    let (laid, report) = notes.laid();
+    assert_eq!(laid.pages.len(), 40);
+    let under = laid
+        .pages
+        .iter()
+        .filter(|page| drawn(page).iter().any(|(text, _)| text == "---"))
+        .count();
+    let left_out = report.entries().iter().any(|e| e.message() == LEFT_OUT);
+    (under, left_out)
+}
+
+#[test]
+fn a_separator_costs_each_section_its_labels_numbers_and_paragraphs() {
+    // Each is within 2^20 in all 40 sections by its content, and is left out once those after
+    // the first are past it by what the flow lays out: 1,000 labels of 31 characters that draw
+    // nothing, also in a table; 1,000 page numbers, also in a text box, each counted as 64
+    // characters; and 3,000 empty paragraphs, each as 18.
+    let list = |notes: &mut Notes| labelled(&mut notes.document, &unseen(), (1_000, 0.01));
+    let numbers = |notes: &mut Notes| {
+        tiny_of(notes, |small| {
+            let page = Inline::Field(Field::new(FieldKind::Page, small));
+            vec![page; 1_000]
+        })
+    };
+    assert_eq!(sections_under_separators(list), (21, true));
+    let table = |notes: &mut Notes| {
+        let cell = Cell::default().with_blocks(list(notes));
+        let row = Row::default().with_cells([cell]);
+        vec![
+            Table::default()
+                .with_grid([Pt(100.0)])
+                .with_rows([row])
+                .into(),
+        ]
+    };
+    assert_eq!(sections_under_separators(table), (21, true));
+    assert_eq!(
+        sections_under_separators(|notes| vec![numbers(notes)]),
+        (17, true)
+    );
+    let boxed = |notes: &mut Notes| {
+        let numbers = numbers(notes);
+        let shape = ObjectContent::TextBox(Box::new(TextBox::default().with_blocks([numbers])));
+        let size = Size::new(Pt(100.0), Pt(10.0));
+        let shown = Inline::Object(InlineObject::new(shape, size));
+        vec![notes.paragraph(vec![shown]).into()]
+    };
+    assert_eq!(sections_under_separators(boxed), (17, true));
+    assert_eq!(
+        sections_under_separators(|notes| empties(notes.text, (3_000, 0.01))),
+        (19, true)
+    );
+    // Those of an ordinary separator are far below.
+    assert_eq!(
+        sections_under_separators(|notes| empties(notes.text, (3, 0.01))),
+        (40, false)
+    );
+}
+
+#[test]
+fn list_labels_count_in_the_continuation_separator_of_endnotes() {
+    // 1,000 empty items with labels of 31 characters that draw nothing: laid out once and
+    // repeated within 2^20 on fewer than 34 of the 40 pages that the note goes on to, as a
+    // footnote's.
+    let mut notes = Notes::new();
+    let items = labelled(&mut notes.document, &unseen(), (1_000, 0.01));
+    let separators = NoteSeparators::default().with_continuation_separator(items);
+    notes
+        .document
+        .set_note_separators(NoteKind::Endnote, separators);
+    let contents = vec![vec![notes.lines(Vec::new(), "E", 8 * 41).into()]];
+    let (_, overflows) = referenced(notes, contents);
+    assert_eq!(overflows, [LEFT_OUT]);
 }
 
 #[test]
