@@ -9,7 +9,7 @@ use super::tests::{
     borders, boxed, cell, document, drawn_lines, fixed_props, glyphs, laid, lines, row, side,
     squares,
 };
-use super::{Drawn, MAX_COLUMN};
+use super::{Drawn, MAX_COLUMN, report_unsupported};
 use crate::display::DisplayItem;
 use crate::fonts::Fonts;
 use crate::ir::{
@@ -19,6 +19,7 @@ use crate::ir::{
     Size, Table, TableAlignment, TableBorders, TableProps, VerticalMerge,
 };
 use crate::pages::paginate;
+use crate::report::Location;
 use crate::shape::Shaper;
 use crate::testing::{book, minimal};
 
@@ -983,7 +984,6 @@ fn a_page_ends_below_the_gap_and_the_next_starts_with_one() {
 }
 
 #[test]
-#[test]
 fn a_nested_table_has_the_gap_shaded_where_it_goes_on_to_a_page() {
     // The bands of a table in a cell are drawn before the page cuts them, so that the gap at the
     // top of a page is one the band before has shaded, on its own page. Rows of a line, a page
@@ -1029,6 +1029,7 @@ fn a_nested_table_has_the_gap_shaded_where_it_goes_on_to_a_page() {
     assert_eq!(pictures, [&first[..], &second, &third, &last].map(drawing));
 }
 
+#[test]
 fn no_shading_is_drawn_after_a_border_it_touches() {
     // A viewer colours every pixel a filled area touches, so shading drawn after a border that
     // ends where it starts can hide a thin one. A header row and rows that start and end
@@ -1267,4 +1268,60 @@ fn a_table_of_many_cells_draws_in_proportion_to_them() {
     };
     let (few, many) = (items(100), items(1000));
     assert!(many <= 10 * few, "{few} {many}");
+}
+
+#[test]
+fn inset_and_outset_borders_are_reported_where_cells_stand_apart() {
+    // Word draws them in three dimensions there, and as single lines in other tables
+    // (MS-OI29500 2.1.528 b).
+    let reported = |value: f64, borders: TableBorders, own: CellBorders| {
+        let (_, style) = document(CompatMode::Word2013);
+        let cells = row(vec![one(style, "A"), one(style, "B").with_borders(own)]);
+        let props = spaced(value).with_borders(borders);
+        let table = table(&[40.0; 2], props, vec![cells]);
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        report_unsupported(&table, &Location::default(), &mut fonts);
+        let report = fonts.into_report();
+        let messages: Vec<String> = report
+            .entries()
+            .iter()
+            .map(|entry| entry.message().to_owned())
+            .collect();
+        messages
+    };
+    let entry = [
+        "inset and outset borders of a table with spacing between its cells are drawn as single \
+         lines",
+    ];
+    let none = (TableBorders::default(), CellBorders::default());
+    let (inset, outset) = (
+        side(BorderStyle::Inset, 1.0),
+        side(BorderStyle::Outset, 1.0),
+    );
+    for borders in [
+        none.0.with_top(outset),
+        none.0.with_start(inset),
+        none.0.with_bottom(outset),
+        none.0.with_end(inset),
+        none.0.with_inside_horizontal(outset),
+        none.0.with_inside_vertical(inset),
+    ] {
+        assert_eq!(reported(1.0, borders, none.1), entry, "{borders:?}");
+        assert!(reported(0.0, borders, none.1).is_empty(), "{borders:?}");
+    }
+    for own in [
+        none.1.with_top(outset),
+        none.1.with_start(inset),
+        none.1.with_bottom(outset),
+        none.1.with_end(inset),
+    ] {
+        assert_eq!(reported(1.0, none.0, own), entry, "{own:?}");
+        assert!(reported(0.0, none.0, own).is_empty(), "{own:?}");
+    }
+    // Neither other borders nor those of no width, which are not drawn, are.
+    let double = none.1.with_top(side(BorderStyle::Double, 1.0));
+    let without_width = none.1.with_top(side(BorderStyle::Inset, 0.0));
+    assert!(reported(1.0, borders(1.0), double).is_empty());
+    assert!(reported(1.0, borders(1.0), without_width).is_empty());
 }

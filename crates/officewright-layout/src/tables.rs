@@ -3565,9 +3565,45 @@ fn report_unsupported(table: &Table, location: &Location, fonts: &mut Fonts<'_>)
     if vertical {
         notes.push("vertical text in table cells is laid out horizontally");
     }
+    // Word draws them in three dimensions there, and as single lines in other tables
+    // (MS-OI29500 2.1.528 b).
+    if props.cell_spacing().0 > 0.0 && has_sunk_or_raised_borders(table) {
+        notes.push(
+            "inset and outset borders of a table with spacing between its cells are drawn as \
+             single lines",
+        );
+    }
     for note in notes {
         fonts.report_once(ReportKind::FeatureUnsupported, location, note.to_owned());
     }
+}
+
+/// Whether a border of `table` or of one of its cells that has a width is `inset` or `outset`.
+fn has_sunk_or_raised_borders(table: &Table) -> bool {
+    let borders = table.props().borders();
+    let own = [
+        borders.top(),
+        borders.start(),
+        borders.bottom(),
+        borders.end(),
+        borders.inside_horizontal(),
+        borders.inside_vertical(),
+    ];
+    let cells = table.rows().iter().flat_map(|row| row.cells());
+    own.into_iter()
+        .chain(cells.flat_map(|cell| {
+            let borders = cell.borders();
+            [
+                borders.top(),
+                borders.start(),
+                borders.bottom(),
+                borders.end(),
+            ]
+        }))
+        .any(|side| {
+            matches!(side, BorderSide::Line(border) if border.width().0 > 0.0
+                && matches!(border.style(), BorderStyle::Inset | BorderStyle::Outset))
+        })
 }
 
 /// Reports, once, that `paragraph`'s border beside it (`w:bar`) is not drawn, wherever it
