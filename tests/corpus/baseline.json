@@ -2528,10 +2528,10 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-subscript-drop-derived.docx": {
-      "line_agreement": 0.9778,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9719,
-      "ssim_min": 0.9633,
+      "ssim_mean": 0.9891,
+      "ssim_min": 0.9809,
       "text_score": 0.9952
     },
     "tests/corpus/word-rules/E-subscript-drop.docx": {
