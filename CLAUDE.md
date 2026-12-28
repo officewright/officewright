@@ -84,8 +84,8 @@ crates/
                         footers that may not overlap are not moved apart, rows tied by a
                         vertically merged cell are not cut, nor a nested
                         table's rows inside their lines, a nested table's header rows are not
-                        repeated, and a PAGE field in repeated header rows or in a row cut over
-                        pages shows the number of one page only),
+                        repeated, and a PAGE field in a row cut over pages shows the
+                        number of one page only),
                         and draws the part of a picture its crop leaves over its whole frame, as Word
                         does, the PDF holding only the pixels left of a PNG or JPEG image, as long
                         as cutting a document's images takes no more than `ImageAllowance` of

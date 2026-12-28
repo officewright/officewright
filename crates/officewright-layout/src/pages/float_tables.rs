@@ -32,7 +32,7 @@
 
 use officewright_core::Pt;
 
-use super::{Body, Flowed, Page, PageSink, Pager, Place, Repeats, page_box};
+use super::{Body, Flowed, Page, PageSink, Pager, Place, page_box, rows_have_page_field};
 use crate::display::{self, DisplayItem, PageBox, Point};
 use crate::edges::put_on_page;
 use crate::error::Result;
@@ -248,7 +248,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             position,
             drawn,
             edges: prepared.edges(),
-            page: Repeats::new(table.rows()).page_field.then_some(values.page),
+            page: rows_have_page_field(table.rows()).then_some(values.page),
             width,
         }))
     }

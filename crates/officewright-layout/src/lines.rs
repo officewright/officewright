@@ -320,6 +320,19 @@ pub(crate) enum PieceKind {
     Object { item: usize, height: Option<Pt> },
 }
 
+impl PieceKind {
+    /// The item it is of.
+    fn item(&self) -> usize {
+        match self {
+            Self::Text { item, .. }
+            | Self::Hyphen { item, .. }
+            | Self::Tab { item, .. }
+            | Self::Break { item }
+            | Self::Object { item, .. } => *item,
+        }
+    }
+}
+
 /// A piece of a paragraph that a line does not split: a cluster of glyphs or a piece
 /// that is not text.
 #[derive(Clone, Debug)]
@@ -1000,54 +1013,96 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     }
 
     /// Breaks the paragraph into lines, around the floating objects it goes around.
-    pub(crate) fn lines(mut self) -> Vec<Line> {
-        let mut lines: Vec<Line> = Vec::new();
-        let mut start = 0;
+    pub(crate) fn lines(self) -> Vec<Line> {
+        self.lines_after(Vec::new(), 0)
+    }
+
+    /// The lines `kept` of an earlier layout of the paragraph, then its text after them
+    /// broken into lines again. The text of the lines kept is the same in both layouts;
+    /// what comes after may differ, so that the first new line starts with exactly what
+    /// follows them. For a paragraph that goes around no floating objects.
+    pub(crate) fn lines_from(mut self, kept: Vec<Line>) -> Vec<Line> {
+        let start = kept.last().map_or(0, |last| {
+            let (at, wraps) = (last.range.end, last.end == LineEnd::Wrap);
+            let item = last.pieces.last().map(|piece| piece.kind.item());
+            self.cut_at(at, item, wraps)
+        });
+        self.lines_after(kept, start)
+    }
+
+    /// The unit that starts what follows the lines of an earlier layout that end before byte
+    /// `at` of the break text with a piece of item `last`: the first from there on, but for
+    /// what takes no text and is on those lines already. Where the last of them `wraps`, the
+    /// text around the cut is shaped again as [`settle`](Self::settle) does, and a cluster
+    /// that the text now has across the cut is taken apart there.
+    fn cut_at(&mut self, at: usize, last: Option<usize>, wraps: bool) -> usize {
+        let placed = |unit: &Unit| {
+            unit.range.start < at
+                || (unit.range.is_empty() && last.is_some_and(|last| unit.kind.item() <= last))
+        };
+        let after = self.units.partition_point(placed);
+        if !wraps {
+            return after;
+        }
+        let across = after.checked_sub(1).filter(|&before| {
+            self.units
+                .get(before)
+                .is_some_and(|unit| unit.range.end > at)
+        });
+        let start = match across {
+            Some(unit) => self.take_apart(unit, at).unwrap_or(unit),
+            None => self.settle(0, after, LineEnd::Wrap),
+        };
+        self.splice = None;
+        start
+    }
+
+    /// The lines `lines`, then those from unit `start` on.
+    fn lines_after(mut self, mut lines: Vec<Line>, mut start: usize) -> Vec<Line> {
+        let kept = lines.len();
         // Where the next line would start down the page, among floating objects.
         let mut y = self.around.map(|around| around.origin.1);
         loop {
-            let first = self.starts_text(start);
+            // A line break at the very end: an empty line follows, with the paragraph mark.
+            let empty = start > 0 && start >= self.units.len();
+            let first = !empty && self.starts_text(start);
             let before = lines.last().map(|line| line.height.0);
             let (end, line, last) = self.around(
                 lines.len(),
                 (start, first, before),
                 &mut y,
-                |breaker, start, first| breaker.next_line(start, first),
+                |breaker, start, first| {
+                    if empty {
+                        (start, breaker.empty_line(start), true)
+                    } else {
+                        breaker.next_line(start, first)
+                    }
+                },
             );
             lines.push(line);
             if last {
                 break;
             }
             start = end;
-            if end >= self.units.len() {
-                // A line break at the very end: an empty line follows, with the
-                // paragraph mark.
-                let before = lines.last().map(|line| line.height.0);
-                let (_, line, _) = self.around(
-                    lines.len(),
-                    (end, false, before),
-                    &mut y,
-                    |breaker, end, _| {
-                        let fit = Fit {
-                            end,
-                            end_kind: LineEnd::Paragraph,
-                            hyphen: false,
-                            overflow: false,
-                            hanging_tab: None,
-                            beyond: false,
-                            squeeze: 0.0,
-                        };
-                        let mut line = breaker.place(end, fit, false);
-                        breaker.set_height(&mut line, true);
-                        (end, line, true)
-                    },
-                );
-                lines.push(line);
-                break;
-            }
         }
-        self.report_drawn(&lines);
+        self.report_drawn(lines.get(kept..).unwrap_or(&[]));
         lines
+    }
+
+    /// The empty line after a line break that ends the paragraph, whose units end at `end`.
+    fn empty_line(&mut self, end: usize) -> Line {
+        let fit = Fit {
+            end,
+            end_kind: LineEnd::Paragraph,
+            hyphen: false,
+            overflow: false,
+            hanging_tab: None,
+            beyond: false,
+            squeeze: 0.0,
+        };
+        let mut line = self.place(end, fit, false);
+        self.set_height(&mut line, true);
+        line
     }
 
     /// Reports what could not be shaped as its face asks in the text that `lines` draw
@@ -2002,43 +2057,60 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         {
             return end;
         }
-        let item = *item;
-        // Shape again only the piece around the cut that cannot be shaped on its own:
-        // from the last unit on the line where a piece may start, to the first after the
-        // cut where one may, at most a window of clusters on.
-        let first = (start..end)
+        let cut = match self.units.get(end).map(|unit| &unit.kind) {
+            Some(UnitKind::Glyphs { text, .. }) => text.start,
+            _ => return end,
+        };
+        self.reshape_around(start, (end, end + 1), cut)
+            .unwrap_or(end)
+    }
+
+    /// Takes apart the cluster of unit `index`, which holds text on both sides of byte `at`
+    /// of the break text, so that what comes before that is no longer in one unit with what
+    /// follows. Returns the unit that then starts there.
+    fn take_apart(&mut self, index: usize, at: usize) -> Option<usize> {
+        let unit = self.units.get(index)?;
+        let UnitKind::Glyphs { text, .. } = &unit.kind else {
+            return None;
+        };
+        let cut = text.start + at.checked_sub(unit.range.start)?;
+        self.reshape_around(0, (index + 1, index + 1), cut)
+    }
+
+    /// Shapes again only the piece around byte `cut` of the drawn text that cannot be shaped
+    /// on its own, taken apart there: from the last unit from `start` to before `before`
+    /// where a piece may start, to the first from `after` on where one may, at most a window
+    /// of clusters on. Returns the unit that then starts at the cut.
+    fn reshape_around(
+        &mut self,
+        start: usize,
+        (before, after): (usize, usize),
+        cut: usize,
+    ) -> Option<usize> {
+        let first = (start..before)
             .rev()
             .find(|&i| i == start || self.starts_piece(i))
             .unwrap_or(start);
-        let mut last = end + 1;
-        while last < self.units.len() && last < end + RESHAPE_WINDOW && !self.starts_piece(last) {
+        let mut last = after;
+        while last < self.units.len() && last < after + RESHAPE_WINDOW && !self.starts_piece(last) {
             last += 1;
         }
-        let text_of = |unit: Option<&Unit>| match unit.map(|unit| &unit.kind) {
-            Some(UnitKind::Glyphs { text, .. }) => Some(text.clone()),
+        let glyphs_of = |unit: Option<&Unit>| match unit.map(|unit| &unit.kind) {
+            Some(UnitKind::Glyphs { item, text, .. }) => Some((*item, text.clone())),
             _ => None,
         };
-        let (Some(head), Some(cut), Some(tail)) = (
-            text_of(self.units.get(first)),
-            text_of(self.units.get(end)),
-            text_of(self.units.get(last - 1)),
-        ) else {
-            return end;
-        };
-        let (Some(left), Some(right)) = (
-            self.reshape(item, head.start..cut.start),
-            self.reshape(item, cut.start..tail.end),
-        ) else {
-            return end;
-        };
+        let (item, head) = glyphs_of(self.units.get(first))?;
+        let (_, tail) = glyphs_of(self.units.get(last.checked_sub(1)?))?;
+        let left = self.reshape(item, head.start..cut)?;
+        let right = self.reshape(item, cut..tail.end)?;
         let item_start = self.starts.get(item).copied().unwrap_or(0);
         let text_start = match self.itemized.items.get(item) {
             Some(Item::Text(run)) => run.range.start,
             _ => 0,
         };
         let offset = |text: usize| item_start + text - text_start;
-        let left_units = self.clusters(item, &left, head.start..cut.start, offset(head.start));
-        let right_units = self.clusters(item, &right, cut.start..tail.end, offset(cut.start));
+        let left_units = self.clusters(item, &left, head.start..cut, offset(head.start));
+        let right_units = self.clusters(item, &right, cut..tail.end, offset(cut));
         let new_end = first + left_units.len();
         let replacement: Vec<Unit> = left_units.into_iter().chain(right_units).collect();
         let len = replacement.len();
@@ -2048,7 +2120,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             len,
             replaced,
         });
-        new_end
+        Some(new_end)
     }
 
     /// Whether unit `index` starts a piece that may be shaped on its own: it is not

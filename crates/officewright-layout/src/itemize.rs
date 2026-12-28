@@ -233,6 +233,14 @@ struct Placed {
     script: Script,
 }
 
+/// What a `PAGE` field shows: the number of a page, and how its section writes it where the
+/// field has no format of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PageNumber {
+    pub(crate) page: u32,
+    pub(crate) format: NumberFormat,
+}
+
 /// The values of the fields the layout computes, for the page a paragraph is laid out
 /// on, and the numbers of the notes.
 #[derive(Clone, Debug)]
@@ -252,6 +260,19 @@ pub(crate) struct FieldValues {
     pub(crate) note: Option<NoteId>,
     /// Whether what is laid out is a separator or the continuation notice of endnotes.
     pub(crate) of_endnotes: bool,
+    /// What the first `PAGE` fields of the paragraph's text show, in order, where it goes on
+    /// from pages before: they stand on those, and the fields after them on this one.
+    pub(crate) earlier: Vec<PageNumber>,
+}
+
+impl FieldValues {
+    /// What a `PAGE` field on the page shows.
+    pub(crate) fn number(&self) -> PageNumber {
+        PageNumber {
+            page: self.page,
+            format: self.format.clone(),
+        }
+    }
 }
 
 // The values are compared by the fields that vary from page to page: the notes' numbers
@@ -263,6 +284,7 @@ impl PartialEq for FieldValues {
             && Arc::ptr_eq(&self.notes, &other.notes)
             && self.note == other.note
             && self.of_endnotes == other.of_endnotes
+            && self.earlier == other.earlier
     }
 }
 
@@ -1314,7 +1336,12 @@ impl Builder<'_, '_, '_> {
             FieldKind::NumPages => (values.pages, &NumberFormat::Decimal),
             FieldKind::SectionPages => (values.section_pages, &NumberFormat::Decimal),
             // `PAGE`, the other kind the layout computes.
-            _ => (values.page, &values.format),
+            _ => values
+                .earlier
+                .get(self.out.page_fields.len())
+                .map_or((values.page, &values.format), |earlier| {
+                    (earlier.page, &earlier.format)
+                }),
         };
         let format = field.format().as_ref().unwrap_or(default);
         let style = self.style(field.style());

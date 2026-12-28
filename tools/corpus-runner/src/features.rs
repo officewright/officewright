@@ -39,7 +39,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 160] = [
+pub const MESSAGES: [(&str, Option<&str>); 158] = [
     // Paragraphs: borders and shading (phase 1).
     // Not required of the first release (decided 2026-12-28): phase 1 of the plan names single,
     // thick and double borders only. Outside documents have others: of 2,286,
@@ -67,10 +67,6 @@ pub const MESSAGES: [(&str, Option<&str>); 160] = [
     ),
     ("note references in headers and footers", Some("notes")),
     ("the rest of a footnote cut on a page", Some("notes")),
-    (
-        "a page number in a footnote that goes on to another page",
-        Some("notes"),
-    ),
     // Pictures: cropping and rotation (phase 2, required), PNG and JPEG anchored or inline
     // (phase 1), also in table cells.
     ("turned or mirrored", Some("pictures")),
@@ -101,7 +97,6 @@ pub const MESSAGES: [(&str, Option<&str>); 160] = [
     // A limit of the layout, before the line it would match below.
     ("table header rows are not repeated past", None),
     ("table header rows are not repeated", Some("tables")),
-    ("a page field in table header rows", Some("tables")),
     ("a page field in a table row cut over pages", Some("tables")),
     (
         "header rows of a table in a table cell are not repeated",
@@ -410,11 +405,6 @@ mod tests {
                 Class::Required("notes"),
             ),
             (
-                "a page number in a footnote that goes on to another page shows the number of \
-                 one page only",
-                Class::Required("notes"),
-            ),
-            (
                 "footnotes in columns stand in the column of their reference, where Word sets \
                  those of a page in one block across its foot",
                 Class::Required("notes"),
@@ -486,11 +476,6 @@ mod tests {
             ),
             (
                 "rows that a vertically merged cell ties together are not split across pages",
-                Class::Required("tables"),
-            ),
-            (
-                "a PAGE field in table header rows repeated on later pages shows the number \
-                 of the page they were first laid out for",
                 Class::Required("tables"),
             ),
             (

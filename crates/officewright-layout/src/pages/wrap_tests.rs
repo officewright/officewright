@@ -698,7 +698,7 @@ fn laying_paragraphs_out_again_around_objects_is_bounded() {
         let mut shaper = Shaper::new();
         let budgets = (
             (MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN),
-            (budget, 0),
+            (budget, 0, 0),
         );
         let laid = paginate_wrapping(&document, (&mut fonts, &mut shaper), 100, budgets, Vec::new)
             .expect("pages");
@@ -756,7 +756,7 @@ fn a_line_laid_out_as_before_once_the_budget_is_spent_is_drawn_on_its_page() {
         let mut shaper = Shaper::new();
         let budgets = (
             (MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN),
-            (budget, 0),
+            (budget, 0, 0),
         );
         let laid = paginate_wrapping(&document, (&mut fonts, &mut shaper), 100, budgets, Vec::new)
             .expect("pages");
@@ -814,7 +814,7 @@ fn second_page_once_the_budget_is_spent(height: f64, position: f64) -> Option<f6
     let mut shaper = Shaper::new();
     let budgets = (
         (MAX_FRAME_DRAWN, MAX_FRAME_LAID, MAX_TABLE_REDRAWN),
-        (cost, 0),
+        (cost, 0, 0),
     );
     let laid = paginate_wrapping(&document, (&mut fonts, &mut shaper), 100, budgets, Vec::new)
         .expect("pages");
