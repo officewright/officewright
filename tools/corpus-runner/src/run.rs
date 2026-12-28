@@ -450,7 +450,8 @@ fn run_all(
                         result.content = Some(scanned.kinds);
                         result.stories_not_shown = Some(scanned.stories_not_shown);
                         let entries = result.layout_report.as_deref().unwrap_or_default();
-                        result.broken_links = features::broken_links(entries, &scanned.bookmarks);
+                        result.broken_links =
+                            features::broken_links(entries, scanned.bookmarks.as_ref());
                     }
                     Err(error) => result.content_error = Some(error),
                 }

@@ -2272,7 +2272,8 @@ mod tests {
                 .unwrap()
                 .bookmarks;
             let mut file = rendered("c/a.docx", &[], &["Carlito-Regular"], &[], &[]);
-            file.broken_links = features::broken_links(&entries, &bookmarks);
+            file.broken_links = features::broken_links(&entries, bookmarks.as_ref());
+            assert!(features::broken_links(&entries, None).is_empty());
             let (left_out, broken) = (entries.len(), file.broken_links.len());
             file.layout_report = Some(entries);
             let found = degradations(&Report::new(vec![file])).found;
@@ -2299,7 +2300,7 @@ mod tests {
             ("Terms", bookmark("Terms", text), (0, 0, 0)),
             ("Terms", bookmark("Other", text), (1, 1, 0)),
             ("Terms", bookmark("Terms2", text), (1, 1, 0)),
-            ("Terms", deleted, (1, 0, 1)),
+            ("Terms", deleted.clone(), (1, 0, 1)),
             ("Terms", bookmark("TERMS", text), (1, 0, 1)),
             ("_top", text.to_owned(), (1, 0, 1)),
             ("_topic", text.to_owned(), (1, 1, 0)),
@@ -2308,6 +2309,11 @@ mod tests {
         ] {
             assert_eq!(counted(anchor, &target), expected, "{anchor}: {target}");
         }
+        // A broken link excuses no other: this one's bookmark is there.
+        let both = format!(
+            r#"{text}</w:p><w:p><w:hyperlink w:anchor="Gone">{text}</w:hyperlink></w:p><w:p>{deleted}"#
+        );
+        assert_eq!(counted("Terms", &both), (2, 1, 1));
     }
 
     /// A finding counts as new only where main checked the same thing: fonts where main

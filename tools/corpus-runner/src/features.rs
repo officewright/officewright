@@ -312,10 +312,13 @@ const LINK_TO_BOOKMARK: &str = "a link to the bookmark";
 const QUOTED_NAME: usize = 64;
 
 /// The messages of `entries` about links to bookmarks that are not among `bookmarks`, the names
-/// the document has: links that are broken in the document itself. Names are compared without
-/// case, so that a link that may work counts as one; `_top`, which Word writes for the top of
-/// the document, needs no bookmark.
-pub fn broken_links(entries: &[LayoutEntry], bookmarks: &BTreeSet<String>) -> Vec<String> {
+/// the document has: links that are broken in the document itself. None is when its bookmarks
+/// are not known. Names are compared without case, so that a link that may work counts as one;
+/// `_top`, which Word writes for the top of the document, needs no bookmark.
+pub fn broken_links(entries: &[LayoutEntry], bookmarks: Option<&BTreeSet<String>>) -> Vec<String> {
+    let Some(bookmarks) = bookmarks else {
+        return Vec::new();
+    };
     let start = |name: &str| {
         let mut quoted: String = name.chars().take(QUOTED_NAME).collect();
         if quoted.len() < name.len() {

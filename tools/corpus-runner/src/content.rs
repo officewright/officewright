@@ -151,9 +151,9 @@ pub struct Scanned {
     /// header of a one-page section with a title page, the even-page header of a one-page
     /// document.
     pub stories_not_shown: Vec<String>,
-    /// The names of the bookmarks of all its WordprocessingML parts, whether a page shows them
-    /// or not.
-    pub bookmarks: BTreeSet<String>,
+    /// The names of the bookmarks of all its parts, whether a page shows them or not; `None`
+    /// when one of the parts cannot be read.
+    pub bookmarks: Option<BTreeSet<String>>,
 }
 
 /// What the Word document at `path` holds.
@@ -169,9 +169,6 @@ const MAIN: [&str; 4] = [
     "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
     "application/vnd.ms-word.template.macroEnabledTemplate.main+xml",
 ];
-
-/// How the content types of WordprocessingML's parts start.
-const WORDPROCESSING: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.";
 
 /// The content type of the endnotes part.
 const ENDNOTES: &str =
@@ -270,25 +267,24 @@ pub fn scan_bytes(bytes: Vec<u8>) -> Result<Scanned, String> {
             .filter(|(kind, which, _)| !shown_types.contains(&(*kind, *which)))
             .map(|(_, _, story)| (*story).to_owned())
             .collect(),
-        bookmarks: bookmarks(&package, &limits)?,
+        bookmarks: bookmarks(&package, &limits),
     })
 }
 
-/// The names of the bookmarks of the package's WordprocessingML parts, every alternative of
-/// Markup Compatibility included.
-fn bookmarks(package: &Package, limits: &Limits) -> Result<BTreeSet<String>, String> {
+/// The names of the bookmarks of the package, every alternative of Markup Compatibility
+/// included; `None` when one of its parts cannot be read. The library finds a header or a note
+/// by its relationship, whatever its content type, so every part that may be XML is read.
+fn bookmarks(package: &Package, limits: &Limits) -> Option<BTreeSet<String>> {
     let mut found = BTreeSet::new();
     let parts = package.parts().filter(|part| {
-        content_type(part)
-            .is_some_and(|kind| MAIN.contains(&kind) || kind.starts_with(WORDPROCESSING))
+        content_type(part).is_none_or(|kind| kind.to_ascii_lowercase().ends_with("xml"))
     });
     for part in parts {
-        let fail = |error: officewright_opc::Error| format!("{}: {error}", part.name());
-        let bytes = part.read().map_err(fail)?;
-        let input = Input::decode(&bytes).map_err(fail)?;
+        let bytes = part.read().ok()?;
+        let input = Input::decode(&bytes).ok()?;
         let mut reader = input.reader(limits);
         let names = Names::new(&mut reader);
-        while let Some(event) = reader.read_event().map_err(fail)? {
+        while let Some(event) = reader.read_event().ok()? {
             if let Event::Start(tag) = event {
                 if names.is_w(&tag.name()) && tag.name().local() == "bookmarkStart" {
                     found.extend(w_value(&tag, &names, "name").map(str::to_owned));
@@ -296,7 +292,7 @@ fn bookmarks(package: &Package, limits: &Limits) -> Result<BTreeSet<String>, Str
             }
         }
     }
-    Ok(found)
+    Some(found)
 }
 
 /// The body's sections in order.
@@ -1977,6 +1973,56 @@ pub(crate) mod tests {
 
     fn kinds(body: &str) -> Vec<String> {
         scan_bytes(document(body, "", "")).unwrap().kinds
+    }
+
+    /// The bookmarks are those of every part, whatever its content type, since the library
+    /// finds a header by its relationship. A part that cannot be read leaves them unknown and
+    /// the kinds of content as they are.
+    #[test]
+    fn the_bookmarks_of_every_part_are_found() {
+        let main = "application/vnd.openxmlformats-officedocument.wordprocessingml";
+        let w = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        let scanned = |kind: &str, part: &str| {
+            let types = format!(
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="{main}.document.main+xml"/><Override PartName="/word/other.xml" ContentType="{kind}"/></Types>"#
+            );
+            let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+            let body = format!(
+                r#"<w:document {w}><w:body><w:p><w:bookmarkStart w:id="0" w:name="Body"/></w:p><w:sectPr><w:lnNumType w:countBy="1"/></w:sectPr></w:body></w:document>"#
+            );
+            scan_bytes(zip(&[
+                ("[Content_Types].xml", types.as_bytes()),
+                ("_rels/.rels", rels.as_bytes()),
+                ("word/document.xml", body.as_bytes()),
+                ("word/other.xml", part.as_bytes()),
+            ]))
+            .unwrap()
+        };
+        let header =
+            format!(r#"<w:hdr {w}><w:p><w:bookmarkStart w:id="1" w:name="Head"/></w:p></w:hdr>"#);
+        let names = |names: &[&str]| Some(names.iter().map(|name| (*name).to_owned()).collect());
+        for kind in [
+            &format!("{main}.header+xml"),
+            &format!(
+                "{}.header+xml",
+                main.replace("wordprocessingml", "WordprocessingML")
+            ),
+            "application/xml",
+            "text/XML",
+        ] {
+            assert_eq!(
+                scanned(kind, &header).bookmarks,
+                names(&["Body", "Head"]),
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            scanned("image/png", "\u{89}PNG").bookmarks,
+            names(&["Body"])
+        );
+        let cut_off = scanned(&format!("{main}.comments+xml"), "<w:comments");
+        assert_eq!(cut_off.bookmarks, None);
+        assert_eq!(cut_off.kinds, ["line numbers"]);
     }
 
     fn graphic(uri: &str, content: &str) -> String {

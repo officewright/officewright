@@ -1175,7 +1175,7 @@ fn memory_is_measured_after_the_rendering() -> io::Result<()> {
 /// `report-gsa-csp-capabilities.docx` links to six such names.
 #[test]
 fn the_links_a_rendered_document_breaks_itself_are_reported() -> io::Result<()> {
-    let corpus = Corpus::new("links")?;
+    let corpus = Corpus::new("broken-links")?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     std::fs::copy(
         root.join("tests/corpus/business/report-gsa-csp-capabilities.docx"),
