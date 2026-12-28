@@ -57,6 +57,16 @@ pub struct BoundingBox {
 }
 
 impl BoundingBox {
+    /// The box with these edges: left, bottom, right and top, the order of a `glyf` entry.
+    pub(crate) fn new([x_min, y_min, x_max, y_max]: [i16; 4]) -> Self {
+        Self {
+            x_min,
+            y_min,
+            x_max,
+            y_max,
+        }
+    }
+
     /// The left edge.
     pub fn x_min(self) -> i16 {
         self.x_min
@@ -406,6 +416,25 @@ impl FontFace {
     /// The box that encloses all glyphs, from the `head` table.
     pub fn bounding_box(&self) -> BoundingBox {
         self.0.face.bounding_box
+    }
+
+    /// The box that encloses the outline of `glyph`, as its entry in the `glyf` table gives
+    /// it: all zeros for a glyph that draws nothing, such as a space. `None` if the face has no
+    /// such glyph, if its entry cannot be read, and for a face without a `glyf` table: the
+    /// `CFF ` table says no boxes.
+    ///
+    /// ```
+    /// use officewright_font::FontFace;
+    ///
+    /// let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/minimal.ttf"))?;
+    /// let font = FontFace::from_bytes(data, 0)?;
+    /// let a = font.glyph_id('A').expect("the font has A");
+    /// let around = font.glyph_bounding_box(a).expect("a box");
+    /// assert_eq!((around.y_min(), around.y_max()), (0, 700));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn glyph_bounding_box(&self, glyph: GlyphId) -> Option<BoundingBox> {
+        self.0.subset_check.bounding_box(self, glyph)
     }
 
     /// The italic angle in degrees counter-clockwise from vertical, from the `post`

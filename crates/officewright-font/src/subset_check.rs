@@ -13,7 +13,7 @@ use std::ops::Range;
 use std::sync::{Mutex, PoisonError};
 
 use crate::error::{Cause, Error, Result};
-use crate::font::{FontFace, GlyphId};
+use crate::font::{BoundingBox, FontFace, GlyphId};
 use crate::subset::{SubsetBudget, subsetter_table_range};
 
 /// The most components of composite glyphs that the checks of one face follow in all,
@@ -97,6 +97,24 @@ impl SubsetCheck {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let state = state.get_or_insert_with(|| State::new(face, MAX_COMPONENTS));
         state.check(face, glyph.to_u16())
+    }
+
+    /// The box of `glyph` of `face`, which this check belongs to; see
+    /// [`FontFace::glyph_bounding_box`]. It is that of the outlines the subsetter takes.
+    pub(crate) fn bounding_box(&self, face: &FontFace, glyph: GlyphId) -> Option<BoundingBox> {
+        if glyph.to_u16() >= face.glyph_count() {
+            return None;
+        }
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = state.get_or_insert_with(|| State::new(face, MAX_COMPONENTS));
+        let glyf = state.face.as_ref().ok()?.glyf.as_ref()?;
+        let entry = glyf.entry(face.data(), glyph.to_u16())?;
+        if entry.is_empty() {
+            return Some(BoundingBox::default());
+        }
+        // After the number of contours.
+        let edge = |n: usize| i16_at(entry, 2 + 2 * n);
+        Some(BoundingBox::new([edge(0)?, edge(1)?, edge(2)?, edge(3)?]))
     }
 }
 
@@ -886,6 +904,35 @@ mod tests {
         assert_eq!(checks, vec![Ok(()); 5]);
         let checks = subset_checks(&with_glyphs(&glyph_entries()).build());
         assert_eq!(checks, vec![Ok(()); 5]);
+    }
+
+    #[test]
+    fn gives_the_box_of_each_glyph_as_its_entry_does() {
+        let boxes = |data: Vec<u8>| -> Vec<Option<[i16; 4]>> {
+            let face = FontFace::from_bytes(data, 0).unwrap();
+            let glyphs = 0..=face.glyph_count();
+            let boxes = glyphs.map(|glyph| face.glyph_bounding_box(GlyphId::new(glyph)));
+            boxes
+                .map(|found| found.map(|b| [b.x_min(), b.y_min(), b.x_max(), b.y_max()]))
+                .collect()
+        };
+        let sound = [
+            Some([50, 0, 450, 700]),
+            // The space draws nothing.
+            Some([0; 4]),
+            Some([0, 0, 600, 700]),
+            Some([100, 600, 250, 750]),
+            Some([0, 0, 600, 850]),
+            // Past the last glyph.
+            None,
+        ];
+        assert_eq!(boxes(TestFont::new("Check Sans").build()), sound);
+        assert_eq!(boxes(font_of(&even_entries(), true).build()), sound);
+        // An entry that ends in the box.
+        let mut entries = glyph_entries();
+        entries[3].truncate(9);
+        let cut = boxes(with_glyphs(&entries).build());
+        assert_eq!((cut[2], cut[3]), (sound[2], None));
     }
 
     #[test]
