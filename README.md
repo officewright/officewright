@@ -109,10 +109,9 @@ The main things not laid out yet:
 - rotated or mirrored EMF and WMF pictures, which are drawn upright, pictures in
   formats other than PNG, JPEG, EMF and WMF, which are drawn as grey boxes, and the outlines
   and colour adjustments of pictures;
-- EMF and WMF pictures with text, such as the previews most embedded objects are shown by,
-  which are drawn as grey boxes, and the bitmaps, patterns and gradients inside the others:
-  their lines and filled shapes are drawn, and a picture that holds nothing else is a grey
-  box;
+- the bitmaps, patterns and gradients inside EMF and WMF pictures, whose lines, filled shapes
+  and text are drawn; a picture that holds nothing else is a grey box, and so is one whose
+  text cannot all be drawn, such as one with right-to-left text;
 - fields other than page numbers and page counts, which show the result stored in the
   document, but for the drop-down lists of legacy forms, which show their chosen entry, and
   their check boxes, which are left out, and page numbers in table header rows repeated on later pages or in a table

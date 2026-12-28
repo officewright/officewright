@@ -85,9 +85,13 @@ crates/
                         text leaves a picture turned by a quarter the room of its upright
                         frame, each reported), EMF and
                         WMF pictures as the vector graphics officewright-metafile reads in them (a
-                        grey box for one that cannot be read, holds text, which is not drawn yet,
-                        or only what is not drawn, or is past what such pictures may cost a
-                        document, each reported),
+                        grey box for one that cannot be read, holds only what is not drawn, or is
+                        past what such pictures may cost a document, each reported), with their
+                        text in the document's fonts, turned as the picture says (a grey box, with
+                        the reason in the report, for one whose text cannot all be drawn: text the
+                        reader leaves out, right-to-left text, scripts whose letters join, fonts
+                        for vertical writing, characters or symbols no font has, sizes past those
+                        of a PDF),
                         and floating pictures where they are anchored (stacked behind or in
                         front of the text, the body's lines from the anchor paragraph on going
                         around those of the body that wrap text: square around the frame,

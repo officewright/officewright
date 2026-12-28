@@ -2367,7 +2367,7 @@ fn word_spans(itemized: &Itemized, placed: &[PlacedGlyph]) -> Vec<(f64, f64)> {
 
 /// Which decoration of a face.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Decoration {
+pub(crate) enum Decoration {
     Underline,
     Strikeout,
 }
@@ -2396,7 +2396,7 @@ fn underline_on_grid(face: &FontFace, scale: f64) -> (f64, f64) {
 /// points at `scale` points per unit: from the face, else from the usual proportions
 /// (an underline a tenth of an em below the baseline, a strikeout three tenths above,
 /// a twentieth of an em thick).
-fn decoration(face: &FontFace, which: Decoration, scale: f64) -> (f64, f64) {
+pub(crate) fn decoration(face: &FontFace, which: Decoration, scale: f64) -> (f64, f64) {
     let units_per_em = f64::from(face.units_per_em().max(1));
     let metrics = match which {
         Decoration::Underline => face.underline_metrics(),
