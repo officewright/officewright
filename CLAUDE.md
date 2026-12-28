@@ -72,8 +72,8 @@ crates/
                         footers drawn at their place with the paragraph after them, taking no
                         room, the body's lines from that paragraph on going around them, in the
                         columns after its own too, the only floating table of its paragraph cut
-                        between its rows where it passes the foot of the body, as Word cuts
-                        it, its paragraph beside the last rows, those that may not overlap
+                        where it passes the foot of the body, as Word cuts it, its
+                        paragraph beside the last rows, those that may not overlap
                         moved apart as Word moves them, and the tables of footnotes
                         and endnotes laid out in the text, since Word ignores their position;
                         not yet: a floating table of several that the page of their paragraph

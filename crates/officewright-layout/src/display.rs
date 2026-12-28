@@ -556,12 +556,13 @@ fn on_page(align: AnchorHorizontalAlign, page: &PageBox) -> AnchorHorizontalAlig
 /// of `form-gsa-pacs-series-form` and of `E-table-float-align` case 01 (Word 2013's mode)
 /// have the edge, or the outer edge of the border, on it. One that is centred has its
 /// middle between the edges of the page, the margins or the column
-/// (`E-table-float-center-margins`). One at the right has the right outer edge of its border
-/// there in Word 2013's mode, and in earlier modes, where the text of the first cell stands
-/// that far from the edge it is measured from, as far past it: a cell margin, or half the
-/// border where that is wider. In those modes the text of the first cell is kept on the
-/// page, its border and margin not (the Word sweep, floating tables, rules of section a). Down, the outer edge of its top border, or of its bottom border where it is
-/// at the bottom, is at the position (`E-table-float-align`).
+/// (`E-table-float-center-margins`). One at the right has the right outer edge of its
+/// border there in Word 2013's mode, and in earlier modes, where the text of the first
+/// cell stands that far from the edge it is measured from, as far past it: a cell margin,
+/// or half the border where that is wider. In those modes the text of the first cell is
+/// kept on the page, its border and margin not (the Word sweep, floating tables, rules of
+/// section a). Down, the outer edge of its top border, or of its bottom border where it
+/// is at the bottom, is at the position (`E-table-float-align`).
 ///
 /// A table that would end below the page is moved up to end at the page's bottom, though
 /// not above its top: the footer tables of the documents `contract-hhs-sow-usability-testing`,

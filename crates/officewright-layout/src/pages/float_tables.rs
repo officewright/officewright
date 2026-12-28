@@ -261,11 +261,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     ///   goes right under that one, as Word makes the two one table (that theirs share a
     ///   border is not drawn);
     /// - where one of two tables of the body on the page, of one paragraph or two, may not
-    ///   overlap (`w:tblOverlap`), the second, when it overlaps the
-    ///   first down the page and, with the distances that both give, across, goes right of it, at
-    ///   the same height, and where it has no room in the column there, under it, at the
-    ///   column's edge (one case; that the column and not the page is the limit is a
-    ///   hypothesis).
+    ///   overlap (`w:tblOverlap`), the second, when it overlaps the first down the page and,
+    ///   with the distances that both give, across, goes right of it, at the same height, and
+    ///   where it has no room in the column there, under it, at the column's edge (one case;
+    ///   that the column and not the page is the limit is a hypothesis, as is that two
+    ///   without distances, which only touch, stay: every case has some).
     ///
     /// One so moved past the foot of the page ends on it, as one at a position too low does,
     /// which no Word render shows for a moved table.
