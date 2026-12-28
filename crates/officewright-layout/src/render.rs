@@ -2451,6 +2451,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_smallest_part_that_word_writes_is_more_than_nothing() {
+        let frame = (Pt(10.0), Pt(140.0), Pt(40.0), Pt(40.0));
+        let none = Crop::default();
+        // `r="99999"` of DrawingML and `cropright="65535f"` of VML.
+        for units in [100_000.0, 65_536.0] {
+            let cut = 1.0 - 1.0 / units;
+            let (_, _, width, height) = uncropped(frame, none.with_right(cut)).unwrap();
+            assert!((width.0 / 40.0 / units - 1.0).abs() < 1e-6, "{width:?}");
+            assert_eq!(height, Pt(40.0));
+            let (_, _, width, height) = uncropped(frame, none.with_top(cut)).unwrap();
+            assert_eq!(width, Pt(40.0));
+            assert!((height.0 / 40.0 / units - 1.0).abs() < 1e-6, "{height:?}");
+        }
+    }
+
     /// What picture `image` draws in the frame from 10 pt on and 140 to 180 pt up, cropped,
     /// and the messages of the report.
     fn cropped(document: &Document, image: ImageId, crop: Crop) -> (Vec<Drawn>, Vec<String>) {
