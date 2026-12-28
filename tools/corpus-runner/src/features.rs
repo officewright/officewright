@@ -426,7 +426,7 @@ mod tests {
                 Class::NotRequired,
             ),
             (
-                "text in EMF and WMF pictures is not drawn",
+                "EMF and WMF pictures that hold text are drawn as grey boxes",
                 Class::NotRequired,
             ),
             (
