@@ -15343,6 +15343,9 @@ def documents() -> list[Doc]:
         para_border_double(),
         vml_picture_turned(),
         vml_picture_turned(12),
+        cell_spacing_own_borders(),
+        cell_spacing_joined(),
+        cell_spacing_cut(),
     ]
 
 
@@ -16350,6 +16353,169 @@ def cell_spacing_pages() -> Doc:
         "second page, beside the same without: where its last row ends on the first page, "
         "where the repeated header row and the next row stand on the second, and where a row "
         "cut over the pages ends and goes on",
+        body + para(run("End of the document.")),
+    )
+
+
+# Space between cells, what #1081 asks: borders of 1.5 pt, blue around the table and red
+# inside it, so that a cell's own border can be lighter than they are.
+GREEN, PURPLE = "008000", "800080"
+
+
+def two_colors(outer: str, inner: str, eighths: int = 12) -> str:
+    """A w:tblBorders with the four outer sides in one colour and the inner ones in another."""
+    return ("<w:tblBorders>" + borders_of(FOUR_SIDES, outer, eighths)
+            + borders_of(INSIDE, inner, eighths) + "</w:tblBorders>")
+
+
+def cell_spacing_own_borders() -> Doc:
+    table_lines = two_colors(BLUE, RED)
+    every = {(r, c) for r in (1, 2, 3) for c in (1, 2, 3)}
+
+    def of(own: str, cells: set[tuple[int, int]], borders: str = table_lines,
+           space: tuple[str, ...] = (cell_space(),)) -> Callable[[int], str]:
+        """The table with the w:tcBorders own in these cells (row, column)."""
+        props = table_props(measure("tblW", 6000), borders, FIXED, *space)
+        return lambda n: propertied_table(props, [
+            Row(tuple((case_cell(n, r, c), own if (r, c) in cells else "") for c in (1, 2, 3)))
+            for r in (1, 2, 3)])
+
+    def none(sides: str = FOUR_SIDES, value: str = "nil") -> str:
+        return "<w:tcBorders>" + "".join(
+            f'<w:{side} w:val="{value}"/>' for side in sides.split()) + "</w:tcBorders>"
+
+    def green(eighths: int = 4, sides: str = FOUR_SIDES) -> str:
+        return side_lines("tcBorders", sides, GREEN, eighths)
+
+    def relief(table: str, cell: str, eighths: int, *space: str) -> Callable[[int], str]:
+        """Borders in relief, as Word writes those of a table of an HTML page."""
+        return of(side_lines("tcBorders", FOUR_SIDES, "auto", eighths, cell), every,
+                  side_lines("tblBorders", FOUR_SIDES, "auto", eighths, table), space)
+
+    middle, corner = {(2, 2)}, {(1, 1)}
+    cases = [
+        ("no cell has w:tcBorders (to compare)", of("", set())),
+        ("the middle cell w:tcBorders of 0.5 pt, green", of(green(), middle)),
+        ("the middle cell w:tcBorders of 1.5 pt, green", of(green(12), middle)),
+        ("the middle cell w:tcBorders of 3 pt, green", of(green(24), middle)),
+        ("the middle cell w:tcBorders nil", of(none(), middle)),
+        ("the middle cell w:tcBorders none", of(none(value="none"), middle)),
+        ("the middle cell w:tcBorders of 0.5 pt, green, top and left alone",
+         of(green(sides="top left"), middle)),
+        ("the middle cell w:tcBorders nil, top and left alone", of(none("top left"), middle)),
+        ("the first cell w:tcBorders of 0.5 pt, green", of(green(), corner)),
+        ("the first cell w:tcBorders nil", of(none(), corner)),
+        ("every cell w:tcBorders of 0.5 pt, green", of(green(), every)),
+        ("every cell w:tcBorders nil", of(none(), every)),
+        ("no spacing, the middle cell w:tcBorders of 0.5 pt, green (to compare)",
+         of(green(), middle, space=())),
+        ("no spacing, the middle cell w:tcBorders nil (to compare)", of(none(), middle, space=())),
+        ("the table outset, every cell outset, 0.75 pt",
+         relief("outset", "outset", 6, cell_space())),
+        ("the table outset, every cell outset, 2.25 pt",
+         relief("outset", "outset", 18, cell_space())),
+        ("the table outset, every cell inset, 2.25 pt",
+         relief("outset", "inset", 18, cell_space())),
+        ("the table inset, every cell outset, 2.25 pt",
+         relief("inset", "outset", 18, cell_space())),
+        ("no spacing, the table outset, every cell outset, 2.25 pt (to compare)",
+         relief("outset", "outset", 18)),
+    ]
+    return exact_20_doc(
+        "E-cell-spacing-own-borders",
+        "Which border Word draws around a cell that has its own (w:tcBorders) in a table with "
+        "space between its cells (w:tblCellSpacing 100 twips) and borders of 1.5 pt, blue "
+        "around it and red inside: green ones of 0.5, 1.5 and 3 pt, nil and none, on every side "
+        "or two, of the middle cell, the first or every one, beside the same without space; and "
+        "how it draws outset and inset borders of the table and its cells",
+        labelled_tables(cases, 4),
+    )
+
+
+def cell_spacing_joined() -> Doc:
+    def part(n: int, which: int, space: int | None, borders: str, fill: str = "") -> str:
+        """Table which of the case: two rows of three cells."""
+        props = table_props(measure("tblW", 6000), borders, FIXED,
+                            *((cell_space(space),) if space is not None else ()),
+                            *((filled(fill),) if fill else ()))
+        return propertied_table(props, [
+            Row(tuple(para(run(f"C{n:02d} t{which} r{r}c{c}")) for c in (1, 2, 3)))
+            for r in (1, 2)])
+
+    one, two = two_colors(BLUE, RED), two_colors(GREEN, PURPLE)
+    yellow, light_green = "FFE699", "C6E0B4"
+
+    def both(first: int | None, second: int | None, between: str = "") -> Callable[[int], str]:
+        return lambda n: (part(n, 1, first, one, yellow) + between
+                          + part(n, 2, second, two, light_green))
+
+    cases = [
+        ("both w:tblCellSpacing 100", both(100, 100)),
+        ("both w:tblCellSpacing 100, no fills",
+         lambda n: part(n, 1, 100, one) + part(n, 2, 100, two)),
+        ("both w:tblCellSpacing 100, table 2 with the borders and fill of table 1",
+         lambda n: part(n, 1, 100, one, yellow) + part(n, 2, 100, one, yellow)),
+        ("table 1 w:tblCellSpacing 100, table 2 none", both(100, None)),
+        ("table 1 no w:tblCellSpacing, table 2 100", both(None, 100)),
+        ("table 1 w:tblCellSpacing 100, table 2 40", both(100, 40)),
+        ("neither w:tblCellSpacing (to compare)", both(None, None)),
+        ("both w:tblCellSpacing 100, a line between them (to compare)",
+         both(100, 100, para(run("the line between the tables")))),
+    ]
+    return exact_20_doc(
+        "E-cell-spacing-joined",
+        "Two tables with nothing between them, which Word joins, with space between their cells "
+        "(w:tblCellSpacing 100 twips) in both, in either and of another value in the second, "
+        "table 1 with blue borders around it, red ones inside and a yellow fill, table 2 with "
+        "green and purple ones and a green fill: whose borders, fill and space Word gives the "
+        "rows, and whether an outline goes around each table or both",
+        labelled_tables(cases, 3),
+    )
+
+
+def cell_spacing_cut() -> Doc:
+    # As in E-cell-spacing-pages the label and 24 lines leave 197.9 pt of the page.
+    space, fill = cell_space(), filled("FFE699")
+
+    def rows(n: int, heights: list[int]) -> list[Row]:
+        """Rows of heights lines."""
+        return [Row((block_lines(f"C{n:02d} r{r}", height), para(run(f"C{n:02d} r{r} b")),
+                     para(run(f"C{n:02d} r{r} c"))))
+                for r, height in enumerate(heights, 1)]
+
+    def of(heights: list[int], *others: str) -> Callable[[int], str]:
+        props = table_props(measure("tblW", 6000), two_colors(BLUE, RED), FIXED, fill, *others)
+        return lambda n: propertied_table(props, rows(n, heights))
+
+    def nested(heights: list[int], *others: str) -> Callable[[int], str]:
+        """The table in the one cell of a table with black lines, without space or a fill."""
+        inner = of(heights, *others)
+        return lambda n: propertied_table(
+            table_props(measure("tblW", 6800), SIX_LINES, FIXED),
+            [Row((para(run(f"C{n:02d} above the nested table")) + inner(n)
+                  + para(run(f"C{n:02d} below the nested table")),))], [6800])
+
+    cases = [
+        ("the first row of 12 lines, a second of one", of([12, 1], space)),
+        ("the last row of 12 lines, a first of one", of([1, 12], space)),
+        ("one row of 12 lines", of([12], space)),
+        ("12 rows of one line", of([1] * 12, space)),
+        ("12 rows of one line, no spacing (to compare)", of([1] * 12)),
+        ("a nested table of 12 rows of one line", nested([1] * 12, space)),
+        ("a nested table of rows of 1, 12 and 1 lines", nested([1, 12, 1], space)),
+        ("a nested table of 12 rows of one line, no spacing (to compare)", nested([1] * 12)),
+    ]
+    body = "".join(
+        para(run(f"Case {n:02d}: {label}"), page_break_before=n > 1) + plain_lines(n, 1, 24)
+        + make(n) + para(run(f"C{n:02d} the line below the table"))
+        for n, (label, make) in enumerate(cases, 1))
+    return exact_20_doc(
+        "E-cell-spacing-cut",
+        "A table with space between its cells (w:tblCellSpacing 100 twips), blue borders around "
+        "it, red ones inside and a fill, that goes on to a second page: whether its outline and "
+        "the borders of the cells close where the page ends and open again on the next, and "
+        "where the fill ends and starts, for a first, a last and an only row that is cut, for "
+        "a break between two rows, and for a table in a cell of another",
         body + para(run("End of the document.")),
     )
 

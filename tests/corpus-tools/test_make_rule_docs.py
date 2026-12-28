@@ -18098,6 +18098,140 @@ class TablePropertyDocuments(ColumnsAndFloats, unittest.TestCase):
                 self.assertGreater(sum(20 * lines_ + more for lines_ in rows), room + 40)
                 self.assertLess(2 * (20 + more) + 40, room)
 
+    # The documents of #1081.
+    BLUE_RED = "6 single 12 0000FF; single 12 FF0000"
+    GREEN_PURPLE = "6 single 12 008000; single 12 800080"
+
+    def cell_borders(self, table):
+        """The borders of each cell (row, column) that has some: side to (val, sz, color)."""
+        return {(r, c): {side.tag[len(W):]: tuple(side.get(f"{W}{k}")
+                                                  for k in ("val", "sz", "color"))
+                         for side in borders}
+                for r, row in enumerate(table.findall(f"{W}tr"), 1)
+                for c, tc in enumerate(row.findall(f"{W}tc"), 1)
+                for borders in tc.findall(f"{W}tcPr/{W}tcBorders")}
+
+    def outer_and_inner(self, table):
+        """The colours of a table's borders: of its four sides and of the inner two."""
+        colors = {s.tag[len(W):]: s.get(f"{W}color") for s in table.find(f"{W}tblPr/{W}tblBorders")}
+        return ({colors.pop(side) for side in ("top", "left", "bottom", "right")},
+                set(colors.values()))
+
+    def test_own_borders_of_spaced_cells(self):
+        name = "E-cell-spacing-own-borders"
+        cases = self.cases(name)
+        self.assertEqual(len(cases), 19)
+        labels = [label for label, *_ in cases]
+        self.assertEqual(len(set(labels)), 19)
+        where = {"the middle cell": [(2, 2)], "the first cell": [(1, 1)],
+                 "every cell": [(r, c) for r in (1, 2, 3) for c in (1, 2, 3)]}
+        expected = []
+        for label, _, (table, *_) in cases:
+            relief = re.search(r"the table (\w+), every cell (\w+), ([\d.]+) pt", label)
+            own = re.search(r"(the middle cell|the first cell|every cell) w:tcBorders "
+                            r"(?:of ([\d.]+) pt, green|(nil|none))(, top and left alone)?", label)
+            borders = self.BLUE_RED
+            line, cells, sides = None, [], ["top", "left", "bottom", "right"]
+            if relief:
+                eighths = f"{float(relief[3]) * 8:g}"
+                borders = f"top+left+bottom+right {relief[1]} {eighths} auto"
+                line, cells = (relief[2], eighths, "auto"), where["every cell"]
+            elif own:
+                line = ("single", f"{float(own[2]) * 8:g}", "008000") if own[2] else (
+                    own[3], None, None)
+                cells, sides = where[own[1]], sides[:2] if own[4] else sides
+            else:
+                self.assertEqual(label, "no cell has w:tcBorders (to compare)")
+            self.assertEqual(self.cell_borders(table),
+                             {cell: dict.fromkeys(sides, line) for cell in cells}, label)
+            if not relief:
+                self.assertEqual(self.outer_and_inner(table), ({"0000FF"}, {"FF0000"}), label)
+            space = {} if label.startswith("no spacing") else {"tblCellSpacing": "100 dxa"}
+            expected.append((label, {**space, "tblBorders": borders}, []))
+        self.assertEqual(sum("tblCellSpacing" in props for _, props, _ in expected), 16)
+        # Space takes 4 times 10 pt of a table's height and borders of 2.25 pt 8 times theirs.
+        self.check_tables(name, expected, 4, gaps=58)
+
+    def test_spaced_tables_that_are_joined(self):
+        name = "E-cell-spacing-joined"
+        self.check_defaults(name)
+        cases = self.check_labels_and_pages(name, [
+            "both w:tblCellSpacing 100", "both w:tblCellSpacing 100, no fills",
+            "both w:tblCellSpacing 100, table 2 with the borders and fill of table 1",
+            "table 1 w:tblCellSpacing 100, table 2 none",
+            "table 1 no w:tblCellSpacing, table 2 100",
+            "table 1 w:tblCellSpacing 100, table 2 40", "neither w:tblCellSpacing (to compare)",
+            "both w:tblCellSpacing 100, a line between them (to compare)"], [4, 7])
+        spaces = [(100, 100)] * 3 + [(100, None), (None, 100), (100, 40), (None, None),
+                                     (100, 100)]
+        for n, ((label, _, blocks), pair) in enumerate(zip(cases, spaces), 1):
+            one, *between, two, below, _ = blocks
+            self.assertEqual([b14_text(p) for p in between],
+                             ["the line between the tables"] if "a line between" in label else [])
+            self.assertEqual(b14_text(below), f"C{n:02d} the line below the table")
+            for which, (table, space) in enumerate(zip((one, two), pair), 1):
+                first = which == 1 or "of table 1" in label
+                expected = {"tblBorders": self.BLUE_RED if first else self.GREEN_PURPLE}
+                if "no fills" not in label:
+                    expected["shd"] = "FFE699" if first else "C6E0B4"
+                if space is not None:
+                    expected["tblCellSpacing"] = f"{space} dxa"
+                self.assertEqual(self.facts(table), (expected, []), label)
+                self.assertEqual(self.outer_and_inner(table), (
+                    ({"0000FF"}, {"FF0000"}) if first else ({"008000"}, {"800080"})), label)
+                self.assertEqual([b14_text(tc) for tc in table.iter(f"{W}tc")], [
+                    f"C{n:02d} t{which} r{r}c{c}" for r in (1, 2) for c in (1, 2, 3)])
+        # Four rows, each up to 10 pt of space and 3 pt of borders higher than its line, the
+        # space and the borders around two tables, and a line between them.
+        self.assertLess(3 * (20 + 4 * 33 + 2 * 13 + 20 + 20 + 12), 697.9)
+
+    def test_spaced_tables_cut_at_the_end_of_a_page(self):
+        name = "E-cell-spacing-cut"
+        self.check_defaults(name)
+        heights = [[12, 1], [1, 12], [12], [1] * 12, [1] * 12, [1] * 12, [1, 12, 1], [1] * 12]
+        cases = self.check_labels_and_pages(name, [
+            "the first row of 12 lines, a second of one",
+            "the last row of 12 lines, a first of one", "one row of 12 lines",
+            "12 rows of one line",
+            "12 rows of one line, no spacing (to compare)",
+            "a nested table of 12 rows of one line",
+            "a nested table of rows of 1, 12 and 1 lines",
+            "a nested table of 12 rows of one line, no spacing (to compare)"],
+            range(2, 9))
+        for n, ((label, _, blocks), lines_) in enumerate(zip(cases, heights), 1):
+            *filler, table, below = blocks
+            self.assertEqual(self.numbers(filler, rf"C{n:02d} line (\d\d)"), list(range(1, 25)))
+            self.assertEqual(b14_text(below), f"C{n:02d} the line below the table")
+            around = 0
+            if "nested" in label:
+                self.assertEqual(self.facts(table), ({"tblW": "6800 dxa"}, []))
+                (cell,) = table.findall(f"{W}tr/{W}tc")
+                above, table, under = cell.findall("*")[1:]
+                self.assertEqual([b14_text(above), b14_text(under)], [
+                    f"C{n:02d} above the nested table", f"C{n:02d} below the nested table"])
+                around = 40
+            space = {} if "no spacing" in label else {"tblCellSpacing": "100 dxa"}
+            self.assertEqual(self.facts(table),
+                             ({"tblBorders": self.BLUE_RED, "shd": "FFE699", **space}, []), label)
+            self.assertEqual(self.outer_and_inner(table), ({"0000FF"}, {"FF0000"}), label)
+            self.assertEqual([[self.texts(tc.find(f"{W}p")) for tc in row.findall(f"{W}tc")]
+                              for row in table.findall(f"{W}tr")],
+                             [[[f"C{n:02d} r{r} line {k}" for k in range(1, count + 1)],
+                               [f"C{n:02d} r{r} b"], [f"C{n:02d} r{r} c"]]
+                              for r, count in enumerate(lines_, 1)], label)
+            # A row takes 20 pt a line and between nothing and 15 pt more: the page ends inside
+            # the table, at least two lines after its start and before its end, and a row of 12
+            # lines is the one that is cut.
+            room = 697.9 - 25 * 20 - around / 2
+            for more in (0, 15):
+                tall = [20 * count + more for count in lines_]
+                self.assertGreater(sum(tall), room + 40, label)
+                self.assertLess(sum(tall) + around, 697.9, label)
+                if 12 in lines_:
+                    before = sum(tall[:lines_.index(12)])
+                    self.assertLess(before + 40 + more, room, label)
+                    self.assertGreater(before + tall[lines_.index(12)], room + 20, label)
+
     def test_row_exceptions(self):
         red = "6 single 12 FF0000"
         plain = [("w:tblBorders, all six 1.5 pt red", {"tblBorders": red}),
