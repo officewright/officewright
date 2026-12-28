@@ -1012,12 +1012,16 @@ fn reaches_past(at: Bounds, frame: Bounds) -> bool {
         || at.1.0 + at.3.0 > frame.1.0 + frame.3.0 + ROUNDING
 }
 
+/// The least share of an image that a crop leaves: less is what rounding leaves of nothing,
+/// since Word writes crops in hundred thousandths of the image, or, in VML, in parts of 1/65536.
+const LEAST_LEFT: f64 = 1e-6;
+
 /// The box of a whole image of which `crop` leaves the part that fills `frame`; `None` when
 /// it leaves nothing.
 fn uncropped((left, bottom, width, height): Bounds, crop: Crop) -> Option<Bounds> {
     let across = 1.0 - crop.left() - crop.right();
     let up = 1.0 - crop.top() - crop.bottom();
-    (across > 0.0 && up > 0.0).then(|| {
+    (across > LEAST_LEFT && up > LEAST_LEFT).then(|| {
         let (width, height) = (width.0 / across, height.0 / up);
         (
             Pt(left.0 - crop.left() * width),
@@ -2414,6 +2418,9 @@ mod tests {
             none.with_left(0.5).with_right(0.5),
             none.with_top(0.8).with_bottom(0.7),
             none.with_left(f64::NAN),
+            // A little more than nothing in binary: 1 - 0.7 - 0.3 is 5.6e-17.
+            none.with_left(0.7).with_right(0.3),
+            none.with_top(0.7).with_bottom(0.3),
         ];
         for crop in crops {
             let (drawn, all) = cropped(&document, png, crop);
