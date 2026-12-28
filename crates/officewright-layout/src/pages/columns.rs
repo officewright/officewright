@@ -21,7 +21,9 @@ use officewright_core::{Color, Pt};
 use super::{Area, AreaNotes, Body, EPSILON, Flowed, Page, PageSink, Pager, body, paragraph_cost};
 use crate::display::{DisplayItem, LineItem, LineStyle, PageBox, Point};
 use crate::error::Result;
-use crate::ir::{CompatFlag, Document, MAX_COLUMNS, Paragraph, Section, WORD_MAX_LENGTH};
+use crate::ir::{
+    CompatFlag, CompatMode, Document, MAX_COLUMNS, Paragraph, Section, WORD_MAX_LENGTH,
+};
 use crate::itemize::FieldValues;
 use crate::lines::Line;
 use crate::lists::Label;
@@ -82,8 +84,10 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
     /// Reports the columns of the current page, which a continuous section follows, where
     /// Word would balance them: put as much text in each as in the others. A column break
     /// that ends one of them keeps Word from that, as the letters
-    /// `business/letter-cfpb-validation-notice` and `-es` show, and so does the option
-    /// `noColumnBalance`.
+    /// `business/letter-cfpb-validation-notice` and `-es` and `E-columns-break.docx`, cases
+    /// 02a and 02b, show, and so does the option `noColumnBalance` before Word 2013
+    /// (`E-columns-fill-nobalance-14.docx`; modes 11 and 12 as 14 are a hypothesis), which
+    /// Word 2013 and later do not heed (`E-columns-fill-nobalance.docx`).
     pub(super) fn report_unbalanced(&mut self) {
         let Some((page, area)) = self
             .pages
@@ -106,10 +110,11 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
             .map(|fragment| fragment.lines.len())
             .sum();
         let settings = self.document.settings();
-        let wanted = !settings
-            .compat_flags()
-            .iter()
-            .any(|flag| matches!(flag, CompatFlag::Other(name) if name == "noColumnBalance"));
+        let wanted = settings.compat_mode() >= CompatMode::Word2013
+            || !settings
+                .compat_flags()
+                .iter()
+                .any(|flag| matches!(flag, CompatFlag::Other(name) if name == "noColumnBalance"));
         if columns > 1 && lines > 1 && !page.column_broken && wanted {
             let mut location = Location::default();
             location.push(Step::Field("sections"));

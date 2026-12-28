@@ -1601,9 +1601,10 @@ fn a_long_footnote_is_laid_out_again_for_columns_of_another_width_up_to_a_bound(
 #[test]
 fn columns_a_continuous_section_follows_are_reported_as_not_balanced() {
     let report =
-        |columns: Columns, blocks: &dyn Fn(RunStyleId) -> Vec<Block>, start, flag: bool| {
-            let mut settings = DocumentSettings::default().with_compat_mode(CompatMode::Word2013);
-            if flag {
+        |columns: Columns, blocks: &dyn Fn(RunStyleId) -> Vec<Block>, start, flag: Option<_>| {
+            let mode = flag.unwrap_or(CompatMode::Word2013);
+            let mut settings = DocumentSettings::default().with_compat_mode(mode);
+            if flag.is_some() {
                 let other = CompatFlag::Other("noColumnBalance".to_owned());
                 settings = settings.with_compat_flags([other]);
             }
@@ -1635,32 +1636,33 @@ fn columns_a_continuous_section_follows_are_reported_as_not_balanced() {
         ]
     };
     let below = SectionStart::Continuous;
-    assert!(report(two(), &four, below, false));
+    assert!(report(two(), &four, below, None));
     assert!(report(
         two(),
         &|style| vec![lines(style, 2, exact())],
         below,
-        false
+        None
     ));
-    // One column, one line, columns a break ends, another start, or the option against it:
-    // Word balances nothing.
-    assert!(!report(Columns::default(), &four, below, false));
+    // One column, one line, columns a break ends, another start, or, before Word 2013, the
+    // option against it: Word balances nothing.
+    assert!(!report(Columns::default(), &four, below, None));
     assert!(!report(
         two(),
         &|style| one_line_each(style, 1),
         below,
-        false
+        None
     ));
-    assert!(!report(two(), &broken, below, false));
-    assert!(!report(two(), &four, SectionStart::NextPage, false));
-    assert!(!report(two(), &four, below, true));
+    assert!(!report(two(), &broken, below, None));
+    assert!(!report(two(), &four, SectionStart::NextPage, None));
+    assert!(!report(two(), &four, below, Some(CompatMode::Word2010)));
+    assert!(report(two(), &four, below, Some(CompatMode::Word2013)));
     // A break on the page before: the columns of the last page are balanced.
     let broken_before = |style| {
         let mut blocks = broken(style);
         blocks.extend(one_line_each(style, 8));
         blocks
     };
-    assert!(report(two(), &broken_before, below, false));
+    assert!(report(two(), &broken_before, below, None));
 }
 
 #[test]
