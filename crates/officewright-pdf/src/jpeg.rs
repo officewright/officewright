@@ -6,6 +6,7 @@
 //! are into a sequential file of its own. Only at the edges of a part are blocks changed, those
 //! that hold samples outside it: each such sample takes the value of the nearest one inside.
 
+use crate::blocks::{Placed, SideBySide};
 use crate::parts::{CutAllowance, ImagePart, Uncut};
 
 /// The most blocks that are kept at a time, 256 MiB of coefficients. A part that needs more is
@@ -19,18 +20,27 @@ const MAX_BLOCKS: usize = 1 << 23;
 
 /// The work of reading, as a [`CutAllowance`] counts it: that of a byte of the file, one of a
 /// progressive file above that, whose scans go over the coefficients of the scans before, of
-/// going over a block in a scan, and of keeping one.
-const BYTE: u64 = 10;
-const PROGRESSIVE_BYTE: u64 = 15;
-const BLOCK: u64 = 5;
-const KEPT_BLOCK: u64 = 50;
+/// going over a block in a scan, in a sequential file and in a progressive one, and of keeping
+/// one.
+const BYTE: u64 = 200;
+const PROGRESSIVE_BYTE: u64 = 250;
+const BLOCK: u64 = 200;
+const PROGRESSIVE_BLOCK: u64 = 100;
+const KEPT_BLOCK: u64 = 400;
 
 /// The work of cutting a part, whatever it is, of a block of it, one that an edge may cut above
 /// that, and of a byte of its file.
-const PART: u64 = 1 << 17;
-const PART_BLOCK: u64 = 200;
-const EDGE_BLOCK: u64 = 1000;
-const WRITTEN: u64 = 25;
+const PART: u64 = 100_000;
+const PART_BLOCK: u64 = 1300;
+const EDGE_BLOCK: u64 = 9000;
+const WRITTEN: u64 = 200;
+
+/// The bytes of the file of a part above which it is written side by side with others, where they
+/// are written to the end of a PDF.
+const SIDE_BY_SIDE: usize = 1 << 20;
+
+/// The blocks kept that are given back at a time once they are written, 4 MiB.
+const GIVEN_BACK: usize = 1 << 15;
 
 /// The place in a block, row by row, of each coefficient in the order of the file (T.81,
 /// Figure 5).
@@ -43,8 +53,10 @@ const ZIGZAG: [u8; 64] = [
 /// A part cut out of a JPEG file.
 pub(crate) struct Cut {
     /// The JPEG file, which begins at the MCU that holds the part's upper left corner and
-    /// ends with the part.
+    /// ends with the part, or what follows the blocks of it in `placed`.
     pub(crate) data: Vec<u8>,
+    /// The blocks that the file begins with, if they are in the PDF already.
+    pub(crate) placed: Option<Placed>,
     /// The size of its image, in pixels.
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -54,11 +66,21 @@ pub(crate) struct Cut {
     pub(crate) top: u32,
 }
 
+impl Cut {
+    /// The bytes of the file.
+    pub(crate) fn len(&self) -> usize {
+        self.placed.map_or(0, Placed::len) + self.data.len()
+    }
+}
+
 /// Cuts `parts` out of the JPEG file `data`, and takes the work and the room that needs off
 /// `allowance`. The file is read once for all of them, or again for those that are more than is
-/// kept at a time beside the others.
+/// kept at a time beside the others. Once those that are cut take `held` bytes of memory, the
+/// others are `None`. If `blocks` is the end of a PDF in memory, the files are written there, and
+/// the memory of what is kept of the image goes to the large ones as they are written.
 ///
-/// A part is cut or not whatever the others are, as long as the allowance lasts:
+/// A part is cut or not whatever the others are, as long as the allowance lasts, which is
+/// spent on them in their order:
 ///
 /// - [`Uncut::Jpeg`] when it is empty or reaches past the image, or the file is damaged where
 ///   the part needs it, or is of a kind that is not read here (arithmetic coding, lossless,
@@ -68,46 +90,94 @@ pub(crate) struct Cut {
 ///   are not all in one scan);
 /// - [`Uncut::Allowance`] when it is larger than the limits above, or `allowance` is not enough.
 ///   T.81 allows hundreds of scans, and one of a few hundred bytes can go over all blocks, so
-///   that a small file could take long.
+///   that a small file could take long. All but the writing of the part is counted from the
+///   headers, before the coded data is read.
 pub(crate) fn cut(
     data: &[u8],
     parts: &[ImagePart],
+    held: usize,
+    blocks: Option<&mut SideBySide>,
     allowance: &mut CutAllowance,
-) -> Vec<Result<Cut, Uncut>> {
-    cut_keeping(MAX_KEPT_BLOCKS, data, parts, allowance)
+) -> Vec<Option<Result<Cut, Uncut>>> {
+    let blocks = blocks.map(|blocks| (blocks, SIDE_BY_SIDE));
+    cut_keeping(MAX_KEPT_BLOCKS, data, parts, held, blocks, allowance)
 }
 
-/// [`cut`] with at most `most` blocks kept at a time.
+/// [`cut`] with at most `most` blocks kept at a time. `blocks` comes with the bytes of a file
+/// above which it is written side by side with others.
 fn cut_keeping(
     most: usize,
     data: &[u8],
     parts: &[ImagePart],
+    held: usize,
+    blocks: Option<(&mut SideBySide, usize)>,
     allowance: &mut CutAllowance,
-) -> Vec<Result<Cut, Uncut>> {
+) -> Vec<Option<Result<Cut, Uncut>>> {
+    let (mut blocks, side_by_side) =
+        blocks.map_or((None, usize::MAX), |(blocks, above)| (Some(blocks), above));
     let mut parts: Vec<Part> = parts.iter().map(|&part| Part::new(part)).collect();
     let mut work = Work {
         left: &mut allowance.work,
         refused: false,
     };
+    // The parts of a smaller file take less too, and are all written whole.
+    let large = data.len() > side_by_side;
+    let whole_memory = if allowance.anyway {
+        usize::MAX
+    } else {
+        allowance.memory
+    };
+    // What the parts that are cut take.
+    let mut taken = 0_usize;
     // Each reading is the last for the first part that waits for it.
-    while parts.iter().any(|part| part.cut.is_none()) {
+    while taken < held && parts.iter().any(|part| part.cut.is_none()) {
         let mut reader = Reader::new(data, &mut parts, most, &mut work);
+        reader.last_first = large;
+        // The PDF has the parts that the readings before this one cut.
+        let pdf = blocks.as_deref().map_or(0, SideBySide::taken);
+        reader.memory = whole_memory.saturating_sub(pdf);
         let mut frame = reader.read();
         let colours = reader.colours;
         let why = work.why();
-        for part in parts.iter_mut().filter(|part| part.cut.is_none()) {
+        // Those that are written once the others are.
+        let mut begun = Vec::new();
+        for (place, part) in parts.iter_mut().enumerate() {
+            if part.cut.is_some() {
+                continue;
+            }
             part.cut = match &mut frame {
-                Some(frame) if part.kept => {
-                    let cut = frame.cut(part.area, colours, &mut work, &mut allowance.room);
-                    Some(cut.ok_or_else(|| work.why()))
+                Some(frame) if part.kept && taken < held => {
+                    let (area, room) = (part.area, &mut allowance.room);
+                    let blocks = blocks.as_deref_mut();
+                    let above = if large { side_by_side } else { usize::MAX };
+                    match frame.cut(area, colours, &mut work, room, blocks, above) {
+                        Some(Written::Begun(file)) => {
+                            begun.push((place, file));
+                            continue;
+                        }
+                        Some(Written::Cut(cut)) => {
+                            taken = taken.saturating_add(cut.data.len());
+                            Some(Ok(cut))
+                        }
+                        None => Some(Err(work.why())),
+                    }
                 }
                 Some(_) => None,
                 None => Some(Err(why)),
             };
         }
+        if let (Some(frame), Some(blocks), true) = (frame, blocks.as_deref_mut(), large) {
+            let (places, files): (Vec<_>, Vec<_>) = begun.into_iter().unzip();
+            let files = frame.write_side_by_side(files, blocks, &mut allowance.room);
+            for (place, cut) in places.into_iter().zip(files) {
+                taken = taken.saturating_add(cut.as_ref().map_or(0, |cut| cut.data.len()));
+                if let Some(part) = parts.get_mut(place) {
+                    part.cut = Some(cut);
+                }
+            }
+        }
     }
-    let cuts = parts.into_iter().map(|part| part.cut);
-    cuts.map(|cut| cut.unwrap_or(Err(Uncut::Jpeg))).collect()
+    parts.into_iter().map(|part| part.cut).collect()
 }
 
 /// A part to cut, and what became of it.
@@ -143,9 +213,11 @@ impl Work<'_> {
     /// Takes the work of `count` things that take `each`; `None` when that is more than is
     /// left, which then stays for others.
     fn take(&mut self, count: usize, each: u64) -> Option<()> {
-        let needed = u64::try_from(count)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(each);
+        self.take_all(work_of(count, each))
+    }
+
+    /// Takes the work `needed`, or nothing as [`take`](Self::take) does.
+    fn take_all(&mut self, needed: u64) -> Option<()> {
         let left = self.left.checked_sub(needed);
         self.refused = left.is_none();
         *self.left = left?;
@@ -160,6 +232,12 @@ impl Work<'_> {
             Uncut::Jpeg
         }
     }
+}
+
+/// The work of `count` things that take `each`.
+fn work_of(count: usize, each: u64) -> u64 {
+    let count = u64::try_from(count).unwrap_or(u64::MAX);
+    count.saturating_mul(each)
 }
 
 /// An area of the image in pixels, `right` and `bottom` past its last ones.
@@ -187,7 +265,8 @@ struct Component {
     /// The blocks that hold its samples; an MCU at the right or lower edge has more.
     across: u32,
     down: u32,
-    /// The blocks of the kept MCUs, one MCU after another, those of each row by row.
+    /// The blocks of the kept MCUs, one MCU after another, the rows of MCUs as [`Kept`] says,
+    /// those of each MCU row by row.
     kept: Vec<Block>,
     /// For a progressive file, which AC coefficients of each block of all MCUs up to the
     /// last kept row are not 0: what the bits of a later scan mean depends on it.
@@ -206,6 +285,9 @@ struct Frame {
     /// What the blocks in an MCU of all components can be divided by, across and down: the
     /// files of the parts have MCUs so many times smaller.
     common: (u32, u32),
+    /// The work of reading the file, and that of an MCU in all its scans.
+    reading: u64,
+    passes: u64,
     kept: Kept,
     /// The rows of MCUs, from the first on, that no scan so far was damaged in.
     whole: u32,
@@ -396,7 +478,7 @@ struct Scan {
 #[cfg(test)]
 thread_local! {
     /// How many times a [`Reader`] has read a file on this thread.
-    static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct Reader<'a, 'w> {
@@ -405,6 +487,10 @@ struct Reader<'a, 'w> {
     parts: &'a mut [Part],
     /// The most blocks that are kept.
     most: usize,
+    /// The most bytes of memory that they and what is known of each block take.
+    memory: usize,
+    /// Whether the last row of what is kept comes first ([`Kept`]).
+    last_first: bool,
     quantization: [Option<[u16; 64]>; 4],
     dc: [Option<Huffman>; 4],
     ac: [Option<Huffman>; 4],
@@ -423,6 +509,8 @@ impl<'a, 'w> Reader<'a, 'w> {
             at: 0,
             parts,
             most,
+            memory: usize::MAX,
+            last_first: false,
             quantization: [None; 4],
             dc: [const { None }; 4],
             ac: [const { None }; 4],
@@ -438,7 +526,6 @@ impl<'a, 'w> Reader<'a, 'w> {
     fn read(&mut self) -> Option<Frame> {
         #[cfg(test)]
         READ.with(|times| times.set(times.get() + 1));
-        self.work.take(self.data.len(), BYTE)?;
         if self.data.get(..2)? != [0xFF, 0xD8] {
             return None;
         }
@@ -458,17 +545,18 @@ impl<'a, 'w> Reader<'a, 'w> {
                     if self.frame.is_some() {
                         return None;
                     }
-                    let progressive = marker == 0xC2;
-                    if progressive {
-                        self.work.take(self.data.len(), PROGRESSIVE_BYTE)?;
-                    }
-                    let mut frame = Frame::new(segment, progressive)?;
+                    let mut frame = Frame::new(segment, marker == 0xC2)?;
+                    (frame.reading, frame.passes) = self.reading(&frame);
                     for part in self.parts.iter_mut().filter(|part| part.cut.is_none()) {
-                        if frame.keep(part, self.most, self.work).is_none() {
+                        let most = (self.most, self.memory);
+                        if frame.keep(part, most, self.work).is_none() {
                             part.cut = Some(Err(self.work.why()));
                         }
                     }
-                    frame.allocate();
+                    if frame.kept.count == 0 {
+                        return None;
+                    }
+                    frame.allocate(self.last_first);
                     self.frame = Some(frame);
                 }
                 0xC4 => self.huffman_tables(segment)?,
@@ -488,6 +576,34 @@ impl<'a, 'w> Reader<'a, 'w> {
         }
         let read = |frame: &Frame| frame.components.iter().all(|component| component.read);
         self.frame.take().filter(read)
+    }
+
+    /// The work of reading the file's bytes, and that of going over the blocks of an MCU in all
+    /// the scans to come, whose headers are looked for.
+    fn reading(&self, frame: &Frame) -> (u64, u64) {
+        let (byte, block) = if frame.progressive {
+            (BYTE + PROGRESSIVE_BYTE, PROGRESSIVE_BLOCK)
+        } else {
+            (BYTE, BLOCK)
+        };
+        let mut blocks = 0;
+        let mut rest = self.data.get(self.at..).unwrap_or_default();
+        while let Some(at) = rest.iter().position(|&byte| byte == 0xFF) {
+            rest = rest.get(at + 1..).unwrap_or_default();
+            // The length of a scan's header, the number of its components, and each with its
+            // tables.
+            let &[0xDA, _, _, count, ..] = rest else {
+                continue;
+            };
+            let selectors = rest.get(4..).unwrap_or_default().chunks(2);
+            for (named, selector) in selectors.take(count.into()).enumerate() {
+                let id = selector.first().copied().unwrap_or(0);
+                let component = frame.component(named, id);
+                let component = component.and_then(|place| frame.components.get(place));
+                blocks += component.map_or(0, Component::in_mcu);
+            }
+        }
+        (work_of(self.data.len(), byte), work_of(blocks, block))
     }
 
     /// The code of the next marker, past any bytes before it.
@@ -580,10 +696,7 @@ impl<'a, 'w> Reader<'a, 'w> {
             let &[id, tables] = selector else {
                 return None;
             };
-            // Some files give several components one identifier: libjpeg tells them by their
-            // order.
-            let mut components = frame.components.iter().enumerate().skip(named);
-            let (place, _) = components.find(|(_, component)| component.id == id)?;
+            let place = frame.component(named, id)?;
             if parts.iter().any(|part: &ScanPart| part.component == place) {
                 return None;
             }
@@ -631,14 +744,6 @@ impl<'a, 'w> Reader<'a, 'w> {
             }
             _ => (frame.kept.mcus, frame.whole, 1),
         };
-        let in_mcu = parts
-            .iter()
-            .map(|part| match frame.components.get(part.component) {
-                Some(component) if !alone => (component.h * component.v) as usize,
-                _ => 1,
-            });
-        let blocks = columns as usize * rows as usize * in_mcu.sum::<usize>();
-        self.work.take(blocks, BLOCK)?;
         let mut left = self.restarts;
         let mut number = 0;
         let mut read = |row: u32| {
@@ -655,17 +760,24 @@ impl<'a, 'w> Reader<'a, 'w> {
                     }
                     left -= 1;
                 }
+                if let (true, [part]) = (alone, &mut parts[..]) {
+                    let component = frame.components.get_mut(part.component)?;
+                    let place = component.place(column, row, &frame.kept);
+                    coded.block(component, part, place)?;
+                    continue;
+                }
+                let mcu = frame.kept.place(column, row);
                 for part in &mut parts {
                     let component = frame.components.get_mut(part.component)?;
-                    let (h, v) = if alone {
-                        (1, 1)
-                    } else {
-                        (component.h, component.v)
-                    };
-                    for down in 0..v {
-                        for across in 0..h {
-                            let (x, y) = (column * h + across, row * v + down);
-                            let place = component.place(x, y, &frame.kept);
+                    let across = frame.kept.mcus * component.h;
+                    for y in 0..component.v {
+                        let of_all = (row * component.v + y) as usize * across as usize;
+                        for x in 0..component.h {
+                            let in_mcu = (y * component.h + x) as usize;
+                            let place = Place {
+                                of_all: of_all + (column * component.h + x) as usize,
+                                kept: mcu.map(|mcu| mcu * component.in_mcu() + in_mcu),
+                            };
                             coded.block(component, part, place)?;
                         }
                     }
@@ -805,10 +917,10 @@ impl Coded<'_> {
         let mut k = self.scan.first;
         while self.ends == 0 && k <= self.scan.last {
             let symbol = self.bits.symbol(table)?;
-            let (mut run, size) = (u32::from(symbol >> 4), symbol & 15);
+            let (mut run, size) = (usize::from(symbol >> 4), symbol & 15);
             let new = match size {
                 0 if run < 15 => {
-                    self.ends = (1 << run) + self.bits.take(run)?.unsigned_abs();
+                    self.ends = (1 << run) + self.bits.take(run as u32)?.unsigned_abs();
                     break;
                 }
                 // Sixteen that stay 0.
@@ -824,18 +936,25 @@ impl Coded<'_> {
                     }
                     break;
                 }
-                if *nonzero >> k & 1 == 1 {
-                    self.correct(block.get_mut(k)?, one)?;
-                } else if run == 0 {
+                // Those that are 0, up to the next that is not or to the end of the band, are
+                // passed over at once: a scan may ask for it four times a block with a bit
+                // each.
+                let zeros = (*nonzero >> k).trailing_zeros() as usize;
+                let zeros = zeros.min(self.scan.last + 1 - k);
+                if run < zeros {
+                    k += run;
                     if let Some(new) = new {
                         *block.get_mut(k)? = new;
                         *nonzero |= 1 << k;
                     }
                     break;
-                } else {
-                    run -= 1;
                 }
-                k += 1;
+                run -= zeros;
+                k += zeros;
+                if k <= self.scan.last {
+                    self.correct(block.get_mut(k)?, one)?;
+                    k += 1;
+                }
             }
             k += 1;
         }
@@ -889,7 +1008,9 @@ impl Component {
 struct Kept {
     /// The MCUs across the image.
     mcus: u32,
-    /// The rows of MCUs up to the last one with a part.
+    /// The rows of MCUs up to the last one with a part. Where files are written side by side, what
+    /// is kept of the last row comes first, so that the rows that are written before it can be
+    /// given back. Elsewhere the rows are in order, which is faster to fill.
     rows: Vec<KeptRow>,
     /// The MCUs that are kept.
     count: usize,
@@ -901,7 +1022,7 @@ struct KeptRow {
     /// From the first column that a part needs to the one past the last; none if they are the
     /// same.
     columns: (u32, u32),
-    /// The MCUs kept in the rows before.
+    /// The MCUs kept in the rows whose blocks come before.
     before: usize,
 }
 
@@ -1003,6 +1124,8 @@ impl Frame {
             h,
             v,
             common,
+            reading: 0,
+            passes: 0,
             kept: Kept {
                 mcus: width.div_ceil(8 * h),
                 rows: Vec::new(),
@@ -1011,6 +1134,15 @@ impl Frame {
             whole: 0,
             components: components.collect(),
         })
+    }
+
+    /// The place of the component that a scan header names as its number `named`, from 0, by
+    /// `id`. Some files give several components one identifier: libjpeg tells them by their
+    /// order.
+    fn component(&self, named: usize, id: u8) -> Option<usize> {
+        let mut components = self.components.iter().enumerate().skip(named);
+        let (place, _) = components.find(|(_, component)| component.id == id)?;
+        Some(place)
     }
 
     /// The blocks in an MCU.
@@ -1027,9 +1159,16 @@ impl Frame {
         }
     }
 
-    /// Has the MCUs of `part` kept too, unless more than `most` blocks are kept then: it has to
-    /// wait for the next reading. `None` when it is not cut in any.
-    fn keep(&mut self, part: &mut Part, most: usize, work: &mut Work<'_>) -> Option<()> {
+    /// Has the MCUs of `part` kept too, unless more blocks are kept then than the first of `most`,
+    /// or they take more bytes than the second: it has to wait for the next reading. Takes the work of keeping them, that of reading the file
+    /// included if no other part has it read. `None` when it is not cut in any reading, as when
+    /// the work left after that is not enough for [`cutting`](Self::cutting) it.
+    fn keep(
+        &mut self,
+        part: &mut Part,
+        (most, memory): (usize, usize),
+        work: &mut Work<'_>,
+    ) -> Option<()> {
         let area = part.area;
         if area.x >= area.right || area.right > self.width {
             return None;
@@ -1041,21 +1180,41 @@ impl Frame {
         let Mcus { columns, rows } = mcus;
         let (first, end) = (rows.0 as usize, rows.1 as usize);
         let to_its_end = end * self.kept.mcus as usize * self.in_mcu();
-        work.refused = to_its_end > MAX_BLOCKS || mcus.count().0 * self.in_mcu() > most;
+        let (all, _) = mcus.count();
+        let fit = |frame: &Self, mcus: usize, rows: usize| {
+            let kept = mcus * frame.in_mcu();
+            kept <= most && frame.taking(kept, rows) <= memory
+        };
+        work.refused = to_its_end > MAX_BLOCKS || !fit(self, all, end);
         if work.refused {
             return None;
         }
-        work.take(1, PART)?;
         let count = |(from, end): (u32, u32)| (end - from) as usize;
         let more = (first..end).map(|row| {
             let row = self.kept.rows.get(row).copied().unwrap_or_default();
             count(row.with(columns)) - count(row.columns)
         });
         let more = more.sum::<usize>();
-        if (self.kept.count + more) * self.in_mcu() > most {
+        if !fit(self, self.kept.count + more, end.max(self.kept.rows.len())) {
             return Some(());
         }
-        work.take(more * self.in_mcu(), KEPT_BLOCK)?;
+        let rows = end.saturating_sub(self.kept.rows.len());
+        let reading = if self.kept.count == 0 {
+            self.reading
+        } else {
+            0
+        };
+        let keeping = [
+            reading,
+            work_of(rows * self.kept.mcus as usize, self.passes),
+            work_of(more * self.in_mcu(), KEPT_BLOCK),
+        ];
+        let keeping = keeping.into_iter().fold(0, u64::saturating_add);
+        work.refused = *work.left < keeping.saturating_add(self.cutting(mcus));
+        if work.refused {
+            return None;
+        }
+        work.take_all(keeping)?;
         self.kept.count += more;
         if self.kept.rows.len() < end {
             self.kept.rows.resize(end, KeptRow::default());
@@ -1067,12 +1226,38 @@ impl Frame {
         Some(())
     }
 
-    /// Makes room for the blocks that are kept.
-    fn allocate(&mut self) {
+    /// The bytes that `kept` blocks take, with what is known of each block of `rows` rows of MCUs
+    /// of a progressive file ([`allocate`](Self::allocate)).
+    fn taking(&self, kept: usize, rows: usize) -> usize {
+        let known = if self.progressive {
+            rows * self.kept.mcus as usize * self.in_mcu() * size_of::<u64>()
+        } else {
+            0
+        };
+        kept * size_of::<Block>() + known
+    }
+
+    /// The work of cutting the part in `mcus`, which are kept, but for writing its file.
+    fn cutting(&self, mcus: Mcus) -> u64 {
+        PART.saturating_add(work_of(mcus.count().0 * self.in_mcu(), PART_BLOCK))
+            .saturating_add(self.edges(mcus))
+    }
+
+    /// The work of hiding once what the blocks at the edges of the part in `mcus` hold beyond it.
+    fn edges(&self, mcus: Mcus) -> u64 {
+        work_of(mcus.count().1 * self.in_mcu(), EDGE_BLOCK)
+    }
+
+    /// Makes room for the blocks that are kept, those of the last row first if `last_first`.
+    fn allocate(&mut self, last_first: bool) {
         let mut before = 0;
-        for row in &mut self.kept.rows {
+        let mut place = |row: &mut KeptRow| {
             row.before = before;
             before += (row.columns.1 - row.columns.0) as usize;
+        };
+        match last_first {
+            true => self.kept.rows.iter_mut().rev().for_each(&mut place),
+            false => self.kept.rows.iter_mut().for_each(&mut place),
         }
         self.whole = self.kept.rows.len() as u32;
         let all = self.kept.rows.len() * self.kept.mcus as usize;
@@ -1084,33 +1269,129 @@ impl Frame {
         }
     }
 
-    /// Cuts `part`, whose MCUs are kept, and takes the work and the room of its file off `work`
-    /// and `room`. The kept blocks are the same afterwards.
+    /// Cuts `part`, whose MCUs are kept, and takes the work of that and the room of its file off
+    /// `work` and `room`. The kept blocks are the same afterwards. Its blocks go to `blocks`, if
+    /// there are any. A file of more than `side_by_side` bytes is only begun
+    /// ([`write_side_by_side`](Self::write_side_by_side)).
     fn cut(
         &mut self,
         part: Area,
         colours: Colours,
         work: &mut Work<'_>,
         room: &mut usize,
-    ) -> Option<Cut> {
+        blocks: Option<&mut SideBySide>,
+        side_by_side: usize,
+    ) -> Option<Written> {
         let mcus = self.mcus(part);
         if mcus.rows.1 > self.whole {
             return None;
         }
-        let (all, at_edges) = mcus.count();
-        work.take(all * self.in_mcu(), PART_BLOCK)?;
-        work.take(at_edges * self.in_mcu(), EDGE_BLOCK)?;
+        work.take_all(self.cutting(mcus))?;
+        self.hiding(part, mcus.rows, |frame| {
+            let mut file = frame.begin(part, colours, work, *room)?;
+            if file.size > side_by_side {
+                // Its edges are hidden again as its rows are written.
+                work.take_all(frame.edges(mcus))?;
+                *room = room.checked_sub(file.size)?;
+                return Some(Written::Begun(file));
+            }
+            file.bits
+                .data
+                .reserve_exact(file.coded + file.coded / 64 + 2);
+            for row in mcus.rows.0..mcus.rows.1 {
+                frame.write_row(&mut file, row)?;
+            }
+            let mut cut = file.finish();
+            cut.data.shrink_to_fit();
+            work.refused = cut.data.capacity() > *room;
+            *room = room.checked_sub(cut.data.capacity())?;
+            if let Some(blocks) = blocks {
+                let mut placed = blocks.stream();
+                blocks.take(&mut placed, &mut cut.data);
+                cut.data.shrink_to_fit();
+                cut.placed = Some(placed);
+            }
+            Some(Written::Cut(cut))
+        })
+    }
+
+    /// Writes the rest of `files`, whose room is taken off `room`, one row of MCUs of all of them
+    /// after another, their blocks to `blocks`. The rows that are written are given back, so that
+    /// the memory they take goes to the files. A file that turns out to take more than is left of
+    /// `room` is not cut.
+    fn write_side_by_side(
+        mut self,
+        files: Vec<Begun>,
+        blocks: &mut SideBySide,
+        room: &mut usize,
+    ) -> Vec<Result<Cut, Uncut>> {
+        let mut files: Vec<(Begun, Placed, bool)> = files
+            .into_iter()
+            .map(|file| (file, blocks.stream(), true))
+            .collect();
+        for component in &mut self.components {
+            component.nonzero = Vec::new();
+        }
+        for row in 0..self.kept.rows.len() as u32 {
+            for (file, placed, whole) in &mut files {
+                let rows = self.mcus(file.part).rows;
+                if *whole && (rows.0..rows.1).contains(&row) {
+                    let written = self.hiding(file.part, (row, row + 1), |frame| {
+                        frame.write_row(file, row)
+                    });
+                    *whole = written.is_some();
+                    blocks.take(placed, &mut file.bits.data);
+                }
+            }
+            let after = self.kept.rows.get(row as usize).map_or(0, |row| row.before);
+            for component in &mut self.components {
+                component.kept.truncate(after * component.in_mcu());
+                if component.kept.capacity() - component.kept.len() >= GIVEN_BACK {
+                    component.kept.shrink_to_fit();
+                }
+            }
+        }
+        let files = files.into_iter();
+        files
+            .map(|(file, mut placed, whole)| {
+                let size = file.size;
+                if !whole {
+                    *room = room.saturating_add(size);
+                    return Err(Uncut::Jpeg);
+                }
+                let mut cut = file.finish();
+                blocks.take(&mut placed, &mut cut.data);
+                cut.data.shrink_to_fit();
+                cut.placed = Some(placed);
+                // The zeros after bytes of all ones were not counted.
+                let more = cut.len().saturating_sub(size);
+                let Some(left) = room.checked_sub(more) else {
+                    *room = room.saturating_add(size);
+                    return Err(Uncut::Allowance);
+                };
+                *room = left;
+                Ok(cut)
+            })
+            .collect()
+    }
+
+    /// What `then` returns while what the blocks in the `rows` of MCUs of `part` hold beyond it is
+    /// hidden ([`hide`](Self::hide)).
+    fn hiding<T>(
+        &mut self,
+        part: Area,
+        rows: (u32, u32),
+        then: impl FnOnce(&Self) -> Option<T>,
+    ) -> Option<T> {
         let mut hidden = Vec::new();
-        let cut = self
-            .hide(part, &mut hidden)
-            .and_then(|()| self.write(part, colours, work, room));
+        let done = self.hide(part, rows, &mut hidden).and_then(|()| then(self));
         for (component, place, block) in hidden {
             let component = self.components.get_mut(component);
             if let Some(kept) = component.and_then(|component| component.kept.get_mut(place)) {
                 *kept = block;
             }
         }
-        cut
+        done
     }
 
     /// Which samples of a component with `h` by `v` blocks in an MCU show a pixel of
@@ -1131,12 +1412,17 @@ impl Frame {
         ]
     }
 
-    /// Replaces what the blocks of its MCUs hold beyond `part`: left of it and above it, which
-    /// stay in the image, each sample becomes the nearest one of the part, so that a viewer that
-    /// blends pixels at the part's edge blends in nothing else; a block wholly to the right
-    /// of it or below becomes blank. The blocks as they were go to `hidden`, each with its
-    /// component and place.
-    fn hide(&mut self, part: Area, hidden: &mut Vec<(usize, usize, Block)>) -> Option<()> {
+    /// Replaces what the blocks of its MCUs in `rows_of_mcus` hold beyond `part`: left of it and
+    /// above it, which stay in the image, each sample becomes the nearest one of the part, so
+    /// that a viewer that blends pixels at the part's edge blends in nothing else; a block wholly
+    /// to the right of it or below becomes blank. The blocks as they were go to `hidden`, each
+    /// with its component and place.
+    fn hide(
+        &mut self,
+        part: Area,
+        rows_of_mcus: (u32, u32),
+        hidden: &mut Vec<(usize, usize, Block)>,
+    ) -> Option<()> {
         let mcus = self.mcus(part);
         let shown = self.components.iter().map(|c| self.shown(part, c.h, c.v));
         let shown: Vec<_> = shown.collect();
@@ -1145,13 +1431,13 @@ impl Frame {
             let quantization = component.quantization?;
             let across = Edge::new(columns, component.across);
             let down = Edge::new(rows, component.down);
-            for y in mcus.rows.0 * component.v..mcus.rows.1 * component.v {
+            for y in rows_of_mcus.0 * component.v..rows_of_mcus.1 * component.v {
                 for x in mcus.columns.0 * component.h..mcus.columns.1 * component.h {
                     let block = match (across.block(x), down.block(y)) {
                         (Source::Whole, Source::Whole) => continue,
                         (Source::Blank, _) | (_, Source::Blank) => BLANK,
                         // A block is read before it is replaced: the nearest one of the part
-                        // is to its right or below, or is itself.
+                        // is to its right or below in the same MCU, or is itself.
                         _ => {
                             let (columns, rows) = (across.nearest(x), down.nearest(y));
                             let nearest = component.place(columns[0] / 8, rows[0] / 8, &self.kept);
@@ -1170,14 +1456,16 @@ impl Frame {
         Some(())
     }
 
-    /// Writes the MCUs of `part` as a sequential file whose image ends with it.
-    fn write(
+    /// Begins the sequential file of the MCUs of `part`, whose image ends with it, and takes the
+    /// work of writing it. Its blocks are written after that ([`write_row`](Self::write_row)).
+    /// `None` if it takes more than `room`.
+    fn begin(
         &self,
         part: Area,
         colours: Colours,
         work: &mut Work<'_>,
-        room: &mut usize,
-    ) -> Option<Cut> {
+        room: usize,
+    ) -> Option<Begun> {
         let mcus = self.mcus(part);
         let mut data = vec![0xFF, 0xD8];
         if let Some(jfif) = colours.jfif {
@@ -1233,10 +1521,14 @@ impl Frame {
         // The first component, brightness as a rule, has Huffman tables of its own, which
         // are made for the symbols that are written.
         let mut used = [const { [0_u64; 256] }; 4];
-        self.code(mcus, (width, height), |table, symbol, _, _| {
-            *used.get_mut(table)?.get_mut(usize::from(symbol))? += 1;
-            Some(())
-        })?;
+        let mut before = vec![0; self.components.len()];
+        for row in mcus.rows.0..mcus.rows.1 {
+            let size = (width, height);
+            self.code(mcus, size, row, &mut before, |table, symbol, _, _| {
+                *used.get_mut(table)?.get_mut(usize::from(symbol))? += 1;
+                Some(())
+            })?;
+        }
         let mut codes = Vec::new();
         for (number, used) in (0_u8..).zip(&used).take(if count > 1 { 4 } else { 2 }) {
             let (counts, symbols) = huffman_lengths(used);
@@ -1259,65 +1551,133 @@ impl Frame {
         });
         let coded = usize::try_from(symbols.sum::<u64>().div_ceil(8)).ok()?;
         let size = data.len() + coded + 2;
-        work.refused = size > *room;
+        work.refused = size > room;
         if work.refused {
             return None;
         }
         work.take(size, WRITTEN)?;
-        data.reserve_exact(coded + coded / 64 + 2);
-        let mut bits = BitWriter {
-            data,
-            bits: 0,
-            count: 0,
-        };
-        self.code(mcus, (width, height), |table, symbol, value, size| {
-            let &(code, length) = codes.get(table)?.get(usize::from(symbol))?;
-            bits.push(code.into(), length);
-            bits.push(value, size);
-            Some(())
-        })?;
-        let mut data = bits.finish();
-        data.extend([0xFF, 0xD9]);
-        data.shrink_to_fit();
-        work.refused = data.capacity() > *room;
-        *room = room.checked_sub(data.capacity())?;
-        Some(Cut {
-            data,
+        Some(Begun {
+            part,
             width,
             height,
             left,
             top,
+            size,
+            coded,
+            codes,
+            before: vec![0; self.components.len()],
+            bits: BitWriter {
+                data,
+                bits: 0,
+                count: 0,
+            },
         })
     }
 
-    /// Calls `put` for each symbol of an image of `size` pixels that begins with the first of
-    /// `mcus`, which are kept, in the order of the file, with the number of its Huffman table
-    /// (DC 0, AC 0, DC 1, AC 1), and the bits after it with their count. `None` when a
+    /// Writes what `file` has of the `row` of MCUs.
+    fn write_row(&self, file: &mut Begun, row: u32) -> Option<()> {
+        let Begun {
+            part,
+            width,
+            height,
+            codes,
+            before,
+            bits,
+            ..
+        } = file;
+        let (mcus, size) = (self.mcus(*part), (*width, *height));
+        // Kept at hand, since it changes with every symbol.
+        let mut out = BitWriter {
+            data: std::mem::take(&mut bits.data),
+            ..*bits
+        };
+        let written = self.code(mcus, size, row, before, |table, symbol, value, size| {
+            let &(code, length) = codes.get(table)?.get(usize::from(symbol))?;
+            out.push(u32::from(code) << size | value, length + size);
+            Some(())
+        });
+        *bits = out;
+        written
+    }
+
+    /// Calls `put` for each symbol that an image of `size` pixels, which begins with the first of
+    /// `mcus`, has of the `row` of MCUs, which is kept, in the order of the file, with the number
+    /// of its Huffman table (DC 0, AC 0, DC 1, AC 1), and the bits after it with their count.
+    /// `before` are the DC coefficients of the components' blocks before the row. `None` when a
     /// coefficient is larger than a file of 8 bits a sample can hold.
     fn code(
         &self,
         mcus: Mcus,
         (width, height): (u32, u32),
+        row: u32,
+        before: &mut [i32],
         mut put: impl FnMut(usize, u8, u32, u32) -> Option<()>,
     ) -> Option<()> {
-        let mut before = vec![0; self.components.len()];
         let (across, down) = self.common;
-        for row in 0..height.div_ceil(8 * self.v / down) {
+        let first = (row - mcus.rows.0) * down;
+        for row in first..(first + down).min(height.div_ceil(8 * self.v / down)) {
             for column in 0..width.div_ceil(8 * self.h / across) {
-                let components = self.components.iter().zip(&mut before).enumerate();
+                // The MCU of the file read that holds this one, and which of its own it is.
+                let (x, y) = (column / across, row / down);
+                let mcu = self.kept.place(mcus.columns.0 + x, mcus.rows.0 + y)?;
+                let (x, y) = (column - x * across, row - y * down);
+                let components = self.components.iter().zip(before.iter_mut()).enumerate();
                 for (place, (component, before)) in components {
                     let tables = if place == 0 { 0 } else { 2 };
+                    let blocks = component.kept.get(mcu * component.in_mcu()..)?;
                     let (h, v) = (component.h / across, component.v / down);
-                    let x = mcus.columns.0 * component.h + column * h;
-                    let y = mcus.rows.0 * component.v + row * v;
-                    for (y, x) in (y..y + v).flat_map(|y| (x..x + h).map(move |x| (y, x))) {
-                        let block = component.place(x, y, &self.kept).kept?;
-                        code_block(component.kept.get(block)?, before, tables, &mut put)?;
+                    for y in y * v..(y + 1) * v {
+                        for x in x * h..(x + 1) * h {
+                            let block = blocks.get((y * component.h + x) as usize)?;
+                            code_block(block, before, tables, &mut put)?;
+                        }
                     }
                 }
             }
         }
         Some(())
+    }
+}
+
+/// What [`Frame::cut`] makes of a part.
+enum Written {
+    Cut(Cut),
+    /// Its file, whose blocks are still to be written.
+    Begun(Begun),
+}
+
+/// The file of a part whose blocks are written row by row.
+struct Begun {
+    part: Area,
+    /// The size of its image, and what of that is before the part ([`Cut`]).
+    width: u32,
+    height: u32,
+    left: u32,
+    top: u32,
+    /// How long the file will be, but for the zeros after its bytes of all ones, and the coded
+    /// data in it.
+    size: usize,
+    coded: usize,
+    /// The code of each symbol of each Huffman table, with its length.
+    codes: Vec<[(u16, u32); 256]>,
+    /// The DC coefficient of the last block of each component.
+    before: Vec<i32>,
+    bits: BitWriter,
+}
+
+impl Begun {
+    /// The part, once all its rows are written.
+    fn finish(self) -> Cut {
+        let mut data = self.bits.finish();
+        data.extend([0xFF, 0xD9]);
+        Cut {
+            data,
+            placed: None,
+            width: self.width,
+            height: self.height,
+            left: self.left,
+            top: self.top,
+        }
     }
 }
 
@@ -1470,7 +1830,7 @@ fn code_block(
     tables: usize,
     put: &mut impl FnMut(usize, u8, u32, u32) -> Option<()>,
 ) -> Option<()> {
-    let (&dc, rest) = block.split_first()?;
+    let dc = *block.first()?;
     let dc = if *block == BLANK { *before } else { dc.into() };
     let (size, bits) = coded(dc - *before);
     // The largest there are with 8 bits a sample (T.81, Tables F.1 and F.2).
@@ -1479,24 +1839,30 @@ fn code_block(
     }
     *before = dc;
     put(tables, size as u8, bits, size)?;
-    let mut run = 0;
-    for &coefficient in rest {
-        if coefficient == 0 {
-            run += 1;
-            continue;
-        }
+    // The places from 1 on whose coefficient is not 0, which few are as a rule.
+    let mut left = block.chunks_exact(8).rev().fold(0_u64, |places, eight| {
+        let places_of = eight.iter().rev();
+        let places_of = places_of.fold(0, |places, &c| places << 1 | u64::from(c != 0));
+        places << 8 | places_of
+    }) & !1;
+    // The place after the last coefficient that was put.
+    let mut next = 1;
+    while left != 0 {
+        let k = left.trailing_zeros();
+        left &= left - 1;
+        let mut run = k - next;
+        next = k + 1;
         while run > 15 {
             put(tables + 1, 0xF0, 0, 0)?;
             run -= 16;
         }
-        let (size, bits) = coded(coefficient.into());
+        let (size, bits) = coded((*block.get(k as usize)?).into());
         if size > 10 {
             return None;
         }
-        put(tables + 1, run << 4 | size as u8, bits, size)?;
-        run = 0;
+        put(tables + 1, (run << 4 | size) as u8, bits, size)?;
     }
-    if run > 0 {
+    if next < 64 {
         put(tables + 1, 0, 0, 0)?;
     }
     Some(())
@@ -1606,13 +1972,23 @@ struct BitWriter {
 }
 
 impl BitWriter {
-    /// Writes the low `size` bits of `value`, at most 16.
+    /// Writes the low `size` bits of `value`, at most 32, and no others may be set.
     fn push(&mut self, value: u32, size: u32) {
         self.bits = self.bits << size | u64::from(value);
         self.count += size;
-        while self.count >= 8 {
-            self.count -= 8;
-            let byte = (self.bits >> self.count) as u8;
+        if self.count >= 32 {
+            self.count -= 32;
+            self.bytes(((self.bits >> self.count) as u32).to_be_bytes());
+        }
+    }
+
+    /// Writes `bytes`, with a zero after each of all ones.
+    fn bytes(&mut self, bytes: [u8; 4]) {
+        if !bytes.contains(&0xFF) {
+            self.data.extend(bytes);
+            return;
+        }
+        for byte in bytes {
             self.data.push(byte);
             if byte == 0xFF {
                 self.data.push(0);
@@ -1622,8 +1998,14 @@ impl BitWriter {
 
     /// The data, its last byte filled up with ones.
     fn finish(mut self) -> Vec<u8> {
-        if self.count > 0 {
-            self.push(0x7F, 7);
+        let ones = (8 - self.count % 8) % 8;
+        let bits = (self.bits << ones) | ((1 << ones) - 1);
+        for byte in (0..(self.count + ones) / 8).rev() {
+            let byte = (bits >> (8 * byte)) as u8;
+            self.data.push(byte);
+            if byte == 0xFF {
+                self.data.push(0);
+            }
         }
         self.data
     }
@@ -1646,11 +2028,25 @@ fn u16_at(data: &[u8], at: usize) -> Option<u16> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::parts::OnePart;
 
     /// Any work and room.
     const ANY: CutAllowance = CutAllowance {
         work: u64::MAX,
         room: usize::MAX,
+        by_byte: (0, 0),
+        held: usize::MAX,
+        together: [usize::MAX; 2],
+        large: usize::MAX,
+        memory: usize::MAX,
+        aside: [0; 2],
+        one_part: OnePart {
+            room: 0,
+            apart: None,
+        },
+        alone: false,
+        anyway: false,
+        added: (0, 0),
     };
 
     /// `parts` of `file`, column, row, width and height of each, cut within `allowance` with at
@@ -1663,13 +2059,183 @@ pub(crate) mod tests {
     ) -> Vec<Result<Cut, Uncut>> {
         let parts = parts.iter();
         let parts = parts.map(|&[x, y, w, h]| ImagePart::new(x, y, w, h));
-        cut_keeping(most, file, &parts.collect::<Vec<_>>(), allowance)
+        let cuts = cut_keeping(
+            most,
+            file,
+            &parts.collect::<Vec<_>>(),
+            usize::MAX,
+            None,
+            allowance,
+        );
+        cuts.into_iter()
+            .map(|cut| cut.expect("no part waits"))
+            .collect()
+    }
+
+    #[test]
+    fn files_written_side_by_side_are_those_written_one_after_another() {
+        let areas = [
+            [0, 0, 100, 90],
+            [3, 5, 60, 41],
+            [17, 33, 70, 57],
+            [40, 0, 8, 16],
+            [9, 70, 91, 20],
+        ];
+        let parts = areas.map(|[x, y, w, h]| ImagePart::new(x, y, w, h));
+        // `None` has all files written whole, and 0 none.
+        let write = |file: &[u8], most: usize, above: Option<usize>, room: usize| {
+            let mut allowance = CutAllowance { room, ..ANY };
+            let mut blocks = SideBySide::new(Vec::new());
+            let to = above.map(|above| (&mut blocks, above));
+            let cuts = cut_keeping(most, file, &parts, usize::MAX, to, &mut allowance);
+            let mut objects = Vec::new();
+            let mut cut = Vec::new();
+            for (id, one) in cuts.into_iter().enumerate() {
+                cut.push(one.unwrap().map(|cut| {
+                    let size = (cut.width, cut.height, cut.left, cut.top);
+                    let length = cut.len();
+                    objects.push(crate::blocks::Object {
+                        id,
+                        before: Vec::new(),
+                        placed: cut.placed,
+                        after: cut.data,
+                    });
+                    (size, length)
+                }));
+            }
+            let files = blocks.finish(&objects, |_, _| ());
+            // Without a PDF they are in no block.
+            let own = objects.iter().map(|object| &object.after[..]);
+            let files = match above {
+                Some(_) => files,
+                None => own.collect::<Vec<_>>().concat(),
+            };
+            (files, cut, room - allowance.room)
+        };
+        for sizes in samplings() {
+            let picture = Picture::new(100, 90, &sizes, 5);
+            let all: usize = picture.blocks.iter().map(Vec::len).sum();
+            for coding in CODINGS {
+                let mut file = picture.file(coding);
+                for what in ["whole", "damaged"] {
+                    let expected = write(&file, MAX_KEPT_BLOCKS, None, 1 << 30);
+                    // At once, in several readings, and some of each.
+                    for (most, above) in [(MAX_KEPT_BLOCKS, 0), (all, 0), (all, 3000)] {
+                        let found = write(&file, most, Some(above), 1 << 30);
+                        assert!(
+                            found == expected,
+                            "{sizes:?} {coding:?} {what} {most} {above}"
+                        );
+                    }
+                    file.truncate(file.len() * 3 / 5);
+                }
+            }
+            // The zeros after bytes of all ones take room too, the last of which is short here.
+            let file = picture.file(CODINGS[0]);
+            let (_, _, room) = write(&file, MAX_KEPT_BLOCKS, None, 1 << 30);
+            assert!(write(&file, MAX_KEPT_BLOCKS, Some(0), room).1[4].is_ok());
+            let (_, cut, _) = write(&file, MAX_KEPT_BLOCKS, Some(0), room - 1);
+            assert_eq!(cut[4], Err(Uncut::Allowance), "{sizes:?}");
+            assert!(cut[..4].iter().all(Result::is_ok));
+            // It leaves its room to others.
+            let short = |above| write(&file, MAX_KEPT_BLOCKS, above, room - 1);
+            assert!(short(Some(0)) == short(None), "{sizes:?}");
+        }
+    }
+
+    #[test]
+    fn blocks_are_kept_as_far_as_there_is_memory_beside_the_pdf() {
+        // Two halves of 8192 blocks each, whose files take more than a block of a PDF.
+        let picture = Picture::new(512, 2048, &[(1, 1)], 3);
+        let halves = [[0, 0, 512, 1024], [0, 1024, 512, 1024]];
+        let halves = halves.map(|[x, y, w, h]| ImagePart::new(x, y, w, h));
+        let cut_of = |halves: &[ImagePart], file: &[u8], memory: usize, pdf: Option<usize>| {
+            let mut allowance = CutAllowance { memory, ..ANY };
+            let mut blocks = SideBySide::new(vec![0; pdf.unwrap_or(0)]);
+            let to = pdf.map(|_| (&mut blocks, 0));
+            let before = READ.with(std::cell::Cell::get);
+            let most = MAX_KEPT_BLOCKS;
+            let cuts = cut_keeping(most, file, halves, usize::MAX, to, &mut allowance);
+            let cuts = cuts.into_iter().map(|cut| cut.unwrap().err());
+            let read = READ.with(std::cell::Cell::get) - before;
+            (cuts.collect::<Vec<_>>(), read, blocks.taken())
+        };
+        let cut = |file: &[u8], memory, pdf| cut_of(&halves, file, memory, pdf);
+        let refused = Some(Uncut::Allowance);
+        for coding in CODINGS {
+            let file = picture.file(coding);
+            // A progressive file takes 8 bytes more for each block down to the end of a part.
+            let known = if coding.progressive { 8 } else { 0 };
+            let (first, second) = (8192 * (128 + known), 8192 * (128 + 2 * known));
+            let both = 2 * first;
+            for pdf in [None, Some(0), Some(1000)] {
+                let before = pdf.unwrap_or(0);
+                let (cuts, read, _) = cut(&file, before + both, pdf);
+                assert_eq!((cuts, read), (vec![None; 2], 1), "{coding:?} {pdf:?}");
+                let (cuts, _, _) = cut(&file, before + first - 1, pdf);
+                assert_eq!(cuts, [refused; 2], "{coding:?} {pdf:?}");
+            }
+            // In two readings, the second beside what the first wrote.
+            let (cuts, read, _) = cut(&file, both - 1, None);
+            assert_eq!((cuts, read), (vec![None; 2], 2), "{coding:?}");
+            // The same with the lower half first, down to whose end the blocks are known.
+            let [upper, lower] = halves;
+            for (memory, readings) in [(both, 1), (both - 1, 2)] {
+                let (cuts, read, _) = cut_of(&[lower, upper], &file, memory, None);
+                assert_eq!((cuts, read), (vec![None; 2], readings), "{coding:?}");
+            }
+            let (cuts, _, written) = cut(&file, first, Some(0));
+            assert!(written >= crate::blocks::BLOCK, "{coding:?} {written}");
+            assert_eq!(cuts, [None, refused], "{coding:?}");
+            let (cuts, read, _) = cut(&file, second + written, Some(0));
+            assert_eq!((cuts, read), (vec![None; 2], 2), "{coding:?}");
+        }
+    }
+
+    #[test]
+    fn the_edges_of_a_part_written_side_by_side_are_counted_twice() {
+        let sizes = [(2, 2), (1, 1), (1, 1)];
+        let file = Picture::new(80, 80, &sizes, 3).file(CODINGS[0]);
+        // The parts of `parts_are_cut_only_within_the_allowance`: 72, 24 and 6 of their blocks are
+        // in MCUs at their edges.
+        let parts = [[1, 1, 63, 63], [16, 16, 32, 32], [79, 79, 1, 1]];
+        let parts = parts.map(|[x, y, w, h]| ImagePart::new(x, y, w, h));
+        let cut = |above: Option<usize>, work: u64| {
+            let mut allowance = CutAllowance { work, ..ANY };
+            let mut blocks = SideBySide::new(Vec::new());
+            let to = above.map(|above| (&mut blocks, above));
+            let cuts = cut_keeping(
+                MAX_KEPT_BLOCKS,
+                &file,
+                &parts,
+                usize::MAX,
+                to,
+                &mut allowance,
+            );
+            let cuts = cuts.into_iter().map(|cut| cut.unwrap().err());
+            (cuts.collect::<Vec<_>>(), work - allowance.work)
+        };
+        let (cuts, alone) = cut(None, u64::MAX);
+        assert_eq!(cuts, [None; 3]);
+        let (cuts, side_by_side) = cut(Some(0), u64::MAX);
+        assert_eq!(cuts, [None; 3]);
+        assert_eq!(side_by_side - alone, (72 + 24 + 6) * EDGE_BLOCK);
+        // A file that is not large enough for that is written whole.
+        assert_eq!(cut(Some(file.len()), u64::MAX), (vec![None; 3], alone));
+        // Just enough, and a little less: the last part is not cut, and the others are.
+        assert_eq!(cut(Some(0), side_by_side).0, [None; 3]);
+        assert_eq!(
+            cut(Some(0), side_by_side - 1).0,
+            [None, None, Some(Uncut::Allowance)]
+        );
     }
 
     /// The part of `file`, whatever it takes.
     fn cut(file: &[u8], x: u32, y: u32, width: u32, height: u32) -> Option<Cut> {
         let parts = [ImagePart::new(x, y, width, height)];
-        super::cut(file, &parts, &mut { ANY }).remove(0).ok()
+        super::cut(file, &parts, usize::MAX, None, &mut { ANY })
+            .remove(0)?
+            .ok()
     }
 
     /// The next pseudo-random number below `end`.
@@ -2548,7 +3114,9 @@ pub(crate) mod tests {
             };
             let mut part = Part::new(ImagePart::new(0, y, 1, 1));
             let mut frame = Frame::new(&header, false).unwrap();
-            let kept = frame.keep(&mut part, MAX_KEPT_BLOCKS, &mut work).is_some();
+            let kept = frame
+                .keep(&mut part, (MAX_KEPT_BLOCKS, usize::MAX), &mut work)
+                .is_some();
             assert_eq!((part.kept, work.refused), (kept, !kept));
             kept
         };
@@ -2676,32 +3244,16 @@ pub(crate) mod tests {
         let (written, cut) = (written.unwrap(), PART_BLOCK + EDGE_BLOCK);
         let read = |bytes: u64| bytes * (BYTE + PROGRESSIVE_BYTE) + PART + KEPT_BLOCK;
         let passes = once - read(bytes) - cut - written;
-        assert!(passes > 0 && passes % BLOCK == 0, "{passes}");
+        assert!(passes > 0 && passes % PROGRESSIVE_BLOCK == 0, "{passes}");
         let (_, often, bytes) = scans(500, u64::MAX);
-        let read = read(bytes) + passes + 500 * BLOCK;
+        let read = read(bytes) + passes + 500 * PROGRESSIVE_BLOCK;
         assert_eq!(often, read + cut + written);
         assert_eq!(scans(500, often), (Ok(written), often, bytes));
-        // With a little less there is no time to write the part, to cut it, or for the last
-        // scan; what the rest took is spent.
+        // With a little less there is no time to write the part; what the rest took is spent.
         let refused = Err(Uncut::Allowance);
         assert_eq!(scans(500, often - 1), (refused, read + cut, bytes));
-        assert_eq!(
-            scans(500, read + cut - 1),
-            (refused, read + PART_BLOCK, bytes)
-        );
-        assert_eq!(scans(500, read + PART_BLOCK - 1), (refused, read, bytes));
-        assert_eq!(scans(500, read - 1), (refused, read - BLOCK, bytes));
-        // Nor to keep the part's block, to begin with it, or to go over the scans.
-        let progressive = bytes * (BYTE + PROGRESSIVE_BYTE);
-        let work = progressive + PART + KEPT_BLOCK - 1;
-        assert_eq!(scans(500, work), (refused, progressive + PART, bytes));
-        assert_eq!(
-            scans(500, progressive + PART - 1),
-            (refused, progressive, bytes)
-        );
-        assert_eq!(scans(500, progressive - 1), (refused, bytes * BYTE, bytes));
-        // Too long a file takes nothing.
-        assert_eq!(scans(500, bytes * BYTE - 1), (refused, 0, bytes));
+        // With less than all of the rest nothing is read, and nothing spent.
+        assert_eq!(scans(500, read + cut - 1), (refused, 0, bytes));
     }
 
     /// Each part of `file` cut by itself.
@@ -2838,7 +3390,7 @@ pub(crate) mod tests {
             .map(|c| c.as_ref().unwrap().data.len())
             .collect();
         let cut = |work: u64, room: usize| {
-            let mut allowance = CutAllowance { work, room };
+            let mut allowance = CutAllowance::fixed(work, room);
             let cuts = cut_parts(MAX_KEPT_BLOCKS, &file, &parts, &mut allowance);
             let cuts: Vec<_> = cuts.iter().map(|cut| cut.as_ref().err().copied()).collect();
             (cuts, work - allowance.work, room - allowance.room)
@@ -2884,8 +3436,14 @@ pub(crate) mod tests {
             (cuts, taken),
             (without([true, false, false]), sizes[1] + sizes[2])
         );
-        // Work for the reading and nothing more.
-        assert_eq!(cut(reading, room), (without([true; 3]), reading, 0));
+        // Work for the reading and the smallest part alone, but for writing it, and a little
+        // less, of which nothing is spent.
+        let least = file.len() as u64 * BYTE
+            + 25 * 6 * BLOCK
+            + PART
+            + 6 * (KEPT_BLOCK + PART_BLOCK + EDGE_BLOCK);
+        assert_eq!(cut(least, room), (without([true; 3]), least, 0));
+        assert_eq!(cut(least - 1, room), (without([true; 3]), 0, 0));
     }
 
     #[test]

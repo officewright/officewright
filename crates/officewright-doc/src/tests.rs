@@ -4772,6 +4772,7 @@ mod links;
 mod paragraph_format;
 #[cfg(feature = "pdf")]
 mod render;
+mod row_exceptions;
 mod shapes;
 #[cfg(feature = "pdf")]
 mod shapes_layout;
