@@ -852,7 +852,7 @@ struct Look<'a> {
 }
 
 /// The leader glyphs a layout run may still draw, [`MAX_RUN_LEADER_GLYPHS`] at first.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LeaderBudget {
     left: usize,
 }

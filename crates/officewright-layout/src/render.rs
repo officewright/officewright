@@ -4146,7 +4146,6 @@ mod tests {
                 color: Color::BLACK,
             }],
             blank: false,
-            column_broken: false,
             footer_top: Pt(2.0),
             under_separator: None,
             notice_bottom: None,

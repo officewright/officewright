@@ -5,8 +5,9 @@
 
 use officewright_core::Pt;
 
+use super::bands_tests::inline_picture;
 use super::float_table_tests::{
-    IN_THE_TEXT, NOT_APART, NOTE_OVER, body_parts, document, floating, from, from_text,
+    ABOVE, IN_THE_TEXT, NOT_APART, NOTE_OVER, body_parts, document, floating, from, from_text,
     in_the_text, line, messages, on_page, row, setup, spaced, starts, table_of, tables, tall,
     words,
 };
@@ -15,8 +16,9 @@ use crate::display::DisplayItem;
 use crate::fonts::Fonts;
 use crate::ir::{
     AnchorHorizontalAlign, Block, Cell, Column, Columns, CompatMode, Document, HorizontalPlacement,
-    HorizontalReference, Inline, Note, NoteKind, Paragraph, PreferredWidth, Row, RowHeight,
-    RunFonts, RunStyle, RunStyleId, Section, SectionStart, VerticalPlacement, VerticalReference,
+    HorizontalReference, Inline, Note, NoteKind, NotePosition, NoteProps, Paragraph,
+    PreferredWidth, Row, RowHeight, RunFonts, RunStyle, RunStyleId, Section, SectionStart,
+    VerticalPlacement, VerticalReference,
 };
 use crate::shape::Shaper;
 use crate::testing::{book, minimal};
@@ -523,6 +525,150 @@ fn text_of_a_section_goes_around_a_floating_table_of_the_one_before_on_its_page(
 }
 
 #[test]
+fn a_cut_table_over_the_section_above_its_columns_is_reported() {
+    // A section of four lines, down to 100, then columns: in the second, which holds nothing
+    // yet, a table of eight rows of 30 from the top of the body or from that of the columns,
+    // cut at the foot of the page.
+    let report = |y: f64| {
+        let document = document(CompatMode::Word2013, |style| {
+            let table = tall(style, 8, 40.0, on_page(200.0, y));
+            let columns = vec![last_of_column(style), table, line(style, "B")];
+            vec![
+                Section::new(setup()).with_blocks([words(style, 36)]),
+                Section::new(setup())
+                    .with_start(SectionStart::Continuous)
+                    .with_columns(two())
+                    .with_blocks(columns),
+            ]
+        });
+        let (pages, report) = checked(&document);
+        assert_eq!(body_parts(&pages[0])[0], (20.0, 36.0, 9));
+        assert_eq!(tables(&pages[0])[0][1], y);
+        report
+    };
+    let told = |message: &str| ("sections[1].blocks[1]".to_owned(), message.to_owned());
+    // It stays at the edge of its column, as in the text.
+    assert_eq!(report(20.0), [told(IN_THE_TEXT), told(ABOVE)]);
+    assert_eq!(report(100.0), [told(IN_THE_TEXT)]);
+}
+
+/// The pages of a document of a section in [`two`] columns that holds what `make` gives and
+/// one of a line below it, and its report ([`checked`]).
+fn balanced(make: impl FnOnce(RunStyleId) -> Vec<Block>) -> (Vec<Page>, Vec<(String, String)>) {
+    checked(&document(CompatMode::Word2013, |style| {
+        vec![
+            Section::new(setup())
+                .with_columns(two())
+                .with_blocks(make(style)),
+            Section::new(setup())
+                .with_start(SectionStart::Continuous)
+                .with_blocks([line(style, "B")]),
+        ]
+    }))
+}
+
+#[test]
+fn tables_a_full_column_has_no_room_for_float_once_the_columns_are_balanced() {
+    // Six lines, two tables 60 and 20 tall with their paragraph, and three lines. In full
+    // columns the tables do not fit beside their paragraph in the first and are laid out in
+    // the text; in columns of five lines their paragraph is in the second with them.
+    let (pages, _) = balanced(|style| {
+        let mut blocks: Vec<Block> = (0..6).map(|_| line(style, "A")).collect();
+        blocks.push(floating(style, (40.0, 60.0), from_text(0.0, 0.0)));
+        blocks.push(floating(style, (30.0, 20.0), from_text(60.0, 0.0)));
+        blocks.extend((0..4).map(|_| line(style, "A")));
+        blocks
+    });
+    assert_eq!(
+        tables(&pages[0]),
+        [[160.0, 40.0, 200.0, 100.0], [220.0, 40.0, 250.0, 60.0]]
+    );
+    let mut tops: Vec<(f64, f64)> = body_parts(&pages[0]).iter().map(|p| (p.0, p.1)).collect();
+    tops.sort_by(|a, b| a.partial_cmp(b).expect("numbers"));
+    assert_eq!(
+        tops,
+        [
+            (20.0, 36.0),
+            (20.0, 56.0),
+            (20.0, 76.0),
+            (20.0, 96.0),
+            (20.0, 116.0),
+            (20.0, 136.0),
+            (160.0, 36.0),
+            (160.0, 116.0),
+            (200.0, 56.0),
+            (200.0, 76.0),
+            (200.0, 96.0)
+        ]
+    );
+}
+
+#[test]
+fn a_table_left_in_the_text_before_the_columns_is_there_once_when_they_are_balanced() {
+    // On the last line of the first page a table fits in the text, but not 15 pt below its
+    // paragraph, which goes on to the columns of the next page with its other table.
+    let (pages, _) = balanced(|style| {
+        let mut blocks: Vec<Block> = (0..15).map(|_| line(style, "A")).collect();
+        blocks.push(floating(style, (40.0, 20.0), from_text(0.0, 15.0)));
+        blocks.push(floating(style, (30.0, 20.0), on_page(200.0, 150.0)));
+        blocks.extend((0..4).map(|_| line(style, "A")));
+        blocks
+    });
+    let tables: Vec<Vec<[f64; 4]>> = pages.iter().map(tables).collect();
+    assert_eq!(
+        tables,
+        [
+            [[160.0, 160.0, 200.0, 180.0]],
+            [[200.0, 150.0, 230.0, 170.0]]
+        ]
+    );
+}
+
+#[test]
+fn a_table_that_full_columns_cut_stands_whole_in_balanced_ones() {
+    // Six lines, a table 60 tall with its paragraph, and three lines: beside the seventh line
+    // of the full first column is room for the first 40 of the table alone; in columns of
+    // five lines that line is the second of the second column.
+    let (pages, report) = balanced(|style| {
+        let mut blocks: Vec<Block> = (0..6).map(|_| line(style, "A")).collect();
+        blocks.push(floating(style, (40.0, 60.0), from_text(0.0, 0.0)));
+        blocks.extend((0..4).map(|_| line(style, "A")));
+        blocks
+    });
+    assert_eq!(tables(&pages[0]), [[160.0, 40.0, 200.0, 100.0]]);
+    assert!(
+        report.iter().all(|(_, said)| !said.contains("balanced")),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn columns_are_as_high_as_a_table_needs_to_stand_whole() {
+    // Three columns of eight lines, a table 100 tall 20 below the line of its paragraph, and
+    // four more lines. In columns of five lines that paragraph is the fourth of the second,
+    // and the table would pass the foot of the body and go on in the third; in columns of six
+    // it stands whole.
+    let (pages, _) = checked(&document(CompatMode::Word2013, |style| {
+        let mut blocks: Vec<Block> = (0..8).map(|_| line(style, "A")).collect();
+        blocks.push(floating(style, (40.0, 100.0), from_text(0.0, 20.0)));
+        blocks.extend((0..5).map(|_| line(style, "A")));
+        let three = Columns::default().with_count(3).with_spacing(Pt(10.0));
+        vec![
+            Section::new(setup())
+                .with_columns(three)
+                .with_blocks(blocks),
+            Section::new(setup())
+                .with_start(SectionStart::Continuous)
+                .with_blocks([line(style, "B")]),
+        ]
+    }));
+    assert_eq!(tables(&pages[0]), [[110.0, 80.0, 150.0, 180.0]]);
+    let parts = body_parts(&pages[0]);
+    let first = parts.iter().filter(|part| part.0 < 110.0 && part.1 < 140.0);
+    assert_eq!(first.count(), 6, "{parts:?}");
+}
+
+#[test]
 fn a_footnote_is_over_the_floating_tables_of_its_own_column_only() {
     // The note's line is at the foot of the first column, from 160 to 180, the table there or
     // in the second.
@@ -572,21 +718,22 @@ impl Numbers {
 }
 
 /// How many letters of each kind a document shows: of paragraphs, tables of the text, floating
-/// tables, footnotes and endnotes.
-type Shown = [usize; 5];
+/// tables, footnotes and endnotes; and how many pictures.
+type Shown = [usize; 6];
 
 /// The letters of those kinds. A header row, which is shown again, holds an `H`.
 const KINDS: [char; 5] = ['A', 'T', 'F', 'N', 'E'];
 
-/// A document of random text, tables, floating tables and notes in columns, and the letters
-/// it holds.
+/// A document of random text, pictures, tables, floating tables and notes in columns, and the
+/// letters and pictures it holds.
 fn random(numbers: &mut Numbers) -> (Document, Shown) {
     let mode = numbers.pick(&[CompatMode::Word2010, CompatMode::Word2013]);
     let mut document = document(mode, |_| Vec::new());
     let style = test_font(&mut document);
-    let mut shown = [0; 5];
+    let mut shown = [0; 6];
     let endnotes = numbers.below(5) == 0;
     for section in 0..=numbers.below(3) {
+        let notes = numbers.pick(&[NotePosition::PageBottom, NotePosition::BeneathText]);
         let columns = match numbers.below(6) {
             0 => Columns::default(),
             1 => Columns::default().with_widths([70.0, 170.0].map(|width| {
@@ -623,6 +770,17 @@ fn random(numbers: &mut Numbers) -> (Document, Shown) {
                     }
                     let note = document.add_note(Note::new(kind, content));
                     inlines.push(Inline::note_reference(note, true, style));
+                }
+                if numbers.below(12) == 0 {
+                    // Most higher than the body, which is 160 high.
+                    let height = numbers.pick(&[40.0, 165.0, 170.0]);
+                    shown[5] += 1;
+                    let mut picture = vec![inline_picture(&mut document, (50.0, height))];
+                    if numbers.below(2) == 0 {
+                        picture.push(Inline::page_break(style));
+                    }
+                    let at = numbers.pick(&[0, inlines.len()]);
+                    inlines.splice(at..at, picture);
                 }
                 if numbers.below(8) == 0 {
                     inlines.push(Inline::column_break(style));
@@ -715,6 +873,7 @@ fn random(numbers: &mut Numbers) -> (Document, Shown) {
         ]);
         let made = Section::new(setup())
             .with_columns(columns)
+            .with_footnotes(NoteProps::footnotes().with_position(notes))
             .with_blocks(blocks);
         document.add_section(if section > 0 {
             made.with_start(start)
@@ -760,15 +919,20 @@ fn told(report: &[(String, String)], one: char, other: char) -> bool {
 }
 
 #[test]
-fn random_text_tables_and_notes_in_columns_are_all_shown_and_none_over_another_unreported() {
+fn random_text_pictures_tables_and_notes_in_columns_are_all_shown_and_none_over_another_unreported()
+{
     let mut numbers = Numbers(510);
     let mut meeting = 0;
     for case in 0..RANDOM_DOCUMENTS {
         let (document, expected) = random(&mut numbers);
         let (pages, report) = checked(&document);
-        let mut shown = [0; 5];
+        let mut shown = [0; 6];
         let mut meet = false;
         for (number, page) in pages.iter().enumerate() {
+            let pictures = page.items.iter();
+            shown[5] += pictures
+                .filter(|item| matches!(item, DisplayItem::Image(_)))
+                .count();
             let runs = runs(page);
             for (at, run) in runs.iter().enumerate() {
                 for (kind, count) in KINDS.iter().zip(&mut shown) {

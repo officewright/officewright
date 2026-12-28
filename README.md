@@ -59,8 +59,8 @@ the document gives as its other name, or a common font of the same kind; charact
 font lacks, such as the Cyrillic letters of text in Gelasio, are drawn in another; text
 is shaped with HarfRust, or without kerning and ligatures from a font whose layout tables
 it cannot use; lines break and paragraphs are spaced, kept together and kept from widows
-as in Word; each section gets its page size and margins, its columns, headers, footers and
-page numbers.
+as in Word; each section gets its page size and margins, its columns, balanced where the
+next section starts below them on the page, headers, footers and page numbers.
 List items get their numbers and bullets, counted as Word counts them. Tables get their
 columns fitted to their content as Word fits them (the grid's widths in fixed layout),
 merged cells, borders and shading, and their rows are cut across pages with the header
@@ -93,8 +93,9 @@ The main things not laid out yet:
 - list numbers in formats such as Hebrew letters or Chinese counting, which are written in
   decimal, and picture bullets, for which the level's text stands in;
 - footnotes whose reference is in a table nested in a table cell, which are left out, and
-  footnotes in columns, which stand in the column of their reference where Word sets them
-  in one block across the page;
+  footnotes in columns, which stand in the column of their reference, and of sections that
+  share a page, which stand in a block for each, where Word sets those of a page in one
+  block across it;
 - text wrapping for lines above the paragraph that anchors a floating object, for tables and
   footnotes, and around the floating objects of headers, footers and notes: such text runs
   over or under the object;
@@ -106,10 +107,10 @@ The main things not laid out yet:
   the first), turned boxes and vertical text (drawn upright and across), boxes shaped other
   than as a rectangle (drawn as rectangles), columns in a box, shadows and other effects,
   gradient and pattern fills (drawn in their first colour) and picture fills;
-- columns that share a page with another section (laid out in one column or, where they hold
-  a column break, in columns with the next section on a new page) or that endnotes follow
-  (laid out in one column), and sections with other margins that continue on the same page
-  (they start a new one);
+- columns that endnotes follow, which are laid out in one column, and columns above a section
+  that starts below them on the page, where a table or footnote goes on to them from the page
+  before, or no height holds their text, such as paragraphs kept together that are higher than
+  a column: each is filled before the next, where Word balances them;
 - mirrored margins (even pages take the margins of odd pages) and a gutter at the top (laid
   out on the left), text centred or set at the bottom of its pages (laid out from the top),
   page borders, paragraph borders in notes, beside a paragraph (`w:bar`) and of several lines

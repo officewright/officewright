@@ -29,7 +29,7 @@ pub(super) const IN_THE_TEXT: &str =
     "floating tables are laid out in the text where they are anchored";
 const NOT_AROUND: &str = "text does not wrap around the floating objects of headers, footers and \
                           notes yet: it runs over or under them";
-const ABOVE: &str = "text above the paragraph that anchors a floating object does not wrap around \
+pub(super) const ABOVE: &str = "text above the paragraph that anchors a floating object does not wrap around \
                     it yet: it runs over or under it";
 pub(super) const NOT_APART: &str = "floating tables that may not overlap others are not moved apart yet \
                          (w:tblOverlap): they run over each other where their places meet";

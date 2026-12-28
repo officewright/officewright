@@ -50,16 +50,10 @@ pub const KINDS: [(&str, &[&str]); 21] = [
     ("equation", &["an equation is left out"]),
     // Formats other than PNG, JPEG, EMF and WMF (`DRAWN`) are drawn as grey boxes.
     ("picture format", &["format are drawn as grey boxes"]),
-    // Text in columns is laid out, but in one where a continuous section break joins it to
-    // another section or endnotes follow it; after columns that are laid out such a section
-    // starts a new page.
+    // Text in columns is laid out, but in one where endnotes follow it.
     (
-        CONTINUOUS_IN_COLUMNS,
-        &[
-            "text in columns that a continuous section break joins",
-            "text in columns that endnotes follow",
-            "or after columns, starts on a new page",
-        ],
+        COLUMNS_ABOVE_ENDNOTES,
+        &["text in columns that endnotes follow"],
     ),
     (
         "document grid",
@@ -121,8 +115,8 @@ pub const KINDS: [(&str, &[&str]); 21] = [
     ("text fitting", &["text fitting"]),
 ];
 
-/// The kind of a continuous section in several columns, or after a section in several.
-const CONTINUOUS_IN_COLUMNS: &str = "continuous section in columns";
+/// The kind of a section in several columns whose text endnotes follow.
+const COLUMNS_ABOVE_ENDNOTES: &str = "columns above endnotes";
 
 /// The words of which an entry about content of `kind` names one; `None` for a kind this
 /// runner does not know, from a report of another version.
@@ -210,10 +204,10 @@ pub fn scan_bytes(bytes: Vec<u8>) -> Result<Scanned, String> {
     let hiding = hiding(&main, &limits)?;
     scan_part(&main, &limits, &hiding, &mut found, Some(&mut sections))
         .map_err(|error| format!("{}: {error}", main.name()))?;
-    if sections.continuous_in_columns() {
-        found.insert(CONTINUOUS_IN_COLUMNS);
+    let settings = settings(&main, &limits)?;
+    if sections.in_columns_above_endnotes(settings.endnotes_end_sections) {
+        found.insert(COLUMNS_ABOVE_ENDNOTES);
     }
-    let even = even_and_odd_headers(&main, &limits)?;
     // Each section shows the headers and footers in effect for it: its own of each kind
     // and type, else the previous section's; a first-page one only with a title page of
     // its own, even-page ones only with w:evenAndOddHeaders.
@@ -227,7 +221,7 @@ pub fn scan_bytes(bytes: Vec<u8>) -> Result<Scanned, String> {
         for (&(kind, which), id) in &current {
             let shows = match which {
                 "first" => section.title_page,
-                "even" => even,
+                "even" => settings.even_and_odd_headers,
                 _ => true,
             };
             if !shows {
@@ -302,41 +296,38 @@ struct Sections {
     read: Vec<Section>,
     /// Whether the paragraph being read is the last of the section read last.
     in_last_paragraph: bool,
+    /// Whether the text after the section read last references an endnote.
+    noted: bool,
 }
 
 impl Sections {
-    /// Notes, at the start tag of element `local` of the body, whether a page or column
-    /// break ends the section whose last paragraph is being read.
-    fn note_break(&mut self, local: &str, tag: &StartTag, names: &Names) {
-        if local == "p" {
-            self.in_last_paragraph = false;
-        }
-        let Some(section) = self.read.last_mut().filter(|_| self.in_last_paragraph) else {
-            return;
-        };
-        match local {
-            "br" => {
-                let kind = w_value(tag, names, "type");
-                section.ends_with_break = matches!(kind, Some("page" | "column"));
-            }
-            "t" | "tab" | "sym" | "drawing" | "pict" | "object" => section.ends_with_break = false,
-            _ => {}
+    /// Adds a section, whose properties start here: in those of its last paragraph, or, of
+    /// the last section, after its text.
+    fn add(&mut self, in_paragraph: bool) {
+        self.read.push(Section {
+            noted: std::mem::take(&mut self.noted),
+            ..Section::default()
+        });
+        self.in_last_paragraph = in_paragraph;
+    }
+
+    /// Notes a reference of an endnote in the text of the body.
+    fn note(&mut self) {
+        match self.read.last_mut().filter(|_| self.in_last_paragraph) {
+            Some(section) => section.noted = true,
+            None => self.noted = true,
         }
     }
 
-    /// Whether a continuous section is in several columns or follows a section that is, but
-    /// for one after a page or column break: where the break makes the new page, the section
-    /// stands as in Word, and the layout reports nothing. After a column break that only ends
-    /// a column it does, which this scan does not ask for.
-    fn continuous_in_columns(&self) -> bool {
-        self.read
-            .iter()
-            .zip(self.read.iter().skip(1))
-            .any(|(before, section)| {
-                section.continuous
-                    && !before.ends_with_break
-                    && (before.columns() > 1 || section.columns() > 1)
-            })
+    /// Whether endnotes follow the text of a section in several columns: its own, where they
+    /// stand at the ends of the sections (`at_ends`), else those of all, after the last.
+    fn in_columns_above_endnotes(&self, at_ends: bool) -> bool {
+        if at_ends {
+            let mut sections = self.read.iter();
+            return sections.any(|section| section.noted && section.columns() > 1);
+        }
+        self.read.iter().any(|section| section.noted)
+            && self.read.last().is_some_and(|last| last.columns() > 1)
     }
 }
 
@@ -347,16 +338,14 @@ struct Section {
     /// id).
     references: Vec<(String, String, String)>,
     title_page: bool,
-    /// It starts where the section before ends (`w:type`).
-    continuous: bool,
+    /// Its text references an endnote.
+    noted: bool,
     /// `w:cols/@w:num`, 0 where it gives no number the reader takes.
     count: u16,
     /// Its columns are of the widths of their `w:col` (`w:equalWidth` off).
     own_widths: bool,
     /// How many `w:col` it has.
     widths: usize,
-    /// A page or column break is the last thing in it.
-    ends_with_break: bool,
 }
 
 impl Section {
@@ -377,8 +366,19 @@ const SETTINGS: [&str; 2] = [
     "http://purl.oclc.org/ooxml/officeDocument/relationships/settings",
 ];
 
-/// Whether the settings turn on even-page headers and footers (`w:evenAndOddHeaders`).
-fn even_and_odd_headers(main: &Part, limits: &Limits) -> Result<bool, String> {
+/// What the scan reads of the document's settings.
+#[derive(Default)]
+struct Settings {
+    /// Even pages have headers and footers of their own (`w:evenAndOddHeaders`).
+    even_and_odd_headers: bool,
+    /// Endnotes stand at the ends of their sections (`w:pos` of `w:endnotePr`), not of the
+    /// document.
+    endnotes_end_sections: bool,
+}
+
+/// The settings of the document whose main part is `main`.
+fn settings(main: &Part, limits: &Limits) -> Result<Settings, String> {
+    let mut found = Settings::default();
     let Some(settings) = main
         .relationships()
         .iter()
@@ -386,20 +386,31 @@ fn even_and_odd_headers(main: &Part, limits: &Limits) -> Result<bool, String> {
         .find_map(|rel| rel.target_part())
         .and_then(|name| main.package().part(&name))
     else {
-        return Ok(false);
+        return Ok(found);
     };
     let bytes = settings.read().map_err(|error| error.to_string())?;
     let input = Input::decode(&bytes).map_err(|error| error.to_string())?;
     let mut reader = input.reader(limits);
     let names = Names::new(&mut reader);
+    let mut in_endnotes = false;
     while let Some(event) = reader.read_event().map_err(|error| error.to_string())? {
-        if let Event::Start(tag) = event {
-            if names.is_w(&tag.name()) && tag.name().local() == "evenAndOddHeaders" {
-                return Ok(on(w_value(&tag, &names, "val")));
+        let Event::Start(tag) = event else {
+            continue;
+        };
+        if !names.is_w(&tag.name()) {
+            continue;
+        }
+        match tag.name().local() {
+            "evenAndOddHeaders" => found.even_and_odd_headers = on(w_value(&tag, &names, "val")),
+            "endnotePr" => in_endnotes = true,
+            "footnotePr" => in_endnotes = false,
+            "pos" if in_endnotes => {
+                found.endnotes_end_sections = w_value(&tag, &names, "val") == Some("sectEnd");
             }
+            _ => {}
         }
     }
-    Ok(false)
+    Ok(found)
 }
 
 /// The relationship types of the styles part.
@@ -1105,12 +1116,12 @@ fn start(
             .any(|element| matches!(element, Open::Cell | Open::Continuation));
     if names.is_w(&name) {
         let parent_section = matches!(open.last(), Some(Open::Section { .. }));
-        if let Some(sections) = sections.as_deref_mut() {
-            sections.note_break(local, tag, names);
-        }
         match local {
             "drawing" | "pict" | "object" if in_hidden_run(open, hiding) => return Step::Skip,
             "p" => {
+                if let Some(sections) = sections.as_deref_mut().filter(|_| !in_text_box) {
+                    sections.in_last_paragraph = false;
+                }
                 return Step::Open(Open::Paragraph(Paragraph {
                     style: hiding.paragraph_style(None),
                     mark: Hides::default(),
@@ -1174,9 +1185,7 @@ fn start(
             }
             "sectPr" => {
                 if let Some(sections) = sections {
-                    sections.read.push(Section::default());
-                    sections.in_last_paragraph =
-                        matches!(open.last(), Some(Open::ParagraphProperties));
+                    sections.add(matches!(open.last(), Some(Open::ParagraphProperties)));
                 }
                 return Step::Open(Open::Section {
                     outside: std::mem::take(found),
@@ -1197,11 +1206,6 @@ fn start(
                 let section = sections.and_then(|sections| sections.read.last_mut());
                 if let Some(section) = section.filter(|_| on(w_value(tag, names, "val"))) {
                     section.title_page = true;
-                }
-            }
-            "type" if parent_section => {
-                if let Some(section) = sections.and_then(|sections| sections.read.last_mut()) {
-                    section.continuous = w_value(tag, names, "val") == Some("continuous");
                 }
             }
             "cols" if parent_section => {
@@ -1334,6 +1338,12 @@ fn start(
                     .find(|e| matches!(e, Open::StoryTable { .. }))
                 {
                     *note = true;
+                }
+            }
+            // Word ignores the reference of a note in a text box (MS-OI29500 2.1.302 b).
+            "endnoteReference" if !in_text_box && !in_hidden_run(open, hiding) => {
+                if let Some(sections) = sections {
+                    sections.note();
                 }
             }
             "tc" => return Step::Open(Open::Cell),
@@ -2067,6 +2077,9 @@ pub(crate) mod tests {
     /// The start of a section where the one before ends.
     const CONTINUOUS: &str = r#"<w:type w:val="continuous"/>"#;
 
+    /// A paragraph that references an endnote.
+    const NOTED: &str = r#"<w:p><w:r><w:endnoteReference w:id="2"/></w:r></w:p>"#;
+
     /// A paragraph that ends a section with the properties `content`, with a run of `run`.
     fn ending_section(content: &str, run: &str) -> String {
         format!("<w:p><w:pPr><w:sectPr>{content}</w:sectPr></w:pPr><w:r>{run}</w:r></w:p>")
@@ -2135,32 +2148,6 @@ pub(crate) mod tests {
             (
                 pict(r#"<v:shape><v:imagedata r:id="rId1"/></v:shape>"#),
                 "picture format",
-            ),
-            // A continuous section after columns, equal or of their own widths, in columns,
-            // after columns whose text goes on after a break, and one with a break of its own.
-            (
-                section(r#"<w:cols w:num="2"/>"#) + &section(CONTINUOUS),
-                "continuous section in columns",
-            ),
-            (
-                section(r#"<w:cols w:equalWidth="0"><w:col w:w="10"/><w:col w:w="10"/></w:cols>"#)
-                    + &section(CONTINUOUS),
-                "continuous section in columns",
-            ),
-            (
-                section("") + &section(&format!(r#"{CONTINUOUS}<w:cols w:num="3"/>"#)),
-                "continuous section in columns",
-            ),
-            (
-                ending_section(r#"<w:cols w:num="2"/>"#, r#"<w:br w:type="page"/><w:t>A</w:t>"#)
-                    + &section(CONTINUOUS),
-                "continuous section in columns",
-            ),
-            (
-                ending_section(r#"<w:cols w:num="2"/>"#, "")
-                    + r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#
-                    + &section(CONTINUOUS),
-                "continuous section in columns",
             ),
             (section(r#"<w:docGrid w:type="lines" w:linePitch="360"/>"#), "document grid"),
             (section(r#"<w:lnNumType w:countBy="1"/>"#), "line numbers"),
@@ -2282,7 +2269,8 @@ pub(crate) mod tests {
                 "text fitting",
             ),
         ];
-        let mut seen = BTreeSet::new();
+        // `columns_that_endnotes_follow_are_found` has that of the last section's columns.
+        let mut seen = BTreeSet::from([COLUMNS_ABOVE_ENDNOTES]);
         for (body, kind) in &cases {
             assert_eq!(kinds(body), [*kind], "{body}");
             seen.insert(*kind);
@@ -2419,25 +2407,16 @@ pub(crate) mod tests {
             // One column, the default grid and line numbering off, page borders of none.
             section(r#"<w:cols w:num="1" w:space="720"/><w:docGrid w:type="default"/><w:lnNumType w:countBy="0"/><w:pgBorders><w:top w:val="none"/><w:left w:val="nil"/></w:pgBorders><w:vAlign w:val="top"/>"#),
             section(r#"<w:cols><w:col w:w="10"/></w:cols>"#),
-            // Text in columns, which the layout lays out: one section, a second that starts a
-            // page or the next column, and a continuous one after a page or column break.
+            // Text in columns, equal or of their own widths, which the layout lays out: one
+            // section, a second that starts a page or the next column, and continuous ones in
+            // or after columns.
             section(r#"<w:cols w:num="2"/>"#),
             section(r#"<w:cols w:num="2"/>"#) + &section(r#"<w:cols w:num="2"/>"#),
             section(r#"<w:cols w:num="2"/>"#)
                 + &section(r#"<w:type w:val="nextColumn"/><w:cols w:num="2"/>"#),
-            ending_section(r#"<w:cols w:num="2"/>"#, r#"<w:t>A</w:t><w:br w:type="page"/>"#)
-                + &section(CONTINUOUS),
-            ending_section(r#"<w:cols w:num="2"/>"#, r#"<w:br w:type="column"/>"#)
-                + &section(CONTINUOUS),
-            // Continuous sections of one column: widths without w:equalWidth off, one width
-            // where w:num says two, two where it says one, and no number.
-            section(r#"<w:cols><w:col w:w="10"/><w:col w:w="10"/></w:cols>"#)
-                + &section(CONTINUOUS),
-            section(r#"<w:cols w:num="2" w:equalWidth="0"><w:col w:w="10"/></w:cols>"#)
-                + &section(CONTINUOUS),
-            section(r#"<w:cols w:num="1" w:equalWidth="0"><w:col w:w="10"/><w:col w:w="10"/></w:cols>"#)
-                + &section(CONTINUOUS),
-            section(r#"<w:cols w:num="0"/>"#) + &section(CONTINUOUS),
+            section(r#"<w:cols w:num="2"/>"#) + &section(CONTINUOUS),
+            section(r#"<w:cols w:equalWidth="0"><w:col w:w="10"/><w:col w:w="10"/></w:cols>"#)
+                + &section(&format!(r#"{CONTINUOUS}<w:cols w:num="3"/>"#)),
             // Line numbers without w:countBy, which the translation does not report either,
             // a section's right-to-left page setup, and borders of paragraphs and tables.
             section(r#"<w:lnNumType w:restart="newPage"/><w:bidi/>"#),
@@ -2547,6 +2526,55 @@ pub(crate) mod tests {
             ))
             .is_empty()
         );
+    }
+
+    /// Endnotes follow the columns of the last section, whichever section references them, or
+    /// where the settings place them at the ends of sections, those of the section that does.
+    #[test]
+    fn columns_that_endnotes_follow_are_found() {
+        let reference = r#"<w:endnoteReference w:id="2"/>"#;
+        let (two, one) = (r#"<w:cols w:num="2"/>"#, r#"<w:cols w:num="1"/>"#);
+        let own = r#"<w:cols w:equalWidth="0"><w:col w:w="10"/><w:col w:w="10"/></w:cols>"#;
+        let at_ends = r#"<w:footnotePr><w:pos w:val="beneathText"/></w:footnotePr><w:endnotePr><w:pos w:val="sectEnd"/></w:endnotePr>"#;
+        let at_end = r#"<w:endnotePr><w:pos w:val="docEnd"/></w:endnotePr>"#;
+        let last = |content: &str| format!("<w:sectPr>{content}</w:sectPr>");
+        let first = |content: &str| ending_section(content, "<w:t>A</w:t>");
+        // The body, and whether it is found with the notes at the end of the document and at
+        // the ends of its sections.
+        let cases = [
+            (NOTED.to_owned() + &last(two), true, true),
+            (NOTED.to_owned() + &last(own), true, true),
+            (NOTED.to_owned() + &last(one), false, false),
+            // Referenced in the first of two sections: before its last paragraph, and in it.
+            (NOTED.to_owned() + &first(one) + &last(two), true, false),
+            (NOTED.to_owned() + &first(two) + &last(one), false, true),
+            (ending_section(two, reference) + &last(one), false, true),
+            (ending_section(one, reference) + &last(two), true, false),
+            // In the second.
+            (first(two) + NOTED + &last(one), false, false),
+            // By no text that shows, and by a text box, whose reference Word ignores.
+            (first(two) + &last(two), false, false),
+            (
+                format!("<w:p><w:r><w:rPr><w:vanish/></w:rPr>{reference}</w:r></w:p>") + &last(two),
+                false,
+                false,
+            ),
+            (
+                shape(&TEXT.replace("<w:p/>", NOTED)) + &last(two),
+                false,
+                false,
+            ),
+        ];
+        for (body, document, sections) in cases {
+            let found = |settings: &str| {
+                let bytes = package(&body, ["", "", ""], settings, "");
+                let kinds = scan_bytes(bytes).unwrap().kinds;
+                kinds.iter().any(|kind| kind == COLUMNS_ABOVE_ENDNOTES)
+            };
+            assert_eq!(found(""), document, "{body}");
+            assert_eq!(found(at_end), document, "{body}");
+            assert_eq!(found(at_ends), sections, "{body}");
+        }
     }
 
     #[test]
@@ -2797,11 +2825,6 @@ pub(crate) mod tests {
         assert_eq!(
             kinds(&section(r#"<w:lnNumType w:countBy="1"/>"#)),
             ["line numbers"]
-        );
-        let continuous = format!("<w:p/><w:sectPr>{CONTINUOUS}</w:sectPr>");
-        assert_eq!(
-            kinds(&(section(r#"<w:cols w:num="2"/>"#) + &continuous)),
-            ["continuous section in columns"]
         );
         assert_eq!(
             kinds(&section(r#"<w:textDirection w:val="tbRl"/>"#)),
@@ -3253,11 +3276,7 @@ pub(crate) mod tests {
                 "pictures in gif format are drawn as grey boxes",
             ),
             (
-                "continuous section in columns",
-                "a continuous section with another page size, other margins or several columns, or after columns, starts on a new page",
-            ),
-            (
-                "continuous section in columns",
+                COLUMNS_ABOVE_ENDNOTES,
                 "text in columns that endnotes follow is laid out in one column, as are the endnotes",
             ),
             (
@@ -3365,14 +3384,6 @@ pub(crate) mod tests {
             (
                 "picture format",
                 "a picture is drawn as a grey box: the PNG data is damaged",
-            ),
-            (
-                "continuous section in columns",
-                "columns that a continuous section follows are not balanced: each is filled before the next",
-            ),
-            (
-                "continuous section in columns",
-                "the columns of a text box (numCol) are drawn as one, here and wherever else the document has them",
             ),
             (
                 "text box content",

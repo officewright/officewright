@@ -87,7 +87,8 @@
 //! such a page otherwise (`E-columns-notes.docx`, mode 15): as one block at its foot, under
 //! one separator at the left margin, their lines balanced over the section's columns, and
 //! the text of every column ends above the block. That is not laid out yet (#510), and is
-//! reported for each such section.
+//! reported for each such section. Of sections that share a page, each has a block of its own
+//! ([`bands`](super::bands)).
 //!
 //! Hypotheses for columns until a Word render, as `E-columns-notes.docx` asks none of them: the
 //! text after a note cut in a column goes on in the next column; before Word 2013 only a note
@@ -100,19 +101,20 @@ use std::rc::Rc;
 
 use officewright_core::Pt;
 
+use super::bands::{Beneath, NotesBeside};
 use super::columns::{MAX_COLUMN_LAID, NOTE_LAID_SHARE, reaches_into};
 use super::{
     Area, Body, Content, EPSILON, Flowed, FramePart, Page, PageSink, Pager, Walk, drawn, ends_page,
-    last_page_field, layout_cost, page_box, report_list_formats, space_laid_above, stack_space,
+    last_page_field, layout_cost, report_list_formats, space_laid_above, stack_space,
     trailing_space,
 };
 use crate::display::{DisplayItem, Float, PageBox, Painting, Point};
 use crate::edges::past_lines;
 use crate::error::Result;
-use crate::fonts::Fonts;
+use crate::fonts::{Fonts, Unsaid};
 use crate::ir::{
-    Block, CompatMode, Document, Inline, NoteId, NoteKind, NotePosition, PageSetup, Paragraph,
-    ParagraphProps, Table,
+    Block, CompatMode, Document, Inline, NoteId, NoteKind, NotePosition, Paragraph, ParagraphProps,
+    Table,
 };
 use crate::itemize::{FieldValues, Item};
 use crate::lines::{PieceKind, inline_at};
@@ -174,6 +176,8 @@ pub(super) struct NoteLayout<'d> {
     cost: usize,
     number: Option<(u32, At)>,
     special: Option<(NoteKind, Special)>,
+    /// What laying it out reported while the report was muted, to say where it is drawn.
+    unsaid: Unsaid,
 }
 
 impl<'d> NoteLayout<'d> {
@@ -755,8 +759,14 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// The bottom of what the body text of the current area may take: the area's bottom,
     /// less the room its footnotes take, the space after the last included, and that of the
     /// continuation notice of the endnotes in it, and no lower than its text where a
-    /// footnote in it goes on to the next area.
+    /// footnote in it goes on to the next area. Columns being balanced end higher
+    /// ([`Pager::column_limit`]).
     pub(super) fn text_bottom(&self) -> Result<f64> {
+        Ok(self.text_foot()?.min(self.column_limit()))
+    }
+
+    /// [`Pager::text_bottom`] for what floats, which columns being balanced leave where it is.
+    pub(super) fn text_foot(&self) -> Result<f64> {
         let notes = self.area_notes();
         let notice = self.notice_room();
         let bottom = self.body_bottom()? - notes.map_or(0.0, AreaNotes::room) - notice;
@@ -889,6 +899,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // Endnotes may go lower than the body without footnotes under them (`bottom_of`).
         let lowest = self.body_bottom()? - self.notice_room();
         let bottom = self.notes_bottom()?;
+        let limit = self.column_limit();
         let beside = self.cut_tables_end();
         let Some(held) = self.area_notes() else {
             return Ok((0, false));
@@ -915,6 +926,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // `E-line-multiple-foot-beneath-14` shows (cases 05 and 07, #753). The notes'
             // room ends with the space after the last (`E-footnote-space-after`, #726).
             let end = tail.as_ref().map_or(lowest, |tail| bottom - tail.end());
+            let end = end.min(limit);
             let reach = if older || tail.is_none() {
                 line.below_text.0
             } else {
@@ -1726,6 +1738,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 cost: 0,
                 number: None,
                 special: None,
+                unsaid: None,
             }));
         }
         if let Some(laid) = known {
@@ -1775,6 +1788,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         (note, of_endnotes): (Option<NoteId>, bool),
     ) -> Result<NoteLayout<'d>> {
         let width = self.body()?.width;
+        let around = self.fonts.keep_unsaid();
         let mut flowed = Vec::new();
         let mut counters = Counters::default();
         let mut walk = Walk {
@@ -1824,18 +1838,29 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             cost: 0,
             number: None,
             special: None,
+            unsaid: self.fonts.unsaid(around),
         })
     }
 
     /// Adds to `page` what `notes`, the footnotes of its area `area`, draw: at the bottom
     /// of the area, or beneath its text where the area's section places them so, under the
     /// separator; never above its text nor the top of the area, so that a line or table of a
-    /// note too tall for the area runs past its bottom, where the pager reported it.
-    pub(super) fn paint_footnotes(&mut self, page: &mut Page, area: usize, notes: &AreaNotes<'d>) {
+    /// note too tall for the area runs past its bottom, where the pager reported it. On a page
+    /// that sections share, they stand `beside` those of the others.
+    pub(super) fn paint_footnotes(
+        &mut self,
+        page: &mut Page,
+        (area, beside): (usize, NotesBeside),
+        notes: &AreaNotes<'d>,
+    ) {
         if notes.last_drawn().is_none() {
             return;
         }
         let Some(&Area { body, section, .. }) = page.areas.get(area) else {
+            return;
+        };
+        let page_box = page.areas.get(area).map(|area| self.box_in(page, area));
+        let Some(page_box) = page_box else {
             return;
         };
         // Where the text ends: below the room multiple line spacing adds under the text of
@@ -1863,10 +1888,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .to_owned(),
             );
         }
-        let section = self.document.sections().get(section);
-        let position = section.map_or(NotePosition::PageBottom, |section| {
-            section.footnotes().position()
-        });
+        // Sections that share a page have them where the first does.
+        let first = page.areas.first().map_or(section, |area| area.section);
+        let position = self
+            .document
+            .sections()
+            .get(first)
+            .map_or(NotePosition::PageBottom, |section| {
+                section.footnotes().position()
+            });
         // At the bottom of the page, before Word 2013 that room reaches over the notes,
         // which stay where they are: footnote 1 of `E-line-multiple-foot-11`, `-12` and
         // `-14` at 759.9 pt under the line of case 05, whose room reaches 25.9 pt below
@@ -1878,9 +1908,14 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // past the bottom of the body: in case 05 of `E-line-multiple-foot-beneath-14` the
         // note is 26 pt lower than at the bottom of the page (#753).
         let older = self.document.settings().compat_mode() < CompatMode::Word2013;
-        let at_bottom = (body.bottom.0 - notes.room()).max(text_bottom(older));
+        let foot = body.bottom.0 + beside.foot;
+        let at_bottom = (foot - notes.room()).max(text_bottom(older));
         let top = match position {
-            NotePosition::BeneathText => text_bottom(false),
+            NotePosition::BeneathText if beside.beneath == Beneath::Area => text_bottom(false),
+            NotePosition::BeneathText if beside.beneath == Beneath::Page => {
+                let ends = page.fragments.iter().map(|f| f.top.0 + f.height.0);
+                ends.fold(text_bottom(false), f64::max) + beside.above
+            }
             _ => at_bottom,
         };
         let texts = notes.notes.iter().filter(|placed| !placed.is_empty());
@@ -1895,8 +1930,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             self.report_note_over_floats(page, note, &body, (above, below));
             self.report_over_frame_tables(page, (above, below));
         }
-        let setup = section.map_or_else(PageSetup::default, |section| *section.page());
-        let page_box = page_box(&setup, page.number).in_column(&body);
         let x = body.left;
         let mut items = Vec::new();
         let mut floats = Vec::new();
@@ -1947,6 +1980,28 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }
         page.items.extend(items);
         page.floats.extend(floats);
+    }
+
+    /// Reports, once, footnotes of `page`, `notes` by its areas, of more than one of the
+    /// sections that share it.
+    pub(super) fn report_notes_of_sections(&mut self, page: &Page, notes: &[AreaNotes<'d>]) {
+        let mut noted = page.bands().filter(|band| {
+            let notes = notes.get(band.clone()).unwrap_or_default();
+            notes.iter().any(|notes| notes.last_drawn().is_some())
+        });
+        let second = noted.nth(1).and_then(|band| page.areas.get(band.start));
+        if let Some(area) = second {
+            let mut location = Location::default();
+            location.push(Step::Field("sections"));
+            location.push(Step::Index(area.section));
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                &location,
+                "footnotes of sections that share a page stand in a block for each, where Word \
+                 sets those of a page in one"
+                    .to_owned(),
+            );
+        }
     }
 
     /// What `note` draws, and its floating objects, as [`Self::paint_note`] adds them; `None`
@@ -2003,6 +2058,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         page: PageBox,
         (items, floats): (&mut Vec<DisplayItem>, &mut Vec<Float>),
     ) {
+        self.fonts.say(&note.unsaid);
         let start = note.top(from);
         for (index, (part, laid, part_top)) in note.parts.iter().enumerate().skip(from.part) {
             if index > to.part || (index == to.part && to.line == 0) {

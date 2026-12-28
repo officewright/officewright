@@ -14,8 +14,10 @@
 //! (cases 02 and 03), and a picture that reaches into the next column keeps the text of
 //! that out too (case 04), as floating tables do ([`float_tables`](super::float_tables)).
 //!
-//! Not laid out yet: the columns of a section that shares its page with another, that Word
-//! balances, or that has endnotes under its text, are laid out in one ([`laid_columns`]).
+//! Sections of columns and of one share their pages ([`bands`](super::bands)), where columns
+//! before another section are balanced ([`balance`](super::balance)). Not laid out
+//! yet: the columns of a section with endnotes under its text, which is laid out in one
+//! ([`laid_columns`]).
 //!
 //! Hypotheses until a Word render: that endnotes at the end of the document stand under the
 //! columns of its last section as those at the end of a section do under its own;
@@ -27,15 +29,15 @@
 //! Footnotes are laid out for a column as for a page, which Word does otherwise: see
 //! [`footnotes`](super::footnotes).
 
+use std::ops::Range;
+
 use officewright_core::{Color, Pt};
 
+use super::balance::past_last_column;
 use super::{Area, AreaNotes, Body, EPSILON, Flowed, Page, PageSink, Pager, body, paragraph_cost};
 use crate::display::{DisplayItem, LineItem, LineStyle, PageBox, Point};
 use crate::error::Result;
-use crate::ir::{
-    Block, BreakKind, CompatFlag, CompatMode, Document, Inline, MAX_COLUMNS, Paragraph, Section,
-    SectionStart, WORD_MAX_LENGTH,
-};
+use crate::ir::{Document, MAX_COLUMNS, Paragraph, Section, WORD_MAX_LENGTH};
 use crate::itemize::FieldValues;
 use crate::lines::Line;
 use crate::lists::Label;
@@ -71,19 +73,23 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
     /// to from the current one: the next of the section's columns, or the first of a new
     /// page.
     pub(super) fn next_area(&mut self, section: usize) -> Result<()> {
+        let end = Pt(self.cursor);
         let next = self.pages.last_mut().and_then(|page| {
-            let current = page.areas.last()?;
+            // Text of a section that starts here goes on on its own page.
+            let current = page
+                .areas
+                .last_mut()
+                .filter(|area| area.section == section)?;
             let column = current.column + 1;
             let ir = self.document.sections().get(section)?;
-            let area = Area {
-                body: column_body(
-                    (ir, self.laid_columns.get(section)?.count),
-                    column,
-                    (current.body.top, current.body.bottom),
-                )?,
-                section,
+            let body = column_body(
+                (ir, self.laid_columns.get(section)?.count),
                 column,
-            };
+                (current.body.top, current.body.bottom),
+            )
+            .or_else(|| past_last_column(self.balancing.as_ref(), current.body))?;
+            current.end = end;
+            let area = Area::new(body, section, column);
             page.areas.push(area);
             Some(area)
         });
@@ -98,76 +104,21 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
         self.continue_footnotes(section)
     }
 
-    /// Reports section `index` where it has several columns and is laid out in one, for each
-    /// thing that keeps it so ([`laid_columns`]).
+    /// Reports section `index` where it has several columns and is laid out in one for the
+    /// endnotes that follow its text ([`laid_columns`]).
     pub(super) fn report_one_column(&mut self, index: usize) {
-        let Some(laid) = self.laid_columns.get(index).copied() else {
+        if !self.laid_columns.get(index).is_some_and(|laid| laid.noted) {
             return;
-        };
+        }
         let mut location = Location::default();
         location.push(Step::Field("sections"));
         location.push(Step::Index(index));
-        for (kept, message) in [
-            (
-                laid.joined,
-                "text in columns that a continuous section break joins to another section is \
-                 laid out in one column",
-            ),
-            (
-                laid.noted,
-                "text in columns that endnotes follow is laid out in one column, as are the \
-                 endnotes",
-            ),
-        ] {
-            if kept {
-                let kind = ReportKind::FeatureUnsupported;
-                self.fonts.report_once(kind, &location, message.to_owned());
-            }
-        }
-    }
-
-    /// Reports the columns of the current page, which a continuous section follows, where
-    /// Word would balance them: put as much text in each as in the others. A column break
-    /// that ends one of them keeps Word from that, as the letters
-    /// `business/letter-cfpb-validation-notice` and `-es` and `E-columns-break.docx`, cases
-    /// 02a and 02b, show, and so does the option `noColumnBalance` before Word 2013
-    /// (`E-columns-fill-nobalance-14.docx`; modes 11 and 12 as 14 are a hypothesis), which
-    /// Word 2013 and later do not heed (`E-columns-fill-nobalance.docx`).
-    pub(super) fn report_unbalanced(&mut self) {
-        let Some((page, area)) = self
-            .pages
-            .last()
-            .and_then(|page| Some((page, page.areas.last()?)))
-        else {
-            return;
-        };
-        let section = area.section;
-        let columns = self.columns_of(section);
-        let lines: usize = page
-            .fragments
-            .iter()
-            .rev()
-            .take(2)
-            .map(|fragment| fragment.lines.len())
-            .sum();
-        let settings = self.document.settings();
-        let wanted = settings.compat_mode() >= CompatMode::Word2013
-            || !settings
-                .compat_flags()
-                .iter()
-                .any(|flag| matches!(flag, CompatFlag::Other(name) if name == "noColumnBalance"));
-        if columns > 1 && lines > 1 && !page.column_broken && wanted {
-            let mut location = Location::default();
-            location.push(Step::Field("sections"));
-            location.push(Step::Index(section));
-            self.fonts.report_once(
-                ReportKind::FeatureUnsupported,
-                &location,
-                "columns that a continuous section follows are not balanced: each is filled \
-                 before the next"
-                    .to_owned(),
-            );
-        }
+        self.fonts.report_once(
+            ReportKind::FeatureUnsupported,
+            &location,
+            "text in columns that endnotes follow is laid out in one column, as are the endnotes"
+                .to_owned(),
+        );
     }
 
     /// Lays out the lines of the paragraph of `flowed`, laid out as `layout` for the page
@@ -250,6 +201,26 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
             (left, left + area.body.width.0)
         })
     }
+
+    /// Reports, once, a table of the text at `location` whose right edge, `right` of the left
+    /// one of the current column, is in the next: it runs over the text there.
+    pub(super) fn report_over_next_column(&mut self, location: &Location, right: f64) {
+        let area = self.pages.last().and_then(|page| page.areas.last());
+        let next = area.and_then(|area| {
+            let section = self.document.sections().get(area.section)?;
+            let columns = (section, self.columns_of(area.section));
+            let next = column_body(columns, area.column + 1, (Pt(0.0), Pt(0.0)))?;
+            Some(next.left.0 - area.body.left.0)
+        });
+        if next.is_some_and(|next| right > next + EPSILON) {
+            self.fonts.report_once(
+                ReportKind::Overflow,
+                location,
+                "a table is wider than its column and reaches into the next, over the text there"
+                    .to_owned(),
+            );
+        }
+    }
 }
 
 impl PageBox {
@@ -268,26 +239,37 @@ impl PageBox {
     }
 }
 
-/// The lines between the columns of `page` where its section asks for them: in the middle of
-/// the gap before each column up to the last that text is in, from the top of the columns to
-/// the bottom of the text of the deepest, black, as Word's render of `E-columns-shape.docx`
-/// shows (cases 01 and 02), and [`SEPARATOR_WIDTH`] wide. That the text is drawn over it,
-/// and that no line stands before a column without text, are hypotheses.
+/// The lines between the columns of each section of `page` that asks for them: in the middle
+/// of the gap before each column up to the last that text is in, from the top of the columns
+/// to the bottom of the text of the deepest, black, as Word's render of `E-columns-shape.docx`
+/// shows (cases 01 to 03), and [`SEPARATOR_WIDTH`] wide. That the text is drawn over it, and
+/// that no line stands before a column without text, are hypotheses.
 pub(super) fn separators(document: &Document, page: &Page) -> Vec<DisplayItem> {
-    let Some(first) = page.areas.first().filter(|area| {
+    page.bands()
+        .flat_map(|band| separators_of(document, page, band))
+        .collect()
+}
+
+/// [`separators`] of the section whose columns are the areas `band` of `page`.
+fn separators_of(document: &Document, page: &Page, band: Range<usize>) -> Vec<DisplayItem> {
+    let columns = page.areas.get(band.clone()).unwrap_or_default();
+    let Some(first) = columns.first().filter(|area| {
         let section = document.sections().get(area.section);
         section.is_some_and(|section| section.columns().separator())
     }) else {
         return Vec::new();
     };
-    // The last column that holds text, and where the text of the deepest ends.
-    let mut last = 0;
+    // How many hold text or stand before one that does, and where the text of the deepest
+    // ends.
+    let mut count = 0;
     let mut bottom = first.body.top.0;
-    for fragment in &page.fragments {
-        last = last.max(fragment.area);
-        bottom = bottom.max(fragment.top.0 + fragment.height.0);
+    for (index, area) in band.enumerate() {
+        for fragment in page.area_fragments(area) {
+            count = index + 1;
+            bottom = bottom.max(fragment.top.0 + fragment.height.0);
+        }
     }
-    let columns = page.areas.iter().take(last + 1);
+    let columns = columns.iter().take(count);
     columns
         .clone()
         .zip(columns.skip(1))
@@ -323,26 +305,13 @@ pub(super) fn column_count(section: &Section) -> usize {
 pub(crate) struct LaidColumns {
     /// How many its text is laid out in.
     pub(crate) count: usize,
-    /// Whether it has several and is laid out in one for a continuous section break that
-    /// joins it to another section.
-    joined: bool,
     /// Whether it has several and is laid out in one for the endnotes under its text.
     noted: bool,
 }
 
 /// How many columns the text of each section of `document`, whose text and endnotes are
-/// `flow`, is laid out in: those it has, or one where a continuous section break joins it to
-/// another section in a way that is not laid out yet, or where endnotes follow its text,
-/// which is reported.
-///
-/// - The section goes on, on the same page, below a section laid out in one column.
-/// - A continuous section follows it, and no column break in it keeps Word from balancing
-///   its columns ([`Pager::report_unbalanced`]). With one, its columns are laid out, and
-///   the section that follows starts a new page.
-///
-/// In several columns, such a section would leave its page or the next one to itself, and
-/// take more pages than in one, as `E-rule-cell-width.docx`, `E-columns-fill.docx` and
-/// `E-columns-start.docx` show.
+/// `flow`, is laid out in: those it has, or one where endnotes follow its text, which is
+/// reported.
 ///
 /// Word sets endnotes at the end of a section in its columns too, under those of its text,
 /// both as even as they can be (`E-endnote-section-columns.docx`, cases 01 to 03). That it
@@ -350,72 +319,21 @@ pub(crate) struct LaidColumns {
 /// hypothesis: no render shows them.
 pub(crate) fn laid_columns(document: &Document, flow: &[Flowed<'_>]) -> Vec<LaidColumns> {
     let sections = document.sections();
-    let continuous = |section: &Section| section.start() == SectionStart::Continuous;
     let mut with_endnotes = vec![false; sections.len()];
     for part in flow.iter().filter(|part| part.endnote.is_some()) {
         if let Some(noted) = with_endnotes.get_mut(part.section) {
             *noted = true;
         }
     }
-    let mut all: Vec<LaidColumns> = Vec::with_capacity(sections.len());
-    // The section before, where it is laid out in one column.
-    let mut above: Option<&Section> = None;
-    for ((index, section), noted) in sections.iter().enumerate().zip(with_endnotes) {
-        let mut laid = LaidColumns {
-            count: column_count(section),
-            joined: false,
-            noted: false,
-        };
-        if laid.count > 1 {
-            let goes_on = continuous(section)
-                && above
-                    .is_some_and(|above| above.page() == section.page() && !ends_with_break(above));
-            let next = sections.get(index + 1);
-            laid.joined = goes_on
-                || (next.is_some_and(continuous)
-                    && !ends_with_break(section)
-                    && !has_column_break(section));
-            laid.noted = noted;
-            if laid.joined || laid.noted {
-                laid.count = 1;
-            }
+    let laid = |(section, noted): (&Section, bool)| {
+        let count = column_count(section);
+        let noted = noted && count > 1;
+        LaidColumns {
+            count: if noted { 1 } else { count },
+            noted,
         }
-        above = (laid.count == 1).then_some(section);
-        all.push(laid);
-    }
-    all
-}
-
-/// The inlines of the paragraphs of `section`, those in its tables left out.
-fn paragraphs(section: &Section) -> impl DoubleEndedIterator<Item = &[Inline]> {
-    section.blocks().iter().map(|block| match block {
-        Block::Paragraph(paragraph) => paragraph.inlines(),
-        Block::Table(_) => &[],
-    })
-}
-
-/// Whether a page or column break is the last thing in `section`: what follows starts a page
-/// or a column whatever its section says.
-fn ends_with_break(section: &Section) -> bool {
-    let last = paragraphs(section).next_back().and_then(<[_]>::last);
-    let kind = last.and_then(|inline| match inline {
-        Inline::Break { kind, .. } => Some(kind),
-        _ => None,
-    });
-    matches!(kind, Some(BreakKind::Page | BreakKind::Column))
-}
-
-/// Whether a column break is in a paragraph of `section`.
-fn has_column_break(section: &Section) -> bool {
-    paragraphs(section).flatten().any(|inline| {
-        matches!(
-            inline,
-            Inline::Break {
-                kind: BreakKind::Column,
-                ..
-            }
-        )
-    })
+    };
+    sections.iter().zip(with_endnotes).map(laid).collect()
 }
 
 /// Column `column` of `section`, laid out in `count` columns ([`laid_columns`]), from `top`
