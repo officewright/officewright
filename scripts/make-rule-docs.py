@@ -13925,6 +13925,31 @@ def picture_turned(mode: int = 15) -> Doc:
     )
 
 
+# The angle from which a picture's frame is turned with it (#788): E-picture-turned shows the
+# frame of 144 x 72 pt as it was at 30 degrees and turned at 90. In line, a line is 36 pt high
+# or more with the frame as it was, 72 or more with it turned.
+TURNED_ANGLES = (1, 30, 40, 44, 44.9, 45, 45.1, 46, 50, 60, 89, 91, 134, 135, 136, 150, 224, 225,
+                 226, 314, 315, 316, -45, -46)
+
+
+def picture_turned_angles() -> Doc:
+    body = ""
+    for n, angle in enumerate(TURNED_ANGLES, 1):
+        turn = f' rot="{round(angle * 60000)}"'
+        picture = picture_run(inline_drawing(
+            n, 72, 36, drawing_picture("image1.png", 72, 36, turn=turn)))
+        body += para(run(f"Case {n:02d}: in line, 72 x 36 pt, turned by {angle:g} degrees"),
+                     keep_next=True, page_break_before=n > 1 and n % 6 == 1)
+        body += para(run("Before ") + picture + run(" after"))
+    return Doc(
+        "E-picture-turned-angles",
+        "The room a picture in line takes when it is turned by 1 to 316 degrees and by "
+        "negative angles: from which angle on Word turns its frame",
+        body + para(run("End of the document.")),
+        media=(PATTERN_PICTURE,),
+    )
+
+
 # The font Word takes for one that is missing (#843). Word's references show two cases: the
 # other name the font table gives (w:altName; Calibri for Public Sans in
 # tests/corpus/business/form-gsa-dira-dias-template), and Times New Roman for a font of unknown
@@ -14779,6 +14804,7 @@ def documents() -> list[Doc]:
         object_line_height(14, False),
         object_line_height(14, True),
         break_clear(),
+        *(break_clear_objects(mode) for mode in (15, 14)),
         table_vmerge_exact_margins(),
         columns_notes(),
         columns_keep(15),
@@ -14846,6 +14872,7 @@ def documents() -> list[Doc]:
         anchor_inside_strip(True),
         picture_turned(15),
         picture_turned(14),
+        picture_turned_angles(),
         missing_fonts(),
         *(missing_fonts_by_theme(which, mode) for which in MISSING_THEMES for mode in (15, 14)),
         label_picture_line(15),
@@ -15097,6 +15124,72 @@ def break_clear() -> Doc:
         "where the next line starts",
         body + para(run("End of the document.")),
         media=(WRAP_PICTURE,),
+    )
+
+
+# What E-break-clear leaves out (#624): the distance below an object, tight and
+# through wrapping, objects of the paragraph before, a table cell, and older modes. The first
+# picture is 90 pt high; with its distance of 14 pt below it, or with the lower half of its
+# polygon cut away, line 3 starts elsewhere if the break looks at more than the frame.
+UPPER_HALF = ((0, 0), (0, 10800), (21600, 10800), (21600, 0), (0, 0))
+
+
+def break_clear_objects(mode: int = 15) -> Doc:
+    def picture(n: int, side: str, height: float, wrap: str,
+                dist: tuple[float, float, float, float] = (0, 0, 9, 9)) -> str:
+        across = ("column", 0.0) if side == "left" else ("column", "right")
+        return picture_run(anchored_drawing(
+            n, 100, height, drawing_picture("image1.png", 100, height), across=across,
+            down=("paragraph", 0), wrap=wrap, dist=dist))
+
+    # No distance above: it would move the label of the case.
+    square, far = wrap_square(), (0, 14, 9, 9)
+    # (what the label says, the picture's wrapping and distances, the break's kind)
+    objects = [
+        ("square, distB 14 pt", square, far),
+        ("tight, its polygon the whole picture", wrap_tight(WHOLE, False), (0, 0, 9, 9)),
+        ("tight, its polygon the upper half", wrap_tight(UPPER_HALF, True), (0, 0, 9, 9)),
+        ("through, its polygon the upper half",
+         wrap_tight(UPPER_HALF, True, element="wrapThrough"), (0, 0, 9, 9)),
+        ("top and bottom, distB 14 pt", TOP_AND_BOTTOM, far),
+    ]
+    body = ""
+    n = 0
+
+    def label(what: str) -> str:
+        nonlocal n
+        n += 1
+        return para(run(f"Case {n:02d}: {what}"), page_break_before=n > 1 and n % 3 == 1)
+
+    def broken(kind: str) -> str:
+        return (run(f"C{n:02d} line 1") + clear_break(kind)
+                + lines([f"C{n:02d} line {k}" for k in range(2, 9)]))
+
+    for what, wrap, dist in objects:
+        body += label(f"left picture, {what}; clear all")
+        body += para(picture(n, "left", 90, wrap, dist) + broken("all"))
+    body += label("left picture of the paragraph before, square; clear left")
+    body += para(picture(n, "left", 90, square) + run(f"C{n:02d} the anchor paragraph"))
+    body += para(broken("left"))
+    body += label("no object on the line's height; clear all")
+    body += para(broken("all"))
+    body += label("two breaks in a row beside a left picture; clear left, then all")
+    body += para(picture(n, "left", 90, square) + run(f"C{n:02d} line 1") + clear_break("left")
+                 + broken("all"))
+    body += label("in a table cell, a square picture in the cell; clear all")
+    body += rule_table([[cell(para(picture(n, "left", 90, square) + broken("all"))),
+                         cell(para(run("beside")))]], [6000, 3000], tbl_w=(9000, "dxa"),
+                       fixed=True) + para()
+    suffix = "" if mode == 15 else f"-{mode}"
+    return exact_20_doc(
+        f"E-break-clear-objects{suffix}",
+        "Line breaks that clear (w:br w:clear) beside a picture with a distance below it, "
+        "with tight and through wrapping by the whole frame and by its upper half, with top and "
+        "bottom wrapping, beside a picture of the paragraph before, with none, twice in a row "
+        f"and in a table cell: where the next line starts; in compatibility mode {mode}",
+        body + para(run("End of the document.")),
+        media=(WRAP_PICTURE,),
+        mode=mode,
     )
 
 
