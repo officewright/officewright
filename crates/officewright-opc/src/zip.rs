@@ -80,8 +80,8 @@ const BYTES_PER_BLOCK: usize = 64;
 
 /// The blocks beyond those that the entries of an archive may have together, about a
 /// second's work. Empty blocks take ten bits each and hold nothing, so without a bound a
-/// file of 20 MB takes 23 s on a fast processor (#968). No entry of the 6462 archives in
-/// the test corpora has more than 3 such blocks, and a writer that flushes its data after
+/// file of 20 MB takes 23 s on a fast processor (#968). No entry of 6466 office
+/// documents, those of the test corpora, has more than 2 such blocks, and a writer that flushes its data after
 /// each 20 bytes of a document of 2 MB, with two blocks each time, stays below the bound.
 const EXTRA_BLOCKS: i64 = 1 << 18;
 
