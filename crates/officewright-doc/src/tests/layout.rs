@@ -1959,6 +1959,56 @@ fn translates_lists_as_paragraphs_use_them() {
 }
 
 #[test]
+fn a_level_whose_template_shows_a_deeper_one_has_no_tab_after_its_label() {
+    // word-rules/E-list-template-deeper.docx, #900: Word draws neither the label nor the tab.
+    let level = |level: u8, format: &str, text: &str| {
+        format!(
+            r#"<w:lvl w:ilvl="{level}"><w:numFmt w:val="{format}"/><w:lvlText w:val="{text}"/></w:lvl>"#
+        )
+    };
+    let numbering = format!(
+        r#"<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="1">{}{}{}</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="0">{}</w:lvlOverride><w:lvlOverride w:ilvl="1">{}</w:lvlOverride></w:num></w:numbering>"#,
+        level(0, "decimal", "%1.%2"),
+        level(1, "decimal", "%1.%2"),
+        level(2, "bullet", "%9"),
+        level(0, "decimal", "%1."),
+        level(1, "decimal", "%3"),
+    );
+    let item = |instance: u8| {
+        format!(
+            r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="{instance}"/></w:numPr></w:pPr></w:p>"#
+        )
+    };
+    let body = [item(1), item(2)].concat();
+    let document = with_parts(&body, &[("numbering", "numbering.xml", numbering)]);
+    let translation = translate(&document);
+    let ir = translation.document();
+    let items: Vec<ir::ListItem> = paragraphs(&translation)
+        .iter()
+        .filter_map(|p| p.list())
+        .collect();
+    let instances = items.iter().map(|item| item.instance());
+    let [one, two] = instances
+        .map(|id| ir.list_instance(id).unwrap())
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("{items:?}");
+    };
+    let levels = ir.list(one.definition()).unwrap().levels();
+    let suffixes: Vec<ir::Suffix> = levels.iter().map(ir::Level::suffix).collect();
+    assert_eq!(
+        suffixes,
+        [ir::Suffix::Nothing, ir::Suffix::Tab, ir::Suffix::Tab]
+    );
+    let replaced: Vec<ir::Suffix> = two
+        .overrides()
+        .iter()
+        .map(|over| over.replacement().as_ref().unwrap().suffix())
+        .collect();
+    assert_eq!(replaced, [ir::Suffix::Tab, ir::Suffix::Nothing]);
+}
+
+#[test]
 fn translates_settings_and_sections() {
     let settings = format!(
         r#"<w:settings xmlns:w="{W}"><w:evenAndOddHeaders/><w:defaultTabStop w:val="360"/><w:autoHyphenation/><w:consecutiveHyphenLimit w:val="2"/><w:hyphenationZone w:val="200"/><w:doNotHyphenateCaps/><w:footnotePr><w:pos w:val="sectEnd"/><w:numFmt w:val="upperLetter"/></w:footnotePr><w:endnotePr><w:pos w:val="sectEnd"/></w:endnotePr><w:compat><w:doNotExpandShiftReturn/><w:usePrinterMetrics/><w:noLeading w:val="0"/><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="14"/><w:compatSetting w:name="enableOpenTypeFeatures" w:uri="http://schemas.microsoft.com/office/word" w:val="1"/><w:compatSetting w:name="differentiateMultirowTableHeaders" w:uri="http://schemas.microsoft.com/office/word" w:val="0"/></w:compat><w:decimalSymbol w:val=","/></w:settings>"#

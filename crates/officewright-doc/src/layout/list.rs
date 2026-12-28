@@ -46,7 +46,7 @@ impl Translator<'_> {
                         // Word ignores a replacing level's start and restart rule
                         // (MS-OI29500 2.1.282 b, 2.1.292 b): the IR wants its defaults.
                         .with_replacement(over.definition().map(|replacement| {
-                            self.level(replacement)
+                            self.level(replacement, usize::from(level))
                                 .with_start(0)
                                 .with_restart(ir::Restart::Default)
                         })),
@@ -95,7 +95,7 @@ impl Translator<'_> {
         let mut last = None;
         for level in definition.levels() {
             if let Some(slot) = levels.get_mut(level.level()) {
-                *slot = self.level(&level);
+                *slot = self.level(&level, level.level());
                 last = Some(level.level());
             }
         }
@@ -107,8 +107,8 @@ impl Translator<'_> {
         Some(found)
     }
 
-    /// A level of a definition or an override, field by field.
-    fn level(&mut self, level: &ListLevel) -> ir::Level {
+    /// The level `number` of a definition or an override, field by field.
+    fn level(&mut self, level: &ListLevel, number: usize) -> ir::Level {
         let format = level.number_format().unwrap_or(NumberFormat::Decimal);
         let template = level.text().unwrap_or_default();
         let text = if format == NumberFormat::Bullet {
@@ -138,6 +138,9 @@ impl Translator<'_> {
             .with_legal(level.legal().unwrap_or(false))
             .with_restart(restart)
             .with_suffix(match level.suffix() {
+                // Word draws no tab after the label it leaves out for a template that shows a
+                // deeper level (`word-rules/E-list-template-deeper.docx`, #900).
+                _ if level.shows_deeper_than(number) => ir::Suffix::Nothing,
                 None | Some(LevelSuffix::Tab) => ir::Suffix::Tab,
                 Some(LevelSuffix::Space) => ir::Suffix::Space,
                 Some(LevelSuffix::Nothing) => ir::Suffix::Nothing,
