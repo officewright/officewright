@@ -19790,6 +19790,11 @@ class TextBoxesOf1066(unittest.TestCase):
                 self.assertEqual(int(p.find(f"{W}pPr/{W}ind").get(f"{W}left")) / 20, 180)
                 self.assertGreater(180 + 72 - 7.2 - width, 0)
                 self.assertLess(180 + max(size[0], width + 14.4), TEXT_PT)
+                # Nor does the text reach the next label, should Word break it into five lines.
+                after = int(p.find(f"{W}pPr/{W}spacing").get(f"{W}after")) / 20
+                self.assertLess(3.6 + 5 * self.LINE, size[1] + after)
+            if "sensitivity" in said:
+                self.assertEqual(self.insets(body), (0, 25, 30, 0))
             found.append(("VML" if vml else wrap, fit, size[0], aligned[0], place))
         inches = str(24 * 12700)
         self.assertEqual(found, [
@@ -19816,12 +19821,13 @@ class DoubleBordersAndTurnedVml(ColumnsAndFloats, unittest.TestCase):
             style = re.search(r"double|single", label)[0]
             sides = [e.tag[len(W):] for e in boxed[0].find(f"{W}pPr/{W}pBdr")]
             self.assertEqual(sides, ["top", "left", "bottom", "right"]
-                             + ["between"] * ("with w:between" in label), label)
+                             + ["between"] * bool(re.search("with (red )?w:between", label)), label)
             for b in boxed:
                 for e in b.find(f"{W}pPr/{W}pBdr"):
                     side = e.tag[len(W):]
+                    red = side == "between" and "red w:between" in label
                     self.assertEqual({k[len(W):]: v for k, v in e.items()}, {
-                        "val": style, "sz": "12", "color": "000000",
+                        "val": style, "sz": "12", "color": "FF0000" if red else "000000",
                         "space": "4" if side in ("left", "right") else "1"})
             lines_ = 32 if "the page ends" in label else 0
             words = (["the paragraph with borders", "the paragraph after it"] if n == 1 else
@@ -19837,13 +19843,14 @@ class DoubleBordersAndTurnedVml(ColumnsAndFloats, unittest.TestCase):
                 used = 20 * (1 + lines_)
                 self.assertLess(used + 20 + 2 * (line + 1) + 1, page)
                 self.assertGreater(used + 40 + line + 1, page)
-        self.assertEqual(n, 5)
+        self.assertEqual(n, 6)
         self.assertEqual([re.sub(r"^two paragraphs, ", "", label)
                           for label, *_ in self.cases(name)], [
             "double on all four sides, 1.5 pt", "double with w:between, 1.5 pt",
             "the page ends between them, double with w:between, 1.5 pt",
-            "the page ends between them, single with w:between, 1.5 pt",
-            "the page ends between them, double without w:between, 1.5 pt"])
+            "the page ends between them, single with red w:between",
+            "the page ends between them, double without w:between, 1.5 pt",
+            "the page ends between them, double with red w:between"])
 
     def test_turned(self):
         name = "E-vml-picture-turned"
@@ -19877,6 +19884,10 @@ class DoubleBordersAndTurnedVml(ColumnsAndFloats, unittest.TestCase):
                 self.assertEqual(b14_text(first), rules.wrap_text(n, 28))
             else:
                 self.assertEqual((wrap, css), ([], {}))
+                # Turned about the middle of its upright frame, it stays below the label: half
+                # of 144 - 72 pt above that frame at the most.
+                room = p.find(f"{W}pPr/{W}spacing").get(f"{W}after")
+                self.assertGreaterEqual(int(room) / 20, (144 - 72) / 2)
                 self.assertEqual(self.texts(first), [
                     f"C{n:02d} the line above", "Before the picture  after it.",
                     f"C{n:02d} the line below it"])

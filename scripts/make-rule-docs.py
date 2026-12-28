@@ -16883,7 +16883,7 @@ def textbox_unwrapped() -> Doc:
     ]
     body = "".join(
         labelled_case(n, label, space=spacing(before=12))
-        + para(shape, space=spacing(before=6, after=18), ind=UNWRAPPED_INDENT)
+        + para(shape, space=spacing(before=6, after=36), ind=UNWRAPPED_INDENT)
         for n, (label, shape) in enumerate(inline, 1))
     n = len(inline)
     for align in ("right", "center"):
@@ -17340,12 +17340,13 @@ PARAGRAPH_STROKES = (
 
 
 def stroked_box(name: str, eighths: int, color: str = "000000",
-                sides: tuple[str, ...] = BOX_SIDES) -> str:
+                sides: tuple[str, ...] = BOX_SIDES, between: str = "") -> str:
     """A w:pBdr of lines of this style on these sides, 1 pt from the text above and below it, or
-    between two paragraphs, and 4 pt beside it."""
+    between two paragraphs, and 4 pt beside it; w:between in a colour of its own if one is given."""
     return "<w:pBdr>" + "".join(
         f'<w:{side} w:val="{name}" w:sz="{eighths}" '
-        f'w:space="{4 if side in ("left", "right") else 1}" w:color="{color}"/>'
+        f'w:space="{4 if side in ("left", "right") else 1}" '
+        f'w:color="{between if between and side == "between" else color}"/>'
         for side in sides) + "</w:pBdr>"
 
 
@@ -17399,6 +17400,10 @@ def para_border_double() -> Doc:
         return (para(run(f"C{n:02d} the first paragraph"), borders=borders),
                 para(run(f"C{n:02d} the second paragraph"), borders=borders))
 
+    def told_apart(style: str) -> str:
+        """The box with w:between in red, so that the page tells its line from the others."""
+        return stroked_box(style, 12, sides=joined, between="FF0000")
+
     joined = (*BOX_SIDES, "between")
     body = (labelled_case(1, "double on all four sides, 1.5 pt")
             + para(run("C01 the paragraph with borders"), borders=stroked_box("double", 12))
@@ -17406,22 +17411,23 @@ def para_border_double() -> Doc:
             + labelled_case(2, "two paragraphs, double with w:between, 1.5 pt")
             + "".join(pair(2, stroked_box("double", 12, sides=joined)))
             + para(run("C02 the paragraph after them")))
-    for n, (said, style, sides) in enumerate((
-            ("double with w:between, 1.5 pt", "double", joined),
-            ("single with w:between, 1.5 pt", "single", joined),
-            ("double without w:between, 1.5 pt", "double", BOX_SIDES)), 3):
+    for n, (said, borders) in enumerate((
+            ("double with w:between, 1.5 pt", stroked_box("double", 12, sides=joined)),
+            ("single with red w:between", told_apart("single")),
+            ("double without w:between, 1.5 pt", stroked_box("double", 12)),
+            ("double with red w:between", told_apart("double"))), 3):
         body += (labelled_case(n, f"two paragraphs, the page ends between them, {said}",
                                page_break_before=True)
                  + plain_lines(n, 1, 32)
-                 + "".join(pair(n, stroked_box(style, 12, sides=sides)))
+                 + "".join(pair(n, borders))
                  + para(run(f"C{n:02d} the paragraph after them")))
     return exact_20_doc(
         "E-para-border-double",
         "Paragraph borders in double, 1.5 pt, w:space 1 above and below and 4 beside: on all "
         "four sides of a paragraph; around two paragraphs with w:between, whether its lines "
         "nest as two frames at the corners; and where a page ends between the two, which lines "
-        "Word draws below the first and above the second, beside single and double without "
-        "w:between",
+        "Word draws below the first and above the second, with w:between in the colour of the "
+        "others and in red, beside single and double without w:between",
         body + para(run("End of the document.")),
     )
 
@@ -18213,7 +18219,9 @@ def vml_picture_turned(mode: int = 15) -> Doc:
                  + para(run(f"C{n:02d} the paragraph below"), space=spacing(after=24)))
     for n, (said, turn) in enumerate(turns, len(turns) + 1):
         picture = vml_frame("image1.png", f"r{n}", f"width:{width}pt;height:{height}pt{turn}")
-        body += (labelled_case(n, f"VML, in line, {said}", page_break_before=n == 5)
+        # Turned in the room of its upright frame, it reaches 36 pt above that.
+        body += (labelled_case(n, f"VML, in line, {said}", space=spacing(after=36),
+                               page_break_before=n == 5)
                  + para(run(f"C{n:02d} the line above") + line_break_run()
                         + run("Before the picture ") + picture + run(" after it.")
                         + line_break_run() + run(f"C{n:02d} the line below it"))
