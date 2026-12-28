@@ -941,8 +941,8 @@ enum OwStatus ow_doc_document_save_pdf_path(const struct OwDocDocument *doc,
  *
  * A document with hundreds of megabytes of pictures is better saved with
  * `ow_doc_document_save_pdf_path`: in memory its PDF is beside the pictures, which can take
- * more than 1 GiB, and cropped pictures that there is no memory left to cut are drawn as
- * grey boxes, which the report names.
+ * more than 1 GiB, and of several crops of one picture those that there is no memory left to
+ * cut are drawn as grey boxes, which the report names.
  *
  * Fails as `ow_doc_document_save_pdf_path` does, except for writing the file.
  *

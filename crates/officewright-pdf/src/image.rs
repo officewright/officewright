@@ -20,7 +20,7 @@ use miniz_oxide::inflate::{DecompressError, TINFLStatus};
 use crate::blocks::SideBySide;
 use crate::document::number;
 use crate::parts::{
-    ByRows, Cut, CutAllowance, CutPlane, Cuts, ImagePart, PixelRows, Reading, Turn, Uncut,
+    ByRows, Cut, CutAllowance, CutPlane, Cuts, Files, ImagePart, PixelRows, Reading, Turn, Uncut,
 };
 use crate::pixels::Pixels;
 use crate::planes::{Rows, unfiltered_rows};
@@ -663,15 +663,21 @@ impl ImageAllowance {
     }
 
     /// Limits the room for parts by what the files take ([`CutAllowance::beside`]).
-    pub(crate) fn beside(&mut self, files: usize, whole: usize, in_parts: usize) {
-        self.parts.beside(files, whole, in_parts);
+    pub(crate) fn beside(&mut self, files: Files) {
+        self.parts.beside(files);
     }
 
-    /// The room that each byte of a file adds from now on, in parts of a byte.
-    pub(crate) fn set_room_by_byte(&mut self, room: usize) {
-        self.parts.by_byte.1 = room;
+    /// Begins the parts of a file ([`CutAllowance::begin_file`]).
+    pub(crate) fn begin_file(&mut self, by_byte: usize, parts: usize, whole: bool) -> usize {
+        self.parts.begin_file(by_byte, parts, whole)
     }
 
+    /// Ends the parts of a file ([`CutAllowance::end_file`]).
+    pub(crate) fn end_file(&mut self, before: usize) {
+        self.parts.end_file(before);
+    }
+
+    /// The room that each byte of a file adds, in parts of a byte.
     pub(crate) fn room_by_byte(&self) -> usize {
         self.parts.by_byte.1
     }
@@ -2467,7 +2473,7 @@ fn read_png<'t>(
         };
         return Ok(read(format, None, cuts));
     }
-    if reading.memory > memory {
+    if reading.memory > memory && !allowance.parts.anyway {
         cuts.refuse();
         return Ok(read(Format::Decoded { space }, None, cuts));
     }
@@ -4256,6 +4262,81 @@ pub(crate) mod tests {
             let why = uncut.iter().map(|uncut| uncut.why).collect::<Vec<_>>();
             assert_eq!(why, [Uncut::Allowance], "{color_type}");
         }
+    }
+
+    /// A PNG image of noise, `side` pixels wide and high.
+    fn png_of_noise(side: u32, interlaced: bool) -> Vec<u8> {
+        let mut png = Png::new(side, side, 2, 8);
+        let mut state = side;
+        png.pixels.iter_mut().flatten().for_each(|value| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            *value = u16::from((state >> 16) as u8);
+        });
+        png.interlaced = interlaced;
+        png.encode()
+    }
+
+    /// How many of `images` are not cut in a document in memory whose files, PDF and reading
+    /// may take `together`, the PDF as much as the files all the same, and how many are drawn
+    /// out of a whole image. The files are large together if they take more than `large` bytes.
+    fn uncut_in_memory(images: &[Image], together: usize, large: usize) -> (usize, usize) {
+        let mut doc = document_with(&images.iter().collect::<Vec<_>>());
+        let mut allowance = ImageAllowance::default();
+        allowance.parts.together = [together; 2];
+        allowance.parts.large = large;
+        doc.set_image_allowance(allowance);
+        let (pdf, uncut) = doc.into_bytes_naming_uncut().unwrap();
+        assert!(uncut.iter().all(|uncut| uncut.why == Uncut::Allowance));
+        (uncut.len(), forms_of(&pdf).len())
+    }
+
+    #[test]
+    fn one_part_of_a_file_is_not_given_up_for_memory_in_a_large_document() {
+        // The rows of an interlaced PNG image are in memory twice, and the blocks of a JPEG image
+        // take more than its file.
+        let jpeg = crate::jpeg::tests::file((320, 240), &COLOUR, 320, 0);
+        let part = |[w, h]: [u32; 2]| [16, 16, w, h];
+        for (file, part) in [
+            (png_of_noise(90, true), part([64, 64])),
+            (jpeg, part([304, 224])),
+        ] {
+            let file = Arc::<[u8]>::from(file);
+            let write = |parts: &[[u32; 4]], whole: bool, large: usize| {
+                let to_cut = ImageFile::from_bytes(Arc::clone(&file)).unwrap();
+                let parts = parts.iter().map(|&[x, y, w, h]| ImagePart::new(x, y, w, h));
+                let mut images: Vec<Image> = parts.map(|p| to_cut.part(p).unwrap()).collect();
+                images.extend(whole.then(|| Image::from_bytes(Arc::clone(&file)).unwrap()));
+                uncut_in_memory(&images, 0, large)
+            };
+            let all = file.len();
+            assert_eq!(write(&[part], false, all - 1), (0, 0));
+            // Files that are not large together, and one with several parts, have the limit.
+            assert_eq!(write(&[part], false, all), (1, 0));
+            assert_eq!(
+                write(&[part, [0, 0, part[2], part[3]]], false, all - 1),
+                (2, 0)
+            );
+            // A part of an image that is there whole too is drawn out of that.
+            assert_eq!(write(&[part], true, all - 1), (0, 1));
+        }
+    }
+
+    #[test]
+    fn what_one_part_leaves_of_the_room_of_its_file_is_for_no_other_file() {
+        // The larger file is cut first. Two parts of the other take twice as much as it does.
+        let [large, small] = [120, 90].map(|side| png_of_noise(side, false));
+        let mut images = parts_to_cut(&large, &[[0, 0, 10, 10]]);
+        images.extend(parts_to_cut(&small, &[[0, 0, 89, 90], [1, 0, 89, 90]]));
+        assert_eq!(uncut_in_memory(&images, 0, 0), (1, 0));
+
+        // What is left beside the larger file is for the parts of the other alone: these two
+        // take 1.3 times as much as it does.
+        let mut images = parts_to_cut(&large, &[[0, 0, 10, 10]]);
+        images.extend(parts_to_cut(&small, &[[0, 0, 60, 90], [1, 0, 60, 90]]));
+        let beside =
+            |hundredths: usize| 2 * (large.len() + small.len()) + small.len() * hundredths / 100;
+        assert_eq!(uncut_in_memory(&images, beside(45), 0), (0, 0));
+        assert_eq!(uncut_in_memory(&images, beside(20), 0), (1, 0));
     }
 
     #[test]

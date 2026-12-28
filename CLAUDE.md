@@ -96,12 +96,13 @@ crates/
                         then drawn, a cropped image that is damaged, a JPEG image of a rare kind
                         and a picture past what cutting a document's images may take, which grows
                         with their files (`ImageAllowance`) and, for a PDF in memory, ends where
-                        the document would take more than 1 GiB, 1.3 GiB with more than 300 MB of
-                        pictures, or, with more than 640 MiB of them, twice their size and the
-                        reading of one (not yet: turned and mirrored EMF and WMF pictures are drawn
-                        upright, in the room of that frame, each reported), a picture turned by
-                        about a quarter taking the room of its turned frame in its line and from the
-                        text around it, as Word gives it in the modes of Word 2010 and later (from
+                        the document would take more than 1 GiB or, with more than 300 MB of
+                        pictures, 1.3 GiB or twice their size, where a picture with one crop alone
+                        is cut all the same, however much memory that takes (not yet: turned and
+                        mirrored EMF and WMF pictures are drawn upright, in the room of that frame,
+                        each reported), a picture turned by about a quarter taking the room of its
+                        turned frame in its line and from the text around it, as Word gives it in
+                        the modes of Word 2010 and later (from
                         which angle on, and that it takes that of its upright frame in older
                         modes, are hypotheses, the second reported where the turned frame reaches
                         past that room), EMF and

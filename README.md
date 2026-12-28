@@ -200,7 +200,7 @@ int main(void) {
 
 `ow_doc_document_open_bytes` and `ow_doc_document_save_pdf_bytes` do the same in
 memory; save a document with hundreds of megabytes of pictures to a path, so that its PDF takes
-no memory beside them and more of the cropped ones can be cut. From Rust,
+no memory beside them and more crops of one picture can be cut out of it. From Rust,
 `officewright_doc::Document::open` and `save_pdf_path` do it, with the crate's feature `pdf`.
 
 ## Command line

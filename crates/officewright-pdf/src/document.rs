@@ -20,6 +20,7 @@ use crate::link::{
     CheckedLinkTarget, Destination, Destinations, Link, LinkTargets, MAX_LINKS, Target,
 };
 use crate::numbered::Numbered;
+use crate::parts::Files;
 use crate::path::check_range;
 use crate::stream::{StreamObject, stream_object};
 use crate::{
@@ -679,8 +680,7 @@ impl Document {
         let mut parts_of: HashMap<*const u8, Vec<usize>> = HashMap::new();
         // The object of the whole image of a file, and its size.
         let mut whole_of: HashMap<*const u8, (usize, (u32, u32))> = HashMap::new();
-        // The bytes of the files that are in the document whole, and in parts alone.
-        let (mut whole, mut in_parts) = (0_usize, 0_usize);
+        let mut files = Files::default();
         for (index, image) in images.iter().enumerate() {
             let image = image.borrow();
             if let Some(file) = image.file_to_cut() {
@@ -689,7 +689,7 @@ impl Document {
                 let first = first_objects.get(index).copied().unwrap_or_default();
                 let size = (image.width(), image.height());
                 if whole_of.insert(file, (first, size)).is_none() {
-                    whole = whole.saturating_add(image.file_len());
+                    files.whole = files.whole.saturating_add(image.file_len());
                 }
             }
         }
@@ -697,12 +697,16 @@ impl Document {
             if !whole_of.contains_key(file) {
                 let part = parts.first().and_then(|&index| images.get(index));
                 let length = part.map_or(0, |part| part.borrow().file_len());
-                in_parts = in_parts.saturating_add(length);
+                let of_these = match parts.len() {
+                    1 => &mut files.in_one_part,
+                    _ => &mut files.in_parts,
+                };
+                *of_these = of_these.saturating_add(length);
             }
         }
         let mut allowance = self.image_allowance.clone();
         if (out.memory)(&mut out.inner).is_some() {
-            allowance.beside(whole.saturating_add(in_parts), whole, in_parts);
+            allowance.beside(files);
         }
         let by_byte = allowance.room_by_byte();
         let mut uncut = Vec::new();
@@ -727,8 +731,7 @@ impl Document {
                 }
                 continue;
             };
-            // The file of an image that is in the document whole adds no room.
-            allowance.set_room_by_byte(if whole.is_some() { 0 } else { by_byte });
+            let room = allowance.begin_file(by_byte, parts.len(), whole.is_some());
             let mut due = vec![image];
             due.extend(
                 (parts.iter().skip(1))
@@ -809,6 +812,7 @@ impl Document {
                     waiting.push_front(part);
                 }
             }
+            allowance.end_file(room);
         }
         // They are named in the order of the images, not in that of cutting.
         uncut.sort_by_key(|&(index, _)| index);

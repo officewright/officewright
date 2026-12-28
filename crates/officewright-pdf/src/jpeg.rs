@@ -122,7 +122,11 @@ fn cut_keeping(
     };
     // The parts of a smaller file take less too, and are all written whole.
     let large = data.len() > side_by_side;
-    let whole_memory = allowance.memory;
+    let whole_memory = if allowance.anyway {
+        usize::MAX
+    } else {
+        allowance.memory
+    };
     // What the parts that are cut take.
     let mut taken = 0_usize;
     // Each reading is the last for the first part that waits for it.
@@ -2032,7 +2036,11 @@ pub(crate) mod tests {
         by_byte: (0, 0),
         held: usize::MAX,
         together: [usize::MAX; 2],
+        large: usize::MAX,
         memory: usize::MAX,
+        one_part: None,
+        anyway: false,
+        above: 0,
     };
 
     /// `parts` of `file`, column, row, width and height of each, cut within `allowance` with at

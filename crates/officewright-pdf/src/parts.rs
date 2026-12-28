@@ -137,11 +137,28 @@ pub(crate) struct CutAllowance {
     /// written, but for those of the last part.
     pub(crate) held: usize,
     /// The bytes that the files of the images, the PDF and the reading of a file may take
-    /// together, if the PDF is made in memory: where the files take at most
-    /// [`LARGE`](Self::LARGE) bytes, and where they take more.
+    /// together, if the PDF is made in memory: where the files take at most `large` bytes, and
+    /// where they take more.
     pub(crate) together: [usize; 2],
+    pub(crate) large: usize,
     /// The bytes that the PDF and the reading of a file may take together.
     pub(crate) memory: usize,
+    /// The room that each byte of a file adds that one part is cut out of, if the files are
+    /// large together.
+    pub(crate) one_part: Option<usize>,
+    /// Whether the file is read even where the memory is short.
+    pub(crate) anyway: bool,
+    /// The room that the file added above its own bytes.
+    pub(crate) above: usize,
+}
+
+/// The bytes of the files of the images of a document: of those that the PDF holds whole, of
+/// those that one part alone is cut out of, and several.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Files {
+    pub(crate) whole: usize,
+    pub(crate) in_one_part: usize,
+    pub(crate) in_parts: usize,
 }
 
 impl Default for CutAllowance {
@@ -152,7 +169,11 @@ impl Default for CutAllowance {
             by_byte: (Self::WORK_BY_BYTE, Self::ROOM_BY_BYTE),
             held: Self::HELD,
             together: Self::TOGETHER,
+            large: Self::LARGE,
             memory: usize::MAX,
+            one_part: None,
+            anyway: false,
+            above: 0,
         }
     }
 }
@@ -183,7 +204,8 @@ impl CutAllowance {
     /// The files, the PDF and the reading of a file, 900 MiB, and 1200 MiB where the files are
     /// large. A program that has a PDF made in memory holds the document it is made of too, and
     /// converting takes 30 to 100 MiB beside them: a document takes no more than 1 GiB for the
-    /// sake of its parts, and a large one no more than 1.3 GiB.
+    /// sake of its parts, and a large one no more than 1.3 GiB for the sake of several parts of a
+    /// file.
     const TOGETHER: [usize; 2] = [900 << 20, 1200 << 20];
 
     /// The files of the images of a document that are large together, more than 300 MB.
@@ -212,30 +234,71 @@ impl CutAllowance {
             by_byte: (0, 0),
             held: Self::HELD,
             together: [usize::MAX; 2],
+            large: Self::LARGE,
             memory: usize::MAX,
+            one_part: None,
+            anyway: false,
+            above: 0,
         }
     }
 
     /// Leaves of the memory and of the room only what is left up to
-    /// [`together`](Self::together) beside images whose files take `files` bytes, those of them
-    /// that the PDF holds whole `whole`, and those that only parts are cut out of `cut`. The PDF
-    /// may take as much as the files all the same, and has the reading of one of them beside it
-    /// where they are [very large](Self::VERY_LARGE).
-    pub(crate) fn beside(&mut self, files: usize, whole: usize, cut: usize) {
+    /// [`together`](Self::together) beside the `files` of images. The PDF may take as much as the
+    /// files all the same, and has the reading of one of them beside it where they are
+    /// [very large](Self::VERY_LARGE).
+    ///
+    /// Of files that are large together, those that one part alone is cut out of have their room
+    /// whatever the others take, and are read however much the PDF takes, so that no such picture
+    /// is given up for want of memory. The limit is for the files that several parts are cut out
+    /// of, whose parts can take many times as much as they do.
+    pub(crate) fn beside(&mut self, files: Files) {
+        let Files {
+            whole,
+            in_one_part,
+            mut in_parts,
+        } = files;
+        let all = whole.saturating_add(in_one_part).saturating_add(in_parts);
         let [small, large] = self.together;
-        let together = if files > Self::LARGE { large } else { small };
-        let pdf = together.saturating_sub(files).max(files);
-        let reading = if files > Self::VERY_LARGE {
+        let is_large = all > self.large;
+        let together = if is_large { large } else { small };
+        let pdf = together.saturating_sub(all).max(all);
+        let reading = if all > Self::VERY_LARGE {
             Self::READING
         } else {
             0
         };
         self.memory = pdf.saturating_add(reading);
-        let parts = pdf.saturating_sub(whole);
-        let of_a_byte = Self::scaled(parts, Self::OF_A_BYTE, cut.max(1));
+        let mut left = pdf.saturating_sub(whole);
+        if is_large {
+            self.one_part = Some(self.by_byte.1);
+            left = left.saturating_sub(in_one_part);
+        } else {
+            in_parts = in_parts.saturating_add(in_one_part);
+        }
+        let of_a_byte = Self::scaled(left, Self::OF_A_BYTE, in_parts.max(1));
         self.by_byte.1 = self.by_byte.1.min(of_a_byte);
-        let by_files = Self::scaled(cut, self.by_byte.1, Self::OF_A_BYTE);
-        self.room = self.room.min(parts.saturating_sub(by_files));
+        let by_files = Self::scaled(in_parts, self.by_byte.1, Self::OF_A_BYTE);
+        self.room = self.room.min(left.saturating_sub(by_files));
+    }
+
+    /// Begins a file that `parts` parts are cut out of: each of its bytes adds the room
+    /// `by_byte`, that of [`one_part`](Self::one_part) if it has one part alone, and none if the
+    /// document shows it `whole` too. Returns the room before it.
+    pub(crate) fn begin_file(&mut self, by_byte: usize, parts: usize, whole: bool) -> usize {
+        let one_part = self.one_part.filter(|_| parts == 1 && !whole);
+        self.by_byte.1 = one_part.unwrap_or(if whole { 0 } else { by_byte });
+        self.anyway = one_part.is_some();
+        self.above = 0;
+        self.room
+    }
+
+    /// Ends a file, `before` which there was that room. What one part alone leaves of the room of
+    /// its file is for no other file, and what it takes above the bytes of its file is taken off
+    /// the room of the others.
+    pub(crate) fn end_file(&mut self, before: usize) {
+        if self.anyway {
+            self.room = self.room.saturating_sub(self.above).min(before);
+        }
     }
 
     /// `length` times `factor` through `divisor`.
@@ -259,6 +322,7 @@ impl CutAllowance {
         self.work = self.work.saturating_add(bytes.saturating_mul(work));
         let room = Self::scaled(length, room, Self::OF_A_BYTE);
         self.room = self.room.saturating_add(room);
+        self.above = room.saturating_sub(length);
     }
 
     /// The compressed rows of `part` of an image whose rows are `data`, as `rows` says, and,
@@ -1245,40 +1309,110 @@ mod tests {
     #[test]
     fn files_and_what_is_written_of_them_leave_less_room_near_a_gibibyte() {
         const MIB: usize = 1 << 20;
-        // Files that are only cut, files that are whole, the room for parts beside that of the
-        // files, all of it, and what the PDF and the reading of a file may take.
-        for (cut, whole, left, all, memory) in [
-            (0, 0, 96, 96, 900),
-            (100, 0, 96, 296, 800),
-            (200, 80, 96, 496, 620),
-            (286, 0, 42, 614, 614),
-            (0, 286, 96, 96, 614),
-            // Together they are large.
-            (287, 0, 96, 670, 913),
-            (384, 0, 48, 816, 816),
-            (100, 400, 96, 296, 700),
-            (512, 0, 0, 688, 688),
-            (128, 448, 0, 176, 624),
+        // Files with one part, files with several, files that are whole, the room for parts
+        // beside that of the files, that with the files with several, and what the PDF and the
+        // reading of a file may take.
+        for (one, several, whole, left, all, memory) in [
+            (0, 0, 0, 96, 96, 900),
+            (0, 100, 0, 96, 296, 800),
+            (100, 0, 0, 96, 96, 800),
+            (100, 100, 80, 96, 296, 620),
+            (0, 286, 0, 42, 614, 614),
+            (0, 0, 286, 96, 96, 614),
+            // Together they are large: what has one part takes as much as its files.
+            (0, 287, 0, 96, 670, 913),
+            (287, 0, 0, 96, 96, 913),
+            (0, 384, 0, 48, 816, 816),
+            (184, 200, 0, 96, 496, 816),
+            (300, 84, 0, 96, 264, 816),
+            (0, 100, 400, 96, 296, 700),
+            (0, 512, 0, 0, 688, 688),
+            (400, 112, 0, 64, 288, 688),
+            (0, 128, 448, 0, 176, 624),
             // The PDF takes as much as the files.
-            (600, 0, 0, 600, 600),
-            (640, 0, 0, 640, 640),
-            (641, 0, 0, 641, 897),
-            (64, 800, 0, 64, 1120),
+            (0, 600, 0, 0, 600, 600),
+            (600, 0, 0, 0, 0, 600),
+            (0, 640, 0, 0, 640, 640),
+            (0, 641, 0, 0, 641, 897),
+            (500, 300, 0, 0, 300, 1056),
+            (0, 64, 800, 0, 64, 1120),
         ] {
             let mut allowance = CutAllowance::default();
-            allowance.beside((cut + whole) * MIB, whole * MIB, cut * MIB);
-            assert_eq!(allowance.room, left * MIB, "{cut} {whole}");
-            assert_eq!(allowance.memory, memory * MIB, "{cut} {whole}");
-            allowance.add_file(cut * MIB);
+            allowance.beside(Files {
+                whole: whole * MIB,
+                in_one_part: one * MIB,
+                in_parts: several * MIB,
+            });
+            let case = format!("{one} {several} {whole}");
+            assert_eq!(allowance.memory, memory * MIB, "{case}");
+            let is_large = one + several + whole > 286;
+            assert_eq!(allowance.one_part, is_large.then_some(512), "{case}");
+            let by_byte = allowance.by_byte.1;
+            assert_eq!(allowance.begin_file(by_byte, 2, false), allowance.room);
+            allowance.add_file(several * MIB);
+            let mut expected = all;
+            if !is_large {
+                // Those with one part are as the others.
+                allowance.add_file(one * MIB);
+                expected += 2 * one;
+            }
             // Up to a part of a byte for each byte of the files.
-            let missing = all * MIB - allowance.room;
-            assert!(missing <= cut * MIB / 256, "{cut} {whole} {missing}");
+            let missing = expected * MIB - allowance.room;
+            assert!(missing <= several * MIB / 256, "{case} {missing}");
+            assert!(left * MIB <= allowance.room, "{case}");
         }
         // An allowance whatever the size of the files stays as it is.
         let mut fixed = CutAllowance::fixed(1, 2 << 30);
-        fixed.beside(2000 * MIB, 1000 * MIB, 1000 * MIB);
+        fixed.beside(Files {
+            whole: 1000 * MIB,
+            in_one_part: 500 * MIB,
+            in_parts: 500 * MIB,
+        });
         assert_eq!(fixed.room, 2 << 30);
         assert!(fixed.memory > 1 << 40);
+    }
+
+    #[test]
+    fn a_file_with_one_part_has_its_own_room_in_a_large_document() {
+        const MIB: usize = 1 << 20;
+        let mut allowance = CutAllowance::default();
+        allowance.beside(Files {
+            in_one_part: 600 * MIB,
+            ..Files::default()
+        });
+        let by_byte = allowance.by_byte.1;
+        assert_eq!(allowance.room, 0);
+        // One that takes less than its file, one that takes more, and one that is damaged.
+        for (added, taken) in [(10, 4), (10, 15), (0, 0)] {
+            let before = allowance.begin_file(by_byte, 1, false);
+            if added > 0 {
+                allowance.add_file(added * MIB);
+            }
+            assert!(allowance.anyway);
+            assert_eq!(allowance.room, 2 * added * MIB);
+            allowance.room -= taken * MIB;
+            allowance.end_file(before);
+            assert_eq!(allowance.room, 0);
+        }
+        // What a part takes above its file is taken off the room of the others, no more.
+        allowance.room = 50 * MIB;
+        for (added, taken, left) in [(10, 4, 50), (10, 15, 45), (10, 20, 35), (0, 0, 35)] {
+            let before = allowance.begin_file(by_byte, 1, false);
+            if added > 0 {
+                allowance.add_file(added * MIB);
+            }
+            allowance.room -= taken * MIB;
+            allowance.end_file(before);
+            assert_eq!(allowance.room, left * MIB, "{added} {taken}");
+        }
+        // A file with several parts, or one the document shows whole too, has no such room.
+        for (parts, whole) in [(2, false), (1, true)] {
+            let before = allowance.begin_file(by_byte, parts, whole);
+            allowance.add_file(10 * MIB);
+            assert!(!allowance.anyway);
+            assert_eq!(allowance.room, before);
+            allowance.end_file(before);
+        }
     }
 
     /// The rows of an image of noise, 1024 by 2048 grey pixels, are cut one by one into `count`
