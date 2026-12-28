@@ -1259,59 +1259,201 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_after_text_at_the_end_widens_a_column_only_to_its_stop() {
+    fn a_column_with_position_tabs_is_as_wide_as_its_lines_need() {
         use crate::fonts::Fonts;
         use crate::ir::{
-            CompatMode, DocumentSettings, Indent, Inline, PositionTab, PositionTabAlignment,
-            RunFonts, RunStyle,
+            BreakClear, CompatMode, DocumentSettings, Indent, Inline, Level, LevelTextPart,
+            ListDefinition, ListInstance, ListItem, PositionTab, PositionTabAlignment,
+            PositionTabBase, RunFonts, RunStyle, Suffix, TabKind, TabStop,
         };
-        use crate::testing::{book, minimal};
-        // A row of a price list: text, a tab to the column's edge, a number and an ordinary
-        // tab. The test font at 10 pt: `A` 6 pt, a space 2.5 pt; a tab stop every 36 pt.
-        let book = book(vec![minimal()]);
-        let measure = |mode, end_indent, text: &str, number: &str| {
+        use crate::testing::{book, minimal, with_hyphen, with_soft_hyphen};
+        use CompatMode::{Word2007, Word2010, Word2013};
+        use PositionTabAlignment::{Center, End, Start};
+        // The test font at 10 pt: `Á` and the hyphen 6 pt, a space 2.5 pt; a tab stop every
+        // 36 pt. In the content, `A` stands for `Á`, `l`, `c` and `r` for position tabs from
+        // the margins and `L`, `C` and `R` for those from the indents.
+        let book = book(vec![with_soft_hyphen(with_hyphen(minimal()))]);
+        let measure = |mode, content: &str, label: Option<Suffix>, indent, stop| {
             let mut document = Document::new(DocumentSettings::default().with_compat_mode(mode));
             let style = document.add_run_style(
                 RunStyle::default()
                     .with_fonts(RunFonts::new("Officewright Test"))
                     .with_size(Pt(10.0)),
             );
-            let tab = PositionTab::default().with_alignment(PositionTabAlignment::End);
-            let indent = Indent::default().with_end(Pt(end_indent));
+            let inlines: Vec<_> = content
+                .chars()
+                .map(|ch| {
+                    let alignment = match ch.to_ascii_lowercase() {
+                        'l' => Start,
+                        'c' => Center,
+                        'r' => End,
+                        '\t' => return Inline::tab(style),
+                        '\n' => return Inline::line_break(BreakClear::None, style),
+                        '-' => return Inline::soft_hyphen(style),
+                        'a' => return Inline::text("Á", style),
+                        _ => return Inline::text(ch.to_string(), style),
+                    };
+                    let base = if ch.is_lowercase() {
+                        PositionTabBase::Margins
+                    } else {
+                        PositionTabBase::Indents
+                    };
+                    let tab = PositionTab::default().with_alignment(alignment);
+                    Inline::position_tab(tab.with_base(base), style)
+                })
+                .collect();
+            let list = label.map(|suffix| {
+                let level = Level::default()
+                    .with_text([LevelTextPart::Literal("Á".into())])
+                    .with_suffix(suffix);
+                let list = document.add_list(ListDefinition::default().with_levels([level]));
+                ListItem::new(
+                    document.add_list_instance(ListInstance::new(list)),
+                    0,
+                    style,
+                )
+            });
+            let stop: Option<(TabKind, f64)> = stop;
+            let stops =
+                stop.map(|(kind, at)| TabStop::default().with_position(Pt(at)).with_kind(kind));
             let paragraph = Paragraph::new(style)
-                .with_props(ParagraphProps::default().with_indent(indent))
-                .with_inlines([
-                    Inline::text(text, style),
-                    Inline::position_tab(tab, style),
-                    Inline::text(number, style),
-                    Inline::tab(style),
-                ]);
-            let (mut fonts, mut shaper) = (Fonts::new(&book), Shaper::new());
+                .with_props(
+                    ParagraphProps::default()
+                        .with_indent(indent)
+                        .with_tabs(stops),
+                )
+                .with_list(list)
+                .with_inlines(inlines);
             let location = Location::default();
+            let label = paragraph.list().and_then(|item| {
+                crate::lists::Counters::default().label(&document, &item, &location)
+            });
+            let content = (&paragraph, label.as_ref());
+            let (mut fonts, mut shaper) = (Fonts::new(&book), Shaper::new());
             let with = (&mut fonts, &mut shaper);
-            let width = content_widths(&document, (&paragraph, None), with, &location, None).1;
+            let width = content_widths(&document, content, with, &location, None).1;
             let with = (&mut fonts, &mut shaper);
-            let cell = lay_out_in_cell(&document, (&paragraph, None), width, with, &location, None);
+            let cell = lay_out_in_cell(&document, content, width, with, &location, None);
             (width.0, cell.lines.len())
         };
-        let (old, new) = (CompatMode::Word2007, CompatMode::Word2013);
+        let (space, tab, bare) = (
+            Some(Suffix::Space),
+            Some(Suffix::Tab),
+            Some(Suffix::Nothing),
+        );
+        let none = Indent::default();
+        let end = |at: f64| none.with_end(Pt(at));
+        let start = |at: f64| none.with_start(Pt(at));
+        let row = "AAAAAAAAArAAAA\t";
+        // The content, the suffix of a list label `A` before it, the indents and a tab stop;
+        // the width and the lines before mode 15, and in it.
         let cases = [
-            // The text and the number take 78 pt. The line goes on 10.8 pt past the column's
-            // edge, and from 97.2 on the stop at 108 lies on it.
-            (new, -10.8, "AAAAAAAAA", "AAAA", 97.2, 1),
-            // With no room past the edge, the tab goes to the next line in every column.
-            (new, 0.0, "AAAAAAAAA", "AAAA", 78.0, 2),
-            // Before mode 15 it reaches the end of the line in any column.
-            (old, 0.0, "AAAAAAAAA", "AAAA", 78.0, 1),
-            // But not after a space that hangs past the end.
-            (old, 0.0, "AAAAAAAAA", "AAAA ", 80.5, 1),
+            // A row of a price list: a text, a number at the column's edge and an ordinary
+            // tab. They take 78 pt, and the line goes on 10.8 or 5.4 pt past the column's
+            // edge. Before mode 15 the tab reaches the end of the line. In mode 15 it needs
+            // its stop, and from 97.2 or 102.6 on the stop at 108 lies on the line. With no
+            // room past the edge, the tab goes to the next line in every column.
+            (row, None, end(-10.8), None, (67.2, 1), (97.2, 1)),
+            (row, None, end(-5.4), None, (72.6, 1), (102.6, 1)),
+            (row, None, none, None, (78.0, 1), (78.0, 2)),
+            // A tab does not stay on the line after a space that hangs past the end; on the
+            // next line, the space hangs at the end of the first.
+            ("AAAArAAA \t", None, none, None, (44.5, 1), (42.0, 2)),
+            // The space after a label takes room before a position tab, but a label past the
+            // tab's place needs none; and the label's own tab reaches the end in every mode.
+            ("r", space, none, None, (8.5, 1), (8.5, 1)),
+            ("c", bare, none, None, (6.0, 1), (6.0, 1)),
+            ("r", tab, none, None, (6.0, 1), (6.0, 1)),
+            // Text after a tab has room once the tab goes to its stop, 36 pt; without text it
+            // needs the stop in mode 15 only.
+            ("AA\tAAr", None, none, None, (48.0, 1), (48.0, 1)),
+            ("AAAA\tr", None, none, None, (24.0, 1), (36.0, 1)),
+            // An end stop past the end is at the end in mode 15; a centre or decimal one is
+            // not.
+            (
+                "A\tAAr",
+                None,
+                none,
+                Some((TabKind::End, 100.0)),
+                (100.0, 1),
+                (18.0, 1),
+            ),
+            (
+                "A\tAAr",
+                None,
+                none,
+                Some((TabKind::Decimal, 100.0)),
+                (100.0, 1),
+                (100.0, 1),
+            ),
+            (
+                "A\tAAr",
+                None,
+                none,
+                Some((TabKind::Center, 100.0)),
+                (106.0, 1),
+                (106.0, 1),
+            ),
+            // The line starts in the column, also where only a tab is on it.
+            (
+                "\tr",
+                None,
+                start(40.0).with_end(Pt(10.0)),
+                None,
+                (50.0, 1),
+                (82.0, 1),
+            ),
+            // Each line of a break counts.
+            ("AAAArA\nA", None, none, None, (30.0, 2), (30.0, 2)),
+            ("ArA\nAAAA", None, none, None, (24.0, 2), (24.0, 2)),
+            // The first line ends at the soft hyphen, whose hyphen is at 36 + 6 + 6, within the
+            // 20 pt past the column's edge.
+            ("ArA\tA-AAA", None, end(-20.0), None, (28.0, 2), (28.0, 2)),
+            // At the paragraph's end it draws none, and hangs with the space before it.
+            ("rAAA -", None, none, None, (18.0, 1), (18.0, 1)),
+            // A tab after centred text, to a stop before the middle between the indents: 72
+            // in this column, in some wider ones past that middle.
+            ("AcA\tC", None, start(32.0), None, (112.0, 1), (112.0, 1)),
+            // So does a space after text take room before a tab to a place past the end.
+            (
+                "AA L",
+                None,
+                start(40.0).with_first_line(Pt(-40.0)),
+                None,
+                (14.5, 1),
+                (14.5, 1),
+            ),
+            // Text after a tab from the margins has the end indent for an ordinary tab: 20 pt
+            // past the number, where the stop at 72 lies from a column of 72 on.
+            (
+                "\tLAAcRAAAA\t ",
+                None,
+                start(20.0).with_end(Pt(20.0)),
+                None,
+                (64.0, 2),
+                (72.0, 2),
+            ),
+            // Text after a second tab to the end goes to the next line in every column, and
+            // there with all that follows before mode 15. In mode 15 the ordinary tab does.
+            ("r\trARAA AAA", None, none, None, (38.5, 2), (42.0, 3)),
+            // The middle of the column is not past the end indent; in a column of no width it
+            // is not either, but the end indent alone takes 40.
+            ("cR", None, end(40.0), None, (80.0, 1), (80.0, 1)),
         ];
-        for (mode, end_indent, text, number, width, lines) in cases {
-            let found = measure(mode, end_indent, text, number);
-            let case = (mode, end_indent, number, found);
-            assert!((width..width + 0.02).contains(&found.0), "{case:?}");
-            assert_eq!(found.1, lines, "{case:?}");
+        for (content, label, indent, stop, old, new) in cases {
+            for (mode, (width, lines)) in [(Word2007, old), (Word2010, old), (Word2013, new)] {
+                let found = measure(mode, content, label, indent, stop);
+                let case = (mode, content, label, indent, found);
+                assert!((width..width + 0.02).contains(&found.0), "{case:?}");
+                assert_eq!(found.1, lines, "{case:?}");
+            }
         }
+        // Two tabs, to stops at 296 and 324, and a space, which has no room before the last
+        // tab in any column narrower than that.
+        let far = Some((TabKind::End, 296.0));
+        let found = measure(Word2007, "\t\t rL", None, start(10.0), far);
+        assert!((326.5..326.52).contains(&found.0), "{found:?}");
+        assert_eq!(found.1, 2);
     }
 
     #[test]
@@ -1325,7 +1467,11 @@ mod tests {
         // Every order of up to three of these tabs and an ordinary one, with short and long
         // texts between them, in paragraphs with and without indents, before mode 15 and in it.
         let book = book(vec![minimal()]);
-        for mode in [CompatMode::Word2007, CompatMode::Word2013] {
+        for mode in [
+            CompatMode::Word2007,
+            CompatMode::Word2010,
+            CompatMode::Word2013,
+        ] {
             let settings = DocumentSettings::default().with_compat_mode(mode);
             let mut document = Document::new(settings);
             let style = document.add_run_style(
