@@ -705,9 +705,8 @@ impl Document {
             }
         }
         let mut allowance = self.image_allowance.clone();
-        if (out.memory)(&mut out.inner).is_some() {
-            allowance.beside(files);
-        }
+        let in_memory = (out.memory)(&mut out.inner).is_some();
+        allowance.beside(files, in_memory);
         let by_byte = allowance.room_by_byte();
         let mut uncut = Vec::new();
         // The files that parts are cut out of come first, those of the largest images before the
@@ -731,7 +730,7 @@ impl Document {
                 }
                 continue;
             };
-            let room = allowance.begin_file(by_byte, parts.len(), whole.is_some());
+            let others = allowance.begin_file(by_byte, parts.len(), whole.is_some());
             let mut due = vec![image];
             due.extend(
                 (parts.iter().skip(1))
@@ -812,7 +811,7 @@ impl Document {
                     waiting.push_front(part);
                 }
             }
-            allowance.end_file(room);
+            allowance.end_file(others);
         }
         // They are named in the order of the images, not in that of cutting.
         uncut.sort_by_key(|&(index, _)| index);

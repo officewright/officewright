@@ -662,9 +662,9 @@ impl ImageAllowance {
         self
     }
 
-    /// Limits the room for parts by what the files take ([`CutAllowance::beside`]).
-    pub(crate) fn beside(&mut self, files: Files) {
-        self.parts.beside(files);
+    /// Shares the room for parts out among the files ([`CutAllowance::beside`]).
+    pub(crate) fn beside(&mut self, files: Files, in_memory: bool) {
+        self.parts.beside(files, in_memory);
     }
 
     /// Begins the parts of a file ([`CutAllowance::begin_file`]).
@@ -673,8 +673,8 @@ impl ImageAllowance {
     }
 
     /// Ends the parts of a file ([`CutAllowance::end_file`]).
-    pub(crate) fn end_file(&mut self, before: usize) {
-        self.parts.end_file(before);
+    pub(crate) fn end_file(&mut self, others: usize) {
+        self.parts.end_file(others);
     }
 
     /// The room that each byte of a file adds, in parts of a byte.
@@ -4337,6 +4337,53 @@ pub(crate) mod tests {
             |hundredths: usize| 2 * (large.len() + small.len()) + small.len() * hundredths / 100;
         assert_eq!(uncut_in_memory(&images, beside(45), 0), (0, 0));
         assert_eq!(uncut_in_memory(&images, beside(20), 0), (1, 0));
+    }
+
+    #[test]
+    fn a_picture_of_few_colours_is_cut_whatever_the_others_take() {
+        // Its part takes more than twice its file, since the colours and the alpha of its
+        // palette are taken apart.
+        let mut flat = Png::new(300, 200, 3, 8);
+        flat.palette = Some(vec![200, 30, 30, 30, 200, 30, 30, 30, 200, 90, 90, 90]);
+        flat.transparency = Some(vec![255, 0, 128, 64]);
+        for (at, pixel) in flat.pixels.iter_mut().enumerate() {
+            let (x, y) = (at % 300, at / 300);
+            *pixel = vec![((x / 7) * (y / 5) % 4) as u16];
+        }
+        let flat = flat.encode();
+        let of_flat = [1, 1, 290, 190];
+        let noise = png_of_noise(150, false);
+        let twice = [[0, 0, 149, 150], [1, 0, 149, 150], [0, 1, 150, 149]];
+        for (in_memory, large) in [(true, 0), (false, 0), (true, 1 << 20), (false, 1 << 20)] {
+            let uncut = |images: &[Image], aside: [usize; 2]| {
+                let mut doc = document_with(&images.iter().collect::<Vec<_>>());
+                let mut allowance = ImageAllowance::default();
+                (allowance.parts.large, allowance.parts.together) = (large, [0; 2]);
+                (allowance.parts.room, allowance.parts.aside) = (0, aside);
+                doc.set_image_allowance(allowance);
+                let uncut = if in_memory {
+                    doc.into_bytes_naming_uncut().unwrap().1
+                } else {
+                    doc.write_naming_uncut(Vec::new()).unwrap()
+                };
+                let uncut = uncut.iter().map(|uncut| {
+                    assert_eq!(uncut.why, Uncut::Allowance);
+                    uncut.part.width()
+                });
+                uncut.collect::<Vec<_>>()
+            };
+            let aside = CutAllowance::default().aside;
+            let alone = parts_to_cut(&flat, &[of_flat]);
+            assert_eq!(uncut(&alone, [1; 2]), [290], "{in_memory} {large}");
+            assert_eq!(uncut(&alone, aside), [], "{in_memory} {large}");
+            // Several parts of the larger picture, which is cut first, take all there is for
+            // the others.
+            let mut images = parts_to_cut(&flat, &[of_flat]);
+            images.extend(parts_to_cut(&noise, &twice));
+            let of_noise = uncut(&images, aside);
+            assert!(!of_noise.is_empty(), "{in_memory} {large}");
+            assert!(!of_noise.contains(&290), "{in_memory} {large}");
+        }
     }
 
     #[test]

@@ -2028,6 +2028,7 @@ fn u16_at(data: &[u8], at: usize) -> Option<u16> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::parts::OnePart;
 
     /// Any work and room.
     const ANY: CutAllowance = CutAllowance {
@@ -2038,9 +2039,14 @@ pub(crate) mod tests {
         together: [usize::MAX; 2],
         large: usize::MAX,
         memory: usize::MAX,
-        one_part: None,
+        aside: [0; 2],
+        one_part: OnePart {
+            room: 0,
+            apart: None,
+        },
+        alone: false,
         anyway: false,
-        above: 0,
+        added: (0, 0),
     };
 
     /// `parts` of `file`, column, row, width and height of each, cut within `allowance` with at
