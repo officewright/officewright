@@ -12950,6 +12950,45 @@ def header_cut_room_2() -> Doc:
     )
 
 
+# The room below which Word cuts a header, with and without a footer (#548). Word's references
+# of E-header-cut-room and -2 cut with every room up to 30 pt, and their sections have an empty
+# footer; E-header-cut-threshold, whose sections have none, shows no cut with 19.9 pt on A5. So
+# each of these two documents asks one of the two. The header lies 35.4 pt from the edge where
+# its lines alone give the room; the rooms from 8 to 30 pt are set by its distance.
+HEADER_FOOTER_LINES = {"A4": range(44, 60, 2), "A5": range(24, 40, 2)}
+HEADER_BARE_ROOMS = (8, 10, 12, 14, 16, 18, 19, 21, 24, 30)
+
+
+def header_cut_footer(footer: bool) -> Doc:
+    cases = []
+    said = "an empty footer" if footer else "no footer"
+    for page, size, count in HEADER_ROOM_2_GROUPS:
+        def case(lines_: int, distance: int) -> None:
+            room = (size[1] - MARGIN - distance) / 20 - 12 * lines_
+            cases.append((f"{page}, header {lines_} at {distance / 20:g} pt, {said}, "
+                          f"{room:.1f} pt left", exact_lines_para("header", lines_), "",
+                          {"size": size, "header_distance": distance}))
+        for lines_ in HEADER_FOOTER_LINES.get(page, ()):
+            case(lines_, 708)
+        if not footer:
+            for room in HEADER_BARE_ROOMS:
+                case(count, size[1] - MARGIN - 240 * count - twips(room))
+    body, parts, last = cut_sections(cases, empty_footers=footer)
+    return Doc(
+        f"E-header-cut-{'empty' if footer else 'without'}-footer",
+        "With how much room left to the body Word stops cutting a header, "
+        + ("each section with an empty footer: 38.5 to 206.5 pt on A4 and 31.9 to 199.9 pt "
+           "on A5, set by the header's lines" if footer else
+           "no section with a footer: 38.5 to 206.5 pt on A4 and 31.9 to 199.9 pt on A5, set "
+           "by the header's lines, and 8 to 30 pt on A4, A3 and A5, set by its distance from "
+           "the top edge")
+        + "; headers of exact 12 pt lines",
+        body,
+        headers=parts,
+        last_section=last,
+    )
+
+
 # Line breaks inside Korean words (#806). In Word's reference of E-solidus-break case 20,
 # Word moves a whole Hangul word to the next line. There a syllable of Malgun Gothic at 11 pt
 # is 11.03 pt wide ("한국/조선" 48.36 pt with a solidus of Calibri); no reference measures
@@ -14470,6 +14509,8 @@ def documents() -> list[Doc]:
         line_gap_object(),
         rule_cell_width(),
         header_cut_room_2(),
+        header_cut_footer(True),
+        header_cut_footer(False),
         hangul_break(),
         lowered_foot_measure(),
         anchor_character_letter(),
