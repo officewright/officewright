@@ -16,6 +16,7 @@ exclude = [
   "tests/footnote_numbering.rs",
   "tests/hidden_drawings.rs",
   "tests/layout_corpus.rs",
+  "tests/other_font_names.rs",
   "tests/paragraph_units.rs",
   "tests/rule_width.rs",
   "tests/table_cell_margins_style.rs",
