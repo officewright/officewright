@@ -2145,7 +2145,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     let metrics = self.text_metrics(*item);
                     labels.push(metrics);
                     let glyphs = self.glyph_descent(*item);
-                    extent.add(no_descent(metrics), self.position(*item), glyphs);
+                    extent.place(no_descent(metrics), self.position(*item), glyphs);
                 }
                 PieceKind::Text { item, .. } => {
                     text = true;
@@ -2168,7 +2168,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                             label = true;
                             let metrics = self.style_metrics(style);
                             labels.push(metrics);
-                            extent.add_undrawn(no_descent(metrics));
+                            extent.place(no_descent(metrics), Pt(0.0), f64::NEG_INFINITY);
                         }
                         // The glyphs of a leader are raised with the tab's text.
                         if *leader != TabLeader::None {
@@ -2196,6 +2196,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                         extent.add_undrawn(metrics);
                     }
                 }
+            }
+        }
+        if !text {
+            for &metrics in &labels {
+                extent.grow(no_descent(metrics));
             }
         }
         // A line of text, or of an inline picture or text box, is as tall as what it
@@ -2340,10 +2345,14 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             // Word adds at 2 lines the 12.65 pt of its font (E-line-multiple-mixed and -14,
             // cases 24, 25, 27, 28, 38, 39, 41 and 42; #922). An empty line that counts above
             // counts here too. Hypotheses until a Word render: that so it is with raised text
-            // and in modes 11 and 12. Not laid out yet: a list label beside text counts here
-            // with its ascent and leading over the text's descent, where Word's lines 1.15
-            // apart in the list on page 4 of contract-hhs-teaming-agreement take the room of
-            // the text's font alone.
+            // and in modes 11 and 12.
+            //
+            // A list label beside text has no part in the room. In form-gsa-pacs-series-form
+            // (mode 15) Symbol bullets raise the lines of 12 pt Times New Roman text 1.15 apart
+            // by 0.84 to 0.97 pt, and the line after each stands 15.71 to 15.87 pt lower, the
+            // 15.87 pt of the text's font alone, where the bullet would make it 16.00; the list
+            // on page 4 of contract-hhs-teaming-agreement (mode 14) shows the same. On a line
+            // without text the label counts, a hypothesis until a Word render.
             LineSpacing::Multiple(factor) if factor >= 1.0 => {
                 let fonts = least.max(level_top + extent.level_descent);
                 let room = fonts * (factor - 1.0);
@@ -2352,8 +2361,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             // Lines closer than single are scaled whole: the text keeps its place in
             // the line (E-line-multiple, 0.5 and 0.83 lines). A line that a picture makes
             // taller than its text loses what the text's part loses (E-line-multiple-picture,
-            // 0.8 lines). That raised and lowered text is scaled with its shift is a hypothesis
-            // until a Word render.
+            // 0.8 lines). That raised and lowered text is scaled with its shift, and a list
+            // label taller than the text beside it with the line, are hypotheses until a Word
+            // render.
             LineSpacing::Multiple(factor) => {
                 let lost = 1.0 - factor;
                 let height = natural - text_part * lost;
@@ -2655,15 +2665,26 @@ impl Extent {
     /// Adds text with `metrics`, raised by `shift`, whose glyphs reach `glyphs` below the
     /// baseline.
     fn add(&mut self, metrics: LineMetrics, shift: Pt, glyphs: f64) {
+        self.place(metrics, shift, glyphs);
+        self.grow(metrics);
+    }
+
+    /// Counts a font of `metrics` for the room multiple line spacing adds.
+    fn grow(&mut self, metrics: LineMetrics) {
+        self.level_ascent = self.level_ascent.max(metrics.ascent.0);
+        self.level_top = self.level_top.max(metrics.ascent.0 + metrics.leading.0);
+        self.level_descent = self.level_descent.max(metrics.descent.0);
+    }
+
+    /// Makes room for text as [`add`](Self::add) does, but does not count its font for the
+    /// room multiple line spacing adds, as for a list label.
+    fn place(&mut self, metrics: LineMetrics, shift: Pt, glyphs: f64) {
         self.ascent = self.ascent.max(metrics.ascent.0 + shift.0);
         self.letters = self.letters.max(metrics.ascent.0 + shift.0);
         self.descent = self.descent.max(metrics.descent.0 - shift.0);
         self.top = self.top.max(metrics.ascent.0 + shift.0 + metrics.leading.0);
         self.glyphs = self.glyphs.max(glyphs);
         self.empty = false;
-        self.level_ascent = self.level_ascent.max(metrics.ascent.0);
-        self.level_top = self.level_top.max(metrics.ascent.0 + metrics.leading.0);
-        self.level_descent = self.level_descent.max(metrics.descent.0);
     }
 
     /// Adds an object `height` tall that stands on the baseline.
