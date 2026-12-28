@@ -284,7 +284,7 @@ fn the_first_line_is_drawn_from_the_top_and_synthetic_bold_is_stroked() -> TestR
 }
 
 #[test]
-fn damaged_and_turned_pictures_are_drawn_as_they_can_be_and_reported() -> TestResult {
+fn turned_pictures_are_drawn_turned_and_damaged_ones_as_grey_boxes_and_reported() -> TestResult {
     let book = book()?;
     let png = std::fs::read(repository().join("fuzz/seeds/png/rgb.png"))?;
     let document = document(|document, style| {
@@ -308,8 +308,11 @@ fn damaged_and_turned_pictures_are_drawn_as_they_can_be_and_reported() -> TestRe
         .iter()
         .map(|entry| entry.message())
         .collect();
+    assert_eq!(messages.len(), 2, "{messages:?}");
     assert!(
-        messages.iter().any(|message| message.contains("turned")),
+        messages
+            .iter()
+            .any(|message| message.contains("the room of their upright frame")),
         "{messages:?}"
     );
     assert!(
@@ -317,7 +320,18 @@ fn damaged_and_turned_pictures_are_drawn_as_they_can_be_and_reported() -> TestRe
         "{messages:?}"
     );
     let pdf = text(rendered.pdf())?;
-    // The turned picture is drawn upright; the damaged one is a grey box.
+    // The picture of 40 by 30 pt at the left margin, turned by a quarter about its centre:
+    // its lower left corner goes 5 pt to the right and 35 pt up. The damaged one is a grey
+    // box.
+    let matrix = pdf
+        .lines()
+        .find(|line| line.ends_with(" cm"))
+        .ok_or("no image drawn")?;
+    let numbers: Vec<f64> = matrix
+        .split(' ')
+        .filter_map(|word| word.parse().ok())
+        .collect();
+    assert_eq!(numbers.get(..5), Some(&[0.0, -40.0, 30.0, 0.0, 77.0][..]));
     assert!(pdf.contains(" Do"), "no image drawn");
     assert!(
         pdf.contains("0.753 0.753 0.753") || pdf.contains(".7529"),

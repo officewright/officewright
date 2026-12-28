@@ -108,7 +108,7 @@ The main things not laid out yet:
   leaves nothing, and cropped pictures that would take too much time or memory to cut, such as
   one with a thousand different crops, which are drawn as grey boxes: the PDF never holds the
   pixels a crop cuts off, though a cropped picture with a palette keeps all its colours;
-- rotated or mirrored pictures, which are drawn upright and not mirrored, pictures in
+- rotated or mirrored EMF and WMF pictures, which are drawn upright, pictures in
   formats other than PNG, JPEG, EMF and WMF, which are drawn as grey boxes, and the outlines
   and colour adjustments of pictures;
 - EMF and WMF pictures with text, such as the previews most embedded objects are shown by,

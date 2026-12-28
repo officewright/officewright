@@ -800,6 +800,7 @@
     "tests/corpus/word-rules/E-paragraph-units-normal.docx": "opened",
     "tests/corpus/word-rules/E-paragraph-units-sizes.docx": "opened",
     "tests/corpus/word-rules/E-paragraph-units.docx": "opened",
+    "tests/corpus/word-rules/E-picture-crop-metafile.docx": "opened",
     "tests/corpus/word-rules/E-picture-turned-14.docx": "opened",
     "tests/corpus/word-rules/E-picture-turned-angles.docx": "opened",
     "tests/corpus/word-rules/E-picture-turned.docx": "opened",
@@ -2815,14 +2816,14 @@
     "tests/corpus/word-rules/E-picture-turned-14.docx": {
       "line_agreement": 0.6121,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.8597,
-      "ssim_min": 0.683,
+      "ssim_mean": 0.894,
+      "ssim_min": 0.7132,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-picture-turned.docx": {
       "line_agreement": 0.622,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.8575,
+      "ssim_mean": 0.8892,
       "ssim_min": 0.6638,
       "text_score": 1.0
     },
@@ -3930,8 +3931,8 @@
     "tests/corpus/word-rules/E-vml-crop-rotate.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.966,
-      "ssim_min": 0.9039,
+      "ssim_mean": 0.9925,
+      "ssim_min": 0.9833,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-vml-pictures.docx": {
