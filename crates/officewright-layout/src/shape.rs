@@ -51,6 +51,8 @@ pub(crate) struct ShapingFace {
     heavy: Arc<OnceLock<bool>>,
     /// What each of its lookups can take, read when its work is first counted.
     costs: Arc<OnceLock<Costs>>,
+    /// Whether HarfRust was given text in it, and so keeps what it has read of it.
+    read: Arc<AtomicBool>,
 }
 
 impl ShapingFace {
@@ -89,6 +91,7 @@ impl ShapingFace {
             lookups,
             heavy: Arc::default(),
             costs: Arc::default(),
+            read: Arc::default(),
         }
     }
 
@@ -242,9 +245,9 @@ const MAX_GLYPHS_PER_CHARACTER: usize = 32;
 /// (2026-12-28) in 962 such files and 30 fonts of Google Fonts whose glyphs depend most on
 /// those around them: of 320 characters, sample texts of 15 scripts, the marks of 22 without
 /// a base, each mark repeated, and every Unicode block a font has, in order and at random,
-/// take at most 6,822 a character (the Urdu text in Gulzar), 2.4 times less, and in the
-/// other fonts at most 2,559 (all the Arabic letters in Noto Nastaliq Urdu), but for Noto
-/// Sans Duployan (#481). A shorter text takes at most 5,309 a character past
+/// take at most 6,972 a character (the Urdu text in Gulzar), 2.3 times less, and in the
+/// other fonts at most 2,705 (all the Arabic letters in Noto Nastaliq Urdu), but for Noto
+/// Sans Duployan (#481). A shorter text takes at most 5,481 a character past
 /// [`RUN_WORK_FLOOR`].
 const WORK_PER_CHARACTER: u64 = 16_384;
 
@@ -263,6 +266,11 @@ const DOCUMENT_WORK_PER_CHARACTER: u64 = WORK_PER_CHARACTER / 2;
 /// The work any layout may take besides, however short its text: as much as 8,192
 /// characters may at the most a run may take for each, eight seconds in a font made for it.
 const DOCUMENT_WORK_FLOOR: u64 = 1 << 27;
+
+/// What it costs, in visits, that HarfRust reads a face, for each lookup of it: it keeps 16
+/// bytes or more for each as long as the layout, while an entry of a lookup list takes two in
+/// the file, so [`DOCUMENT_WORK_FLOOR`] bounds the memory many faces can take.
+const READING_WORK: u64 = 32;
 
 /// The work a run or part of a run of `characters` characters may take.
 fn run_allowance(characters: u64) -> u64 {
@@ -623,7 +631,8 @@ fn lookup_of(message: &str) -> Option<(usize, bool)> {
 /// glyph, a change its rules make counts as a glyph that it goes on to visit and that costs it
 /// most, and what the count takes itself is part of it. So one allowance bounds them all
 /// ([`run_allowance`]). The glyphs a rule passes over while it matches, such as marks a lookup
-/// ignores, are not in it: HarfRust bounds those itself, by 4,096 for each character.
+/// ignores, are not in it: HarfRust bounds those itself, by 4,096 for each character it is
+/// given at once, and by 65,536 in all where they are fewer than 16.
 ///
 /// HarfRust calls [`Meter::go_on`] with a message before each lookup, and before each other
 /// step it can skip, and skips it when told so; the result is then given up. It also sends
@@ -1049,6 +1058,10 @@ fn shape_part(
     if least > run_allowance(characters) {
         face.refuse(Nominal::FaceWork);
         return Err(Nominal::FaceWork);
+    }
+    if !face.read.swap(true, Ordering::Relaxed) {
+        let read = face.lookups.saturating_mul(READING_WORK);
+        work.done = work.done.saturating_add(read);
     }
     let layout = document_allowance(work.characters.saturating_add(kept));
     if work.done.saturating_add(least) > layout {
@@ -2064,13 +2077,13 @@ mod tests {
         // Issue #405: runs that each take just under what a layout may for their characters
         // never take it past its allowance, however many there are, as a document of long
         // text in a face of many lookups does; not even with the work any layout may take
-        // done before.
+        // done before, but for what HarfRust reads of the face.
         let face = counted_face(1, DOCUMENT_WORK_PER_CHARACTER - 1);
         let text = "A".repeat(100);
         let request = ShapeRequest::default();
         let mut plans = Plans::default();
         let mut work = Work {
-            done: DOCUMENT_WORK_FLOOR,
+            done: DOCUMENT_WORK_FLOOR - 32 * face.lookups,
             ..Work::default()
         };
         for _ in 0..10 {
@@ -2087,6 +2100,38 @@ mod tests {
         let run = shape(&heavy, &text, &request, &mut plans, &mut work);
         assert_eq!((run.nominal(), work.over), (None, false));
         assert_eq!((face.refused(), heavy.refused()), (None, None));
+    }
+
+    #[test]
+    fn what_harfrust_keeps_of_each_face_counts_once() {
+        // It keeps something for each lookup, which takes two bytes in the file: a letter in
+        // each of many faces would have it keep that of all.
+        let request = ShapeRequest::default();
+        let mut work = Work::default();
+        let of_many_lookups = || {
+            let mut face = counted_face(1, WHOLE_RUN_LOOKUPS + 1);
+            face.lookups = 16_384;
+            face
+        };
+        let face = of_many_lookups();
+        for done in [33, 34] {
+            let run = shape(&face, "A", &request, &mut Plans::default(), &mut work);
+            assert_eq!(run.nominal(), None);
+            assert_eq!(work.done, done * 16_384);
+        }
+        // Of faces like that, HarfRust is given 248.
+        let mut work = Work {
+            done: 247 * 33 * 16_384,
+            ..Work::default()
+        };
+        for nominal in [None, Some(Nominal::DocumentWork)] {
+            let face = of_many_lookups();
+            let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
+            let run = shape(&face, "A", &request, &mut Plans::default(), &mut work);
+            assert_eq!(run.nominal(), nominal);
+            let given = HARFRUST_CALLS.with(std::cell::Cell::get) - calls;
+            assert_eq!(given, usize::from(nominal.is_none()));
+        }
     }
 
     #[test]
@@ -2107,7 +2152,7 @@ mod tests {
             &mut work,
         );
         assert_eq!(run.nominal(), None);
-        assert_eq!(work.done, run_allowance(64));
+        assert_eq!(work.done, run_allowance(64) + 32 * lookups);
         assert_eq!(face.refused(), None);
         let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
         let run = shape(
@@ -2447,7 +2492,8 @@ mod tests {
             &mut work,
         );
         assert_eq!(work.characters, 1000);
-        assert_eq!(work.done, (1000 + 6 * 32) * face.lookups);
+        // Besides, what HarfRust reads of the face counts, once.
+        assert_eq!(work.done, (32 + 1000 + 6 * 32) * face.lookups);
     }
 
     #[test]
