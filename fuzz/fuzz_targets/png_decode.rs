@@ -8,7 +8,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use officewright_pdf::{Document, Image, ImageAllowance, ImagePart, PageSize, Pt};
+use officewright_pdf::{Document, Image, ImageAllowance, ImagePart, PageSize, Pt, Uncut};
 
 const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -74,7 +74,12 @@ fuzz_target!(|data: &[u8]| {
     if u64::from(image.width()) * u64::from(image.height()) > 1 << 20 {
         return;
     }
-    let cut = parts.remove(0).expect("a part of a PNG image");
+    let cut = match parts.remove(0) {
+        Ok(cut) => cut,
+        // Its rows are too long to cut, or the file takes long to unpack.
+        Err(Uncut::Allowance) => return,
+        Err(why) => panic!("a part of a PNG image is not cut: {why:?}"),
+    };
     assert_eq!((cut.width(), cut.height()), part);
     let mut doc = Document::new();
     let Ok(page) = doc.add_page(PageSize::A4) else {
