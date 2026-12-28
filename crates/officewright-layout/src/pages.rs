@@ -10839,8 +10839,9 @@ mod tests {
             assert_eq!(kept(mode, 6, 3), [8, 1], "{mode:?}");
             assert_eq!(kept(mode, 7, 2), [8, 1], "{mode:?}");
         }
-        // A row taller than a page is cut on every page it reaches, without a report;
-        // its least height is filled by its last piece.
+        // A row taller than a page is cut on every page it reaches, without a report, each
+        // part as tall as its least height or as the page: no page has room for that, and
+        // the row starts on one that holds nothing else.
         let tall = document(|style| {
             let row = row_of(style, &[20], false).with_height(RowHeight::AtLeast(Pt(450.0)));
             one_section(vec![
@@ -10855,7 +10856,7 @@ mod tests {
             .iter()
             .map(|page| page.fragments.iter().map(|f| f.height.0).collect())
             .collect();
-        assert_eq!(heights, [vec![20.0, 140.0], vec![160.0], vec![150.0]]);
+        assert_eq!(heights, [vec![20.0], vec![160.0], vec![160.0], vec![160.0]]);
         assert!(messages(&report).is_empty(), "{report:?}");
         // A line taller than a page is put all the same, and reported.
         let huge = document(|style| {

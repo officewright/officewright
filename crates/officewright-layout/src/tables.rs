@@ -564,14 +564,14 @@ impl<'d, 'l> Prepared<'d, 'l> {
 
     /// Whether the first row of `laid` that is left stays on one page and is on none yet.
     pub(crate) fn keeps_next(&self, laid: &LaidBand<'d>) -> bool {
-        laid.put.is_none() && self.keeps_whole(laid.first())
+        !laid.begun && self.keeps_whole(laid.first())
     }
 
     /// Whether the first row of `laid` that is left goes to the next page whole only since it
     /// draws more on every page it is cut over than a row of Word's could
     /// ([`Self::within_word`]).
     pub(crate) fn wide(&self, laid: &LaidBand<'d>) -> bool {
-        laid.put.is_none() && !self.keeps_whole(laid.first()) && !self.within_word(laid.first())
+        !laid.begun && !self.keeps_whole(laid.first()) && !self.within_word(laid.first())
     }
 
     /// Whether row `row` draws on every page it is cut over no more than a row of Word's
@@ -776,7 +776,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             continued,
             measured_only,
             next_row: 0,
-            put: None,
+            begun: false,
             open: Vec::new(),
             above: Above::default(),
         }
@@ -863,10 +863,10 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// Word draws there), the merged cells across that line closed too
     /// ([`Self::closed_line`]). Hypotheses until a Word render: a cell's margins are kept
     /// above and below each piece of it, the pieces of a cut cell are aligned at their top
-    /// ([`Self::aligns`]), a row's least height is filled by its last piece as far as
-    /// its page leaves room, cells are cut each on its own, and a row of an exact height
-    /// is never cut inside. A row of more cells than Word holds, or next to one, is not
-    /// either ([`WORD_MAX_CELLS`]).
+    /// ([`Self::aligns`]), cells are cut each on its own, and a row of an exact height is
+    /// never cut inside. A row of more cells than Word holds, or next to one, is not either
+    /// ([`WORD_MAX_CELLS`]); one of a least height is where the page has room for that
+    /// ([`Self::part_least`]).
     pub(crate) fn piece(
         &self,
         laid: &mut LaidBand<'d>,
@@ -893,10 +893,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             .filter(|take| take.row < next && self.end(laid, take.row, take.cell) > next)
             .map(|take| (take.row, take.cell))
             .collect();
-        let before = laid.put.filter(|_| ended == 0).unwrap_or(0.0);
-        laid.put = cut
-            .inside
-            .then(|| before + cut.heights.last().copied().unwrap_or(0.0));
+        laid.begun = cut.inside;
         laid.next_row = next;
         laid.above = self.above(None, laid.first());
         Some(Piece {
@@ -1035,7 +1032,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             }
             // Nothing moves the first row of a page that holds nothing else further.
             let alone = offset == first && fresh;
-            let started = offset == first && laid.put.is_some();
+            let started = offset == first && laid.begun;
             if !self.cuts(row) || (self.keeps_whole(row) && !alone && !started) {
                 if alone {
                     self.take_row(laid, (offset, top), &mut cut, &mut merges);
@@ -1044,6 +1041,13 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 }
                 break;
             }
+            // Its part here is as tall as its least height at least, or, where nothing moves it
+            // further, as the room the page has for it.
+            let least = self.part_least(row);
+            if !alone && !started && top + least > limit + EPSILON {
+                break;
+            }
+            let least = least.min(limit - top);
             let at = (offset, top);
             let Some(own) = self.lines_of(laid, at, limit, alone, (&mut cut.takes, &merges)) else {
                 break;
@@ -1061,7 +1065,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 break;
             }
             cut.takes.extend(own.takes);
-            cut.heights.push(own.height);
+            cut.heights.push(own.height.max(least));
             cut.inside = true;
             break;
         }
@@ -1275,6 +1279,28 @@ impl<'d, 'l> Prepared<'d, 'l> {
         })
     }
 
+    /// The least height of each part of row `row`, below its top border, where pages cut it:
+    /// that of its height rule, 0 without one. A page with less room left takes nothing of
+    /// the row, even where lines of it would fit.
+    ///
+    /// Word's own page marks show it. In Apache POI's `bug65649.docx` (`corpus-ext/`) Word
+    /// moved a tied row of four lines and at least 47.3 pt whole where the rows above it
+    /// leave 42.2 pt, and cut one like it after a line of its text where they leave 48.1 pt;
+    /// and below what is left of the rows it cut inside, three of its pages end where they
+    /// do only when that is as tall as the whole least height again. It moved rows that no
+    /// merged cell ties whole too: that of at least 125.25 pt in LibreOffice's
+    /// `tdf123054.docx`, and that of at least 76.9 pt in its
+    /// `floattable-heading-split-hyphen.docx`. Hypotheses until a Word render: that the part
+    /// of such a row on its last page is as tall as the least height too, that a row taller
+    /// than a page by its least height alone moves to the next one as well, and that a page
+    /// with less room than that, but nothing else on it, is filled by its part.
+    fn part_least(&self, row: usize) -> f64 {
+        match self.table.rows().get(row).map(Row::height) {
+            Some(RowHeight::AtLeast(least)) => self.least_height(row, least),
+            _ => 0.0,
+        }
+    }
+
     /// Whether `cut` takes all that is left of `laid`.
     fn ends(&self, laid: &LaidBand<'d>, cut: &Cut) -> bool {
         !cut.inside && laid.next_row + cut.heights.len() >= laid.rows.len()
@@ -1382,7 +1408,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             })
         };
         let cells = || own().chain(self.ending(laid).map(|cell| (true, cell)));
-        if laid.put.is_none() && !self.cuts(laid.first()) || !cells().any(|(needed, _)| needed) {
+        if !laid.begun && !self.cuts(laid.first()) || !cells().any(|(needed, _)| needed) {
             return self.first_height(laid);
         }
         let margins = |cell: &LaidCell<'_>| cell.margins.top().0 + cell.margins.bottom().0;
@@ -1435,15 +1461,9 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 .fold(0.0, f64::max)
         };
         let rule = self.table.rows().get(row).map(Row::height);
-        if let Some(put) = laid.put.filter(|_| offset == laid.next_row) {
-            // That the pieces, each with its margins, make its least height together is a
-            // hypothesis: no Word render cuts such a row.
+        if laid.begun && offset == laid.next_row {
             let content = tallest(|merge| merge == Merge::Single, LaidCell::rest);
-            let height = match rule {
-                Some(RowHeight::AtLeast(least)) => content.max(self.least_height(row, least) - put),
-                _ => content,
-            };
-            return (content, height);
+            return (content, content.max(self.part_least(row)));
         }
         // A row with no cell of its own is as tall as the first line of the merged
         // cells that start in it, with their margins, and what is left of them makes
@@ -1601,7 +1621,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 continue;
             };
             // The rows it has on the page, and whether it starts there and ends there.
-            let starts = take.row > first || (take.row == first && laid.put.is_none());
+            let starts = take.row > first || (take.row == first && !laid.begun);
             let last = first + cut.heights.len();
             let ends = to < last || (to == last && !cut.inside);
             let from = take.row.saturating_sub(first);
@@ -1635,7 +1655,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             self.put_content((placed, ir), frame, drawn, &mut content, context.fonts);
         }
         self.paint_borders(shown, borders, &mut lines);
-        if laid.put.is_some() && cut.heights.len() == 1 {
+        if laid.begun && cut.heights.len() == 1 {
             let cost = behind.len() + lines.len();
             let decorated = cost <= *redraw;
             *redraw = if decorated { *redraw - cost } else { 0 };
@@ -2821,9 +2841,8 @@ pub(crate) struct LaidBand<'d> {
     measured_only: usize,
     /// The first of its rows that no page has whole yet, by its offset in the band.
     next_row: usize,
-    /// The height of the pieces of that row already put on pages, below their top
-    /// borders; `None` while none is.
-    put: Option<f64>,
+    /// Whether pages have parts of that row already.
+    begun: bool,
     /// The merged cells that start in a row before that one and go on into it or below it,
     /// each by its row, as an offset in the band, and its place there: in reading order.
     open: Vec<(usize, usize)>,
@@ -2854,7 +2873,7 @@ struct LaidCell<'d> {
 impl<'d> LaidBand<'d> {
     /// Whether a piece of it is on a page.
     pub(crate) fn started(&self) -> bool {
-        self.next_row > 0 || self.put.is_some()
+        self.next_row > 0 || self.begun
     }
 
     /// The first of its rows that no page has whole yet, in the table.
@@ -6745,22 +6764,24 @@ mod tests {
     }
 
     #[test]
-    fn the_pieces_of_a_cut_row_fill_its_least_height_with_its_cells_margins() {
-        // Hypothesis, as no Word render cuts a row that its least height makes taller: the
-        // pieces of a row of at least 200 pt, with margins of 5 pt above and 3 pt below,
-        // make 208 pt together, as the row does whole.
+    fn each_part_of_a_cut_row_has_its_least_height_with_its_cells_margins() {
+        // A row of fourteen lines of 20 pt and of at least 200 pt, with margins of 5 pt above
+        // and 3 pt below: 288 pt whole, and each part of it 208 pt or more; and one of eleven
+        // lines, 228 pt whole.
         let (document, style) = document(CompatMode::Word2013);
-        let table = Table::default()
-            .with_grid([Pt(100.0)])
-            .with_props(fixed_props())
-            .with_rows([row(vec![
-                cell(vec![lines(style, 6, "A")]).with_margins(Some(
-                    CellMargins::default()
-                        .with_top(Pt(5.0))
-                        .with_bottom(Pt(3.0)),
-                )),
-            ])
-            .with_height(RowHeight::AtLeast(Pt(200.0)))]);
+        let tables = [14, 11].map(|count| {
+            Table::default()
+                .with_grid([Pt(100.0)])
+                .with_props(fixed_props())
+                .with_rows([row(vec![
+                    cell(vec![lines(style, count, "A")]).with_margins(Some(
+                        CellMargins::default()
+                            .with_top(Pt(5.0))
+                            .with_bottom(Pt(3.0)),
+                    )),
+                ])
+                .with_height(RowHeight::AtLeast(Pt(200.0)))])
+        });
         let book = book(vec![minimal()]);
         let mut fonts = Fonts::new(&book);
         let mut shaper = Shaper::new();
@@ -6774,20 +6795,31 @@ mod tests {
             values: None,
             measured: &mut measured,
         };
-        let prepared = Prepared::new(&table, &[], Pt(200.0), &Location::default(), &mut context);
-        // The room of each piece in turn, and the heights: whole; three lines with the
-        // margins, and what is left of 208 pt; and that as far as the page leaves room.
-        let cases: [(&[Option<f64>], &[f64]); 3] = [
-            (&[None], &[208.0]),
-            (&[Some(70.0), Some(1000.0)], &[68.0, 140.0]),
-            (&[Some(70.0), Some(100.0)], &[68.0, 100.0]),
+        let prepared = tables
+            .each_ref()
+            .map(|table| Prepared::new(table, &[], Pt(200.0), &Location::default(), &mut context));
+        // Lines of it fit in 207 pt, but not the least height.
+        let flags = (false, true);
+        let laid = prepared[0].lay_out(0, &mut context);
+        assert!(prepared[0].trial(&laid, Some(207.0), flags).is_none());
+        // The table, the room of each piece in turn, and the heights: whole; ten lines with the margins
+        // in just that room, and eleven; and the lines left, as tall as the least height or as
+        // the page leaves room. Of eleven lines widow control leaves two for the next page,
+        // and the nine before them are as tall as the least height too.
+        type Case<'a> = (usize, &'a [Option<f64>], &'a [f64]);
+        let cases: [Case<'_>; 5] = [
+            (0, &[None], &[288.0]),
+            (0, &[Some(208.0), Some(1000.0)], &[208.0, 208.0]),
+            (0, &[Some(230.0), Some(1000.0)], &[228.0, 208.0]),
+            (0, &[Some(230.0), Some(100.0)], &[228.0, 100.0]),
+            (1, &[Some(210.0), Some(1000.0)], &[208.0, 208.0]),
         ];
         let mut budget = usize::MAX;
-        for (rooms, expected) in cases {
+        for (table, rooms, expected) in cases {
+            let prepared = &prepared[table];
             let mut laid = prepared.lay_out(0, &mut context);
             let mut heights = Vec::new();
             for &room in rooms {
-                let flags = (false, true);
                 let trial = prepared.trial(&laid, room, flags).expect("a trial").height;
                 let piece = prepared
                     .piece(&mut laid, (room, &mut budget), flags, &mut context)

@@ -229,6 +229,42 @@ fn a_merged_cell_stops_at_the_last_row_a_page_takes_whole() {
 }
 
 #[test]
+fn a_row_is_cut_inside_only_where_its_least_height_fits_and_has_it_on_each_page() {
+    // A row of two lines, one of five and at least 50 pt, and one of a line, under three and
+    // under four lines of text, the first two tied or not: with 60 pt left the second is cut
+    // after three lines, and its other two take 50 pt, two and a half lines, on the next page;
+    // with 40 pt left, where two lines would fit, it moves whole.
+    let second = |text: &[&str]| text.iter().map(|&page| page.to_owned()).collect::<Vec<_>>();
+    for (mode, tied) in MODES
+        .into_iter()
+        .flat_map(|mode| [(mode, true), (mode, false)])
+    {
+        let placed = |above| {
+            let (pages, _) = pages_in(mode, |style| {
+                let next = if tied { on(style) } else { cell(style, "n", 1) };
+                let first = if tied {
+                    top(style, "m", 1)
+                } else {
+                    cell(style, "m", 1)
+                };
+                let rows = vec![
+                    row([first, cell(style, "a", 2)]),
+                    row([next, cell(style, "b", 5)]).with_height(RowHeight::AtLeast(Pt(50.0))),
+                    row([cell(style, "k", 1), cell(style, "c", 1)]),
+                ];
+                after_text(style, above, rows)
+            });
+            let pages = columns(&pages);
+            pages.iter().map(|page| page[1].clone()).collect::<Vec<_>>()
+        };
+        let cut = second(&["3: a1 a2 b1 b2 b3", "0: b4 b5 | 2.5: c1"]);
+        assert_eq!(placed(3), cut, "{mode:?} {tied}");
+        let moved = second(&["4: a1 a2", "0: b1 b2 b3 b4 b5 c1"]);
+        assert_eq!(placed(4), moved, "{mode:?} {tied}");
+    }
+}
+
+#[test]
 fn the_second_of_two_tied_rows_is_cut_inside_unless_it_stays_on_one_page() {
     // Cases 03 and 04: a row of two lines and one of seven under two lines of text, the
     // page ending inside the second; with `w:cantSplit` on it, before it.
