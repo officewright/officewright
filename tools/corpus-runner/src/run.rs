@@ -112,26 +112,25 @@ fn run(options: &Options) -> Result<bool, String> {
         passed = false;
     }
     if let Some(path) = &options.baseline {
-        if options.update_baseline {
-            let mut baseline = Baseline::of(&report);
-            // A run that cannot score keeps the scores the baseline has.
-            if options.statuses_only && path.is_file() {
-                let old: Baseline = serde_json::from_str(&read(path)?)
-                    .map_err(|error| format!("{}: {error}", path.display()))?;
-                baseline.scores = old.scores;
-            }
+        if options.rewrite_baseline {
+            write_json(path, &Baseline::of(&report))?;
+            println!("wrote the baseline {}", path.display());
+        } else if options.update_baseline {
+            let baseline = if !path.is_file() {
+                Baseline::of(&report)
+            } else if options.statuses_only {
+                // A run that cannot score keeps the scores the baseline has.
+                Baseline {
+                    scores: read_baseline(path)?.scores,
+                    ..Baseline::of(&report)
+                }
+            } else {
+                read_baseline(path)?.updated(&report)
+            };
             write_json(path, &baseline)?;
             println!("wrote the baseline {}", path.display());
         } else {
-            let baseline: Baseline = serde_json::from_str(&read(path)?)
-                .map_err(|error| format!("{}: {error}", path.display()))?;
-            if baseline.format != 1 {
-                return Err(format!(
-                    "{}: baseline format {}, this runner reads format 1",
-                    path.display(),
-                    baseline.format
-                ));
-            }
+            let baseline = read_baseline(path)?;
             let changes = if options.statuses_only {
                 report::compare_statuses(&baseline, &report)
             } else {
@@ -158,6 +157,19 @@ fn run(options: &Options) -> Result<bool, String> {
         }
     }
     Ok(passed)
+}
+
+fn read_baseline(path: &Path) -> Result<Baseline, String> {
+    let baseline: Baseline = serde_json::from_str(&read(path)?)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if baseline.format != 1 {
+        return Err(format!(
+            "{}: baseline format {}, this runner reads format 1",
+            path.display(),
+            baseline.format
+        ));
+    }
+    Ok(baseline)
 }
 
 /// Adds the file, or the Word documents under the directory, sorted. A path named on the
@@ -761,6 +773,7 @@ mod tests {
             report: None,
             baseline: None,
             update_baseline: false,
+            rewrite_baseline: false,
             allow_better: false,
             expected: None,
             timeout: Duration::from_secs(5),
@@ -808,6 +821,7 @@ mod tests {
             report: None,
             baseline: None,
             update_baseline: false,
+            rewrite_baseline: false,
             allow_better: false,
             expected: None,
             timeout: Duration::from_secs(5),
