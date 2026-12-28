@@ -3,6 +3,9 @@
 
 use officewright_core::Pt;
 
+use crate::docx::properties::on_off;
+use crate::units::half_points_measure;
+
 use super::drawing::Drawing;
 use super::properties::{PositionTabAlignment, PositionTabBase, TabLeader};
 use super::vml::{EmbeddedObject, VmlDrawing};
@@ -942,11 +945,41 @@ impl<'a> FormField<'a> {
             .filter(|data| data.is(&names.w, "ffData"))
             .flat_map(children)
             .filter_map(|child| match child.local_in(&names.w)? {
-                "checkBox" => Some(FormKind::CheckBox),
+                "checkBox" => Some(self.check_box(child)),
                 "ddList" => Some(FormKind::DropDown(self.chosen_entry(child).map(Into::into))),
                 _ => None,
             })
             .collect()
+    }
+
+    /// The state and the size of a check box (`w:checkBox`), as Word shows them
+    /// (`word-rules/E-form-fields.docx`, cases 02 to 27): it is on or off as `w:checked`
+    /// says, else as its default (`w:default`), else off, and as large as its text
+    /// (`w:sizeAuto`) or of the size `w:size` gives. That it is as large as its text when it
+    /// has neither, that `w:sizeAuto` counts before `w:size` where a file has both, against
+    /// the schema (ECMA-376 Part 1, §17.16.7), and that a value that is not valid is taken as
+    /// missing are hypotheses until a Word render.
+    fn check_box(self, element: Element<'a>) -> FormKind {
+        let names = &self.document.names;
+        let (mut checked, mut default) = (None, None);
+        let (mut size, mut automatic) = (None, None);
+        for child in element.children_through_alternates(names.mc) {
+            let on = || on_off(child, names, &mut |_, _, _| {});
+            match child.local_in(&names.w) {
+                Some("checked") => checked = checked.or_else(on),
+                Some("default") => default = default.or_else(on),
+                Some("sizeAuto") => automatic = automatic.or_else(on),
+                Some("size") => {
+                    let value = child.attribute(&names.w, "val");
+                    size = size.or_else(|| half_points_measure(value?, false));
+                }
+                _ => {}
+            }
+        }
+        FormKind::CheckBox {
+            checked: checked.or(default).unwrap_or(false),
+            size: size.filter(|_| automatic != Some(true)),
+        }
     }
 
     /// The entry a drop-down list shows (`w:ddList`): the one chosen (`w:result`), else its
@@ -981,9 +1014,10 @@ impl<'a> FormField<'a> {
 /// A form field that Word draws from its data, whatever result the document stores.
 #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
 // reason: only the translation into the layout IR reads it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum FormKind {
-    CheckBox,
+    /// A check box: whether it is on, and its size, none for that of its text.
+    CheckBox { checked: bool, size: Option<Pt> },
     /// A drop-down list, with the text of its chosen entry; none for the empty entry that a
     /// list without entries, or with a default past them, shows. That a chosen entry whose
     /// text is empty shows nothing at all is a hypothesis until a Word render.

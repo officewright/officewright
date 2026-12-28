@@ -180,6 +180,13 @@ pub(super) fn describe(inline: &ir::Inline) -> String {
         ir::Inline::Symbol { font, code, .. } => format!("symbol {font} {code:04X}"),
         ir::Inline::SoftHyphen { .. } => "soft hyphen".to_owned(),
         ir::Inline::NoBreakHyphen { .. } => "no-break hyphen".to_owned(),
+        ir::Inline::CheckBox { checked, size, .. } => {
+            let size = size.map_or("of its text".to_owned(), |size| format!("{} pt", size.0));
+            format!(
+                "check box {}, size {size}",
+                if *checked { "on" } else { "off" }
+            )
+        }
         ir::Inline::Field(field) => {
             let result: Vec<String> = field.result().iter().map(describe).collect();
             format!(

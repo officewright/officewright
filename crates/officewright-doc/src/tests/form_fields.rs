@@ -6,8 +6,6 @@ use super::layout::{contents, paragraphs, translate, work_of};
 use super::text_box_layout::{inline, shape};
 use super::*;
 
-const CHECK_BOXES: &str = "check boxes of legacy forms (FORMCHECKBOX) are not drawn, here and wherever else the document has them";
-
 const EN_SPACES: &str = "\u{2002}\u{2002}\u{2002}\u{2002}\u{2002}";
 
 fn text_run(text: &str) -> String {
@@ -38,13 +36,22 @@ fn list(inside: &str, entries: &[&str]) -> String {
     format!("<w:ddList>{inside}{entries}</w:ddList>")
 }
 
-/// The text of `inlines`, with the results of fields.
+/// A check box that is off, as large as its text, as [`shown`] writes it.
+const OFF: &str = "[off]";
+
+/// The text of `inlines`, with the results of fields, and check boxes with their state and
+/// their size, if they have one of their own.
 fn shown(inlines: &[ir::Inline]) -> String {
     let mut text = String::new();
     for inline in inlines {
         match inline {
             ir::Inline::Text { text: piece, .. } => text.push_str(piece),
             ir::Inline::Field(field) => text.push_str(&shown(field.result())),
+            ir::Inline::CheckBox { checked, size, .. } => {
+                let size = size.map_or(String::new(), |size| format!(" {}", size.0));
+                let state = if *checked { "on" } else { "off" };
+                text.push_str(&format!("[{state}{size}]"));
+            }
             _ => {}
         }
     }
@@ -247,7 +254,7 @@ fn a_field_of_a_note_or_a_text_box_is_around_the_form_fields_in_it() {
     let check_box = form("FORMCHECKBOX", "<w:checkBox/>", None, "");
     let inside = format!("<w:p>{begin}</w:p><w:p>{check_box}</w:p><w:p>{end}</w:p>");
     let alone = format!("<w:p>{check_box}</w:p>");
-    for (blocks, expected) in [(inside, vec![]), (alone, vec![CHECK_BOXES])] {
+    for (blocks, expected) in [(inside, ""), (alone, OFF)] {
         let notes = format!(
             r#"<w:footnotes xmlns:w="{W}"><w:footnote w:id="1">{blocks}</w:footnote></w:footnotes>"#
         );
@@ -258,9 +265,19 @@ fn a_field_of_a_note_or_a_text_box_is_around_the_form_fields_in_it() {
         let in_text_box = open(&format!("<w:p>{}</w:p>", inline(&shape("", &blocks, ""))));
         for document in [in_note, in_text_box] {
             let translation = translate(&document);
-            let report = translation.left_out();
-            let entries: Vec<&str> = report.iter().map(|entry| entry.message()).collect();
-            assert_eq!(entries, expected, "{blocks}");
+            assert!(translation.left_out().is_empty(), "{blocks}");
+            let inlines = paragraphs(&translation)[0].inlines();
+            let blocks = match &inlines[0] {
+                ir::Inline::NoteReference { note, .. } => {
+                    translation.document().note(*note).unwrap().blocks()
+                }
+                ir::Inline::Object(object) => match object.content() {
+                    ir::ObjectContent::TextBox(text_box) => text_box.blocks(),
+                    other => panic!("not a text box: {other:?}"),
+                },
+                other => panic!("neither a note nor a text box: {other:?}"),
+            };
+            assert_eq!(text_of(blocks), expected, "{blocks:?}");
         }
     }
 }
@@ -337,7 +354,8 @@ fn form_fields_nested_in_each_other_keep_their_marks_in_linear_time() {
         let (translation, work) = work_of(|work| work.inlines, || translate(&document));
         let paragraphs = paragraphs(&translation);
         let inlines = paragraphs[0].inlines();
-        assert_eq!(shown(inlines), "");
+        // The outermost is inside no other field.
+        assert_eq!(shown(inlines), OFF);
         let count =
             |of: fn(&ir::Inline) -> bool| inlines.iter().filter(|inline| of(inline)).count();
         assert_eq!(
@@ -372,17 +390,24 @@ fn the_data_are_those_the_name_of_the_field_asks_for() {
 }
 
 #[test]
-fn a_check_box_that_ends_in_the_next_paragraph_is_reported() {
+fn a_check_box_that_ends_in_the_next_paragraph_is_drawn_where_it_begins() {
     let field = form("FORMCHECKBOX", "<w:checkBox/>", Some("SPLIT"), "");
     let (open_field, end) = field.split_once("SPLIT").unwrap();
     let simple = format!(r#"<w:fldSimple w:instr="QUOTE">{open_field}</w:fldSimple>"#);
     // Inside the simple field Word draws no box.
     assert_eq!(shown_with_report(&simple), ("ab".to_owned(), Vec::new()));
-    let body = format!("<w:p>{open_field}</w:p><w:p>{end}</w:p>");
-    let translation = translate(&open(&body));
-    let report = translation.left_out();
-    let entries: Vec<&str> = report.iter().map(|entry| entry.message()).collect();
-    assert_eq!(entries, [CHECK_BOXES]);
+    let texts = |body: &str| -> Vec<String> {
+        let translation = translate(&open(body));
+        assert!(translation.left_out().is_empty(), "{body}");
+        let paragraphs = paragraphs(&translation);
+        let texts = paragraphs
+            .iter()
+            .map(|paragraph| shown(paragraph.inlines()));
+        texts.collect()
+    };
+    let (before, after) = (text_run("a"), text_run("b"));
+    let body = format!("<w:p>{before}{open_field}{after}</w:p><w:p>{end}{after}</w:p>");
+    assert_eq!(texts(&body), ["a[off]", "b"]);
     // So is one whose separator is there too, but not one in a field that ends there as well.
     let (begin, rest) = field
         .split_once(r#"<w:r><w:rPr></w:rPr><w:fldChar w:fldCharType="separate">"#)
@@ -390,13 +415,13 @@ fn a_check_box_that_ends_in_the_next_paragraph_is_reported() {
     let rest = rest.replace("SPLIT", "");
     let apart =
         format!(r#"<w:p>{begin}</w:p><w:p><w:r><w:fldChar w:fldCharType="separate">{rest}</w:p>"#);
-    assert_eq!(text_with_report(&apart).1, [CHECK_BOXES]);
+    assert_eq!(texts(&apart), [OFF, ""]);
     let outer = around("SPLIT");
     let (outer_begin, outer_end) = outer.split_once("SPLIT").unwrap();
     for (begin, rest) in [(open_field, end), (begin, "")] {
         let body =
             format!("<w:p>{outer_begin}{begin}</w:p><w:p>{rest}{outer_end}{outer_end}</w:p>");
-        assert_eq!(text_with_report(&body).1, Vec::<String>::new(), "{body}");
+        assert_eq!(texts(&body), ["", ""], "{body}");
     }
 }
 
@@ -412,6 +437,11 @@ fn a_form_field_that_ends_in_the_next_paragraph_keeps_its_result_there() {
         .map(|paragraph| shown(paragraph.inlines()))
         .collect();
     assert_eq!(texts, ["", "Stored"]);
+    // Nor does it show its entry here when its separator is there too.
+    let (begin, _) = field.split_once("SPLIT").unwrap();
+    let separator = r#"<w:r><w:rPr></w:rPr><w:fldChar w:fldCharType="separate"></w:fldChar></w:r>"#;
+    let begin = begin.strip_suffix(separator).unwrap();
+    assert_eq!(text_with_report(&format!("<w:p>{begin}</w:p><w:p/>")).0, "");
 }
 
 #[test]
@@ -472,25 +502,25 @@ fn formatting_that_an_entry_loses_is_reported() {
 }
 
 #[test]
-fn a_check_box_shows_no_text_and_is_reported_as_not_drawn_once() {
+fn a_check_box_stands_where_its_field_ends_whatever_result_is_stored() {
     let data = r#"<w:checkBox><w:sizeAuto/><w:default w:val="1"/></w:checkBox>"#;
     let stored = text_run("Stored");
     let field = |result, r_pr| form("FORMCHECKBOX", data, result, r_pr);
-    for boxes in [
-        field(None, ""),
-        field(Some(""), ""),
-        field(Some(""), "") + &field(None, ""),
+    for (boxes, expected) in [
+        (field(None, ""), "a[on]b"),
+        (field(Some(""), ""), "a[on]b"),
+        (field(Some(""), "") + &field(None, ""), "a[on][on]b"),
         // `word-rules/E-form-fields.docx`, cases 22 and 23.
-        field(Some(&stored), ""),
+        (field(Some(&stored), ""), "a[on]b"),
+        (
+            field(None, "").replace("FORMCHECKBOX", "formCheckBox"),
+            "a[on]b",
+        ),
     ] {
-        let (text, report) = shown_with_report(&boxes);
-        assert_eq!(
-            (text.as_str(), report),
-            ("ab", vec![CHECK_BOXES.to_owned()])
-        );
+        assert_eq!(shown_with_report(&boxes), (expected.to_owned(), Vec::new()));
     }
-    // One of a hidden run shows nothing in Word either, and one in the instruction of
-    // another field is part of it.
+    // One of a hidden run shows nothing, and one in the instruction of another field is part
+    // of it.
     let hidden = field(Some(""), "<w:vanish/>");
     let inside = format!(
         r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>{}<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
@@ -503,12 +533,156 @@ fn a_check_box_shows_no_text_and_is_reported_as_not_drawn_once() {
     );
     let split = field(Some("SPLIT"), "");
     let open_there = endless.replace(&field(Some(""), ""), split.split_once("SPLIT").unwrap().0);
+    // Only a field of this name with these data is one: not a text input, nor a field with
+    // the data of a list or with none, which Word does not take for a form field
+    // (MS-OI29500 2.1.518 a).
+    let list = list("", &["Alpha"]);
     for (boxes, text) in [
         (hidden, "ab"),
         (inside, "ab"),
         (endless, "a"),
         (open_there, "a"),
+        (form("FORMTEXT", data, None, ""), "ab"),
+        (form("FORMCHECKBOX", &list, None, ""), "ab"),
+        (form("FORMCHECKBOX", "", None, ""), "ab"),
     ] {
         assert_eq!(shown_with_report(&boxes), (text.to_owned(), Vec::new()));
     }
+}
+
+/// What the check box with the data `inside` shows, as [`shown`] writes it.
+fn check_box(inside: &str) -> String {
+    let data = format!("<w:checkBox>{inside}</w:checkBox>");
+    let (text, report) = shown_with_report(&form("FORMCHECKBOX", &data, Some(""), ""));
+    assert!(report.is_empty(), "{inside}: {report:?}");
+    text
+}
+
+#[test]
+fn a_check_box_is_on_or_off_as_checked_says_else_its_default() {
+    // Each value of an element, none where the element is missing, and what it says.
+    let values = [
+        (None, None),
+        (Some(""), Some(true)),
+        (Some(r#" w:val="1""#), Some(true)),
+        (Some(r#" w:val="true""#), Some(true)),
+        (Some(r#" w:val="on""#), Some(true)),
+        (Some(r#" w:val="0""#), Some(false)),
+        (Some(r#" w:val="false""#), Some(false)),
+        (Some(r#" w:val="off""#), Some(false)),
+        // No value of ST_OnOff, as a missing element: Office takes no white space around one.
+        (Some(r#" w:val="yes""#), None),
+        (Some(r#" w:val=" 1""#), None),
+        (Some(r#" w:val="""#), None),
+    ];
+    let element = |name: &str, value: Option<&str>| {
+        value.map_or(String::new(), |value| format!("<w:{name}{value}/>"))
+    };
+    for (checked, says) in values {
+        for (default, default_says) in values {
+            let inside = element("default", default) + &element("checked", checked);
+            let on = says.or(default_says).unwrap_or(false);
+            let expected = if on { "a[on]b" } else { "a[off]b" };
+            assert_eq!(check_box(&inside), expected, "{inside}");
+        }
+    }
+    // The first of several counts, and what an alternative holds is read.
+    let twice = r#"<w:checked/><w:checked w:val="0"/>"#;
+    assert_eq!(check_box(twice), "a[on]b");
+    let twice = r#"<w:default w:val="0"/><w:default/>"#;
+    assert_eq!(check_box(twice), "a[off]b");
+    assert_eq!(check_box(&fallback("<w:checked/>")), "a[on]b");
+}
+
+#[test]
+fn a_check_box_is_as_large_as_its_text_or_of_the_size_its_data_give() {
+    for (inside, expected) in [
+        ("", "a[off]b"),
+        ("<w:sizeAuto/>", "a[off]b"),
+        // Half-points, or a length with its unit.
+        (r#"<w:size w:val="20"/>"#, "a[off 10]b"),
+        (r#"<w:size w:val="21"/>"#, "a[off 10.5]b"),
+        (r#"<w:size w:val="12pt"/>"#, "a[off 12]b"),
+        // The automatic size counts, if it is on.
+        (r#"<w:size w:val="20"/><w:sizeAuto/>"#, "a[off]b"),
+        (
+            r#"<w:sizeAuto w:val="0"/><w:size w:val="20"/>"#,
+            "a[off 10]b",
+        ),
+        (r#"<w:sizeAuto w:val="0"/>"#, "a[off]b"),
+        (
+            r#"<w:sizeAuto/><w:sizeAuto w:val="0"/><w:size w:val="20"/>"#,
+            "a[off]b",
+        ),
+        // The first of several sizes that are lengths.
+        (r#"<w:size w:val="20"/><w:size w:val="40"/>"#, "a[off 10]b"),
+        // What is no length of half-points counts as missing.
+        (r#"<w:size/>"#, "a[off]b"),
+        (r#"<w:size w:val=""/>"#, "a[off]b"),
+        (r#"<w:size w:val="-20"/>"#, "a[off]b"),
+        (r#"<w:size w:val=" 20"/>"#, "a[off]b"),
+        (r#"<w:size w:val="large"/>"#, "a[off]b"),
+        (r#"<w:size w:val="99999999999999999999"/>"#, "a[off]b"),
+        // The layout keeps these to the sizes a font may have.
+        (r#"<w:size w:val="0"/>"#, "a[off 0]b"),
+        (r#"<w:size w:val="10000"/>"#, "a[off 5000]b"),
+    ] {
+        assert_eq!(check_box(inside), expected, "{inside}");
+    }
+}
+
+#[test]
+fn a_check_box_has_the_style_of_its_field_and_loses_what_text_loses() {
+    let stored = r"<w:r><w:rPr><w:b/><w:vanish/></w:rPr><w:t>Stored</w:t></w:r>";
+    let field = form("FORMCHECKBOX", "<w:checkBox/>", Some(stored), "<w:i/>");
+    // Neither the text before the field nor the mark that ends it gives the box its style.
+    let (begun, _) = field.rsplit_once("<w:i/>").unwrap();
+    let end = r#"<w:b/></w:rPr><w:fldChar w:fldCharType="end"/></w:r>"#;
+    let before = "<w:r><w:rPr><w:b/></w:rPr><w:t>Before</w:t></w:r>";
+    let translation = translate(&open(&format!("<w:p>{before}{begun}{end}</w:p>")));
+    let [_, ir::Inline::CheckBox { style, .. }] = paragraphs(&translation)[0].inlines() else {
+        panic!("a text and a check box");
+    };
+    let style = translation.document().run_style(*style).unwrap();
+    assert!(style.italic() && !style.bold() && !style.hidden());
+    // It gives a field around it that never ends its style, as text does.
+    let whole = around("SPLIT");
+    let (begin, _) = whole.split_once("SPLIT").unwrap();
+    let field = form("FORMCHECKBOX", "<w:checkBox/>", None, "<w:i/>");
+    let translation = translate(&open(&format!("<w:p>{begin}{field}</w:p>")));
+    let [ir::Inline::Field(outer)] = paragraphs(&translation)[0].inlines() else {
+        panic!("one field");
+    };
+    let style = translation.document().run_style(outer.style()).unwrap();
+    assert!(style.italic());
+    // What the format has that the layout does not draw is reported as for text.
+    let format = r#"<w:shadow/><w:bdr w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#;
+    let text = format!("<w:r><w:rPr>{format}</w:rPr><w:t>Alpha</w:t></w:r>");
+    let (_, expected) = shown_with_report(&text);
+    assert!(!expected.is_empty());
+    let field = form("FORMCHECKBOX", "<w:checkBox/>", None, format);
+    assert_eq!(
+        shown_with_report(&field),
+        ("a[off]b".to_owned(), expected.clone())
+    );
+    // Also of one that the paragraph ends, but not of one inside another field.
+    let field = form("FORMCHECKBOX", "<w:checkBox/>", Some("SPLIT"), format);
+    let (open_field, _) = field.split_once("SPLIT").unwrap();
+    let body = format!("<w:p>{open_field}</w:p><w:p/>");
+    assert_eq!(text_with_report(&body), (OFF.to_owned(), expected));
+    let inside = around(&form("FORMCHECKBOX", "<w:checkBox/>", None, format));
+    assert_eq!(shown_with_report(&inside), ("ab".to_owned(), Vec::new()));
+}
+
+#[test]
+fn thousands_of_check_boxes_take_time_in_proportion() {
+    let work = |count: usize| {
+        let data = "<w:checkBox><w:sizeAuto/><w:checked/></w:checkBox>";
+        let boxes = form("FORMCHECKBOX", data, Some(""), "").repeat(count);
+        let document = open(&format!("<w:p>{boxes}</w:p>"));
+        let (translation, work) = work_of(|work| work.inlines, || translate(&document));
+        assert_eq!(paragraphs(&translation)[0].inlines().len(), count);
+        work
+    };
+    assert_eq!(work(3000), 10 * work(300));
 }

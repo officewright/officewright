@@ -116,11 +116,14 @@ impl<'a> Translator<'a> {
                 },
             }
         }
-        let (inlines, check_box) = content.finish();
-        if check_box {
-            self.report_check_box();
+        // Every field still open ends with the paragraph: one that ends in a later paragraph
+        // keeps the result it has here, and the rest of that result reads as plain content
+        // there.
+        while !content.fields.is_empty() {
+            content.keep_list_for_later();
+            self.end_field(&mut content);
         }
-        inlines
+        content.out
     }
 
     /// The content of one run.
@@ -292,21 +295,12 @@ impl<'a> Translator<'a> {
         }
     }
 
-    /// A field's end.
+    /// A field's end. What the box or the entry of a form field loses of its format is
+    /// listed as for text.
     fn end_field(&mut self, content: &mut Content) {
-        match content.end() {
-            Ended::CheckBox => self.report_check_box(),
-            Ended::List(format) => self.report_run_features(&format, true),
-            Ended::Other => {}
+        if let Some(format) = content.end() {
+            self.report_run_features(&format, true);
         }
-    }
-
-    /// Reports a check box of a form that Word draws.
-    fn report_check_box(&mut self) {
-        self.report_once(
-            Once::FormCheckBox,
-            "check boxes of legacy forms (FORMCHECKBOX) are not drawn, here and wherever else the document has them",
-        );
     }
 
     /// A field's separator: its result starts, as a link for a `HYPERLINK` field.
@@ -501,7 +495,7 @@ struct Forms {
     kinds: Vec<FormKind>,
     /// Whether the mark is inside another field, in whatever paragraph that one begins.
     nested: bool,
-    /// The format of the mark, in which the entry of a list is drawn.
+    /// The format of the mark, in which a check box or the entry of a list is drawn.
     format: Option<Box<CharacterFormat>>,
 }
 
@@ -517,23 +511,13 @@ struct Form {
 /// empty entry of a list whose default is past its entries is as wide is a hypothesis.
 const EMPTY_ENTRY: &str = "\u{2002}\u{2002}\u{2002}\u{2002}\u{2002}";
 
-/// What a field was that has ended.
-enum Ended {
-    /// A check box of a form that Word draws: the IR has no place for the box.
-    CheckBox,
-    /// A drop-down list of a form that shows its entry, in this format.
-    List(Box<CharacterFormat>),
-    /// Another field, or a stray end.
-    Other,
-}
-
 /// The first of `forms` that is the field `instruction` names. Word writes the data of that
 /// field alone; that it reads the data of no other is a hypothesis until a Word render.
 fn form_named(instruction: &FieldInstruction, forms: Forms) -> Option<Form> {
     let mut kinds = forms.kinds.into_iter();
     let kind = kinds.find(|kind| {
         instruction.name().eq_ignore_ascii_case(match kind {
-            FormKind::CheckBox => "FORMCHECKBOX",
+            FormKind::CheckBox { .. } => "FORMCHECKBOX",
             FormKind::DropDown(_) => "FORMDROPDOWN",
         })
     })?;
@@ -732,17 +716,33 @@ impl Content {
         }
     }
 
-    /// Ends the innermost field, and says what it was. The drop-down list of a form shows its
-    /// chosen entry, and a check box no text, whatever the document stores as their result, as
-    /// in Word (`word-rules/E-form-fields.docx`, cases 22, 23 and 28 to 39); inside another
-    /// field neither shows anything (MS-OI29500 2.1.473 a, 2.1.474 a). The entry has the
-    /// style the field began in, whatever that of a stored result: a hypothesis, since the
+    /// Makes the innermost field, which ends in a later paragraph, one of no form if it is a
+    /// drop-down list: it may hold its result there, where that is shown. A check box, which
+    /// shows no result, is drawn in the paragraph its field begins in: a hypothesis until a
+    /// Word render, as is where Word shows the list's entry.
+    fn keep_list_for_later(&mut self) {
+        let is_list = |kind: &FormKind| matches!(kind, FormKind::DropDown(_));
+        match self.fields.last_mut() {
+            Some(Frame::Instruction { forms, .. }) => forms.kinds.retain(|kind| !is_list(kind)),
+            Some(Frame::Result { form, .. }) => {
+                form.take_if(|form| is_list(&form.kind));
+            }
+            None => {}
+        }
+    }
+
+    /// Ends the innermost field, and returns the format of what it shows from its form field
+    /// data, if anything. The drop-down list of a form shows its chosen entry, and a check box
+    /// its box, whatever the document stores as their result, as in Word
+    /// (`word-rules/E-form-fields.docx`, cases 22, 23 and 28 to 39); inside another field
+    /// neither shows anything (MS-OI29500 2.1.473 a, 2.1.474 a). The entry and the box have
+    /// the style the field began in, whatever that of a stored result: a hypothesis, since the
     /// cases have one format throughout.
-    fn end(&mut self) -> Ended {
+    fn end(&mut self) -> Option<Box<CharacterFormat>> {
         let at = self.fields.len().saturating_sub(1);
         let (kind, format, case, start, style, form) = match self.fields.pop() {
             // An end without a beginning is stray.
-            None => return Ended::Other,
+            None => return None,
             Some(Frame::Instruction {
                 text, style, forms, ..
             }) => {
@@ -832,54 +832,20 @@ impl Content {
                 }
             }
         }
-        match form {
-            // Nor is one shown in the instruction of a field that never ends.
-            _ if self.place().is_none() => Ended::Other,
-            Some(Form { nested: true, .. }) | None => Ended::Other,
-            Some(Form {
-                kind: FormKind::CheckBox,
-                ..
-            }) => Ended::CheckBox,
-            Some(Form {
-                kind: FormKind::DropDown(entry),
-                format,
-                ..
-            }) => {
+        let form = form.filter(|form| !form.nested)?;
+        // Nor is one shown in the instruction of a field that never ends.
+        self.place()?;
+        match form.kind {
+            FormKind::CheckBox { checked, size } => {
+                self.push(ir::Inline::check_box(checked, size, style));
+                form.format
+            }
+            FormKind::DropDown(entry) => {
                 let entry = entry.as_deref().unwrap_or(EMPTY_ENTRY);
                 self.text(entry, style);
-                match format {
-                    Some(format) if !entry.is_empty() => Ended::List(format),
-                    _ => Ended::Other,
-                }
+                form.format.filter(|_| !entry.is_empty())
             }
         }
-    }
-
-    /// The inlines, with every field still open closed: a field that ends in a later
-    /// paragraph keeps the result it has here, and the rest of that result reads as plain
-    /// content there. Besides, whether one of these fields is a check box that Word draws.
-    fn finish(mut self) -> (Vec<ir::Inline>, bool) {
-        let mut check_box = false;
-        while let Some(field) = self.fields.last_mut() {
-            // A form field that ends in a later paragraph may hold its result there.
-            let form = match field {
-                Frame::Instruction { text, forms, .. } => {
-                    form_named(&FieldInstruction::parse(text), std::mem::take(forms))
-                }
-                Frame::Result { form, .. } => form.take(),
-            };
-            self.end();
-            let drawn = matches!(
-                form,
-                Some(Form {
-                    kind: FormKind::CheckBox,
-                    nested: false,
-                    ..
-                })
-            );
-            check_box |= drawn && self.place().is_some();
-        }
-        (self.out, check_box)
     }
 }
 
@@ -900,7 +866,8 @@ fn style_of(inline: &ir::Inline) -> Option<ir::RunStyleId> {
         | ir::Inline::Break { style, .. }
         | ir::Inline::Symbol { style, .. }
         | ir::Inline::SoftHyphen { style, .. }
-        | ir::Inline::NoBreakHyphen { style, .. } => Some(*style),
+        | ir::Inline::NoBreakHyphen { style, .. }
+        | ir::Inline::CheckBox { style, .. } => Some(*style),
         _ => None,
     }
 }
