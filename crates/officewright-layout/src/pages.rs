@@ -5386,6 +5386,94 @@ mod tests {
         assert_eq!(drawn(CompatMode::Word2013), [first, second]);
     }
 
+    /// The lines across at the top of page 2 of a table of one column in `mode`, each with its
+    /// middle and width: a header row over `row(index)` for 12 rows, `below` the header row's
+    /// bottom border.
+    fn lines_under_repeated_header(
+        mode: CompatMode,
+        below: crate::ir::BorderSide,
+        row: impl Fn(RunStyleId, usize) -> Row,
+    ) -> Vec<(f64, f64)> {
+        use crate::ir::CellBorders;
+        let document = with_notes_in(
+            mode,
+            setup(),
+            crate::ir::NotePosition::PageBottom,
+            Inline::separator,
+            |_, style, _| {
+                let header = Cell::default()
+                    .with_borders(CellBorders::default().with_bottom(below))
+                    .with_blocks([lines(style, 1, spacing(0.0, 0.0))]);
+                let mut rows = vec![Row::default().with_header(true).with_cells([header])];
+                rows.extend((0..12).map(|index| row(style, index)));
+                vec![table_with(rows, 0.0).into()]
+            },
+        );
+        let pages = laid(&document, 10).0.expect("pages").pages;
+        let across = pages[1].items.iter().filter_map(|item| match item {
+            DisplayItem::Line(line) if line.from.y == line.to.y => {
+                Some((line.from.y.0, line.width.0))
+            }
+            _ => None,
+        });
+        across.collect()
+    }
+
+    #[test]
+    fn a_row_keeps_its_own_border_under_repeated_header_rows_that_have_none() {
+        // Rows with a line of 1 pt above them, but for the first after the header row: below
+        // the header row, which has no border, page 1 shows no line, but page 2 the one of the
+        // row there. Of two lines the thicker stands there, as between any two rows.
+        use crate::ir::{Border, BorderSide, CellBorders};
+        let line = |width| BorderSide::Line(Border::default().with_width(Pt(width)));
+        let row =
+            |style, index| {
+                let borders = if index == 0 {
+                    CellBorders::default()
+                } else {
+                    CellBorders::default().with_top(line(1.0))
+                };
+                Row::default().with_cells([Cell::default()
+                    .with_borders(borders)
+                    .with_blocks([lines(style, 1, spacing(0.0, 0.0))])])
+            };
+        for mode in [CompatMode::Word2010, CompatMode::Word2013] {
+            for (below, width) in [
+                (BorderSide::Inherit, 1.0),
+                (line(0.5), 1.0),
+                (line(3.0), 3.0),
+            ] {
+                // The header row, of a line, is from 20 to 40.
+                let first = lines_under_repeated_header(mode, below, row)[0];
+                assert_eq!(first, (40.0 + width / 2.0, width), "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_of_exact_height_keeps_it_under_repeated_header_rows() {
+        // Rows of exactly 20 pt with lines of 1 pt between them, below a header row with one
+        // of 3 pt: the height runs from the top of the line above a row to the top of the next
+        // line, also where the line above it is the header row's.
+        use crate::ir::{Border, BorderSide, CellBorders, RowHeight};
+        let line = |width| BorderSide::Line(Border::default().with_width(Pt(width)));
+        let row = |style, _| {
+            Row::default()
+                .with_height(RowHeight::Exact(Pt(20.0)))
+                .with_cells([Cell::default()
+                    .with_borders(CellBorders::default().with_top(line(1.0)))
+                    .with_blocks([lines(style, 1, spacing(0.0, 0.0))])])
+        };
+        for mode in [CompatMode::Word2010, CompatMode::Word2013] {
+            let across = lines_under_repeated_header(mode, line(3.0), row);
+            assert_eq!(
+                across[..3],
+                [(41.5, 3.0), (60.5, 1.0), (80.5, 1.0)],
+                "{mode:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_table_that_ends_without_its_header_rows_too_tall_for_a_page_ends_the_page() {
         // Word's render of `E-table-header-repeat-tall.docx`: the paragraph after a table
@@ -8198,8 +8286,14 @@ mod tests {
                 .map(|run| (run.origin.x.0, run.clusters.len()))
                 .collect::<Vec<_>>()
         };
-        for nested in [false, true] {
-            for (start, expected) in [(0.0, (24.0, 6)), (7.0, (30.0, 7))] {
+        // The text of a nested table's cell starts a cell margin, 5.4 pt, farther in, since no
+        // mode pulls a nested table out by that margin: six cells from 30, and from 36.
+        let cases = [
+            (false, [(0.0, (24.0, 6)), (7.0, (30.0, 7))]),
+            (true, [(0.0, (30.0, 6)), (7.0, (36.0, 6))]),
+        ];
+        for (nested, places) in cases {
+            for (start, expected) in places {
                 assert_eq!(leaders(start, nested, true), [expected], "nested: {nested}");
                 // In a header row, which is drawn again on each page the table goes on to.
                 let repeated = leaders(start, nested, false);

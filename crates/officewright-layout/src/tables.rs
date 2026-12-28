@@ -8,6 +8,7 @@
 //! widths, scaled to an explicit table width; one that fits its columns to their content
 //! measures its cells and fits them (`autofit`).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -118,6 +119,26 @@ struct Placed {
 struct Segment {
     columns: Range<usize>,
     border: Border,
+}
+
+/// A grid line as a page shows it: the borders along it, and the room they take.
+struct Across<'a> {
+    segments: Cow<'a, [Segment]>,
+    room: f64,
+}
+
+impl Across<'_> {
+    /// The border over column `column`.
+    fn border(&self, column: Option<usize>) -> Option<&Border> {
+        let column = column?;
+        let index = self
+            .segments
+            .partition_point(|segment| segment.columns.end <= column);
+        self.segments
+            .get(index)
+            .filter(|segment| segment.columns.contains(&column))
+            .map(|segment| &segment.border)
+    }
 }
 
 /// A table prepared for a column: its grid, its cells' places, its bands and its
@@ -754,9 +775,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 break;
             };
             let left = self.cell_edges(placed).0;
-            let upper = laid.upper();
             self.paint_cell_shading(
-                (row..row + 1, upper),
+                (row..row + 1, &self.upper(row, laid.above)),
                 placed,
                 &tops,
                 &mut behind,
@@ -1028,9 +1048,11 @@ impl<'d, 'l> Prepared<'d, 'l> {
         let mut items = Vec::new();
         self.paint_table_shading((0.0, height), true, &mut items, fonts);
         let row = rows.end.saturating_sub(1);
-        self.paint_horizontal((rows.end, 0.0), (Some(row), None), true, &mut items);
-        self.paint_horizontal((rows.end, 0.0), (Some(row), None), false, &mut items);
-        self.paint_vertical(row, (None, 0.0, Some(height)), (None, None), &mut items);
+        let line = self.line(rows.end);
+        self.paint_horizontal((&line, 0.0), (Some(row), None), true, &mut items);
+        self.paint_horizontal((&line, 0.0), (Some(row), None), false, &mut items);
+        let ys = (None, 0.0, Some(height));
+        self.paint_vertical(row, ys, (&line, &line), (None, None), &mut items);
         Drawn {
             height: Pt(height),
             items,
@@ -1138,7 +1160,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 // next row's (Word's render of `E-table-row-exact-height.docx`), and Word
                 // adds the row's largest bottom margin (MS-OI29500 2.1.180 d).
                 Some(RowHeight::Exact(exact)) => {
-                    (exact.0 - self.thickness(row)).max(0.0) + self.largest_bottom_margin(row)
+                    (exact.0 - self.room_above(laid, row)).max(0.0)
+                        + self.largest_bottom_margin(row)
                 }
                 _ => content,
             };
@@ -1212,7 +1235,10 @@ impl<'d, 'l> Prepared<'d, 'l> {
         let mut items = Vec::new();
         self.paint_table_shading((y, bottom), last, &mut items, context.fonts);
         self.paint_lower_strokes((rows.clone(), &tops, last, laid.above), &mut items);
-        let (upper, room_above) = (laid.upper(), self.room_above(laid, rows.start));
+        let first = (
+            self.upper(rows.start, laid.above),
+            self.room_above(laid, rows.start),
+        );
         // Shading, then content, cell by cell.
         for (offset, row) in rows.clone().enumerate() {
             let row_cells = self.rows.get(row).into_iter().flatten();
@@ -1228,10 +1254,11 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 let top = tops.get(offset).copied().unwrap_or(0.0);
                 let below = tops.get(end).copied().unwrap_or(y);
                 let (left, right) = self.cell_edges(placed);
+                let own = self.line(row);
                 let (upper, border) = if offset > 0 {
-                    (row, self.thickness(row))
+                    (&own, own.room)
                 } else {
-                    (upper, room_above)
+                    (&first.0, first.1)
                 };
                 self.paint_cell_shading(
                     (row..row + end - offset, upper),
@@ -1358,7 +1385,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// has such a border. That it does so at the sides too is a hypothesis.
     fn paint_cell_shading(
         &self,
-        (rows, upper): (Range<usize>, usize),
+        (rows, upper): (Range<usize>, &Across<'_>),
         placed: &Placed,
         tops: &[f64],
         items: &mut Vec<DisplayItem>,
@@ -1392,10 +1419,10 @@ impl<'d, 'l> Prepared<'d, 'l> {
             (left + gap(columns.start), right - gap(columns.end))
         };
         let top = tops.first().copied().unwrap_or(0.0);
-        let room = self.thickness(upper);
+        let room = upper.room;
         // The stretches of the cell's top with their borders: where each starts, the
         // columns without a border among them.
-        let segments = self.horizontal.get(upper).map_or(&[][..], Vec::as_slice);
+        let segments = &upper.segments;
         let first = segments.partition_point(|segment| segment.columns.end <= columns.start);
         let mut stretches: Vec<(usize, Option<f64>)> = Vec::new();
         let mut add = |at: usize, width: Option<f64>| {
@@ -1453,17 +1480,72 @@ impl<'d, 'l> Prepared<'d, 'l> {
     }
 
     /// The room of the borders above row `row` of `laid` on its page. Under header rows
-    /// repeated at the top of the page Word draws the line below them ([`upper_line`]), but
-    /// from Word 2013 on leaves it the room of the row's own line in the table, over which
-    /// it reaches into the row: Word's renders of `E-table-style-header-rows-3-on` and
-    /// `-off`, where the row under a line of 3 pt starts 13.92 pt below the header row on
-    /// page 2 and 16.44 pt on page 1. In mode 14 (`-3-14`) it is 16.44 pt on both; modes 11
-    /// and 12 as mode 14: a hypothesis until a Word render.
+    /// repeated at the top of the page Word draws the borders between them and the row
+    /// ([`Self::upper`]), but from Word 2013 on leaves them the room of the row's own line in
+    /// the table, over which they reach into the row: Word's renders of
+    /// `E-table-style-header-rows-3-on` and `-off`, where the row under a line of 3 pt starts
+    /// 13.92 pt below the header row on page 2 and 16.44 pt on page 1. In mode 14 (`-3-14`)
+    /// it is 16.44 pt on both; modes 11 and 12 as mode 14, and lines wider than that one, are
+    /// a hypothesis until a Word render.
     fn room_above(&self, laid: &LaidBand<'d>, row: usize) -> f64 {
-        self.thickness(if row == laid.rows.start && !self.borders_inside {
-            laid.upper()
+        if row == laid.rows.start && !self.borders_inside {
+            self.upper(row, laid.above).room
         } else {
-            row
+            self.thickness(row)
+        }
+    }
+
+    /// The borders along grid line `line` as they are between the rows beside it in the table.
+    fn line(&self, line: usize) -> Across<'_> {
+        Across {
+            segments: Cow::Borrowed(self.horizontal.get(line).map_or(&[][..], Vec::as_slice)),
+            room: self.thickness(line),
+        }
+    }
+
+    /// The borders above row `row` of a page that shows row `above` right above it. Below
+    /// header rows repeated at the top of the page they are those of the last of these and
+    /// of the row, by the rules for any two rows. On page 2 of Word's renders of
+    /// `E-table-style-header-rows-3-on`, `-off` and `-14` that is the header row's line of
+    /// 3 pt, where the row has one of 0.5 pt in the table. That a border of the row itself
+    /// goes on over a header row that has none is a hypothesis until a Word render.
+    fn upper(&self, row: usize, above: Option<usize>) -> Across<'_> {
+        match above {
+            Some(above) if above + 1 != row => {
+                let (segments, room) = horizontal_line(
+                    &self.covering(above),
+                    &self.covering(row),
+                    &self.table.props().borders(),
+                );
+                Across {
+                    segments: Cow::Owned(segments),
+                    room,
+                }
+            }
+            _ => self.line(row),
+        }
+    }
+
+    /// The lines across that a band of `rows` draws, each with the rows above and below it
+    /// that the page shows: the one above each row ([`Self::upper`]) and, where the band is
+    /// `closed`, the one below the last; `above` as in [`Self::paint_borders`].
+    fn lines_across(
+        &self,
+        rows: &Range<usize>,
+        closed: bool,
+        above: Option<usize>,
+    ) -> impl Iterator<Item = (Across<'_>, (Option<usize>, Option<usize>))> {
+        let (start, end) = (rows.start, rows.end);
+        (start..end + usize::from(closed)).map(move |line| {
+            let above = if line > start {
+                line.checked_sub(1)
+            } else {
+                above
+            };
+            (
+                self.upper(line, above),
+                (above, (line < end).then_some(line)),
+            )
         })
     }
 
@@ -1740,8 +1822,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
         (rows, tops, bottom, closed, above): (Range<usize>, &[f64], f64, bool, Option<usize>),
         items: &mut Vec<DisplayItem>,
     ) {
-        for ((line, beside), top) in lines_across(&rows, closed, above).zip(tops) {
-            self.paint_horizontal((line, *top), beside, false, items);
+        for ((line, beside), top) in self.lines_across(&rows, closed, above).zip(tops) {
+            self.paint_horizontal((&line, *top), beside, false, items);
         }
         for (offset, row) in rows.clone().enumerate() {
             let top = tops.get(offset).copied().unwrap_or(0.0);
@@ -1753,18 +1835,21 @@ impl<'d, 'l> Prepared<'d, 'l> {
             } else {
                 (!ends).then_some(line)
             };
+            let before = if offset > 0 {
+                row.checked_sub(1)
+            } else {
+                above
+            };
+            let lines = (&self.upper(row, before), &self.line(row + 1));
             if let Some(above) = above.filter(|_| offset == 0) {
-                self.paint_vertical(above, (None, top, Some(top)), (None, Some(row)), items);
+                let (ys, beside) = ((None, top, Some(top)), (None, Some(row)));
+                self.paint_vertical(above, ys, (lines.0, lines.0), beside, items);
             }
-            let beside = (
-                if offset > 0 {
-                    row.checked_sub(1)
-                } else {
-                    above
-                },
-                (!closes).then_some(row + 1),
+            let (ys, beside) = (
+                (Some(top), line, below),
+                (before, (!closes).then_some(row + 1)),
             );
-            self.paint_vertical(row, (Some(top), line, below), beside, items);
+            self.paint_vertical(row, ys, lines, beside, items);
         }
     }
 
@@ -1778,12 +1863,12 @@ impl<'d, 'l> Prepared<'d, 'l> {
         (rows, tops, closed, above): (Range<usize>, &[f64], bool, Option<usize>),
         items: &mut Vec<DisplayItem>,
     ) {
-        for ((line, beside), top) in lines_across(&rows, closed, above).zip(tops) {
-            self.paint_horizontal((line, *top), beside, true, items);
+        for ((line, beside), top) in self.lines_across(&rows, closed, above).zip(tops) {
+            self.paint_horizontal((&line, *top), beside, true, items);
         }
     }
 
-    /// The borders along grid line `line`, the line's top at `top`, between the rows
+    /// The borders along `line`, its top at `top`, between the rows
     /// `beside` it that the page shows, above and below: the lower strokes of the double
     /// ones, where `lower` says so, or else all the others.
     ///
@@ -1797,13 +1882,13 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// hypothesis until a Word render.
     fn paint_horizontal(
         &self,
-        (line, top): (usize, f64),
+        (line, top): (&Across<'_>, f64),
         (above, below): (Option<usize>, Option<usize>),
         lower: bool,
         items: &mut Vec<DisplayItem>,
     ) {
-        let segments = self.horizontal.get(line).map_or(&[][..], Vec::as_slice);
-        let middle = top + self.thickness(line) / 2.0;
+        let segments = &line.segments;
+        let middle = top + line.room / 2.0;
         for (index, segment) in segments.iter().enumerate() {
             let border = &segment.border;
             let (start, end) = (segment.columns.start, segment.columns.end);
@@ -1913,29 +1998,28 @@ impl<'d, 'l> Prepared<'d, 'l> {
     }
 
     /// The borders beside row `row`, from `top`, the top of the line above the row, or from
-    /// `line` where only what is below that is drawn, down to `below`, or to `line` where only
-    /// what is above that is drawn; `line` is the top of the line below the row. `above` is the row above it that the page shows, and `next`
-    /// the row after it that goes on below the line. Where they meet the borders across,
-    /// they end as [`Self::paint_horizontal`] says, but one of a single line also stops at
-    /// the strokes of a double border on both sides, or of one that ends at it.
+    /// `line` where only what is below that is drawn, down to `below`, or to `line` where
+    /// only what is above that is drawn; `line` is the top of the line below the row. `upper`
+    /// and `lower` are those lines as the page shows them, `above` is the row above it that
+    /// the page shows, and `next` the row after it that goes on below the line. Where they
+    /// meet the borders across, they end as [`Self::paint_horizontal`] says, but one of a
+    /// single line also stops at the strokes of a double border on both sides, or of one that
+    /// ends at it.
     fn paint_vertical(
         &self,
         row: usize,
         (top, line, below): (Option<f64>, f64, Option<f64>),
+        (upper, lower): (&Across<'_>, &Across<'_>),
         (above, next): (Option<usize>, Option<usize>),
         items: &mut Vec<DisplayItem>,
     ) {
-        let upper = upper_line(row, above);
         for (at, border) in self.vertical.get(row).into_iter().flatten() {
             let (left, right) = (at.checked_sub(1), Some(*at));
             let ahead = |row: Option<usize>| row.and_then(|row| self.vertical_border(row, *at));
             // How far past the middle of grid line `line` a stroke ends whose cell is on the
             // side `near` of the border, or a border of one line; `None` where it goes on.
-            let end = |line: usize, near, far, ahead: Option<&Border>, single: bool| {
-                let borders = (
-                    self.border_across(line, near),
-                    self.border_across(line, far),
-                );
+            let end = |line: &Across<'_>, near, far, ahead: Option<&Border>, single: bool| {
+                let borders = (line.border(near), line.border(far));
                 match (double(borders.0), double(borders.1)) {
                     (Some(near), Some(far)) if single => Some(-near.min(far) / 2.0),
                     (Some(near), _) if !single => Some(-near / 2.0),
@@ -1959,7 +2043,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                         let (thin, thick) = widths.fold((f64::MAX, 0.0), |(thin, thick), width| {
                             (width.min(thin), width.max(thick))
                         });
-                        (self.thickness(line) > thin + EPSILON).then_some(thick / 2.0)
+                        (line.room > thin + EPSILON).then_some(thick / 2.0)
                     }
                 }
             };
@@ -1972,12 +2056,12 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 let from = match top {
                     None => line,
                     Some(top) => end(upper, near, far, ahead(above), single)
-                        .map_or(top, |past| top + self.thickness(upper) / 2.0 - past),
+                        .map_or(top, |past| top + upper.room / 2.0 - past),
                 };
                 let to = match below {
                     None => line,
-                    Some(below) => end(row + 1, near, far, ahead(next), single)
-                        .map_or(below, |past| line + self.thickness(row + 1) / 2.0 + past),
+                    Some(below) => end(lower, near, far, ahead(next), single)
+                        .map_or(below, |past| line + lower.room / 2.0 + past),
                 };
                 if to > from {
                     let x = self.line_x(*at) + aside;
@@ -1987,12 +2071,11 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 let Some(next) = ahead(next).filter(|_| below.is_some()) else {
                     continue;
                 };
-                let across = |column| self.border_across(row + 1, column);
                 for (near, far, side) in [(left, right, -1.0), (right, left, 1.0)] {
                     if !single && side * aside < 0.0 {
                         continue;
                     }
-                    let borders = (across(near), across(far));
+                    let borders = (lower.border(near), lower.border(far));
                     if let Some((from, over, border)) = step((border, next), borders, side) {
                         let x = self.line_x(*at);
                         border_line(border, (x + from, to), (x + over, to), items);
@@ -2005,16 +2088,6 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// The x of grid line `at`.
     fn line_x(&self, at: usize) -> f64 {
         self.lines.get(at).copied().unwrap_or(0.0)
-    }
-
-    /// The border drawn along grid line `line` over column `column`.
-    fn border_across(&self, line: usize, column: Option<usize>) -> Option<&Border> {
-        let (segments, column) = (self.horizontal.get(line)?, column?);
-        let index = segments.partition_point(|segment| segment.columns.end <= column);
-        segments
-            .get(index)
-            .filter(|segment| segment.columns.contains(&column))
-            .map(|segment| &segment.border)
     }
 
     /// The double borders beside row `row` on the grid lines `lines`, each with the width
@@ -2034,28 +2107,29 @@ impl<'d, 'l> Prepared<'d, 'l> {
             .filter_map(|(at, border)| Some((*at, double(Some(border))?)))
     }
 
+    /// The cells of row `row` that have columns, in order, with their place.
+    fn covering(&self, row: usize) -> Vec<(&Placed, &'d Cell)> {
+        self.rows
+            .get(row)
+            .into_iter()
+            .flatten()
+            .filter(|placed| !placed.columns.is_empty())
+            .filter_map(|placed| Some((placed, self.cell(row, placed.cell)?)))
+            .collect()
+    }
+
     /// Resolves the borders between and around the cells. Each row's cells are taken
     /// in order, so the work and the room are in proportion to the cells, whatever the
     /// grid's width.
     fn resolve_borders(&mut self) {
         let table = self.table.props().borders();
         let count = self.rows.len();
-        // The cells of row `row` that have columns, in order, with their place.
-        let covering = |row: usize| -> Vec<(&Placed, &'d Cell)> {
-            self.rows
-                .get(row)
-                .into_iter()
-                .flatten()
-                .filter(|placed| !placed.columns.is_empty())
-                .filter_map(|placed| Some((placed, self.cell(row, placed.cell)?)))
-                .collect()
-        };
         let mut horizontal = Vec::with_capacity(count + 1);
         let mut thickness = Vec::with_capacity(count + 1);
         let mut previous = Vec::new();
         for line in 0..=count {
             let current = if line < count {
-                covering(line)
+                self.covering(line)
             } else {
                 Vec::new()
             };
@@ -2065,7 +2139,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             previous = current;
         }
         let vertical = (0..count)
-            .map(|row| vertical_lines(&covering(row), &table))
+            .map(|row| vertical_lines(&self.covering(row), &table))
             .collect();
         self.thickness = thickness;
         self.horizontal = horizontal;
@@ -2237,11 +2311,6 @@ struct LaidCell<'d> {
 }
 
 impl LaidBand<'_> {
-    /// The grid line above its first row on its page ([`upper_line`]).
-    fn upper(&self) -> usize {
-        upper_line(self.rows.start, self.above)
-    }
-
     /// Whether a piece of it is on a page.
     pub(crate) fn started(&self) -> bool {
         self.put.is_some()
@@ -3315,37 +3384,6 @@ fn weight(border: &Border) -> f64 {
     border.width().0 * 8.0 * number
 }
 
-/// The grid line above row `row` of a page that shows row `above` right above it. Below header
-/// rows repeated at the top of the page it is the line below them, as on the page where the
-/// row after them follows: Word's renders of `E-table-style-header-rows-3-on`, `-off` and
-/// `-14` draw their line of 3 pt there, not the row's own of 0.5 pt. That it is drawn also
-/// where the row's own is the wider one is a hypothesis until a Word render.
-fn upper_line(row: usize, above: Option<usize>) -> usize {
-    above.map_or(row, |above| above + 1)
-}
-
-/// The lines across that a band of `rows` draws, each with the rows above and below it that
-/// the page shows: the one above each row ([`upper_line`]) and, where the band is `closed`,
-/// the one below the last; `above` as in [`Prepared::paint_borders`].
-fn lines_across(
-    rows: &Range<usize>,
-    closed: bool,
-    above: Option<usize>,
-) -> impl Iterator<Item = (usize, (Option<usize>, Option<usize>))> {
-    let (start, end) = (rows.start, rows.end);
-    (start..end + usize::from(closed)).map(move |line| {
-        let above = if line > start {
-            line.checked_sub(1)
-        } else {
-            above
-        };
-        (
-            upper_line(line, above),
-            (above, (line < end).then_some(line)),
-        )
-    })
-}
-
 /// What joins a border and the `next` one straight ahead on their line on the side `side` of
 /// it, -1 or 1, where no border `near` turns off to that side: from where to where, from the
 /// middle of the line, and the narrower of the two, as which it is drawn. A stroke of a double
@@ -3651,8 +3689,12 @@ mod tests {
         // A header row with a double border of 3 pt below it, 9 pt high, repeated above a row
         // of ten 20 pt lines whose own borders are 1 pt: the line has the room of 9 pt before
         // Word 2013 and of 1 pt from then on (`Prepared::room_above`), whether the row goes
-        // whole or cut, in its trial as in its piece, and in the least a page must hold.
-        for (mode, above) in [(CompatMode::Word2010, 9.0), (CompatMode::Word2013, 1.0)] {
+        // whole or cut, in its trial as in its piece, and in the least a page must hold. Only
+        // from Word 2013 on does widow control keep two lines together in a cell.
+        for (mode, above, widow) in [
+            (CompatMode::Word2010, 9.0, false),
+            (CompatMode::Word2013, 1.0, true),
+        ] {
             let (document, style) = document(mode);
             let below = CellBorders::default().with_bottom(side(BorderStyle::Double, 3.0));
             let one = || row(vec![cell(vec![lines(style, 1, "A")])]);
@@ -3664,6 +3706,7 @@ mod tests {
                     row(vec![header]).with_header(true),
                     one(),
                     row(vec![cell(vec![lines(style, 10, "A")])]),
+                    one().with_height(RowHeight::AtLeast(Pt(300.0))),
                     one(),
                 ]);
             let book = book(vec![minimal()]);
@@ -3706,14 +3749,28 @@ mod tests {
             let (taken, whole, least) = put(None);
             assert_eq!((taken, whole), (Some((10, above + 200.0)), above + 201.0));
             assert_eq!(put(Some(whole)).0, taken);
-            // Cut: eight lines where whole it lacks half a point, as widow control keeps the
-            // last two together, and three or two at 60 pt between the borders.
-            assert_eq!(put(Some(whole - 0.5)).0, Some((8, above + 161.0)));
+            // Cut: nine lines where whole it lacks half a point, or eight where widow control
+            // keeps the last two together, and three or two at 60 pt between the borders.
+            let cut = if widow {
+                (8, above + 161.0)
+            } else {
+                (9, above + 181.0)
+            };
+            assert_eq!(put(Some(whole - 0.5)).0, Some(cut));
             assert_eq!(put(Some(above + 61.0)).0, Some((3, above + 61.0)));
             assert_eq!(put(Some(above + 60.5)).0, Some((2, above + 41.0)));
-            assert_eq!(put(Some(above + 40.5)).0, None);
+            let one = (!widow).then_some((1, above + 21.0));
+            assert_eq!(put(Some(above + 40.5)).0, one);
             // The least, on a page that holds nothing else: a line.
             assert_eq!(least, above + 21.0);
+            // A row of 300 pt at least that such a page cuts fills it, down to the border
+            // below it, which the next row draws.
+            let mut laid = prepared.lay_out(3, &mut context);
+            laid.above = Some(0);
+            let mut budget = usize::MAX;
+            let room = (Some(250.0), &mut budget);
+            let piece = prepared.piece(&mut laid, room, (true, true), &mut context);
+            assert_eq!(piece.map(|piece| piece.drawn.height.0), Some(249.0));
         }
     }
 
