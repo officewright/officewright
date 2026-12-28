@@ -15,6 +15,8 @@ use crate::ir::ImageId;
 use crate::report::{Location, ReportKind};
 
 mod cut;
+#[cfg(test)]
+mod model;
 mod text;
 
 use cut::{Cropped, Cutter, Left, TooMany};
@@ -656,21 +658,9 @@ mod tests {
         metafiles: &mut Metafiles,
         id: ImageId,
         file: &[u8],
-        (whole, visible): (Bounds, Bounds),
+        boxes: (Bounds, Bounds),
     ) -> (Option<Vec<String>>, Vec<String>, Vec<String>) {
-        let document = Document::default();
-        let mut painter = Painter {
-            document: &document,
-            fonts: &mut fonts,
-            pdf_fonts: HashMap::new(),
-            images: Images::default(),
-            pdf: pdf::Document::new(),
-            notes: Notes::default(),
-            links: Links::default(),
-        };
-        let drawn = metafiles.draw(id, file, whole, visible, &mut painter);
-        let notes = painter.notes.entries.into_iter();
-        let notes = notes.map(|(_, _, message)| message).collect();
+        let (drawn, notes) = painted(&mut fonts, metafiles, id, file, boxes);
         let mut pdf = pdf::Document::new();
         let page = pdf.add_page(PageSize::A4).expect("a page");
         // The display list may have set one clip around the picture.
@@ -741,6 +731,29 @@ mod tests {
         (lines, notes, report.collect())
     }
 
+    /// The items that the picture `file` puts into the PDF, and what the report says of it.
+    pub(super) fn painted(
+        fonts: &mut Fonts<'_>,
+        metafiles: &mut Metafiles,
+        id: ImageId,
+        file: &[u8],
+        (whole, visible): (Bounds, Bounds),
+    ) -> (Option<Vec<Drawn>>, Vec<String>) {
+        let document = Document::default();
+        let mut painter = Painter {
+            document: &document,
+            fonts,
+            pdf_fonts: HashMap::new(),
+            images: Images::default(),
+            pdf: pdf::Document::new(),
+            notes: Notes::default(),
+            links: Links::default(),
+        };
+        let drawn = metafiles.draw(id, file, whole, visible, &mut painter);
+        let notes = painter.notes.entries.into_iter();
+        (drawn, notes.map(|(_, _, message)| message).collect())
+    }
+
     /// ` red`, and nothing for the other colours.
     fn named(color: Color) -> String {
         match (color.red(), color.green(), color.blue()) {
@@ -750,7 +763,7 @@ mod tests {
     }
 
     /// The numbers and operators of a path in one line.
-    fn outline(path: &pdf::GraphicsPath) -> String {
+    pub(super) fn outline(path: &pdf::GraphicsPath) -> String {
         let mut document = pdf::Document::new();
         document.set_compression(pdf::Compression::None);
         let page = document.add_page(PageSize::A4).expect("a page");

@@ -242,6 +242,15 @@ impl Clip {
         }
     }
 
+    /// The box around what it lets show; `None` for one that only cuts something out.
+    fn bounds(&self) -> Option<Rect> {
+        match self {
+            Self::Rect(rect) => Some(*rect),
+            Self::Path(path, _) => path.bounds(),
+            Self::Without(_) | Self::Outside(_) => None,
+        }
+    }
+
     /// The path around it, for a picture of `size`: what is outside of an area cut out, up to
     /// well past the picture, is between it and a rectangle around both.
     fn path(&self, size: (f64, f64)) -> (Arc<Path>, FillRule) {
@@ -300,19 +309,43 @@ pub(crate) struct State {
     /// The clips SetMetaRgn put aside, and those since; drawing is cut to all of them.
     meta: Vec<Clip>,
     clips: Vec<Clip>,
+    /// Where `clips` hold as they are. Past it the area GDI starts with may end, which is
+    /// "implementation-specific" ([MS-EMF] 3.1.1.2.1), and which OffsetClipRgn moves too.
+    certain: Rect,
+    /// Whether the picture said how its units are placed. A WMF picture without a header that
+    /// places it has not before it sets the extent of its window.
+    pub(crate) placed: bool,
+    /// What a WMF picture may mean otherwise than it is taken, until it sets it again.
+    pub(crate) guessed: Guessed,
+}
+
+/// What is not known of the window, and whether the viewport is another one than the picture's
+/// frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Guessed {
+    pub(crate) origin: bool,
+    pub(crate) extent: bool,
+    pub(crate) viewport: bool,
+    /// Which way the axes of the viewport run, which a mapping mode may have turned around.
+    pub(crate) axes: bool,
 }
 
 /// GDI's default way to draw: the colour covers what lies under it.
 const COPY_PEN: u32 = 13;
 /// The mode of a background that lets what lies under it show ([MS-EMF] 2.1.4).
 pub(crate) const TRANSPARENT: u32 = 1;
-/// The message to a printer that changes its clip by a path of messages before it ([MS-WMF]
-/// 2.3.6.6, CLIP_TO_PATH), which are not read.
-pub(crate) const CLIP_TO_PATH: u16 = 0x1001;
 /// The most clips that are followed at one time.
 const MAX_CLIPS: usize = 64;
 /// How far clips move at once: past any picture.
 const FARTHEST: f64 = 1e12;
+const EVERYWHERE: Rect = Rect {
+    left: f64::NEG_INFINITY,
+    top: f64::NEG_INFINITY,
+    right: f64::INFINITY,
+    bottom: f64::INFINITY,
+};
+/// A part of a unit that numbers lose, and nobody sees.
+const NOTHING: f64 = 0.001;
 
 /// A path records make.
 #[derive(Debug, Default)]
@@ -352,8 +385,11 @@ pub(crate) struct Dc<'l> {
     open: Vec<Clip>,
     /// Whether any clip was set yet.
     clipped: bool,
-    /// Whether the device has its layout from right to left, which the steps do not follow.
-    mirrored: bool,
+    /// Whether a record came after which it is not known where on the device a clip and what is
+    /// drawn in it are.
+    doubtful: bool,
+    /// The area the picture shows, which the area GDI starts with holds.
+    shown: Rect,
     pub(crate) omissions: BTreeSet<Omission>,
 }
 
@@ -361,6 +397,7 @@ impl<'l> Dc<'l> {
     /// On a device whose pixels are square, unless [`with_shape`](Self::with_shape) says other.
     pub(crate) fn new(limits: &'l Limits, frame: Rect, pixel: f64, exclusive: bool) -> Self {
         let one = Point::new(1.0, 1.0);
+        let shown = Rect::new(0.0, 0.0, frame.width(), frame.height());
         Self {
             limits,
             state: State {
@@ -384,6 +421,9 @@ impl<'l> Dc<'l> {
                 position: Point::default(),
                 meta: Vec::new(),
                 clips: Vec::new(),
+                certain: shown,
+                placed: true,
+                guessed: Guessed::default(),
             },
             saved: Vec::new(),
             path: None,
@@ -397,7 +437,8 @@ impl<'l> Dc<'l> {
             segments: 0,
             open: Vec::new(),
             clipped: false,
-            mirrored: false,
+            doubtful: false,
+            shown,
             omissions: BTreeSet::new(),
         }
     }
@@ -412,9 +453,9 @@ impl<'l> Dc<'l> {
 
     /// The steps drawn, every clip ended.
     pub(crate) fn finish(mut self) -> (Vec<Step>, BTreeSet<Omission>) {
-        // After a damaged record, or in a mirrored layout, the clips may have something else in
-        // them than what the steps draw there.
-        if self.clipped && (self.mirrored || self.omissions.contains(&Omission::Damaged)) {
+        // After a damaged record, or one that leaves a doubt, the clips may have something else
+        // in them than what the steps draw there.
+        if self.clipped && (self.doubtful || self.omissions.contains(&Omission::Damaged)) {
             self.omissions.insert(Omission::Clips);
         }
         self.steps
@@ -422,11 +463,45 @@ impl<'l> Dc<'l> {
         (self.steps, self.omissions)
     }
 
-    /// Notes a layout from right to left (EMR_SETLAYOUT, [MS-EMF] 2.3.11.17, and META_SETLAYOUT
-    /// of WMF pictures).
-    pub(crate) fn mirror(&mut self) {
-        self.mirrored = true;
-        self.omit(Omission::Other);
+    /// Lays the device out as SetLayout says ([MS-EMF] 2.3.11.17, [MS-WMF] 2.3.5.16): the steps
+    /// follow one from left to right alone. Whether bitmaps are kept as they are changes no clip;
+    /// other flags are not documented there.
+    pub(crate) fn lay_out(&mut self, layout: u32) {
+        const FROM_THE_RIGHT: u32 = 1;
+        const KEEPS_BITMAPS: u32 = 8;
+        if layout & !KEEPS_BITMAPS != 0 {
+            self.doubt();
+        }
+        if layout & FROM_THE_RIGHT != 0 {
+            self.omit(Omission::Other);
+        }
+    }
+
+    /// Notes a value that the specification does not allow, or a setting that is not followed,
+    /// of a record that places what is drawn: no clip of the picture is sure after it.
+    pub(crate) fn doubt(&mut self) {
+        self.doubtful = true;
+    }
+
+    /// Notes that what is drawn from here on stands elsewhere on the device than before, how far
+    /// is not known. A clip that is set stays where it is, and where the picture's edge is, is not
+    /// known either.
+    pub(crate) fn elsewhere(&mut self) {
+        self.stands(Rect::default());
+    }
+
+    /// Notes that what is drawn from here on fills the picture's frame, wherever it stood before.
+    pub(crate) fn in_place(&mut self) {
+        self.stands(self.picture());
+        self.state.placed = true;
+    }
+
+    fn stands(&mut self, shown: Rect) {
+        if self.wanted().next().is_some() {
+            self.omit(Omission::Clips);
+        }
+        self.shown = shown;
+        self.state.certain = shown;
     }
 
     pub(crate) fn omit(&mut self, what: Omission) {
@@ -951,11 +1026,13 @@ impl<'l> Dc<'l> {
     }
 
     /// Notes a clip that is not followed where the first corner of `rect` is not the upper left
-    /// one, or the other not the lower right one: what GDI does then is known of
-    /// IntersectClipRect alone.
+    /// one, or the other not the lower right one, or where that is not known: what GDI does then
+    /// is known of IntersectClipRect alone.
     fn need_order(&mut self, rect: Rect) {
         let page = self.page();
-        if rect.width() * page.m11 < 0.0 || rect.height() * page.m22 < 0.0 {
+        let Guessed { extent, axes, .. } = self.state.guessed;
+        let open = self.state.mode.takes_extents() && (extent || axes);
+        if open || rect.width() * page.m11 < 0.0 || rect.height() * page.m22 < 0.0 {
             self.omit(Omission::Clips);
         }
     }
@@ -997,6 +1074,7 @@ impl<'l> Dc<'l> {
             4 => Some(false),
             5 => {
                 self.state.clips.clear();
+                self.state.certain = EVERYWHERE;
                 Some(true)
             }
             _ => {
@@ -1025,7 +1103,11 @@ impl<'l> Dc<'l> {
         }
     }
 
-    /// Changes the clip by a region of device units, or takes it away when there is none.
+    /// Changes the clip by a region of device units, or takes it away when there is none. The
+    /// specification says logical units (2.3.2.2), but the call the record plays takes those of
+    /// the device (ExtSelectClipRgn). Other areas that it gives in logical units are in those of
+    /// the device too, such as the bounds of the shapes in image5.emf of POI's
+    /// `aascu.org_workarea_downloadasset.aspx_id=5864.pptx`.
     pub(crate) fn clip_region(&mut self, region: Option<&[Rect]>, mode: u32) {
         let Some(region) = region else {
             // ExtSelectClipRgn takes none in this mode alone.
@@ -1033,6 +1115,7 @@ impl<'l> Dc<'l> {
                 self.omit(Omission::Clips);
             }
             self.state.clips.clear();
+            self.state.certain = self.shown;
             return;
         };
         // The corners of its boxes are in order.
@@ -1081,12 +1164,28 @@ impl<'l> Dc<'l> {
             }
         }
         self.state.clips = clips;
+        // The edge of the area GDI starts with moves too, unless a clip hides it.
+        let certain = self.state.certain.moved(dx, dy);
+        let bounds = self.wanted().filter_map(Clip::bounds);
+        let left = bounds.fold(self.picture(), Rect::intersection);
+        let some = left.width() > 0.0 && left.height() > 0.0;
+        if (dx, dy) != (0.0, 0.0) && some && !certain.widened(NOTHING).holds(left) {
+            self.omit(Omission::Clips);
+        }
+        self.state.certain = certain;
         Ok(())
     }
 
     pub(crate) fn set_meta_region(&mut self) {
         let clips = std::mem::take(&mut self.state.clips);
         self.state.meta.extend(clips);
+        self.state.certain = self.shown;
+    }
+
+    /// The area of the picture.
+    fn picture(&self) -> Rect {
+        let (width, height) = self.size;
+        Rect::new(0.0, 0.0, width, height)
     }
 
     fn placed(&self, rect: Rect) -> Rect {

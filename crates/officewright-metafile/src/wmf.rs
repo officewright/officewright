@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use crate::bytes::Fields;
 use crate::codepage::decode;
 use crate::dc::{
-    Arcs, Brush, CLIP_TO_PATH, Dc, MapMode, Object, PenObject, TRANSPARENT, color,
-    draws_without_source, map_mode, point, points, restored,
+    Arcs, Brush, Dc, MapMode, Object, PenObject, TRANSPARENT, color, draws_without_source,
+    map_mode, point, points, restored,
 };
 use crate::geometry::Rect;
 use crate::picture::{FillRule, Omission};
@@ -79,6 +79,7 @@ pub(crate) fn read(data: &[u8], limits: &Limits) -> Result<Metafile> {
     {
         return Ok(picture);
     }
+    let by_header = placed.is_some();
     let placed = match placed {
         Some(placed) => Some(placed),
         None => window(Records { data, at: start })?,
@@ -115,6 +116,11 @@ pub(crate) fn read(data: &[u8], limits: &Limits) -> Result<Metafile> {
         .map(|placed| placed.window)
         .unwrap_or_default();
     state.viewport = (Point::default(), Point::new(width, height));
+    if !by_header {
+        // How large a unit is before the records say so is up to the program that draws them.
+        state.placed = false;
+        player.dc.elsewhere();
+    }
     let mut records = Records { data, at: start };
     while let Some(record) = records.next()? {
         if record.kind == EOF {
@@ -123,8 +129,8 @@ pub(crate) fn read(data: &[u8], limits: &Limits) -> Result<Metafile> {
         player.dc.at = record.at;
         if player.play(&record)?.is_none() {
             match record.kind {
-                // Those that change the clips, going back to a saved state among them.
-                0x0220 | 0x0415 | 0x0416 | 0x012C | RESTORE => player.dc.damaged_clip(),
+                // Those that change the clips.
+                0x0220 | 0x0415 | 0x0416 | 0x012C => player.dc.damaged_clip(),
                 _ => player.dc.omit(Omission::Damaged),
             }
         }
@@ -318,6 +324,17 @@ struct Player<'l> {
 }
 
 impl Player<'_> {
+    /// Notes that the scale of the window changes, around its origin. How far what is drawn next
+    /// moves against a clip is known where the picture has placed its units and its origin, and
+    /// where each axis has its own scale: for the same on both, the viewport of the device is
+    /// adjusted ([MS-WMF] 2.1.1.16, MM_ISOTROPIC).
+    fn scaled(&mut self) {
+        let state = &self.dc.state;
+        if !state.placed || state.guessed.origin || state.mode == MapMode::Isotropic {
+            self.dc.elsewhere();
+        }
+    }
+
     /// Plays a record. `None` when it is damaged, and then it draws nothing.
     fn play(&mut self, record: &Record<'_>) -> Result<Option<()>> {
         let mut fields = Fields::new(record.data);
@@ -335,30 +352,90 @@ impl Player<'_> {
             // The mapping of logical units.
             SET_MAP_MODE => {
                 let both = (self.per_millimetre, self.per_millimetre);
-                dc.state.mode = field!(map_mode(field!(fields.u16()).into(), both));
+                let mode = field!(map_mode(field!(fields.u16()).into(), both));
+                // Each mode but the first has units of the device, which is not the frame, and
+                // sets the extents that a mode after it starts with.
+                if mode != dc.state.mode || mode == MapMode::Isotropic {
+                    dc.elsewhere();
+                    dc.state.guessed.extent = true;
+                    dc.state.guessed.axes = true;
+                }
+                dc.state.mode = mode;
             }
-            SET_WINDOW_ORIGIN => dc.state.window.0 = field!(reversed(&mut fields)),
+            SET_WINDOW_ORIGIN => {
+                let origin = field!(reversed(&mut fields));
+                if !dc.state.placed || dc.state.guessed.origin {
+                    dc.elsewhere();
+                }
+                dc.state.guessed.origin = false;
+                dc.state.window.0 = origin;
+            }
             SET_WINDOW_EXTENT => {
                 let extent = field!(reversed(&mut fields));
                 if sets_window(dc.state.mode, extent) {
-                    dc.state.window.1 = extent;
+                    let guessed = dc.state.guessed;
+                    if !dc.state.placed {
+                        dc.in_place();
+                        if guessed.viewport {
+                            dc.elsewhere();
+                        }
+                    }
+                    if guessed.extent {
+                        dc.elsewhere();
+                        dc.state.guessed.extent = false;
+                    }
+                    self.scaled();
+                    self.dc.state.window.1 = extent;
+                } else if dc.state.mode.takes_extents() {
+                    dc.doubt();
                 }
             }
             // The viewport is in the units of a device that is not the picture's frame, so
-            // the frame stays.
-            0x020D | 0x020E | 0x0211 | 0x0412 => {}
+            // the frame stays. A clip that is set stays on the device, and what is drawn next
+            // moves against it.
+            0x020D | 0x0211 => {
+                field!(reversed(&mut fields));
+                dc.elsewhere();
+                dc.state.guessed.viewport = true;
+            }
+            kind @ (0x020E | 0x0412) => {
+                // One that mirrors the picture, or leaves nothing of it, may be meant otherwise.
+                let upright = if kind == 0x020E {
+                    let extent = field!(reversed(&mut fields));
+                    extent.x > 0.0 && extent.y > 0.0
+                } else {
+                    let [y_by, y, x_by, x] = field!(numbers(&mut fields));
+                    x * x_by > 0.0 && y * y_by > 0.0
+                };
+                if dc.state.mode.takes_extents() {
+                    dc.elsewhere();
+                    dc.state.guessed.viewport = true;
+                    dc.state.guessed.axes &= kind != 0x020E;
+                    if !upright {
+                        dc.doubt();
+                    }
+                }
+            }
             0x020F => {
                 let by = field!(reversed(&mut fields));
+                // In logical units (OffsetWindowOrgEx), while the specification says units of the
+                // device (2.3.5.7), and no picture of POI's or LibreOffice's documents has one.
+                if by != Point::default() {
+                    dc.elsewhere();
+                    dc.state.guessed.origin = true;
+                }
                 let origin = &mut dc.state.window.0;
                 *origin = Point::new(origin.x + by.x, origin.y + by.y);
             }
             0x0410 => {
                 let [y_by, y, x_by, x] = field!(numbers(&mut fields));
-                if x_by == 0.0 || y_by == 0.0 {
+                // None of them may be 0 in an EMF ([MS-EMF] 2.3.11.8).
+                if x * x_by * y * y_by == 0.0 {
                     return Ok(None);
                 }
                 if dc.state.mode.takes_extents() {
-                    let extent = &mut dc.state.window.1;
+                    self.scaled();
+                    let extent = &mut self.dc.state.window.1;
                     *extent = Point::new(extent.x * x / x_by, extent.y * y / y_by);
                 }
             }
@@ -537,19 +614,11 @@ impl Player<'_> {
                 }
                 write(dc, at, bytes, advances, options, rect)?;
             }
-            // What changes nothing here: settings of bitmaps and palettes.
-            0x0035 | 0x0037 | 0x0105 | 0x0107 | 0x0139 | 0x0231 | 0x0234 | 0x0436 => {}
-            // Messages to a printer, one of which sets its clip.
-            0x0626 => {
-                if fields.u16() == Some(CLIP_TO_PATH) {
-                    dc.omit(Omission::Clips);
-                }
-            }
-            0x0149 => {
-                if field!(fields.u16()) & 1 != 0 {
-                    dc.mirror();
-                }
-            }
+            // What changes nothing here: settings of bitmaps and palettes, and messages to a
+            // printer, whose clip (CLIP_TO_PATH, [MS-WMF] 2.3.6.6) is one of PostScript alone.
+            // Excel writes it (LibreOffice's `tdf110440.xlsx`).
+            0x0035 | 0x0037 | 0x0105 | 0x0107 | 0x0139 | 0x0231 | 0x0234 | 0x0436 | 0x0626 => {}
+            0x0149 => dc.lay_out(field!(fields.u16()).into()),
             // Regions filled and outlined, flood fills and what does not exist.
             _ => dc.omit(Omission::Other),
         }

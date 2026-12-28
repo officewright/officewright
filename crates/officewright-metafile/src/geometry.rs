@@ -258,6 +258,14 @@ impl Rect {
         )
     }
 
+    /// Whether all of `other` is in it.
+    pub(crate) fn holds(self, other: Self) -> bool {
+        self.left <= other.left
+            && self.top <= other.top
+            && self.right >= other.right
+            && self.bottom >= other.bottom
+    }
+
     pub(crate) fn moved(self, dx: f64, dy: f64) -> Self {
         Self::new(
             self.left + dx,

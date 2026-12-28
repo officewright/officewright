@@ -138,6 +138,8 @@ fn every_emf_record() -> Vec<u8> {
         (12, i32s(&[0, 0])),
         (31, i32s(&[1, 1, 1, 1])),
         (32, i32s(&[1, 1, 1, 1])),
+        (115, i32s(&[8])),
+        (105, i32s(&[0x1001, 4, 0])),
         (38, i32s(&[1, 1, 1, 0, 0xFF])),
         (39, i32s(&[2, 0, 0xFF00, 0])),
         (
@@ -150,7 +152,8 @@ fn every_emf_record() -> Vec<u8> {
         empty(33),
         (35, bytes().f32(&turn).0),
         (36, bytes().f32(&turn).i32(&[2]).0),
-        (30, i32s(&[0, 0, 190, 95])),
+        // All of it inside of the picture once it is turned, so that it can be moved.
+        (30, i32s(&[30, 0, 190, 60])),
         (29, i32s(&[20, 20, 30, 30])),
         (26, i32s(&[1, 1])),
     ];
@@ -261,8 +264,8 @@ fn every_wmf_record() -> Vec<u8> {
         (0x0103, i16s(&[8])),
         (0x020B, i16s(&[0, 0])),
         (0x020C, i16s(&[100, 200])),
-        (0x020F, i16s(&[1, 1])),
         (0x0410, i16s(&[1, 1, 1, 1])),
+        (0x0149, i16s(&[8, 0])),
         (0x02FA, bytes().i16(&[2, 0, 0]).u32(&[0xFF]).0),
         (0x02FC, bytes().i16(&[0]).u32(&[0xFF00]).i16(&[0]).0),
         (0x06FF, vec![0; 20]),
@@ -288,6 +291,14 @@ fn every_wmf_record() -> Vec<u8> {
         (0x0127, i16s(&[-1])),
         // Without a region at that place, so that the layout draws the picture.
         (0x012C, i16s(&[0])),
+        // Those after which a clip that is set is not followed.
+        (0x020F, i16s(&[1, 1])),
+        (0x020D, i16s(&[1, 1])),
+        (0x020E, i16s(&[100, 200])),
+        (0x0211, i16s(&[1, 1])),
+        (0x0412, i16s(&[1, 1, 1, 1])),
+        // A message to a PostScript printer that saves its clip.
+        (0x0626, i16s(&[0x1001, 4, 0, 0])),
         (0x0102, i16s(&[1])),
         (0x0104, i16s(&[7])),
         (0x0201, bytes().u32(&[0xFFFF]).0),

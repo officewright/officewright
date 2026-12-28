@@ -623,6 +623,7 @@ fn holes_are_cut_out_together_and_do_not_overlap() {
         line(),
         (33, Vec::new()),
         hole(2, 2, 3, 3),
+        (30, i32s(&[0, 0, 60, 60])),
         (26, i32s(&[5, 7])),
         line(),
         (34, i32s(&[-1])),
@@ -634,7 +635,8 @@ fn holes_are_cut_out_together_and_do_not_overlap() {
         .filter(|step| step.starts_with("clip"))
         .collect();
     let both = format!("{around} M5,7 L6,7 L6,8 L5,8 Z M7,9 L8,9 L8,10 L7,10 Z");
-    assert_eq!(clips, [first.clone(), both, first]);
+    let inside = "clip nonzero: M5,7 L65,7 L65,67 L5,67 Z".into();
+    assert_eq!(clips, [first.clone(), both, inside, first]);
     // Hundreds, as those of the lines of a text around a picture: 256 in a clip.
     let row = |y: i32| hole(10, y, 20 + y % 7, y + 1);
     for (rows, clips) in [(256, 1), (257, 2), (600, 3)] {
@@ -934,7 +936,16 @@ fn a_mapping_mode_comes_with_extents() {
     assert_eq!(far(&[mode(7), window(4000, 4000)]), ends("25,25"));
     assert_eq!(far(&[mode(7), window(1000, 8000)]), ends("25,25"));
     let viewport = (11, i32s(&[1000, 1000]));
-    assert_eq!(far(&[mode(7), viewport]), ends("50,-50"));
+    assert_eq!(far(&[mode(7), viewport.clone()]), ends("50,-50"));
+    // The viewport is adjusted to the window at once, and what is set after it starts from there:
+    // 1000 by 1000 for a window of 1000 by 2000 is 500 by 1000.
+    let late = [mode(7), viewport.clone(), window(4000, 4000)];
+    assert_eq!(far(&late), ends("12.5,-12.5"));
+    assert_eq!(far(&[&late[..2], &[mode(8)]].concat()), ends("50,-50"));
+    let scaled = [&late[..2], &[(31, i32s(&[4, 1, 1, 1]))]].concat();
+    assert_eq!(far(&scaled), ends("50,-50"));
+    let ordered = [mode(7), window(4000, 4000), viewport.clone()];
+    assert_eq!(far(&ordered), ends("25,-25"));
     // Each axis for itself: what the mode before had, and what is set since.
     assert_eq!(far(&[mode(3), mode(8)]), ends("10,10"));
     assert_eq!(far(&[mode(3), mode(1), mode(8)]), ends("100,-100"));
@@ -1575,7 +1586,7 @@ fn a_clip_that_is_not_carried_out_exactly_is_named() {
         true,
     );
     // A saved state of another number than there are, once there was a clip.
-    for index in [0, 2, 9, -2, i32::MIN] {
+    for index in [0, 1, 2, 9, -2, i32::MIN] {
         named(&[clip(), save(), restore(index)], false);
         named(
             &[save(), clip(), (75, i32s(&[0, 5])), restore(index)],
@@ -1610,23 +1621,246 @@ fn a_clip_that_is_not_carried_out_exactly_is_named() {
     }
     // A text that is cut to a rectangle it does not have.
     named(&[text(4 | 0x100, [0, 0, 100, 50])], false);
-    // A message to a printer that sets its clip.
-    for kind in [105, 106] {
-        named(&[(kind, i32s(&[0x1001, 4, 0]))], false);
-        let other = open(&[(kind, i32s(&[0x1000, 4, 0]))]);
-        assert_eq!(left_out(&other), [""; 0]);
-    }
-    // Damaged ones: records that end early, a region of a kind there is none of, and one that
-    // has fewer boxes than it says.
-    for (kind, whole) in [(26, 8), (29, 16), (30, 16), (34, 4), (67, 4), (75, 8)] {
+    // Damaged ones: records that end early, and regions whose header has another size than it
+    // can have, a kind there is none of, or not the number or the size of the boxes.
+    for (kind, whole) in [(26, 8), (29, 16), (30, 16), (67, 4), (75, 8)] {
         named(&[(kind, vec![0; whole - 4])], true);
     }
+    named(&[clip(), (34, Vec::new())], true);
+    named(&[(34, Vec::new()), clip()], true);
+    assert_eq!(left_out(&open(&[(34, Vec::new())])), ["damaged records"]);
     let good = region(5, &[[1, 1, 5, 5]]).1;
-    for (at, value) in [(12, 2), (16, 2), (0, 11)] {
+    for (at, value) in [
+        (0, 11),
+        (8, 28),
+        (8, 36),
+        (8, 0),
+        (12, 2),
+        (16, 2),
+        (20, 15),
+        (20, 32),
+    ] {
         let mut data = good.clone();
         data[at] = value;
+        // Room for a header or boxes that are larger.
+        data.extend([0; 32]);
+        if at != 0 {
+            data[0] += 32;
+        }
         named(&[(75, data)], true);
     }
+}
+
+/// `records` before a clip and after it: it is not followed, whatever it hides.
+fn doubtful(records: &[Record]) {
+    let clip = (30, i32s(&[0, 0, 40, 40]));
+    let alone = left_out(&open(records));
+    assert!(!alone.iter().any(|name| name == CLIPS), "{records:?}");
+    for with in [
+        [std::slice::from_ref(&clip), records].concat(),
+        [records, std::slice::from_ref(&clip)].concat(),
+    ] {
+        let mut names = left_out(&open(&with));
+        assert_eq!(names.remove(0), CLIPS, "{with:?}");
+        assert_eq!(names, alone, "{with:?}");
+    }
+}
+
+const CLIPS: &str = "clips that are not followed";
+
+#[test]
+fn a_value_that_a_record_cannot_have_leaves_no_clip_sure() {
+    let mapped = || (17, i32s(&[8]));
+    // An extent of nothing, which leaves no scale; where the mode takes none, it is ignored.
+    for kind in [9, 11] {
+        for extent in [[0, 50], [50, 0], [0, 0]] {
+            doubtful(&[mapped(), (kind, i32s(&extent))]);
+            let ignored = [(30, i32s(&[0, 0, 40, 40])), (kind, i32s(&extent))];
+            assert_eq!(left_out(&open(&ignored)), [""; 0]);
+        }
+    }
+    // A scale by nothing, or of nothing.
+    for kind in [31, 32] {
+        for at in 0..4 {
+            let mut ratios = [1; 4];
+            ratios[at] = 0;
+            let scaled = [mapped(), (kind, i32s(&ratios))];
+            assert_eq!(left_out(&open(&scaled)), ["damaged records"]);
+            doubtful(&scaled);
+        }
+    }
+    // A state by a number that is not below 0, whether there is one or not.
+    for index in [0, 1, 2, i32::MAX] {
+        doubtful(&[(33, Vec::new()), (34, i32s(&[index]))]);
+    }
+    // A transformation that leaves nothing of an area, or has numbers past all; one that is not
+    // looked at (MWT_IDENTITY) changes nothing.
+    for numbers in [
+        [0.0; 6],
+        [1.0, 2.0, 2.0, 4.0, 0.0, 0.0],
+        [f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0],
+        [f32::INFINITY, 0.0, 0.0, 1.0, 0.0, 0.0],
+    ] {
+        doubtful(&[world(35, numbers, &[])]);
+        for mode in 2..=4 {
+            doubtful(&[world(36, numbers, &[mode])]);
+        }
+        if numbers.iter().all(|number| number.is_finite()) {
+            let identity = [world(36, numbers, &[1]), (30, i32s(&[0, 0, 40, 40]))];
+            assert_eq!(left_out(&open(&identity)), [""; 0]);
+        }
+    }
+    // Modes there are none of, and records that end early.
+    doubtful(&[(17, i32s(&[9]))]);
+    doubtful(&[world(36, UPRIGHT, &[5])]);
+    for (kind, whole) in [
+        (9, 8),
+        (10, 8),
+        (11, 8),
+        (12, 8),
+        (17, 4),
+        (31, 16),
+        (32, 16),
+        (35, 24),
+        (36, 28),
+        (115, 4),
+    ] {
+        doubtful(&[(kind, vec![0; whole - 4])]);
+    }
+    // Layouts there are none of; that bitmaps are not mirrored is no matter of clips.
+    for layout in [1, 2, 4, 9] {
+        doubtful(&[(115, i32s(&[layout]))]);
+    }
+    for layout in [0, 8] {
+        let records = [(115, i32s(&[layout])), (30, i32s(&[0, 0, 40, 40]))];
+        assert_eq!(left_out(&open(&records)), [""; 0]);
+    }
+}
+
+#[test]
+fn a_clip_is_moved_only_where_its_edge_is_known() {
+    // In a picture of 200 by 100 units.
+    let clip = |area: [i32; 4]| (30, i32s(&area));
+    let hole = || (29, i32s(&[0, 0, 10, 10]));
+    let by = |x: i32, y: i32| (26, i32s(&[x, y]));
+    let triangle = |mode: i32| path(&triangle_at_1(), (67, i32s(&[mode])));
+    let aside = || (28, Vec::new());
+    let named = |records: &[Record]| {
+        assert_eq!(left_out(&open(records)), [CLIPS], "{records:?}");
+    };
+    let exact = |records: &[Record]| {
+        assert_eq!(left_out(&open(records)), [""; 0], "{records:?}");
+    };
+    // With no clip, or only something cut out, the edge of the area GDI starts with moves into
+    // the picture.
+    let turned = [
+        world(35, [0.0, 1.0, -1.0, 0.0, 50.0, 0.0], &[]),
+        hole(),
+        world(35, UPRIGHT, &[]),
+    ];
+    for before in [
+        &[][..],
+        &[hole()],
+        &turned,
+        &[region(4, &[[1, 1, 5, 5]])],
+        &triangle(4),
+        &[clip([0, 0, 40, 40]), (75, i32s(&[0, 5]))],
+        &[clip([0, 0, 180, 80]), aside(), hole()],
+    ] {
+        for (x, y) in [(30, 0), (-30, 0), (0, 30), (0, -30)] {
+            named(&[before, &[by(x, y)]].concat());
+        }
+        exact(&[before, &[by(0, 0)]].concat());
+    }
+    // One that reaches past the picture, on the side it comes from.
+    for (area, (x, y)) in [
+        ([-50, 10, 150, 90], (30, 0)),
+        ([10, -50, 150, 90], (0, 30)),
+        ([10, 10, 250, 90], (-30, 0)),
+        ([10, 10, 150, 190], (0, -30)),
+    ] {
+        named(&[clip(area), by(x, y)]);
+        exact(&[clip(area), by(-x, -y)]);
+        exact(&[clip(area), by(-x, -y), by(x, y)]);
+        named(&[clip(area), by(-x, -y), by(x, y), by(x, y)]);
+        // A region that becomes the clip is all there is of it.
+        exact(&[region(5, &[area]), by(x, y)]);
+        exact(&[clip([20, 20, 60, 60]), region(5, &[area]), by(x, y)]);
+        named(&[region(1, &[area]), by(x, y)]);
+    }
+    let long = [go(1, 1), line_to(900, 1), line_to(1, 9), CLOSE];
+    named(&[&path(&long, (67, i32s(&[1])))[..], &[by(-30, 0)]].concat());
+    exact(&[&path(&long, (67, i32s(&[5])))[..], &[by(-30, 0)]].concat());
+    // Clips inside of the picture, moved in any way, and those that hide what comes in.
+    for (x, y) in [(30, 0), (-900, 0), (0, 30), (0, -30)] {
+        exact(&[clip([0, 0, 200, 100]), clip([20, 0, 90, 60]), by(x, y)]);
+        exact(&[&triangle(1)[..], &[hole(), by(x, y)]].concat());
+    }
+    exact(&[clip([60, 0, 90, 60]), aside(), hole(), by(30, 0)]);
+    // A saved state has the edge where it was.
+    let saved = [
+        clip([-50, 0, 90, 60]),
+        (33, Vec::new()),
+        by(-60, 0),
+        (34, i32s(&[-1])),
+    ];
+    exact(&saved);
+    named(&[&saved[..], &[by(30, 0)]].concat());
+}
+
+#[test]
+fn a_clip_past_all_numbers_is_named_and_not_drawn() {
+    let grown = |by: [f32; 6]| vec![world(36, by, &[2]); 9];
+    for by in [
+        [1e38, 0.0, 0.0, 1e38, 0.0, 0.0],
+        [0.0, 1e38, -1e38, 0.0, 0.0, 0.0],
+        [1e38, 1e38, -1e38, 1e38, 0.0, 0.0],
+    ] {
+        for kind in [29, 30] {
+            let clip = [(kind, i32s(&[1, 1, 5, 5])), world(35, UPRIGHT, &[])];
+            let picture = open(&[&grown(by)[..], &clip, &[line_to(9, 9)]].concat());
+            assert_eq!(left_out(&picture), [CLIPS, "damaged records"], "{by:?}");
+            assert_eq!(steps(&picture), ["stroke #000000 1: M0,0 L9,9"]);
+        }
+        for mode in [1, 4, 5] {
+            let shape = [&grown(by)[..], &triangle_at_1()].concat();
+            let clip = [world(35, UPRIGHT, &[]), (67, i32s(&[mode]))];
+            let picture = open(&[&path(&shape, clip[0].clone())[..], &clip[1..]].concat());
+            assert_eq!(left_out(&picture), [CLIPS, "damaged records"], "{by:?}");
+        }
+    }
+    // A scale that is a number itself, and corners far enough away.
+    let large = vec![world(36, [1e38, 0.0, 0.0, 1e38, 0.0, 0.0], &[2]); 8];
+    for kind in [29, 30] {
+        let clip = [(kind, i32s(&[1, 1, i32::MAX, i32::MAX]))];
+        let picture = open(&[&large[..], &clip].concat());
+        assert_eq!(left_out(&picture), [CLIPS, "damaged records"], "{kind}");
+    }
+}
+
+/// A clip that takes the place of another in the list is another one.
+#[test]
+fn an_area_cut_out_after_a_saved_state_is_not_the_one_before() {
+    let turn = || world(35, [0.0, 1.0, -1.0, 1.0, 50.0, 0.0], &[]);
+    let hole = |at: i32| (29, i32s(&[at, 0, at + 5, 5]));
+    let cut = |hole: Record| [vec![turn(), hole, line_to(9, 9)]].concat();
+    let records = [
+        &[(33, Vec::new())][..],
+        &cut(hole(1)),
+        &[(34, i32s(&[-1])), (33, Vec::new())],
+        &cut(hole(20)),
+    ]
+    .concat();
+    let mut clips = draw(&records);
+    clips.retain(|step| step.starts_with("clip"));
+    let around = "clip: M-200,-100 L400,-100 L400,200 L-200,200 Z";
+    assert_eq!(
+        clips,
+        [
+            format!("{around} M50,1 L50,6 L45,11 L45,6 Z"),
+            format!("{around} M50,20 L50,25 L45,30 L45,25 Z"),
+        ]
+    );
 }
 
 #[test]
@@ -1658,14 +1892,40 @@ fn a_clip_that_is_carried_out_exactly_is_not_named() {
     assert_eq!(cut(&hole), cut(&[(29, i32s(&[10, 10, 20, 20]))]));
     let picture = open(&[&up[..], &[(29, i32s(&[10, 80, 20, 90]))]].concat());
     assert_eq!(left_out(&picture), ["clips that are not followed"]);
+    // Where they go to the left, the left corner has.
+    let left = [(17, i32s(&[8])), (9, i32s(&[-200, 100]))];
+    let left = |hole: [i32; 4]| {
+        let viewport = [(11, i32s(&[200, 100])), (12, i32s(&[200, 0]))];
+        [&left[..], &viewport, &[(29, i32s(&hole))]].concat()
+    };
+    assert_eq!(
+        cut(&left([190, 10, 180, 20])),
+        cut(&[(29, i32s(&[10, 10, 20, 20]))])
+    );
+    let picture = open(&left([180, 10, 190, 20]));
+    assert_eq!(left_out(&picture), ["clips that are not followed"]);
     // A turn of the world changes the order of none.
     let half = [-1.0, 0.0, 0.0, -1.0, 100.0, 50.0];
     let turned = [world(35, half, &[]), (29, i32s(&[80, 30, 90, 40]))];
     assert_eq!(cut(&turned), cut(&[(29, i32s(&[10, 10, 20, 20]))]));
-    // Saved states of any number, and one that is not there where there was never a clip.
-    assert_eq!(cut(&[save(), clip(), (34, i32s(&[-1]))]), [""; 0]);
-    assert_eq!(cut(&[clip(), save(), (34, i32s(&[1]))]), cut(&[clip()]));
-    assert_eq!(cut(&[save(), (34, i32s(&[7]))]), [""; 0]);
+    // Saved states, and one that is not there where there was never a clip.
+    let restore = |index: i32| (34, i32s(&[index]));
+    assert_eq!(cut(&[save(), clip(), restore(-1)]), [""; 0]);
+    assert_eq!(cut(&[clip(), save(), restore(-1)]), cut(&[clip()]));
+    assert_eq!(cut(&[save(), save(), clip(), restore(-2)]), [""; 0]);
+    assert_eq!(cut(&[save(), restore(-7), clip()]), cut(&[clip()]));
+    // Messages to a PostScript printer that save its clip, set it to a path and restore it
+    // ([MS-WMF] 2.3.6.6): no clip of the picture.
+    for kind in [105, 106] {
+        let message = |function: i32| (kind, i32s(&[0x1001, 4, function]));
+        let bracket = [message(0), clip(), message(2), message(1)];
+        assert_eq!(cut(&bracket), cut(&[clip()]));
+        assert_eq!(cut(&[message(0), message(2), message(1)]), [""; 0]);
+    }
+    // A region may leave out how large its boxes are.
+    let mut unsized_boxes = region(5, &[[0, 0, 40, 40]]);
+    unsized_boxes.1[20..24].fill(0);
+    assert_eq!(cut(&[unsized_boxes]), cut(&[clip()]));
     // No region with RGN_COPY takes the clip away.
     assert_eq!(cut(&[clip(), (75, i32s(&[0, 5]))]), [""; 0]);
 }
@@ -1750,13 +2010,17 @@ fn clips_that_are_turned_moved_or_far_away() {
     let triangle = path(&triangle_at_1(), (67, i32s(&[1])));
     let moved = [&triangle[..], &[(26, i32s(&[20, 3]))]].concat();
     assert_eq!(clips(&moved), ["clip: M21,4 L29,4 L21,12 Z"]);
-    // What is around an area that is cut out does not move with it.
+    // What is around an area that is cut out does not move with it, in a clip that hides the
+    // edge of the area GDI starts with.
     for clip in [&boxed(29)[..], &path(&triangle_at_1(), (67, i32s(&[4])))] {
-        let moved = [clip, &[world(35, UPRIGHT, &[]), (26, i32s(&[900, 0]))]].concat();
-        let [clip] = &clips(&moved)[..] else {
-            panic!("one clip");
+        let inside = (30, i32s(&[0, 0, 60, 60]));
+        let by = (26, i32s(&[100, 0]));
+        let moved = [&[inside], clip, &[world(35, UPRIGHT, &[]), by]].concat();
+        let [inside, clip] = &clips(&moved)[..] else {
+            panic!("two clips");
         };
-        assert!(clip.starts_with(&format!("{around} M9")), "{clip}");
+        assert_eq!(inside, "clip nonzero: M100,0 L160,0 L160,60 L100,60 Z");
+        assert!(clip.starts_with(&format!("{around} M1")), "{clip}");
     }
     // Too far on either axis, and the clips stay where they are.
     for by in [[i32::MAX, 0], [0, i32::MAX]] {

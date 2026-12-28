@@ -50,8 +50,9 @@ crates/
                         lines of text inside clips, in the picture's own units, with what a picture
                         holds and the steps leave out named, and every clip that is not carried out
                         exactly (not yet: bitmaps, hatched and patterned fills, gradients, clips
-                        joined out of several areas, regions of WMF pictures as clips, more than 64
-                        clips at one time, EMF+)
+                        joined out of several areas, regions of WMF pictures as clips, clips of a
+                        WMF picture that sets its viewport or its mapping mode while they hold,
+                        more than 64 clips at one time, EMF+)
   officewright-layout   page layout engine (shaping, text flow, line breaking, tables) — the core of DOCX→PDF;
                         its input is the layout IR (module `ir`), which the format crates build: public,
                         but exempt from semver until 1.0 and hidden in the docs unless feature `unstable-ir`;

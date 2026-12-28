@@ -529,7 +529,10 @@ fn a_clip_that_is_not_carried_out_exactly_is_named() {
     named(&[pen(0, 1, 0), pen(0, 1, 0), choose(1)], false);
     named(&[choose(9)], false);
     // A saved state that is not there, and rectangles whose corners change sides.
-    named(&[clip(), (0x0127, i16s(&[-1]))], false);
+    for index in [-1, 0, 1, 7] {
+        named(&[clip(), (0x0127, i16s(&[index]))], false);
+        assert_eq!(draw(&[(0x0127, i16s(&[index])), clip()]), [""; 0]);
+    }
     for [bottom, right, top, left] in [[10, 20, 20, 10], [20, 10, 10, 20]] {
         named(&[(0x0415, i16s(&[bottom, right, top, left]))], false);
         let text = i16s(&[0, 0, 1, 4, left, top, right, bottom, 0x41]);
@@ -544,19 +547,240 @@ fn a_clip_that_is_not_carried_out_exactly_is_named() {
         let names = ["clips that are not followed", "some drawing records"];
         assert_eq!(left_out(&open(&records)), names);
     }
-    // A message to a printer that sets its clip; others change nothing here.
-    named(&[(0x0626, i16s(&[0x1001, 4, 0, 0]))], false);
-    assert_eq!(draw(&[(0x0626, i16s(&[0x1000, 0]))]), [""; 0]);
     // Records that end early.
-    for (kind, numbers) in [
-        (0x0220, 1),
-        (0x0415, 3),
-        (0x0416, 3),
-        (0x012C, 0),
-        (0x0127, 0),
-    ] {
+    for (kind, numbers) in [(0x0220, 1), (0x0415, 3), (0x0416, 3), (0x012C, 0)] {
         named(&[(kind, i16s(&[0; 3][..numbers]))], true);
     }
+}
+
+const CLIPS: &str = "clips that are not followed";
+
+/// `records` before a clip and after it: whether it is followed then and then, in a picture that
+/// has a header or takes its place from its first window.
+fn follows(records: &[Record], placed: bool) -> (bool, bool) {
+    let clip = [(0x0416, i16s(&[40, 40, 0, 0]))];
+    let followed = |records: &[Record]| {
+        let picture = if placed {
+            open(records)
+        } else {
+            let last = (0x020C, i16s(&[100, 200]));
+            let all = [records, &[(0x012C, i16s(&[0])), last]].concat();
+            let file = bare_wmf(&all);
+            Metafile::from_bytes(&file, &Limits::default()).expect("a picture")
+        };
+        !left_out(&picture).iter().any(|name| name == CLIPS)
+    };
+    assert!(followed(records), "{records:?}");
+    let after = [records, &clip].concat();
+    let before = [&clip, records].concat();
+    (followed(&after), followed(&before))
+}
+
+/// Records that place what is drawn next, a clip before them and after them.
+#[test]
+fn a_clip_stays_where_it_is_when_the_units_move() {
+    let mode = |mode: i16| (0x0103, i16s(&[mode]));
+    let window = |x: i16, y: i16| (0x020C, i16s(&[y, x]));
+    let origin = (0x020B, i16s(&[5, 7]));
+    let scale = |ratios: [i16; 4]| (0x0410, i16s(&ratios));
+    let (always, before, never) = ((true, true), (true, false), (false, false));
+    for (records, expected) in [
+        // The viewport of a device whose units are not those of the picture.
+        (vec![(0x020D, i16s(&[700, 0]))], before),
+        (vec![(0x020E, i16s(&[50, 100]))], before),
+        (vec![(0x0211, i16s(&[0, 700]))], before),
+        (vec![(0x0412, i16s(&[2, 1, 2, 1]))], before),
+        // Units of the device in place of parts of the frame, and back again.
+        (vec![mode(1)], before),
+        (vec![mode(2)], before),
+        (vec![mode(7)], before),
+        (vec![mode(8)], always),
+        (vec![mode(1), mode(8)], before),
+        // The window of the picture.
+        (vec![origin.clone()], always),
+        (vec![window(400, 300)], always),
+        (vec![window(-400, 300)], always),
+        (vec![scale([4, 1, 2, 1])], always),
+        // By numbers that the two documents give in other units.
+        (vec![(0x020F, i16s(&[5, 0]))], before),
+        (vec![(0x020F, i16s(&[0, 5]))], before),
+        (vec![(0x020F, i16s(&[0, 0]))], always),
+        // An extent of nothing, and a scale of nothing or by nothing.
+        (vec![window(0, 100)], never),
+        (vec![window(100, 0)], never),
+        (vec![scale([1, 0, 1, 1])], never),
+        (vec![scale([1, 1, 1, 0])], never),
+        (vec![scale([0, 1, 1, 1])], never),
+        // Records that end early, a mode there is none of, and layouts there are none of.
+        (vec![(0x020B, Vec::new())], never),
+        (vec![(0x020C, Vec::new())], never),
+        (vec![(0x020F, Vec::new())], never),
+        (vec![(0x0410, Vec::new())], never),
+        (vec![(0x020D, i16s(&[5]))], never),
+        (vec![(0x020E, i16s(&[5]))], never),
+        (vec![(0x0211, i16s(&[5]))], never),
+        (vec![(0x0412, i16s(&[1, 1, 1]))], never),
+        (vec![(0x0103, Vec::new())], never),
+        (vec![(0x0127, Vec::new())], never),
+        (vec![(0x0149, Vec::new())], never),
+        (vec![mode(9)], never),
+        (vec![(0x0149, i16s(&[2, 0]))], never),
+        (vec![(0x0149, i16s(&[8, 0]))], always),
+        // In fixed units the extents change nothing; for the same on both axes the viewport is
+        // adjusted to them.
+        (vec![mode(1), window(0, 9)], before),
+    ] {
+        assert_eq!(follows(&records, true), expected, "{records:?}");
+    }
+    let clip = || (0x0416, i16s(&[40, 40, 0, 0]));
+    let named = |records: &[Record]| {
+        assert_eq!(left_out(&open(records)), [CLIPS], "{records:?}");
+    };
+    // What moves against a clip by an origin or an extent that is not known.
+    let moved = || (0x020F, i16s(&[5, 0]));
+    let shape = || (0x041B, i16s(&[40, 40, 0, 0]));
+    for (before, change, followed) in [
+        (vec![moved()], origin.clone(), false),
+        (vec![moved()], window(400, 300), false),
+        (vec![moved()], scale([4, 1, 2, 1]), false),
+        (vec![moved(), origin.clone()], origin.clone(), true),
+        (vec![moved(), origin.clone()], window(400, 300), true),
+        (vec![moved(), window(9, 9)], window(400, 300), false),
+        (vec![mode(1), mode(8)], window(400, 300), false),
+        (vec![mode(1), mode(8)], origin.clone(), true),
+        (vec![mode(1), mode(8)], scale([4, 1, 2, 1]), true),
+        (vec![mode(1), mode(8), window(9, 9)], window(400, 300), true),
+    ] {
+        let records = [before, vec![clip(), change, shape()]].concat();
+        let expected: &[&str] = if followed { &[] } else { &[CLIPS] };
+        assert_eq!(left_out(&open(&records)), expected, "{records:?}");
+    }
+    // A box cut out by its upper left and lower right corners, which are others where the axes of
+    // the device run the other way.
+    let viewport = |x: i16, y: i16| (0x020E, i16s(&[y, x]));
+    let hole = || (0x0415, i16s(&[40, 40, 0, 0]));
+    for (before, followed) in [
+        (vec![mode(1)], true),
+        (vec![mode(2)], false),
+        (vec![mode(1), mode(8)], false),
+        (vec![mode(1), mode(8), window(9, 9)], false),
+        (vec![mode(1), mode(8), viewport(9, 9)], false),
+        (vec![mode(1), mode(8), window(9, 9), viewport(9, 9)], true),
+        (vec![mode(7), window(9, 9), viewport(9, 9)], true),
+        (vec![viewport(9, 9)], true),
+        (vec![viewport(-9, 9)], false),
+        (vec![viewport(9, 0)], false),
+        (vec![(0x0412, i16s(&[1, 1, 1, 2]))], true),
+        (vec![(0x0412, i16s(&[1, 1, -1, 2]))], false),
+        (vec![(0x0412, i16s(&[0, 1, 1, 2]))], false),
+        // A mode of fixed units ignores the extents.
+        (vec![mode(1), viewport(-9, 9)], true),
+        (vec![mode(1), (0x0412, i16s(&[1, 1, -1, 2]))], true),
+    ] {
+        let records = [before, vec![hole(), shape()]].concat();
+        let named = left_out(&open(&records)).iter().any(|name| name == CLIPS);
+        assert_eq!(named, !followed, "{records:?}");
+    }
+    for (set, expected) in [(1, true), (7, false)] {
+        for extent in [window(400, 300), scale([4, 1, 2, 1])] {
+            let picture = open(&[mode(set), clip(), extent, a_line()]);
+            assert_eq!(left_out(&picture).is_empty(), expected, "{set}");
+        }
+        assert_eq!(
+            left_out(&open(&[mode(set), clip(), mode(set)])).is_empty(),
+            expected
+        );
+        assert_eq!(
+            left_out(&open(&[mode(set), clip(), origin.clone()])),
+            [""; 0]
+        );
+    }
+    // The clip and the units of a saved state belong together.
+    let save = || (0x001E, Vec::new());
+    let restore = || (0x0127, i16s(&[-1]));
+    let viewport = || (0x020D, i16s(&[700, 0]));
+    let within = [save(), viewport(), clip(), restore(), a_line()];
+    assert_eq!(left_out(&open(&within)), [""; 0]);
+    let around = [clip(), save(), (0x012C, i16s(&[0])), viewport(), restore()];
+    assert_eq!(left_out(&open(&around)), [""; 0]);
+    named(&[clip(), save(), viewport(), restore()]);
+    // How far the area GDI starts with reaches into the picture is not known once it has moved.
+    let by = || (0x0220, i16s(&[10, 0]));
+    assert_eq!(left_out(&open(&[clip(), by()])), [""; 0]);
+    assert_eq!(left_out(&open(&[mode(1), clip(), by()])), [CLIPS]);
+    named(&[viewport(), clip(), by()]);
+    named(&[viewport(), clip(), (0x012C, i16s(&[0])), clip(), by()]);
+    let nowhere = [viewport(), clip(), (0x0220, i16s(&[0, 0]))];
+    assert_eq!(left_out(&open(&nowhere)), [""; 0]);
+    named(&[by()]);
+    named(&[(0x0415, i16s(&[20, 20, 10, 10])), by()]);
+}
+
+#[test]
+fn a_picture_without_a_header_has_no_units_before_its_first_window() {
+    let window = || (0x020C, i16s(&[100, 200]));
+    let origin = || (0x020B, i16s(&[5, 7]));
+    let scale = || (0x0410, i16s(&[4, 1, 2, 1]));
+    for records in [vec![window()], vec![origin()], vec![scale()]] {
+        assert_eq!(follows(&records, false), (true, false), "{records:?}");
+        let set = [&[window()], &records[..]].concat();
+        let clip = (0x0416, i16s(&[40, 40, 0, 0]));
+        let file = bare_wmf(&[&[window(), clip.clone()], &records[..]].concat());
+        let picture = Metafile::from_bytes(&file, &Limits::default()).expect("a picture");
+        assert_eq!(left_out(&picture), [""; 0], "{records:?}");
+        assert!(follows(&set, false).0, "{set:?}");
+        // Back to a state without a window.
+        let saved = [
+            (0x001E, Vec::new()),
+            window(),
+            (0x0127, i16s(&[-1])),
+            clip,
+            records[0].clone(),
+        ];
+        let picture = Metafile::from_bytes(&bare_wmf(&saved), &Limits::default());
+        assert_eq!(left_out(&picture.expect("a picture")), [CLIPS]);
+    }
+    // Where the edge of the picture is, and so how far a clip can be moved, is known from its first
+    // window on, but not where the viewport is another one than all of the frame.
+    let clip = || (0x0416, i16s(&[40, 40, 0, 0]));
+    let by = || (0x0220, i16s(&[10, 0]));
+    let viewport = || (0x020D, i16s(&[0, 0]));
+    for (records, names) in [
+        (vec![window(), clip(), by()], &[][..]),
+        (vec![viewport(), window(), clip(), by()], &[CLIPS]),
+        (vec![window(), viewport(), clip(), by()], &[CLIPS]),
+        (vec![viewport(), window(), clip()], &[]),
+    ] {
+        let picture = Metafile::from_bytes(&bare_wmf(&records), &Limits::default());
+        assert_eq!(left_out(&picture.expect("a picture")), names, "{records:?}");
+    }
+    // One whose size no record gives: nothing says where its edge is.
+    let clip = (0x0416, i16s(&[40, 40, 0, 0]));
+    let shape = (0x041B, i16s(&[30, 30, 0, 0]));
+    let still = bare_wmf(&[clip.clone(), shape.clone()]);
+    let moved = bare_wmf(&[clip, (0x0220, i16s(&[5, 5])), shape]);
+    for (file, names) in [(still, &[][..]), (moved, &[CLIPS])] {
+        let picture = Metafile::from_bytes(&file, &Limits::default()).expect("a picture");
+        assert_eq!(left_out(&picture), names);
+    }
+}
+
+/// Excel puts such brackets into the pictures of its workbooks (docProps/thumbnail.wmf of
+/// LibreOffice's `tdf110440.xlsx`): messages to a PostScript printer that save its clip, set it
+/// to a path and restore it ([MS-WMF] 2.3.6.6), which change no clip of the picture.
+#[test]
+fn a_clip_of_postscript_alone_changes_nothing() {
+    let message = |function: i16| (0x0626, i16s(&[0x1001, 4, function, 0]));
+    let clip = (0x0416, i16s(&[40, 40, 0, 0]));
+    let bracket = [
+        message(0),
+        a_line(),
+        message(2),
+        clip.clone(),
+        a_line(),
+        message(1),
+    ];
+    assert_eq!(draw(&bracket), draw(&[a_line(), clip, a_line()]));
 }
 
 fn a_line() -> Record {
