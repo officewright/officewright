@@ -1245,7 +1245,6 @@ impl Painting<'_, '_, '_> {
         let Some(face_id) = choice.face else {
             return;
         };
-        let has_space = self.fonts.has_glyph(face_id, ' ');
         let Some(face) = self.fonts.face(face_id) else {
             return;
         };
@@ -1254,7 +1253,6 @@ impl Painting<'_, '_, '_> {
         let Some(glyph) = face.glyph_id(character) else {
             return;
         };
-        let space = face.glyph_id(' ').filter(|_| has_space);
         // The character scale (`w:w`) of the tab's style widens or narrows each glyph.
         let advance = f64::from(face.advance_width(glyph).unwrap_or(0)) * scale * look.scale;
         if advance <= 0.0 || width <= 0.0 {
@@ -1298,6 +1296,19 @@ impl Painting<'_, '_, '_> {
         self.leaders.left -= count;
         let start = first * pitch;
         let end = start + count as f64 * pitch;
+        // Word draws a space of the leader's font where the tab starts, when the leader does
+        // not start there, and another where the leader ends, when the text after it does
+        // not: they keep the leader and the text on either side apart as words, however
+        // small the gap (0.15 pt in generated/cv-en-leaders). Where a gap is less than half
+        // a step of 1/600 in there is none, and the two read as one word (E-tab-leader's
+        // case 07; #524). A font that has no space, or none the PDF can embed, draws none,
+        // a hypothesis; it is asked only for a gap, and reports nothing, since nothing
+        // else is drawn for the space.
+        let apart = |gap: f64| (gap / LEADER_GRID).round() >= 1.0;
+        let (before, after) = (apart(start - x), apart(x + width - end));
+        let space = face
+            .glyph_id(' ')
+            .filter(|_| (before || after) && self.fonts.has_glyph_to_add(face_id, ' '));
         let mut draw = |text: &str, glyph: GlyphId, x: f64, count: usize| {
             let clusters = (0..count)
                 .map(|index| Cluster {
@@ -1324,20 +1335,13 @@ impl Painting<'_, '_, '_> {
                 clusters,
             }));
         };
-        // Word draws a space of the leader's font where the tab starts, when the leader does
-        // not start there, and another where the leader ends, when the text after it does
-        // not: they keep the leader and the text on either side apart as words, however
-        // small the gap (0.15 pt in generated/cv-en-leaders). Where a gap is less than half
-        // a step of 1/600 in there is none, and the two read as one word (E-tab-leader's
-        // case 07; #524). A font without a space draws none, a hypothesis.
-        let apart = |gap: f64| (gap / LEADER_GRID).round() >= 1.0;
-        if let Some(space) = space.filter(|_| apart(start - x)) {
+        if let Some(space) = space.filter(|_| before) {
             draw(" ", space, x, 1);
         }
         // Each glyph stands for the leader's character, as in Word's PDF text, which reads
         // the dots of a dot leader (E-tab-leader's reference); the tab itself has no text.
         draw(&character.to_string(), glyph, start, count);
-        if let Some(space) = space.filter(|_| apart(x + width - end)) {
+        if let Some(space) = space.filter(|_| after) {
             draw(" ", space, end, 1);
         }
     }
@@ -2670,27 +2674,42 @@ mod tests {
             [run(" ", 56.0), run(".....", 60.0), run(" ", 90.0)]
         );
         // A font whose space cannot be subset draws its leader without them: with glyph 2
-        // damaged, the glyph before it, the space, cannot be either (#217).
-        let damaged = with_damaged_glyph(with_middle_dot(minimal()), 2);
-        let (items, _) = painted_with(
-            vec![minimal(), renamed(damaged, "Officewright Dots")],
-            &[RunStyle::default()],
-            |ids, _| {
-                let style = ids.first().copied().expect("a style");
-                let props = ParagraphProps::default().with_tabs([TabStop::default()
-                    .with_position(Pt(43.0))
-                    .with_kind(TabKind::Start)
-                    .with_leader(TabLeader::MiddleDot)]);
-                (props, vec![Inline::text("A", style), Inline::tab(style)])
-            },
+        // damaged, the glyph before it, the space, cannot be either (#217). Nothing is
+        // drawn for the space, so nothing is reported, neither here nor where the tab is
+        // too short for a glyph of the leader: to 58, 2 pt after the `A`.
+        let damaged = renamed(
+            with_damaged_glyph(with_middle_dot(minimal()), 2),
+            "Officewright Dots",
         );
-        let runs = glyph_runs(&items);
-        assert_eq!(runs.len(), 2, "{runs:?}");
-        let leader = runs.last().expect("a leader");
-        assert!(
-            leader.clusters.iter().all(|c| c.text == "\u{B7}"),
-            "{leader:?}"
-        );
+        for (stop, expected) in [(43.0, 2), (8.0, 1)] {
+            let (items, report) = painted_with(
+                vec![minimal(), damaged.clone()],
+                &[RunStyle::default()],
+                |ids, _| {
+                    let style = ids.first().copied().expect("a style");
+                    let props = ParagraphProps::default().with_tabs([TabStop::default()
+                        .with_position(Pt(stop))
+                        .with_kind(TabKind::Start)
+                        .with_leader(TabLeader::MiddleDot)]);
+                    (props, vec![Inline::text("A", style), Inline::tab(style)])
+                },
+            );
+            let runs = glyph_runs(&items);
+            assert_eq!(runs.len(), expected, "{stop}: {runs:?}");
+            assert!(
+                runs.iter()
+                    .skip(1)
+                    .flat_map(|run| &run.clusters)
+                    .all(|c| c.text == "\u{B7}"),
+                "{stop}: {runs:?}"
+            );
+            assert!(
+                report
+                    .iter()
+                    .all(|entry| entry.kind() != ReportKind::FontEmbedding),
+                "{stop}: {report:?}"
+            );
+        }
     }
 
     #[test]

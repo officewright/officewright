@@ -282,6 +282,19 @@ impl<'a> Fonts<'a> {
     ///
     /// [`embeddable`]: Self::embeddable
     pub(crate) fn has_glyph(&mut self, id: FaceId, ch: char) -> bool {
+        self.glyph_for(id, ch, true)
+    }
+
+    /// As [`has_glyph`](Self::has_glyph), but a glyph that cannot be embedded is not
+    /// reported: for a character that is left out where the face cannot give it, with no
+    /// other font or missing-glyph shape in its place.
+    pub(crate) fn has_glyph_to_add(&mut self, id: FaceId, ch: char) -> bool {
+        self.glyph_for(id, ch, false)
+    }
+
+    /// Whether face `id` has a glyph for `ch` that the PDF can embed
+    /// ([`has_glyph`](Self::has_glyph)); `report` whether one that it cannot is reported.
+    fn glyph_for(&mut self, id: FaceId, ch: char, report: bool) -> bool {
         let code = u32::from(ch);
         let block = (id, code >> 8);
         // The word of the block's 256 bits and the bit in it.
@@ -300,7 +313,11 @@ impl<'a> Fonts<'a> {
         let Some(glyph) = face.face().glyph_id(ch) else {
             return false;
         };
-        let has = self.embeddable(id, &face, glyph);
+        let has = if report {
+            self.embeddable(id, &face, glyph)
+        } else {
+            face.face().check_subset_glyph(glyph).is_ok()
+        };
         if has {
             if let Some(bits) = self.found.entry(block).or_default().get_mut(word) {
                 *bits |= bit;
