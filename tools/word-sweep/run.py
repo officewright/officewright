@@ -6,9 +6,10 @@
                                             TABLES/S<N>.json from the PDFs of the documents
     run.py check TABLES                     whether family 2 gives the known height of a line
 
-A table names the build of Word and lists every case, on a line of its own, with its parameters
-and, unless the case is held out, what the family measures on its pages. --held-out N shows the held-out numbers of a family; use it once, to
-check a rule that is already written down. No family is used before check passes.
+A table names the builds of Word that made the PDFs and lists every case, on a line of its own,
+with its parameters and, unless the case is held out, what the family measures on its pages.
+--held-out N shows the held-out numbers of a family; use it once, to check a rule that is already
+written down. No family is used before check passes.
 
 PDFS holds the documents' manifest.json and, beside each PDF, the record make-reference.ps1
 wrote (<document>.json): a PDF whose record names another document than the manifest is
@@ -122,7 +123,7 @@ def not_of_the_manifest(pdf: Path, sha256: str) -> tuple[str, str]:
         return "the record beside the PDF cannot be read", ""
     if rendered != sha256:
         return "the PDF was made from another document than the manifest's", ""
-    return "", str(record.get("word_build", ""))
+    return "", str(record.get("word_build") or "not recorded")
 
 
 def table_text(table: dict) -> str:
@@ -166,11 +167,11 @@ def read(pdfs: Path, tables: Path, numbers: list[int], shown: set[int],
                 missing.append(name)
                 continue
             why, build = not_of_the_manifest(pdf, entry["sha256"]) if records else ("", "")
-            builds.update({build} - {""})
             if why:
                 for label in entry["cases"]:
                     by_case[label].append((name, {"error": why}))
                 continue
+            builds.update({build} - {""})
             jobs.append((number, name, str(pdf), entry["cases"],
                          {label: cases[label]["params"] for label in entry["cases"]}))
         with ProcessPoolExecutor(max_workers=8) as pool:

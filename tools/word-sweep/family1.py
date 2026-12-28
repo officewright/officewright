@@ -389,8 +389,11 @@ def measure(params: dict, pages: list[Page]) -> dict:
 
 
 def agree(a: dict, b: dict) -> bool:
-    """Whether two copies measured the same: the places along the line drift in the PDF."""
-    drift = ("x", "end")
-    return (sweep.agree({k: v for k, v in a.items() if k not in drift},
-                        {k: v for k, v in b.items() if k not in drift})
-            and sweep.agree([a[k] for k in drift], [b[k] for k in drift], sweep.ALONG_LINE))
+    """Whether two copies measured the same: the places along the line, after its start, drift
+    in the PDF."""
+    def parted(measured: dict) -> tuple[dict, list]:
+        rest = dict(measured, x=measured["x"][:1])
+        return rest, [measured["x"][1:], rest.pop("end")]
+
+    (rest_a, drift_a), (rest_b, drift_b) = parted(a), parted(b)
+    return sweep.agree(rest_a, rest_b) and sweep.agree(drift_a, drift_b, sweep.ALONG_LINE)

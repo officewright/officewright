@@ -251,7 +251,7 @@ class Reader(unittest.TestCase):
                     "end": 175.1, "last": "i", "second": ["and", 72.0]}
         self.assert_agree(run.family(1), measured, {"x": [72.0, 141.4, 173.2], "end": 175.9}, (
             {"x": [72.0, 140.9, 173.6]}, {"end": 176.2}, {"x": [72.0, 140.9]},
-            {"held": False}, {"words": 4}, {"second": ["and", 72.1]}))
+            {"x": [72.1, 140.9, 172.5]}, {"x": []}, {"held": False}, {"words": 4}, {"second": ["and", 72.1]}))
 
     def test_right_ends_of_lines_beside_an_object_may_drift(self):
         measured = {"pages": 1, "objects": [{"black": [76.3, 126.0, 276.9, 186.6]}],
@@ -267,8 +267,16 @@ class Reader(unittest.TestCase):
             lines(109.3, 72.0, 191.4, 285.9, 512.5), lines(109.2, 72.1, 191.4, 285.9, 512.5),
             lines(109.2, 72.0, 191.4, 286.0, 512.5), lines(109.2, 72.0, 191.4, 285.9, 511.4),
             lines(109.2, 72.0, 191.4), {"first_left": [109.3, 72.0, 191.4]},
+            lines(109.2, 72.0, 192.5, 285.9, 512.5),
             {"first_left": [109.2, 72.0, 192.5]}, {"first_left": []},
             {"objects": [{"black": [76.4, 126.0, 276.9, 186.6]}]}))
+        # The text right of the object, and a case of a series that measures neither side.
+        right = dict(measured, first_left=[], first_right=[109.2, 285.9, 512.5])
+        self.assert_agree(run.family(8), right, {"first_right": [109.2, 285.9, 511.8]}, (
+            {"first_right": [109.2, 285.9, 511.4]}, {"first_right": [109.2, 286.0, 512.5]}))
+        plain = {k: v for k, v in measured.items() if not k.startswith("first_")}
+        self.assert_agree(run.family(8), plain, lines(109.2, 72.0, 191.9, 285.9, 512.5), (
+            lines(109.2, 72.0, 192.5, 285.9, 512.5),))
 
 
 class Tables(unittest.TestCase):
@@ -403,10 +411,15 @@ class Reading(unittest.TestCase):
         self.assertEqual([list(row) for row in rows], [["S9-0001"], ["S9-0002"], ["S9-0003"]])
         self.assertEqual({k: v for row in rows for k, v in row.items()}, table["cases"])
         self.assertTrue(lines[0].endswith('"cases":{') and lines[-1] == "}}", lines)
-        # Records without a build, and PDFs of another program, name none.
-        for name, entry in self.manifest["documents"].items():
-            self.record(name, json.dumps({"sha256": entry["sha256"]}))
-        self.assertEqual(self.read()[1]["word_builds"], [])
+        self.assertEqual(len(rows), 3)
+        # A record without a build is told apart; a refused PDF and those of another program
+        # name none.
+        documents = list(self.manifest["documents"].items())
+        for (name, entry), build in zip(documents, (None, "16.0.17932")):
+            self.record(name, json.dumps({"sha256": entry["sha256"], "word_build": build}))
+        self.assertEqual(self.read()[1]["word_builds"], ["16.0.17932", "not recorded"])
+        self.record(documents[0][0], json.dumps({"sha256": "0" * 64, "word_build": "16.0.1"}))
+        self.assertEqual(self.read()[1]["word_builds"], ["16.0.17932"])
         self.assertEqual(self.read(records=False)[1]["word_builds"], [])
 
     def errors(self, table):
