@@ -242,8 +242,8 @@ impl Json {
 /// line and page breaks, inline objects and kerning added; and its column's width.
 pub fn random_paragraph(seed: u64, document: &mut Document) -> (Paragraph, f64) {
     use officewright_layout::ir::{
-        Alignment, BreakClear, ImageData, ImageFormat, InlineObject, ObjectContent, Picture, Size,
-        TabKind,
+        Alignment, BreakClear, ImageData, ImageFormat, InlineObject, ObjectContent, Picture,
+        PositionTab, PositionTabAlignment, PositionTabBase, Size, TabKind,
     };
 
     let mut state = seed
@@ -301,6 +301,19 @@ pub fn random_paragraph(seed: u64, document: &mut Document) -> (Paragraph, f64) 
     for _ in 0..(1 + next(12)) {
         let run = style(next(3));
         inlines.push(match next(10) {
+            0 if next(3) == 0 => {
+                let tab = PositionTab::default()
+                    .with_alignment(match next(3) {
+                        0 => PositionTabAlignment::Start,
+                        1 => PositionTabAlignment::Center,
+                        _ => PositionTabAlignment::End,
+                    })
+                    .with_base(match next(2) {
+                        0 => PositionTabBase::Margins,
+                        _ => PositionTabBase::Indents,
+                    });
+                Inline::position_tab(tab, run)
+            }
             0 => Inline::tab(run),
             1 => Inline::soft_hyphen(run),
             2 => Inline::line_break(BreakClear::None, run),

@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 153] = [
+pub const MESSAGES: [(&str, Option<&str>); 152] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -210,7 +210,6 @@ pub const MESSAGES: [(&str, Option<&str>); 153] = [
         None,
     ),
     // Not required: details the plan does not name.
-    ("an absolute position tab", None),
     ("a picture's ", None),
     ("a vml picture's ", None),
     ("a text box's ", None),
