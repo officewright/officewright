@@ -15,10 +15,10 @@ use crate::fonts::Fonts;
 use crate::ir::{
     AnchoredObject, Block, BreakClear, Cell, Column, Columns, CompatFlag, CompatMode, Document,
     DocumentSettings, Field, FieldKind, HorizontalAnchor, HorizontalPlacement, HorizontalReference,
-    ImageData, ImageFormat, Inline, LineSpacing, Margins, Note, NoteId, NoteKind, NotePosition,
-    NoteProps, NoteSeparators, ObjectContent, PageSetup, Paragraph, ParagraphProps, Picture,
-    PreferredWidth, Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size, Spacing,
-    Table, TableProps, VerticalAnchor, VerticalPlacement, VerticalReference, Wrap,
+    ImageData, ImageFormat, Inline, Insets, LineSpacing, Margins, Note, NoteId, NoteKind,
+    NotePosition, NoteProps, NoteSeparators, ObjectContent, PageSetup, Paragraph, ParagraphProps,
+    Picture, PreferredWidth, Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size,
+    Spacing, Table, TableProps, VerticalAnchor, VerticalPlacement, VerticalReference, Wrap,
 };
 use crate::report::LayoutReport;
 use crate::shape::Shaper;
@@ -751,6 +751,69 @@ fn table(style: RunStyleId, rows: usize) -> Block {
         .with_grid([Pt(100.0)])
         .with_rows((0..rows).map(row).collect::<Vec<_>>())
         .into()
+}
+
+#[test]
+fn an_object_that_reaches_the_text_of_a_column_before_is_reported() {
+    // Of two columns 20 apart, `before` lines in the first and `above` in the second, then one
+    // that anchors a picture 40 high, `across` from its column, 9 from the text at its sides
+    // and `up` above its paragraph.
+    let case = |before: usize, above: usize, across: f64, up: f64| {
+        let document = document(|style, document| {
+            let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+            let picture = Inline::anchored(
+                AnchoredObject::new(
+                    ObjectContent::Picture(Picture::new(image)),
+                    Size::new(Pt(30.0), Pt(40.0)),
+                    HorizontalAnchor::default()
+                        .with_relative_to(HorizontalReference::Column)
+                        .with_placement(HorizontalPlacement::Offset(Pt(across))),
+                    VerticalAnchor::default()
+                        .with_relative_to(VerticalReference::Paragraph)
+                        .with_placement(VerticalPlacement::Offset(Pt(-up))),
+                )
+                .with_wrap(Wrap::Square)
+                .with_distances(Insets::default().with_left(Pt(9.0)).with_right(Pt(9.0))),
+            );
+            let mut blocks = one_line_each(style, before - 1);
+            blocks.push(paragraph(
+                style,
+                vec![Inline::text("A", style), Inline::column_break(style)],
+                exact(),
+            ));
+            blocks.extend(one_line_each(style, above));
+            blocks.push(paragraph(
+                style,
+                vec![picture, Inline::text("A", style)],
+                exact(),
+            ));
+            vec![
+                Section::new(setup())
+                    .with_columns(two())
+                    .with_blocks(blocks),
+            ]
+        });
+        let (_, messages) = lay(&document);
+        let has = |start: &str| messages.iter().any(|m| m.starts_with(start));
+        (
+            has("text in the columns before the one that anchors a floating object"),
+            has("text above the paragraph that anchors a floating object"),
+        )
+    };
+    let neither = (false, false);
+    // At the column's start, its distance ends in the gap; 15 to the left, it is in the first
+    // column.
+    assert_eq!(case(8, 0, 0.0, 0.0), neither);
+    assert_eq!(case(8, 0, -15.0, 0.0), (true, false));
+    // Beside the first line of the first column, and below its last: 40 down, with one line
+    // there or three.
+    assert_eq!(case(1, 2, -15.0, 0.0), neither);
+    assert_eq!(case(3, 2, -15.0, 0.0), (true, false));
+    // Over the line above its paragraph, and to the left of it, over the first column alone.
+    assert_eq!(case(1, 3, 0.0, 10.0), (false, true));
+    assert_eq!(case(8, 3, -60.0, 10.0), (true, false));
+    // At the top of its column nothing is above it, whatever the column before holds.
+    assert_eq!(case(1, 0, 0.0, 10.0), neither);
 }
 
 #[test]

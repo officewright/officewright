@@ -2441,10 +2441,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // of an object reaches up to them: Word moves them aside or below it
         // (`E-wrap-square` case 08 and `E-wrap-top-bottom` case 02, whose distance above
         // reaches into the line above the paragraph).
+        let edges = self.column_edges();
         if !self.area_is_empty()
-            && exclusions
-                .iter()
-                .any(|exclusion| exclusion.top < self.cursor - EPSILON)
+            && exclusions.iter().any(|exclusion| {
+                exclusion.top < self.cursor - EPSILON
+                    && edges.is_none_or(|edges| reaches_into(exclusion, edges))
+            })
         {
             self.fonts.report_once(
                 ReportKind::FeatureUnsupported,
@@ -2454,17 +2456,32 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .to_owned(),
             );
         }
-        // The text of the columns before stays as it was placed as well.
-        let column = self
+        let room = self.pages.last().map_or(0, |page| {
+            MAX_EXCLUSIONS.saturating_sub(page.exclusions.len())
+        });
+        // The text of the columns before stays as it was placed as well, where the band of
+        // one of the objects the page wraps text around reaches it.
+        let wrapping = self
             .pages
             .last()
-            .and_then(|page| page.areas.last())
-            .map_or(0, |area| area.column);
-        if column > 0
-            && exclusions
+            .filter(|_| room > 0 && !exclusions.is_empty());
+        let reaches_before = wrapping.is_some_and(|page| {
+            let current = page.areas.len().saturating_sub(1);
+            page.fragments
                 .iter()
-                .any(|exclusion| exclusion.left < area.left.0 - EPSILON)
-        {
+                .take_while(|fragment| fragment.area < current)
+                .any(|fragment| {
+                    let (top, bottom) = (fragment.top.0, fragment.top.0 + fragment.height.0);
+                    page.areas.get(fragment.area).is_some_and(|area| {
+                        let left = area.body.left.0;
+                        let edges = (left, left + area.body.width.0);
+                        exclusions.iter().take(room).any(|exclusion| {
+                            exclusion.meets(top, bottom) && reaches_into(exclusion, edges)
+                        })
+                    })
+                })
+        });
+        if reaches_before {
             self.fonts.report_once(
                 ReportKind::FeatureUnsupported,
                 &flowed.location,
@@ -2473,9 +2490,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .to_owned(),
             );
         }
-        let room = self.pages.last().map_or(0, |page| {
-            MAX_EXCLUSIONS.saturating_sub(page.exclusions.len())
-        });
         if exclusions.len() > room {
             self.report_exclusions_left_out(&flowed.location);
         }
