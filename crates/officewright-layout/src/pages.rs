@@ -7019,6 +7019,36 @@ mod tests {
     }
 
     #[test]
+    fn before_mode_15_contextual_spacing_counts_for_the_space_above_a_page() {
+        // A hypothesis until a Word render (#804): contextual spacing leaves the space
+        // between two paragraphs of one style out, at a page break before too. 12 pt
+        // before after 20 pt after: with both contextual nothing stands above the second;
+        // with only the first, its own 12 pt do, as between the two on one page, less the
+        // 0 the first keeps below it.
+        for (second_contextual, top) in [(true, 20.0), (false, 32.0)] {
+            let mut document = Document::new(
+                crate::ir::DocumentSettings::default().with_compat_mode(CompatMode::Word2010),
+            );
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let first = spacing(0.0, 20.0).with_contextual_spacing(true);
+            let second = spacing(12.0, 0.0)
+                .with_page_break_before(true)
+                .with_contextual_spacing(second_contextual);
+            document.add_section(
+                Section::new(setup())
+                    .with_blocks(vec![lines(style, 1, first), lines(style, 1, second)]),
+            );
+            let laid = pages(&document);
+            assert_eq!(laid.len(), 2, "{laid:?}");
+            assert_eq!(laid[1][0].2, top, "{second_contextual}");
+        }
+    }
+
+    #[test]
     fn no_automatic_space_stands_above_the_document_s_first_paragraph() {
         // Word's render of `business/letter-cfo-controller-alert` (mode 14, #833): its first
         // paragraph, with automatic spacing over 5 pt before, starts at the top margin. The
