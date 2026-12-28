@@ -244,6 +244,8 @@ struct Translator<'a> {
     left_out: Vec<ReportEntry>,
     /// Entries not listed once the list is full.
     omitted: usize,
+    /// How many times [`Translator::leave_out`] was told of something, listed or not.
+    gaps: usize,
     path: Vec<Step>,
     /// How many tables the current block is in.
     table_depth: usize,
@@ -415,6 +417,7 @@ impl<'a> Translator<'a> {
             style_keys: HashMap::new(),
             left_out: Vec::new(),
             omitted: 0,
+            gaps: 0,
             path: Vec::new(),
             table_depth: 0,
             open_type_features: open_type_features(document),
@@ -724,6 +727,7 @@ impl<'a> Translator<'a> {
 
     /// Lists something left out at the current place.
     fn leave_out(&mut self, kind: ReportKind, message: impl FnOnce() -> String) {
+        self.gaps += 1;
         if self.room() {
             self.left_out
                 .push(ReportEntry::new(kind, self.location(), message()));

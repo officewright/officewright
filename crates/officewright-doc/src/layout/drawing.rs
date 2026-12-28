@@ -347,7 +347,11 @@ impl<'a> Translator<'a> {
         let in_text_box = std::mem::replace(&mut self.in_text_box, true);
         let inside = text_box.width().unwrap_or_default().0 - insets.left().0 - insets.right().0;
         let outer = std::mem::replace(&mut self.text_width, Pt(inside.max(0.0)));
+        let gaps = self.gaps;
         let blocks = self.blocks(text_box.blocks());
+        // Without what is left out the text is not as tall as Word's: the frame then keeps
+        // the height written, which Word fitted to all of it when it saved the document.
+        let fitted = text_box.grows_to_fit() && self.gaps == gaps;
         self.text_width = outer;
         self.in_text_box = in_text_box;
         self.path.truncate(depth);
@@ -356,7 +360,7 @@ impl<'a> Translator<'a> {
                 .with_blocks(blocks)
                 .with_insets(insets)
                 .with_anchor(anchor)
-                .with_fitted_to_text(text_box.grows_to_fit())
+                .with_fitted_to_text(fitted)
                 .with_fill(fill)
                 .with_outline(outline),
         )

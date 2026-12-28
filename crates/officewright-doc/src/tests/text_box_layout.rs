@@ -272,6 +272,34 @@ fn fits_the_frame_of_a_text_box_to_its_text_where_the_document_asks_for_it() {
 }
 
 #[test]
+fn a_text_box_that_lacks_some_of_its_content_keeps_the_height_written() {
+    // The second box's shape is left out. The boxes around it hold all they have.
+    let shape = pict(r#"<v:oval style="width:80pt;height:40pt"/>"#);
+    let fitted = |content: &str| {
+        inline(&format!(
+            "<wps:spPr/><wps:txbx><w:txbxContent>{content}</w:txbxContent></wps:txbx><wps:bodyPr><a:spAutoFit/></wps:bodyPr>"
+        ))
+    };
+    let body = [p("x"), format!("<w:p>{shape}</w:p>"), p("y")]
+        .iter()
+        .map(|content| fitted(content))
+        .collect::<String>();
+    let translation = translate(&open(&format!("<w:p>{body}</w:p>")));
+    assert_eq!(
+        translation.left_out().len(),
+        1,
+        "{:?}",
+        listed(&translation)
+    );
+    let boxes: Vec<bool> = paragraphs(&translation)[0]
+        .inlines()
+        .iter()
+        .map(|inline| text_box(inline).fitted_to_text())
+        .collect();
+    assert_eq!(boxes, [true, false, true]);
+}
+
+#[test]
 fn translates_the_dashes_and_compound_lines_of_a_text_box_s_outline() {
     // A line with these attributes of `a:ln`, and these dashes after its fill.
     let outline = |attributes: &str, dashes: &str| {
