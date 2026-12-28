@@ -1748,7 +1748,7 @@
     "tests/corpus/word-rules/E-footnote-space-after.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9925,
+      "ssim_mean": 0.9981,
       "ssim_min": 0.9945,
       "text_score": 1.0
     },
@@ -1789,7 +1789,7 @@
     "tests/corpus/word-rules/E-header-cut-distance.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.981,
+      "ssim_mean": 0.9867,
       "ssim_min": 0.9856,
       "text_score": 1.0
     },
@@ -2139,19 +2139,19 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-list-long-template-600.docx": {
-      "line_agreement": 0.0,
-      "ssim_mean": 0.9679,
-      "ssim_min": 0.9679,
-      "text_score": 0.2849
+      "line_agreement": 1.0,
+      "ssim_mean": 0.9956,
+      "ssim_min": 0.9956,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-list-long-template.docx": {
-      "line_agreement": 0.0,
-      "ssim_mean": 0.9679,
-      "ssim_min": 0.9679,
-      "text_score": 0.2849
+      "line_agreement": 1.0,
+      "ssim_mean": 0.9956,
+      "ssim_min": 0.9956,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-list-own-level.docx": {
-      "line_agreement": 0.5714,
+      "line_agreement": 1.0,
       "ssim_mean": 0.9917,
       "ssim_min": 0.9917,
       "text_score": 0.9932
@@ -2163,7 +2163,7 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-list-template-controls.docx": {
-      "line_agreement": 0.4,
+      "line_agreement": 0.5,
       "ssim_mean": 0.9651,
       "ssim_min": 0.9651,
       "text_score": 0.9929
@@ -2175,11 +2175,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-number-formats-labels.docx": {
-      "line_agreement": 0.5795,
+      "line_agreement": 0.9545,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.9849,
-      "ssim_min": 0.9355,
-      "text_score": 0.8723
+      "ssim_min": 0.9608,
+      "text_score": 0.9912
     },
     "tests/corpus/word-rules/E-number-formats-languages.docx": {
       "line_agreement": 0.9231,
@@ -2400,9 +2400,9 @@
     "tests/corpus/word-rules/E-section-restart-parity.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.8729,
-      "ssim_min": 0.0,
-      "text_score": 0.7145
+      "ssim_mean": 0.9994,
+      "ssim_min": 0.9991,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-shape-colors.docx": {
       "line_agreement": 1.0,
