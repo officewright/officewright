@@ -5178,10 +5178,10 @@ mod tests {
     #[test]
     fn a_page_under_repeated_header_rows_is_the_page_under_the_header_rows() {
         // A header row with a border below it 9 pt thick over shaded rows with none between
-        // them: page 2, with the header row repeated, is page 1 again, borders, shading, text
-        // and all, for rows of a line, whether pages may cut them or not, and for one row of
-        // many lines that two pages cut. So it is where every line of the rows has a
-        // footnote, but for the notes' numbers.
+        // them: page 2, with the header row repeated, is page 1 again before Word 2013,
+        // borders, shading, text and all, for rows of a line, whether pages may cut them or
+        // not, and for one row of many lines that two pages cut. So it is where every line of
+        // the rows has a footnote, but for the notes' numbers.
         use crate::ir::{
             Border, BorderSide, BorderStyle, CellBorders, ColorValue, NotePosition, Shading,
         };
@@ -5197,14 +5197,17 @@ mod tests {
         for (rows, count, whole) in [(30, 1, false), (30, 1, true), (1, 30, false)] {
             for noted in [false, true] {
                 let document = with_notes_in(
-                    CompatMode::Word2013,
+                    CompatMode::Word2010,
                     setup(),
                     NotePosition::PageBottom,
                     Inline::separator,
                     |document, style, mark| {
-                        let header = shaded(vec![lines(style, 1, spacing(0.0, 0.0))]).with_borders(
-                            CellBorders::default().with_bottom(BorderSide::Line(below)),
-                        );
+                        // With notes, the room left on each page takes no line more.
+                        let after = if noted { 14.0 } else { 0.0 };
+                        let header = shaded(vec![lines(style, 1, spacing(0.0, after))])
+                            .with_borders(
+                                CellBorders::default().with_bottom(BorderSide::Line(below)),
+                            );
                         let mut all = vec![Row::default().with_header(true).with_cells([header])];
                         for _ in 0..rows {
                             let line = |_| {
@@ -5235,6 +5238,61 @@ mod tests {
                 assert_eq!(drawn(&pages[1]), drawn(&pages[0]), "{rows} {count} {noted}");
             }
         }
+    }
+
+    #[test]
+    fn from_word_2013_the_line_below_repeated_header_rows_takes_the_room_of_the_row_s_own() {
+        // Word's renders of `E-table-style-header-rows-3-on`, `-off` and `-14`: on page 2 the
+        // line of 3 pt below the header rows stands under them again, but in mode 15 the row
+        // after them starts where it would below a line of its own, here of 1 pt, and before
+        // it where it does on page 1.
+        use crate::ir::{Border, BorderSide, CellBorders};
+        let drawn = |mode: CompatMode| {
+            let document = with_notes_in(
+                mode,
+                setup(),
+                crate::ir::NotePosition::PageBottom,
+                Inline::separator,
+                |_, style, _| {
+                    let thick = BorderSide::Line(Border::default().with_width(Pt(3.0)));
+                    let header = Cell::default()
+                        .with_borders(CellBorders::default().with_bottom(thick))
+                        .with_blocks([lines(style, 1, spacing(0.0, 0.0))]);
+                    let mut rows = vec![Row::default().with_header(true).with_cells([header])];
+                    rows.extend((0..12).map(|_| row_of(style, &[1], false)));
+                    vec![table_with(rows, 1.0).into()]
+                },
+            );
+            let pages = laid(&document, 10).0.expect("pages").pages;
+            // The baselines of the first three rows, and the lines across between them.
+            [0, 1].map(|page: usize| {
+                let mut texts = Vec::new();
+                let mut across = Vec::new();
+                for item in &pages[page].items {
+                    match item {
+                        DisplayItem::Glyphs(run) => texts.push(run.origin.y.0),
+                        DisplayItem::Line(line) if line.from.y == line.to.y => {
+                            across.push((line.from.y.0, line.width.0));
+                        }
+                        _ => {}
+                    }
+                }
+                texts.truncate(3);
+                across.truncate(3);
+                (texts, across)
+            })
+        };
+        // From the body's top at 20: a line of 1 pt, a row of 20, the line of 3 pt, ...
+        let first = (
+            vec![37.0, 60.0, 81.0],
+            vec![(20.5, 1.0), (42.5, 3.0), (64.5, 1.0)],
+        );
+        assert_eq!(drawn(CompatMode::Word2010), [first.clone(), first.clone()]);
+        let second = (
+            vec![37.0, 58.0, 79.0],
+            vec![(20.5, 1.0), (42.5, 3.0), (62.5, 1.0)],
+        );
+        assert_eq!(drawn(CompatMode::Word2013), [first, second]);
     }
 
     #[test]

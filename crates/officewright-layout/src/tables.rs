@@ -717,7 +717,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         };
         let rows = laid.rows.clone();
         let below = self.thickness(rows.end);
-        let above = self.thickness(laid.upper());
+        let above = self.room_above(laid, laid.rows.start);
         let room = room.unwrap_or(f64::INFINITY);
         let done = self.cut_done(laid, &takes);
         let height = self.cut_content(laid, &takes, room)?;
@@ -856,7 +856,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 } else {
                     0.0
                 };
-                let above = self.thickness(laid.upper());
+                let above = self.room_above(laid, laid.rows.start);
                 let height = above + self.cut_content(laid, &takes, room)? + below;
                 let mut lines = Vec::new();
                 let mut last = Vec::new();
@@ -914,7 +914,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         }
         // A row of its own, cut where the lines of its cells allow.
         let room = room.unwrap_or(f64::INFINITY);
-        let above = self.thickness(laid.upper());
+        let above = self.room_above(laid, laid.rows.start);
         let cells = laid.cells.first()?;
         let space = |cell: &LaidCell<'_>| {
             room - above - below - cell.margins.top().0 - cell.margins.bottom().0
@@ -975,7 +975,10 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// hypothesis: no Word render cuts such a row.
     fn cut_content(&self, laid: &LaidBand<'d>, takes: &[usize], room: f64) -> Option<f64> {
         let rows = laid.rows.clone();
-        let (above, below) = (self.thickness(laid.upper()), self.thickness(rows.end));
+        let (above, below) = (
+            self.room_above(laid, laid.rows.start),
+            self.thickness(rows.end),
+        );
         let done = self.cut_done(laid, takes);
         let mut height: f64 = laid
             .cells
@@ -1025,7 +1028,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         let row = rows.end.saturating_sub(1);
         self.paint_horizontal((rows.end, 0.0), (Some(row), None), true, &mut items);
         self.paint_horizontal((rows.end, 0.0), (Some(row), None), false, &mut items);
-        self.paint_vertical(row, (None, 0.0, height), (None, None), &mut items);
+        self.paint_vertical(row, (None, 0.0, Some(height)), (None, None), &mut items);
         Drawn {
             height: Pt(height),
             items,
@@ -1080,7 +1083,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 margins(cell) + cell.content.extent(cell.next, end)
             })
             .fold(0.0, f64::max);
-        self.thickness(laid.upper()) + piece.min(lines) + below
+        self.room_above(laid, laid.rows.start) + piece.min(lines) + below
     }
 
     /// The height of each row of `laid` laid out whole, below its top border: its tallest
@@ -1207,7 +1210,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         let mut items = Vec::new();
         self.paint_table_shading((y, bottom), last, &mut items, context.fonts);
         self.paint_lower_strokes((rows.clone(), &tops, last, laid.above), &mut items);
-        let upper = laid.upper();
+        let (upper, room_above) = (laid.upper(), self.room_above(laid, rows.start));
         // Shading, then content, cell by cell.
         for (offset, row) in rows.clone().enumerate() {
             let row_cells = self.rows.get(row).into_iter().flatten();
@@ -1223,8 +1226,11 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 let top = tops.get(offset).copied().unwrap_or(0.0);
                 let below = tops.get(end).copied().unwrap_or(y);
                 let (left, right) = self.cell_edges(placed);
-                let upper = if offset > 0 { row } else { upper };
-                let border = self.thickness(upper);
+                let (upper, border) = if offset > 0 {
+                    (row, self.thickness(row))
+                } else {
+                    (upper, room_above)
+                };
                 self.paint_cell_shading(
                     (row..row + end - offset, upper),
                     placed,
@@ -1444,9 +1450,15 @@ impl<'d, 'l> Prepared<'d, 'l> {
         }
     }
 
-    /// The room of the borders above row `row` of `laid` on its page.
+    /// The room of the borders above row `row` of `laid` on its page. Under header rows
+    /// repeated at the top of the page Word draws the line below them ([`upper_line`]), but
+    /// from Word 2013 on leaves it the room of the row's own line in the table, over which
+    /// it reaches into the row: Word's renders of `E-table-style-header-rows-3-on` and
+    /// `-off`, where the row under a line of 3 pt starts 13.92 pt below the header row on
+    /// page 2 and 16.44 pt on page 1. In mode 14 (`-3-14`) it is 16.44 pt on both; modes 11
+    /// and 12 as mode 14: a hypothesis until a Word render.
     fn room_above(&self, laid: &LaidBand<'d>, row: usize) -> f64 {
-        self.thickness(if row == laid.rows.start {
+        self.thickness(if row == laid.rows.start && !self.borders_inside {
             laid.upper()
         } else {
             row
@@ -1717,7 +1729,9 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// the bottom of the last), and, when `closed`, the line below the last row, through
     /// which the vertical borders of that row run to `bottom`: the table's bottom border
     /// where the band ends it, or the line that closes it at the end of a page. `above`
-    /// is the row right above the first on the page ([`LaidBand::above`]). The lower
+    /// is the row right above the first on the page ([`LaidBand::above`]): what the borders
+    /// beside it have in the line below it is drawn here, since the shading of `rows`, which
+    /// starts at the top of that line, would cover it. The lower
     /// strokes of double borders across are drawn before ([`Self::paint_lower_strokes`]).
     fn paint_borders(
         &self,
@@ -1730,8 +1744,16 @@ impl<'d, 'l> Prepared<'d, 'l> {
         for (offset, row) in rows.clone().enumerate() {
             let top = tops.get(offset).copied().unwrap_or(0.0);
             let line = tops.get(offset + 1).copied().unwrap_or(bottom);
-            let closes = closed && row + 1 == rows.end;
-            let below = if closes { bottom } else { line };
+            let ends = row + 1 == rows.end;
+            let closes = closed && ends;
+            let below = if closes {
+                Some(bottom)
+            } else {
+                (!ends).then_some(line)
+            };
+            if let Some(above) = above.filter(|_| offset == 0) {
+                self.paint_vertical(above, (None, top, Some(top)), (None, Some(row)), items);
+            }
             let beside = (
                 if offset > 0 {
                     row.checked_sub(1)
@@ -1889,15 +1911,15 @@ impl<'d, 'l> Prepared<'d, 'l> {
     }
 
     /// The borders beside row `row`, from `top`, the top of the line above the row, or from
-    /// `line` where only what is below that is drawn, down to `below`; `line` is the top of
-    /// the line below the row. `above` is the row above it that the page shows, and `next`
+    /// `line` where only what is below that is drawn, down to `below`, or to `line` where only
+    /// what is above that is drawn; `line` is the top of the line below the row. `above` is the row above it that the page shows, and `next`
     /// the row after it that goes on below the line. Where they meet the borders across,
     /// they end as [`Self::paint_horizontal`] says, but one of a single line also stops at
     /// the strokes of a double border on both sides, or of one that ends at it.
     fn paint_vertical(
         &self,
         row: usize,
-        (top, line, below): (Option<f64>, f64, f64),
+        (top, line, below): (Option<f64>, f64, Option<f64>),
         (above, next): (Option<usize>, Option<usize>),
         items: &mut Vec<DisplayItem>,
     ) {
@@ -1950,14 +1972,17 @@ impl<'d, 'l> Prepared<'d, 'l> {
                     Some(top) => end(upper, near, far, ahead(above), single)
                         .map_or(top, |past| top + self.thickness(upper) / 2.0 - past),
                 };
-                let to = end(row + 1, near, far, ahead(next), single)
-                    .map_or(below, |past| line + self.thickness(row + 1) / 2.0 + past);
+                let to = match below {
+                    None => line,
+                    Some(below) => end(row + 1, near, far, ahead(next), single)
+                        .map_or(below, |past| line + self.thickness(row + 1) / 2.0 + past),
+                };
                 if to > from {
                     let x = self.line_x(*at) + aside;
                     border_line(border, (x, from), (x, to), items);
                 }
                 // The step to the border below, on each side of it.
-                let Some(next) = ahead(next) else {
+                let Some(next) = ahead(next).filter(|_| below.is_some()) else {
                     continue;
                 };
                 let across = |column| self.border_across(row + 1, column);
@@ -3284,8 +3309,9 @@ fn weight(border: &Border) -> f64 {
 
 /// The grid line above row `row` of a page that shows row `above` right above it. Below header
 /// rows repeated at the top of the page it is the line below them, as on the page where the
-/// row after them follows: a hypothesis until a Word render, as is that a border of the row's
-/// own above it is not drawn there.
+/// row after them follows: Word's renders of `E-table-style-header-rows-3-on`, `-off` and
+/// `-14` draw their line of 3 pt there, not the row's own of 0.5 pt. That it is drawn also
+/// where the row's own is the wider one is a hypothesis until a Word render.
 fn upper_line(row: usize, above: Option<usize>) -> usize {
     above.map_or(row, |above| above + 1)
 }
@@ -4226,7 +4252,8 @@ mod tests {
         // one line or double, 1, 2 or 4 pt wide, the first two columns of some rows one
         // cell, and the third of some two rows: nothing leads from the middle of a cell out
         // of it but over its borders. In every other table some cells have no borders of
-        // their own, or only two, and are not looked at.
+        // their own, or only two, and are not looked at. In half of the tables the cells are
+        // shaded: no border down is under the shading of a row after it.
         const SCALE: f64 = 2.0;
         let (document, style) = document(CompatMode::Word2013);
         let mut seed = 0x2545_F491_4F6C_DD1D_u64;
@@ -4236,7 +4263,9 @@ mod tests {
             seed ^= seed << 17;
             seed % count
         };
-        for case in 0..150 {
+        let grey = Shading::default().with_fill(ColorValue::Rgb(Color::rgb(9, 9, 9)));
+        for case in 0..300 {
+            let shading = (case % 4 > 1).then_some(grey);
             let mut middles = Vec::new();
             let mut rows = Vec::new();
             // The borders of the cell that goes down over the first two rows, if one does.
@@ -4263,7 +4292,9 @@ mod tests {
                         .with_start(one())
                         .with_bottom(one())
                         .with_end(one());
-                    let mut one = cell(vec![lines(style, 1, "A")]).with_grid_span(span);
+                    let mut one = cell(vec![lines(style, 1, "A")])
+                        .with_grid_span(span)
+                        .with_shading(shading);
                     if down && column == 2 && row_index < 2 {
                         one = one.with_vertical_merge(if row_index == 0 {
                             VerticalMerge::Restart
@@ -4294,6 +4325,36 @@ mod tests {
                 .with_props(fixed_props())
                 .with_rows(rows);
             let (columns, bands) = laid(&document, &table, (400.0, &[]));
+            if shading.is_some() {
+                let mut down: Vec<[f64; 4]> = Vec::new();
+                let mut top = 0.0;
+                for band in &bands {
+                    let mut own = Vec::new();
+                    for item in &band.items {
+                        match item {
+                            DisplayItem::Line(line) if line.from.x == line.to.x => {
+                                let (x, half) = (line.from.x.0, line.width.0 / 2.0);
+                                let ends = (top + line.from.y.0, top + line.to.y.0);
+                                own.push([x - half, ends.0, x + half, ends.1]);
+                            }
+                            DisplayItem::Rect {
+                                at, width, height, ..
+                            } => {
+                                let (x, y) = (at.x.0, top + at.y.0);
+                                let covered = down.iter().find(|[left, from, right, to]| {
+                                    right.min(x + width.0) - left.max(x) > EPSILON
+                                        && to.min(y + height.0) - from.max(y) > EPSILON
+                                });
+                                assert_eq!(covered, None, "table {case}: {item:?} from {top}");
+                            }
+                            _ => {}
+                        }
+                    }
+                    down.append(&mut own);
+                    top += band.height.0;
+                }
+                continue;
+            }
             let squares = squares(&bands.iter().collect::<Vec<_>>(), SCALE);
             let free = |x: usize, y: usize| {
                 squares
@@ -4595,12 +4656,15 @@ mod tests {
             .with_props(fixed_props())
             .with_rows(rows);
         let (columns, bands) = laid(&document, &table, (400.0, &[]));
-        let down: Vec<_> = drawn_lines(&bands[0])
-            .into_iter()
-            .filter(|line| line.0 == line.2)
-            .map(|line| (line.0, line.1, line.3))
-            .collect();
-        assert_eq!(down, [(columns[0], 0.0, 24.0), (columns[1], 0.0, 26.0)]);
+        // The row ends at 20, and the one below it draws the ends in its line.
+        assert_eq!(
+            lines_down(&bands[0]),
+            [(columns[0], 0.0, 20.0), (columns[1], 0.0, 20.0)]
+        );
+        assert_eq!(
+            lines_down(&bands[1]),
+            [(columns[0], 0.0, 4.0), (columns[1], 0.0, 6.0)]
+        );
     }
 
     #[test]
@@ -4667,12 +4731,16 @@ mod tests {
             .with_props(fixed_props())
             .with_rows(rows);
         let (columns, bands) = laid(&document, &table, (400.0, &[]));
-        let down: Vec<_> = drawn_lines(&bands[0])
-            .into_iter()
-            .filter(|line| line.0 == line.2)
-            .map(|line| (line.0 - columns[1], line.1, line.3))
-            .collect();
-        assert_eq!(down, [(-1.0, 0.0, 42.0), (1.0, 0.0, 41.0)]);
+        // The row ends at 40, and the one below it draws the ends in its line.
+        let x = columns[1];
+        assert_eq!(
+            lines_down(&bands[0]),
+            [(x - 1.0, 0.0, 40.0), (x + 1.0, 0.0, 40.0)]
+        );
+        assert_eq!(
+            lines_down(&bands[1])[..2],
+            [(x - 1.0, 0.0, 2.0), (x + 1.0, 0.0, 1.0)]
+        );
     }
 
     #[test]
@@ -4831,6 +4899,15 @@ mod tests {
             top += piece.height.0;
         }
         squares
+    }
+
+    /// The lines down that `drawn` draws: where, from and to.
+    fn lines_down(drawn: &Drawn) -> Vec<(f64, f64, f64)> {
+        drawn_lines(drawn)
+            .into_iter()
+            .filter(|line| line.0 == line.2)
+            .map(|line| (line.0, line.1, line.3))
+            .collect()
     }
 
     /// The lines `drawn` draws: from, to and width.
