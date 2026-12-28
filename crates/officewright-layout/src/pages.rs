@@ -1936,7 +1936,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 self.lay_out_floating(flow, index, &mut tables)?;
                 let tables = tables.as_deref().unwrap_or_default();
                 places = self.table_places(tables, top - space);
-                let line = layout.lines.first().map_or(0.0, |line| line.height.0);
+                // As `fitting` has it: the room below the text of a line of multiple spacing
+                // may pass the bottom.
+                let line = layout
+                    .lines
+                    .first()
+                    .map_or(0.0, |line| line.height.0 - line.below_text.0);
                 if cut.is_none()
                     && (bare || top + line <= bottom + EPSILON)
                     && self.leave_in_text(flow, index, (tables, &places), bottom)

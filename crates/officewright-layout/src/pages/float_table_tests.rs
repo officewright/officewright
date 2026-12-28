@@ -1700,3 +1700,23 @@ fn a_table_that_started_below_a_floating_table_starts_at_the_top_of_later_pages(
     assert_eq!(tables(&pages[0])[1][1], 120.0);
     assert_eq!(tables(&pages[1])[0][1], 20.0);
 }
+
+#[test]
+fn a_floating_table_below_a_last_line_of_multiple_spacing_is_laid_out_in_the_text() {
+    // Seven lines end at 160. The line of triple spacing after them fits, since the room
+    // below its text may pass the body's bottom at 180, and so the table measured from it,
+    // which would end at 200, is laid out in the text.
+    let (pages, report) = body(|style| {
+        let mut blocks: Vec<Block> = (0..7).map(|_| words(style, 1)).collect();
+        let rows = (0..2).map(|_| row(style, 20.0)).collect();
+        blocks.push(table_of(rows, 60.0, Some(from_text(0.0, 0.0))).into());
+        let triple = ParagraphProps::default()
+            .with_spacing(Spacing::default().with_line(LineSpacing::Multiple(3.0)));
+        blocks.push(text(style, "AAAA", triple));
+        blocks
+    });
+    let boxes: Vec<[f64; 4]> = pages.iter().flat_map(tables).collect();
+    assert_eq!(boxes.len(), 2);
+    assert!(boxes.iter().all(|at| at[3] <= 180.0), "{boxes:?}");
+    assert_eq!(report, [in_the_text(7)]);
+}
