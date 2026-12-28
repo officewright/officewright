@@ -247,6 +247,7 @@ def section(
     size: tuple[int, int] = (PAGE_W, PAGE_H),
     sides: tuple[int, int] = (MARGIN, MARGIN),
     header_distance: int = 708,
+    footer_distance: int = 708,
     grid: str = '<w:docGrid w:linePitch="360"/>',
     notes: str = "",
     gutter: int = 0,
@@ -257,7 +258,8 @@ def section(
     and footer references as (headerReference or footerReference, w:type, part name), a
     first page number and the top and bottom margins (negative for a fixed body edge); the
     format of its page numbers (w:pgNumType w:fmt) and a title page (w:titlePg); another
-    page size, left and right margins and distance of the header from the edge, in twips;
+    page size, left and right margins and distances of the header and the footer from the
+    edge, in twips;
     another document grid (w:docGrid); the section's w:footnotePr and w:endnotePr
     (section_notes()); a gutter, in twips; other columns (w:cols, columns()) and the page's
     orientation (w:orient)."""
@@ -278,7 +280,7 @@ def section(
         f'<w:pgSz w:w="{size[0]}" w:h="{size[1]}"'
         + (f' w:orient="{orient}"' if orient else "") + "/>"
         f'<w:pgMar w:top="{top}" w:right="{right}" w:bottom="{bottom}" w:left="{left}"'
-        f' w:header="{header_distance}" w:footer="708" w:gutter="{gutter}"/>'
+        f' w:header="{header_distance}" w:footer="{footer_distance}" w:gutter="{gutter}"/>'
         f'{numbers}{cols}{title}{grid}'
         "</w:sectPr>"
     )
@@ -12671,7 +12673,8 @@ def cell_widow(mode: int) -> Doc:
 
 # Paragraphs of a cell kept with the next one at a page's end (#919). In E-cell-widow case 07
 # Word moves a row of two paragraphs of 2 lines whole when 3 lines fit: it does not show
-# whether it keeps the row together or only the lines about the paragraphs' border.
+# whether it keeps the row together or only the lines about the paragraphs' border. In the last
+# two cases the row fits and the row below it does not: does it wait for that one?
 CELL_KEEP_CASES = [
     # (the line counts of each cell's paragraphs, those with w:keepNext as (cell, paragraph),
     # both from 1, the lines that fit)
@@ -12679,7 +12682,7 @@ CELL_KEEP_CASES = [
     ([(2, 2, 2)], [(1, 1), (1, 2)], 5), ([(3, 2, 2)], [(1, 2)], 4), ([(3, 2, 2)], [(1, 2)], 6),
     ([(4, 4), (8,)], [(1, 1)], 5), ([(8,), (4, 4)], [(2, 1)], 5),
     ([(2, 2)], [(1, 2)], 3), ([(6, 58)], [(1, 1)], 7), ([(6, 58)], [(1, 1)], 5),
-    ([(60, 4)], [(1, 1)], 20),
+    ([(60, 4)], [(1, 1)], 20), ([(2, 2)], [(1, 1)], 4), ([(2, 2)], [(1, 2)], 4),
 ]
 
 
@@ -12707,8 +12710,9 @@ def cell_keep_next(mode: int) -> Doc:
         f"E-cell-keep-next{suffix}",
         "Where Word cuts a table row at the end of a page when a paragraph of a cell is kept "
         "with the next one (w:keepNext): two and three paragraphs, some of them kept, in one "
-        "cell and beside another, the last one of a cell, and rows taller than a page; lines "
-        f"of exact 12 pt; in compatibility mode {mode}",
+        "cell and beside another, the last one of a cell, rows taller than a page, and rows "
+        "that fit where the row below them does not; lines of exact 12 pt; in compatibility "
+        f"mode {mode}",
         body,
         mode=mode,
     )
@@ -13005,32 +13009,56 @@ def header_cut_room_2() -> Doc:
 # of E-header-cut-room and -2 cut with every room up to 30 pt, and their sections have an empty
 # footer; E-header-cut-threshold, whose sections have none, shows no cut with 19.9 pt on A5. So
 # each of these two documents asks one of the two. The header lies 35.4 pt from the edge where
-# its lines alone give the room; the rooms from 8 to 30 pt are set by its distance.
-HEADER_FOOTER_LINES = {"A4": range(44, 60, 2), "A5": range(24, 40, 2)}
+# its lines alone give the room; the rooms from 8 to 30 pt are set by its distance. Without a
+# footer Word leaves 204 pt and more uncut (E-header-cut); with one the headers go down to the
+# lowest of which a cut takes a line, 30 lines on A4 and 20 on A5: of a header it cuts, Word
+# keeps the lines within 0.4 of the page's height, 28 and 19.
+HEADER_FOOTER_LINES = {"A4": range(30, 60, 2), "A5": range(20, 40, 2)}
+HEADER_BARE_LINES = {"A4": range(44, 60, 2), "A5": range(24, 40, 2)}
 HEADER_BARE_ROOMS = (8, 10, 12, 14, 16, 18, 19, 21, 24, 30)
+# What of the footer sets the limit, on A4: (the header's lines, the footer's lines or 0 for an
+# empty one, w:footer in twips). The headers of 52 and 38 lines, which leave 110.5 and 278.5 pt,
+# also stand over an empty footer at 35.4 pt, and every footer here that lies within the bottom
+# margin leaves the same room; under a taller footer a shorter header leaves 111.1 or 279.1 pt.
+HEADER_FOOTERS = [
+    (header, *footer) for header in (52, 38)
+    for footer in ((1, 708), (2, 708), (3, 708), (0, 0), (0, 360), (0, 1080))
+] + [(45, 10, 708), (35, 20, 708), (31, 10, 708)]
 
 
 def header_cut_footer(footer: bool) -> Doc:
     cases = []
-    said = "empty footer" if footer else "no footer"
+
+    def case(page: str, size: tuple[int, int], lines_: int, distance: int, said: str,
+             footer_lines: int = 0, footer_distance: int = 708) -> None:
+        # The body ends at the bottom margin, or above a footer taller than it.
+        bottom = max(MARGIN, footer_distance + 240 * footer_lines)
+        room = (size[1] - bottom - distance) / 20 - 12 * lines_
+        # The label is the section's one line of body, and the A5 page is narrow.
+        cases.append((f"{page}, header {lines_} at {distance / 20:g}, {said}, {room:.1f} left",
+                      exact_lines_para("header", lines_),
+                      exact_lines_para("footer", footer_lines) if footer_lines else "",
+                      {"size": size, "header_distance": distance,
+                       "footer_distance": footer_distance}))
+
     for page, size, count in HEADER_ROOM_2_GROUPS:
-        def case(lines_: int, distance: int) -> None:
-            room = (size[1] - MARGIN - distance) / 20 - 12 * lines_
-            # The label is the section's one line of body, and the A5 page is narrow.
-            cases.append((f"{page}, header {lines_} at {distance / 20:g}, {said}, {room:.1f} left",
-                          exact_lines_para("header", lines_), "",
-                          {"size": size, "header_distance": distance}))
-        for lines_ in HEADER_FOOTER_LINES.get(page, ()):
-            case(lines_, 708)
+        for lines_ in (HEADER_FOOTER_LINES if footer else HEADER_BARE_LINES).get(page, ()):
+            case(page, size, lines_, 708, "empty footer" if footer else "no footer")
         if not footer:
             for room in HEADER_BARE_ROOMS:
-                case(count, size[1] - MARGIN - 240 * count - twips(room))
+                case(page, size, count, size[1] - MARGIN - 240 * count - twips(room), "no footer")
+    for lines_, footer_lines, distance in HEADER_FOOTERS if footer else ():
+        case("A4", (PAGE_W, PAGE_H), lines_, 708,
+             (f"footer {footer_lines}" if footer_lines else "empty footer")
+             + f" at {distance / 20:g}", footer_lines, distance)
     body, parts, last = cut_sections(cases, empty_footers=footer)
     return Doc(
         f"E-header-cut-{'empty' if footer else 'without'}-footer",
         "With how much room left to the body Word stops cutting a header, "
-        + ("each section with an empty footer: 38.5 to 206.5 pt on A4 and 31.9 to 199.9 pt "
-           "on A5, set by the header's lines" if footer else
+        + ("each section with an empty footer 35.4 pt from the edge: 38.5 to 374.5 pt on A4 and "
+           "31.9 to 247.9 pt on A5, set by the header's lines; and on A4 with footers of 1, 2, "
+           "3, 10 and 20 lines and empty ones 0, 18 and 54 pt from the edge, at about 111 and "
+           "279 pt" if footer else
            "no section with a footer: 38.5 to 206.5 pt on A4 and 31.9 to 199.9 pt on A5, set "
            "by the header's lines, and 8 to 30 pt on A4, A3 and A5, set by its distance from "
            "the top edge")
@@ -13045,11 +13073,14 @@ def header_cut_footer(footer: bool) -> Doc:
 # In Word's references of generated/notice-zh and generated/contract-zh Word does both; in the
 # documents of the Word sweep (tools/word-sweep, family 6) it does neither. Those two have
 # zh-CN as the East Asian language of the document defaults and of w:themeFontLang and an East
-# Asian font in the defaults, and their digits stand in the run of the Chinese text.
+# Asian font in the defaults, their digits stand in the run of the Chinese text, and they
+# compress punctuation (w:characterSpacingControl compressPunctuation).
 #
 # E-east-asian-spacing-*: which of these turns the two on, a document for each choice of the
-# three, and in it the languages of the runs and of the paragraph mark. The marks and the
+# first three, and in it the languages of the runs and of the paragraph mark. The marks and the
 # space themselves are asked by the two documents after these, whose defaults are all Chinese.
+# All of them compress punctuation; the setting is asked by a twin with doNotCompress of the
+# document all of whose defaults are Chinese and of the one about the marks (-nocompress).
 HAN_TEXT = "本合同条款由双方共同确认后生效并各执壹份为凭证此后"
 HAN_LANGS = (None, "zh-CN", "en-US")
 
@@ -13076,6 +13107,7 @@ def han_line(count: float, size: float) -> dict[str, int]:
 def han_document(name: str, purpose: str, body: str, **options) -> Doc:
     """A document whose defaults are those of the Chinese business documents."""
     settings = {
+        "character_spacing": "compressPunctuation",
         "default_east_asian_lang": "zh-CN",
         "theme_font_lang": ("en-US", "zh-CN", "ar-SA"),
         "run_default_fonts": ('w:ascii="Times New Roman" w:hAnsi="Times New Roman" '
@@ -13084,7 +13116,13 @@ def han_document(name: str, purpose: str, body: str, **options) -> Doc:
     return Doc(name, purpose, body + para(run("End of the document.")), **{**settings, **options})
 
 
-def east_asian_spacing(defaults: str, theme: str, font: str) -> Doc:
+def compression(compress: bool) -> tuple[str, str]:
+    """The end of the name and the w:characterSpacingControl of a document that compresses
+    punctuation or does not."""
+    return ("", "compressPunctuation") if compress else ("-nocompress", "doNotCompress")
+
+
+def east_asian_spacing(defaults: str, theme: str, font: str, compress: bool = True) -> Doc:
     body, n = "", 0
     for mark in HAN_LANGS:
         for lang in HAN_LANGS:
@@ -13103,14 +13141,17 @@ def east_asian_spacing(defaults: str, theme: str, font: str) -> Doc:
                              jc="both", ind=han_line(20.5, 12), **props)
     short = "-".join(("zh" if defaults == "zh-CN" else "en", "zh" if theme == "zh-CN" else "en",
                       font.lower()))
+    suffix, control = compression(compress)
     return han_document(
-        f"E-east-asian-spacing-{short}",
+        f"E-east-asian-spacing-{short}{suffix}",
         "Whether Word sets a space between Chinese characters and digits and lets a comma hang "
         f"past the line's end where the document defaults have the East Asian language "
-        f"{defaults} and the font {font} and w:themeFontLang has {theme}: the paragraph mark "
+        f"{defaults} and the font {font}, w:themeFontLang has {theme} and "
+        f"w:characterSpacingControl is {control}: the paragraph mark "
         "and the runs with no language, zh-CN and en-US, the digits in the run of the "
         "Chinese text and in runs of their own",
         body,
+        character_spacing=control,
         default_east_asian_lang=defaults,
         theme_font_lang=("en-US", theme, "ar-SA"),
         run_default_fonts=('w:ascii="Times New Roman" w:hAnsi="Times New Roman" '
@@ -13163,17 +13204,29 @@ def east_asian_latin_space() -> Doc:
         "The space Word sets between Chinese characters and other text, on each side: digits, "
         "Latin, Greek and Cyrillic letters and marks at 12 and 16 pt, w:autoSpaceDE and "
         "w:autoSpaceDN off, a space typed, two sizes, a paragraph's ends, a tab, a line's end, "
-        "a justified line, and kana, Hangul and full-width digits in place of the Chinese",
+        "a justified line, and kana, Hangul and full-width digits in place of the Chinese; "
+        "w:characterSpacingControl is compressPunctuation",
         body,
     )
 
 
+# A mark can stay on a line that is too short for it because it hangs past the end or, where
+# Word compresses punctuation, because it is set half as wide. The page tells the two apart:
+# - where the line has no room for the mark, or less than half its width, only one that hangs
+#   stays;
+# - in a justified line with room for half of it or more, the left edge of a mark that hangs
+#   whole is at the line's end, with the 20 characters before it spread that far; that of a
+#   narrower mark is half an em before the end; and where the characters are not spread at all
+#   it is 20 em from the line's start. With room for half, the last two are one place, and the
+#   rooms of 0.6 em and more tell them apart;
+# - the first of two marks in a row is full or half as wide by the left edge of the second;
+# - the twin that does not compress punctuation has the marks that hang alone.
 HANGING_MARKS = "，。、；：！？）」』】》”’％%,.)]"
 # The widths of the marks of Times New Roman in 1/2048 em; the others are one em wide.
 HANGING_NARROW = {"%": 1706, ",": 512, ".": 512, ")": 682, "]": 682}
 
 
-def east_asian_hanging() -> Doc:
+def east_asian_hanging(compress: bool = True) -> Doc:
     def line(tail: str, count: float, size: float = 12, jc: str = "left", **props) -> str:
         return para(han_run(HAN_TEXT[:20] + tail + HAN_TEXT[:6], size, hint=True), jc=jc,
                     ind=han_line(count, size), **props)
@@ -13199,13 +13252,16 @@ def east_asian_hanging() -> Doc:
              para(han_run(HAN_TEXT[:20] + "，", 12), jc=jc, ind=han_line(20.5, 12))),
         ]
     body = "".join(small_label(n, label) + content for n, (label, content) in enumerate(cases, 1))
+    suffix, control = compression(compress)
     return han_document(
-        "E-east-asian-hanging",
+        f"E-east-asian-hanging{suffix}",
         "Which marks Word lets hang past the end of a line of Chinese text and by how much: 20 "
         "marks with room for half of each and for none, left-aligned and justified; a comma with "
         "rooms from half an em too little to a whole one, at 12 and 16 pt; w:overflowPunct and "
-        "w:kinsoku off; two marks in a row; and a mark that ends its paragraph",
+        "w:kinsoku off; two marks in a row; and a mark that ends its paragraph; "
+        f"w:characterSpacingControl is {control}",
         body,
+        character_spacing=control,
     )
 
 
@@ -13219,6 +13275,9 @@ CHINESE_COUNTS = ((0, 1), (9, 4), (19, 3), (30, 1), (99, 3), (105, 1), (110, 2),
                   (120000, 1), (999999, 2))
 CHINESE_LARGE_COUNTS = ((217483647, 2), (2147483647, 1))
 CHINESE_PAGES = (0, 10, 11, 20, 105, 110, 1010, 10000)
+# Page numbers alone: a footnote's w:numStart is at most 65535 for Word, a page's w:start any
+# number of 32 bits ([MS-OI29500], Part 1 §17.11.20 and §17.6.12).
+CHINESE_LARGE_PAGES = (100000, 1000000)
 
 
 def chinese_lists(formats: tuple[str, ...], counts: tuple[tuple[int, int], ...]) -> tuple[str, str]:
@@ -13247,11 +13306,14 @@ def number_formats_chinese() -> Doc:
             pages.append(([contents], section(
                 page_start=value, page_format=fmt,
                 notes=section_notes(note_props(fmt=fmt, start=value, restart="eachSect")))))
+        for value in CHINESE_LARGE_PAGES:
+            pages.append(([[run(f"Page number {value} in {fmt}: [") + page_field() + run("]")]],
+                          section(page_start=value, page_format=fmt)))
     return han_document(
         "E-number-formats-chinese",
         "Numbers in chineseCounting, chineseCountingThousand and chineseLegalSimplified: list "
-        "labels from 0 to 1000000, and page numbers and footnote references of 0, 10, 11, 20, "
-        "105, 110, 1010 and 10000",
+        "labels from 0 to 1000000, page numbers and footnote references of 0, 10, 11, 20, 105, "
+        "110, 1010 and 10000, and page numbers of 100000 and 1000000",
         body + note_pages([([[run("End of the lists")]], section())] + pages),
         numbering=numbering,
         footnotes=tuple(notes),
@@ -13279,6 +13341,11 @@ def number_formats_chinese_large() -> Doc:
 # Liberation Sans at 11 pt, in units of 1/2048 em: "on " 2847, "fil-" 2161, "min-" 3982.
 SOFT_PARTS = {"fil-tration": 2161, "min-ing": 3982}
 SOFT_PAST = (-0.4, 0.2, 0.6, 1, 1.4, 1.8, 2.2, 2.6, 3, 3.6)
+# With 25 spaces Word holds a part with a hyphen, by #914's rule for a word, up to 5.02 pt past
+# the end for "fil-" and up to 8.37 pt for "min-"; and from 6.44 pt on the room that a line
+# without "min-" leaves is less than the hyphenation zone, or from 3.39 pt on if the space
+# before the word does not count.
+SOFT_FAR = {"fil-tration": (4.4, 4.8, 5.2, 5.6), "min-ing": (5, 6.2, 6.7, 8.2, 8.6)}
 
 
 def justify_soft_hyphen() -> Doc:
@@ -13287,7 +13354,8 @@ def justify_soft_hyphen() -> Doc:
     for soft in (True, False):
         for count in (5, 25):
             for word, part in SOFT_PARTS.items():
-                for past in SOFT_PAST if soft else SOFT_PAST[1::4]:
+                far = SOFT_FAR[word] if count == 25 else ()
+                for past in (*(SOFT_PAST if soft else SOFT_PAST[1::4]), *far):
                     n += 1
                     line = round((count * 2847 + part) * 11 * 20 / 2048 - past * 20)
                     said = "a soft hyphen" if soft else "a hyphen"
@@ -13302,9 +13370,10 @@ def justify_soft_hyphen() -> Doc:
     return Doc(
         "E-justify-soft-hyphen",
         "Justified lines of Liberation Sans 11 pt that end at a word with a soft hyphen whose "
-        "first part ends 0.4 pt before to 3.6 pt past the line's end: with 5 and 25 spaces and "
-        "a part that leaves more and less room than the hyphenation zone, and a few with a "
-        "hyphen in its place: how far Word narrows the spaces to keep the part",
+        "first part ends 0.4 pt before to 3.6 pt past the line's end, with 25 spaces up to 8.6 "
+        "pt: with 5 and 25 spaces and a part that leaves more and less room than the "
+        "hyphenation zone, and a few with a hyphen in its place: how far Word narrows the "
+        "spaces to keep the part",
         body + para(run("End of the document.")),
     )
 
@@ -14127,6 +14196,14 @@ MISSING_THEMES = {
     "theme-arial": (("Calibri", "Cambria"), "Arial"),
     "theme-georgia": (("Georgia", "Verdana"), "Calibri"),
 }
+# A symbol font Windows does not have, by three names: does Word draw it as one by its name
+# alone? Two of the documents ask, since a document has one entry for a font: what the label
+# says, and the entry.
+DINGBATS = ("ZapfDingbats", "Zapf Dingbats", "ITC Zapf Dingbats")
+DINGBATS_ENTRIES = {
+    "bare": ("no entry in the font table", None),
+    "bare-georgia": ("w:charset 00, the entry of case 04", font_entry("auto", "default")),
+}
 
 
 def missing_fonts_by_theme(which: str, mode: int) -> Doc:
@@ -14144,6 +14221,12 @@ def missing_fonts_by_theme(which: str, mode: int) -> Doc:
         (f"w:altName \"Calibri\", {said_of('auto', 'default')}", "Absent Face F",
          font_entry("auto", "default", alt="Calibri")),
     ]
+    dingbats = ""
+    if which in DINGBATS_ENTRIES:
+        said, entry = DINGBATS_ENTRIES[which]
+        cases += [(said, name, entry) for name in DINGBATS]
+        dingbats = (", and ZapfDingbats, Zapf Dingbats and ITC Zapf Dingbats "
+                    + ("with one of the Latin character set" if entry else "without one"))
     body = "".join(labelled_case(n, f'"{name}", {said}') + para(run(MISSING_SAMPLE, name))
                    for n, (said, name, _) in enumerate(cases, 1))
     said_theme = f"a theme of {theme[0]} and {theme[1]}" if theme else "no theme part"
@@ -14151,7 +14234,7 @@ def missing_fonts_by_theme(which: str, mode: int) -> Doc:
         f"E-missing-fonts-{which}{'' if mode == 15 else f'-{mode}'}",
         f"The font Word takes for a missing one in a document with {said_theme} and {default} "
         "as the default font: Helvetica Neue, Noto Sans Symbols and invented names with the "
-        "same font table entry, and names without an entry; in compatibility mode "
+        f"same font table entry, and names without an entry{dingbats}; in compatibility mode "
         f"{mode}",
         body + para(run("End of the document.")),
         mode=mode,
@@ -14498,12 +14581,17 @@ EAST_ASIAN_LINE_FONTS = ("MS Gothic", "SimSun", "Yu Gothic")
 # The document grid of the second section: one line of Times New Roman 12 pt (13.8 pt) fits
 # into its 15 pt, one 1.3 times its size (15.6 pt) does not.
 EAST_ASIAN_GRID = '<w:docGrid w:type="lines" w:linePitch="300"/>'
+# The least heights of lines (w:lineRule atLeast) of a font that is 1 em high and whose lines
+# Word makes 1.3 em high: one between the two, which tells which of them it is compared with,
+# and one above both.
+EAST_ASIAN_LEAST = {12: (14, 20), 24: (28, 40)}
 
 
-def east_asian_line_cases(grid: bool) -> list[tuple[str, str | None, str, int, float]]:
-    """(label, font, sample, the first lines of three that hold the sample, size in points);
-    in the grid only the cases of MS Gothic."""
-    cases: list[tuple[str, str | None, str, int, float]] = []
+def east_asian_line_cases(grid: bool) -> list[tuple]:
+    """(label, font, sample or "" for an empty paragraph, the first lines of three that hold the
+    sample, size in points), and for a least height of the lines that one after these; in the
+    grid only the cases of MS Gothic."""
+    cases: list[tuple] = []
     where = " on the grid" if grid else ""
     for size in (12, 24):
         cases.append((f"{size} pt{where}, Times New Roman alone", None, "", 0, size))
@@ -14518,13 +14606,19 @@ def east_asian_line_cases(grid: bool) -> list[tuple[str, str | None, str, int, f
             for sample, what in ((LINE_LATIN, "Latin"), (LINE_CJK, "Han")):
                 cases.append((f"{size} pt{where}, only {what} text in {font}",
                               font, sample, 0, size))
+    for size, least in () if grid else EAST_ASIAN_LEAST.items():
+        for font in EAST_ASIAN_LINE_FONTS[:2]:
+            cases.append((f"{size} pt, an empty paragraph in {font}", font, "", 0, size))
+            cases += [(f"{size} pt, only Han text in {font}, lines of at least {points} pt",
+                       font, LINE_CJK, 0, size, points) for points in least]
     return cases
 
 
 def line_east_asian_fonts(mode: int = 15) -> Doc:
     times = dict.fromkeys(("ascii", "hAnsi", "eastAsia", "cs"), "Times New Roman")
 
-    def case(n: int, font: str | None, sample: str, held: int, size: float) -> str:
+    def case(n: int, font: str | None, sample: str, held: int, size: float,
+             least: float | None = None) -> str:
         slots = dict.fromkeys(("ascii", "hAnsi", "eastAsia", "cs"), font or "")
         slots["hint"] = "eastAsia"
         alone = font is not None and held == 0
@@ -14534,14 +14628,16 @@ def line_east_asian_fonts(mode: int = 15) -> Doc:
             content.append(here if alone else here + slot_run(f" line {k}", times, size=size))
         # The paragraph mark is in the last line, so it has the font of the line's text.
         mark = rpr(font if alone else "Times New Roman", size)
-        return (para(f"<w:r>{mark}<w:br/></w:r>".join(content), keep_next=True, keep_lines=True,
+        content = f"<w:r>{mark}<w:br/></w:r>".join(content) if sample or font is None else ""
+        return (para(content, keep_next=True, keep_lines=True,
+                     space=spacing(line=("atLeast", least)) if least else "",
                      mark=mark.removeprefix("<w:rPr>").removesuffix("</w:rPr>"))
                 + para(run(f"After case {n:02d}.")))
 
     plain, on_grid = east_asian_line_cases(False), east_asian_line_cases(True)
     body = ""
-    for n, (label, font, sample, held, size) in enumerate(plain + on_grid, 1):
-        body += labelled_case(n, label) + case(n, font, sample, held, size)
+    for n, (label, *values) in enumerate(plain + on_grid, 1):
+        body += labelled_case(n, label) + case(n, *values)
         if n == len(plain):
             body += para(run("The next section has a document grid of lines of 15 pt."),
                          sect=section())
@@ -14550,7 +14646,8 @@ def line_east_asian_fonts(mode: int = 15) -> Doc:
         f"E-line-east-asian-fonts{suffix}",
         "The height of lines of single spacing that hold MS Gothic, SimSun or Yu Gothic, a "
         "ballot box or a square beside Times New Roman in the first line of three or in all, "
-        "and lines of nothing else, at 12 and 24 pt, and those of MS Gothic on a document "
+        "and lines of nothing else, an empty paragraph, and lines of at least 14 and 20 or 28 "
+        "and 40 pt, at 12 and 24 pt, and those of MS Gothic on a document "
         "grid of lines of 15 pt: how much taller than the font the line is, and how much of "
         f"it is above the baseline; in compatibility mode {mode}",
         body + para(run("End of the document.")),
@@ -14913,9 +15010,11 @@ def documents() -> list[Doc]:
         header_cut_footer(False),
         *(east_asian_spacing(defaults, theme, font) for defaults in ("zh-CN", "en-US")
           for theme in ("zh-CN", "en-US") for font in ("SimSun", "Calibri")),
+        east_asian_spacing("zh-CN", "zh-CN", "SimSun", compress=False),
         east_asian_latin_space(),
         justify_soft_hyphen(),
         east_asian_hanging(),
+        east_asian_hanging(compress=False),
         number_formats_chinese(),
         number_formats_chinese_large(),
         hangul_break(),
@@ -14944,8 +15043,7 @@ def documents() -> list[Doc]:
         footnote_rest_header_rows(14),
         footnote_whole_then_line(15),
         footnote_whole_then_line(14),
-        line_east_asian_fonts(15),
-        line_east_asian_fonts(14),
+        *(line_east_asian_fonts(mode) for mode in (15, 14, 12, 11)),
     ]
 
 
@@ -15248,6 +15346,8 @@ def break_clear_objects(mode: int = 15) -> Doc:
          wrap_tight(UPPER_HALF, True, element="wrapThrough"), (0, 0, 9, 9)),
         ("top and bottom, distB 14 pt", TOP_AND_BOTTOM, far),
     ]
+    # No line stands beside a picture wrapped top and bottom, so its break has nothing to clear.
+    control = " (a control: line 1 is below it)"
     body = ""
     n = 0
 
@@ -15261,7 +15361,8 @@ def break_clear_objects(mode: int = 15) -> Doc:
                 + lines([f"C{n:02d} line {k}" for k in range(2, 9)]))
 
     for what, wrap, dist in objects:
-        body += label(f"left picture, {what}; clear all")
+        body += label(f"left picture, {what}; clear all"
+                      + control * (wrap == TOP_AND_BOTTOM))
         body += para(picture(n, "left", 90, wrap, dist) + broken("all"))
     body += label("left picture of the paragraph before, square; clear left")
     body += para(picture(n, "left", 90, square) + run(f"C{n:02d} the anchor paragraph"))
@@ -15279,8 +15380,9 @@ def break_clear_objects(mode: int = 15) -> Doc:
         f"E-break-clear-objects{suffix}",
         "Line breaks that clear (w:br w:clear) beside a picture with a distance below it, "
         "with tight and through wrapping by the whole frame and by its upper half, with top and "
-        "bottom wrapping, beside a picture of the paragraph before, with none, twice in a row "
-        f"and in a table cell: where the next line starts; in compatibility mode {mode}",
+        "bottom wrapping as a control, beside a picture of the paragraph before, with none, "
+        "twice in a row and in a table cell: where the next line starts; in compatibility mode "
+        f"{mode}",
         body + para(run("End of the document.")),
         media=(WRAP_PICTURE,),
         mode=mode,
