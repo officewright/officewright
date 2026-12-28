@@ -1290,9 +1290,9 @@ impl Frame {
     }
 
     /// Calls `put` for each symbol of an image of `size` pixels that begins with the first of
-    /// `mcus`, which are kept, in the order of the file, with the number of its Huffman table (DC 0, AC 0, DC 1, AC 1), and the bits after it with
-    /// their count. `None` when a coefficient is larger than a file of 8 bits a sample can
-    /// hold.
+    /// `mcus`, which are kept, in the order of the file, with the number of its Huffman table
+    /// (DC 0, AC 0, DC 1, AC 1), and the bits after it with their count. `None` when a
+    /// coefficient is larger than a file of 8 bits a sample can hold.
     fn code(
         &self,
         mcus: Mcus,
