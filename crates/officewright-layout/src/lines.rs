@@ -150,6 +150,9 @@ pub(crate) struct Line {
     /// its fonts add.
     pub(crate) ascent: Pt,
     pub(crate) descent: Pt,
+    /// How far what the line holds reaches above its baseline with the leading its fonts
+    /// add: the top of the line but for the room its line spacing adds.
+    pub(crate) natural_top: Pt,
     /// The height, after the paragraph's line spacing.
     pub(crate) height: Pt,
     /// The baseline, from the top of the line.
@@ -1775,6 +1778,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             width: Pt(content_end.0 - left.0),
             ascent: Pt(0.0),
             descent: Pt(0.0),
+            natural_top: Pt(0.0),
             height: Pt(0.0),
             baseline: Pt(0.0),
             below_text: Pt(0.0),
@@ -2110,6 +2114,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         };
         line.ascent = Pt(extent.ascent);
         line.descent = Pt(extent.descent);
+        line.natural_top = Pt(top);
         line.height = Pt(height);
         line.baseline = Pt(baseline);
         line.below_text = Pt(below_text);

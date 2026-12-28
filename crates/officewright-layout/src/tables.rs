@@ -2167,6 +2167,11 @@ impl<'d> Stacked<'d> {
                     );
                 }
             }
+            let above = first.part.checked_sub(1).and_then(|at| self.parts.get(at));
+            let above = above.and_then(|part| match part {
+                Part::Paragraph { paragraph, .. } => Some(paragraph.props()),
+                Part::Table { .. } => None,
+            });
             match self.parts.get_mut(first.part) {
                 Some(Part::Paragraph {
                     paragraph,
@@ -2209,12 +2214,16 @@ impl<'d> Stacked<'d> {
                         // only through the lines.
                         bar_reach: (0.0, 0.0),
                     };
-                    painting.paint_shading(
+                    let gap = painting.paint_shading(
                         lines.clone(),
                         origin,
                         (top_border, bottom_border),
+                        above.map(|above| (above, joined)),
                         &mut items,
                     );
+                    if let Some(gap) = gap {
+                        gap.lay(&mut items);
+                    }
                     painting.paint_borders(
                         lines.clone(),
                         origin,

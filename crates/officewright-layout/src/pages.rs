@@ -2080,7 +2080,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
                 guessed |= object.horizontal().relative_to() == HorizontalReference::Character
                     || object.vertical().relative_to() == VerticalReference::Line;
-                let anchor = (body.left.0, (top, top + height), top - space);
+                // The first line's box reaches up through the space laid out above it, as
+                // where the page draws the object (`Painting::paint_with_space_before`).
+                let anchor = (body.left.0, (top - space, top + height), top - space);
                 let at = display::float_position(object, &page_box, anchor);
                 if let Some(exclusion) = Exclusion::within(object, at, points) {
                     if exclusions.len() < MAX_EXCLUSIONS {
@@ -2310,10 +2312,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         } else {
             None
         };
-        painting.paint_shading(
+        let gap = painting.paint_shading(
             lines.clone(),
             origin,
             (top_border, bottom_border),
+            neighbours.0.map(|above| (above, joined)),
             &mut items,
         );
         painting.paint_borders(
@@ -2362,6 +2365,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             self.report_exclusions_left_out(&flowed.location);
         }
         if let Some(page) = self.pages.last_mut() {
+            // The paragraph above is on the page already.
+            if let Some(gap) = gap {
+                gap.lay(&mut page.items);
+            }
             page.items.extend(items);
             page.floats.extend(floats);
             page.exclusions.extend(exclusions.into_iter().take(room));
@@ -3527,12 +3534,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         let border = top_border.map_or(0.0, paragraph::border_room);
                         let space =
                             space_laid_above(self.document, above, paragraph.props(), gap) + border;
-                        painting.paint_shading(
+                        let gap = painting.paint_shading(
                             lines.clone(),
                             at,
                             (top_border, bottom_border),
+                            above.map(|above| (above, joined)),
                             items,
                         );
+                        if let Some(gap) = gap {
+                            gap.lay(items);
+                        }
                         painting.paint_borders(
                             lines.clone(),
                             at,
@@ -6312,7 +6323,404 @@ mod tests {
         document.add_section(Section::new(setup()).with_blocks(vec![paragraph.into()]));
         let (laid, report) = laid(&document, 100);
         let pages = laid.expect("pages").pages;
-        // The run after the pictures starts where they are anchored.
+        // The character before the pictures' anchors, "A", starts the second line at the
+        // margin: the picture from its character is 5 pt right of there.
+        assert_eq!(
+            picture_places(&pages[0]),
+            [(25.0, 40.0), (20.0, 20.0), (20.0, 50.0)]
+        );
+        assert!(
+            !messages(&report)
+                .iter()
+                .any(|message| message.contains("does not wrap")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn a_picture_from_its_character_is_placed_at_the_left_of_the_character_before_its_anchor() {
+        use crate::ir::VerticalReference as Y;
+        use crate::ir::{HorizontalPlacement, HorizontalReference, VerticalPlacement};
+        // Word's references of `E-anchor-character-letter` (cases 01 to 07) and
+        // `E-anchor-column-character` (cases 01 to 05): at the left of the one character
+        // before the anchor, a letter or a space, and at the anchor with none before it.
+        // With a line break after the anchor, at the anchor (`E-vml-anchor-relative` case
+        // 02). The margin is at 20 pt, "A" is 6 pt wide and a space 2.5 pt.
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let at = |document: &mut Document, across: (HorizontalReference, f64)| {
+            anchored_picture(
+                document,
+                (across.0, HorizontalPlacement::Offset(Pt(across.1))),
+                (Y::Paragraph, VerticalPlacement::Offset(Pt(0.0))),
+            )
+        };
+        let character = (HorizontalReference::Character, 0.0);
+        let page = (HorizontalReference::Page, 250.0);
+        let text = |text: &str| Inline::text(text, style);
+        let paragraphs = [
+            // After a letter.
+            vec![text("AA"), at(&mut document, character), text("A")],
+            // After a space, and after the second of two, in runs of their own.
+            vec![text("AA "), at(&mut document, character), text("A")],
+            vec![
+                text("AA "),
+                text(" "),
+                at(&mut document, character),
+                text("A"),
+            ],
+            // First in its paragraph.
+            vec![at(&mut document, character), text("A")],
+            // After a tab.
+            vec![
+                text("A"),
+                Inline::tab(style),
+                at(&mut document, character),
+                text("A"),
+            ],
+            // Past another anchor, and two anchors at one place.
+            vec![
+                text("AA"),
+                at(&mut document, page),
+                at(&mut document, character),
+                at(&mut document, character),
+                text("A"),
+            ],
+            // With a line break after the anchors, and with none at the paragraph's end.
+            vec![
+                text("AA"),
+                at(&mut document, character),
+                at(&mut document, character),
+                Inline::line_break(BreakClear::None, style),
+                text("A"),
+            ],
+            vec![text("AA"), at(&mut document, character)],
+        ];
+        let expected = [
+            vec![26.0],
+            vec![32.0],
+            vec![34.5],
+            vec![20.0],
+            vec![26.0],
+            vec![26.0, 26.0],
+            vec![32.0, 32.0],
+            vec![26.0],
+        ];
+        for (inlines, expected) in paragraphs.into_iter().zip(expected) {
+            let mut document = document.clone();
+            document.add_section(Section::new(setup()).with_blocks(vec![holding(style, inlines)]));
+            let (laid, _) = laid(&document, 10);
+            let pages = laid.expect("pages").pages;
+            let places: Vec<f64> = picture_places(&pages[0])
+                .into_iter()
+                .map(|place| place.0)
+                .filter(|&x| (x - 250.0).abs() > 0.01)
+                .collect();
+            assert_eq!(places, expected);
+        }
+    }
+
+    #[test]
+    fn a_picture_from_its_character_takes_the_character_as_it_is_laid_out() {
+        use crate::ir::VerticalReference as Y;
+        use crate::ir::{HorizontalPlacement, HorizontalReference, VerticalPlacement};
+        // Hypotheses, as no reference shows them. With no character before it, an anchor
+        // is where its line starts, here 10 pt past the margin at 20 pt. A letter with a
+        // combining mark the font lacks, drawn after it, is one character, whose left is the
+        // letter's. A note reference
+        // that shows no number, as in a header, is passed over.
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let anchor = anchored_picture(
+            &mut document,
+            (
+                HorizontalReference::Character,
+                HorizontalPlacement::Offset(Pt(0.0)),
+            ),
+            (Y::Paragraph, VerticalPlacement::Offset(Pt(0.0))),
+        );
+        let note = document.add_note(crate::ir::Note::new(
+            crate::ir::NoteKind::Footnote,
+            vec![lines(style, 1, spacing(0.0, 0.0))],
+        ));
+        let text = |text: &str| Inline::text(text, style);
+        let indented =
+            spacing(0.0, 0.0).with_indent(crate::ir::Indent::default().with_first_line(Pt(10.0)));
+        let paragraph = |props, inlines: Vec<Inline>| {
+            Block::from(
+                Paragraph::new(style)
+                    .with_props(props)
+                    .with_inlines(inlines),
+            )
+        };
+        let first = paragraph(indented, vec![anchor.clone(), text("A")]);
+        let marked = paragraph(
+            spacing(0.0, 0.0),
+            vec![text("AA\u{302}"), anchor.clone(), text("A")],
+        );
+        let reference = paragraph(
+            spacing(0.0, 0.0),
+            vec![
+                text("AA"),
+                Inline::note_reference(note, false, style),
+                anchor,
+                text("A"),
+            ],
+        );
+        let body = document.clone();
+        let header = HeaderFooterSet::default().with_primary(vec![reference]);
+        for (blocks, headers, expected) in [
+            (vec![first], HeaderFooterSet::default(), 30.0),
+            (vec![marked], HeaderFooterSet::default(), 26.0),
+            (vec![lines(style, 1, spacing(0.0, 0.0))], header, 26.0),
+        ] {
+            let mut document = body.clone();
+            document.add_section(
+                Section::new(setup())
+                    .with_headers(headers)
+                    .with_blocks(blocks),
+            );
+            let fonts = book(vec![minimal()]);
+            let mut fonts = Fonts::new(&fonts);
+            let laid = paginate(&document, &mut fonts, &mut Shaper::new(), 10).expect("pages");
+            let places: Vec<f64> = picture_places(&laid.pages[0])
+                .into_iter()
+                .map(|place| place.0)
+                .collect();
+            assert_eq!(places, [expected]);
+        }
+    }
+
+    #[test]
+    fn a_picture_from_its_character_does_not_take_a_list_label_for_it() {
+        use crate::ir::VerticalReference as Y;
+        use crate::ir::{
+            HorizontalPlacement, HorizontalReference, Indent, Level, LevelTextPart, ListDefinition,
+            ListInstance, ListItem, Suffix, VerticalPlacement,
+        };
+        // A list item whose first piece is the anchor: the picture is where the item's text
+        // starts, past the label "a" (5 pt from the margin at 20 pt, 40 pt before the text's
+        // indent) and its tab, space (2.5 pt) or nothing, as no character of the paragraph
+        // comes before it. After a letter it is at that letter as in any paragraph.
+        for (suffix, text) in [
+            (Suffix::Tab, 60.0),
+            (Suffix::Space, 27.5),
+            (Suffix::Nothing, 25.0),
+        ] {
+            let mut document = Document::default();
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let level = Level::default()
+                .with_text([LevelTextPart::Literal("a".into())])
+                .with_suffix(suffix);
+            let list = document.add_list(ListDefinition::default().with_levels([level]));
+            let instance = document.add_list_instance(ListInstance::new(list));
+            let anchor = anchored_picture(
+                &mut document,
+                (
+                    HorizontalReference::Character,
+                    HorizontalPlacement::Offset(Pt(0.0)),
+                ),
+                (Y::Paragraph, VerticalPlacement::Offset(Pt(0.0))),
+            );
+            let indent = Indent::default()
+                .with_start(Pt(40.0))
+                .with_first_line(Pt(-40.0));
+            let item = |inlines: Vec<Inline>| {
+                Block::from(
+                    Paragraph::new(style)
+                        .with_props(spacing(0.0, 0.0).with_indent(indent))
+                        .with_list(Some(ListItem::new(instance, 0, style)))
+                        .with_inlines(inlines),
+                )
+            };
+            let letter = || Inline::text("A", style);
+            let blocks = vec![
+                item(vec![anchor.clone(), letter()]),
+                item(vec![letter(), anchor, letter()]),
+            ];
+            document.add_section(Section::new(setup()).with_blocks(blocks));
+            let fonts = book(vec![minimal()]);
+            let mut fonts = Fonts::new(&fonts);
+            let laid = paginate(&document, &mut fonts, &mut Shaper::new(), 10).expect("pages");
+            let places: Vec<f64> = picture_places(&laid.pages[0])
+                .into_iter()
+                .map(|place| place.0)
+                .collect();
+            assert_eq!(places, [text, text], "{suffix:?}");
+        }
+    }
+
+    #[test]
+    fn many_anchors_on_a_line_take_time_in_proportion() {
+        use crate::ir::VerticalReference as Y;
+        use crate::ir::{HorizontalPlacement, HorizontalReference, VerticalPlacement};
+        // "A", then 20,000 pictures 0 pt from their character: laid out in a few seconds in
+        // a debug build, where finding the character of each anchor by going back over the
+        // anchors before it took minutes. Each is at the left of "A".
+        const COUNT: usize = 20_000;
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let mut inlines = vec![Inline::text("A", style)];
+        for _ in 0..COUNT {
+            inlines.push(anchored_picture(
+                &mut document,
+                (
+                    HorizontalReference::Character,
+                    HorizontalPlacement::Offset(Pt(0.0)),
+                ),
+                (Y::Paragraph, VerticalPlacement::Offset(Pt(0.0))),
+            ));
+        }
+        document.add_section(Section::new(setup()).with_blocks(vec![holding(style, inlines)]));
+        let started = std::time::Instant::now();
+        let (laid, _) = laid(&document, 10);
+        let elapsed = started.elapsed();
+        let pages = laid.expect("pages").pages;
+        let places = picture_places(&pages[0]);
+        assert_eq!(places.len(), COUNT);
+        assert!(
+            places.iter().all(|place| place.0 == places[0].0),
+            "{:?}",
+            places[0]
+        );
+        assert!(
+            elapsed < LINEAR_NOTES,
+            "{COUNT} anchors on a line took {elapsed:?}: placing them is no longer linear"
+        );
+    }
+
+    #[test]
+    fn a_picture_from_a_paragraph_s_first_line_is_measured_from_above_its_space_before() {
+        use crate::ir::VerticalReference as Y;
+        use crate::ir::{HorizontalPlacement, HorizontalReference, VerticalPlacement};
+        // Word's references of `E-anchor-paragraph-line` (case 09) and
+        // `E-anchor-paragraph-header-note` (cases 01 and 02): a picture 0 pt down from the
+        // line of a paragraph's first line is level with one 0 pt down from the paragraph,
+        // above the paragraph's space before, in the body and in a header; one from a later
+        // line is at that line's top. In the body, under a paragraph of one exact 20 pt line,
+        // a paragraph with 12 pt before holds pictures from itself (x 100) and from its
+        // first line (140), and on its second line one from that line (180); in the header,
+        // under such a paragraph, one with 5 pt before holds pictures from itself (200) and
+        // from its line (240).
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let at = |document: &mut Document, x: f64, down: Y| {
+            anchored_picture(
+                document,
+                (
+                    HorizontalReference::Page,
+                    HorizontalPlacement::Offset(Pt(x)),
+                ),
+                (down, VerticalPlacement::Offset(Pt(0.0))),
+            )
+        };
+        let body = Paragraph::new(style)
+            .with_props(spacing(12.0, 0.0))
+            .with_inlines([
+                at(&mut document, 100.0, Y::Paragraph),
+                at(&mut document, 140.0, Y::Line),
+                Inline::text("A", style),
+                Inline::line_break(BreakClear::None, style),
+                Inline::text("B", style),
+                at(&mut document, 180.0, Y::Line),
+            ]);
+        let header = Paragraph::new(style)
+            .with_props(spacing(5.0, 0.0))
+            .with_inlines([
+                at(&mut document, 200.0, Y::Paragraph),
+                at(&mut document, 240.0, Y::Line),
+                Inline::text("H", style),
+            ]);
+        document.add_section(
+            Section::new(close_frames())
+                .with_headers(
+                    HeaderFooterSet::default().with_primary([
+                        text_paragraph(style, "H", spacing(0.0, 0.0)),
+                        header.into(),
+                    ]),
+                )
+                .with_blocks(vec![
+                    text_paragraph(style, "W", spacing(0.0, 0.0)),
+                    body.into(),
+                ]),
+        );
+        let (laid, _) = laid(&document, 10);
+        let pages = laid.expect("pages").pages;
+        let places = picture_places(&pages[0]);
+        let y = |x: f64| {
+            places
+                .iter()
+                .find(|place| (place.0 - x).abs() < 0.01)
+                .map(|place| place.1)
+                .expect("a picture")
+        };
+        assert_eq!(y(140.0), y(100.0), "{places:?}");
+        assert_eq!(y(180.0), y(100.0) + 12.0 + 20.0, "{places:?}");
+        assert_eq!(y(240.0), y(200.0), "{places:?}");
+    }
+
+    #[test]
+    fn the_lines_of_a_paragraph_go_around_a_picture_from_its_first_line_where_it_is_drawn() {
+        use crate::ir::{
+            AnchoredObject, HorizontalAnchor, HorizontalPlacement, HorizontalReference, ImageData,
+            ImageFormat, ObjectContent, Picture, Size, VerticalAnchor, VerticalPlacement,
+            VerticalReference, Wrap,
+        };
+        // Under a paragraph of one exact 20 pt line at the body's top (20), a paragraph with
+        // 12 pt before anchors a picture 30 x 10, wrapped square, at the margin and 0 pt down
+        // from its first line: at the paragraph's top (40), within its space before, where
+        // its lines are laid out as they go around it. Its line, from 52, meets it nowhere
+        // and starts at the margin, and the report says nothing of a guess.
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let picture = Inline::anchored(
+            AnchoredObject::new(
+                ObjectContent::Picture(Picture::new(image)),
+                Size::new(Pt(30.0), Pt(10.0)),
+                HorizontalAnchor::default()
+                    .with_relative_to(HorizontalReference::Margin)
+                    .with_placement(HorizontalPlacement::Offset(Pt(0.0))),
+                VerticalAnchor::default()
+                    .with_relative_to(VerticalReference::Line)
+                    .with_placement(VerticalPlacement::Offset(Pt(0.0))),
+            )
+            .with_wrap(Wrap::Square),
+        );
+        let anchoring = Paragraph::new(style)
+            .with_props(spacing(12.0, 0.0))
+            .with_inlines([picture, Inline::text("B", style)]);
+        document.add_section(Section::new(setup()).with_blocks(vec![
+            text_paragraph(style, "W", spacing(0.0, 0.0)),
+            anchoring.into(),
+        ]));
+        let (laid, report) = laid(&document, 10);
+        let pages = laid.expect("pages").pages;
+        assert_eq!(picture_places(&pages[0]), [(20.0, 40.0)]);
         let b = pages[0]
             .items
             .iter()
@@ -6325,36 +6733,51 @@ mod tests {
                 _ => None,
             })
             .expect("the run of B");
-        assert!(b > 20.0, "{b}");
-        assert_eq!(
-            picture_places(&pages[0]),
-            [(b + 5.0, 40.0), (20.0, 20.0), (20.0, 50.0)]
-        );
+        assert_eq!(b, 20.0);
+        let messages = messages(&report);
         assert!(
-            !messages(&report)
+            !messages
                 .iter()
-                .any(|message| message.contains("does not wrap")),
-            "{report:?}"
+                .any(|m| m.contains("as if it were positioned")),
+            "{messages:?}"
         );
     }
 
-    /// Two pictures for case `n`, neither moved down: one from its paragraph, at x
-    /// `100 + 10 n` on the page, and one from its line, at `105 + 10 n`.
+    /// Two pictures for case `n`, in a paragraph of one exact 20 pt line: one 0 pt down
+    /// from its paragraph, at x `100 + 10 n` on the page, and one aligned to the bottom of
+    /// its line, at `105 + 10 n`, which, 10 pt high, has its top 10 pt below the line's.
     fn from_paragraph_and_line(document: &mut Document, n: u32) -> [Inline; 2] {
         use crate::ir::VerticalReference as Y;
-        use crate::ir::{HorizontalPlacement, HorizontalReference, VerticalPlacement};
-        let mut at = |x: f64, down: Y| {
+        use crate::ir::{
+            AnchorVerticalAlign, HorizontalPlacement, HorizontalReference, VerticalPlacement,
+        };
+        let mut at = |x: f64, down: (Y, VerticalPlacement)| {
             anchored_picture(
                 document,
                 (
                     HorizontalReference::Page,
                     HorizontalPlacement::Offset(Pt(x)),
                 ),
-                (down, VerticalPlacement::Offset(Pt(0.0))),
+                down,
             )
         };
         let x = 100.0 + 10.0 * f64::from(n);
-        [at(x, Y::Paragraph), at(x + 5.0, Y::Line)]
+        [
+            at(x, (Y::Paragraph, VerticalPlacement::Offset(Pt(0.0)))),
+            at(
+                x + 5.0,
+                (
+                    Y::Line,
+                    VerticalPlacement::Align(AnchorVerticalAlign::Bottom),
+                ),
+            ),
+        ]
+    }
+
+    /// The top of the line of the picture aligned to its bottom of
+    /// [`from_paragraph_and_line`], drawn at `y`.
+    fn line_top_of(y: f64) -> f64 {
+        y - 10.0
     }
 
     /// How far above its line's top the picture from its paragraph of each case of
@@ -6370,7 +6793,7 @@ mod tests {
         let mut above: Vec<(u32, f64)> = (1..20)
             .filter_map(|n| {
                 let x = 100.0 + 10.0 * f64::from(n);
-                Some((n, y(x + 5.0)? - y(x)?))
+                Some((n, line_top_of(y(x + 5.0)?) - y(x)?))
             })
             .collect();
         above.sort_by_key(|&(n, _)| n);
@@ -6670,7 +7093,7 @@ mod tests {
         let line = picture_places(&pages[0])
             .into_iter()
             .find(|place| (place.0 - 235.0).abs() < 0.01)
-            .map(|place| place.1);
+            .map(|place| line_top_of(place.1));
         assert_eq!(line, Some(160.0));
     }
 
@@ -8325,6 +8748,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_link_covers_the_space_before_its_paragraph_on_the_page() {
+        // #821: in the body and in a header a link on the first line of a paragraph starts at
+        // the 12 pt before it, and ends at the line's bottom, 20 pt below the space.
+        use crate::ir::LinkTarget;
+        let document = document(|style| {
+            let linked = |uri: &str| {
+                vec![
+                    lines(style, 1, spacing(0.0, 0.0)),
+                    Paragraph::new(style)
+                        .with_props(spacing(12.0, 0.0))
+                        .with_inlines([
+                            Inline::link_start(LinkTarget::Uri(uri.to_owned())),
+                            Inline::text("A", style),
+                            Inline::link_end(),
+                        ])
+                        .into(),
+                ]
+            };
+            let headers = HeaderFooterSet::default().with_primary(linked("header"));
+            vec![
+                Section::new(setup())
+                    .with_headers(headers)
+                    .with_blocks(linked("body")),
+            ]
+        });
+        let (laid, _) = laid(&document, 100);
+        let pages = laid.expect("pages").pages;
+        let mut boxes = Vec::new();
+        let mut baselines = Vec::new();
+        for item in &pages[0].items {
+            match item {
+                DisplayItem::Link { at, height, .. } => boxes.push((at.y.0, height.0)),
+                DisplayItem::Glyphs(run) => baselines.push(run.origin.y.0),
+                _ => {}
+            }
+        }
+        assert_eq!((boxes.len(), baselines.len()), (2, 4), "{boxes:?}");
+        // Each link's paragraph is the second of its story, a line of 20 pt below the first.
+        for (link, lines) in boxes.iter().zip(baselines.chunks(2)) {
+            assert!((link.1 - 32.0).abs() < 1e-9, "{boxes:?}");
+            assert!((lines[1] - lines[0] - 32.0).abs() < 1e-9, "{baselines:?}");
+            assert!(link.0 > lines[0] && link.0 + 12.0 < lines[1], "{boxes:?}");
+        }
+    }
+
     /// The baselines of the glyphs of `page` left of `x`, and of those right of it.
     fn baselines(page: &Page, x: f64) -> (Vec<f64>, Vec<f64>) {
         let mut sides = (Vec::new(), Vec::new());
@@ -9623,6 +10092,303 @@ mod tests {
         assert_eq!(fill.len(), 1, "{fill:?}");
         assert!((fill[0].1 - 20.48).abs() < 1e-9, "{fill:?}");
         assert!((fill[0].3 - (3.96 + 20.0 + 3.96)).abs() < 1e-9, "{fill:?}");
+    }
+
+    #[test]
+    fn the_space_between_shaded_paragraphs_of_one_box_is_filled() {
+        use crate::ir::{ColorValue, Indent, Shading};
+        // Word's renders of `E-autospacing`, `E-autospacing-nohtml` and `E-paragraph-units`
+        // (#823): the space between two shaded paragraphs takes the colour of the one whose
+        // space it is, the upper one's where both ask for the same, and stays white where
+        // their indents differ. Exact lines of 20 pt from the top margin at 20 pt; each
+        // paragraph with its space before and after and its fill.
+        let (dark, light) = (
+            officewright_core::Color::rgb(191, 191, 191),
+            officewright_core::Color::rgb(217, 217, 217),
+        );
+        type Shaded = (f64, f64, Option<officewright_core::Color>, f64);
+        let bands = |paragraphs: &[Shaded]| {
+            let document = document(|style| {
+                let shaded = |&(before, after, fill, indent): &Shaded| {
+                    let shading =
+                        fill.map(|fill| Shading::default().with_fill(ColorValue::Rgb(fill)));
+                    let props = spacing(before, after)
+                        .with_indent(Indent::default().with_start(Pt(indent)))
+                        .with_shading(shading);
+                    lines(style, 1, props)
+                };
+                one_section(paragraphs.iter().map(shaded).collect())
+            });
+            [dark, light].map(|color| tops_and_bands(&document, color).1)
+        };
+        let (dark_fill, light_fill) = (Some(dark), Some(light));
+        // The lower paragraph's space before, in its colour.
+        let lower = bands(&[(0.0, 0.0, light_fill, 0.0), (14.0, 0.0, dark_fill, 0.0)]);
+        assert_eq!(
+            lower,
+            [vec![(40.0, 14.0), (54.0, 20.0)], vec![(20.0, 20.0)]]
+        );
+        // The upper paragraph's space after.
+        let upper = bands(&[(0.0, 14.0, light_fill, 0.0), (6.0, 0.0, dark_fill, 0.0)]);
+        assert_eq!(
+            upper,
+            [vec![(54.0, 20.0)], vec![(20.0, 20.0), (40.0, 14.0)]]
+        );
+        // Both ask for the same: the upper one's.
+        let same = bands(&[(0.0, 14.0, light_fill, 0.0), (14.0, 0.0, dark_fill, 0.0)]);
+        assert_eq!(same, upper);
+        // Other indents, and a paragraph without a fill above or below: white.
+        let indented = bands(&[(0.0, 12.0, dark_fill, 0.0), (0.0, 0.0, dark_fill, 18.0)]);
+        assert_eq!(indented[0], [(20.0, 20.0), (52.0, 20.0)]);
+        let plain = bands(&[
+            (0.0, 12.0, None, 0.0),
+            (0.0, 12.0, dark_fill, 0.0),
+            (0.0, 0.0, None, 0.0),
+        ]);
+        assert_eq!(plain[0], [(52.0, 20.0)]);
+    }
+
+    #[test]
+    fn the_space_between_shaded_paragraphs_is_filled_in_every_story() {
+        use crate::ir::{ColorValue, Note, NoteKind, NotePosition};
+        // A hypothesis, as Word's renders show it in the body only (#823): in a table cell, a
+        // note, a text box and a header the 14 pt after the upper paragraph take its colour, and
+        // those before a third one with another indent stay white.
+        let (dark, light) = (
+            officewright_core::Color::rgb(191, 191, 191),
+            officewright_core::Color::rgb(217, 217, 217),
+        );
+        let pair = |style: RunStyleId| {
+            let shaded = |after: f64, indent: f64, fill| {
+                let shading = crate::ir::Shading::default().with_fill(ColorValue::Rgb(fill));
+                let props = spacing(0.0, after)
+                    .with_indent(crate::ir::Indent::default().with_start(Pt(indent)))
+                    .with_shading(Some(shading));
+                lines(style, 1, props)
+            };
+            vec![
+                shaded(14.0, 0.0, light),
+                shaded(14.0, 0.0, dark),
+                shaded(0.0, 6.0, dark),
+            ]
+        };
+        let cell = document(|style| {
+            let cell = Cell::default().with_blocks(pair(style));
+            one_section(vec![
+                table_with(vec![Row::default().with_cells([cell])], 0.0).into(),
+            ])
+        });
+        let in_box = document(|style| {
+            let inline = floating_box(text_box(pair(style)), (200.0, 120.0), (20.0, 20.0));
+            one_section(vec![Paragraph::new(style).with_inlines([inline]).into()])
+        });
+        let header = document(|style| {
+            let headers = HeaderFooterSet::default().with_primary(pair(style));
+            vec![
+                Section::new(close_frames())
+                    .with_headers(headers)
+                    .with_blocks([lines(style, 1, spacing(0.0, 0.0))]),
+            ]
+        });
+        let page = setup().with_size(PageSize::new(Pt(300.0), Pt(400.0)));
+        let note = with_notes(
+            page,
+            NotePosition::PageBottom,
+            Inline::separator,
+            |document, style, _| {
+                let note = document.add_note(Note::new(NoteKind::Footnote, pair(style)));
+                let reference = Inline::note_reference(note, false, style);
+                let text = Paragraph::new(style).with_inlines([reference]);
+                vec![text.into()]
+            },
+        );
+        for (story, document) in [
+            ("cell", cell),
+            ("text box", in_box),
+            ("header", header),
+            ("note", note),
+        ] {
+            let (laid, _) = laid(&document, 10);
+            let laid = laid.expect("pages");
+            let bands = [dark, light].map(|color| {
+                let rects = rects_of(&laid.pages[0], color);
+                let mut bands: Vec<_> = rects.iter().map(|r| (r.1, r.3)).collect();
+                bands.sort_by(|a, b| a.0.total_cmp(&b.0));
+                bands
+            });
+            let [[(below, 20.0), (last, 20.0)], [(first, 20.0), (gap, 14.0)]] =
+                [&bands[0][..], &bands[1][..]]
+            else {
+                panic!("{story}: {bands:?}");
+            };
+            // The fill of the space lies behind what the upper paragraph draws.
+            let order = |of: &dyn Fn(&DisplayItem) -> bool| {
+                laid.pages[0].items.iter().position(of).expect("an item")
+            };
+            let filled = |height: f64| {
+                order(&|item| {
+                    matches!(item, DisplayItem::Rect { height: h, color, .. }
+                        if *color == light && (h.0 - height).abs() < 1e-9)
+                })
+            };
+            assert!(filled(14.0) < filled(20.0), "{story}");
+            assert!((first + 20.0 - gap).abs() < 1e-9, "{story}: {bands:?}");
+            assert!((gap + 14.0 - below).abs() < 1e-9, "{story}: {bands:?}");
+            assert!((below + 34.0 - last).abs() < 1e-9, "{story}: {bands:?}");
+        }
+    }
+
+    #[test]
+    fn the_fill_between_shaded_paragraphs_covers_no_bar_of_the_one_above() {
+        use crate::ir::{ColorValue, Shading, TabKind, TabStop};
+        // Word's render of `E-bar-tab` case 04 draws a bar unbroken through the space after,
+        // and the space between shaded paragraphs of one box is filled (#823): the fill of
+        // the space lies behind all that the paragraph above draws, its bar tab included,
+        // whether it takes that paragraph's colour or, the space before being larger, the
+        // lower one's.
+        let fill = officewright_core::Color::rgb(217, 217, 217);
+        for before in [0.0, 14.0] {
+            let document = document(|style| {
+                let paragraph = || {
+                    let shading = Shading::default().with_fill(ColorValue::Rgb(fill));
+                    let props = spacing(before, 12.0)
+                        .with_tabs(vec![
+                            TabStop::default()
+                                .with_position(Pt(144.0))
+                                .with_kind(TabKind::Bar),
+                        ])
+                        .with_shading(Some(shading));
+                    lines(style, 1, props)
+                };
+                one_section(vec![paragraph(), paragraph(), paragraph()])
+            });
+            let (laid, _) = laid(&document, 10);
+            let items = &laid.expect("pages").pages[0].items;
+            let gap = if before > 12.0 { before } else { 12.0 };
+            let at = |height: f64| {
+                items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, item)| match item {
+                        DisplayItem::Rect {
+                            at,
+                            height: h,
+                            color,
+                            ..
+                        } if *color == fill && (h.0 - height).abs() < 1e-9 => Some((index, at.y.0)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let (gaps, fills) = (at(gap), at(20.0));
+            assert_eq!((gaps.len(), fills.len()), (2, 3), "{items:?}");
+            // Each gap lies before the fill of the paragraph above it, which that
+            // paragraph draws first.
+            for (above, (index, top)) in fills.iter().zip(&gaps) {
+                assert!(*index < above.0, "{items:?}");
+                assert!((above.1 + 20.0 - top).abs() < 1e-9, "{items:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_that_goes_on_at_a_paragraph_fills_no_space_above_it() {
+        use crate::ir::{ColorValue, Note, NoteKind, NotePosition, Shading};
+        // Twelve shaded paragraphs of one line, 12 pt after each, in a note cut over pages:
+        // on the page it goes on, the space above its first paragraph there is not laid
+        // out, so nothing fills it; the spaces between those that follow are filled.
+        let fill = officewright_core::Color::rgb(217, 217, 217);
+        let document = with_notes(
+            setup(),
+            NotePosition::PageBottom,
+            Inline::separator,
+            |document, style, _| {
+                let paragraphs: Vec<Block> = (0..12)
+                    .map(|_| {
+                        let shading = Shading::default().with_fill(ColorValue::Rgb(fill));
+                        lines(style, 1, spacing(0.0, 12.0).with_shading(Some(shading)))
+                    })
+                    .collect();
+                let note = document.add_note(Note::new(NoteKind::Footnote, paragraphs));
+                let reference = Inline::note_reference(note, false, style);
+                vec![Paragraph::new(style).with_inlines([reference]).into()]
+            },
+        );
+        let (laid, _) = laid(&document, 10);
+        let pages = laid.expect("pages").pages;
+        assert!(pages.len() > 1, "{}", pages.len());
+        let mut rects = rects_of(&pages[1], fill);
+        rects.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let heights: Vec<f64> = rects.iter().map(|rect| rect.3).collect();
+        assert!(heights.len() > 2, "{rects:?}");
+        assert_eq!((heights[0], heights[1]), (20.0, 12.0), "{rects:?}");
+    }
+
+    #[test]
+    fn contextual_spacing_decides_whose_colour_the_space_between_shaded_paragraphs_takes() {
+        use crate::ir::{ColorValue, Shading};
+        // The space takes the lower paragraph's colour where its space before is the larger
+        // of the two as laid out, which contextual spacing between paragraphs of one style
+        // leaves out. A hypothesis, as no render has both.
+        let (dark, light) = (
+            officewright_core::Color::rgb(191, 191, 191),
+            officewright_core::Color::rgb(217, 217, 217),
+        );
+        let bands = |upper: ParagraphProps, lower: ParagraphProps| {
+            let document = document(|style| {
+                let shaded = |props: &ParagraphProps, fill| {
+                    let shading = Shading::default().with_fill(ColorValue::Rgb(fill));
+                    lines(style, 1, props.clone().with_shading(Some(shading)))
+                };
+                one_section(vec![shaded(&upper, light), shaded(&lower, dark)])
+            });
+            [dark, light].map(|color| tops_and_bands(&document, color).1)
+        };
+        // The upper paragraph's 14 pt after are left out: the 6 pt are the lower one's.
+        let upper_contextual = bands(
+            spacing(0.0, 14.0).with_contextual_spacing(true),
+            spacing(6.0, 0.0),
+        );
+        assert_eq!(
+            upper_contextual,
+            [vec![(40.0, 6.0), (46.0, 20.0)], vec![(20.0, 20.0)]]
+        );
+        // The lower paragraph's 14 pt before are left out: the 6 pt are the upper one's.
+        let lower_contextual = bands(
+            spacing(0.0, 6.0),
+            spacing(14.0, 0.0).with_contextual_spacing(true),
+        );
+        assert_eq!(
+            lower_contextual,
+            [vec![(46.0, 20.0)], vec![(20.0, 20.0), (40.0, 6.0)]]
+        );
+    }
+
+    #[test]
+    fn shaded_paragraphs_draw_no_rectangle_of_no_room() {
+        use crate::ir::{ColorValue, Indent, Shading};
+        // Two shaded paragraphs with no space between them draw their two fills only, and
+        // two whose indents leave them no width draw none.
+        let fill = officewright_core::Color::rgb(217, 217, 217);
+        for (indent, expected) in [(0.0, 2), (200.0, 0)] {
+            let document = document(|style| {
+                let paragraph = || {
+                    let shading = Shading::default().with_fill(ColorValue::Rgb(fill));
+                    let props = spacing(0.0, 0.0)
+                        .with_indent(
+                            Indent::default()
+                                .with_start(Pt(indent))
+                                .with_end(Pt(indent)),
+                        )
+                        .with_shading(Some(shading));
+                    lines(style, 1, props)
+                };
+                one_section(vec![paragraph(), paragraph()])
+            });
+            let (laid, _) = laid(&document, 10);
+            let rects = rects_of(&laid.expect("pages").pages[0], fill);
+            assert_eq!(rects.len(), expected, "{rects:?}");
+        }
     }
 
     #[test]
