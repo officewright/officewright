@@ -9,8 +9,8 @@ use officewright_layout::ir;
 use super::drawing::{anchored, insets};
 use super::{Once, Translator};
 use crate::model::{
-    AnchorHorizontalAlign, CompoundLine, FillKind, HorizontalRule, LineDash, LineShape,
-    ShapeOutline, VmlDrawing, WrapKind,
+    AnchorHorizontalAlign, CompatibilityMode, CompoundLine, FillKind, HorizontalRule, LineDash,
+    LineShape, ShapeOutline, VmlDrawing, WrapKind,
 };
 
 /// The width of the bands along the edges of a shaded horizontal rule, inside its frame.
@@ -171,10 +171,40 @@ impl<'a> Translator<'a> {
         })
     }
 
-    /// A horizontal rule as an IR shape in the line of text: as wide as it says, else its
-    /// share of the paragraph's width, all of it where it gives neither, and placed across
-    /// that width as it is aligned, the room beside it taken in the line. None when it is
-    /// hidden, which Word does not show, or has no height, which is listed.
+    /// A horizontal rule as an IR shape in the line of text. None when it is hidden, which
+    /// Word does not show, or has no height, which is listed.
+    ///
+    /// Word's reference of `word-rules/E-rule-cell-width.docx`, in compatibility mode 15, shows
+    /// how wide it is and where it stands:
+    ///
+    /// - It is as wide as the text of its section, or as one column of it, less the indents
+    ///   of its paragraph (case 75), or its share of that (`o:hrpct`), in a table cell, a
+    ///   nested table, a table in a text box (case 76) and a header as in the body. The
+    ///   width in its `style` changes nothing where no share is written (cases 04, 05, 73
+    ///   and 74).
+    /// - It is aligned in the room of its paragraph, in the cell or the box, and sticks out
+    ///   of it where it is wider: past the end aligned left, past the start aligned right,
+    ///   on both sides alike centred, and past the page's edge too. In its line it takes
+    ///   that room, whatever its width, so that a table keeps its columns.
+    ///
+    /// Before mode 15 it is as wide as the room of its paragraph, in the cell or the box, or
+    /// its share of that. No reference shows those modes: LibreOffice's
+    /// `tdf97648_relativeWidth.docx`, which Word wrote without a mode, has 76.9 pt for a rule
+    /// of 75 % in a cell of 2267 twips, 75 % of the cell's text.
+    ///
+    /// Hypotheses until a Word render: with an `o:hrpct` of 0 the width in the `style`
+    /// counts, as Word writes a rule given a width of its own, or all of the text's where
+    /// none is written; beside a share it changes nothing; and a rule that is not a standard
+    /// one (`o:hrstd`), as all in that document are, is as wide as one that is
+    /// (`word-rules/E-rule-attributes.docx` asks all three). A share is one of the width
+    /// between the indents; and a rule in a note or in a paragraph of a text box is as wide
+    /// as one in the body.
+    ///
+    /// Not as Word has it: a table fitted to its content keeps the column of a rule as wide
+    /// as its grid says, where Word fits it to the column's text alone (case 77, #1020), and in a
+    /// section of several columns a rule in the header is as wide as the first, and one in
+    /// a later column stands across the first one's width (`word-rules/E-columns-shape.docx`,
+    /// case 07, #937).
     pub(super) fn horizontal_rule(&mut self, rule: HorizontalRule<'a>) -> Option<ir::Inline> {
         if rule.is_hidden() {
             return None;
@@ -185,11 +215,19 @@ impl<'a> Translator<'a> {
             });
             return None;
         };
-        let room = self.paragraph_width.0.max(0.0);
+        let between_indents = |width: Pt| (width.0 - self.paragraph_indents.0).max(0.0);
+        let room = between_indents(self.text_width);
+        let mode = self.document.settings().effective_compatibility_mode();
+        let whole = if mode >= CompatibilityMode::WORD_2013 {
+            between_indents(self.section_width)
+        } else {
+            room
+        };
         let width = rule
-            .width()
-            .map_or_else(|| room * rule.share().unwrap_or(1.0), |width| width.0);
-        let free = (room - width).max(0.0);
+            .own_width()
+            .map_or_else(|| whole * rule.share().unwrap_or(1.0), |width| width.0);
+        // What the rule leaves of the room, negative where it sticks out.
+        let free = room - width;
         let left = match rule.align() {
             AnchorHorizontalAlign::Center => free / 2.0,
             AnchorHorizontalAlign::Right => free,

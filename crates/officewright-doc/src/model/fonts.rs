@@ -78,7 +78,7 @@ pub struct EmbeddedFontReference {
 }
 
 /// The bytes of an embedded font program, shared by the fonts that name one part with
-/// one key; debug output gives their number only.
+/// keys that give the same program; debug output gives their number only.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Program(pub(crate) Arc<[u8]>);
 
@@ -116,12 +116,14 @@ impl EmbeddedFontReference {
     ///
     /// None when the font table's relationships do not have the relationship, its target
     /// is no part of the package or one the package does not have, the part cannot be
-    /// read, the key is not a GUID, or the bytes do not start as a font with or without
-    /// the key. The document's diagnostics report each: a relationship, a target that is
-    /// no part, or a key for each font; a part the package does not have, cannot read or
-    /// that is no font once for each key it is read with, however many fonts name it.
-    /// None, too, and not reported, for a font outside the package, which is never
-    /// loaded.
+    /// read, the key is not a GUID, the bytes do not start as a font with or without the
+    /// key, or keys named before this one already give two other programs of the part: a
+    /// font is obfuscated with one key, and each program is a copy of the part. The
+    /// document's diagnostics report each: a relationship, a target that is no part, or a
+    /// key that is not a GUID for each font; a part the package does not have or cannot
+    /// read once; and a key that gives no font, or a third one, once for the part,
+    /// however many fonts name the part with that key. None, too, and not reported, for a
+    /// font outside the package, which is never loaded.
     ///
     /// ```
     /// # fn main() -> officewright_doc::Result<()> {

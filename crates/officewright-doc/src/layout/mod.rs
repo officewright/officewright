@@ -119,11 +119,11 @@ impl Document {
     /// from semver until 1.0.
     ///
     /// Not translated yet, and listed: the table properties of a table style's conditional
-    /// formats and a row's table property exceptions, drawings that show neither a picture
-    /// nor a text box (shapes, charts, groups, in DrawingML or VML) and other objects, the
-    /// text boxes of a group of VML shapes, a reference to a note inside a text box,
-    /// equations, and spacing given in line units on a document grid, which keeps its
-    /// value in points.
+    /// formats but for their cell margins, a row's table property exceptions but for their
+    /// borders, cell margins and look, drawings that show neither a picture nor a text box
+    /// (shapes, charts, groups, in DrawingML or VML) and other objects, the text boxes of a
+    /// group of VML shapes, a reference to a note inside a text box, equations, and spacing
+    /// given in line units on a document grid, which keeps its value in points.
     ///
     /// Also listed is what the IR has no place for yet: a row's own alignment and cell
     /// spacing where they differ from the table's, a row's hidden end mark, a cell's
@@ -244,6 +244,11 @@ struct Translator<'a> {
     left_out: Vec<ReportEntry>,
     /// Entries not listed once the list is full.
     omitted: usize,
+    /// How many times something was left out ([`Translator::leave_out`]), listed or not.
+    gaps: usize,
+    /// How many paragraphs were kept apart from the next one that Word joins them to: those
+    /// whose mark is deleted, or hidden while something they hold shows.
+    apart: usize,
     path: Vec<Step>,
     /// How many tables the current block is in.
     table_depth: usize,
@@ -298,11 +303,12 @@ struct Translator<'a> {
     /// as it fits the table.
     text_width: Pt,
     /// The width of the text of the section being translated: [`text_width`](Self::text_width)
-    /// in its body, and that of its notes, wherever their references are.
+    /// in its body, that of its notes, wherever their references are, and, from compatibility
+    /// mode 15 on, that of its horizontal rules, in whatever they stand.
     section_width: Pt,
-    /// The width of the lines of the paragraph being translated: [`text_width`](Self::text_width)
-    /// less its indents at the start and the end.
-    paragraph_width: Pt,
+    /// What the indents of the paragraph being translated take off its lines, those at the
+    /// start and at the end together.
+    paragraph_indents: Pt,
 }
 
 /// The most bytes of distinct link targets the translation makes: one target in the
@@ -379,7 +385,7 @@ enum Once {
     TextBoxColumns = 1 << 39,
     TextBoxShape = 1 << 40,
     TextBoxEffects = 1 << 41,
-    TextBoxClip = 1 << 42,
+    TextBoxEllipsis = 1 << 42,
     TextBoxInsets = 1 << 43,
     TextBoxFill = 1 << 44,
     TextBoxPictureFill = 1 << 45,
@@ -415,6 +421,8 @@ impl<'a> Translator<'a> {
             style_keys: HashMap::new(),
             left_out: Vec::new(),
             omitted: 0,
+            gaps: 0,
+            apart: 0,
             path: Vec::new(),
             table_depth: 0,
             open_type_features: open_type_features(document),
@@ -436,7 +444,7 @@ impl<'a> Translator<'a> {
             link_keys: HashMap::new(),
             text_width: Pt(0.0),
             section_width: Pt(0.0),
-            paragraph_width: Pt(0.0),
+            paragraph_indents: Pt(0.0),
             link_targets: HashSet::new(),
             link_bytes: 0,
         }
@@ -524,6 +532,8 @@ impl<'a> Translator<'a> {
         };
         let mut out = Vec::new();
         let mut ends_deleted = false;
+        // Whether Word joins the paragraph before to one that follows it.
+        let mut joins = false;
         // A paragraph hidden whole, held out of `out` until a block follows it, and whether
         // its mark is deleted.
         let mut held: Option<(ir::Block, bool)> = None;
@@ -543,14 +553,17 @@ impl<'a> Translator<'a> {
                 Block::Paragraph(paragraph) => {
                     held = None;
                     self.joined();
+                    self.apart += usize::from(joins);
                     let listed = self.listed();
                     let (block, deleted) = self.paragraph_block(paragraph);
                     ends_deleted = deleted;
+                    joins = deleted || self.hides_mark(&block);
                     // Left out, it is joined to nothing, whatever its mark. One that
                     // listed what it leaves out is kept with its entries: what it holds
                     // has no inline that shows whether Word hides it.
                     if self.listed() == listed && self.hidden_whole(&block) {
                         held = Some((block, deleted));
+                        joins = false;
                     } else {
                         if deleted && !self.reported(Once::DeletedMark) {
                             self.deleted_mark = Some(PendingMark::At(out.len()));
@@ -563,21 +576,17 @@ impl<'a> Translator<'a> {
                     held = None;
                     self.joined();
                     ends_deleted = false;
+                    joins = false;
                     // Word joins the tables that follow with nothing between them into one
-                    // (#701), but not a table that floats: its re-saved copies of
-                    // business/form-gsa-reseller-form.docx and form-gsa-pacs-series-form.docx
-                    // keep a table and the floating table after it apart. A floating table
-                    // is kept apart from the table after it too, which no reference shows
-                    // yet.
+                    // (#701); which they are is found once, for the formatting in effect
+                    // too, when the document is read.
                     let mut run = vec![table];
-                    if matches!(top.peek(), Some(Block::Table(_))) && !self.table_floats(table) {
-                        while let Some(&Block::Table(next)) = top.peek() {
-                            if self.table_floats(next) {
-                                break;
-                            }
-                            top.next();
-                            run.push(next);
+                    while let Some(&Block::Table(next)) = top.peek() {
+                        if !next.continues_the_one_before() {
+                            break;
                         }
+                        top.next();
+                        run.push(next);
                     }
                     if let Some(table) = self.tables(&run) {
                         out.push(table.into());
@@ -648,6 +657,15 @@ impl<'a> Translator<'a> {
         }
     }
 
+    /// Whether `block` is a paragraph whose mark is hidden (`w:vanish`).
+    fn hides_mark(&self, block: &ir::Block) -> bool {
+        let ir::Block::Paragraph(paragraph) = block else {
+            return false;
+        };
+        let mark = self.ir.run_style(paragraph.mark());
+        mark.is_some_and(ir::RunStyle::hidden)
+    }
+
     /// Whether `block` is a paragraph hidden whole: its mark hidden (`w:vanish`), and all it
     /// holds hidden too, which Word lays out with no room at all. Word's reference of
     /// `word-rules/E-hidden-pictures.docx`, case 06, puts the line after such a paragraph
@@ -672,7 +690,7 @@ impl<'a> Translator<'a> {
             | ir::Inline::NoBreakHyphen { style, .. } => hidden(*style),
             _ => false,
         };
-        hidden(paragraph.mark())
+        self.hides_mark(block)
             && paragraph.list().is_none()
             && paragraph.inlines().iter().all(|inline| match inline {
                 ir::Inline::Field(field) => {
@@ -724,6 +742,7 @@ impl<'a> Translator<'a> {
 
     /// Lists something left out at the current place.
     fn leave_out(&mut self, kind: ReportKind, message: impl FnOnce() -> String) {
+        self.gaps += 1;
         if self.room() {
             self.left_out
                 .push(ReportEntry::new(kind, self.location(), message()));

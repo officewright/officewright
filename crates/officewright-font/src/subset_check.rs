@@ -49,6 +49,13 @@ struct State {
     past: Vec<u64>,
     /// Whether `.notdef`'s components reach a glyph past the face's glyph count.
     notdef_past: bool,
+    /// The boxes of the CFF glyphs asked for so far, `None` for those without one: a text asks
+    /// for the box of a letter each time it has it, and following an outline takes as long as
+    /// checking the glyph does.
+    boxes: HashMap<u16, Option<BoundingBox>>,
+    /// How many operands, operators and hint mask bytes finding the boxes of CFF glyphs may
+    /// still read in all, apart from `work`, so that no box takes a glyph out of a subset.
+    box_work: u32,
 }
 
 /// Where the tables are that the subsetter reads for each glyph it keeps, found as it
@@ -107,7 +114,14 @@ impl SubsetCheck {
         }
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let state = state.get_or_insert_with(|| State::new(face, MAX_COMPONENTS));
-        let tables = state.face.as_ref().ok()?;
+        let tables = state.face.as_mut().ok()?;
+        if let Some((range, glyphs)) = &mut tables.cff {
+            let cff = face.data().get(range.clone()).unwrap_or_default();
+            let (glyph, em) = (glyph.to_u16(), face.units_per_em());
+            let work = &mut state.box_work;
+            let find = || crate::cff::glyph_box(cff, glyphs, glyph, em, work);
+            return *state.boxes.entry(glyph).or_insert_with(find);
+        }
         let entry = tables.glyf.as_ref()?.entry(face.data(), glyph.to_u16())?;
         if entry.is_empty() {
             return Some(BoundingBox::default());
@@ -143,6 +157,8 @@ impl State {
             }) => reaches_past(glyf, face.data(), face.glyph_count(), &mut components),
             _ => false,
         };
+        let cff = tables.as_ref().ok().and_then(|tables| tables.cff.as_ref());
+        let box_work = cff.map_or(0, |(range, _)| crate::cff::box_work(range.len()));
         Self {
             face: tables,
             sound: vec![0; 1024],
@@ -152,6 +168,8 @@ impl State {
             components,
             past: vec![0; 1024],
             notdef_past,
+            boxes: HashMap::new(),
+            box_work,
         }
     }
 
@@ -165,6 +183,7 @@ impl State {
             components,
             past,
             notdef_past,
+            ..
         } = self;
         let tables = match tables {
             Ok(tables) => tables,
@@ -1100,6 +1119,56 @@ mod tests {
                 "{components}"
             );
         }
+    }
+
+    #[test]
+    fn follows_a_cff_outline_once_for_all_who_ask_for_its_box() {
+        let face = crate::cff::tests::face_of_rectangles();
+        let left = |face: &FontFace| {
+            let state = face.subset_check().0.lock().unwrap();
+            state.as_ref().unwrap().box_work
+        };
+        let leave = |work| {
+            let mut state = face.subset_check().0.lock().unwrap();
+            state.as_mut().unwrap().box_work = work;
+        };
+        let [first, second, third] = [1, 2, 3].map(GlyphId::new);
+        let rectangle = Some(BoundingBox::new([100, 200, 140, 260]));
+        let table = {
+            face.glyph_bounding_box(GlyphId::NOTDEF);
+            let state = face.subset_check().0.lock().unwrap();
+            let tables = state.as_ref().unwrap().face.as_ref().unwrap();
+            tables.cff.as_ref().unwrap().0.len()
+        };
+        // Each program is 8 operands and operators, and that of .notdef 1.
+        let all = crate::cff::box_work(table) - 1;
+        for _ in 0..3 {
+            assert_eq!(face.glyph_bounding_box(first), rectangle);
+            assert_eq!(face.clone().glyph_bounding_box(first), rectangle);
+            assert_eq!(left(&face), all - 8);
+        }
+        // Once the work is used up, the boxes found stay, and a glyph without one is not
+        // followed again.
+        leave(7);
+        assert_eq!(face.glyph_bounding_box(first), rectangle);
+        assert_eq!(face.glyph_bounding_box(second), None);
+        leave(100);
+        assert_eq!(face.glyph_bounding_box(second), None);
+        assert_eq!(left(&face), 100);
+        assert_eq!(face.glyph_bounding_box(third), rectangle);
+        assert_eq!(left(&face), 92);
+        // What boxes read is apart from what the checks of a subset read, both ways.
+        leave(0);
+        let all = crate::cff::MAX_CHECK_WORK;
+        let checks = |face: &FontFace| {
+            let state = face.subset_check().0.lock().unwrap();
+            let state = state.as_ref().unwrap();
+            (state.steps, state.work)
+        };
+        assert_eq!(checks(&face), (crate::cff::MAX_STEPS - 1, all));
+        face.check_subset_glyph(second).unwrap();
+        assert_eq!(checks(&face), (crate::cff::MAX_STEPS - 9, all - 8));
+        assert_eq!(left(&face), 0);
     }
 
     #[test]

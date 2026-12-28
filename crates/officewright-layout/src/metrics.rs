@@ -53,10 +53,11 @@ pub(crate) struct StandInLine {
 impl StandInLine {
     /// Lines `height` ten-thousandths of the font size high, whose baseline is `baseline`
     /// ten-thousandths below their top, or where that is not known, parts them as the ascent
-    /// and descent of `face` do; `None` then for a face that has no height of its own.
-    pub(crate) fn new(face: &FontFace, height: u16, baseline: Option<u16>) -> Option<Self> {
+    /// and descent of `face` do; `None` then for a face that cannot be read or has no height of
+    /// its own.
+    pub(crate) fn new(face: Option<&FontFace>, height: u16, baseline: Option<u16>) -> Option<Self> {
         let Some(baseline) = baseline else {
-            let own = line_metrics(face, Pt(1.0), TypoRule::default());
+            let own = line_metrics(face?, Pt(1.0), TypoRule::default());
             return Self::parted(own, height);
         };
         Some(Self {
@@ -189,13 +190,13 @@ mod tests {
         }
         // A baseline that is known is where the lines have it, whatever the face.
         let face = crate::testing::face(crate::testing::minimal());
-        let measured = StandInLine::new(&face, 11_250, Some(10_000));
+        let measured = StandInLine::new(Some(&face), 11_250, Some(10_000));
         let stand_in = own.standing_in(measured, Pt(8.0));
         assert_eq!((stand_in.ascent, stand_in.descent), (Pt(8.0), Pt(1.0)));
         let height = stand_in.height();
         assert_eq!((stand_in.leading, height), (Pt(0.0), Pt(9.0)));
         // The test font's own parts the line at 0.9 of its 1.15 em.
-        let parted = StandInLine::new(&face, 11_250, None);
+        let parted = StandInLine::new(Some(&face), 11_250, None);
         let stand_in = own.standing_in(parted, Pt(8.0));
         assert!((stand_in.ascent.0 - 9.0 * 0.9 / 1.15).abs() < 1e-9);
         assert!((stand_in.height().0 - 9.0).abs() < 1e-9);

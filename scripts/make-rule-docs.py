@@ -176,7 +176,8 @@ def ppr(
     mark: str | None = None,
     sect: str | None = None,
 ) -> str:
-    """mark is the content of the paragraph mark's w:rPr; borders is a w:pBdr."""
+    """mark is the content of the paragraph mark's w:rPr; borders is a w:pBdr; shading is the
+    colour of a plain fill or a whole w:shd."""
     parts = []
     if p_style:
         parts.append(f'<w:pStyle w:val="{p_style}"/>')
@@ -196,7 +197,8 @@ def ppr(
     if borders:
         parts.append(borders)
     if shading:
-        parts.append(f'<w:shd w:val="clear" w:color="auto" w:fill="{shading}"/>')
+        parts.append(shading if shading.startswith("<")
+                     else f'<w:shd w:val="clear" w:color="auto" w:fill="{shading}"/>')
     if tabs:
         # A stop is (w:val, w:pos) or (w:val, w:pos, w:leader).
         stops = "".join(
@@ -4513,11 +4515,15 @@ def wps_shape(
     anchor: str = "t",
     fit: str = "<a:noAutofit/>",
     style: str = "",
+    overflow: str | None = None,
+    wrap: str = "square",
 ) -> str:
     """The graphic of a rectangle of width x height pt: a text box holding content (its
     paragraphs), or with content None a shape without text; insets (left, top, right,
     bottom) in points, or None to write none (ECMA-376 Part 1, §21.1.2.1.1 gives their
-    defaults); anchor and fit are bodyPr's vertical anchor and autofit; style a wps:style."""
+    defaults); anchor and fit are bodyPr's vertical anchor and autofit, overflow its
+    vertOverflow, None to write none, wrap its wrap, "none" for lines that are not broken at
+    the box's width; style a wps:style."""
     kind = '<wps:cNvSpPr txBox="1"/>' if content is not None else "<wps:cNvSpPr/>"
     size = f'<a:ext cx="{emu(width)}" cy="{emu(height)}"/>'
     sp_pr = (f'<wps:spPr><a:xfrm><a:off x="0" y="0"/>{size}</a:xfrm>'
@@ -4528,7 +4534,9 @@ def wps_shape(
     if insets is not None:
         margins = "".join(f' {side}Ins="{emu(value)}"'
                           for side, value in zip(("l", "t", "r", "b"), insets))
-    body = (f'<wps:bodyPr rot="0" vert="horz" wrap="square"{margins} anchor="{anchor}" '
+    if overflow is not None:
+        margins = f' vertOverflow="{overflow}"' + margins
+    body = (f'<wps:bodyPr rot="0" vert="horz" wrap="{wrap}"{margins} anchor="{anchor}" '
             f'anchorCtr="0">{fit}</wps:bodyPr>')
     return graphic(WPS_NS, f"<wps:wsp>{kind}{sp_pr}{style}{box}{body}</wps:wsp>")
 
@@ -4619,12 +4627,13 @@ def anchored_drawing(
     )
 
 
-def shape_run(drawing: str, props: str = "") -> str:
+def shape_run(drawing: str, props: str = "", fallback: str = "") -> str:
     """A run holding a wps shape's drawing, in mc:Choice as Word writes it; props are the
-    children of the run's w:rPr."""
+    children of the run's w:rPr, fallback is the w:pict of its mc:Fallback, if it has one."""
     r_pr = f"<w:rPr>{props}</w:rPr>" if props else ""
+    other = f"<mc:Fallback>{fallback}</mc:Fallback>" if fallback else ""
     return (f'<w:r>{r_pr}<mc:AlternateContent><mc:Choice Requires="wps"><w:drawing>'
-            f"{drawing}</w:drawing></mc:Choice></mc:AlternateContent></w:r>")
+            f"{drawing}</w:drawing></mc:Choice>{other}</mc:AlternateContent></w:r>")
 
 
 def picture_run(drawing: str, props: str = "") -> str:
@@ -9067,8 +9076,8 @@ def vml_frame(name: str, shape_id: str, style: str, *, wrap: str | None = None,
 
 def vml_floating(name: str, shape_id: str, size: tuple[float, float], z: int,
                  across: tuple[str, float | str], down: tuple[str, float | str],
-                 extra: str = "", **options) -> str:
-    """A run holding a floating VML picture, not wrapped (w10:wrap none): size in points;
+                 extra: str = "", wrap: str = "none", **options) -> str:
+    """A run holding a floating VML picture of this w10:wrap (none: not wrapped); size in points;
     across and down as (mso-position-*-relative, margin-left or margin-top in points, or an
     mso-position-* value); extra CSS after the rest; options of vml_frame()."""
     style = f"position:absolute;width:{size[0]:g}pt;height:{size[1]:g}pt;z-index:{z}"
@@ -9079,7 +9088,7 @@ def vml_floating(name: str, shape_id: str, size: tuple[float, float], z: int,
         else:
             style += f";margin-{side}:{value:g}pt"
         style += f";mso-position-{axis}-relative:{relative}"
-    return vml_frame(name, shape_id, style + extra, wrap="none", **options)
+    return vml_frame(name, shape_id, style + extra, wrap=wrap, **options)
 
 
 def vml_anchor_relative() -> Doc:
@@ -11984,12 +11993,15 @@ STROKE_SIZES = (4, 12)
 STROKE_GRID = [2880, 2880]
 
 
-def stroked_table(style_name: str, eighths: int) -> str:
-    """Two rows of two columns, fixed layout, every one of the six borders of this style and
-    width."""
+def stroked_table(style_name: str, eighths: int, color: str = "000000",
+                  sides: dict[str, str] | None = None) -> str:
+    """Two rows of two columns, fixed layout, every one of the six borders of this style, width
+    and colour, or only those of sides, each of the style that it gives."""
+    styles = sides or dict.fromkeys(("top", "left", "bottom", "right", "insideH", "insideV"),
+                                    style_name)
     borders = "".join(
-        f'<w:{side} w:val="{style_name}" w:sz="{eighths}" w:space="0" w:color="000000"/>'
-        for side in ("top", "left", "bottom", "right", "insideH", "insideV"))
+        f'<w:{side} w:val="{name}" w:sz="{eighths}" w:space="0" w:color="{color}"/>'
+        for side, name in styles.items())
     rows = "".join(
         "<w:tr>" + "".join(
             f'<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/></w:tcPr>'
@@ -14113,11 +14125,12 @@ def color_ref(color: str) -> int:
     return int.from_bytes(bytes.fromhex(color), "little")
 
 
-def crop_emf() -> bytes:
-    """The drawing of CROP_SHAPES as an EMF picture, on a device of exactly 1440 pixels an inch,
-    with the records GDI writes for short coordinates."""
+def shapes_emf(shapes: tuple, size: tuple[int, int], more: tuple[bytes, ...] = ()) -> bytes:
+    """A drawing as an EMF picture of size units, on a device of exactly 1440 pixels an inch,
+    with the records GDI writes for short coordinates: shapes like CROP_SHAPES, then the records
+    more, which may make one object, the next after the shapes'."""
     records = []
-    for n, (_, kind, color, points) in enumerate(CROP_SHAPES, 1):
+    for n, (_, kind, color, points) in enumerate(shapes, 1):
         if kind == "line":
             # EMR_CREATEPEN (38): index, PS_SOLID, width (x, y), colour.
             records.append(emf_record(38, struct.pack("<IIiiI", n, 0, CROP_LINE, 0,
@@ -14132,14 +14145,14 @@ def crop_emf() -> bytes:
         records += [emf_record(37, struct.pack("<I", n)), emf_record(draw, struct.pack(
             f"<4iI{2 * len(points)}h", min(xs), min(ys), max(xs), max(ys), len(points),
             *itertools.chain(*points)))]
-    return emf_file(records, *CROP_SIZE, handles=len(CROP_SHAPES) + 1, per_inch=1440,
-                    device=(14400, 14400, 254, 254))
+    return emf_file([*records, *more], *size, handles=len(shapes) + 1 + bool(more),
+                    per_inch=1440, device=(14400, 14400, 254, 254))
 
 
-def crop_wmf() -> bytes:
-    """The drawing of CROP_SHAPES as a placeable WMF picture."""
+def shapes_wmf(shapes: tuple, size: tuple[int, int], more: tuple[bytes, ...] = ()) -> bytes:
+    """The drawing of shapes_emf() as a placeable WMF picture."""
     records = [wmf_record(0x02FA, 5, 0, 0, 0, 0)]  # META_CREATEPENINDIRECT PS_NULL, object 0
-    for n, (_, kind, color, points) in enumerate(CROP_SHAPES, 1):
+    for n, (_, kind, color, points) in enumerate(shapes, 1):
         words = color_ref(color) & 0xFFFF, color_ref(color) >> 16
         if kind == "line":
             records.append(wmf_record(0x02FA, 0, CROP_LINE, 0, *words))  # PS_SOLID
@@ -14150,11 +14163,12 @@ def crop_wmf() -> bytes:
                     # META_POLYLINE or META_POLYGON: how many points, then each as x, y.
                     wmf_record(0x0325 if kind == "line" else 0x0324, len(points),
                                *itertools.chain(*points))]
-    return wmf_file(records, *CROP_SIZE, objects=len(CROP_SHAPES) + 1)
+    return wmf_file([*records, *more], *size, objects=len(shapes) + 1 + bool(more))
 
 
 def picture_crop_metafile() -> Doc:
-    media = (("image1.emf", crop_emf()), ("image2.wmf", crop_wmf()))
+    media = (("image1.emf", shapes_emf(CROP_SHAPES, CROP_SIZE)),
+             ("image2.wmf", shapes_wmf(CROP_SHAPES, CROP_SIZE)))
     body, n = "", 0
     for name, _ in media:
         for said, crop in CROPS:
@@ -14773,6 +14787,127 @@ def line_east_asian_fonts(mode: int = 15) -> Doc:
     )
 
 
+# The height of a line that holds white space in a font with higher lines than its text (#1050).
+# The text is Times New Roman 12 pt, whose lines are 13.8 pt high; a line of Noto Sans is 16.3
+# pt high and one of Lucida Sans Unicode 18.4 pt (1.5369 em, measured in Word). Every case is a
+# paragraph of three lines between its label and the line after it, or one of a single line: how
+# far apart the text around the white space is tells its height.
+SPACE_FONTS = ("Lucida Sans Unicode", "Noto Sans")
+NO_BREAK_SPACE, EN_SPACE = "\u00a0", "\u2002"
+# What stands in the font, by the words of the label: the line it is in, and that line's pieces,
+# in turn in the text's font and in the other. None is a tab character.
+SPACES_IN_LINE: dict[str, tuple] = {
+    "the letter x in line 2": (2, "Hxgy line 2 ", "x", " goes on"),
+    "one space inside line 2": (2, "Hxgy line 2", " ", "goes on"),
+    "three spaces inside line 2": (2, "Hxgy line 2", "   ", "goes on"),
+    "one no-break space inside line 2": (2, "Hxgy line 2", NO_BREAK_SPACE, "goes on"),
+    "one tab inside line 2": (2, "Hxgy line 2", None, "goes on"),
+    "one en space inside line 2": (2, "Hxgy line 2", EN_SPACE, "goes on"),
+    "a space on either side of a word in line 2": (2, "Hxgy line 2", " ", "goes", " ", "on"),
+    "one space at the start of line 2": (2, "", " ", "Hxgy line 2"),
+    "one space at the end of line 2, before a line break": (2, "Hxgy line 2", " "),
+    "line 2 of three spaces alone": (2, "", "   "),
+    "three spaces at the end of line 3, before the paragraph mark": (3, "Hxgy line 3", "   "),
+}
+ONE_LETTER, ONE_SPACE = list(SPACES_IN_LINE)[:2]
+# A word that does not fit beside "Hxgy line 2", so that the line ends at the space before it.
+WRAPPED_WORD = "x" * 70
+# The words of a note of 10 pt over three lines and part of a fourth, and after which of them
+# the space of 9.5 pt stands, in the middle of line 2: as in footnote 2 of tests/corpus/business/
+# form-ec-state-aid-notification-bg.docx, where Word's reference shows lines of 11.5 pt.
+NOTE_WORDS, WORDS_BEFORE_SPACE = [f"word{k:02d}" for k in range(1, 46)], 20
+
+
+def space_font_lines(held: tuple | None, font: str = "", size: float = 12, *,
+                     break_font: str | None = None, in_note: bool = False) -> str:
+    """The runs of three lines, held in one of them (SPACES_IN_LINE); break_font is that of the
+    line break after line 2. In a note, whose style has another size, each run names the text's
+    font and size, and a space follows the note's mark."""
+    times = ("Times New Roman", 12) if in_note else (None, None)
+    out = []
+    for k in (1, 2, 3):
+        first = " " if in_note and k == 1 else ""
+        pieces = held[1:] if held and held[0] == k else (f"{first}Hxgy line {k}",)
+        for at, piece in enumerate(pieces):
+            other = (font, size) if at % 2 else times
+            if piece != "":
+                out.append(tab(*other) if piece is None else run(piece, *other))
+        if k < 3:
+            other = (break_font, 12) if break_font and k == 2 else times
+            out.append(f"<w:r>{rpr(*other)}<w:br/></w:r>")
+    return "".join(out)
+
+
+def space_font_cases() -> tuple[list[tuple[str, str]], list[str]]:
+    """(label, the case's paragraph) of E-line-space-fonts, and the document's footnotes."""
+    kept = {"keep_next": True, "keep_lines": True}
+    cases, notes = [("Times New Roman alone", para(space_font_lines(None), **kept))], []
+    for font in SPACE_FONTS:
+        mark = rpr(font, 12).removeprefix("<w:rPr>").removesuffix("</w:rPr>")
+        cases += [(f"{font}, {what}", para(space_font_lines(held, font), **kept))
+                  for what, held in SPACES_IN_LINE.items()]
+        cases += [
+            (f"{font}, one space where line 2 wraps",
+             para(run("Hxgy line 1") + line_break_run() + run("Hxgy line 2") + run(" ", font, 12)
+                  + run(WRAPPED_WORD), **kept)),
+            (f"{font}, the line break after line 2",
+             para(space_font_lines(None, break_font=font), **kept)),
+            (f"{font}, the paragraph mark after line 3",
+             para(space_font_lines(None), mark=mark, **kept)),
+            (f"{font}, a paragraph of three spaces alone", para(run("   ", font, 12), **kept)),
+            (f"{font}, the mark of an empty paragraph", para(mark=mark, **kept)),
+        ]
+        cases += [(f"{font}, {what}, lines of 1.5",
+                   para(space_font_lines(SPACES_IN_LINE[what], font),
+                        space=spacing(line=("auto", 360)), **kept))
+                  for what in (ONE_LETTER, ONE_SPACE)]
+        for what in (ONE_LETTER, ONE_SPACE):
+            notes.append(note(space_font_lines(SPACES_IN_LINE[what], font, in_note=True)))
+            cases.append((f"{font}, {what} of a footnote",
+                          para(run("The text that holds the reference")
+                               + note_reference(len(notes)), **kept)))
+    # The same font in another size: whether the size of white space counts where its font does
+    # not.
+    cases += [(f"Times New Roman 24 pt, {what}",
+               para(space_font_lines(SPACES_IN_LINE[what], "Times New Roman", 24), **kept))
+              for what in list(SPACES_IN_LINE)[:5]]
+    lucida = attr(SPACE_FONTS[0])
+    before, after = NOTE_WORDS[:WORDS_BEFORE_SPACE], NOTE_WORDS[WORDS_BEFORE_SPACE:]
+    for what, piece in (("one space", " "), ("the letter x", "x")):
+        notes.append(note(
+            run(" " + " ".join(before))
+            + f'<w:r><w:rPr><w:rFonts w:ascii="{lucida}" w:hAnsi="{lucida}"/><w:sz w:val="19"/>'
+            f"</w:rPr>{text(piece)}</w:r>" + run(" ".join(after)), jc="both"))
+        cases.append((f"{SPACE_FONTS[0]} 9.5 pt, {what} inside a justified footnote of 10 pt",
+                      para(run("The text that holds the reference")
+                           + note_reference(len(notes)), **kept)))
+    return cases, notes
+
+
+def line_space_fonts(mode: int = 15) -> Doc:
+    suffix = "" if mode == 15 else f"-{mode}"
+    times = dict.fromkeys(("ascii", "hAnsi", "eastAsia", "cs"), "Times New Roman")
+    cases, notes = space_font_cases()
+    return Doc(
+        f"E-line-space-fonts{suffix}",
+        "Whether white space in a font with higher lines raises its line of Times New Roman 12 "
+        "pt: one and three spaces, a no-break space, an en space and a tab inside a line, a "
+        "space at its start, at its end and where it wraps, a line and a paragraph of spaces "
+        "alone, spaces before the paragraph mark, the line break, the paragraph mark and an "
+        "empty paragraph's, in Lucida Sans Unicode and Noto Sans, each beside a letter in the "
+        "font, in lines of 1.5 and in a footnote too; white space of 24 pt in the text's own "
+        "font; and a space of 9.5 pt in a justified footnote of 10 pt; in compatibility mode "
+        f"{mode}",
+        "".join(labelled_case(n, label) + content + para(run(f"After case {n:02d}."))
+                for n, (label, content) in enumerate(cases, 1))
+        + para(run("End of the document.")),
+        mode=mode,
+        footnotes=tuple(notes),
+        run_default_fonts=" ".join(f'w:{slot}="{font}"' for slot, font in times.items()),
+        run_default_size=12,
+    )
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -15160,6 +15295,57 @@ def documents() -> list[Doc]:
         footnote_whole_then_line(14),
         *(line_east_asian_fonts(mode) for mode in (15, 14, 12, 11)),
         picture_crop_metafile(),
+        *(cell_spacing(mode) for mode in (15, 14)),
+        cell_spacing_borders(),
+        cell_spacing_rows(),
+        cell_spacing_values(),
+        cell_spacing_pages(),
+        row_exceptions(),
+        row_alignment(),
+        table_style_row_props(),
+        hmerge_content(),
+        hmerge_no_start(),
+        textbox_overflow(),
+        textbox_overflow_heights(),
+        textbox_overflow_vml(),
+        vml_picture_text(),
+        textbox_autofit_floating(),
+        page_field_continued(15),
+        page_field_continued(14),
+        table_header_repeat_after(15),
+        table_header_repeat_after(14),
+        note_number_start(),
+        picture_turned_metafile(),
+        table_border_strokes_gaps(),
+        para_border_strokes(),
+        shading_patterns(),
+        para_border_bar(),
+        para_border_bar_mirror(),
+        table_vmerge_pages(),
+        table_vmerge_pages(14),
+        footnote_rest_width(),
+        footnote_rest_width(14),
+        table_nested_pages(),
+        anchor_cells(),
+        table_float_cut(),
+        table_float_cut(14),
+        rule_cell_modes(12),
+        rule_cell_modes(14),
+        picture_turned(12),
+        picture_turned_aligned(),
+        picture_turned_tight(),
+        line_space_fonts(),
+        line_space_fonts(14),
+        line_space_fonts(12),
+        textbox_no_room(),
+        textbox_joined(),
+        textbox_unwrapped(),
+        para_border_double(),
+        vml_picture_turned(),
+        vml_picture_turned(12),
+        cell_spacing_own_borders(),
+        cell_spacing_joined(),
+        cell_spacing_cut(),
     ]
 
 
@@ -15407,15 +15593,19 @@ RULE_ATTRIBUTES = [
      for align in ("left", "right", None)]
 
 
+def written_rule(shape: int, std: str | None, share: int | None, points: int,
+                 align: str | None) -> str:
+    """A run with a rule of these attributes, as RULE_ATTRIBUTES gives them."""
+    attrs = "".join(f' o:{name}="{value}"' for name, value in (
+        ("hrpct", share), ("hralign", align), ("hrstd", std)) if value is not None)
+    style = f"width:{points}pt;height:1.5pt" if points else "width:0;height:1.5pt"
+    return (f'<w:r><w:pict><v:rect id="_x0000_i{shape}" style="{style}"{attrs} o:hr="t" '
+            'fillcolor="#a0a0a0" stroked="f"/></w:pict></w:r>')
+
+
 def rule_attributes() -> Doc:
-    def rule(n: int, place: str, std: str | None, share: int | None, points: int,
-             align: str | None) -> str:
-        attrs = "".join(f' o:{name}="{value}"' for name, value in (
-            ("hrpct", share), ("hralign", align), ("hrstd", std)) if value is not None)
-        style = f"width:{points}pt;height:1.5pt" if points else "width:0;height:1.5pt"
-        return para(f'<w:r><w:pict><v:rect id="_x0000_i{1000 + 2 * n + (place == "cell")}" '
-                    f'style="{style}"{attrs} o:hr="t" fillcolor="#a0a0a0" stroked="f"/>'
-                    "</w:pict></w:r>")
+    def rule(n: int, place: str, *attributes) -> str:
+        return para(written_rule(1000 + 2 * n + (place == "cell"), *attributes))
 
     body = ""
     for n, (std, share, points, align) in enumerate(RULE_ATTRIBUTES, 1):
@@ -15835,6 +16025,2389 @@ def table_float_many() -> Doc:
     )
 
 
+# Tables with space between their cells, rows with table properties of their own and the content
+# of cells that continue a horizontal merge. The tables have three columns of 100 pt, a fixed
+# layout and lines of 0.5 pt, unless a case names something else, in lines of exactly 20 pt.
+HUNDRED_GRID = [2000, 2000, 2000]
+# The order of CT_TblPr's children (ECMA-376 Part 1, §17.4.60), which w:tblPrEx and the w:tblPr
+# of a table style's conditional format keep as well.
+TABLE_PROPS = ("tblStyle", "tblpPr", "tblOverlap", "tblStyleRowBandSize", "tblStyleColBandSize",
+               "tblW", "jc", "tblCellSpacing", "tblInd", "tblBorders", "shd", "tblLayout",
+               "tblCellMar", "tblLook")
+BLUE, RED = "0000FF", "FF0000"
+FIXED = '<w:tblLayout w:type="fixed"/>'
+
+
+def table_props(*elements: str) -> str:
+    """The table properties elements, each written whole, in the order of the schema; refuses
+    one that TABLE_PROPS does not have and one that comes twice."""
+    names = [re.match(r"<w:(\w+)", element)[1] for element in elements]
+    if len(set(names)) != len(names) or not set(names) <= set(TABLE_PROPS):
+        raise ValueError(f"not table properties, or one of them twice: {names}")
+    return "".join(e for _, e in sorted(zip(map(TABLE_PROPS.index, names), elements)))
+
+
+def measure(element: str, value: int, kind: str = "dxa") -> str:
+    """A w:tblW, w:tblInd or w:tblCellSpacing of value in the units kind (ST_TblWidth)."""
+    return f'<w:{element} w:w="{value}" w:type="{kind}"/>'
+
+
+def cell_space(value: int = 100, kind: str = "dxa") -> str:
+    return measure("tblCellSpacing", value, kind)
+
+
+def aligned(value: str) -> str:
+    return f'<w:jc w:val="{value}"/>'
+
+
+def filled(fill: str) -> str:
+    return f'<w:shd w:val="clear" w:color="auto" w:fill="{fill}"/>'
+
+
+def side_lines(element: str, sides: str, color: str = "000000", eighths: int = 4,
+               style_name: str = "single") -> str:
+    """The borders sides (names parted by spaces, in the order of the schema) of a
+    w:tblBorders or w:tcBorders."""
+    return f"<w:{element}>" + borders_of(sides, color, eighths, style_name) + f"</w:{element}>"
+
+
+def borders_of(sides: str, color: str = "000000", eighths: int = 4,
+               style_name: str = "single") -> str:
+    return "".join(f'<w:{side} w:val="{style_name}" w:sz="{eighths}" w:space="0" '
+                   f'w:color="{color}"/>' for side in sides.split())
+
+
+FOUR_SIDES, INSIDE = "top left bottom right", "insideH insideV"
+SIX_LINES = side_lines("tblBorders", f"{FOUR_SIDES} {INSIDE}")
+
+
+def margins_of(element: str = "tblCellMar", **sides: int) -> str:
+    """A w:tblCellMar or w:tcMar of the sides given, in twips, in the order of the schema."""
+    return f"<w:{element}>" + "".join(
+        f'<w:{side} w:w="{sides[side]}" w:type="dxa"/>'
+        for side in ("top", "left", "bottom", "right") if side in sides) + f"</w:{element}>"
+
+
+@dataclass(frozen=True)
+class Row:
+    """A row of propertied_table(): its cells' contents, or (content, what w:tcPr holds after
+    w:tcW), and its w:trPr and w:tblPrEx."""
+
+    cells: tuple[str | tuple[str, str], ...]
+    props: str = ""
+    exceptions: str = ""
+
+
+def propertied_table(props: str, rows: list[Row], grid: list[int] | None = None,
+                     cell_width: str = "") -> str:
+    """A table of these w:tblPr children and rows over grid (three columns of 100 pt unless
+    given). Each cell is as wide as the columns it spans, or cell_width, a w:tcW."""
+    grid = grid or HUNDRED_GRID
+    trs = ""
+    for row in rows:
+        at, tcs = 0, ""
+        for content in row.cells:
+            content, tc_pr = content if isinstance(content, tuple) else (content, "")
+            span = int((re.search(r'<w:gridSpan w:val="(\d+)"/>', tc_pr) or (0, 1))[1])
+            own = cell_width or width(sum(grid[at:at + span]), "dxa")
+            at += span
+            tcs += f"<w:tc><w:tcPr>{own}{tc_pr}</w:tcPr>{content}</w:tc>"
+        if at != len(grid):
+            raise ValueError(f"a row of {at} columns over a grid of {len(grid)}")
+        trs += ("<w:tr>" + (f"<w:tblPrEx>{row.exceptions}</w:tblPrEx>" if row.exceptions else "")
+                + (f"<w:trPr>{row.props}</w:trPr>" if row.props else "") + tcs + "</w:tr>")
+    columns_ = "".join(f'<w:gridCol w:w="{w}"/>' for w in grid)
+    return (f"<w:tbl><w:tblPr>{props}</w:tblPr><w:tblGrid>{columns_}</w:tblGrid>{trs}</w:tbl>")
+
+
+def case_cell(case: int, row: int, column: int) -> str:
+    """A cell's paragraph, which names its case, row and column."""
+    return para(run(f"C{case:02d} r{row}c{column}"))
+
+
+def case_rows(case: int, tc_pr: str = "", **middle: str) -> list[Row]:
+    """Three rows of three cells of w:tcPr tc_pr, the second one with the Row fields middle."""
+    return [Row(tuple((case_cell(case, r, c), tc_pr) for c in range(1, 4)),
+                **(middle if r == 2 else {})) for r in range(1, 4)]
+
+
+def labelled_tables(cases: list[tuple[str, Callable[[int], str]]], per_page: int) -> str:
+    """Each case's label, the table its number gives and a line right below the table, whose
+    place shows where the table ends; per_page cases to a page."""
+    return "".join(
+        para(run(f"Case {n:02d}: {label}"), page_break_before=n > 1 and n % per_page == 1)
+        + make(n) + para(run(f"C{n:02d} the line below the table")) + spacer(12)
+        for n, (label, make) in enumerate(cases, 1)) + para(run("End of the document."))
+
+
+def wide_cells(*others: str) -> Callable[[int], str]:
+    """A table at 100 % of the text's width with an autofit layout, as Word writes one: its
+    cells a third of it each."""
+    third = [3009, 3009, 3008]
+    return lambda n: propertied_table(
+        table_props(measure("tblW", 5000, "pct"), SIX_LINES, *others), case_rows(n), third,
+        width(1667, "pct"))
+
+
+def cell_spacing(mode: int = 15) -> Doc:
+    def fixed(*others: str, wide: str = measure("tblW", 6000)) -> Callable[[int], str]:
+        return lambda n: propertied_table(table_props(wide, SIX_LINES, FIXED, *others),
+                                          case_rows(n))
+
+    space = "w:tblCellSpacing 100 twips"
+    cases = [
+        ("no w:tblCellSpacing (to compare)", fixed()),
+        ("w:tblCellSpacing 20 twips", fixed(cell_space(20))),
+        (space, fixed(cell_space())),
+        (f"{space}, w:jc center", fixed(cell_space(), aligned("center"))),
+        (f"{space}, w:jc right", fixed(cell_space(), aligned("right"))),
+        (f"{space}, w:tblInd 720 twips", fixed(cell_space(), measure("tblInd", 720))),
+        (f"{space}, w:tblW 5000 pct, the cells as before",
+         fixed(cell_space(), wide=measure("tblW", 5000, "pct"))),
+        (f"{space}, w:tblW 5000 pct, autofit, w:tcW 1667 pct", wide_cells(cell_space())),
+        ("no w:tblCellSpacing, else as case 08 (to compare)", wide_cells()),
+    ]
+    suffix = "" if mode == 15 else f"-{mode}"
+    return exact_20_doc(
+        f"E-cell-spacing{suffix}",
+        "Space between the cells of a table (w:tblCellSpacing of 20 and 100 twips): where the "
+        "edges of the table and of its cells stand and how high the rows are; at the left, "
+        "centred, at the right, with an indent, and in a table at 100 % of the text's width; "
+        f"three columns of 100 pt; in compatibility mode {mode}",
+        labelled_tables(cases, 4), mode=mode,
+    )
+
+
+def cell_spacing_borders() -> Doc:
+    def of(*others: str, tc_pr: str = "") -> Callable[[int], str]:
+        return lambda n: propertied_table(
+            table_props(measure("tblW", 6000), cell_space(), FIXED, *others),
+            case_rows(n, tc_pr))
+
+    outer = borders_of(FOUR_SIDES, BLUE)
+    inner = borders_of(INSIDE, RED)
+    both = f"<w:tblBorders>{outer}{inner}</w:tblBorders>"
+    boxed = side_lines("tcBorders", FOUR_SIDES, RED)
+
+    def green_middle(n: int) -> str:
+        first, second, third = case_rows(n)
+        a, (content, _), c = second.cells
+        green = side_lines("tcBorders", FOUR_SIDES, "008000", 12)
+        return propertied_table(
+            table_props(measure("tblW", 6000), cell_space(), FIXED, both),
+            [first, Row((a, (content, green), c)), third])
+
+    def merged(n: int, across: bool) -> str:
+        def own(r: int, c: int, tc_pr: str = "") -> tuple[str, str]:
+            return case_cell(n, r, c), tc_pr
+
+        two = '<w:gridSpan w:val="2"/>'
+        rows = [Row((own(1, 1, two), own(1, 3))), Row((own(2, 1), own(2, 2), own(2, 3))),
+                Row((own(3, 1), own(3, 2, two)))]
+        if not across:
+            rows = [Row((own(1, 1, RESTART), own(1, 2), own(1, 3))),
+                    Row(((para(), GO_ON), own(2, 2), own(2, 3, RESTART))),
+                    Row((own(3, 1), own(3, 2), (para(), GO_ON)))]
+        return propertied_table(
+            table_props(measure("tblW", 6000), cell_space(), FIXED, both), rows)
+
+    cases = [
+        ("w:tblBorders with the four outer sides blue, insideH and insideV red", of(both)),
+        ("w:tblBorders without insideH and insideV",
+         of(f"<w:tblBorders>{outer}</w:tblBorders>")),
+        ("w:tblBorders with insideH and insideV alone",
+         of(f"<w:tblBorders>{inner}</w:tblBorders>")),
+        ("no w:tblBorders, every cell w:tcBorders on four sides, red", of(tc_pr=boxed)),
+        ("as case 01, the middle cell w:tcBorders of 1.5 pt, green", green_middle),
+        ("as case 01, the table filled FFE699, its cells 9DC3E6",
+         of(both, filled("FFE699"), tc_pr=filled("9DC3E6"))),
+        ("as case 01, the table filled FFE699, its cells not", of(both, filled("FFE699"))),
+        ("as case 01, the cells filled 9DC3E6, the table not", of(both, tc_pr=filled("9DC3E6"))),
+        ("as case 01, w:gridSpan 2 at the left of row 1, at the right of row 3",
+         lambda n: merged(n, True)),
+        ("as case 01, w:vMerge of rows 1 and 2 at the left, 2 and 3 at the right",
+         lambda n: merged(n, False)),
+    ]
+    return exact_20_doc(
+        "E-cell-spacing-borders",
+        "Which borders and fills Word draws where a table has space between its cells "
+        "(w:tblCellSpacing 100 twips): the outer borders blue and the inner ones red, either "
+        "alone, borders of the cells alone and against the table's; what fills the space where "
+        "the table, its cells or both have a fill; and cells merged across and down",
+        labelled_tables(cases, 4),
+    )
+
+
+def cell_spacing_rows() -> Doc:
+    def of(space: str, every: str = "", middle: str = "") -> Callable[[int], str]:
+        props = table_props(measure("tblW", 6000), SIX_LINES, FIXED,
+                            *((space,) if space else ()))
+        return lambda n: propertied_table(props, [
+            dataclasses.replace(row, props=every or (middle if k == 2 else ""))
+            for k, row in enumerate(case_rows(n), 1)])
+
+    exact, least = (f'<w:trHeight w:val="{height}" w:hRule="{rule}"/>'
+                    for height, rule in ((600, "exact"), (800, "atLeast")))
+    cases = [
+        ("rows of exactly 30 pt, w:tblCellSpacing 100", of(cell_space(), exact)),
+        ("rows of exactly 30 pt, no spacing (to compare)", of("", exact)),
+        ("rows of at least 40 pt, w:tblCellSpacing 100", of(cell_space(), least)),
+        ("rows of at least 40 pt, no spacing (to compare)", of("", least)),
+        ("the table 0, row 2 w:tblCellSpacing 100 in its w:trPr",
+         of(cell_space(0), middle=cell_space())),
+        ("the table 100, row 2 w:tblCellSpacing 0 in its w:trPr",
+         of(cell_space(), middle=cell_space(0))),
+        ("no spacing in the table, every row 100 in its w:trPr", of("", cell_space())),
+        ("the table and every row 100, as Word writes it", of(cell_space(), cell_space())),
+    ]
+    return exact_20_doc(
+        "E-cell-spacing-rows",
+        "How high rows of exactly 30 pt and of at least 40 pt are with space between the cells "
+        "(w:tblCellSpacing 100 twips) and without, and where a row's own w:tblCellSpacing "
+        "counts: in the middle row alone, 100 against the table's 0 and 0 against 100, and in "
+        "every row, without and with the table's",
+        labelled_tables(cases, 3),
+    )
+
+
+def cell_spacing_values() -> Doc:
+    def of(space: str, table_style_id: str = "") -> Callable[[int], str]:
+        own = [f'<w:tblStyle w:val="{table_style_id}"/>'] if table_style_id else []
+        own += [space] if space else []
+        return lambda n: propertied_table(
+            table_props(measure("tblW", 6000), SIX_LINES, FIXED, *own), case_rows(n))
+
+    def fitted(space: str, texts: tuple[str, str, str]) -> Callable[[int], str]:
+        props = table_props(measure("tblW", 0, "auto"), SIX_LINES, *((space,) if space else ()))
+        return lambda n: propertied_table(props, [
+            Row(tuple(para(run(f"C{n:02d} r1c{c} {texts[c - 1]}".rstrip()))
+                      for c in range(1, 4)))], EVEN_GRID, width(0, "auto"))
+
+    short = ("", "words", "a few more words")
+    long = ("", "words", "a text that is longer than the page is wide, so that its column takes "
+            "what the others leave, and its lines show how much that is with and without space")
+    cases = [
+        ("the table style gives w:tblCellSpacing 100, the table none", of("", "Spaced")),
+        ("the table style gives 100, the table 20", of(cell_space(20), "Spaced")),
+        ("w:tblCellSpacing 100 of type nil", of(cell_space(100, "nil"))),
+        ("w:tblCellSpacing 100 of type auto", of(cell_space(100, "auto"))),
+        ("w:tblCellSpacing 100 of type pct", of(cell_space(100, "pct"))),
+        ("autofit, short texts, w:tblCellSpacing 100", fitted(cell_space(), short)),
+        ("autofit, short texts, no spacing (to compare)", fitted("", short)),
+        ("autofit, a long text, w:tblCellSpacing 100", fitted(cell_space(), long)),
+        ("autofit, a long text, no spacing (to compare)", fitted("", long)),
+    ]
+    spaced = (
+        '<w:style w:type="table" w:customStyle="1" w:styleId="Spaced"><w:name w:val="Spaced"/>'
+        f'<w:basedOn w:val="TableNormal"/><w:tblPr>{cell_space()}</w:tblPr></w:style>')
+    return exact_20_doc(
+        "E-cell-spacing-values",
+        "Which space between cells counts (w:tblCellSpacing): that of the table style, alone "
+        "and against the table's own; the types nil, auto and pct; and how wide the columns of "
+        "a table with an autofit layout are with 100 twips between the cells and without, for "
+        "short texts and for one longer than the page is wide",
+        labelled_tables(cases, 3), styles=spaced,
+    )
+
+
+def cell_spacing_pages() -> Doc:
+    # 34 lines of 20 pt fit a page. The label and 24 lines leave 197.9 pt, where a row of one
+    # line takes 20.5 pt without space between the cells and up to 31 pt with it.
+    def rows(n: int, count: int) -> list[Row]:
+        return [Row(tuple(para(run(f"C{n:02d} body {r:02d}{c}")) for c in "abc"))
+                for r in range(1, count + 1)]
+
+    def repeated(space: tuple[str, ...]) -> Callable[[int], str]:
+        def make(n: int) -> str:
+            head = Row(tuple(para(run(f"C{n:02d} header {c}")) for c in "abc"),
+                       "<w:tblHeader/>")
+            return propertied_table(
+                table_props(measure("tblW", 6000), SIX_LINES, FIXED, *space),
+                [head, *rows(n, 12)])
+        return make
+
+    def cut(space: tuple[str, ...]) -> Callable[[int], str]:
+        def make(n: int) -> str:
+            tall = Row((block_lines(f"C{n:02d} a", 12), para(run(f"C{n:02d} b")),
+                        "".join(para(run(f"C{n:02d} c par {k}")) for k in range(1, 9))))
+            first, last = rows(n, 2)
+            return propertied_table(
+                table_props(measure("tblW", 6000), SIX_LINES, FIXED, *space),
+                [first, tall, last])
+        return make
+
+    spaced = (cell_space(),)
+    cases = [
+        ("a header row and 12 rows, w:tblCellSpacing 100", repeated(spaced)),
+        ("a header row and 12 rows, no spacing (to compare)", repeated(())),
+        ("a row of 12 lines that is cut, w:tblCellSpacing 100", cut(spaced)),
+        ("a row of 12 lines that is cut, no spacing (to compare)", cut(())),
+    ]
+    body = "".join(
+        para(run(f"Case {n:02d}: {label}"), page_break_before=n > 1) + plain_lines(n, 1, 24)
+        + make(n) + para(run(f"C{n:02d} the line below the table"))
+        for n, (label, make) in enumerate(cases, 1))
+    return exact_20_doc(
+        "E-cell-spacing-pages",
+        "A table with space between its cells (w:tblCellSpacing 100 twips) that goes on to a "
+        "second page, beside the same without: where its last row ends on the first page, "
+        "where the repeated header row and the next row stand on the second, and where a row "
+        "cut over the pages ends and goes on",
+        body + para(run("End of the document.")),
+    )
+
+
+# Space between cells, what #1081 asks: borders of 1.5 pt, blue around the table and red
+# inside it, so that a cell's own border can be lighter than they are. The committed pages are
+# grey, so the four colours are apart in grey too: about 28, 77, 113 and 52 of 255.
+GREEN, PURPLE = "00B050", "800080"
+
+
+def two_colors(outer: str, inner: str, eighths: int = 12) -> str:
+    """A w:tblBorders with the four outer sides in one colour and the inner ones in another."""
+    return ("<w:tblBorders>" + borders_of(FOUR_SIDES, outer, eighths)
+            + borders_of(INSIDE, inner, eighths) + "</w:tblBorders>")
+
+
+def cell_spacing_own_borders() -> Doc:
+    table_lines = two_colors(BLUE, RED)
+    every = {(r, c) for r in (1, 2, 3) for c in (1, 2, 3)}
+
+    def of(own: str, cells: set[tuple[int, int]], borders: str = table_lines,
+           space: tuple[str, ...] = (cell_space(),)) -> Callable[[int], str]:
+        """The table with the w:tcBorders own in these cells (row, column)."""
+        props = table_props(measure("tblW", 6000), borders, FIXED, *space)
+        return lambda n: propertied_table(props, [
+            Row(tuple((case_cell(n, r, c), own if (r, c) in cells else "") for c in (1, 2, 3)))
+            for r in (1, 2, 3)])
+
+    def none(sides: str = FOUR_SIDES, value: str = "nil") -> str:
+        return "<w:tcBorders>" + "".join(
+            f'<w:{side} w:val="{value}"/>' for side in sides.split()) + "</w:tcBorders>"
+
+    def green(eighths: int = 4, sides: str = FOUR_SIDES) -> str:
+        return side_lines("tcBorders", sides, GREEN, eighths)
+
+    def relief(table: str, cell: str, eighths: int, *space: str) -> Callable[[int], str]:
+        """Borders in relief, as Word writes those of a table of an HTML page."""
+        return of(side_lines("tcBorders", FOUR_SIDES, "auto", eighths, cell), every,
+                  side_lines("tblBorders", FOUR_SIDES, "auto", eighths, table), space)
+
+    middle, corner = {(2, 2)}, {(1, 1)}
+    cases = [
+        ("no cell has w:tcBorders (to compare)", of("", set())),
+        ("the middle cell w:tcBorders of 0.5 pt, green", of(green(), middle)),
+        ("the middle cell w:tcBorders of 1.5 pt, green", of(green(12), middle)),
+        ("the middle cell w:tcBorders of 3 pt, green", of(green(24), middle)),
+        ("the middle cell w:tcBorders nil", of(none(), middle)),
+        ("the middle cell w:tcBorders none", of(none(value="none"), middle)),
+        ("the middle cell w:tcBorders of 0.5 pt, green, top and left alone",
+         of(green(sides="top left"), middle)),
+        ("the middle cell w:tcBorders nil, top and left alone", of(none("top left"), middle)),
+        ("the first cell w:tcBorders of 0.5 pt, green", of(green(), corner)),
+        ("the first cell w:tcBorders nil", of(none(), corner)),
+        ("every cell w:tcBorders of 0.5 pt, green", of(green(), every)),
+        ("every cell w:tcBorders nil", of(none(), every)),
+        ("no spacing, the middle cell w:tcBorders of 0.5 pt, green (to compare)",
+         of(green(), middle, space=())),
+        ("no spacing, the middle cell w:tcBorders nil (to compare)", of(none(), middle, space=())),
+        ("the table outset, every cell outset, 0.75 pt",
+         relief("outset", "outset", 6, cell_space())),
+        ("the table outset, every cell outset, 2.25 pt",
+         relief("outset", "outset", 18, cell_space())),
+        ("the table outset, every cell inset, 2.25 pt",
+         relief("outset", "inset", 18, cell_space())),
+        ("the table inset, every cell outset, 2.25 pt",
+         relief("inset", "outset", 18, cell_space())),
+        ("no spacing, the table outset, every cell outset, 2.25 pt (to compare)",
+         relief("outset", "outset", 18)),
+    ]
+    return exact_20_doc(
+        "E-cell-spacing-own-borders",
+        "Which border Word draws around a cell that has its own (w:tcBorders) in a table with "
+        "space between its cells (w:tblCellSpacing 100 twips) and borders of 1.5 pt, blue "
+        "around it and red inside: green ones of 0.5, 1.5 and 3 pt, nil and none, on every side "
+        "or two, of the middle cell, the first or every one, beside the same without space; and "
+        "how it draws outset and inset borders of the table and its cells",
+        labelled_tables(cases, 4),
+    )
+
+
+def cell_spacing_joined() -> Doc:
+    def part(n: int, which: int, space: int | None, borders: str, fill: str = "") -> str:
+        """Table which of the case: two rows of three cells."""
+        props = table_props(measure("tblW", 6000), borders, FIXED,
+                            *((cell_space(space),) if space is not None else ()),
+                            *((filled(fill),) if fill else ()))
+        return propertied_table(props, [
+            Row(tuple(para(run(f"C{n:02d} t{which} r{r}c{c}")) for c in (1, 2, 3)))
+            for r in (1, 2)])
+
+    one, two = two_colors(BLUE, RED), two_colors(GREEN, PURPLE)
+    yellow, light_green = "FFE699", "C6E0B4"
+
+    def both(first: int | None, second: int | None, between: str = "") -> Callable[[int], str]:
+        return lambda n: (part(n, 1, first, one, yellow) + between
+                          + part(n, 2, second, two, light_green))
+
+    cases = [
+        ("both w:tblCellSpacing 100", both(100, 100)),
+        ("both w:tblCellSpacing 100, no fills",
+         lambda n: part(n, 1, 100, one) + part(n, 2, 100, two)),
+        ("both w:tblCellSpacing 100, table 2 with the borders and fill of table 1",
+         lambda n: part(n, 1, 100, one, yellow) + part(n, 2, 100, one, yellow)),
+        ("table 1 w:tblCellSpacing 100, table 2 none", both(100, None)),
+        ("table 1 no w:tblCellSpacing, table 2 100", both(None, 100)),
+        ("table 1 w:tblCellSpacing 100, table 2 40", both(100, 40)),
+        ("neither w:tblCellSpacing (to compare)", both(None, None)),
+        ("both w:tblCellSpacing 100, a line between them (to compare)",
+         both(100, 100, para(run("the line between the tables")))),
+    ]
+    return exact_20_doc(
+        "E-cell-spacing-joined",
+        "Two tables with nothing between them, which Word joins, with space between their cells "
+        "(w:tblCellSpacing 100 twips) in both, in either and of another value in the second, "
+        "table 1 with blue borders around it, red ones inside and a yellow fill, table 2 with "
+        "green and purple ones and a green fill: whose borders, fill and space Word gives the "
+        "rows, and whether an outline goes around each table or both",
+        labelled_tables(cases, 3),
+    )
+
+
+def cell_spacing_cut() -> Doc:
+    # As in E-cell-spacing-pages the label and 24 lines leave 197.9 pt of the page.
+    space, fill = cell_space(), filled("FFE699")
+
+    def rows(n: int, heights: list[int]) -> list[Row]:
+        """Rows of heights lines."""
+        return [Row((block_lines(f"C{n:02d} r{r}", height), para(run(f"C{n:02d} r{r} b")),
+                     para(run(f"C{n:02d} r{r} c"))))
+                for r, height in enumerate(heights, 1)]
+
+    def of(heights: list[int], *others: str) -> Callable[[int], str]:
+        props = table_props(measure("tblW", 6000), two_colors(BLUE, RED), FIXED, fill, *others)
+        return lambda n: propertied_table(props, rows(n, heights))
+
+    def nested(heights: list[int], *others: str) -> Callable[[int], str]:
+        """The table in the one cell of a table with black lines, without space or a fill."""
+        inner = of(heights, *others)
+        return lambda n: propertied_table(
+            table_props(measure("tblW", 6800), SIX_LINES, FIXED),
+            [Row((para(run(f"C{n:02d} above the nested table")) + inner(n)
+                  + para(run(f"C{n:02d} below the nested table")),))], [6800])
+
+    cases = [
+        ("the first row of 12 lines, a second of one", of([12, 1], space)),
+        ("the last row of 12 lines, a first of one", of([1, 12], space)),
+        ("one row of 12 lines", of([12], space)),
+        ("12 rows of one line", of([1] * 12, space)),
+        ("12 rows of one line, no spacing (to compare)", of([1] * 12)),
+        ("a nested table of 12 rows of one line", nested([1] * 12, space)),
+        ("a nested table of rows of 1, 12 and 1 lines", nested([1, 12, 1], space)),
+        ("a nested table of 12 rows of one line, no spacing (to compare)", nested([1] * 12)),
+    ]
+    body = "".join(
+        para(run(f"Case {n:02d}: {label}"), page_break_before=n > 1) + plain_lines(n, 1, 24)
+        + make(n) + para(run(f"C{n:02d} the line below the table"))
+        for n, (label, make) in enumerate(cases, 1))
+    return exact_20_doc(
+        "E-cell-spacing-cut",
+        "A table with space between its cells (w:tblCellSpacing 100 twips), blue borders around "
+        "it, red ones inside and a fill, that goes on to a second page: whether its outline and "
+        "the borders of the cells close where the page ends and open again on the next, and "
+        "where the fill ends and starts, for a first, a last and an only row that is cut, for "
+        "a break between two rows, and for a table in a cell of another",
+        body + para(run("End of the document.")),
+    )
+
+
+# A row whose table properties differ from the table's (w:tblPrEx), a row aligned by its own
+# w:trPr, and the w:tblPr of a table style's first row.
+LONG_CELL_WORD = "Hamburgefontsivhamburgefontsiv"
+
+
+def exception_table(table: tuple[str, ...], exceptions: str = "", row: str = ""
+                    ) -> Callable[[int], str]:
+    """A fixed table of three rows, 0.5 pt lines and these further properties, the second row
+    of w:tblPrEx exceptions and w:trPr row."""
+    props = {re.match(r"<w:(\w+)", e)[1]: e
+             for e in (measure("tblW", 6000), SIX_LINES, FIXED, *table)}
+    middle = {"props": row, "exceptions": exceptions}
+    return lambda n: propertied_table(table_props(*props.values()), case_rows(n, **middle))
+
+
+def row_exceptions() -> Doc:
+    red = side_lines("tblBorders", f"{FOUR_SIDES} {INSIDE}", RED, 12)
+    nil = "<w:tblBorders>" + "".join(
+        f'<w:{side} w:val="nil"/>' for side in f"{FOUR_SIDES} {INSIDE}".split()
+    ) + "</w:tblBorders>"
+
+    def long_word(n: int) -> str:
+        first, _, last = case_rows(n)
+        middle = Row((para(run(LONG_CELL_WORD)), case_cell(n, 2, 2), case_cell(n, 2, 3)),
+                     exceptions='<w:tblLayout w:type="autofit"/>')
+        return propertied_table(table_props(measure("tblW", 6000), SIX_LINES, FIXED),
+                                [first, middle, last])
+
+    def looks(n: int) -> str:
+        def look_of(first_column: int) -> str:
+            return ('<w:tblLook w:val="0000" w:firstRow="0" w:lastRow="0" '
+                    f'w:firstColumn="{first_column}" w:lastColumn="0" w:noHBand="1" '
+                    'w:noVBand="1"/>')
+        return propertied_table(
+            table_props('<w:tblStyle w:val="FirstColumn"/>', measure("tblW", 6000), SIX_LINES,
+                        FIXED, look_of(1)), case_rows(n, exceptions=look_of(0)))
+
+    cases = [
+        ("row 2 without exceptions (to compare)", exception_table(())),
+        ("w:tblBorders, all six 1.5 pt red", exception_table((), red)),
+        ("w:tblBorders, all six nil", exception_table((), nil)),
+        ("w:tblBorders with insideV alone, 1.5 pt red",
+         exception_table((), side_lines("tblBorders", "insideV", RED, 12))),
+        ("w:tblCellMar, left and right 360 twips",
+         exception_table((), margins_of(left=360, right=360))),
+        ("w:tblCellMar, top 200 and bottom 100 twips",
+         exception_table((), margins_of(top=200, bottom=100))),
+        ("w:jc center", exception_table((), aligned("center"))),
+        ("w:jc right", exception_table((), aligned("right"))),
+        ("w:tblInd 720 twips", exception_table((), measure("tblInd", 720))),
+        ("w:tblW 4000 twips, the cells 2000 each", exception_table((), measure("tblW", 4000))),
+        ("w:shd 9DC3E6, the table without a fill", exception_table((), filled("9DC3E6"))),
+        ("w:shd 9DC3E6, the table filled FFE699",
+         exception_table((filled("FFE699"),), filled("9DC3E6"))),
+        ("w:tblLayout autofit, a word wider than its cell", long_word),
+        ("w:tblCellSpacing 100 twips", exception_table((), cell_space())),
+        ("w:tblLook without the first column that the table's asks for", looks),
+    ]
+    first_column = (
+        '<w:style w:type="table" w:customStyle="1" w:styleId="FirstColumn">'
+        '<w:name w:val="FirstColumn"/><w:basedOn w:val="TableNormal"/>'
+        f'<w:tblStylePr w:type="firstCol"><w:tcPr>{filled("9DC3E6")}</w:tcPr></w:tblStylePr>'
+        "</w:style>")
+    return exact_20_doc(
+        "E-row-exceptions",
+        "What Word does with each table property that a row sets for itself (w:tblPrEx), in the "
+        "middle row of three: w:tblBorders, w:tblCellMar, w:jc, w:tblInd, w:tblW, w:shd, "
+        "w:tblLayout, w:tblCellSpacing and w:tblLook, one at a time; a fixed table of three "
+        "columns of 100 pt with lines of 0.5 pt",
+        labelled_tables(cases, 5), styles=first_column,
+    )
+
+
+def row_alignment() -> Doc:
+    def every(value: str) -> Callable[[int], str]:
+        return lambda n: propertied_table(
+            table_props(measure("tblW", 6000), SIX_LINES, FIXED),
+            [dataclasses.replace(row, props=aligned(value)) for row in case_rows(n)])
+
+    centre, right, left = aligned("center"), aligned("right"), aligned("left")
+    cases = [
+        ("row 2 w:jc center in its w:trPr", exception_table((), row=centre)),
+        ("row 2 w:jc right in its w:trPr", exception_table((), row=right)),
+        ("row 2 w:jc center in w:trPr, right in w:tblPrEx", exception_table((), right, centre)),
+        ("row 2 w:jc right in w:trPr, center in w:tblPrEx", exception_table((), centre, right)),
+        ("the table w:jc center, row 2 left in its w:trPr", exception_table((centre,), row=left)),
+        ("the table w:jc center, row 2 left in its w:tblPrEx", exception_table((centre,), left)),
+        ("every row w:jc center in its w:trPr, the table none", every("center")),
+        ("w:tblInd 720 twips, row 2 w:jc center in its w:trPr",
+         exception_table((measure("tblInd", 720),), row=centre)),
+    ]
+    return exact_20_doc(
+        "E-row-alignment",
+        "Where a row stands that has an alignment of its own (w:jc in w:trPr): center and right "
+        "in a table at the left, against another w:jc in the row's w:tblPrEx, left in a centred "
+        "table, in every row, and beside the table's indent; the middle row of three, 300 pt "
+        "wide",
+        labelled_tables(cases, 5),
+    )
+
+
+# (the style's name, the properties its first row has).
+FIRST_ROW_PROPS = (
+    ("RowMargins", "w:tblCellMar, left 360 and top 200 twips", margins_of(top=200, left=360)),
+    ("RowBorders", "w:tblBorders, all six 1.5 pt red",
+     side_lines("tblBorders", f"{FOUR_SIDES} {INSIDE}", RED, 12)),
+    ("RowIndent", "w:tblInd 720 twips", measure("tblInd", 720)),
+    ("RowAligned", "w:jc center", aligned("center")),
+    ("RowSpaced", "w:tblCellSpacing 100 twips", cell_space()),
+)
+
+
+def table_style_row_props() -> Doc:
+    def style_of(name: str, props: str) -> str:
+        condition = (f"<w:tblPr>{props}</w:tblPr>" if props else "") + (
+            f'<w:tcPr>{filled("9DC3E6")}</w:tcPr>')
+        return (f'<w:style w:type="table" w:customStyle="1" w:styleId="{name}">'
+                f'<w:name w:val="{name}"/><w:basedOn w:val="TableNormal"/>'
+                f"<w:tblPr>{SIX_LINES}</w:tblPr>"
+                f'<w:tblStylePr w:type="firstRow">{condition}</w:tblStylePr></w:style>')
+
+    look_ = ('<w:tblLook w:val="0020" w:firstRow="1" w:lastRow="0" w:firstColumn="0" '
+             'w:lastColumn="0" w:noHBand="1" w:noVBand="1"/>')
+
+    def of(name: str, *own: str) -> Callable[[int], str]:
+        return lambda n: propertied_table(
+            table_props(f'<w:tblStyle w:val="{name}"/>', measure("tblW", 6000), FIXED, look_,
+                        *own), case_rows(n))
+
+    cases = [("the first row of the style has a fill alone (to compare)", of("RowPlain"))]
+    cases += [(f"the first row of the style: {said}", of(name))
+              for name, said, _ in FIRST_ROW_PROPS]
+    cases += [
+        ("as case 02, the table's own w:tblCellMar left 0",
+         of("RowMargins", margins_of(left=0))),
+        ("as case 03, the table's own w:tblBorders 0.5 pt black", of("RowBorders", SIX_LINES)),
+    ]
+    return exact_20_doc(
+        "E-table-style-row-props",
+        "Which table properties Word takes from the first row's format of a table style (the "
+        "w:tblPr of a w:tblStylePr): w:tblCellMar, w:tblBorders, w:tblInd, w:jc and "
+        "w:tblCellSpacing, one in each style, beside a fill that shows that the format "
+        "applies; and the first two against the table's own",
+        labelled_tables(cases, 5),
+        styles=style_of("RowPlain", "") + "".join(
+            style_of(name, props) for name, _, props in FIRST_ROW_PROPS),
+    )
+
+
+# The content of a cell that continues a horizontal merge (#1008).
+MERGE_ACROSS, MERGED_ON = '<w:hMerge w:val="restart"/>', "<w:hMerge/>"
+
+
+def merged_across(case: int, first: list[tuple[str, str]]) -> str:
+    """A table whose first row has these cells, its second row a cell in each column."""
+    second = Row(tuple(case_cell(case, 2, c) for c in range(1, 4)))
+    return propertied_table(table_props(measure("tblW", 6000), SIX_LINES, FIXED),
+                            [Row(tuple(first)), second])
+
+
+def hmerge_content() -> Doc:
+    def of(*contents: str) -> Callable[[int], str]:
+        """The merge of as many cells as contents, a cell of its own after two."""
+        def make(n: int) -> str:
+            cells = [(content.replace("Cnn", f"C{n:02d}"), MERGED_ON if k else MERGE_ACROSS)
+                     for k, content in enumerate(contents)]
+            return merged_across(n, cells + [(case_cell(n, 1, c), "")
+                                             for c in range(len(cells) + 1, 4)])
+        return make
+
+    def said(value: str, **props) -> str:
+        return para(run(f"Cnn {value}"), **props)
+
+    item = {"list_item": (1, 0)}
+
+    def listed(n: int) -> str:
+        return (para(run(f"C{n:02d} item before the table"), **item)
+                + of(said("the first cell"), said("item in cell 2", **item))(n)
+                + para(run(f"C{n:02d} item after the table"), **item))
+
+    picture = para(picture_run(inline_drawing(1, 72, 36, drawing_picture(
+        "image1.png", 72, 36))), space=spacing(line=("auto", 240)))
+    nested = propertied_table(
+        table_props(measure("tblW", 1760), side_lines("tblBorders", f"{FOUR_SIDES} {INSIDE}", RED),
+                    FIXED), [Row((said("a"), said("b")))], [880, 880])
+    cases = [
+        ("cells 1 and 2 merged, a text in both", of(said("the first cell"), said("cell 2"))),
+        ("cells 1 and 2 merged, cell 1 empty, a text in cell 2", of(para(), said("cell 2"))),
+        ("cells 1 to 3 merged, a text in cell 2 alone", of(para(), said("cell 2"), para())),
+        ("cells 1 to 3 merged, a text in cell 3 alone", of(para(), para(), said("cell 3"))),
+        ("cells 1 and 2 merged, a list item in cell 2, more before and after", listed),
+        ("cells 1 and 2 merged, a picture of 72 x 36 pt in cell 2",
+         of(said("the first cell"), picture)),
+        ("cells 1 and 2 merged, a table with red lines in cell 2",
+         of(said("the first cell"), nested + said("below it"))),
+    ]
+    return exact_20_doc(
+        "E-hmerge-content",
+        "Whether Word shows what a cell holds that continues a horizontal merge (w:hMerge "
+        "without a value): a text beside one in the merge's first cell and alone, in the "
+        "second and in the third of three cells, a list item, with the list going on after the "
+        "table, a picture and a nested table",
+        labelled_tables(cases, 5), media=(WRAP_PICTURE,),
+        numbering=abstract_num(0, "5C3A0B21", [level(0, "decimal", "%1.", left=360, hanging=360)])
+        + num(1, 0),
+    )
+
+
+def hmerge_no_start() -> Doc:
+    def of(*kinds: str) -> Callable[[int], str]:
+        return lambda n: merged_across(n, [(case_cell(n, 1, c), kind)
+                                           for c, kind in enumerate(kinds, 1)])
+
+    cases = [
+        ("cell 1 continues a merge, no cell before it", of(MERGED_ON, "", "")),
+        ("cell 2 continues a merge, cell 1 has no w:hMerge", of("", MERGED_ON, "")),
+        ("cell 1 starts a merge, cell 2 has no w:hMerge, cell 3 continues",
+         of(MERGE_ACROSS, "", MERGED_ON)),
+    ]
+    return exact_20_doc(
+        "E-hmerge-no-start",
+        "A cell that continues a horizontal merge no cell before it starts (w:hMerge without a "
+        "value): the first of a row, one after a cell without w:hMerge, and one parted from the "
+        "merge's start by such a cell",
+        labelled_tables(cases, 5),
+    )
+
+
+# Text taller than its text box. E-textbox-anchor and
+# E-textbox-autofit have such boxes without wps:bodyPr's vertOverflow and with room of one kind.
+OVERFLOWS = (None, "overflow", "clip", "ellipsis")
+
+
+def textbox_overflow() -> Doc:
+    n = itertools.count(1)
+
+    def box(content: str, **options) -> str:
+        return inline_box(next(n), 216, 48, content, **options)
+
+    six = box_lines("Box line", 6)
+    cases = []
+    for fit, said in (("<a:noAutofit/>", ""), ("<a:normAutofit/>", ", a:normAutofit")):
+        cases += [(f"six lines, {f'vertOverflow {value}' if value else 'no vertOverflow'}{said}",
+                   box(six, overflow=value, fit=fit)) for value in OVERFLOWS]
+    cases.append(("six lines, a:normAutofit with fontScale 62.5 % and lnSpcReduction 20 %",
+                  box(six, fit='<a:normAutofit fontScale="62500" lnSpcReduction="20000"/>')))
+
+    def picture(height: float) -> str:
+        return para(picture_run(inline_drawing(next(n) + 100, 72, height, drawing_picture(
+            "image1.png", 72, height))))
+
+    boxed = para(lines([f"Filled line {k}" for k in range(1, 5)]), shading=GREY,
+                 borders=paragraph_borders(1))
+    cases += [
+        ("one line, then a picture 60 pt tall that starts in the box",
+         box(box_lines("Box line", 1) + picture(60))),
+        ("four lines, then a picture 24 pt tall below the box's bottom",
+         box(box_lines("Box line", 4) + picture(24))),
+        ("one line, then a paragraph of four lines with a fill and borders",
+         box(box_lines("Box line", 1) + boxed)),
+    ]
+    return Doc(
+        "E-textbox-overflow",
+        "What Word draws of a text taller than its box: six lines in an inline box of "
+        "216 x 48 pt without vertOverflow and with overflow, clip and ellipsis, each with "
+        "a:noAutofit and with a:normAutofit, once with a font scale; a picture and a paragraph "
+        "with a fill and borders that cross the bottom of the box, and a picture below it",
+        box_cases(cases, after=66) + para(run("End of the document.")),
+        media=(WRAP_PICTURE,),
+    )
+
+
+# In Calibri 11 pt a line is 13.43 pt tall: with a top inset of 3.6 pt, line 3 ends 43.9 pt below
+# the top of the box and line 4 57.3 pt.
+OVERFLOW_HEIGHTS = (40, 44, 48, 52)
+OVERFLOW_BOTTOMS = (3.6, 0, 18)
+
+
+def textbox_overflow_heights() -> Doc:
+    cases = [(f"six lines in a box {height} pt tall, a bottom inset of {bottom:g} pt",
+              (height, bottom)) for bottom in OVERFLOW_BOTTOMS for height in OVERFLOW_HEIGHTS]
+    return Doc(
+        "E-textbox-overflow-heights",
+        "Whether Word cuts the line at the bottom of a text box in its middle or leaves it out "
+        "whole, and whether the box or its bottom inset bounds the text: six lines of Calibri "
+        "11 pt in inline boxes 40, 44, 48 and 52 pt tall with a top inset of 3.6 pt and bottom "
+        "insets of 3.6, 0 and 18 pt",
+        box_cases([(label, inline_box(k, 216, height, box_lines("Box line", 6),
+                                      insets=(7.2, 3.6, 7.2, bottom)))
+                   for k, (label, (height, bottom)) in enumerate(cases, 1)], after=48)
+        + para(run("End of the document.")),
+    )
+
+
+def textbox_overflow_vml() -> Doc:
+    six = box_lines("Box line", 6)
+    size = "width:216pt;height:48pt"
+    floating = ("position:absolute;margin-left:144pt;margin-top:12pt;" + size
+                + ";z-index:{};mso-position-horizontal-relative:margin")
+    cases = [
+        ("inline, no inset written", vml_box("t1", size, six, first=True)),
+        ("inline, an inset of 0", vml_box("t2", size, six, "0,0,0,0")),
+        ("inline, v-text-anchor middle", vml_box("t3", size + ";v-text-anchor:middle", six)),
+        ("inline, v-text-anchor bottom", vml_box("t4", size + ";v-text-anchor:bottom", six)),
+        ("inline, a v:rect with a v:textbox", vml_text_shape("rect", "t5", size, six)),
+        ("floating, no inset written",
+         vml_box("t6", floating.format(1), six) + run("The anchor of case 06.")),
+        ("floating, an inset of 0",
+         vml_box("t7", floating.format(2), six, "0,0,0,0") + run("The anchor of case 07.")),
+    ]
+    return Doc(
+        "E-textbox-overflow-vml",
+        "What Word draws of six lines of text in a VML text box of 216 x 48 pt (v:textbox) that "
+        "is not fitted to its text (no mso-fit-shape-to-text): inline with the default inset "
+        "and with none, with v-text-anchor middle and bottom, a v:rect, and floating",
+        box_cases(cases, before=48, after=72) + para(run("End of the document.")),
+    )
+
+
+def vml_filled_text(shape_id: str, content: str, inset: str | None, frame: bool) -> str:
+    """A run holding a VML picture of 216 x 72 pt with a text of its own: a v:shape of the
+    picture type with v:imagedata, or, with frame, a v:rect whose fill is the picture (v:fill
+    of type frame); the v:textbox has this inset."""
+    insets = f' inset="{inset}"' if inset is not None else ""
+    text_ = f"<v:textbox{insets}><w:txbxContent>{content}</w:txbxContent></v:textbox>"
+    style_ = 'style="width:216pt;height:72pt"'
+    rel = media_id("image1.png")
+    if frame:
+        shape = (f'<v:rect id="{shape_id}" {style_} strokeweight=".5pt">'
+                 f'<v:fill r:id="{rel}" o:title="" recolor="t" type="frame"/>{text_}</v:rect>')
+    else:
+        shape = (f'<v:shape id="{shape_id}" type="#_x0000_t75" {style_} stroked="t" '
+                 f'strokeweight=".5pt"><v:imagedata r:id="{rel}" o:title=""/>{text_}</v:shape>')
+    return f"<w:r><w:pict>{'' if frame else PICTURE_FRAME}{shape}</w:pict></w:r>"
+
+
+def vml_picture_text() -> Doc:
+    kinds = (("a v:shape with v:imagedata", False), ("a v:rect with v:fill of type frame", True))
+    cases = []
+    for said, frame in kinds:
+        for inset, name in ((None, "no inset written"), ("0,0,0,0", "an inset of 0")):
+            cases.append((f"{said} and v:textbox, {name}", frame, inset, 2))
+        cases.append((f"{said} and v:textbox, eight lines of text", frame, None, 8))
+    drawn = []
+    for n, (label, frame, inset, count) in enumerate(cases, 1):
+        shape = vml_filled_text(f"p{n}", box_lines(f"Case {n:02d} text", count), inset, frame)
+        if n > 1:  # The type is defined once.
+            shape = shape.replace(PICTURE_FRAME, "")
+        drawn.append((label, shape))
+    return Doc(
+        "E-vml-picture-text",
+        "Whether Word draws the text of a VML picture and where: an inline v:shape of "
+        "216 x 72 pt with a v:imagedata and a v:textbox, and a v:rect filled with the picture "
+        "(v:fill of type frame) and a v:textbox, each with the default inset, with none and "
+        "with more lines than its height holds",
+        box_cases(drawn, after=54) + para(run("End of the document.")),
+        media=(("image1.png", grey_png(144, 48, 208)),),
+    )
+
+
+# A floating box that Word fits to its text (a:spAutoFit), written shorter and taller than the
+# text needs. The text's lines are 20 pt tall: four take 87.2 pt with the insets, one 27.2 pt.
+# An A5 page with sides of 54 pt holds 22 such lines, 311.5 pt wide; each label fits on one.
+FITTED_BOXES = (("20 pt tall, 4 lines", 20, 4), ("120 pt tall, 1 line", 120, 1))
+FITTED_PLACES = (("36 pt down", 36), ("align bottom", "bottom"), ("align center", "center"))
+FITTED_WRAPS = (("square", wrap_square()), ("top and bottom", TOP_AND_BOTTOM))
+FITTED_PAGE = {"size": A5, "sides": (1080, 1080)}
+
+
+def textbox_autofit_floating() -> Doc:
+    ids = itertools.count(1)
+
+    def box(prefix: str, height: float, count: int, down: tuple[str, float | str],
+            wrap: str) -> str:
+        n = next(ids)
+        return shape_run(anchored_drawing(
+            n, 144, height, wps_shape(144, height, box_lines(f"{prefix} box line", count),
+                                      fit="<a:spAutoFit/>"),
+            across=("margin", 0), down=down, wrap=wrap))
+
+    body, headers, n = "", [], 0
+    in_text = [(wrapped, place, said, height, count) for wrapped in FITTED_WRAPS
+               for place in FITTED_PLACES for said, height, count in FITTED_BOXES]
+    for (wrapping, wrap), (where, down), said, height, count in in_text:
+        n += 1
+        # Lines down to the bottom margin, where the box may stand; no more than the page holds
+        # beside a box higher up that keeps its lines from the whole width.
+        last_line = 21 if wrap != TOP_AND_BOTTOM or down == "bottom" else 14
+        body += para(box(f"C{n:02d}", height, count, ("margin", down), wrap)
+                     + run(f"Case {n:02d}: {said}, {where}, {wrapping}"),
+                     page_break_before=n > 1)
+        body += plain_lines(n, 1, last_line)
+    body = ending_section(body, section(**FITTED_PAGE))
+    in_header = [(wrapped, *box_) for wrapped in FITTED_WRAPS for box_ in FITTED_BOXES]
+    for k, ((wrapping, wrap), said, height, count) in enumerate(in_header, 1):
+        name, n = f"header{k}.xml", n + 1
+        headers.append(header_part(name, para(
+            box(f"C{n:02d}", height, count, ("paragraph", 0), wrap)
+            + run(f"C{n:02d} header, the anchor"))))
+        content = (para(run(f"Case {n:02d}: in the header, {said}, {wrapping}"))
+                   + plain_lines(n, 1, 10))
+        properties = section(refs=(("headerReference", "default", name),), **FITTED_PAGE)
+        body += content if k == len(in_header) else ending_section(content, properties)
+    return exact_20_doc(
+        "E-textbox-autofit-floating",
+        "Where a floating text box stands that Word fits to its text (a:spAutoFit), and what "
+        "room the text leaves it, when it is written 20 pt tall for four lines, which need "
+        "87.2 pt, and 120 pt tall for one, which needs 27.2 pt: 144 pt wide at the left margin, "
+        "36 pt below the top margin, at the bottom margin and in the middle, wrapped square "
+        "and top and bottom, on A5 pages; and in a header",
+        body, headers=tuple(headers), last_section=properties,
+    )
+
+
+# Text boxes without room for their text, with joined paragraphs, and that do not wrap (#1066).
+# In Calibri 11 pt a line is 13.43 pt tall, four take 53.7 pt.
+NO_ROOM_SIZE = (216, 72)
+
+
+def textbox_no_room() -> Doc:
+    ids = itertools.count(1)
+    four = box_lines("Box line", 4)
+
+    def box(top: float, bottom: float, **options) -> str:
+        return inline_box(next(ids), *NO_ROOM_SIZE, four, insets=(7.2, top, 7.2, bottom),
+                          **options)
+
+    cases = [
+        ("insets of 22 pt above and 22 below leave 28 pt, two lines (to compare)", box(22, 22)),
+        ("insets of 30 pt above and 30 below leave 12 pt, less than a line", box(30, 30)),
+        ("insets of 36 pt above and 36 below leave nothing", box(36, 36)),
+        ("insets of 40 pt above and 60 below, taller than the box", box(40, 60)),
+        ("as case 04, vertOverflow clip", box(40, 60, overflow="clip")),
+        ("as case 04, anchor ctr", box(40, 60, anchor="ctr")),
+        ("as case 04, anchor b", box(40, 60, anchor="b")),
+        ("an inset of 84 pt above, more than the box's height, and 0 below", box(84, 0)),
+        # As the LibreOffice document tdf137025.docx, which Word 16 saved, has it.
+        ("a box of 284 x 198 pt, insets of 85 and 113 pt leave nothing, anchor ctr", inline_box(
+            next(ids), 284, 198, four, insets=(28, 85, 57, 113), anchor="ctr",
+            overflow="overflow")),
+        ("VML, an inset of 7.2pt,40pt,7.2pt,60pt", vml_box(
+            "t1", "width:216pt;height:72pt", four, "7.2pt,40pt,7.2pt,60pt", first=True)),
+    ]
+    return Doc(
+        "E-textbox-no-room",
+        "Whether Word shows the text of a text box whose top and bottom insets leave it less "
+        "than a line, nothing or less than nothing, and where: four lines in inline boxes of "
+        "216 x 72 pt with a 0.5 pt outline, anchored at the top, in the middle and at the "
+        "bottom, with vertOverflow clip, with a top inset taller than the box, one box as a "
+        "document from outside has it, and a VML text box",
+        box_cases(cases, before=54, after=78) + para(run("End of the document.")),
+    )
+
+
+def textbox_joined() -> Doc:
+    ids, changes = itertools.count(1), itertools.count(1)
+    kinds = {
+        "": lambda: None,
+        "deleted": lambda: f'<w:del w:id="{next(changes)}" {REVISION}/>',
+        "hidden": lambda: VANISH,
+    }
+
+    def four(kind: str, joined: int) -> str:
+        """Four paragraphs of a line, the marks of the first joined of this kind."""
+        return "".join(para(run(f"Box line {k}"), mark=kinds[kind if k <= joined else ""]())
+                       for k in range(1, 5))
+
+    cases = []
+    for said, height, fit in (("written 48 pt tall", 48, "<a:noAutofit/>"),
+                              ("fitted (spAutoFit), written 90 pt tall", 90, "<a:spAutoFit/>")):
+        cases += [
+            (f"{what}, the box {said}", inline_box(next(ids), 216, height, four(kind, joined),
+                                                   fit=fit))
+            for what, kind, joined in (
+                ("four paragraphs (to compare)", "", 0),
+                ("the mark of line 1 deleted", "deleted", 1),
+                ("the mark of line 1 hidden", "hidden", 1),
+                ("the marks of lines 1 and 2 deleted", "deleted", 2),
+                ("the marks of lines 1 and 2 hidden", "hidden", 2))]
+    return Doc(
+        "E-textbox-joined",
+        "Whether Word joins the paragraphs of a text box whose marks are deleted as a tracked "
+        "change (w:del in the mark's w:rPr) or hidden (w:vanish), and so shows one or two lines "
+        "less of the four: in a box written 48 pt tall, which holds three, and in one fitted to "
+        "its text (a:spAutoFit), whose height tells their number; inline boxes 216 pt wide with "
+        "a 0.5 pt outline",
+        box_cases(cases, after=30) + para(run("End of the document.")),
+    )
+
+
+# 187 pt wide in Calibri 11 pt, in boxes 72 pt wide that start 180 pt from the margin: it stays
+# on the page whichever side it leaves its box on, and in a box that grows to its width.
+UNWRAPPED_TEXT = "A line of text that does not wrap in its box"
+UNWRAPPED_INDENT = {"left": 3600}
+
+
+def textbox_unwrapped() -> Doc:
+    ids = itertools.count(1)
+    fitted, written = "<a:spAutoFit/>", "<a:noAutofit/>"
+
+    def content(jc: str = "left") -> str:
+        return para(run(UNWRAPPED_TEXT), jc=jc)
+
+    def box(content_: str, fit: str, width: float = 72, wrap: str = "none") -> str:
+        return inline_box(next(ids), width, 36, content_, fit=fit, wrap=wrap)
+
+    def floating(align: str, width: float = 72) -> str:
+        return shape_run(anchored_drawing(
+            next(ids), width, 36, wps_shape(width, 36, content(), fit=fitted, wrap="none"),
+            across=("margin", align), down=("paragraph", 24)))
+
+    def vml(shape_id: str, textbox_style: str, first: bool = False) -> str:
+        return vml_text_shape("shape", shape_id, "width:72pt;height:36pt;mso-wrap-style:none",
+                              content(), textbox_style=textbox_style, first=first)
+
+    inline = [("wrap square, spAutoFit (to compare)", box(content(), fitted, wrap="square"))]
+    for fit, said in ((fitted, "spAutoFit"), (written, "noAutofit")):
+        inline += [(f"wrap none, {said}, the text aligned {jc}", box(content(jc), fit))
+                   for jc in ("left", "center", "right")]
+    inline += [
+        ("wrap none, spAutoFit, the box written 240 pt wide", box(content(), fitted, 240)),
+        ("wrap none, spAutoFit, a second line aligned right",
+         box(content() + para(run("Short"), jc="right"), fitted)),
+        ("VML, mso-wrap-style:none and mso-fit-shape-to-text:t",
+         vml("u1", "mso-fit-shape-to-text:t", True)),
+        ("VML, mso-wrap-style:none, not fitted", vml("u2", "")),
+    ]
+    body = "".join(
+        labelled_case(n, label, space=spacing(before=12))
+        + para(shape, space=spacing(before=6, after=36), ind=UNWRAPPED_INDENT)
+        for n, (label, shape) in enumerate(inline, 1))
+    n = len(inline)
+    for align in ("right", "center"):
+        n += 1
+        body += (labelled_case(n, f"floating, wrap none, spAutoFit, aligned {align} on the "
+                                  "margins", space=spacing(before=12))
+                 + para(floating(align) + run(f"The anchor of case {n:02d}."),
+                        space=spacing(after=72)))
+    n += 1
+    # The label of a document's sensitivity as Office puts it into headers, here with an outline
+    # and other words; its insets leave 5 pt across.
+    sensitivity = shape_run(anchored_drawing(
+        next(ids), 35, 48,
+        wps_shape(35, 48, para(run("Internal / Interne", size=10)), fit=fitted,
+                  wrap="none", insets=(0, 25, 30, 0), overflow="overflow"),
+        across=("page", "right"), down=("page", "top"), dist=(0, 0, 0, 0)))
+    body += (labelled_case(n, "as a sensitivity label, wrap none, spAutoFit, at the page's top "
+                              "right", page_break_before=True)
+             + para(sensitivity + run(f"The anchor of case {n:02d}.")))
+    return Doc(
+        "E-textbox-unwrapped",
+        "Where Word starts the text of a text box that does not wrap (wps:bodyPr wrap none) and "
+        "is wider than its box, for each alignment, whether it cuts the text off at the sides, "
+        "and how wide and tall it draws a box fitted to such text (a:spAutoFit): inline boxes "
+        "72 pt wide and one of 240 pt, VML text boxes with mso-wrap-style:none, floating boxes "
+        "aligned right and center, and a box like Office's sensitivity labels",
+        body + para(run("End of the document.")),
+    )
+
+
+# The PAGE field where a paragraph, a table row or a note goes on to another page. Every case is
+# a section numbered from 99, so that its pages are 99, 100 and 101, "ninety-nine", "one hundred"
+# and "one hundred one": in Liberation Serif 11 pt 50.1, 54.7 and 73.3 pt wide. Lines of exactly
+# 20 pt; the header gives the number of each page.
+SERIF_FONTS = LIBERATION_FONTS.replace("Sans", "Serif")
+PAGE_START = 99
+IN_WORDS = "PAGE \\* CardText"
+# "Cnn line kk" and these words take 276.0 pt; the right indent leaves the field 52.4 pt, room
+# for "ninety-nine" but not for "one hundred".
+AT_THE_EDGE = " ends at the edge with the page's number in words: "
+EDGE_INDENT = 2458
+# In a note, whose text is 10 pt, they take 250.9 pt; its own indent leaves the field 47.6 pt,
+# where "ninety-nine" takes 45.5 pt and "one hundred" 49.7 pt.
+NOTE_EDGE_INDENT = 3056
+# The width of a cell with as much room for its text, and its margins of 5.4 pt.
+WORDS_CELL = 1264
+SEPARATOR_SERIF = 12.7
+
+
+def field_lines(prefix: str, count: int, fields: dict[int, str], lead: str = "") -> str:
+    """The runs of count lines <prefix> line 01 ... of one paragraph, parted by line breaks, the
+    first after lead; the lines that fields names end with a PAGE field of its instruction."""
+    said = {"PAGE": ", page ", IN_WORDS: AT_THE_EDGE}
+    return line_break_run().join(
+        run((lead if k == 1 else "") + f"{prefix} line {k:02d}" + said.get(fields.get(k, ""), ""))
+        + (field(fields[k]) if k in fields else "") for k in range(1, count + 1))
+
+
+def room_below(label: str, room: float) -> str:
+    """The case's label and an empty paragraph that leaves room points of the page."""
+    return para(run(label)) + spacer(round(20 * (BODY_HEIGHT - 20 - room)) / 20)
+
+
+def page_field_continued(mode: int = 15) -> Doc:
+    page, words = "PAGE", IN_WORDS
+    edge = {"ind": {"right": EDGE_INDENT}}
+
+    def paragraph(n: int, room: int, count: int, fields: dict[int, str], **props) -> str:
+        # Room for that many lines, and 10 pt more.
+        return room_below(labels[n], 20 * room + 10) + para(
+            field_lines(f"C{n:02d}", count, fields), **props)
+
+    def table(n: int, room: float, rows: list, grid: list[int]) -> str:
+        return room_below(labels[n], room) + rule_table(rows, grid, tbl_w=(sum(grid), "dxa"),
+                                                        fixed=True)
+
+    def split_row(n: int, first: str) -> str:
+        texts = [first, para(field_lines(f"C{n:02d} b", 10, {2: page, 10: page}))
+                 + para(field_lines(f"C{n:02d} b2", 4, {1: page, 4: page})),
+                 para(field_lines(f"C{n:02d} c", 2, {1: page}))]
+        return table(n, 212, [[cell(t) for t in texts]], EVEN_GRID)
+
+    def header_table(n: int, headers: list[list[str]], grid: list[int]) -> str:
+        # Eight body rows of exactly 21 pt on the first page, under headers of one line each.
+        rows = [([cell(content) for content in row], "<w:tblHeader/>") for row in headers]
+        rows += [(row_cells([f"C{n:02d} row {k:02d}", f"row {k:02d} b", f"row {k:02d} c"]),
+                  '<w:trHeight w:val="420" w:hRule="exact"/>') for k in range(1, 47)]
+        return table(n, 20.5 * len(headers) + 21 * 8 + 10, rows, grid)
+
+    def said(value: str, instr: str | None = None) -> str:
+        return para(run(value) + (field(instr) if instr else ""))
+
+    def noted(n: int, room: int, reference: str, pages: int = 1) -> str:
+        # Room for the separator, that many lines of the note and 10 pt more; a line of text on
+        # each later page, so that the note goes on in the pages of its own section.
+        return (room_below(labels[n], 20 + SEPARATOR_SERIF + 20 * room + 10)
+                + para(run(f"C{n:02d} the line that holds the reference") + reference)
+                + "".join(para(run(f"C{n:02d} the text of page {k}"), page_break_before=True)
+                          for k in range(2, pages + 1)))
+
+    def note_text(n: int, count: int, fields: dict[int, str], kind: str = "footnote",
+                  **props) -> str:
+        return note(field_lines(f"C{n:02d}", count, fields, lead=" "), kind=kind,
+                    space=EXACT_20, widow_control=False, **props)
+
+    labels = {n: f"Case {n:02d}: {label}" for n, label in enumerate((
+        "a paragraph on two pages, PAGE in lines 1, 10, 11 and 16",
+        "a paragraph on two pages, PAGE \\* CardText at the right edge of lines 5 and 13",
+        "a paragraph on three pages, PAGE in lines 2, 10, 11, 30, 44, 45 and 48",
+        "a table row on two pages, PAGE in its three cells",
+        "a table row on two pages with a table in it, PAGE in each row of that table",
+        "a table on three pages, PAGE, NUMPAGES and SECTIONPAGES in its header row",
+        "a table on three pages, PAGE \\* CardText in a narrow cell of its header row",
+        "a table on three pages with two header rows, PAGE in the second",
+        "a footnote of 70 lines, PAGE in lines 1, 31, 32, 64, 65 and 70",
+        "a footnote of 70 lines, PAGE \\* CardText at the right edge of lines 10, 40 and 68",
+        "an endnote of 16 lines on two pages, PAGE in lines 1, 8, 9 and 16"), 1)}
+    inner = rule_table([[cell(said(f"C05 inner row {k:02d}, page ", page))]
+                        for k in range(1, 15)], [3600], tbl_w=(3600, "dxa"), fixed=True)
+    narrow = [WORDS_CELL, 3881, 3881]
+    contents = [
+        paragraph(1, 10, 16, {1: page, 10: page, 11: page, 16: page}),
+        paragraph(2, 10, 18, {5: words, 13: words}, **edge),
+        paragraph(3, 10, 48, dict.fromkeys((2, 10, 11, 30, 44, 45, 48), page)),
+        split_row(4, para(field_lines("C04 a", 16, {3: page, 10: page, 11: page, 14: page}))),
+        table(5, 217, [[cell(said("C05 above the inner table") + inner
+                             + said("C05 below it, page ", page)),
+                        cell(said("C05 b, page ", page))]], HALF_GRID),
+        header_table(6, [[said("C06 page ", page), said("C06 pages ", "NUMPAGES"),
+                          said("C06 section pages ", "SECTIONPAGES")]], EVEN_GRID),
+        header_table(7, [[said("", words), said("C07 header b"), said("C07 header c")]], narrow),
+        header_table(8, [[said(f"C08 header 1 {c}") for c in "abc"],
+                         [said("C08 header 2, page ", page), said("C08 header 2 b"),
+                          said("C08 header 2 c")]], EVEN_GRID),
+        noted(9, 31, note_reference(1), pages=3),
+        noted(10, 31, note_reference(2), pages=3),
+        noted(11, 8, end_ref(1)),
+    ]
+    own = section(refs=HEADER_REFS[:1], page_start=PAGE_START)
+    # A table ends its section in an empty paragraph.
+    body = "".join(content + para(sect=own) if content.endswith("</w:tbl>")
+                   else ending_section(content, own) for content in contents[:-1])
+    suffix = "" if mode == 15 else f"-{mode}"
+    doc = exact_20_doc(
+        f"E-page-field-continued{suffix}",
+        "Which number a PAGE field shows where its paragraph, table row, header row or note goes "
+        "on to another page, and whether lines and heights follow it: pages numbered from 99, "
+        "so that PAGE \\* CardText is \"ninety-nine\", which fits its line, and then \"one "
+        "hundred\", which does not; paragraphs on two and three pages, a row cut between "
+        "pages, a table in it, repeated header rows with PAGE, NUMPAGES and SECTIONPAGES, a "
+        f"footnote longer than a page and an endnote on two; in compatibility mode {mode}",
+        body + contents[-1],
+        mode=mode,
+        headers=(header_part("header1.xml", para(run("The header, page ") + field(page))),),
+        footnotes=(note_text(9, 70, dict.fromkeys((1, 31, 32, 64, 65, 70), page)),
+                   note_text(10, 70, dict.fromkeys((10, 40, 68), words),
+                             ind={"right": NOTE_EDGE_INDENT})),
+        endnotes=(note_text(11, 16, dict.fromkeys((1, 8, 9, 16), page), kind="endnote"),),
+        last_section=own,
+    )
+    return dataclasses.replace(doc, run_default_fonts=SERIF_FONTS)
+
+
+def table_header_repeat_after(mode: int = 15) -> Doc:
+    # E-table-header-repeat-off, case 02: header rows of 22 lines each, then a row of 1 line and
+    # one of 10 lines that may not split, which does not fit under the header rows on the next
+    # page either. Word leaves them off there and starts the paragraph after the table on a
+    # page of its own (#718). Its page 1 has about 57 pt left below the row of 1 line; a row of
+    # 3 lines takes 46 pt, so the 2 lines above the table of case 02 send it to the next
+    # page, where the header rows leave it room.
+    cant_split = "<w:cantSplit/>"
+    cases = [
+        # (label, lines above, lines of each header row, lines of row 2, its w:trPr, rows after)
+        ("row 2 of 10 lines that may not split, then a paragraph", 0, 22, 10, cant_split, 0),
+        ("2 lines above; row 2 of 3 lines that may not split", 2, 22, 3, cant_split, 0),
+        ("row 2 of 10 lines that may split", 0, 22, 10, "", 0),
+        ("row 2 of 10 lines that may not split, then 2 rows", 0, 22, 10, cant_split, 2),
+        ("as case 01, an empty paragraph after the table", 0, 22, 10, cant_split, 0),
+        ("as case 01, right after it a table of 2 columns, which Word joins to it",
+         0, 22, 10, cant_split, 0),
+        ("header rows of 15 lines, so that all fits on one page", 0, 15, 10, cant_split, 0),
+    ]
+    body = ""
+    for n, (label, above, head, tall, tr_pr, after) in enumerate(cases, 1):
+        rows = [([cell(numbered_lines(f"Case {n:02d} head {r}", head)),
+                  cell(para(run(f"Case {n:02d} head {r}b"))),
+                  cell(para(run(f"Case {n:02d} head {r}c")))], "<w:tblHeader/>") for r in (1, 2)]
+        rows.append(row_cells([f"Case {n:02d} row 1", "row 1 b", "row 1 c"]))
+        rows.append(([cell(numbered_lines(f"Case {n:02d} row 2 line", tall)),
+                      cell(para(run("row 2 b"))), cell(para(run("row 2 c")))], tr_pr))
+        rows += [row_cells([f"Case {n:02d} row {r}", f"row {r} b", f"row {r} c"])
+                 for r in range(3, 3 + after)]
+        body += (para(run(f"Case {n:02d}: {label}"), page_break_before=n > 1)
+                 + numbered_lines(f"Case {n:02d} above", above)
+                 + rule_table(rows, EVEN_GRID, tbl_w=(TEXT_W, "dxa"), fixed=True,
+                              border_eighths=48))
+        if n == 5:
+            body += para()
+        elif n == 6:
+            # Nothing between them makes the tables one (E-tables-joined-formats).
+            body += rule_table([row_cells([f"Case 06 joined table, row {r}", f"row {r} b"])
+                                for r in range(1, 4)], HALF_GRID, tbl_w=(TEXT_W, "dxa"),
+                               fixed=True)
+        body += para(run(f"Case {n:02d} the paragraph after the table"))
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-table-header-repeat-after{suffix}",
+        "When the paragraph after a table goes to a page of its own because the header rows "
+        "(w:tblHeader) are left off the table's last page: two header rows of 22 lines, a row "
+        "of 1 line and one of 10 lines that may not split, one of 3 lines, one that may split, "
+        "two more rows, an empty paragraph after it, a table of 2 columns joined to it, and "
+        f"header rows of 15 lines that leave room for all; in compatibility mode {mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+    )
+
+
+# The numbers of footnotes in sections that do not say where the numbers restart, so that they
+# are numbered on from section to section (ECMA-376 Part 1, §17.11.19), one footnote in each. In
+# E-footnote-numbering such a section without a w:numStart gives its first note, the sixth of
+# the document, the number 6. Whether the notes before are added to a w:numStart as well is the
+# question, so the first sections have the w:numStart that gives the number wanted if they are,
+# and the last ones have that number itself. The formats and the numbers are those of
+# E-number-formats-chinese, whose sections restart the numbers.
+def counted_starts() -> list[tuple[str, int, int]]:
+    """(format, w:numStart, the number if the notes before are added) of each first section."""
+    wanted = [(CHINESE_FORMATS[0], 0)]
+    wanted += [(fmt, value) for value in CHINESE_PAGES[1:] for fmt in CHINESE_FORMATS]
+    return [(fmt, value - before, value) for before, (fmt, value) in enumerate(wanted)]
+
+
+# (format, w:numStart, w:numRestart) of the sections after them.
+NOTE_STARTS = [
+    ("decimal", 5, None), ("decimal", 30, "continuous"), ("decimal", None, None),
+    *((fmt, value, None) for fmt in CHINESE_FORMATS for value in CHINESE_PAGES),
+]
+
+
+def note_number_start() -> Doc:
+    pages = []
+    sections = [(fmt, start, None) for fmt, start, _ in counted_starts()] + NOTE_STARTS
+    for n, (fmt, start, restart) in enumerate(sections, 1):
+        said = f"w:numStart {start}" if start is not None else "no w:numStart"
+        said += f", w:numRestart {restart}" if restart else ""
+        pages.append(([[run(f"Case {n:02d}: {fmt}, {said}, notes before: {n - 1}"),
+                        run(f"Case {n:02d} reference") + note_reference(n)]],
+                      section(size=A5, sides=(720, 720), notes=section_notes(
+                          note_props(fmt=fmt, start=start, restart=restart)))))
+    return han_document(
+        "E-note-number-start",
+        "Whether footnotes in a section without w:numRestart, where they are numbered on, start "
+        "at its w:numStart or at that and the notes before it, and the text of their numbers in "
+        "chineseCounting, chineseCountingThousand and chineseLegalSimplified: sections of one "
+        "footnote whose w:numStart gives 0, 10, 11, 20, 105, 110, 1010 and 10000 with the notes "
+        "before added; decimal from 5, from 30 with w:numRestart continuous written out and "
+        "in a section after it without a w:numStart; and those numbers as w:numStart",
+        note_pages(pages),
+        footnotes=tuple(note(run(f" Case {n:02d} footnote.")) for n in range(1, len(pages) + 1)),
+        last_section=pages[-1][1],
+    )
+
+
+# What the borders, shading patterns and turned metafiles of the first release need to know of
+# Word (#1009), in Liberation Sans 11 pt.
+# A drawing of 144 x 72 pt, 20 units to the point, that looks different from every side: a frame,
+# a filled triangle in the top left corner, a line from there to the opposite corner, and the word
+# "Turned" in the top right one.
+TURNED_SIZE = (2880, 1440)
+TURNED_SHAPES = (
+    ("the frame", "line", "404040", ((20, 20), (2860, 20), (2860, 1420), (20, 1420), (20, 20))),
+    ("the triangle", "polygon", "E02020", ((60, 60), (760, 60), (60, 620))),
+    ("the line", "line", "2040E0", ((420, 380), (2820, 1380))),
+)
+# The word, its place (left end of the baseline), the size of its font and its advances in
+# Liberation Sans (Arial's), in units.
+TURNED_WORD = ("Turned", (1200, 500), 480, (293, 267, 160, 267, 267, 267))
+TURNED_FACE = "Liberation Sans"
+
+
+def turned_word_emf() -> tuple[bytes, ...]:
+    """The records of TURNED_WORD in an EMF picture after TURNED_SHAPES, black, transparent
+    around, the reference point on the baseline."""
+    word, (x, y), size, advances = TURNED_WORD
+    index = len(TURNED_SHAPES) + 1
+    face = TURNED_FACE.encode("utf-16-le").ljust(64, b"\0")
+    # LOGFONTW: height, width, escapement, orientation, weight; italic, underline, strike-out,
+    # character set, precisions, quality, pitch and family; then the rest of an EXTLOGFONTW.
+    font = struct.pack("<5i8B", -size, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0x22) + face
+    letters = word.encode("utf-16-le")
+    letters += b"\0" * (-len(letters) % 4)
+    bounds = struct.pack("<4i", x, y - size, x + sum(advances), y + size // 4)
+    # From the pixels of the device, 1440 an inch, to hundredths of a millimetre.
+    scale = 2540 / 1440
+    text_at = 8 + 16 + 12 + 40
+    return (
+        emf_record(82, struct.pack("<I", index) + font.ljust(320, b"\0")),
+        emf_record(37, struct.pack("<I", index)),  # EMR_SELECTOBJECT
+        emf_record(18, struct.pack("<I", 1)),  # EMR_SETBKMODE TRANSPARENT
+        emf_record(22, struct.pack("<I", 24)),  # EMR_SETTEXTALIGN TA_BASELINE
+        emf_record(24, struct.pack("<I", 0)),  # EMR_SETTEXTCOLOR
+        # EMR_EXTTEXTOUTW: bounds, GM_COMPATIBLE and its scales; the reference point, the
+        # count, where the letters start, no options, no rectangle, where the advances start.
+        emf_record(84, bounds + struct.pack("<Iff", 1, scale, scale)
+                   + struct.pack("<2i3I4iI", x, y, len(word), text_at, 0, 0, 0, 0, 0,
+                                 text_at + len(letters))
+                   + letters + struct.pack(f"<{len(word)}I", *advances)),
+    )
+
+
+def turned_word_wmf() -> tuple[bytes, ...]:
+    """The same records in a WMF picture."""
+    word, (x, y), size, advances = TURNED_WORD
+
+    def words(data: bytes) -> list[int]:
+        return [w for (w,) in struct.iter_unpack("<H", data + b"\0" * (len(data) % 2))]
+
+    font = (struct.pack("<5h8B", -size, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0x22)
+            + TURNED_FACE.encode("ascii") + b"\0")
+    return (
+        wmf_record(0x02FB, *words(font)),  # META_CREATEFONTINDIRECT
+        wmf_record(0x012D, len(TURNED_SHAPES) + 1),  # META_SELECTOBJECT
+        wmf_record(0x0102, 1),  # META_SETBKMODE TRANSPARENT
+        wmf_record(0x012E, 24),  # META_SETTEXTALIGN TA_BASELINE
+        wmf_record(0x0209, 0, 0),  # META_SETTEXTCOLOR
+        # META_EXTTEXTOUT: y, x, the count, no options; the letters and their advances.
+        wmf_record(0x0A32, y, x, len(word), 0, *words(word.encode("ascii")), *advances),
+    )
+
+
+def picture_turned_metafile() -> Doc:
+    media = (("image1.emf", shapes_emf(TURNED_SHAPES, TURNED_SIZE, turned_word_emf())),
+             ("image2.wmf", shapes_wmf(TURNED_SHAPES, TURNED_SIZE, turned_word_wmf())))
+    width, height = (side / 20 for side in TURNED_SIZE)
+    in_line = [
+        # (label, a:xfrm's attributes, a:srcRect, effect extent, space before and after)
+        ("not turned", "", "", (0, 0, 0, 0), 0),
+        ("rot 5400000 (90 degrees)", ' rot="5400000"', "", TURNED_EFFECTS, 0),
+        ("rot 10800000 (180 degrees)", ' rot="10800000"', "", (0, 0, 0, 0), 0),
+        ("rot 16200000 (270 degrees)", ' rot="16200000"', "", TURNED_EFFECTS, 0),
+        ("rot 1800000 (30 degrees)", ' rot="1800000"', "", (0, 0, 0, 0), 36),
+        ("flipH", ' flipH="1"', "", (0, 0, 0, 0), 0),
+        ("flipV", ' flipV="1"', "", (0, 0, 0, 0), 0),
+        ("flipH and rot 5400000 (90 degrees)", ' rot="5400000" flipH="1"', "",
+         TURNED_EFFECTS, 0),
+        ("the right half cropped off, rot 5400000 (90 degrees)", ' rot="5400000"',
+         '<a:srcRect r="50000"/>', (0, 0, 0, 0), 0),
+    ]
+    body, n = "", 0
+    for name, _ in media:
+        kind, first = name[-3:].upper(), n
+        for label, turn, crop, effects, room in in_line:
+            n += 1
+            wide = width / 2 if crop else width
+            body += labelled_case(n, f"{kind}, in line, {label}", space=spacing(before=6),
+                                  page_break_before=n > 1 and n - first in (1, 5, 9))
+            body += para(picture_run(inline_drawing(
+                n, wide, height, drawing_picture(name, wide, height, turn=turn, crop=crop),
+                effects=effects)), space=spacing(before=room, after=room))
+        n += 1
+        body += labelled_case(n, f"{kind}, floating, top and bottom, rot 5400000 (90 degrees)",
+                              space=spacing(before=6))
+        body += para(picture_run(anchored_drawing(
+            n, width, height, drawing_picture(name, width, height, turn=' rot="5400000"'),
+            across=("margin", TURNED_ACROSS), down=("paragraph", TURNED_DOWN),
+            wrap=TOP_AND_BOTTOM, effects=TURNED_EFFECTS))
+            + lines([f"C{n:02d} anchor paragraph, line {k}" for k in (1, 2, 3)]))
+        body += para(run(f"C{n:02d} the line below"))
+        for label, extra, after in (("rotation:90", ";rotation:90", 168),
+                                    ("flip:x", ";flip:x", 120)):
+            n += 1
+            # Not wrapped: 54 pt down, the turned picture starts 18 pt below the top of the
+            # anchor paragraph, and the space after that paragraph keeps the next line clear.
+            body += labelled_case(n, f"{kind}, VML, floating, not wrapped, {label}",
+                                  space=spacing(before=6), page_break_before=extra != ";flip:x")
+            body += para(vml_floating(name, f"t{n}", (width, height), n,
+                                      ("margin", TURNED_ACROSS), ("text", 54), extra,
+                                      first=n == len(in_line) + 2)
+                         + run(f"C{n:02d} the anchor paragraph"), space=spacing(after=after))
+            body += para(run(f"C{n:02d} the line below"))
+    return Doc(
+        "E-picture-turned-metafile",
+        "How Word turns and mirrors an EMF and a WMF picture of 144 x 72 pt, and what becomes of "
+        "its text: a red triangle in its top left corner, a blue line from there to the opposite "
+        "corner, a grey frame and the word \"Turned\" in Liberation Sans 24 pt at the top right; "
+        "in line, not turned, turned by 90, 180, 270 and 30 degrees, flipH, flipV, flipH with "
+        "90 degrees, and turned by 90 degrees with the right half cropped off; floating, "
+        "turned by 90 degrees; and in VML with rotation:90 and with flip:x",
+        body + para(run("End of the document.")),
+        run_default_fonts=LIBERATION_FONTS,
+        media=media,
+    )
+
+
+# The border styles that E-table-border-strokes leaves out, and the widths asked of each.
+GAP_STYLES = tuple(f"{strokes}{gap}Gap" for gap in ("Medium", "Large")
+                   for strokes in ("thinThick", "thickThin", "thinThickThin"))
+RELIEF_STYLES = ("threeDEmboss", "threeDEngrave", "outset", "inset")
+STROKE_WIDTHS = (4, 12, 24)
+# (style, width, colour): waves, dashDotStroked at the one width Word offers, and the styles
+# with a relief, whose two sides are told apart in automatic colour and in a blue.
+OTHER_STROKES = (
+    *((name, eighths, "000000") for name in ("wave", "doubleWave") for eighths in (6, 12)),
+    ("dashDotStroked", 24, "000000"),
+    *((name, eighths, color) for name in RELIEF_STYLES
+      for eighths, color in ((6, "auto"), (24, "auto"), (24, "548DD4"))),
+)
+
+
+def stroke_label(name: str, eighths: int, color: str) -> str:
+    return f"{name}, w:sz {eighths} ({eighths / 8:g} pt), {color}"
+
+
+def table_border_strokes_gaps() -> Doc:
+    cases = [(name, eighths, "000000") for name in GAP_STYLES for eighths in STROKE_WIDTHS]
+    cases += [(name, 24, "000000") for name in STROKE_STYLES] + list(OTHER_STROKES)
+    tables = [(f"all six table borders {stroke_label(*case)}", stroked_table(*case))
+              for case in cases]
+    # As the tables that frame the headers of three documents of tests/corpus/business.
+    sides = {"top": "thinThickLargeGap", "left": "thinThickLargeGap",
+             "bottom": "thickThinLargeGap", "right": "thickThinLargeGap"}
+    tables.append(("top, left thinThickLargeGap, bottom, right thickThinLargeGap, 3 pt, 548DD4",
+                   stroked_table("", 24, "548DD4", sides)))
+    body = ""
+    for n, (label, table_xml) in enumerate(tables, 1):
+        body += (
+            page_para(run(f"Case {n:02d}: {label}"), page_break_before=n % 5 == 1 and n > 1)
+            + table_xml
+            + page_para(run(f"Between the tables of case {n:02d}; below, single 0.5 pt"))
+            + stroked_table("single", 4)
+            + page_para(run(f"After case {n:02d}."))
+        )
+    return Doc(
+        "E-table-border-strokes-gaps",
+        "Table borders of the styles E-table-border-strokes leaves out, on all six sides of a 2 "
+        "by 2 fixed table, each followed by the same table in single 0.5 pt: the styles of "
+        "medium and large gaps at 0.5, 1.5 and 3 pt; that document's five styles at 3 pt; wave "
+        "and doubleWave at 0.75 and 1.5 pt, dashDotStroked at 3 pt; the four styles with a "
+        "relief at 0.75 and 3 pt; and a frame of thinThickLargeGap and thickThinLargeGap in "
+        "548DD4: the strokes and gaps Word draws and how far text and rows move",
+        body + page_para(run("End of the document.")),
+        run_default_fonts=LIBERATION_FONTS,
+    )
+
+
+BOX_SIDES = ("top", "left", "bottom", "right")
+# Every style of ST_Border that draws lines but single, thick and double.
+PARAGRAPH_STROKES = (
+    *((name, eighths, "000000") for name in (
+        "dotted", "dashed", "dashSmallGap", "dotDash", "dotDotDash", "triple",
+        "thinThickSmallGap", "thickThinSmallGap", "thinThickThinSmallGap", *GAP_STYLES)
+      for eighths in STROKE_WIDTHS),
+    *OTHER_STROKES,
+)
+
+
+def stroked_box(name: str, eighths: int, color: str = "000000",
+                sides: tuple[str, ...] = BOX_SIDES, between: str = "") -> str:
+    """A w:pBdr of lines of this style on these sides, 1 pt from the text above and below it, or
+    between two paragraphs, and 4 pt beside it; w:between in a colour of its own if one is given."""
+    return "<w:pBdr>" + "".join(
+        f'<w:{side} w:val="{name}" w:sz="{eighths}" '
+        f'w:space="{4 if side in ("left", "right") else 1}" '
+        f'w:color="{between if between and side == "between" else color}"/>'
+        for side in sides) + "</w:pBdr>"
+
+
+def para_border_strokes() -> Doc:
+    def boxed(n: int, borders: str, label: str, new_page: bool) -> str:
+        return (labelled_case(n, label, space=spacing(before=6), page_break_before=new_page)
+                + para(run(f"C{n:02d} the paragraph with borders"), borders=borders)
+                + para(run(f"C{n:02d} the paragraph after it")))
+
+    # Nine cases to a page, three styles of three widths.
+    body = "".join(boxed(n, stroked_box(*case), stroke_label(*case), n > 1 and n % 9 == 1)
+                   for n, case in enumerate(PARAGRAPH_STROKES, 1))
+    n = len(PARAGRAPH_STROKES) + 1
+    between = stroked_box("triple", 12, sides=(*BOX_SIDES, "between"))
+    body += (labelled_case(n, "two paragraphs with w:between, triple, 1.5 pt",
+                           space=spacing(before=6), page_break_before=True)
+             + para(run(f"C{n:02d} the first paragraph"), borders=between)
+             + para(run(f"C{n:02d} the second paragraph"), borders=between)
+             + para(run(f"C{n:02d} the paragraph after them")))
+    notes = {"footnote": [], "endnote": []}
+    for kind, entries in notes.items():
+        for name in ("single", "thinThickSmallGap"):
+            n += 1
+            entries.append(
+                note(run(f" C{n:02d} the note with borders"), kind=kind,
+                     borders=stroked_box(name, 12))
+                + para(run(f"C{n:02d} the paragraph after it"),
+                       p_style=f"{kind.capitalize()}Text"))
+            body += para(run(f"Case {n:02d}: a paragraph of {'an' if kind == 'endnote' else 'a'} "
+                             f"{kind}, {name}, 1.5 pt") + note_reference(len(entries), kind),
+                         space=spacing(before=6))
+    return Doc(
+        "E-para-border-strokes",
+        "Paragraph borders on all four sides, w:space 1 above and below and 4 beside, in every "
+        "style of ST_Border that draws lines but single, thick and double, each on a paragraph "
+        "of one line with one without borders after it: the strokes and gaps Word draws and how "
+        "far the text below moves; at 0.5, 1.5 and 3 pt, wave and doubleWave at 0.75 and 1.5 "
+        "pt, dashDotStroked at 3 pt, the four styles with a relief at 0.75 and 3 pt; triple "
+        "with w:between; and single and thinThickSmallGap in footnotes and endnotes",
+        body,
+        run_default_fonts=LIBERATION_FONTS,
+        footnotes=tuple(notes["footnote"]),
+        endnotes=tuple(notes["endnote"]),
+    )
+
+
+def para_border_double() -> Doc:
+    # A page holds 34 lines. A label and 32 lines leave 37.9 pt, room for a paragraph with the
+    # lines above and below it, 32 pt, and not for a second one.
+    def pair(n: int, borders: str) -> tuple[str, str]:
+        return (para(run(f"C{n:02d} the first paragraph"), borders=borders),
+                para(run(f"C{n:02d} the second paragraph"), borders=borders))
+
+    def told_apart(style: str) -> str:
+        """The box with w:between in red, so that the page tells its line from the others."""
+        return stroked_box(style, 12, sides=joined, between="FF0000")
+
+    joined = (*BOX_SIDES, "between")
+    body = (labelled_case(1, "double on all four sides, 1.5 pt")
+            + para(run("C01 the paragraph with borders"), borders=stroked_box("double", 12))
+            + para(run("C01 the paragraph after it"))
+            + labelled_case(2, "two paragraphs, double with w:between, 1.5 pt")
+            + "".join(pair(2, stroked_box("double", 12, sides=joined)))
+            + para(run("C02 the paragraph after them")))
+    for n, (said, borders) in enumerate((
+            ("double with w:between, 1.5 pt", stroked_box("double", 12, sides=joined)),
+            ("single with red w:between", told_apart("single")),
+            ("double without w:between, 1.5 pt", stroked_box("double", 12)),
+            ("double with red w:between", told_apart("double"))), 3):
+        body += (labelled_case(n, f"two paragraphs, the page ends between them, {said}",
+                               page_break_before=True)
+                 + plain_lines(n, 1, 32)
+                 + "".join(pair(n, borders))
+                 + para(run(f"C{n:02d} the paragraph after them")))
+    return exact_20_doc(
+        "E-para-border-double",
+        "Paragraph borders in double, 1.5 pt, w:space 1 above and below and 4 beside: on all "
+        "four sides of a paragraph; around two paragraphs with w:between, whether its lines "
+        "nest as two frames at the corners; and where a page ends between the two, which lines "
+        "Word draws below the first and above the second, with w:between in the colour of the "
+        "others and in red, beside single and double without w:between",
+        body + para(run("End of the document.")),
+    )
+
+
+PATTERNS = ("horzStripe", "vertStripe", "reverseDiagStripe", "diagStripe", "horzCross",
+            "diagCross", "thinHorzStripe", "thinVertStripe", "thinReverseDiagStripe",
+            "thinDiagStripe", "thinHorzCross", "thinDiagCross", "pct12", "pct37")
+PATTERN_WIDTH = 2880
+
+
+def patterned(pattern: str, color: str = "000000", fill: str = "auto") -> str:
+    """A w:shd of this pattern in color on fill."""
+    return f'<w:shd w:val="{pattern}" w:color="{color}" w:fill="{fill}"/>'
+
+
+def shading_patterns() -> Doc:
+    tall = spacing(line=("exact", 72))
+    red = ("FF0000", "FFFF00")
+    ids = itertools.count(1)
+
+    def filled_paragraph(value: str, shading: str, height: str = tall) -> str:
+        return para(run(value), shading=shading, space=height,
+                    ind={"right": TEXT_W - PATTERN_WIDTH})
+
+    def case(label: str, content: Callable[[str], str], new_page: bool = False) -> str:
+        n = next(ids)
+        return (labelled_case(n, label, space=spacing(before=12), page_break_before=new_page)
+                + content(f"C{n:02d}"))
+
+    def both(pattern: str) -> Callable[[str], str]:
+        row = Row(((para(run("cell")), patterned(pattern)),),
+                  '<w:trHeight w:val="1440" w:hRule="exact"/>')
+        return lambda name: (
+            filled_paragraph(f"{name} paragraph", patterned(pattern)) + spacer(8)
+            + propertied_table(table_props(measure("tblW", PATTERN_WIDTH), FIXED), [row],
+                               [PATTERN_WIDTH]))
+
+    def runs(pattern: str) -> Callable[[str], str]:
+        size = '<w:sz w:val="48"/><w:szCs w:val="48"/>'
+        return lambda name: para(
+            styled_run(f"{name} black", size + patterned(pattern)) + run("  ", size=24)
+            + styled_run(f"{name} red on yellow", size + patterned(pattern, *red)))
+
+    body = "".join(case(f"{pattern}, black on no fill, a paragraph and a table cell of 72 pt",
+                        both(pattern), k > 0 and k % 3 == 0) for k, pattern in enumerate(PATTERNS))
+    body += "".join(case(
+        f"{pattern}, red on yellow, a paragraph of 72 pt",
+        lambda name, pattern=pattern: filled_paragraph(name, patterned(pattern, *red)), new_page)
+        for pattern, new_page in (("diagStripe", True), ("thinHorzStripe", False)))
+    body += "".join(case(f"{pattern} on two runs of 24 pt, black on no fill and red on yellow",
+                         runs(pattern)) for pattern in ("diagStripe", "thinHorzStripe"))
+    body += case("thinHorzStripe, black on no fill, two paragraphs of 72 pt, 10.3 pt apart",
+                 lambda name: filled_paragraph(f"{name} upper", patterned("thinHorzStripe"))
+                 + spacer(10.3)
+                 + filled_paragraph(f"{name} lower", patterned("thinHorzStripe")))
+    return Doc(
+        "E-shading-patterns",
+        "How Word draws the patterns of w:shd: the twelve of stripes and crosses, pct12 and "
+        "pct37, black on no fill, each on a paragraph with a line of exactly 72 pt, 144 pt wide, "
+        "and in a table cell of that size; diagStripe and thinHorzStripe in red on yellow, and "
+        "on runs of text; and thinHorzStripe on two paragraphs 10.3 pt apart, which shows "
+        "whether a pattern starts at its box or at the page",
+        body + para(run("End of the document.")),
+        run_default_fonts=LIBERATION_FONTS,
+    )
+
+
+def bar(eighths: int, space: int) -> str:
+    return f'<w:bar w:val="single" w:sz="{eighths}" w:space="{space}" w:color="FF0000"/>'
+
+
+def barred(n: int, borders: str, first: int = 1, last: int = 3) -> str:
+    """A paragraph of lines numbered first to last with these children of its w:pBdr."""
+    return para(lines([f"C{n:02d} line {k}" for k in range(first, last + 1)]),
+                borders=f"<w:pBdr>{borders}</w:pBdr>")
+
+
+def para_border_bar() -> Doc:
+    def sides(*names: str) -> str:
+        return "".join(border(side).replace('w:space="0"', 'w:space="4"') for side in names)
+
+    def in_cell(n: int) -> str:
+        return propertied_table(
+            table_props(measure("tblW", 6000), SIX_LINES, FIXED),
+            [Row((barred(n, bar(12, 4)), para(run(f"C{n:02d} the cell beside it"))))],
+            [3000, 3000])
+
+    cases = [
+        ("w:bar single 0.5 pt, w:space 4", lambda n: barred(n, bar(4, 4))),
+        ("w:bar single 1.5 pt, w:space 4", lambda n: barred(n, bar(12, 4))),
+        ("w:bar single 3 pt, w:space 4", lambda n: barred(n, bar(24, 4))),
+        ("w:bar single 1.5 pt, w:space 0", lambda n: barred(n, bar(12, 0))),
+        ("w:bar single 1.5 pt, w:space 10", lambda n: barred(n, bar(12, 10))),
+        ("w:bar 1.5 pt, w:space 4, and a left border", lambda n: barred(
+            n, sides("left") + bar(12, 4))),
+        ("w:bar 1.5 pt, w:space 4, and borders on all four sides", lambda n: barred(
+            n, sides(*BOX_SIDES) + bar(12, 4))),
+        ("w:bar 1.5 pt, w:space 4, on two paragraphs that follow each other",
+         lambda n: barred(n, bar(12, 4), 1, 2) + barred(n, bar(12, 4), 3, 4)),
+        ("w:bar 1.5 pt, w:space 4, in a table cell", in_cell),
+    ]
+    body = "".join(labelled_case(n, label, space=spacing(before=12)) + make(n)
+                   for n, (label, make) in enumerate(cases, 1))
+    return Doc(
+        "E-para-border-bar",
+        "Whether and where Word draws the border w:bar of a paragraph's w:pBdr, single and red: "
+        "at 0.5, 1.5 and 3 pt, 0, 4 and 10 pt from the text, with a black left border, with four "
+        "of them, on two paragraphs that follow each other and in a table cell; the margins of "
+        "facing pages not mirrored",
+        body + para(run("End of the document.")),
+        run_default_fonts=LIBERATION_FONTS,
+    )
+
+
+def para_border_bar_mirror() -> Doc:
+    body = "".join(
+        labelled_case(n, f"w:bar single 1.5 pt, w:space 4, on an {parity} page, and a paragraph "
+                      "without it", page_break_before=n > 1)
+        + barred(n, bar(12, 4)) + para(run(f"C{n:02d} the paragraph without borders"))
+        for n, parity in enumerate(("odd", "even"), 1))
+    return Doc(
+        "E-para-border-bar-mirror",
+        "On which side Word draws the border w:bar of a paragraph on an odd and on an even page "
+        "when the margins of facing pages are mirrored (w:mirrorMargins), the inside margin 108 "
+        "pt and the outside one 72 pt",
+        body + para(run("End of the document.")),
+        run_default_fonts=LIBERATION_FONTS,
+        mirror_margins=True,
+        last_section=section(sides=(2160, MARGIN)),
+    )
+
+
+# What the layout engine needs to know of tables tied by merged cells, notes and nested tables
+# that go on to another page, and of floating objects in cells: Liberation Serif 11 pt in lines
+# of exactly 14 pt without space or widow control. The text that a page may cut is of numbered
+# words, a letter and three digits, so that a page shows with which word it starts; each case has
+# a letter of its own and a section of its own on a new page. A page of 20 lines holds 280 pt.
+# Tied rows: #1031; the rest of a note on a page of another width: #1033; nested tables: #512;
+# objects in cells: #1032, a floating table in one: #933.
+EXACT_14 = spacing(before=0, after=0, line=("exact", 14))
+TWENTY_LINES = {"size": (PAGE_W, 20 * 280 + 2 * MARGIN)}
+
+
+def exact_14_doc(name: str, purpose: str, body: str, mode: int = 15, **options) -> Doc:
+    """A document of these lines; the name has the mode after it, when it is not 15, and the
+    purpose names it when the document has a twin of another mode."""
+    return Doc(name if mode == 15 else f"{name}-{mode}", purpose, body, mode=mode,
+               run_default_fonts=SERIF_FONTS,
+               normal_props=ppr(widow_control=False, space=EXACT_14), **options)
+
+
+def numbered_words(letter: str, first: int, count: int) -> str:
+    """count words from <letter><first>, such as "a001 a002"."""
+    return " ".join(f"{letter}{k:03d}" for k in range(first, first + count))
+
+
+def cases_in_sections(cases: list[tuple[str, str]], properties: str) -> str:
+    """Each case, its label's text and its content, which ends in a paragraph, in a section of
+    these properties; the last case's are the document's last section's."""
+    return "".join(
+        content if n == len(cases) else ending_section(content, properties)
+        for n, content in enumerate((para(run(f"Case {n:02d}: {label}")) + content
+                                     for n, (label, content) in enumerate(cases, 1)), 1))
+
+
+def lines_above(n: int, count: int) -> str:
+    """The lines of case n between its label, line 1 of the page, and what starts below line
+    count."""
+    return "".join(para(run(f"C{n:02d} line {k:02d}")) for k in range(2, count + 1))
+
+
+# The columns of 100, 170 and 170 pt of E-table-vmerge-pages, and how many numbered words a line
+# holds in a cell of each.
+MERGED_GRID = [2000, 3400, 3400]
+WORDS_IN_LINE = {2000: 3, 3400: 6}
+VMERGE_LETTERS = "abcdeghknp"
+
+
+def table_vmerge_pages(mode: int = 15) -> Doc:
+    def words(n: int, column: int, first: int, count: int) -> str:
+        """count lines of a cell in this column (0 to 2), whose words count from 001, 201 or
+        401; first is the line of the column's text it starts with."""
+        a_line = WORDS_IN_LINE[MERGED_GRID[column]]
+        return para(run(numbered_words(VMERGE_LETTERS[n - 1],
+                                       200 * column + 1 + a_line * first, a_line * count)))
+
+    def table(n: int, above: int, heights: list[int], merges: dict[int, tuple[int, int, int]],
+              align: str = "", header: bool = False, row_props: dict[int, str] | None = None,
+              ) -> str:
+        """Rows of heights lines under above lines of the page. merges gives for a column its
+        first and last merged row, from 1, and the lines of the merged cell's text."""
+        rows = []
+        if header:
+            rows.append(Row(tuple(para(run(f"C{n:02d} head {c}")) for c in "abc"),
+                            "<w:tblHeader/>"))
+        for r, height in enumerate(heights, 1):
+            cells = []
+            for column in range(3):
+                first, last, count = merges.get(column, (0, 0, 0))
+                before = sum(heights[:r - 1])
+                if r == first:
+                    cells.append((words(n, column, before, count), RESTART + align))
+                elif first < r <= last:
+                    cells.append((para(), GO_ON + align))
+                elif column == 0:
+                    cells.append(para(run(f"C{n:02d} row {r}")))
+                else:
+                    cells.append(words(n, column, before, height))
+            rows.append(Row(tuple(cells), (row_props or {}).get(r, "")))
+        return (lines_above(n, above)
+                + propertied_table(table_props(measure("tblW", sum(MERGED_GRID)), SIX_LINES,
+                                               FIXED), rows, MERGED_GRID)
+                + para(run(f"C{n:02d} the line after the table")))
+
+    six, whole = [3] * 6, {0: (1, 6, 1)}
+    long_ = {0: (1, 6, 14)}
+    cases = [
+        ("6 rows of 3 lines tied in column 1, 1 line in the merged cell",
+         table(1, 10, six, whole)),
+        ("as case 01, 14 lines in the merged cell", table(2, 10, six, long_)),
+        ("2 rows tied, of 2 and 12 lines, 1 line in the merged cell",
+         table(3, 10, [2, 12], {0: (1, 2, 1)})),
+        ("as case 03, row 2 with w:cantSplit",
+         table(4, 10, [2, 12], {0: (1, 2, 1)}, row_props={2: "<w:cantSplit/>"})),
+        ("2 rows of 1 line tied, 30 lines in the merged cell",
+         table(5, 10, [1, 1], {0: (1, 2, 30)})),
+        ("as case 02, w:vAlign center in the merged cell",
+         table(6, 10, six, long_, align='<w:vAlign w:val="center"/>')),
+        ("as case 02, w:vAlign bottom in the merged cell",
+         table(7, 10, six, long_, align='<w:vAlign w:val="bottom"/>')),
+        ("as case 01, a header row above the tied rows",
+         table(8, 9, six, whole, header=True)),
+        ("rows 1 to 4 tied in column 1, rows 2 to 5 in column 2",
+         table(9, 10, [3, 3, 6, 3, 3], {0: (1, 4, 1), 1: (2, 5, 1)})),
+        ("as case 01, nothing merged (to compare)", table(10, 10, six, {})),
+    ]
+    own = section(**TWENTY_LINES)
+    return exact_14_doc(
+        "E-table-vmerge-pages",
+        "Where Word cuts a table when rows tied by a vertically merged cell (w:vMerge) stand at "
+        "the foot of the page, and what becomes of the merged cell's text: 6 rows of 3 lines, "
+        "with 1 and 14 lines in the merged cell, at its top, centre and bottom, and under a "
+        "header row; a second row of 12 lines, with and without w:cantSplit; a merged cell "
+        "longer than the page; two merged cells that overlap; and nothing merged; pages of 20 "
+        f"lines; in compatibility mode {mode}",
+        cases_in_sections(cases, own) + para(run("End of the document.")),
+        mode=mode, last_section=own,
+    )
+
+
+# The notes of E-footnote-rest-width: 9 pt in lines of exactly 12 pt, on pages 400 pt tall with a
+# body of 300 pt; 15 lines below the label leave a note about five lines under its separator.
+# Where the next page or column has another width, the word the note goes on from starts no line
+# of the note laid out again in that width, whether four, five or six lines stand on the first
+# page: the first word on the next one tells the two readings apart.
+REST_LINES = 15
+NOTE_9 = {"space": spacing(before=0, after=0, line=("exact", 12)), "widow_control": False}
+
+
+def rest_page(body: int = 300, left: int = 50, cols: str | None = None) -> str:
+    """A section of a page 400 pt tall whose text is body points wide, left from the edge."""
+    return section(size=(20 * (left + body + 50), 8000), margins=(1000, 1000),
+                   sides=(20 * left, 1000), **({"cols": cols} if cols else {}))
+
+
+def footnote_rest_width(mode: int = 15) -> Doc:
+    # (label, the letter of the note's words, the words of each of its paragraphs, what else its
+    # paragraphs have, the section with the reference and the one after it).
+    page, wide = rest_page(), rest_page(480)
+    two_columns = rest_page(440, cols=columns(2, widths=((3600, 400), (4800, None)),
+                                              equal_width=False))
+    twelve = [170]
+    cases = [
+        ("the next page's text 480 pt wide", "a", twelve, {}, page, wide),
+        ("the next page's text 225 pt wide", "c", twelve, {}, page, rest_page(225)),
+        ("as case 01, the note justified", "e", twelve, {"jc": "both"}, page, wide),
+        ("as case 01, a first line indent of 36 pt", "z", twelve,
+         {"ind": {"firstLine": 720}}, page, wide),
+        ("as case 01, a note of three paragraphs", "t", [36, 90, 40], {}, page, wide),
+        ("the text 200 pt wide, then 480 pt", "S", twelve, {}, rest_page(200), wide),
+        ("the next page's left margin 100 pt", "P", twelve, {}, page, rest_page(300, 100)),
+        ("columns of 180 and 240 pt", "F", [150], {}, two_columns, None),
+        ("the next page the same (to compare)", "j", twelve, {}, page, page),
+    ]
+    body, notes = "", []
+    for n, (label, letter, counts, props, own, after) in enumerate(cases, 1):
+        first, texts = 1, []
+        for count in counts:
+            texts.append(numbered_words(letter, first, count))
+            first += count
+        notes.append(note(run(f" C{n:02d} {texts[0]}", size=9),
+                          *(run(value, size=9) for value in texts[1:]), **NOTE_9, **props))
+        # The paragraph with the reference ends column 1 too, so that no line stands under it.
+        tail = "" if after else ('<w:r><w:br w:type="column"/></w:r>' + run(f"C{n:02d} column 2"))
+        content = para(run(f"Case {n:02d}: {label}")) + "".join(
+            para(run(f"C{n:02d} line {k:02d}")
+                 + (note_reference(n) + tail if k == REST_LINES else ""))
+            for k in range(1, REST_LINES + 1))
+        if not after:
+            content += para(run(f"C{n:02d} column 2, line 2"))
+        body += ending_section(content, own)
+        if after:
+            content = "".join(para(run(f"C{n:02d} section 2, line {line}")) for line in (1, 2, 3))
+            body += content if n == len(cases) else ending_section(content, after)
+    return exact_14_doc(
+        "E-footnote-rest-width",
+        "How Word lays out the rest of a footnote that goes on, cut inside a paragraph, on a "
+        "page whose text has another width: from the word it stopped at in the new width, or "
+        "in the lines of the old one; from 300 pt to 480 and 225 pt and from 200 pt to 480, "
+        "justified, with a first line indent, with three paragraphs, at another left margin, in "
+        "a second column of another width, and on a page the same; the note 9 pt in lines of "
+        f"exactly 12 pt; in compatibility mode {mode}",
+        body + para(run("End of the document.")),
+        mode=mode, footnotes=tuple(notes), last_section=page,
+    )
+
+
+# E-table-nested-pages: the outer table's columns, those of the tables in its first cell, and how
+# many numbered words a line of their first column holds.
+NESTED_OUTER = [6600, 2200]
+NESTED_GRID = [3200, 2800]
+NESTED_WORDS = 6
+
+
+def table_nested_pages() -> Doc:
+    letters = "abcdeghkn"
+
+    def inner(n: int, heights: list[int], *, props: dict[int, str] | None = None,
+              header: bool = False, borders: str = SIX_LINES,
+              notes: dict[int, int] | None = None) -> str:
+        """A table of rows of heights lines; notes gives the footnote of a row."""
+        rows, at = [], 1
+        if header:
+            rows.append(Row((para(run(f"C{n:02d} inner head a")), para(run("inner head b"))),
+                            "<w:tblHeader/>"))
+        for r, height in enumerate(heights, 1):
+            count = NESTED_WORDS * height
+            rows.append(Row((para(run(numbered_words(letters[n - 1], at, count))),
+                             para(run(f"C{n:02d} inner row {r}")
+                                  + (note_reference(notes[r]) if r in (notes or {}) else ""))),
+                            (props or {}).get(r, "")))
+            at += count
+        return propertied_table(table_props(measure("tblW", sum(NESTED_GRID)), borders, FIXED),
+                                rows, NESTED_GRID)
+
+    def outer(n: int, above: int, nested: str, *, props: str = "", header: bool = False) -> str:
+        """The outer table under above lines of the page."""
+        rows = [Row((para(run(f"C{n:02d} above the inner table")) + nested
+                     + para(run(f"C{n:02d} below the inner table")),
+                     para(run(f"C{n:02d} beside it"))), props)]
+        if header:
+            rows.insert(0, Row((para(run(f"C{n:02d} outer head a")), para(run("outer head b"))),
+                               "<w:tblHeader/>"))
+        return (lines_above(n, above)
+                + propertied_table(table_props(measure("tblW", sum(NESTED_OUTER)), SIX_LINES,
+                                               FIXED), rows, NESTED_OUTER)
+                + para(run(f"C{n:02d} the line after the table")))
+
+    def side_by_side(n: int) -> str:
+        """Two inner tables of one column, rows of 1 line beside rows of 3."""
+        def one(first: int, height: int, count: int) -> str:
+            rows = [Row((para(run(numbered_words(letters[n - 1], first + 7 * height * r,
+                                                 7 * height))),)) for r in range(count)]
+            return propertied_table(table_props(measure("tblW", 3800), SIX_LINES, FIXED), rows,
+                                    [3800])
+        cells = tuple(para(run(f"C{n:02d} above table {side}")) + table_
+                      + para(run(f"C{n:02d} below table {side}"))
+                      for side, table_ in (("a", one(1, 1, 12)), ("b", one(201, 3, 4))))
+        return (lines_above(n, 13)
+                + propertied_table(table_props(measure("tblW", 8800), SIX_LINES, FIXED),
+                                   [Row(cells)], [4400, 4400])
+                + para(run(f"C{n:02d} the line after the table")))
+
+    cant_split = "<w:cantSplit/>"
+    cases = [
+        ("the cut in the inner table's row 2 of 6 lines", outer(1, 13, inner(1, [2, 6, 2]))),
+        ("as case 01, w:cantSplit in that row",
+         outer(2, 13, inner(2, [2, 6, 2], props={2: cant_split}))),
+        ("a header row in the inner table, the cut between its rows",
+         outer(3, 13, inner(3, [2] * 7, header=True))),
+        ("as case 03, a header row in the outer table too",
+         outer(4, 12, inner(4, [2] * 7, header=True), header=True)),
+        ("two inner tables in one row, their rows of 1 and of 3 lines", side_by_side(5)),
+        ("w:cantSplit in the outer row, the inner table of 8 rows",
+         outer(6, 13, inner(6, [1] * 8), props=cant_split)),
+        ("footnotes of rows 2 and 9 of the inner table",
+         outer(7, 10, inner(7, [1] * 12, notes={2: 1, 9: 2}))),
+        ("the inner table with lines between its rows only",
+         outer(8, 12, inner(8, [2] * 7, borders=side_lines("tblBorders", "insideH")))),
+        ("the inner table with lines on its four sides only",
+         outer(9, 12, inner(9, [2] * 7, borders=side_lines("tblBorders", FOUR_SIDES)))),
+    ]
+    own = section(**TWENTY_LINES)
+    return exact_14_doc(
+        "E-table-nested-pages",
+        "How Word cuts a table in a table's cell at the foot of the page: inside a row of 6 "
+        "lines, with and without w:cantSplit; whether its header row is repeated, without and "
+        "with one in the outer table; two such tables side by side with rows of 1 and 3 lines; "
+        "in an outer row with w:cantSplit; where the footnotes of its rows stand; and which "
+        "lines it has at the cut when it has only those between its rows or only the outer "
+        "ones; pages of 20 lines",
+        cases_in_sections(cases, own) + para(run("End of the document.")),
+        footnotes=tuple(note(run(f" C07 the note of inner row {r}"), space=EXACT_12,
+                             widow_control=False) for r in (2, 9)),
+        last_section=own,
+    )
+
+
+# E-anchor-cells: a table of 2 by 2 cells of 200 pt and a grey picture of 60 x 40 pt.
+CELLS_GRID = [4000, 4000]
+CELL_PICTURE = ("image1.png", grey_png(120, 80))
+CELL_PICTURE_SIZE = (60, 40)
+
+
+def anchor_cells() -> Doc:
+    letters = "frtjbdghknpquCELMSmZ"
+    ids = itertools.count(1)
+
+    def picture(across: tuple[str, float | str] = ("column", 0),
+                down: tuple[str, float | str] = ("paragraph", 0),
+                size: tuple[float, float] = CELL_PICTURE_SIZE, wrap: str = wrap_square(),
+                **options) -> str:
+        return floating_picture(next(ids), size, across, down, wrap=wrap, **options)
+
+    def table(n: int, anchor: str, *, column: int = 0, count: int = 45, tail: str = "") -> str:
+        """The table with anchor, a run, first in the cell of row 1 and this column; count
+        words in that cell and as many in the one beside it, then tail."""
+        cells = [para(run(numbered_words(letters[n - 1], first, count))) for first in (1, 201)]
+        cells[column] = para(anchor + run(numbered_words(
+            letters[n - 1], 1 + 200 * column, count))) + tail
+        return propertied_table(
+            table_props(measure("tblW", sum(CELLS_GRID)), SIX_LINES, FIXED),
+            [Row(tuple(cells)), Row((para(run(f"C{n:02d} row 2, cell 1")),
+                                     para(run(f"C{n:02d} row 2, cell 2"))))], CELLS_GRID)
+
+    def case(n: int, table_xml: str, above: int = 3) -> str:
+        return (lines_above(n, above) + table_xml
+                + para(run(f"C{n:02d} the line after the table")))
+
+    def placed(n: int, across: tuple[str, float | str],
+               down: tuple[str, float | str] = ("paragraph", 14)) -> str:
+        """In the second cell, not wrapped."""
+        return case(n, table(n, picture(across, down, wrap="<wp:wrapNone/>"), column=1))
+
+    def cut(n: int, anchored: int) -> str:
+        """A row of three paragraphs of 40 words, the picture anchored in one of them."""
+        def paragraph(k: int) -> str:
+            words = run(numbered_words(letters[n - 1], 1 + 40 * k, 40))
+            return para((picture() if k == anchored else "") + words)
+        rows = [Row(("".join(map(paragraph, range(3))), para(run(f"C{n:02d} row 1, cell 2")))),
+                Row((para(run(f"C{n:02d} row 2, cell 1")), para(run(f"C{n:02d} row 2, cell 2"))))]
+        return case(n, propertied_table(
+            table_props(measure("tblW", sum(CELLS_GRID)), SIX_LINES, FIXED), rows, CELLS_GRID),
+            above=10)
+
+    box = shape_run(anchored_drawing(
+        next(ids), *CELL_PICTURE_SIZE, wps_shape(*CELL_PICTURE_SIZE, para(run("Box")),
+                                                 insets=(4, 4, 4, 4)),
+        across=("column", 0), down=("paragraph", 0), wrap=wrap_square()))
+    floated = anchored_table("C19", FROM_TEXT + ' w:vertAnchor="text" w:tblpX="1" w:tblpY="1"',
+                             wide=1600)
+    in_table = Row((floated + para(run(numbered_words(letters[18], 1, 45))),
+                    para(run(numbered_words(letters[18], 201, 45)))))
+    cases = [
+        ("wrapped square at the left of a cell, 45 words", case(1, table(1, picture()))),
+        ("as case 01, the picture 70 pt down", case(2, table(2, picture(down=("paragraph", 70))))),
+        ("as case 01, the picture 60 x 120 pt, 4 words",
+         case(3, table(3, picture(size=(60, 120)), count=4))),
+        ("wrapped top and bottom", case(4, table(4, picture(wrap=TOP_AND_BOTTOM)))),
+        ("not wrapped, 170 pt across and 20 pt down, past the cell's edges, 4 words",
+         case(5, table(5, picture(("column", 170), ("paragraph", 20), wrap="<wp:wrapNone/>"),
+                       count=4))),
+        ("in cell 2, not wrapped, 20 pt across from margin", placed(6, ("margin", 20))),
+        ("in cell 2, not wrapped, 20 pt across from page", placed(7, ("page", 20))),
+        ("in cell 2, not wrapped, 30 pt down from margin",
+         placed(8, ("column", 20), ("margin", 30))),
+        ("in cell 2, not wrapped, 30 pt down from page", placed(9, ("column", 20), ("page", 30))),
+        ("in cell 2, not wrapped, aligned right to column", placed(10, ("column", "right"))),
+        ("in cell 2, not wrapped, aligned center to column", placed(11, ("column", "center"))),
+        ("in cell 2, not wrapped, aligned right to margin", placed(12, ("margin", "right"))),
+        ("in cell 2, not wrapped, aligned center to margin", placed(13, ("margin", "center"))),
+        # The page's column starts 200 pt left of this cell.
+        ('as case 01, in cell 2, layoutInCell="0"',
+         case(14, table(14, picture(layout_in_cell=False), column=1))),
+        ("as case 01, a text box of 60 x 40 pt", case(15, table(15, box))),
+        ("a row cut between pages, the anchor above the cut", cut(16, 0)),
+        ("a row cut between pages, the anchor below the cut", cut(17, 2)),
+        ("as case 01, the table in a footnote",
+         para(run("C18 the line with the reference") + note_reference(1))),
+        ("a floating table of 80 x 60 pt at the left of a cell",
+         case(19, propertied_table(
+             table_props(measure("tblW", sum(CELLS_GRID)), SIX_LINES, FIXED),
+             [in_table, Row((para(run("C19 row 2, cell 1")), para(run("C19 row 2, cell 2"))))],
+             CELLS_GRID))),
+        ("as case 01, the table in the header", para(run("C20 the text"))),
+    ]
+    # The case of the header last, since later sections would take its header over.
+    own = section(**TWENTY_LINES)
+    body = "".join(ending_section(para(run(f"Case {n:02d}: {label}")) + content, own)
+                   for n, (label, content) in enumerate(cases[:-1], 1))
+    header = header_part("header1.xml", para(run("C20 the header above the table"))
+                         + table(20, picture()) + para(run("C20 the header below the table")))
+    return exact_14_doc(
+        "E-anchor-cells",
+        "Floating objects in a cell of a table of 2 by 2 cells of 200 pt: a picture of 60 x 40 pt "
+        "wrapped square beside the cell's text and reaching below it, one of 60 x 120 pt, wrapped "
+        "top and bottom, and past the cell's edges; placed 20 pt across from and 30 pt down from "
+        "the margin and the page, and aligned right and centred to the column and the margin; "
+        "with layoutInCell 0 in the second cell; a text box; a picture in a row cut between "
+        "pages, in a footnote and in a header; and a floating table: where each stands, how high "
+        "the row is and which text goes around it",
+        body + para(run(f"Case {len(cases):02d}: {cases[-1][0]}")) + cases[-1][1]
+        + para(run("End of the document.")),
+        media=(CELL_PICTURE,),
+        headers=(header,),
+        footnotes=(note(run(" C18 the note above the table"), space=EXACT_12, widow_control=False)
+                   + table(18, picture())
+                   + para(run("C18 the note below the table"), p_style="FootnoteText",
+                          space=EXACT_12, widow_control=False),),
+        last_section=section(refs=HEADER_REFS[:1], **TWENTY_LINES),
+    )
+
+
+# What E-table-float-pages leaves open of a floating table that passes the foot of its page
+# (#1003). A page holds 34 lines of exactly 20 pt and 17.9 pt more.
+def table_float_cut(mode: int = 15) -> Doc:
+    from_text = FROM_TEXT + ' w:vertAnchor="text" w:tblpX="1" w:tblpY="1"'
+
+    def table(rows: list[Row], position: str = from_text, wide: int = 4000,
+              overlap: str = "") -> str:
+        never = (f'<w:tblOverlap w:val="{overlap}"/>',) if overlap else ()
+        return propertied_table(
+            table_props(f"<w:tblpPr {position}/>", *never, measure("tblW", wide), SIX_LINES,
+                        FIXED), rows, [wide])
+
+    def tall(name: str, heights: list[int]) -> list[Row]:
+        """Rows that may split, of so many lines each."""
+        return [Row((para(lines([f"{name} r{r:02d} line {k:02d}" for k in range(1, count + 1)])),))
+                for r, count in enumerate(heights, 1)]
+
+    def exact(name: str, count: int, first: int = 20) -> list[Row]:
+        """count rows of one line, exactly 20 pt high, the first one first points."""
+        return [Row((para(run(f"{name} r{r:02d}")),),
+                    f'<w:trHeight w:val="{20 * (first if r == 1 else 20)}" w:hRule="exact"/>')
+                for r in range(1, count + 1)]
+
+    def after(n: int, reference: str = "") -> str:
+        return (para(run(f"C{n:02d} the paragraph after the table") + reference)
+                + plain_lines(n, 1, 5, word="after"))
+
+    def heading(n: int) -> str:
+        return para(run(f"C{n:02d} heading kept with the next"), keep_next=True)
+
+    def pair(n: int, second: int) -> str:
+        """Two tables of 100 pt, 5 pt from the margin and second twips, on one height."""
+        place = 'w:vertAnchor="page" w:horzAnchor="margin" w:tblpX="{}" w:tblpY="3000"'
+        return (table(exact(f"C{n:02d} A", 3), place.format(100), 2000, "never") + para()
+                + table(exact(f"C{n:02d} B", 3), place.format(second), 2000, "never")
+                + para(run(wrap_text(n))))
+
+    cases = [
+        ("24 lines, then rows of 1, 1, 10 and 1 lines that may split", 24,
+         table(tall("C01", [1, 1, 10, 1])) + after(1)),
+        ("24 lines, then a table of one cell of 14 lines", 24,
+         table(tall("C02", [14])) + after(2)),
+        ("24 lines, 39 rows, then a paragraph with a footnote of 3 lines", 24,
+         table(exact("C03", 39)) + after(3, note_reference(1))),
+        ("as case 03, 42 rows, which leave 37.9 pt below the last one", 24,
+         table(exact("C04", 42)) + after(4, note_reference(2))),
+        ("31 lines, a heading with keepNext, then a first row of 60 pt", 31,
+         heading(5) + table(exact("C05", 6, first=60)) + after(5)),
+        ("23 lines, a heading with keepNext, then 20 rows", 23,
+         heading(6) + table(exact("C06", 20)) + after(6)),
+        ("tables A and B whose edges touch, w:tblOverlap never, no distances", 1, pair(7, 2100)),
+        ("as case 07, B 5 pt further left", 1, pair(8, 2000)),
+        ("28 lines, 10 rows, then 12 lines with keepLines", 28,
+         table(exact("C09", 10)) + block_lines("C09 kept", 12, keep_lines=True)),
+    ]
+    body = "".join(
+        para(run(f"Case {n:02d}: {label}"), page_break_before=n > 1)
+        + plain_lines(n, 1, filler) + content
+        for n, (label, filler, content) in enumerate(cases, 1))
+    suffix = "" if mode == 15 else f"-{mode}"
+    return exact_20_doc(
+        f"E-table-float-cut{suffix}",
+        "How Word cuts a floating table at the foot of its page: a row of 10 lines that may "
+        "split and a table of one cell of 14; with a footnote of 3 lines in the paragraph after "
+        "it, which the last rows leave room for or not; under a heading kept with the next, "
+        "when the first row goes to the next page and when it does not; and before a paragraph "
+        "of 12 lines kept together; and whether two tables with w:tblOverlap never and no "
+        "distances from the text stand side by side when their edges touch; in compatibility "
+        f"mode {mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+        footnotes=tuple(note(field_lines(f"C{n:02d} note", 3, {}, lead=" "), space=EXACT_20,
+                             widow_control=False) for n in (3, 4)),
+    )
+
+
+# Horizontal rules in cells of 200 pt in modes 12 and 14 (#1035), where a rule may be measured
+# against its cell: in mode 15 Word's reference of E-rule-cell-width measures it against the
+# section's text. Word ignores the width in the style of the rules there, which all have
+# o:hrstd "t" and none o:hrpct 0, so the width of 60 pt is asked with o:hrpct 0 too, and without
+# o:hrstd. The tables stand 144 pt from the margin, as in that document.
+MERGED_RULE_GRID = [2000, 2000, 2000]
+
+
+def rule_cell_modes(mode: int) -> Doc:
+    after_rule = para(run("Text after the rule"))
+    in_cell = f"in a cell of {RULE_CELL / 20:g} pt"
+    ids = itertools.count(1025)
+
+    def rule(share: int | None = None, points: int = 0, std: str | None = "t",
+             align: str = "center", **props) -> str:
+        return para(written_rule(next(ids), std, share, points, align), **props) + after_rule
+
+    def merged(kind: str, share: int | None) -> str:
+        """A row whose first cell takes two columns of 100 pt, and a row of three cells."""
+        first, second, third = MERGED_RULE_GRID
+        if kind == "gridSpan":
+            row = [cell(rule(share), width(first + second, "dxa") + '<w:gridSpan w:val="2"/>')]
+        else:
+            row = [cell(rule(share), width(first, "dxa") + '<w:hMerge w:val="restart"/>'),
+                   cell(para(), width(second, "dxa") + "<w:hMerge/>")]
+        row.append(cell(para(run("Column 3")), width(third, "dxa")))
+        below = [cell(para(run(f"Column {k}")), width(size, "dxa"))
+                 for k, size in enumerate(MERGED_RULE_GRID, 1)]
+        return rule_table([row, below], MERGED_RULE_GRID, tbl_w=(sum(MERGED_RULE_GRID), "dxa"),
+                          fixed=True, ind=RULE_INDENT)
+
+    asked = [(f"no width, aligned {name}", {"align": align}) for name, align in RULE_ALIGNS]
+    asked += [(f"o:hrpct {share}", {"share": share}) for share in (500, 750)]
+    asked += [("a width of 60 pt", {"points": 60}),
+              ("a width of 60 pt, o:hrpct 0", {"points": 60, "share": 0}),
+              ("a width of 60 pt, o:hrpct 0, no o:hrstd", {"points": 60, "share": 0, "std": None}),
+              ("no width, indented 36 pt left and 18 pt right",
+               {"ind": {"left": 720, "right": 360}})]
+    cases = []
+    for label, options in asked:
+        cases.append((f"in the body, {label}", rule(**options)))
+        cases.append((f"{in_cell}, {label}", cell_table(rule(**options), RULE_CELL, RULE_INDENT)))
+    for kind in ("gridSpan", "hMerge"):
+        for label, share in (("no width", None), ("o:hrpct 500", 500)):
+            cases.append((f"in a cell of two columns of 100 pt, w:{kind}, {label}",
+                          merged(kind, share)))
+    # The text boxes with an mc:Fallback in VML, as Word writes them: a document of mode 12 is
+    # one Word 2007 reads, which knows VML alone.
+    for k, (where, content) in enumerate((
+            ("in a text box of 300 pt", rule),
+            (f"{in_cell} in a text box of 300 pt",
+             lambda: cell_table(rule(), RULE_CELL, None) + para()))):
+        drawing = inline_drawing(next(ids), 300, 60, wps_shape(300, 60, content()))
+        box = vml_box(f"box{k + 1}", "width:300pt;height:60pt", content(), first=k == 0)
+        cases.append((f"{where}, no width", para(shape_run(
+            drawing, fallback=box.removeprefix("<w:r>").removesuffix("</w:r>")))))
+    in_header = [("in the header, no width", rule()),
+                 (f"{in_cell} in the header, no width",
+                  cell_table(rule(), RULE_CELL, RULE_INDENT))]
+
+    def labelled(first: int, those: list[tuple[str, str]]) -> str:
+        return "".join(labelled_case(n, label, space=spacing(before=6),
+                                     page_break_before=n in (11, 19))
+                       + content + para(run(f"After case {n:02d}."))
+                       for n, (label, content) in enumerate(those, first))
+
+    return Doc(
+        f"E-rule-cell-modes-{mode}",
+        "How wide Word draws a horizontal rule (VML o:hr) in a table cell of 200 pt, 144 pt from "
+        "the margin, before mode 15, and the same in the body: without a width, aligned left, "
+        "centre and right; with o:hrpct 500 and 750; with a width of 60 pt, alone, with o:hrpct "
+        "0 and without o:hrstd; in a paragraph indented 36 and 18 pt; in a cell merged with "
+        "w:gridSpan and with w:hMerge; in a text box; and in a header (#1035); in "
+        f"compatibility mode {mode}",
+        labelled(1, cases)
+        + para(run("The cases below this line stand in the header of the next page."),
+               sect=section())
+        + para(run("End of the document.")),
+        mode=mode,
+        headers=(header_part("header1.xml", labelled(len(cases) + 1, in_header)),),
+        last_section=section(refs=HEADER_REFS[:1]),
+    )
+
+
+# What a turned frame changes for the text around a picture (#962; Word takes the turned frame
+# at 90 and 270 degrees and the upright one at 30, as E-picture-turned shows in modes 14 and
+# 15): E-picture-turned-12 asks it of the mode of Word 2007, the two documents below ask which
+# frame wp:align places on the margins, and whether a wrapping polygon turns with its picture.
+# A frame of 144 x 48 pt turned by 90 degrees about its centre is 48 pt wide and 144 pt high,
+# 48 pt right of the upright frame's left side and 48 pt above its top: aligned left, the
+# picture stands at the margin if its turned frame is aligned, else 48 pt to the right of it.
+TURNED_ALIGNED_SIZE = (144, 48)
+TURNED_ALIGNED_DOWN = 62
+# On every side, so that each frame, with these effects or without them, puts the picture
+# elsewhere.
+TURNED_ALIGNED_EFFECTS = (12, 12, 12, 12)
+
+
+def picture_turned_aligned() -> Doc:
+    width, height = TURNED_ALIGNED_SIZE
+    # (label, across, down, effects, space above the anchor paragraph, sentences of its text)
+    cases = [
+        ("aligned left, 62 pt below the paragraph's top", "left",
+         ("paragraph", TURNED_ALIGNED_DOWN), (0, 0, 0, 0), 0, 30),
+        ("aligned right, 62 pt below the paragraph's top", "right",
+         ("paragraph", TURNED_ALIGNED_DOWN), (0, 0, 0, 0), 0, 30),
+        ("aligned center and top", "center", ("margin", "top"), (0, 0, 0, 0), 0, 30),
+        # Its text starts 408.65 pt down the page, above every reading of the picture's top.
+        ("aligned center and bottom", "center", ("margin", "bottom"), (0, 0, 0, 0), 396, 31),
+        ("aligned left and top, effectExtent 12 pt on every side", "left", ("margin", "top"),
+         TURNED_ALIGNED_EFFECTS, 0, 30),
+    ]
+    body = ""
+    for n, (label, across, down, effects, before, sentences) in enumerate(cases, 1):
+        picture = picture_run(anchored_drawing(
+            n, width, height,
+            drawing_picture("image1.png", width, height, turn=' rot="5400000"'),
+            across=("margin", across), down=down, wrap=wrap_square(), effects=effects))
+        body += (para(run(f"Case {n:02d}: {label}"), keep_next=True, page_break_before=n > 2)
+                 + para(picture + run(wrap_text(n, sentences)),
+                        space=spacing(before=before, after=24)))
+    return Doc(
+        "E-picture-turned-aligned",
+        "Which frame Word aligns on the margins, the turned or the upright one, for a floating "
+        "picture of 144 x 48 pt turned by 90 degrees and wrapped square (wp:align left, right, "
+        "center, top and bottom), and whether its effectExtent counts there",
+        body + para(run("End of the document.")),
+        run_default_fonts=LIBERATION_FONTS,
+        media=(PATTERN_PICTURE,),
+        last_section=section(size=LETTER),
+    )
+
+
+# An L without symmetry, the picture and its wrapping polygon: a bar of 36 pt at the left of the
+# frame of 144 x 96 pt and one of 24 pt at its bottom. Upright, its right side is narrow above
+# and wide below; turned by 90 degrees it is wide above and narrow below; the frame's side is
+# straight. The frame starts 36 pt left of the margin, which leaves no text at its left.
+TURNED_L = ((0, 0), (0, 21600), (21600, 21600), (21600, 16200), (5400, 16200), (5400, 0), (0, 0))
+TURNED_L_PICTURE = ("image1.png",
+                    bitmap_png([[x < 3 or y >= 6 for x in range(12)] for y in range(8)], 12))
+TURNED_L_SIZE = (144, 96)
+TURNED_L_PLACE = (-36, 40)
+
+
+def picture_turned_tight() -> Doc:
+    width, height = TURNED_L_SIZE
+    across, down = TURNED_L_PLACE
+    cases = [
+        ("tight, an L as polygon, not turned", "", (0, 0, 0, 0)),
+        ("tight, an L as polygon, rot 1800000 (30 degrees)", ' rot="1800000"', (0, 0, 0, 0)),
+        ("tight, an L as polygon, rot 5400000 (90 degrees)", ' rot="5400000"', (0, 0, 0, 0)),
+        # As Word saves a picture turned by 90 degrees.
+        ("tight, an L as polygon, rot 5400000, effectExtent t and b 24 pt", ' rot="5400000"',
+         (0, 24, 0, 24)),
+    ]
+    body = ""
+    for n, (label, turn, effects) in enumerate(cases, 1):
+        picture = picture_run(anchored_drawing(
+            n, width, height, drawing_picture("image1.png", width, height, turn=turn),
+            across=("margin", across), down=("paragraph", down),
+            wrap=wrap_tight(TURNED_L, True), effects=effects))
+        body += (para(run(f"Case {n:02d}: {label}"), keep_next=True, page_break_before=n == 3)
+                 + para(picture + run(wrap_text(n, 34)), space=spacing(after=24)))
+    return Doc(
+        "E-picture-turned-tight",
+        "Whether the wrapping polygon (wp:wrapPolygon) of a picture wrapped tight turns with "
+        "it: an L without symmetry on a picture of 144 x 96 pt that shows the same L, not "
+        "turned, turned by 30 and by 90 degrees, and by 90 degrees with the effectExtent of "
+        "24 pt above and below that Word writes",
+        body + para(run("End of the document.")),
+        run_default_fonts=LIBERATION_FONTS,
+        media=(TURNED_L_PICTURE,),
+        last_section=section(size=LETTER),
+    )
+
+
+def vml_picture_turned(mode: int = 15) -> Doc:
+    # As E-picture-turned's cases of DrawingML: a floating frame of 144 x 72 pt, 72 pt from the
+    # margin and 40 pt below its paragraph's top, with text around it, and one in a line.
+    turns = (("not turned (to compare)", ""), ("rotation:90", ";rotation:90"),
+             ("rotation:30", ";rotation:30"))
+    width, height = PATTERN_SIZE
+    body = ""
+    for n, (said, turn) in enumerate(turns, 1):
+        picture = vml_floating("image1.png", f"r{n}", PATTERN_SIZE, n, ("margin", TURNED_ACROSS),
+                               ("text", TURNED_DOWN), turn, wrap="square", first=n == 1)
+        body += (labelled_case(n, f"VML, floating, w10:wrap square, {said}",
+                               page_break_before=n == 3)
+                 + para(picture + run(wrap_text(n, 28)))
+                 + para(run(f"C{n:02d} the paragraph below"), space=spacing(after=24)))
+    for n, (said, turn) in enumerate(turns, len(turns) + 1):
+        picture = vml_frame("image1.png", f"r{n}", f"width:{width}pt;height:{height}pt{turn}")
+        # Turned in the room of its upright frame, it reaches 36 pt above that.
+        body += (labelled_case(n, f"VML, in line, {said}", space=spacing(after=36),
+                               page_break_before=n == 5)
+                 + para(run(f"C{n:02d} the line above") + line_break_run()
+                        + run("Before the picture ") + picture + run(" after it.")
+                        + line_break_run() + run(f"C{n:02d} the line below it"))
+                 + para(run(f"C{n:02d} the paragraph below"), space=spacing(after=36)))
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-vml-picture-turned{suffix}",
+        "What room Word gives a turned VML picture of 144 x 72 pt (rotation:90 and rotation:30 "
+        "in the style of a v:shape), that of its turned or of its upright frame: floating with "
+        "text around it (w10:wrap square), 72 pt from the margin and 40 pt below its paragraph, "
+        f"and in a line of text, each beside one not turned; compatibility mode {mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+        run_default_fonts=LIBERATION_FONTS,
+        media=(PATTERN_PICTURE,),
+        last_section=section(size=LETTER),
+    )
+
+
 # Package parts.
 
 
@@ -16087,9 +18660,10 @@ def relationships(rels: list[tuple[str, ...]]) -> str:
 
 def picture_ids(xml: str) -> list[str]:
     """The relationship ids by which a part's markup names its pictures (a DrawingML
-    a:blip's r:embed, a VML v:imagedata's r:id), each once, in the order of first use."""
+    a:blip's r:embed, the r:id of a VML v:imagedata or v:fill), each once, in the order of
+    first use."""
     return list(dict.fromkeys(re.findall(
-        r'<(?:a:blip|v:imagedata)\s[^>]*?\br:(?:embed|id)="([^"]+)"', xml)))
+        r'<(?:a:blip|v:imagedata|v:fill)\s[^>]*?\br:(?:embed|id)="([^"]+)"', xml)))
 
 
 def part_rels(doc: Doc, name: str, xml: str) -> list[tuple[str, str, str]]:
