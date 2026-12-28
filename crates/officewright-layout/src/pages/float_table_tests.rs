@@ -1741,3 +1741,23 @@ fn no_word_is_lost_below_a_floating_table_almost_as_tall_as_the_page() {
     };
     assert!(message.starts_with("a line does not go around a floating object it holds"));
 }
+
+#[test]
+fn a_table_that_starts_below_several_floating_tables_is_laid_out_once() {
+    // Three floating tables of 10 pt, 25 apart, over which the table of the text, as wide as
+    // the column, would run: it starts below the last, its one row laid out once.
+    crate::tables::BANDS_LAID.with(|bands| bands.set(0));
+    let (pages, report) = body(|style| {
+        let mut blocks: Vec<Block> = [40.0, 65.0, 90.0]
+            .map(|y| floating(style, (260.0, 10.0), on_page(20.0, y)))
+            .into();
+        blocks.push(words(style, 1));
+        blocks.push(table_of(vec![row(style, 60.0)], 260.0, None).into());
+        blocks
+    });
+    assert_eq!(tables(&pages[0])[3], [20.0, 100.0, 280.0, 160.0]);
+    assert_eq!(report, []);
+    let laid = crate::tables::BANDS_LAID.with(std::cell::Cell::get);
+    // The floating tables' one band each, and the table of the text's.
+    assert_eq!(laid, 4);
+}

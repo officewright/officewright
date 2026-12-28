@@ -2653,8 +2653,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let gap = above.map_or(0.0, |above| {
                 paragraph::space_after(self.document, above.props()).0
             });
-            let top = (self.cursor + gap).max(start);
-            let room = self.text_bottom()? - top;
+            let mut top = (self.cursor + gap).max(start);
+            let mut room = self.text_bottom()? - top;
             let block = if pieces == 0 && header > 0 && !empty {
                 Some(self.lay_out_header(&prepared, &mut repeats, flowed.section))
             } else {
@@ -2679,11 +2679,38 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     };
                     laid.get_or_insert_with(|| prepared.lay_out(band, &mut context))
                 };
-                // The footnotes its cells reference take room from the piece.
-                let mut piece_room = room;
-                if cell_notes {
-                    (piece_room, notes) =
-                        self.table_room((&prepared, current), (top, room), flags, flowed.section)?;
+                // A table whose start would run into a floating table starts below it, as
+                // those of `contract-usds-agile-task-order` after its floating tables would
+                // (a hypothesis, as no Word render shows one). What the piece would take
+                // tells, so that the band, which may be long, is laid out once.
+                let mut piece_room;
+                let fits = |room: f64| block.is_none_or(|block| block <= room + EPSILON);
+                loop {
+                    // The footnotes its cells reference take room from the piece.
+                    piece_room = room;
+                    if cell_notes {
+                        (piece_room, notes) = self.table_room(
+                            (&prepared, current),
+                            (top, room),
+                            flags,
+                            flowed.section,
+                        )?;
+                    }
+                    let below = (pieces == 0)
+                        .then(|| prepared.trial(current, Some(piece_room), flags))
+                        .flatten()
+                        .and_then(|trial| {
+                            self.floating_table_met((top, top + trial.height), edges)
+                        });
+                    let Some(below) = below else {
+                        break;
+                    };
+                    start = below;
+                    top = below;
+                    room = self.text_bottom()? - top;
+                    if !fits(room) {
+                        break;
+                    }
                 }
                 let mut context = Context {
                     document: self.document,
@@ -2694,7 +2721,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     measured: &mut measured,
                 };
                 let budget = &mut self.table_budget;
-                prepared.piece(current, (Some(piece_room), budget), flags, &mut context)
+                fits(room)
+                    .then(|| {
+                        prepared.piece(current, (Some(piece_room), budget), flags, &mut context)
+                    })
+                    .flatten()
             };
             let Some(piece) = piece else {
                 let uncut = if prepared.ties_rows(band) {
@@ -2736,16 +2767,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 )?;
                 continue;
             };
-            // A table whose start would run into a floating table starts below it, as those
-            // of `contract-usds-agile-task-order` after its floating tables would. A
-            // hypothesis, as no Word render shows one, as is that its later pieces, which run
-            // over a floating table further down, stay where they are.
-            if let Some(below) = self.floating_table_met((top, top + piece.drawn.height.0), edges) {
-                if pieces == 0 {
-                    start = below;
-                    laid = None;
-                    continue;
-                }
+            // Later pieces, which run over a floating table further down, stay where they
+            // are (a hypothesis).
+            if pieces > 0
+                && self
+                    .floating_table_met((top, top + piece.drawn.height.0), edges)
+                    .is_some()
+            {
                 self.report_table_over_object(&flowed.location);
             }
             if piece.drawn.height.0 > room + EPSILON {

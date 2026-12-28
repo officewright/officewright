@@ -579,6 +579,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// Lays out the content of the cells of band `band`, each at its width, for
     /// [`piece`](Self::piece) to put on pages.
     pub(crate) fn lay_out(&self, band: usize, context: &mut Context<'d, '_, '_>) -> LaidBand<'d> {
+        #[cfg(test)]
+        BANDS_LAID.with(|bands| bands.set(bands.get() + 1));
         let rows = self.bands.get(band).cloned().unwrap_or(0..0);
         let mut labels = Labels {
             list: self.labels,
@@ -1854,6 +1856,12 @@ fn vertical_lines(cells: &[(&Placed, &Cell)], table: &TableBorders) -> Vec<(usiz
             conflict(end, start).map(|border| (line, border))
         })
         .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bands laid out on this thread, for tests.
+    pub(crate) static BANDS_LAID: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The labels of a table's paragraphs, taken in reading order.
