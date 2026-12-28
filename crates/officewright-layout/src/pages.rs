@@ -2712,9 +2712,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     start = below;
                     top = below;
                     room = self.text_bottom()? - top;
-                    if !fits(room) {
-                        break;
-                    }
                 }
                 let mut context = Context {
                     document: self.document,

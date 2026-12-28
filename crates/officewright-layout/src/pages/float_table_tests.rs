@@ -1856,3 +1856,57 @@ fn a_floating_table_of_a_chain_that_moves_leaves_nothing_on_the_page_it_left() {
         [0, 1]
     );
 }
+
+#[test]
+fn header_rows_that_a_floating_table_leaves_no_room_start_the_next_page_together() {
+    // The floating table is from 20 to 120 and leaves 60 pt below it: room for one of the
+    // two header rows of 40 pt of the table of the text, not for both.
+    let (pages, _) = body(|style| {
+        let header = |_| row(style, 40.0).with_header(true);
+        let mut rows: Vec<Row> = (0..2).map(header).collect();
+        rows.push(row(style, 20.0));
+        vec![
+            floating(style, (100.0, 100.0), from_text(160.0, 0.0)),
+            words(style, 1),
+            table_of(rows, 200.0, None).into(),
+        ]
+    });
+    assert_eq!(tables(&pages[0]).len(), 1);
+    assert_eq!(tables(&pages[1]).len(), 3);
+}
+
+#[test]
+fn text_of_a_floating_table_past_any_edge_of_the_page_is_reported() {
+    // A table wider or taller than the page of 300 by 200 keeps the place it is given:
+    // text past the left edge, the top and the bottom is reported too.
+    let past = |rows: usize, width: f64, x: f64, y: f64| {
+        let (page, report) = {
+            let document = document(CompatMode::Word2013, |style| {
+                let rows = (0..rows).map(|_| row(style, 40.0)).collect();
+                let table = table_of(rows, width, Some(on_page(x, y))).into();
+                headed(style, vec![table, line(style, "H")])
+            });
+            let (mut laid, report) = lay(&document);
+            (laid.pages.remove(0), report)
+        };
+        let reported = report.entries().iter().any(|entry| {
+            entry
+                .message()
+                .starts_with("a floating table wider or taller than its page")
+        });
+        (tables(&page)[0], reported)
+    };
+    assert_eq!(
+        past(1, 400.0, -50.0, 50.0),
+        ([-50.0, 50.0, 350.0, 90.0], true)
+    );
+    assert_eq!(
+        past(6, 100.0, 30.0, -50.0),
+        ([30.0, -50.0, 130.0, -10.0], true)
+    );
+    assert_eq!(past(6, 100.0, 30.0, 0.0), ([30.0, 0.0, 130.0, 40.0], true));
+    assert_eq!(
+        past(1, 100.0, 30.0, 50.0),
+        ([30.0, 50.0, 130.0, 90.0], false)
+    );
+}
