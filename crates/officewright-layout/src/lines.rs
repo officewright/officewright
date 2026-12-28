@@ -2030,6 +2030,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // Where the content after a pending tab ends, from the tab's end, until the tab
         // is settled: spaces after it change the tab's width but are not content.
         let mut segment_content: Option<f64> = None;
+        // Whether the spaces the line wraps at hang past the text after the pending tab.
+        let mut hangs = false;
         let units: Vec<Unit> = self.units.get(start..end).unwrap_or(&[]).to_vec();
         // The spaces after the last piece of content hang past the end of the line, in
         // pieces of their own: those before the break that ends the line, and those
@@ -2050,17 +2052,24 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             })
             .map_or(0, |index| index + 1);
         for (index, unit) in units.iter().enumerate() {
-            if let UnitKind::Tab { item } = unit.kind {
-                // The tab after a pending one settles it; the line's content then ends
-                // at this tab's end, unless the tab hangs.
+            // The tab after a pending one settles it; the line's content then ends at this
+            // tab's end, unless the tab hangs. So do the spaces a line wraps at after an
+            // absolute position tab: they hang past its text, which ends at the place or is
+            // centred on it without them (`E-ptab`, case 05b, for the end; for the middle a
+            // hypothesis until a Word render, #785).
+            if matches!(unit.kind, UnitKind::Tab { .. }) || (hangs && index == last_content) {
                 if let (Some(origin), Some(offset)) = (
                     cursor.settle_into(&mut pieces, segment),
                     segment_content.take(),
                 ) {
                     content_end = Pt(origin + offset);
                 }
+            }
+            if let UnitKind::Tab { item } = unit.kind {
                 let hanging = index >= last_content;
-                let (x, width, leader) = if let Some(tab) = self.position_tab(item) {
+                let position_tab = self.position_tab(item);
+                hangs = position_tab.is_some() && fit.end_kind == LineEnd::Wrap;
+                let (x, width, leader) = if let Some(tab) = position_tab {
                     cursor.position_tab(self.position_stop(tab, right))
                 } else {
                     let rule = if item >= self.label_end() {
@@ -5317,6 +5326,60 @@ mod tests {
                 "{base:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_spaces_a_line_wraps_at_hang_past_the_text_at_a_position_tab() {
+        use crate::ir::TabStop;
+        use PositionTabAlignment::{Center, End};
+        // As in `E-ptab`, case 05b: "AAA", a tab and "AA  " in a column of 60 pt, which has no
+        // room for the word of 48 pt after them.
+        let lay = |alignment: Option<PositionTabAlignment>, text: &'static str| {
+            let make = move |style| {
+                let tab = alignment.map(|to| position_tab(to, PositionTabBase::Margins, style));
+                let mut inlines = vec![
+                    Inline::text("AAA", style),
+                    tab.unwrap_or_else(|| Inline::tab(style)),
+                ];
+                for (index, text) in text.split('\t').enumerate() {
+                    inlines.extend((index > 0).then(|| Inline::tab(style)));
+                    inlines.push(Inline::text(text, style));
+                }
+                inlines
+            };
+            let stop = TabStop::default().with_position(Pt(60.0));
+            let props = ParagraphProps::default().with_tabs([stop.with_kind(TabKind::End)]);
+            let mut lines = extents(&lay(make, props, 60.0).0);
+            lines.truncate(1);
+            lines
+        };
+        let wraps = "AA  AAAAAAAA";
+        assert_eq!(
+            lay(Some(End), wraps),
+            [[(0.0, 18.0), (18.0, 48.0), (48.0, 60.0), (60.0, 65.0)]]
+        );
+        assert_eq!(
+            lay(Some(Center), wraps),
+            [[(0.0, 18.0), (18.0, 24.0), (24.0, 36.0), (36.0, 41.0)]]
+        );
+        // After an ordinary tab they take room before the stop, as they do at the end of the
+        // paragraph after either tab.
+        let inside = [[(0.0, 18.0), (18.0, 43.0), (43.0, 55.0), (55.0, 60.0)]];
+        assert_eq!(lay(None, wraps), inside);
+        assert_eq!(lay(None, "AA  "), inside);
+        assert_eq!(lay(Some(End), "AA  "), inside);
+        // Only those the line wraps at hang, not those before an ordinary tab on it.
+        assert_eq!(
+            lay(Some(Center), "AA  \tA AAAAAAAA"),
+            [[
+                (0.0, 18.0),
+                (18.0, 21.5),
+                (21.5, 38.5),
+                (38.5, 51.5),
+                (51.5, 57.5),
+                (57.5, 60.0)
+            ]]
+        );
     }
 
     #[test]
