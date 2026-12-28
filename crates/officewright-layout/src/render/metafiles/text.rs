@@ -145,8 +145,17 @@ impl Painter<'_, '_, '_> {
         // Where the text before ended.
         let mut end = Ok(None);
         while let Some(text) = texts.next() {
-            let at = if text.follows { end? } else { None };
-            let at = at.unwrap_or(place.of(text.at));
+            let at = match end {
+                Ok(at) => at,
+                Err(_) if !text.follows => None,
+                Err(why) if shows(text) => return Err(why),
+                // Nothing to see at a place that is not known, where another may go on.
+                Err(_) => {
+                    all.push(Vec::new());
+                    continue;
+                }
+            };
+            let at = at.filter(|_| text.follows).unwrap_or(place.of(text.at));
             let mut drawn = Vec::new();
             end = Ok(None);
             let goes_on = texts.peek().is_some_and(|next| next.follows);
@@ -606,9 +615,12 @@ impl Sized {
     }
 }
 
-/// The average width of the characters of `face` in ems, as the first versions of the OS/2
-/// table define it (`xAvgCharWidth`): the small letters and the space, each counted as often as
-/// it comes in a thousand characters of English. Arial and Times New Roman still say that one.
+/// The average width of the characters of `face` in ems, as versions 0 to 2 of the OS/2 table
+/// define it (`xAvgCharWidth`): the small letters and the space, each counted as often as it
+/// comes in a thousand characters of English. Arial and Times New Roman still say that one,
+/// which the tables of the fonts with their metrics do not. Later versions count all glyphs
+/// alike, which makes the average of Calibri a quarter larger: that this one serves for every
+/// font is a hypothesis until a Word render (#898).
 fn average_width(face: &FontFace) -> f64 {
     const SHARES: [u16; 26] = [
         64, 14, 27, 35, 100, 20, 14, 42, 63, 3, 6, 35, 20, 56, 56, 17, 4, 49, 56, 71, 31, 10, 18,
@@ -1157,6 +1169,11 @@ mod tests {
         assert_eq!(drawn(&[&start(0), &texts]).len(), 1);
         let said = refused(vec![minimal()], &[&start(1), &texts]);
         assert!(said.contains("no font has"), "{said}");
+        // A blank one takes nothing away, and one after it is at no known place either.
+        let blank = [write("AB", [-200, 50], &[]), write(" ", [50, 50], &[])];
+        assert_eq!(drawn(&[&start(1), &blank]), [""; 0]);
+        let said = refused(vec![minimal()], &[&start(1), &blank, &texts[1..]]);
+        assert!(said.contains("no font has"), "{said}");
     }
 
     #[test]
@@ -1304,6 +1321,22 @@ mod tests {
             report.iter().any(|said| said.starts_with(named)),
             "{report:?}"
         );
+        // A code it lacks is no letter of another font.
+        let (lines, notes, _) = one(vec![minimal(), symbols()], "Officewright Twin", "A\u{F042}");
+        assert_eq!(lines, None);
+        let why = "the symbols of \"Officewright Twin\" are in no other font";
+        assert!(notes.concat().contains(why), "{notes:?}");
+        // The space of a symbol font is one in every font, here underlined, to be seen.
+        let asked = Asked {
+            family: "Webdings",
+            flags: [0, 1, 0, 2],
+            ..PLAIN
+        };
+        let set = [on_the_baseline(), font(asked)].concat();
+        let records = [set, vec![write("\u{F020}", [10, 50], &[9])]].concat();
+        let book = book(vec![minimal()]);
+        let (lines, notes, _) = picture(Fonts::new(&book), &records, square(), square());
+        assert!(lines.is_some_and(|lines| !lines.is_empty()) && notes.is_empty());
         // Another font of symbols that is not there: no letter in their place, nor what a third
         // has for the code.
         for fonts in [vec![minimal()], vec![minimal(), symbols()]] {
