@@ -2549,6 +2549,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn says_whether_every_bit_of_a_part_is_set_with_and_without_filters() {
+        // Four rows of four bytes, the last byte of the third not all ones.
+        let mut plain = [[0xFF_u8; 4]; 4];
+        plain[2][3] = 0xFE;
+        let part = |x, y, width, height| Part {
+            x,
+            y,
+            width,
+            height,
+        };
+        for filtered in [false, true] {
+            let rows: Vec<u8> = plain
+                .iter()
+                .flat_map(|row| filtered.then_some(0).into_iter().chain(*row))
+                .collect();
+            let of = PixelRows {
+                width: 4,
+                bits_per_pixel: 8,
+                filtered,
+            };
+            // The rows down to the end of the part, as they are read.
+            let set = |part, check| {
+                let (read, _) = of.cost(part).unwrap();
+                of.cut(&rows[..read], part, check).unwrap().1
+            };
+            assert!(set(part(0, 0, 3, 4), true), "{filtered}");
+            assert!(set(part(0, 0, 4, 2), true), "{filtered}");
+            assert!(!set(part(0, 0, 4, 3), true), "{filtered}");
+            assert!(!set(part(3, 1, 1, 3), true), "{filtered}");
+            assert!(!set(part(0, 0, 3, 4), false), "{filtered}");
+        }
+    }
+
+    #[test]
     fn cuts_parts_only_within_the_allowance() {
         // Half of 100 rows of 100 bytes and that of their filter type: the first 50 rows, or
         // all, are read, and 50 rows compressed.
