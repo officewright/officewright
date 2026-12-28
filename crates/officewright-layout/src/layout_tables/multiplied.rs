@@ -1322,14 +1322,14 @@ mod tests {
         // A list of classes is not searched, and what is no class definition is not either.
         assert_eq!(class_steps(&be(&[1, 0, 5_000]), 0), 1);
         assert_eq!(class_steps(&[], 0), 1);
-        // 100 rules of one glyph before, one more taken and one after, whose class definitions
-        // have so many ranges that the search takes 5, 2 and 4 steps: 12 with the rule, and
-        // once 2 for the class of the glyph itself.
+        // 100 rules of one glyph before, two more taken and four after, whose class
+        // definitions have so many ranges that a search takes 5, 2 and 4 steps: 26 with the
+        // rule, and once 2 for the class of the glyph itself.
         let (before, taken, after) = (ranges(1_024), ranges(16), ranges(256));
         let parts: [&[u16]; 3] = [&before, &taken, &after];
-        let rule = [1, 9, 2, 9, 1, 9, 0];
+        let rule = [1, 9, 3, 9, 9, 4, 9, 9, 9, 9, 0];
         let chained = by_sets(2, &[1, 1, 3], &parts, &[Some(100)], &rule);
-        assert_eq!(at_each(&[lookup(6, &[chained])]), [1, 151, 1, 1]);
+        assert_eq!(at_each(&[lookup(6, &[chained])]), [1, 326, 1, 1]);
         // A context that is not chained has the one: here of 5 steps, 6 with the rule, and
         // once 5.
         let plain = by_sets(2, &[1, 1, 3], &[&before], &[Some(100)], &[2, 0, 9]);
@@ -1512,10 +1512,16 @@ mod tests {
 
     #[test]
     fn a_lookup_counts_the_search_for_each_glyph_in_its_set_of_marks() {
-        // Three sets: two glyphs too far from each other for a page, 5,000, and 512 in a row.
-        let sets: [Vec<u16>; 3] = [vec![1, 2, 3, 515], wide(), vec![2, 1, 3, 514, 0]];
-        let mut gdef = be(&[1, 2, 0, 0, 0, 0, 14, 1, 3]);
-        let mut at = 4 + 4 * 3;
+        // Four sets: two glyphs too far from each other for a page, 5,000, 512 in a row, and
+        // 513.
+        let sets: [Vec<u16>; 4] = [
+            vec![1, 2, 3, 515],
+            wide(),
+            vec![2, 1, 3, 514, 0],
+            vec![2, 1, 3, 515, 0],
+        ];
+        let mut gdef = be(&[1, 2, 0, 0, 0, 0, 14, 1, 4]);
+        let mut at = 4 + 4 * 4;
         for set in &sets {
             gdef.extend(be(&[0, at]));
             at += 2 * u16::try_from(set.len()).expect("small");
@@ -1535,6 +1541,7 @@ mod tests {
                 (&[0x10, 0][..], 1),
                 (&[0x10, 1], 6),
                 (&[0x10, 2], 0),
+                (&[0x10, 3], 1),
                 (&[0], 0),
             ];
             for (flag, filter) in sets {
@@ -1553,6 +1560,19 @@ mod tests {
             each,
             [8 + 40 * 2, 8 + 40 * (2 + 2 * 9)].map(|steps: u64| steps.div_ceil(8))
         );
+        // Positioning: the set's for the glyph next to it too, which is compared, then looked
+        // for in the set of pairs, by its class, or in the coverage of those that join on.
+        let pairs = be(&[1, 10, 0, 0, 0, 1, 1, 3]);
+        let classes = be(&[2, 16, 0, 0, 22, 22, 1, 1, 1, 1, 3, 2, 0]);
+        let joins = be(&[1, 6, 0, 1, 1, 3]);
+        for (kind, subtable, own) in [(2, pairs, 8), (2, classes, 2), (3, joins, 1)] {
+            let gpos = repeated(kind, &[0x10, 1], 40, &subtable);
+            let data = crate::testing::with_layout(minimal(), (b"GPOS", b"kern"), &[gpos], &[0]);
+            let costs = costs(&with_table(data, b"GDEF", &gdef), 0);
+            let each = [2, 3].map(|glyph| costs.start(false, 0, std::iter::once(glyph)).visits);
+            let steps = [8 + 40 * 2, 8 + 40 * (2 + 1 + 6 + own)];
+            assert_eq!(each, steps.map(|steps: u64| steps.div_ceil(8)), "{kind}");
+        }
     }
 
     #[test]
@@ -1662,6 +1682,44 @@ mod tests {
         assert!((0..30_000).all(|index| many.most(true, index) == 38));
         let start = |index| many.start(true, index, [2, 3].into_iter()).visits;
         assert_eq!((start(0), start(29_999)), (1 + 38, 2 * 38));
+    }
+
+    #[test]
+    fn a_lookup_with_too_much_to_keep_does_not_change_the_others() {
+        // Its costs change from each of 5,000 glyphs to the next, 40 KB, more than may be kept
+        // of the file: it counts at every glyph as at its costliest, 81 steps at most and four
+        // besides. The other tries nothing.
+        let classes: Vec<u16> = [1, 0, 5_000]
+            .into_iter()
+            .chain([1, 2].repeat(2_500))
+            .collect();
+        let rule: Vec<u16> = [40, 0].into_iter().chain([2; 39]).collect();
+        let sets = [None, Some(1), Some(2)];
+        let changing = by_sets(2, &[2, 1, 0, 4_999, 0], &[&classes], &sets, &rule);
+        let single = be(&[1, 6, 0, 1, 1, 3]);
+        let lookups = [lookup(5, &[changing]), lookup(1, &[single])];
+        let data = with_lookups(minimal(), &lookups, &[0]);
+        let costs = costs(&data, 0);
+        assert_eq!([0, 1].map(|index| costs.most(true, index)), [11, 1]);
+        let start = costs.start(true, 0, [0, 1, 2].into_iter());
+        assert_eq!((start.visits, start.finding), (3 * 11, 0));
+    }
+
+    #[test]
+    fn each_lookup_has_its_own_costs_whichever_is_worked_out_first() {
+        // The rules of the first lead to the third.
+        let rules = |count, rule: &[u16]| {
+            let rules = by_sets(1, &[1, 1, 3], &[], &[Some(count)], rule);
+            lookup(5, &[rules])
+        };
+        let lookups = [
+            rules(100, &[2, 1, 9, 0, 2]),
+            rules(50, &[2, 0, 9]),
+            rules(200, &[2, 0, 9]),
+        ];
+        let costs = costs(&with_lookups(minimal(), &lookups, &[0]), 0);
+        let most = [0, 1, 2].map(|index| costs.most(true, index));
+        assert_eq!(most, [26, 13, 51]);
     }
 
     #[test]
