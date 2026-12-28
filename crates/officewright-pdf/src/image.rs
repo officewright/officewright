@@ -369,9 +369,10 @@ impl ImageAllowance {
     /// touched.
     const TIMES: usize = 4;
 
-    /// The pixels of a document: fifty screenshots of 5 million pixels each whose files are
-    /// as good as empty.
-    const PIXELS: u64 = 1 << 28;
+    /// The pixels of a document. Drawings of a few lines at 600 dpi and scans in black and
+    /// white have a hundred and more for each byte of their files, and a report has dozens of
+    /// them, which take a third of this. All of it takes about ten seconds.
+    const PIXELS: u64 = 1 << 30;
 
     /// How many pixels for each byte of its file's data an image may have before the
     /// allowance is touched: a screenshot has 10 to 50.
@@ -3285,6 +3286,28 @@ pub(crate) mod tests {
             Image::from_bytes(colours_out_of_reach(500).0),
             Err(Error::DecodedImagesTooLarge { path: None })
         ));
+    }
+
+    #[test]
+    fn a_document_has_the_pixels_of_dozens_of_large_drawings_and_no_more_than_a_gigabyte() {
+        // 28 pages of 5100 by 6600 pixels in black and white, scanned at 600 dpi: 300 KB each.
+        let mut allowance = ImageAllowance::default();
+        for _ in 0..28 {
+            allowance.work(5100 * 6600, 300_000).unwrap();
+        }
+        // 60 plots of 8 by 6 inches at 600 dpi, of 120 KB each.
+        let mut allowance = ImageAllowance::default();
+        for _ in 0..60 {
+            allowance.work(4800 * 3600, 120_000).unwrap();
+        }
+        // Pictures of one colour, whose files are as good as empty.
+        let mut allowance = ImageAllowance::default();
+        for _ in 0..16 {
+            allowance.work(8192 * 8192, 0).unwrap();
+        }
+        let refused = allowance.work(1, 0).unwrap_err();
+        assert!(matches!(refused, Problem::AllowanceUsedUp), "{refused:?}");
+        allowance.work(64, 1).unwrap();
     }
 
     #[test]
