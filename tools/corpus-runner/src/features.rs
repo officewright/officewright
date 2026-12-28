@@ -39,7 +39,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 160] = [
+pub const MESSAGES: [(&str, Option<&str>); 161] = [
     // Paragraphs: borders and shading (phase 1).
     // Not required of the first release (decided 2026-12-28): phase 1 of the plan names single,
     // thick and double borders only. Outside documents have others: of 2,286,
@@ -210,6 +210,7 @@ pub const MESSAGES: [(&str, Option<&str>); 160] = [
     ("a chain of linked text boxes", None),
     ("a turned text box", None),
     ("the columns of a text box", None),
+    ("the text of a text box that does not wrap it", None),
     ("wordart", None),
     ("line numbers (w:lnnumtype)", None),
     ("page borders (w:pgborders)", None),
@@ -644,6 +645,12 @@ mod tests {
             (
                 "a chain of linked text boxes (wps:linkedTxbx, or mso-next-textbox in VML) is \
                  drawn with all its text in its first box",
+                Class::NotRequired,
+            ),
+            (
+                "the text of a text box that does not wrap it (wps:bodyPr wrap=\"none\", or \
+                 mso-wrap-style:none in VML) is drawn on one line past the sides of the box, whose \
+                 frame is as wide as written, here and wherever else the document has one",
                 Class::NotRequired,
             ),
             (

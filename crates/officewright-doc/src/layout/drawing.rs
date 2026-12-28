@@ -358,6 +358,7 @@ impl<'a> Translator<'a> {
                 .with_blocks(blocks)
                 .with_insets(insets)
                 .with_anchor(anchor)
+                .with_wraps_text(!runs_past_sides(text_box))
                 .with_fit(fit)
                 .with_fill(fill)
                 .with_outline(outline),
@@ -367,7 +368,7 @@ impl<'a> Translator<'a> {
     /// Lists, once per document each, what a text box has that the IR does not hold:
     /// each is looked for until it is listed.
     fn list_text_box_features(&mut self, text_box: TextBox<'a>) {
-        let features: [Feature<'a>; 8] = [
+        let features: [Feature<'a>; 9] = [
             (
                 Once::TextBoxLinked,
                 TextBox::is_linked,
@@ -382,6 +383,11 @@ impl<'a> Translator<'a> {
                 Once::TextBoxVertical,
                 |text_box| text_box.text_direction() != TextBoxDirection::Horizontal,
                 "vertical text in a text box (wps:bodyPr vert, or layout-flow in VML) is drawn across, here and wherever else the document has some",
+            ),
+            (
+                Once::TextBoxUnwrapped,
+                runs_past_sides,
+                "the text of a text box that does not wrap it (wps:bodyPr wrap=\"none\", or mso-wrap-style:none in VML) is drawn on one line past the sides of the box, whose frame is as wide as written, here and wherever else the document has one",
             ),
             (
                 Once::TextBoxWordArt,
@@ -823,16 +829,22 @@ fn wrap_side(side: Option<WrapSide>) -> ir::WrapSide {
     }
 }
 
+/// Whether the lines of `text_box` run past its sides rather than wrap there. Vertical text is
+/// drawn across, where the side it does not wrap at in Word is not the side of the box: it
+/// wraps, so that it stays inside a narrow box.
+fn runs_past_sides(text_box: TextBox<'_>) -> bool {
+    !text_box.wraps_text() && text_box.text_direction() == TextBoxDirection::Horizontal
+}
+
 /// How tall the frame of `text_box` is, whose text is `whole` in the IR or lacks something of
 /// Word's, and may keep `apart` paragraphs that Word joins. Word cuts off or fits the text as it
 /// lays it out itself. Where ours is laid out otherwise, its height says nothing of Word's: the
 /// frame keeps the height written, and no text is cut off. That is so for a chain of boxes,
-/// whose text is all in the first, vertical text, columns, WordArt, text that does not wrap and
-/// paragraphs kept apart; and, for a box fitted to its text, where something is left out or the
-/// box is shaped, since Word keeps the text inside the shape.
+/// whose text is all in the first, vertical text, columns, WordArt and paragraphs kept apart;
+/// and, for a box fitted to its text, where something is left out or the box is shaped, since
+/// Word keeps the text inside the shape.
 fn text_box_fit(text_box: TextBox<'_>, whole: bool, apart: bool) -> ir::TextBoxFit {
     let otherwise = apart
-        || !text_box.wraps_text()
         || text_box.is_linked()
         || text_box.text_direction() != TextBoxDirection::Horizontal
         || text_box.columns() > 1

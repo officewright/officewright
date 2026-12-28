@@ -32,7 +32,7 @@ use officewright_opc::{Limits, Package, Part, PartName};
 /// The kinds of content, each with the words of which an entry of the layout's report
 /// about it names one, in lower case: words of the messages the layout and the translation
 /// write for it, specific enough not to be found in a message about something else.
-pub const KINDS: [(&str, &[&str]); 21] = [
+pub const KINDS: [(&str, &[&str]); 22] = [
     (
         "chart",
         &["a chart is left out", "a drawing that shows no picture"],
@@ -104,6 +104,12 @@ pub const KINDS: [(&str, &[&str]); 21] = [
     ),
     ("rotated text box", &["a turned text box"]),
     ("linked text box", &["a chain of linked text boxes"]),
+    // A horizontal text whose lines run past the sides of the box: how the layout places them,
+    // and that it does not widen a frame fitted to them, no reference shows yet.
+    (
+        "text box without wrapping",
+        &["the text of a text box that does not wrap it"],
+    ),
     // Tables and floating objects in a text box: basic text boxes hold paragraphs only.
     (
         "text box content",
@@ -783,19 +789,22 @@ fn attribute<'t>(tag: &'t StartTag, namespaces: &[NsId], local: &str) -> Option<
 
 /// An open element the scan keeps: what the kinds that depend on its content need.
 enum Open {
-    /// A DrawingML shape: whether it holds a text box, whether it is turned, and whether it
-    /// is a straight line, which the layout draws.
+    /// A DrawingML shape: whether it holds a text box, whether it is turned, whether it is a
+    /// straight line, which the layout draws, and whether its horizontal text does not wrap.
     Shape {
         text: bool,
         turned: bool,
         line: bool,
+        unwrapped: bool,
     },
     /// A VML shape outside an embedded object: whether it holds a text box or a picture,
-    /// and whether its style turns it.
+    /// whether its style turns it, and what that says of the wrapping of its text
+    /// ([`unwrapped`]).
     Vml {
         text: bool,
         picture: bool,
         turned: bool,
+        unwrapped: Option<bool>,
         /// Its `id` and `o:spid`, which a box that is in no chain names as its next.
         names: [Option<String>; 2],
         /// Whether the body's text wraps around it square or top and bottom, or tight or
@@ -1043,6 +1052,16 @@ fn style_property<'s>(style: &'s str, property: &str) -> Option<&'s str> {
         let (name, value) = declaration.split_once(':')?;
         (name.trim().eq_ignore_ascii_case(property)).then(|| value.trim())
     })
+}
+
+/// Whether a VML style leaves the text of a box unwrapped (`mso-wrap-style`), `None` where it
+/// does not say. The style of the shape goes before that of its `v:textbox`.
+fn unwrapped(style: &str) -> Option<bool> {
+    match style_property(style, "mso-wrap-style")? {
+        "none" => Some(true),
+        "square" => Some(false),
+        _ => None,
+    }
 }
 
 /// Whether a rotation, in DrawingML's units of 1/60,000 degree or VML's degrees (a number
@@ -1405,6 +1424,7 @@ fn start(
                     text: false,
                     turned: false,
                     line: false,
+                    unwrapped: false,
                 });
             }
             "txbx" | "linkedTxbx" => {
@@ -1422,6 +1442,15 @@ fn start(
             }
             "bodyPr" if !matches!(tag.attribute(None, "vert"), Some("horz") | None) => {
                 found.insert("vertical text");
+            }
+            "bodyPr" if tag.attribute(None, "wrap") == Some("none") => {
+                if let Some(Open::Shape { unwrapped, .. }) = open
+                    .iter_mut()
+                    .rev()
+                    .find(|e| matches!(e, Open::Shape { .. }))
+                {
+                    *unwrapped = true;
+                }
             }
             _ => {}
         }
@@ -1581,6 +1610,7 @@ fn start(
                 text: false,
                 picture: false,
                 turned: style_property(style, "rotation").is_some_and(turns),
+                unwrapped: unwrapped(style),
                 names: [
                     tag.attribute(None, "id").map(str::to_owned),
                     tag.attribute(Some(names.o), "spid").map(str::to_owned),
@@ -1597,10 +1627,16 @@ fn start(
             let style = tag.attribute(None, "style").unwrap_or_default();
             // A box that names itself as the next is in no chain, as Word writes some
             // (business/report-hhs-usability-test-report.docx); officewright-doc reads it so.
-            let shape = open.iter().rev().find_map(|element| match element {
-                Open::Vml { names, .. } => Some(names),
-                _ => None,
-            });
+            let (shape, by_shape) = open
+                .iter()
+                .rev()
+                .find_map(|element| match element {
+                    Open::Vml {
+                        names, unwrapped, ..
+                    } => Some((Some(names), *unwrapped)),
+                    _ => None,
+                })
+                .unwrap_or_default();
             let next = style_property(style, "mso-next-textbox")
                 .map(|next| next.strip_prefix('#').unwrap_or(next))
                 .filter(|next| !next.is_empty());
@@ -1612,6 +1648,8 @@ fn start(
             if style_property(style, "layout-flow").is_some_and(|flow| flow.starts_with("vertical"))
             {
                 found.insert("vertical text");
+            } else if by_shape.or_else(|| unwrapped(style)) == Some(true) {
+                found.insert("text box without wrapping");
             }
             if let Some(Open::Vml { text, .. }) = open
                 .iter_mut()
@@ -1688,11 +1726,19 @@ fn end(element: Open, open: &mut [Open], hiding: &Hiding, found: &mut BTreeSet<&
                 paragraph.section.extend(own);
             }
         }
-        Open::Shape { text, turned, line } => {
+        Open::Shape {
+            text,
+            turned,
+            line,
+            unwrapped,
+        } => {
             if !text && !line {
                 found.insert("shape");
             } else if text && turned {
                 found.insert("rotated text box");
+            }
+            if text && unwrapped {
+                found.insert("text box without wrapping");
             }
         }
         Open::Vml {
@@ -2252,6 +2298,32 @@ pub(crate) mod tests {
                 "linked text box",
             ),
             (
+                shape(&format!(r#"{TEXT}<wps:bodyPr vert="horz" wrap="none"/>"#)),
+                "text box without wrapping",
+            ),
+            (
+                pict(r#"<v:rect style="mso-wrap-style:none"><v:textbox/></v:rect>"#),
+                "text box without wrapping",
+            ),
+            (
+                pict(
+                    r#"<v:rect style="mso-wrap-style:tight"><v:textbox style="mso-wrap-style:none"/></v:rect>"#,
+                ),
+                "text box without wrapping",
+            ),
+            // Vertical text that does not wrap is drawn across and wraps, which its own entry
+            // says.
+            (
+                shape(&format!(r#"{TEXT}<wps:bodyPr vert="vert270" wrap="none"/>"#)),
+                "vertical text",
+            ),
+            (
+                pict(
+                    r#"<v:rect style="mso-wrap-style:none"><v:textbox style="layout-flow:vertical"/></v:rect>"#,
+                ),
+                "vertical text",
+            ),
+            (
                 shape("<wps:txbx><w:txbxContent><w:tbl/></w:txbxContent></wps:txbx>"),
                 "text box content",
             ),
@@ -2391,6 +2463,15 @@ pub(crate) mod tests {
             shape(TEXT),
             shape(&format!(r#"<wps:bodyPr vert="horz"/><wps:spPr><a:xfrm rot="0"/></wps:spPr>{TEXT}"#)),
             pict(r#"<v:rect style="rotation:0"><v:textbox style="layout-flow:horizontal"/></v:rect>"#),
+            // Text that wraps, as the shape's style says before that of its v:textbox, and a
+            // line, which has no text.
+            shape(&format!(r#"{TEXT}<wps:bodyPr wrap="square"/>"#)),
+            pict(
+                r#"<v:rect style="mso-wrap-style:square"><v:textbox style="mso-wrap-style:none"/></v:rect>"#,
+            ),
+            shape(
+                r#"<wps:spPr><a:prstGeom prst="line"/></wps:spPr><wps:bodyPr wrap="none"/>"#,
+            ),
             pict(r#"<v:shape><v:imagedata r:id="rId2"/></v:shape>"#),
             pict(r#"<v:shape><v:imagedata r:id="rId8"/></v:shape>"#),
             pict(r#"<v:shape><v:imagedata r:id="rId9"/></v:shape>"#),
@@ -3327,6 +3408,10 @@ pub(crate) mod tests {
             (
                 "linked text box",
                 "a chain of linked text boxes (wps:linkedTxbx, or mso-next-textbox in VML) is drawn with all its text in its first box",
+            ),
+            (
+                "text box without wrapping",
+                "the text of a text box that does not wrap it (wps:bodyPr wrap=\"none\", or mso-wrap-style:none in VML) is drawn on one line past the sides of the box, whose frame is as wide as written, here and wherever else the document has one",
             ),
             ("text box content", "tables in text boxes are not drawn yet"),
             (

@@ -294,29 +294,15 @@ fn a_box_whose_text_is_not_laid_out_as_word_does_keeps_its_height_and_all_its_te
             p("x")
         ))
     };
-    // VML says how the text wraps in the style of the shape, as Word writes it, or of the
-    // `v:textbox`.
-    let in_vml = |shape: &str, text_box: &str, fit: &str| {
-        let fit = if fit.is_empty() { "f" } else { "t" };
-        pict(&format!(
-            r#"<v:rect style="width:100pt;height:50pt;{shape}"><v:textbox style="{text_box}mso-fit-shape-to-text:{fit}"><w:txbxContent>{}</w:txbxContent></v:textbox></v:rect>"#,
-            p("x")
-        ))
-    };
-    let vml_shape = |fit: &str| in_vml("mso-wrap-style:none", "", fit);
-    let vml_text_box = |fit: &str| in_vml("", "mso-wrap-style:none;", fit);
     let fit = "<a:spAutoFit/>";
     let with = |attributes: &'static str| move |fit: &str| boxed(&p("x"), attributes, fit);
     let (runs_on, cut) = (ir::TextBoxFit::RunsOn, ir::TextBoxFit::Cut);
     type Box<'a> = &'a dyn Fn(&str) -> String;
-    let cases: [(&str, Box<'_>, ir::TextBoxFit); 8] = [
+    let cases: [(&str, Box<'_>, ir::TextBoxFit); 5] = [
         ("vertical text", &with(r#"vert="vert270""#), runs_on),
         ("columns", &with(r#"numCol="2""#), runs_on),
         ("WordArt", &with(r#"fromWordArt="1""#), runs_on),
         ("a chain", &chained, runs_on),
-        ("one line", &with(r#"wrap="none""#), runs_on),
-        ("one line, by the VML shape", &vml_shape, runs_on),
-        ("one line, by the v:textbox", &vml_text_box, runs_on),
         ("an ellipse", &shaped, cut),
     ];
     for (name, run, unfitted) in cases {
@@ -326,6 +312,91 @@ fn a_box_whose_text_is_not_laid_out_as_word_does_keeps_its_height_and_all_its_te
             fits(&translation),
             [runs_on, unfitted, runs_on, unfitted],
             "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_text_of_a_text_box_wraps_unless_the_document_says_it_does_not() {
+    // In DrawingML as `wrap` of `wps:bodyPr` (§21.1.2.1.1), in VML in the style of the shape,
+    // as Word writes it, or else of the `v:textbox`. A value that is missing or none of the
+    // two leaves the text wrapped.
+    const ENTRY: &str = "the text of a text box that does not wrap it (wps:bodyPr wrap=\"none\", or mso-wrap-style:none in VML) is drawn on one line past the sides of the box, whose frame is as wide as written, here and wherever else the document has one";
+    let drawing = |attributes: &str| boxed(&p("x"), attributes, "");
+    let fitted = |attributes: &str| boxed(&p("x"), attributes, "<a:spAutoFit/>");
+    let vml = |shape: &str, text_box: &str| {
+        pict(&format!(
+            r#"<v:rect style="width:100pt;height:50pt;{shape}"><v:textbox style="{text_box}"><w:txbxContent>{}</w:txbxContent></v:textbox></v:rect>"#,
+            p("x")
+        ))
+    };
+    let (cut, to_text, runs_on) = (
+        ir::TextBoxFit::Cut,
+        ir::TextBoxFit::ToText,
+        ir::TextBoxFit::RunsOn,
+    );
+    let cases = [
+        (drawing(""), true, cut),
+        (drawing(r#"wrap="square""#), true, cut),
+        (drawing(r#"wrap="""#), true, cut),
+        (drawing(r#"wrap="NONE""#), true, cut),
+        (drawing(r#"wrap="tight""#), true, cut),
+        (drawing(r#"wrap="none""#), false, cut),
+        (fitted(r#"wrap="square""#), true, to_text),
+        (fitted(r#"wrap="none""#), false, to_text),
+        (vml("", ""), true, cut),
+        (vml("mso-wrap-style:square", ""), true, cut),
+        (vml("mso-wrap-style:none", ""), false, cut),
+        (vml("", "mso-wrap-style:none"), false, cut),
+        (
+            vml("mso-wrap-style:square", "mso-wrap-style:none"),
+            true,
+            cut,
+        ),
+        (
+            vml("mso-wrap-style:none", "mso-wrap-style:square"),
+            false,
+            cut,
+        ),
+        (
+            vml("mso-wrap-style:tight", "mso-wrap-style:none"),
+            false,
+            cut,
+        ),
+        (
+            vml("mso-wrap-style:none", "mso-fit-shape-to-text:t"),
+            false,
+            to_text,
+        ),
+        // Text that is laid out in another way than Word's keeps the height written, and what
+        // is vertical in Word wraps, since it is drawn across.
+        (drawing(r#"wrap="none" numCol="2""#), false, runs_on),
+        (drawing(r#"wrap="none" fromWordArt="1""#), false, runs_on),
+        (drawing(r#"wrap="none" vert="vert270""#), true, runs_on),
+        (
+            vml("mso-wrap-style:none", "layout-flow:vertical"),
+            true,
+            runs_on,
+        ),
+    ];
+    for (run, wraps, fit) in cases {
+        // Twice, since what a box has is listed once per document.
+        let translation = translate(&open(&format!("<w:p>{run}{run}</w:p>")));
+        for inline in paragraphs(&translation)[0].inlines() {
+            let text_box = text_box(inline);
+            assert_eq!(
+                (text_box.wraps_text(), text_box.fit()),
+                (wraps, fit),
+                "{run}"
+            );
+        }
+        let entries = translation.left_out().iter();
+        let named = entries.filter(|entry| entry.message() == ENTRY).count();
+        assert_eq!(
+            named,
+            usize::from(!wraps),
+            "{run}: {:?}",
+            listed(&translation)
         );
     }
 }

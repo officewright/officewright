@@ -531,12 +531,12 @@ fn reports_the_values_of_text_boxes_the_readers_do_not_take() {
     let body = format!(
         "<w:p><w:r>{}</w:r><w:r>{}</w:r></w:p>",
         drawing(&format!(
-            r#"<wps:spPr><a:xfrm rot="1.5"/></wps:spPr>{}<wps:bodyPr lIns="x" anchor="middle" vertOverflow="cut" vert="sideways" numCol="17" fromWordArt="maybe"/>"#,
+            r#"<wps:spPr><a:xfrm rot="1.5"/></wps:spPr>{}<wps:bodyPr lIns="x" anchor="middle" vertOverflow="cut" vert="sideways" numCol="17" wrap="tight" fromWordArt="maybe"/>"#,
             txbx(&p("Bad"))
         )),
         pict(&vml_box(
-            "width:10pt;height:10pt;rotation:x;v-text-anchor:center",
-            r#"inset="1q,2pt" style="layout-flow:diagonal;mso-layout-flow-alt:sideways;mso-fit-shape-to-text:yes""#,
+            "width:10pt;height:10pt;rotation:x;v-text-anchor:center;mso-wrap-style:tight",
+            r#"inset="1q,2pt" style="mso-wrap-style:through;layout-flow:diagonal;mso-layout-flow-alt:sideways;mso-fit-shape-to-text:yes""#,
             &p("Bad too"),
         )),
     );
@@ -546,6 +546,7 @@ fn reports_the_values_of_text_boxes_the_readers_do_not_take() {
         [
             r#"wps:bodyPr lIns="x" is not valid; it is ignored"#,
             r#"wps:bodyPr anchor="middle" is not valid; it is ignored"#,
+            r#"wps:bodyPr wrap="tight" is not valid; it is ignored"#,
             r#"wps:bodyPr vertOverflow="cut" is not valid; it is ignored"#,
             r#"a:xfrm rot="1.5" is not valid; it is ignored"#,
             r#"wps:bodyPr vert="sideways" is not valid; it is ignored"#,
@@ -554,6 +555,8 @@ fn reports_the_values_of_text_boxes_the_readers_do_not_take() {
             r#"v:textbox inset="1q" is not valid; it is ignored"#,
             r#"v:shape style="v-text-anchor:center" is not valid; it is ignored"#,
             r#"v:textbox style="mso-fit-shape-to-text:yes" is not valid; it is ignored"#,
+            r#"v:shape style="mso-wrap-style:tight" is not valid; it is ignored"#,
+            r#"v:textbox style="mso-wrap-style:through" is not valid; it is ignored"#,
             r#"v:shape style="rotation:x" is not valid; it is ignored"#,
             r#"v:textbox style="mso-layout-flow-alt:sideways" is not valid; it is ignored"#,
             r#"v:textbox style="layout-flow:diagonal" is not valid; it is ignored"#,
@@ -568,6 +571,7 @@ fn reports_the_values_of_text_boxes_the_readers_do_not_take() {
     assert_eq!(text_box.text_direction(), TextBoxDirection::Horizontal);
     assert!(!text_box.is_word_art());
     assert_eq!(text_box.columns(), 1);
+    assert!(text_box.wraps_text());
     let vml = vml_text_boxes(&document)[0];
     let insets = vml.insets();
     assert_eq!((insets.left(), insets.top()), (Pt(7.2), Pt(2.0)));
@@ -575,6 +579,7 @@ fn reports_the_values_of_text_boxes_the_readers_do_not_take() {
     assert_eq!(vml.rotation(), 0.0);
     assert_eq!(vml.text_direction(), TextBoxDirection::Horizontal);
     assert!(!vml.grows_to_fit());
+    assert!(vml.wraps_text());
 }
 
 #[test]

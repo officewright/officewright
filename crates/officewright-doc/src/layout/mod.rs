@@ -405,6 +405,7 @@ enum Once {
     RuleFill = 1 << 59,
     ColumnOrder = 1 << 60,
     FormCheckBox = 1 << 61,
+    TextBoxUnwrapped = 1 << 62,
 }
 
 impl<'a> Translator<'a> {

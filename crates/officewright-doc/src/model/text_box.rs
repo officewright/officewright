@@ -392,8 +392,9 @@ impl<'a> TextBox<'a> {
     }
 
     /// Whether its text wraps at the width of the box: not where `wps:bodyPr` has `wrap`
-    /// `none`, or the `style` of the VML shape or its `v:textbox` `mso-wrap-style:none`. The
-    /// layout wraps it all the same.
+    /// `none`, or the `style` of the VML shape or its `v:textbox` `mso-wrap-style:none`. It
+    /// wraps where the document does not say, the default of `wrap` in ECMA-376 Part 1,
+    /// §21.1.2.1.1, or says something else.
     // reason: only the translation into the layout IR asks for it.
     #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
     pub(crate) fn wraps_text(self) -> bool {
