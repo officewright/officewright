@@ -1178,7 +1178,7 @@ mod tests {
         type Tabbed<'a> = (PositionTabAlignment, &'a str);
         // The text before the first tab, the tabs, each with the text after it, their base
         // and the indents; the width, and the lines the paragraph takes in it.
-        let cases: [(&str, &[Tabbed<'_>], _, _, f64, usize); 20] = [
+        let cases: [(&str, &[Tabbed<'_>], _, _, f64, usize); 19] = [
             // A tab to the end takes no room of its own.
             ("AA", &[(End, "A")], margins, none, 18.0, 1),
             // The middle of the column is not before the end of the text before the tab.
@@ -1194,15 +1194,13 @@ mod tests {
                 66.0,
                 1,
             ),
-            // Between indents of 10 and 4: the middle is 3 pt right of the column's, and the
+            // Between indents of 10 and 4: the middle is 5 pt right of the column's, and the
             // text ends 4 pt before its edge.
-            ("AAAAA", &[(Center, "A")], indents, start, 74.0, 1),
+            ("AAAAA", &[(Center, "A")], indents, start, 70.0, 1),
             ("A", &[(End, "A")], indents, start, 26.0, 1),
-            // Text after a tab from the margins goes on past the end indent, before one not.
-            ("AAAA", &[(End, "AAAA")], margins, end, 48.0, 1),
+            // The text ends at the end indent for both bases.
+            ("AAAA", &[(End, "AAAA")], margins, end, 68.0, 1),
             ("AAAA", &[(End, "AAAA")], indents, end, 68.0, 1),
-            // The text before the first of them does not: "AAAAAA AAAAAA" and the indent.
-            ("AAAAAA AAAAAA", &[(End, "A")], margins, end, 94.5, 1),
             // The first line starts at 8, and the tab goes from 14 to the indent at 20.
             ("A", &[(Start, "AA")], indents, hanging, 32.0, 1),
             // An ordinary tab after centred text goes to a stop that depends on the column:
@@ -1213,8 +1211,8 @@ mod tests {
             // One after text at the end reaches the end of the line in every column, and the
             // text after it goes to the next.
             ("A", &[(End, "AA\tAA")], margins, none, 18.0, 2),
-            // Spaces before a tab hang past the end indent, up to the tab's place.
-            ("AAAA    ", &[(End, "A")], margins, end, 44.0, 1),
+            // Spaces before a tab take room before its place.
+            ("AAAA    ", &[(End, "A")], margins, end, 60.0, 1),
             // Past the start, and past the end after text at the end, a tab goes to the next
             // line in every column: the widest line counts.
             ("AA", &[(Start, "AAA")], margins, none, 18.0, 2),
@@ -1392,6 +1390,17 @@ mod tests {
             (row, None, end(-10.8), None, (67.2, 1), (97.2, 1)),
             (row, None, end(-5.4), None, (72.6, 1), (102.6, 1)),
             (row, None, none, None, (78.0, 1), (78.0, 2)),
+            // The first line starts 30 pt before the others, so that a column of 24 pt would
+            // hold it, with the stop at 30. But the paragraph takes 37.2 pt for "AAA" on a
+            // later line, and there the next stop is 72, on the line from 61.2 on.
+            (
+                "ArAAA\t",
+                None,
+                start(30.0).with_first_line(Pt(-30.0)).with_end(Pt(-10.8)),
+                None,
+                (37.2, 1),
+                (61.2, 1),
+            ),
             // A tab does not stay on the line after a space that hangs past the end; on the
             // next line, the space hangs at the end of the first.
             ("AAAArAAA \t", None, none, None, (44.5, 1), (42.0, 2)),
@@ -1459,22 +1468,13 @@ mod tests {
                 (14.5, 1),
                 (14.5, 1),
             ),
-            // Text after a tab from the margins has the end indent for an ordinary tab: 20 pt
-            // past the number, where the stop at 72 lies from a column of 72 on.
-            (
-                "\tLAAcRAAAA\t ",
-                None,
-                start(20.0).with_end(Pt(20.0)),
-                None,
-                (64.0, 2),
-                (72.0, 2),
-            ),
             // Text after a second tab to the end goes to the next line in every column, and
             // there with all that follows before mode 15. In mode 15 the ordinary tab does.
             ("r\trARAA AAA", None, none, None, (38.5, 2), (42.0, 3)),
-            // The middle of the column is not past the end indent; in a column of no width it
-            // is not either, but the end indent alone takes 40.
-            ("cR", None, end(40.0), None, (80.0, 1), (80.0, 1)),
+            // An end indent past the middle of the column: the middle is at the end of the
+            // line, and centred text needs its half after it, 43 + 3 + 40.
+            ("cR", None, end(40.0), None, (40.0, 1), (40.0, 1)),
+            ("cA", None, end(40.0), None, (86.0, 1), (86.0, 1)),
         ];
         for (content, label, indent, stop, old, new) in cases {
             for (mode, (width, lines)) in [(Word2007, old), (Word2010, old), (Word2013, new)] {
@@ -1534,7 +1534,7 @@ mod tests {
             let texts = ["A", "AAAA AAA", "", "AA A ", "AAAAAAAA"];
             let none = Indent::default();
             let hanging = none.with_start(Pt(20.0)).with_first_line(Pt(-12.0));
-            let indents = [none, none.with_end(Pt(20.0)), hanging.with_end(Pt(-6.0))];
+            let indents = [none, none.with_end(Pt(20.0)), hanging.with_end(Pt(-20.0))];
             let (mut fonts, mut shaper) = (Fonts::new(&book), Shaper::new());
             let location = Location::default();
             let count = tabs.len().pow(3);

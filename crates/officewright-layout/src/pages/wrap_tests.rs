@@ -512,48 +512,6 @@ fn lines_that_go_on_to_the_next_page_are_laid_out_again_for_it() {
 }
 
 #[test]
-fn a_tab_to_the_margin_leaves_an_object_in_the_end_indent_behind_with_its_page() {
-    use crate::ir::{Indent, PositionTab, PositionTabAlignment};
-    // Four lines fill page 1 down to 100; the next paragraph, 40 pt indented at its end,
-    // anchors a picture that stands in that indent, from 260 to 280, down the rest of the
-    // page. Its lines take 8 words; the fifth, a word and a tab to the end margin with an
-    // `A` after it, goes on to page 2 with the fourth (widow control), where nothing stands
-    // in the indent: the `A` ends at the margin, 280, not at the picture's edge.
-    let document = document(|style, document| {
-        let mut blocks: Vec<Block> = (0..4).map(|_| paragraph(style, Vec::new(), 1)).collect();
-        let object = picture(
-            document,
-            (20.0, 200.0),
-            at(240.0),
-            from_paragraph(0.0),
-            Wrapping::square([0.0; 4]),
-        );
-        let tab = PositionTab::default().with_alignment(PositionTabAlignment::End);
-        blocks.push(
-            Paragraph::new(style)
-                .with_props(exact().with_indent(Indent::default().with_end(Pt(40.0))))
-                .with_inlines([
-                    object,
-                    words(33, style),
-                    Inline::position_tab(tab, style),
-                    Inline::text("A", style),
-                ])
-                .into(),
-        );
-        blocks
-    });
-    let (laid, _) = lay(&document);
-    let pages = &laid.pages;
-    assert_eq!(pages.len(), 2);
-    assert_eq!(words_per_line(&pages[0]), [1, 1, 1, 1, 8, 8, 8]);
-    let places: Vec<_> = parts(&pages[1])
-        .into_iter()
-        .map(|(x, y, _)| (x, y))
-        .collect();
-    assert_eq!(places, [(20.0, 36.0), (20.0, 56.0), (274.0, 56.0)]);
-}
-
-#[test]
 fn objects_no_line_meets_leave_the_layout_as_without_wrapping() {
     // A document laid out with pictures that text would wrap around, where none of its
     // lines meets one, is laid out as with pictures that it does not wrap around: one

@@ -6,7 +6,7 @@ use officewright_core::Pt;
 use officewright_font::{FontBook, FontFace};
 
 use crate::fonts::Fonts;
-use crate::ir::{Document, Inline, Ligatures, LineDash, PositionTabBase, RunStyle};
+use crate::ir::{Document, Inline, Ligatures, LineDash, RunStyle};
 use crate::itemize::{Item, TextRun, itemize, shape_runs};
 use crate::metrics::{self, TypoRule};
 use crate::report::{LayoutReport, Location};
@@ -966,18 +966,6 @@ pub fn check_lines(
             - indent.end().0
             - if first { indent.first_line().0 } else { 0.0 }
             + label_room;
-        // After an absolute position tab from the margins the line goes on past the end
-        // indent, to the column's edge.
-        let room = if line.pieces.iter().any(|piece| {
-            matches!(
-                layout.itemized.items.get(piece_item(piece)),
-                Some(Item::PositionTab(tab, _)) if tab.base() == PositionTabBase::Margins
-            )
-        }) {
-            room + indent.end().0.max(0.0)
-        } else {
-            room
-        };
         let wide = line.width.0 > room.max(0.0) + 1e-6 && line.width.0 > 0.0;
         let beyond = document.settings().compat_mode() < crate::ir::CompatMode::Word2013
             && line.pieces.iter().any(|piece| {

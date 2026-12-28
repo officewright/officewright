@@ -2122,10 +2122,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let mut meets = false;
         for line in layout.lines.iter().skip(first) {
             count_walked();
-            stale |= line.above.0 != 0.0
-                || !line.parts.is_empty()
-                || !line.objects.is_empty()
-                || line.clear.is_some();
+            stale |= line.above.0 != 0.0 || !line.parts.is_empty() || !line.objects.is_empty();
             let line_top = y + line.above.0;
             if line_top >= body.bottom.0 - EPSILON && y > top {
                 break;

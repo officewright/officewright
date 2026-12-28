@@ -304,10 +304,11 @@ pub enum PositionTabAlignment {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PositionTabBase {
-    /// The edges of the column, whatever the paragraph's indents.
+    /// The edges of the column. A place past the paragraph's end indent is the end indent.
     #[default]
     Margins,
-    /// The paragraph's start and end indents.
+    /// The paragraph's start indent and the end edge of the column, as Word measures it. A
+    /// place past the end indent is the end indent.
     Indents,
 }
 
