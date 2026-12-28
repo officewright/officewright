@@ -601,6 +601,27 @@ fn reads_only_so_many_blocks_more_than_the_data_needs() {
 }
 
 #[test]
+fn counts_the_blocks_that_the_bytes_read_do_not_make_up_for() {
+    // 400 empty blocks in 500 bytes, which make up for 7 of them.
+    let bytes = zip(&[TestEntry::deflated("a", b"text").padded(100)]);
+    let read = |blocks| {
+        let mut archive = open(&bytes).unwrap();
+        archive.extra_blocks = AtomicI64::new(blocks);
+        let result = archive.entry(0).unwrap().read();
+        (result.is_ok(), archive.extra_blocks.into_inner())
+    };
+    assert_eq!(read(EXTRA_BLOCKS), (true, EXTRA_BLOCKS - 393));
+    assert_eq!(read(393), (true, 0));
+    assert_eq!(read(392), (false, -1));
+
+    // 800 after 64,000 bytes that take few in the file, which make up for 1,000.
+    let spaces = TestEntry::deflated("a", &[b' '; 64_000]).padded_after(200);
+    let archive = open(&zip(&[spaces])).unwrap();
+    assert_eq!(archive.entry(0).unwrap().read().unwrap().len(), 64_000);
+    assert_eq!(archive.extra_blocks.into_inner(), EXTRA_BLOCKS);
+}
+
+#[test]
 fn reads_many_blocks_that_hold_data() {
     // Each block of random bytes is stored, and holds about 64 KB at most: far fewer
     // blocks than are free.

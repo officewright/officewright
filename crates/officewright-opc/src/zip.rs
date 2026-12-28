@@ -73,16 +73,16 @@ const FLAG_STRONG_ENCRYPTION: u16 = 1 << 6;
 const MAX_DEFLATE_RATIO: u64 = 1032;
 
 /// How many bytes of an entry, compressed and decompressed together, make up for one DEFLATE
-/// block, which then does not count against [`EXTRA_BLOCKS`]: a block takes 2 to 4 µs to
+/// block, which then does not count against [`EXTRA_BLOCKS`]: a block takes 1.5 to 4 µs to
 /// start, whatever it holds, so the time grows with these bytes. Only bytes read so far
 /// count, since the size an entry declares may be a lie.
 const BYTES_PER_BLOCK: usize = 64;
 
 /// The blocks beyond those that the entries of an archive may have together, about a
 /// second's work. Empty blocks take ten bits each and hold nothing, so without a bound a
-/// file of 20 MB takes about half a minute (#968). No entry of the 6462 archives in the test
-/// corpora has more than 3 such blocks, and a writer that flushes its data after each
-/// 20 bytes of a document of 2 MB, with two blocks each time, stays below the bound too.
+/// file of 20 MB takes 23 s on a fast processor (#968). No entry of the 6462 archives in
+/// the test corpora has more than 3 such blocks, and a writer that flushes its data after
+/// each 20 bytes of a document of 2 MB, with two blocks each time, stays below the bound.
 const EXTRA_BLOCKS: i64 = 1 << 18;
 
 /// A ZIP archive held in memory, with its central directory read and checked.
