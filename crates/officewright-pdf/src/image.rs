@@ -2431,14 +2431,23 @@ fn read_png<'t>(
     let planes = [Some(samples), alpha];
     let pixels = u64::from(width) * u64::from(height);
     // The colours that are passed through are cut out of the rows of the file.
-    let apart = [(!pass_through).then_some(samples), alpha];
-    let apart = apart.into_iter().flatten().map(|rows| rows.all(height));
+    let of_planes = [(!pass_through).then_some(samples), alpha];
+    let of_planes = of_planes.into_iter().flatten().map(|rows| rows.all(height));
+    let apart = if !taken_apart {
+        0
+    } else if header.interlaced {
+        header.work().saturating_mul(Reading::PIXEL)
+    } else if keyed.is_some() {
+        Reading::keyed(pixels, size, header.bits == 8 && alpha_bits == 8)
+    } else {
+        Reading::split(size)
+    };
     let reading = Reading {
         file: data.len(),
         rows: size,
-        memory: apart.fold(size, usize::saturating_add),
+        memory: of_planes.fold(size, usize::saturating_add),
         height,
-        pixels: if taken_apart { header.work() } else { 0 },
+        apart,
     };
     cuts.read_png(reading, planes, pixels, &mut allowance.parts);
     let read = |format, whole, cuts| ReadImage {
@@ -2483,8 +2492,11 @@ fn read_png<'t>(
     check_filters(header, &rows)?;
     if pass_through {
         cuts.cut_samples(samples, &rows, &mut allowance.parts);
-        let alpha = keyed
-            .and_then(|keyed| keyed_alpha(header, rows, palette.as_deref(), keyed, alpha_bits));
+        let alpha = keyed.and_then(|keyed| {
+            let row = rows.len() / usize::try_from(height).unwrap_or(usize::MAX).max(1);
+            cuts.undone(&rows, row, &mut allowance.parts);
+            keyed_alpha(header, rows, palette.as_deref(), keyed, alpha_bits)
+        });
         if let Some(alpha) = &alpha {
             let rows = samples_of(1, alpha_bits, false);
             cuts.cut_alpha(rows, alpha, &mut allowance.parts);
@@ -2586,6 +2598,10 @@ fn cut_by_rows(
         (unfiltered, previous) = (vec![0; length], vec![0; length]);
     }
     let mut alpha_row = Vec::new();
+    let mut keyed = keyed.map(|keyed| {
+        let alphas = Alphas::new(header, keyed.palette, keyed.transparency);
+        (alphas, keyed.bits)
+    });
     let mut cut_row = |row: &[u8], blocks: usize| {
         #[cfg(test)]
         ROWS_CUT.with(|rows| rows.set(rows.get() + 1));
@@ -2605,23 +2621,10 @@ fn cut_by_rows(
             };
             let samples = rows.plane(0..channels - 1);
             by_rows.row(&samples, Some(&rows.plane(channels - 1..channels)), blocks);
-        } else if let Some(Keyed {
-            palette,
-            transparency,
-            bits,
-        }) = keyed
-        {
+        } else if let Some((alphas, bits)) = &mut keyed {
             unfiltered.copy_from_slice(bytes);
             unfilter(filter, &mut unfiltered, &previous, pixel);
-            alpha_row.clear();
-            alpha_of_row(
-                header,
-                &unfiltered,
-                palette,
-                transparency,
-                bits,
-                &mut alpha_row,
-            );
+            alphas.of_row(&unfiltered, width, *bits, &mut alpha_row);
             by_rows.row(row, Some(&alpha_row), blocks);
             std::mem::swap(&mut unfiltered, &mut previous);
         } else {
@@ -2714,13 +2717,13 @@ fn keyed_alpha(
     let (mut row, mut previous) = (vec![0; length], vec![0; length]);
     let mut samples = Vec::with_capacity(row_bytes);
     let mut opaque = true;
+    let mut alphas = Alphas::new(header, palette, transparency);
     for y in 0..height {
         let filtered = rows.get(y * (1 + length)..)?.get(..1 + length)?;
         let (&filter, bytes) = filtered.split_first()?;
         row.copy_from_slice(bytes);
         unfilter(filter, &mut row, &previous, pixel.div_ceil(8));
-        samples.clear();
-        opaque &= alpha_of_row(header, &row, palette, transparency, bits, &mut samples);
+        opaque &= alphas.of_row(&row, width, bits, &mut samples);
         std::mem::swap(&mut row, &mut previous);
         // The rows before the next begin where those of the alpha end, or after that.
         let out = apart.as_mut().unwrap_or(&mut rows);
@@ -2733,31 +2736,107 @@ fn keyed_alpha(
     (!opaque).then_some(alpha)
 }
 
-/// Adds the alpha of each pixel of `row`, whose filter is undone, to `samples`, as
-/// [`keyed_alpha`] gives it, and says whether every pixel is opaque.
-fn alpha_of_row(
-    header: Header,
-    row: &[u8],
-    palette: Option<&[u8]>,
-    transparency: &[u8],
-    bits: u8,
-    samples: &mut Vec<u8>,
-) -> bool {
-    let width = usize::try_from(header.width).unwrap_or(usize::MAX);
-    let alpha = (0..width).map(|i| pixel_at(header, row, i, palette, Some(transparency)).1);
-    let (mut byte, mut opaque) = (0, true);
-    for (i, alpha) in alpha.enumerate() {
-        opaque &= alpha == 255;
-        if bits == 8 {
-            samples.push(alpha);
-            continue;
+/// The alpha that the transparency of a file without an alpha channel gives its pixels.
+struct Alphas {
+    of: AlphaOf,
+    /// That of the pixels of a row that are looked at together.
+    together: Vec<u8>,
+}
+
+enum AlphaOf {
+    /// Each value of a pixel of one sample, which has as many bits, at most 8.
+    Value(u8, Box<[u8; 256]>),
+    /// The pixel that is transparent, its bytes, and how many a pixel has.
+    Key(Vec<u8>, usize),
+}
+
+impl Alphas {
+    /// How many pixels of a row are looked at together, so that a row of any length takes no
+    /// more memory than its own.
+    const TOGETHER: usize = 4096;
+
+    fn new(header: Header, palette: Option<&[u8]>, transparency: &[u8]) -> Self {
+        let channels = usize::try_from(header.channels()).unwrap_or(1);
+        let of = if channels == 1 && header.bits <= 8 {
+            let of = |value: u8| {
+                let pixel = [value << (8 - header.bits)];
+                pixel_at(header, &pixel, 0, palette, Some(transparency)).1
+            };
+            let mut values = 0..=u8::MAX >> (8 - header.bits);
+            let of_values = std::array::from_fn(|_| values.next().map_or(255, of));
+            AlphaOf::Value(header.bits, Box::new(of_values))
+        } else {
+            // Each sample of the key has two bytes, and no pixel is as one that needs both where
+            // a pixel has one (11.3.2.1).
+            let bytes = usize::from(header.bits / 8);
+            let samples = transparency.chunks_exact(2).take(channels);
+            let of_sample = samples.filter_map(|sample| match (bytes, sample) {
+                (1, [0, low]) => Some(vec![*low]),
+                (1, _) => None,
+                _ => Some(sample.to_vec()),
+            });
+            AlphaOf::Key(of_sample.flatten().collect(), channels * bytes)
+        };
+        let together = Vec::new();
+        Self { of, together }
+    }
+
+    /// Makes `alpha` that of the first `width` pixels of `row`, whose filter is undone, in
+    /// `bits` bits each, as [`keyed_alpha`] gives it, and says whether every pixel is opaque.
+    fn of_row(&mut self, row: &[u8], width: usize, bits: u8, alpha: &mut Vec<u8>) -> bool {
+        alpha.clear();
+        let bytes = match self.of {
+            AlphaOf::Value(of_pixel, _) => Self::TOGETHER / 8 * usize::from(of_pixel),
+            AlphaOf::Key(_, length) => Self::TOGETHER * length,
+        };
+        let (mut left, mut opaque) = (width, true);
+        for pixels in row.chunks(bytes) {
+            self.look_at(pixels);
+            // The last byte of a row may have bits after its pixels.
+            self.together.truncate(left);
+            left -= self.together.len();
+            opaque &= self.together.iter().fold(255, |all, alpha| all & alpha) == 255;
+            if bits == 1 {
+                alpha.extend(self.together.chunks(8).map(pack));
+            } else {
+                alpha.extend_from_slice(&self.together);
+            }
         }
-        byte |= u8::from(alpha == 255) << (7 - i % 8);
-        if i % 8 == 7 || i + 1 == width {
-            samples.push(std::mem::take(&mut byte));
+        opaque
+    }
+
+    /// Makes `together` the alpha of `pixels`, a byte for each.
+    fn look_at(&mut self, pixels: &[u8]) {
+        let alpha = &mut self.together;
+        alpha.clear();
+        match &self.of {
+            AlphaOf::Value(of_pixel, of_values) => {
+                let of = |value: u8| of_values.get(usize::from(value)).copied().unwrap_or(255);
+                if *of_pixel == 8 {
+                    alpha.extend(pixels.iter().map(|&value| of(value)));
+                    return;
+                }
+                for byte in pixels {
+                    for shift in (0..8).step_by(usize::from(*of_pixel)) {
+                        alpha.push(of(byte << shift >> (8 - of_pixel)));
+                    }
+                }
+            }
+            AlphaOf::Key(key, length) => {
+                let pixels = pixels.chunks_exact(*length);
+                alpha.extend(pixels.map(|pixel| if pixel == key { 0 } else { 255 }));
+            }
         }
     }
-    opaque
+}
+
+/// A byte with a bit for each of the `eight` pixels, or fewer, that is opaque, the first of them
+/// in the highest.
+fn pack(eight: &[u8]) -> u8 {
+    let of_pixels = eight.iter().zip((0..8).rev());
+    of_pixels.fold(0, |byte, (&alpha, shift)| {
+        byte | u8::from(alpha == 255) << shift
+    })
 }
 
 /// The colours and the alpha of the checked rows `data` of an image that has both and is not
@@ -2786,11 +2865,14 @@ fn split(
         bytes: usize::from(header.bits / 8),
     };
     let alpha = rows.plane(channels..channels + 1);
-    let mut opaque = true;
+    let (mut opaque, mut looked_at) = (true, 0);
     unfiltered_rows(&alpha, width, 1, |row| {
+        looked_at += 1 + row.len();
         opaque = row.iter().all(|&a| a == 255);
         opaque
     });
+    let looked_at = alpha.get(..looked_at).unwrap_or(&alpha);
+    cuts.looked_at(looked_at, 1 + width, &mut allowance.parts);
     let alpha = (!opaque).then_some(alpha);
     if let Some(alpha) = &alpha {
         cuts.cut_alpha(plane_of(1), alpha, &mut allowance.parts);
@@ -3855,7 +3937,10 @@ pub(crate) mod tests {
     #[test]
     fn the_parts_of_each_file_are_cut_in_one_reading_each_time_a_document_is_written() {
         // The parts of two files, by turns, and a whole image between them.
-        let (one, other) = (Png::new(40, 30, 2, 8), Png::new(30, 40, 6, 8));
+        // Before a file is read, its filters count as the slowest, which they are here.
+        let slowest = |png| Png { filter: 4, ..png };
+        let one = slowest(Png::new(40, 30, 2, 8));
+        let other = slowest(Png::new(30, 40, 6, 8));
         let whole = Image::from_bytes(Png::new(5, 5, 2, 8).encode()).unwrap();
         let of_one = parts_to_cut(&one.encode(), &[[1, 0, 39, 30], [0, 1, 40, 29]]);
         let of_other = parts_to_cut(&other.encode(), &[[1, 0, 29, 40], [0, 1, 30, 39]]);
@@ -4493,6 +4578,67 @@ pub(crate) mod tests {
 
     /// Held at a time, it leaves no part waiting and has the rows of the image in memory.
     const ALL_HELD: usize = usize::MAX - 1;
+
+    #[test]
+    fn the_alpha_of_a_row_is_that_of_each_of_its_pixels() {
+        // The kinds without an alpha of their own.
+        let kinds = KINDS.iter().filter(|(kind, _)| matches!(kind, 0 | 2 | 3));
+        let kinds = kinds.flat_map(|(kind, depths)| depths.iter().map(move |&bits| (*kind, bits)));
+        // A few pixels, and more than are looked at together.
+        let kinds = kinds.flat_map(|(kind, bits)| [(kind, bits, 21), (kind, bits, 9001)]);
+        for (color_type, bits, width) in kinds {
+            let mut png = Png::new(width, 1, color_type, bits);
+            // The colour of one pixel is that of the last too.
+            *png.pixels.last_mut().unwrap() = png.pixels[4].clone();
+            let row = png.row(&png.pixels);
+            let key: Vec<u8> = (png.pixels[4].iter())
+                .flat_map(|sample| sample.to_be_bytes())
+                .collect();
+            let mut high = key.clone();
+            high[0] ^= 1;
+            let of_palette: Vec<u8> = (0..=255_u8).map(|i| i.wrapping_mul(77)).collect();
+            let transparencies = match color_type {
+                3 => vec![vec![0], vec![255, 0, 255], of_palette],
+                _ => vec![
+                    key.clone(),
+                    high,
+                    [&key[..], &[0, 9]].concat(),
+                    key[1..].to_vec(),
+                ],
+            };
+            for (at, transparency) in transparencies.iter().enumerate() {
+                let header = Header {
+                    width,
+                    height: 1,
+                    bits,
+                    color_type,
+                    interlaced: false,
+                };
+                let palette = png.palette.as_deref();
+                let each = (0..width as usize)
+                    .map(|i| pixel_at(header, &row, i, palette, Some(transparency)).1);
+                let each: Vec<u8> = each.collect();
+                let transparent = each.iter().filter(|&&alpha| alpha == 0).count();
+                assert!(color_type == 3 || (transparent >= 2) == (at == 0 || at == 2));
+                let mut alphas = Alphas::new(header, palette, transparency);
+                let what = format!("{color_type} {bits} {width} {at}");
+                let is_opaque = each.iter().all(|&alpha| alpha == 255);
+                // What an earlier row left goes.
+                let mut alpha = vec![7; 3];
+                let opaque = alphas.of_row(&row, width as usize, 8, &mut alpha);
+                assert_eq!((opaque, &alpha), (is_opaque, &each), "{what}");
+                let opaque = alphas.of_row(&row, width as usize, 1, &mut alpha);
+                let bit = |i: usize| {
+                    each.get(i)
+                        .map_or(0, |&a| u8::from(a == 255) << (7 - i % 8))
+                };
+                let packed =
+                    (0..each.len().div_ceil(8)).map(|byte| (8 * byte..8 * byte + 8).map(bit).sum());
+                let packed: Vec<u8> = packed.collect();
+                assert_eq!((opaque, alpha), (is_opaque, packed), "{what}");
+            }
+        }
+    }
 
     #[test]
     fn parts_cut_row_by_row_are_those_cut_out_of_rows_in_memory() {
@@ -5136,9 +5282,10 @@ pub(crate) mod tests {
         assert_eq!(cut(9, room), ([false, false], 0, 0));
     }
 
-    /// The work that reading `png` and cutting `part` out of it takes, that is known before it
-    /// is read and that of its blocks, and the bytes of the compressed part.
-    fn work(png: &Png, part: [u32; 4]) -> (u64, u64, usize) {
+    /// The work that reading `png` and cutting `part` out of it takes, but for its blocks and
+    /// for what is written, the work of its blocks, and the bytes of the compressed part, whose
+    /// rows have `raw` bytes in each of its planes.
+    fn work(png: &Png, part: [u32; 4], raw: &[u64]) -> (u64, u64, usize) {
         let mut allowance = ImageAllowance::default().with_cutting(u64::MAX, usize::MAX);
         let (_, parts) = with_parts(png, &[part], &mut allowance);
         assert!(parts[0].is_ok());
@@ -5150,18 +5297,41 @@ pub(crate) mod tests {
         assert!(rows.is_ok());
         let blocks = blocks as u64 * 43_000;
         let all = u64::MAX - allowance.parts.work;
-        (all - blocks - 200 * written as u64, blocks, written)
+        // Noise is not compressed, and what has no noise is one plane here.
+        let writing = match raw {
+            [raw] => writing(written, *raw),
+            _ => 75 * raw.iter().sum::<u64>(),
+        };
+        (all - blocks - writing, blocks, written)
+    }
+
+    /// The work of writing `written` bytes of a part whose rows have `raw` bytes.
+    fn writing(written: usize, raw: u64) -> u64 {
+        (270 * written as u64).min(75 * raw)
     }
 
     /// The work of cutting a part of `rows` rows, before which the filters of `unfiltered` bytes
-    /// are undone, and which has `cut` bytes itself.
+    /// are undone, all of the slowest type, and which has `cut` bytes itself.
     fn cutting(rows: u64, unfiltered: u64, cut: u64) -> u64 {
-        400_000 + 200 * rows + 25 * unfiltered + 12 * cut
+        400_000 + 210 * rows + 25 * unfiltered + 5 * cut
     }
 
-    /// The work of reading `png`, of which `pixels` are taken apart, but for its blocks.
-    fn reading(png: &Png, pixels: u64) -> u64 {
-        90 * png.encode().len() as u64 + 10 * png.rows().len() as u64 + 60 * pixels
+    /// The work of reading `png`, whose pixels take `apart` to be taken apart, but for its
+    /// blocks.
+    fn reading(png: &Png, apart: u64) -> u64 {
+        let (file, rows) = (png.encode().len() as u64, png.rows().len() as u64);
+        20 * file + 3 * rows + (39 * rows).min(220 * file) + apart
+    }
+
+    /// `png` with one grey or colour in all its pixels, but for a corner of noise.
+    fn flat(png: Png) -> Png {
+        let (width, colour) = (png.width as usize, png.pixels[0].clone());
+        let pixels = png.pixels.into_iter().enumerate().map(|(i, pixel)| {
+            let in_corner = i % width < 9 && i / width < 9;
+            if in_corner { pixel } else { colour.clone() }
+        });
+        let pixels = pixels.collect();
+        Png { pixels, ..png }
     }
 
     #[test]
@@ -5169,23 +5339,29 @@ pub(crate) mod tests {
         // Half of 100 rows of 100 bytes and that of their filter type. The filters are undone
         // of the rows down to the part's first, and below it of the first pixel; an interlaced
         // image is decoded and has none.
-        for (interlaced, y, expected) in [
+        let kinds = [
             (false, 0, cutting(50, 101 + 49 * 2, 50 * 101)),
             (false, 50, cutting(100, 51 * 101 + 49 * 2, 50 * 101)),
             (true, 0, cutting(50, 0, 50 * 100)),
             (true, 50, cutting(50, 0, 50 * 100)),
-        ] {
+        ];
+        // Noise, whose every byte is written, and pixels that repeat.
+        let kinds = kinds.iter().flat_map(|kind| [(kind, false), (kind, true)]);
+        for (&(interlaced, y, expected), is_flat) in kinds {
             let png = Png {
                 interlaced,
-                filter: 0,
+                filter: 4,
                 ..Png::new(100, 100, 0, 8)
             };
+            let png = if is_flat { flat(png) } else { png };
             let part = [0, y, 100, 50];
-            let (known, blocks, room) = work(&png, part);
-            let reading = reading(&png, if interlaced { 10_000 } else { 0 });
-            assert_eq!(known, reading + expected, "{interlaced} {y}");
+            let raw = 50 * if interlaced { 100 } else { 101 };
+            let (known, blocks, room) = work(&png, part, &[raw]);
+            let reading = reading(&png, if interlaced { 65 * 10_000 } else { 0 });
+            assert_eq!(known, reading + expected, "{interlaced} {y} {is_flat}");
             let read = reading + blocks;
-            let all = read + expected + 200 * room as u64;
+            let all = read + expected + writing(room, raw);
+            assert_eq!(writing(room, raw) < 75 * raw, is_flat);
             let cut = |work: u64, room: usize| {
                 let mut allowance = ImageAllowance::default().with_cutting(work, room);
                 let whole = [0, 0, 100, 100];
@@ -5198,13 +5374,13 @@ pub(crate) mod tests {
             // Just enough, and one byte of the compressed part too few: the time is spent.
             assert_eq!(cut(all, room), (vec![true, false], 0, 0));
             assert_eq!(cut(all - 1, usize::MAX).0, [false, false]);
-            assert!(cut(all - 1, usize::MAX).1 < 200);
+            assert!(cut(all - 1, usize::MAX).1 < 270);
             // Not enough to read the image and to cut a part: nothing is spent.
             assert_eq!(cut(known - 1, 9), (vec![false, false], known - 1, 9));
             // Too little room: each part spends the time to fill it.
             let (parts, left, still) = cut(10 * all, room - 1);
             assert_eq!((parts, still), (vec![false, false], room - 1));
-            let spent = read + 2 * (expected + 200 * (room as u64 - 1));
+            let spent = read + 2 * (expected + writing(room - 1, raw));
             assert_eq!(left, 10 * all - spent);
             // Room for one part and not for two, and time for both, which read the image once.
             assert_eq!(cut(10 * all, 2 * room - 1).0, [true, false]);
@@ -5212,17 +5388,116 @@ pub(crate) mod tests {
         }
         // Pixels of less than a byte: the filters of all the rows are undone. So are those of
         // an alpha, whose pixels are looked at.
-        let png = Png::new(100, 100, 0, 1);
-        let (known, ..) = work(&png, [20, 50, 80, 50]);
-        assert_eq!(known, reading(&png, 0) + cutting(100, 100 * 14, 50 * 11));
         let png = Png {
-            filter: 0,
+            filter: 4,
+            ..Png::new(100, 100, 0, 1)
+        };
+        let (known, ..) = work(&png, [20, 50, 80, 50], &[50 * 11]);
+        assert_eq!(known, reading(&png, 0) + cutting(100, 100 * 14, 50 * 11));
+        // The first row of an alpha of noise shows that it is not opaque.
+        let png = Png {
+            filter: 4,
             ..Png::new(100, 100, 4, 8)
         };
-        let (known, ..) = work(&png, [20, 50, 80, 50]);
-        let alpha = cutting(100, 100 * 101, 50 * 81);
+        let (known, ..) = work(&png, [20, 50, 80, 50], &[50 * 81; 2]);
+        let alpha = cutting(100, 100 * 101, 50 * 81) + 25 * 101;
         let samples = cutting(100, 51 * 101 + 49 * 22, 50 * 81);
-        assert_eq!(known, reading(&png, 10_000) + alpha + samples);
+        let apart = 5 * 100 * 201;
+        assert_eq!(known, reading(&png, apart) + alpha + samples);
+        // An alpha made of a transparent grey, a bit of each pixel, and of a palette, a byte:
+        // the filters of all rows are undone for it.
+        for (color_type, bits, of_a_pixel) in [(0, 1, 20), (3, 8, 5)] {
+            let png = Png {
+                filter: 4,
+                transparency: Some(match bits {
+                    1 => vec![0, 0],
+                    _ => (0..=255_u8).map(|i| i.wrapping_mul(77)).collect(),
+                }),
+                ..Png::new(100, 100, color_type, bits)
+            };
+            let row = 1 + 100_u64.div_ceil(8 / u64::from(bits));
+            let own = 80 / (8 / u64::from(bits));
+            let raw = [50 * (1 + own), 50 * own];
+            let (known, ..) = work(&png, [20, 50, 80, 50], &raw);
+            let unfiltered = match bits {
+                1 => 100 * row,
+                _ => 51 * row + 49 * 22,
+            };
+            let samples = cutting(100, unfiltered, raw[0]);
+            let alpha = cutting(50, 0, raw[1]);
+            let apart = of_a_pixel * 10_000 + 25 * 100 * row;
+            assert_eq!(known, reading(&png, apart) + alpha + samples, "{bits}");
+        }
+    }
+
+    #[test]
+    fn each_filter_type_has_its_own_work_once_the_rows_are_read() {
+        for (filter, of_a_byte) in [(0, 4), (1, 8), (2, 4), (3, 15), (4, 25)] {
+            // The last row alone, before which the filters of all are undone.
+            let png = Png {
+                filter,
+                ..Png::new(100, 100, 0, 8)
+            };
+            let part = [0, 99, 100, 1];
+            let (known, blocks, _) = work(&png, part, &[101]);
+            let all_but_filters = reading(&png, 0) + cutting(100, 0, 101);
+            assert_eq!(known, all_but_filters + of_a_byte * 100 * 101, "{filter}");
+            // Before that, as much as the slowest filter takes must be left.
+            let slowest = all_but_filters + 25 * 100 * 101;
+            for (work, inflated) in [(slowest - 1, 0), (slowest + blocks + 75 * 101, 1)] {
+                let before = INFLATED.with(std::cell::Cell::get);
+                let mut allowance = ImageAllowance::default().with_cutting(work, usize::MAX);
+                let of = |_, _| vec![ImagePart::new(0, 99, 100, 1)];
+                let parts = Image::from_bytes_with_parts(png.encode(), &mut allowance, of);
+                assert_eq!(parts.unwrap()[0].is_ok(), inflated == 1, "{filter}");
+                assert_eq!(INFLATED.with(std::cell::Cell::get) - before, inflated);
+            }
+            // The filters of all rows are undone once more for an alpha made of a colour.
+            let png = Png {
+                transparency: Some(vec![0, 0]),
+                filter,
+                ..Png::new(100, 100, 0, 1)
+            };
+            let (known, ..) = work(&png, [0, 99, 100, 1], &[14, 13]);
+            let apart = 20 * 10_000 + of_a_byte * 100 * 14;
+            let samples = cutting(100, 0, 14) + of_a_byte * 100 * 14;
+            let expected = reading(&png, apart) + samples + cutting(1, 0, 13);
+            assert_eq!(known, expected, "{filter}");
+        }
+    }
+
+    #[test]
+    fn a_document_has_the_work_for_sixty_flat_charts() {
+        // 4000 by 3000 pixels on a transparent ground: lines across it, and twelve bars.
+        let (width, height) = (4000, 3000);
+        let mut rows = Vec::with_capacity(height * (1 + 4 * width));
+        for y in 0..height {
+            rows.push(0);
+            for x in 0..width {
+                let (bar, across) = (x / 330, x % 330);
+                let pixel = match (bar < 12 && across > 80, y % 250) {
+                    (true, _) if y > 2700 - 190 * (bar * 7 % 12) => [40, 20 * bar as u8, 160, 255],
+                    (_, 0..=2) => [200, 200, 200, 255],
+                    _ => [0; 4],
+                };
+                rows.extend(pixel);
+            }
+        }
+        let png = Png {
+            width: width as u32,
+            height: height as u32,
+            ..Png::new(1, 1, 6, 8)
+        };
+        let file = png.encode_with(&compress_to_vec_zlib(&rows, 6));
+        assert!((40_000..400_000).contains(&file.len()), "{}", file.len());
+        let mut allowance = ImageAllowance::default();
+        let CutAllowance { work, by_byte, .. } = allowance.parts;
+        let added = by_byte.0 * file.len() as u64;
+        let part = |width, height| vec![ImagePart::new(0, 1, width, height - 1)];
+        let parts = Image::from_bytes_with_parts(file, &mut allowance, part).unwrap();
+        assert!(parts[0].is_ok());
+        let taken = work + added - allowance.parts.work;
+        assert!(60 * taken <= work + 60 * added, "{taken}");
     }
 
     #[test]
@@ -5239,7 +5514,8 @@ pub(crate) mod tests {
             assert!(parts[0].is_ok());
             (1 << 40) - allowance.parts.work
         };
-        assert_eq!(work(100) - work(0), 100 * (43_000 + 5 * 90));
+        // The image has so few rows that nothing more is decoded for the blocks' own bytes.
+        assert_eq!(work(100) - work(0), 100 * (43_000 + 5 * 20));
         // Damage that shows only after them, in rows in memory and row by row.
         for held in [ALL_HELD, 1] {
             let work = |blocks: usize| {
@@ -5254,17 +5530,23 @@ pub(crate) mod tests {
                 assert_eq!(allowance.parts.room, 1 << 40);
                 (1 << 40) - allowance.parts.work
             };
-            assert_eq!(work(100) - work(0), 100 * (43_000 + 5 * 90), "{held}");
+            assert_eq!(work(100) - work(0), 100 * (43_000 + 5 * 20), "{held}");
         }
     }
 
     #[test]
     fn a_png_file_of_which_no_part_can_be_cut_is_not_decompressed() {
-        let png = Png::new(100, 100, 6, 8);
+        let png = Png {
+            filter: 4,
+            ..Png::new(100, 100, 6, 8)
+        };
         let part = ImagePart::new(1, 0, 99, 100);
-        let (known, ..) = work(&png, [1, 0, 99, 100]);
-        for (work, inflated) in [(known, 1), (1_000_000, 0)] {
-            assert!(inflated == 1 || work < known);
+        let raw = [100 * (1 + 3 * 99), 100 * (1 + 99)];
+        let (known, ..) = work(&png, [1, 0, 99, 100], &raw);
+        // An alpha that turns out to be opaque takes no cutting: enough to read the file and to
+        // cut the colours, but for what is written, and a unit less.
+        let before = known - (cutting(100, 100 * 101, 100 * 100) + 25 * 101);
+        for (work, inflated) in [(before, 1), (before - 1, 0)] {
             let mut allowance = ImageAllowance::default().with_cutting(work, usize::MAX);
             let before = INFLATED.with(std::cell::Cell::get);
             let parts =

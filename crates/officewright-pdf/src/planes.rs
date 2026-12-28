@@ -27,19 +27,37 @@ pub(crate) struct Rows<'a> {
 impl Rows<'_> {
     /// The rows of `channels` alone, of which each sample keeps its high byte.
     pub(crate) fn plane(&self, channels: Range<usize>) -> Vec<u8> {
-        let pixel = self.channels * self.bytes;
-        let length = 1 + self.width * pixel;
-        let rows = self.data.len() / length;
-        let mut plane = Vec::with_capacity(rows * (1 + self.width * channels.len()));
-        let (first, last) = (channels.start * self.bytes, channels.end * self.bytes);
-        for row in self.data.chunks_exact(length) {
-            let Some((filter, pixels)) = row.split_first() else {
+        // The layouts of the pixels there are, each with a loop of its own: colours and alpha
+        // or alpha alone, of 8 and of 16 bits.
+        match (self.channels, self.bytes, channels.start, channels.len()) {
+            (4, 1, 0, 3) => self.kept::<4, 3>([0, 1, 2]),
+            (4, 1, 3, 1) => self.kept::<4, 1>([3]),
+            (2, 1, 0, 1) => self.kept::<2, 1>([0]),
+            (2, 1, 1, 1) => self.kept::<2, 1>([1]),
+            (4, 2, 0, 3) => self.kept::<8, 3>([0, 2, 4]),
+            (4, 2, 3, 1) => self.kept::<8, 1>([6]),
+            (2, 2, 0, 1) => self.kept::<4, 1>([0]),
+            (2, 2, 1, 1) => self.kept::<4, 1>([2]),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The rows with the bytes at the `places` of each pixel, which has `N` bytes, alone.
+    fn kept<const N: usize, const K: usize>(&self, places: [usize; K]) -> Vec<u8> {
+        let rows = self.data.chunks_exact(1 + self.width * N);
+        let length = 1 + self.width * K;
+        let mut plane = vec![0; rows.len() * length];
+        for (row, kept) in rows.zip(plane.chunks_exact_mut(length)) {
+            let (Some((filter, pixels)), Some((first, kept))) =
+                (row.split_first(), kept.split_first_mut())
+            else {
                 continue;
             };
-            plane.push(*filter);
-            for pixel in pixels.chunks_exact(pixel) {
-                let kept = pixel.get(first..last).unwrap_or_default();
-                plane.extend(kept.iter().step_by(self.bytes));
+            *first = *filter;
+            for (pixel, kept) in pixels.chunks_exact(N).zip(kept.chunks_exact_mut(K)) {
+                for (byte, &place) in kept.iter_mut().zip(&places) {
+                    *byte = pixel.get(place).copied().unwrap_or_default();
+                }
             }
         }
         plane

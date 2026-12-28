@@ -200,10 +200,10 @@ impl CutAllowance {
 
     /// The work for each byte of a file, 125 nanoseconds, so that a document with 100 MB of
     /// cropped pictures takes at most 21.5 seconds. Photos of 12 million pixels take 45 to 80
-    /// for each byte of a JPEG file of 3.3 to 0.9 MB, and 25 of a PNG file; screenshots of 8
-    /// million pixels take 50, 120 with an alpha that is opaque everywhere, and are counted as
-    /// 190 with another. Pictures that compress better take more, but are small: the work beside
-    /// that of the files is enough for 150 of them.
+    /// for each byte of a JPEG file of 3.3 to 0.9 MB, and 20 of a PNG file, counted as 25;
+    /// screenshots of 8 million pixels take 40, 55 with an alpha, counted as 75 and 100.
+    /// Pictures that compress better take more, but are small: the work beside that of the files
+    /// is enough for a hundred charts of 12 million pixels with an alpha.
     const WORK_BY_BYTE: u64 = 1250;
 
     /// The room of a document beside that of its files, 96 MiB.
@@ -245,8 +245,27 @@ impl CutAllowance {
     /// time again.
     const HELD: usize = 48 << 20;
 
-    /// The work of a byte of a compressed part.
-    const WRITTEN: u64 = 200;
+    /// The work of a byte of a compressed part, as long as that of rows of two values, of which
+    /// each byte is written in two bits. No more of them count than take `COMPRESSED` for each
+    /// byte of the part's rows, as long as rows without a repetition take: the bytes of a photo
+    /// take half as long.
+    const WRITTEN: u64 = 270;
+    const COMPRESSED: u64 = 75;
+
+    /// The work of writing `written` bytes that `rows` bytes of a part are compressed to.
+    fn writing(written: usize, rows: u64) -> u64 {
+        let written = u64::try_from(written).unwrap_or(u64::MAX);
+        let most = rows.saturating_mul(Self::COMPRESSED);
+        written.saturating_mul(Self::WRITTEN).min(most)
+    }
+
+    /// How many bytes of a part whose rows have `rows` bytes can be written with `work`.
+    fn affordable(work: u64, rows: u64) -> usize {
+        if Self::writing(usize::MAX, rows) <= work {
+            return usize::MAX;
+        }
+        usize::try_from(work / Self::WRITTEN).unwrap_or(usize::MAX)
+    }
 
     /// Exactly `work` and `room`, whatever the size of the files.
     pub(crate) fn fixed(work: u64, room: usize) -> Self {
@@ -384,10 +403,11 @@ impl CutAllowance {
         check_set: bool,
         mut blocks: Option<&mut SideBySide>,
     ) -> Result<(Kept, bool), Uncut> {
-        let work = rows.cost(part, check_set).ok_or(Uncut::Allowance)?;
+        let work = rows.cost(part, check_set, Some(data));
+        let work = work.ok_or(Uncut::Allowance)?;
         self.work = self.work.checked_sub(work).ok_or(Uncut::Allowance)?;
-        let affordable = usize::try_from(self.work / Self::WRITTEN).unwrap_or(usize::MAX);
-        let room = self.room.min(affordable);
+        let raw = rows.of_part(part).ok_or(Uncut::Allowance)?;
+        let room = self.room.min(Self::affordable(self.work, raw));
         let mut out = Zlib::new(CUT_LEVEL, room).placed_in(blocks.as_deref_mut());
         let placed = out.placed();
         let cut = rows
@@ -398,10 +418,7 @@ impl CutAllowance {
         }
         // A part that takes more than the room has taken the time of filling it.
         let written = cut.as_ref().map_or(room, |(kept, _)| kept.room());
-        let written = u64::try_from(written).unwrap_or(u64::MAX);
-        self.work = self
-            .work
-            .saturating_sub(written.saturating_mul(Self::WRITTEN));
+        self.work = self.work.saturating_sub(Self::writing(written, raw));
         let (kept, all_set) = cut.ok_or(Uncut::Allowance)?;
         self.room = self.room.saturating_sub(kept.room());
         Ok((kept, all_set))
@@ -425,18 +442,47 @@ pub(crate) struct Reading {
     pub(crate) memory: usize,
     /// How many rows the image has.
     pub(crate) height: u32,
-    /// The pixels that are taken apart, those that take longer counted more often.
-    pub(crate) pixels: u64,
+    /// The work of taking its pixels apart.
+    pub(crate) apart: u64,
 }
 
 impl Reading {
-    /// The work of a byte of the file, of one of its rows, and of a pixel that is taken apart.
-    const BYTE: u64 = 90;
-    const ROW_BYTE: u64 = 10;
-    const PIXEL: u64 = 60;
+    /// The work of a byte of the file, whose checksums are worked out, and of one of its rows,
+    /// which are mostly copied where they repeat.
+    const BYTE: u64 = 20;
+    const ROW_BYTE: u64 = 3;
+
+    /// The work of a byte of the rows that is not one of many that are copied together, and the
+    /// most that a byte of the file has of such work: matches of three bytes in two bits.
+    const DECODED: u64 = 39;
+    const PACKED: u64 = 220;
+
+    /// The work of a pixel of an interlaced image, which is decoded, one that takes longer
+    /// counted more often.
+    pub(crate) const PIXEL: u64 = 65;
+
+    /// The work of copying the colours and the alpha of `rows` bytes apart.
+    pub(crate) fn split(rows: usize) -> u64 {
+        u64::try_from(rows).unwrap_or(u64::MAX).saturating_mul(5)
+    }
+
+    /// The work of finding the alpha of `pixels` in a table, or by comparing them to a colour,
+    /// in `rows` bytes whose filters are undone, each by the slowest one. It takes less where
+    /// the pixels are `bytes`, and so is the alpha.
+    pub(crate) fn keyed(pixels: u64, rows: usize, bytes: bool) -> u64 {
+        let rows = u64::try_from(rows).unwrap_or(u64::MAX);
+        let unfiltered = rows.saturating_mul(PixelRows::UNFILTERED);
+        let each = if bytes { 5 } else { 20 };
+        pixels.saturating_mul(each).saturating_add(unfiltered)
+    }
 
     /// The work of a block of compressed data, which is known once the data is decompressed.
     const BLOCK: u64 = 43_000;
+
+    fn of_blocks(blocks: usize) -> u64 {
+        let blocks = u64::try_from(blocks).unwrap_or(u64::MAX);
+        blocks.saturating_mul(Self::BLOCK)
+    }
 
     fn cost(self) -> u64 {
         let of = |count: usize, each: u64| {
@@ -445,7 +491,8 @@ impl Reading {
         };
         of(self.file, Self::BYTE)
             .saturating_add(of(self.rows, Self::ROW_BYTE))
-            .saturating_add(self.pixels.saturating_mul(Self::PIXEL))
+            .saturating_add(of(self.rows, Self::DECODED).min(of(self.file, Self::PACKED)))
+            .saturating_add(self.apart)
     }
 }
 
@@ -586,8 +633,8 @@ impl<'t> Cuts<'t> {
                 *cut = Cut::Waits;
                 continue;
             }
-            let of_samples = samples.and_then(|rows| rows.cost(*part, false));
-            let of_alpha = alpha.map_or(Some(0), |rows| rows.cost(*part, true));
+            let of_samples = samples.and_then(|rows| rows.cost(*part, false, None));
+            let of_alpha = alpha.map_or(Some(0), |rows| rows.cost(*part, true, None));
             let Some((of_samples, of_alpha)) = of_samples.zip(of_alpha) else {
                 *cut = Cut::Uncut(Uncut::Allowance);
                 continue;
@@ -601,7 +648,12 @@ impl<'t> Cuts<'t> {
             }
             // At least about half of what the file's own bytes let expect is written.
             let written = Self::about(*part, planes, reading) / 2;
-            let written = written.saturating_mul(CutAllowance::WRITTEN);
+            let written = usize::try_from(written).unwrap_or(usize::MAX);
+            let raw = planes.into_iter().flatten().map(|rows| rows.of_part(*part));
+            let raw = raw.fold(0, |all, of_plane| {
+                of_plane.map_or(u64::MAX, |raw| raw.saturating_add(all))
+            });
+            let written = CutAllowance::writing(written, raw);
             let with_others = [of_samples, of_alpha, written]
                 .into_iter()
                 .fold(together, u64::saturating_add);
@@ -714,20 +766,18 @@ impl<'t> Cuts<'t> {
             }
             let [samples, alpha] = planes;
             let work = samples
-                .and_then(|rows| rows.cost(*part, false))
-                .zip(alpha.map_or(Some(0), |rows| rows.cost(*part, true)));
+                .and_then(|rows| rows.cost(*part, false, None))
+                .zip(alpha.map_or(Some(0), |rows| rows.cost(*part, true, None)));
             let work = work.map(|(samples, alpha)| samples.saturating_add(alpha));
             let left = work.and_then(|work| allowance.work.checked_sub(work));
             // The room of the part alone.
-            let affordable = left.map_or(0, |left| left / CutAllowance::WRITTEN);
-            let affordable = usize::try_from(affordable).unwrap_or(usize::MAX);
-            let room = allowance.room.min(affordable);
-            let mut cutter = |rows, check_set| {
+            let mut cutter = |rows: PixelRows, check_set| {
+                let affordable = CutAllowance::affordable(left?, rows.of_part(*part)?);
                 PlaneCutter::new(
                     rows,
                     *part,
                     check_set,
-                    room,
+                    allowance.room.min(affordable),
                     self.turn.blocks.as_deref_mut(),
                 )
             };
@@ -759,9 +809,29 @@ impl<'t> Cuts<'t> {
     /// Takes the work of the `blocks` of the PNG file's data off `allowance`.
     pub(crate) fn read_blocks(&self, blocks: usize, allowance: &mut CutAllowance) {
         if self.wanted() {
-            let blocks = u64::try_from(blocks).unwrap_or(u64::MAX);
-            let work = blocks.saturating_mul(Reading::BLOCK);
+            let work = Reading::of_blocks(blocks);
             allowance.work = allowance.work.saturating_sub(work);
+        }
+    }
+
+    /// Takes the work of undoing the filters of the `rows` of the alpha, of `length` bytes each,
+    /// to see whether it is opaque, off `allowance`.
+    pub(crate) fn looked_at(&self, rows: &[u8], length: usize, allowance: &mut CutAllowance) {
+        if self.wanted() {
+            let work = PixelRows::undoing(rows.chunks_exact(length.max(1)), length);
+            allowance.work = allowance.work.saturating_sub(work);
+        }
+    }
+
+    /// Gives `allowance` back what undoing the filters of `rows`, of `length` bytes each, takes
+    /// less than [`Reading::keyed`] says.
+    pub(crate) fn undone(&self, rows: &[u8], length: usize, allowance: &mut CutAllowance) {
+        if self.wanted() {
+            let most = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+            let most = most.saturating_mul(PixelRows::UNFILTERED);
+            let work = PixelRows::undoing(rows.chunks_exact(length.max(1)), length);
+            let less = most.saturating_sub(work);
+            allowance.work = allowance.work.saturating_add(less);
         }
     }
 
@@ -855,11 +925,25 @@ impl PixelRows {
     /// The work of cutting a part, whatever it is: the compressor's own memory is cleared.
     const PART: u64 = 400_000;
 
-    /// The work of a row, however short it is, of a byte whose filter is undone, and of one of
-    /// the part, which is compressed.
-    const ROW: u64 = 200;
+    /// The work of a row, however short it is, and of a byte of the part, which is compressed:
+    /// where it repeats the bytes before it, that takes no more.
+    const ROW: u64 = 210;
+    const CUT: u64 = 5;
+
+    /// The work of undoing the filter of a byte, for each type of filter, and for the slowest.
+    const UNFILTERED_BY: [u64; 5] = [4, 8, 4, 15, Self::UNFILTERED];
     const UNFILTERED: u64 = 25;
-    const CUT: u64 = 12;
+
+    /// The work of undoing the filters of `bytes` bytes of each of `rows`.
+    fn undoing<'a>(rows: impl Iterator<Item = &'a [u8]>, bytes: usize) -> u64 {
+        let of_row = |row: &[u8]| {
+            let filter = row.first().map(|&filter| usize::from(filter));
+            let work = filter.and_then(|filter| Self::UNFILTERED_BY.get(filter));
+            work.copied().unwrap_or(Self::UNFILTERED)
+        };
+        let of_a_byte = rows.map(of_row).fold(0, u64::saturating_add);
+        of_a_byte.saturating_mul(u64::try_from(bytes).unwrap_or(u64::MAX))
+    }
 
     /// The bits of `pixels` pixels.
     fn bits(self, pixels: u32) -> Option<usize> {
@@ -879,6 +963,12 @@ impl PixelRows {
         row.saturating_mul(usize::try_from(rows).unwrap_or(usize::MAX))
     }
 
+    /// The bytes of the rows of `part`; `None` if they are too long.
+    fn of_part(self, part: ImagePart) -> Option<u64> {
+        let row = u64::try_from(self.row(part.width)?).ok()?;
+        Some(row.saturating_mul(part.height.into()))
+    }
+
     /// Whether the rows of a part below its first are taken from the file as they are, all but
     /// the first pixel: the pixels to the right of it need not be unfiltered, unless
     /// `check_set` asks for what they are. Pixels of less than a byte share theirs with others.
@@ -887,28 +977,38 @@ impl PixelRows {
     }
 
     /// The work of cutting `part`, but for what the bytes of the compressed part take; `None` if
-    /// the rows are too long.
-    fn cost(self, part: ImagePart, check_set: bool) -> Option<u64> {
+    /// the rows are too long. The filters are those of `data`, the rows of the image, or the
+    /// slowest where it is not read yet.
+    fn cost(self, part: ImagePart, check_set: bool, data: Option<&[u8]>) -> Option<u64> {
         let row = self.row(self.width).filter(|&row| row <= Self::LONGEST)?;
-        let bytes = |length: usize| u64::try_from(length).unwrap_or(u64::MAX);
-        let (row, part_row) = (bytes(row), bytes(self.row(part.width)?));
         let (above, own) = (u64::from(part.y), u64::from(part.height));
-        let (rows, unfiltered) = if self.as_they_are(check_set) {
-            let to_first_pixel = bytes(self.row(part.x.checked_add(1)?)?);
-            let below = to_first_pixel.saturating_mul(own.saturating_sub(1));
+        let undoing = |from: u64, rows: u64, bytes: usize| match data {
+            Some(data) => {
+                let count = |rows: u64| usize::try_from(rows).unwrap_or(usize::MAX);
+                let all = data.chunks_exact(row.max(1));
+                Self::undoing(all.skip(count(from)).take(count(rows)), bytes)
+            }
+            None => u64::try_from(bytes)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(rows)
+                .saturating_mul(Self::UNFILTERED),
+        };
+        let (rows, unfiltering) = if self.as_they_are(check_set) {
+            let to_first_pixel = self.row(part.x.checked_add(1)?)?;
+            let below = undoing(above + 1, own.saturating_sub(1), to_first_pixel);
             (
                 above + own,
-                row.saturating_mul(above + 1).saturating_add(below),
+                undoing(0, above + 1, row).saturating_add(below),
             )
         } else if self.filtered {
-            (above + own, row.saturating_mul(above + own))
+            (above + own, undoing(0, above + own, row))
         } else {
             (own, 0)
         };
         Some(
             (Self::PART + rows * Self::ROW)
-                .saturating_add(unfiltered.saturating_mul(Self::UNFILTERED))
-                .saturating_add(part_row.saturating_mul(own).saturating_mul(Self::CUT)),
+                .saturating_add(unfiltering)
+                .saturating_add(self.of_part(part)?.saturating_mul(Self::CUT)),
         )
     }
 
@@ -1083,6 +1183,8 @@ impl RowCutter {
 /// The colours or the alpha of a part that is cut row by row.
 struct PlaneCutter {
     rows: RowCutter,
+    /// The bytes of the rows of the part.
+    raw: u64,
     out: Zlib,
 }
 
@@ -1096,6 +1198,7 @@ impl PlaneCutter {
     ) -> Option<Self> {
         Some(Self {
             rows: RowCutter::new(rows, part, check_set)?,
+            raw: rows.of_part(part)?,
             out: Zlib::new(CUT_LEVEL, room).placed_in(blocks),
         })
     }
@@ -1130,6 +1233,13 @@ impl RowPart {
         self.samples.out.written() + alpha
     }
 
+    /// The work of writing them.
+    fn work(&self) -> u64 {
+        let of = |plane: &PlaneCutter| CutAllowance::writing(plane.out.written(), plane.raw);
+        let alpha = self.alpha.as_ref().map_or(0, of);
+        of(&self.samples).saturating_add(alpha)
+    }
+
     fn row(
         &mut self,
         samples: &[u8],
@@ -1143,19 +1253,28 @@ impl RowPart {
         }
     }
 
-    fn finish(self, mut blocks: Option<&mut SideBySide>) -> Option<Cut> {
-        let (samples, _) = self.samples.finish(blocks.as_deref_mut())?;
+    /// The part, and the work of writing it.
+    fn finish(self, mut blocks: Option<&mut SideBySide>) -> Option<(Cut, u64)> {
+        let mut work = 0_u64;
+        let mut finish = |plane: PlaneCutter| {
+            let raw = plane.raw;
+            let (plane, all_set) = plane.finish(blocks.as_deref_mut())?;
+            work = work.saturating_add(CutAllowance::writing(plane.data.room(), raw));
+            Some((plane, all_set))
+        };
+        let (samples, _) = finish(self.samples)?;
         let alpha = match self.alpha {
             Some(alpha) => {
-                let (alpha, opaque) = alpha.finish(blocks)?;
+                let (alpha, opaque) = finish(alpha)?;
                 (!opaque).then_some(alpha)
             }
             None => None,
         };
-        Some(Cut::Planes {
+        let planes = Cut::Planes {
             samples: Some(samples),
             alpha,
-        })
+        };
+        Some((planes, work))
     }
 }
 
@@ -1200,8 +1319,8 @@ impl ByRows<'_, '_> {
         // alone does.
         while let Some((_, others)) = self.parts.split_last() {
             let written = self.parts.iter().map(RowPart::written).sum::<usize>();
-            let too_much =
-                written > self.allowance.room || Self::work(written, blocks) > self.allowance.work;
+            let work = self.work().saturating_add(Reading::of_blocks(blocks));
+            let too_much = written > self.allowance.room || work > self.allowance.work;
             let first = others.is_empty();
             let held = self.cuts.turn.blocks.is_some() || written / 2 <= self.cuts.turn.held;
             if !too_much && (first || held) {
@@ -1218,19 +1337,17 @@ impl ByRows<'_, '_> {
         }
     }
 
-    /// The work of writing `written` bytes and of reading `blocks`.
-    fn work(written: usize, blocks: usize) -> u64 {
-        let of = |count: usize, each: u64| {
-            let count = u64::try_from(count).unwrap_or(u64::MAX);
-            count.saturating_mul(each)
-        };
-        of(written, CutAllowance::WRITTEN).saturating_add(of(blocks, Reading::BLOCK))
+    /// The work of writing what is written of the parts.
+    fn work(&self) -> u64 {
+        self.parts
+            .iter()
+            .map(RowPart::work)
+            .fold(0, u64::saturating_add)
     }
 
     /// Gives `part` up, which has taken the work of what is written of it.
     fn leave(&mut self, part: &RowPart, cut: Cut) {
-        let work = Self::work(part.written(), 0);
-        self.allowance.work = self.allowance.work.saturating_sub(work);
+        self.allowance.work = self.allowance.work.saturating_sub(part.work());
         if let Some(blocks) = self.cuts.turn.blocks.as_deref_mut() {
             let planes = [Some(&part.samples), part.alpha.as_ref()];
             let placed = planes.into_iter().flatten();
@@ -1249,22 +1366,21 @@ impl ByRows<'_, '_> {
 
     /// Gives all parts up, since the file is damaged, after `blocks` of its data.
     pub(crate) fn give_up(self, blocks: usize) {
-        let written = self.parts.iter().map(RowPart::written).sum();
-        let work = Self::work(written, blocks);
+        let work = self.work().saturating_add(Reading::of_blocks(blocks));
         self.allowance.work = self.allowance.work.saturating_sub(work);
     }
 
     /// Ends the parts after the last row of the image, whose file has `blocks`.
     pub(crate) fn finish(mut self, blocks: usize) {
-        self.allowance.work = self.allowance.work.saturating_sub(Self::work(0, blocks));
+        let work = Reading::of_blocks(blocks);
+        self.allowance.work = self.allowance.work.saturating_sub(work);
         for part in std::mem::take(&mut self.parts) {
             let place = part.place;
             let blocks = self.cuts.turn.blocks.as_deref_mut();
             let cut = part.finish(blocks);
-            let cut = cut.unwrap_or(Cut::Uncut(Uncut::Allowance));
-            let room = cut.room();
-            let work = self.allowance.work.checked_sub(Self::work(room, 0));
-            let left = self.allowance.room.checked_sub(room).zip(work);
+            let (cut, work) = cut.unwrap_or((Cut::Uncut(Uncut::Allowance), 0));
+            let work = self.allowance.work.checked_sub(work);
+            let left = self.allowance.room.checked_sub(cut.room()).zip(work);
             let Some((room, work)) = left else {
                 self.set(place, Cut::Uncut(Uncut::Allowance));
                 continue;
@@ -1330,21 +1446,24 @@ mod tests {
             rows: 2160 * (1 + 4 * 3840),
             memory: 2160 * (1 + 4 * 3840),
             height: 2160,
-            pixels: 3840 * 2160,
+            apart: Reading::split(2160 * (1 + 4 * 3840)),
         };
         let part = ImagePart::new(384, 0, 3456, 2160);
-        let work = rows(3).cost(part, false).unwrap() + reading.cost();
+        let looked_at = 2160 * 3841 * PixelRows::UNFILTERED;
+        let written = CutAllowance::writing(1_200_000, rows(3).of_part(part).unwrap());
+        assert_eq!(written, 1_200_000 * CutAllowance::WRITTEN);
+        let work = rows(3).cost(part, false, None).unwrap() + reading.cost() + looked_at + written;
         for _ in 0..150 {
             allowance.add_file(reading.file);
-            allowance.work -= work + 1_200_000 * CutAllowance::WRITTEN;
+            allowance.work -= work;
             allowance.room -= 1_200_000;
         }
         // An alpha that is not opaque is cut too, and compresses to little.
         let mut allowance = CutAllowance::default();
-        let work = work + rows(1).cost(part, true).unwrap();
+        let work = work + rows(1).cost(part, true, None).unwrap();
         for _ in 0..150 {
             allowance.add_file(reading.file);
-            allowance.work -= work + 1_200_000 * CutAllowance::WRITTEN;
+            allowance.work -= work;
         }
         // A unit is a tenth of a nanosecond: 100 MB of files take at most 21.5 seconds.
         let mut allowance = CutAllowance::default();
@@ -1525,7 +1644,7 @@ mod tests {
             rows: 2048 * 1025,
             memory: 2048 * 1025,
             height: 2048,
-            pixels: 0,
+            apart: 0,
         };
         let parts = (0..count).map(|x| ImagePart::new(x, 0, 128, 2048));
         let mut cuts = Cuts::new(parts.collect(), 1024, 2048, turn);
@@ -1578,7 +1697,7 @@ mod tests {
                 rows: row * height as usize,
                 memory: row * height as usize,
                 height,
-                pixels: 0,
+                apart: 0,
             };
             assert!(reading.rows > CutAllowance::HELD && reading.rows <= 256 << 20);
             let turn = Turn {
@@ -1610,7 +1729,7 @@ mod tests {
                 rows,
                 memory: rows,
                 height: (rows / 1025) as u32,
-                pixels: 0,
+                apart: 0,
             };
             let mut blocks = SideBySide::new(Vec::new());
             let turn = Turn {
@@ -1648,6 +1767,8 @@ mod tests {
             room: usize::MAX,
             ..CutAllowance::default()
         };
+        // Noise is compressed to no less, and takes what rows without a repetition take.
+        let writing = |bytes: usize| bytes as u64 * CutAllowance::COMPRESSED;
         // Each part has a compressor.
         let (at_once, _) = cut_noise_by_rows(100, 100 * PART, &mut endless(), 0);
         assert_eq!(at_once, [ByRows::MOST; 2]);
@@ -1663,19 +1784,19 @@ mod tests {
                 [6, 0, 0]
             );
             let written = usize::MAX - allowance.room;
-            u64::MAX - allowance.work - ByRows::work(written, 0)
+            u64::MAX - allowance.work - writing(written)
         };
         let written = usize::MAX - allowance.room;
         assert!((2 * PART..2 * PART + PART / 10).contains(&written));
-        let left = u64::MAX - allowance.work - cutting - ByRows::work(written, 0);
-        assert!(left > ByRows::work(PART, 0), "{left}");
+        let left = u64::MAX - allowance.work - cutting - writing(written);
+        assert!(left > writing(PART), "{left}");
         // The room is that of two parts, then the work.
         let room = CutAllowance {
             room: 5 * PART / 2,
             ..endless()
         };
         let work = CutAllowance {
-            work: cutting + ByRows::work(5 * PART / 2, 0),
+            work: cutting + writing(5 * PART / 2),
             ..endless()
         };
         for mut allowance in [room, work] {
