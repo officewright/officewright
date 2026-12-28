@@ -989,8 +989,8 @@ mod tests {
                 }
             }
         }
-        // Turned beside the corner: the box around it on the page comes near the picture, but not
-        // its own.
+        // Turned beside a corner, the upper left one and the lower right one: the box around it
+        // on the page comes near the picture, but not its own.
         let turned = Asked {
             turned: 450,
             ..PLAIN
@@ -998,6 +998,7 @@ mod tests {
         let set = [on_the_baseline(), font(turned)].concat();
         let shown = |at| drawn(&[&set, &[write("AAAA", at, &[])]]).len();
         assert_eq!((shown([-10, 60]), shown([-50, 10])), (1, 0));
+        assert_eq!((shown([85, 110]), shown([95, 165])), (1, 0));
     }
 
     #[test]
