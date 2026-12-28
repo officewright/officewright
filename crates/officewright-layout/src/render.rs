@@ -612,7 +612,7 @@ impl Painter<'_, '_, '_> {
                     drawn.extend(self.glyphs(run, flip, page).into_iter().map(Drawn::Glyphs));
                 }
                 DisplayItem::Leader(leader) => {
-                    if let Some(run) = leader.glyphs() {
+                    for run in leader.runs() {
                         drawn.extend(self.glyphs(&run, flip, page).into_iter().map(Drawn::Glyphs));
                     }
                 }
@@ -2358,6 +2358,29 @@ mod tests {
                 (Pt(-39.0), Pt(130.0), dots),
             ]
         );
+    }
+
+    #[test]
+    fn a_leader_is_written_with_the_spaces_beside_it() {
+        // Dots in cells 8 pt wide from the page's edge, in a tab from 12 to 40: from 16 to
+        // 40, a space before them at 12 and none after.
+        let leader = DisplayItem::Leader(crate::display::LeaderItem {
+            run: run(12.0, 50.0, &[]),
+            width: Pt(28.0),
+            character: '.',
+            glyph: GlyphId::new(2),
+            space: Some(GlyphId::new(1)),
+            pitch: 8.0,
+        });
+        let (drawn, _) = painted(&Document::default(), crate::testing::minimal(), &[leader]);
+        let starts: Vec<Pt> = drawn
+            .iter()
+            .filter_map(|item| match item {
+                Drawn::Glyphs(run) => Some(run.x()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, [Pt(12.0), Pt(16.0)]);
     }
 
     #[test]
