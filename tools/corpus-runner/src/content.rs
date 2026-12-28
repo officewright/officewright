@@ -32,7 +32,7 @@ use officewright_opc::{Limits, Package, Part, PartName};
 /// The kinds of content, each with the words of which an entry of the layout's report
 /// about it names one, in lower case: words of the messages the layout and the translation
 /// write for it, specific enough not to be found in a message about something else.
-pub const KINDS: [(&str, &[&str]); 20] = [
+pub const KINDS: [(&str, &[&str]); 21] = [
     (
         "chart",
         &["a chart is left out", "a drawing that shows no picture"],
@@ -50,6 +50,11 @@ pub const KINDS: [(&str, &[&str]); 20] = [
     ("equation", &["an equation is left out"]),
     // Formats other than PNG, JPEG, EMF and WMF (`DRAWN`) are drawn as grey boxes.
     ("picture format", &["format are drawn as grey boxes"]),
+    // Text in columns is laid out, but in one where endnotes follow it.
+    (
+        COLUMNS_ABOVE_ENDNOTES,
+        &["text in columns that endnotes follow"],
+    ),
     (
         "document grid",
         &["the document grid", "on a document grid"],
@@ -109,6 +114,9 @@ pub const KINDS: [(&str, &[&str]); 20] = [
     ("ruby", &["ruby"]),
     ("text fitting", &["text fitting"]),
 ];
+
+/// The kind of a section in several columns whose text endnotes follow.
+const COLUMNS_ABOVE_ENDNOTES: &str = "columns above endnotes";
 
 /// The words of which an entry about content of `kind` names one; `None` for a kind this
 /// runner does not know, from a report of another version.
@@ -192,26 +200,28 @@ pub fn scan_bytes(bytes: Vec<u8>) -> Result<Scanned, String> {
         .find(|part| content_type(part).is_some_and(|kind| MAIN.contains(&kind)))
         .ok_or("the package has no main document part")?;
     let mut found = BTreeSet::new();
-    // The body's sections in order.
-    let mut sections: Vec<Section> = Vec::new();
+    let mut sections = Sections::default();
     let hiding = hiding(&main, &limits)?;
     scan_part(&main, &limits, &hiding, &mut found, Some(&mut sections))
         .map_err(|error| format!("{}: {error}", main.name()))?;
-    let even = even_and_odd_headers(&main, &limits)?;
+    let settings = settings(&main, &limits)?;
+    if sections.in_columns_above_endnotes(settings.endnotes_end_sections) {
+        found.insert(COLUMNS_ABOVE_ENDNOTES);
+    }
     // Each section shows the headers and footers in effect for it: its own of each kind
     // and type, else the previous section's; a first-page one only with a title page of
     // its own, even-page ones only with w:evenAndOddHeaders.
     let mut current: BTreeMap<(&str, &str), &str> = BTreeMap::new();
     let mut shown_types: BTreeSet<(&str, &str)> = BTreeSet::new();
     let mut shown: Vec<PartName> = Vec::new();
-    for section in &sections {
+    for section in &sections.read {
         for (kind, which, id) in &section.references {
             current.insert((kind.as_str(), which.as_str()), id.as_str());
         }
         for (&(kind, which), id) in &current {
             let shows = match which {
                 "first" => section.title_page,
-                "even" => even,
+                "even" => settings.even_and_odd_headers,
                 _ => true,
             };
             if !shows {
@@ -280,6 +290,47 @@ fn bookmarks(package: &Package, limits: &Limits) -> Option<BTreeSet<String>> {
     Some(found)
 }
 
+/// The body's sections in order.
+#[derive(Default)]
+struct Sections {
+    read: Vec<Section>,
+    /// Whether the paragraph being read is the last of the section read last.
+    in_last_paragraph: bool,
+    /// Whether the text after the section read last references an endnote.
+    noted: bool,
+}
+
+impl Sections {
+    /// Adds a section, whose properties start here: in those of its last paragraph, or, of
+    /// the last section, after its text.
+    fn add(&mut self, in_paragraph: bool) {
+        self.read.push(Section {
+            noted: std::mem::take(&mut self.noted),
+            ..Section::default()
+        });
+        self.in_last_paragraph = in_paragraph;
+    }
+
+    /// Notes a reference of an endnote in the text of the body.
+    fn note(&mut self) {
+        match self.read.last_mut().filter(|_| self.in_last_paragraph) {
+            Some(section) => section.noted = true,
+            None => self.noted = true,
+        }
+    }
+
+    /// Whether endnotes follow the text of a section in several columns: its own, where they
+    /// stand at the ends of the sections (`at_ends`), else those of all, after the last.
+    fn in_columns_above_endnotes(&self, at_ends: bool) -> bool {
+        if at_ends {
+            let mut sections = self.read.iter();
+            return sections.any(|section| section.noted && section.columns() > 1);
+        }
+        self.read.iter().any(|section| section.noted)
+            && self.read.last().is_some_and(|last| last.columns() > 1)
+    }
+}
+
 /// What the scan keeps of a section's properties.
 #[derive(Default)]
 struct Section {
@@ -287,6 +338,26 @@ struct Section {
     /// id).
     references: Vec<(String, String, String)>,
     title_page: bool,
+    /// Its text references an endnote.
+    noted: bool,
+    /// `w:cols/@w:num`, 0 where it gives no number the reader takes.
+    count: u16,
+    /// Its columns are of the widths of their `w:col` (`w:equalWidth` off).
+    own_widths: bool,
+    /// How many `w:col` it has.
+    widths: usize,
+}
+
+impl Section {
+    /// How many columns its text is in, as the translation and the layout count them.
+    fn columns(&self) -> usize {
+        let count = usize::from(self.count);
+        match self.widths {
+            widths if !self.own_widths || widths == 0 => count.max(1),
+            widths if count == 0 => widths,
+            widths => widths.min(count),
+        }
+    }
 }
 
 /// The relationship types of the settings part.
@@ -295,8 +366,19 @@ const SETTINGS: [&str; 2] = [
     "http://purl.oclc.org/ooxml/officeDocument/relationships/settings",
 ];
 
-/// Whether the settings turn on even-page headers and footers (`w:evenAndOddHeaders`).
-fn even_and_odd_headers(main: &Part, limits: &Limits) -> Result<bool, String> {
+/// What the scan reads of the document's settings.
+#[derive(Default)]
+struct Settings {
+    /// Even pages have headers and footers of their own (`w:evenAndOddHeaders`).
+    even_and_odd_headers: bool,
+    /// Endnotes stand at the ends of their sections (`w:pos` of `w:endnotePr`), not of the
+    /// document.
+    endnotes_end_sections: bool,
+}
+
+/// The settings of the document whose main part is `main`.
+fn settings(main: &Part, limits: &Limits) -> Result<Settings, String> {
+    let mut found = Settings::default();
     let Some(settings) = main
         .relationships()
         .iter()
@@ -304,20 +386,31 @@ fn even_and_odd_headers(main: &Part, limits: &Limits) -> Result<bool, String> {
         .find_map(|rel| rel.target_part())
         .and_then(|name| main.package().part(&name))
     else {
-        return Ok(false);
+        return Ok(found);
     };
     let bytes = settings.read().map_err(|error| error.to_string())?;
     let input = Input::decode(&bytes).map_err(|error| error.to_string())?;
     let mut reader = input.reader(limits);
     let names = Names::new(&mut reader);
+    let mut in_endnotes = false;
     while let Some(event) = reader.read_event().map_err(|error| error.to_string())? {
-        if let Event::Start(tag) = event {
-            if names.is_w(&tag.name()) && tag.name().local() == "evenAndOddHeaders" {
-                return Ok(on(w_value(&tag, &names, "val")));
+        let Event::Start(tag) = event else {
+            continue;
+        };
+        if !names.is_w(&tag.name()) {
+            continue;
+        }
+        match tag.name().local() {
+            "evenAndOddHeaders" => found.even_and_odd_headers = on(w_value(&tag, &names, "val")),
+            "endnotePr" => in_endnotes = true,
+            "footnotePr" => in_endnotes = false,
+            "pos" if in_endnotes => {
+                found.endnotes_end_sections = w_value(&tag, &names, "val") == Some("sectEnd");
             }
+            _ => {}
         }
     }
-    Ok(false)
+    Ok(found)
 }
 
 /// The relationship types of the styles part.
@@ -785,6 +878,8 @@ enum Open {
     /// A section's properties, with the kinds found before them set aside while they are
     /// read, so that what they find is known.
     Section { outside: BTreeSet<&'static str> },
+    /// The columns of a section.
+    Columns,
     /// A section's page borders.
     PageBorders,
     /// The continuation separator or continuation notice of endnotes.
@@ -876,7 +971,7 @@ fn scan_part(
     limits: &Limits,
     hiding: &Hiding,
     found: &mut BTreeSet<&'static str>,
-    mut sections: Option<&mut Vec<Section>>,
+    mut sections: Option<&mut Sections>,
 ) -> Result<(), String> {
     let bytes = part.read().map_err(|error| error.to_string())?;
     let input = Input::decode(&bytes).map_err(|error| error.to_string())?;
@@ -1001,7 +1096,7 @@ fn start(
     hiding: &Hiding,
     open: &mut [Open],
     found: &mut BTreeSet<&'static str>,
-    sections: Option<&mut Vec<Section>>,
+    mut sections: Option<&mut Sections>,
 ) -> Step {
     let name = tag.name();
     let local = name.local();
@@ -1024,6 +1119,9 @@ fn start(
         match local {
             "drawing" | "pict" | "object" if in_hidden_run(open, hiding) => return Step::Skip,
             "p" => {
+                if let Some(sections) = sections.as_deref_mut().filter(|_| !in_text_box) {
+                    sections.in_last_paragraph = false;
+                }
                 return Step::Open(Open::Paragraph(Paragraph {
                     style: hiding.paragraph_style(None),
                     mark: Hides::default(),
@@ -1087,7 +1185,7 @@ fn start(
             }
             "sectPr" => {
                 if let Some(sections) = sections {
-                    sections.push(Section::default());
+                    sections.add(matches!(open.last(), Some(Open::ParagraphProperties)));
                 }
                 return Step::Open(Open::Section {
                     outside: std::mem::take(found),
@@ -1095,7 +1193,7 @@ fn start(
             }
             "headerReference" | "footerReference" if parent_section => {
                 let id = attribute(tag, &names.r, "id");
-                let section = sections.and_then(|sections| sections.last_mut());
+                let section = sections.and_then(|sections| sections.read.last_mut());
                 if let (Some(section), Some(id)) = (section, id) {
                     let kind = local.trim_end_matches("Reference");
                     let which = w_value(tag, names, "type").unwrap_or("default");
@@ -1105,9 +1203,23 @@ fn start(
                 }
             }
             "titlePg" if parent_section => {
-                let section = sections.and_then(|sections| sections.last_mut());
+                let section = sections.and_then(|sections| sections.read.last_mut());
                 if let Some(section) = section.filter(|_| on(w_value(tag, names, "val"))) {
                     section.title_page = true;
+                }
+            }
+            "cols" if parent_section => {
+                if let Some(section) = sections.and_then(|sections| sections.read.last_mut()) {
+                    let count = w_value(tag, names, "num").and_then(|num| num.parse().ok());
+                    section.count = count.unwrap_or_default();
+                    section.own_widths = !on(w_value(tag, names, "equalWidth"));
+                    section.widths = 0;
+                }
+                return Step::Open(Open::Columns);
+            }
+            "col" if matches!(open.last(), Some(Open::Columns)) => {
+                if let Some(section) = sections.and_then(|sections| sections.read.last_mut()) {
+                    section.widths += 1;
                 }
             }
             "docGrid" if parent_section => {
@@ -1226,6 +1338,12 @@ fn start(
                     .find(|e| matches!(e, Open::StoryTable { .. }))
                 {
                     *note = true;
+                }
+            }
+            // Word ignores the reference of a note in a text box (MS-OI29500 2.1.302 b).
+            "endnoteReference" if !in_text_box && !in_hidden_run(open, hiding) => {
+                if let Some(sections) = sections {
+                    sections.note();
                 }
             }
             "tc" => return Step::Open(Open::Cell),
@@ -1959,6 +2077,14 @@ pub(crate) mod tests {
     /// The start of a section where the one before ends.
     const CONTINUOUS: &str = r#"<w:type w:val="continuous"/>"#;
 
+    /// A paragraph that references an endnote.
+    const NOTED: &str = r#"<w:p><w:r><w:endnoteReference w:id="2"/></w:r></w:p>"#;
+
+    /// A paragraph that ends a section with the properties `content`, with a run of `run`.
+    fn ending_section(content: &str, run: &str) -> String {
+        format!("<w:p><w:pPr><w:sectPr>{content}</w:sectPr></w:pPr><w:r>{run}</w:r></w:p>")
+    }
+
     fn pict(content: &str) -> String {
         format!("<w:p><w:r><w:pict>{content}</w:pict></w:r></w:p>")
     }
@@ -2143,7 +2269,8 @@ pub(crate) mod tests {
                 "text fitting",
             ),
         ];
-        let mut seen = BTreeSet::new();
+        // `columns_that_endnotes_follow_are_found` has that of the last section's columns.
+        let mut seen = BTreeSet::from([COLUMNS_ABOVE_ENDNOTES]);
         for (body, kind) in &cases {
             assert_eq!(kinds(body), [*kind], "{body}");
             seen.insert(*kind);
@@ -2399,6 +2526,55 @@ pub(crate) mod tests {
             ))
             .is_empty()
         );
+    }
+
+    /// Endnotes follow the columns of the last section, whichever section references them, or
+    /// where the settings place them at the ends of sections, those of the section that does.
+    #[test]
+    fn columns_that_endnotes_follow_are_found() {
+        let reference = r#"<w:endnoteReference w:id="2"/>"#;
+        let (two, one) = (r#"<w:cols w:num="2"/>"#, r#"<w:cols w:num="1"/>"#);
+        let own = r#"<w:cols w:equalWidth="0"><w:col w:w="10"/><w:col w:w="10"/></w:cols>"#;
+        let at_ends = r#"<w:footnotePr><w:pos w:val="beneathText"/></w:footnotePr><w:endnotePr><w:pos w:val="sectEnd"/></w:endnotePr>"#;
+        let at_end = r#"<w:endnotePr><w:pos w:val="docEnd"/></w:endnotePr>"#;
+        let last = |content: &str| format!("<w:sectPr>{content}</w:sectPr>");
+        let first = |content: &str| ending_section(content, "<w:t>A</w:t>");
+        // The body, and whether it is found with the notes at the end of the document and at
+        // the ends of its sections.
+        let cases = [
+            (NOTED.to_owned() + &last(two), true, true),
+            (NOTED.to_owned() + &last(own), true, true),
+            (NOTED.to_owned() + &last(one), false, false),
+            // Referenced in the first of two sections: before its last paragraph, and in it.
+            (NOTED.to_owned() + &first(one) + &last(two), true, false),
+            (NOTED.to_owned() + &first(two) + &last(one), false, true),
+            (ending_section(two, reference) + &last(one), false, true),
+            (ending_section(one, reference) + &last(two), true, false),
+            // In the second.
+            (first(two) + NOTED + &last(one), false, false),
+            // By no text that shows, and by a text box, whose reference Word ignores.
+            (first(two) + &last(two), false, false),
+            (
+                format!("<w:p><w:r><w:rPr><w:vanish/></w:rPr>{reference}</w:r></w:p>") + &last(two),
+                false,
+                false,
+            ),
+            (
+                shape(&TEXT.replace("<w:p/>", NOTED)) + &last(two),
+                false,
+                false,
+            ),
+        ];
+        for (body, document, sections) in cases {
+            let found = |settings: &str| {
+                let bytes = package(&body, ["", "", ""], settings, "");
+                let kinds = scan_bytes(bytes).unwrap().kinds;
+                kinds.iter().any(|kind| kind == COLUMNS_ABOVE_ENDNOTES)
+            };
+            assert_eq!(found(""), document, "{body}");
+            assert_eq!(found(at_end), document, "{body}");
+            assert_eq!(found(at_ends), sections, "{body}");
+        }
     }
 
     #[test]
@@ -3098,6 +3274,10 @@ pub(crate) mod tests {
             (
                 "picture format",
                 "pictures in gif format are drawn as grey boxes",
+            ),
+            (
+                COLUMNS_ABOVE_ENDNOTES,
+                "text in columns that endnotes follow is laid out in one column, as are the endnotes",
             ),
             (
                 "document grid",
