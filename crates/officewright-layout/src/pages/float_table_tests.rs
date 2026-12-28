@@ -2330,6 +2330,9 @@ fn a_tab_leader_past_the_edge_of_the_page_is_reported() {
         (false, true)
     );
     assert!(!past(340.0, TabLeader::None));
+    // A leader draws whole dots, of 6 pt from the page's left edge: the last one ends at the
+    // edge, at 300, though the tab goes on to 303.
+    assert!(!past(303.0, TabLeader::Dot));
 }
 
 #[test]

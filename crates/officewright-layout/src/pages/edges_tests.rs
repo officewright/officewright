@@ -320,6 +320,79 @@ fn a_blank_of_a_form_and_a_turned_picture_in_a_table_are_measured() {
 }
 
 #[test]
+fn a_picture_in_a_line_is_measured_as_it_is_turned() {
+    // Issue #998. A picture in the first line of its page, its frame from the top margin at 20
+    // and `start` right of the left margin at 20, turned about the middle of the frame.
+    for (size, start, rotation, edge) in [
+        // The middle at 90, 30: the turned picture reaches 43.7 pt up from it, to -13.7.
+        ((140.0, 20.0), 0.0, 30.0, Some("top")),
+        // The middle at 268, 90, 52.7 pt to its right end, at 320.7; upright it ends at 278.
+        ((20.0, 140.0), 238.0, 40.0, Some("right")),
+        ((20.0, 140.0), 238.0, 0.0, None),
+        // Upright it would end at 310. The middle at 185, 30: from 175 to 195, and 125 pt up.
+        ((250.0, 20.0), 40.0, 90.0, Some("top")),
+        // Upright it ends at 305. The middle at 240, 70: from 190 to 290, and from 5 to 135.
+        ((130.0, 100.0), 155.0, 90.0, None),
+        ((130.0, 100.0), 155.0, 180.0, Some("right")),
+        ((130.0, 100.0), 155.0, 0.0, Some("right")),
+    ] {
+        let document = document(20.0, |style, document| {
+            let size = Size::new(Pt(size.0), Pt(size.1));
+            let object = InlineObject::new(picture(document, rotation), size);
+            let props =
+                ParagraphProps::default().with_indent(Indent::default().with_start(Pt(start)));
+            vec![holding(style, props, Inline::Object(object))]
+        });
+        let expected = edge.map(at_first).unwrap_or_default();
+        assert_eq!(past(&document), expected, "{size:?} {rotation}");
+    }
+}
+
+#[test]
+fn the_room_of_a_picture_s_effects_is_not_the_picture() {
+    // A picture 240 pt wide in a line from 40, inside the room of a shadow that nothing draws:
+    // from 50 to 290 in a place that ends at 330, or from 70 to 310 in one that ends at 340.
+    for (left, right, edge) in [(10.0, 40.0, None), (30.0, 30.0, Some("right"))] {
+        let document = document(20.0, |style, document| {
+            let extent = Insets::default()
+                .with_top(Pt(0.0))
+                .with_bottom(Pt(0.0))
+                .with_left(Pt(left))
+                .with_right(Pt(right));
+            let object = InlineObject::new(picture(document, 0.0), Size::new(Pt(240.0), Pt(20.0)))
+                .with_effect_extent(extent);
+            let props =
+                ParagraphProps::default().with_indent(Indent::default().with_start(Pt(20.0)));
+            vec![holding(style, props, Inline::Object(object))]
+        });
+        let expected = edge.map(at_first).unwrap_or_default();
+        assert_eq!(past(&document), expected, "{left} {right}");
+    }
+}
+
+#[test]
+fn text_of_a_table_is_measured_at_its_character_scale() {
+    // `A` in a cell from 290: up to 296, and twice as wide up to 302.
+    for (scale, edge) in [(100, None), (200, Some("right"))] {
+        let document = document(20.0, |_, document| {
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0))
+                    .with_scale(scale),
+            );
+            let content = vec![text(style, "A")];
+            vec![row((270.0, 100.0, 20.0), CellVerticalAlign::Top, content).into()]
+        });
+        assert_eq!(
+            past(&document),
+            edge.map(at_first).unwrap_or_default(),
+            "{scale}"
+        );
+    }
+}
+
+#[test]
 fn each_edge_that_a_line_s_text_is_drawn_past_is_reported() {
     // `AAAA` is 24 pt wide, 20 from the page's left edge without an indent. At the page's
     // right edge it ends at 300 from an indent of 256.
