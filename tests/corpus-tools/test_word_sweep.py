@@ -1150,6 +1150,20 @@ class Measuring(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no picture on"):
             self.measure(8, {"series": "b", "obj": "picture"}, page)
 
+    def test_family_8_the_gap_that_parts_a_line(self):
+        # 1.2 em, but 8 pt at least: a line with a narrower gap is one part.
+        table = self.bar(72, 80, 172, 120)
+        for size, limit in ((6, 8), (11, 13.2), (22, 26.4)):
+            for gap, parted in ((limit - 0.1, False), (limit + 0.1, True)):
+                with self.subTest(size=size, gap=gap):
+                    end = 72 + size
+                    found = self.measure(8, {"series": "a", "size": size}, table
+                                         + self.at(72, 160, "no", size)
+                                         + self.at(end + gap, 160, "no", size))
+                    middle = [end, round(end + gap, 2)] if parted else []
+                    self.assertEqual(found["lines"],
+                                     [[[160, 72, *middle, round(end + gap + size, 2)]]])
+
     def test_family_8_lines_and_colours(self):
         params = {"series": "b", "obj": "table"}
         table = self.bar(172, 80, 272, 120)
