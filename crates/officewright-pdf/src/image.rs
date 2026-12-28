@@ -2885,10 +2885,13 @@ pub(crate) fn draw_operators(resource: usize, x: f64, y: f64, width: f64, height
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::io;
+
     use miniz_oxide::deflate::compress_to_vec_zlib;
     use miniz_oxide::inflate::decompress_to_vec_zlib;
 
     use super::*;
+    use crate::UncutPart;
 
     /// A PNG file made from pixels, to test the reader with: every colour type, bit depth,
     /// filter and interlacing.
@@ -3341,6 +3344,296 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// The bodies of the objects of a PDF by their numbers from 1 on, each of which its
+    /// cross-reference table finds.
+    fn objects_of(pdf: &[u8]) -> Vec<Vec<u8>> {
+        let find = |from: usize, what: &[u8]| {
+            let mut windows = pdf[from..].windows(what.len());
+            windows.position(|bytes| bytes == what).map(|at| from + at)
+        };
+        let tail = String::from_utf8_lossy(&pdf[pdf.len() - 30..]).into_owned();
+        let (_, xref) = tail.split_once("startxref\n").unwrap();
+        let xref: usize = xref.lines().next().unwrap().parse().unwrap();
+        let table = &pdf[xref..];
+        assert!(table.starts_with(b"xref\n0 "));
+        let entries = table.split(|&byte| byte == b'\n').skip(3);
+        let offsets = entries.map_while(|entry| {
+            let entry = std::str::from_utf8(entry).ok()?;
+            entry.strip_suffix(" 00000 n\r")?.parse::<usize>().ok()
+        });
+        let object = |(id, offset): (usize, usize)| {
+            let start = format!("{id} 0 obj\n");
+            assert!(pdf[offset..].starts_with(start.as_bytes()), "object {id}");
+            // A stream may hold what ends an object, so its length says where it ends.
+            let from = offset + start.len();
+            let after = pdf[from..]
+                .strip_prefix(b"<< /Length ")
+                .map_or(from, |rest| {
+                    let digits = rest.iter().take_while(|byte| byte.is_ascii_digit());
+                    let length = digits.fold(0, |n, digit| 10 * n + usize::from(digit - b'0'));
+                    find(from, b"stream\n").unwrap() + b"stream\n".len() + length
+                });
+            pdf[from..find(after, b"\nendobj\n").unwrap()].to_vec()
+        };
+        (1..).zip(offsets).map(object).collect()
+    }
+
+    /// The dictionary, without the numbers of the objects it names, and the decompressed data of
+    /// each image and form of a PDF, in the order of their numbers. Those it names are there.
+    fn drawn_of(pdf: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let objects = objects_of(pdf);
+        let images = objects.iter().filter_map(|object| {
+            let at = object.windows(8).position(|bytes| bytes == b"\nstream\n")?;
+            let dictionary = std::str::from_utf8(&object[..at]).unwrap();
+            if !dictionary.contains("/Type /XObject") {
+                return None;
+            }
+            let mut words: Vec<&str> = dictionary.split(' ').collect();
+            for word in 0..words.len().saturating_sub(2) {
+                if words[word + 1] == "0" && words[word + 2] == "R" {
+                    let named: usize = words[word].parse().unwrap();
+                    assert!(objects[named - 1].starts_with(b"<< /Length "), "{named}");
+                    words[word] = "n";
+                }
+            }
+            let data = &object[at + 8..object.len() - b"\nendstream".len()];
+            let data = match dictionary.contains("/FlateDecode") {
+                true => decompress_to_vec_zlib(data).unwrap(),
+                false => data.to_vec(),
+            };
+            Some((words.join(" "), data))
+        });
+        images.collect()
+    }
+
+    /// The parts `parts` of `file` to be cut as a document is written.
+    fn parts_to_cut(file: &[u8], parts: &[[u32; 4]]) -> Vec<Image> {
+        let file = ImageFile::from_bytes(file).unwrap();
+        let parts = parts.iter();
+        parts
+            .map(|&[x, y, w, h]| file.part(ImagePart::new(x, y, w, h)).unwrap())
+            .collect()
+    }
+
+    /// Checks that a PDF of `parts` of `file` cut as it is written holds what one of the parts
+    /// cut before it is written holds.
+    fn check_parts_to_cut(file: &[u8], parts: &[[u32; 4]], what: &str) {
+        let before = INFLATED.with(std::cell::Cell::get);
+        let later = parts_to_cut(file, parts);
+        assert_eq!(INFLATED.with(std::cell::Cell::get), before, "{what}");
+        let later = pdf_with(&later.iter().collect::<Vec<_>>());
+        let read = INFLATED.with(std::cell::Cell::get) - before;
+        assert!(read <= 1, "{what}: decompressed {read} times");
+        let cut: Vec<Image> = jpeg_parts(file, parts, &mut ImageAllowance::default())
+            .into_iter()
+            .map(|part| part.expect(what))
+            .collect();
+        let cut = pdf_with(&cut.iter().collect::<Vec<_>>());
+        assert_eq!(later[..9], cut[..9], "{what}: the version");
+        assert_eq!(drawn_of(&later), drawn_of(&cut), "{what}");
+    }
+
+    #[test]
+    fn parts_cut_as_a_document_is_written_are_those_cut_before() {
+        for (color_type, depths) in KINDS {
+            for (&bits, interlaced) in depths.iter().flat_map(|bits| [(bits, false), (bits, true)])
+            {
+                for keyed in [false, true] {
+                    let mut png = Png {
+                        interlaced,
+                        ..Png::new(17, 9, color_type, bits)
+                    };
+                    // Pixels that are transparent, in the first row only.
+                    let hidden = png.pixels[0].clone();
+                    if keyed {
+                        png.transparency = Some(match color_type {
+                            3 => vec![0, 255, 128],
+                            _ => hidden.iter().flat_map(|v| v.to_be_bytes()).collect(),
+                        });
+                    }
+                    if matches!(color_type, 4 | 6) {
+                        for (i, pixel) in png.pixels.iter_mut().enumerate() {
+                            *pixel.last_mut().unwrap() =
+                                if i < 17 { 1 } else { u16::MAX >> (16 - bits) };
+                        }
+                    }
+                    let what = format!("{color_type} {bits} {interlaced} {keyed}");
+                    let parts = [[0, 0, 16, 9], [1, 1, 16, 8], [3, 4, 1, 1], [0, 8, 17, 1]];
+                    check_parts_to_cut(&png.encode(), &parts, &what);
+                }
+            }
+        }
+        for sizes in [&[(1, 1)][..], &COLOUR] {
+            let file = crate::jpeg::tests::file((70, 50), sizes, 70, 0);
+            // From a corner of an MCU, from that of a block, and from neither.
+            let parts = [
+                [0, 0, 69, 50],
+                [16, 16, 50, 30],
+                [8, 0, 60, 50],
+                [3, 5, 40, 40],
+            ];
+            check_parts_to_cut(&file, &parts, &format!("{sizes:?}"));
+        }
+        // A part of the image's size is the whole of it.
+        let png = Png::new(9, 9, 6, 8).encode();
+        check_parts_to_cut(&png, &[[0, 0, 9, 9], [0, 0, 8, 9]], "whole");
+        // An ancillary chunk with a wrong CRC is left out then too.
+        let mut png = Png::new(9, 9, 3, 8);
+        png.transparency = Some(vec![0, 128]);
+        let mut png = png.encode();
+        let chunk = png.windows(4).position(|w| w == b"tRNS").unwrap();
+        png[chunk + 6] ^= 1;
+        check_parts_to_cut(&png, &[[1, 0, 8, 9]], "damaged tRNS");
+    }
+
+    #[test]
+    fn the_parts_of_each_file_are_cut_in_one_reading_each_time_a_document_is_written() {
+        // The parts of two files, by turns, and a whole image between them.
+        let (one, other) = (Png::new(40, 30, 2, 8), Png::new(30, 40, 6, 8));
+        let whole = Image::from_bytes(Png::new(5, 5, 2, 8).encode()).unwrap();
+        let of_one = parts_to_cut(&one.encode(), &[[1, 0, 39, 30], [0, 1, 40, 29]]);
+        let of_other = parts_to_cut(&other.encode(), &[[1, 0, 29, 40], [0, 1, 30, 39]]);
+        let images = [&of_one[0], &of_other[0], &whole, &of_one[1], &of_other[1]];
+        let mut doc = document_with(&images);
+        // Exactly the work of one writing of the document.
+        let mut all = ImageAllowance::default().with_cutting(u64::MAX, usize::MAX);
+        with_parts(&one, &[[1, 0, 39, 30], [0, 1, 40, 29]], &mut all);
+        with_parts(&other, &[[1, 0, 29, 40], [0, 1, 30, 39]], &mut all);
+        let needed = u64::MAX - all.parts.work;
+        doc.set_image_allowance(ImageAllowance::default().with_cutting(needed, 1 << 20));
+        let before = INFLATED.with(std::cell::Cell::get);
+        let mut written = Vec::new();
+        assert_eq!(doc.write_naming_uncut(&mut written).unwrap(), []);
+        assert_eq!(INFLATED.with(std::cell::Cell::get) - before, 2);
+        assert_eq!(doc.to_bytes().unwrap(), written);
+        assert_eq!(INFLATED.with(std::cell::Cell::get) - before, 4);
+        let sizes: Vec<String> = drawn_of(&written)
+            .into_iter()
+            .filter(|(entries, _)| !entries.contains("/DeviceGray /BitsPerComponent 8 >>"))
+            .map(|(entries, _)| {
+                let (_, size) = entries.split_once("/Width ").unwrap();
+                size.split(" /ColorSpace").next().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                "39 /Height 30",
+                "29 /Height 40",
+                "5 /Height 5",
+                "40 /Height 29",
+                "30 /Height 39"
+            ]
+        );
+        // Half of it is not enough for all.
+        doc.set_image_allowance(ImageAllowance::default().with_cutting(needed / 2, 1 << 20));
+        let uncut = doc.write_naming_uncut(io::sink()).unwrap();
+        assert!((1..4).contains(&uncut.len()), "{uncut:?}");
+    }
+
+    #[test]
+    fn a_part_that_cannot_be_cut_is_a_grey_pixel_that_the_writer_names() {
+        let png = Png::new(20, 10, 6, 8);
+        let stream = compress_to_vec_zlib(&png.rows(), 6);
+        let parts = [[1, 0, 19, 10], [0, 1, 20, 9]];
+        let mut damaged = stream.clone();
+        damaged.truncate(stream.len() / 2);
+        let mut unknown_filter = png.rows();
+        unknown_filter[0] = 9;
+        let unknown_filter = compress_to_vec_zlib(&unknown_filter, 6);
+        let mut jpeg = crate::jpeg::tests::file((40, 20), &COLOUR, 40, 0);
+        jpeg.truncate(jpeg.len() / 2);
+        let any = ImageAllowance::default;
+        let no_blocks = ImageAllowance {
+            blocks: 10,
+            ..any()
+        };
+        for (file, allowance, why) in [
+            (png.encode_with(&damaged), any(), Uncut::Png),
+            (png.encode_with(&unknown_filter), any(), Uncut::Png),
+            (jpeg, any(), Uncut::Jpeg),
+            (
+                png.encode_with(&padded(&stream, 1000)),
+                no_blocks,
+                Uncut::Allowance,
+            ),
+            (
+                png.encode(),
+                any().with_cutting(100, 1 << 20),
+                Uncut::Allowance,
+            ),
+            (
+                png.encode(),
+                any().with_cutting(1 << 40, 100),
+                Uncut::Allowance,
+            ),
+        ] {
+            let images = parts_to_cut(&file, &parts);
+            let mut doc = document_with(&[&images[0], &images[1]]);
+            doc.set_image_allowance(allowance);
+            let mut pdf = Vec::new();
+            let uncut = doc.write_naming_uncut(&mut pdf).unwrap();
+            let expected = parts.map(|[x, y, w, h]| UncutPart {
+                part: ImagePart::new(x, y, w, h),
+                why,
+            });
+            assert_eq!(uncut, expected);
+            let pixel = "<< /Length 1 /Type /XObject /Subtype /Image /Width 1 /Height 1 \
+                         /ColorSpace /DeviceGray /BitsPerComponent 8 >>";
+            assert_eq!(drawn_of(&pdf), vec![(pixel.to_owned(), vec![0xC0]); 2]);
+            // The number that a soft mask or a form would have had is nothing.
+            let objects = objects_of(&pdf);
+            assert_eq!(
+                objects.iter().filter(|object| **object == b"null").count(),
+                2
+            );
+            assert_eq!(
+                doc.into_bytes_naming_uncut().unwrap(),
+                (pdf, expected.to_vec())
+            );
+        }
+        // A part of an image without an alpha needs no number that may be left over.
+        let grey = parts_to_cut(&Png::new(20, 10, 0, 8).encode(), &parts);
+        assert!(grey.iter().all(|part| part.object_count() == 1));
+    }
+
+    #[test]
+    fn a_pdf_of_parts_cut_as_it_is_written_holds_no_pixel_beside_them() {
+        // Pictures whose left half is to be hidden: 7 in the pixels shown and 0xEE in the rest.
+        let photos = (0..150_u32).map(|n| {
+            let (width, height) = (20 + 2 * (n % 10), 10 + n / 10);
+            if n % 2 == 1 {
+                // What is hidden is in the right half here, and differs from file to file.
+                let file = crate::jpeg::tests::file((70, 20 + n / 10), &COLOUR, 32, n.into());
+                return parts_to_cut(&file, &[[0, 0, 32, 20 + n / 10]]).remove(0);
+            }
+            let mut png = Png::new(width, height, [2, 6][n as usize / 2 % 2], 8);
+            for (i, pixel) in (0..).zip(&mut png.pixels) {
+                let shown = i % width >= width / 2;
+                pixel.fill(if shown { 7 } else { 0xEE });
+            }
+            parts_to_cut(&png.encode(), &[[width / 2, 0, width / 2, height]]).remove(0)
+        });
+        let photos: Vec<Image> = photos.collect();
+        let doc = document_with(&photos.iter().collect::<Vec<_>>());
+        let mut pdf = Vec::new();
+        assert_eq!(doc.write_naming_uncut(&mut pdf).unwrap(), []);
+        let drawn = drawn_of(&pdf);
+        // 38 of the 75 PNG files have an alpha, and so a soft mask.
+        let (jpegs, pngs): (Vec<_>, Vec<_>) = drawn
+            .iter()
+            .partition(|(entries, _)| entries.contains("/DCTDecode"));
+        assert_eq!((jpegs.len(), pngs.len()), (75, 75 + 37));
+        for (entries, rows) in pngs {
+            assert!(!rows.contains(&0xEE), "{entries}");
+            assert!(rows.contains(&7), "{entries}");
+        }
+        // The files of the same height show the same, whatever they hide.
+        let shown: std::collections::HashSet<&Vec<u8>> =
+            jpegs.iter().map(|(_, data)| data).collect();
+        assert_eq!(shown.len(), 15);
     }
 
     #[test]
@@ -4136,8 +4429,17 @@ pub(crate) mod tests {
     }
 
     /// The message of the error reading `data`.
+    /// The error for a file that cannot be read. What its header tells, reading only the header
+    /// tells too.
     fn error(data: Vec<u8>) -> String {
-        Image::from_bytes(data).unwrap_err().to_string()
+        let of_header = ImageFile::from_bytes(data.clone());
+        let is_png = data.starts_with(PNG_SIGNATURE);
+        let error = Image::from_bytes(data).unwrap_err().to_string();
+        match of_header {
+            Err(of_header) => assert_eq!(of_header.to_string(), error),
+            Ok(_) => assert!(is_png && error.contains("image data"), "{error}"),
+        }
+        error
     }
 
     #[test]
@@ -5097,13 +5399,18 @@ pub(crate) mod tests {
 
     /// The PDF of a page with `image`, uncompressed but for the image's data.
     fn pdf_with(images: &[&Image]) -> Vec<u8> {
+        document_with(images).to_bytes().unwrap()
+    }
+
+    /// A document of one page that draws `images`.
+    fn document_with(images: &[&Image]) -> crate::Document {
         let mut doc = crate::Document::new();
         let page = doc.add_page(crate::PageSize::A4).unwrap();
         let at = crate::Pt(10.0);
         for image in images {
             page.draw_image(image, at, at, at, at).unwrap();
         }
-        doc.to_bytes().unwrap()
+        doc
     }
 
     fn from_pixels(pixels: Pixels) -> Result<Image> {
