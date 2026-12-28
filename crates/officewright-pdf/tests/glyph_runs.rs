@@ -770,7 +770,20 @@ fn rejects_runs_that_cannot_be_drawn_and_leaves_the_page_unchanged() -> TestResu
         let err = page.draw_glyphs(&run).err().ok_or(message)?;
         assert_eq!(err.to_string(), message);
     }
-    for run in [far, high.clone().with_rotation(90.0)] {
+    // The same where only the glyph's height takes it out of the range, and where the height
+    // brings it back from a point of the turned baseline that is outside: that point is
+    // what the text matrix has.
+    let raised = |x: f64, y: f64, glyph_at: (f64, f64)| {
+        let mut run = run(10.0, x, y).with_rotation(45.0);
+        run.push_cluster("x", [glyph(A, glyph_at.0, glyph_at.1)]);
+        run
+    };
+    for run in [
+        far,
+        high.clone().with_rotation(90.0),
+        raised(0.0, 32000.0, (0.0, 2000.0)),
+        raised(32000.0, 0.0, (2000.0, 2000.0)),
+    ] {
         let err = page.draw_glyphs(&run).err().ok_or("far")?;
         assert!(matches!(err, Error::InvalidPosition { .. }), "{err:?}");
     }
@@ -788,6 +801,19 @@ fn rejects_runs_that_cannot_be_drawn_and_leaves_the_page_unchanged() -> TestResu
     page.draw_glyphs(&extremes)?;
     // The run that leaves the range upwards stays in it along a level baseline.
     page.draw_glyphs(&high)?;
+    // Quarter and full turns take a glyph to the end of the range, not past it.
+    for (x, y, degrees) in [
+        (32767.0, 0.0, 90.0),
+        (32767.0, 0.0, -270.0),
+        (0.0, 32767.0, 180.0),
+        (0.0, 32767.0, 360.0),
+        (0.0, 32767.0, -360.0),
+        (-32767.0, 0.0, -90.0),
+    ] {
+        let mut run = GlyphRun::new(&font, Pt(10.0), Pt(x), Pt(y)).with_rotation(degrees);
+        run.push_cluster("A", [glyph(A, 32767.0, 0.0)]);
+        page.draw_glyphs(&run)?;
+    }
     Ok(())
 }
 

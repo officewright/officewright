@@ -39,8 +39,8 @@ const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// written as sRGB device colours.
 ///
 /// Cloning is cheap: the image data is shared. Two images are equal if they were read
-/// from the same data or made of the same pixels, and a document embeds each image once however often it is drawn.
-/// An `Image` is `Send` and `Sync`.
+/// from the same data or made of the same pixels, and a document embeds each image once
+/// however often it is drawn. An `Image` is `Send` and `Sync`.
 ///
 /// One of the drawing primitives the layout engine paints with: public, but exempt from
 /// semantic versioning until officewright 1.0 (feature `unstable-drawing`).
@@ -363,7 +363,7 @@ impl ColorSpace {
 
 /// What the images of a document may take over what the size of their files lets expect, in
 /// room and in work: one for all the images of a document, given to
-/// [`Image::from_bytes_within`].
+/// [`Image::from_bytes_within`] and [`Image::from_pixels`].
 ///
 /// The pixels of a PNG file that is interlaced, has an alpha channel or gives a transparency
 /// that PDF has no entry for are taken apart, and compressed again. For the files programs
@@ -3695,6 +3695,10 @@ pub(crate) mod tests {
             Pixels::rgb(1 << 13, (1 << 13) + 1, vec![]).with_alpha(vec![])
         ));
         assert!(most(Pixels::rgb(u32::MAX, u32::MAX, vec![])));
+        // 2^64 bytes, which a 64-bit number would wrap to none.
+        assert!(most(
+            Pixels::rgb(1 << 31, 1 << 31, vec![]).with_alpha(vec![])
+        ));
     }
 
     #[test]

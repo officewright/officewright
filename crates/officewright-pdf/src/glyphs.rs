@@ -301,10 +301,13 @@ impl GlyphRun {
                         font: embedded.name.clone(),
                     });
                 }
-                // The vertical offset is written as it is, as the text rise.
+                // The vertical offset is written as it is, as the text rise, and the text
+                // matrix has the point on the baseline that the glyph rises from.
                 check_position(placed.x, placed.y)?;
-                let (x, y) = turn.point(placed.x.0, placed.y.0);
-                check_position(Pt(self.x.0 + x), Pt(self.y.0 + y))?;
+                for rise in [0.0, placed.y.0] {
+                    let (x, y) = turn.point(placed.x.0, rise);
+                    check_position(Pt(self.x.0 + x), Pt(self.y.0 + y))?;
+                }
             }
         }
         Ok(())
@@ -397,7 +400,13 @@ struct Turn {
 
 impl Turn {
     fn of(run: &GlyphRun) -> Self {
-        let (sin, cos) = run.rotation.to_radians().sin_cos();
+        // Quarter turns are exact, so that they keep a glyph at the end of the range in it.
+        let (sin, cos) = match run.rotation.rem_euclid(MAX_ROTATION) {
+            90.0 => (1.0, 0.0),
+            180.0 => (0.0, -1.0),
+            270.0 => (-1.0, 0.0),
+            degrees => degrees.to_radians().sin_cos(),
+        };
         Self { cos, sin }
     }
 
