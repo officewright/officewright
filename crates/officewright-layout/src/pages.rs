@@ -18489,6 +18489,39 @@ mod tests {
     }
 
     #[test]
+    fn a_note_that_cannot_start_under_header_rows_forces_no_other_cell() {
+        // Header rows of 100 pt and a row of 60 take page 1. The next row has a line that
+        // references a note of three lines, which widow control keeps whole and the 40 pt
+        // left under it cannot take, beside a nested row of 80 pt. Under the header rows
+        // page 2 takes the line alone; the nested row, higher than the 60 pt under them, goes
+        // to page 3, which has room for it and the note without them.
+        for place in note_places() {
+            let (pages, _) = noted_rows(place, |document, style| {
+                let note = numbered_footnote(document, style, 3);
+                let line = referencing(style, (0, 0), &[note], spacing(0.0, 0.0));
+                let nested = table_with(vec![row_of(style, &[4], false)], 0.0);
+                vec![
+                    row_of(style, &[5, 5], false).with_header(true),
+                    row_of(style, &[3, 3], false),
+                    Row::default().with_cells(vec![
+                        Cell::default().with_blocks([line]),
+                        Cell::default().with_blocks([Block::from(nested)]),
+                    ]),
+                ]
+            });
+            let lows: Vec<f64> = pages
+                .iter()
+                .map(|page| page.iter().map(|(_, y)| *y).fold(0.0, f64::max))
+                .collect();
+            assert!(lows.iter().all(|&low| low <= 176.0), "{place:?}: {pages:?}");
+            assert_eq!(pages.len(), 3, "{place:?}: {pages:?}");
+            let mut last = [36.0, 56.0, 76.0, 96.0].map(|y| at("A", y)).to_vec();
+            last.extend([at("N0", 136.0), at("N1", 156.0), at("N2", 176.0)]);
+            assert_eq!(pages.last(), Some(&last), "{place:?}");
+        }
+    }
+
+    #[test]
     fn a_cell_takes_lines_after_a_note_it_cuts_as_the_body_does() {
         use crate::ir::{NoteId, NotePosition};
         // The same blocks in the body and in the one cell of a row without borders or
@@ -19078,16 +19111,23 @@ mod tests {
     #[test]
     fn a_piece_taller_than_its_room_takes_no_line_whose_note_was_not_weighed() {
         use crate::ir::{NotePosition, RowHeight};
-        // A row of two cells at the top of the page: the first holds a nested table whose row
-        // is at least 140 or 100 pt high, then a line; the second a paragraph of three lines
-        // kept together, then one of two lines. The page takes the nested table and only the
-        // first line of the second cell: the note of its second line could not start under
-        // the table. A piece as high as the table has room for the other lines too, but
-        // their notes were not weighed, and went on no page (#971). At 140 the second line
-        // references a note of nine lines; at 100 the first line references one of one line,
-        // which goes under the table, and the second and the fourth one of two lines each,
-        // which widow control keeps whole.
-        let cases = [(140.0, [0, 9, 0], 0, (2, 0)), (100.0, [1, 2, 0], 2, (2, 1))];
+        // A row of two cells at the top of the page: the first holds a nested table of one row,
+        // then a line; the second a paragraph of lines kept together, then one of two lines.
+        // With a nested row of 180 pt and nine lines kept together, both higher than the body,
+        // the page takes the nested table past its bottom and the first line of the second
+        // cell. A piece as high as the table has room for all nine lines, but the note of the
+        // second was not weighed, and went on no page (#971). Where the lines kept together
+        // fit, the page takes them with their notes, and the table goes to the next page: with
+        // one of 140 pt three lines, the second referencing a note of nine lines, four of which
+        // fit; with one of 100 pt three lines and the notes of the first two, of one line and
+        // of two.
+        let mut nine = [0; 9];
+        nine[1] = 9;
+        let cases = [
+            (180.0, nine.as_slice(), 0, (2, 0)),
+            (140.0, &[0, 9, 0], 0, (3, 4)),
+            (100.0, &[1, 2, 0], 2, (3, 3)),
+        ];
         for mode in [CompatMode::Word2013, CompatMode::Word2010] {
             for (height, kept, fourth, first) in cases {
                 let document = with_notes_in(
@@ -19124,7 +19164,7 @@ mod tests {
                         let row = Row::default().with_cells([
                             Cell::default().with_blocks([nested, paragraph(&[0], free())]),
                             Cell::default().with_blocks([
-                                paragraph(&kept, spacing(0.0, 0.0).with_keep_lines(true)),
+                                paragraph(kept, spacing(0.0, 0.0).with_keep_lines(true)),
                                 paragraph(&[fourth, 0], free()),
                             ]),
                         ]);
@@ -19136,7 +19176,11 @@ mod tests {
                 let shown = (0..pages.len()).map(|page| texts_and_notes(&pages, page));
                 let shown = shown.fold((0, 0), |all, page| (all.0 + page.0, all.1 + page.1));
                 let notes = kept.iter().sum::<usize>() + fourth;
-                assert_eq!(shown, (7, notes), "{height}, {mode:?}: {pages:?}");
+                assert_eq!(
+                    shown,
+                    (kept.len() + 4, notes),
+                    "{height}, {mode:?}: {pages:?}"
+                );
             }
         }
     }

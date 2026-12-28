@@ -1230,16 +1230,23 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         if let Some(fit) = fits(self, room)? {
             return Ok((room, fit.notes));
         }
-        let Some(mut best) = fits(self, 0.0)? else {
+        // A page that holds nothing else takes a piece in any room: in less than the least
+        // piece takes, the first unit of every cell, also a nested row taller than the rest of
+        // the page. So the search starts at the least piece where that fits, and at no room
+        // where not even that does, which puts one line of a cell and not all that fit.
+        let least = Some(prepared.least(laid))
+            .filter(|&least| flags.0 && least <= room)
+            .unwrap_or(0.0);
+        let Some(mut best) = fits(self, least)? else {
             let notes = prepared
-                .trial(laid, Some(0.0), flags)
+                .trial(laid, Some(least), flags)
                 .map(|trial| self.note_ids(&trial.lines))
                 .unwrap_or_default();
-            return Ok((0.0, notes));
+            return Ok((least, notes));
         };
         // The most room whose piece's notes start on the page: fewer lines leave their
         // notes more room, so a search halving the room finds it.
-        let (mut low, mut high) = (0.0, room);
+        let (mut low, mut high) = (least, room);
         for _ in 0..ROOM_STEPS {
             let middle = (low + high) / 2.0;
             match fits(self, middle)? {
