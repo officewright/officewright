@@ -2932,6 +2932,9 @@ pub(crate) mod tests {
         let file = |width| Image::from_bytes(Png::new(width, 7, 0, 1).encode()).unwrap();
         assert_eq!(digest(&image), digest(file(9)));
         assert_ne!(digest(&image), digest(file(8)));
+        // The same part of another file is told apart by the file.
+        let elsewhere = part_of(&Png::new(8, 7, 0, 1), [3, 2, 5, 4]).unwrap();
+        assert_ne!(digest(&part), digest(&elsewhere));
         for other in [[2, 2, 5, 4], [3, 1, 5, 4], [3, 2, 4, 4], [3, 2, 5, 3]] {
             let other = part_of(&png, other).unwrap();
             assert_ne!(part, other);

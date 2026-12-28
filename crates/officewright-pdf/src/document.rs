@@ -204,6 +204,11 @@ impl Document {
                 height: size.height(),
             });
         }
+        // A page that is done needs no table to look its images up; one that is drawn on in
+        // turn with others through `page_mut` keeps it.
+        if let Some(page) = self.open.and_then(|index| self.pages.get_mut(index)) {
+            page.images.forget_numbers();
+        }
         self.encode_open_page();
         let index = self.pages.len();
         self.pages.push(Page {
@@ -248,7 +253,6 @@ impl Document {
     fn encode_open_page(&mut self) {
         if let Some(page) = self.open.take().and_then(|index| self.pages.get_mut(index)) {
             page.encode(&mut self.codes, self.id);
-            page.images.forget_numbers();
             self.link_targets = std::mem::take(&mut page.link_targets);
         }
     }
@@ -1955,14 +1959,22 @@ mod tests {
                     .unwrap();
             }
         }
-        // Only the page handed out last keeps what it takes to look them up.
-        let kept = doc.pages.iter().map(|page| page.images.has_numbers());
-        assert_eq!(kept.collect::<Vec<_>>(), [false, true]);
+        // A new page frees what it takes to look up the images of the one before.
+        let kept = |doc: &Document| {
+            let pages = doc.pages.iter();
+            pages
+                .map(|page| page.images.has_numbers())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kept(&doc), [false, true]);
         for image in [&two, &one] {
             let page = doc.page_mut(0).unwrap();
             page.draw_image(image, Pt(0.0), Pt(0.0), Pt(10.0), Pt(10.0))
                 .unwrap();
         }
+        // Pages drawn on in turn keep it, so that it is not built again for each image.
+        doc.page_mut(1).unwrap();
+        assert_eq!(kept(&doc), [true, true]);
         doc.set_compression(Compression::None);
         let pdf = String::from_utf8_lossy(&doc.to_bytes().unwrap()).into_owned();
         let drawn: Vec<&str> = pdf.lines().filter(|line| line.ends_with(" Do")).collect();
