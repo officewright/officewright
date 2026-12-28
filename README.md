@@ -17,6 +17,13 @@ PDF by Word and converted by Officewright.*
 > **Status: preview.** DOCX to PDF is in the main branch and in no release yet: build it
 > from source. The release 0.1.0 writes PDF files from plain text only. Until 1.0 the
 > library's interface may change from one version to the next.
+>
+> **Free in production** for individuals with non-commercial purposes, non-profits,
+> educational institutions and organizations with less than USD 1M in annual revenue, as long
+> as they do not offer Officewright to others as a document library, SDK, API, command-line
+> tool or hosted service, and their product credits it. Everyone else needs a commercial
+> license for production; developing, testing and evaluating with it is free for all. The
+> terms are under [License](#license).
 
 Officewright is a source-available alternative to Spire.Office and Aspose. It is not
 affiliated with, endorsed by or connected to the makers of either product; the
@@ -82,8 +89,10 @@ The report that each conversion gives names every font that was substituted and,
 things, what the document uses of the last two columns.
 [The full list](docs/docx-to-pdf.md#not-laid-out-yet) says for each what is drawn instead.
 
-Every change to the library is compared with Word's own pages of more than 400 documents.
-Line and page breaks still differ from Word's in some of them.
+Every change to the library is compared with Word's own pages of more than 400 documents. 26
+of them are business documents of public authorities: 20 pass all the checks that apply to
+them. For most of the 26 that is the text and its order alone, since the test machine lacks
+their fonts. 23 have as many pages as in Word.
 
 It also writes PDF files from plain text; see [docs/text-to-pdf.md](docs/text-to-pdf.md).
 
