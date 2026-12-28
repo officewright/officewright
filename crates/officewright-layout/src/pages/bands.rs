@@ -189,8 +189,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }
         self.cursor = top;
         self.above = None;
-        // Nothing goes back past the start of a section.
-        self.bands.clear();
         self.start_columns(index);
         Ok(Started::Below)
     }

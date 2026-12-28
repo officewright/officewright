@@ -21,8 +21,8 @@
 //! - The notes of the columns stay at the foot of the page (`E-columns-notes.docx` case 03).
 //!
 //! Hypotheses until a Word render: a floating object counts for the lines it moves alone, a
-//! floating table in the text as its rows, and columns before a section on a page of another
-//! size are not balanced. A height at which a footnote goes on from its column, or a floating
+//! floating table in the text as its rows, and columns that a page break ends, or that a
+//! section on a page of another size follows, are not balanced. A height at which a footnote goes on from its column, or a floating
 //! table is cut, does not hold the text.
 //!
 //! The height is found by laying the columns out again ([`Pager::balance`]) with their text
@@ -68,7 +68,7 @@ const PAST_LAST_COLUMN: f64 = 1e6;
 
 /// The columns of a section on a page that are balanced where a continuous section follows
 /// them there.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Band {
     /// What was laid out before them.
     start: Checkpoint,
@@ -165,18 +165,6 @@ thread_local! {
     pub(super) static LAID_AGAIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-impl Band {
-    /// Whether they are on a page before page `page` of those made.
-    pub(super) fn is_before(&self, page: usize) -> bool {
-        self.start.pages <= page
-    }
-
-    /// Whether they start after `checkpoint`.
-    pub(super) fn is_after(&self, checkpoint: &Checkpoint) -> bool {
-        (self.start.pages, self.start.areas) > (checkpoint.pages, checkpoint.areas)
-    }
-}
-
 impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// Whether columns are balanced in the document at all.
     fn balances(&self) -> bool {
@@ -193,31 +181,36 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     pub(super) fn start_columns(&mut self, section: usize) {
         if self.columns_of(section) > 1 && self.shares_page(section, section + 1) && self.balances()
         {
-            self.bands.push(Band {
-                start: self.checkpoint(0),
-                keeps_space: false,
-                lead: 0.0,
-            });
+            let start = self.checkpoint(0);
+            if let Some(area) = self.pages.last_mut().and_then(|page| page.areas.last_mut()) {
+                area.band = Some(Band {
+                    start,
+                    keeps_space: false,
+                    lead: 0.0,
+                });
+            }
         }
     }
 
     /// The columns the current area is one of, where they may have to be balanced.
     fn band(&self) -> Option<&Band> {
         let page = self.pages.last()?;
-        self.bands.last().filter(|band| {
-            band.start.pages == self.page_count() && band.start.areas == page.band_start() + 1
-        })
+        page.areas.get(page.band_start())?.band.as_ref()
     }
 
     /// Notes, where the paragraph being placed is the first in columns that may have to be
     /// balanced, that `gap` is above it, and whether it keeps its space above at the top of a
     /// page.
     pub(super) fn note_first_space(&mut self, keeps_space: bool, gap: f64) {
-        let first = self.pages.last().map(|page| page.fragments.len());
-        let first = self
-            .band()
-            .is_some_and(|band| first == Some(band.start.fragments));
-        if let Some(band) = self.bands.last_mut().filter(|_| first) {
+        let Some(page) = self.pages.last_mut() else {
+            return;
+        };
+        let (start, placed) = (page.band_start(), page.fragments.len());
+        let band = page
+            .areas
+            .get_mut(start)
+            .and_then(|area| area.band.as_mut());
+        if let Some(band) = band.filter(|band| band.start.fragments == placed) {
             band.keeps_space = keeps_space;
             band.lead = gap;
         }
@@ -430,9 +423,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
 
     /// Goes back to the start of `columns`, to lay them out again.
     fn lay_out_columns(&mut self, columns: Balancing) -> Option<Again> {
-        let page = self.pages.last()?;
-        let areas = page.band_start() + 1;
-        let band = *self.bands.last().filter(|band| band.start.areas == areas)?;
+        let band = *self.band()?;
         self.restore(band.start);
         self.keep_from = usize::MAX;
         self.table_budget = columns.budgets.table;

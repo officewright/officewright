@@ -147,6 +147,8 @@ pub(crate) struct Area {
     /// The last part of the flow above it, where it is the first column of a section below
     /// another on the page (`bands`): the space below that is above the area.
     pub(crate) under: Option<usize>,
+    /// The columns that start with it, where they may have to be balanced.
+    band: Option<Band>,
 }
 
 impl Area {
@@ -159,6 +161,7 @@ impl Area {
             broken: false,
             end: body.top,
             under: None,
+            band: None,
         }
     }
 }
@@ -669,7 +672,6 @@ fn paginate_wrapping<S: PageSink>(
             table_budget: max_table_redrawn,
             wrap_budget: max_wrap_laid,
             laid_columns: laid.clone(),
-            bands: Vec::new(),
             balancing: None,
             balance_budget: max_balance_laid,
             column_budget: max_column_laid,
@@ -1227,7 +1229,7 @@ fn trailing_space(document: &Document, last: &Flowed<'_>) -> f64 {
 }
 
 /// What is laid out so far, to return to when a keep rule moves paragraphs.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Checkpoint {
     /// The paragraph of the flow placed next.
     index: usize,
@@ -1411,8 +1413,6 @@ struct Pager<'d, 'f, 'b, S> {
     column_budget: usize,
     /// How many columns the text of each section is laid out in.
     laid_columns: Vec<LaidColumns>,
-    /// Where the columns that a continuous section follows start on the pages held.
-    bands: Vec<Band>,
     /// Those of the current page, while they are balanced.
     balancing: Option<Balancing>,
     /// What balancing columns may still lay out again. Not kept at checkpoints either.
@@ -1808,10 +1808,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // A paragraph split over pages is laid out once, for its first: a `PAGE` field
             // in its later lines shows that page's number, where Word shows the number of
             // the page the field is on.
-            if page_field
-                && from == 0
-                && field_past_first_page(layout, self.page_at(first.page), index)
-            {
+            if page_field && field_past_first_page(layout, self.page_at(first.page), index) {
                 self.fonts.report_once(
                     ReportKind::FieldCached,
                     &flowed.location,
@@ -3947,7 +3944,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     fn hand_on(&mut self, upto: usize) -> Result<()> {
         let count = upto.saturating_sub(self.taken).min(self.pages.len());
         let made = self.page_count();
-        self.bands.retain(|band| !band.is_before(upto));
         let pages: Vec<Page> = self.pages.drain(..count).collect();
         let notes: Vec<Vec<AreaNotes<'d>>> = self
             .footnotes
@@ -4737,7 +4733,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         );
         let held = checkpoint.pages.saturating_sub(self.taken);
         self.pages.truncate(held);
-        self.bands.retain(|band| !band.is_after(&checkpoint));
         // The notes the dropped areas reference; the rest of a note going on there stays
         // placed in the area of its reference.
         let mut dropped: Vec<AreaNotes<'d>> = self

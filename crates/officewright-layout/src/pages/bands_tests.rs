@@ -17,9 +17,9 @@ use crate::ir::{
     AnchoredObject, Block, Border, BorderStyle, BreakClear, Cell, Columns, CompatFlag, CompatMode,
     Document, DocumentSettings, Field, FieldKind, HorizontalAnchor, HorizontalPlacement,
     HorizontalReference, ImageData, ImageFormat, Inline, LineSpacing, NotePosition, NoteProps,
-    ObjectContent, PageSetup, ParagraphBorders, ParagraphProps, Picture, Row, RunFonts, RunStyle,
-    RunStyleId, Section, SectionStart, Size, Table, VerticalAnchor, VerticalPlacement,
-    VerticalReference, Wrap,
+    NumberFormat, ObjectContent, PageNumbering, PageSetup, ParagraphBorders, ParagraphProps,
+    Picture, Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size, Table,
+    VerticalAnchor, VerticalPlacement, VerticalReference, Wrap,
 };
 use crate::shape::Shaper;
 use crate::testing::{book, minimal};
@@ -948,14 +948,22 @@ fn a_paragraph_that_goes_on_to_balanced_columns_keeps_what_is_on_the_page_before
 
 #[test]
 fn a_paragraph_that_goes_on_to_balanced_columns_keeps_the_lines_and_page_number_before() {
-    // Of 20 lines with the page number in the first, four are on the second page.
-    let document = balanced(two(), |style| {
-        let mut inlines = vec![Inline::Field(Field::new(FieldKind::Page, style))];
+    // Of 20 lines on page 9 with its number in the first, which has no room for a digit more,
+    // four are on page 10.
+    let document = document(|style, _| {
+        let number = Inline::Field(Field::new(FieldKind::Page, style));
+        let mut inlines = vec![Inline::text("A".repeat(19), style), number];
         for _ in 1..20 {
             inlines.push(Inline::line_break(BreakClear::None, style));
             inlines.push(Inline::text("A", style));
         }
-        vec![paragraph(style, inlines, exact())]
+        vec![
+            Section::new(setup())
+                .with_page_numbering(PageNumbering::default().with_start(Some(9)))
+                .with_columns(two())
+                .with_blocks(vec![paragraph(style, inlines, exact())]),
+            below(one(), one_line_each(style, 1)),
+        ]
     });
     let (laid, messages) = lay(&document);
     assert_eq!(
@@ -982,6 +990,80 @@ fn a_paragraph_that_goes_on_to_balanced_columns_keeps_the_lines_and_page_number_
         let shown: usize = texts.map(|(text, ..)| text.matches('A').count()).sum();
         assert_eq!(shown, 4 * count + 1, "{count}");
     }
+}
+
+#[test]
+fn a_paragraph_before_a_table_in_balanced_columns_keeps_its_page_number() {
+    // Of 20 lines on page 9 with its number in the first, which has no room for a digit more,
+    // four are on page 10, with a table of a row below them.
+    let document = document(|style, _| {
+        let number = Inline::Field(Field::new(FieldKind::Page, style));
+        let mut inlines = vec![Inline::text("A".repeat(19), style), number];
+        for _ in 1..20 {
+            inlines.push(Inline::line_break(BreakClear::None, style));
+            inlines.push(Inline::text("A", style));
+        }
+        vec![
+            Section::new(setup())
+                .with_page_numbering(PageNumbering::default().with_start(Some(9)))
+                .with_columns(two())
+                .with_blocks(vec![paragraph(style, inlines, exact()), rows_of(style, 1)]),
+            below(one(), one_line_each(style, 1)),
+        ]
+    });
+    let pages = all(&lay(&document).0);
+    assert_eq!(pages[1][0], [(0, 16..19, 20.0)]);
+    assert_eq!(pages[1][1], [(0, 19..20, 20.0), (1, 0..1, 40.0)]);
+}
+
+#[test]
+fn columns_a_paragraph_comes_back_to_from_the_next_page_show_it_once() {
+    // Nine lines, and four that stay together, each two lines with the number of page 8,
+    // `viii`, and one with that of page 9: laid out for page 9, where they go first, they fit
+    // on page 8. Tried for lower columns there, they have its number again, and no room.
+    let document = document(|style, _| {
+        let mut inlines = Vec::new();
+        for line in 0..4 {
+            if line > 0 {
+                inlines.push(Inline::line_break(BreakClear::None, style));
+            }
+            inlines.push(Inline::text("A".repeat(18), style));
+            inlines.push(Inline::Field(Field::new(FieldKind::Page, style)));
+        }
+        let mut blocks = one_line_each(style, 9);
+        blocks.push(paragraph(style, inlines, exact().with_keep_lines(true)));
+        let numbering = PageNumbering::default()
+            .with_start(Some(8))
+            .with_format(NumberFormat::LowerRoman);
+        vec![
+            Section::new(setup())
+                .with_page_numbering(numbering)
+                .with_columns(two())
+                .with_blocks(blocks),
+            below(one(), one_line_each(style, 1)),
+        ]
+    });
+    let (laid, messages) = lay(&document);
+    let second = vec![(8, 0..1, 20.0), (9, 0..4, 40.0)];
+    assert_eq!(
+        all(&laid),
+        [
+            vec![run_of(0, 8, 20.0), second, Vec::new()],
+            vec![run_of(10, 1, 20.0)]
+        ]
+    );
+    assert!(messages.iter().any(|said| said == NOT_BALANCED));
+}
+
+#[test]
+fn columns_that_a_page_break_ends_stay_as_filled() {
+    let document = balanced(two(), |style| {
+        let mut blocks = one_line_each(style, 3);
+        blocks.push(broken_line(style, Inline::page_break));
+        blocks
+    });
+    let pages = all(&lay(&document).0);
+    assert_eq!(pages, [vec![run_of(0, 4, 20.0)], vec![run_of(4, 1, 20.0)]]);
 }
 
 #[test]
