@@ -2581,8 +2581,8 @@
     },
     "tests/corpus/word-rules/E-list-template-deeper.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.982,
-      "ssim_min": 0.982,
+      "ssim_mean": 0.9935,
+      "ssim_min": 0.9935,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-lowered-foot-12.docx": {
