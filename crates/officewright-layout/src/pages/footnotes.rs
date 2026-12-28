@@ -90,12 +90,12 @@ use crate::tables::{self, Prepared, TrialLine};
 const ROOM_STEPS: usize = 32;
 
 /// The most the separators and continuation notices of footnotes and endnotes lay out, by
-/// [`layout_cost`] or the characters laid out where those are more, for each width of a
-/// page, and draw, by [`drawn`], or by either of the two where that is more, on every page,
-/// all together: one that no longer fits is left out, which is reported. Every page with
-/// notes repeats them, so without it a long one would cost its length on each (#889). So
-/// would the separator of endnotes in every section that has its notes at its end, where
-/// those after the first count too.
+/// [`layout_cost`] or by what keeping the layout takes ([`super::kept`]) where that is more,
+/// for each width of a page, and draw, by [`drawn`], [`layout_cost`] or the characters laid
+/// out, whichever is the most, on every page, all together: one that no longer fits is left
+/// out, which is reported. Every page with notes repeats them, so without it a long one would
+/// cost its length on each (#889). So would the separator of endnotes in every section that
+/// has its notes at its end, where those after the first count too.
 pub(super) const MAX_SEPARATORS: usize = 1 << 20;
 
 /// How near the room its notes leave the search must land for the piece to take that room
@@ -520,13 +520,21 @@ pub(super) type NoteLayouts<'d> = HashMap<NoteId, Vec<(u64, Option<u32>, Rc<Note
 
 /// The special notes of footnotes and endnotes: those laid out, by the bits of their width;
 /// what they may still lay out and draw, at first what the separators of endnotes in the flow
-/// left of [`MAX_SEPARATORS`]; and what each costs, laid out at a width or drawn on a page:
-/// [`layout_cost`], or the most it has held laid out or drawn where that is more. None of it
-/// is kept at checkpoints: going back does not undo what was laid out and drawn.
+/// left of [`MAX_SEPARATORS`]; and what each costs. None of it is kept at checkpoints: going
+/// back does not undo what was laid out and drawn.
 pub(super) struct Specials<'d> {
     laid: HashMap<(u64, NoteKind, Special), Rc<NoteLayout<'d>>>,
     budget: usize,
-    costs: HashMap<(NoteKind, Special), usize>,
+    costs: HashMap<(NoteKind, Special), Cost>,
+}
+
+/// What a special note costs: [`layout_cost`], or more where it has shown that it does.
+#[derive(Clone, Copy, Debug, Default)]
+struct Cost {
+    /// Laid out at a width: the most a layout of it takes to keep.
+    laid: usize,
+    /// Drawn on a page: the most characters it has held, or drawn.
+    drawn: usize,
 }
 
 impl<'d> Specials<'d> {
@@ -540,7 +548,14 @@ impl<'d> Specials<'d> {
                 Special::ContinuationNotice,
             ] {
                 let blocks = special.content(document, kind).0;
-                costs.insert((kind, special), layout_cost(document, blocks));
+                let cost = layout_cost(document, blocks);
+                costs.insert(
+                    (kind, special),
+                    Cost {
+                        laid: cost,
+                        drawn: cost,
+                    },
+                );
             }
         }
         Self {
@@ -550,10 +565,9 @@ impl<'d> Specials<'d> {
         }
     }
 
-    /// What `special` costs, unless that is more than is left.
-    fn affordable(&self, special: (NoteKind, Special)) -> Option<usize> {
-        let cost = self.costs.get(&special).copied().unwrap_or(0);
-        (cost <= self.budget).then_some(cost)
+    /// What `special` costs.
+    fn cost(&self, special: (NoteKind, Special)) -> Cost {
+        self.costs.get(&special).copied().unwrap_or_default()
     }
 
     /// The layout of `special` at `width`, if it was laid out.
@@ -1430,7 +1444,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         section: usize,
     ) -> Result<Rc<NoteLayout<'d>>> {
         let width = self.body()?.width.0;
-        let Some(cost) = self.specials.affordable((kind, special)) else {
+        let key = (width.to_bits(), kind, special);
+        let known = self.specials.laid.get(&key);
+        let cost = self.specials.cost((kind, special));
+        // One laid out at this width already costs only what drawing it does.
+        let next = match known {
+            Some(_) => cost.drawn,
+            None => cost.laid.max(cost.drawn),
+        };
+        if next > self.specials.budget {
             report_separators_left_out(self.fonts, kind);
             return Ok(Rc::new(NoteLayout {
                 parts: Vec::new(),
@@ -1439,12 +1461,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 width,
                 special: None,
             }));
-        };
-        let key = (width.to_bits(), kind, special);
-        if let Some(laid) = self.specials.laid.get(&key) {
+        }
+        if let Some(laid) = known {
             return Ok(Rc::clone(laid));
         }
-        self.specials.budget -= cost;
         let (blocks, field) = special.content(self.document, kind);
         let mut location = Location::default();
         location.push(Step::Field(match kind {
@@ -1456,21 +1476,22 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             special: Some((kind, special)),
             ..self.lay_out_note(blocks, location, section, (None, kind == NoteKind::Endnote))?
         });
-        // What the layout holds, list labels included, may be more than the content costs:
-        // it is charged, for this width and on every page from now on.
-        let held = laid
-            .parts
-            .iter()
-            .map(|(_, part, _)| part.held())
-            .fold(0, usize::saturating_add);
-        // Where what is left does not cover it, nothing is taken, so that no other
+        // What the layout holds, list labels included, and what keeping it takes may be more
+        // than the content costs: they are charged, for this width and from now on.
+        let parts = laid.parts.iter().map(|(_, part, _)| part);
+        let held = parts.clone().map(FramePart::held);
+        let kept = parts.map(FramePart::kept);
+        let shown = Cost {
+            laid: kept.fold(0, usize::saturating_add).max(cost.laid),
+            drawn: held.fold(0, usize::saturating_add).max(cost.drawn),
+        };
+        self.specials.costs.insert((kind, special), shown);
+        // Where what is left does not cover it, its content alone is, so that no other
         // separator goes with it, and it is not laid out again.
-        if held > cost {
-            if let Some(rest) = self.specials.budget.checked_sub(held - cost) {
-                self.specials.budget = rest;
-            }
-            self.specials.costs.insert((kind, special), held);
-        }
+        let budget = self.specials.budget;
+        self.specials.budget = budget
+            .checked_sub(shown.laid)
+            .unwrap_or_else(|| budget.saturating_sub(cost.laid));
         self.specials.laid.insert(key, Rc::clone(&laid));
         Ok(laid)
     }
@@ -1641,10 +1662,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     ) -> Option<(Vec<DisplayItem>, Vec<Float>)> {
         let laid_out = match note.special {
             Some((kind, special)) => {
-                let Some(cost) = self.specials.affordable((kind, special)) else {
+                let cost = self.specials.cost((kind, special));
+                if cost.drawn > self.specials.budget {
                     report_separators_left_out(self.fonts, kind);
                     return None;
-                };
+                }
                 Some(((kind, special), cost))
             }
             None => None,
@@ -1652,14 +1674,18 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let (mut items, mut floats) = (Vec::new(), Vec::new());
         self.paint_note(note, span, origin, page, (&mut items, &mut floats));
         if let Some((special, cost)) = laid_out {
-            let cost = items
+            let shown = items
                 .iter()
                 .chain(floats.iter().flat_map(|float| &float.items))
                 .map(drawn)
                 .fold(0, usize::saturating_add)
-                .max(cost);
+                .max(cost.drawn);
+            let cost = Cost {
+                drawn: shown,
+                ..cost
+            };
             self.specials.costs.insert(special, cost);
-            let Some(rest) = self.specials.budget.checked_sub(cost) else {
+            let Some(rest) = self.specials.budget.checked_sub(shown) else {
                 report_separators_left_out(self.fonts, special.0);
                 return None;
             };
