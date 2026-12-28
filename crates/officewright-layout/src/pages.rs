@@ -2401,7 +2401,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let mut drawn = table.drawn.items;
             tables::shift(&mut drawn, place.at.0, place.at.1);
             if let Some(edges) = &edges {
-                self.report_past_page_edge(&flowed.location, (&place.frame, &drawn), edges);
+                self.report_past_page_edge(&flowed.location, (place.frame.ends(), &drawn), edges);
             }
             items.append(&mut drawn);
         }
@@ -2848,7 +2848,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 0.0
             };
             let end = top + piece.drawn.height.0 + below;
-            self.put_band(index, pieces, piece.drawn, top, false);
+            let drawn = (piece.drawn, prepared.positioned());
+            self.put_band(index, pieces, drawn, top, false);
             self.put_footnotes(notes, flowed.section, end)?;
             pieces += 1;
             repeated = false;
@@ -3029,6 +3030,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             );
         }
         for drawn in bands {
+            let drawn = (drawn, prepared.positioned());
             self.put_band(index, *pieces, drawn, self.cursor, true);
             *pieces += 1;
         }
@@ -3071,12 +3073,27 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
 
     /// Puts piece `piece` of table `index`, `drawn`, on the current page with its top at
     /// `top`; `repeated` when it is header rows repeated.
-    fn put_band(&mut self, index: usize, piece: usize, drawn: Drawn, top: f64, repeated: bool) {
-        let Some(page) = self.pages.last_mut() else {
+    fn put_band(
+        &mut self,
+        index: usize,
+        piece: usize,
+        (drawn, positioned): (Drawn, Option<&Location>),
+        top: f64,
+        repeated: bool,
+    ) {
+        let edges = self.current_page_box();
+        let Some(left) = self.pages.last().map(|page| page.body.left.0) else {
             return;
         };
         let mut items = drawn.items;
-        tables::shift(&mut items, page.body.left.0, top);
+        tables::shift(&mut items, left, top);
+        if let (Some(location), Some(edges)) = (positioned, edges) {
+            let ends = (top, top + drawn.height.0);
+            self.report_past_page_edge(location, (ends, &items), &edges);
+        }
+        let Some(page) = self.pages.last_mut() else {
+            return;
+        };
         page.items.extend(items);
         page.fragments.push(Fragment {
             paragraph: index,
@@ -3901,6 +3918,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             None => drawn.items.clone(),
                         };
                         tables::shift(&mut table, at.x.0, at.y.0);
+                        if matches!(&part.content, Content::Table(table, _) if tables::positioned(table, 0))
+                        {
+                            let bottom = last
+                                .map_or(drawn.height.0, |last| last.bottom + last.closing.height.0);
+                            let ends = (at.y.0, at.y.0 + bottom);
+                            self.report_past_page_edge(&part.location, (ends, &table), &page);
+                        }
                         items.extend(table);
                     }
                     (FramePart::Floating(drawn, edges), _) => {
@@ -3916,7 +3940,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         let mut table = drawn.items.clone();
                         tables::shift(&mut table, x, y);
                         let at = TableFrame::new(&position, (x, y), (left, right), height);
-                        self.report_past_page_edge(&part.location, (&at, &table), &page);
+                        self.report_past_page_edge(&part.location, (at.ends(), &table), &page);
                         items.extend(table);
                         frames.push(at);
                         tables.push(FrameTable {

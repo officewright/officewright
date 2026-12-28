@@ -2111,3 +2111,71 @@ fn a_floating_table_goes_with_a_line_that_the_notes_of_its_page_move_on() {
     assert_eq!(drawn, [0, 2]);
     assert_eq!(messages(&report), []);
 }
+
+#[test]
+fn what_a_table_with_a_position_holds_past_the_page_is_reported_in_the_text_too() {
+    // A table with a position that is laid out in the text keeps its place across, so its
+    // second column, 320 pt from its first, may be past an edge of the page of 300 pt.
+    let wide = |style: RunStyleId, rows: usize, position: TablePosition| {
+        let cell = || Cell::default().with_blocks([line(style, "T")]);
+        let rows = (0..rows).map(|_| {
+            Row::default()
+                .with_height(RowHeight::Exact(Pt(30.0)))
+                .with_cells([cell(), cell()])
+        });
+        Block::from(
+            table_of(rows.collect(), 300.0, Some(position)).with_grid([Pt(100.0), Pt(400.0)]),
+        )
+    };
+    let reported = |document: &Document| {
+        let (_, report) = lay(document);
+        let entries = report.entries().iter();
+        entries.filter(|e| e.message() == PAST_THE_PAGE).count()
+    };
+    let across = |placement| {
+        from(
+            (HorizontalReference::Column, placement),
+            (
+                VerticalReference::Paragraph,
+                VerticalPlacement::Offset(Pt(0.0)),
+            ),
+        )
+    };
+    // Taller than the body, in the body: at the right, at the centre and far left.
+    for placement in [
+        HorizontalPlacement::Align(AnchorHorizontalAlign::Right),
+        HorizontalPlacement::Align(AnchorHorizontalAlign::Center),
+        HorizontalPlacement::Offset(Pt(-4000.0)),
+    ] {
+        let laid = document(CompatMode::Word2013, |style| {
+            let blocks = [wide(style, 8, across(placement)), line(style, "A")];
+            vec![Section::new(setup()).with_blocks(blocks)]
+        });
+        assert_eq!(reported(&laid), 1, "{placement:?}");
+    }
+    let right = across(HorizontalPlacement::Offset(Pt(200.0)));
+    // Where it stays at its column's start: in a header, without a paragraph after it,
+    // and in a cell of a table without a position. The second column starts 420 pt from
+    // the page's left edge.
+    let far = |style: RunStyleId| {
+        let cell = || Cell::default().with_blocks([line(style, "T")]);
+        let row = Row::default().with_cells([cell(), cell()]);
+        Block::from(table_of(vec![row], 500.0, Some(right)).with_grid([Pt(400.0), Pt(100.0)]))
+    };
+    let header = document(CompatMode::Word2013, |style| {
+        headed(style, vec![line(style, "H"), far(style)])
+    });
+    assert_eq!(reported(&header), 1);
+    let nested = document(CompatMode::Word2013, |style| {
+        let cell = Cell::default().with_blocks([far(style), line(style, "A")]);
+        let outer = table_of(vec![Row::default().with_cells([cell])], 260.0, None);
+        vec![Section::new(setup()).with_blocks([outer.into(), line(style, "A")])]
+    });
+    assert_eq!(reported(&nested), 1);
+    // On the page, nothing is.
+    let on = document(CompatMode::Word2013, |style| {
+        let narrow = tall(style, 8, 60.0, right);
+        vec![Section::new(setup()).with_blocks([narrow, line(style, "A")])]
+    });
+    assert_eq!(reported(&on), 0);
+}

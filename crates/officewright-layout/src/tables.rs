@@ -21,8 +21,8 @@ use crate::display::{
 use crate::fonts::Fonts;
 use crate::ir::{
     Block, Border, BorderSide, BorderStyle, Cell, CellMargins, CellVerticalAlign, ColorValue,
-    CompatFlag, CompatMode, Document, Paragraph, PreferredWidth, Row, RowHeight, Table,
-    TableAlignment, TableBorders, TableLayout, TextDirection, VerticalMerge,
+    CompatFlag, CompatMode, Document, MAX_TABLE_DEPTH, Paragraph, PreferredWidth, Row, RowHeight,
+    Table, TableAlignment, TableBorders, TableLayout, TextDirection, VerticalMerge,
 };
 use crate::itemize::{FieldValues, Item};
 use crate::lists::Label;
@@ -173,6 +173,8 @@ pub(crate) struct Prepared<'d, 'l> {
     /// Whether it is laid out at a position of its own, which its alignment and its
     /// indent have no part in.
     floats: bool,
+    /// Whether it, or a table in its cells, has a position of its own ([`positioned`]).
+    positioned: bool,
     /// What each grid column needs, for a table that fits its columns to its content.
     needs: Vec<Column>,
     /// Whether columns whose minima do not fit keep them (`growAutofit` in Word 2010's
@@ -190,6 +192,21 @@ pub(crate) struct Prepared<'d, 'l> {
     /// The labels of the table's paragraphs in reading order, and where each row's start.
     labels: &'l [Option<Label>],
     row_labels: Vec<usize>,
+}
+
+/// Whether `table`, nested `depth` deep, or a table in its cells has a position of its own.
+pub(crate) fn positioned(table: &Table, depth: usize) -> bool {
+    table.props().position().is_some()
+        || depth < MAX_TABLE_DEPTH
+            && table
+                .rows()
+                .iter()
+                .flat_map(|row| row.cells())
+                .flat_map(|cell| cell.blocks())
+                .any(|block| match block {
+                    Block::Table(nested) => positioned(nested, depth + 1),
+                    Block::Paragraph(_) => false,
+                })
 }
 
 /// Reports, once, that a floating table is laid out in the text.
@@ -264,6 +281,12 @@ impl<'d, 'l> Prepared<'d, 'l> {
         Self::prepare((table, labels), (width, true, false), location, context)
     }
 
+    /// Its place, for the report, where it or a table in its cells has a position, so that
+    /// what is past an edge of its page is reported wherever it is laid out.
+    pub(crate) fn positioned(&self) -> Option<&Location> {
+        self.positioned.then_some(&self.location)
+    }
+
     /// Moves the table `by` to the right.
     pub(crate) fn move_by(&mut self, by: f64) {
         for line in &mut self.lines {
@@ -291,6 +314,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             lines: Vec::new(),
             borders_inside,
             floats,
+            positioned: positioned(table, 0),
             needs: Vec::new(),
             // `growAutofit` is one of Word 2010's options, which Word 2013's mode leaves
             // out.

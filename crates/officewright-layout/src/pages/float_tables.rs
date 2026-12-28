@@ -77,6 +77,11 @@ impl TableFrame {
         }
     }
 
+    /// Its top and bottom.
+    pub(super) fn ends(&self) -> (f64, f64) {
+        self.ends
+    }
+
     /// Whether it and `other` overlap where one of them may not.
     fn overlaps(&self, other: &Self) -> bool {
         !(self.may_overlap && other.may_overlap)
@@ -360,15 +365,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }
     }
 
-    /// Reports, once, a floating table at `frame` that draws `items`, where it or what it
-    /// holds reaches past an edge of `page`.
+    /// Reports, once, a floating table that draws `items` from `ends.0` down to `ends.1`,
+    /// floating or laid out in the text, where it or what it holds reaches past an edge of
+    /// `page`.
     pub(super) fn report_past_page_edge(
         &mut self,
         location: &Location,
-        (frame, items): (&TableFrame, &[DisplayItem]),
+        (ends, items): ((f64, f64), &[DisplayItem]),
         page: &PageBox,
     ) {
-        if past_page_edge(frame, items, page) {
+        if past_page_edge(ends, items, page) {
             self.fonts.report_once(
                 ReportKind::Overflow,
                 location,
@@ -396,20 +402,20 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     }
 }
 
-/// Whether a floating table at `frame` reaches past the top or the bottom of `page`, as
+/// Whether a floating table from `ends.0` down to `ends.1` reaches past the top or the bottom of `page`, as
 /// one taller than the page does ([`display::table_position`] keeps any other on it),
 /// borders and shading included, or text or a picture of its `items` is past any edge,
 /// where no reader sees it. Past a side, borders and shading alone lose nothing: those of
 /// a band drawn from edge to edge of the page reach past both. What a clip on the page
 /// hides is not on the page anyway.
-fn past_page_edge(frame: &TableFrame, items: &[DisplayItem], page: &PageBox) -> bool {
+fn past_page_edge(ends: (f64, f64), items: &[DisplayItem], page: &PageBox) -> bool {
     let past = |sides: (f64, f64), ends: (f64, f64)| {
         sides.0 < -super::EPSILON
             || sides.1 > page.width + super::EPSILON
             || ends.0 < -super::EPSILON
             || ends.1 > page.height + super::EPSILON
     };
-    if frame.ends.0 < -super::EPSILON || frame.ends.1 > page.height + super::EPSILON {
+    if ends.0 < -super::EPSILON || ends.1 > page.height + super::EPSILON {
         return true;
     }
     // For each clip open, whether it keeps what it holds on the page.
