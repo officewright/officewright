@@ -2104,10 +2104,10 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         let mut extent = Extent::default();
         let mut text = false;
         let mut label = false;
-        // The metrics of the runs that hold the line's inline objects, and whether one of the
-        // objects keeps to an empty line's baseline (`Breaker::object_on_baseline`).
+        // The metrics of the runs that hold the line's inline objects, and where the objects
+        // stand in a line of them alone that is taller than they are.
         let mut objects = Vec::new();
-        let mut on_baseline = false;
+        let mut stand = Stand::Bottom;
         let mut breaks = Vec::new();
         // Those of the list label's pieces, with their descent.
         let mut labels = Vec::new();
@@ -2185,7 +2185,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 }
                 PieceKind::Object { item, height } => {
                     if let Some(height) = height {
-                        on_baseline |= self.object_on_baseline(*item);
+                        stand = stand.max(self.object_stand(*item));
                         let style = self.object_style(*item);
                         objects.push(self.style_metrics(style));
                         extent.raise(height.0);
@@ -2278,19 +2278,21 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // for boxes that end between the ascent and the leading of 40 pt text
         // (E-line-gap-object, cases 60 and 67), a hypothesis for lower ones.
         //
-        // Other objects do not. An inline VML text box that ends between the ascent and the
-        // empty line stands at the line's top (E-line-gap-object, cases 62 and 69), and a line
-        // of 0 pt and a horizontal rule of 1.5 pt stand on the baseline of the empty line
-        // (E-cut-lines-shapes). Beside text every object stands on the text's baseline.
+        // Other objects do not. An inline VML text box stands at the line's top, whether it
+        // ends between the ascent and the empty line (E-line-gap-object, cases 62 and 69) or
+        // above the ascent, such as a box of 16 pt in a run of 20 pt (the Word sweep, family
+        // 3, #795), and a line of 0 pt and a horizontal rule of 1.5 pt stand on the baseline
+        // of the empty line (E-cut-lines-shapes). Beside text every object stands on the
+        // text's baseline.
         //
-        // Hypotheses until a Word render: that a VML text box no taller than the ascent stands
-        // on the empty line's baseline, that a taller line or rule stands at the line's top,
-        // that one of these keeps the pictures of its line from the bottom, that its run adds
-        // nothing beside text, and that its empty line counts in lines of at least a height.
+        // Hypotheses until a Word render: that a line or rule taller than the ascent stands at
+        // the line's top, that one of these objects keeps the pictures of its line from the
+        // bottom, and a line or rule a VML text box from the top, that its run adds nothing
+        // beside text, and that its empty line counts in lines of at least a height.
         let mut least: f64 = 0.0;
         let spacing = self.line_spacing();
         let mut empty_lines = Vec::new();
-        if on_baseline {
+        if stand != Stand::Bottom {
             if !text {
                 empty_lines = objects;
             }
@@ -2311,7 +2313,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         for metrics in empty_lines {
             let leading = if no_leading { 0.0 } else { metrics.leading.0 };
             least = least.max(metrics.ascent.0 + metrics.descent.0 + leading);
-            if on_baseline && extent.objects <= metrics.ascent.0 {
+            if stand == Stand::Baseline && extent.objects <= metrics.ascent.0 {
                 extent.add_undrawn(metrics);
             }
         }
@@ -2324,10 +2326,10 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // taller, which lines closer than single take their share of.
         let text_part = least.max(text_top + extent.descent);
         let lacking = (least - top - extent.descent).max(0.0);
-        if on_baseline {
-            extent.descent += lacking;
-        } else {
+        if stand == Stand::Bottom {
             top += lacking;
+        } else {
+            extent.descent += lacking;
         }
         let natural = top + extent.descent;
         let (height, baseline, below_text) = match spacing {
@@ -2507,18 +2509,19 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         }
     }
 
-    /// Whether the inline object `item`, in a line without text, keeps to the baseline of an
-    /// empty line, or to the line's top where it is taller than that baseline is deep, instead
-    /// of standing at the line's bottom as pictures and DrawingML text boxes do
-    /// ([`Breaker::set_height`]): a line, a horizontal rule and a VML text box, which the IR
-    /// tells apart as the one Word raises by the space before its paragraph.
-    fn object_on_baseline(&self, item: usize) -> bool {
-        self.inline_object(item)
-            .is_some_and(|object| match object.content() {
-                ObjectContent::Picture(_) => false,
-                ObjectContent::TextBox(_) => object.raised_by_space_before(),
-                ObjectContent::Shape(_) => true,
-            })
+    /// Where the inline object `item` stands in a line without text that is taller than the
+    /// object.
+    fn object_stand(&self, item: usize) -> Stand {
+        let Some(object) = self.inline_object(item) else {
+            return Stand::Bottom;
+        };
+        match object.content() {
+            ObjectContent::Shape(_) => Stand::Baseline,
+            // A VML text box, which the IR tells apart as the one Word raises by the space
+            // before its paragraph.
+            ObjectContent::TextBox(_) if object.raised_by_space_before() => Stand::Top,
+            ObjectContent::TextBox(_) | ObjectContent::Picture(_) => Stand::Bottom,
+        }
     }
 
     /// Whether the font of run style `id` is a symbol font.
@@ -2599,6 +2602,19 @@ enum DecimalChar {
     Separator,
     Digit,
     Other,
+}
+
+/// Where inline objects stand in a line without text that is taller than they are
+/// ([`Breaker::set_height`]); of a line's objects the one that stands last here decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Stand {
+    /// At the line's bottom: pictures and DrawingML text boxes.
+    Bottom,
+    /// At the line's top: VML text boxes.
+    Top,
+    /// On the baseline of an empty line, or at the line's top where they are taller than its
+    /// ascent: lines and horizontal rules.
+    Baseline,
 }
 
 /// The height a line's text reaches above and below its baseline, and the room its
@@ -4192,10 +4208,23 @@ mod tests {
             // On the baseline: E-cut-lines-shapes, cases 1 and 3.
             ("a line", vec![shape(0.0)], 13.0, 10.5),
             ("a rule", vec![shape(1.5)], 13.0, 10.5),
-            // At the line's top: E-line-gap-object, case 62.
+            // At the line's top: E-line-gap-object, case 62, and, lower than the ascent, the
+            // Word sweep, family 3 (#795): 16 pt in a run of 20 pt.
             ("a VML text box", vec![vml_box(12.0)], 13.0, 12.0),
+            ("a low VML text box", vec![vml_box(5.0)], 13.0, 5.0),
             // Hypotheses.
-            ("a low VML text box", vec![vml_box(5.0)], 13.0, 10.5),
+            (
+                "a VML text box and a picture",
+                vec![vml_box(5.0), picture(3.0)],
+                13.0,
+                5.0,
+            ),
+            (
+                "a VML text box and a line",
+                vec![vml_box(5.0), shape(0.0)],
+                13.0,
+                10.5,
+            ),
             (
                 "a picture and a line",
                 vec![picture(5.0), shape(0.0)],
