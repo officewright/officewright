@@ -397,9 +397,13 @@ function Stop-ProcessVerified([int] $Id, [int] $GraceSeconds = 10) {
     if (Wait-ProcessExit $Id $GraceSeconds) {
         return New-Object PSObject -Property @{ Stopped = $true; Detail = "stopped process $Id ($($tried -join '; '))" }
     }
+    # Under 'Stop', Windows PowerShell 5.1 ends the script at the first line a program writes
+    # to a redirected stderr. Each such line is an error record; its text alone is the message,
+    # without the script's folder.
+    $ErrorActionPreference = 'Continue'
     $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
-    $output = (& $taskkill /PID $Id /F /T 2>&1 | Out-String).Trim()
-    $tried += "taskkill: $output"
+    $output = @(& $taskkill /PID $Id /F /T 2>&1 | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    $tried += "taskkill: $($output -join ' ')"
     if (Wait-ProcessExit $Id $GraceSeconds) {
         return New-Object PSObject -Property @{ Stopped = $true; Detail = "stopped process $Id ($($tried -join '; '))" }
     }
