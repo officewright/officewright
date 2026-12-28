@@ -3,14 +3,23 @@
 //! is 6 pt wide, with the margins of 5.4 pt that cells have at their sides by default. A
 //! spacing of 3 pt makes gaps of 6 pt.
 
-use officewright_core::Pt;
+use officewright_core::{Color, PageSize, Pt};
 
-use super::tests::{cell, document, fixed_props, glyphs, laid, lines, row};
-use super::{Drawn, MAX_COLUMN};
-use crate::ir::{
-    Block, Cell, CellMargins, CompatMode, PreferredWidth, Row, RowHeight, RunStyleId, Table,
-    TableAlignment, TableProps, VerticalMerge,
+use super::tests::{
+    borders, boxed, cell, document, drawn_lines, fixed_props, glyphs, laid, lines, row, side,
+    squares,
 };
+use super::{Drawn, MAX_COLUMN};
+use crate::display::DisplayItem;
+use crate::fonts::Fonts;
+use crate::ir::{
+    Block, BorderSide, BorderStyle, Cell, CellBorders, CellMargins, ColorValue, CompatMode,
+    Document, Margins, PageSetup, PreferredWidth, Row, RowHeight, RunStyleId, Section, Shading,
+    Table, TableAlignment, TableBorders, TableProps, VerticalMerge,
+};
+use crate::pages::paginate;
+use crate::shape::Shaper;
+use crate::testing::{book, minimal};
 
 /// Where a cell's text starts from the left edge of its box.
 const MARGIN: f64 = 5.4;
@@ -206,8 +215,8 @@ fn columns_fitted_to_their_cells_have_the_gaps_beside_the_width_of_each() {
 fn a_table_as_wide_as_its_column_is_wider_by_its_gaps_before_word_2013() {
     // Word wrote the columns of tables 100 % wide in the modes of Word 2007 and 2010 as wide
     // as the text of the page, the margins of the first and the last cell and four times the
-    // spacing (Apache POI's `bug57031`, LibreOffice's `TCTagMisMatch` and `tdf106724`, less their
-    // borders): the text of the first cell lines up with the paragraphs. From Word 2013 on the
+    // spacing (Apache POI's `bug57031`, less its borders, and LibreOffice's `tdf106724`, which
+    // has none): the text of the first cell lines up with the paragraphs. From Word 2013 on the
     // table is as wide as the text, and so is one nested in a cell in every mode.
     let props = TableProps::default()
         .with_cell_spacing(Pt(3.0))
@@ -305,4 +314,756 @@ fn a_piece_of_a_cut_row_keeps_the_gap_below_it() {
     for piece in &pieces {
         assert_eq!(texts(std::slice::from_ref(piece))[0], at("A", -MARGIN, 6.0));
     }
+}
+
+/// What the bands `drawn` draw one under the other, a character for each square of 1 pt: `#` for
+/// a border, `:` for shading and `.` for nothing; a line of squares as often as it is there one
+/// after the other.
+fn picture(drawn: &[Drawn]) -> Vec<(usize, String)> {
+    let mut picture: Vec<(usize, String)> = Vec::new();
+    for line in squares(&drawn.iter().collect::<Vec<_>>(), 1.0) {
+        let line: String = line.into_iter().collect();
+        match picture.last_mut() {
+            Some((count, last)) if *last == line => *count += 1,
+            _ => picture.push((1, line)),
+        }
+    }
+    picture
+}
+
+/// A picture to compare with [`picture`].
+fn drawing(lines: &[(usize, &str)]) -> Vec<(usize, String)> {
+    lines
+        .iter()
+        .map(|&(count, line)| (count, line.to_owned()))
+        .collect()
+}
+
+/// A cell of one line of `text` with no margins at its sides.
+fn bare(style: RunStyleId, text: &str) -> Cell {
+    let margins = CellMargins::default().with_start(Pt(0.0)).with_end(Pt(0.0));
+    one(style, text).with_margins(Some(margins))
+}
+
+/// Shading of a grey `level`.
+fn grey(level: u8) -> Option<Shading> {
+    Some(Shading::default().with_fill(ColorValue::Rgb(Color::rgb(level, level, level))))
+}
+
+#[test]
+fn every_cell_has_a_frame_and_the_table_an_outline_round_them_all() {
+    // Borders of 1 pt round the table and between its cells, and a spacing of 1 pt: the outline
+    // in the grid's edges, the gaps of 2 pt, and the frames inside the boxes, those at the
+    // table's edges too; one cell is shaded, up to its frame.
+    let (document, style) = document(CompatMode::Word2013);
+    let cells = |shading| {
+        row(vec![
+            bare(style, "A").with_shading(shading),
+            bare(style, "B"),
+        ])
+    };
+    let table = table(
+        &[20.0; 2],
+        spaced(1.0).with_borders(borders(1.0)),
+        vec![cells(None), cells(grey(9))],
+    );
+    let (grid, drawn) = laid(&document, &table, (400.0, &[]));
+    assert_eq!(grid, [0.0, 20.0, 40.0]);
+    // The lines are 20 pt high, with 1 pt of the frame above and below them.
+    assert_eq!(heights(&drawn), [1.0 + 2.0 + 22.0, 2.0 + 22.0 + 2.0 + 1.0]);
+    assert_eq!(
+        picture(&drawn),
+        drawing(&[
+            (1, "########################################"),
+            (2, "#......................................#"),
+            (1, "#..################..################..#"),
+            (20, "#..#..............#..#..............#..#"),
+            (1, "#..################..################..#"),
+            (2, "#......................................#"),
+            (1, "#..################..################..#"),
+            (20, "#..#::::::::::::::#..#..............#..#"),
+            (1, "#..################..################..#"),
+            (2, "#......................................#"),
+            (1, "########################################"),
+        ])
+    );
+}
+
+#[test]
+fn double_borders_have_closed_corners_and_the_table_s_shading_only_the_gaps() {
+    // Double borders of 1 pt, 3 pt wide, but single ones beside the cells, save at the start of
+    // the second; the table is shaded, and so is that cell: the gaps up to the inner stroke of the outline, the cell from
+    // the inner strokes of its frame on. The other cell has no shading.
+    let (document, style) = document(CompatMode::Word2013);
+    let double = side(BorderStyle::Double, 1.0);
+    let borders = TableBorders::default()
+        .with_top(double)
+        .with_start(double)
+        .with_bottom(double)
+        .with_end(double)
+        .with_inside_horizontal(double)
+        .with_inside_vertical(side(BorderStyle::Single, 1.0));
+    let table = table(
+        &[24.0; 2],
+        spaced(1.0).with_borders(borders).with_shading(grey(9)),
+        vec![row(vec![
+            bare(style, "A"),
+            bare(style, "B")
+                .with_borders(CellBorders::default().with_start(double))
+                .with_shading(grey(3)),
+        ])],
+    );
+    let (_, drawn) = laid(&document, &table, (400.0, &[]));
+    assert_eq!(
+        picture(&drawn),
+        drawing(&[
+            (1, "################################################"),
+            (1, "#..............................................#"),
+            (1, "#.############################################.#"),
+            (2, "#.#::::::::::::::::::::::::::::::::::::::::::#.#"),
+            (1, "#.#::##################::##################::#.#"),
+            (1, "#.#::#................#::#................#::#.#"),
+            (1, "#.#::##################::#.################::#.#"),
+            (20, "#.#::#................#::#.#::::::::::::::#::#.#"),
+            (1, "#.#::##################::#.################::#.#"),
+            (1, "#.#::#................#::#................#::#.#"),
+            (1, "#.#::##################::##################::#.#"),
+            (2, "#.#::::::::::::::::::::::::::::::::::::::::::#.#"),
+            (1, "#.############################################.#"),
+            (1, "#..............................................#"),
+            (1, "################################################"),
+        ])
+    );
+}
+
+#[test]
+fn the_outline_goes_round_rows_that_start_and_end_elsewhere() {
+    // Rows over the second column, over all three, over the last two, then over the first alone
+    // and over the last alone, which have no column in common.
+    let (document, style) = document(CompatMode::Word2013);
+    let cells = |count: usize| row((0..count).map(|_| bare(style, "A")).collect());
+    let table = table(
+        &[10.0, 16.0, 10.0],
+        spaced(1.0).with_borders(borders(1.0)).with_shading(grey(9)),
+        vec![
+            cells(1).with_grid_before(1),
+            cells(3),
+            cells(2).with_grid_before(1),
+            cells(1),
+            cells(1).with_grid_before(2),
+        ],
+    );
+    let (_, drawn) = laid(&document, &table, (400.0, &[]));
+    assert_eq!(
+        picture(&drawn),
+        drawing(&[
+            (1, "..........################"),
+            (2, "..........#::::::::::::::#"),
+            (1, "..........#::##########::#"),
+            (20, "..........#::#........#::#"),
+            (1, "###########::##########::###########"),
+            (2, "#::::::::::::::::::::::::::::::::::#"),
+            (1, "#::######::##############::######::#"),
+            (20, "#::#....#::#............#::#....#::#"),
+            (1, "#::######::##############::######::#"),
+            (2, "#::::::::::::::::::::::::::::::::::#"),
+            (1, "###########::############::######::#"),
+            (20, "..........#::#..........#::#....#::#"),
+            (1, "###########::############::######::#"),
+            (2, "#::::::::##::::::::::::::::::::::::#"),
+            (1, "#::####::###########################"),
+            (20, "#::#..#::#"),
+            (1, "#::####::#................##########"),
+            (2, "#::::::::#................#::::::::#"),
+            (1, "##########................#::####::#"),
+            (20, "..........................#::#..#::#"),
+            (1, "..........................#::####::#"),
+            (2, "..........................#::::::::#"),
+            (1, "..........................##########"),
+        ])
+    );
+}
+
+#[test]
+fn a_merged_cell_has_one_frame_over_the_gaps_it_covers() {
+    // A cell over two rows, whose last one gives the frame its bottom border, 2 pt thick, but
+    // not its other sides, nor its row the room of a top border; and one over two columns. The
+    // table's shading is not in the gaps they cover.
+    let (document, style) = document(CompatMode::Word2013);
+    let thick = boxed(side(BorderStyle::Single, 2.0)).with_top(side(BorderStyle::Single, 3.0));
+    let table = table(
+        &[16.0; 2],
+        spaced(1.0).with_borders(borders(1.0)).with_shading(grey(9)),
+        vec![
+            row(vec![
+                bare(style, "A").with_vertical_merge(VerticalMerge::Restart),
+                bare(style, "B"),
+            ]),
+            row(vec![
+                bare(style, "")
+                    .with_vertical_merge(VerticalMerge::Continue)
+                    .with_borders(thick),
+                bare(style, "C"),
+            ]),
+            row(vec![bare(style, "D").with_grid_span(2)]),
+        ],
+    );
+    let (_, drawn) = laid(&document, &table, (400.0, &[]));
+    assert_eq!(
+        picture(&drawn),
+        drawing(&[
+            (1, "################################"),
+            (2, "#::::::::::::::::::::::::::::::#"),
+            (1, "#::############::############::#"),
+            (20, "#::#..........#::#..........#::#"),
+            (1, "#::#..........#::############::#"),
+            (2, "#::#..........#::::::::::::::::#"),
+            (1, "#::#..........#::############::#"),
+            (19, "#::#..........#::#..........#::#"),
+            (1, "#::############::#..........#::#"),
+            (1, "#::############::############::#"),
+            (2, "#::::::::::::::::::::::::::::::#"),
+            (1, "#::##########################::#"),
+            (20, "#::#........................#::#"),
+            (1, "#::##########################::#"),
+            (2, "#::::::::::::::::::::::::::::::#"),
+            (1, "################################"),
+        ])
+    );
+}
+
+#[test]
+fn neighbours_keep_their_own_borders_and_none_of_theirs_gives_way() {
+    // Between two cells that share their border the heavier is drawn, and none where one of them
+    // says `nil`. Apart, each draws its own: 3 pt beside 1 pt; and one with a side `nil` has none
+    // there while the others keep theirs, the outline included.
+    let (document, style) = document(CompatMode::Word2013);
+    let borders_of = |start, end| CellBorders::default().with_start(start).with_end(end);
+    let heavy = side(BorderStyle::Single, 3.0);
+    let table = table(
+        &[16.0; 3],
+        spaced(1.0).with_borders(borders(1.0)),
+        vec![row(vec![
+            bare(style, "A").with_borders(borders_of(BorderSide::Nil, heavy)),
+            bare(style, "B").with_borders(borders_of(BorderSide::Inherit, BorderSide::Nil)),
+            bare(style, "C").with_borders(borders_of(BorderSide::Inherit, BorderSide::None)),
+        ])],
+    );
+    let (_, drawn) = laid(&document, &table, (400.0, &[]));
+    assert_eq!(
+        picture(&drawn)[3],
+        (
+            20,
+            "#...........###..#...............#.............#".to_owned()
+        )
+    );
+}
+
+#[test]
+fn a_cell_at_the_table_s_edge_has_the_borders_between_cells_there_too() {
+    // The table's outer borders alone make no frame, and those between cells alone make a whole
+    // one, round the only cell of a table; one of no width is none.
+    let (document, style) = document(CompatMode::Word2013);
+    let line = |width| side(BorderStyle::Single, width);
+    let drawn = |borders| {
+        let table = table(
+            &[20.0],
+            spaced(1.0).with_borders(borders),
+            vec![row(vec![bare(style, "A")])],
+        );
+        laid(&document, &table, (400.0, &[])).1
+    };
+    let outer = TableBorders::default()
+        .with_top(line(2.0))
+        .with_start(line(2.0))
+        .with_bottom(line(2.0))
+        .with_end(line(2.0));
+    assert_eq!(
+        picture(&drawn(outer)),
+        drawing(&[
+            (2, "####################"),
+            (24, "##................##"),
+            (2, "####################"),
+        ])
+    );
+    let inside = |across| {
+        TableBorders::default()
+            .with_inside_horizontal(line(across))
+            .with_inside_vertical(line(1.0))
+    };
+    let framed = drawn(inside(1.0));
+    assert_eq!(heights(&framed), [2.0 + 22.0 + 2.0]);
+    let round_the_box = [
+        (2.0, 2.5, 18.0, 2.5, 1.0),
+        (2.5, 2.0, 2.5, 24.0, 1.0),
+        (17.5, 2.0, 17.5, 24.0, 1.0),
+        (2.0, 23.5, 18.0, 23.5, 1.0),
+    ];
+    assert_eq!(drawn_lines(&framed[0]), round_the_box);
+    let beside = drawn(inside(0.0));
+    assert_eq!(heights(&beside), [2.0 + 20.0 + 2.0]);
+    assert_eq!(
+        drawn_lines(&beside[0]),
+        [(2.5, 2.0, 2.5, 22.0, 1.0), (17.5, 2.0, 17.5, 22.0, 1.0)]
+    );
+}
+
+#[test]
+fn text_stands_between_the_borders_of_its_row_s_boxes_and_at_its_margin_from_their_sides() {
+    // Top borders of 1 and 4 pt in a row, with a top margin of 5 pt in one cell: the text of both
+    // starts 4 + 5 pt below the gap. Side borders take nothing from it, nor add to the columns.
+    // The box of the first cell has a bottom border of 2 pt.
+    let (document, style) = document(CompatMode::Word2013);
+    let line = |width| side(BorderStyle::Single, width);
+    let margins = CellMargins::default().with_top(Pt(5.0));
+    let cells = |height| {
+        row(vec![
+            one(style, "A")
+                .with_margins(Some(margins))
+                .with_borders(boxed(line(1.0)).with_bottom(line(2.0))),
+            one(style, "B").with_borders(boxed(BorderSide::None).with_top(line(4.0))),
+        ])
+        .with_height(height)
+    };
+    let table = |height| {
+        table(
+            &[100.0; 2],
+            spaced(3.0).with_borders(TableBorders::default().with_top(line(1.5))),
+            vec![cells(height)],
+        )
+    };
+    for (height, tall) in [
+        (RowHeight::Auto, 4.0 + 5.0 + 20.0 + 2.0),
+        // The least height has the margins and the borders besides.
+        (RowHeight::AtLeast(Pt(40.0)), 4.0 + 5.0 + 40.0 + 2.0),
+        // An exact one has the outline, the gap and the borders in it.
+        (RowHeight::Exact(Pt(60.0)), 60.0 - 7.5),
+    ] {
+        let (_, drawn) = laid(&document, &table(height), (400.0, &[]));
+        assert_eq!(
+            texts(&drawn),
+            [at("A", 6.0, 16.5), at("B", 103.0, 16.5)],
+            "{height:?}"
+        );
+        assert_eq!(heights(&drawn), [7.5 + tall + 6.0], "{height:?}");
+    }
+}
+
+#[test]
+fn a_merged_cell_s_text_ends_on_the_border_of_its_box() {
+    // A merge of three lines over two rows of one, its box with borders of 2 pt and a bottom
+    // margin of 9 pt, which its text runs over: it needs its top border, 60 pt and its bottom one.
+    // The boxes beside it have no borders.
+    let (document, style) = document(CompatMode::Word2013);
+    let margins = CellMargins::default().with_bottom(Pt(9.0));
+    let framed = boxed(side(BorderStyle::Single, 2.0));
+    let table = table(
+        &[100.0; 2],
+        spaced(3.0),
+        vec![
+            row(vec![
+                cell(vec![lines(style, 3, "A")])
+                    .with_margins(Some(margins))
+                    .with_borders(framed)
+                    .with_vertical_merge(VerticalMerge::Restart),
+                one(style, "B"),
+            ]),
+            row(vec![
+                Cell::default()
+                    .with_borders(framed)
+                    .with_vertical_merge(VerticalMerge::Continue),
+                one(style, "C"),
+            ]),
+        ],
+    );
+    let (_, drawn) = laid(&document, &table, (400.0, &[]));
+    assert_eq!(heights(&drawn), [6.0 + 2.0 + 60.0 + 2.0 + 6.0]);
+}
+
+#[test]
+fn a_merged_cell_s_text_is_cut_at_the_border_of_its_box() {
+    // Five lines in a merge of two rows of an exact height of 20 pt, the gaps above them in it:
+    // the box is 34 pt high, and its bottom border 2 pt of that.
+    let (document, style) = document(CompatMode::Word2013);
+    let merged = |merge| {
+        row(vec![
+            cell(vec![lines(style, 5, "A")])
+                .with_borders(boxed(side(BorderStyle::Single, 2.0)))
+                .with_vertical_merge(merge),
+        ])
+        .with_height(RowHeight::Exact(Pt(20.0)))
+    };
+    let table = table(
+        &[100.0],
+        spaced(3.0),
+        vec![
+            merged(VerticalMerge::Restart),
+            merged(VerticalMerge::Continue),
+        ],
+    );
+    let (_, drawn) = laid(&document, &table, (400.0, &[]));
+    assert_eq!(heights(&drawn), [40.0 + 6.0]);
+    let clips: Vec<(f64, f64)> = drawn[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::PushClip { at, height, .. } => Some((at.y.0, height.0)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(clips, [(6.0, 34.0 - 2.0)]);
+}
+
+#[test]
+fn a_row_of_least_height_has_no_room_for_the_bottom_border_of_a_merge_it_starts() {
+    let (document, style) = document(CompatMode::Word2013);
+    let merged = |merge| {
+        one(style, "A")
+            .with_borders(CellBorders::default().with_bottom(side(BorderStyle::Single, 6.0)))
+            .with_vertical_merge(merge)
+    };
+    let table = table(
+        &[100.0; 2],
+        spaced(3.0),
+        vec![
+            row(vec![merged(VerticalMerge::Restart), one(style, "B")])
+                .with_height(RowHeight::AtLeast(Pt(40.0))),
+            row(vec![merged(VerticalMerge::Continue), one(style, "C")]),
+        ],
+    );
+    let (_, drawn) = laid(&document, &table, (400.0, &[]));
+    assert_eq!(heights(&drawn), [6.0 + 40.0 + 6.0 + 20.0 + 6.0]);
+}
+
+#[test]
+fn a_row_of_merged_cells_alone_is_a_line_and_the_top_border_of_their_boxes_high() {
+    // The bottom border of the box is in the merge's last row.
+    let (document, style) = document(CompatMode::Word2013);
+    let framed = boxed(side(BorderStyle::Single, 2.0));
+    let merged = |merge| {
+        row(vec![
+            one(style, "A")
+                .with_borders(framed)
+                .with_vertical_merge(merge),
+        ])
+    };
+    let table = table(
+        &[100.0],
+        spaced(3.0),
+        vec![merged(VerticalMerge::Restart), row(vec![one(style, "B")])],
+    );
+    let (_, drawn) = laid(&document, &table, (400.0, &[]));
+    assert_eq!(heights(&drawn), [6.0 + 22.0 + 2.0, 6.0 + 20.0 + 6.0]);
+    let table = Table::default()
+        .with_grid([Pt(100.0)])
+        .with_props(spaced(3.0))
+        .with_rows(vec![
+            merged(VerticalMerge::Restart),
+            merged(VerticalMerge::Continue).with_height(RowHeight::Exact(Pt(50.0))),
+        ]);
+    let (_, drawn) = laid(&document, &table, (400.0, &[]));
+    assert_eq!(heights(&drawn), [6.0 + 22.0 + 50.0 + 6.0]);
+}
+
+#[test]
+fn the_table_s_shading_is_not_the_background_of_its_text() {
+    // On black shading text of automatic colour is white: in a cell of its own shading, not in
+    // one that has the table's in the gaps beside it.
+    let (document, style) = document(CompatMode::Word2013);
+    let table = table(
+        &[100.0; 2],
+        spaced(3.0).with_shading(grey(0)),
+        vec![row(vec![
+            one(style, "A"),
+            one(style, "B").with_shading(grey(0)),
+        ])],
+    );
+    let (_, drawn) = laid(&document, &table, (400.0, &[]));
+    let colors: Vec<Color> = drawn[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Glyphs(run) => Some(run.color),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(colors, [Color::BLACK, Color::WHITE]);
+}
+
+#[test]
+fn the_outer_borders_are_inside_the_grid() {
+    // Word wrote the columns of tables 100 % wide before Word 2013's mode wider than the text of
+    // the page by both outer borders too, over the margins and four times the spacing (Apache
+    // POI's `bug57031`, with borders of 0.25 pt). The first cell's text still lines up with the
+    // paragraphs.
+    let line = |width| side(BorderStyle::Single, width);
+    let borders = TableBorders::default()
+        .with_start(line(1.0))
+        .with_end(side(BorderStyle::Double, 0.5))
+        // Borders between cells have no part in it.
+        .with_inside_vertical(line(8.0));
+    let props = TableProps::default()
+        .with_cell_spacing(Pt(3.0))
+        .with_borders(borders)
+        .with_width(PreferredWidth::Percent(100.0));
+    let edges = |mode| {
+        let (document, style) = document(mode);
+        let cells = || row(vec![one(style, "A"), one(style, "B")]);
+        let table = table(&[100.0; 2], props.clone(), vec![cells(), cells()]);
+        let (grid, drawn) = laid(&document, &table, (400.0, &[]));
+        (round(grid[0]), round(grid[2]), texts(&drawn)[0].1)
+    };
+    let reach = MARGIN + 6.0;
+    assert_eq!(
+        edges(CompatMode::Word2010),
+        (round(-reach - 1.0), round(400.0 + reach + 1.5), -MARGIN)
+    );
+    assert_eq!(edges(CompatMode::Word2013), (0.0, 400.0, 7.0));
+    // They are beside the width a cell of the first and the last column has, as the gaps are.
+    let (document, style) = document(CompatMode::Word2013);
+    let wide = || one(style, "A").with_width(PreferredWidth::Points(Pt(50.0)));
+    let fitted = table(
+        &[10.0; 2],
+        props.with_width(PreferredWidth::Auto),
+        vec![row(vec![wide(), wide()])],
+    );
+    let (grid, _) = laid(&document, &fitted, (400.0, &[]));
+    assert_eq!(grid, [0.0, 60.0, 120.5]);
+}
+
+/// The pictures of the pages of a document of one section, whose body is 60 pt wide and `height`
+/// high and holds `table` alone, from the top left corner of the body.
+fn pages(document: &mut Document, table: Table, height: f64) -> Vec<Vec<(usize, String)>> {
+    let size = PageSize::new(Pt(60.0), Pt(height));
+    let setup = PageSetup::new(size).with_margins(
+        Margins::default()
+            .with_top(Pt(0.0))
+            .with_bottom(Pt(0.0))
+            .with_left(Pt(0.0))
+            .with_right(Pt(0.0)),
+    );
+    document.add_section(Section::new(setup).with_blocks([table.into()]));
+    let book = book(vec![minimal()]);
+    let mut fonts = Fonts::new(&book);
+    let laid = paginate(document, &mut fonts, &mut Shaper::new(), 100).expect("pages");
+    laid.pages
+        .iter()
+        .map(|page| {
+            picture(&[Drawn {
+                height: Pt(height),
+                items: page.items.clone(),
+                held: 0,
+            }])
+        })
+        .collect()
+}
+
+#[test]
+fn a_page_ends_below_the_gap_and_the_next_starts_with_one() {
+    // A header row and three rows of a line, on pages that hold two of them: header rows are
+    // repeated with the top of the outline and the gap below them, a page that ends between two
+    // rows shows the gap below the last and leaves the outline open, and the last row closes it.
+    for mode in [CompatMode::Word2010, CompatMode::Word2013] {
+        let (mut document, style) = document(mode);
+        let cells = |text: &str| row(vec![bare(style, text)]);
+        let table = table(
+            &[20.0],
+            spaced(1.0)
+                .with_borders(borders(1.0))
+                .with_shading(grey(9))
+                .with_alignment(TableAlignment::Center),
+            vec![cells("A").with_header(true), cells("B"), cells("C")],
+        );
+        let framed = [
+            (1, "....................#::##############::#"),
+            (20, "....................#::#............#::#"),
+            (1, "....................#::##############::#"),
+        ];
+        let gap = (2, "....................#::::::::::::::::::#");
+        let edge = (1, "....................####################");
+        let mut first = vec![edge, gap];
+        first.extend(framed);
+        first.push(gap);
+        first.extend(framed);
+        let mut last = first.clone();
+        first.push(gap);
+        last.extend([gap, edge]);
+        // 1 + 2 + 22 + 2 + 22 + 2 pt, and 1 more for the border below the last row.
+        assert_eq!(
+            pages(&mut document, table, 52.5),
+            [drawing(&first), drawing(&last)],
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn each_piece_of_a_cut_row_has_whole_frames_and_the_outline_goes_on() {
+    // The first row of a table, of three lines and one, cut after two of the three: the frames
+    // of both boxes are closed in each piece, the outline is open below the first, and the
+    // second starts below the top border again, as below any row's top border.
+    let (document, style) = document(CompatMode::Word2010);
+    let margins = CellMargins::default().with_start(Pt(0.0)).with_end(Pt(0.0));
+    let table = table(
+        &[14.0; 2],
+        // In this mode a table is pulled out by the gap and the border at its start.
+        spaced(1.0).with_borders(borders(1.0)).with_indent(Pt(3.0)),
+        vec![
+            row(vec![
+                cell(vec![lines(style, 3, "A")]).with_margins(Some(margins)),
+                bare(style, "B"),
+            ]),
+            row(vec![bare(style, "C"), bare(style, "D")]),
+        ],
+    );
+    let pieces = super::tests::pieces(&document, &table, 0, &[47.5, 100.0]);
+    assert_eq!(heights(&pieces), [3.0 + 42.0 + 2.0, 3.0 + 22.0]);
+    let framed = |count| {
+        [
+            (1, "############################"),
+            (2, "#..........................#"),
+            (1, "#..##########..##########..#"),
+            (count, "#..#........#..#........#..#"),
+            (1, "#..##########..##########..#"),
+            (2, "#..........................#"),
+        ]
+    };
+    assert_eq!(picture(&pieces[..1]), drawing(&framed(40)));
+    assert_eq!(picture(&pieces[1..]), drawing(&framed(20)[..5]));
+}
+
+#[test]
+fn a_cell_with_no_room_for_a_frame_has_none() {
+    // Columns narrower than the gaps, and an exact row lower than them: the outline alone, and
+    // nothing of negative size.
+    let (document, style) = document(CompatMode::Word2013);
+    let table = table(
+        &[10.0, 3.0, 10.0],
+        spaced(3.0).with_borders(borders(1.0)).with_shading(grey(9)),
+        vec![
+            row(vec![
+                bare(style, "A").with_shading(grey(3)),
+                bare(style, "B").with_shading(grey(3)),
+                bare(style, "C").with_shading(grey(3)),
+            ])
+            .with_height(RowHeight::Exact(Pt(5.0))),
+        ],
+    );
+    let (_, drawn) = laid(&document, &table, (400.0, &[]));
+    assert_eq!(heights(&drawn), [7.0 + 7.0]);
+    assert_eq!(
+        picture(&drawn),
+        drawing(&[
+            (1, "#######################"),
+            (12, "#:::::::::::::::::::::#"),
+            (1, "#######################"),
+        ])
+    );
+    for item in &drawn[0].items {
+        if let DisplayItem::Rect { width, height, .. } = item {
+            assert!(width.0 > 0.0 && height.0 > 0.0);
+        }
+    }
+    // In a row as high as its text the boxes are lines without width, and still have none.
+    let double = side(BorderStyle::Double, 2.0);
+    let one_box = |grid: f64| {
+        let cell = bare(style, "A").with_borders(boxed(double));
+        let table = super::spacing_tests::table(&[grid], spaced(3.0), vec![row(vec![cell])]);
+        let (_, drawn) = laid(&document, &table, (400.0, &[]));
+        drawn_lines(&drawn[0])
+    };
+    assert_eq!(one_box(10.0), []);
+    // One 3 pt wide has the outer strokes, and no inner ones along it: they would end before
+    // they start.
+    let lines = one_box(15.0);
+    assert!(
+        lines
+            .iter()
+            .all(|line| line.0 <= line.2 && line.1 <= line.3),
+        "{lines:?}"
+    );
+    let along = lines.iter().filter(|line| line.1 == line.3);
+    assert_eq!(along.count(), 2, "{lines:?}");
+}
+
+#[test]
+fn both_strokes_of_a_double_outline_go_round_rows_that_start_and_end_elsewhere() {
+    let (document, style) = document(CompatMode::Word2013);
+    let double = side(BorderStyle::Double, 1.0);
+    let outer = TableBorders::default()
+        .with_top(double)
+        .with_start(double)
+        .with_bottom(double)
+        .with_end(double);
+    let cells = |count: usize| row((0..count).map(|_| bare(style, "A")).collect());
+    let table = table(
+        &[12.0, 16.0, 12.0],
+        spaced(1.0).with_borders(outer).with_shading(grey(9)),
+        vec![
+            cells(1).with_grid_before(1),
+            cells(3),
+            cells(1).with_grid_before(1),
+        ],
+    );
+    let (_, drawn) = laid(&document, &table, (400.0, &[]));
+    // In an inner corner each stroke goes on to the far side of the border it meets; the table's
+    // shading is in the gaps alone, beside the narrower rows too.
+    assert_eq!(
+        picture(&drawn),
+        drawing(&[
+            (1, "............################"),
+            (1, "............#..............#"),
+            (1, "............#.############.#"),
+            (2, "............#.#::::::::::#.#"),
+            (17, "............#.#::......::#.#"),
+            (1, "###############::......::###############"),
+            (1, "#...........#.#::......::#.#...........#"),
+            (1, "#.#############::......::#############.#"),
+            (2, "#.#::::::::::::::::::::::::::::::::::#.#"),
+            (20, "#.#::......::..............::......::#.#"),
+            (2, "#.#::::::::::::::::::::::::::::::::::#.#"),
+            (1, "#.#############::......::#############.#"),
+            (1, "#...........#.#::......::#.#...........#"),
+            (1, "###############::......::###############"),
+            (17, "............#.#::......::#.#"),
+            (2, "............#.#::::::::::#.#"),
+            (1, "............#.############.#"),
+            (1, "............#..............#"),
+            (1, "............################"),
+        ])
+    );
+}
+
+#[test]
+fn a_table_of_many_cells_draws_in_proportion_to_them() {
+    // Each cell is a box of four borders, a shading and a gap; ten times the cells draw ten times
+    // as much, merged ones too.
+    let (document, _) = document(CompatMode::Word2013);
+    let items = |rows: usize| {
+        let cells = |merge| {
+            row((0..20)
+                .map(|_| {
+                    Cell::default()
+                        .with_shading(grey(3))
+                        .with_vertical_merge(merge)
+                })
+                .collect())
+        };
+        let rows = (0..rows).map(|at| {
+            cells(if at % 5 == 0 {
+                VerticalMerge::Restart
+            } else {
+                VerticalMerge::Continue
+            })
+        });
+        let table = table(
+            &[20.0; 20],
+            spaced(1.0).with_borders(borders(1.0)).with_shading(grey(9)),
+            rows.collect(),
+        );
+        let (_, drawn) = laid(&document, &table, (400.0, &[]));
+        drawn.iter().map(|band| band.items.len()).sum::<usize>()
+    };
+    let (few, many) = (items(100), items(1000));
+    assert!(many <= 10 * few, "{few} {many}");
 }

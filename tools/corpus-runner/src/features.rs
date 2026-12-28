@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 160] = [
+pub const MESSAGES: [(&str, Option<&str>); 159] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -86,10 +86,6 @@ pub const MESSAGES: [(&str, Option<&str>); 160] = [
     ("a page field in a table row cut over pages", Some("tables")),
     (
         "header rows of a table in a table cell are not repeated",
-        Some("tables"),
-    ),
-    (
-        "spacing between table cells is laid out as none",
         Some("tables"),
     ),
     // Fields: PAGE, NUMPAGES and SECTIONPAGES (phase 1), and the formats of numbers;

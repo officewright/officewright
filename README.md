@@ -82,7 +82,7 @@ Rust return it as a report.
 
 The main things not laid out yet:
 
-- in tables: spacing between cells, borders of several lines other than double ones (drawn
+- in tables: borders of several lines other than double ones (drawn
   as one line), right-to-left tables, vertical text in cells, the content of a cell merged
   into the one above, and, across pages, rows that a vertically merged cell ties together
   and the rows of a table in a table cell, which move whole to the next page (the header

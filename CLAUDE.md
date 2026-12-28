@@ -65,9 +65,10 @@ crates/
                         keep and widow rules, headers, footers, page numbers, list labels (counted per
                         list definition, as Word counts) and tables (columns fitted to their content
                         as Word fits them, or the grid's widths for fixed layout, merged cells,
-                        borders by Word's conflict rules, shading, nesting, rows cut across pages
-                        between the lines of their cells and header rows repeated as Word does them,
-                        and text taller than a row of exact height cut off at the top of its cell's
+                        borders by Word's conflict rules, spacing between cells, each then in a
+                        frame of its own inside the table's outline, shading, nesting, rows cut
+                        across pages between the lines of their cells and header rows repeated as
+                        Word does them, and text taller than a row of exact height cut off at the top of its cell's
                         bottom margin, or at the bottom of a merged cell, its pictures drawn whole,
                         as Word draws them, and floating tables of the body, headers and
                         footers drawn at their place with the paragraph after them, taking no
