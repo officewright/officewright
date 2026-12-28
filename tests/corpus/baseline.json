@@ -499,6 +499,8 @@
     "tests/corpus/word-rules/E-anchor-stack.docx": "opened",
     "tests/corpus/word-rules/E-auto-color-threshold.docx": "opened",
     "tests/corpus/word-rules/E-auto-color.docx": "opened",
+    "tests/corpus/word-rules/E-autospacing-first-14.docx": "opened",
+    "tests/corpus/word-rules/E-autospacing-first.docx": "opened",
     "tests/corpus/word-rules/E-autospacing-nohtml.docx": "opened",
     "tests/corpus/word-rules/E-autospacing.docx": "opened",
     "tests/corpus/word-rules/E-bar-tab.docx": "opened",
@@ -512,6 +514,10 @@
     "tests/corpus/word-rules/E-cell-mark-height-merged.docx": "opened",
     "tests/corpus/word-rules/E-cell-mark-height-picture.docx": "opened",
     "tests/corpus/word-rules/E-cell-mark-height.docx": "opened",
+    "tests/corpus/word-rules/E-cell-widow-11.docx": "opened",
+    "tests/corpus/word-rules/E-cell-widow-12.docx": "opened",
+    "tests/corpus/word-rules/E-cell-widow-14.docx": "opened",
+    "tests/corpus/word-rules/E-cell-widow.docx": "opened",
     "tests/corpus/word-rules/E-char-scale-zero.docx": "opened",
     "tests/corpus/word-rules/E-color-hash.docx": "opened",
     "tests/corpus/word-rules/E-columns-break.docx": "opened",
@@ -535,9 +541,18 @@
     "tests/corpus/word-rules/E-defaults-empty.docx": "opened",
     "tests/corpus/word-rules/E-dmap-font.docx": "opened",
     "tests/corpus/word-rules/E-embedded-font.docx": "opened",
+    "tests/corpus/word-rules/E-endnote-beside-14.docx": "opened",
+    "tests/corpus/word-rules/E-endnote-beside.docx": "opened",
     "tests/corpus/word-rules/E-endnote-doc-end-full.docx": "opened",
     "tests/corpus/word-rules/E-endnote-doc-end.docx": "opened",
     "tests/corpus/word-rules/E-endnote-numbering-settings.docx": "opened",
+    "tests/corpus/word-rules/E-endnote-pages-14.docx": "opened",
+    "tests/corpus/word-rules/E-endnote-pages-end-off.docx": "opened",
+    "tests/corpus/word-rules/E-endnote-pages-end.docx": "opened",
+    "tests/corpus/word-rules/E-endnote-pages-notice.docx": "opened",
+    "tests/corpus/word-rules/E-endnote-pages-room-end.docx": "opened",
+    "tests/corpus/word-rules/E-endnote-pages.docx": "opened",
+    "tests/corpus/word-rules/E-endnote-section-columns.docx": "opened",
     "tests/corpus/word-rules/E-endnote-section-end-section.docx": "opened",
     "tests/corpus/word-rules/E-endnote-section-end.docx": "opened",
     "tests/corpus/word-rules/E-footer-tall-bottom.docx": "opened",
@@ -563,13 +578,16 @@
     "tests/corpus/word-rules/E-footnote-table.docx": "opened",
     "tests/corpus/word-rules/E-footnote-two-notes.docx": "opened",
     "tests/corpus/word-rules/E-footnote-widow-room.docx": "opened",
+    "tests/corpus/word-rules/E-form-fields.docx": "opened",
     "tests/corpus/word-rules/E-greek-caps.docx": "opened",
+    "tests/corpus/word-rules/E-hangul-break.docx": "opened",
     "tests/corpus/word-rules/E-header-cut-distance.docx": "opened",
     "tests/corpus/word-rules/E-header-cut-first-line.docx": "opened",
     "tests/corpus/word-rules/E-header-cut-first-picture.docx": "opened",
     "tests/corpus/word-rules/E-header-cut-line-heights.docx": "opened",
     "tests/corpus/word-rules/E-header-cut-margins.docx": "opened",
     "tests/corpus/word-rules/E-header-cut-page-sizes.docx": "opened",
+    "tests/corpus/word-rules/E-header-cut-room-2.docx": "opened",
     "tests/corpus/word-rules/E-header-cut-room.docx": "opened",
     "tests/corpus/word-rules/E-header-cut-table.docx": "opened",
     "tests/corpus/word-rules/E-header-cut-threshold-24.docx": "opened",
@@ -586,6 +604,7 @@
     "tests/corpus/word-rules/E-highlight-spacing.docx": "opened",
     "tests/corpus/word-rules/E-highlight-tall.docx": "opened",
     "tests/corpus/word-rules/E-highlight.docx": "opened",
+    "tests/corpus/word-rules/E-hint-east-asian-font.docx": "opened",
     "tests/corpus/word-rules/E-italic-missing.docx": "opened",
     "tests/corpus/word-rules/E-justify-narrow-11.docx": "opened",
     "tests/corpus/word-rules/E-justify-narrow-12.docx": "opened",
@@ -598,18 +617,31 @@
     "tests/corpus/word-rules/E-keepnext-chain.docx": "opened",
     "tests/corpus/word-rules/E-keepnext-last-lines-section.docx": "opened",
     "tests/corpus/word-rules/E-keepnext-last-lines.docx": "opened",
+    "tests/corpus/word-rules/E-label-picture-line-14.docx": "opened",
+    "tests/corpus/word-rules/E-label-picture-line.docx": "opened",
     "tests/corpus/word-rules/E-line-at-least.docx": "opened",
     "tests/corpus/word-rules/E-line-exact.docx": "opened",
     "tests/corpus/word-rules/E-line-fonts-truetype.docx": "opened",
     "tests/corpus/word-rules/E-line-fonts.docx": "opened",
+    "tests/corpus/word-rules/E-line-gap-object.docx": "opened",
     "tests/corpus/word-rules/E-line-multiple-foot-11.docx": "opened",
     "tests/corpus/word-rules/E-line-multiple-foot-12.docx": "opened",
     "tests/corpus/word-rules/E-line-multiple-foot-14.docx": "opened",
     "tests/corpus/word-rules/E-line-multiple-foot-beneath-14.docx": "opened",
     "tests/corpus/word-rules/E-line-multiple-foot-beneath.docx": "opened",
     "tests/corpus/word-rules/E-line-multiple-foot.docx": "opened",
+    "tests/corpus/word-rules/E-line-multiple-mixed-14.docx": "opened",
+    "tests/corpus/word-rules/E-line-multiple-mixed.docx": "opened",
+    "tests/corpus/word-rules/E-line-multiple-picture-11.docx": "opened",
+    "tests/corpus/word-rules/E-line-multiple-picture-12.docx": "opened",
+    "tests/corpus/word-rules/E-line-multiple-picture-14.docx": "opened",
+    "tests/corpus/word-rules/E-line-multiple-picture-noleading-14.docx": "opened",
+    "tests/corpus/word-rules/E-line-multiple-picture.docx": "opened",
     "tests/corpus/word-rules/E-line-multiple.docx": "opened",
     "tests/corpus/word-rules/E-link-boxes.docx": "opened",
+    "tests/corpus/word-rules/E-list-break-first-12.docx": "opened",
+    "tests/corpus/word-rules/E-list-break-first-14.docx": "opened",
+    "tests/corpus/word-rules/E-list-break-first.docx": "opened",
     "tests/corpus/word-rules/E-list-header.docx": "opened",
     "tests/corpus/word-rules/E-list-label-format.docx": "opened",
     "tests/corpus/word-rules/E-list-label-height.docx": "opened",
@@ -626,7 +658,9 @@
     "tests/corpus/word-rules/E-list-template-controls.docx": "opened",
     "tests/corpus/word-rules/E-list-template-deeper.docx": "opened",
     "tests/corpus/word-rules/E-lowered-foot-12.docx": "opened",
+    "tests/corpus/word-rules/E-lowered-foot-measure.docx": "opened",
     "tests/corpus/word-rules/E-lowered-foot.docx": "opened",
+    "tests/corpus/word-rules/E-missing-fonts.docx": "opened",
     "tests/corpus/word-rules/E-number-formats-labels.docx": "opened",
     "tests/corpus/word-rules/E-number-formats-languages.docx": "opened",
     "tests/corpus/word-rules/E-number-formats-letters.docx": "opened",
@@ -651,6 +685,8 @@
     "tests/corpus/word-rules/E-paragraph-units-normal.docx": "opened",
     "tests/corpus/word-rules/E-paragraph-units-sizes.docx": "opened",
     "tests/corpus/word-rules/E-paragraph-units.docx": "opened",
+    "tests/corpus/word-rules/E-picture-turned-14.docx": "opened",
+    "tests/corpus/word-rules/E-picture-turned.docx": "opened",
     "tests/corpus/word-rules/E-ptab.docx": "opened",
     "tests/corpus/word-rules/E-raised-below-picture-12.docx": "opened",
     "tests/corpus/word-rules/E-raised-below-picture.docx": "opened",
@@ -658,6 +694,7 @@
     "tests/corpus/word-rules/E-row-break-hidden.docx": "opened",
     "tests/corpus/word-rules/E-row-break-numbers.docx": "opened",
     "tests/corpus/word-rules/E-row-break-revisions.docx": "opened",
+    "tests/corpus/word-rules/E-rule-cell-width.docx": "opened",
     "tests/corpus/word-rules/E-rule-hmerge.docx": "opened",
     "tests/corpus/word-rules/E-section-continuous-headers.docx": "opened",
     "tests/corpus/word-rules/E-section-continuous-title.docx": "opened",
@@ -666,6 +703,7 @@
     "tests/corpus/word-rules/E-section-odd.docx": "opened",
     "tests/corpus/word-rules/E-section-restart-parity.docx": "opened",
     "tests/corpus/word-rules/E-sectpr-in-cell.docx": "opened",
+    "tests/corpus/word-rules/E-shading-joined.docx": "opened",
     "tests/corpus/word-rules/E-shape-colors.docx": "opened",
     "tests/corpus/word-rules/E-smallcaps-12.docx": "opened",
     "tests/corpus/word-rules/E-smallcaps-14.docx": "opened",
@@ -677,6 +715,10 @@
     "tests/corpus/word-rules/E-space-before-top-12.docx": "opened",
     "tests/corpus/word-rules/E-space-before-top-14.docx": "opened",
     "tests/corpus/word-rules/E-space-before-top.docx": "opened",
+    "tests/corpus/word-rules/E-space-before-unequal-11.docx": "opened",
+    "tests/corpus/word-rules/E-space-before-unequal-12.docx": "opened",
+    "tests/corpus/word-rules/E-space-before-unequal-14.docx": "opened",
+    "tests/corpus/word-rules/E-space-before-unequal.docx": "opened",
     "tests/corpus/word-rules/E-spacing-condensed.docx": "opened",
     "tests/corpus/word-rules/E-strike.docx": "opened",
     "tests/corpus/word-rules/E-style-id-case.docx": "opened",
@@ -692,6 +734,8 @@
     "tests/corpus/word-rules/E-superscript.docx": "opened",
     "tests/corpus/word-rules/E-sym-plain-font.docx": "opened",
     "tests/corpus/word-rules/E-symbol-font.docx": "opened",
+    "tests/corpus/word-rules/E-symbol-run-long.docx": "opened",
+    "tests/corpus/word-rules/E-tab-decimal-cell.docx": "opened",
     "tests/corpus/word-rules/E-tab-hanging-14.docx": "opened",
     "tests/corpus/word-rules/E-tab-hanging-noindenttab-14.docx": "opened",
     "tests/corpus/word-rules/E-tab-hanging-noindenttab.docx": "opened",
@@ -712,6 +756,7 @@
     "tests/corpus/word-rules/E-table-autofit-grow-14.docx": "opened",
     "tests/corpus/word-rules/E-table-autofit-grow-15.docx": "opened",
     "tests/corpus/word-rules/E-table-autofit-shares.docx": "opened",
+    "tests/corpus/word-rules/E-table-border-strokes.docx": "opened",
     "tests/corpus/word-rules/E-table-cell-margins-nil.docx": "opened",
     "tests/corpus/word-rules/E-table-cell-margins-style.docx": "opened",
     "tests/corpus/word-rules/E-table-cell-margins.docx": "opened",
@@ -776,6 +821,7 @@
     "tests/corpus/word-rules/E-table-vmerge-exact-margins.docx": "opened",
     "tests/corpus/word-rules/E-table-vmerge-heights-14.docx": "opened",
     "tests/corpus/word-rules/E-table-vmerge-heights.docx": "opened",
+    "tests/corpus/word-rules/E-table-vmerge-rows.docx": "opened",
     "tests/corpus/word-rules/E-tables-joined-formats.docx": "opened",
     "tests/corpus/word-rules/E-textbox-anchor.docx": "opened",
     "tests/corpus/word-rules/E-textbox-autofit.docx": "opened",
@@ -801,6 +847,7 @@
     "tests/corpus/word-rules/E-theme-font-lang-zgh.docx": "opened",
     "tests/corpus/word-rules/E-theme-fonts.docx": "opened",
     "tests/corpus/word-rules/E-underline-24.docx": "opened",
+    "tests/corpus/word-rules/E-underline-sizes.docx": "opened",
     "tests/corpus/word-rules/E-underline-trailspace-indent.docx": "opened",
     "tests/corpus/word-rules/E-underline-trailspace-margin.docx": "opened",
     "tests/corpus/word-rules/E-underline-trailspace.docx": "opened",
@@ -875,10 +922,10 @@
     },
     "tests/corpus/business/contract-hhs-teaming-agreement.docx": {
       "line_agreement": 0.9864,
-      "page_break_agreement": 0.8333,
-      "ssim_mean": 0.914,
-      "ssim_min": 0.5567,
-      "text_score": 0.9844
+      "page_break_agreement": 1.0,
+      "ssim_mean": 0.9627,
+      "ssim_min": 0.8872,
+      "text_score": 0.9997
     },
     "tests/corpus/business/contract-usds-statement-of-objectives.docx": {
       "line_agreement": 0.3404,
@@ -932,9 +979,9 @@
     "tests/corpus/business/form-gsa-pacs-series-form.docx": {
       "line_agreement": 0.9731,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.7752,
-      "ssim_min": 0.0,
-      "text_score": 0.8115
+      "ssim_mean": 0.8604,
+      "ssim_min": 0.68,
+      "text_score": 0.9997
     },
     "tests/corpus/business/form-gsa-reseller-form.docx": {
       "line_agreement": 1.0,
@@ -1000,7 +1047,7 @@
       "line_agreement": 0.7491,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.751,
-      "ssim_min": 0.5781,
+      "ssim_min": 0.5945,
       "text_score": 0.9814
     },
     "tests/corpus/business/report-usds-tech-challenge-playbook.docx": {
@@ -1011,39 +1058,39 @@
       "text_score": 0.9714
     },
     "tests/corpus/generated/contract-de-open.docx": {
-      "line_agreement": 0.88,
-      "page_break_agreement": 0.0,
+      "line_agreement": 0.9,
+      "page_break_agreement": 1.0,
       "ssim_mean": 0.9958,
       "ssim_min": 0.9919,
       "text_score": 0.995
     },
     "tests/corpus/generated/contract-de.docx": {
-      "line_agreement": 0.88,
-      "page_break_agreement": 0.0,
+      "line_agreement": 0.9,
+      "page_break_agreement": 1.0,
       "ssim_mean": 0.9905,
       "ssim_min": 0.9813,
       "text_score": 0.995
     },
     "tests/corpus/generated/contract-ru-open.docx": {
-      "line_agreement": 0.96,
+      "line_agreement": 1.0,
       "ssim_mean": 0.9779,
       "ssim_min": 0.9779,
       "text_score": 0.999
     },
     "tests/corpus/generated/contract-ru.docx": {
-      "line_agreement": 0.96,
+      "line_agreement": 1.0,
       "ssim_mean": 0.9534,
       "ssim_min": 0.9534,
       "text_score": 0.999
     },
     "tests/corpus/generated/contract-uk-open.docx": {
-      "line_agreement": 0.9583,
+      "line_agreement": 1.0,
       "ssim_mean": 0.9813,
       "ssim_min": 0.9813,
       "text_score": 0.999
     },
     "tests/corpus/generated/contract-uk.docx": {
-      "line_agreement": 0.9583,
+      "line_agreement": 1.0,
       "ssim_mean": 0.9569,
       "ssim_min": 0.9569,
       "text_score": 0.999
@@ -1359,8 +1406,8 @@
     "tests/corpus/word-rules/E-anchor-paragraph-align.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9693,
-      "ssim_min": 0.9687,
+      "ssim_mean": 0.9868,
+      "ssim_min": 0.9851,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-anchor-paragraph-header-note.docx": {
@@ -1418,8 +1465,8 @@
     },
     "tests/corpus/word-rules/E-autospacing.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9096,
-      "ssim_min": 0.9096,
+      "ssim_mean": 0.989,
+      "ssim_min": 0.989,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-bar-tab.docx": {
@@ -1685,11 +1732,11 @@
       "text_score": 0.9945
     },
     "tests/corpus/word-rules/E-footnote-rest-beside-text.docx": {
-      "line_agreement": 0.9549,
-      "page_break_agreement": 0.6,
+      "line_agreement": 1.0,
+      "page_break_agreement": 1.0,
       "ssim_mean": 0.9827,
-      "ssim_min": 0.9626,
-      "text_score": 0.8939
+      "ssim_min": 0.9827,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-footnote-separator.docx": {
       "line_agreement": 1.0,
@@ -1699,11 +1746,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-footnote-space-after.docx": {
-      "line_agreement": 0.8182,
-      "page_break_agreement": 0.6667,
+      "line_agreement": 1.0,
+      "page_break_agreement": 1.0,
       "ssim_mean": 0.9925,
-      "ssim_min": 0.9814,
-      "text_score": 0.7189
+      "ssim_min": 0.9945,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-footnote-start-continuous.docx": {
       "line_agreement": 1.0,
@@ -1743,15 +1790,15 @@
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.981,
-      "ssim_min": 0.9702,
-      "text_score": 0.9522
+      "ssim_min": 0.9856,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-header-cut-first-line.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9735,
-      "ssim_min": 0.9508,
-      "text_score": 0.8514
+      "ssim_mean": 0.9881,
+      "ssim_min": 0.98,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-header-cut-first-picture.docx": {
       "line_agreement": 1.0,
@@ -1767,11 +1814,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-header-cut-margins.docx": {
-      "line_agreement": 0.9524,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.9956,
       "ssim_min": 0.9928,
-      "text_score": 0.9707
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-header-cut-page-sizes.docx": {
       "line_agreement": 1.0,
@@ -1783,15 +1830,15 @@
     "tests/corpus/word-rules/E-header-cut-room.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9547,
-      "ssim_min": 0.924,
-      "text_score": 0.6298
+      "ssim_mean": 0.9913,
+      "ssim_min": 0.9802,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-header-cut-table.docx": {
-      "line_agreement": 0.7049,
-      "ssim_mean": 0.8644,
-      "ssim_min": 0.8644,
-      "text_score": 0.7204
+      "line_agreement": 1.0,
+      "ssim_mean": 0.9885,
+      "ssim_min": 0.9885,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-header-cut-threshold-24.docx": {
       "line_agreement": 1.0,
@@ -2276,8 +2323,8 @@
     },
     "tests/corpus/word-rules/E-paragraph-units.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9788,
-      "ssim_min": 0.9788,
+      "ssim_mean": 0.9948,
+      "ssim_min": 0.9948,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-row-break-fields.docx": {

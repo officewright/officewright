@@ -14,7 +14,9 @@ use std::ops::Range;
 use officewright_core::{Color, Pt};
 
 use crate::autofit::{self, Column, Target};
-use crate::display::{self, DisplayItem, LeaderBudget, LineItem, LineStyle, Painting, Point};
+use crate::display::{
+    self, DisplayItem, LeaderBudget, LeaderItem, LineItem, LineStyle, Painting, Point,
+};
 use crate::fonts::Fonts;
 use crate::ir::{
     Block, Border, BorderSide, BorderStyle, Cell, CellMargins, CellVerticalAlign, ColorValue,
@@ -88,6 +90,17 @@ pub(crate) type Measured = HashMap<usize, (f64, f64)>;
 pub(crate) struct Drawn {
     pub(crate) height: Pt,
     pub(crate) items: Vec<DisplayItem>,
+}
+
+/// Where a band of a table laid out whole ([`Prepared::whole`]) ends: after how many of
+/// the table's display items, how far below its top, and the line that closes it where a
+/// header or footer is cut below it, empty for the last band, which draws the border below
+/// itself.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BandEnd {
+    pub(crate) items: usize,
+    pub(crate) bottom: f64,
+    pub(crate) closing: Drawn,
 }
 
 /// How a cell takes part in vertical merging.
@@ -491,16 +504,27 @@ impl<'d, 'l> Prepared<'d, 'l> {
             .map_or_else(Drawn::default, |piece| piece.drawn)
     }
 
-    /// Lays out every band, one under the other.
-    pub(crate) fn whole(&self, context: &mut Context<'d, '_, '_>) -> Drawn {
+    /// Lays out every band, one under the other, with where each of them ends.
+    pub(crate) fn whole(&self, context: &mut Context<'d, '_, '_>) -> (Drawn, Vec<BandEnd>) {
         let mut drawn = Drawn::default();
+        let mut ends = Vec::with_capacity(self.bands.len());
         for band in 0..self.bands.len() {
             let mut next = self.band(band, context);
             shift(&mut next.items, 0.0, drawn.height.0);
             drawn.height = Pt(drawn.height.0 + next.height.0);
             drawn.items.extend(next.items);
+            let closing = if band + 1 < self.bands.len() {
+                self.closing(band, context.fonts)
+            } else {
+                Drawn::default()
+            };
+            ends.push(BandEnd {
+                items: drawn.items.len(),
+                bottom: drawn.height.0,
+                closing,
+            });
         }
-        drawn
+        (drawn, ends)
     }
 
     /// Lays out the content of the cells of band `band`, each at its width, for
@@ -2143,6 +2167,11 @@ impl<'d> Stacked<'d> {
                     );
                 }
             }
+            let above = first.part.checked_sub(1).and_then(|at| self.parts.get(at));
+            let above = above.and_then(|part| match part {
+                Part::Paragraph { paragraph, .. } => Some(paragraph.props()),
+                Part::Table { .. } => None,
+            });
             match self.parts.get_mut(first.part) {
                 Some(Part::Paragraph {
                     paragraph,
@@ -2185,12 +2214,16 @@ impl<'d> Stacked<'d> {
                         // only through the lines.
                         bar_reach: (0.0, 0.0),
                     };
-                    painting.paint_shading(
+                    let gap = painting.paint_shading(
                         lines.clone(),
                         origin,
                         (top_border, bottom_border),
+                        above.map(|above| (above, joined)),
                         &mut items,
                     );
+                    if let Some(gap) = gap {
+                        gap.lay(&mut items);
+                    }
                     painting.paint_borders(
                         lines.clone(),
                         origin,
@@ -2320,11 +2353,17 @@ fn stack<'d>(
                     );
                 }
                 // Widow control keeps two lines on each side of a page's end, as in the
-                // body: Word moves a row of two lines whole (its render of
-                // `E-table-autofit-15.docx`, case 11). Keeping a paragraph's lines together
-                // (`w:keepLines`) keeps them on one page as in the body too: a hypothesis
-                // until a Word render.
-                let widow = props.widow_control();
+                // body, in Word 2013's mode: Word moves a row of two lines whole there (its
+                // render of `E-table-autofit-15.docx`, case 11). In earlier modes Word
+                // ignores it in a cell (MS-OI29500 2.1.66 a) and cuts a paragraph of two
+                // lines after its first (its render of
+                // `business/contract-hhs-teaming-agreement`, mode 14; that modes 11 and 12
+                // do too is a hypothesis). Keeping a paragraph's lines together
+                // (`w:keepLines`) keeps them on one page as in the body in every mode: a
+                // hypothesis until a Word render, since MS-OI29500 2.1.46 a says that Word
+                // ignores it in a cell too.
+                let widow = props.widow_control()
+                    && document.settings().compat_mode() >= CompatMode::Word2013;
                 let together = props.keep_lines();
                 let count = layout.lines.len();
                 // The room of its borders goes with its first and last lines, so that a page
@@ -2902,7 +2941,9 @@ pub(crate) fn shift(items: &mut [DisplayItem], dx: f64, dy: f64) {
     };
     for item in items {
         match item {
-            DisplayItem::Glyphs(run) => moved(&mut run.origin),
+            DisplayItem::Glyphs(run) | DisplayItem::Leader(LeaderItem { run, .. }) => {
+                moved(&mut run.origin);
+            }
             DisplayItem::Rect { at, .. } => moved(at),
             DisplayItem::Line(line) => {
                 moved(&mut line.from);
