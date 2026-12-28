@@ -2739,6 +2739,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         (tables, places): (Option<Vec<FloatingTable>>, Vec<TablePlace>),
     ) -> Result<()> {
         let area = self.body()?;
+        self.fonts.say(&layout.unsaid);
         let height: f64 = layout
             .lines
             .get(lines.clone())
@@ -3893,8 +3894,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     }
 
     /// Hands on to the sink the pages that nothing can change any more: those before the
-    /// last and before [`Pager::keep_from`].
+    /// last and before [`Pager::keep_from`]. While the columns of a page are laid out to try
+    /// a height, whose reports are left out, those before it wait, as what drawing them
+    /// reports stays in the report.
     fn release(&mut self) -> Result<()> {
+        if self.is_trying() {
+            return Ok(());
+        }
         self.hand_on(self.keep_from.min(self.page_count().saturating_sub(1)))
     }
 

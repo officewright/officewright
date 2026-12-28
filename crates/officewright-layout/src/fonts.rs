@@ -16,7 +16,7 @@ use unicode_script::{Script, UnicodeScript};
 use crate::east_asian::Cell;
 use crate::ir::{Document, FontDescription, FontDesign};
 use crate::metrics::StandInLine;
-use crate::report::{LayoutReport, Location, ReportKind};
+use crate::report::{LayoutReport, Location, ReportEntry, ReportKind};
 use crate::shape::ShapingFace;
 use crate::symbol::{SymbolFont, is_symbol_family};
 
@@ -111,6 +111,8 @@ pub(crate) struct Fonts<'a> {
     reported: HashSet<String>,
     /// Whether what is reported by its message is left out ([`Fonts::mute`]).
     muted: bool,
+    /// What was reported while muted since [`Fonts::keep_unsaid`], if it is kept.
+    unsaid: Option<Entries>,
     /// The families, as the document names them, whose requests led to a substitution,
     /// with the styles so requested ([`style_bit`]): the report gives the substitutions of
     /// these requests, so that a layout pass given up takes its own out of the report.
@@ -120,6 +122,13 @@ pub(crate) struct Fonts<'a> {
     east_asian_lines: HashMap<String, u8>,
     report: LayoutReport,
 }
+
+/// What laying something out reported while the report was muted, if anything
+/// ([`Fonts::keep_unsaid`]).
+pub(crate) type Unsaid = Option<Box<Entries>>;
+
+/// Entries of a report, by what each is reported once for.
+type Entries = BTreeMap<String, ReportEntry>;
 
 /// What the report of a layout run holds at a point, to go back to
 /// ([`Fonts::rewind`]).
@@ -235,6 +244,7 @@ impl<'a> Fonts<'a> {
             fallbacks: HashSet::new(),
             reported: HashSet::new(),
             muted: false,
+            unsaid: None,
             substituted: HashMap::new(),
             east_asian_lines: HashMap::new(),
             report: LayoutReport::default(),
@@ -748,11 +758,33 @@ impl<'a> Fonts<'a> {
         self.muted = muted;
     }
 
+    /// Starts keeping what is reported while muted, for a layout that may be made in a try
+    /// and used after it, until [`unsaid`](Self::unsaid) is given what this returns.
+    pub(crate) fn keep_unsaid(&mut self) -> Option<Entries> {
+        self.unsaid.replace(Entries::new())
+    }
+
+    /// What was reported while muted since [`keep_unsaid`](Self::keep_unsaid) returned
+    /// `around`: to [`say`](Self::say) where what was laid out is used.
+    pub(crate) fn unsaid(&mut self, around: Option<Entries>) -> Unsaid {
+        let unsaid = std::mem::replace(&mut self.unsaid, around)?;
+        if let Some(around) = &mut self.unsaid {
+            around.extend(unsaid.clone());
+        }
+        (!unsaid.is_empty()).then(|| Box::new(unsaid))
+    }
+
+    /// Reports what a layout that is used reported while muted.
+    pub(crate) fn say(&mut self, unsaid: &Unsaid) {
+        for (once, entry) in unsaid.iter().flat_map(|unsaid| unsaid.iter()) {
+            let message = entry.message().to_owned();
+            self.report_by(once.clone(), (entry.kind(), entry.location(), message));
+        }
+    }
+
     /// Adds `message` to the report under `kind` once per layout run.
     pub(crate) fn report_once(&mut self, kind: ReportKind, location: &Location, message: String) {
-        if !self.muted && self.reported.insert(message.clone()) {
-            self.report.push(kind, location.clone(), message);
-        }
+        self.report_by(message.clone(), (kind, location, message));
     }
 
     /// Adds `message` to the report under `kind` once per layout run for each `location`.
@@ -762,8 +794,26 @@ impl<'a> Fonts<'a> {
         location: &Location,
         message: String,
     ) {
-        if !self.muted && self.reported.insert(format!("{location}: {message}")) {
+        let once = format!("{location}: {message}");
+        self.report_by(once, (kind, location, message));
+    }
+
+    /// Adds `message` to the report under `kind`, at `location`, once per layout run for each
+    /// `once`.
+    fn report_by(
+        &mut self,
+        once: String,
+        (kind, location, message): (ReportKind, &Location, String),
+    ) {
+        if self.reported.contains(&once) {
+            return;
+        }
+        if !self.muted {
+            self.reported.insert(once);
             self.report.push(kind, location.clone(), message);
+        } else if let Some(unsaid) = &mut self.unsaid {
+            let entry = || ReportEntry::new(kind, location.clone(), message);
+            unsaid.entry(once).or_insert_with(entry);
         }
     }
 

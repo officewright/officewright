@@ -16,10 +16,10 @@ use crate::fonts::Fonts;
 use crate::ir::{
     AnchoredObject, Block, Border, BorderStyle, BreakClear, Cell, Columns, CompatFlag, CompatMode,
     Document, DocumentSettings, Field, FieldKind, HorizontalAnchor, HorizontalPlacement,
-    HorizontalReference, ImageData, ImageFormat, Inline, InlineObject, LineSpacing, NotePosition,
-    NoteProps, NumberFormat, ObjectContent, PageNumbering, PageSetup, ParagraphBorders,
-    ParagraphProps, Picture, Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size,
-    Spacing, Table, VerticalAnchor, VerticalPlacement, VerticalReference, Wrap,
+    HorizontalReference, ImageData, ImageFormat, Inline, InlineObject, LineSpacing, Note, NoteKind,
+    NotePosition, NoteProps, NumberFormat, ObjectContent, PageNumbering, PageSetup,
+    ParagraphBorders, ParagraphProps, Picture, Row, RunFonts, RunStyle, RunStyleId, Section,
+    SectionStart, Size, Spacing, Table, VerticalAnchor, VerticalPlacement, VerticalReference, Wrap,
 };
 use crate::shape::Shaper;
 use crate::testing::{book, minimal};
@@ -1627,4 +1627,98 @@ fn a_column_break_after_a_picture_higher_than_the_page_keeps_its_columns() {
         let columns: Vec<usize> = filled(&laid.pages[0]).iter().map(Vec::len).collect();
         assert_eq!(columns[..2], [1, 4], "{high}");
     }
+}
+
+const PAST_ITS_LINE: &str = "an inline object is wider than its line and reaches past its end";
+
+#[test]
+fn what_text_laid_out_in_a_try_reports_is_in_the_report_where_it_stays() {
+    // Three lines and a picture 80 wide: it fits the first column, 120 wide, where full
+    // columns have it, and not the second, 60 wide, where balanced ones do. Its paragraph is
+    // laid out for that while a height is tried, and stays so.
+    let case = |last: f64| {
+        let document = document(|style, document| {
+            let mut blocks = one_line_each(style, 3);
+            let picture = inline_picture(document, (80.0, 10.0));
+            blocks.push(paragraph(style, vec![picture], exact()));
+            vec![
+                Section::new(setup())
+                    .with_columns(wide(&[120.0, last]))
+                    .with_blocks(blocks),
+                below(one(), one_line_each(style, 1)),
+            ]
+        });
+        let (page, messages) = only_page(&document);
+        assert_eq!(page[..2], [run_of(0, 2, 20.0), run_of(2, 2, 20.0)]);
+        messages
+    };
+    assert_eq!(case(60.0), [PAST_ITS_LINE]);
+    assert_eq!(case(90.0), [""; 0]);
+}
+
+#[test]
+fn what_text_laid_out_in_a_try_reports_is_not_in_the_report_where_it_does_not_stay() {
+    // A picture 80 wide before a line: columns as high as they are tried first, which hold
+    // less than it, have it in the second, but it stays in the first.
+    let document = document(|style, document| {
+        let picture = inline_picture(document, (80.0, 55.0));
+        let props = exact().with_spacing(Spacing::default());
+        let mut blocks = vec![paragraph(style, vec![picture], props)];
+        blocks.extend(one_line_each(style, 1));
+        vec![
+            Section::new(setup())
+                .with_columns(wide(&[120.0, 60.0]))
+                .with_blocks(blocks),
+            below(one(), one_line_each(style, 1)),
+        ]
+    });
+    let (page, messages) = only_page(&document);
+    assert_eq!((page[0].len(), page[1].len()), (1, 1));
+    assert_eq!(messages, [""; 0]);
+}
+
+#[test]
+fn what_a_footnote_laid_out_in_a_try_reports_is_in_the_report() {
+    // The note of the last of four lines holds the picture: it is laid out for the second
+    // column while a height is tried.
+    let document = document(|style, document| {
+        let picture = inline_picture(document, (80.0, 10.0));
+        let text = [paragraph(style, vec![picture], exact())];
+        let note = document.add_note(Note::new(NoteKind::Footnote, text));
+        let mut blocks = one_line_each(style, 3);
+        blocks.push(referencing(style, note));
+        vec![
+            Section::new(setup())
+                .with_columns(wide(&[120.0, 60.0]))
+                .with_blocks(blocks),
+            below(one(), one_line_each(style, 1)),
+        ]
+    });
+    let (page, messages) = only_page(&document);
+    assert_eq!(page[..2], [run_of(0, 2, 20.0), run_of(2, 2, 20.0)]);
+    assert!(messages.iter().any(|m| m == PAST_ITS_LINE), "{messages:?}");
+}
+
+#[test]
+fn a_page_drawn_while_the_next_is_balanced_keeps_its_reports() {
+    // A line with a footnote in columns, whose place is reported where its page is drawn; the
+    // last paragraph, kept with the next one, goes on from that page, which waits for it, to
+    // the columns that are balanced.
+    let document = with_notes(&[1], |style, notes| {
+        let mut blocks = vec![referencing(style, notes[0])];
+        blocks.extend(one_line_each(style, 4));
+        blocks.push(lines(style, 12, exact().with_keep_next(true)));
+        vec![
+            Section::new(setup())
+                .with_columns(two())
+                .with_blocks(blocks),
+            below(one(), one_line_each(style, 1)),
+        ]
+    });
+    let (laid, messages) = lay(&document);
+    let columns: Vec<usize> = all(&laid)[1].iter().map(Vec::len).collect();
+    assert_eq!(columns, [1, 1, 1]);
+    let columns = "footnotes in columns stand in the column of their reference, where Word sets \
+                   those of a page in one block across its foot";
+    assert_eq!(messages, [columns]);
 }

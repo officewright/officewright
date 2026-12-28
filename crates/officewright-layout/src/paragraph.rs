@@ -6,7 +6,7 @@
 
 use officewright_core::Pt;
 
-use crate::fonts::Fonts;
+use crate::fonts::{Fonts, Unsaid};
 use crate::ir::{
     Block, Border, BorderStyle, CompatFlag, CompatMode, Document, Inline, ObjectContent, Paragraph,
     ParagraphProps, Size, TextBox,
@@ -33,7 +33,9 @@ pub(crate) struct ParagraphLayout {
     pub(crate) itemized: Itemized,
     pub(crate) lines: Vec<Line>,
     /// The text boxes its objects show, laid out, in the order of their items.
-    pub(crate) boxes: Vec<BoxLayout>,
+    pub(crate) boxes: Box<[BoxLayout]>,
+    /// What laying it out reported while the report was muted, to say where it is used.
+    pub(crate) unsaid: Unsaid,
 }
 
 impl ParagraphLayout {
@@ -100,14 +102,7 @@ pub(crate) fn lay_out_with(
     location: &Location,
     fields: Option<&FieldValues>,
 ) -> ParagraphLayout {
-    lay_out_paragraph(
-        document,
-        paragraph,
-        width,
-        tools,
-        (location, fields),
-        (true, false, None),
-    )
+    lay_out_in_text(document, paragraph, width, tools, (location, fields), None)
 }
 
 /// [`lay_out_with`], its lines going around the floating objects of `around`.
@@ -119,14 +114,39 @@ pub(crate) fn lay_out_around(
     (location, fields): (&Location, Option<&FieldValues>),
     around: &Around<'_>,
 ) -> ParagraphLayout {
-    lay_out_paragraph(
+    lay_out_in_text(
         document,
         paragraph,
         width,
         tools,
         (location, fields),
-        (true, false, Some(around)),
+        Some(around),
     )
+}
+
+/// [`lay_out_with`], its lines going around the floating objects of `around`, if any, with
+/// what that reports while muted.
+fn lay_out_in_text(
+    document: &Document,
+    paragraph: (&Paragraph, Option<&Label>),
+    width: Pt,
+    (fonts, shaper): (&mut Fonts<'_>, &mut Shaper),
+    fields: (&Location, Option<&FieldValues>),
+    around: Option<&Around<'_>>,
+) -> ParagraphLayout {
+    let kept = fonts.keep_unsaid();
+    let layout = lay_out_paragraph(
+        document,
+        paragraph,
+        width,
+        (&mut *fonts, shaper),
+        fields,
+        (true, false, around),
+    );
+    ParagraphLayout {
+        unsaid: fonts.unsaid(kept),
+        ..layout
+    }
 }
 
 /// [`lay_out_with`] for a paragraph in a table cell, where a tab to a stop past the end of
@@ -211,7 +231,8 @@ fn lay_out_paragraph(
         width,
         itemized,
         lines,
-        boxes,
+        boxes: boxes.into(),
+        unsaid: None,
     }
 }
 

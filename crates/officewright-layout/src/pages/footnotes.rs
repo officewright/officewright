@@ -111,7 +111,7 @@ use super::{
 use crate::display::{DisplayItem, Float, PageBox, Painting, Point};
 use crate::edges::past_lines;
 use crate::error::Result;
-use crate::fonts::Fonts;
+use crate::fonts::{Fonts, Unsaid};
 use crate::ir::{
     Block, CompatMode, Document, Inline, NoteId, NoteKind, NotePosition, Paragraph, ParagraphProps,
     Table,
@@ -176,6 +176,8 @@ pub(super) struct NoteLayout<'d> {
     cost: usize,
     number: Option<(u32, At)>,
     special: Option<(NoteKind, Special)>,
+    /// What laying it out reported while the report was muted, to say where it is drawn.
+    unsaid: Unsaid,
 }
 
 impl<'d> NoteLayout<'d> {
@@ -1736,6 +1738,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 cost: 0,
                 number: None,
                 special: None,
+                unsaid: None,
             }));
         }
         if let Some(laid) = known {
@@ -1785,6 +1788,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         (note, of_endnotes): (Option<NoteId>, bool),
     ) -> Result<NoteLayout<'d>> {
         let width = self.body()?.width;
+        let around = self.fonts.keep_unsaid();
         let mut flowed = Vec::new();
         let mut counters = Counters::default();
         let mut walk = Walk {
@@ -1834,6 +1838,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             cost: 0,
             number: None,
             special: None,
+            unsaid: self.fonts.unsaid(around),
         })
     }
 
@@ -2053,6 +2058,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         page: PageBox,
         (items, floats): (&mut Vec<DisplayItem>, &mut Vec<Float>),
     ) {
+        self.fonts.say(&note.unsaid);
         let start = note.top(from);
         for (index, (part, laid, part_top)) in note.parts.iter().enumerate().skip(from.part) {
             if index > to.part || (index == to.part && to.line == 0) {

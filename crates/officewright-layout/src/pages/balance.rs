@@ -31,8 +31,10 @@
 //! proportion to what is on the page, and the tables and lines laid out again in one, which
 //! take most, are limited over the document ([`BALANCE_LAID_SHARE`]). Text past the last
 //! column goes into one more, which tells that the height is too low. What the tries would
-//! report is not in the report ([`Fonts::mute`](crate::fonts::Fonts::mute)); what filling the
-//! columns at first reported stays there.
+//! report is not in the report ([`Fonts::mute`](crate::fonts::Fonts::mute)), but for what
+//! laying out a paragraph or footnote reports whose layout stays
+//! ([`Fonts::keep_unsaid`](crate::fonts::Fonts::keep_unsaid)); what filling the columns at
+//! first reported is there too.
 //!
 //! Not balanced, which the report says: columns that a table goes on to from the page before,
 //! those that a footnote goes on to or on from, those whose text no height holds, such as
@@ -248,6 +250,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }
     }
 
+    /// Whether columns are being laid out to try whether a height holds their text, not for
+    /// good.
+    pub(super) fn is_trying(&self) -> bool {
+        self.balancing.as_ref().is_some_and(|columns| !columns.last)
+    }
+
     /// Whether text of columns being kept to a height went past the last.
     pub(super) fn is_past_last_column(&self) -> bool {
         self.balancing
@@ -434,11 +442,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             self.tables_in_text.remove(&index);
             self.tables_cut.remove(&index);
         }
-        self.fonts.mute(!columns.last);
         #[cfg(test)]
         LAID_AGAIN.with(|laid| laid.set(laid.get() + 1));
         let (index, line) = columns.from;
         self.balancing = Some(columns);
+        self.fonts.mute(self.is_trying());
         Some(Again {
             index,
             line,
