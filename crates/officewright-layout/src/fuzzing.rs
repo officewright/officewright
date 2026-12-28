@@ -1599,12 +1599,16 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
             if !top.is_finite() || !end.is_finite() {
                 return Err(format!("page {number}: a fragment at {top}"));
             }
-            if top < bottom - 1e-6 {
+            // A cut floating table starts at its position, and the paragraph after it goes
+            // beside its last piece.
+            if top < bottom - 1e-6 && !fragment.beside {
                 return Err(format!(
                     "page {number}: a fragment at {top} overlaps the one above"
                 ));
             }
-            bottom = end;
+            if !fragment.beside {
+                bottom = end;
+            }
             let flowed = flow
                 .get(fragment.paragraph)
                 .ok_or_else(|| format!("page {number}: no paragraph {}", fragment.paragraph))?;
@@ -1684,7 +1688,9 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
                     bottom = (bottom + room.0).min(page.footer_top.0).max(bottom);
                 }
             }
-            if top < area.body.top.0 - 1e-6 || (text_end > bottom + 1e-6 && !forced) {
+            if (top < area.body.top.0 - 1e-6 && !fragment.beside)
+                || (text_end > bottom + 1e-6 && !forced)
+            {
                 return Err(format!(
                     "page {number}: lines from {top} to {end} outside their area from {} to \
                      {bottom}",

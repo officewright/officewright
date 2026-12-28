@@ -699,7 +699,15 @@ pub(super) fn words(style: RunStyleId, count: usize) -> Block {
 /// A document of Word 2013's mode whose one section holds what `make` gives, laid out: its
 /// pages and its report.
 fn body(make: impl FnOnce(RunStyleId) -> Vec<Block>) -> (Vec<Page>, Vec<(String, String)>) {
-    let document = document(CompatMode::Word2013, |style| {
+    body_in(CompatMode::Word2013, make)
+}
+
+/// [`body`] in `mode`.
+fn body_in(
+    mode: CompatMode,
+    make: impl FnOnce(RunStyleId) -> Vec<Block>,
+) -> (Vec<Page>, Vec<(String, String)>) {
+    let document = document(mode, |style| {
         vec![Section::new(setup()).with_blocks(make(style))]
     });
     let (laid, report) = lay(&document);
@@ -943,9 +951,10 @@ fn a_floating_table_goes_with_a_first_line_that_does_not_fit() {
 #[test]
 fn a_floating_table_that_ends_below_the_text_is_laid_out_in_it_at_its_place_across() {
     // Four lines end at 100, and a table of four rows of 30 pt measured from the paragraph
-    // after them would end at 220, below the body's bottom at 180: it is laid out in the
-    // text, cut between its rows, 100 pt from the margin on both pages, and the paragraph
-    // comes below it. A hypothesis: Word cuts it too, but may lay text beside it.
+    // after them would end at 220, below the body's bottom at 180: it is cut between its
+    // rows, 100 pt from the margin on both pages, and the paragraph starts at the top of
+    // the second page, beside the last rows (the Word sweep, floating tables, rules 5 to
+    // 7).
     let blocks = |style: RunStyleId, count: usize| {
         let mut blocks: Vec<Block> = (0..4).map(|_| words(style, 1)).collect();
         blocks.push(tall(style, count, 60.0, from_text(100.0, 0.0)));
@@ -962,9 +971,13 @@ fn a_floating_table_that_ends_below_the_text_is_laid_out_in_it_at_its_place_acro
         rows(1),
         [[120.0, 20.0, 180.0, 50.0], [120.0, 50.0, 180.0, 80.0]]
     );
-    assert_eq!(body_parts(&pages[1]), [(20.0, 96.0, 9)]);
+    assert_eq!(
+        body_parts(&pages[1]),
+        [(20.0, 36.0, 3), (180.0, 36.0, 3), (20.0, 56.0, 3)]
+    );
+    assert_eq!(body_parts(&pages[0]).len(), 4);
     assert_eq!(pages.len(), 2);
-    assert_eq!(report, [in_the_text(4)]);
+    assert_eq!(report, []);
 
     // One that ends above it floats: text goes on beside it.
     let (pages, report) = body(|style| blocks(style, 2));
@@ -1000,11 +1013,12 @@ fn the_tables_measured_from_a_paragraph_stay_in_the_text_together() {
 }
 
 #[test]
-fn a_floating_table_taller_than_the_page_is_laid_out_in_the_text() {
-    // One measured from the page is as tall as the page at most: else it is cut in the
-    // text, 40 pt from the page's edge.
-    let laid = |height: f64| {
-        body(|style| {
+fn a_floating_table_taller_than_the_page_is_cut_or_laid_out_in_the_text() {
+    // One 40 pt from the page's edge and from its top, over the margin above the body. In
+    // Word 2013's mode it is cut at the foot of the body, and the line after it goes beside
+    // the rest. Before, it is as tall as the page at most: else it is cut in the text.
+    let laid = |mode, height: f64| {
+        body_in(mode, |style| {
             let rows = (0..2).map(|_| row(style, height / 2.0)).collect();
             vec![
                 table_of(rows, 30.0, Some(on_page(40.0, 0.0))).into(),
@@ -1012,18 +1026,106 @@ fn a_floating_table_taller_than_the_page_is_laid_out_in_the_text() {
             ]
         })
     };
-    let (pages, report) = laid(200.0);
+    for height in [200.0, 202.0] {
+        let (pages, report) = laid(CompatMode::Word2013, height);
+        let row = height / 2.0;
+        assert_eq!(tables(&pages[0]), [[40.0, 0.0, 70.0, row]]);
+        assert_eq!(tables(&pages[1]), [[40.0, 20.0, 70.0, 20.0 + row]]);
+        assert_eq!(body_parts(&pages[1]), [(70.0, 36.0, 1)]);
+        assert_eq!(report, []);
+    }
+    let (pages, report) = laid(CompatMode::Word2010, 200.0);
     assert_eq!(
         tables(&pages[0]),
-        [[40.0, 0.0, 70.0, 100.0], [40.0, 100.0, 70.0, 200.0]]
+        [[35.0, 0.0, 65.0, 100.0], [35.0, 100.0, 65.0, 200.0]]
     );
-    assert_eq!(body_parts(&pages[0]), [(70.0, 36.0, 1)]);
     assert_eq!(report, []);
-    let (pages, report) = laid(202.0);
-    assert_eq!(tables(&pages[0]), [[40.0, 20.0, 70.0, 121.0]]);
-    assert_eq!(tables(&pages[1]), [[40.0, 20.0, 70.0, 121.0]]);
+    let (pages, report) = laid(CompatMode::Word2010, 202.0);
+    assert_eq!(tables(&pages[0]), [[35.0, 20.0, 65.0, 121.0]]);
+    assert_eq!(tables(&pages[1]), [[35.0, 20.0, 65.0, 121.0]]);
     assert_eq!(body_parts(&pages[1]), [(20.0, 137.0, 1)]);
     assert_eq!(report, [in_the_text(0)]);
+}
+
+#[test]
+fn a_cut_floating_table_takes_its_paragraph_to_the_page_it_ends_on() {
+    // A table that does not fit whole, whose first row does not fit below two lines, goes
+    // to the next page with the paragraph after it.
+    let (pages, report) = body(|style| {
+        vec![
+            words(style, 1),
+            words(style, 1),
+            table_of(vec![row(style, 150.0)], 60.0, Some(from_text(0.0, 0.0))).into(),
+            words(style, 1),
+        ]
+    });
+    assert_eq!(tables(&pages[0]), Vec::<[f64; 4]>::new());
+    assert_eq!(tables(&pages[1]), [[20.0, 20.0, 80.0, 170.0]]);
+    assert_eq!(body_parts(&pages[1]), [(80.0, 36.0, 1)]);
+    assert_eq!(report, []);
+}
+
+#[test]
+fn a_floating_table_is_not_cut_where_word_was_not_asked() {
+    // Two tables of one paragraph, one aligned at the foot of the margins, and one of a
+    // paragraph with a page break before it keep their place in the text, or on the page.
+    let two = body(|style| {
+        vec![
+            tall(style, 3, 60.0, from_text(0.0, 100.0)),
+            tall(style, 3, 90.0, from_text(100.0, 100.0)),
+            words(style, 1),
+        ]
+    });
+    assert_eq!(two.1, [in_the_text(0)]);
+    let aligned = body(|style| {
+        let position = from(
+            (
+                HorizontalReference::Page,
+                HorizontalPlacement::Offset(Pt(30.0)),
+            ),
+            (
+                VerticalReference::Page,
+                VerticalPlacement::Align(AnchorVerticalAlign::Bottom),
+            ),
+        );
+        vec![tall(style, 3, 60.0, position), words(style, 1)]
+    });
+    assert_eq!((aligned.0.len(), aligned.1), (1, vec![]));
+    let broken = body(|style| {
+        let props = spaced(0.0, 0.0).with_page_break_before(true);
+        vec![
+            words(style, 1),
+            tall(style, 6, 60.0, from_text(0.0, 0.0)),
+            text(style, "AAAA", props),
+        ]
+    });
+    assert_eq!(broken.1, [in_the_text(1)]);
+}
+
+#[test]
+fn a_floating_table_from_the_page_is_cut_at_the_foot_from_word_2013_on() {
+    // Four rows of 30 pt from 110 down the page would end at 230, past the body's bottom at
+    // 180 and the page's at 200. Word 2013 keeps two there; earlier modes move the table up
+    // to end on the page (`E-table-float-pages` and `-14`, case 05).
+    let laid = |mode| {
+        body_in(mode, |style| {
+            vec![tall(style, 4, 60.0, on_page(30.0, 110.0)), words(style, 1)]
+        })
+    };
+    let (pages, report) = laid(CompatMode::Word2013);
+    assert_eq!(
+        tables(&pages[0]),
+        [[30.0, 110.0, 90.0, 140.0], [30.0, 140.0, 90.0, 170.0]]
+    );
+    assert_eq!(
+        tables(&pages[1]),
+        [[30.0, 20.0, 90.0, 50.0], [30.0, 50.0, 90.0, 80.0]]
+    );
+    assert_eq!(body_parts(&pages[0]), []);
+    assert_eq!(body_parts(&pages[1]).len(), 1);
+    assert_eq!(report, []);
+    let (pages, _) = laid(CompatMode::Word2010);
+    assert_eq!(pages.len(), 1);
 }
 
 #[test]
@@ -1296,11 +1398,12 @@ fn a_line_goes_below_a_floating_table_as_tall_as_the_body_or_over_a_taller_one()
     // As around a picture (`wrap_tests`): on the page that draws the table, the first line
     // of its paragraph goes below it, past the body's bottom, while it ends on the page,
     // else it stays where it was, over the table, which is reported. The lines after it go
-    // to the next page.
+    // to the next page. In Word 2010's mode, which does not cut such a table.
     let laid = |height: f64| {
-        let (pages, report) = body(|style| {
+        let (pages, report) = body_in(CompatMode::Word2010, |style| {
             vec![
-                floating(style, (260.0, height), on_page(20.0, 20.0)),
+                // The grid ends a cell margin left of its position.
+                floating(style, (260.0, height), on_page(25.0, 20.0)),
                 words(style, 1),
                 words(style, 1),
             ]
@@ -1755,15 +1858,15 @@ fn a_floating_table_below_a_last_line_of_multiple_spacing_is_laid_out_in_the_tex
     let boxes: Vec<[f64; 4]> = pages.iter().flat_map(tables).collect();
     assert_eq!(boxes.len(), 2);
     assert!(boxes.iter().all(|at| at[3] <= 180.0), "{boxes:?}");
-    assert_eq!(report, [in_the_text(7)]);
+    assert_eq!(report, []);
 }
 
 #[test]
 fn no_word_is_lost_below_a_floating_table_almost_as_tall_as_the_page() {
     // The floating table is from 30 to 190. The paragraph after it, tried below the line
     // before it first, goes to the next page, where its first line cannot go below the table
-    // and runs over it instead.
-    let (pages, report) = body(|style| {
+    // and runs over it instead. In Word 2010's mode, which does not cut such a table.
+    let (pages, report) = body_in(CompatMode::Word2010, |style| {
         vec![
             words(style, 1),
             floating(style, (260.0, 160.0), on_page(20.0, 30.0)),
@@ -2050,7 +2153,7 @@ fn a_floating_table_of_the_body_taller_than_its_page_is_cut_between_its_rows() {
             line(style, "A"),
         ]
     });
-    assert_eq!(report, [in_the_text(0)]);
+    assert_eq!(report, []);
     let rows: usize = pages.iter().map(|page| tables(page).len()).sum();
     assert_eq!(rows, 10);
 }
@@ -2087,7 +2190,7 @@ fn a_floating_table_is_left_in_the_text_by_its_first_line_as_it_stands_beside_it
     let boxes: Vec<[f64; 4]> = laid.pages.iter().flat_map(tables).collect();
     assert_eq!(boxes.len(), 4, "{boxes:?}");
     assert!(boxes.iter().all(|at| at[3] <= 180.0), "{boxes:?}");
-    assert_eq!(messages(&report), [in_the_text(7)]);
+    assert_eq!(messages(&report), []);
 }
 
 #[test]
@@ -2106,7 +2209,7 @@ fn a_floating_table_moved_up_to_end_on_the_page_is_laid_out_in_the_text() {
         let (laid, report) = lay(&document);
         let first = tables(&laid.pages[0]);
         assert!(first.iter().all(|at| at[1] >= 160.0), "{first:?}");
-        assert_eq!(messages(&report), [in_the_text(7)]);
+        assert_eq!(messages(&report), []);
     }
 }
 

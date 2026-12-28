@@ -8,11 +8,14 @@
 //! above it, and the others below it, since it leaves them no room beside it.
 //!
 //! A table that does not fit on the page of its paragraph is laid out in the text before
-//! the paragraph, cut between its rows as any table is, which is reported: one measured
-//! from the paragraph that would reach below the body, and one measured from the page or
-//! the margins that is taller than the page. With either go all the tables measured from
-//! the paragraph, which it moves down, so that they keep their order. Hypotheses, as no
-//! reference shows such a table: Word cuts it too, but may have text beside its last rows.
+//! the paragraph, cut between its rows: one measured from the paragraph that would reach
+//! below the body, and one measured from the page or the margins that is taller than the
+//! page. With either go all the tables measured from the paragraph, which it moves down, so
+//! that they keep their order, and the paragraph follows below them, which is reported.
+//! The only table of its paragraph that passes the foot of the body is cut as Word cuts it
+//! ([`Pager::leave_in_text`]): from its place down, the rest at the top of the next page at
+//! the same place across, and the paragraph beside its last rows. What Word does with
+//! several tables there is not known.
 //!
 //! In a section of several columns a table is on the page of its paragraph's first line, and
 //! measured from the column of that line where its position says so. The text of that column
@@ -21,17 +24,17 @@
 //! `business/letter-cfpb-validation-notice` and `-es` show a table of the first column with
 //! the text of that one below it. Hypotheses until a Word render: that text of the next
 //! column goes around a table as around a picture (`E-columns-objects.docx` case 04), that
-//! what it leaves no room there goes on past that column ([`Pager::objects_reach_in`]), a
+//! a cut table goes on in the next column, its paragraph with it, what it leaves no room there goes on past that column ([`Pager::objects_reach_in`]), a
 //! table of the text among it, and that a floating table laid out in the text stands at the
 //! edge of its column.
 
 use officewright_core::Pt;
 
-use super::{Body, Flowed, Page, PageSink, Pager, Repeats, page_box};
+use super::{Body, Flowed, Page, PageSink, Pager, Place, Repeats, page_box};
 use crate::display::{self, DisplayItem, GlyphItem, PageBox};
 use crate::error::Result;
 use crate::fonts::Fonts;
-use crate::ir::{TablePosition, VerticalReference};
+use crate::ir::{CompatMode, TablePosition, VerticalPlacement, VerticalReference};
 use crate::report::{Location, ReportKind};
 use crate::tables::{self, Context, Drawn, Prepared};
 use crate::wrap::{Exclusion, MAX_EXCLUSIONS};
@@ -59,6 +62,17 @@ pub(super) struct TablePlace {
     pub(super) frame: TableFrame,
     /// Whether it is moved up from its position to end on the page.
     raised: bool,
+    /// The top of its position, before it is moved to end on the page.
+    top: f64,
+}
+
+/// A floating table that passes the foot of its page, laid out between the text and cut
+/// between its rows (`Pager::leave_in_text`).
+pub(super) struct CutTable {
+    /// The top of its position on the page it starts on.
+    pub(super) top: f64,
+    /// Its left and right edges from the area's left edge, once it is laid out.
+    pub(super) edges: (f64, f64),
 }
 
 /// Where the edges of a floating table are on its page, and whether other floating tables
@@ -252,6 +266,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     ),
                     frame: TableFrame::new(&table.position, at, (left, right), height),
                     raised: at.1 < place(0.0).1 - super::EPSILON,
+                    top: place(0.0).1,
                 }
             })
             .collect()
@@ -270,13 +285,24 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// text ends at `bottom`, it and all those measured from the paragraph. Returns whether
     /// there are any. That is decided once for the paragraph, as those left in the text are
     /// on pages that placing it again does not go back to: one measured from the page that
-    /// the page they end on turns out too low for floats all the same.
+    /// the page they end on turns out too low for floats all the same. `stays` says whether
+    /// the paragraph's first line is on the page, and `alone` whether it would be without
+    /// the tables.
+    ///
+    /// The only table of its paragraph is cut between its rows where it passes the foot of
+    /// the page (`Pager::tables_cut`), as Word cuts it: one measured from the paragraph in
+    /// every mode, and one a distance from the page or the margins in Word 2013's mode
+    /// only, which earlier modes move up to end on the page (the Word sweep, floating tables,
+    /// rules 5 to 7, and `E-table-float-pages` and `-14`). Not cut, as no Word render shows
+    /// it: one aligned to the page or the margins, one whose position is below the foot,
+    /// one of a paragraph with a page break before it, and one of a paragraph with others,
+    /// which are all laid out in the text before it.
     pub(super) fn leave_in_text(
         &mut self,
         flow: &[Flowed<'_>],
         index: usize,
         (tables, places): (&[FloatingTable], &[TablePlace]),
-        bottom: f64,
+        (bottom, stays, alone): (f64, bool, bool),
     ) -> bool {
         let page_height = self.pages.last().map_or(0.0, |page| page.height.0);
         let from_paragraph = |table: &FloatingTable| {
@@ -284,6 +310,24 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 table.position.vertical().relative_to(),
                 VerticalReference::Paragraph | VerticalReference::Line
             )
+        };
+        let modern = self.document.settings().compat_mode() >= CompatMode::Word2013;
+        let breaks_before = flow
+            .get(index)
+            .and_then(Flowed::paragraph)
+            .is_some_and(|paragraph| paragraph.props().page_break_before());
+        let cuts = |table: &FloatingTable, place: &TablePlace| {
+            let measured = from_paragraph(table)
+                || modern
+                    && matches!(
+                        table.position.vertical().placement(),
+                        VerticalPlacement::Offset(_)
+                    );
+            tables.len() == 1
+                && !breaks_before
+                && measured
+                && place.top < bottom - super::EPSILON
+                && place.top + table.drawn.height.0 > bottom + super::EPSILON
         };
         let does_not_fit = |table: &FloatingTable, place: &TablePlace| {
             let height = table.drawn.height.0;
@@ -295,10 +339,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 height > page_height + super::EPSILON
             }
         };
+        let cut = tables
+            .first()
+            .zip(places.first())
+            .filter(|&(table, place)| alone && cuts(table, place))
+            .map(|(table, place)| (table.index, place.top));
         let fits: Vec<bool> = tables
             .iter()
             .zip(places)
-            .map(|(table, place)| !does_not_fit(table, place))
+            .map(|(table, place)| cut.is_none() && (!stays || !does_not_fit(table, place)))
             .collect();
         let decided = (Self::first_table_of(flow, index)..index)
             .any(|table| self.tables_in_text.contains(&table));
@@ -310,7 +359,48 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 self.tables_in_text.insert(table.index);
             }
         }
+        if let Some((table, top)) = cut {
+            let edges = (0.0, 0.0);
+            self.tables_cut.insert(table, CutTable { top, edges });
+        }
         true
+    }
+
+    /// Puts the cursor, after a cut table `index` of `flow` that went on from the area
+    /// `from`, at the top of the area it ends in, beside its last rows: the paragraph after
+    /// it starts there, its lines going around them, and nothing goes beside the table on
+    /// the pages before (rule 7 of the Word sweep's floating tables).
+    pub(super) fn beside_cut_table(&mut self, flow: &[Flowed<'_>], index: usize, from: Place) {
+        let Some(edges) = self.tables_cut.get(&index).map(|cut| cut.edges) else {
+            return;
+        };
+        let position = flow
+            .get(index)
+            .and_then(Flowed::table)
+            .and_then(|(table, _)| table.props().position().copied());
+        let (Some(position), Ok(body)) = (position, self.body()) else {
+            return;
+        };
+        if self.here() == from {
+            return;
+        }
+        let ends = (body.top.0, self.cursor);
+        let sides = (body.left.0 + edges.0, body.left.0 + edges.1);
+        let Some(page) = self.pages.last_mut() else {
+            return;
+        };
+        page.tables.push(PageTable {
+            exclusion: page.exclusions.len(),
+            frame: TableFrame {
+                sides,
+                ends,
+                may_overlap: position.allow_overlap(),
+            },
+        });
+        page.exclusions
+            .push(Exclusion::around_table(sides, ends, position.distances()));
+        self.cursor = ends.0;
+        self.above = None;
     }
 
     /// Moves `prepared`, a floating table that is laid out in the text, to its place across

@@ -71,9 +71,12 @@ crates/
                         as Word draws them, and floating tables of the body, headers and
                         footers drawn at their place with the paragraph after them, taking no
                         room, the body's lines from that paragraph on going around them, in the
-                        columns after its own too, and the tables of footnotes and endnotes laid
-                        out in the text, since Word ignores their position;
-                        not yet: a floating table the page of its paragraph has no room for,
+                        columns after its own too, the only floating table of its paragraph cut
+                        between its rows where it passes the foot of the body, as Word cuts
+                        it, its paragraph beside the last rows, and the tables of footnotes
+                        and endnotes laid out in the text, since Word ignores their position;
+                        not yet: a floating table of several that the page of their paragraph
+                        has no room for, one aligned at the foot of the page or the margins,
                         one without such a paragraph, in a table cell or with a footnote's
                         reference is laid out in the text, floating tables that may not
                         overlap are not moved apart, rows tied by a vertically merged cell

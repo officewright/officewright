@@ -235,8 +235,9 @@ fn a_floating_table_goes_to_the_column_its_paragraph_starts_in() {
 #[test]
 fn a_floating_table_its_column_has_no_room_for_is_laid_out_in_the_columns_of_the_text() {
     // Three rows of 30 under six lines, from 140: one fits above 180, the others go on at the
-    // top of the second column. They stand at their column's edge, wherever the table would
-    // be across the page.
+    // top of the second column, and the paragraph after the table with them, beside them, a
+    // hypothesis. They stand at their column's edge, wherever the table would be across the
+    // page.
     let page = from(
         (
             HorizontalReference::Page,
@@ -261,7 +262,7 @@ fn a_floating_table_its_column_has_no_room_for_is_laid_out_in_the_columns_of_the
                 [160.0, 50.0, 220.0, 80.0],
             ]
         );
-        assert_eq!(starts(&pages[0], "B"), [(160.0, 96.0)]);
+        assert_eq!(starts(&pages[0], "B"), [(220.0, 36.0)]);
         assert_eq!((pages.len(), report), (1, vec![in_the_text(6)]));
     }
 }
