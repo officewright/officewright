@@ -102,7 +102,9 @@ crates/
                         frame or the page hides the PDF holds no more than the ends of lines, half
                         their width past the edge or 1.4 times that where they are square, the
                         pointed corners whose tips show, the rest of such letters, and, past a side
-                        that no crop cuts, letters whose ink officewright-font cannot find (a
+                        that no crop cuts or beside the left or right edge of a crop, letters whose
+                        line comes into what shows and whose ink officewright-font cannot find,
+                        which the report does not name yet, #1082 (a
                         grey box for one that cannot be read, holds only what is not drawn, is
                         past what such pictures may cost a document, or has the edge of a crop
                         run along a row of text with such letters, each reported), with their
