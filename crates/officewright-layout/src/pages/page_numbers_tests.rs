@@ -1568,6 +1568,58 @@ fn header_rows_that_a_wider_number_makes_taller_leave_their_page_fewer_rows() {
 }
 
 #[test]
+fn header_rows_of_a_table_with_spacing_between_its_cells_stand_as_on_the_first_page() {
+    // A header row `AAAA 99` in a table whose cells stand apart, whose number goes to a second
+    // line from page 100 on: the header row and the rows under it on that page, repeated, are
+    // where a table that starts there has them.
+    let laid = |start: u32, width: f64| {
+        let document = numbered_from(
+            (start, NumberFormat::Decimal),
+            Columns::default(),
+            |style| {
+                let line = vec![words(1, style), Inline::text(" ", style), page_field(style)];
+                let header = vec![vec![paragraph(style, line, exact())]];
+                let Block::Table(table) = headed(style, header, 40, width) else {
+                    panic!("a table");
+                };
+                let props = TableProps::default()
+                    .with_layout(TableLayout::Fixed)
+                    .with_cell_spacing(Pt(3.0));
+                vec![table.with_props(props).into()]
+            },
+        );
+        lay_unchecked(&document).0
+    };
+    let lines = |laid: &Paginated| headers_of(laid, 40)[0].1.len();
+    let width = (55..120)
+        .map(f64::from)
+        .find(|&width| lines(&laid(98, width)) == 1)
+        .expect("a width");
+    // The texts of a page: the header row's, and where the first letters of each row are.
+    let places = |page: &Page| -> Vec<(String, f64, f64)> {
+        let texts = texts(page).into_iter();
+        texts
+            .map(|(text, x, y)| {
+                (
+                    if text.starts_with('r') {
+                        "r".to_owned()
+                    } else {
+                        text
+                    },
+                    x,
+                    y,
+                )
+            })
+            .collect()
+    };
+    let (long, short) = (laid(98, width), laid(100, width));
+    assert_eq!(long.pages[2].number, 100);
+    assert_eq!(places(&long.pages[2]), places(&short.pages[0]));
+    let header = headers_of(&long, 40);
+    assert_eq!((header[1].1.len(), header[2].1.len()), (1, 2));
+}
+
+#[test]
 fn header_rows_are_laid_out_once_for_each_page_not_for_each_of_its_columns() {
     // A table over two columns of each page, its header row the page's number.
     let document = numbered_from(
