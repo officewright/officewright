@@ -106,7 +106,11 @@ impl Cell {
     /// without a line height of its own
     /// ([`Resolution::line_height`](officewright_font::Resolution::line_height)) has the same
     /// line is a hypothesis: how high the lines of a font are, the layout cannot know without
-    /// it, and some have higher ones, up to 1.73 em (Malgun Gothic). The entry of the font's
+    /// it, and some have higher ones, up to 1.73 em (Malgun Gothic). For a font that Word lacks
+    /// too, the font it takes, and so the line, goes by the design the font table gives, which
+    /// this does not follow: in Word's render of `E-missing-fonts` the word boxes of Chinese
+    /// text are 1.32 em high where `w:family` is auto, modern or swiss (cases 79 to 81), and
+    /// 1 em, as in SimSun, where it is roman (case 82). The entry of the font's
     /// substitution in the report says that its text, or its East Asian text, is on the lines
     /// of the two ([`LINE_REPORTED`](Self::LINE_REPORTED)).
     pub(crate) fn line(size: Pt) -> LineMetrics {
