@@ -584,6 +584,9 @@ pub(crate) struct BoxBorders {
     pub(crate) bottom: Option<Border>,
     pub(crate) shares_above: bool,
     pub(crate) shares_below: bool,
+    /// Whether the page, or the column, ends below this paragraph, so that the next one in its
+    /// box is on another.
+    pub(crate) ends_page: bool,
 }
 
 impl BoxBorders {
@@ -616,6 +619,7 @@ pub(crate) fn box_borders(
         },
         shares_above,
         shares_below,
+        ends_page: false,
     }
 }
 

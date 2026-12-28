@@ -1090,7 +1090,10 @@ impl Painting<'_, '_, '_> {
     /// (`E-table-border-strokes`): the outermost lines meet at the corner, so do the innermost
     /// ones and those in the middle ([`nest`]), and the border between two paragraphs of a box
     /// closes the inner frame of each. A hypothesis until Word renders `E-para-border-strokes`,
-    /// as no reference has a corner of such borders around a paragraph. Word draws single,
+    /// as no reference has a corner of such borders around a paragraph. Where the page or the
+    /// column ends between two paragraphs of a box, all the lines of the border between them
+    /// reach from the outer edge of one side border to that of the other, and all those of the
+    /// side borders down to its end: what Word draws there is not known (#1009). Word draws single,
     /// thick and double borders as filled rectangles of their width as it lays them out
     /// ([`border_measure`]; `E-cut-lines-text`), and so are the other borders whose lines are
     /// known drawn ([`border_strokes`]); the other styles are drawn as a line of their kind and
@@ -1129,10 +1132,10 @@ impl Painting<'_, '_, '_> {
         if let Some(border) = borders.top {
             self.band(&border, (Side::First, box_top), (span, beside), out);
         }
-        let closing = if borders.shares_below {
-            Side::Between
-        } else {
-            Side::Last
+        let closing = match (borders.shares_below, borders.ends_page) {
+            (true, true) => Side::PageEnd,
+            (true, false) => Side::Between,
+            (false, _) => Side::Last,
         };
         if let Some(border) = borders.bottom {
             let y = origin.y.0 + height + border_measure(border.space().0);
@@ -2662,13 +2665,14 @@ fn pattern_share(pattern: ShadingPattern) -> Share {
     }
 }
 
-/// Which border of a paragraph's box one is: its top or left one, its bottom or right one, or
-/// the one between two paragraphs of it.
+/// Which border of a paragraph's box one is: its top or left one, its bottom or right one, the
+/// one between two paragraphs of it, or that one where the page ends below it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Side {
     First,
     Last,
     Between,
+    PageEnd,
 }
 
 /// Which of the nested frames of a box a line is of.
@@ -2682,17 +2686,18 @@ enum Place {
 impl Side {
     /// The lines of a border on this side of a box, each with its frame: a border of one line
     /// is of the outer frame, but between two paragraphs, where the first and the last line
-    /// close the inner frame of each.
+    /// close the inner frame of each. Where the page ends between them, every line is of the
+    /// outer frame.
     fn places(self, strokes: &Strokes) -> impl Iterator<Item = (Stroke, Place)> {
-        let (first, last) = match self {
-            Self::First => (Place::Outer, Place::Inner),
-            Self::Last if strokes.several() => (Place::Inner, Place::Outer),
-            Self::Last => (Place::Outer, Place::Outer),
-            Self::Between => (Place::Inner, Place::Inner),
+        let (first, middle, last) = match self {
+            Self::First => (Place::Outer, Place::Middle, Place::Inner),
+            Self::Last if strokes.several() => (Place::Inner, Place::Middle, Place::Outer),
+            Self::Last | Self::PageEnd => (Place::Outer, Place::Outer, Place::Outer),
+            Self::Between => (Place::Inner, Place::Middle, Place::Inner),
         };
         [
             Some((strokes.first, first)),
-            strokes.middle.map(|stroke| (stroke, Place::Middle)),
+            strokes.middle.map(|stroke| (stroke, middle)),
             strokes.last.map(|stroke| (stroke, last)),
         ]
         .into_iter()
@@ -2722,7 +2727,7 @@ impl Nest {
 /// the edge, or in one of one line. A line of the middle frame goes on to the outer edge of a
 /// border that has none in the middle, as in a table. Down the page the outer and the middle
 /// frame go on past the border between two paragraphs, and the inner one of the paragraph above
-/// it ends at its first line.
+/// it ends at its first line; where the page ends there, all of them end at that border's end.
 fn nest(border: Option<Border>, side: Side) -> Nest {
     let Some(strokes) = border.map(|border| border_strokes(&border)) else {
         return Nest::default();
@@ -2735,6 +2740,7 @@ fn nest(border: Option<Border>, side: Side) -> Nest {
         ),
         Side::Last => (from_end(strokes.first), strokes.middle.map(from_end)),
         Side::Between => (from_end(strokes.first), None),
+        Side::PageEnd => (0.0, None),
     };
     Nest {
         middle: middle.unwrap_or(0.0),

@@ -3017,6 +3017,7 @@ impl<'d> Stacked<'d> {
                     borders.bottom = borders
                         .bottom
                         .filter(|_| last.index + 1 >= layout.lines.len());
+                    borders.ends_page = end == units.end && end < self.units.len();
                     // The side borders reach up through the space above only to a paragraph
                     // of the same box that this piece holds too.
                     let joined = if first.index == 0 && at > units.start {
