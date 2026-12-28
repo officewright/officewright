@@ -3753,8 +3753,8 @@
     },
     "tests/corpus/word-rules/E-textbox-autofit.docx": {
       "line_agreement": 1.0,
-      "ssim_mean": 0.9036,
-      "ssim_min": 0.9036,
+      "ssim_mean": 0.9973,
+      "ssim_min": 0.9973,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-textbox-bar-tab.docx": {
@@ -3829,11 +3829,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-textbox-vml-inline-shapes.docx": {
-      "line_agreement": 0.9167,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9459,
-      "ssim_min": 0.9197,
-      "text_score": 0.9819
+      "ssim_mean": 0.988,
+      "ssim_min": 0.9879,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-textbox-vml-inline.docx": {
       "line_agreement": 1.0,

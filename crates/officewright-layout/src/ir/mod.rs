@@ -39,7 +39,7 @@ pub use font::{FontDescription, FontDesign};
 pub use image::{
     AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Crop, HorizontalAnchor,
     HorizontalPlacement, HorizontalReference, ImageData, ImageFormat, InlineObject, Insets,
-    LineRoom, ObjectContent, Picture, Size, TextBox, TextBoxAnchor, VerticalAnchor,
+    LineRoom, ObjectContent, Picture, Size, TextBox, TextBoxAnchor, TextBoxFit, VerticalAnchor,
     VerticalPlacement, VerticalReference, Wrap, WrapPoint, WrapSide,
 };
 pub use inline::{BreakClear, BreakKind, Field, FieldCase, FieldKind, Inline, LinkTarget};

@@ -135,7 +135,7 @@ pub const MESSAGES: [(&str, Option<&str>); 161] = [
     // Basic text boxes (decision 15): their paragraphs, inside the box.
     ("a vml picture's text", Some("text boxes")),
     (
-        "text taller than a text box that cuts it off",
+        "text taller than a text box that ends it in an ellipsis",
         Some("text boxes"),
     ),
     // Not required: what the plan leaves for later, or for after the first release.
