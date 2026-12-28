@@ -1169,13 +1169,13 @@
       "text_score": 0.9981
     },
     "tests/corpus/business/letter-cfpb-validation-notice-es.docx": {
-      "line_agreement": 0.85,
+      "line_agreement": 1.0,
       "ssim_mean": 0.1775,
       "ssim_min": 0.0,
       "text_score": 0.0193
     },
     "tests/corpus/business/letter-cfpb-validation-notice.docx": {
-      "line_agreement": 0.8718,
+      "line_agreement": 0.9487,
       "ssim_mean": 0.1819,
       "ssim_min": 0.0,
       "text_score": 0.0207
