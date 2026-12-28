@@ -569,7 +569,9 @@ impl ListLayer {
     /// What `level`, the level `number` of its list, gives; none when it gives nothing.
     /// Word ignores the paragraph properties of a level whose template shows the number of
     /// a deeper one, as it ignores the template, and saves the level without them
-    /// (`word-rules/E-list-template-deeper.docx`, #900).
+    /// (`word-rules/E-list-template-deeper.docx`, #900). The document has indents only: for
+    /// the alignment and the tab stops it is a hypothesis. The level Word saves has a tab
+    /// stop of its own at 360 twips, which is not given here.
     fn of(level: &ListLevel, number: usize) -> Option<Arc<Self>> {
         if level.shows_deeper_than(number) {
             return None;

@@ -175,14 +175,17 @@ impl Formats<'_> {
             effect.overlay(character);
         }
         // Of the highlights below the level, Word draws only one written on the mark itself
-        // behind a list label: word-rules/E-list-label-mark-highlight.docx (#816).
+        // behind a list label: word-rules/E-list-label-mark-highlight.docx (#816), which
+        // shows it for the mark's character style. That those of the paragraph style, a table
+        // style and the document defaults are left out too is a hypothesis.
         if matches!(resolving, Resolving::Label(_)) {
             effect.highlight = None;
         }
         effect.overlay(&direct);
         // Word underlines a list label only as its level says, whatever the mark, its
         // character style and the paragraph style give: word-rules/E-list-label-format.docx,
-        // case 05 (#330), and E-list-label-mark-style.docx, cases 07 to 09 (#816).
+        // case 05 (#330), and E-list-label-mark-style.docx, cases 07 to 09 (#816). For those
+        // of a table style and the document defaults it is a hypothesis.
         if matches!(resolving, Resolving::Label(_)) {
             (effect.underline_style, effect.underline_color) = (None, None);
         }

@@ -241,8 +241,10 @@ impl<'a> Formats<'a> {
     /// but for its underline, whether the mark, its character style or the paragraph style
     /// gives it (E-list-label-format.docx, case 05, #330; E-list-label-mark-style.docx,
     /// cases 07 to 09), and for a highlight the mark itself does not have
-    /// (E-list-label-mark-highlight.docx, #816); and so does this. The underline and the
-    /// highlight of the level stay.
+    /// (E-list-label-mark-highlight.docx, #816); and so does this. No render shows an
+    /// underline of a table style or the document defaults, nor a highlight of these or of
+    /// the paragraph style: they are left out alike. The underline and the highlight of the
+    /// level stay.
     ///
     /// What a level gives to labels is read once per level, however many paragraphs
     /// use it.

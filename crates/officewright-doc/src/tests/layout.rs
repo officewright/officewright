@@ -1962,18 +1962,23 @@ fn translates_lists_as_paragraphs_use_them() {
 }
 
 #[test]
-fn a_level_whose_template_shows_a_deeper_one_has_no_tab_after_its_label() {
-    // word-rules/E-list-template-deeper.docx, #900: Word draws neither the label nor the tab.
+fn a_level_whose_template_shows_a_deeper_one_has_no_number_text_or_tab() {
+    // word-rules/E-list-template-deeper.docx, #900: Word draws neither the label nor the tab,
+    // and saves the level without numbers and text.
     let level = |level: u8, format: &str, text: &str| {
         format!(
             r#"<w:lvl w:ilvl="{level}"><w:numFmt w:val="{format}"/><w:lvlText w:val="{text}"/></w:lvl>"#
         )
     };
+    // On each side of the 256 characters the layout reads of a text.
+    let long = |xs: usize| format!("%1.{}%9", "x".repeat(xs));
     let numbering = format!(
-        r#"<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="1">{}{}{}</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="0">{}</w:lvlOverride><w:lvlOverride w:ilvl="1">{}</w:lvlOverride></w:num></w:numbering>"#,
+        r#"<w:numbering xmlns:w="{W}"><w:abstractNum w:abstractNumId="1">{}{}{}{}{}</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="0">{}</w:lvlOverride><w:lvlOverride w:ilvl="1">{}</w:lvlOverride></w:num></w:numbering>"#,
         level(0, "decimal", "%1.%2"),
         level(1, "decimal", "%1.%2"),
         level(2, "bullet", "%9"),
+        level(3, "decimal", &long(251)),
+        level(4, "decimal", &long(253)),
         level(0, "decimal", "%1."),
         level(1, "decimal", "%3"),
     );
@@ -1997,18 +2002,19 @@ fn a_level_whose_template_shows_a_deeper_one_has_no_tab_after_its_label() {
     else {
         panic!("{items:?}");
     };
+    let unread = ir::Level::default()
+        .with_format(ir::NumberFormat::None)
+        .with_suffix(ir::Suffix::Nothing);
     let levels = ir.list(one.definition()).unwrap().levels();
-    let suffixes: Vec<ir::Suffix> = levels.iter().map(ir::Level::suffix).collect();
-    assert_eq!(
-        suffixes,
-        [ir::Suffix::Nothing, ir::Suffix::Tab, ir::Suffix::Tab]
-    );
-    let replaced: Vec<ir::Suffix> = two
+    let left_out: Vec<bool> = levels.iter().map(|level| *level == unread).collect();
+    assert_eq!(left_out, [true, false, false, true, true]);
+    assert_eq!(levels[1].suffix(), ir::Suffix::Tab);
+    let replaced: Vec<bool> = two
         .overrides()
         .iter()
-        .map(|over| over.replacement().as_ref().unwrap().suffix())
+        .map(|over| *over.replacement().as_ref().unwrap() == unread)
         .collect();
-    assert_eq!(replaced, [ir::Suffix::Tab, ir::Suffix::Nothing]);
+    assert_eq!(replaced, [false, true]);
 }
 
 #[test]

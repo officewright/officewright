@@ -107,10 +107,19 @@ impl Translator<'_> {
         Some(found)
     }
 
-    /// The level `number` of a definition or an override, field by field.
+    /// The level `number` of a definition or an override, field by field. A level whose
+    /// template shows a deeper one, which Word does not read, is the level Word saves in its
+    /// place: without numbers, text or anything after the label
+    /// (`word-rules/E-list-template-deeper.docx`, #900). That it writes nothing in the labels
+    /// of deeper levels either is a hypothesis until a Word render.
     fn level(&mut self, level: &ListLevel, number: usize) -> ir::Level {
-        let format = level.number_format().unwrap_or(NumberFormat::Decimal);
-        let template = level.text().unwrap_or_default();
+        let unread = level.shows_deeper_than(number);
+        let (format, template) = if unread {
+            (NumberFormat::None, "")
+        } else {
+            let format = level.number_format().unwrap_or(NumberFormat::Decimal);
+            (format, level.text().unwrap_or_default())
+        };
         let text = if format == NumberFormat::Bullet {
             // A bullet's text is shown as it is written (MS-OI29500 §17.9.17(a)).
             vec![ir::LevelTextPart::Literal(template.to_owned())]
@@ -138,9 +147,7 @@ impl Translator<'_> {
             .with_legal(level.legal().unwrap_or(false))
             .with_restart(restart)
             .with_suffix(match level.suffix() {
-                // Word draws no tab after the label it leaves out for a template that shows a
-                // deeper level (`word-rules/E-list-template-deeper.docx`, #900).
-                _ if level.shows_deeper_than(number) => ir::Suffix::Nothing,
+                _ if unread => ir::Suffix::Nothing,
                 None | Some(LevelSuffix::Tab) => ir::Suffix::Tab,
                 Some(LevelSuffix::Space) => ir::Suffix::Space,
                 Some(LevelSuffix::Nothing) => ir::Suffix::Nothing,

@@ -1689,6 +1689,8 @@ fn a_level_whose_template_shows_a_deeper_one_gives_a_paragraph_nothing() {
     // A bullet's text, a level 0 and a percent sign alone stand for no level.
     assert_eq!(indents("bullet", "%3", ""), [level, level]);
     assert_eq!(indents("decimal", "%1 %0 5% %", ""), [level, level]);
+    // Nor does a number before the first percent sign.
+    assert_eq!(indents("decimal", "5.%1", ""), [level, level]);
     let own = r#"<w:ind w:left="400"/>"#;
     let kept = (20.0, 0.0, 0, Justification::Start);
     assert_eq!(indents("decimal", "%3", own), [kept, kept]);
