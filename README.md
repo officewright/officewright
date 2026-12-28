@@ -85,7 +85,7 @@ report, and the options for fonts.
 | **Paragraphs** | spacing, indents, tabs, lists, borders, shading, keeping lines and paragraphs together | borders of three lines or of two unequal ones | drop caps and frames |
 | **Pages** | sections, headers, footers, page numbers, columns, footnotes, endnotes | columns that share a page with another section, footnotes in columns | mirrored margins, page borders, line numbers, text centred on the page's height |
 | **Tables** | column widths fitted as Word does, merged cells, borders, shading, tables in tables, rows cut across pages, repeated header rows | floating tables, rows that a merged cell ties together, tables in tables across pages, borders of three lines or of two unequal ones | spacing between cells, right-to-left tables, vertical text in cells |
-| **Pictures and shapes** | PNG, JPEG, EMF and WMF, cropped, in the line or floating with text around them; text boxes; lines | turned pictures, EMF and WMF with bitmaps or gradients inside | floating pictures and text boxes in table cells, other shapes, groups of shapes, charts, SmartArt, WordArt, equations |
+| **Pictures and shapes** | PNG, JPEG, EMF and WMF, cropped, in the line or floating with text around them; text boxes; lines | EMF and WMF that are turned or have bitmaps or gradients inside | floating pictures and text boxes in table cells, other shapes, groups of shapes, charts, SmartArt, WordArt, equations |
 
 The report that each conversion gives names every font that was substituted and most of what
 is drawn otherwise than in Word. [The full list](docs/docx-to-pdf.md#not-laid-out-yet) says

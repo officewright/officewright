@@ -134,7 +134,7 @@ text, which are drawn on the baseline.
 | Gradient and pattern fills | their first colour |
 | Picture fills | none |
 | Turned or mirrored EMF and WMF pictures | upright pictures |
-| Pictures turned by a quarter, in their line and for the text around them | the room of the upright picture |
+| Pictures turned by about a quarter, in documents in the compatibility mode of Word 2007 or older | the turned picture in the room of the upright one; what Word does there is not known |
 | Bitmaps, patterns and gradients inside EMF and WMF pictures | the lines, filled shapes and text of the picture; a grey box where it holds nothing else |
 | EMF and WMF pictures with text that cannot all be drawn, such as right-to-left text, or with text in a font with CFF outlines at the edge of a crop | a grey box |
 | Pictures in formats other than PNG, JPEG, EMF and WMF | a grey box |
