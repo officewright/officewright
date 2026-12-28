@@ -148,6 +148,13 @@ pub enum Error {
         path: Option<PathBuf>,
     },
     #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
+    /// The PNG images of a document hold more, once their pixels are taken apart, than their
+    /// files and an [`ImageAllowance`](crate::ImageAllowance) let them.
+    DecodedImagesTooLarge {
+        /// The image file, `None` for an image in memory.
+        path: Option<PathBuf>,
+    },
+    #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
     /// More clipping paths would be in effect at once than every PDF reader can nest:
     /// [`Page::MAX_CLIPS`](crate::Page::MAX_CLIPS).
     TooManyClips,
@@ -342,6 +349,12 @@ impl fmt::Display for Error {
                 image_name(path.as_deref()),
                 crate::image::MAX_PNG_DATA
             ),
+            Self::DecodedImagesTooLarge { path } => write!(
+                f,
+                "image {} is too large: the document's images hold far more than the size of \
+                 their files lets expect",
+                image_name(path.as_deref())
+            ),
             Self::TooManyClips => write!(
                 f,
                 "more than {} clipping paths would be in effect at once",
@@ -434,7 +447,9 @@ impl From<Error> for officewright_core::Error {
                 }
             }
             Error::MalformedImage { .. } => Self::Malformed(message),
-            Error::ImageTooLarge { .. } => Self::LimitExceeded(message),
+            Error::ImageTooLarge { .. } | Error::DecodedImagesTooLarge { .. } => {
+                Self::LimitExceeded(message)
+            }
             Error::Unencodable { .. }
             | Error::UnsupportedImage { .. }
             | Error::UnsupportedCharacter { .. }
