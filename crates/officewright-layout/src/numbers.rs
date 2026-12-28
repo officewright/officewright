@@ -1,6 +1,6 @@
 //! Numbers as text, in the formats of page numbers, fields and list labels.
 
-use crate::ir::NumberFormat;
+use crate::ir::{FieldCase, NumberFormat};
 
 /// The marks of [`NumberFormat::Chicago`], in order; after the last they start again,
 /// doubled, then tripled, up to [`CHICAGO_REPEATS`] times.
@@ -173,6 +173,39 @@ pub(crate) fn written(number: u32, format: &NumberFormat, words: Words) -> Writt
         NumberFormat::Other(_) => return Written::Decimal(number.to_string()),
     };
     Written::Text(text)
+}
+
+/// `text`, a field's computed value, in the case of its `\*` case switches. Word writes 27
+/// in CardText with `\* Caps` as "Twenty-Seven" and in OrdText with `\* Upper` as
+/// "TWENTY-SEVENTH" (`word-rules/E-number-formats-limits.docx`, page 16, #700): a word
+/// starts at a letter that follows no letter or digit, as after the hyphen. That a digit is
+/// part of a word (27 in Ordinal with `\* Caps` stays "27th"), `Lower` and `FirstCap`, that
+/// `Caps` and `FirstCap` leave a word's other letters as they are, and the case of letters
+/// other than English ones are hypotheses until a reference shows them.
+pub(crate) fn cased(text: String, case: FieldCase) -> String {
+    let caps = match case {
+        FieldCase::AsWritten => return text,
+        FieldCase::Upper => return text.to_uppercase(),
+        FieldCase::Lower => return text.to_lowercase(),
+        FieldCase::LowerCaps => return cased(text.to_lowercase(), FieldCase::Caps),
+        FieldCase::LowerFirstCap => return cased(text.to_lowercase(), FieldCase::FirstCap),
+        FieldCase::Caps => true,
+        FieldCase::FirstCap => false,
+    };
+    let mut out = String::with_capacity(text.len());
+    // Whether the character before is a letter or a digit, and whether the first word
+    // has started.
+    let (mut in_word, mut started) = (false, false);
+    for ch in text.chars() {
+        if ch.is_alphabetic() && !in_word && (caps || !started) {
+            out.extend(ch.to_uppercase());
+        } else {
+            out.push(ch);
+        }
+        in_word = ch.is_alphanumeric();
+        started |= in_word;
+    }
+    out
 }
 
 /// `number` as letters: a to z, then aa to zz, then aaa, one letter repeated once more
@@ -488,6 +521,81 @@ mod tests {
 
     fn text(number: u32, format: NumberFormat) -> String {
         number_text(number, &format, None).0
+    }
+
+    /// Word's `\* Caps` and `\* Upper` of E-number-formats-limits, case 16 (#700).
+    #[test]
+    fn case_switches_write_the_value_as_word_writes_it() {
+        assert_eq!(
+            cased(text(27, NumberFormat::CardinalText), FieldCase::Caps),
+            "Twenty-Seven"
+        );
+        assert_eq!(
+            cased(text(27, NumberFormat::OrdinalText), FieldCase::Upper),
+            "TWENTY-SEVENTH"
+        );
+    }
+
+    /// The case switches no reference shows yet: hypotheses until one does.
+    #[test]
+    fn case_switches_change_letters_only_where_their_words_start() {
+        let cases = [
+            (
+                "twenty-seven and 00/100",
+                FieldCase::Caps,
+                "Twenty-Seven And 00/100",
+            ),
+            (
+                "twenty-seven and 00/100",
+                FieldCase::FirstCap,
+                "Twenty-seven and 00/100",
+            ),
+            ("27th", FieldCase::Caps, "27th"),
+            ("27th", FieldCase::FirstCap, "27th"),
+            ("- 27 -", FieldCase::FirstCap, "- 27 -"),
+            ("xxvii", FieldCase::Caps, "Xxvii"),
+            ("XXVII", FieldCase::Caps, "XXVII"),
+            ("XXVII", FieldCase::Lower, "xxvii"),
+            ("1b", FieldCase::Upper, "1B"),
+            ("Siebenundzwanzig", FieldCase::Lower, "siebenundzwanzig"),
+            ("Dreißigste", FieldCase::Upper, "DREISSIGSTE"),
+            ("", FieldCase::Caps, ""),
+            ("Twenty-Seven", FieldCase::AsWritten, "Twenty-Seven"),
+            ("XXVII", FieldCase::LowerFirstCap, "Xxvii"),
+            ("ONE AND TWO", FieldCase::LowerFirstCap, "One and two"),
+            ("ONE AND TWO", FieldCase::LowerCaps, "One And Two"),
+        ];
+        for (value, case, expected) in cases {
+            assert_eq!(cased(value.into(), case), expected, "{value} in {case:?}");
+        }
+    }
+
+    /// Microsoft's knowledge base (Q118481, Q196724) turns RICHARD into Richard with
+    /// `\*lower \*firstcap`: the switches apply in turn.
+    #[test]
+    fn case_switches_apply_in_turn() {
+        use FieldCase::{AsWritten, Caps, FirstCap, Lower, LowerCaps, LowerFirstCap, Upper};
+        let all = [
+            AsWritten,
+            Upper,
+            Lower,
+            FirstCap,
+            Caps,
+            LowerFirstCap,
+            LowerCaps,
+        ];
+        for first in all {
+            for next in all {
+                for text in ["RICHARD the Third", "one TWO", "twenty-seven and 00/100"] {
+                    assert_eq!(
+                        cased(text.into(), first.then(next)),
+                        cased(cased(text.into(), first), next),
+                        "{text} in {first:?}, then {next:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(cased("RICHARD".into(), Lower.then(FirstCap)), "Richard");
     }
 
     #[test]

@@ -142,8 +142,16 @@ impl Settings {
 
 /// Shapes `text` in `face`, left to right, as the layout shapes a run.
 pub fn shape(face: &FontFace, text: &str, settings: &Settings) -> Shaped {
-    let face = ShapingFace::new(face.clone());
-    let run = Shaper::new().shape(&face, text, &settings.request());
+    shape_run(&ShapingFace::new(face.clone()), text, settings)
+}
+
+/// Shapes `text` as [`shape`] does, in pieces if it is long, as in a face of many lookups.
+pub fn shape_in_pieces(face: &FontFace, text: &str, settings: &Settings) -> Shaped {
+    shape_run(&ShapingFace::new(face.clone()).in_pieces(), text, settings)
+}
+
+fn shape_run(face: &ShapingFace, text: &str, settings: &Settings) -> Shaped {
+    let run = Shaper::new().shape(face, text, &settings.request());
     Shaped {
         glyphs: run
             .glyphs()
@@ -1041,7 +1049,7 @@ impl Painted {
 fn display_text(items: &[crate::display::DisplayItem], fonts: &mut Fonts<'_>) -> String {
     use std::fmt::Write as _;
 
-    use crate::display::{DisplayItem, LineStyle};
+    use crate::display::{DisplayItem, LineStyle, UnderlineDashes};
 
     let twips = |pt: Pt| (pt.0 * 20.0).round() as i64;
     let hex = |color: officewright_core::Color| {
@@ -1128,7 +1136,6 @@ fn display_text(items: &[crate::display::DisplayItem], fonts: &mut Fonts<'_>) ->
                     LineStyle::Solid => "solid",
                     LineStyle::Dotted => "dotted",
                     LineStyle::Dashed => "dashed",
-                    LineStyle::LongDashed => "long-dashed",
                     LineStyle::DotDash => "dot-dash",
                     LineStyle::DotDotDash => "dot-dot-dash",
                     LineStyle::Wave => "wave",
@@ -1145,6 +1152,14 @@ fn display_text(items: &[crate::display::DisplayItem], fonts: &mut Fonts<'_>) ->
                         LineDash::SystemDashDotDot => "shape-system-dash-dot-dot",
                         _ => "shape-solid",
                     },
+                    LineStyle::Dashes(pattern) => match pattern {
+                        UnderlineDashes::Dotted => "underline-dotted",
+                        UnderlineDashes::Dash => "underline-dash",
+                        UnderlineDashes::DashLong => "underline-dash-long",
+                        UnderlineDashes::DotDash => "underline-dot-dash",
+                        UnderlineDashes::DotDotDash => "underline-dot-dot-dash",
+                    },
+                    LineStyle::Wavy(_) => "underline-wave",
                 };
                 writeln!(
                     text,

@@ -456,6 +456,9 @@ impl<'a> Translator<'a> {
     fn translate(mut self) -> Translation {
         let settings = section::settings(&mut self);
         self.ir = ir::Document::new(settings);
+        for font in self.document.fonts() {
+            self.ir.add_font(style::font_description(font));
+        }
         let count = self.document.sections().count();
         for (index, model) in self.document.sections().enumerate() {
             self.path

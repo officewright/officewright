@@ -1,7 +1,39 @@
 #!/usr/bin/env bash
-# Fast subset of scripts/check.sh. Enable once per clone: git config core.hooksPath .githooks
+# The fast part of scripts/check.sh, on every commit: no file that must not be committed,
+# formatting, and clippy on the crates with staged files, or on the whole workspace when a
+# file outside the crates that their build depends on is staged. The tests of the crates a
+# branch changes are run once before a push, and CI runs all of check.sh.
+# Enable once per clone: git config core.hooksPath .githooks
 set -euo pipefail
 scripts/check-added-files.sh --staged
+
+# Both names of a renamed file count, and the old one of a removed file.
+packages=' ' workspace=
+while IFS= read -r -d '' file; do
+	case $file in
+	crates/*/*) package=${file#crates/} package=${package%%/*} ;;
+	tools/corpus-runner/*) package=corpus-runner ;;
+	Cargo.toml | Cargo.lock | clippy.toml | .clippy.toml | rust-toolchain | rust-toolchain.toml | .cargo/*)
+		workspace=yes
+		continue
+		;;
+	*) continue ;;
+	esac
+	case $packages in
+	*" $package "*) ;;
+	*) packages+="$package " ;;
+	esac
+done < <(git diff --cached --name-only -z --no-renames)
+
 cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
+if [ -n "$workspace" ]; then
+	set -- --workspace
+else
+	set --
+	for package in $packages; do
+		set -- "$@" -p "$package"
+	done
+fi
+if [ $# -gt 0 ]; then
+	cargo clippy "$@" --all-targets --all-features -- -D warnings
+fi

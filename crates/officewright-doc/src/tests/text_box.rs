@@ -1,6 +1,6 @@
 //! Text boxes: their content read as stories of their own, and the properties of the box.
 
-use super::drawing::reported;
+use super::drawing::{PolygonRead, reported};
 use super::format::paragraphs;
 use super::*;
 
@@ -2160,4 +2160,118 @@ fn reports_the_values_of_a_drawing_text_box_s_effects_its_readers_do_not_take() 
         reported(&document),
         [r#"a:rot lat="x" is not valid; it is ignored"#]
     );
+}
+
+#[test]
+fn reads_the_wrapping_polygon_of_a_floating_text_box() {
+    let floating = |wrap: &str| {
+        format!(
+            r#"<w:drawing {SHAPES}><wp:anchor simplePos="0" relativeHeight="3" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="margin"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="25400" cy="38100"/>{wrap}<wp:docPr id="1" name="Text Box 1"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp>{}<wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>"#,
+            txbx(&p("Box"))
+        )
+    };
+    let polygon = r#"<wp:wrapPolygon edited="1"><wp:start x="0" y="0"/><wp:lineTo x="0" y="21600"/><wp:lineTo x="21600" y="10800"/></wp:wrapPolygon>"#;
+    let floating_vml = |style: &str, shape: &str, wrap: &str| {
+        pict(&format!(
+            r#"<v:shape style="{style}" {shape}><v:textbox><w:txbxContent>{}</w:txbxContent></v:textbox>{wrap}</v:shape>"#,
+            p("Box")
+        ))
+    };
+    let tight = r#"<w10:wrap xmlns:w10="urn:schemas-microsoft-com:office:word" type="tight"/>"#;
+    let coords = r#"wrapcoords="0 0 0 21600 21600 10800""#;
+    let body = format!(
+        "<w:p><w:r>{}</w:r><w:r>{}</w:r><w:r>{}</w:r><w:r>{}</w:r><w:r>{}</w:r><w:r>{}</w:r></w:p>",
+        floating(&format!(
+            "<wp:wrapTight wrapText=\"bothSides\">{polygon}</wp:wrapTight>"
+        )),
+        floating(&format!(
+            "<wp:wrapSquare wrapText=\"bothSides\">{polygon}</wp:wrapSquare>"
+        )),
+        // In the line, a drawing's text box has none wherever a polygon is written.
+        drawing(&format!("{}<wps:bodyPr/>", txbx(&p("Inline")))).replace(
+            "<wp:inline>",
+            &format!("<wp:inline><wp:wrapTight>{polygon}</wp:wrapTight>")
+        ),
+        floating_vml("position:absolute;width:10pt;height:20pt", coords, tight,),
+        floating_vml("position:absolute;width:10pt;height:20pt", coords, ""),
+        floating_vml("width:10pt;height:20pt", coords, tight),
+    );
+    let document = open(&body);
+    assert!(
+        document.diagnostics().is_empty(),
+        "{:?}",
+        document.diagnostics()
+    );
+    let polygons = |boxes: Vec<TextBox<'_>>| -> Vec<PolygonRead> {
+        boxes
+            .into_iter()
+            .map(|text_box| {
+                text_box
+                    .wrap_polygon()
+                    .map(|polygon| (polygon.points().to_vec(), polygon.edited()))
+            })
+            .collect()
+    };
+    let expected = Some(vec![(0, 0), (0, 21_600), (21_600, 10_800)]);
+    assert_eq!(
+        polygons(
+            drawings(&document)
+                .into_iter()
+                .filter_map(Drawing::text_box)
+                .collect()
+        ),
+        [expected.clone().map(|points| (points, true)), None, None]
+    );
+    assert_eq!(
+        polygons(vml_text_boxes(&document)),
+        [expected.map(|points| (points, false)), None, None]
+    );
+    // A VML shape in a group has none: the group places and sizes it.
+    let grouped = open(&format!(
+        r#"<w:p><w:r>{}</w:r></w:p>"#,
+        pict(&format!(
+            r#"<v:group style="position:absolute;width:10pt;height:10pt" coordsize="100,100">{}</v:group>"#,
+            floating_vml("position:absolute;width:50;height:50", coords, tight)
+                .replace(&format!(r#"<w:pict {SHAPES}>"#), "")
+                .replace("</w:pict>", "")
+        ))
+    ));
+    let boxes = vml_text_boxes(&grouped);
+    assert!(boxes[0].is_in_group());
+    assert!(boxes[0].wrap_polygon().is_none());
+}
+
+#[test]
+fn reports_the_values_of_a_text_box_s_wrapping_polygon_that_are_not_taken() {
+    let floating = |wrap: &str| {
+        format!(
+            r#"<w:drawing {SHAPES}><wp:anchor simplePos="0" relativeHeight="3" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="margin"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="25400" cy="38100"/>{wrap}<wp:docPr id="1" name="Text Box 1"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp>{}<wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>"#,
+            txbx(&p("Box"))
+        )
+    };
+    let wrap = r#"<wp:wrapThrough wrapText="bothSides"><wp:wrapPolygon edited="1"><wp:start x="0" y="0"/><wp:lineTo x="0" y="x"/><wp:lineTo x="21600" y="10800"/></wp:wrapPolygon></wp:wrapThrough>"#;
+    let vml = pict(
+        r#"<v:shape style="position:absolute;width:10pt;height:20pt" wrapcoords="0 0 0 21600 21600"><v:textbox><w:txbxContent><w:p/></w:txbxContent></v:textbox><w10:wrap xmlns:w10="urn:schemas-microsoft-com:office:word" type="tight"/></v:shape>"#,
+    );
+    let document = open(&format!(
+        "<w:p><w:r>{}</w:r><w:r>{vml}</w:r></w:p>",
+        floating(wrap)
+    ));
+    // Once each, as the document opens: the drawing's value with the drawing, the VML
+    // shape's list with its shape.
+    assert_eq!(
+        reported(&document),
+        [
+            r#"wp:lineTo y="x" is not valid; it is ignored"#,
+            r#"v:shape wrapcoords="0 0 0 21600 21600" is not valid; it is ignored"#,
+        ]
+    );
+    assert!(
+        drawings(&document)[0]
+            .text_box()
+            .unwrap()
+            .wrap_polygon()
+            .is_none()
+    );
+    assert!(vml_text_boxes(&document)[0].wrap_polygon().is_none());
 }
