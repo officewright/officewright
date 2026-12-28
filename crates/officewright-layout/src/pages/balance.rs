@@ -425,7 +425,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     fn lay_out_columns(&mut self, columns: Balancing) -> Option<Again> {
         let band = *self.band()?;
         self.restore(band.start);
-        self.keep_from = usize::MAX;
         self.table_budget = columns.budgets.table;
         self.wrap_budget = columns.budgets.wrap;
         self.column_budget = columns.budgets.column;
