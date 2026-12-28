@@ -13207,6 +13207,88 @@ mod tests {
     }
 
     #[test]
+    fn labels_fields_and_notes_are_numbered_in_the_chinese_formats() {
+        use crate::ir::{
+            Field, FieldKind, Level, LevelTextPart, ListDefinition, ListInstance, ListItem, Note,
+            NoteKind, NoteProps, NumberFormat, PageNumbering,
+        };
+        // Two articles labelled "第%1条" from `start` on, the page number, which starts there
+        // too, in the section's format, the count of the pages, and the references of two
+        // footnotes numbered from `start` on: each group in its own format.
+        let lay = |start: u16, labels: NumberFormat, page: NumberFormat, notes: NumberFormat| {
+            let mut document = Document::default();
+            let style = document
+                .add_run_style(RunStyle::default().with_fonts(RunFonts::new("Officewright Test")));
+            let level = Level::default()
+                .with_text([
+                    LevelTextPart::Literal("第".into()),
+                    LevelTextPart::Placeholder(0),
+                    LevelTextPart::Literal("条".into()),
+                ])
+                .with_format(labels.clone())
+                .with_start(u32::from(start));
+            let list = document.add_list(ListDefinition::default().with_levels([level]));
+            let list = document.add_list_instance(ListInstance::new(list));
+            let article = || -> Block {
+                Paragraph::new(style)
+                    .with_list(Some(ListItem::new(list, 0, style)))
+                    .into()
+            };
+            let line =
+                |inline: Inline| -> Block { Paragraph::new(style).with_inlines([inline]).into() };
+            let mut blocks = vec![article(), article()];
+            blocks.push(line(Inline::Field(Field::new(FieldKind::Page, style))));
+            blocks.push(line(Inline::Field(
+                Field::new(FieldKind::NumPages, style).with_format(Some(labels)),
+            )));
+            for _ in 0..2 {
+                let note = document.add_note(Note::new(NoteKind::Footnote, []));
+                blocks.push(line(Inline::note_reference(note, false, style)));
+            }
+            document.add_section(
+                Section::new(setup())
+                    .with_page_numbering(
+                        PageNumbering::default()
+                            .with_start(Some(u32::from(start)))
+                            .with_format(page),
+                    )
+                    .with_footnotes(NoteProps::footnotes().with_format(notes).with_start(start))
+                    .with_blocks(blocks),
+            );
+            let (laid, report) = laid(&document, 10);
+            let mut numbers = messages(&report);
+            numbers.retain(|message| message.contains("numbers"));
+            (texts(&laid.expect("pages").pages[0]), numbers)
+        };
+        // 第八条 is as in Word's reference of `generated/contract-zh`; the other numbers are the
+        // standard's, hypotheses until a reference shows them.
+        let (texts, reported) = lay(
+            8,
+            NumberFormat::ChineseCounting,
+            NumberFormat::ChineseLegalSimplified,
+            NumberFormat::ChineseCountingThousand,
+        );
+        assert_eq!(texts, ["第八条", "第九条", "捌", "一", "八", "九"]);
+        assert!(reported.is_empty(), "{reported:?}");
+        // What `chineseCountingThousand` leaves decimal is reported wherever it stands.
+        let thousand = || NumberFormat::ChineseCountingThousand;
+        let (texts, reported) = lay(19, thousand(), thousand(), thousand());
+        // The digits of a label are a run of their own beside the Chinese characters.
+        assert_eq!(
+            texts,
+            ["第", "19", "条", "第二十条", "19", "一", "19", "二十"]
+        );
+        assert_eq!(
+            reported,
+            [
+                "list numbers in a format the layout does not write are written in decimal",
+                "note numbers in a format the layout does not write are written as decimal",
+                "numbers in a format the layout does not write are written as decimal",
+            ]
+        );
+    }
+
+    #[test]
     fn page_fields_write_their_value_in_the_case_their_switch_gives() {
         use crate::ir::{Field, FieldCase, FieldKind, Language, NumberFormat, PageNumbering};
         // #700: Word writes "Twenty-Seven" for `PAGE \* CardText \* Caps` and

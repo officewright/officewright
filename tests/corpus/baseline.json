@@ -1215,8 +1215,8 @@
       "text_score": 0.999
     },
     "tests/corpus/generated/contract-zh.docx": {
-      "line_agreement": 0.2973,
-      "page_break_agreement": 0.0,
+      "line_agreement": 0.5135,
+      "page_break_agreement": 1.0,
       "ssim_mean": 0.8924,
       "ssim_min": 0.8171,
       "text_score": 0.9307

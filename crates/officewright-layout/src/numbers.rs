@@ -46,7 +46,7 @@ const MAX_CHINESE_COUNTING: u32 = 217_483_647;
 const MAX_CHINESE_GROUPS: u32 = 999_999;
 
 /// The characters of `chineseCounting` for 0 to 9 (ECMA-376 Part 1, §17.18.59). The
-/// standard and the numFmt extensions of MS-DOCX (2.4) give U+25CB, a circle, for
+/// standard's list and the numFmt extensions of MS-DOCX (2.4) give U+25CB, a circle, for
 /// zero, though the standard's example is printed with U+3007.
 const CHINESE_COUNTING: [char; 10] = [
     '\u{25CB}', '一', '二', '三', '四', '五', '六', '七', '八', '九',
