@@ -353,11 +353,20 @@ fn offset(operands: &[Operand]) -> Option<usize> {
     offset.as_usize()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many bytes of DICT data [`operators`] has read in this thread, so that a test can
+    /// tell how often it reads the same.
+    static DICT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The operators of DICT data with their operands, as the subsetter's `DictionaryParser`
 /// reads them: reading stops at an operand it cannot read, an operator keeps at most 48
 /// operands, and operands after the last operator are not written back, so they are
 /// left out.
 fn operators(dict: &[u8]) -> Vec<(u16, Vec<Operand>)> {
+    #[cfg(test)]
+    DICT_BYTES.with(|read| read.set(read.get() + dict.len()));
     let mut operators = Vec::new();
     let mut operands = Vec::new();
     let mut at = 0;
@@ -709,14 +718,7 @@ impl CffGlyphs {
                 .fd_select
                 .map(|fd_select| within(cff, fd_select).start),
             font_names: programs.font_names,
-            matrices: match programs.fd_select {
-                Some(_) => programs
-                    .font_dicts
-                    .iter()
-                    .map(|font_dict| drawn_matrix(programs.top_dict, Some(font_dict)))
-                    .collect(),
-                None => vec![drawn_matrix(programs.top_dict, None)],
-            },
+            matrices: programs.matrices,
         };
         Some((range, glyphs))
     }
@@ -752,24 +754,22 @@ impl CffGlyphs {
     }
 }
 
+/// The FontMatrix of a DICT with these operators, if it has one. Of an operator given twice, the
+/// subsetter keeps the last; one that has not six operands makes it fail on the table.
+fn font_matrix(dict: &[(u16, Vec<Operand>)]) -> Option<[f64; 6]> {
+    let mut last = dict.iter().rev();
+    let (_, operands) = last.find(|(operator, _)| *operator == FONT_MATRIX)?;
+    let entries: Vec<f64> = operands.iter().map(Operand::as_f64).collect();
+    entries.try_into().ok()
+}
+
 /// How a viewer draws the outlines of the glyphs of a font program that the subsetter writes
-/// for these DICTs, `font_dict` that of the glyphs in a CID-keyed font: the linear part of the
-/// matrix that takes a point of theirs to a share of the font size. That is the Font DICT's
-/// FontMatrix, then the Top DICT's; one that neither has is a thousandth. `None` for one
-/// that moves the outline as well, which viewers draw each their own way, and for one that leaves
-/// it no area, which they replace with another.
-fn drawn_matrix(top_dict: &[u8], font_dict: Option<&[u8]>) -> Option<[f64; 4]> {
-    // Of an operator given twice, the subsetter keeps the last. One that has not six operands
-    // makes it fail on the table.
-    let matrix = |dict: &[u8]| {
-        let (_, operands) = operators(dict)
-            .into_iter()
-            .rfind(|(operator, _)| *operator == FONT_MATRIX)?;
-        let entries: Vec<f64> = operands.iter().map(Operand::as_f64).collect();
-        <[f64; 6]>::try_from(entries).ok()
-    };
-    let first = font_dict.and_then(matrix);
-    let then = matrix(top_dict);
+/// from DICTs with these matrices ([`font_matrix`]), `first` that of the glyphs' Font DICT in a
+/// CID-keyed font and `then` that of the Top DICT: the linear part of the matrix that takes a
+/// point of theirs to a share of the font size, a thousandth where neither DICT has one. `None`
+/// for one that moves the outline as well, which viewers draw each their own way, and for one
+/// that leaves it no area, which they replace with another.
+fn drawn_matrix(first: Option<[f64; 6]>, then: Option<[f64; 6]>) -> Option<[f64; 4]> {
     if [first, then]
         .iter()
         .flatten()
@@ -939,9 +939,6 @@ enum Read<'a> {
 /// What the subsetter decompiles glyphs with, read as `Table::parse` in its
 /// `src/cff/mod.rs` reads it.
 struct Programs<'a> {
-    top_dict: &'a [u8],
-    /// The Font DICTs of a CID-keyed font.
-    font_dicts: Vec<&'a [u8]>,
     charstrings: Index<'a>,
     /// The String INDEX.
     strings: Index<'a>,
@@ -950,6 +947,9 @@ struct Programs<'a> {
     global: Subroutines<'a>,
     /// The local subroutines of a SID-keyed font, or of each Font DICT of a CID-keyed one.
     local: Vec<Subroutines<'a>>,
+    /// How the outlines of the glyphs with the subroutines of the same number in `local` are
+    /// drawn in a PDF ([`drawn_matrix`]).
+    matrices: Vec<Option<[f64; 4]>>,
     /// A CID-keyed font's FDSelect, from its format byte on.
     fd_select: Option<&'a [u8]>,
     /// The DICTs whose real numbers the subsetter may write back: the Top DICT, and the
@@ -998,7 +998,9 @@ impl<'a> Programs<'a> {
             return None;
         }
         let mut font_names = Vec::new();
-        let mut font_dicts_read = Vec::new();
+        // Read once, however many Font DICTs come before it.
+        let top_matrix = font_matrix(&top);
+        let mut matrices = Vec::new();
         let (local, fd_select) = if top.iter().any(|(operator, _)| *operator == ROS) {
             let (font_dicts, _) = parsed_index(cff, offset(last(FD_ARRAY)?)?)?;
             let fd_select = cff.get(offset(last(FD_SELECT)?)?..)?;
@@ -1070,14 +1072,14 @@ impl<'a> Programs<'a> {
                 written.extend(private);
                 local.push(subrs);
             }
-            font_names = font_dicts
-                .iter()
-                .map(|font_dict| font_name(font_dict))
-                .collect();
-            if last(FONT_MATRIX).is_none() {
-                scaled.clone_from(&font_dicts);
+            for font_dict in &font_dicts {
+                let font_dict = operators(font_dict);
+                font_names.push(font_name(&font_dict));
+                matrices.push(drawn_matrix(font_matrix(&font_dict), top_matrix));
             }
-            font_dicts_read = font_dicts;
+            if last(FONT_MATRIX).is_none() {
+                scaled = font_dicts;
+            }
             (local, Some(fd_select))
         } else {
             // A SID-keyed font whose local subroutines cannot be read has none, and the
@@ -1094,16 +1096,16 @@ impl<'a> Programs<'a> {
                 }
                 None => Subroutines::none(),
             };
+            matrices.push(drawn_matrix(None, top_matrix));
             (vec![subrs], None)
         };
         Some(Read::Programs(Box::new(Self {
-            top_dict,
-            font_dicts: font_dicts_read,
             charstrings,
             strings,
             font_names,
             global: Subroutines::new(global),
             local,
+            matrices,
             fd_select,
             written,
             scaled,
@@ -1206,9 +1208,8 @@ fn local_subrs(cff: &[u8], private: Range<usize>) -> Option<Subroutines<'_>> {
 /// `parse_font_dict` keeps it (`parse_sid`: one operand, a whole number from 0 to 65535);
 /// `None` without one. A Font DICT whose last FontName is no string ID makes the
 /// subsetter fail on the table whatever it keeps.
-fn font_name(font_dict: &[u8]) -> Option<u16> {
-    let operators = operators(font_dict);
-    let (_, operands) = operators
+fn font_name(font_dict: &[(u16, Vec<Operand>)]) -> Option<u16> {
+    let (_, operands) = font_dict
         .iter()
         .rev()
         .find(|(operator, _)| *operator == FONT_NAME)?;
@@ -3422,6 +3423,32 @@ pub(crate) mod tests {
         assert_eq!(one(1000, scale("0.001"), &[scale(&small)]), None);
         let large = ["1", &"0".repeat(40)].concat();
         assert_eq!(one(1000, scale(&large), &[]), None);
+    }
+
+    #[test]
+    fn reads_a_top_dict_no_more_often_for_many_font_dicts() {
+        const TOP: usize = 100_000;
+        let glyph = [&AT[..], &[21], &RECTANGLE, &[14]].concat();
+        let read = |font_dicts: usize| {
+            let cff = Spec {
+                glyphs: glyphs_with(1, glyph.clone()),
+                local: vec![vec![]; font_dicts],
+                fd_select: Some(vec![3, 0, 1, 0, 0, 0, 0, 5]),
+                // Operators without operands, which the subsetter takes.
+                top_prefix: vec![0; TOP],
+                ..Spec::default()
+            }
+            .build();
+            let face = face_of(cff, 1000);
+            let before = DICT_BYTES.get();
+            face.check_subset_glyph(crate::font::GlyphId::new(1))
+                .unwrap();
+            assert_eq!(box_of(&face, 1), Some([100, 200, 140, 260]));
+            DICT_BYTES.get() - before
+        };
+        let (one, all) = (read(1), read(MAX_FONT_DICTS));
+        assert!(one >= TOP, "{one}");
+        assert!(all - one < TOP, "{one} bytes for one, {all} for all");
     }
 
     #[test]
