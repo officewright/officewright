@@ -40,6 +40,8 @@ def load(name):
 
 importer = load("corpus-import")
 rules = load("make-rule-docs")
+# Building them takes a tenth of a second, which every test would spend again; they are frozen.
+DOCUMENTS = tuple(rules.documents())
 
 
 def load_checks():
@@ -264,7 +266,7 @@ class Import(unittest.TestCase):
             objects=lambda path: json.dumps(OBJECTS),
             update=self.update,
         )
-        for doc in rules.documents()[:2]:
+        for doc in DOCUMENTS[:2]:
             self.add_result(doc)
 
     def add_result(self, doc, **changes):
@@ -499,7 +501,7 @@ class Import(unittest.TestCase):
             self.assertEqual(per_metre, (4331, 4331, 1))  # 110 dpi
 
     def test_geometry_holds_pages_lines_words_and_word_page_breaks(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         record = self.add_result(doc)
         # Word marks a page break before the first line of the first paragraph, and one in
         # the middle of the third paragraph, after "Cambria 11 pt, line 01: ...gjpqy".
@@ -536,7 +538,7 @@ class Import(unittest.TestCase):
     def test_the_reference_s_pages_decide_the_next_row_s_mark(self):
         # The re-saved copy has a row whose last cell crosses from page 1 to page 2, and a
         # next row marked at its start; page 2 shows the next row right after the cell.
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         record = self.add_result(doc)
         table = RenderedPageBreaks.NEXT_ROW.encode()
         self.change_resaved(record, {"word/document.xml": [(b"<w:body>", b"<w:body>" + table)]})
@@ -560,7 +562,7 @@ class Import(unittest.TestCase):
         self.assertFalse(stale.exists())
 
     def test_records_compat_flags_word_dropped(self):
-        doc = next(d for d in rules.documents() if d.name == "E-tab-hanging-noindenttab")
+        doc = next(d for d in DOCUMENTS if d.name == "E-tab-hanging-noindenttab")
         record = self.add_result(doc)
         self.change_resaved(record, {"word/settings.xml": [
             (b"<w:doNotUseIndentAsNumberingTabStop/>", b""),
@@ -581,7 +583,7 @@ class Import(unittest.TestCase):
         # #297: what Word drops, adds and changes in the styles and the numbering of the copy
         # it re-saves, and the paragraph styles it writes, go into geometry.json, the
         # SOURCES.md row and the import's summary.
-        doc = next(d for d in rules.documents() if d.name == "E-list-label-format")
+        doc = next(d for d in DOCUMENTS if d.name == "E-list-label-format")
         record = self.add_result(doc)
         self.change_resaved(record, {
             "word/styles.xml": [
@@ -644,7 +646,7 @@ class Import(unittest.TestCase):
         # A row or geometry.json the importer writes must pass test_corpus_references, or
         # the next import fails check.sh. A document with changed styles and an extra
         # paragraph in the copy gives every note its numbers.
-        doc = next(d for d in rules.documents() if d.name == "E-list-label-format")
+        doc = next(d for d in DOCUMENTS if d.name == "E-list-label-format")
         record = self.add_result(doc)
         self.change_resaved(record, {
             "word/styles.xml": [(b'<w:style w:type="paragraph" w:default="1" w:styleId="Normal">',
@@ -678,7 +680,7 @@ class Import(unittest.TestCase):
                            "geometry.json").read_text(encoding="utf-8"))
 
     def test_geometry_records_the_links_and_named_destinations_of_the_pdf(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         self.add_result(doc)
         link = {"/Type": "/Annot", "/Subtype": "/Link"}
         self.with_annotations(
@@ -722,7 +724,7 @@ class Import(unittest.TestCase):
         ])
 
     def test_a_pdf_without_links_records_none(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         self.add_result(doc)
         self.run_import()
         geometry = self.geometry_of(doc)
@@ -737,7 +739,7 @@ class Import(unittest.TestCase):
     def test_links_are_measured_from_the_media_box_as_pdftotext_measures_words(self):
         # pdftotext -bbox-layout and pdftoppm measure from the MediaBox, as the importer runs
         # them, whatever the CropBox; a MediaBox off the origin moves both.
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         self.add_result(doc)
         for boxes, expected in (
             ({"/CropBox": [10, 20, 585.32, 821.92]}, [30.0, 127.92, 40.0, 141.92]),
@@ -753,7 +755,7 @@ class Import(unittest.TestCase):
                 self.assertEqual(self.geometry_of(doc)["links"][0]["box"], expected)
 
     def test_a_turned_page_is_refused(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         self.add_result(doc)
         for where, rotate, message in (
             ("obj:91 0 R", 90, "page 1 is turned (/Rotate 90)"),
@@ -769,7 +771,7 @@ class Import(unittest.TestCase):
                 self.assertIn(f"cannot read the PDF's links: {message}", str(raised.exception))
 
     def test_a_page_tree_that_loops_is_read_once(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         self.add_result(doc)
         self.with_annotations([{"/Subtype": "/Link", "/Rect": [0, 0, 1, 1],
                                 "/A": {"/S": "/URI", "/URI": "u:https://example.org/"}}],
@@ -784,7 +786,7 @@ class Import(unittest.TestCase):
         self.assertEqual(geometry["destinations"], [])
 
     def test_links_naming_a_user_profile_or_without_a_rectangle_are_refused(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         self.add_result(doc)
         for annotation, message in (
             ({"/A": {"/S": "/URI", "/URI": "u:https://example.org/Users/<name>/cv"},
@@ -819,7 +821,7 @@ class Import(unittest.TestCase):
                 self.assertIn(message, str(raised.exception))
 
     def test_named_destinations_naming_a_user_profile_or_no_destination_are_refused(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         self.add_result(doc)
         for names, message in (
             # Only destinations that name a page are recorded, so the name needs one.
@@ -840,7 +842,7 @@ class Import(unittest.TestCase):
                 self.assertIn(message, str(raised.exception))
 
     def test_local_paths_keep_only_the_scheme_and_strings_are_no_references(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         self.add_result(doc)
         uris = ["u:D:\\reports\\next.docx", "u:d:/reports/next.docx", "u:\\\\server\\share\\a",
                 "u: FILE:///C:/reports/next.docx", "u:  D:\\reports\\next.docx",
@@ -852,7 +854,7 @@ class Import(unittest.TestCase):
                          ["file:", "file:", "file:", "file:", "file:", "https://example.org/a R"])
 
     def test_qpdf_output_without_a_page_tree_is_refused(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         self.add_result(doc)
         no_pages = {**PAGE_TREE, "obj:90 0 R": {"value": {"/Type": "/Catalog"}}}
         no_root = {**PAGE_TREE, "trailer": {"value": {"/Size": 95}}}
@@ -874,7 +876,7 @@ class Import(unittest.TestCase):
                 self.assertIn(f"cannot read the PDF's links: {message}", str(raised.exception))
 
     def test_records_compat_settings_word_added_or_dropped(self):
-        record = self.add_result(rules.documents()[0])
+        record = self.add_result(DOCUMENTS[0])
         hyphenation = (
             b'<w:compatSetting w:name="useWord2013TrackBottomHyphenation" '
             b'w:uri="http://schemas.microsoft.com/office/word" w:val="1"/>'
@@ -885,13 +887,13 @@ class Import(unittest.TestCase):
              b'w:uri="http://schemas.microsoft.com/office/word" w:val="1"/>', b""),
         ]})
         self.run_import()
-        folder = self.corpus / "reference" / "word-rules" / rules.documents()[0].name
+        folder = self.corpus / "reference" / "word-rules" / DOCUMENTS[0].name
         geometry = json.loads((folder / "geometry.json").read_text(encoding="utf-8"))
         self.assertEqual(geometry["compat_flags_added"], ["useWord2013TrackBottomHyphenation=1"])
         self.assertEqual(geometry["compat_flags_dropped"], ["enableOpenTypeFeatures=1"])
 
     def test_refuses_a_resaved_copy_without_a_document_part(self):
-        record = self.add_result(rules.documents()[0])
+        record = self.add_result(DOCUMENTS[0])
         resaved = self.results / record["resaved_file"]
         with zipfile.ZipFile(resaved) as archive:
             parts = [(i.filename, archive.read(i)) for i in archive.infolist()]
@@ -1008,7 +1010,7 @@ class Import(unittest.TestCase):
         self.assertEqual(geometry["fonts_rasterized_with"][0]["face_in_collection"], 1)
 
     def test_refuses_a_font_part_that_no_font_table_entry_leads_to(self):
-        record = self.add_result(rules.documents()[0])
+        record = self.add_result(DOCUMENTS[0])
         resaved = self.results / record["resaved_file"]
         with zipfile.ZipFile(resaved, "a") as archive:
             archive.writestr("word/fonts/font1.odttf", b"font")
@@ -1025,7 +1027,7 @@ class Import(unittest.TestCase):
                       "relationship of its part", message)
 
     def embedded_font_result(self):
-        doc = next(d for d in rules.documents() if d.name == "E-embedded-font")
+        doc = next(d for d in DOCUMENTS if d.name == "E-embedded-font")
         return doc, self.add_result(doc)
 
     def test_imports_a_copy_that_embeds_an_ofl_test_font_and_names_it(self):
@@ -1330,38 +1332,38 @@ class Import(unittest.TestCase):
         self.assertEqual((self.corpus / "SOURCES.md").read_text(encoding="utf-8"), SOURCES)
 
     def test_accepts_a_single_element_array_written_as_its_element(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         self.add_result(doc, fonts_missing="Aptos")
         self.run_import()
         sources = (self.corpus / "SOURCES.md").read_text(encoding="utf-8")
         self.assertIn("fonts Word substituted: Aptos;", sources)
 
     def test_refuses_a_failed_render(self):
-        self.add_result(rules.documents()[0], status="failed", error="Word exited")
+        self.add_result(DOCUMENTS[0], status="failed", error="Word exited")
         self.assertIn("status failed: Word exited", self.refused())
 
     def test_refuses_personal_data_found_on_windows(self):
         self.add_result(
-            rules.documents()[0],
+            DOCUMENTS[0],
             status="privacy-failed",
             privacy_findings=["docProps/core.xml: the Office user name"],
         )
         self.assertIn("docProps/core.xml: the Office user name", self.refused())
 
     def test_refuses_other_bytes_than_the_committed_document(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         self.add_result(doc)
         (self.corpus / "word-rules" / f"{doc.name}.docx").write_bytes(b"changed")
         self.assertIn("other bytes than the committed file", self.refused())
 
     def test_refuses_an_output_changed_after_word_wrote_it(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         self.add_result(doc)
         (self.results / f"{doc.name}.pdf").write_bytes(b"%PDF-1.7\nchanged\n%%EOF\n")
         self.assertIn(f"{doc.name}.pdf changed after Word wrote it", self.refused())
 
     def test_refuses_names_in_the_resaved_document(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         record = self.add_result(doc)
         resaved = self.results / record["resaved_file"]
         with zipfile.ZipFile(resaved, "a") as archive:
@@ -1384,7 +1386,7 @@ class Import(unittest.TestCase):
         self.assertIn("word/settings.xml contains a user profile path", message)
 
     def test_refuses_a_profile_path_in_the_pdf(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         record = self.add_result(doc)
         pdf = self.results / record["pdf_file"]
         pdf.write_bytes(b"%PDF-1.7\n% C:\\Users\\<name>\\file.docx\n%%EOF\n")
@@ -1393,16 +1395,16 @@ class Import(unittest.TestCase):
         self.assertIn("PDF contains a user profile path", self.refused())
 
     def test_refuses_findings_even_when_the_status_says_rendered(self):
-        self.add_result(rules.documents()[0], privacy_findings=["pdf: the Windows user name"])
+        self.add_result(DOCUMENTS[0], privacy_findings=["pdf: the Windows user name"])
         self.assertIn("personal data: pdf: the Windows user name", self.refused())
 
     def test_refuses_a_missing_output(self):
-        record = self.add_result(rules.documents()[0])
+        record = self.add_result(DOCUMENTS[0])
         (self.results / record["resaved_file"]).unlink()
         self.assertIn(f"{record['resaved_file']} is missing", self.refused())
 
     def test_refuses_a_document_that_is_not_committed(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         self.add_result(doc)
         (self.corpus / "word-rules" / f"{doc.name}.docx").unlink()
         self.assertIn("tests/corpus/word-rules/ has no such document", self.refused())
@@ -1411,16 +1413,16 @@ class Import(unittest.TestCase):
         for key, value in (("pdf_file", "E-line-exact.pdf"),
                            ("resaved_file", "E-line-exact.resaved.docx")):
             with self.subTest(key=key):
-                self.add_result(rules.documents()[0], **{key: value})
+                self.add_result(DOCUMENTS[0], **{key: value})
                 self.assertIn(f"{key} must be 'E-line-fonts", self.refused())
 
     def test_refuses_a_compatibility_mode_word_did_not_keep(self):
-        mode_12 = next(d for d in rules.documents() if d.name.endswith("-12"))
+        mode_12 = next(d for d in DOCUMENTS if d.name.endswith("-12"))
         self.add_result(mode_12)
         self.assertIn("Word reported compatibility mode 15, the input asks for 12", self.refused())
 
     def test_refuses_a_resaved_copy_in_another_mode(self):
-        record = self.add_result(rules.documents()[0])
+        record = self.add_result(DOCUMENTS[0])
         self.change_resaved(record, {
             "word/settings.xml": [(b'w:name="compatibilityMode" w:uri="http://schemas.'
                                    b'microsoft.com/office/word" w:val="15"',
@@ -1435,12 +1437,12 @@ class Import(unittest.TestCase):
             ("word/document.xml", b"</w:body>", b"</w:bod>"),
         ):
             with self.subTest(part=part):
-                record = self.add_result(rules.documents()[0])
+                record = self.add_result(DOCUMENTS[0])
                 self.change_resaved(record, {part: [(old, new)]})
                 self.assertIn("cannot read a package", self.refused())
 
     def test_refuses_languages_and_number_formats_word_added(self):
-        record = self.add_result(rules.documents()[0])
+        record = self.add_result(DOCUMENTS[0])
         self.change_resaved(record, {
             "word/settings.xml": [
                 (b'<w:themeFontLang w:val="en-US"', b'<w:themeFontLang w:val="xx-YY"'),
@@ -1452,7 +1454,7 @@ class Import(unittest.TestCase):
         self.assertIn("the re-saved copy has decimalSymbol ','", message)
 
     def test_allow_locale_accepts_them(self):
-        record = self.add_result(rules.documents()[0])
+        record = self.add_result(DOCUMENTS[0])
         self.change_resaved(record, {
             "word/settings.xml": [
                 (b'<w:listSeparator w:val=","/>', b'<w:listSeparator w:val=";"/>'),
@@ -1467,7 +1469,7 @@ class Import(unittest.TestCase):
         ]
         self.assertEqual(len(rows), 1)
         self.assertIn(
-            f"| reference/word-rules/{rules.documents()[0].name}/ ", rows[0]
+            f"| reference/word-rules/{DOCUMENTS[0].name}/ ", rows[0]
         )
         self.assertIn(
             "accepted with --allow-locale: the re-saved copy has decimalSymbol ',', "
@@ -1476,7 +1478,7 @@ class Import(unittest.TestCase):
         )
 
     def test_a_locale_trace_that_would_break_the_table_is_refused(self):
-        record = self.add_result(rules.documents()[0])
+        record = self.add_result(DOCUMENTS[0])
         self.change_resaved(record, {
             "word/settings.xml": [
                 (b'<w:listSeparator w:val=","/>', b'<w:listSeparator w:val="|"/>'),
@@ -1489,7 +1491,7 @@ class Import(unittest.TestCase):
                            ("windows_display_version", "24H2|"), ("fonts_missing", ["A|B"]),
                            ("printer", "PDF|x"), ("default_printer", "a\nb")):
             with self.subTest(key=key):
-                self.add_result(rules.documents()[0], **{key: value})
+                self.add_result(DOCUMENTS[0], **{key: value})
                 self.assertIn("E-line-fonts.json", self.refused())
 
     def test_refuses_an_author_in_the_pdf(self):
@@ -1546,7 +1548,7 @@ class Import(unittest.TestCase):
                     embedded[name] = data[f"obj:{stream} 0 R"]
         self.assertEqual(embedded["/Helvetica"], self.arial)
         self.assertEqual(embedded["/Helvetica,Bold"], self.arial_bold)
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         geometry = json.loads(
             (self.corpus / "reference" / "word-rules" / doc.name / "geometry.json")
             .read_text(encoding="utf-8")
@@ -1573,11 +1575,11 @@ class Import(unittest.TestCase):
         )
 
     def test_refuses_another_format_version(self):
-        self.add_result(rules.documents()[0], script_version=1)
+        self.add_result(DOCUMENTS[0], script_version=1)
         self.assertIn("format 1", self.refused())
 
     def test_notes_another_printer_without_its_name(self):
-        self.add_result(rules.documents()[0], printer="\\\\print01\\Floor 3")
+        self.add_result(DOCUMENTS[0], printer="\\\\print01\\Floor 3")
         self.run_import()
         sources = (self.corpus / "SOURCES.md").read_text(encoding="utf-8")
         self.assertIn("printer other than Microsoft Print to PDF, name not recorded;", sources)
@@ -1586,7 +1588,7 @@ class Import(unittest.TestCase):
     def test_refuses_a_path_instead_of_a_file_name(self):
         for path in ("..\\elsewhere.docx", "../elsewhere.docx", "sub/E-line-fonts.docx", ".docx"):
             with self.subTest(path=path):
-                self.add_result(rules.documents()[0], file=path)
+                self.add_result(DOCUMENTS[0], file=path)
                 self.assertIn("file must be the name of a .docx file", self.refused())
 
 
@@ -1603,7 +1605,7 @@ class CompatibilityMode(unittest.TestCase):
                    f'w:val="{value}"/>')
         settings = (f'<w:settings xmlns:w="{rules.W_NS}"><w:compat>{setting}</w:compat>'
                     "</w:settings>").encode()
-        doc = next(d for d in rules.documents() if d.name == "E-whitespace-compat")
+        doc = next(d for d in DOCUMENTS if d.name == "E-whitespace-compat")
         parts = dict(rules.parts(doc))
         parts["word/settings.xml"] = settings
         return parts
@@ -1622,7 +1624,7 @@ class CompatibilityMode(unittest.TestCase):
                 self.assertEqual(importer.compatibility_mode(self.parts(value)), 12)
 
     def test_the_rule_document_asks_for_mode_12_as_word_reads_it(self):
-        doc = next(d for d in rules.documents() if d.name == "E-whitespace-compat")
+        doc = next(d for d in DOCUMENTS if d.name == "E-whitespace-compat")
         self.assertEqual(importer.compatibility_mode(dict(rules.parts(doc))), 12)
 
     def test_other_values_are_refused(self):
@@ -3357,7 +3359,7 @@ def word_export(parts, runs=True, texts=None):
 
 class Formatting(Import):
     def add_v3(self, export=None, doc=None, **changes):
-        doc = doc or rules.documents()[0]
+        doc = doc or DOCUMENTS[0]
         record = self.add_result(doc)
         parts = importer.read_parts(self.results / record["resaved_file"])
         export = export if export is not None else word_export(parts)
@@ -3411,7 +3413,7 @@ class Formatting(Import):
     def test_whether_a_style_is_built_in_is_committed(self):
         # Outside the body there is no style id from the re-saved copy, so the flag is what
         # tells a built-in style from a missing one (#126).
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         record = self.add_result(doc)
         export = word_export(importer.read_parts(self.results / record["resaved_file"]))
         export["stories"][0]["paragraphs"][1]["style_builtin"] = None  # Word could not say
@@ -3423,7 +3425,7 @@ class Formatting(Import):
         self.assertIs(header["paragraphs"][0]["style_builtin"], False)
 
     def test_a_theme_colour_is_committed_with_its_tint_or_shade(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         record = self.add_result(doc)
         export = word_export(importer.read_parts(self.results / record["resaved_file"]))
         font = export["stories"][0]["paragraphs"][0]["font"]
@@ -3437,7 +3439,7 @@ class Formatting(Import):
         self.assertIsNone(committed["color"])
 
     def test_tint_and_shade_may_reach_their_bounds(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         for tint_shade in (-1, 1):
             with self.subTest(tint_shade):
                 record = self.add_result(doc)
@@ -3451,7 +3453,7 @@ class Formatting(Import):
                 self.assertEqual(formatting["fonts"][first["font"]]["tint_shade"], tint_shade)
 
     def test_the_run_reader_check_note_is_accepted(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         record = self.add_result(doc)
         export = word_export(importer.read_parts(self.results / record["resaved_file"]), runs=False)
         export.update(runs_note="left out: Word failed the check of the run reader")
@@ -3460,7 +3462,7 @@ class Formatting(Import):
         self.assertFalse(self.committed(doc)["runs"])
 
     def test_a_style_name_may_have_253_characters(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         record = self.add_result(doc)
         export = word_export(importer.read_parts(self.results / record["resaved_file"]))
         export["stories"][0]["paragraphs"][0]["style"] = "S" * 253
@@ -3469,7 +3471,7 @@ class Formatting(Import):
         self.assertEqual(self.committed(doc)["stories"][0]["paragraphs"][0]["style"], "S" * 253)
 
     def test_misaligned_paragraphs_get_no_style_ids(self):
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         record = self.add_result(doc)
         parts = importer.read_parts(self.results / record["resaved_file"])
         texts = ["Something else entirely"] * len(importer.body_paragraph_styles(parts))
@@ -3522,7 +3524,7 @@ class Formatting(Import):
                 lambda e: first(e)["font"].update(color="FF0000", theme_color="accent1", tint_shade=0), {}
             ),
         }
-        doc = rules.documents()[0]
+        doc = DOCUMENTS[0]
         for message, (edit, changes) in cases.items():
             with self.subTest(message):
                 record = self.add_result(doc)
@@ -3534,7 +3536,7 @@ class Formatting(Import):
 
     def test_a_complete_export_needs_every_header_and_footer_story_it_reads(self):
         # E-header-tall's sections have a header and a footer of their own (#464).
-        doc = next(d for d in rules.documents() if d.name == "E-header-tall")
+        doc = next(d for d in DOCUMENTS if d.name == "E-header-tall")
         record = self.add_result(doc)
         parts = importer.read_parts(self.results / record["resaved_file"])
         self.assertEqual(importer.header_footer_stories(parts), {"primary-header",
@@ -3586,7 +3588,7 @@ class Formatting(Import):
 
     def test_a_format_2_result_still_imports_without_formatting(self):
         self.run_import()
-        folder = self.corpus / "reference" / "word-rules" / rules.documents()[0].name
+        folder = self.corpus / "reference" / "word-rules" / DOCUMENTS[0].name
         self.assertFalse((folder / "formatting.json").exists())
 
 
@@ -4111,7 +4113,7 @@ class EmbeddedFonts(unittest.TestCase):
     FOREIGN = sfnt("ForeignSans", "Foreign Sans")
 
     def setUp(self):
-        self.doc = next(d for d in rules.documents() if d.name == "E-embedded-font")
+        self.doc = next(d for d in DOCUMENTS if d.name == "E-embedded-font")
         self.parts = dict(rules.parts(self.doc))
         self.allowed = importer.ofl_test_fonts()
         self.key = rules.EMBEDDED_MONO.key
@@ -4190,7 +4192,7 @@ class EmbeddedFonts(unittest.TestCase):
             self.PART, "Liberation Mono", self.MONO, self.MONO_SHA256)]))
 
     def test_a_package_without_fonts_has_none(self):
-        self.assertEqual(self.check(dict(rules.parts(rules.documents()[0]))), ([], []))
+        self.assertEqual(self.check(dict(rules.parts(DOCUMENTS[0]))), ([], []))
 
     def test_a_foreign_font_is_refused_by_its_part(self):
         parts = dict(self.parts)
@@ -4652,7 +4654,7 @@ class FontContent(unittest.TestCase):
     MESSAGE = "holds a font that is none of the OFL test fonts THIRD-PARTY-NOTICES.md names"
 
     def setUp(self):
-        self.doc = next(d for d in rules.documents() if d.name == "E-embedded-font")
+        self.doc = next(d for d in DOCUMENTS if d.name == "E-embedded-font")
         self.parts = dict(rules.parts(self.doc))
         self.key = rules.EMBEDDED_MONO.key
         self.tails = importer.font_tails(importer.ofl_test_fonts())
@@ -4709,7 +4711,7 @@ class FontContent(unittest.TestCase):
         text = ("<w:t>Hamburgefonts</w:t> " * 4000).encode()
         for data in (noise, zlib.compress(text), text, bytes(5000), b"true" [1:] + text):
             self.assertFalse(importer.holds_font(data), data[:20])
-        found = [(doc.name, name) for doc in rules.documents()
+        found = [(doc.name, name) for doc in DOCUMENTS
                  for name, data in rules.parts(doc) if importer.holds_font(data)]
         self.assertEqual(found, [("E-embedded-font", self.PART)])
 
@@ -4856,7 +4858,7 @@ class WordReembedding(unittest.TestCase):
         self.mono = rules.EMBEDDED_MONO.data()
         self.names = font_table(self.mono, b"name")
         self.word = as_word_embeds(self.mono, name_table_of(renamed_records(self.names)))
-        self.doc = next(d for d in rules.documents() if d.name == "E-embedded-font")
+        self.doc = next(d for d in DOCUMENTS if d.name == "E-embedded-font")
         self.parts = dict(rules.parts(self.doc))
         self.allowed = importer.ofl_test_fonts()
         self.tails = importer.font_tails(self.allowed)
@@ -5239,7 +5241,7 @@ class WordReembedding(unittest.TestCase):
         lower["word/fontTable.xml"] = lower["word/fontTable.xml"].replace(
             NEW_KEY.encode(), NEW_KEY.lower().encode())
         self.assertEqual(importer.font_keys(lower), {NEW_KEY.upper()})
-        self.assertEqual(importer.font_keys(dict(rules.parts(rules.documents()[0]))), set())
+        self.assertEqual(importer.font_keys(dict(rules.parts(DOCUMENTS[0]))), set())
 
 
 if __name__ == "__main__":

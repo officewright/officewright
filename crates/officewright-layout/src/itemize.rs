@@ -29,8 +29,8 @@ use crate::shape::{
 use crate::slot::{Slot, slot};
 use crate::symbol::SymbolFont;
 
-/// The size of small capitals, as a fraction of the run's size. Hypothesis until a Word
-/// reference shows it (`E-smallcaps.docx`).
+/// The size of small capitals, as a fraction of the run's size, before it is rounded to a
+/// half point ([`drawn_size`]).
 pub(crate) const SMALL_CAPS_SCALE: f64 = 0.8;
 
 /// The size of superscripts and subscripts, as a fraction of the run's size, before it is
@@ -471,20 +471,17 @@ impl Builder<'_, '_, '_> {
                 if endnote {
                     self.unsupported("endnotes are not laid out yet: their texts are left out");
                 }
-                // The note's number, unless the text after it is the mark.
+                // The note's number, unless the text after it is the mark. A note that only
+                // headers and footers reference has none: its references show no number,
+                // and no page shows the note, as Word's render of
+                // `E-footnote-header.docx` shows.
                 if !custom_mark {
-                    if let Some(values) = self.fields {
-                        match values.notes.text(*note) {
-                            Some(number) => {
-                                let number = number.to_owned();
-                                self.text(&number, *style);
-                            }
-                            None if values.notes.framed(*note) => self.unsupported(
-                                "note references in headers and footers show no number, and \
-                                 their notes are left out",
-                            ),
-                            None => {}
-                        }
+                    let number = self
+                        .fields
+                        .and_then(|values| values.notes.text(*note))
+                        .map(str::to_owned);
+                    if let Some(number) = number {
+                        self.text(&number, *style);
                     }
                 }
                 self.item(Item::NoteReference(path, *style));
@@ -1210,17 +1207,30 @@ impl Builder<'_, '_, '_> {
 
 /// The size text of `style` is drawn at in `face`, from the size its formatting gives:
 /// smaller for the lowercase letters of small capitals (`small`), and for superscripts and
-/// subscripts. Word draws superscripts and subscripts at the size the face recommends for
-/// them, the `OS/2` table's `ySuperscriptYSize` or `ySubscriptYSize` of the formatted size
+/// subscripts.
+///
+/// Word draws small capitals at [`SMALL_CAPS_SCALE`] of the size rounded to the nearest half
+/// point: 7 pt at 9, 8.5 at 10.5, 9 at 11, 10.5 at 13, 17 at 21, 32 at 40 and 57.5 at 72, in
+/// Liberation Sans and Carlito, which have no small capitals of their own, and in Noto
+/// Sans, which has, in modes 12, 14 and 15 alike (`E-smallcaps-12.docx`, `-14.docx` and
+/// `-15.docx`: the width of "hamburg" in small capitals against that of "HAMBURG" typed;
+/// #767); Greek letters too, 9 pt at 11 in Noto Sans (`E-greek-caps.docx`, cases 02 and
+/// 04). For a size in half points, as Word's sizes are, 0.8 of it never lies half-way
+/// between two half points, so no tie needs a rule.
+///
+/// Word draws superscripts and subscripts at the size the face recommends for them, the
+/// `OS/2` table's `ySuperscriptYSize` or `ySubscriptYSize` of the formatted size
 /// ([`script_size`]), rounded to the nearest half point (#309, #715): in Calibri and
 /// Liberation Sans, whose value is 1331 units of 2048, 5 pt at 8, 6 at 9, 6.5 at 10, 7 at
 /// 11, 8 at 12, 10.5 at 16, 13 at 20, 15.5 at 24, 16 at 25, 22.5 at 35 and 31 at 48
 /// (`E-superscript.docx`, `E-superscript-sizes.docx`, `E-subscript-drop.docx`); in Noto
 /// Sans and Libre Barcode 128, whose value is 600 units of 1000, 15 pt at 25 and 43 at 72
-/// (`E-subscript-drop.docx`). A size that rounds to nothing keeps its fraction. That small
-/// capitals in a superscript are rounded the same way, after both scales, is a hypothesis
-/// until a Word render. Known miss: at 45 pt in Calibri and Liberation Sans (29.246) Word
-/// draws 29.5 pt where this gives 29 (`E-subscript-drop.docx`).
+/// (`E-subscript-drop.docx`). Known miss: at 45 pt in Calibri and Liberation Sans (29.246)
+/// Word draws 29.5 pt where this gives 29 (`E-subscript-drop.docx`).
+///
+/// Small capitals in a superscript take the superscript's scale of their own rounded size,
+/// rounded again: a hypothesis until a Word render. A size that rounds to nothing keeps its
+/// fraction.
 pub(crate) fn drawn_size(
     style: &RunStyle,
     formatted: Pt,
@@ -1229,16 +1239,21 @@ pub(crate) fn drawn_size(
 ) -> Pt {
     let mut size = formatted.0;
     if small {
-        size *= SMALL_CAPS_SCALE;
+        size = to_half_point(size * SMALL_CAPS_SCALE);
     }
     if style.vertical() != VerticalPosition::Baseline {
         let scaled = face
             .and_then(|face| script_size(style.vertical(), face, size))
             .unwrap_or(size * SUPERSCRIPT_SCALE);
-        let rounded = (scaled * 2.0).round() / 2.0;
-        size = if rounded > 0.0 { rounded } else { scaled };
+        size = to_half_point(scaled);
     }
     Pt(size)
+}
+
+/// `size` rounded to the nearest half point, or as it is where that is nothing.
+fn to_half_point(size: f64) -> f64 {
+    let rounded = (size * 2.0).round() / 2.0;
+    if rounded > 0.0 { rounded } else { size }
 }
 
 /// The size `face` recommends in its `OS/2` table for superscripts or subscripts, as
@@ -2002,6 +2017,46 @@ mod tests {
             assert_eq!(script_offset(Subscript, &odd, 20.0), None);
             assert_eq!(script_offset(Superscript, &odd, 20.0), None);
         }
+    }
+
+    #[test]
+    fn small_capitals_are_drawn_at_80_percent_rounded_to_a_half_point() {
+        // Word's references of `E-smallcaps-12.docx`, `-14.docx` and `-15.docx` draw
+        // "hamburg" in small capitals at these sizes, in Liberation Sans, Carlito and Noto
+        // Sans alike: its width over that of "HAMBURG" typed in capitals (#767).
+        let cases = [
+            (9.0, 7.0),
+            (10.5, 8.5),
+            (11.0, 9.0),
+            (13.0, 10.5),
+            (21.0, 17.0),
+            (40.0, 32.0),
+            (72.0, 57.5),
+        ];
+        let style = RunStyle::default().with_small_caps(true);
+        for (size, drawn) in cases {
+            assert_eq!(
+                drawn_size(&style, Pt(size), true, None),
+                Pt(drawn),
+                "{size}"
+            );
+            // The capitals typed keep the size.
+            assert_eq!(
+                drawn_size(&style, Pt(size), false, None),
+                Pt(size),
+                "{size}"
+            );
+        }
+        // A size that rounds to nothing keeps its fraction.
+        assert_eq!(
+            drawn_size(&style, Pt(0.2), true, None),
+            Pt(0.2 * SMALL_CAPS_SCALE)
+        );
+        // In a superscript, the size of small capitals, rounded, is scaled and rounded
+        // again: at 11 pt, 9, then 5.85 rounded to 6, where 11 × 0.8 × 0.65 = 5.72 would
+        // round to 5.5 (a hypothesis until a Word render).
+        let superscript = style.with_vertical(crate::ir::VerticalPosition::Superscript);
+        assert_eq!(drawn_size(&superscript, Pt(11.0), true, None), Pt(6.0));
     }
 
     #[test]
@@ -2903,7 +2958,7 @@ mod tests {
     #[test]
     fn kerning_compares_the_formatted_size_with_the_threshold() {
         let mut setup = Setup::new(vec![minimal()]);
-        // Small capitals of a 12 pt run kerned from 12 pt: drawn at 9.6 pt, kerned all
+        // Small capitals of a 12 pt run kerned from 12 pt: drawn at 9.5 pt, kerned all
         // the same, as the capitals next to them.
         let id = setup.style(
             plain(TEST)
@@ -2916,7 +2971,7 @@ mod tests {
         );
         let (itemized, _, _) = setup.run(&[Inline::text("a", id)]);
         let run = first_run(&itemized);
-        assert_eq!(run.size, Pt(12.0 * SMALL_CAPS_SCALE));
+        assert_eq!(run.size, Pt(9.5));
         let asked = request(run, setup.document.run_style(id).unwrap());
         assert!(asked.features.kerning);
         assert!(asked.features.ligatures.standard());

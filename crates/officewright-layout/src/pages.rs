@@ -22,7 +22,7 @@ use crate::ir::{
     SectionStart, Table, VerticalReference, Wrap,
 };
 use crate::itemize::{self, FieldValues, Item};
-use crate::lines::{LineEnd, PieceKind, inline_at};
+use crate::lines::{Line, LineEnd, PieceKind, inline_at};
 use crate::lists::{Counters, Label};
 use crate::notes::NoteNumbers;
 use crate::paragraph::{self, ParagraphLayout};
@@ -376,7 +376,7 @@ fn report_note_numbers(notes: &NoteNumbers, fonts: &mut Fonts<'_>) {
     let departures = [
         (
             notes.departures.unsupported,
-            "numbers in a format the layout does not write are written as decimal",
+            "note numbers in a format the layout does not write are written as decimal",
         ),
         (
             notes.departures.unrepresentable,
@@ -433,7 +433,6 @@ fn paginate_wrapping<S: PageSink>(
 ) -> Result<Laid<S>> {
     let flow = flow(document, fonts)?;
     let mut notes = Arc::new(NoteNumbers::new(document));
-    report_note_numbers(&notes, fonts);
     // `NUMPAGES` and `SECTIONPAGES` depend on the layout they are part of: each pass lays
     // out with the counts the one before found, until they agree.
     let counted = counts_pages(document);
@@ -441,8 +440,15 @@ fn paginate_wrapping<S: PageSink>(
         pages: 1,
         sections: vec![1; document.sections().len()],
     };
+    // Only the last pass's pages are kept, and only what it reports: each pass reports
+    // from what the report held before the first (#607).
+    let before = fonts.mark();
     let mut pass = 1;
     loop {
+        if pass > 1 {
+            fonts.rewind(&before);
+        }
+        report_note_numbers(&notes, fonts);
         let mut pager = Pager {
             document,
             fonts: &mut *fonts,
@@ -611,7 +617,12 @@ fn drawn(item: &DisplayItem) -> usize {
             .iter()
             .map(|cluster| cluster.glyphs.len().max(cluster.text.chars().count()))
             .fold(1, usize::saturating_add),
-        DisplayItem::Leader(leader) => leader.most().saturating_add(1),
+        // Its dots, and a space on each side of them, each a run of one glyph.
+        DisplayItem::Leader(leader) => {
+            leader
+                .most()
+                .saturating_add(if leader.space.is_some() { 5 } else { 1 })
+        }
         _ => 1,
     }
 }
@@ -1132,14 +1143,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     break;
                 };
                 if self.start_section(next, section, pending_break)? {
-                    // Word 2013 and later keep the space above the first paragraph of a
-                    // section that starts a page (`E-space-before-top.docx`, mode 15);
-                    // Word 2010 drops it, as at the top of any other page
-                    // (contract-ec-data-processing-clauses-el, mode 14: the first
-                    // paragraph after its cover's next-page section break sits at the
-                    // top margin). Modes 11 and 12 as mode 14: a hypothesis until Word
-                    // renders them.
-                    kept_top = self.document.settings().compat_mode() >= CompatMode::Word2013;
+                    // The first paragraph of a section that starts a page keeps its space
+                    // above there (`E-space-before-top.docx`, `-11`, `-12` and `-14`), before
+                    // Word 2013 less the space below the paragraph before it
+                    // (`paragraph::space_at_page_start`).
+                    kept_top = true;
                     broke_page = true;
                     pending_break = false;
                 }
@@ -1307,11 +1315,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 None => break,
             };
             // Before Word 2013, a paragraph whose page break before starts a new page keeps
-            // its space above there; Word 2013 and later drop it, as at the top of any other
-            // page (`E-table-vmerge-heights-14.docx`, mode 14, against `-heights.docx`, mode
-            // 15: pages 2 and 3, each after a table, #714). Modes 11 and 12 as mode 14, and a
-            // page break before that makes no new page (at a section's start, or after a page
-            // break) dropping the space as before: hypotheses until Word renders them.
+            // its space above there, less the space below the paragraph before it
+            // (`paragraph::space_at_page_start`); Word 2013 and later drop it, as at the top
+            // of any other page (`E-space-before-top.docx` case 3 against `-11`, `-12` and
+            // `-14`; `E-table-vmerge-heights.docx` against `-14`, #714). That a page break
+            // before after a page break, which makes no new page, drops the space in every
+            // mode is a hypothesis until a Word render.
             let break_kept =
                 break_before_made && self.document.settings().compat_mode() < CompatMode::Word2013;
             let keeps_space = (kept_top || index == 0 || break_kept) && !moved_on;
@@ -1749,9 +1758,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // hypothesis, see `footnotes`).
             let bare = empty && !self.holds_continued_notes();
             // Space above: between this paragraph and the one above it on the page, or
-            // its own below a table; at the top of a page only at the start of the
-            // document, or of a section in mode 15 (`keeps_space`). Word's render of
-            // `E-space-before-top.docx`: dropped after flowing and after page breaks alike.
+            // its own below a table; at the top of a page only at the start of the document
+            // or of a section, or after a page break before in modes before 15
+            // (`keeps_space`). Word's renders of `E-space-before-top.docx` in each mode:
+            // dropped after flowing and after page breaks alike.
             // The space above a paragraph that begins with a page or column break goes with its
             // text, to the top of the next page: from Word 2013 on it is dropped there, as after
             // any page break, and before it is kept, as that of a paragraph with a page break
@@ -1759,7 +1769,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // mode 15, whose heading with 24 pt above it leaves its break on a page with 26.5 pt
             // to go and starts the next at its top; `business/report-hhs-usability-test-plan` and
             // `-report`, mode 12, whose headings are 4 and 10 pt below it (#791). Modes 11 and 14
-            // as mode 12: a hypothesis until a Word render.
+            // as mode 12: a hypothesis until a Word render. It is kept whole, whatever the space
+            // below the paragraph before the break, which comes off that of a page break before
+            // (#804): a hypothesis too.
             let at_text = beside_text(layout, first);
             let gap = if at_text.is_some_and(Ordering::is_le) {
                 let above = self.above.filter(|_| !empty);
@@ -1781,8 +1793,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     Some(above) => paragraph::space_between(self.document, above.props(), props).0,
                     None => paragraph::space_before(self.document, props).0,
                 }
+            } else if keeps_space && index == 0 {
+                paragraph::first_space_before(self.document, props).0
             } else if keeps_space {
-                paragraph::space_before(self.document, props).0
+                let above = index.checked_sub(1).and_then(|i| flow.get(i));
+                let above = above.and_then(Flowed::paragraph).map(Paragraph::props);
+                paragraph::space_at_page_start(self.document, above, props).0
             } else {
                 0.0
             };
@@ -1896,10 +1912,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         .filter(|line| {
                             // The bottom of its glyphs: the room below the text of a line of
                             // multiple spacing, or the box of a line of exact spacing, may pass
-                            // the edge while all its text is on the page. A line's descent is
-                            // never below its baseline, so a line whose every run is raised
-                            // is measured down to its baseline, lower than its glyphs (#676).
-                            let text_bottom = top + line.above.0 + line.baseline.0 + line.descent.0;
+                            // the edge while all its text is on the page; raised text, and
+                            // superscripts, end above the line's descent (#676).
+                            let text_bottom =
+                                top + line.above.0 + line.baseline.0 + line.glyph_descent.0;
                             line.above.0 > EPSILON
                                 && text_bottom > section.size().height().0 + EPSILON
                         })
@@ -2020,8 +2036,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// from `limit` on, if any, after line `first`, or with `first_too` in line `first` too
     /// (see `Pager::place`). Its lines before
     /// `first` stay as they are. A layout whose lines from `first` on meet none of them, and
-    /// went around none where they were placed before, stays as it is: a document without
-    /// floating objects that text wraps around is laid out as without this.
+    /// went around none or met none past their end (`Line::objects`) where they were placed
+    /// before, stays as it is: a document without floating objects that text wraps around
+    /// is laid out as without this.
     ///
     /// An object positioned from its line, or across from its character, is not where
     /// its paragraph's lines are yet: it is taken to be at the paragraph's first line, at
@@ -2056,8 +2073,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let page_box = page_box(&setup, page.number);
         let height = layout.lines.get(first).map_or(0.0, |line| line.height.0);
         let mut guessed = false;
-        // Past the most a page wraps around, the paragraph's own objects are left out.
-        let mut left_out = false;
+        // Past the most a page wraps around, the paragraph's own objects are left out. That is
+        // reported where the page takes their lines (`put`), not here: lines this lays out
+        // again may go on to later pages with their objects (#654).
         for (index, line) in layout.lines.iter().enumerate().skip(first) {
             // The lines from the one that starts at `limit` on hold no object to go around.
             let after = index > first || first_too;
@@ -2084,27 +2102,25 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 // where the page draws the object (`Painting::paint_with_space_before`).
                 let anchor = (body.left.0, (top - space, top + height), top - space);
                 let at = display::float_position(object, &page_box, anchor);
-                if let Some(exclusion) = Exclusion::within(object, at, points) {
-                    if exclusions.len() < MAX_EXCLUSIONS {
+                if exclusions.len() < MAX_EXCLUSIONS {
+                    if let Some(exclusion) = Exclusion::within(object, at, points) {
                         points = points.saturating_sub(exclusion.outline_points());
                         exclusions.push(exclusion);
-                    } else {
-                        left_out = true;
                     }
                 }
             }
         }
         // Whether the lines from `first` on, as they are, meet an object, or went around one
-        // where they were laid out before: those that can be on the page, up to a page or
-        // column break, and the first that cannot, which a gap or a room from where it was
-        // laid out before may keep off the page only until it is laid out again for it. The
-        // lines after it are measured where they go.
+        // or met one past their end where they were laid out before: those that can be on
+        // the page, up to a page or column break, and the first that cannot, which a gap or
+        // a room from where it was laid out before may keep off the page only until it is
+        // laid out again for it. The lines after it are measured where they go.
         let mut y = top;
         let mut stale = false;
         let mut meets = false;
         for line in layout.lines.iter().skip(first) {
             count_walked();
-            stale |= line.above.0 != 0.0 || !line.parts.is_empty();
+            stale |= line.above.0 != 0.0 || !line.parts.is_empty() || !line.objects.is_empty();
             let line_top = y + line.above.0;
             if line_top >= body.bottom.0 - EPSILON && y > top {
                 break;
@@ -2120,11 +2136,17 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         if !meets && !stale {
             return;
         }
-        if left_out {
-            self.report_exclusions_left_out(&flowed.location);
-        }
         let cost = paragraph_cost(self.document, paragraph, true);
         if cost > self.wrap_budget {
+            // A first line that keeps, from where it was laid out before, room above it that
+            // would put its glyphs past the page's bottom edge, starts at the page's top
+            // instead, over or under the objects, so that its text is on the page (#667).
+            if let Some(line) = layout.lines.get_mut(first) {
+                let text_bottom = top + line.above.0 + line.baseline.0 + line.glyph_descent.0;
+                if line.above.0 > EPSILON && text_bottom > setup.size().height().0 + EPSILON {
+                    line.above = Pt(0.0);
+                }
+            }
             self.fonts.report_once(
                 ReportKind::Overflow,
                 &flowed.location,
@@ -2148,12 +2170,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             );
         }
         let around = Around {
-            kept: layout
-                .lines
-                .iter()
-                .take(first)
-                .map(|line| (line.above, line.rooms()))
-                .collect(),
+            kept: layout.lines.iter().take(first).map(Line::kept).collect(),
             exclusions: &exclusions,
             origin: (body.left.0, top),
             estimate: height,
@@ -2247,6 +2264,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let setup = section.map_or_else(PageSetup::default, |section| *section.page());
             page_box(&setup, page.number)
         });
+        if let Some(page) = page {
+            let placed = layout.lines.get(lines.clone()).unwrap_or(&[]);
+            report_glyphs_past_edge(self.fonts, &flowed.location, placed, (top, page.height));
+        }
         // Bar tabs run through the paragraph's own space before and after, as far as the page
         // lays them out: above, within the gap its lines are placed under, which is none for
         // those that go on after a page; below, within the body, after its last line; neither
@@ -2358,6 +2379,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .to_owned(),
             );
         }
+        // The objects of the lines the page takes past the most it wraps around, which the
+        // lines laid out around its objects (`wrap`) left out too: text runs over or under
+        // them.
         let room = self.pages.last().map_or(0, |page| {
             MAX_EXCLUSIONS.saturating_sub(page.exclusions.len())
         });
@@ -3550,8 +3574,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             (top_border, bottom_border, joined),
                             items,
                         );
-                        painting.paint_with_space_before(lines, at, space, items);
+                        painting.paint_with_space_before(lines.clone(), at, space, items);
                         anchored = painting.floats;
+                        let drawn = layout.lines.get(lines).unwrap_or(&[]);
+                        report_glyphs_past_edge(
+                            self.fonts,
+                            &part.location,
+                            drawn,
+                            (at.y.0, page.height),
+                        );
                     }
                     (FramePart::Table(drawn, ends), _) => {
                         // The bands of a table the cut crosses, closed by the line below the
@@ -3903,13 +3934,13 @@ fn line_from(layout: &ParagraphLayout, from: usize, item: usize) -> usize {
     layout.lines.len()
 }
 
-/// Whether `line` starts at item `item` or after it, so that every floating object in it
-/// and after it has an item from `item` on.
 /// The outline points a page with `exclusions` has left of [`MAX_PAGE_OUTLINE_POINTS`].
 fn outline_points_left(exclusions: &[Exclusion]) -> usize {
     MAX_PAGE_OUTLINE_POINTS.saturating_sub(exclusions.iter().map(Exclusion::outline_points).sum())
 }
 
+/// Whether `line` starts at item `item` or after it, so that every floating object in it
+/// and after it has an item from `item` on.
 fn starts_from(line: &crate::lines::Line, item: usize) -> bool {
     line.pieces
         .first()
@@ -3989,6 +4020,53 @@ fn fitting(lines: &[crate::lines::Line], first: usize, top: f64, bottom: f64) ->
         }
     }
     (count, false)
+}
+
+/// Reports, once, a line of `lines`, the first with its top at `top`, whose glyphs reach
+/// below `edge`, the bottom edge of its page, where no page shows them: the layout keeps
+/// such a line where it is until a Word render shows what Word does with it (#677). The
+/// lowest glyph of a line is its room above, its baseline and the depth of its glyphs
+/// (`Line::glyph_descent`) below its top, so a line counts even where its box ends within
+/// the body, as one of exact spacing whose text is lowered does. Lines that draw nothing,
+/// such as that of an empty paragraph, whose depth is its mark's, or of one that only
+/// anchors a floating object, which is drawn at a place of its own, are not measured.
+///
+/// The body's lines are measured (`Pager::put`), and those of the paragraphs of headers,
+/// footers and notes (`Pager::paint_frame`, `Pager::paint_note`); not yet those of table
+/// cells and text boxes, which are drawn from the top of their row or box, where the page
+/// is not known.
+fn report_glyphs_past_edge(
+    fonts: &mut Fonts<'_>,
+    location: &Location,
+    lines: &[crate::lines::Line],
+    (top, edge): (f64, f64),
+) {
+    let mut line_top = top;
+    let past = lines.iter().any(|line| {
+        let glyphs_bottom = line_top + line.above.0 + line.baseline.0 + line.glyph_descent.0;
+        line_top += line.advance();
+        let draws = line.pieces.iter().any(|piece| {
+            matches!(
+                piece.kind,
+                PieceKind::Text { .. }
+                    | PieceKind::Hyphen { .. }
+                    | PieceKind::Object {
+                        height: Some(_),
+                        ..
+                    }
+            )
+        });
+        draws && glyphs_bottom > edge + EPSILON
+    });
+    if past {
+        fonts.report_once(
+            ReportKind::Overflow,
+            location,
+            "a line's text or picture is drawn past the bottom edge of its page, where no page \
+             shows it"
+                .to_owned(),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5993,14 +6071,12 @@ mod tests {
     }
 
     #[test]
-    fn numbers_written_otherwise_and_references_that_show_no_number_are_reported() {
+    fn note_numbers_written_otherwise_are_reported_and_references_in_headers_are_not() {
         use crate::ir::{
             InlineObject, Note, NoteKind, NoteProps, NoteRestart, NumberFormat, ObjectContent, Size,
         };
         const DECIMAL: &str =
-            "numbers in a format the layout does not write are written as decimal";
-        const FRAMES: &str =
-            "note references in headers and footers show no number, and their notes are left out";
+            "note numbers in a format the layout does not write are written as decimal";
         // A section whose footnotes are numbered in a format the layout does not write and
         // start again on each page, with its one footnote referenced nowhere, in the
         // body, in a text box of the body, in a field's result in that box, in the header,
@@ -6057,37 +6133,42 @@ mod tests {
             let (laid, report) = laid(&document, 10);
             let mut texts = texts(&laid.expect("pages").pages[0]);
             texts.sort();
-            let messages = messages(&report);
-            let reported = [DECIMAL, FRAMES].map(|m| messages.iter().any(|r| r == m));
-            (texts, reported)
+            let unsupported: Vec<String> = report
+                .iter()
+                .filter(|entry| entry.kind() == ReportKind::FeatureUnsupported)
+                .map(|entry| entry.message().to_owned())
+                .collect();
+            (texts, unsupported)
         };
+        let none: Vec<String> = Vec::new();
         // Numbered in the body, in decimal, which is reported, from the start on its page;
         // the number in the text's style is one run with it.
         assert_eq!(
             lay(Place::Body),
-            (vec!["A1".into(), "Z".into()], [true, false])
+            (vec!["A1".into(), "Z".into()], vec![DECIMAL.to_owned()])
         );
         // A footnote referenced nowhere numbers nothing, and nothing is reported; nor is
         // one in a text box, which Word ignores, even in a field's result there.
         assert_eq!(
             lay(Place::Nowhere),
-            (vec!["A".into(), "Z".into()], [false; 2])
+            (vec!["A".into(), "Z".into()], none.clone())
         );
         for place in [Place::TextBox, Place::TextBoxField] {
             assert_eq!(
                 lay(place),
-                (vec!["A".into(), "B".into(), "Z".into()], [false; 2])
+                (vec!["A".into(), "B".into(), "Z".into()], none.clone())
             );
         }
-        // One in the header shows no number, which is reported, also when a text box
-        // references the note too.
+        // One in the header shows no number and its note is left out, also when a text
+        // box references the note too: as Word's render of `E-footnote-header.docx`
+        // shows, so nothing is reported (#549).
         assert_eq!(
             lay(Place::Header),
-            (vec!["A".into(), "Z".into()], [false, true])
+            (vec!["A".into(), "Z".into()], none.clone())
         );
         assert_eq!(
             lay(Place::HeaderAndTextBox),
-            (vec!["A".into(), "B".into(), "Z".into()], [false, true])
+            (vec!["A".into(), "B".into(), "Z".into()], none)
         );
     }
 
@@ -7502,13 +7583,12 @@ mod tests {
 
     #[test]
     fn space_above_at_the_top_of_a_page_is_kept_by_the_mode_and_what_starts_the_page() {
-        // Word's render of `E-space-before-top.docx` (mode 15): kept at the start of the
-        // document and of a section on a new page; dropped after flowing, after a page
-        // break, and for a page break before. Before mode 15 it is dropped at the start of
-        // a section too (contract-ec-data-processing-clauses-el, mode 14), and kept for a
-        // page break before that starts a new page, here after a table as in
-        // `E-table-vmerge-heights-14.docx` (mode 14, #714). A page break before that makes
-        // no new page, after a page break or at a section's start, drops it as before.
+        // Word's renders of `E-space-before-top.docx` in modes 11, 12, 14 and 15: kept at the
+        // start of the document and of a section on a new page; dropped after flowing and
+        // after a page break, and for a page break before in mode 15. Before mode 15 it is
+        // kept for a page break before that starts a new page, here after a table as in
+        // `E-table-vmerge-heights-14.docx` (#714), and dropped for one that makes no new page
+        // after a page break.
         let sections = |style| {
             let mut first = vec![lines(style, 1, spacing(24.0, 0.0))];
             first.extend((0..7).map(|_| lines(style, 1, spacing(0.0, 0.0))));
@@ -7544,11 +7624,11 @@ mod tests {
                 )]),
             ]
         };
-        for (mode, break_top, section_top) in [
-            (CompatMode::Word2003, 44.0, 20.0),
-            (CompatMode::Word2007, 44.0, 20.0),
-            (CompatMode::Word2010, 44.0, 20.0),
-            (CompatMode::Word2013, 20.0, 44.0),
+        for (mode, break_top) in [
+            (CompatMode::Word2003, 44.0),
+            (CompatMode::Word2007, 44.0),
+            (CompatMode::Word2010, 44.0),
+            (CompatMode::Word2013, 20.0),
         ] {
             let mut document =
                 Document::new(crate::ir::DocumentSettings::default().with_compat_mode(mode));
@@ -7564,12 +7644,132 @@ mod tests {
             let tops: Vec<f64> = laid.iter().map(|page| page[0].2).collect();
             assert_eq!(
                 tops,
-                [44.0, 20.0, break_top, 20.0, section_top],
+                [44.0, 20.0, break_top, 20.0, 44.0],
                 "{mode:?}: {laid:?}"
             );
             // The paragraph that ends in a page break shares page 3 with the one before it.
             assert_eq!(laid[2].iter().map(|f| f.0).collect::<Vec<_>>(), [10, 11]);
         }
+    }
+
+    #[test]
+    fn before_mode_15_the_space_above_a_page_takes_off_the_space_below_the_page_before() {
+        // #804: before mode 15 the space above a paragraph that starts a page by a page break
+        // before or by its section is what its space before has more than the space after of
+        // the paragraph before it: none of 6 pt after 6 (contract-ec-data-processing-clauses,
+        // mode 14) and of 12 after 12 (`E-wrap-parts-tab-12` case 03), 24 after none
+        // (`E-space-before-top-14`); 14 of 24 after 10, and none of 10 after 24. In mode 15 a
+        // section's first paragraph keeps all of it, and a page break before drops it.
+        let tops = |mode, after: f64, before: f64| {
+            let mut document =
+                Document::new(crate::ir::DocumentSettings::default().with_compat_mode(mode));
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let broken = spacing(before, after).with_page_break_before(true);
+            document.add_section(Section::new(setup()).with_blocks(vec![
+                lines(style, 1, spacing(0.0, after)),
+                lines(style, 1, broken),
+            ]));
+            document.add_section(Section::new(setup()).with_blocks(vec![lines(
+                style,
+                1,
+                spacing(before, 0.0),
+            )]));
+            let laid = pages(&document);
+            assert_eq!(laid.len(), 3, "{laid:?}");
+            [laid[1][0].2, laid[2][0].2]
+        };
+        for (after, before, space) in [
+            (6.0, 6.0, 0.0),
+            (0.0, 24.0, 24.0),
+            (10.0, 24.0, 14.0),
+            (24.0, 10.0, 0.0),
+        ] {
+            for mode in [
+                CompatMode::Word2003,
+                CompatMode::Word2007,
+                CompatMode::Word2010,
+            ] {
+                let top = 20.0 + space;
+                assert_eq!(
+                    tops(mode, after, before),
+                    [top; 2],
+                    "{mode:?} {after} {before}"
+                );
+            }
+            let kept = [20.0, 20.0 + before];
+            assert_eq!(
+                tops(CompatMode::Word2013, after, before),
+                kept,
+                "{after} {before}"
+            );
+        }
+    }
+
+    #[test]
+    fn before_mode_15_contextual_spacing_counts_for_the_space_above_a_page() {
+        // A hypothesis until a Word render (#804): contextual spacing leaves the space
+        // between two paragraphs of one style out, at a page break before too. 12 pt
+        // before after 20 pt after: with both contextual nothing stands above the second;
+        // with only the first, its own 12 pt do, as between the two on one page, less the
+        // 0 the first keeps below it.
+        for (second_contextual, top) in [(true, 20.0), (false, 32.0)] {
+            let mut document = Document::new(
+                crate::ir::DocumentSettings::default().with_compat_mode(CompatMode::Word2010),
+            );
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let first = spacing(0.0, 20.0).with_contextual_spacing(true);
+            let second = spacing(12.0, 0.0)
+                .with_page_break_before(true)
+                .with_contextual_spacing(second_contextual);
+            document.add_section(
+                Section::new(setup())
+                    .with_blocks(vec![lines(style, 1, first), lines(style, 1, second)]),
+            );
+            let laid = pages(&document);
+            assert_eq!(laid.len(), 2, "{laid:?}");
+            assert_eq!(laid[1][0].2, top, "{second_contextual}");
+        }
+    }
+
+    #[test]
+    fn no_automatic_space_stands_above_the_document_s_first_paragraph() {
+        // Word's render of `business/letter-cfo-controller-alert` (mode 14, #833): its first
+        // paragraph, with automatic spacing over 5 pt before, starts at the top margin. The
+        // paragraph after it has its automatic space, 14 pt, and so has the first of a
+        // section on a new page. Where the document turns automatic spacing off, the 5 pt
+        // stand.
+        let tops = |mode, flags: Vec<crate::ir::CompatFlag>| {
+            let settings = crate::ir::DocumentSettings::default()
+                .with_compat_mode(mode)
+                .with_compat_flags(flags);
+            let mut document = Document::new(settings);
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let auto = Spacing::default()
+                .with_before(Pt(5.0))
+                .with_before_auto(true)
+                .with_line(LineSpacing::Exact(Pt(20.0)));
+            let line = || lines(style, 1, ParagraphProps::default().with_spacing(auto));
+            document.add_section(Section::new(setup()).with_blocks(vec![line(), line()]));
+            document.add_section(Section::new(setup()).with_blocks(vec![line()]));
+            let tops = pages(&document).concat().into_iter().map(|f| f.2);
+            tops.collect::<Vec<f64>>()
+        };
+        let off = vec![crate::ir::CompatFlag::DoNotUseHTMLParagraphAutoSpacing];
+        assert_eq!(tops(CompatMode::Word2010, vec![]), [20.0, 54.0, 34.0]);
+        assert_eq!(tops(CompatMode::Word2013, vec![]), [20.0, 54.0, 34.0]);
+        assert_eq!(tops(CompatMode::Word2013, off), [25.0, 50.0, 25.0]);
     }
 
     #[test]
@@ -11444,7 +11644,7 @@ mod tests {
                 "list numbers that their format cannot represent are written in decimal",
                 "list numbers in words and ordinals in languages other than English and German \
                  are written in English",
-                "numbers in a format the layout does not write are written as decimal",
+                "note numbers in a format the layout does not write are written as decimal",
                 "note numbers that their format cannot represent are written as decimal",
                 "note numbers in words and ordinals in languages other than English and German \
                  are written in English",
@@ -11463,7 +11663,7 @@ mod tests {
                     unsupported: true,
                     ..none
                 },
-                "numbers in a format the layout does not write are written as decimal",
+                "note numbers in a format the layout does not write are written as decimal",
             ),
             (
                 Departures {
@@ -11488,6 +11688,48 @@ mod tests {
             report_note_numbers(&notes, &mut fonts);
             assert_eq!(messages(&fonts.into_report()), [message]);
         }
+    }
+
+    #[test]
+    fn note_numbers_and_fields_in_a_format_the_layout_does_not_write_are_reported_apart() {
+        use crate::ir::{Field, FieldKind, NoteKind, NoteProps, NumberFormat};
+        const NOTES: &str =
+            "note numbers in a format the layout does not write are written as decimal";
+        const FIELDS: &str = "numbers in a format the layout does not write are written as decimal";
+        // A paragraph with a footnote's reference, a PAGE field, or both, in a section that
+        // numbers its footnotes, and a field that writes the page number, in Hebrew letters
+        // (`hebrew1`), which the layout writes in decimal (#556).
+        let report = |note: bool, field: bool| {
+            let mut document = Document::default();
+            let style = document
+                .add_run_style(RunStyle::default().with_fonts(RunFonts::new("Officewright Test")));
+            let hebrew = || NumberFormat::Other("hebrew1".into());
+            let mut inlines = vec![Inline::text("A", style)];
+            if note {
+                let note = document.add_note(crate::ir::Note::new(NoteKind::Footnote, []));
+                inlines.push(Inline::note_reference(note, false, style));
+            }
+            if field {
+                inlines.push(Inline::Field(
+                    Field::new(FieldKind::Page, style).with_format(Some(hebrew())),
+                ));
+            }
+            let paragraph = Paragraph::new(style).with_inlines(inlines);
+            document.add_section(
+                Section::new(setup())
+                    .with_footnotes(NoteProps::footnotes().with_format(hebrew()))
+                    .with_blocks([paragraph.into()]),
+            );
+            let (_, report) = laid(&document, 10);
+            let mut decimal = messages(&report);
+            decimal.retain(|message| message.contains("decimal"));
+            decimal
+        };
+        // Each gets its own entry, which names notes for the notes.
+        assert_eq!(report(true, true), [NOTES, FIELDS]);
+        assert_eq!(report(true, false), [NOTES]);
+        assert_eq!(report(false, true), [FIELDS]);
+        assert!(report(false, false).is_empty());
     }
 
     #[test]
@@ -12925,9 +13167,15 @@ mod tests {
             width: Pt(40.0),
             character: '.',
             glyph: officewright_font::GlyphId::new(1),
+            space: None,
             pitch: 6.0,
         });
         assert_eq!(drawn(&leader), 7);
+        let DisplayItem::Leader(mut spaced) = leader else {
+            unreachable!("a leader");
+        };
+        spaced.space = Some(officewright_font::GlyphId::new(2));
+        assert_eq!(drawn(&DisplayItem::Leader(spaced)), 11);
     }
 
     #[test]
@@ -17914,6 +18162,109 @@ mod tests {
         // Page 2: the reference, the rest of the long note under the continuation
         // separator, then the short note.
         assert_eq!(texts(&pages[1]), ["A1", "N", "N", "N", "1", "N"]);
+    }
+
+    #[test]
+    fn only_the_layout_pass_whose_pages_are_kept_is_reported() {
+        use crate::ir::{
+            Field, FieldKind, NoteKind, NotePosition, NoteProps, NoteRestart, NoteSeparators,
+            NumberFormat, VerticalPosition,
+        };
+        // Issue #607: a section that numbers its footnotes again on each page, two on page
+        // 1, which shows NUMPAGES, and one after a page break. The first layout pass numbers
+        // the notes through the section, 1 to 3, and counts 1 page; the second, whose pages
+        // are kept, numbers them on their pages, 1, 2 and 1, and counts 2. The report gives
+        // what the second does: in decimal, in the test font, which has no digits, only 1
+        // and 2 are drawn with the missing-glyph shape; in hexadecimal from FFFE, FFFE and
+        // FFFF are written, and 10000, which hexadecimal cannot represent for Word, is not.
+        let lay = |format: NumberFormat, start: u16| {
+            let mut document = Document::default();
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let mark = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0))
+                    .with_vertical(VerticalPosition::Superscript),
+            );
+            document.set_note_separators(
+                NoteKind::Footnote,
+                NoteSeparators::default()
+                    .with_separator([holding(style, vec![Inline::separator(style)])]),
+            );
+            let notes =
+                [(); 3].map(|()| footnote(&mut document, (style, mark), 1, spacing(0.0, 0.0)));
+            let count = Paragraph::new(style)
+                .with_props(spacing(0.0, 0.0))
+                .with_inlines([Inline::Field(Field::new(FieldKind::NumPages, style))]);
+            let blocks = vec![
+                referencing(style, (0, 0), &[notes[0], notes[1]], spacing(0.0, 0.0)),
+                count.into(),
+                referencing(
+                    style,
+                    (0, 0),
+                    &[notes[2]],
+                    spacing(0.0, 0.0).with_page_break_before(true),
+                ),
+            ];
+            let paged = NoteProps::footnotes()
+                .with_position(NotePosition::PageBottom)
+                .with_restart(NoteRestart::EachPage)
+                .with_format(format)
+                .with_start(start);
+            document.add_section(
+                Section::new(setup())
+                    .with_footnotes(paged)
+                    .with_blocks(blocks),
+            );
+            noted_pages(&document)
+        };
+        let (pages, reported) = lay(NumberFormat::Decimal, 1);
+        let texts = |page: &Separated| -> Vec<String> {
+            page.1.iter().map(|(text, _)| text.clone()).collect()
+        };
+        assert_eq!(pages.len(), 2);
+        assert_eq!(texts(&pages[0]), ["A1", "2", "2", "1", "N", "2", "N"]);
+        assert_eq!(texts(&pages[1]), ["A1", "1", "N"]);
+        let common: Vec<&String> = reported
+            .iter()
+            .filter(|m| m.contains("of the Common script"))
+            .collect();
+        assert_eq!(
+            common,
+            [
+                "no font has 2 characters of the Common script, such as U+0031 '1'; the \
+              missing-glyph shape is drawn"
+            ],
+            "{reported:?}"
+        );
+        let (_, reported) = lay(NumberFormat::Hex, 0xFFFE);
+        assert!(
+            !reported.iter().any(|m| m.contains("cannot represent")),
+            "{reported:?}"
+        );
+        // Nor are the digits of 10000 reported: the hexadecimal numbers are letters, and
+        // NUMPAGES writes 2.
+        assert!(
+            reported
+                .iter()
+                .any(|m| m.starts_with("no font has 1 character of the Common script")),
+            "{reported:?}"
+        );
+        // What holds for every pass is reported too, though the first pass's report goes
+        // with its pages: a format the layout does not write.
+        let (_, reported) = lay(NumberFormat::Other("hebrew1".into()), 1);
+        assert_eq!(
+            reported
+                .iter()
+                .filter(|m| m.starts_with("note numbers in a format"))
+                .count(),
+            1,
+            "{reported:?}"
+        );
     }
 
     #[test]
