@@ -1465,6 +1465,8 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
     let mut fonts = Fonts::new(book);
     let mut shaper = Shaper::new();
     let sections = document.sections();
+    let counts = crate::pages::laid_columns(document);
+    let columned = |index: usize| Some((sections.get(index)?, *counts.get(index)?));
     let flow = crate::pages::flow(document, &mut fonts).map_err(|err| err.to_string())?;
     let setup_of = |section: usize| sections.get(section).map(|section| *section.page());
     let bound = |lines: usize| lines + 2 * sections.len() + 1;
@@ -1475,9 +1477,10 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
             // values fields show on pages.
             let mut lines = 0;
             for flowed in &flow {
-                let width = sections
-                    .get(flowed.section)
-                    .map_or(officewright_core::Pt(0.0), crate::pages::narrowest_column);
+                let width = columned(flowed.section)
+                    .map_or(officewright_core::Pt(0.0), |(section, count)| {
+                        crate::pages::narrowest_column(section, count)
+                    });
                 lines += match &flowed.content {
                     crate::pages::Content::Paragraph(paragraph, label) => {
                         crate::paragraph::lay_out_with(
@@ -1556,7 +1559,7 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
         }
     };
     for (number, page) in laid.pages.iter().enumerate() {
-        if let Some(problem) = areas_problem(page, sections) {
+        if let Some(problem) = areas_problem(page, &columned) {
             return Err(format!("page {number}: {problem}"));
         }
         let mut bottom = f64::NEG_INFINITY;
@@ -1603,8 +1606,8 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
                     page.section, fragment.paragraph, flowed.section
                 ));
             }
-            let column = sections.get(flowed.section).and_then(|section| {
-                crate::pages::column_body(section, area.column, (area.body.top, area.body.bottom))
+            let column = columned(flowed.section).and_then(|columns| {
+                crate::pages::column_body(columns, area.column, (area.body.top, area.body.bottom))
             });
             if column != Some(area.body) {
                 return Err(format!(
@@ -1738,16 +1741,20 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
     Ok(())
 }
 
-/// What is wrong with the areas of `page` as columns of `sections`, and with where the header
+/// What is wrong with the areas of `page` as columns of the sections `columned` gives with
+/// how many they are laid out in, and with where the header
 /// rows repeated on it are, if anything is: see [`check_pages`].
-fn areas_problem(page: &crate::pages::Page, sections: &[crate::ir::Section]) -> Option<String> {
+fn areas_problem<'d>(
+    page: &crate::pages::Page,
+    columned: &impl Fn(usize) -> Option<(&'d crate::ir::Section, usize)>,
+) -> Option<String> {
     if page.areas.is_empty() {
         return Some("no area".to_owned());
     }
     let mut before: Option<crate::pages::Area> = None;
     for (index, area) in page.areas.iter().enumerate() {
-        let column = sections.get(area.section).and_then(|section| {
-            crate::pages::column_body(section, area.column, (area.body.top, area.body.bottom))
+        let column = columned(area.section).and_then(|columns| {
+            crate::pages::column_body(columns, area.column, (area.body.top, area.body.bottom))
         });
         if column != Some(area.body) {
             return Some(format!(

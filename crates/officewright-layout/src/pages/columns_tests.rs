@@ -8,6 +8,7 @@ use std::ops::Range;
 
 use officewright_core::{Color, PageSize, Pt};
 
+use super::columns;
 use super::columns::column_body;
 use super::{Page, Paginated, paginate, paginate_wrapping};
 use crate::display::{DisplayItem, LineStyle};
@@ -252,7 +253,13 @@ fn columns_share_the_width_or_take_their_own_from_the_left_margin() {
     let of = |columns: Columns| {
         let section = Section::new(setup()).with_columns(columns);
         (0..50)
-            .map_while(|column| column_body(&section, column, (Pt(20.0), Pt(180.0))))
+            .map_while(|column| {
+                column_body(
+                    (&section, columns::column_count(&section)),
+                    column,
+                    (Pt(20.0), Pt(180.0)),
+                )
+            })
             .map(|body| {
                 assert_eq!((body.top, body.bottom), (Pt(20.0), Pt(180.0)));
                 (body.left.0, body.width.0)
@@ -1600,69 +1607,43 @@ fn a_long_footnote_is_laid_out_again_for_columns_of_another_width_up_to_a_bound(
 
 #[test]
 fn columns_a_continuous_section_follows_are_reported_as_not_balanced() {
-    let report =
-        |columns: Columns, blocks: &dyn Fn(RunStyleId) -> Vec<Block>, start, flag: Option<_>| {
-            let mode = flag.unwrap_or(CompatMode::Word2013);
-            let mut settings = DocumentSettings::default().with_compat_mode(mode);
-            if flag.is_some() {
-                let other = CompatFlag::Other("noColumnBalance".to_owned());
-                settings = settings.with_compat_flags([other]);
-            }
-            let mut document = Document::new(settings);
-            let style = document
-                .add_run_style(RunStyle::default().with_fonts(RunFonts::new("Officewright Test")));
-            document.add_section(
-                Section::new(setup())
-                    .with_columns(columns)
-                    .with_blocks(blocks(style)),
-            );
-            document.add_section(
-                Section::new(setup())
-                    .with_start(start)
-                    .with_blocks(one_line_each(style, 1)),
-            );
-            let (_, messages) = lay(&document);
-            messages.iter().any(|m| m.contains("not balanced"))
-        };
-    let four = |style| one_line_each(style, 4);
-    let broken = |style| {
-        vec![
-            paragraph(
-                style,
-                vec![Inline::text("A", style), Inline::column_break(style)],
-                exact(),
-            ),
-            lines(style, 2, exact()),
-        ]
+    // A line and a column break, then lines: eight fill the second column of the first page,
+    // and the others are on the next, whose columns Word balances before a continuous
+    // section, as the break is not on it.
+    let report = |after: usize, start, flag: Option<_>| {
+        let mode = flag.unwrap_or(CompatMode::Word2013);
+        let mut settings = DocumentSettings::default().with_compat_mode(mode);
+        if flag.is_some() {
+            let other = CompatFlag::Other("noColumnBalance".to_owned());
+            settings = settings.with_compat_flags([other]);
+        }
+        let mut document = Document::new(settings);
+        let style = document
+            .add_run_style(RunStyle::default().with_fonts(RunFonts::new("Officewright Test")));
+        let mut blocks = vec![broken_line(style, Inline::column_break)];
+        blocks.extend(one_line_each(style, after));
+        document.add_section(
+            Section::new(setup())
+                .with_columns(two())
+                .with_blocks(blocks),
+        );
+        document.add_section(
+            Section::new(setup())
+                .with_start(start)
+                .with_blocks(one_line_each(style, 1)),
+        );
+        let (_, messages) = lay(&document);
+        messages.iter().any(|m| m.contains("not balanced"))
     };
     let below = SectionStart::Continuous;
-    assert!(report(two(), &four, below, None));
-    assert!(report(
-        two(),
-        &|style| vec![lines(style, 2, exact())],
-        below,
-        None
-    ));
-    // One column, one line, columns a break ends, another start, or, before Word 2013, the
-    // option against it: Word balances nothing.
-    assert!(!report(Columns::default(), &four, below, None));
-    assert!(!report(
-        two(),
-        &|style| one_line_each(style, 1),
-        below,
-        None
-    ));
-    assert!(!report(two(), &broken, below, None));
-    assert!(!report(two(), &four, SectionStart::NextPage, None));
-    assert!(!report(two(), &four, below, Some(CompatMode::Word2010)));
-    assert!(report(two(), &four, below, Some(CompatMode::Word2013)));
-    // A break on the page before: the columns of the last page are balanced.
-    let broken_before = |style| {
-        let mut blocks = broken(style);
-        blocks.extend(one_line_each(style, 8));
-        blocks
-    };
-    assert!(report(two(), &broken_before, below, None));
+    assert!(report(10, below, None));
+    assert!(report(10, below, Some(CompatMode::Word2013)));
+    // Before Word 2013 the option against it, one line, a break on the page, another start:
+    // Word balances nothing.
+    assert!(!report(10, below, Some(CompatMode::Word2010)));
+    assert!(!report(9, below, None));
+    assert!(!report(8, below, None));
+    assert!(!report(10, SectionStart::NextPage, None));
 }
 
 #[test]
@@ -1753,33 +1734,115 @@ fn a_page_number_in_a_footnote_that_goes_on_to_another_page_is_reported() {
     assert_eq!(case(76, Some(false), 4, Columns::default()), (2, true));
 }
 
+/// A line that ends in a break.
+fn broken_line(style: RunStyleId, line_end: fn(RunStyleId) -> Inline) -> Block {
+    paragraph(
+        style,
+        vec![Inline::text("A", style), line_end(style)],
+        exact(),
+    )
+}
+
 #[test]
-fn a_continuous_section_in_or_after_columns_starts_a_new_page_and_is_reported() {
-    // A line, then a continuous section of a line, in the columns given. One column after
-    // another goes on; any other starts a page, also in the same columns.
-    let case = |first: Columns, second: Columns| {
+fn columns_that_a_continuous_section_break_joins_are_laid_out_in_one() {
+    // Two sections of a line, the first with a break after it where one is given: the width of
+    // the area each paragraph is in, page by page, and what the report says of columns.
+    // `E-rule-cell-width.docx`, `E-columns-fill.docx` and `E-columns-start.docx`.
+    const JOINED: &str = "text in columns that a continuous section break joins to another \
+                          section is laid out in one column";
+    const NEW_PAGE: &str = "a continuous section with another page size or other margins, or \
+                            after columns, starts on a new page";
+    type End = Option<fn(RunStyleId) -> Inline>;
+    let case = |(first, end): (Columns, End), (second, start, page): (Columns, _, PageSetup)| {
         let document = document(|style, _| {
+            let line = match end {
+                Some(end) => vec![broken_line(style, end)],
+                None => one_line_each(style, 1),
+            };
             vec![
-                Section::new(setup())
-                    .with_columns(first)
-                    .with_blocks(one_line_each(style, 1)),
-                Section::new(setup())
-                    .with_start(SectionStart::Continuous)
+                Section::new(setup()).with_columns(first).with_blocks(line),
+                Section::new(page)
+                    .with_start(start)
                     .with_columns(second)
                     .with_blocks(one_line_each(style, 1)),
             ]
         });
         let (laid, messages) = lay(&document);
-        let reported = messages
+        let width = |page: &Page, area: usize| page.areas[area].body.width.0;
+        let widths: Vec<Vec<f64>> = laid
+            .pages
             .iter()
-            .any(|m| m.contains("or after columns, starts on a new page"));
-        (laid.pages.len(), reported)
+            .map(|page| page.fragments.iter().map(|f| width(page, f.area)).collect())
+            .collect();
+        let said: Vec<&str> = [JOINED, NEW_PAGE]
+            .into_iter()
+            .filter(|said| messages.iter().any(|message| message == said))
+            .collect();
+        (widths, said)
     };
     let one = Columns::default;
-    assert_eq!(case(one(), one()), (1, false));
-    assert_eq!(case(one(), two()), (2, true));
-    assert_eq!(case(two(), one()), (2, true));
-    assert_eq!(case(two(), two()), (2, true));
+    let below = |columns: Columns| (columns, SectionStart::Continuous, setup());
+    let nothing = Vec::<&str>::new;
+    // On the page they share: columns below a section, above one, and both.
+    assert_eq!(
+        case((one(), None), below(one())),
+        (vec![vec![260.0; 2]], nothing())
+    );
+    for (first, second) in [(one(), two()), (two(), one()), (two(), two())] {
+        assert_eq!(
+            case((first, None), below(second)),
+            (vec![vec![260.0; 2]], vec![JOINED])
+        );
+    }
+    // Not joined: another start, and a page break between the two.
+    let next = (one(), SectionStart::NextPage, setup());
+    assert_eq!(
+        case((two(), None), next),
+        (vec![vec![120.0], vec![260.0]], nothing())
+    );
+    let page_break: End = Some(Inline::page_break);
+    assert_eq!(
+        case((two(), page_break), below(one())),
+        (vec![vec![120.0], vec![260.0]], nothing())
+    );
+    assert_eq!(
+        case((one(), page_break), below(two())),
+        (vec![vec![260.0], vec![120.0]], nothing())
+    );
+    // Columns on a page of their own, which other margins start.
+    let narrower = setup().with_margins(setup().margins().with_left(Pt(40.0)));
+    assert_eq!(
+        case((one(), None), (two(), SectionStart::Continuous, narrower)),
+        (vec![vec![260.0], vec![110.0]], vec![NEW_PAGE])
+    );
+}
+
+#[test]
+fn columns_with_a_column_break_are_laid_out_before_a_continuous_section() {
+    // Two lines with a column break between them, which keeps Word from balancing the columns
+    // (`E-columns-break.docx`, case 02a), then a continuous section, which starts a page: also
+    // one in columns, on a page of its own then.
+    for (columns, width) in [(Columns::default(), 260.0), (two(), 120.0)] {
+        let document = document(|style, _| {
+            let mut broken = vec![broken_line(style, Inline::column_break)];
+            broken.extend(one_line_each(style, 1));
+            vec![
+                Section::new(setup())
+                    .with_columns(two())
+                    .with_blocks(broken),
+                Section::new(setup())
+                    .with_start(SectionStart::Continuous)
+                    .with_columns(columns)
+                    .with_blocks(one_line_each(style, 1)),
+            ]
+        });
+        let (laid, messages) = lay(&document);
+        assert_eq!(laid.pages.len(), 2);
+        assert_eq!(laid.pages[0].areas.len(), 2);
+        assert_eq!(laid.pages[1].areas[0].body.width, Pt(width));
+        assert!(messages.iter().any(|m| m.contains("starts on a new page")));
+        assert!(!messages.iter().any(|m| m.contains("in one column")));
+    }
 }
 
 #[test]

@@ -38,12 +38,10 @@ mod footnotes;
 #[cfg(test)]
 mod wrap_tests;
 
-pub(crate) use columns::column_body;
 #[cfg(feature = "fuzzing")]
 pub(crate) use columns::narrowest_column;
-use columns::{
-    COLUMN_LAID_SHARE, MAX_COLUMN_LAID, NOTE_LAID_SHARE, column_count, reaches_into, separators,
-};
+use columns::{COLUMN_LAID_SHARE, MAX_COLUMN_LAID, NOTE_LAID_SHARE, reaches_into, separators};
+pub(crate) use columns::{column_body, laid_columns};
 use footnotes::{AreaNotes, NoteLayouts, Specials, Waiting};
 
 /// Lengths closer than this are equal, so that lines that reach the bottom of the body
@@ -549,6 +547,7 @@ fn paginate_wrapping<S: PageSink>(
             frame_budget: max_frame_drawn,
             table_budget: max_table_redrawn,
             wrap_budget: max_wrap_laid,
+            column_counts: laid_columns(document),
             column_budget: max_column_laid,
             note_budget: max_note_laid,
             frame_laid_budget: max_frame_laid,
@@ -1163,6 +1162,8 @@ struct Pager<'d, 'f, 'b, S> {
     /// What the body's paragraphs may still be laid out again for columns of another width,
     /// by [`paragraph_cost`]. Not kept at checkpoints either.
     column_budget: usize,
+    /// How many columns the text of each section is laid out in.
+    column_counts: Vec<usize>,
     /// What the footnotes may still be laid out again for areas of another width that they
     /// go on to, by [`layout_cost`]. Not kept at checkpoints either.
     note_budget: usize,
@@ -1709,6 +1710,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .to_owned(),
             );
         }
+        self.report_one_column(index, section);
         if let Some(start) = section.page_numbering().start() {
             self.next_number = start;
         }
@@ -1749,8 +1751,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .sections()
             .get(current.section)
             .filter(|previous| previous.page() == section.page());
-        let one_column = |section: &Section| column_count(section) == 1;
-        let goes_on = previous.is_some_and(one_column) && one_column(section);
+        let one_column = |section: usize| self.columns_of(section) == 1;
+        let goes_on = previous.is_some() && one_column(current.section) && one_column(index);
         match section.start() {
             // After a page break, the break makes the new page, when a paragraph follows.
             SectionStart::Continuous if after_break || goes_on => Ok(false),
@@ -1759,8 +1761,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 self.fonts.report_once(
                     ReportKind::FeatureUnsupported,
                     &location,
-                    "a continuous section with another page size, other margins or several \
-                     columns, or after columns, starts on a new page"
+                    "a continuous section with another page size or other margins, or after \
+                     columns, starts on a new page"
                         .to_owned(),
                 );
                 self.new_page(index)?;
@@ -3231,7 +3233,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .document
                     .sections()
                     .get(section)
-                    .and_then(|ir| column_body(ir, 0, (body.top, body.bottom)))
+                    .and_then(|ir| {
+                        let columns = (ir, self.columns_of(section));
+                        column_body(columns, 0, (body.top, body.bottom))
+                    })
                     .unwrap_or(body),
                 section,
                 column: 0,

@@ -28,7 +28,8 @@ use super::{Area, AreaNotes, Body, EPSILON, Flowed, Page, PageSink, Pager, body,
 use crate::display::{DisplayItem, LineItem, LineStyle, PageBox, Point};
 use crate::error::Result;
 use crate::ir::{
-    CompatFlag, CompatMode, Document, MAX_COLUMNS, Paragraph, Section, WORD_MAX_LENGTH,
+    Block, BreakKind, CompatFlag, CompatMode, Document, Inline, MAX_COLUMNS, Paragraph, Section,
+    SectionStart, WORD_MAX_LENGTH,
 };
 use crate::itemize::FieldValues;
 use crate::lines::Line;
@@ -70,7 +71,11 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
             let column = current.column + 1;
             let ir = self.document.sections().get(section)?;
             let area = Area {
-                body: column_body(ir, column, (current.body.top, current.body.bottom))?,
+                body: column_body(
+                    (ir, *self.column_counts.get(section)?),
+                    column,
+                    (current.body.top, current.body.bottom),
+                )?,
                 section,
                 column,
             };
@@ -86,6 +91,23 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
         self.cursor = area.body.top.0;
         self.above = None;
         self.continue_footnotes(section)
+    }
+
+    /// Reports section `index` where it has several columns and is laid out in one
+    /// ([`laid_columns`]).
+    pub(super) fn report_one_column(&mut self, index: usize, section: &Section) {
+        if column_count(section) > self.columns_of(index) {
+            let mut location = Location::default();
+            location.push(Step::Field("sections"));
+            location.push(Step::Index(index));
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                &location,
+                "text in columns that a continuous section break joins to another section is \
+                 laid out in one column"
+                    .to_owned(),
+            );
+        }
     }
 
     /// Reports the columns of the current page, which a continuous section follows, where
@@ -104,11 +126,7 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
             return;
         };
         let section = area.section;
-        let columns = self
-            .document
-            .sections()
-            .get(section)
-            .map_or(1, column_count);
+        let columns = self.columns_of(section);
         let lines: usize = page
             .fragments
             .iter()
@@ -186,17 +204,18 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
     /// Whether the text goes on from the current area to a new page.
     pub(super) fn in_last_column(&self) -> bool {
         let area = self.pages.last().and_then(|page| page.areas.last());
-        area.is_none_or(|area| {
-            let section = self.document.sections().get(area.section);
-            section.is_none_or(|section| area.column + 1 >= column_count(section))
-        })
+        area.is_none_or(|area| area.column + 1 >= self.columns_of(area.section))
+    }
+
+    /// How many columns the text of section `section` is laid out in ([`laid_columns`]).
+    pub(super) fn columns_of(&self, section: usize) -> usize {
+        self.column_counts.get(section).copied().unwrap_or(1)
     }
 
     /// The left and right edges of the current area, where it is one of several columns.
     pub(super) fn column_edges(&self) -> Option<(f64, f64)> {
         let area = self.pages.last()?.areas.last()?;
-        let section = self.document.sections().get(area.section)?;
-        (column_count(section) > 1).then(|| {
+        (self.columns_of(area.section) > 1).then(|| {
             let left = area.body.left.0;
             (left, left + area.body.width.0)
         })
@@ -252,7 +271,7 @@ pub(super) fn separators(document: &Document, page: &Page) -> Vec<DisplayItem> {
         .collect()
 }
 
-/// How many columns the text of `section` is in, 1 to [`MAX_COLUMNS`].
+/// How many columns `section` has, 1 to [`MAX_COLUMNS`].
 pub(super) fn column_count(section: &Section) -> usize {
     let columns = section.columns();
     let count = match columns.widths().len() {
@@ -262,19 +281,90 @@ pub(super) fn column_count(section: &Section) -> usize {
     count.clamp(1, usize::from(MAX_COLUMNS))
 }
 
-/// Column `column` of `section`, from `top` to `bottom` down the page, if it has so many:
+/// How many columns the text of each section of `document` is laid out in: those it has, or
+/// one where a continuous section break joins it to another section in a way that is not
+/// laid out yet, which is reported.
+///
+/// - The section goes on, on the same page, below a section laid out in one column.
+/// - A continuous section follows it, and no column break in it keeps Word from balancing
+///   its columns ([`Pager::report_unbalanced`]). With one, its columns are laid out, and
+///   the section that follows starts a new page.
+///
+/// In several columns, such a section would leave its page or the next one to itself, and
+/// take more pages than in one, as `E-rule-cell-width.docx`, `E-columns-fill.docx` and
+/// `E-columns-start.docx` show.
+pub(crate) fn laid_columns(document: &Document) -> Vec<usize> {
+    let sections = document.sections();
+    let continuous = |section: &Section| section.start() == SectionStart::Continuous;
+    let mut counts: Vec<usize> = Vec::with_capacity(sections.len());
+    // The section before, where it is laid out in one column.
+    let mut above: Option<&Section> = None;
+    for (index, section) in sections.iter().enumerate() {
+        let mut count = column_count(section);
+        if count > 1 {
+            let goes_on = continuous(section)
+                && above
+                    .is_some_and(|above| above.page() == section.page() && !ends_with_break(above));
+            let next = sections.get(index + 1);
+            let joined = goes_on
+                || (next.is_some_and(continuous)
+                    && !ends_with_break(section)
+                    && !has_column_break(section));
+            if joined {
+                count = 1;
+            }
+        }
+        above = (count == 1).then_some(section);
+        counts.push(count);
+    }
+    counts
+}
+
+/// The inlines of the paragraphs of `section`, those in its tables left out.
+fn paragraphs(section: &Section) -> impl DoubleEndedIterator<Item = &[Inline]> {
+    section.blocks().iter().map(|block| match block {
+        Block::Paragraph(paragraph) => paragraph.inlines(),
+        Block::Table(_) => &[],
+    })
+}
+
+/// Whether a page or column break is the last thing in `section`: what follows starts a page
+/// or a column whatever its section says.
+fn ends_with_break(section: &Section) -> bool {
+    let last = paragraphs(section).next_back().and_then(<[_]>::last);
+    let kind = last.and_then(|inline| match inline {
+        Inline::Break { kind, .. } => Some(kind),
+        _ => None,
+    });
+    matches!(kind, Some(BreakKind::Page | BreakKind::Column))
+}
+
+/// Whether a column break is in a paragraph of `section`.
+fn has_column_break(section: &Section) -> bool {
+    paragraphs(section).flatten().any(|inline| {
+        matches!(
+            inline,
+            Inline::Break {
+                kind: BreakKind::Column,
+                ..
+            }
+        )
+    })
+}
+
+/// Column `column` of `section`, laid out in `count` columns ([`laid_columns`]), from `top`
+/// to `bottom` down the page, if it has so many:
 /// the area between its margins, where it has one column, whatever width the document gives
 /// that; else columns of equal width, which take what the spaces between them leave, or
 /// those of their own widths, one after the other from the left margin, also past the right
 /// one (`E-columns-shape.docx` case 04). That columns the spaces leave nothing have no width
 /// is a hypothesis until a Word render.
 pub(crate) fn column_body(
-    section: &Section,
+    (section, count): (&Section, usize),
     column: usize,
     (top, bottom): (Pt, Pt),
 ) -> Option<Body> {
     let page = body(section.page());
-    let count = column_count(section);
     if column >= count {
         return None;
     }
@@ -304,11 +394,11 @@ pub(crate) fn column_body(
     })
 }
 
-/// The width of the narrowest column of `section`.
+/// The width of the narrowest column of `section`, laid out in `count`.
 #[cfg(feature = "fuzzing")]
-pub(crate) fn narrowest_column(section: &Section) -> Pt {
-    (0..column_count(section))
-        .filter_map(|column| column_body(section, column, (Pt(0.0), Pt(0.0))))
+pub(crate) fn narrowest_column(section: &Section, count: usize) -> Pt {
+    (0..count)
+        .filter_map(|column| column_body((section, count), column, (Pt(0.0), Pt(0.0))))
         .map(|body| body.width)
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .unwrap_or_default()
