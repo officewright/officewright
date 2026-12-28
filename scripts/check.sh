@@ -47,6 +47,9 @@ finish_beside() {
 }
 stop_beside() {
 	local i running
+	# Nobody may read the output any more (a closed terminal, `check.sh | head`): the steps are
+	# stopped all the same.
+	trap '' PIPE
 	# Only those: the number of a step that has ended may be another process's by now.
 	running=$'\n'$(jobs -pr)$'\n'
 	for ((i = 0; i < ${#beside_pids[@]}; i++)); do
@@ -54,8 +57,10 @@ stop_beside() {
 		*$'\n'"${beside_pids[i]}"$'\n'*) ;;
 		*) continue ;;
 		esac
-		step "${beside_names[i]}, stopped before its end"
-		tail -n 5 "$beside_logs/$i" || true
+		{
+			step "${beside_names[i]}, stopped before its end"
+			tail -n 5 "$beside_logs/$i"
+		} 2>/dev/null || true
 		kill "${beside_pids[i]}" 2>/dev/null || true
 	done
 	wait

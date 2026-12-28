@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -88,9 +89,9 @@ class CorpusJobs(unittest.TestCase):
 
 
 # Stands for every tool: logs its call, and fails when it starts as the pattern in FAKE_FAILURE
-# says, once FAKE_STEPS steps beside others have logged what FAKE_UNTIL says. Those print a line
-# and, a moment later, one to stderr, where unittest writes; they log "started", and "ended" or
-# "stopped".
+# says, once FAKE_STEPS lines of the log start with FAKE_UNTIL, or after a minute or more without
+# them. The steps beside others print a line and, a moment later, one to stderr, where unittest
+# writes; they log "started", and "ended" or "stopped".
 STUB = r"""#!/bin/sh
 call="${0##*/} $*"
 [ "${0##*/}" != taplo ] || call="$call, RUST_LOG=$RUST_LOG"
@@ -109,7 +110,11 @@ typos* | "taplo fmt"* | shellcheck* | actionlint* | check-added-files.sh* | \
 	;;
 esac
 case $call in $FAKE_FAILURE*)
-	while [ "$(grep -c "^$FAKE_UNTIL " "$FAKE_LOG")" -lt "$FAKE_STEPS" ]; do sleep 0.1; done
+	rounds=0
+	while [ "$(grep -c "^$FAKE_UNTIL " "$FAKE_LOG")" -lt "$FAKE_STEPS" ] && [ $rounds -lt 600 ]; do
+		sleep 0.1
+		rounds=$((rounds + 1))
+	done
 	# A step that has logged its end is gone a moment later.
 	[ "$FAKE_UNTIL" = started ] || sleep 1
 	echo "broken on purpose"
@@ -161,10 +166,10 @@ class Beside(unittest.TestCase):
         path.write_bytes(text.encode("utf-8"))
         path.chmod(0o755)
 
-    def run_script(self, host, failure="nothing", seconds="0.2", until=("started", 0)):
-        """The script's exit status, what it prints, its errors, and the calls it made."""
+    def prepare(self, host, failure="nothing", seconds="0.2", until=("started", 0)):
+        """The environment of a run on `host`, whose log is empty."""
         self.write("bin/rustc", f"#!/bin/sh\nprintf 'host: {host}\\n'\n")
-        self.log.unlink(missing_ok=True)
+        self.log.write_bytes(b"")
         env = {
             **os.environ,
             "PATH": str(self.tree / "bin") + os.pathsep + os.environ["PATH"],
@@ -176,14 +181,20 @@ class Beside(unittest.TestCase):
             "FAKE_STEPS": str(until[1]),
         }
         env.pop("CORPUS_JOBS", None)
+        return env
+
+    def logged(self):
+        return self.log.read_text(encoding="utf-8").splitlines()
+
+    def run_script(self, host, **how):
+        """The script's exit status, what it prints, its errors, and the calls it made."""
         done = subprocess.run(
-            [BASH, "scripts/check.sh"], cwd=self.tree, env=env,
+            [BASH, "scripts/check.sh"], cwd=self.tree, env=self.prepare(host, **how),
             capture_output=True, encoding="utf-8",
         )
         # It leaves none of the outputs it kept aside.
         self.assertEqual(list((self.tree / "temp").iterdir()), [])
-        log = self.log.read_text(encoding="utf-8").splitlines()
-        return done.returncode, done.stdout, done.stderr, log
+        return done.returncode, done.stdout, done.stderr, self.logged()
 
     def test_each_step_runs_once_and_is_printed_whole_before_the_corpus_runner(self):
         for host, beside in HOSTS.items():
@@ -237,6 +248,7 @@ class Beside(unittest.TestCase):
         after = out.split("broken on purpose\n")[1]
         for name, call in BESIDE.items():
             with self.subTest(name):
+                self.assertIn(f"\n==> {name}", after)
                 # What it had written, and it is gone before the script is.
                 (title,) = [line for line in after.splitlines() if line.startswith(f"==> {name}")]
                 self.assertTrue(title.endswith(", stopped before its end"), title)
@@ -245,6 +257,30 @@ class Beside(unittest.TestCase):
                 self.assertTrue(fnmatch.fnmatch(text[0], f"first line of {call}"), text)
                 stopped = [line for line in log if fnmatch.fnmatch(line, f"stopped {call}")]
                 self.assertEqual(len(stopped), 1, log)
+
+    def test_the_steps_are_stopped_when_nobody_reads_the_output_any_more(self):
+        # As `check.sh 2>&1 | head` does: the build fails after the reader has gone.
+        env = self.prepare(
+            LINUX, failure="cargo test --workspace", seconds="300", until=("closed", 1)
+        )
+        with subprocess.Popen(
+            [BASH, "scripts/check.sh"], cwd=self.tree, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
+        ) as run:
+            until = time.monotonic() + 60
+            calls = 0
+            while calls < len(BESIDE) and time.monotonic() < until:
+                time.sleep(0.1)
+                calls = len([line for line in self.logged() if line.startswith("started ")])
+            run.stdout.close()
+            with self.log.open("a", encoding="utf-8") as log:
+                log.write("closed now\n")
+            self.assertNotEqual(run.wait(), 0)
+        self.assertEqual(list((self.tree / "temp").iterdir()), [])
+        for call in BESIDE.values():
+            with self.subTest(call):
+                stopped = [line for line in self.logged() if fnmatch.fnmatch(line, f"stopped {call}")]
+                self.assertEqual(len(stopped), 1, self.logged())
 
     def test_a_step_that_has_ended_is_neither_stopped_nor_named_when_the_build_fails(self):
         status, out, _, log = self.run_script(
