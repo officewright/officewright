@@ -20,10 +20,11 @@ use super::{
 use crate::fonts::Fonts;
 use crate::ir::{
     Alignment, AnchoredObject, Block, BreakClear, Cell, Columns, Document, Field, FieldKind,
-    HeaderFooterSet, HorizontalAnchor, HorizontalPlacement, HorizontalReference, Inline, Ligatures,
-    Margins, Note, NoteKind, NoteSeparators, NumberFormat, ObjectContent, PageNumbering, PageSetup,
-    Paragraph, ParagraphProps, Row, RunFonts, RunStyle, RunStyleId, Section, Size, Table,
-    TableLayout, TableProps, TextBox, VerticalAnchor, VerticalPlacement, VerticalReference,
+    HeaderFooterSet, HorizontalAnchor, HorizontalPlacement, HorizontalReference, Inline,
+    InlineObject, Insets, Ligatures, Margins, Note, NoteKind, NoteSeparators, NumberFormat,
+    ObjectContent, PageNumbering, PageSetup, Paragraph, ParagraphProps, Row, RunFonts, RunStyle,
+    RunStyleId, Section, Size, Table, TableLayout, TableProps, TextBox, TextBoxFit, VerticalAnchor,
+    VerticalPlacement, VerticalReference,
 };
 use crate::itemize::{FieldValues, PageNumber};
 use crate::lines::{Line, PieceKind};
@@ -410,6 +411,57 @@ fn a_page_number_in_a_text_box_of_a_paragraph_that_goes_on_is_that_of_its_page()
         numbers += text.matches(&number).count();
     }
     assert_eq!(numbers, 120);
+}
+
+#[test]
+fn a_text_box_that_a_wider_page_number_makes_taller_leaves_its_page_less_of_the_footnote() {
+    // A note of sixty paragraphs, each a box in the text, fitted to its own: `A` and the
+    // page's number, which goes to a second line from page 100 on. The box, its line and what
+    // is below move with it: a page from 100 on holds fewer, none is lost or comes twice, and
+    // none is past the bottom of the body.
+    let of = |width: f64| -> Vec<(u32, usize)> {
+        let document = noted((97, NumberFormat::Decimal), Columns::default(), |style| {
+            let boxed = || {
+                let text = vec![Inline::text("A ", style), page_field(style)];
+                let shown = TextBox::new()
+                    .with_insets(Insets::default())
+                    .with_fit(TextBoxFit::ToText)
+                    .with_blocks([paragraph(style, text, exact())]);
+                let size = Size::new(Pt(width), Pt(20.0));
+                let object = InlineObject::new(ObjectContent::text_box(shown), size);
+                let line = ParagraphProps::default().with_widow_control(false);
+                paragraph(style, vec![Inline::Object(object)], line)
+            };
+            (0..60).map(|_| boxed()).collect()
+        });
+        let (laid, _) = lay_unchecked(&document);
+        let pages = laid.pages.iter().enumerate().map(|(index, page)| {
+            // Without the line of the body.
+            let shown: Vec<_> = texts(page)
+                .into_iter()
+                .skip(usize::from(index == 0))
+                .collect();
+            assert!(shown.iter().all(|(.., y)| *y < 180.0), "{shown:?}");
+            let text: String = shown.into_iter().map(|(text, ..)| text).collect();
+            let text = text.replace(' ', "");
+            let each = format!("A{}", page.number);
+            assert_eq!(text.replace(&each, ""), "", "page {}: {text}", page.number);
+            (page.number, text.matches(&each).count())
+        });
+        let pages: Vec<_> = pages.collect();
+        assert_eq!(pages.iter().map(|(_, count)| count).sum::<usize>(), 60);
+        pages
+    };
+    let on = |pages: &[(u32, usize)], number| pages.iter().find(|page| page.0 == number).copied();
+    let taller = (15..60).map(f64::from).map(of).find(|pages| {
+        let (before, after) = (on(pages, 99), on(pages, 100));
+        before
+            .zip(after)
+            .is_some_and(|(before, after)| before.1 > after.1)
+    });
+    let pages = taller.expect("a width that holds the number of page 99 beside the letter only");
+    let (_, before) = on(&pages, 99).expect("page 99");
+    assert_eq!(on(&pages, 100), Some((100, before / 2)), "{pages:?}");
 }
 
 /// An object floating over the text at its line that shows a box of `block`.
