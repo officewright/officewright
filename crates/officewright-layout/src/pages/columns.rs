@@ -260,6 +260,12 @@ impl PageBox {
             ..self
         }
     }
+
+    /// Whether the column is one of several: narrower than what the margins leave.
+    pub(super) fn has_columns(&self) -> bool {
+        let ([left, right], [from, _, to, _]) = (self.column, self.margins);
+        right - left < to - from - EPSILON
+    }
 }
 
 /// The lines between the columns of `page` where its section asks for them: in the middle of

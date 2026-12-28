@@ -19,7 +19,7 @@ use crate::ir::{
     HorizontalPlacement, HorizontalReference, ImageData, ImageFormat, Inline, Insets, LineSpacing,
     Margins, Note, NoteId, NoteKind, NotePosition, NoteProps, NoteSeparators, ObjectContent,
     PageSetup, Paragraph, ParagraphProps, Picture, PreferredWidth, Row, RunFonts, RunStyle,
-    RunStyleId, Section, SectionStart, Size, Spacing, Table, TableBorders, TableProps,
+    RunStyleId, Section, SectionStart, Size, Spacing, Table, TableBorders, TableLayout, TableProps,
     VerticalAnchor, VerticalPlacement, VerticalReference, Wrap,
 };
 use crate::report::LayoutReport;
@@ -2526,4 +2526,40 @@ fn header_rows_under_a_floating_table_wait_for_a_row_whose_footnote_has_no_room_
     let first = vec![20.0, 40.0, 60.0];
     assert_eq!(case(100.0), [[first.clone(), vec![100.0, 120.0]]]);
     assert_eq!(case(110.0), [vec![first, vec![]], vec![vec![20.0, 40.0]]]);
+}
+
+#[test]
+fn a_table_of_a_column_that_reaches_past_the_edge_of_its_page_is_reported() {
+    // Columns of 150 and 50 pt for a letter each, in the text or in a footnote: from the
+    // first column of the page, at 20, the second letter is at 175.4, and from the second, at
+    // 160, at 315.4, past the edge of the page of 300, where no reader sees it.
+    const PAST: &str = "a table, or what it holds, reaches past an edge of its page, and does not \
+                        show there";
+    let case = |second: bool, noted: bool| {
+        let document = noted_in(CompatMode::Word2013, two(), |style, note| {
+            let cell = || Cell::default().with_blocks([lines(style, 1, exact())]);
+            let table: Block = Table::default()
+                .with_props(TableProps::default().with_layout(TableLayout::Fixed))
+                .with_grid([Pt(150.0), Pt(50.0)])
+                .with_rows([Row::default().with_cells([cell(), cell()])])
+                .into();
+            let mut blocks = one_line_each(style, if second { 8 } else { 0 });
+            blocks.push(if noted {
+                referencing(style, note(table))
+            } else {
+                table
+            });
+            blocks
+        });
+        let (laid, messages) = lay(&document);
+        assert_eq!(laid.pages.len(), 1);
+        let texts = texts(&laid.pages[0]);
+        let right = texts.iter().map(|(_, x, _)| *x).fold(0.0, f64::max);
+        let told = messages.iter().filter(|message| *message == PAST).count();
+        (right, told)
+    };
+    for noted in [false, true] {
+        assert_eq!(case(false, noted), (175.4, 0), "{noted}");
+        assert_eq!(case(true, noted), (315.4, 1), "{noted}");
+    }
 }

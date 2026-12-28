@@ -2017,6 +2017,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 (FramePart::Table(drawn, _) | FramePart::Floating(drawn, _), _) => {
                     let mut table = drawn.items.clone();
                     tables::shift(&mut table, at.x.0, at.y.0);
+                    let ends = (at.y.0, at.y.0 + drawn.height.0);
+                    self.report_column_past_page_edge(&part.location, (ends, &table), &page);
                     items.extend(table);
                 }
                 (FramePart::Paragraph(..), Content::Table(..)) => {}

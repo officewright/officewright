@@ -411,6 +411,27 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }
     }
 
+    /// Reports, once, a table of the text, or of a footnote, in one of several columns of
+    /// `page` that draws `items` from `ends.0` down to `ends.1`, where it or what it holds
+    /// reaches past an edge of the page: one that keeps its widths may be wider than what the
+    /// page has from the last column on.
+    pub(super) fn report_column_past_page_edge(
+        &mut self,
+        location: &Location,
+        (ends, items): ((f64, f64), &[DisplayItem]),
+        page: &PageBox,
+    ) {
+        if page.has_columns() && past_page_edge(self.fonts, ends, items, page) {
+            self.fonts.report_once(
+                ReportKind::Overflow,
+                location,
+                "a table, or what it holds, reaches past an edge of its page, and does not \
+                 show there"
+                    .to_owned(),
+            );
+        }
+    }
+
     /// Reports, once, a floating table of the header or footer of `page` that its text from
     /// `top` to `bottom`, of the body or its footnotes, runs over.
     pub(super) fn report_over_frame_tables(&mut self, page: &Page, (top, bottom): (f64, f64)) {

@@ -3060,7 +3060,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             };
             let end = top + piece.drawn.height.0 + below;
             let fitted = (pieces == 0).then_some(width);
-            let drawn = (piece.drawn, prepared.positioned());
+            let drawn = (piece.drawn, &prepared);
             self.put_band((index, pieces), drawn, top, false, fitted);
             self.put_footnotes(notes, flowed.section, end)?;
             pieces += 1;
@@ -3349,7 +3349,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             );
         }
         for drawn in bands {
-            let drawn = (drawn, prepared.positioned());
+            let drawn = (drawn, prepared);
             self.put_band((index, *pieces), drawn, self.cursor, true, None);
             *pieces += 1;
         }
@@ -3390,13 +3390,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         );
     }
 
-    /// Puts piece `piece` of table `index`, `drawn`, on the current page with its top at
-    /// `top`; `repeated` when it is header rows repeated, and `fitted` as the fragment
-    /// says it.
+    /// Puts piece `piece` of table `index`, `prepared`, which draws `drawn`, on the current
+    /// page with its top at `top`; `repeated` when it is header rows repeated, and `fitted`
+    /// as the fragment says it.
     fn put_band(
         &mut self,
         (index, piece): (usize, usize),
-        (drawn, positioned): (Drawn, Option<&Location>),
+        (drawn, prepared): (Drawn, &Prepared<'d, '_>),
         top: f64,
         repeated: bool,
         fitted: Option<Pt>,
@@ -3407,9 +3407,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         };
         let mut items = drawn.items;
         tables::shift(&mut items, body.left.0, top);
-        if let (Some(location), Some(edges)) = (positioned, edges) {
+        if let Some(edges) = edges {
             let ends = (top, top + drawn.height.0);
-            self.report_past_page_edge(location, (ends, &items), &edges);
+            match prepared.positioned() {
+                Some(location) => self.report_past_page_edge(location, (ends, &items), &edges),
+                None => {
+                    let location = prepared.location();
+                    self.report_column_past_page_edge(location, (ends, &items), &edges);
+                }
+            }
         }
         let Some(page) = self.pages.last_mut() else {
             return;
