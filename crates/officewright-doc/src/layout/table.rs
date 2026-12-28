@@ -322,7 +322,10 @@ impl<'a> Translator<'a> {
                     .copied()
                     .unwrap_or_default()
             };
-            let width = at(end) - at(column);
+            let at_start = column == usize::from(head.grid_before());
+            let after = usize::from(head.grid_after());
+            let at_end = end.saturating_add(after) >= starts.len().saturating_sub(1);
+            let width = at(end) - at(column) - spaced(table, at_start, at_end);
             #[cfg(test)]
             super::work(|work| work.cell_widths += 1);
             column = end;
@@ -740,6 +743,26 @@ fn joined_grid(parts: &mut [Part]) -> Vec<Pt> {
             _ => Pt(0.0),
         })
         .collect()
+}
+
+/// What the spacing between the cells of a table takes from the columns of one of them, as the
+/// layout sets them apart: the spacing at each of its sides and, at the table's edges, the
+/// spacing again and the table's outer border there.
+fn spaced(table: &ir::TableProps, at_start: bool, at_end: bool) -> f64 {
+    let spacing = table.cell_spacing().0;
+    if spacing <= 0.0 {
+        return 0.0;
+    }
+    let edge = |at_edge: bool, side: ir::BorderSide| match side {
+        _ if !at_edge => 0.0,
+        ir::BorderSide::Line(border) if border.style() == ir::BorderStyle::Double => {
+            spacing + border.width().0 * 3.0
+        }
+        ir::BorderSide::Line(border) => spacing + border.width().0,
+        _ => spacing,
+    };
+    let borders = table.borders();
+    2.0 * spacing + edge(at_start, borders.start()) + edge(at_end, borders.end())
 }
 
 /// How many rows a table has.

@@ -294,8 +294,8 @@ struct Translator<'a> {
     link_bytes: usize,
     /// The width of the text the blocks being translated stand in: a column of their
     /// section's, a table cell's inside its margins, or a text box's inside its insets.
-    /// That of a cell is its columns' in the table's grid, which Word may widen or narrow
-    /// as it fits the table.
+    /// That of a cell is its columns' in the table's grid, less the spacing between the
+    /// table's cells, which Word may widen or narrow as it fits the table.
     text_width: Pt,
     /// The width of the text of the section being translated: [`text_width`](Self::text_width)
     /// in its body, and that of its notes, wherever their references are.

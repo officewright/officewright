@@ -293,6 +293,63 @@ fn spans_a_rule_across_its_paragraph_as_it_is_aligned() {
 }
 
 #[test]
+fn spans_a_rule_across_a_cell_that_stands_apart_from_the_others() {
+    // Columns of 100 pt and a spacing of 5 pt, 10 between two cells and at the table's edges,
+    // where its borders are besides: 1 pt at the start and three times 0.5 at the end.
+    let cell = |properties: &str| {
+        format!(
+            "<w:tc><w:tcPr>{properties}</w:tcPr><w:p>{}</w:p></w:tc>",
+            rule("width:0;height:1pt", "")
+        )
+    };
+    let table = |spacing: &str| {
+        format!(
+            r#"<w:tbl><w:tblPr><w:tblCellSpacing {spacing}/><w:tblBorders><w:left w:val="single" w:sz="8"/><w:right w:val="double" w:sz="4"/><w:insideV w:val="single" w:sz="24"/></w:tblBorders><w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr>{}{}{}</w:tr><w:tr><w:trPr><w:gridBefore w:val="1"/><w:gridAfter w:val="1"/></w:trPr>{}</w:tr><w:tr>{}</w:tr></w:tbl>"#,
+            cell(""),
+            cell(""),
+            cell(""),
+            cell(""),
+            cell(r#"<w:gridSpan w:val="3"/>"#),
+        )
+    };
+    let widths = |spacing: &str| -> Vec<f64> {
+        let body = format!("{}<w:p/>{SECTION}", table(spacing));
+        let translation = translate(&open(&body));
+        let ir::Block::Table(table) = &translation.document().sections()[0].blocks()[0] else {
+            panic!("a table first");
+        };
+        table
+            .rows()
+            .iter()
+            .flat_map(|row| row.cells())
+            .map(|cell| {
+                let ir::Block::Paragraph(paragraph) = &cell.blocks()[0] else {
+                    panic!("a paragraph");
+                };
+                (shape(&paragraph.inlines()[0]).1.width().0 * 1e6).round() / 1e6
+            })
+            .collect()
+    };
+    let (start, end) = (5.0 + 10.0 + 1.0, 5.0 + 10.0 + 1.5);
+    assert_eq!(
+        widths(r#"w:w="100" w:type="dxa""#),
+        [
+            100.0 - start,
+            90.0,
+            100.0 - end,
+            // The only cell of its row, between columns the row leaves out.
+            100.0 - 10.0 - 10.0 - 2.5,
+            300.0 - 10.0 - 10.0 - 2.5,
+        ]
+    );
+    // Cells that share their borders are as wide as their columns.
+    assert_eq!(
+        widths(r#"w:w="0" w:type="dxa""#),
+        [100.0, 100.0, 100.0, 100.0, 300.0]
+    );
+}
+
+#[test]
 fn spans_a_rule_across_the_cell_or_text_box_it_is_in() {
     let cell = format!(
         r#"<w:tbl><w:tblPr><w:tblCellMar><w:left w:w="100" w:type="dxa"/><w:right w:w="140" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="1440"/><w:gridCol w:w="2880"/><w:gridCol w:w="720"/></w:tblGrid><w:tr><w:trPr><w:gridBefore w:val="1"/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p>{}</w:p></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:tcMar><w:left w:w="0" w:type="dxa"/></w:tcMar></w:tcPr><w:p>{}</w:p></w:tc><w:tc><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl>"#,
