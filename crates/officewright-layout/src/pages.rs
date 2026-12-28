@@ -3848,7 +3848,7 @@ mod tests {
         RowHeight, RunFonts, RunStyle, RunStyleId, Spacing, Table, VerticalMerge,
     };
     use crate::report::LayoutReport;
-    use crate::testing::{book, minimal, with_combining_acute};
+    use crate::testing::{book, minimal};
 
     /// Pages 200 pt high, 300 wide, with 20 pt margins: a body 160 pt high, eight lines
     /// of 20 pt.
@@ -6170,7 +6170,8 @@ mod tests {
         use crate::ir::{HorizontalPlacement, HorizontalReference, VerticalPlacement};
         // Hypotheses, as no reference shows them. With no character before it, an anchor
         // is where its line starts, here 10 pt past the margin at 20 pt. A letter with a
-        // combining mark is one character, whose left is the letter's. A note reference
+        // combining mark the font lacks, drawn after it, is one character, whose left is the
+        // letter's. A note reference
         // that shows no number, as in a header, is passed over.
         let mut document = Document::default();
         let style = document.add_run_style(
@@ -6203,7 +6204,7 @@ mod tests {
         let first = paragraph(indented, vec![anchor.clone(), text("A")]);
         let marked = paragraph(
             spacing(0.0, 0.0),
-            vec![text("AA\u{301}"), anchor.clone(), text("A")],
+            vec![text("AA\u{302}"), anchor.clone(), text("A")],
         );
         let reference = paragraph(
             spacing(0.0, 0.0),
@@ -6227,7 +6228,7 @@ mod tests {
                     .with_headers(headers)
                     .with_blocks(blocks),
             );
-            let fonts = book(vec![with_combining_acute(minimal())]);
+            let fonts = book(vec![minimal()]);
             let mut fonts = Fonts::new(&fonts);
             let laid = paginate(&document, &mut fonts, &mut Shaper::new(), 10).expect("pages");
             let places: Vec<f64> = picture_places(&laid.pages[0])
