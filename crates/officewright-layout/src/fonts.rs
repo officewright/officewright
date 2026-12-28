@@ -76,6 +76,17 @@ pub(crate) struct PictureFont {
     substituted: bool,
 }
 
+/// What is known of a block of 256 characters in a face, a bit for each. A character with a
+/// glyph that the PDF cannot embed is in neither set, so that the glyph is reported wherever
+/// it is met.
+#[derive(Default)]
+struct Block {
+    /// The characters it has a glyph for that the PDF can embed.
+    has: [u64; 4],
+    /// The characters it has no glyph for.
+    lacks: [u64; 4],
+}
+
 /// The fonts of a layout run.
 pub(crate) struct Fonts<'a> {
     resolver: FontResolver<'a>,
@@ -95,11 +106,11 @@ pub(crate) struct Fonts<'a> {
     /// The faces that have a character, best first, by character, style and the first
     /// word of the requested family.
     covering: HashMap<(char, bool, bool, String), Vec<FaceId>>,
-    /// The characters [`has_glyph`](Self::has_glyph) found, a bit for each, by face and
-    /// block of 256 characters: a document asks for the same few again and again, and each
-    /// answer reads the face's character map from the start (#799). Those it did not find
-    /// are not kept, so that a glyph the PDF cannot embed is reported wherever it is met.
-    found: HashMap<(FaceId, u32), [u64; 4]>,
+    /// What [`has_glyph`](Self::has_glyph) found, by face and block of 256 characters: a
+    /// document asks for the same few again and again, and each answer reads the face's
+    /// character map from the start (#799). Unicode has 4,352 blocks, and only those of the
+    /// characters asked for are kept.
+    found: HashMap<(FaceId, u32), Block>,
     /// How many times [`has_glyph`](Self::has_glyph) asked a face, for its tests.
     #[cfg(test)]
     lookups: usize,
@@ -538,9 +549,19 @@ impl<'a> Fonts<'a> {
         let block = (id, code >> 8);
         // The word of the block's 256 bits and the bit in it.
         let (word, bit) = (((code >> 6) & 3) as usize, 1u64 << (code & 63));
-        let found = self.found.get(&block).and_then(|bits| bits.get(word));
-        if found.is_some_and(|bits| bits & bit != 0) {
-            return true;
+        let holds = |set: &[u64; 4]| set.get(word).is_some_and(|bits| bits & bit != 0);
+        let add = |set: &mut [u64; 4]| {
+            if let Some(bits) = set.get_mut(word) {
+                *bits |= bit;
+            }
+        };
+        if let Some(found) = self.found.get(&block) {
+            if holds(&found.has) {
+                return true;
+            }
+            if holds(&found.lacks) {
+                return false;
+            }
         }
         #[cfg(test)]
         {
@@ -550,6 +571,7 @@ impl<'a> Fonts<'a> {
             return false;
         };
         let Some(glyph) = face.face().glyph_id(ch) else {
+            add(&mut self.found.entry(block).or_default().lacks);
             return false;
         };
         let has = if report {
@@ -558,9 +580,7 @@ impl<'a> Fonts<'a> {
             face.face().check_subset_glyph(glyph).is_ok()
         };
         if has {
-            if let Some(bits) = self.found.entry(block).or_default().get_mut(word) {
-                *bits |= bit;
-            }
+            add(&mut self.found.entry(block).or_default().has);
         }
         has
     }
@@ -953,10 +973,10 @@ mod tests {
     }
 
     #[test]
-    fn a_face_is_asked_once_for_a_character_it_has() {
-        // Issue #799: a document asks for the same characters again and again. The test
-        // font has a space and "A", not "B", nor the characters whose codes share the low
-        // byte or the low six bits of "A".
+    fn a_face_is_asked_once_for_a_character_it_has_or_lacks() {
+        // Issues #799 and #954: a document asks for the same characters again and again. The
+        // test font has a space and "A", not "B", nor the characters whose codes share the
+        // low byte or the low six bits of "A".
         let book = book(vec![minimal(), renamed(minimal(), "Officewright Else")]);
         let mut fonts = Fonts::new(&book);
         let id = fonts.choose("Officewright Test", false, false).face;
@@ -967,9 +987,12 @@ mod tests {
         assert_eq!(fonts.lookups, 1);
         assert!(fonts.has_glyph(id, ' '));
         assert_eq!(fonts.lookups, 2);
-        for lacking in ['B', '\u{1}', '\u{81}', '\u{141}', '\u{10041}'] {
-            assert!(!fonts.has_glyph(id, lacking), "{lacking:?}");
+        let lacking = ['B', '\u{1}', '\u{81}', '\u{141}', '\u{10041}'];
+        for ch in lacking.repeat(3) {
+            assert!(!fonts.has_glyph(id, ch), "{ch:?}");
         }
+        assert_eq!(fonts.lookups, 2 + lacking.len());
+        assert!(fonts.has_glyph(id, 'A'));
         // Each face is asked for itself.
         let other = fonts.choose("Officewright Else", false, false).face;
         let other = other.expect("the other font");
@@ -977,6 +1000,25 @@ mod tests {
         let before = fonts.lookups;
         assert!(fonts.has_glyph(other, 'A'));
         assert_eq!(fonts.lookups, before + 1);
+    }
+
+    #[test]
+    fn a_glyph_that_cannot_be_embedded_is_reported_wherever_it_is_met() {
+        // The face has a glyph for "A", which subsetting refuses. What the face lacks is
+        // remembered (#954), but not this, or no page would report it: the first to ask
+        // leaves the character out, and the pages of the second are dropped.
+        let book = book(vec![crate::testing::with_damaged_glyph(minimal(), 2)]);
+        let mut fonts = Fonts::new(&book);
+        let id = fonts.choose("Officewright Test", false, false).face;
+        let id = id.expect("the test font");
+        let mark = fonts.mark();
+        assert!(!fonts.has_glyph_to_add(id, 'A'));
+        assert_eq!(fonts.report.len(), 0);
+        for _ in 0..2 {
+            fonts.rewind(&mark);
+            assert!(!fonts.has_glyph(id, 'A'));
+            assert_eq!(fonts.report.len(), 1);
+        }
     }
 
     #[test]
