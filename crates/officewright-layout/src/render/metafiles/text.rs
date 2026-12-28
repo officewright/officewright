@@ -16,6 +16,7 @@ use unicode_script::{Script, UnicodeScript};
 use super::super::{
     Bounds, Drawn, PDF_LIMIT, Painter, SYNTHETIC_BOLD_STROKE, SYNTHETIC_ITALIC_SKEW,
 };
+use super::cut::shape;
 use super::{Place, Reached, shows};
 use crate::display::{Decoration, decoration};
 use crate::fonts::{Choice, PictureFont};
@@ -238,10 +239,9 @@ impl Painter<'_, '_, '_> {
         if !seen {
             return Ok(ended);
         }
-        let within = lie.box_around(visible);
         if let Some(color) = text.background {
             let bar = ((left, low.1), (line.length, high.1 - low.1));
-            drawn.extend(lie.bar(bar, &within).map(|bar| Drawn::Fill(bar, color)));
+            drawn.extend(lie.bar(bar, visible).map(|bar| Drawn::Fill(bar, color)));
         }
         let glyphs = self.runs(&line, (left, baseline), &sized, (lie, visible), text.color);
         drawn.extend(glyphs.map_err(|why| (why, true))?);
@@ -253,7 +253,7 @@ impl Painter<'_, '_, '_> {
         for (_, which) in lines.into_iter().filter(|(asked, _)| *asked) {
             let (middle, thick) = decoration(face.face(), which, unit);
             let bottom = baseline + middle - thick / 2.0;
-            let bar = lie.bar(((left, bottom), (line.length, thick)), &within);
+            let bar = lie.bar(((left, bottom), (line.length, thick)), visible);
             drawn.extend(bar.map(|bar| Drawn::Fill(bar, text.color)));
         }
         said.append(&mut own);
@@ -547,34 +547,27 @@ impl Lie {
             && turned.least.1 <= around.most.1 - SEEN
     }
 
-    /// The box from `corner`, `length` along the line and `height` up, cut to `within`; `None`
-    /// when nothing of it is left.
+    /// What shows in `visible` of the box from `corner`, `length` along the line and `height`
+    /// up; `None` when nothing does.
     fn bar(
         &self,
         (corner, (length, height)): ((f64, f64), (f64, f64)),
-        within: &Reached,
+        visible: Bounds,
     ) -> Option<pdf::GraphicsPath> {
+        let within = self.box_around(visible);
         let (left, bottom) = (corner.0.max(within.least.0), corner.1.max(within.least.1));
         let right = (corner.0 + length).min(within.most.0);
         let top = (corner.1 + height).min(within.most.1);
         if !(left < right && bottom < top) {
             return None;
         }
-        let point = |x, y| {
-            let (x, y) = self.of((x, y));
-            (Pt(x), Pt(y))
-        };
-        let (x, y) = point(left, bottom);
         if self.degrees == 0.0 {
+            let (x, y) = self.of((left, bottom));
             let (width, height) = (Pt(right - left), Pt(top - bottom));
-            return Some(pdf::GraphicsPath::rect(x, y, width, height));
+            return Some(pdf::GraphicsPath::rect(Pt(x), Pt(y), width, height));
         }
-        let mut path = pdf::GraphicsPath::new(x, y);
-        for (x, y) in [point(right, bottom), point(right, top), point(left, top)] {
-            path.line_to(x, y);
-        }
-        path.close();
-        Some(path)
+        let corners = [(left, bottom), (right, bottom), (right, top), (left, top)];
+        shape(corners.map(|corner| self.of(corner)), visible)
     }
 }
 
@@ -1091,6 +1084,38 @@ mod tests {
         // From the picture's left edge to its right, and at its upper edge.
         assert_eq!(lines[0], "fill Nonzero 0 90 100 10 re");
         assert_eq!(lines[1], "text \"A\" 20 at -10 95 [0.0]");
+    }
+
+    #[test]
+    fn the_bars_of_a_turned_text_end_at_the_edges_of_what_shows() {
+        let asked = Asked {
+            turned: 450,
+            flags: [0, 1, 1, 0],
+            ..PLAIN
+        };
+        let set = [vec![align(24)], font(asked)].concat();
+        // From the middle to past the upper right corner, and from past the lower left one.
+        for (at, bars) in [([50, 50], 3), ([-20, 120], 3), ([150, 150], 0)] {
+            let lines = drawn(&[&set, &[write("AAAAAAAAAA", at, &[])]]);
+            let fills: Vec<&String> = lines
+                .iter()
+                .filter(|line| line.starts_with("fill"))
+                .collect();
+            assert_eq!(fills.len(), bars, "{lines:?}");
+            for fill in fills {
+                let numbers = fill.split(' ').filter_map(|word| word.parse::<f64>().ok());
+                let numbers: Vec<f64> = numbers.collect();
+                assert!(numbers.len() >= 8, "{fill}");
+                assert!(
+                    numbers.iter().all(|at| (0.0..=100.0).contains(at)),
+                    "{fill}"
+                );
+                assert!(
+                    numbers.iter().any(|at| *at == 0.0 || *at == 100.0),
+                    "{fill}"
+                );
+            }
+        }
     }
 
     #[test]

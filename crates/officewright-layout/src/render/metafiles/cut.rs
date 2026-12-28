@@ -111,19 +111,25 @@ struct Line {
     edges: Edges,
 }
 
+/// What is in `visible` of the shape with these corners of the page; `None` when nothing is.
+pub(super) fn shape(corners: [At; 4], visible: Bounds) -> Option<pdf::GraphicsPath> {
+    let mut outlines = vec![corners.map(Node::straight).to_vec()];
+    for side in Edges::of(visible).sides() {
+        outlines = side.keep(outlines, false);
+    }
+    let mut out = Written::default();
+    for outline in &outlines {
+        out.outline(outline);
+    }
+    out.path
+}
+
 impl<'p> Cutter<'p> {
     /// Cuts the paths of a picture at `place`, of which only `visible` shows, for `left` units
     /// at most.
     pub(super) fn new(place: &'p Place, visible: Bounds, left: usize) -> Self {
-        let (x, y, width, height) = visible;
-        Self {
-            place,
-            edges: Edges {
-                least: (x.0, y.0),
-                most: (x.0 + width.0, y.0 + height.0),
-            },
-            left,
-        }
+        let edges = Edges::of(visible);
+        Self { place, edges, left }
     }
 
     fn spend(&mut self, units: usize) -> Result<(), TooMany> {
@@ -570,6 +576,13 @@ impl Node {
 }
 
 impl Edges {
+    fn of((x, y, width, height): Bounds) -> Self {
+        Self {
+            least: (x.0, y.0),
+            most: (x.0 + width.0, y.0 + height.0),
+        }
+    }
+
     /// The box with every edge `by` farther out.
     fn widened(self, by: f64) -> Self {
         Self {
