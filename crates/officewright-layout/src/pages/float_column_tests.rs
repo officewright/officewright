@@ -444,6 +444,41 @@ fn header_rows_are_not_left_alone_in_a_column_a_floating_table_reaches_into() {
 }
 
 #[test]
+fn a_table_left_without_its_header_rows_by_a_floating_table_only_does_not_end_the_column() {
+    // A line, a header row of 30 and a row of 110 fill the first column, and a last row that
+    // may not split goes to the second, of 160. One of 140 has no room below the header row in any
+    // column: the header row is left off, and the paragraph after the table starts the next
+    // page. One of 100 has none only as a floating table takes the first 40 of the column:
+    // that Word ends the column there too is not measured, so the paragraph stays, and the
+    // report names that the header row is not repeated.
+    let place = |last: f64, reaching: bool| {
+        let (pages, report) = columned(two(), |style| {
+            let header = row(style, 30.0).with_header(true);
+            let last = row(style, last).with_cant_split(true);
+            let rows = vec![header, row(style, 110.0), last];
+            let mut blocks = Vec::new();
+            if reaching {
+                blocks.push(floating(style, (100.0, 40.0), on_page(150.0, 20.0)));
+            }
+            blocks.push(line(style, "B"));
+            blocks.push(table_of(rows, 60.0, None).into());
+            blocks.push(line(style, "A"));
+            blocks
+        });
+        let after = pages.iter().enumerate().find_map(|(number, page)| {
+            let (x, _) = *starts(page, "A").first()?;
+            Some((number, x))
+        });
+        let named = report.iter().any(|(_, message)| {
+            message.starts_with("table header rows are not repeated on a page")
+        });
+        (after, named)
+    };
+    assert_eq!(place(140.0, false), (Some((1, 20.0)), false));
+    assert_eq!(place(100.0, true), (Some((0, 160.0)), true));
+}
+
+#[test]
 fn a_table_fitted_to_the_next_column_starts_below_what_its_new_width_meets() {
     // As wide as its column: 80 in the first, which is full, and from 120 to 240 in the
     // second, where a floating table stands from 220.

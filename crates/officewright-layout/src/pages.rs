@@ -1249,14 +1249,15 @@ struct Checkpoint {
 /// out again for the number of a page costs, by [`layout_cost`], where they have a `PAGE`
 /// field; their layout, made once, or with such a field for each number; whether one of them
 /// was cut over pages, so that they take more than a page's body and are never repeated; and
-/// whether they were left off the current page for taking more than its body. Their height,
-/// the room they leave and what drawing them costs are checked before they are copied onto a
-/// page, so that header rows that are not repeated cost nothing more on the pages after.
+/// whether they were left off the current page such that what follows a table ending there
+/// starts the next ([`Pager::repeat_header`]). Their height, the room they leave and what
+/// drawing them costs are checked before they are copied onto a page, so that header rows
+/// that are not repeated cost nothing more on the pages after.
 struct Repeats {
     numbered: Option<usize>,
     laid: Option<LaidHeader>,
     cut: bool,
-    too_tall: bool,
+    ends_page: bool,
 }
 
 /// Whether a cell of `rows` has a `PAGE` field, at any depth of tables.
@@ -1297,7 +1298,7 @@ impl Repeats {
             numbered: rows_have_page_field(rows).then(|| rows_cost(document, rows)),
             laid: None,
             cut: false,
-            too_tall: false,
+            ends_page: false,
         }
     }
 }
@@ -2974,11 +2975,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// a Word render: header rows that fit at the foot of a page where nothing of the row
     /// after them does stay there, and are repeated at the top of the next. A table that
     /// ends on a page it went on to without its header rows, as they alone take more than
-    /// the page's body, ends that page: what follows it starts on the next (Word's render
-    /// of `E-table-header-repeat-tall.docx`, whose last paragraph Word puts on a page of
-    /// its own; a hypothesis until a Word render for header rows cut over pages). Returns
-    /// the page of its first piece, its number of pieces, and whether it ends its last
-    /// page so.
+    /// the page's body or leave it no room for a row that may not split, ends that page:
+    /// what follows it starts on the next (Word's renders of
+    /// `E-table-header-repeat-tall.docx` and of case 02 of `E-table-header-repeat-off.docx`,
+    /// which put the paragraph after the table on a page of its own; a hypothesis until a
+    /// Word render for header rows cut over pages). Returns the page of its first piece, its
+    /// number of pieces, and whether it ends its last page so.
     fn place_table(
         &mut self,
         (flow, index): (&[Flowed<'d>], usize),
@@ -3260,7 +3262,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         Ok(Some((
             first_place.unwrap_or_else(|| self.here()),
             pieces,
-            repeats.too_tall,
+            repeats.ends_page,
         )))
     }
 
@@ -3413,11 +3415,21 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// that of their page, and take the height they have with it (a hypothesis until a Word
     /// render, as no reference has one there), and drawn on every page, within what table
     /// rows may draw again. The columns keep the widths they have from the table's start.
-    /// They are not repeated on a page they alone take more than (`repeats.too_tall`), with
-    /// the number they were laid out for last or with that of the page, nor
-    /// on one where they leave no room for the least of the band after them (reported): a
-    /// hypothesis until a Word render, as such a page would hold them and a row running off
-    /// it.
+    ///
+    /// They are not repeated on a page they alone take more than, with the number they were
+    /// laid out for last or with that of the page, nor on one where they leave no room for a
+    /// row that may not split and fits the page without them. What follows a table that ends
+    /// on such a page starts the next one, though the table leaves room (`repeats.ends_page`).
+    /// Measured in Word's renders of `E-table-header-repeat-tall.docx` for the first and of
+    /// `E-table-header-repeat-off.docx` (case 02, #718) for the second, where that row is the
+    /// table's last; that more rows after it change nothing is a hypothesis, as they do not
+    /// after header rows that are too tall.
+    ///
+    /// They are not repeated either where they leave no room for the least of a row that may
+    /// split, or of one taller than the page, or where it is a floating table that leaves the
+    /// two no room, as such a page would hold them and a row running off it. No Word render
+    /// shows such a page: that is a hypothesis, and so is that what follows a table ending
+    /// there stays on it, so the report names it.
     ///
     /// The rest of a footnote going on from the page before takes its room before them, as
     /// before any text: page 2 of Word's render of `E-footnote-longer-than-page.docx` holds
@@ -3434,7 +3446,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         pieces: &mut usize,
     ) -> Result<HeaderRows> {
         // Header rows one of which was cut over pages take more than a page's body.
-        repeats.too_tall = header > 0 && band >= header && repeats.cut;
+        repeats.ends_page = header > 0 && band >= header && repeats.cut;
         if header == 0 || band < header || repeats.cut {
             return Ok(HeaderRows::LeftOut);
         }
@@ -3453,7 +3465,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             self.number_header(prepared, repeats, section)
         };
         if too_tall(repeats) {
-            repeats.too_tall = true;
+            repeats.ends_page = true;
             return Ok(HeaderRows::LeftOut);
         }
         let height = repeats.laid.as_ref().map_or(0.0, |laid| laid.height);
@@ -3481,7 +3493,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let next = laid.get_or_insert_with(|| prepared.lay_out(band, &mut context));
         // The border below them is the one above the band after them: counted once. A row
         // that stays on one page, and fits a page alone, is kept whole: below the header
-        // rows, or on the page without them (a hypothesis until a Word render).
+        // rows, or on the page without them.
         let above = height - prepared.header_below();
         prepared.put_under(next, None);
         let whole =
@@ -3505,13 +3517,17 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             self.table_budget = self
                 .table_budget
                 .saturating_sub(prepared.header_line_cells());
-            self.fonts.report_once(
-                ReportKind::FeatureUnsupported,
-                prepared.location(),
-                "table header rows are not repeated on a page where they leave no room for \
-                 the row after them"
-                    .to_owned(),
-            );
+            if whole && above + least > room {
+                repeats.ends_page = true;
+            } else {
+                self.fonts.report_once(
+                    ReportKind::FeatureUnsupported,
+                    prepared.location(),
+                    "table header rows are not repeated on a page where they leave no room for \
+                     the row after them"
+                        .to_owned(),
+                );
+            }
             return Ok(HeaderRows::LeftOut);
         }
         if self.holds_continued_notes() || self.objects_reach_in() {
@@ -5606,7 +5622,7 @@ mod tests {
             ]));
             rows
         });
-        assert_eq!(kept_whole, (vec![8, 1], 0, true));
+        assert_eq!(kept_whole, (vec![8, 1], 0, false));
         // One taller than a page, of ten lines, is cut below the header row repeated: seven
         // lines on page 2, three on page 3.
         let kept_tall = laid(&|style| {
@@ -6728,14 +6744,7 @@ mod tests {
                 Vec::new,
             )
             .expect("pages");
-            let noted = messages(&fonts.into_report())
-                .iter()
-                .any(|message| message.starts_with("table header rows are not repeated on a page"));
-            assert_eq!(
-                (laid.headers_copied, noted),
-                (copied, copied == 0),
-                "{width}"
-            );
+            assert_eq!(laid.headers_copied, copied, "{width}");
         }
     }
 
@@ -6954,6 +6963,80 @@ mod tests {
         // A header row cut over pages, the table going on to a page past it: so too
         // (hypothesis until a Word render).
         assert_eq!(counts(&header(&[10]), 9, true), [1, 1, 7, 3, 1]);
+    }
+
+    #[test]
+    fn a_table_that_ends_without_its_header_rows_for_a_row_kept_whole_ends_the_page() {
+        // Word's render of `E-table-header-repeat-off.docx` (case 02, #718): header rows that
+        // leave a page no room for a row that may not split are left off it, and the
+        // paragraph after the table, which ends there, starts the next page, though the table
+        // leaves room. Each case: a table of two header rows of three lines, a row of a line,
+        // and the rows `rows` gives, then a line, or none; how many paragraphs each page has,
+        // and whether the report says that header rows are not repeated.
+        let laid = |rows: &dyn Fn(RunStyleId) -> Vec<Row>, after: bool| {
+            let document = document(|style| {
+                let header = |_| row_of(style, &[3], false).with_header(true);
+                let mut table: Vec<Row> = (0..2).map(header).collect();
+                table.push(row_of(style, &[1], false));
+                table.extend(rows(style));
+                let mut blocks = vec![table_with(table, 0.0).into()];
+                if after {
+                    blocks.push(lines(style, 1, spacing(0.0, 0.0)));
+                }
+                one_section(blocks)
+            });
+            let (laid, report) = super::tests::laid(&document, 100);
+            let counts: Vec<usize> = laid
+                .expect("pages")
+                .pages
+                .iter()
+                .map(|page| page.fragments.len())
+                .collect();
+            let noted = messages(&report)
+                .iter()
+                .any(|message| message.starts_with("table header rows are not repeated on a page"));
+            (counts, noted)
+        };
+        let whole = |count: usize| {
+            move |style: RunStyleId| vec![row_of(style, &[count], false).with_cant_split(true)]
+        };
+        // Page 1 has a line left, and page 2 two below the header rows, which a row of five
+        // lines does not fit.
+        assert_eq!(laid(&whole(5), true), (vec![3, 1, 1], false));
+        // At the end of the document that makes no page.
+        assert_eq!(laid(&whole(5), false), (vec![3, 1], false));
+        // Rows after it stand on its page (a hypothesis until a Word render).
+        let more = |style: RunStyleId| {
+            let mut rows = whole(5)(style);
+            rows.push(row_of(style, &[1], false));
+            rows
+        };
+        assert_eq!(laid(&more, true), (vec![3, 2, 1], false));
+        // Where they take the table to a page that its header rows are repeated on, the
+        // paragraph follows it there.
+        let on = |style: RunStyleId| {
+            let mut rows = whole(5)(style);
+            rows.extend((0..4).map(|_| row_of(style, &[1], false)));
+            rows
+        };
+        assert_eq!(laid(&on, true), (vec![3, 4, 4], false));
+        // A row of two lines fits below the header rows, which are repeated: the paragraph
+        // follows the table, on the next page only as this one is full.
+        assert_eq!(laid(&whole(2), true), (vec![3, 3, 1], false));
+        // A row that may split, of a line with margins of 15 pt above and below, for which the
+        // header rows leave no room, goes on without them too. The paragraph after the table
+        // follows it there, and the report names that they are not repeated: how Word lays
+        // out such a page is not measured.
+        let cut = |style: RunStyleId| {
+            let margins = crate::ir::CellMargins::default()
+                .with_top(Pt(15.0))
+                .with_bottom(Pt(15.0));
+            let cell = Cell::default()
+                .with_margins(Some(margins))
+                .with_blocks([lines(style, 1, spacing(0.0, 0.0))]);
+            vec![Row::default().with_cells([cell])]
+        };
+        assert_eq!(laid(&cut, true), (vec![3, 2], true));
     }
 
     #[test]
@@ -18644,8 +18727,8 @@ mod tests {
     #[test]
     fn a_row_its_header_rows_never_leave_room_goes_beside_the_rest_of_a_footnote() {
         // A header row of seven lines (140 pt) leaves a page 20 pt, too little for the row of
-        // two lines after it, kept on a page: no page repeats the header row, which is
-        // reported, and the row does not wait for a page without notes. It stands on the
+        // two lines after it, kept on a page: no page repeats the header row, as in Word, so
+        // that is not reported, and the row does not wait for a page without notes. It stands on the
         // page of the note's last two lines, which starts at 20 with 60 pt of notes: the
         // seven lines before took the page above whole.
         use crate::ir::NotePosition;
@@ -18659,7 +18742,7 @@ mod tests {
                     row_of(style, &[2], false).with_cant_split(true),
                 ]
             });
-            assert!(left_out, "{place:?}");
+            assert!(!left_out, "{place:?}");
             let notes = match place.1 {
                 NotePosition::BeneathText => [at("N7", 96.0), at("N8", 116.0)],
                 _ => [at("N7", 156.0), at("N8", 176.0)],
