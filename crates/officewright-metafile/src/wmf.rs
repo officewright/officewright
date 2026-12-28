@@ -399,8 +399,11 @@ impl Player<'_> {
             }
             0x0142 | 0x01F9 => self.objects.add(Object::Brush(Brush::Pattern)),
             0x02FB => {
-                let font = FontObject::read(&mut fields, true, |fields| {
-                    let name = fields.take(fields.left().min(32))?;
+                // One that ends early is taken as in an EMF, a hypothesis; that it takes a
+                // number, as every object does, matters to all objects after it.
+                let data = fields.padded::<50>();
+                let font = FontObject::read(&mut Fields::new(&data), true, |fields| {
+                    let name = fields.take(32)?;
                     let name = name.split(|&byte| byte == 0).next()?;
                     // In the code page of the machine that wrote it, taken as Western.
                     decode(name, 0)
@@ -510,8 +513,11 @@ impl Player<'_> {
                 }
                 let bytes = field!(fields.take(count));
                 fields.take(count % 2);
-                // Distances that are not there, or not whole, are left to the font.
+                // Distances that are not there, or not whole, are left to the font. With
+                // ETO_PDY each has one down after it, as in an EMF ([MS-EMF] 2.2.5).
+                let step = if options & DOWN_TOO == 0 { 1 } else { 2 };
                 let advances: Vec<f64> = std::iter::from_fn(|| fields.i16().map(f64::from))
+                    .step_by(step)
                     .take(count)
                     .collect();
                 let advances = if advances.len() == count {
@@ -544,6 +550,7 @@ const OPAQUE: u16 = 2;
 const CLIPPED: u16 = 4;
 const GLYPH_INDEX: u16 = 0x10;
 const RIGHT_TO_LEFT: u16 = 0x80;
+const DOWN_TOO: u16 = 0x2000;
 
 /// Draws the text `bytes`, inside `rect` when its options say so.
 fn write(

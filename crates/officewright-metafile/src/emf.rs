@@ -356,8 +356,12 @@ impl Player<'_> {
             }
             82 => {
                 let handle = field!(fields.u32());
-                let font =
-                    FontObject::read(&mut fields, false, |fields| Some(wide(fields.take(64)?)));
+                // GDI takes what a shorter record lacks as zeros ([MS-EMF] appendix A on
+                // 2.3.7.8).
+                let data = fields.padded::<92>();
+                let font = FontObject::read(&mut Fields::new(&data), false, |fields| {
+                    Some(wide(fields.take(64)?))
+                });
                 self.objects.insert(handle, Object::Font(field!(font)));
             }
             49 | 99 | 122 => {

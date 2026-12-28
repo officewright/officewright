@@ -1,6 +1,6 @@
 //! Lines of text: what is written, where, how large and in which font.
 
-use super::{bytes, emf, i16s, i32s, left_out, steps, wmf};
+use super::{bare_wmf, bytes, emf, i16s, i32s, left_out, steps, wmf};
 use crate::{Error, FontDesign, FontSize, Limits, Metafile, Step, Text};
 
 const GREEN: i32 = 0xFF00;
@@ -242,6 +242,99 @@ fn texts_at_the_current_position_move_it() {
             "text \"D\" em 10 at 11,8 [4]"
         ]
     );
+    // What goes on after a text of an unknown length ends at an unknown place too.
+    let three = [
+        text([1, 1], "Ab", &[]),
+        text([1, 1], "C", &[4]),
+        text([1, 1], "D", &[4]),
+    ];
+    assert_eq!(
+        draw(&all(&[&plain(-10, 0, 0), &start, &three]))[2..],
+        ["text \"D\" em 10 at 64,60 [4] goes on"]
+    );
+    // Up a page whose units grow up it.
+    let page = page([100, 100], [200, -300]);
+    let two = [text([1, 1], "Ab", &[5, 6]), text([1, 1], "C", &[4])];
+    assert_eq!(
+        draw(&all(&[&page, &plain(-10, 0, 900), &start, &two])),
+        [
+            "text \"Ab\" em 30 at 100,-180 [15 18] angle 90",
+            "text \"C\" em 30 at 100,-213 [12] angle 90"
+        ]
+    );
+}
+
+#[test]
+fn the_clip_of_a_text_ends_with_it() {
+    let clipped = text_in(1, [3, 4], "A", 4, &[5]);
+    let after = (43, i32s(&[0, 0, 100, 50]));
+    let drawn = draw(&[(37, i32s(&[i32::MIN | 8])), clipped, after]);
+    assert_eq!(
+        drawn,
+        [
+            "clip nonzero: M10,20 L40,20 L40,60 L10,60 Z",
+            "text \"A\" line 16 at 3,4 [5]",
+            "unclip",
+            "fill #FFFFFF: M0,0 L100,0 L100,50 L0,50 Z",
+        ]
+    );
+}
+
+#[test]
+fn a_font_record_that_ends_early_has_zeros_for_the_rest() {
+    let short = bytes().i32(&[7, -20, 0, 0, 0, 400]).raw(&[0; 8]);
+    let short = short.raw(b"A\0r\0i\0a\0l\0\0\0");
+    let picture = open(&all(&[
+        &[(82, short.0), (37, i32s(&[7]))],
+        &[text([3, 4], "A", &[5])],
+    ]));
+    assert_eq!(whole(&picture), ["text \"A\" em 20 at 3,4 [5]"]);
+    assert_eq!(texts(&picture)[0].font.family, "Arial");
+    // In the older format too, where the objects after it keep their numbers.
+    let picture = open_wmf(&[
+        (0x02FB, i16s(&[-20, 0, 0, 0])),
+        (0x02FC, bytes().i16(&[0]).i32(&[GREEN]).i16(&[0]).0),
+        (0x02FA, i16s(&[5, 0, 0, 0, 0])),
+        (0x012D, i16s(&[0])),
+        (0x012D, i16s(&[1])),
+        (0x012D, i16s(&[2])),
+        (0x041B, i16s(&[50, 100, 0, 0])),
+        (0x0521, i16s(&[1, 0x41, 4, 3])),
+    ]);
+    let drawn = whole(&picture);
+    assert_eq!(drawn.len(), 2, "{drawn:?}");
+    assert!(drawn[0].starts_with("fill #00FF00"), "{drawn:?}");
+    assert_eq!(drawn[1], "text \"A\" em 20 at 3,4");
+}
+
+#[test]
+fn a_picture_without_a_size_goes_around_its_texts() {
+    let font = bytes().i16(&[-10, 0, 0, 0, 400]).raw(&[0; 8]);
+    let text = bytes().i16(&[20, 10, 2, 0]).raw(b"Ab").i16(&[5, 6]);
+    let read = |alignment| {
+        let file = bare_wmf(&[
+            (0x0102, i16s(&[1])),
+            (0x012E, i16s(&[alignment])),
+            (0x02FB, font.0.clone()),
+            (0x012D, i16s(&[0])),
+            (0x0A32, text.0.clone()),
+        ]);
+        let picture = Metafile::from_bytes(&file, &Limits::default()).expect("a picture");
+        let size = (picture.width(), picture.height());
+        (size, whole(&picture).concat())
+    };
+    assert_eq!(
+        read(0),
+        ((11.0, 10.0), "text \"Ab\" em 10 at 0,0 [5 6]".to_owned())
+    );
+    // Four fifths of it above the baseline, about.
+    assert_eq!(
+        read(24),
+        (
+            (11.0, 10.0),
+            "text \"Ab\" em 10 at 0,8 Left Baseline [5 6]".to_owned()
+        )
+    );
 }
 
 #[test]
@@ -361,6 +454,7 @@ fn texts_of_bytes_are_in_the_code_page_of_the_font() {
         (163, &[0xD0, 0xFE], "Đ₫"),
         (222, &[0xA1, 0xDF], "ก฿"),
         (2, &[0x41, 0xB7], "\u{F041}\u{F0B7}"),
+        (255, &[0x81, 0xE1], "üß"),
         (134, &[0x41], "A"),
     ] {
         assert_eq!(
@@ -484,6 +578,11 @@ fn every_character_counts_however_often_a_record_names_it() {
         assert!(read(100_000).is_ok());
         assert!(matches!(read(99_999), Err(Error::LimitExceeded { .. })));
     }
+    let two = (0x0521, i16s(&[2, 0x4141, 0, 0]));
+    let file = wmf([0, 0, 200, 100], 144, &[two.clone(), two]);
+    let read = |most| Metafile::from_bytes(&file, &Limits::default().with_max_segments(most));
+    assert!(read(4).is_ok());
+    assert!(matches!(read(3), Err(Error::LimitExceeded { .. })));
 }
 
 #[test]
@@ -551,6 +650,19 @@ fn texts_of_the_older_format() {
     assert_eq!(
         whole(&draw(&[&font(10, 0, b"Arial"), &few])),
         ["text \"abc\" line 10 at 50,60 average 3 angle 90"]
+    );
+    // Each distance with one down after it.
+    let down = [(
+        0x0A32,
+        bytes()
+            .i16(&[60, 50, 3, 0x2000])
+            .raw(b"abc\0")
+            .i16(&[5, 1, 6, 2, 7, 3])
+            .0,
+    )];
+    assert_eq!(
+        whole(&draw(&[&font(10, 0, b"Arial"), &down])),
+        ["text \"abc\" line 10 at 50,60 [5 6 7] average 3 angle 90"]
     );
     // Numbers of glyphs, and characters of two bytes.
     let glyphs = [(0x0A32, bytes().i16(&[60, 50, 2, 0x10]).raw(b"ab").0)];
