@@ -101,7 +101,11 @@ impl Departures {
 
 /// `number` written in `format` for a list label or a note, with words and ordinals in
 /// the language of the BCP 47 tag `language`; a number the format cannot represent in
-/// decimal. How it departs from the format goes to the report.
+/// decimal. How it departs from the format goes to the report. Unlike a field, a label or
+/// note starts its letters again at `a` past [`MAX_LETTERS`] letters and starts its
+/// English words with a capital, as Word's reference `E-number-formats-labels` shows
+/// (cases 02, 05, 06, 11, 13, 14 and 18); that capital letters start again as small ones
+/// do is a hypothesis.
 pub(crate) fn number_text(
     number: u32,
     format: &NumberFormat,
@@ -112,7 +116,22 @@ pub(crate) fn number_text(
         language: !known && in_language(format),
         ..Departures::default()
     };
+    let number = match format {
+        NumberFormat::LowerLetter | NumberFormat::UpperLetter if number > 0 => {
+            (number - 1) % (26 * MAX_LETTERS) + 1
+        }
+        _ => number,
+    };
     let text = match written(number, format, words) {
+        Written::Text(text)
+            if words == Words::English
+                && matches!(
+                    format,
+                    NumberFormat::CardinalText | NumberFormat::OrdinalText
+                ) =>
+        {
+            cased(text, FieldCase::FirstCap)
+        }
         Written::Text(text) => text,
         Written::Decimal(text) => {
             departures.unsupported = true;
@@ -676,17 +695,28 @@ mod tests {
             number_text(5, &NumberFormat::Decimal, None),
             ("5".to_owned(), none)
         );
-        // Letters stop at 780; such a number is written in decimal.
-        assert_eq!(
-            number_text(781, &NumberFormat::LowerLetter, None),
-            (
-                "781".to_owned(),
-                Departures {
-                    unrepresentable: true,
-                    ..none
-                }
-            )
-        );
+        // Letters of labels and notes start again after 780, `zzz…z` (30 times).
+        for (number, format, text) in [
+            (780, NumberFormat::LowerLetter, "z".repeat(30)),
+            (781, NumberFormat::LowerLetter, "a".to_owned()),
+            (783, NumberFormat::LowerLetter, "c".to_owned()),
+            (1561, NumberFormat::UpperLetter, "A".to_owned()),
+            (0, NumberFormat::LowerLetter, String::new()),
+        ] {
+            assert_eq!(number_text(number, &format, None), (text, none), "{number}");
+        }
+        // Their English words start with a capital, and so does English for a language
+        // without words.
+        for (format, language, text) in [
+            (NumberFormat::CardinalText, None, "Twenty-seven"),
+            (NumberFormat::OrdinalText, Some("en-GB"), "Twenty-seventh"),
+        ] {
+            assert_eq!(
+                number_text(27, &format, language),
+                (text.to_owned(), none),
+                "{format:?}"
+            );
+        }
         // Words in the language of the label or note, English for one without words.
         assert_eq!(
             number_text(27, &NumberFormat::CardinalText, Some("de-DE")),

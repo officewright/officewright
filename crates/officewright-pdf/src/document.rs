@@ -251,9 +251,9 @@ impl Document {
     }
 
     /// Sets how the file stores page content, embedded fonts, and the samples and soft
-    /// masks of images decoded from PNG files: [`Compression::Flate`] unless set
-    /// otherwise. JPEG files, and PNG files that go into the PDF as they are, keep their
-    /// own compression either way.
+    /// masks of images decoded from PNG files or made of pixels: [`Compression::Flate`]
+    /// unless set otherwise. JPEG files, and PNG files that go into the PDF as they are,
+    /// keep their own compression either way.
     ///
     /// ```
     /// use officewright_pdf::{Compression, Font, PageSize, Pt, StandardFont, text_to_pdf};
@@ -270,7 +270,7 @@ impl Document {
     }
 
     /// How the file stores page content, embedded fonts, and the samples and soft masks of
-    /// images decoded from PNG files.
+    /// images decoded from PNG files or made of pixels.
     pub fn compression(&self) -> Compression {
         self.compression
     }
@@ -774,8 +774,8 @@ impl Page {
     /// - [`Error::InvalidFontSize`] for a size outside [`Font::MIN_SIZE`] to
     ///   [`Font::MAX_SIZE`]; [`Error::InvalidPosition`] if the origin, a glyph's offset
     ///   or a glyph's position is outside -32767 to 32767 pt; and [`Error::OutOfRange`]
-    ///   for a horizontal scale outside 0.01 to 10, a skew outside -1 to 1, or a stroke
-    ///   width outside 0 to 32767 pt.
+    ///   for a horizontal scale outside 0.01 to 10, a skew outside -1 to 1, a rotation
+    ///   outside -360 to 360 degrees, or a stroke width outside 0 to 32767 pt.
     ///
     /// On error the page is unchanged.
     pub fn draw_glyphs(&mut self, run: &GlyphRun) -> Result<()> {
@@ -1970,10 +1970,15 @@ mod tests {
             officewright_core::Error::from(unsupported),
             officewright_core::Error::Unsupported(m) if m == "image a.gif cannot be used: y"
         ));
-        assert!(matches!(
-            officewright_core::Error::from(Error::ImageTooLarge { path: None }),
-            officewright_core::Error::LimitExceeded(_)
-        ));
+        for too_large in [
+            Error::ImageTooLarge { path: None },
+            Error::DecodedImagesTooLarge { path: None },
+        ] {
+            assert!(matches!(
+                officewright_core::Error::from(too_large),
+                officewright_core::Error::LimitExceeded(_)
+            ));
+        }
     }
 
     #[test]

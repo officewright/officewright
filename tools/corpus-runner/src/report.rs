@@ -292,19 +292,29 @@ impl Baseline {
     /// This baseline after the run of `report`: the run's statuses, and its scores but those
     /// within the tolerance of the recorded ones, which stay as recorded. So small losses add
     /// up against the recorded score, and the run that takes them past the tolerance fails,
-    /// where a baseline that followed each of them would let any number pass.
+    /// where a baseline that followed each of them would let any number pass. The mean of a
+    /// document's SSIM and that of its lowest page are recorded together where one kept beside
+    /// the other as measured would put the mean below the lowest page, which cannot be.
     pub fn updated(&self, report: &Report) -> Self {
         let mut new = Self::of(report);
         for (path, scores) in &mut new.scores {
             let Some(recorded) = self.scores.get(path) else {
                 continue;
             };
-            for (metric, score) in scores {
+            let measured = scores.clone();
+            for (metric, score) in scores.iter_mut() {
                 if let Some(&old) = recorded
                     .get(metric)
                     .filter(|&&old| movement(old, *score).is_eq())
                 {
                     *score = old;
+                }
+            }
+            if scores.get("ssim_mean") < scores.get("ssim_min") {
+                for metric in ["ssim_mean", "ssim_min"] {
+                    if let Some(&score) = measured.get(metric) {
+                        scores.insert(metric.to_owned(), score);
+                    }
                 }
             }
         }
@@ -800,6 +810,50 @@ mod tests {
             changes.worse.is_empty() && changes.better.is_empty(),
             "{changes:?}"
         );
+    }
+
+    /// #883: a mean SSIM is never recorded below the SSIM of the lowest page: of a pair that
+    /// would come out so, both are recorded as measured, whichever of the two moved.
+    #[test]
+    fn an_update_keeps_the_mean_ssim_at_or_above_the_lowest_page() {
+        let pages = |path: &str, text: f64, mean: f64, lowest: f64| {
+            let mut result = scored(path, text, mean);
+            if let Some(scores) = &mut result.scores {
+                scores.ssim_min = lowest;
+            }
+            result
+        };
+        let baseline = Baseline::of(&Report::new(vec![
+            pages("the lowest page rises", 0.99, 0.9925, 0.981),
+            pages("the mean falls", 0.99, 0.95, 0.945),
+            pages("the lowest page rises to the mean", 0.99, 0.95, 0.93),
+            pages("the lowest page rises, but not as far", 0.99, 0.95, 0.9),
+            pages("the mean falls, but not as far", 0.99, 0.95, 0.9),
+        ]));
+        let updated = baseline.updated(&Report::new(vec![
+            pages("the lowest page rises", 0.985, 0.9981, 0.9945),
+            pages("the mean falls", 0.985, 0.939, 0.938),
+            pages("the lowest page rises to the mean", 0.985, 0.955, 0.95),
+            pages("the lowest page rises, but not as far", 0.985, 0.955, 0.94),
+            pages("the mean falls, but not as far", 0.985, 0.93, 0.895),
+        ]));
+        let recorded = |path: &str| {
+            let scores = &updated.scores[path];
+            (scores["ssim_mean"], scores["ssim_min"])
+        };
+        assert_eq!(recorded("the lowest page rises"), (0.9981, 0.9945));
+        assert_eq!(recorded("the mean falls"), (0.939, 0.938));
+        // A pair that can be keeps the score that moved by no more than the tolerance.
+        assert_eq!(recorded("the lowest page rises to the mean"), (0.95, 0.95));
+        assert_eq!(
+            recorded("the lowest page rises, but not as far"),
+            (0.95, 0.94)
+        );
+        assert_eq!(recorded("the mean falls, but not as far"), (0.93, 0.9));
+        // The other scores stay each for itself.
+        for scores in updated.scores.values() {
+            assert_eq!(scores["text_score"], 0.99);
+        }
     }
 
     /// A file that regressed in two scores, or in its status and its scores, is one file

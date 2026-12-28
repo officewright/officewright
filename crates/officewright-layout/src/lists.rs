@@ -16,15 +16,22 @@ use crate::report::Location;
 /// The levels a list has: Word takes `w:ilvl` from 0 to 8 (MS-OI29500 2.1.280 a).
 const LEVELS: usize = 9;
 
-/// The most characters a label is drawn with, and the most of its template that is read,
-/// counted as `w:lvlText` holds it (see [`read_template`]). A level's template is written
-/// once but read and drawn for every item of the level, so a long one would take time and
-/// room in proportion to the items times its length; real labels ("1.1.1.", "Article
-/// 12.") are far shorter. The rest of a longer template is as if it were not there: for
-/// the label's text, for the levels it shows and for the rule that ignores a template
-/// showing a deeper level. What Word does with a longer template is a hypothesis until a
-/// Word render (#320).
+/// The most characters of a level's template that are read, counted as `w:lvlText` holds
+/// it (see [`read_template`]). A level's template is read for every item of the level, so
+/// a long one would take time in proportion to the items times its length, and a template
+/// of pieces that write nothing has no end at [`MAX_SHOWN_CHARS`]; real labels
+/// ("1.1.1.", "Article 12.") are far shorter. The rest of a longer template is as if it
+/// were not there: for the label's text, for the levels it shows and for the rule that
+/// ignores a template showing a deeper level.
 pub(crate) const MAX_LABEL_CHARS: usize = 256;
+
+/// The most characters a label is drawn with: `E-list-long-template` shows 31 of a template of
+/// 300 characters, and MS-OI29500 2.1.283 b gives 31 as the limit of the text with its numbers.
+/// Two hypotheses, since no Word render has a template within the limit whose numbers take the
+/// label past it, or a placeholder of a deeper level past the 31st character: that it is the
+/// written label that is cut, rather than its template alone, and that Word looks for such a
+/// placeholder in the whole template, before the cut.
+pub(crate) const MAX_SHOWN_CHARS: usize = 31;
 
 /// The label of a list item, and what follows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -57,8 +64,8 @@ pub(crate) struct Counters {
     /// The first paragraph whose label has a number in English words or with an English
     /// suffix because the layout has no words for the label's language.
     pub(crate) other_language: Option<Location>,
-    /// The first paragraph whose label, or the template it is written from, is cut at
-    /// [`MAX_LABEL_CHARS`].
+    /// The first paragraph whose label is cut at [`MAX_SHOWN_CHARS`], or the template it
+    /// is written from at [`MAX_LABEL_CHARS`].
     pub(crate) long_label: Option<Location>,
 }
 
@@ -127,14 +134,24 @@ impl Counters {
                 None => start_of(index),
             },
         };
+        // Whether this is the first item of the list, at whatever level.
+        let first_of_list = sequence.values.iter().all(Option::is_none);
         if let Some(slot) = sequence.values.get_mut(index) {
             *slot = Some(value);
+        }
+        // A list's first item at a deeper level counts every level above it as used once,
+        // whether or not a label shows it: after "a)" at level 2, the next item of level 1
+        // is "B." and that of level 0 "2." (E-list-own-level). That a level skipped later
+        // in the list is not counted so, unless a label shows it, is a hypothesis.
+        if first_of_list {
+            for (above, slot) in sequence.values.iter_mut().enumerate().take(index) {
+                *slot = Some(start_of(above));
+            }
         }
         // A level above that has had no paragraph since it started, and that the label
         // shows, shows its start, and Word counts on from there: after "1.1." with no "1."
         // before it, the next item of the level above is "2." (E-list-level-inherit,
-        // cases 01 to 05). A label that shows only its own level leaves the levels above
-        // as they are; that is a hypothesis, which no reference shows since #292.
+        // cases 01 to 05).
         for piece in &template {
             if let Piece::Level(above) = piece {
                 let above = usize::from(*above);
@@ -268,9 +285,9 @@ fn read_template(template: &[LevelTextPart]) -> (Vec<Piece>, bool) {
 /// placeholder of a level below the paragraph's makes Word ignore the whole template
 /// (MS-OI29500 2.1.283 c). A legal level writes every number in decimal but that of a
 /// level without numbers (OI 2.1.278 a, b). Words and ordinals are in the language
-/// `language`, the label's: a hypothesis, as fields take theirs, until a Word reference
-/// shows a label in another language (#546). The text ends at [`MAX_LABEL_CHARS`], and `cut` says when it
-/// does; `departures` how a number is written otherwise than its format says.
+/// `language`, the label's, as Word's are (`E-number-formats-labels`, cases 08 to 13). The
+/// text ends at [`MAX_SHOWN_CHARS`], and `cut` says when it does; `departures` how a number is
+/// written otherwise than its format says.
 fn label_text(
     template: &[Piece],
     legal: bool,
@@ -289,6 +306,8 @@ fn label_text(
             Piece::Level(of) => {
                 let of = usize::from(of);
                 if of > index {
+                    // Word draws nothing of the template, however long it is.
+                    *cut = false;
                     return String::new();
                 }
                 let of_level = shown.levels.get(of).copied().flatten();
@@ -305,8 +324,22 @@ fn label_text(
                 } else {
                     format
                 };
-                let (number, departs) = number_text(value, format, language);
+                let (mut number, departs) = number_text(value, format, language);
                 departures.add(departs);
+                // For 0 in letters or Roman numerals a label has a space where the number
+                // would be (E-number-formats-labels, cases 01 and 03, in small letters and
+                // capital numerals: the dot stands a space's width in; that the other two
+                // formats do the same is a hypothesis).
+                let written_zero = matches!(
+                    format,
+                    NumberFormat::LowerLetter
+                        | NumberFormat::UpperLetter
+                        | NumberFormat::LowerRoman
+                        | NumberFormat::UpperRoman
+                );
+                if value == 0 && written_zero {
+                    number.push(' ');
+                }
                 *cut |= push_within(&mut text, &mut count, number.chars());
             }
         }
@@ -315,10 +348,10 @@ fn label_text(
 }
 
 /// Adds `chars` to `text`, of which `count` characters are written, up to
-/// [`MAX_LABEL_CHARS`]; whether some are left out.
+/// [`MAX_SHOWN_CHARS`]; whether some are left out.
 fn push_within(text: &mut String, count: &mut usize, chars: impl Iterator<Item = char>) -> bool {
     for ch in chars {
-        if *count == MAX_LABEL_CHARS {
+        if *count == MAX_SHOWN_CHARS {
             return true;
         }
         text.push(ch);
@@ -327,7 +360,8 @@ fn push_within(text: &mut String, count: &mut usize, chars: impl Iterator<Item =
     false
 }
 
-/// What a character of a label's template draws. Word draws U+007F as a bullet: its
+/// What a character of a label's template draws. Word draws a tab as a space
+/// (`E-list-template-controls`, case 01) and U+007F as a bullet: its
 /// render of `report-usds-tech-challenge-playbook.docx` shows "•" for bullets of U+007F
 /// in Arial, which has no glyph for that character. The other control characters, which
 /// the text of runs never holds, and the line and paragraph separators draw nothing, so
@@ -336,6 +370,7 @@ fn push_within(text: &mut String, count: &mut usize, chars: impl Iterator<Item =
 fn drawn(ch: char) -> Option<char> {
     match ch {
         '\u{7F}' => Some('\u{2022}'),
+        '\t' => Some(' '),
         '\u{2028}' | '\u{2029}' => None,
         ch if ch.is_control() => None,
         ch => Some(ch),
@@ -392,8 +427,8 @@ mod tests {
 
     #[test]
     fn control_characters_of_a_template_are_drawn_as_word_draws_them() {
-        // U+007F is Word's bullet (report-usds-tech-challenge-playbook.docx); the others
-        // draw nothing.
+        // U+007F is Word's bullet (report-usds-tech-challenge-playbook.docx), a tab a
+        // space (E-list-template-controls); the others draw nothing.
         let mut document = Document::default();
         let levels = [
             level(&[literal("\u{7F}")], NumberFormat::Bullet),
@@ -411,7 +446,7 @@ mod tests {
         let one = document.add_list_instance(ListInstance::new(list));
         assert_eq!(
             labels(&mut document, &[(one, 0), (one, 1)]),
-            ["\u{2022}", "(a)"]
+            ["\u{2022}", " (a)"]
         );
     }
 
@@ -446,24 +481,69 @@ mod tests {
             labels(&mut document, &items),
             ["1.1.", "1.2.", "1.2.1.", "2.", "3."]
         );
-        // A label that shows only its own level leaves the levels above unused: after
-        // "a)" at level 2, the first item at level 1 starts at its start. A hypothesis: no
-        // reference shows this order since #292 put case 04 at level 0.
-        let mut document = Document::default();
-        let own = |of: u8, format: NumberFormat| {
-            level(&[LevelTextPart::Placeholder(of), literal(")")], format).with_start(1)
+    }
+
+    #[test]
+    fn a_list_s_first_item_at_a_deeper_level_counts_every_level_above_it() {
+        // Word's render of E-list-own-level: "a)", "B.", "2.", "A." for list A, and "a)",
+        // "2.", "A." for list B.
+        let own = |of: u8, format: NumberFormat, after: &str| {
+            level(&[LevelTextPart::Placeholder(of), literal(after)], format).with_start(1)
         };
-        let levels = [
-            own(0, NumberFormat::Decimal),
-            own(1, NumberFormat::LowerLetter),
-            own(2, NumberFormat::LowerLetter),
-        ];
-        let list = document.add_list(ListDefinition::default().with_levels(levels));
-        let two = document.add_list_instance(ListInstance::new(list));
+        let levels = || {
+            [
+                own(0, NumberFormat::Decimal, "."),
+                own(1, NumberFormat::UpperLetter, "."),
+                own(2, NumberFormat::LowerLetter, ")"),
+            ]
+        };
+        let mut document = Document::default();
+        let a = document.add_list(ListDefinition::default().with_levels(levels()));
+        let a = document.add_list_instance(ListInstance::new(a));
+        let b = document.add_list(ListDefinition::default().with_levels(levels()));
+        let b = document.add_list_instance(ListInstance::new(b));
+        let items = [(a, 2), (a, 1), (a, 0), (a, 1), (b, 2), (b, 0), (b, 1)];
         assert_eq!(
-            labels(&mut document, &[(two, 2), (two, 1), (two, 0)]),
-            ["a)", "a)", "1)"]
+            labels(&mut document, &items),
+            ["a)", "B.", "2.", "A.", "a)", "2.", "A."]
         );
+        // A level skipped later in the list is not used: after "1." and "a)" at level 2,
+        // the first item of level 1 is "A.". A hypothesis.
+        let mut document = Document::default();
+        let c = document.add_list(ListDefinition::default().with_levels(levels()));
+        let c = document.add_list_instance(ListInstance::new(c));
+        assert_eq!(
+            labels(&mut document, &[(c, 0), (c, 2), (c, 1)]),
+            ["1.", "a)", "A."]
+        );
+    }
+
+    #[test]
+    fn a_label_writes_a_space_for_0_in_letters_and_roman_numerals() {
+        // E-number-formats-labels, cases 01 and 03: ". Case 01 item 1" with the dot a
+        // space's width in.
+        for format in [
+            NumberFormat::LowerLetter,
+            NumberFormat::UpperLetter,
+            NumberFormat::LowerRoman,
+            NumberFormat::UpperRoman,
+        ] {
+            let template = vec![LevelTextPart::Placeholder(0), literal(".")];
+            let mut document = Document::default();
+            let list = document
+                .add_list(ListDefinition::default().with_levels([level(&template, format)]));
+            let one = document.add_list_instance(ListInstance::new(list));
+            assert_eq!(labels(&mut document, &[(one, 0)]), [" ."]);
+        }
+        // A level without numbers or with a bullet writes nothing for its value, 0 too.
+        for format in [NumberFormat::None, NumberFormat::Bullet] {
+            let template = vec![LevelTextPart::Placeholder(0), literal(".")];
+            let mut document = Document::default();
+            let list = document
+                .add_list(ListDefinition::default().with_levels([level(&template, format)]));
+            let one = document.add_list_instance(ListInstance::new(list));
+            assert_eq!(labels(&mut document, &[(one, 0)]), ["."]);
+        }
     }
 
     #[test]
@@ -514,9 +594,10 @@ mod tests {
             (one, 2),
         ];
         // Level 1 never starts again; level 2 starts again only after level 0, not after 1.
+        // Level 0 counts as used by the first item, at level 1 (E-list-own-level).
         assert_eq!(
             labels(&mut document, &items),
-            ["a", "i", "1", "b", "i", "c", "ii"]
+            ["a", "i", "2", "b", "i", "c", "ii"]
         );
     }
 
@@ -572,7 +653,8 @@ mod tests {
         let mut document = Document::default();
         let levels = [
             level(&[LevelTextPart::Placeholder(0)], NumberFormat::CardinalText).with_start(27),
-            level(&[LevelTextPart::Placeholder(1)], NumberFormat::LowerLetter).with_start(781),
+            level(&[LevelTextPart::Placeholder(1)], NumberFormat::CardinalText)
+                .with_start(1_000_000),
         ];
         let list = document.add_list(ListDefinition::default().with_levels(levels));
         let one = document.add_list_instance(ListInstance::new(list));
@@ -596,9 +678,9 @@ mod tests {
         };
         // The label's language gives the words; one without words gives English.
         assert_eq!(label(0, german, 1).as_deref(), Some("Siebenundzwanzig"));
-        assert_eq!(label(0, french, 2).as_deref(), Some("twenty-eight"));
-        // Letters stop at 780: 781 is written in decimal.
-        assert_eq!(label(1, german, 3).as_deref(), Some("781"));
+        assert_eq!(label(0, french, 2).as_deref(), Some("Twenty-eight"));
+        // Words stop at 999 999: a number past them is written in decimal.
+        assert_eq!(label(1, german, 3).as_deref(), Some("1000000"));
         assert_eq!(counters.other_language, Some(at(2)));
         assert_eq!(counters.unrepresentable, Some(at(3)));
         assert_eq!(counters.unsupported_format, None);
@@ -720,12 +802,12 @@ mod tests {
                 .text
         };
         let first = label(0);
-        assert_eq!(first.chars().count(), MAX_LABEL_CHARS);
+        assert_eq!(first.chars().count(), MAX_SHOWN_CHARS);
         assert!(first.starts_with("ab ab "));
         // Placeholders of 27 letters each ("XXX…" for 700): cut after the first
         // characters.
         let second = label(1);
-        assert_eq!(second, "X".repeat(MAX_LABEL_CHARS));
+        assert_eq!(second, "X".repeat(MAX_SHOWN_CHARS));
         // Line and paragraph separators draw nothing.
         assert_eq!(label(2), "1.x");
         assert_eq!(counters.long_label, Some(location));
@@ -794,19 +876,25 @@ mod tests {
             only(0, deeper(200), NumberFormat::Decimal),
             (String::new(), false)
         );
+        // The rest of an ignored template is not reported as cut, however long.
+        let mut long = deeper(200);
+        long.push(literal(&"x".repeat(300)));
+        assert_eq!(only(0, long, NumberFormat::Decimal), (String::new(), false));
         assert_eq!(
             only(0, deeper(300), NumberFormat::Decimal),
-            ("x".repeat(MAX_LABEL_CHARS), true)
+            ("x".repeat(MAX_SHOWN_CHARS), true)
         );
-        // The levels a template shows past the bound are not started either: at level 1,
-        // a template whose "%1" comes after 300 characters leaves level 0 as it was.
+        // The levels a template shows past the bound are not started either: at level 2,
+        // a template whose "%2" comes after 300 characters leaves level 1, skipped after
+        // an item of level 0, as it was.
         let mut document = Document::default();
         let shows_above = [
             literal(&"\u{85}".repeat(300)),
-            LevelTextPart::Placeholder(0),
+            LevelTextPart::Placeholder(1),
         ];
         let list = document.add_list(ListDefinition::default().with_levels([
             level(&[LevelTextPart::Placeholder(0)], NumberFormat::Decimal).with_start(1),
+            level(&[LevelTextPart::Placeholder(1)], NumberFormat::Decimal).with_start(1),
             level(&shows_above, NumberFormat::Decimal).with_start(1),
         ]));
         let one = document.add_list_instance(ListInstance::new(list));
@@ -822,8 +910,34 @@ mod tests {
                 .unwrap()
                 .text
         };
-        assert_eq!(label(1), "");
         assert_eq!(label(0), "1");
+        assert_eq!(label(2), "");
+        assert_eq!(label(1), "1");
+    }
+
+    #[test]
+    fn a_label_is_cut_at_31_characters() {
+        // Word's render of E-list-long-template: "1. --0010 -----0020 -----0030 -" of a
+        // template of 300 characters.
+        let rest = ". --0010 -----0020 -----0030 -----0040 -----0050 -----0060";
+        let template = vec![LevelTextPart::Placeholder(0), literal(rest)];
+        assert_eq!(
+            only(0, template, NumberFormat::Decimal),
+            ("1. --0010 -----0020 -----0030 -".to_owned(), true)
+        );
+        // A short template whose number takes the label past the bound: a hypothesis.
+        let letters = vec![literal("Section "), LevelTextPart::Placeholder(0)];
+        let mut document = Document::default();
+        let long = level(&letters, NumberFormat::UpperLetter).with_start(700);
+        let list = document.add_list(ListDefinition::default().with_levels([long]));
+        let one = document.add_list_instance(ListInstance::new(list));
+        assert_eq!(
+            labels(&mut document, &[(one, 0)]),
+            [format!("Section {}", "X".repeat(23))]
+        );
+        // A label of 31 characters is whole.
+        let whole = only(0, vec![literal(&"x".repeat(31))], NumberFormat::Decimal);
+        assert_eq!(whole, ("x".repeat(31), false));
     }
 
     #[test]

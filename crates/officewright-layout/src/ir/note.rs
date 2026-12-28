@@ -76,6 +76,7 @@ ir_struct! {
         /// `clamp` does the same.
         ref format: NumberFormat => with_format, clamp bullets_as_decimal;
         /// The number of the first note, from 0 to 65535 in Word (MS-OI29500 2.1.308 a).
+        /// Notes that start again with each section are numbered from 1 whatever it says.
         copy start: u16 => with_start;
         /// When the numbers start again.
         copy restart: NoteRestart => with_restart;

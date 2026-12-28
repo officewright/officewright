@@ -53,6 +53,11 @@ LABEL_LINE = 12
 LABEL = re.compile(r"^S(\d)-(\d{4})$")
 # Half a dot of the 1/600 inch grid Word puts baselines on; PDF numbers wobble by 0.03 pt.
 COPIES_AGREE = 0.06
+# Word writes a line into the PDF in pieces, and the rounding of each piece adds up along the
+# line: the copies of a case give the same baselines and starts of lines, but the words and the
+# end of a long line lie up to 0.8 pt apart. Less than the narrowest letter, so that a word more
+# or less on a line still shows.
+ALONG_LINE = 1.0
 
 
 @dataclass(frozen=True)
