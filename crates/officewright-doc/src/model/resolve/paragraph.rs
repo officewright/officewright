@@ -1,6 +1,7 @@
 //! The formatting of paragraphs in effect: the document defaults, the paragraph style,
 //! the list level and direct formatting (ECMA-376 Part 1, §17.7.2; Word applies the
-//! paragraph style before the numbering, MS-OI29500 §17.7.2(a)).
+//! paragraph style before the numbering, MS-OI29500 §17.7.2(a), but the indents of a style
+//! that names the list itself after it: `ParagraphLevel::above_list`).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -29,6 +30,11 @@ use crate::model::styles::StyleKind;
 /// cost each paragraph their number in time and memory.
 const MAX_TABS: usize = 64;
 
+/// What a combination of a paragraph style and a list level is kept by: the style and
+/// whether it names the list, where the level comes from and the table layer below the
+/// style.
+pub(super) type CombinationKey = ((Option<usize>, bool), LayerSource, Option<u64>);
+
 impl Formats<'_> {
     /// Combines the levels of the hierarchy for a paragraph whose style has the index
     /// `style` and whose own properties are `direct`.
@@ -53,7 +59,8 @@ impl Formats<'_> {
                     layer: Some(layer), ..
                 },
             )) => {
-                let combined = self.combination(style, &base, &layer, table);
+                let named_by_style = direct.list_instance.is_none();
+                let combined = self.combination((style, named_by_style), &base, &layer, table);
                 (Some(list), combined)
             }
             Some((list, _)) => (Some(list), base),
@@ -187,17 +194,23 @@ impl Formats<'_> {
     }
 
     /// `base`, the defaults with the paragraph style at `style` laid over them, with the
-    /// layer of a list level laid over that. Kept for the next paragraph of that style
+    /// layer of a list level laid over that. Where the style names the list
+    /// (`named_by_style`), what it gives for the indentation itself comes before the level's
+    /// (`ParagraphLevel::above_list`). Kept for the next paragraph of that style
     /// and level, whichever instance of the definition it is in, as long as the cache
     /// has room: a combination costs a merge of tab stops.
     fn combination(
         &mut self,
-        style: Option<usize>,
+        (style, named_by_style): (Option<usize>, bool),
         base: &ParagraphLevel,
         layer: &SourcedLayer,
         table: Option<&TableText>,
     ) -> Arc<ParagraphLevel> {
-        let key = (style, layer.source, table.map(|table| table.id));
+        let key = (
+            (style, named_by_style),
+            layer.source,
+            table.map(|table| table.id),
+        );
         if let Some(combined) = self.combinations.get(&key) {
             return Arc::clone(combined);
         }
@@ -207,6 +220,9 @@ impl Formats<'_> {
         }
         let mut combined = base.clone();
         combined.overlay_list(&layer.layer);
+        if named_by_style {
+            combined.indentation.overlay(&base.above_list);
+        }
         combined.settle();
         let combined = Arc::new(combined);
         if self.combinations.len() >= MAX_COMBINATIONS {
@@ -686,6 +702,15 @@ pub(super) struct ParagraphLevel {
     outline_level: Option<i64>,
     list_instance: Option<i64>,
     list_level: Option<i64>,
+    /// The indentation that the style naming the list (`list_instance`) gives itself, with
+    /// that of the styles based on it laid over it; of no use where no style names a list.
+    /// In Word it comes before the list level's, attribute by attribute: `ListBullet` in
+    /// business/letter-cfpb-validation-notice.docx takes its left indent from the style and
+    /// the hanging one, which the style does not give, from the level. What the naming
+    /// style inherits does not come before it: `Listcheckbox` there, based on `ListBullet`
+    /// with a list of its own, has its level's. Hypothesis until a Word render: what a
+    /// style based on the naming one gives counts as the naming one's.
+    above_list: Indentation,
     frame: Option<Frame>,
 }
 
@@ -697,6 +722,7 @@ impl ParagraphLevel {
         Self {
             list_instance: None,
             list_level: None,
+            above_list: Indentation::default(),
             ..Self::of(properties)
         }
     }
@@ -730,6 +756,9 @@ impl ParagraphLevel {
             frame: properties.frame,
             ..Self::default()
         };
+        if level.list_instance.is_some() {
+            level.above_list = level.indentation;
+        }
         if let Some(spacing) = &properties.spacing {
             level.before = spacing.before;
             level.after = spacing.after;
@@ -873,6 +902,11 @@ impl Layer for ParagraphLevel {
         overwrite(&mut self.shading, above.shading);
         self.tabs = self.tabs.overlay(&above.tabs);
         overwrite(&mut self.outline_level, above.outline_level);
+        if above.list_instance.is_some() {
+            self.above_list = above.above_list;
+        } else {
+            self.above_list.overlay(&above.indentation);
+        }
         overwrite(&mut self.list_instance, above.list_instance);
         overwrite(&mut self.list_level, above.list_level);
         overwrite(&mut self.frame, above.frame);

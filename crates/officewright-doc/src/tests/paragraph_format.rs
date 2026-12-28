@@ -829,6 +829,78 @@ fn works_out_each_list_definition_once() {
 }
 
 #[test]
+fn a_style_that_names_a_list_gives_its_own_indents_before_the_list_level() {
+    // Level 0 has 36 pt with 18 pt hanging, level 1 has 72.
+    let numbering = [
+        definition(10, ""),
+        r#"<w:num w:numId="1"><w:abstractNumId w:val="10"/></w:num>"#.to_owned(),
+        r#"<w:num w:numId="2"><w:abstractNumId w:val="10"/></w:num>"#.to_owned(),
+    ]
+    .concat();
+    let list = |id: i64| format!(r#"<w:numPr><w:numId w:val="{id}"/></w:numPr>"#);
+    let named = |id: &str, based_on: Option<&str>, properties: &str| {
+        style("paragraph", id, based_on, properties)
+    };
+    let styles = [
+        defaults(""),
+        named("Base", None, r#"<w:ind w:left="280" w:hanging="180"/>"#),
+        // As ListBullet and Listcheckbox of business/letter-cfpb-validation-notice.docx.
+        named(
+            "Bullet",
+            Some("Base"),
+            &format!(r#"{}<w:ind w:left="200"/>"#, list(1)),
+        ),
+        named("Checkbox", Some("Bullet"), &list(2)),
+        named("Plain", Some("Bullet"), ""),
+        named("Hanging", Some("Bullet"), r#"<w:ind w:hanging="100"/>"#),
+        named("Moved", Some("Bullet"), r#"<w:ind w:left="400"/>"#),
+        named(
+            "First",
+            None,
+            &format!(r#"{}<w:ind w:firstLine="60" w:right="80"/>"#, list(1)),
+        ),
+    ]
+    .concat();
+    let cases = [
+        // The left indent of the style, the hanging one of the level: what the style
+        // inherits comes below the level.
+        ("Bullet", String::new(), (10.0, -18.0, 0.0)),
+        // It names another list and gives no indent: all is the level's.
+        ("Checkbox", String::new(), (36.0, -18.0, 0.0)),
+        // Styles based on the one that names the list.
+        ("Plain", String::new(), (10.0, -18.0, 0.0)),
+        ("Hanging", String::new(), (10.0, -5.0, 0.0)),
+        ("Moved", String::new(), (20.0, -18.0, 0.0)),
+        ("First", String::new(), (36.0, 3.0, 4.0)),
+        // A list in direct formatting, the same one too, comes above the whole style.
+        ("Bullet", list(1), (36.0, -18.0, 0.0)),
+        ("Bullet", list(2), (36.0, -18.0, 0.0)),
+        // Direct indents come above all.
+        (
+            "Bullet",
+            r#"<w:ind w:hanging="40"/>"#.to_owned(),
+            (10.0, -2.0, 0.0),
+        ),
+        // Out of the list, the style's own and inherited indents.
+        ("Bullet", list(0), (10.0, -9.0, 0.0)),
+    ];
+    let body: String = cases
+        .iter()
+        .map(|(style, direct, _)| paragraph(style, direct))
+        .collect();
+    let formats = formats(&build(&body, &styles, Some(&numbering)));
+    assert_eq!(formats.len(), cases.len());
+    for (format, (style, direct, expected)) in formats.iter().zip(&cases) {
+        let indents = (
+            format.start_indent().0,
+            format.first_line_indent().0,
+            format.end_indent().0,
+        );
+        assert_eq!(indents, *expected, "{style} {direct}");
+    }
+}
+
+#[test]
 fn reads_each_on_off_property_from_its_own_element() {
     // One paragraph per property, the property set at the style level; every other
     // property keeps its default. Widow control, word wrap and snapping to the grid are
