@@ -17,6 +17,7 @@ use crate::model::{
     BreakClear, BreakKind, CharacterFormat, ColorValue, FieldCharKind, FieldInstruction,
     FieldToken, HyperlinkField, Inline, Paragraph, RevisionKind, Run, RunContent,
 };
+use crate::model::{Detail, FormKind};
 
 /// The longest part of a field's instruction read: far more than the name and switches
 /// of any field the layout computes, and for a `HYPERLINK` field room for the longest
@@ -87,7 +88,7 @@ impl<'a> Translator<'a> {
                 },
                 Inline::SimpleField(field) => {
                     let open = content.fields.len();
-                    content.begin(mark);
+                    content.begin(mark, None);
                     content.instruction(field.instruction());
                     self.separate(&mut content);
                     stack.push((Box::new(field.inlines()), Close::Fields(open)));
@@ -126,7 +127,8 @@ impl<'a> Translator<'a> {
         let (mut shows, mut boxed) = (false, false);
         // Whether a picture or an object is in the line, which the IR places on the baseline.
         let mut in_line_object = false;
-        for (item, custom_mark) in run.content_with_custom_marks() {
+        for (item, detail) in run.content_with_details() {
+            let custom_mark = matches!(detail, Detail::CustomMark);
             match item {
                 RunContent::Text(text) => {
                     shows = true;
@@ -162,9 +164,23 @@ impl<'a> Translator<'a> {
                     let font = self.font_name(font.unwrap_or(format.fonts().ascii()));
                     content.push(ir::Inline::symbol(font, code, style));
                 }
-                RunContent::FieldChar(FieldCharKind::Begin) => content.begin(style),
+                RunContent::FieldChar(FieldCharKind::Begin) => {
+                    // A hidden form field shows nothing, whatever its data.
+                    let form = match detail {
+                        Detail::FormField(field) if !format.hidden() => field.kind(),
+                        _ => None,
+                    };
+                    content.begin(style, form);
+                }
                 RunContent::FieldChar(FieldCharKind::Separate) => self.separate(content),
-                RunContent::FieldChar(FieldCharKind::End) => content.end(),
+                RunContent::FieldChar(FieldCharKind::End) => {
+                    if content.end() == Ended::CheckBox {
+                        self.report_once(
+                            Once::FormCheckBox,
+                            "check boxes of legacy forms (FORMCHECKBOX) are not drawn, here and wherever else the document has them",
+                        );
+                    }
+                }
                 RunContent::NoBreakHyphen => {
                     shows = true;
                     content.push(ir::Inline::no_break_hyphen(style));
@@ -430,15 +446,16 @@ struct Content {
 /// A field being read.
 enum Frame {
     /// Between its beginning and its separator: its instruction, whether it was cut at
-    /// [`MAX_INSTRUCTION`], and the style it began in.
+    /// [`MAX_INSTRUCTION`], the style it began in, and what its form field data say it is.
     Instruction {
         text: String,
         cut: bool,
         style: ir::RunStyleId,
+        form: Option<FormKind>,
     },
     /// Its result, from `start` in [`Content::results`], the style of a value the layout
     /// computes: that of the result's first inline that has one, else the one it began
-    /// in, and whether the result is a link, which ends with it.
+    /// in, whether the result is a link, which ends with it, and the form field it is.
     Result {
         kind: ir::FieldKind,
         format: Option<ir::NumberFormat>,
@@ -446,7 +463,29 @@ enum Frame {
         start: usize,
         style: ir::RunStyleId,
         link: bool,
+        form: Option<FormKind>,
     },
+}
+
+/// What a field was that has ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    /// A check box of a form, outside any field's instruction. Word draws the box itself,
+    /// which the IR has no place for.
+    CheckBox,
+    /// Another field, or a stray end.
+    Other,
+}
+
+/// `form`, if it is the field `instruction` names. Word writes both alike; that it reads the
+/// data of no other field is a hypothesis until a Word render.
+fn form_named(instruction: &FieldInstruction, form: Option<FormKind>) -> Option<FormKind> {
+    form.filter(|form| {
+        instruction.name().eq_ignore_ascii_case(match form {
+            FormKind::CheckBox => "FORMCHECKBOX",
+            FormKind::DropDown(_) => "FORMDROPDOWN",
+        })
+    })
 }
 
 /// What a field's separator showed of its instruction.
@@ -550,12 +589,13 @@ impl Content {
         }
     }
 
-    fn begin(&mut self, style: ir::RunStyleId) {
+    fn begin(&mut self, style: ir::RunStyleId, form: Option<FormKind>) {
         self.instructions.push(self.fields.len());
         self.fields.push(Frame::Instruction {
             text: String::new(),
             cut: false,
             style,
+            form,
         });
     }
 
@@ -572,7 +612,13 @@ impl Content {
     }
 
     fn separate(&mut self) -> Separated {
-        let Some(Frame::Instruction { text, cut, style }) = self.fields.last() else {
+        let Some(Frame::Instruction {
+            text,
+            cut,
+            style,
+            form,
+        }) = self.fields.last_mut()
+        else {
             // A separator outside an instruction is stray; Word ignores it.
             return Separated::Other;
         };
@@ -585,6 +631,7 @@ impl Content {
             None => Separated::Other,
         };
         let style = *style;
+        let form = form_named(&instruction, form.take());
         let start = self.results.len();
         if let Some(top) = self.fields.last_mut() {
             *top = Frame::Result {
@@ -594,6 +641,7 @@ impl Content {
                 start,
                 style,
                 link: false,
+                form,
             };
         }
         self.instructions.pop();
@@ -609,16 +657,21 @@ impl Content {
         }
     }
 
-    fn end(&mut self) {
+    /// Ends the innermost field, and says what it was. The drop-down list of a form whose
+    /// result holds nothing shows its chosen entry, as Word does (`E-row-break-fields`).
+    fn end(&mut self) -> Ended {
         let at = self.fields.len().saturating_sub(1);
-        let (kind, format, case, start, style) = match self.fields.pop() {
+        let (kind, format, case, start, style, form) = match self.fields.pop() {
             // An end without a beginning is stray.
-            None => return,
-            Some(Frame::Instruction { text, style, .. }) => {
+            None => return Ended::Other,
+            Some(Frame::Instruction {
+                text, style, form, ..
+            }) => {
                 self.instructions.pop();
                 let instruction = FieldInstruction::parse(&text);
                 let (kind, format) = computed(&instruction);
-                (kind, format, case_of(&instruction), None, style)
+                let form = form_named(&instruction, form);
+                (kind, format, case_of(&instruction), None, style, form)
             }
             Some(Frame::Result {
                 kind,
@@ -627,6 +680,7 @@ impl Content {
                 start,
                 style,
                 link,
+                form,
             }) => {
                 if self.unstyled.last() == Some(&at) {
                     self.unstyled.pop();
@@ -635,8 +689,12 @@ impl Content {
                 if link {
                     self.results.push(ir::Inline::link_end());
                 }
-                (kind, format, case, Some(start), style)
+                (kind, format, case, Some(start), style, form)
             }
+        };
+        let ended = match form {
+            Some(FormKind::CheckBox) if self.instructions.is_empty() => Ended::CheckBox,
+            _ => Ended::Other,
         };
         match self.fields.last() {
             // The outermost field: its result is all the shared list holds from its start.
@@ -645,19 +703,21 @@ impl Content {
                     Some(start) => self.results.drain(start..).collect(),
                     None => Vec::new(),
                 };
+                // Word shows no entry in the result of another field (MS-OI29500, on Part 1,
+                // §17.16.5.21), so only the outermost field looks for one.
+                if let Some(FormKind::DropDown(Some(entry))) = form
+                    && result.iter().all(shows_nothing)
+                {
+                    self.out.append(&mut result);
+                    self.text(&entry, style);
+                    return ended;
+                }
                 // The layout shows a value it computes in place of such a field's result,
                 // so the ends of links and the bookmarks in it go right after the field.
                 let marks: Vec<ir::Inline> = if matches!(kind, ir::FieldKind::Other(_)) {
                     Vec::new()
                 } else {
-                    let (marks, rest) = result.into_iter().partition(|inline| {
-                        matches!(
-                            inline,
-                            ir::Inline::LinkStart { .. }
-                                | ir::Inline::LinkEnd
-                                | ir::Inline::Bookmark { .. }
-                        )
-                    });
+                    let (marks, rest) = result.into_iter().partition(shows_nothing);
                     result = rest;
                     marks
                 };
@@ -690,6 +750,7 @@ impl Content {
                 }
             }
         }
+        ended
     }
 
     /// The inlines, with every field still open closed: a field that ends in a later
@@ -697,10 +758,24 @@ impl Content {
     /// content there.
     fn finish(mut self) -> Vec<ir::Inline> {
         while !self.fields.is_empty() {
+            // A form field that ends in a later paragraph may hold its result there.
+            if let Some(Frame::Instruction { form, .. } | Frame::Result { form, .. }) =
+                self.fields.last_mut()
+            {
+                *form = None;
+            }
             self.end();
         }
         self.out
     }
+}
+
+/// Whether an inline of a field's result shows nothing: a bookmark, or an end of a link.
+fn shows_nothing(inline: &ir::Inline) -> bool {
+    matches!(
+        inline,
+        ir::Inline::LinkStart { .. } | ir::Inline::LinkEnd | ir::Inline::Bookmark { .. }
+    )
 }
 
 /// The style of an inline that has one.

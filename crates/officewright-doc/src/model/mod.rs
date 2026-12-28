@@ -77,6 +77,8 @@ pub use views::{
     HeaderFooter, Hyperlink, Inline, Note, Opaque, Paragraph, Revision, RevisionKind, RowContent,
     Run, RunContent, Section, SimpleField, Table, TableCell, TableContent, TableRow,
 };
+#[cfg(feature = "pdf")]
+pub(crate) use views::{Detail, FormKind};
 pub use vml::{EmbeddedObject, VmlDrawing, VmlPicture};
 use xml::{Element, Span, Strings, Token};
 
@@ -623,8 +625,10 @@ pub(crate) enum RunItem {
     },
     FieldChar {
         kind: FieldCharKind,
-        /// The element kept whole, as it may hold form field data (`w:ffData`).
-        #[allow(dead_code)] // reason: kept for the DOCX writer, which writes it back
+        /// The element kept whole, as it may hold form field data (`w:ffData`,
+        /// [`FormField`](views::FormField)).
+        #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+        // reason: read by the translation into the layout IR, and kept for the DOCX writer
         element: Span,
     },
     NoBreakHyphen,

@@ -611,26 +611,32 @@ impl<'a> Run<'a> {
             .map(move |item| RunContent::new(document, item))
     }
 
-    /// What the run contains, as [`content`](Self::content) gives it, each item with whether
-    /// it is the reference of a note whose own mark follows it (`w:customMarkFollows`).
+    /// What the run contains, as [`content`](Self::content) gives it, each item with what
+    /// the file says of it besides.
     // reason: only the translation into the layout IR asks for it.
     #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
-    pub(crate) fn content_with_custom_marks(
+    pub(crate) fn content_with_details(
         self,
-    ) -> impl Iterator<Item = (RunContent<'a>, bool)> + 'a {
+    ) -> impl Iterator<Item = (RunContent<'a>, Detail<'a>)> + 'a {
         let document = self.document;
         self.items().iter().map(move |item| {
-            let custom_mark = matches!(
-                item,
+            let detail = match item {
                 RunItem::FootnoteReference {
-                    custom_mark: true,
-                    ..
-                } | RunItem::EndnoteReference {
-                    custom_mark: true,
-                    ..
+                    custom_mark: true, ..
                 }
-            );
-            (RunContent::new(document, item), custom_mark)
+                | RunItem::EndnoteReference {
+                    custom_mark: true, ..
+                } => Detail::CustomMark,
+                RunItem::FieldChar {
+                    kind: FieldCharKind::Begin,
+                    element,
+                } => Detail::FormField(FormField {
+                    document,
+                    element: *element,
+                }),
+                _ => Detail::None,
+            };
+            (RunContent::new(document, item), detail)
         })
     }
 
@@ -823,6 +829,89 @@ pub enum BreakClear {
     /// All objects.
     All,
 }
+
+/// What the file says of an item of a run besides what [`RunContent`] tells.
+#[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+// reason: only the translation into the layout IR asks for it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Detail<'a> {
+    None,
+    /// A reference of a note whose own mark follows it (`w:customMarkFollows`).
+    CustomMark,
+    /// The mark a complex field begins with, which holds the field's form field data, if it
+    /// has any.
+    FormField(FormField<'a>),
+}
+
+/// The mark a complex field begins with, read for its form field data (`w:ffData`, ECMA-376
+/// Part 1, §17.16.17).
+#[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+// reason: only the translation into the layout IR reads it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FormField<'a> {
+    document: &'a Document,
+    element: Span,
+}
+
+#[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+// reason: only the translation into the layout IR reads it.
+impl<'a> FormField<'a> {
+    /// What the data say the field is, if it is one that Word draws from them.
+    pub(crate) fn kind(self) -> Option<FormKind> {
+        let names = &self.document.names;
+        let children = |element: Element<'a>| element.children_through_alternates(names.mc);
+        children(self.document.element(self.element))
+            .filter(|data| data.is(&names.w, "ffData"))
+            .flat_map(children)
+            .find_map(|child| match child.local_in(&names.w)? {
+                "checkBox" => Some(FormKind::CheckBox),
+                "ddList" => Some(FormKind::DropDown(self.chosen_entry(child).map(Into::into))),
+                _ => None,
+            })
+    }
+
+    /// The entry a drop-down list shows (`w:ddList`): the one chosen (`w:result`), else its
+    /// default (`w:default`), else the first, each counted from 0. An index that names none
+    /// of its entries is taken as missing, a hypothesis until a Word render. Word reads the
+    /// first 25 entries (MS-OI29500, on Part 1, §17.16.9).
+    fn chosen_entry(self, list: Element<'a>) -> Option<&'a str> {
+        let names = &self.document.names;
+        let (mut result, mut default) = (None, None);
+        let mut entries = Vec::new();
+        for child in list.children_through_alternates(names.mc) {
+            let value = child.attribute(&names.w, "val");
+            let index = || usize::try_from(integer(value?)?).ok();
+            match child.local_in(&names.w) {
+                Some("result") => result = result.or_else(index),
+                Some("default") => default = default.or_else(index),
+                Some("listEntry") if entries.len() < MAX_LIST_ENTRIES => {
+                    entries.push(value.unwrap_or_default());
+                }
+                _ => {}
+            }
+        }
+        let entry = |index: usize| entries.get(index).copied();
+        result
+            .and_then(entry)
+            .or_else(|| default.and_then(entry))
+            .or_else(|| entry(0))
+    }
+}
+
+/// A form field that Word draws from its data where the document stores no result.
+#[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+// reason: only the translation into the layout IR reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FormKind {
+    CheckBox,
+    /// A drop-down list, with its chosen entry, if it has any.
+    DropDown(Option<Box<str>>),
+}
+
+/// The most entries of a drop-down list of a form that Word reads.
+#[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+// reason: only the translation into the layout IR reads the entries.
+const MAX_LIST_ENTRIES: usize = 25;
 
 /// Which mark of a complex field a [`RunContent::FieldChar`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

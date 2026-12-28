@@ -394,6 +394,7 @@ enum Once {
     LineCompound = 1 << 57,
     LineDash = 1 << 58,
     RuleFill = 1 << 59,
+    FormCheckBox = 1 << 60,
 }
 
 impl<'a> Translator<'a> {
