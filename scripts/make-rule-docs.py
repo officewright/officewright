@@ -12667,6 +12667,51 @@ def cell_widow(mode: int) -> Doc:
     )
 
 
+# Paragraphs of a cell kept with the next one at a page's end (#919). In E-cell-widow case 07
+# Word moves a row of two paragraphs of 2 lines whole when 3 lines fit: it does not show
+# whether it keeps the row together or only the lines about the paragraphs' border.
+CELL_KEEP_CASES = [
+    # (the line counts of each cell's paragraphs, those with w:keepNext as (cell, paragraph),
+    # both from 1, the lines that fit)
+    ([(4, 4)], [(1, 1)], 5), ([(4, 4)], [(1, 1)], 3), ([(4, 4)], [], 5),
+    ([(2, 2, 2)], [(1, 1), (1, 2)], 5), ([(3, 2, 2)], [(1, 2)], 4), ([(3, 2, 2)], [(1, 2)], 6),
+    ([(4, 4), (8,)], [(1, 1)], 5), ([(8,), (4, 4)], [(2, 1)], 5),
+    ([(2, 2)], [(1, 2)], 3), ([(6, 58)], [(1, 1)], 7), ([(6, 58)], [(1, 1)], 5),
+    ([(60, 4)], [(1, 1)], 20),
+]
+
+
+def cell_keep_next(mode: int) -> Doc:
+    body = ""
+    for n, (counts, kept, room) in enumerate(CELL_KEEP_CASES, 1):
+        said = " beside ".join(" + ".join(str(k) for k in cell_) for cell_ in counts)
+        which = ", ".join(f"paragraph {k} of cell {c}" for c, k in kept) or "none"
+        cells = []
+        for c, lines_ in enumerate(counts, 1):
+            paragraphs = "".join(
+                page_para(lines([f"C{n:02d} cell {c} par {k} line {i}"
+                                 for i in range(1, count + 1)]), keep_next=(c, k) in kept)
+                for k, count in enumerate(lines_, 1))
+            cells.append(cell(paragraphs, width(TEXT_W // len(counts), "dxa")))
+        body += filler(LINES_PER_PAGE - room, f"Case {n:02d}: {said} lines, w:keepNext on "
+                       f"{which}; {room} lines fit", page_break_before=True)
+        below = [cell(page_para(run(f"C{n:02d} the row below")),
+                      width(TEXT_W // len(counts), "dxa")) for _ in counts]
+        body += rule_table([cells, below], [TEXT_W // len(counts)] * len(counts),
+                           tbl_w=(TEXT_W, "dxa"), fixed=True)
+        body += page_para(run(f"After case {n:02d}."))
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-cell-keep-next{suffix}",
+        "Where Word cuts a table row at the end of a page when a paragraph of a cell is kept "
+        "with the next one (w:keepNext): two and three paragraphs, some of them kept, in one "
+        "cell and beside another, the last one of a cell, and rows taller than a page; lines "
+        f"of exact 12 pt; in compatibility mode {mode}",
+        body,
+        mode=mode,
+    )
+
+
 # Multiple line spacing on a line with an inline picture (#795). In Word's reference of
 # tests/corpus/business/form-gsa-dira-dias-template, 1.15 lines do not grow a picture's part
 # of its line by 1.15. Calibri 11 pt, pictures lower and taller than its line.
@@ -14849,6 +14894,8 @@ def documents() -> list[Doc]:
         *(tab_decimal_place(mode) for mode in (15, 14, 12, 11)),
         *(list_break_first(mode) for mode in (15, 14, 12)),
         *(cell_widow(mode) for mode in (15, 14, 12, 11)),
+        *(cell_keep_next(mode) for mode in (15, 14)),
+        rule_attributes(),
         line_multiple_picture(15),
         line_multiple_picture(14),
         line_gap_object(),
@@ -15124,6 +15171,45 @@ def break_clear() -> Doc:
         "where the next line starts",
         body + para(run("End of the document.")),
         media=(WRAP_PICTURE,),
+    )
+
+
+# Horizontal rules that are not standard ones or ask no share of the width (#803): in Word's
+# reference of E-rule-cell-width every rule has o:hrstd "t" and none o:hrpct 0, and Word ignores
+# the width in the style.
+RULE_ATTRIBUTES = [
+    # (o:hrstd, o:hrpct, the width in the style, o:hralign), None for an attribute left out
+    (std, share, points, "center") for std in ("t", None, "f") for share in (None, 0, 500)
+    for points in (0, 100)
+] + [(std, share, 100, align) for std in ("t", None) for share in (0, 500)
+     for align in ("left", "right", None)]
+
+
+def rule_attributes() -> Doc:
+    def rule(n: int, place: str, std: str | None, share: int | None, points: int,
+             align: str | None) -> str:
+        attrs = "".join(f' o:{name}="{value}"' for name, value in (
+            ("hrpct", share), ("hralign", align), ("hrstd", std)) if value is not None)
+        style = f"width:{points}pt;height:1.5pt" if points else "width:0;height:1.5pt"
+        return para(f'<w:r><w:pict><v:rect id="_x0000_i{1000 + 2 * n + (place == "cell")}" '
+                    f'style="{style}"{attrs} o:hr="t" fillcolor="#a0a0a0" stroked="f"/>'
+                    "</w:pict></w:r>")
+
+    body = ""
+    for n, (std, share, points, align) in enumerate(RULE_ATTRIBUTES, 1):
+        said = ", ".join(f"{name} {'not written' if value is None else value}" for name, value in (
+            ("o:hrstd", std), ("o:hrpct", share), ("width", f"{points} pt"), ("o:hralign", align)))
+        body += labelled_case(n, said)
+        body += rule(n, "body", std, share, points, align)
+        body += rule_table([[cell(rule(n, "cell", std, share, points, align),
+                                  width(4000, "dxa"))]], [4000], tbl_w=(4000, "dxa"), fixed=True)
+        body += para(space=spacing(line=("exact", 6)))
+    return Doc(
+        "E-rule-attributes",
+        "The width and place of a horizontal rule (VML o:hr) that is a standard one (o:hrstd), "
+        "not one or does not say, with o:hrpct not written, 0 and 500, without a width and with "
+        "one of 100 pt, and aligned left, centre and right, in the body and in a cell of 200 pt",
+        body + para(run("End of the document.")),
     )
 
 
