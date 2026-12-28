@@ -261,8 +261,8 @@ pub(crate) struct Written {
     /// One for each character, or none.
     pub(crate) advances: Vec<f64>,
     pub(crate) right_to_left: bool,
-    /// Whether the graphics mode is the advanced one, in which a font is stretched with the
-    /// rest of the picture.
+    /// Whether the graphics mode is the advanced one, in which a font is turned and stretched
+    /// with the rest of the picture.
     pub(crate) advanced: bool,
 }
 

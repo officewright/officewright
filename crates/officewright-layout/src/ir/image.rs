@@ -63,7 +63,8 @@ ir_struct! {
         copy crop: Option<Crop> => with_crop;
         /// The rotation clockwise, in degrees (`a:xfrm`'s `rot` counts 60000 to a degree,
         /// clockwise as in Word, MS-OI29500 2.1.1283 a). A negative value turns
-        /// counter-clockwise; nothing brings it within a turn.
+        /// counter-clockwise; nothing brings it within a turn. What the crop leaves is
+        /// mirrored first and turned then, about the centre of the frame.
         copy rotation: f64 => with_rotation;
         /// Whether the picture is mirrored left to right.
         copy flip_horizontal: bool => with_flip_horizontal;

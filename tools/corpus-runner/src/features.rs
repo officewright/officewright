@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 159] = [
+pub const MESSAGES: [(&str, Option<&str>); 160] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -54,7 +54,8 @@ pub const MESSAGES: [(&str, Option<&str>); 159] = [
     ),
     // Pictures: cropping and rotation (phase 2, required), PNG and JPEG anchored or inline
     // (phase 1), also in table cells.
-    ("turned or mirrored pictures", Some("pictures")),
+    ("turned or mirrored", Some("pictures")),
+    ("text leaves pictures turned by about", Some("pictures")),
     ("pictures cropped to nothing", Some("pictures")),
     ("pictures whose crop lies beside", Some("pictures")),
     ("pictures enlarged by their crop", Some("pictures")),
@@ -384,7 +385,12 @@ mod tests {
                 Class::NotRequired,
             ),
             (
-                "turned or mirrored pictures are drawn upright and not mirrored",
+                "turned or mirrored EMF and WMF pictures are drawn upright and not mirrored",
+                Class::Required("pictures"),
+            ),
+            (
+                "text leaves pictures turned by about 90 or 270 degrees the room of their upright \
+                 frame, not of the turned one: they may cover text",
                 Class::Required("pictures"),
             ),
             (
@@ -511,7 +517,18 @@ mod tests {
                 Class::NotRequired,
             ),
             (
-                "EMF and WMF pictures that hold text are drawn as grey boxes",
+                "EMF and WMF pictures whose text cannot all be drawn are drawn as grey boxes: some \
+                 of it is right-to-left text",
+                Class::NotRequired,
+            ),
+            (
+                "EMF and WMF pictures whose text cannot all be drawn are drawn as grey boxes: some \
+                 of it is in a font for vertical writing",
+                Class::NotRequired,
+            ),
+            (
+                "EMF and WMF pictures whose text cannot all be drawn are drawn as grey boxes: some \
+                 of it cannot be read, is mirrored or is part of a path",
                 Class::NotRequired,
             ),
             (
@@ -521,8 +538,8 @@ mod tests {
             ),
             (
                 "EMF and WMF pictures past the first 1048576 units of drawing in a document (one \
-                 for each line, dash and character, three for each curve, and 8 more for each path \
-                 and text) are drawn as grey boxes",
+                 for each line and dash, three for each curve, 6 for each character, and 8 more for \
+                 each path and text) are drawn as grey boxes",
                 Class::NotRequired,
             ),
             (
