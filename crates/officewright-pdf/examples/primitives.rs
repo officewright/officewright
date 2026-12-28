@@ -211,6 +211,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         ..PLAIN
     };
     page.draw_glyphs(&writer.run("E = mc2", 12.0, 300.0, 615.0, &superscript)?)?;
+    // Turned to read upwards, as the label of a chart's upright axis.
+    let label = writer.run("Turned label", 12.0, 560.0, 640.0, &PLAIN)?;
+    page.draw_glyphs(&label.with_rotation(90.0))?;
 
     // A highlight behind text.
     page.fill_path(
