@@ -20,8 +20,8 @@ use crate::error::{Error, Result};
 use crate::fonts::Fonts;
 use crate::ir::{
     Block, Border, CompatFlag, CompatMode, Document, FieldKind, HorizontalReference, Inline,
-    MAX_TABLE_DEPTH, PageSetup, PageVerticalAlign, Paragraph, ParagraphProps, Row, Section,
-    SectionStart, Table, VerticalReference, Wrap,
+    MAX_TABLE_DEPTH, NoteKind, PageSetup, PageVerticalAlign, Paragraph, ParagraphProps, Row,
+    Section, SectionStart, Table, VerticalReference, Wrap,
 };
 use crate::itemize::{self, FieldValues, Item};
 use crate::lines::{Line, LineEnd, PieceKind, inline_at};
@@ -33,9 +33,14 @@ use crate::shape::Shaper;
 use crate::tables::{self, BandEnd, Context, Drawn, Prepared};
 use crate::wrap::{Around, Exclusion, MAX_EXCLUSIONS, MAX_PAGE_OUTLINE_POINTS};
 
+mod columns;
+#[cfg(test)]
+mod columns_tests;
 mod endnotes;
 #[cfg(test)]
 mod endnotes_tests;
+#[cfg(test)]
+mod float_column_tests;
 #[cfg(test)]
 mod float_table_tests;
 mod float_tables;
@@ -43,10 +48,17 @@ mod footnotes;
 #[cfg(test)]
 mod wrap_tests;
 
-use endnotes::{Endnote, Endnotes};
+#[cfg(feature = "fuzzing")]
+pub(crate) use columns::narrowest_column;
+use columns::{
+    COLUMN_LAID_SHARE, LaidColumns, MAX_COLUMN_LAID, NOTE_LAID_SHARE, reaches_into, separators,
+};
+pub(crate) use columns::{column_body, laid_columns};
+pub(crate) use endnotes::Endnote;
+use endnotes::Endnotes;
 use float_tables::{FloatingTable, FrameTable, PageTable, TableFrame, TablePlace};
 pub(crate) use footnotes::references_footnote;
-use footnotes::{NoteLayouts, PageNotes, Specials, Waiting};
+use footnotes::{AreaNotes, NoteLayouts, Specials, Waiting};
 
 /// Lengths closer than this are equal, so that lines that reach the bottom of the body
 /// but for rounding still fit.
@@ -63,7 +75,11 @@ pub(crate) struct Page {
     /// Its number as page numbers show it.
     pub(crate) number: u32,
     pub(crate) body: Body,
-    /// The parts of paragraphs of the body on it, top to bottom.
+    /// The areas its text flows in, in the order it goes through them: the last is the one
+    /// it is in.
+    pub(crate) areas: Vec<Area>,
+    /// The parts of paragraphs of the body on it, in the order of its areas, in each from
+    /// top to bottom.
     pub(crate) fragments: Vec<Fragment>,
     /// What it draws: its header and footer with their floating objects behind or in
     /// front of them, then its body; once it goes to the sink, the body's floating
@@ -86,6 +102,8 @@ pub(crate) struct Page {
     /// Whether it is a blank page an odd- or even-page section start put in, which has
     /// no header or footer.
     pub(crate) blank: bool,
+    /// Whether a column break ended one of its columns.
+    pub(crate) column_broken: bool,
     /// The top of its footer, or of a floating object of the footer that starts higher and
     /// ends below the body; the bottom edge of the page where it has no footer.
     pub(crate) footer_top: Pt,
@@ -107,9 +125,34 @@ pub(crate) struct Body {
     pub(crate) bottom: Pt,
 }
 
+/// A part of a page that body text flows in, from its top to its bottom, before it goes on
+/// to the next: a column of a section, or the page's body for a section of one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Area {
+    pub(crate) body: Body,
+    /// The section whose text is in it, and which of its columns it is.
+    pub(crate) section: usize,
+    pub(crate) column: usize,
+}
+
+impl Page {
+    /// The parts of paragraphs in its area `area`.
+    pub(crate) fn area_fragments(&self, area: usize) -> &[Fragment] {
+        let start = self
+            .fragments
+            .partition_point(|fragment| fragment.area < area);
+        let end = self
+            .fragments
+            .partition_point(|fragment| fragment.area <= area);
+        self.fragments.get(start..end).unwrap_or(&[])
+    }
+}
+
 /// Lines of a paragraph, or a piece of a table, on a page.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Fragment {
+    /// The area of its page it is in, by its place among them.
+    pub(crate) area: usize,
     /// The paragraph or table, by its place in the flow: every paragraph and table of
     /// the body in reading order.
     pub(crate) paragraph: usize,
@@ -125,6 +168,9 @@ pub(crate) struct Fragment {
     pub(crate) below_text: Pt,
     /// Whether it is a table's header rows repeated at the top of a page.
     pub(crate) repeated: bool,
+    /// The width of the column its lines are laid out for, or that its table is fitted to;
+    /// `None` for the pieces of a table after its first, which keep that width.
+    pub(crate) fitted: Option<Pt>,
 }
 
 /// What an item of the flow is.
@@ -404,6 +450,9 @@ struct Laid<S> {
     headers_laid: usize,
     #[cfg_attr(not(test), allow(dead_code))] // reason: read by the tests of that bound only
     headers_copied: usize,
+    /// The most layouts of one footnote held at a time.
+    #[cfg(test)]
+    note_layouts_held: usize,
 }
 
 /// Lays out the body of every section of `document` on pages, at most `max_pages` of
@@ -494,20 +543,22 @@ fn paginate_with<S: PageSink>(
         document,
         (fonts, shaper),
         max_pages,
-        (budgets, MAX_WRAP_LAID),
+        (budgets, (MAX_WRAP_LAID, MAX_COLUMN_LAID)),
         sink,
     )
 }
 
 /// [`paginate_with`], laying the body's paragraphs out again around floating objects at
-/// most `max_wrap_laid` in a pass, by [`paragraph_cost`].
+/// most `max_wrap_laid` in a pass, by [`paragraph_cost`], and for columns of another width
+/// at most `max_column_laid` and [`COLUMN_LAID_SHARE`] times the text of the body; its
+/// footnotes at most that and [`NOTE_LAID_SHARE`] times their own text.
 fn paginate_wrapping<S: PageSink>(
     document: &Document,
     (fonts, shaper): (&mut Fonts<'_>, &mut Shaper),
     max_pages: usize,
-    ((max_frame_drawn, max_frame_laid, max_table_redrawn), max_wrap_laid): (
+    ((max_frame_drawn, max_frame_laid, max_table_redrawn), (max_wrap_laid, max_column_laid)): (
         (usize, usize, usize),
-        usize,
+        (usize, usize),
     ),
     mut sink: impl FnMut() -> S,
 ) -> Result<Laid<S>> {
@@ -524,6 +575,29 @@ fn paginate_wrapping<S: PageSink>(
     // from what the report held before the first (#607).
     let before = fonts.mark();
     let mut pass = 1;
+    // Notes of the body's text and its cells go on to pages of another width too.
+    let max_note_laid = document
+        .notes()
+        .iter()
+        .filter(|note| note.kind() == NoteKind::Footnote)
+        .map(|note| layout_cost(document, note.blocks()))
+        .fold(0, usize::saturating_add)
+        .saturating_mul(NOTE_LAID_SHARE)
+        .saturating_add(max_column_laid);
+    let max_column_laid = if document
+        .sections()
+        .iter()
+        .any(|section| section.columns().widths().len() > 1)
+    {
+        flow.iter()
+            .filter_map(Flowed::paragraph)
+            .map(|paragraph| paragraph_cost(document, paragraph, true))
+            .fold(0, usize::saturating_add)
+            .saturating_mul(COLUMN_LAID_SHARE)
+            .saturating_add(max_column_laid)
+    } else {
+        0
+    };
     loop {
         if pass > 1 {
             fonts.rewind(&before);
@@ -547,6 +621,8 @@ fn paginate_wrapping<S: PageSink>(
             frames_cut: 0,
             frames_walked: 0,
             headers_laid: 0,
+            #[cfg(test)]
+            note_layouts_held: 0,
             headers_copied: 0,
             cursor: 0.0,
             above: None,
@@ -557,6 +633,9 @@ fn paginate_wrapping<S: PageSink>(
             frame_budget: max_frame_drawn,
             table_budget: max_table_redrawn,
             wrap_budget: max_wrap_laid,
+            laid_columns: laid_columns(document, &flow),
+            column_budget: max_column_laid,
+            note_budget: max_note_laid,
             frame_laid_budget: max_frame_laid,
             totals: totals.clone(),
             notes: Arc::clone(&notes),
@@ -572,7 +651,7 @@ fn paginate_wrapping<S: PageSink>(
         };
         let lines = pager.run(&flow)?;
         if pager.page_count() == 0 {
-            pager.new_page(0, &PageSetup::default())?;
+            pager.new_page(0)?;
         }
         pager.hand_on(usize::MAX)?;
         let found = Totals::of(pager.taken, &pager.taken_by_section, document);
@@ -618,6 +697,8 @@ fn paginate_wrapping<S: PageSink>(
                 frames_cut: pager.frames_cut,
                 frames_walked: pager.frames_walked,
                 headers_laid: pager.headers_laid,
+                #[cfg(test)]
+                note_layouts_held: pager.note_layouts_held,
                 headers_copied: pager.headers_copied,
             });
         }
@@ -719,34 +800,36 @@ fn drawn(item: &DisplayItem) -> usize {
 /// text box it shows, which is where the object that shows the box is.
 fn field_past_first_page(layout: &ParagraphLayout, first: Option<&Page>, index: usize) -> bool {
     let on_first = first
-        .and_then(|page| page.fragments.iter().find(|f| f.paragraph == index))
+        .and_then(|page| page.fragments.iter().rev().find(|f| f.paragraph == index))
         .map_or(0, |fragment| fragment.lines.end);
-    if on_first >= layout.lines.len() {
-        return false;
-    }
-    // Lines hold the drawn text in order: a field that starts where the first page's
-    // text ends, or later, is on a later page.
-    let first_end = layout
-        .lines
-        .iter()
-        .take(on_first)
-        .flat_map(|line| &line.pieces)
-        .filter_map(|piece| match &piece.kind {
-            PieceKind::Text { text, .. } => Some(text.end),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0);
-    if layout
+    last_page_field(layout).is_some_and(|line| line >= on_first)
+}
+
+/// The last line of `layout` in which a `PAGE` field shows text: one of its text, or one of
+/// a text box it shows, which is where the object that shows the box is.
+fn last_page_field(layout: &ParagraphLayout) -> Option<usize> {
+    let shows = |fields: &[Range<usize>]| fields.iter().any(|field| !field.is_empty());
+    // Lines hold the drawn text in order: a field starts in the first line whose text ends
+    // after its start.
+    let in_text = layout
         .itemized
         .page_fields
         .iter()
-        .any(|field| !field.is_empty() && field.start >= first_end)
-    {
-        return true;
-    }
-    let shows = |fields: &[Range<usize>]| fields.iter().any(|field| !field.is_empty());
-    let mut boxed = layout
+        .filter(|field| !field.is_empty())
+        .map(|field| field.start)
+        .max()
+        .map(|start| {
+            layout
+                .lines
+                .iter()
+                .position(|line| {
+                    line.pieces.iter().any(
+                        |piece| matches!(&piece.kind, PieceKind::Text { text, .. } if text.end > start),
+                    )
+                })
+                .unwrap_or(layout.lines.len().saturating_sub(1))
+        });
+    let boxes: HashSet<usize> = layout
         .boxes
         .iter()
         .filter(|laid| {
@@ -754,23 +837,17 @@ fn field_past_first_page(layout: &ParagraphLayout, first: Option<&Page>, index: 
                 .iter()
                 .any(|(_, inner, _)| shows(&inner.itemized.page_fields))
         })
-        .peekable();
-    if boxed.peek().is_none() {
-        return false;
-    }
-    // The objects of the later lines, once, so that the check takes time in proportion to
-    // the pieces and the boxes.
-    let later: HashSet<usize> = layout
-        .lines
-        .iter()
-        .skip(on_first)
-        .flat_map(|line| &line.pieces)
-        .filter_map(|piece| match piece.kind {
-            PieceKind::Object { item, .. } => Some(item),
-            _ => None,
-        })
+        .map(|laid| laid.item)
         .collect();
-    boxed.any(|laid| later.contains(&laid.item))
+    if boxes.is_empty() {
+        return in_text;
+    }
+    let in_box = layout.lines.iter().rposition(|line| {
+        line.pieces.iter().any(
+            |piece| matches!(piece.kind, PieceKind::Object { item, .. } if boxes.contains(&item)),
+        )
+    });
+    in_text.max(in_box)
 }
 
 /// Whether `paragraph` has a `PAGE` field, whose value depends on the page it lands on: in
@@ -1038,11 +1115,13 @@ struct Checkpoint {
     /// The paragraph of the flow placed next.
     index: usize,
     pages: usize,
+    /// The areas of the last page.
+    areas: usize,
     items: usize,
     fragments: usize,
     floats: usize,
     exclusions: usize,
-    /// The footnotes on the page.
+    /// The footnotes in the last area.
     notes: usize,
     cursor: f64,
     above: Option<usize>,
@@ -1053,8 +1132,7 @@ struct Checkpoint {
     /// they could still lay out.
     frame_budget: usize,
     frame_laid_budget: usize,
-    /// Whether nothing was on the page yet, not even notes going on from the page before,
-    /// beside which a chain may move on (a hypothesis, see `footnotes`).
+    /// Whether moving a chain from here gives it no more room ([`Pager::area_is_bare`]).
     at_top: bool,
 }
 
@@ -1071,14 +1149,21 @@ struct Repeats {
     too_tall: bool,
 }
 
-/// What became of a table's header rows on a page it goes on to.
+/// Whether a cell of `rows` has a `PAGE` field, at any depth of tables.
+fn rows_have_page_field(rows: &[Row]) -> bool {
+    rows.iter()
+        .flat_map(|row| row.cells())
+        .any(|cell| field_kinds(cell.blocks(), 0).0)
+}
+
+/// What became of a table's header rows on a page or in a column it goes on to.
 enum HeaderRows {
     /// They stand at its top.
     Repeated,
     /// They are not repeated, and the table goes on without them.
     LeftOut,
-    /// The rest of a footnote leaves the page no room for them with more of their table,
-    /// which goes on on the next page.
+    /// The rest of a footnote, or a floating object of a column before, leaves them no room
+    /// with more of their table, which goes on in the next column or on the next page.
     Later,
 }
 
@@ -1095,10 +1180,7 @@ impl Repeats {
     /// For the header rows `rows` of a table.
     fn new(rows: &[Row]) -> Self {
         Self {
-            page_field: rows
-                .iter()
-                .flat_map(|row| row.cells())
-                .any(|cell| field_kinds(cell.blocks(), 0).0),
+            page_field: rows_have_page_field(rows),
             laid: None,
             cut: false,
             too_tall: false,
@@ -1106,17 +1188,25 @@ impl Repeats {
     }
 }
 
+/// An area of a page: the page by its place among those made, and the area by its place on
+/// the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Place {
+    page: usize,
+    area: usize,
+}
+
 /// Where a paragraph's lines, or a table's pieces, went.
 #[derive(Clone, Copy)]
 struct Placed {
-    first_page: usize,
-    last_page: usize,
+    first: Place,
+    last: Place,
 }
 
-/// The last lines of paragraph `index`, kept with the next one, that go on to the page of
-/// the next one's first line where the chain kept with the next from them does not end on
-/// their page: its lines from `from` were put last, from `piece`, placed with
-/// `keeps_space`; those from `cut` on start a page when they go.
+/// The last lines of paragraph `index`, kept with the next one, that go on to the area of
+/// the next one's first line where the chain kept with the next from them does not end in
+/// their area: its lines from `from` were put last, from `piece`, placed with
+/// `keeps_space`; those from `cut` on start an area when they go.
 #[derive(Clone, Copy)]
 struct KeptLines {
     index: usize,
@@ -1160,6 +1250,9 @@ struct Pager<'d, 'f, 'b, S> {
     /// How many times header rows to repeat were laid out, and copied onto a page.
     headers_laid: usize,
     headers_copied: usize,
+    /// The most layouts of one footnote held at a time.
+    #[cfg(test)]
+    note_layouts_held: usize,
     /// The top of what comes next on the current page: under the last line placed,
     /// without the space below it.
     cursor: f64,
@@ -1190,6 +1283,14 @@ struct Pager<'d, 'f, 'b, S> {
     /// [`MAX_WRAP_LAID`] at first. Not kept at checkpoints: going back does not undo the
     /// work.
     wrap_budget: usize,
+    /// What the body's paragraphs may still be laid out again for columns of another width,
+    /// by [`paragraph_cost`]. Not kept at checkpoints either.
+    column_budget: usize,
+    /// How many columns the text of each section is laid out in.
+    laid_columns: Vec<LaidColumns>,
+    /// What the footnotes may still be laid out again for areas of another width that they
+    /// go on to, by [`layout_cost`]. Not kept at checkpoints either.
+    note_budget: usize,
     /// The page counts of the pass before, for `NUMPAGES` and `SECTIONPAGES`.
     totals: Totals,
     /// The numbers of the notes, which the references show.
@@ -1204,14 +1305,15 @@ struct Pager<'d, 'f, 'b, S> {
     /// The last layout of each header and footer, by section, side and kind: kept while
     /// its `PAGE` fields show the same, and for its paragraphs without fields after.
     frames: HashMap<FrameKey, Rc<Frame<'d>>>,
-    /// The footnotes of each page of `pages`.
-    footnotes: Vec<PageNotes<'d>>,
+    /// The footnotes of each page of `pages`, by its areas.
+    footnotes: Vec<Vec<AreaNotes<'d>>>,
     /// The footnotes on a page, held or handed on to the sink.
     placed: HashSet<crate::ir::NoteId>,
     /// The footnotes laid out, and the special notes laid out at each width, by its bits.
     note_layouts: NoteLayouts<'d>,
     specials: Specials<'d>,
-    /// What of the footnotes of the last page that is not blank goes on to the next.
+    /// What of the footnotes of the last area of a page that is not blank goes on to the
+    /// next.
     pending: Vec<Waiting<'d>>,
     /// The notes whose references each page handed on holds, in order: what numbers the
     /// notes the next pass numbers again on each page.
@@ -1253,17 +1355,22 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let mut index = 0;
         let mut section_started: Option<usize> = None;
         let mut broke_page = false;
-        // A page break that ended the paragraph before, or a table that ended its page
-        // (`place_table`): the next one starts a new page, unless a section start makes one
-        // anyway. At the end of the document it makes none, as in Word 2013 and later,
-        // which keeps the paragraph mark on the page of the break.
-        let mut pending_break = false;
+        // A page or column break that ended the paragraph before, or a table that ended its
+        // area (`place_table`): the next one starts a new page or goes on in the next area,
+        // unless a section start makes one anyway. At the end of the document it makes none,
+        // as in Word 2013 and later, which keeps the paragraph mark on the page of the break.
+        let mut pending_break: Option<Break> = None;
         while let Some(flowed) = flow.get(index) {
             self.endnote = flowed.endnote;
             // A floating table is placed with the paragraph after it.
             if self.floats(flow, index) {
                 index += 1;
                 continue;
+            }
+            // From the last column of a section, a column break makes a new page: of the
+            // section that starts after it, if one does.
+            if pending_break == Some(Break::Area) && self.in_last_column() {
+                pending_break = Some(Break::Page);
             }
             // The sections from the last one started up to this paragraph's, those
             // without paragraphs included.
@@ -1275,24 +1382,25 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 let Some(section) = sections.get(next) else {
                     break;
                 };
-                if self.start_section(next, section, pending_break)? {
+                if self.start_section(next, section, pending_break == Some(Break::Page))? {
                     // The first paragraph of a section that starts a page keeps its space
                     // above there (`E-space-before-top.docx`, `-11`, `-12` and `-14`), before
                     // Word 2013 less the space below the paragraph before it
                     // (`paragraph::space_at_page_start`).
                     kept_top = true;
                     broke_page = true;
-                    pending_break = false;
+                    pending_break = None;
                 }
                 section_started = Some(next);
             }
-            let Some(section) = sections.get(flowed.section) else {
+            if sections.get(flowed.section).is_none() {
                 index += 1;
                 continue;
-            };
-            if pending_break {
-                self.new_page(flowed.section, section.page())?;
-                pending_break = false;
+            }
+            match pending_break.take() {
+                Some(Break::Page) => self.new_page(flowed.section)?,
+                Some(Break::Area) => self.next_area(flowed.section)?,
+                None => {}
             }
             let (paragraph, label) = match &flowed.content {
                 Content::Paragraph(paragraph, label) => (*paragraph, label.as_ref()),
@@ -1321,7 +1429,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         let previous = self
                             .item_before(flow, index)
                             .and_then(|i| placed.get(i).copied().flatten())
-                            .map(|previous| previous.last_page);
+                            .map(|previous| previous.last);
                         (
                             start,
                             kept.is_some() || (!start.at_top && !moved.contains(&start.index)),
@@ -1329,7 +1437,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         )
                     });
                     let decided = ends.map(|(_, movable, previous)| (movable, previous));
-                    let (first_page, pieces, ends_page) = match (
+                    let (first, pieces, ends_area) = match (
                         self.place_table((flow, index), (table, labels), decided)?,
                         ends,
                     ) {
@@ -1338,15 +1446,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             if let Some((kept, Some(Some((before, laid_for))))) =
                                 kept.map(|kept| (kept, layouts.get_mut(kept.index)))
                             {
-                                let last_page =
-                                    self.move_kept_lines(flow, kept, (before, *laid_for))?;
-                                // Laid out again around what floats there, the lines moved may be
-                                // fewer or more.
+                                let last = self.move_kept_lines(flow, kept, (before, *laid_for))?;
+                                // Laid out again around what floats there, the lines moved may be fewer or more.
                                 if let Some(count) = line_counts.get_mut(kept.index) {
                                     *count = before.lines.len();
                                 }
                                 if let Some(Some(before)) = placed.get_mut(kept.index) {
-                                    before.last_page = last_page;
+                                    before.last = last;
                                 }
                                 // Moved once; the chain, which does not move whole from
                                 // where it goes on from last lines, starts at the top of
@@ -1356,29 +1462,26 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                                 broke_page = false;
                                 continue;
                             }
-                            // The whole chain to the next page, once.
+                            // The whole chain to the next area, once.
                             moved.insert(start.index);
                             self.restore(start);
                             chain = None;
                             kept_lines = None;
                             let section = flow.get(start.index).map_or(0, |f| f.section);
-                            let setup = sections
-                                .get(section)
-                                .map_or_else(PageSetup::default, |s| *s.page());
-                            self.new_page(section, &setup)?;
+                            self.next_area(section)?;
                             index = start.index;
                             broke_page = false;
                             continue;
                         }
                         // A table moves only the chain it ends.
-                        (None, None) => (self.page_count().saturating_sub(1), 0, false),
+                        (None, None) => (self.here(), 0, false),
                     };
                     if let Some(count) = line_counts.get_mut(index) {
                         *count = pieces;
                     }
                     let here = Placed {
-                        first_page,
-                        last_page: self.page_count().saturating_sub(1),
+                        first,
+                        last: self.here(),
                     };
                     if let Some(slot) = placed.get_mut(index) {
                         *slot = Some(here);
@@ -1395,7 +1498,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     }
                     dropped = dropped.max(index + 1);
                     broke_page = false;
-                    pending_break = ends_page;
+                    pending_break = ends_area.then_some(Break::Area);
                     index += 1;
                     continue;
                 }
@@ -1413,20 +1516,20 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // Hypothesis until a Word render (`E-page-break-before-top.docx`).
             let break_before_made = props.page_break_before() && !self.page_is_empty();
             if break_before_made {
-                self.new_page(flowed.section, section.page())?;
+                self.new_page(flowed.section)?;
                 broke_page = true;
             }
-            // A page that a footnote goes on from takes no more paragraphs
-            // (`fitting_with_notes`): the paragraph starts on the next, under the rest of the
+            // An area that a footnote goes on from takes no more paragraphs
+            // (`fitting_with_notes`): the paragraph starts in the next, under the rest of the
             // note, where its checkpoint is taken, so that a chain it starts and that does not
-            // fit beside the rest moves past that page, as from a page with text. Word's render
+            // fit beside the rest moves past that area, as from one with text. Word's render
             // of `E-footnote-rest-beside-text.docx` (case 02, #728) moves six lines kept with
             // six more kept together from beside the rest of a note cut on the page before.
-            // The page it starts on is then neither its section's first nor that of its page
-            // break, and drops its space above as the top of any other page does.
+            // The area it starts in is then neither its section's first nor that of its page
+            // break, and drops its space above as the top of any other does.
             let mut moved_on = false;
-            while self.footnotes.last().is_some_and(PageNotes::closed) {
-                self.new_page(flowed.section, section.page())?;
+            while self.area_notes().is_some_and(AreaNotes::closed) {
+                self.next_area(flowed.section)?;
                 moved_on = true;
             }
             let checkpoint = self.checkpoint(index);
@@ -1483,7 +1586,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // was first placed on), a paragraph that lands on another page is laid out again
             // for that page, and placed again.
             let landed = here
-                .and_then(|(first_page, _)| self.page_at(first_page))
+                .and_then(|(first, _)| self.page_at(first.page))
                 .map(|page| page.number);
             if let Some(landed) = landed.filter(|&n| n != *laid_for && page_field) {
                 self.restore(checkpoint);
@@ -1507,8 +1610,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     keeps_space,
                     (0, None),
                 )?;
-                if here.is_some_and(|(first_page, _)| {
-                    self.page_at(first_page).map(|page| page.number) != Some(landed)
+                if here.is_some_and(|(first, _)| {
+                    self.page_at(first.page).map(|page| page.number) != Some(landed)
                 }) {
                     self.fonts.report_once(
                         ReportKind::FieldCached,
@@ -1519,7 +1622,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     );
                 }
             }
-            let Some((first_page, ends_with_break)) = here else {
+            let Some((first, ends_with_break)) = here else {
                 // The tables in the text first, then the paragraph again.
                 if let Some((start, broke)) = before_tables {
                     self.restore(start);
@@ -1531,7 +1634,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // A paragraph split over pages is laid out once, for its first: a `PAGE` field
             // in its later lines shows that page's number, where Word shows the number of
             // the page the field is on.
-            if page_field && field_past_first_page(layout, self.page_at(first_page), index) {
+            if page_field && field_past_first_page(layout, self.page_at(first.page), index) {
                 self.fonts.report_once(
                     ReportKind::FieldCached,
                     &flowed.location,
@@ -1553,13 +1656,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 .skip(1)
                 .any(|line| matches!(line.end, LineEnd::PageBreak | LineEnd::ColumnBreak));
             let here = Placed {
-                first_page,
-                last_page: self.page_count().saturating_sub(1),
+                first,
+                last: self.here(),
             };
             if let Some(slot) = placed.get_mut(index) {
                 *slot = Some(here);
             }
-            // A chain kept with this paragraph must end on the page where it starts. A
+            // A chain kept with this paragraph must end in the area where it starts. A
             // section start or a page break before this paragraph ends the chain: keeping
             // with the next does not reach past them, so moving a chain never undoes one.
             // Hypothesis until a Word render (`E-keepnext-chain.docx`).
@@ -1568,7 +1671,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 let previous = self
                     .item_before(flow, index)
                     .and_then(|i| placed.get(i).copied().flatten());
-                let apart = previous.is_some_and(|previous| previous.last_page != here.first_page);
+                let apart = previous.is_some_and(|previous| previous.last != here.first);
                 if apart {
                     // A chain that goes on from the last lines of a paragraph (see
                     // `kept_lines` below) moves from them: they go on to the next page,
@@ -1586,12 +1689,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     if let Some((kept, Some(Some((before, laid_for))))) =
                         kept.map(|kept| (kept, layouts.get_mut(kept.index)))
                     {
-                        let last_page = self.move_kept_lines(flow, kept, (before, *laid_for))?;
+                        let last = self.move_kept_lines(flow, kept, (before, *laid_for))?;
+                        // Laid out again around what floats there, the lines moved may be fewer or more.
                         if let Some(count) = line_counts.get_mut(kept.index) {
                             *count = before.lines.len();
                         }
                         if let Some(Some(before)) = placed.get_mut(kept.index) {
-                            before.last_page = last_page;
+                            before.last = last;
                         }
                         // The chain, which does not move whole from where it goes on from
                         // last lines, starts at the top of their page now.
@@ -1600,15 +1704,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         continue;
                     }
                     if !start.at_top && moved.insert(start.index) {
-                        // The whole chain to the next page, once.
+                        // The whole chain to the next area, once.
                         self.restore(start);
                         chain = None;
                         kept_lines = None;
                         let section = flow.get(start.index).map_or(0, |f| f.section);
-                        let setup = sections
-                            .get(section)
-                            .map_or_else(PageSetup::default, |s| *s.page());
-                        self.new_page(section, &setup)?;
+                        self.next_area(section)?;
                         index = start.index;
                         broke_page = false;
                         continue;
@@ -1647,7 +1748,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // break keeps nothing with the next, which starts a page all the same.
             let own = match (chain, self.last_piece.take()) {
                 (Some(_), Some((piece, from)))
-                    if !ends_with_break && !props.keep_lines() && !page_field =>
+                    if ends_with_break.is_none() && !props.keep_lines() && !page_field =>
                 {
                     let (go, stay) = match (props.widow_control(), from) {
                         (true, 0) => (2, 2),
@@ -1671,8 +1772,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // past one that split over pages, moving them could not bring the next
             // paragraph onto its last page (from the review of #745; a hypothesis until a
             // Word render).
-            let goes_on =
-                chain.is_some() && !boundary && !inner_break && here.first_page == here.last_page;
+            let goes_on = chain.is_some() && !boundary && !inner_break && here.first == here.last;
             kept_lines = match (own, kept_lines) {
                 (Some(own), _) => {
                     // Not the whole chain: it goes on from these lines.
@@ -1689,7 +1789,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     // only move its last lines again from the top of the next page, leaving
                     // its first lines alone there (from the re-check of #745; a hypothesis
                     // until a Word render). One with `PAGE` fields moves whole all the same.
-                    if here.first_page != here.last_page && !page_field {
+                    if here.first != here.last && !page_field {
                         chain = chain.map(|start| Checkpoint {
                             at_top: true,
                             ..start
@@ -1721,28 +1821,29 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
             }
             dropped = dropped.max(placed_again);
-            broke_page = ends_with_break;
+            broke_page = ends_with_break.is_some();
             pending_break = ends_with_break;
             index += 1;
         }
         self.endnote = None;
         // Sections after the last paragraph, with none of their own.
+        if pending_break == Some(Break::Area) && self.in_last_column() {
+            pending_break = Some(Break::Page);
+        }
         let mut next = section_started.map_or(0, |started| started + 1);
         while let Some(section) = sections.get(next) {
-            if self.start_section(next, section, pending_break)? {
-                pending_break = false;
+            if self.start_section(next, section, pending_break == Some(Break::Page))? {
+                pending_break = None;
             }
             next += 1;
         }
-        // Pages for what of the last notes goes on, each taking at least a line of them.
+        // Areas for what of the last notes goes on, each taking at least a line of them.
         while !self.pending.is_empty() {
-            let Some(section) = self.pages.last().map(|page| page.section) else {
+            let area = self.pages.last().and_then(|page| page.areas.last());
+            let Some(section) = area.map(|area| area.section) else {
                 break;
             };
-            let setup = sections
-                .get(section)
-                .map_or_else(PageSetup::default, |section| *section.page());
-            self.new_page(section, &setup)?;
+            self.next_area(section)?;
         }
         // The count the bound is measured by is the layouts really held.
         debug_assert_eq!(
@@ -1753,11 +1854,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         Ok(line_counts)
     }
 
-    /// Starts section `index`: on a new page, or on the current one for a continuous
-    /// section of the same page setup, unless a page break (`after_break`) ended the
-    /// paragraph before. Returns whether it started a new page. The current page keeps
-    /// the section it started in: a continuous section's headers and footers apply from
-    /// its next page, as Word's renders of `E-section-continuous-headers.docx` and
+    /// Starts section `index`: on a new page, or, unless a page break (`after_break`) ended
+    /// the paragraph before, on the current one for a continuous section of one column and
+    /// the same page setup. Returns whether it started a new page. The current page keeps
+    /// the section it started in: a continuous section's headers and footers apply from its
+    /// next page, as Word's renders of `E-section-continuous-headers.docx` and
     /// `E-section-continuous-title.docx` show.
     fn start_section(
         &mut self,
@@ -1768,13 +1869,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let mut location = Location::default();
         location.push(Step::Field("sections"));
         location.push(Step::Index(index));
-        if section.columns().count() > 1 {
-            self.fonts.report_once(
-                ReportKind::FeatureUnsupported,
-                &location,
-                "text in columns is laid out in one column".to_owned(),
-            );
-        }
         if section.vertical_align() != PageVerticalAlign::Top {
             self.fonts.report_once(
                 ReportKind::FeatureUnsupported,
@@ -1784,6 +1878,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .to_owned(),
             );
         }
+        self.report_one_column(index);
         if let Some(start) = section.page_numbering().start() {
             self.next_number = start;
         }
@@ -1812,26 +1907,29 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             if wrong_parity {
                 self.next_number = self.next_number.saturating_add(1);
             }
-            self.new_page(index, section.page())?;
+            self.new_page(index)?;
             return Ok(true);
         };
-        let same_setup = self
+        let previous = self
             .document
             .sections()
             .get(current.section)
-            .is_some_and(|previous| previous.page() == section.page());
+            .filter(|previous| previous.page() == section.page());
+        let one_column = |section: usize| self.columns_of(section) == 1;
+        let goes_on = previous.is_some() && one_column(current.section) && one_column(index);
         match section.start() {
             // After a page break, the break makes the new page, when a paragraph follows.
-            SectionStart::Continuous if after_break || same_setup => Ok(false),
+            SectionStart::Continuous if after_break || goes_on => Ok(false),
             SectionStart::Continuous => {
+                self.report_unbalanced();
                 self.fonts.report_once(
                     ReportKind::FeatureUnsupported,
                     &location,
-                    "a continuous section with another page size or other margins starts on a \
-                     new page"
+                    "a continuous section with another page size or other margins, or after \
+                     columns, starts on a new page"
                         .to_owned(),
                 );
-                self.new_page(index, section.page())?;
+                self.new_page(index)?;
                 Ok(true)
             }
             SectionStart::EvenPage | SectionStart::OddPage => {
@@ -1839,33 +1937,34 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     if restarts {
                         self.next_number = self.next_number.saturating_add(1);
                     } else {
-                        self.add_page(index, section.page(), true)?;
+                        self.add_page(index, true)?;
                     }
                 }
-                self.new_page(index, section.page())?;
+                self.new_page(index)?;
                 Ok(true)
             }
-            // A next-column start in a section of one column, as every section is laid out,
-            // is a next-page one. Hypothesis until a Word render
-            // (`E-section-next-column.docx`).
+            // A next-column start is a next-page start, in one column as Word's render of
+            // `E-section-next-column.docx` shows, and after a section of the same two columns
+            // that fills part of the first, as `E-columns-break.docx` case 05 does. Between
+            // sections of other columns, and in modes before 15, it is a hypothesis.
             _ => {
-                self.new_page(index, section.page())?;
+                self.new_page(index)?;
                 Ok(true)
             }
         }
     }
 
     /// Puts the last lines `kept` of a paragraph kept with the next one, laid out as
-    /// `layout` for the page numbered `laid_for`, on to the next page, where the chain that
-    /// goes on from them does not end on their page: goes back to the start of the
-    /// paragraph's last piece and places it again, its lines from `kept.cut` on starting a
-    /// page. Returns the paragraph's last page.
+    /// `layout` for the page numbered `laid_for`, on to the next area, where the chain that
+    /// goes on from them does not end in their area: goes back to the start of the
+    /// paragraph's last piece and places it again, its lines from `kept.cut` on starting an
+    /// area. Returns the paragraph's last area.
     fn move_kept_lines(
         &mut self,
         flow: &[Flowed<'d>],
         kept: KeptLines,
         (layout, laid_for): (&mut ParagraphLayout, u32),
-    ) -> Result<usize> {
+    ) -> Result<Place> {
         self.restore(kept.piece);
         self.place(
             flow,
@@ -1874,16 +1973,17 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             kept.keeps_space,
             (kept.from, Some(kept.cut)),
         )?;
-        Ok(self.page_count().saturating_sub(1))
+        Ok(self.here())
     }
 
     /// Places the lines of paragraph `index` of `flow`, laid out as `layout` for the page
     /// numbered `laid_for`, from line `from` on and from the cursor on, those from `cut` on
-    /// starting a page; the space above it is kept at the top of a page when `keeps_space`.
-    /// Where its lines go around floating objects, they are laid out again for each page
-    /// they go on (`Pager::wrap`), and `layout` is left as they were placed. Returns the
-    /// page of the first line it places, and whether its last line ends in a page or column
-    /// break, after which the next paragraph starts on a new page.
+    /// starting an area; the space above it is kept at the top of an area when `keeps_space`.
+    /// Where its lines go around floating objects, they are laid out again for each area
+    /// they go on in (`Pager::wrap`), as they are for a column of another width
+    /// (`Pager::fit_column`), and `layout` is left as they were placed. Returns the
+    /// area of the first line it places, and the break its last line ends in, if any, after
+    /// which the next paragraph starts on a new page or in the next area.
     ///
     /// Its floating tables go on the page of its first line, which goes around them with
     /// the others. Where they do not fit there, it places nothing and returns `None`: they
@@ -1895,36 +1995,45 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         (layout, laid_for): (&mut ParagraphLayout, u32),
         keeps_space: bool,
         (from, cut): (usize, Option<usize>),
-    ) -> Result<Option<(usize, bool)>> {
+    ) -> Result<Option<(Place, Option<Break>)>> {
         let Some((flowed, paragraph, label)) =
             flow.get(index).and_then(|flowed| match &flowed.content {
                 Content::Paragraph(paragraph, label) => Some((flowed, *paragraph, label.as_ref())),
                 Content::Table(..) => None,
             })
         else {
-            return Ok(Some((self.page_count().saturating_sub(1), false)));
+            return Ok(Some((self.here(), None)));
         };
         self.endnote = flowed.endnote;
         let props = paragraph.props();
         let keep_lines = props.keep_lines();
         let widow_control = props.widow_control();
-        let section = self
-            .document
-            .sections()
-            .get(flowed.section)
-            .map_or_else(PageSetup::default, |section| *section.page());
+        let page_height = self.setup_of(flowed.section).size().height().0;
         let mut first = from;
-        let mut first_page = None;
+        let mut first_place = None;
+        // Whether the lines from `first` on are all laid out for a column of one width: a
+        // paragraph placed again may have some that went on to a column of another.
+        let mut even = false;
         let mut tables = None;
         loop {
+            let width = self.body()?.width;
+            let fits = |line: &crate::lines::Line| line.column == width;
+            let mut left = layout.lines.iter().skip(first);
+            let fitted = if even {
+                left.next().is_none_or(fits)
+            } else {
+                left.all(fits)
+            };
+            if !fitted {
+                self.fit_column(flowed, (paragraph, label), (layout, laid_for), first)?;
+            }
+            even = true;
             self.last_piece = Some((self.checkpoint(index), first));
-            let empty = self.page_is_empty();
-            // Whether nothing moves the paragraph further: the page holds no text, nor
-            // notes going on from the page before, which leave the next page more room (a
-            // hypothesis, see `footnotes`).
-            let bare = empty && !self.holds_continued_notes();
-            // Space above: between this paragraph and the one above it on the page, or
-            // its own below a table; at the top of a page only at the start of the document
+            let empty = self.area_is_empty();
+            // Whether nothing moves the paragraph further.
+            let bare = self.area_is_bare();
+            // Space above: between this paragraph and the one above it in the area, or
+            // its own below a table; at the top of an area only at the start of the document
             // or of a section, or after a page break before in modes before 15
             // (`keeps_space`). Word's renders of `E-space-before-top.docx` in each mode:
             // dropped after flowing and after page breaks alike.
@@ -1970,9 +2079,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             } else {
                 0.0
             };
-            let here = self.page_count().saturating_sub(1);
+            let here = self.here();
             if layout.lines.len() <= first {
-                return Ok(Some((first_page.unwrap_or(here), false)));
+                return Ok(Some((first_place.unwrap_or(here), None)));
             }
             self.keep_notice_room(flow, index, Some((&layout.lines, first)), gap)?;
             // On an empty page, the space above never pushes the first line off the body:
@@ -2044,7 +2153,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 );
                 let rest = layout.lines.len().saturating_sub(first);
                 if rest == 0 {
-                    return Ok(Some((first_page.unwrap_or(here), false)));
+                    return Ok(Some((first_place.unwrap_or(here), None)));
                 }
                 let (mut fit, mut breaks) = self.fitting_with_notes(
                     (flowed.section, paragraph, neighbours.1),
@@ -2098,8 +2207,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             // superscripts, end above the line's descent (#676).
                             let text_bottom =
                                 top + line.above.0 + line.baseline.0 + line.glyph_descent.0;
-                            line.above.0 > EPSILON
-                                && text_bottom > section.size().height().0 + EPSILON
+                            line.above.0 > EPSILON && text_bottom > page_height + EPSILON
                         })
                         .and_then(|line| line.pieces.first())
                         .map(item_of)
@@ -2177,19 +2285,27 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     top,
                     (tables.take(), std::mem::take(&mut places)),
                 )?;
-                first_page.get_or_insert(here);
+                first_place.get_or_insert(here);
                 first += fit;
+                let ends = first
+                    .checked_sub(1)
+                    .and_then(|last| lines.get(last))
+                    .and_then(|line| Break::after(line.end));
+                if let (Some(Break::Area), Some(page)) = (ends, self.pages.last_mut()) {
+                    page.column_broken = true;
+                }
                 if first == count {
-                    let ends = lines.last().is_some_and(|line| {
-                        matches!(line.end, LineEnd::PageBreak | LineEnd::ColumnBreak)
-                    });
-                    if ends {
+                    if ends.is_some() {
                         self.report_mark_after_break(flowed);
                     }
-                    return Ok(Some((first_page.unwrap_or(here), ends)));
+                    return Ok(Some((first_place.unwrap_or(here), ends)));
                 }
-                // A page break inside the paragraph: the rest on the next page.
-                self.new_page(flowed.section, &section)?;
+                // A page break inside the paragraph: the rest on the next page. After a
+                // column break, or before the lines a chain takes on, in the next area.
+                match ends {
+                    Some(Break::Page) => self.new_page(flowed.section)?,
+                    Some(Break::Area) | None => self.next_area(flowed.section)?,
+                }
                 continue;
             }
             // The paragraph does not fit: split it, or move it (`lines_taken`).
@@ -2198,7 +2314,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 (first, keep_lines, widow_control, bare),
             );
             if take == 0 {
-                self.new_page(flowed.section, &section)?;
+                self.next_area(flowed.section)?;
                 continue;
             }
             // Nothing moved it further, and no line fits: the first, all the same.
@@ -2217,12 +2333,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 top,
                 (tables.take(), places),
             )?;
-            first_page.get_or_insert(here);
+            first_place.get_or_insert(here);
             first += take;
             if first == count {
-                return Ok(Some((first_page.unwrap_or(here), false)));
+                return Ok(Some((first_place.unwrap_or(here), None)));
             }
-            self.new_page(flowed.section, &section)?;
+            self.next_area(flowed.section)?;
         }
     }
 
@@ -2242,6 +2358,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// its paragraph's lines are yet: it is taken to be at the paragraph's first line, at
     /// the column's start edge, for those lines, which is reported, and at its own line and
     /// character for the paragraphs after it.
+    ///
+    /// In a section of several columns, the lines go around the objects that reach into
+    /// their column only: around a square one as Word's render of `E-columns-objects.docx`
+    /// case 04 shows; for one that text wraps above and below, a hypothesis.
     fn wrap(
         &mut self,
         flowed: &Flowed<'_>,
@@ -2251,10 +2371,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         (top, space, limit, first_too): (f64, f64, Option<usize>, bool),
         tables: &[TablePlace],
     ) {
-        let Some(page) = self.pages.last() else {
+        let (Some(page), Ok(body)) = (self.pages.last(), self.body()) else {
             return;
         };
-        let body = page.body;
         let mut exclusions: Vec<Exclusion> = page
             .exclusions
             .iter()
@@ -2264,12 +2383,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // The outline points the page has left, spent on the paragraph's objects in the
         // order it lays them out, as painting spends them (`Painting::float`).
         let mut points = outline_points_left(&page.exclusions);
-        let setup = self
-            .document
-            .sections()
-            .get(page.section)
-            .map_or_else(PageSetup::default, |section| *section.page());
-        let page_box = page_box(&setup, page.number);
+        let page_box = page_box(&self.setup_of(page.section), page.number).in_column(&body);
         let height = layout.lines.get(first).map_or(0.0, |line| line.height.0);
         let mut guessed = false;
         // Past the most a page wraps around, the paragraph's own objects are left out. That is
@@ -2315,6 +2429,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
             }
         }
+        if let Some(edges) = self.column_edges() {
+            exclusions.retain(|exclusion| reaches_into(exclusion, edges));
+        }
         // Whether the lines from `first` on, as they are, meet an object, or went around one
         // or met one past their end where they were laid out before: those that can be on
         // the page, up to a page or column break, and the first that cannot, which a gap or
@@ -2349,7 +2466,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // instead, over or under the objects, so that its text is on the page (#667).
             if let Some(line) = layout.lines.get_mut(first) {
                 let text_bottom = top + line.above.0 + line.baseline.0 + line.glyph_descent.0;
-                if line.above.0 > EPSILON && text_bottom > setup.size().height().0 + EPSILON {
+                if line.above.0 > EPSILON && text_bottom > page_box.height + EPSILON {
                     line.above = Pt(0.0);
                 }
             }
@@ -2438,10 +2555,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         top: f64,
         (tables, places): (Option<Vec<FloatingTable>>, Vec<TablePlace>),
     ) -> Result<()> {
-        let Some(page) = self.pages.last() else {
-            return Ok(());
-        };
-        let left = page.body.left;
+        let area = self.body()?;
         let height: f64 = layout
             .lines
             .get(lines.clone())
@@ -2473,14 +2587,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }
         tables::report_bar(paragraph, &flowed.location, self.fonts);
         let origin = Point {
-            x: left,
+            x: area.left,
             y: Pt(top),
         };
-        let page = self.pages.last().map(|page| {
-            let section = self.document.sections().get(page.section);
-            let setup = section.map_or_else(PageSetup::default, |section| *section.page());
-            page_box(&setup, page.number)
-        });
+        let page = self
+            .pages
+            .last()
+            .map(|page| page_box(&self.setup_of(page.section), page.number).in_column(&area));
         if let Some(page) = page {
             let placed = layout.lines.get(lines.clone()).unwrap_or(&[]);
             report_glyphs_past_edge(self.fonts, &flowed.location, placed, (top, page.height));
@@ -2592,14 +2705,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // (`E-wrap-square` case 08 and `E-wrap-top-bottom` case 02, whose distance above
         // reaches into the line above the paragraph).
         // So does the continuation separator of endnotes, above which nothing is.
+        let edges = self.column_edges();
         let continued = self
             .pages
             .last()
             .is_some_and(|page| page.under_separator.is_some());
-        if (!self.page_is_empty() || continued)
-            && exclusions
-                .iter()
-                .any(|exclusion| exclusion.top < self.cursor - EPSILON)
+        if (!self.area_is_empty() || continued)
+            && exclusions.iter().any(|exclusion| {
+                exclusion.top < self.cursor - EPSILON
+                    && edges.is_none_or(|edges| reaches_into(exclusion, edges))
+            })
         {
             self.fonts.report_once(
                 ReportKind::FeatureUnsupported,
@@ -2615,6 +2730,37 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let room = self.pages.last().map_or(0, |page| {
             MAX_EXCLUSIONS.saturating_sub(page.exclusions.len())
         });
+        // The text of the columns before stays as it was placed as well, where the band of
+        // one of the objects the page wraps text around reaches it.
+        let wrapping = self
+            .pages
+            .last()
+            .filter(|_| room > 0 && !exclusions.is_empty());
+        let reaches_before = wrapping.is_some_and(|page| {
+            let current = page.areas.len().saturating_sub(1);
+            page.fragments
+                .iter()
+                .take_while(|fragment| fragment.area < current)
+                .any(|fragment| {
+                    let (top, bottom) = (fragment.top.0, fragment.top.0 + fragment.height.0);
+                    page.areas.get(fragment.area).is_some_and(|area| {
+                        let left = area.body.left.0;
+                        let edges = (left, left + area.body.width.0);
+                        exclusions.iter().take(room).any(|exclusion| {
+                            exclusion.meets(top, bottom) && reaches_into(exclusion, edges)
+                        })
+                    })
+                })
+        });
+        if reaches_before {
+            self.fonts.report_once(
+                ReportKind::FeatureUnsupported,
+                &flowed.location,
+                "text in the columns before the one that anchors a floating object does not \
+                 wrap around it yet: it runs over or under it"
+                    .to_owned(),
+            );
+        }
         if exclusions.len() > room {
             self.report_exclusions_left_out(&flowed.location);
         }
@@ -2638,6 +2784,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             );
             page.exclusions.extend(exclusions.into_iter().take(room));
             page.fragments.push(Fragment {
+                area: page.areas.len().saturating_sub(1),
                 paragraph: index,
                 lines: lines.clone(),
                 top: Pt(top),
@@ -2648,6 +2795,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .and_then(|last| layout.lines.get(last))
                     .map_or(Pt(0.0), |line| line.below_text),
                 repeated: false,
+                fitted: Some(layout.width),
             });
         }
         // Its bottom border, or the border between it and the next paragraph of its box,
@@ -2687,57 +2835,29 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         &mut self,
         (flow, index): (&[Flowed<'d>], usize),
         (table, labels): (&'d Table, &[Option<Label>]),
-        ends: Option<(bool, Option<usize>)>,
-    ) -> Result<Option<(usize, usize, bool)>> {
+        ends: Option<(bool, Option<Place>)>,
+    ) -> Result<Option<(Place, usize, bool)>> {
         let Some(flowed) = flow.get(index) else {
-            return Ok(Some((self.page_count().saturating_sub(1), 0, false)));
+            return Ok(Some((self.here(), 0, false)));
         };
-        let setup = self
-            .document
-            .sections()
-            .get(flowed.section)
-            .map_or_else(PageSetup::default, |section| *section.page());
-        let width = self.body()?.width;
-        if self.pages.last().is_some_and(|page| {
-            page.exclusions.iter().enumerate().any(|(at, exclusion)| {
-                exclusion.bottom > self.cursor + EPSILON
-                    && !page.tables.iter().any(|table| table.exclusion == at)
-            })
-        }) {
-            self.report_table_over_object(&flowed.location);
+        // An area that a note goes on from takes no more of the text, so the table is not
+        // fitted to it: it is fitted twice at most, to the area it starts in and, where its
+        // first row does not fit below what is there, to the next.
+        while self.area_notes().is_some_and(AreaNotes::closed) {
+            self.next_area(flowed.section)?;
         }
-        // A table that fits its columns to their content measures it once, with the field
-        // values of the page it starts on.
-        let values = self.field_values(flowed.section);
-        let mut measured = tables::Measured::new();
-        let mut context = Context {
-            document: self.document,
-            fonts: &mut *self.fonts,
-            shaper: &mut *self.shaper,
-            leaders: &mut self.leaders,
-            values: Some(&values),
-            measured: &mut measured,
-        };
-        let prepared = match table.props().position().filter(|_| flowed.floats) {
-            // A floating table laid out in the text for want of room keeps its place across
-            // the page.
-            Some(position) => {
-                let mut prepared =
-                    Prepared::floating(table, labels, width, &flowed.location, &mut context);
-                tables::report_in_text(&flowed.location, self.fonts);
-                self.move_across(&mut prepared, position)?;
-                prepared
-            }
-            None => Prepared::new(table, labels, width, &flowed.location, &mut context),
-        };
-        let edges = prepared.edges();
+        let mut width = self.body()?.width;
+        let mut prepared = self.prepare_table(flowed, table, labels, width)?;
+        let mut edges = prepared.edges();
         // Where the table starts below the floating tables it would run into.
         let mut start = f64::NEG_INFINITY;
         let cell_notes = footnotes::has_footnote(self.document, table, 0);
         let count = prepared.band_count();
         let header = prepared.header_bands();
         let mut repeats = Repeats::new(prepared.header_rows());
-        let mut first_page = None;
+        // The areas of its first piece and of its last yet.
+        let mut first_place = None;
+        let mut last_place = None;
         let mut pieces = 0;
         let mut band = 0;
         let mut laid = None;
@@ -2747,9 +2867,21 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // Whether the page holds nothing but the table's header rows repeated.
         let mut repeated = false;
         while band < count {
+            // A table whose first row goes to the next column is fitted to the width of that
+            // one; in a column of another width that it goes on to from its first rows, it
+            // keeps its widths, a hypothesis until a Word render.
+            let column = self.body()?.width;
+            if pieces == 0 && column != width {
+                width = column;
+                prepared = self.prepare_table(flowed, table, labels, width)?;
+                edges = prepared.edges();
+                repeats.laid = None;
+            }
             // Whether the page holds nothing else, and no notes going on from the page
-            // before, which leave the next page more room.
-            let empty = (repeated || self.page_is_empty()) && !self.holds_continued_notes();
+            // before or floating objects of a column before, which leave the next more room.
+            let at_top = self.area_is_empty();
+            let empty =
+                (repeated || at_top) && !self.holds_continued_notes() && !self.objects_reach_in();
             // The space below the paragraph above (design 8.6: a table has no
             // spacing of its own).
             let above = self
@@ -2797,8 +2929,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 prepared.put_under(current, above.and_then(|above| prepared.last_row(above)));
                 // A table whose start would run into a floating table starts below it, as
                 // those of `contract-usds-agile-task-order` after its floating tables would
-                // (a hypothesis, as no Word render shows one). What the piece would take
-                // tells, so that the band, which may be long, is laid out once.
+                // (a hypothesis, as no Word render shows one), and so does the part of one
+                // that goes on to a column a floating table of a column before reaches into.
+                // What the piece would take tells, so that the band, which may be long, is
+                // laid out once.
                 let mut piece_room;
                 let fits = |room: f64| block.is_none_or(|block| block <= room + EPSILON);
                 loop {
@@ -2812,7 +2946,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             flowed.section,
                         )?;
                     }
-                    let below = (pieces == 0)
+                    let below = ((pieces == 0 || at_top) && self.has_floating_tables())
                         .then(|| prepared.trial(current, Some(piece_room), flags))
                         .flatten()
                         .and_then(|trial| {
@@ -2870,10 +3004,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     laid = None;
                 }
                 self.close_table_page(closing.take());
-                // The floating tables it started below are on a page before.
+                // The floating tables it started below are in an area before.
                 start = f64::NEG_INFINITY;
                 repeated = self.next_table_page(
-                    (index, flowed.section, &setup),
+                    (index, flowed.section),
                     (&prepared, band, header),
                     (&mut repeats, &mut laid),
                     &mut pieces,
@@ -2896,7 +3030,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     "table rows are taller than the body of their page".to_owned(),
                 );
             }
-            let here = self.page_count().saturating_sub(1);
+            let here = self.here();
             if pieces == 0 {
                 if let Some((movable, previous)) = ends {
                     if previous.is_some_and(|previous| previous != here) {
@@ -2913,7 +3047,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 self.keep_from = usize::MAX;
                 self.release()?;
             }
-            first_page.get_or_insert(here);
+            first_place.get_or_insert(here);
+            if last_place.replace(here) != Some(here) {
+                self.report_table_beside_object(&flowed.location);
+            }
             // The notes start under the border below a band that does not end the table,
             // which the next band or the line closing the page draws.
             let below = if piece.done && band + 1 < count {
@@ -2922,8 +3059,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 0.0
             };
             let end = top + piece.drawn.height.0 + below;
-            let drawn = (piece.drawn, prepared.positioned());
-            self.put_band(index, pieces, drawn, top, false);
+            let fitted = (pieces == 0).then_some(width);
+            let drawn = (piece.drawn, &prepared);
+            self.put_band((index, pieces), drawn, top, false, fitted);
             self.put_footnotes(notes, flowed.section, end)?;
             pieces += 1;
             repeated = false;
@@ -2936,24 +3074,36 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 laid = None;
             } else {
                 closing = None;
-                // The floating tables it started below are on a page before.
+                // The floating tables it started below are in an area before.
                 start = f64::NEG_INFINITY;
                 repeated = self.next_table_page(
-                    (index, flowed.section, &setup),
+                    (index, flowed.section),
                     (&prepared, band, header),
                     (&mut repeats, &mut laid),
                     &mut pieces,
                 )?;
             }
         }
-        if count == 0 {
-            first_page = Some(self.page_count().saturating_sub(1));
-        }
         Ok(Some((
-            first_page.unwrap_or_else(|| self.page_count().saturating_sub(1)),
+            first_place.unwrap_or_else(|| self.here()),
             pieces,
             repeats.too_tall,
         )))
+    }
+
+    /// Reports a table at `location` that goes on from the cursor in the current area where
+    /// a floating object that text wraps around, but for a floating table, reaches below it.
+    fn report_table_beside_object(&mut self, location: &Location) {
+        let edges = self.column_edges();
+        if self.pages.last().is_some_and(|page| {
+            page.exclusions.iter().enumerate().any(|(at, exclusion)| {
+                exclusion.bottom > self.cursor + EPSILON
+                    && edges.is_none_or(|edges| reaches_into(exclusion, edges))
+                    && !page.tables.iter().any(|table| table.exclusion == at)
+            })
+        }) {
+            self.report_table_over_object(location);
+        }
     }
 
     /// Reports, once, that a table of the text runs over a floating object.
@@ -2967,13 +3117,46 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         );
     }
 
+    /// Fits `table`, that of `flowed`, to a column `width` wide, once: one that fits its
+    /// columns to their content measures it with the field values of the current page. A
+    /// floating table laid out in the text for want of room keeps its place across the page.
+    fn prepare_table<'l>(
+        &mut self,
+        flowed: &Flowed<'d>,
+        table: &'d Table,
+        labels: &'l [Option<Label>],
+        width: Pt,
+    ) -> Result<Prepared<'d, 'l>> {
+        let values = self.field_values(flowed.section);
+        let mut measured = tables::Measured::new();
+        let mut context = Context {
+            document: self.document,
+            fonts: &mut *self.fonts,
+            shaper: &mut *self.shaper,
+            leaders: &mut self.leaders,
+            values: Some(&values),
+            measured: &mut measured,
+        };
+        let Some(position) = table.props().position().filter(|_| flowed.floats) else {
+            let location = &flowed.location;
+            return Ok(Prepared::new(table, labels, width, location, &mut context));
+        };
+        let mut prepared = Prepared::floating(table, labels, width, &flowed.location, &mut context);
+        tables::report_in_text(&flowed.location, self.fonts);
+        self.move_across(&mut prepared, position)?;
+        Ok(prepared)
+    }
+
     /// Draws `closing`, the line below a table's last piece on the page, under it.
     fn close_table_page(&mut self, closing: Option<Drawn>) {
-        let (Some(closing), Some(page)) = (closing, self.pages.last_mut()) else {
+        let (Some(closing), Ok(body), cursor) = (closing, self.body(), self.cursor) else {
+            return;
+        };
+        let Some(page) = self.pages.last_mut() else {
             return;
         };
         let mut items = closing.items;
-        tables::shift(&mut items, page.body.left.0, self.cursor);
+        tables::shift(&mut items, body.left.0, cursor);
         page.items.extend(items);
     }
 
@@ -3010,23 +3193,24 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         height
     }
 
-    /// Starts the page, of section `section` with `setup`, that table `index` of the flow
-    /// goes on to before band `band`, with its header rows as [`Pager::repeat_header`]
-    /// puts them, whose parameters the others are; returns whether they are repeated there.
-    /// The pages before it hold the rest of a footnote alone: those the note goes on past,
-    /// which take no text, so that nothing is laid out for them, and one where it leaves no
-    /// room for the header rows with more of the table.
+    /// Starts the area, of section `section`, that table `index` of the flow goes on to
+    /// before band `band`, with its header rows as [`Pager::repeat_header`] puts them, whose
+    /// parameters the others are; returns whether they are repeated there. The areas before it
+    /// hold none of the table: those the rest of a footnote goes on past, which take no text,
+    /// so that nothing is laid out for them, and those where that, or a floating object of a
+    /// column before, leaves no room for the header rows with more of the table.
     fn next_table_page(
         &mut self,
-        (index, section, setup): (usize, usize, &PageSetup),
+        (index, section): (usize, usize),
         table: (&Prepared<'d, '_>, usize, usize),
         (repeats, laid): (&mut Repeats, &mut Option<tables::LaidBand<'d>>),
         pieces: &mut usize,
     ) -> Result<bool> {
         loop {
-            self.new_page(section, setup)?;
-            // Every page takes at least a line of the note, so one is the last.
-            if self.footnotes.last().is_some_and(PageNotes::closed) {
+            self.next_area(section)?;
+            // Every area takes at least a line of the note, so one is the last, and no
+            // object of a column before reaches into the first of a page.
+            if self.area_notes().is_some_and(AreaNotes::closed) {
                 continue;
             }
             match self.repeat_header(index, table, (repeats, laid), pieces)? {
@@ -3117,7 +3301,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         } else {
             prepared.least(next)
         };
-        if above + least > room {
+        // They go below the floating tables of a column before that they or the least of the
+        // row would run into, as the start of a table does (a hypothesis).
+        let mut top = self.cursor;
+        while let Some(below) =
+            self.floating_table_met((top, top + above + least), prepared.edges())
+        {
+            top = below;
+        }
+        if above + least > room - (top - self.cursor) {
             // The line below the header rows was found through their cells all the same.
             self.table_budget = self
                 .table_budget
@@ -3131,10 +3323,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             );
             return Ok(HeaderRows::LeftOut);
         }
-        if self.holds_continued_notes() {
+        if self.holds_continued_notes() || self.objects_reach_in() {
             // What `place_table` puts below them beside the notes, the notes of the band
-            // itself included.
-            let top = self.cursor + above;
+            // itself included, or under the floating tables. A row that stays on one page and
+            // is taller than it goes on past such a column, its header rows with it.
+            let top = top + above;
             let flags = (false, !prepared.cant_split(band));
             let left = self.text_bottom()? - top;
             let (left, _) = self.table_room((prepared, next), (top, left), flags, section)?;
@@ -3145,6 +3338,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let Some(bands) = self.copy_header(repeats) else {
             return Ok(HeaderRows::LeftOut);
         };
+        self.cursor = top;
         if repeats.page_field {
             self.fonts.report_once(
                 ReportKind::FeatureUnsupported,
@@ -3155,8 +3349,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             );
         }
         for drawn in bands {
-            let drawn = (drawn, prepared.positioned());
-            self.put_band(index, *pieces, drawn, self.cursor, true);
+            let drawn = (drawn, prepared);
+            self.put_band((index, *pieces), drawn, self.cursor, true, None);
             *pieces += 1;
         }
         Ok(HeaderRows::Repeated)
@@ -3196,50 +3390,68 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         );
     }
 
-    /// Puts piece `piece` of table `index`, `drawn`, on the current page with its top at
-    /// `top`; `repeated` when it is header rows repeated.
+    /// Puts piece `piece` of table `index`, `prepared`, which draws `drawn`, on the current
+    /// page with its top at `top`; `repeated` when it is header rows repeated, and `fitted`
+    /// as the fragment says it.
     fn put_band(
         &mut self,
-        index: usize,
-        piece: usize,
-        (drawn, positioned): (Drawn, Option<&Location>),
+        (index, piece): (usize, usize),
+        (drawn, prepared): (Drawn, &Prepared<'d, '_>),
         top: f64,
         repeated: bool,
+        fitted: Option<Pt>,
     ) {
         let edges = self.current_page_box();
-        let Some(left) = self.pages.last().map(|page| page.body.left.0) else {
+        let Ok(body) = self.body() else {
             return;
         };
         let mut items = drawn.items;
-        tables::shift(&mut items, left, top);
-        if let (Some(location), Some(edges)) = (positioned, edges) {
+        tables::shift(&mut items, body.left.0, top);
+        if let Some(edges) = edges {
             let ends = (top, top + drawn.height.0);
-            self.report_past_page_edge(location, (ends, &items), &edges);
+            match prepared.positioned() {
+                Some(location) => self.report_past_page_edge(location, (ends, &items), &edges),
+                None => {
+                    let location = prepared.location();
+                    self.report_column_past_page_edge(location, (ends, &items), &edges);
+                }
+            }
         }
         let Some(page) = self.pages.last_mut() else {
             return;
         };
         page.items.extend(items);
         page.fragments.push(Fragment {
+            area: page.areas.len().saturating_sub(1),
             paragraph: index,
             lines: piece..piece + 1,
             top: Pt(top),
             height: drawn.height,
             below_text: Pt(0.0),
             repeated,
+            fitted,
         });
         self.cursor = top + drawn.height.0;
         self.above = Some(index);
     }
 
-    /// Adds a page of section `section` with `setup`, and moves the cursor to the top of
-    /// its body.
-    fn new_page(&mut self, section: usize, setup: &PageSetup) -> Result<()> {
+    /// The page setup of section `section`.
+    fn setup_of(&self, section: usize) -> PageSetup {
+        self.document
+            .sections()
+            .get(section)
+            .map_or_else(PageSetup::default, |section| *section.page())
+    }
+
+    /// Adds a page of section `section`, and moves the cursor to the top of its body: under
+    /// the continuation separator of the endnotes that go on to it, whose notice comes under
+    /// those that stay.
+    fn new_page(&mut self, section: usize) -> Result<()> {
         if !self.endnotes_go_on() {
-            return self.add_page(section, setup, false);
+            return self.add_page(section, false);
         }
         self.put_continuation_notice(section)?;
-        self.add_page(section, setup, false)?;
+        self.add_page(section, false)?;
         self.put_continuation_separator(section)
     }
 
@@ -3277,13 +3489,14 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }
     }
 
-    /// Adds a page of section `section` with `setup`, `blank` or with the header and
+    /// Adds a page of section `section`, `blank` or with the header and
     /// footer it has, and moves the cursor to the top of its body: below the header and
     /// above the footer where they reach past the margins, unless a margin is negative,
     /// which fixes it (ECMA-376 Part 1, §17.6.11). Hypothesis until Word renders
     /// (`E-header-tall.docx`, `E-header-space-after.docx`): no gap is added between them,
     /// and the space after the last paragraph of a header or footer is part of its height.
-    fn add_page(&mut self, section: usize, setup: &PageSetup, blank: bool) -> Result<()> {
+    fn add_page(&mut self, section: usize, blank: bool) -> Result<()> {
+        let setup = &self.setup_of(section);
         if self.page_count() >= self.max_pages {
             return Err(Error::TooManyPages {
                 limit: self.max_pages,
@@ -3428,6 +3641,19 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             height: setup.size().height(),
             number,
             body,
+            areas: vec![Area {
+                body: self
+                    .document
+                    .sections()
+                    .get(section)
+                    .and_then(|ir| {
+                        let columns = (ir, self.columns_of(section));
+                        column_body(columns, 0, (body.top, body.bottom))
+                    })
+                    .unwrap_or(body),
+                section,
+                column: 0,
+            }],
             fragments: Vec::new(),
             frame_items: items.len(),
             items,
@@ -3436,11 +3662,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             tables: Vec::new(),
             frame_tables,
             blank,
+            column_broken: false,
             footer_top: Pt(below),
             under_separator: None,
             notice_bottom: None,
         });
-        self.footnotes.push(PageNotes::default());
+        self.footnotes.push(vec![AreaNotes::default()]);
         if !blank {
             self.continue_footnotes(section)?;
         }
@@ -3484,11 +3711,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let count = upto.saturating_sub(self.taken).min(self.pages.len());
         let made = self.page_count();
         let pages: Vec<Page> = self.pages.drain(..count).collect();
-        let notes: Vec<PageNotes<'d>> = self
+        let notes: Vec<Vec<AreaNotes<'d>>> = self
             .footnotes
             .drain(..count.min(self.footnotes.len()))
             .collect();
         let mut notes = notes.into_iter();
+        let going_on: HashSet<crate::ir::NoteId> = if pages.is_empty() {
+            HashSet::new()
+        } else {
+            self.pending.iter().map(Waiting::note).collect()
+        };
         for mut page in pages {
             // A page counts for its own section, and for every continuous one that starts
             // on it: Word's render of `E-section-continuous-title.docx` counts the page a
@@ -3516,16 +3748,24 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // Its footnotes, now that nothing can add to them; their layouts are not needed
             // again.
             if let Some(notes) = notes.next() {
-                self.paint_footnotes(&mut page, &notes);
-                for note in notes.notes() {
-                    self.note_layouts.remove(&note);
+                for (area, notes) in notes.iter().enumerate() {
+                    self.paint_footnotes(&mut page, area, notes);
+                    for note in notes.notes() {
+                        // One that still goes on keeps its layouts, for the columns of each
+                        // width it goes on to.
+                        if !going_on.contains(&note) {
+                            self.note_layouts.remove(&note);
+                        }
+                    }
                 }
-                self.noted.push(notes.referenced().collect());
+                self.noted
+                    .push(notes.iter().flat_map(AreaNotes::referenced).collect());
             }
             // Its body's floating objects go behind or in front of the body's text, over the
             // header and footer, now that nothing can add to them.
             let mut items = std::mem::take(&mut page.items);
-            let body = items.split_off(page.frame_items.min(items.len()));
+            let mut body = separators(self.document, &page);
+            body.extend(items.split_off(page.frame_items.min(items.len())));
             let floats = std::mem::take(&mut page.floats);
             items.extend(display::stack(body, floats));
             page.items = items;
@@ -4167,11 +4407,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         );
     }
 
-    /// The body of the current page.
+    /// The area the text is in.
     fn body(&self) -> Result<Body> {
         self.pages
             .last()
-            .map(|page| page.body)
+            .and_then(|page| page.areas.last())
+            .map(|area| area.body)
             .ok_or_else(|| Error::InvalidDocument {
                 location: Location::default(),
                 problem: "no page to lay out on".to_owned(),
@@ -4185,23 +4426,57 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .is_none_or(|page| page.fragments.is_empty())
     }
 
+    /// Whether no text is in the current area yet.
+    fn area_is_empty(&self) -> bool {
+        self.pages.last().is_none_or(|page| {
+            page.fragments
+                .last()
+                .is_none_or(|last| last.area + 1 < page.areas.len())
+        })
+    }
+
+    /// Whether nothing moves text that does not fit in the current area further: it holds
+    /// no text, nor notes going on from the area before, which leave the next more room (a
+    /// hypothesis, see `footnotes`), and no floating object of a column before reaches into
+    /// it (`Pager::objects_reach_in`).
+    fn area_is_bare(&self) -> bool {
+        self.area_is_empty() && !self.holds_continued_notes() && !self.objects_reach_in()
+    }
+
+    /// The current area.
+    fn here(&self) -> Place {
+        Place {
+            page: self.page_count().saturating_sub(1),
+            area: self
+                .pages
+                .last()
+                .map_or(0, |page| page.areas.len().saturating_sub(1)),
+        }
+    }
+
+    /// The footnotes of the current area.
+    fn area_notes(&self) -> Option<&AreaNotes<'d>> {
+        self.footnotes.last().and_then(|areas| areas.last())
+    }
+
     fn checkpoint(&self, index: usize) -> Checkpoint {
         let page = self.pages.last();
         Checkpoint {
             index,
             pages: self.page_count(),
+            areas: page.map_or(0, |page| page.areas.len()),
             items: page.map_or(0, |page| page.items.len()),
             fragments: page.map_or(0, |page| page.fragments.len()),
             floats: page.map_or(0, |page| page.floats.len()),
             exclusions: page.map_or(0, |page| page.exclusions.len()),
-            notes: self.footnotes.last().map_or(0, PageNotes::len),
+            notes: self.area_notes().map_or(0, AreaNotes::len),
             cursor: self.cursor,
             above: self.above,
             next_number: self.next_number,
             leaders: self.leaders,
             frame_budget: self.frame_budget,
             frame_laid_budget: self.frame_laid_budget,
-            at_top: self.page_is_empty() && !self.holds_continued_notes(),
+            at_top: self.area_is_bare(),
         }
     }
 
@@ -4216,14 +4491,21 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         );
         let held = checkpoint.pages.saturating_sub(self.taken);
         self.pages.truncate(held);
-        // The notes the dropped pages reference; the rest of a note going on there stays
-        // placed on the page of its reference.
-        for notes in self.footnotes.drain(held.min(self.footnotes.len())..) {
-            for note in notes.referenced() {
-                self.placed.remove(&note);
-            }
+        // The notes the dropped areas reference; the rest of a note going on there stays
+        // placed in the area of its reference.
+        let mut dropped: Vec<AreaNotes<'d>> = self
+            .footnotes
+            .drain(held.min(self.footnotes.len())..)
+            .flatten()
+            .collect();
+        if let Some(areas) = self.footnotes.last_mut() {
+            dropped.extend(areas.drain(checkpoint.areas.min(areas.len())..));
+        }
+        for note in dropped.iter().flat_map(AreaNotes::referenced) {
+            self.placed.remove(&note);
         }
         if let Some(page) = self.pages.last_mut() {
+            page.areas.truncate(checkpoint.areas);
             page.items.truncate(checkpoint.items);
             page.fragments.truncate(checkpoint.fragments);
             page.floats.truncate(checkpoint.floats);
@@ -4231,7 +4513,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             page.tables
                 .retain(|table| table.exclusion < checkpoint.exclusions);
         }
-        if let Some(notes) = self.footnotes.last_mut() {
+        if let Some(notes) = self.footnotes.last_mut().and_then(|areas| areas.last_mut()) {
             for note in notes.truncate(checkpoint.notes) {
                 self.placed.remove(&note);
             }
@@ -4340,6 +4622,7 @@ pub(crate) fn page_box(setup: &PageSetup, number: u32) -> PageBox {
             body.left.0 + body.width.0,
             body.bottom.0,
         ],
+        column: [body.left.0, body.left.0 + body.width.0],
         odd: number % 2 == 1,
     }
 }
@@ -4445,10 +4728,29 @@ pub(crate) fn beside_text(layout: &ParagraphLayout, line: usize) -> Option<Order
     })
 }
 
+/// A break that ends an area: after a page break the text goes on on a new page, after a
+/// column break in the next area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Break {
+    Area,
+    Page,
+}
+
+impl Break {
+    /// The break a line that ends in `end` ends in, if any.
+    fn after(end: LineEnd) -> Option<Self> {
+        match end {
+            LineEnd::PageBreak => Some(Self::Page),
+            LineEnd::ColumnBreak => Some(Self::Area),
+            _ => None,
+        }
+    }
+}
+
 /// Whether `line` ends in a page or column break, after which the next line starts the
-/// next page.
+/// next area.
 fn ends_page(line: &crate::lines::Line) -> bool {
-    matches!(line.end, LineEnd::PageBreak | LineEnd::ColumnBreak)
+    Break::after(line.end).is_some()
 }
 
 /// The index of the first line of `layout` from line `from` on that starts at item `item`
@@ -10624,8 +10926,8 @@ mod tests {
     }
 
     #[test]
-    fn columns_vertical_alignment_and_a_page_break_s_mark_are_reported() {
-        use crate::ir::{Columns, CompatFlag, DocumentSettings, PageVerticalAlign};
+    fn vertical_alignment_and_a_page_break_s_mark_are_reported() {
+        use crate::ir::{CompatFlag, DocumentSettings, PageVerticalAlign};
         let kinds = |settings: DocumentSettings| {
             let mut document = Document::new(settings);
             let style = document.add_run_style(
@@ -10637,7 +10939,6 @@ mod tests {
                 .with_inlines([Inline::text("A", style), Inline::page_break(style)]);
             document.add_section(
                 Section::new(setup())
-                    .with_columns(Columns::default().with_count(2))
                     .with_vertical_align(PageVerticalAlign::Center)
                     .with_blocks(vec![
                         ending_in_break.into(),
@@ -10652,7 +10953,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let older = kinds(DocumentSettings::default());
-        for expected in ["columns", "vertical alignment", "paragraph mark"] {
+        for expected in ["vertical alignment", "paragraph mark"] {
             assert!(
                 older.iter().any(|message| message.contains(expected)),
                 "{older:?}"

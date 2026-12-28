@@ -155,6 +155,8 @@ pub(crate) struct Line {
     /// end of the last.
     pub(crate) start: Pt,
     pub(crate) end_edge: Pt,
+    /// The width of the column it is laid out for.
+    pub(crate) column: Pt,
     /// The width of what is on the line, without the spaces that hang at its end: in
     /// parts, from the line's start to the end of what its last part with pieces holds.
     pub(crate) width: Pt,
@@ -211,6 +213,7 @@ impl Line {
             above: self.above,
             rooms: self.rooms(),
             objects: self.objects.clone(),
+            column: self.column,
         }
     }
 
@@ -1082,9 +1085,10 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// floating objects the paragraph goes around leave it, if any, `make` fitting each of
     /// its parts from a unit as the paragraph's first line or not (`Breaker::row`);
     /// `before` is the height of the line before. A line laid out before that stays takes
-    /// the room it had. Any other is fitted in the room a line as high as the one before has
-    /// from `y`, its top down the page; where the height it then takes leaves it other room,
-    /// it is fitted again in that, up to [`WRAP_ROUNDS`] times. `y` moves on below it.
+    /// the room it had, in a column as wide as it had. Any other is fitted in the room a line
+    /// as high as the one before has from `y`, its top down the page; where the height it then
+    /// takes leaves it other room, it is fitted again in that, up to [`WRAP_ROUNDS`] times.
+    /// `y` moves on below it.
     fn around(
         &mut self,
         index: usize,
@@ -1101,8 +1105,10 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         let mut splices = Vec::new();
         if let Some(kept) = around.kept.get(index) {
             self.objects.clone_from(&kept.objects);
-            let rooms = &kept.rooms;
-            let (end, mut line, last) = self.row(rooms, (start, first), &mut splices, &mut make);
+            let column = std::mem::replace(&mut self.width, kept.column);
+            let (end, mut line, last) =
+                self.row(&kept.rooms, (start, first), &mut splices, &mut make);
+            self.width = column;
             line.above = kept.above;
             line.objects.clone_from(&kept.objects);
             return (end, line, last);
@@ -1769,9 +1775,10 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     ///
     /// Hypotheses until Word renders them (#785): with an end indent past the column's edge
     /// the place is the edge; the first line's indent does not count; the column of a text box
-    /// is its own; and in the last part of a line beside floating objects a place past the
-    /// part's end is its end. A place past the end of a part that another follows stays as it
-    /// is, since that is where the text goes on to.
+    /// is its own; in a section of several columns the edges are those of the column the line
+    /// is in; and in the last part of a line beside floating objects a place past the part's
+    /// end is its end. A place past the end of a part that another follows stays as it is,
+    /// since that is where the text goes on to.
     fn position_stop(&self, tab: PositionTab, right: Pt) -> Stop {
         let from = match tab.base() {
             PositionTabBase::Margins => 0.0,
@@ -2182,6 +2189,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             range: range_start..range_end.max(range_start),
             start: left,
             end_edge: right,
+            column: self.width,
             width: Pt(content_end.0 - left.0),
             ascent: Pt(0.0),
             descent: Pt(0.0),
