@@ -88,6 +88,12 @@
 //! one separator at the left margin, their lines balanced over the section's columns, and
 //! the text of every column ends above the block. That is not laid out yet (#510), and is
 //! reported for each such section.
+//!
+//! Hypotheses for columns until a Word render, as `E-columns-notes.docx` asks none of them: the
+//! text after a note cut in a column goes on in the next column; before Word 2013 only a note
+//! that the column itself holds keeps a line there whose own note cannot start; the space above
+//! the first note of a column is less by that after the note before it, also one of a column
+//! before; and the rest of a note takes its room in a column before header rows as on a page.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
