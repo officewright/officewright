@@ -871,7 +871,8 @@ impl<'a> FormField<'a> {
     }
 
     /// The entry a drop-down list shows (`w:ddList`): the one chosen (`w:result`), else its
-    /// default (`w:default`), else the first, each counted from 0. An index that names none
+    /// default (`w:default`), else the first, each counted from 0
+    /// (`word-rules/E-form-fields.docx`, cases 28 to 35). An index that names none
     /// of its entries is taken as missing, a hypothesis until a Word render. Word reads the
     /// first 25 entries (MS-OI29500, on Part 1, §17.16.9).
     fn chosen_entry(self, list: Element<'a>) -> Option<&'a str> {
@@ -898,7 +899,7 @@ impl<'a> FormField<'a> {
     }
 }
 
-/// A form field that Word draws from its data where the document stores no result.
+/// A form field that Word draws from its data, whatever result the document stores.
 #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
 // reason: only the translation into the layout IR reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]

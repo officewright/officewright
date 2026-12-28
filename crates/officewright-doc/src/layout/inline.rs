@@ -467,6 +467,10 @@ enum Frame {
     },
 }
 
+/// What Word shows for the drop-down list of a form without entries: five en spaces, as wide
+/// as an empty text input (`word-rules/E-form-fields.docx`, cases 38, 39 and 43).
+const NO_ENTRY: &str = "\u{2002}\u{2002}\u{2002}\u{2002}\u{2002}";
+
 /// What a field was that has ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ended {
@@ -657,8 +661,9 @@ impl Content {
         }
     }
 
-    /// Ends the innermost field, and says what it was. The drop-down list of a form whose
-    /// result holds nothing shows its chosen entry, as Word does (`E-row-break-fields`).
+    /// Ends the innermost field, and says what it was. The drop-down list of a form shows its
+    /// chosen entry, and a check box no text, whatever the document stores as their result, as
+    /// in Word (`word-rules/E-form-fields.docx`, cases 22, 23 and 28 to 39).
     fn end(&mut self) -> Ended {
         let at = self.fields.len().saturating_sub(1);
         let (kind, format, case, start, style, form) = match self.fields.pop() {
@@ -705,11 +710,12 @@ impl Content {
                 };
                 // Word shows no entry in the result of another field (MS-OI29500, on Part 1,
                 // §17.16.5.21), so only the outermost field looks for one.
-                if let Some(FormKind::DropDown(Some(entry))) = form
-                    && result.iter().all(shows_nothing)
-                {
+                if let Some(form) = form {
+                    result.retain(shows_nothing);
                     self.out.append(&mut result);
-                    self.text(&entry, style);
+                    if let FormKind::DropDown(entry) = form {
+                        self.text(entry.as_deref().unwrap_or(NO_ENTRY), style);
+                    }
                     return ended;
                 }
                 // The layout shows a value it computes in place of such a field's result,

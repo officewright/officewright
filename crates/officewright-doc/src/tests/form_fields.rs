@@ -7,6 +7,8 @@ use super::*;
 
 const CHECK_BOXES: &str = "check boxes of legacy forms (FORMCHECKBOX) are not drawn, here and wherever else the document has them";
 
+const EN_SPACES: &str = "\u{2002}\u{2002}\u{2002}\u{2002}\u{2002}";
+
 fn text_run(text: &str) -> String {
     format!(r#"<w:r><w:t xml:space="preserve">{text}</w:t></w:r>"#)
 }
@@ -61,14 +63,14 @@ fn shown_with_report(field: &str) -> (String, Vec<String>) {
 }
 
 #[test]
-fn a_drop_down_list_without_a_result_shows_its_chosen_entry() {
+fn a_drop_down_list_shows_its_chosen_entry() {
     let three = &["Alpha", "Bravo", "Charlie"][..];
     let index = |name: &str, value: &str| format!(r#"<w:{name} w:val="{value}"/>"#);
     let both = |result, default| index("result", result) + &index("default", default);
     let many: Vec<String> = (0..30).map(|n| format!("e{n}")).collect();
     let many: Vec<&str> = many.iter().map(String::as_str).collect();
     for (inside, entries, expected) in [
-        // Word's reference of `word-rules/E-row-break-fields.docx`: the first entry.
+        // `word-rules/E-form-fields.docx`, cases 28 to 38.
         (String::new(), three, "Alpha"),
         (index("result", "1"), three, "Bravo"),
         (index("default", "2"), three, "Charlie"),
@@ -78,14 +80,14 @@ fn a_drop_down_list_without_a_result_shows_its_chosen_entry() {
         (both("3", "1"), three, "Bravo"),
         (both("-1", "7"), three, "Alpha"),
         (both(" 2", "x"), three, "Alpha"),
-        (String::new(), &[], ""),
+        (String::new(), &[], EN_SPACES),
         (index("result", "1"), &["Alpha", ""], ""),
         // Word reads 25 entries.
         (index("result", "24"), &many, "e24"),
         (index("result", "25"), &many, "e0"),
     ] {
         let data = list(&inside, entries);
-        for result in [None, Some("")] {
+        for result in [None, Some(""), Some(&*text_run("Stored"))] {
             let field = form("FORMDROPDOWN", &data, result, "");
             let (text, report) = shown_with_report(&field);
             assert_eq!(text, format!("a{expected}b"), "{data} {result:?}");
@@ -95,13 +97,9 @@ fn a_drop_down_list_without_a_result_shows_its_chosen_entry() {
 }
 
 #[test]
-fn a_drop_down_list_with_a_result_shows_that() {
+fn only_a_field_with_the_name_and_the_data_of_a_drop_down_list_shows_an_entry() {
     let data = list(r#"<w:result w:val="1"/>"#, &["Alpha", "Bravo"]);
     let field = |instruction, result: &str| form(instruction, &data, Some(result), "");
-    assert_eq!(
-        shown_with_report(&field("FORMDROPDOWN", &text_run("Stored"))).0,
-        "aStoredb"
-    );
     // A bookmark in the result shows nothing, and stays before the entry.
     let bookmark = r#"<w:bookmarkStart w:id="0" w:name="Choice"/><w:bookmarkEnd w:id="0"/>"#;
     let link = r#"<w:hyperlink w:anchor="Choice"><w:r><w:t>to</w:t></w:r></w:hyperlink>"#;
@@ -113,11 +111,13 @@ fn a_drop_down_list_with_a_result_shows_that() {
         &inlines[..2],
         [ir::Inline::Bookmark { .. }, ir::Inline::Text { text, .. }] if text == "Bravo"
     ));
-    // The data of a field of another name are not read, nor is a field without data.
-    assert_eq!(shown_with_report(&field("FORMTEXT", "")).0, "ab");
+    // The data of a field of another name are not read, and a field without data shows the
+    // result the document stores.
+    let stored = text_run("Stored");
+    assert_eq!(shown_with_report(&field("FORMTEXT", &stored)).0, "aStoredb");
     assert_eq!(
-        shown_with_report(&form("FORMDROPDOWN", "", Some(""), "")).0,
-        "ab"
+        shown_with_report(&form("FORMDROPDOWN", "", Some(&stored), "")).0,
+        "aStoredb"
     );
 }
 
@@ -161,13 +161,16 @@ fn the_entry_has_the_style_of_the_field() {
 }
 
 #[test]
-fn a_check_box_is_reported_as_not_drawn_once() {
+fn a_check_box_shows_no_text_and_is_reported_as_not_drawn_once() {
     let data = r#"<w:checkBox><w:sizeAuto/><w:default w:val="1"/></w:checkBox>"#;
+    let stored = text_run("Stored");
     let field = |result, r_pr| form("FORMCHECKBOX", data, result, r_pr);
     for boxes in [
         field(None, ""),
         field(Some(""), ""),
         field(Some(""), "") + &field(None, ""),
+        // `word-rules/E-form-fields.docx`, cases 22 and 23.
+        field(Some(&stored), ""),
     ] {
         let (text, report) = shown_with_report(&boxes);
         assert_eq!(
