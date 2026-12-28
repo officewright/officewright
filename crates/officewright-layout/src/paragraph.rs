@@ -8,7 +8,7 @@ use officewright_core::Pt;
 
 use crate::fonts::Fonts;
 use crate::ir::{
-    Block, Border, BorderStyle, CompatFlag, Document, Inline, ObjectContent, Paragraph,
+    Block, Border, BorderStyle, CompatFlag, CompatMode, Document, Inline, ObjectContent, Paragraph,
     ParagraphProps, Size, TextBox,
 };
 use crate::itemize::{FieldValues, Item, Itemized, itemize_with, shape_runs};
@@ -445,6 +445,42 @@ pub(crate) fn space_before(document: &Document, props: &ParagraphProps) -> Pt {
         AUTO_SPACING
     } else {
         spacing.before()
+    }
+}
+
+/// The space above the first paragraph of the document, with `props`: its own, but no
+/// automatic space. Word's render of `business/letter-cfo-controller-alert` (mode 14),
+/// whose first paragraph has 5 pt before and automatic spacing, starts its first line at
+/// the top margin (#833). That the other modes do the same is a hypothesis until a Word
+/// render, as is that automatic space stays wherever else a page, a cell or a text box
+/// starts with such a paragraph.
+pub(crate) fn first_space_before(document: &Document, props: &ParagraphProps) -> Pt {
+    if auto_spacing(document) && props.spacing().before_auto() {
+        Pt(0.0)
+    } else {
+        space_before(document, props)
+    }
+}
+
+/// The space above a paragraph with `props` that starts a page by its section or by a page
+/// break before it, `above` the paragraph before it on the page before, if that is one. Word
+/// 2013 and later keep all of it (`E-space-before-top`, case 5). Before, Word lays the space
+/// between the two out as on one page, and the part of it that is the space below `above`
+/// stays on the page before: 24 pt after none stay (`E-space-before-top-11`, `-12` and `-14`,
+/// cases 3, 5, 9 and 10), 12 after 12 and 6 after 6 leave none (`E-wrap-parts-tab-12` case 3,
+/// `contract-ec-data-processing-clauses-bg`, `-de` and `-el`; #804). Two spaces that differ and
+/// are both more than nothing, and contextual spacing, are hypotheses until a Word render.
+pub(crate) fn space_at_page_start(
+    document: &Document,
+    above: Option<&ParagraphProps>,
+    props: &ParagraphProps,
+) -> Pt {
+    match above {
+        Some(above) if document.settings().compat_mode() < CompatMode::Word2013 => {
+            Pt(space_between(document, above, props).0
+                - own_space_after(document, above, Some(props)).0)
+        }
+        _ => space_before(document, props),
     }
 }
 
@@ -1207,6 +1243,11 @@ mod tests {
             ]
         };
         assert_eq!(measure(after_break(), hanging).0, 54.0);
+        // One that starts with a page break puts it on the first line of its text, whose
+        // indent counts (#791).
+        let after_page = || vec![Inline::page_break(style), Inline::text("AAAA", style)];
+        assert_eq!(measure(after_page(), hanging), (24.0, 24.0));
+        assert_eq!(measure(after_page(), indented), (44.0, 44.0));
         // The widest line counts its own indent: the first line indented 20 pt, the second
         // not.
         let two = vec![

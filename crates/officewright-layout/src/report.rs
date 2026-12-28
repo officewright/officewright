@@ -55,6 +55,11 @@ impl LayoutReport {
             message,
         });
     }
+
+    /// Keeps the first `len` entries, and drops the rest.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.entries.truncate(len);
+    }
 }
 
 impl Extend<ReportEntry> for LayoutReport {
