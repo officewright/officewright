@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 144] = [
+pub const MESSAGES: [(&str, Option<&str>); 148] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -50,7 +50,11 @@ pub const MESSAGES: [(&str, Option<&str>); 144] = [
     ("the rest of a footnote cut on a page", Some("notes")),
     // Pictures: cropping and rotation (phase 2, required), PNG and JPEG anchored or inline
     // (phase 1), also in table cells.
-    ("cropped, turned or mirrored pictures", Some("pictures")),
+    ("turned or mirrored pictures", Some("pictures")),
+    ("pictures cropped to nothing", Some("pictures")),
+    ("pictures whose crop lies beside", Some("pictures")),
+    ("pictures enlarged by their crop", Some("pictures")),
+    ("the parts cut off cropped", Some("pictures")),
     ("a picture is drawn as a grey box:", Some("pictures")),
     (
         "floating objects in table cells are not drawn",
@@ -298,7 +302,28 @@ mod tests {
                 Class::Required("notes"),
             ),
             (
-                "cropped, turned or mirrored pictures are drawn whole and upright",
+                "turned or mirrored pictures are drawn upright and not mirrored",
+                Class::Required("pictures"),
+            ),
+            (
+                "pictures cropped to nothing are drawn whole",
+                Class::Required("pictures"),
+            ),
+            (
+                "pictures enlarged by their crop past what a PDF holds are drawn as grey boxes",
+                Class::Required("pictures"),
+            ),
+            (
+                "the parts cut off cropped JPEG pictures are hidden, but stay in the PDF",
+                Class::Required("pictures"),
+            ),
+            (
+                "the parts cut off cropped pictures that would take too much time or memory to cut \
+                 are hidden, but stay in the PDF",
+                Class::Required("pictures"),
+            ),
+            (
+                "pictures whose crop lies beside their image are left out",
                 Class::Required("pictures"),
             ),
             (
