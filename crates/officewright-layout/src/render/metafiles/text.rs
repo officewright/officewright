@@ -20,7 +20,7 @@ use super::{Place, Reached, shows};
 use crate::display::{Decoration, decoration};
 use crate::fonts::{Choice, PictureFont};
 use crate::ir::FontDesign;
-use crate::itemize::right_to_left;
+use crate::itemize::{attaches, right_to_left};
 use crate::lines::default_ignorable;
 use crate::report::Location;
 use crate::symbol::SymbolFont;
@@ -35,8 +35,9 @@ const SCALES: (f64, f64) = (0.01, 10.0);
 /// The share of a line's height above the baseline in a font without metrics of its own.
 const ASCENT: f64 = 0.8;
 
-/// The farthest a glyph is drawn from its place, in sizes of its font.
-const REACH: f64 = 4.0;
+/// How far in points a letter comes into what shows before it counts as seen: one that only
+/// touches its edge is not.
+const SEEN: f64 = 0.001;
 
 /// Why a text cannot be drawn, for the report.
 type Why = String;
@@ -47,6 +48,8 @@ struct Letter {
     character: char,
     glyph: GlyphId,
     x: f64,
+    /// How wide it is in its font.
+    width: f64,
     /// Which of the line's faces has the glyph.
     face: usize,
 }
@@ -196,10 +199,9 @@ impl Painter<'_, '_, '_> {
             TextOrigin::Bottom => sized.descent,
             _ => -sized.ascent,
         };
-        // Glyphs may reach a little past their line.
         let low = (left + line.least, baseline - sized.descent);
         let high = (left + line.most, baseline + sized.ascent);
-        let seen = shows(text) && lie.comes_within(low, high, sized.size, visible);
+        let seen = shows(text) && lie.comes_into(low, high, visible);
         let too = |size: &str| {
             let (least, most) = (pdf::Font::MIN_SIZE.0, pdf::Font::MAX_SIZE.0);
             format!("some of it is {size} than fonts of {least} to {most} pt, those of a PDF")
@@ -232,7 +234,7 @@ impl Painter<'_, '_, '_> {
             let bar = ((left, low.1), (line.length, high.1 - low.1));
             drawn.extend(lie.bar(bar, &within).map(|bar| Drawn::Fill(bar, color)));
         }
-        let glyphs = self.runs(&line, (left, baseline), &sized, (lie, &within), text.color);
+        let glyphs = self.runs(&line, (left, baseline), &sized, (lie, visible), text.color);
         drawn.extend(glyphs.map_err(|why| (why, true))?);
         let lines = [
             (text.font.underline, Decoration::Underline),
@@ -281,6 +283,7 @@ impl Painter<'_, '_, '_> {
                     width: 1.0,
                 }
             });
+            let own = found.width * sized.size * sized.scale;
             if let Some((character, glyph, choice)) = found.glyph {
                 let known = line.faces.iter().position(|face| *face == choice);
                 let face = known.unwrap_or(line.faces.len());
@@ -291,10 +294,10 @@ impl Painter<'_, '_, '_> {
                     character,
                     glyph,
                     x: line.length,
+                    width: own,
                     face,
                 });
             }
-            let own = found.width * sized.size * sized.scale;
             line.most = line.most.max(line.length + own);
             line.length += text.advances.get(index).map_or_else(
                 || {
@@ -399,34 +402,36 @@ impl Painter<'_, '_, '_> {
         })
     }
 
-    /// The glyphs of `line`, which starts at `start` as `lie` measures, that come near the box
-    /// `within`; or why they cannot be drawn.
+    /// The glyphs of `line`, which starts at `start` as `lie` measures, that show in the box
+    /// `visible`, or why they cannot be drawn. What a crop hides of a text is not in the PDF: a
+    /// letter is there, whole, when some of its width and of the line's height shows.
     fn runs(
         &mut self,
         line: &Line,
         start: (f64, f64),
         sized: &Sized,
-        (lie, within): (&Lie, &Reached),
+        (lie, visible): (&Lie, Bounds),
         color: officewright_core::Color,
     ) -> Result<Vec<Drawn>, Why> {
-        let (up, across) = (
-            REACH * sized.size,
-            REACH * sized.size * sized.scale.max(1.0),
-        );
-        let near = |letter: &&Letter| {
+        let (bottom, top) = (start.1 - sized.descent, start.1 + sized.ascent);
+        let mut seen = false;
+        let mut shown = Vec::new();
+        for letter in &line.letters {
             let x = start.0 + letter.x;
-            let (right, top) = lie.of((x, start.1));
+            // A mark goes with the letter it stands on.
+            if letter.width > 0.0 && !attaches(letter.character) {
+                seen = lie.comes_into((x, bottom), (x + letter.width, top), visible);
+            }
+            let (right, up) = lie.of((x, start.1));
             // Within what a PDF holds, with room for the rounding of a turn.
-            x + across >= within.least.0
-                && x - across <= within.most.0
-                && start.1 + up >= within.least.1
-                && start.1 - up <= within.most.1
-                && right.abs().max(top.abs()) < PDF_LIMIT - 1.0
-        };
+            if seen && right.abs().max(up.abs()) < PDF_LIMIT - 1.0 {
+                shown.push(letter);
+            }
+        }
         let mut drawn = Vec::new();
-        for letters in line.letters.chunk_by(|a, b| a.face == b.face) {
+        for letters in shown.chunk_by(|a, b| a.face == b.face) {
             let choice = letters.first().and_then(|first| line.faces.get(first.face));
-            let mut letters = letters.iter().filter(near).peekable();
+            let mut letters = letters.iter().peekable();
             let Some((choice, face)) = choice.and_then(|choice| Some((choice, choice.face?)))
             else {
                 continue;
@@ -448,7 +453,7 @@ impl Painter<'_, '_, '_> {
                     run = run.with_skew(SYNTHETIC_ITALIC_SKEW);
                 }
                 // Another run where a glyph would be too far from the start of this one.
-                let held = |letter: &&Letter| (letter.x - first).abs() < PDF_LIMIT;
+                let held = |letter: &&&Letter| (letter.x - first).abs() < PDF_LIMIT;
                 while let Some(letter) = letters.next_if(held) {
                     let placed = pdf::PlacedGlyph::new(letter.glyph, Pt(letter.x - first), Pt(0.0));
                     let mut text = [0; 4];
@@ -517,20 +522,20 @@ impl Lie {
         around
     }
 
-    /// Whether the box from `low` to `high`, along the line and up from it, comes within `reach`
-    /// of `bounds` of the page: when it does so both ways, that of the line and that of the page.
-    fn comes_within(&self, low: (f64, f64), high: (f64, f64), reach: f64, bounds: Bounds) -> bool {
+    /// Whether the box from `low` to `high`, along the line and up from it, comes into `bounds`
+    /// of the page: when it does so both ways, that of the line and that of the page.
+    fn comes_into(&self, low: (f64, f64), high: (f64, f64), bounds: Bounds) -> bool {
         let (mut turned, mut level) = (Reached::default(), Reached::default());
         for corner in [low, high, (low.0, high.1), (high.0, low.1)] {
             turned.add(corner);
             level.add(self.of(corner));
         }
         let around = self.box_around(bounds);
-        level.comes_within(reach, bounds)
-            && turned.most.0 >= around.least.0 - reach
-            && turned.least.0 <= around.most.0 + reach
-            && turned.most.1 >= around.least.1 - reach
-            && turned.least.1 <= around.most.1 + reach
+        level.comes_within(-SEEN, bounds)
+            && turned.most.0 >= around.least.0 + SEEN
+            && turned.least.0 <= around.most.0 - SEEN
+            && turned.most.1 >= around.least.1 + SEEN
+            && turned.least.1 <= around.most.1 - SEEN
     }
 
     /// The box from `corner`, `length` along the line and `height` up, cut to `within`; `None`
@@ -676,8 +681,8 @@ mod tests {
     use crate::fonts::Fonts;
     use crate::ir::{Document, FontDescription};
     use crate::testing::{
-        book, emf, minimal, patched, remapped, renamed, with_family, with_ideograph,
-        with_symbol_cmap,
+        book, emf, minimal, patched, remapped, renamed, with_combining_acute, with_family,
+        with_ideograph, with_symbol_cmap,
     };
 
     const TEST: &str = "Officewright Test";
@@ -960,8 +965,7 @@ mod tests {
         let set = [on_the_baseline(), font(PLAIN)].concat();
         let records = [set.clone(), text.to_vec()].concat();
         // From 600 to 700 pt of a picture of 1000, and the text begins 1200 before it: of its
-        // letters of 120 pt each those that may reach into that, by four times their size of
-        // 200 pt at the most.
+        // letters of 120 pt each the one that is there.
         let book = book(vec![minimal()]);
         let (whole, visible) = (
             bounds(-600.0, 0.0, 1000.0, 1000.0),
@@ -969,10 +973,7 @@ mod tests {
         );
         let (lines, notes, _) = picture(Fonts::new(&book), &records, whole, visible);
         let line = lines.expect("a drawing").concat();
-        assert!(
-            line.starts_with("text \"AAAAAAAAAAAAAA\" 200 at -720 500 "),
-            "{line}"
-        );
+        assert_eq!(line, "text \"A\" 200 at 0 500 [0.0]");
         assert_eq!(notes, [""; 0]);
 
         // Beside the picture on each side by more than a letter's size, whatever the text:
@@ -999,6 +1000,75 @@ mod tests {
         let shown = |at| drawn(&[&set, &[write("AAAA", at, &[])]]).len();
         assert_eq!((shown([-10, 60]), shown([-50, 10])), (1, 0));
         assert_eq!((shown([85, 110]), shown([95, 165])), (1, 0));
+    }
+
+    #[test]
+    fn letters_that_a_crop_hides_are_not_in_the_pdf() {
+        let set = |turned| {
+            let asked = Asked { turned, ..PLAIN };
+            [on_the_baseline(), font(asked)].concat()
+        };
+        let shown = |turned, text, at| drawn(&[&set(turned), &[write(text, at, &[])]]);
+        // Letters 12 pt wide, 18 pt up from the baseline and 5 pt down in a picture of 100:
+        // past its right edge, past its left one, where the second only touches it, and at both.
+        assert_eq!(
+            shown(0, "AAAA", [70, 50]),
+            ["text \"AAA\" 20 at 70 50 [0.0, 12.0, 24.0]"]
+        );
+        assert_eq!(
+            shown(0, "AAAA", [-24, 50]),
+            ["text \"AA\" 20 at 0 50 [0.0, 12.0]"]
+        );
+        assert_eq!(
+            shown(0, "AAAA", [-23, 50]),
+            ["text \"AAA\" 20 at -11 50 [0.0, 12.0, 24.0]"]
+        );
+        // A line that only touches the upper or the lower edge, and one that comes over it.
+        for (y, lines) in [(-5, 0), (-4, 1), (118, 0), (117, 1)] {
+            assert_eq!(shown(0, "A", [50, y]).len(), lines, "{y}");
+        }
+        // Upwards, from below the lower edge to above the upper one.
+        assert_eq!(
+            shown(900, "AAAA", [50, 124]),
+            ["text \"AA\" 20 at 50 0 [0.0, 12.0] turned 90"]
+        );
+        assert_eq!(
+            shown(900, "AAAA", [50, 20]),
+            ["text \"AA\" 20 at 50 80 [0.0, 12.0] turned 90"]
+        );
+        // Of one that crosses a corner aslant only what is in it: the third letter begins 24 pt
+        // along, 17 to the right and 17 up.
+        assert_eq!(
+            shown(450, "AAAAAA", [80, 30]),
+            ["text \"AAA\" 20 at 80 70 [0.0, 12.0, 24.0] turned 45"]
+        );
+        // Beside the right edge, where only the box around it on the page is clear of it, and
+        // before the lower left corner, where only the letter's own is.
+        assert_eq!(shown(450, "A", [115, 50]), [""; 0]);
+        let after = shown(450, "AA", [-11, 111]).concat();
+        assert!(after.starts_with("text \"A\" 20 at -2.5"), "{after}");
+    }
+
+    #[test]
+    fn a_mark_shows_with_the_letter_it_stands_on() {
+        let book = book(vec![with_combining_acute(minimal())]);
+        let shown = |at| {
+            let text = write("A\u{301}A\u{301}", at, &[12, 0, 12, 0]);
+            let records = [on_the_baseline(), font(PLAIN), vec![text]].concat();
+            let (lines, notes, _) = picture(Fonts::new(&book), &records, square(), square());
+            assert_eq!(notes, [""; 0]);
+            lines.expect("a drawing")
+        };
+        // Each mark is placed at the end of its letter, that of the letter before the left edge
+        // within the picture and the other one past it.
+        assert_eq!(
+            shown([-12, 50]),
+            ["text \"A\\u{301}\" 20 at 0 50 [0.0, 12.0]"]
+        );
+        assert_eq!(
+            shown([88, 50]),
+            ["text \"A\\u{301}\" 20 at 88 50 [0.0, 12.0]"]
+        );
     }
 
     #[test]
