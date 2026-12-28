@@ -16468,15 +16468,16 @@ class LineEastAsianFonts(unittest.TestCase):
 
     NAME, TIMES = "E-line-east-asian-fonts", "Times New Roman"
     LABEL = re.compile(r"(12|24) pt( on the grid)?, (?:Times New Roman alone|(a ballot box|a "
-                       r"square) in (.+) in lines? (1|1 to 3)|only (Latin|Han) text in (.+))")
-    SAMPLES = {"a ballot box": "\u2610", "a square": "\u25a1", "Latin": "Hxgy 0123",
-               "Han": "\u4e00\u5341\u56fd\u65e5"}
+                       r"square) in (.+) in lines? (1|1 to 3)|(an empty paragraph|only Latin text|"
+                       r"only Han text) in ([^,]+)(?:, lines of at least (\d+) pt)?)")
+    SAMPLES = {"a ballot box": "\u2610", "a square": "\u25a1", "only Latin text": "Hxgy 0123",
+               "only Han text": "\u4e00\u5341\u56fd\u65e5"}
 
     def test_cases(self):
         doc = doc_named(self.NAME)
         self.assertEqual(run_defaults(doc), ({self.TIMES}, 12))
         _, children = b19_paragraphs(doc)
-        sections = [children.pop(90).find(f"{W}pPr/{W}sectPr"), children.pop()]
+        sections = [children.pop(126).find(f"{W}pPr/{W}sectPr"), children.pop()]
         self.assertEqual([s.find(f"{W}docGrid").attrib for s in sections],
                          [{f"{W}linePitch": "360"}, {f"{W}type": "lines", f"{W}linePitch": "300"}])
         self.assertEqual(b14_text(children.pop()), "End of the document.")
@@ -16485,11 +16486,12 @@ class LineEastAsianFonts(unittest.TestCase):
             number, said = b19_label(self, label)
             self.assertEqual(number, n)
             self.assertLess(carlito_width(b14_text(label), 12, LIBERATION_SERIF) + 12, TEXT_PT)
-            size, grid, box, box_font, held, only, only_font = self.LABEL.fullmatch(said).groups()
-            self.assertEqual(grid is not None, n > 30)
+            size, grid, box, box_font, held, only, only_font, least = self.LABEL.fullmatch(
+                said).groups()
+            self.assertEqual(grid is not None, n > 42)
             own = only_font or self.TIMES
             expected = []
-            for k in (1, 2, 3):
+            for k in () if only == "an empty paragraph" else (1, 2, 3):
                 if k > 1:
                     expected.append((own, None, "\n"))
                 if only:
@@ -16508,18 +16510,33 @@ class LineEastAsianFonts(unittest.TestCase):
             self.assertEqual(b19g_run_font(self, p.find(f"{W}pPr")), (own, int(size)))
             # The case is whole on one page, with its label and the line after it.
             self.assertEqual([[e.tag[len(W):] for e in q.find(f"{W}pPr")] for q in (label, p)],
-                             [["keepNext"], ["keepNext", "keepLines", "rPr"]])
+                             [["keepNext"], ["keepNext", "keepLines", *["spacing"] * bool(least),
+                                             "rPr"]])
+            if least:
+                self.assertEqual(p.find(f"{W}pPr/{W}spacing").attrib, {
+                    f"{W}line": str(int(least) * 20), f"{W}lineRule": "atLeast"})
             b19g_after(self, after, n)
-            found.append((int(size), n > 30, box or only, box_font or only_font, held))
+            found.append((int(size), n > 42, box or only, box_font or only_font, held,
+                          least and int(least)))
         gothic, fonts = "MS Gothic", ("MS Gothic", "SimSun", "Yu Gothic")
-        self.assertEqual(found, [
-            (size, grid, *case) for grid in (False, True) for size in (12, 24) for case in [
+        single = [[
+            (size, grid, *case, None) for size in (12, 24) for case in [
                 (None, None, None),
                 *((what, font, held) for what, those in (("a ballot box", fonts[:1]),
                                                          ("a square", () if grid else fonts))
                   for font in those for held in ("1", "1 to 3")),
                 *((what, font, None) for font in ([gothic] if grid else fonts)
-                  for what in ("Latin", "Han"))]])
+                  for what in ("only Latin text", "only Han text"))]] for grid in (False, True)]
+        # A least height between the font's, 1 em, and its lines', 1.3 em, and one above both.
+        least = {size: [points for *_, points in found if points and _[0] == size]
+                 for size in (12, 24)}
+        for size, (below, above, *again) in least.items():
+            self.assertEqual(again, [below, above])
+            self.assertTrue(size + 1 < below < 1.3 * size - 1 < 1.3 * size + 1 < above, size)
+        self.assertEqual(found, single[0] + [
+            (size, False, what, font, None, points) for size in (12, 24) for font in fonts[:2]
+            for what, points in (("an empty paragraph", None), ("only Han text", least[size][0]),
+                                 ("only Han text", least[size][1]))] + single[1])
 
     def test_the_grid_tells_the_heights_apart(self):
         # A line of the font's own height and one 1.3 times its size take other numbers of
@@ -16533,7 +16550,8 @@ class LineEastAsianFonts(unittest.TestCase):
             self.assertEqual([math.ceil(h / pitch) for h in (own, 1.3 * size)], [plain, tall])
 
     def test_twins(self):
-        b19_twins(self, [self.NAME, f"{self.NAME}-14"], [15, 14])
+        b19_twins(self, [self.NAME, *(f"{self.NAME}-{mode}" for mode in (14, 12, 11))],
+                  [15, 14, 12, 11])
 
 
 class TabDecimalPlace(unittest.TestCase):
@@ -16672,10 +16690,11 @@ class TabDecimalPlace(unittest.TestCase):
 
 
 class HeaderCutFooter(unittest.TestCase):
-    """#548: headers that leave the body 8 to 206.5 pt, each section with an empty footer or
-    none with a footer; each label read against its section."""
+    """#548: headers that leave the body 8 to 374.5 pt, each section with a footer, most of
+    them empty, or none with one; each label read against its section."""
 
-    LABEL = re.compile(r"(A[345]), header (\d+) at ([\d.]+), (empty|no) footer, ([\d.]+) left")
+    LABEL = re.compile(r"(A[345]), header (\d+) at ([\d.]+), (?:no footer|(?:empty footer|"
+                       r"footer (\d+))(?: at (\d+|35\.4))?), ([\d.]+) left")
 
     sections = HeaderCutRoom.sections
     lines = HeaderCutRoom.lines
@@ -16688,8 +16707,8 @@ class HeaderCutFooter(unittest.TestCase):
         found = []
         for n, (label, sect, stories) in enumerate(self.sections(), 1):
             self.assertEqual(int(label[5:7]), n)
-            page, count, distance, said, room = self.LABEL.fullmatch(label[9:]).groups()
-            self.assertEqual(said, "empty" if footer else "no")
+            page, count, distance, foot, low, room = self.LABEL.fullmatch(label[9:]).groups()
+            self.assertEqual("no footer" in label, not footer)
             size, mar = sect.find(f"{W}pgSz"), sect.find(f"{W}pgMar")
             width, height = int(size.get(f"{W}w")), int(size.get(f"{W}h"))
             self.assertEqual((width, height), tuple(
@@ -16700,26 +16719,52 @@ class HeaderCutFooter(unittest.TestCase):
             b19_one_line(self, label, width / 20 - 144)
             self.assertEqual(set(stories), {"header", "footer"} if footer else {"header"})
             self.assertEqual(self.lines(stories["header"], "header"), int(count))
-            if footer:
+            tall = 0
+            if foot:
+                tall = self.lines(stories["footer"], "footer")
+                self.assertEqual(tall, int(foot))
+            elif footer:
                 (empty,) = list(stories["footer"])
                 self.assertEqual((b14_text(empty), b19_spacing(empty, "line")), ("", "240"))
-            top = int(mar.get(f"{W}header"))
-            self.assertEqual(top, round(float(distance) * 20), label)
-            self.assertAlmostEqual((height - 1440 - top) / 20 - 12 * int(count), float(room))
-            # Word cuts a header to 0.4 of its page; these are all taller.
-            self.assertGreater(240 * int(count), 0.4 * height)
-            found.append((page, int(count), float(distance), float(room)))
+            top, bottom = (int(mar.get(f"{W}{kind}")) for kind in ("header", "footer"))
+            self.assertEqual((top, bottom), (round(float(distance) * 20),
+                                             round(float(low or 35.4) * 20)), label)
+            # The body ends at the bottom margin or above the footer.
+            self.assertAlmostEqual((height - max(1440, bottom + 240 * tall) - top) / 20
+                                   - 12 * int(count), float(room))
+            # Word cuts to the whole lines within 0.4 of the page: it would leave out a line of
+            # every header here and none of a footer.
+            self.assertTrue(tall <= 0.4 * height // 240 < int(count), label)
+            found.append((page, int(count), float(distance), float(room), tall, low))
         self.assertEqual(compat(self.doc), ([], 15))
         return found
 
     def test_sections(self):
-        by_lines = {page: [(page, first + 2 * k, 35.4, round(most - 24 * k, 1)) for k in range(8)]
-                    for page, first, most in (("A4", 44, 206.5), ("A5", 24, 199.9))}
-        self.assertEqual(self.cases(True), by_lines["A4"] + by_lines["A5"])
-        self.assertIn("38.5 to 206.5 pt on A4 and 31.9 to 199.9 pt on A5", self.doc.purpose)
+        def by_lines(*pages):
+            return [(page, first + 2 * k, 35.4, round(most - 24 * k, 1), 0, None)
+                    for page, first, most, count in pages for k in range(count)]
+        found = self.cases(True)
+        alone = by_lines(("A4", 30, 374.5, 15), ("A5", 20, 247.9, 10))
+        self.assertEqual(found[:25], alone)
+        self.assertIn("38.5 to 374.5 pt on A4 and 31.9 to 247.9 pt on A5", self.doc.purpose)
+        # A header two lines lower than the lowest would lose no line to a cut.
+        for page in ("A4", "A5"):
+            lowest = min(count for of, count, *_ in found if of == page)
+            self.assertLessEqual(lowest - 2, 0.4 * HeaderCutRoom.MM[page][1] * 72 / 25.4 / 12)
+        # Beside a case with an empty footer at 35.4 pt, the footer's lines or its distance
+        # alone differ; the taller footers leave the room of one of those within 1 pt.
+        within, taller = found[25:37], found[37:]
+        self.assertEqual(within, [
+            (*alone[at][:4], tall, low) for at in (11, 4) for tall, low in (
+                (1, "35.4"), (2, "35.4"), (3, "35.4"), (0, "0"), (0, "18"), (0, "54"))])
+        self.assertEqual([(count, tall, low) for _, count, _, _, tall, low in taller],
+                         [(45, 10, "35.4"), (35, 20, "35.4"), (31, 10, "35.4")])
+        for (*_, room, _, _), (*_, same, _, _) in zip(taller, (alone[11], alone[11], alone[4])):
+            self.assertAlmostEqual(room, same, delta=1)
         found = self.cases(False)
-        self.assertEqual([c for c in found if c[3] > 30], by_lines["A4"] + by_lines["A5"])
-        self.assertEqual([(page, count, room) for page, count, _, room in found if room <= 30],
+        self.assertEqual([c for c in found if c[3] > 30],
+                         by_lines(("A4", 44, 206.5, 8), ("A5", 24, 199.9, 8)))
+        self.assertEqual([(page, count, room) for page, count, _, room, *_ in found if room <= 30],
                          [(page, count, room)
                           for page, count in (("A4", 60), ("A3", 89), ("A5", 39))
                           for room in (8, 10, 12, 14, 16, 18, 19, 21, 24, 30)])
@@ -16761,8 +16806,6 @@ def han_cases(case, doc, count):
     """Each case of a document of Chinese text: its label, of 8 pt and one line, and the
     count paragraphs after it."""
     case.assertEqual(compat(doc), ([], 15))
-    case.assertEqual(doc_part(doc, "word/settings.xml").find(
-        f"{W}characterSpacingControl").get(f"{W}val"), "doNotCompress")
     _, children = b19_paragraphs(doc)
     case.assertEqual(b14_text(children[-2]), "End of the document.")
     found = []
@@ -16778,7 +16821,8 @@ def han_cases(case, doc, count):
 
 class EastAsianSpacing(unittest.TestCase):
     """#794: eight documents that differ in the East Asian language and font of their defaults
-    and in w:themeFontLang alone; each label read against the mark and the runs."""
+    and in w:themeFontLang alone, one of them with the settings of the Chinese business
+    documents; each label read against the mark and the runs."""
 
     NAMES = {(lang, theme, font): f"E-east-asian-spacing-{lang[:2]}-{theme[:2]}-{font.lower()}"
              for lang in ("zh-CN", "en-US") for theme in ("zh-CN", "en-US")
@@ -16786,7 +16830,7 @@ class EastAsianSpacing(unittest.TestCase):
 
     def test_defaults(self):
         self.assertEqual({d.name for d in DOCUMENTS if "asian-spacing" in d.name},
-                         set(self.NAMES.values()))
+                         {*self.NAMES.values(), "E-east-asian-spacing-zh-zh-simsun-nocompress"})
         rest = []
         for (lang, theme, font), name in self.NAMES.items():
             doc = doc_named(name)
@@ -16801,9 +16845,45 @@ class EastAsianSpacing(unittest.TestCase):
                 parts[key] = parts[key].replace(value.encode(), b"")
             del parts["docProps/core.xml"], parts["word/fontTable.xml"]
             rest.append(parts)
-            self.assertIn(f"the East Asian language {lang} and the font {font} and "
-                          f"w:themeFontLang has {theme}:", doc.purpose)
+            self.assertIn(f"the East Asian language {lang} and the font {font}, "
+                          f"w:themeFontLang has {theme} and ", doc.purpose)
         self.assertEqual([parts == rest[0] for parts in rest], [True] * 8)
+
+    def settings(self, parts):
+        """What the comment above HAN_TEXT names, of the parts of a document."""
+        settings, styles = (ElementTree.fromstring(parts[f"word/{name}.xml"])
+                            for name in ("settings", "styles"))
+        defaults = styles.find(f"{W}docDefaults/{W}rPrDefault/{W}rPr")
+        return {e.tag[len(W):]: e.attrib for e in (
+            settings.find(f"{W}characterSpacingControl"), settings.find(f"{W}themeFontLang"),
+            defaults.find(f"{W}lang"), defaults.find(f"{W}rFonts"))}
+
+    def test_the_business_document_and_the_twins(self):
+        # The documents whose defaults are all Chinese have the settings of the contract in
+        # which Word does both.
+        with zipfile.ZipFile(rules.OUT_DIR.parent / "generated" / "contract-zh.docx") as package:
+            known = self.settings({name: package.read(name) for name in package.namelist()})
+        for name in (self.NAMES["zh-CN", "zh-CN", "SimSun"], "E-east-asian-latin-space",
+                     "E-east-asian-hanging", "E-number-formats-chinese"):
+            self.assertEqual(self.settings(dict(rules.parts(doc_named(name)))), known, name)
+        control = f"{W}characterSpacingControl"
+        for name in (*self.NAMES.values(), "E-east-asian-latin-space", "E-east-asian-hanging"):
+            doc = doc_named(name)
+            self.assertEqual(doc_part(doc, "word/settings.xml").find(control).get(f"{W}val"),
+                             "compressPunctuation", name)
+            self.assertIn("w:characterSpacingControl is compressPunctuation", doc.purpose)
+        for name in (self.NAMES["zh-CN", "zh-CN", "SimSun"], "E-east-asian-hanging"):
+            doc, twin = doc_named(name), doc_named(f"{name}-nocompress")
+            parts, others = dict(rules.parts(doc)), dict(rules.parts(twin))
+            for of in (parts, others):
+                del of["docProps/core.xml"]
+            self.assertNotEqual(parts, others)
+            old, new = "compressPunctuation", "doNotCompress"
+            self.assertEqual(parts["word/settings.xml"].count(old.encode()), 1)
+            parts["word/settings.xml"] = parts["word/settings.xml"].replace(old.encode(),
+                                                                            new.encode())
+            self.assertEqual(parts, others)
+            self.assertEqual(doc.purpose.replace(old, new), twin.purpose)
 
     def test_cases(self):
         found = []
@@ -16911,6 +16991,28 @@ class EastAsianHanging(unittest.TestCase):
 
     MARKS = "，。、；：！？）」』】》”’％%,.)]"
 
+    def places(self, room, wide):
+        """Where the left edge of the mark after the 20 characters of a justified line stands,
+        from their natural end, or None where the mark goes to the next line: the mark hangs
+        whole, is set half as wide, or hangs with the characters not spread."""
+        if room < -0.1:
+            return None, None, None
+        return room, room - wide / 2 if room > wide / 2 - 0.1 else None, max(room - wide, 0)
+
+    def test_hanging_is_told_from_narrower(self):
+        rooms = {}
+        for label, p in han_cases(self, doc_named("E-east-asian-hanging"), 1):
+            if match := re.match(r"\[(.)\] after 20 .+ both$", label):
+                ((_, size),) = han_text(self, p, hint="eastAsia")
+                rooms.setdefault((match[1], size), []).append(han_props(p)["ind"] - 20 * size)
+        self.assertEqual(len(rooms), 21)
+        for (mark, size), those in rooms.items():
+            places = [self.places(room, han_width(mark, size)) for room in those]
+            for a, b in ((0, 1), (1, 2), (0, 2)):
+                self.assertTrue(any(
+                    (one is None) != (two is None) or one is not None and abs(one - two) > 1
+                    for one, two in ((found[a], found[b]) for found in places)), (mark, a, b))
+
     def test_cases(self):
         found = []
         for label, p in han_cases(self, doc_named("E-east-asian-hanging"), 1):
@@ -17005,11 +17107,15 @@ class NumberFormatsChinese(unittest.TestCase):
         ids = [n.get(f"{W}id") for n in doc_part(doc, "word/footnotes.xml")
                if n.get(f"{W}type") is None]
         found = []
-        for p, note_id in zip(pages, ids, strict=True):
-            value, fmt = re.fullmatch(r"Page number and footnote (\d+) in (\w+): \[1\], "
-                                      r"reference", b14_text(p)).groups()
+        for p in pages:
+            noted, value, fmt = re.fullmatch(
+                r"Page number( and footnote)? (\d+) in (\w+): \[1\](?(1), reference)",
+                b14_text(p)).groups()
             self.assertEqual([f.get(f"{W}instr") for f in p.iter(f"{W}fldSimple")], [" PAGE "])
-            self.assertEqual([r.get(f"{W}id") for r in p.iter(f"{W}footnoteReference")], [note_id])
+            self.assertEqual([r.get(f"{W}id") for r in p.iter(f"{W}footnoteReference")],
+                             [ids.pop(0)] if noted else [])
+            # The largest number a note may have in Word ([MS-OI29500], §17.11.20).
+            self.assertEqual(noted is not None, int(value) <= 65535)
             sect = p.find(f"{W}pPr/{W}sectPr")
             if sect is None:
                 self.assertIs(p, pages[-1])
@@ -17017,14 +17123,16 @@ class NumberFormatsChinese(unittest.TestCase):
             self.assertIsNone(sect.find(f"{W}type"))
             self.assertEqual(sect.find(f"{W}pgNumType").attrib,
                              {f"{W}fmt": fmt, f"{W}start": value})
-            self.assertEqual([(e.tag[len(W):], e.get(f"{W}val")) for e in sect.find(
-                f"{W}footnotePr")], [("numFmt", fmt), ("numStart", value),
-                                     ("numRestart", "eachSect")])
+            self.assertEqual([(e.tag[len(W):], e.get(f"{W}val"))
+                              for e in sect.findall(f"{W}footnotePr/*")],
+                             [("numFmt", fmt), ("numStart", value),
+                              ("numRestart", "eachSect")] if noted else [])
             # One line, with numerals of five characters, the reference's in superscript.
             self.assertLess(han_width(b14_text(p), 11) + 5 * (11 + 8) + 12, TEXT_PT)
             found.append((fmt, int(value)))
-        self.assertEqual(found, [(fmt, value) for fmt in self.FORMATS
-                                 for value in (0, 10, 11, 20, 105, 110, 1010, 10000)])
+        self.assertEqual(ids, [])
+        self.assertEqual(found, [(fmt, value) for fmt in self.FORMATS for value in (
+            0, 10, 11, 20, 105, 110, 1010, 10000, 100000, 1000000)])
 
 
 class MissingFontsByTheme(unittest.TestCase):
@@ -17044,6 +17152,9 @@ class MissingFontsByTheme(unittest.TestCase):
              ("Absent Face E", "no entry in the font table"),
              ("Noto Sans Display", "no entry in the font table"),
              ("Absent Face F", 'w:altName "Calibri", w:family auto, w:pitch default')]
+    # The cases of a symbol font's names, after those nine, in two of the documents.
+    DINGBATS = {"bare": "no entry in the font table",
+                "bare-georgia": "w:charset 00, the entry of case 04"}
     ORDER, PANOSE = MissingFonts.ORDER, MissingFonts.PANOSE
     expected = MissingFonts.expected
 
@@ -17067,10 +17178,11 @@ class MissingFontsByTheme(unittest.TestCase):
 
     def test_cases(self):
         docs = [doc_named(f"E-missing-fonts-{which}") for which in self.THEMES]
-        bodies = {dict(rules.parts(doc))["word/document.xml"] for doc in docs}
-        self.assertEqual(len(bodies), 1)
+        bodies = [[ElementTree.tostring(e) for e in b19_paragraphs(doc)[1]] for doc in docs]
         _, children = b19_paragraphs(docs[0])
-        self.assertEqual(len(children), 2 * len(self.CASES) + 2)
+        for which, those in zip(self.THEMES, bodies):
+            self.assertEqual(those[:18] + those[-2:], bodies[0][:18] + bodies[0][-2:])
+            self.assertEqual(len(those), 2 * len(self.CASES) + 2 + 6 * (which in self.DINGBATS))
         for n, (name, said) in enumerate(self.CASES, 1):
             label, sample = children[2 * n - 2:2 * n]
             self.assertEqual(b19_label(self, label), (n, f'"{name}", {said}'))
@@ -17084,6 +17196,27 @@ class MissingFontsByTheme(unittest.TestCase):
             entry = self.expected(re.sub(r'^(w:altName "\w+"), (.+)', r"\2, \1", said))
             for doc in docs:
                 self.assertEqual(b19g_font_table(doc).get(name), entry, (doc.name, name))
+
+    def test_dingbats(self):
+        names = ["ZapfDingbats", "Zapf Dingbats", "ITC Zapf Dingbats"]
+        for which, said in self.DINGBATS.items():
+            doc = doc_named(f"E-missing-fonts-{which}")
+            _, children = b19_paragraphs(doc)
+            for n, (name, label, sample) in enumerate(zip(names, children[18::2],
+                                                          children[19::2]), 10):
+                self.assertEqual(b19_label(self, label), (n, f'"{name}", {said}'))
+                b19_one_line(self, b14_text(label), TEXT_PT / 1.2)
+                (r,) = sample.findall(f"{W}r")
+                self.assertEqual((b19g_run_font(self, r), b14_text(r)),
+                                 ((name, None), rules.MISSING_SAMPLE))
+                table = b19g_font_table(doc)
+                self.assertEqual(table.get(name),
+                                 table["Absent Face B"] if "case 04" in said else None)
+            # An entry that names no symbol font: neither its character set nor its code pages.
+            (entry,) = [e for e in doc_part(doc, "word/fontTable.xml")
+                        if e.get(f"{W}name") == "Absent Face B"]
+            self.assertEqual(entry.find(f"{W}charset").get(f"{W}val"), "00")
+            self.assertEqual(int(entry.find(f"{W}sig").get(f"{W}csb0"), 16) >> 31, 0)
 
 
 class JustifySoftHyphen(unittest.TestCase):
@@ -17122,17 +17255,31 @@ class JustifySoftHyphen(unittest.TestCase):
             # The whole word is far past the line's end.
             self.assertGreater(before + wide(part_ + rest) - line, 8)
             # Without the part the spaces would widen by more than half only with 5 of them,
-            # and the room would reach the hyphenation zone, 18 pt, only without "min-".
+            # and the room would reach the hyphenation zone, 18 pt, only without "min-", as
+            # long as that ends no further past the line's end.
             room = line - before + wide(" ")
             self.assertEqual(room / (count - 1) > 0.5 * wide(" "), count == 5, said)
-            self.assertEqual(room > 18, part_ == "min", said)
-            self.assertGreater(abs(room - 18), 0.8)
+            self.assertEqual(room > 18, part_ == "min" and float(past) < 6.4, said)
+            self.assertGreater(abs(room - 18), 0.2)
             found.append((kind, count, f"{part_}-{rest}", float(past)))
         pasts = (-0.4, 0.2, 0.6, 1, 1.4, 1.8, 2.2, 2.6, 3, 3.6)
+        far = {"fil-tration": (4.4, 4.8, 5.2, 5.6), "min-ing": (5, 6.2, 6.7, 8.2, 8.6)}
         self.assertEqual(found, [
             (kind, count, word, past)
             for kind, those in (("soft hyphen", pasts), ("hyphen", (0.2, 1.8, 3.6)))
-            for count in (5, 25) for word in ("fil-tration", "min-ing") for past in those])
+            for count in (5, 25) for word in far
+            for past in (*those, *(far[word] if count == 25 else ()))])
+        # With 25 spaces the pasts lie close on both sides of what #914's rule for a word gives
+        # for the part, W * S / (2 R + S), and of where the room without "min-", with the space
+        # before it or without, falls below the zone.
+        space = wide(" ")
+        for word, past_ends in far.items():
+            part = wide(word.split("-")[0] + "-")
+            limits = [(part + space) * 25 / (2 * 24 + 25)]
+            limits += [part + space - 18, part - 18] if word == "min-ing" else []
+            for limit in limits:
+                near = [past for past in (*pasts, *past_ends) if abs(past - limit) < 0.4]
+                self.assertTrue(near and min(near) < limit < max(near), (word, limit))
 
 
 class TablesJoinedBands(ColumnsAndFloats, unittest.TestCase):
@@ -17242,8 +17389,8 @@ class BreakClearObjects(ColumnsAndFloats, unittest.TestCase):
          ["all"]),
         ("left picture, through, its polygon the upper half; clear all", "wrapThrough", 0, 0.5,
          ["all"]),
-        ("left picture, top and bottom, distB 14 pt; clear all", "wrapTopAndBottom", 14, None,
-         ["all"]),
+        ("left picture, top and bottom, distB 14 pt; clear all (a control: line 1 is below it)",
+         "wrapTopAndBottom", 14, None, ["all"]),
         ("left picture of the paragraph before, square; clear left", "wrapSquare", 0, None,
          ["left"]),
         ("no object on the line's height; clear all", None, 0, None, ["all"]),
@@ -17286,9 +17433,11 @@ class BreakClearObjects(ColumnsAndFloats, unittest.TestCase):
                 self.assertEqual((set(polygon), polygon[:1]), (set(), []) if share is None else (
                     {(x, y) for x in (0, 21600) for y in (0, bottom)}, polygon[-1:]))
                 # Where line 2 may start: no clearing, the frame's bottom, the distance's or
-                # the polygon's, each 10 pt or more from the others.
+                # the polygon's, each 10 pt or more from the others; in the control no line
+                # stands beside the picture.
                 starts = sorted({20, 90, 90 + below, 90 * (share or 1)})
                 self.assertGreaterEqual(min(b - a for a, b in zip(starts, starts[1:])), 10)
+                self.assertEqual("control" in b14_text(label), wrap == "wrapTopAndBottom")
             # More than any reading takes: every line below the picture and its distance.
             heights.append(20 + 20 * sum(len(self.texts(p)) for p in paragraphs)
                            + (90 + below) * len(anchors))
@@ -17350,8 +17499,9 @@ class CellKeepNext(unittest.TestCase):
              ("2 + 2 + 2", [(1, 1), (1, 2)], 5), ("3 + 2 + 2", [(1, 2)], 4),
              ("3 + 2 + 2", [(1, 2)], 6), ("4 + 4 beside 8", [(1, 1)], 5),
              ("8 beside 4 + 4", [(2, 1)], 5), ("2 + 2", [(1, 2)], 3), ("6 + 58", [(1, 1)], 7),
-             ("6 + 58", [(1, 1)], 5), ("60 + 4", [(1, 1)], 20)]
-    READINGS = ("nothing", "border", "paragraph", "row")
+             ("6 + 58", [(1, 1)], 5), ("60 + 4", [(1, 1)], 20), ("2 + 2", [(1, 1)], 4),
+             ("2 + 2", [(1, 2)], 4)]
+    READINGS = ("nothing", "border", "paragraph", "row", "next row")
 
     def test_cases(self):
         body, children = b19_paragraphs(doc_named(self.NAME))
@@ -17395,8 +17545,13 @@ class CellKeepNext(unittest.TestCase):
     def cut(self, counts, kept, room, reading):
         """The lines of a cell before the page's end: widow control keeps two lines of a
         paragraph together at either side, and w:keepNext forbids nothing, a cut at the kept
-        paragraph's end, one in it too, or every cut of the row."""
-        if reading == "row" and kept:
+        paragraph's end, one in it too, every cut of the row, or besides a page's end between
+        the row and the one below it."""
+        if sum(counts) <= room:
+            # The row fits, and the line of the row below it does not.
+            self.assertEqual(sum(counts), room)
+            return 0 if reading == "next row" and kept else room
+        if reading in ("row", "next row") and kept:
             return 0
         best = start = 0
         for k, count in enumerate(counts, 1):
@@ -17406,7 +17561,6 @@ class CellKeepNext(unittest.TestCase):
                 places.append(count)
             best = max([best, *(start + i for i in places if start + i <= room)])
             start += count
-        self.assertGreater(start, room)
         return best
 
     def test_the_readings_are_told_apart(self):
@@ -17417,11 +17571,11 @@ class CellKeepNext(unittest.TestCase):
             answers.append(tuple(self.cut(cells[c - 1], [k for _, k in kept], room, reading)
                                  for reading in self.READINGS))
             self.assertEqual(len(set(answers[-1])) > 1, bool(kept), said)
-        for a in range(4):
+        for a in range(5):
             for b in range(a):
                 self.assertTrue(any(found[a] != found[b] for found in answers), (a, b))
         # Without w:keepNext case 03 is cut where case 01 is if Word ignores it.
-        self.assertEqual((answers[0], answers[2]), ((4, 2, 0, 0), (4, 4, 4, 4)))
+        self.assertEqual((answers[0], answers[2]), ((4, 2, 0, 0, 0), (4, 4, 4, 4, 4)))
         # Three rows are taller than a page.
         self.assertEqual([said for said, *_ in self.CASES if sum(map(int, re.findall(
             r"\d+", said.split(" beside ")[0]))) > rules.LINES_PER_PAGE],
