@@ -818,7 +818,7 @@ mod tests {
     use crate::ir::{Document, FontDescription};
     use crate::testing::{
         book, emf, minimal, patched, remapped, renamed, with_combining_acute, with_family,
-        with_ideograph, with_soft_hyphen, with_symbol_cmap,
+        with_ideograph, with_side_bearing, with_soft_hyphen, with_symbol_cmap,
     };
 
     const TEST: &str = "Officewright Test";
@@ -1260,6 +1260,60 @@ mod tests {
             let (lines, _) = shown(asked, "A", at, if at[1] == 30 { square() } else { lower });
             assert_eq!(lines.len(), usize::from(there), "{at:?}");
         }
+    }
+
+    #[test]
+    fn the_ink_of_a_letter_is_where_it_is_drawn() {
+        // How many texts are left of an A at `x`, whose ink is 12 pt wide.
+        let left = |fonts, asked, x| {
+            let book = book(fonts);
+            let records = [
+                on_the_baseline(),
+                font(asked),
+                vec![write("A", [x, 30], &[])],
+            ];
+            let (lines, notes, _) =
+                picture(Fonts::new(&book), &records.concat(), square(), square());
+            assert_eq!(notes, [""; 0]);
+            lines.expect("a drawing").len()
+        };
+        // It starts at the letter's place, but 6 pt right of it where the left side bearing says
+        // so, although the box in the glyph's entry is the same.
+        let moved = || vec![with_side_bearing(minimal(), 2, 300)];
+        for (x, plain, bearing) in [(-13, 0, 1), (-19, 0, 0), (93, 1, 1), (95, 1, 0)] {
+            assert_eq!(left(vec![minimal()], PLAIN, x), plain, "{x}");
+            assert_eq!(left(moved(), PLAIN, x), bearing, "{x}");
+        }
+        // The ink of letters twice as wide, and how far it is from their place, is twice as wide.
+        let wide = |fonts| {
+            let face = FontFace::from_bytes(minimal(), 0).unwrap();
+            let width = (40.0 * average_width(&face)).round() as i32;
+            let asked = Asked { width, ..PLAIN };
+            [-35, -23, 87, 93].map(|x| left(Vec::clone(&fonts), asked, x))
+        };
+        assert_eq!(wide(vec![minimal()]), [0, 1, 1, 1]);
+        assert_eq!(wide(moved()), [1, 1, 1, 0]);
+    }
+
+    #[test]
+    fn a_letter_without_ink_makes_no_grey_box() {
+        // The exclamation mark has the glyph of the space.
+        let blank = remapped(minimal(), 0, 0x20, 0x21);
+        let book = book(vec![blank]);
+        let lined = Asked {
+            flags: [0, 1, 0, 0],
+            ..PLAIN
+        };
+        let records = [
+            on_the_baseline(),
+            font(lined),
+            vec![write("!A", [10, 50], &[])],
+        ];
+        let lower = bounds(0.0, 0.0, 100.0, 50.0);
+        let (lines, notes, _) = picture(Fonts::new(&book), &records.concat(), square(), lower);
+        assert_eq!(notes, [""; 0]);
+        // The line under the text alone.
+        assert_eq!(lines.map(|lines| lines.len()), Some(1));
     }
 
     #[test]
