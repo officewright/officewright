@@ -235,11 +235,15 @@ impl<'a> Translator<'a> {
     /// The exceptions that are not applied are listed; their look is, in the formatting in
     /// effect.
     ///
-    /// Word saves the tables it joins as one table whose rows carry what their own table
-    /// had otherwise so, and its references are drawn from those copies: borders
-    /// (`word-rules/E-table-header-repeat-off.docx`, case 03) and cell margins
-    /// (`E-table-cell-margins-nil.docx`, where the table has them too). That the exceptions of
-    /// any other row count the same way is a hypothesis.
+    /// Word looks for a cell's border in the cell, then in the table style, then in these
+    /// exceptions, then in the table (MS-OI29500 §17.4.66(a)). It saves the tables it joins as
+    /// one table whose rows carry what their own table had otherwise so, and its references
+    /// are drawn from those copies: borders (`word-rules/E-table-header-repeat-off.docx`, case
+    /// 03) and cell margins (`E-table-cell-margins-nil.docx`, where the table has them too).
+    /// Hypotheses: that the cell margins of any other row count the same way, and that the
+    /// style the note puts before the exceptions is what its conditional formats give the
+    /// cells, so that a row's borders go over those the style gives the whole table
+    /// (`w:tblBorders`).
     ///
     /// A function of its own, boxed, for the reason [`close`] is.
     #[inline(never)]
@@ -916,12 +920,12 @@ fn takes_the_props_of(own: &ir::TableProps, joined: &ir::TableProps) -> bool {
         && (own.shading().is_some() || joined.shading().is_none())
 }
 
-/// The names of a row's table property exceptions that are not applied and would change
-/// something: those but the borders, the cell margins and the look that differ from the
-/// properties of the IR's table, `joined`. `first` says whether the row is its first: Word
-/// takes the width, the layout, when it is fixed, and the indent from the table's first row
-/// only, for the whole table, and ignores them in others (MS-OI29500 §17.4.64(a),
-/// §17.4.53(a), §17.4.51(a)).
+/// The names of a row's table property exceptions that are not applied: those but the
+/// borders, the cell margins and the look that differ from the properties of the IR's
+/// table, `joined`, and a shading whatever it is, even one like the table's. `first` says
+/// whether the row is its first: Word takes the width, the layout, when it is fixed, and
+/// the indent from the table's first row only, for the whole table, and ignores them in
+/// others (MS-OI29500 §17.4.64(a), §17.4.53(a), §17.4.51(a)).
 fn exceptions_left_out(
     exceptions: &TableProperties,
     joined: &ir::TableProps,
