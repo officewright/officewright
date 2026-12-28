@@ -14,8 +14,9 @@ use crate::display::DisplayItem;
 use crate::fonts::Fonts;
 use crate::ir::{
     Block, BorderSide, BorderStyle, Cell, CellBorders, CellMargins, ColorValue, CompatMode,
-    Document, Margins, PageSetup, PreferredWidth, Row, RowHeight, RunStyleId, Section, Shading,
-    Table, TableAlignment, TableBorders, TableProps, VerticalMerge,
+    Document, ImageData, ImageFormat, Inline, InlineObject, Insets, Margins, ObjectContent,
+    PageSetup, Paragraph, Picture, PreferredWidth, Row, RowHeight, RunStyleId, Section, Shading,
+    Size, Table, TableAlignment, TableBorders, TableProps, VerticalMerge,
 };
 use crate::pages::paginate;
 use crate::shape::Shaper;
@@ -209,6 +210,35 @@ fn columns_fitted_to_their_cells_have_the_gaps_beside_the_width_of_each() {
     let text = table(&[10.0], props, vec![row(vec![one(style, "AAAAA")])]);
     let (grid, _) = laid(&document, &text, (400.0, &[]));
     assert_eq!(round(grid[1]), round(30.0 + 2.0 * MARGIN + 12.0));
+}
+
+#[test]
+fn a_column_is_as_wide_as_a_picture_with_its_margins_and_the_gaps() {
+    // A table of LibreOffice's test document `floattable-del-empty`, which Word saved: a picture
+    // of 68.65 pt that reaches 1.5 and 0.35 pt past its frame, with cell margins and a spacing
+    // of 0.75 pt, in a column Word made 75 pt wide.
+    let (mut document, style) = document(CompatMode::Word2010);
+    let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+    let picture = Inline::Object(
+        InlineObject::new(
+            ObjectContent::Picture(Picture::new(image)),
+            Size::new(Pt(68.65), Pt(103.8)),
+        )
+        .with_effect_extent(Insets::default().with_left(Pt(1.5)).with_right(Pt(0.35))),
+    );
+    let margins = CellMargins::default()
+        .with_start(Pt(0.75))
+        .with_end(Pt(0.75));
+    let held = Paragraph::new(style).with_inlines([picture]);
+    let table = table(
+        &[69.0],
+        TableProps::default().with_cell_spacing(Pt(0.75)),
+        vec![row(vec![
+            cell(vec![held.into()]).with_margins(Some(margins)),
+        ])],
+    );
+    let (grid, _) = laid(&document, &table, (400.0, &[]));
+    assert_eq!(round(grid[1] - grid[0]), 75.0);
 }
 
 #[test]

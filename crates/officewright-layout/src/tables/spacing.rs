@@ -12,7 +12,8 @@
 //! which leaves the gap between two cells at the table's edge too; and the columns of three
 //! tables as wide as their page's text, in modes before Word 2013, are together as wide as the
 //! text, the first cell's start margin, the last one's end margin, four times the value and
-//! both outer borders.
+//! both outer borders. The only column of a table in LibreOffice's `floattable-del-empty` is as
+//! wide as the picture in it, the margins of its cell and four times the value.
 //!
 //! In such a table all the borders of the cells and the outer ones of the table are drawn, and
 //! none meets another (MS-OI29500 2.1.169 a; Part 1, §17.4.38 and §17.4.66): the outline round
