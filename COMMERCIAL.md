@@ -10,7 +10,7 @@ evaluate software. Production use is free when it meets the Additional Use Grant
 | Your situation | Commercial license |
 |---|---|
 | You develop, test or evaluate software with Officewright, at any company | Not needed |
-| You are an individual using it for non-commercial purposes, a non-profit or an educational institution | Not needed |
+| You are an individual using it for non-commercial purposes, a non-profit or an accredited educational institution | Not needed |
 | Your organization, together with its affiliates, had less than USD 1,000,000 in revenue in its last fiscal year, and uses Officewright inside its own product or internally (invoices, reports, contracts, statements) | Not needed; the product's documentation, about page or third-party notices must state that it uses Officewright |
 | Your organization, together with its affiliates, had USD 1,000,000 or more in revenue in its last fiscal year and uses Officewright in production | Needed |
 | You offer Officewright or its functionality to others as a library, SDK, API, command-line tool or hosted service for documents, paid or free, at any company size | Needed |
