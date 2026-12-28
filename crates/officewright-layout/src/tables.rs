@@ -26,6 +26,7 @@ use crate::ir::{
 };
 use crate::itemize::{FieldValues, Item};
 use crate::lists::Label;
+use crate::pages;
 use crate::paragraph::{self, ParagraphLayout};
 use crate::report::{Location, ReportKind, Step};
 use crate::shape::Shaper;
@@ -94,6 +95,9 @@ pub(crate) type Measured = HashMap<usize, (f64, f64)>;
 pub(crate) struct Drawn {
     pub(crate) height: Pt,
     pub(crate) items: Vec<DisplayItem>,
+    /// The characters the cells' paragraphs hold laid out ([`pages::held`]), set where a
+    /// table is laid out whole, as headers, footers and notes lay one out.
+    pub(crate) held: usize,
 }
 
 /// Where a band of a table laid out whole ([`Prepared::whole`]) ends: after how many of
@@ -573,11 +577,15 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// at the column's start edge.
     pub(crate) fn band(&self, band: usize, context: &mut Context<'d, '_, '_>) -> Drawn {
         let mut laid = self.lay_out(band, context);
+        let held = laid.held();
         let above = band.checked_sub(1).and_then(|above| self.last_row(above));
         self.put_under(&mut laid, above);
         let mut redraw = usize::MAX;
-        self.piece(&mut laid, (None, &mut redraw), (true, false), context)
-            .map_or_else(Drawn::default, |piece| piece.drawn)
+        let mut drawn = self
+            .piece(&mut laid, (None, &mut redraw), (true, false), context)
+            .map_or_else(Drawn::default, |piece| piece.drawn);
+        drawn.held = held;
+        drawn
     }
 
     /// Lays out every band, one under the other, with where each of them ends.
@@ -589,6 +597,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             shift(&mut next.items, 0.0, drawn.height.0);
             drawn.height = Pt(drawn.height.0 + next.height.0);
             drawn.items.extend(next.items);
+            drawn.held = drawn.held.saturating_add(next.held);
             let closing = if band + 1 < self.bands.len() {
                 self.closing(band, context.fonts)
             } else {
@@ -852,6 +861,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             drawn: Drawn {
                 height: Pt(bottom),
                 items,
+                held: 0,
             },
             done,
         })
@@ -1092,6 +1102,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         Drawn {
             height: Pt(height),
             items,
+            held: 0,
         }
     }
 
@@ -1410,6 +1421,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         Drawn {
             height: Pt(bottom),
             items,
+            held: 0,
         }
     }
 
@@ -2374,6 +2386,24 @@ impl LaidBand<'_> {
     pub(crate) fn started(&self) -> bool {
         self.put.is_some()
     }
+
+    /// The characters its cells' paragraphs hold laid out ([`pages::held`]), those of
+    /// nested tables included.
+    fn held(&self) -> usize {
+        self.cells
+            .iter()
+            .flatten()
+            .flatten()
+            .flat_map(|cell| &cell.content.parts)
+            .map(|part| match part {
+                Part::Paragraph { layout, .. } => pages::held(layout),
+                Part::Table { bands, .. } => bands
+                    .iter()
+                    .map(|band| band.held)
+                    .fold(0, usize::saturating_add),
+            })
+            .fold(0, usize::saturating_add)
+    }
 }
 
 impl LaidCell<'_> {
@@ -2824,6 +2854,7 @@ impl<'d> Stacked<'d> {
         Drawn {
             height: Pt(height),
             items,
+            held: 0,
         }
     }
 }

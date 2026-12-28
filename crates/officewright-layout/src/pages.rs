@@ -811,7 +811,8 @@ const MAX_FRAME_WORK: usize = 256;
 const MAX_FRAME_DRAWN: usize = 1 << 20;
 
 /// The most the headers and footers of a document lay out in a pass, on every page
-/// together, by [`layout_cost`]; past it they are left out as past [`MAX_FRAME_DRAWN`]. A
+/// together, by [`layout_cost`], or the characters laid out ([`held`]) where those are
+/// more; past it they are left out as past [`MAX_FRAME_DRAWN`]. A
 /// frame with a `PAGE` field is laid out again for every page, so without it one that lays
 /// out much and draws little, such as one of many tabs or breaks, would cost the whole of
 /// it on every page (#374).
@@ -894,6 +895,28 @@ impl FramePart {
             Self::Table(drawn, _) => drawn.height.0,
         }
     }
+
+    /// The characters its layout holds ([`held`]), which its budgets count where they are
+    /// more than what its content or its drawing costs.
+    fn held(&self) -> usize {
+        match self {
+            Self::Paragraph(layout, _) => held(layout),
+            Self::Table(drawn, _) => drawn.held,
+        }
+    }
+}
+
+/// The characters `layout` holds as they are drawn, the label of its list item included,
+/// with those of the paragraphs of its text boxes. Neither [`layout_cost`], which reads the
+/// document's content, nor what is drawn counts all of them: a label is no content, and
+/// one of characters that draw nothing puts nothing on the page (#941).
+pub(crate) fn held(layout: &ParagraphLayout) -> usize {
+    layout
+        .boxes
+        .iter()
+        .flat_map(|laid| &laid.paragraphs)
+        .map(|(_, inner, _)| held(inner))
+        .fold(layout.itemized.text.chars().count(), usize::saturating_add)
 }
 
 /// The pieces painting walks in `layout`, one for each line that has none, with those of
@@ -3429,8 +3452,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         }
                         Content::Table(table, _) => table_cost(document, table),
                     };
+                    let laid = self.frame_part(part, values, width);
+                    let cost = cost.max(laid.held());
                     self.frame_laid_budget = self.frame_laid_budget.saturating_sub(cost);
-                    Rc::new(self.frame_part(part, values, width))
+                    Rc::new(laid)
                 }
             };
             taken += gap + laid.height();
@@ -3704,7 +3729,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .chain(anchored.iter().flat_map(|float| &float.items))
                     .map(drawn)
                     .sum::<usize>()
-                    .max(walked);
+                    .max(walked)
+                    .max(laid.held());
                 if cost <= self.frame_budget {
                     self.frame_budget -= cost;
                     floats.extend(anchored);
@@ -19574,6 +19600,283 @@ mod tests {
             .collect()
     }
 
+    /// The longest label there is, of characters that draw nothing.
+    fn unseen() -> String {
+        "\u{200b}".repeat(crate::lists::MAX_SHOWN_CHARS)
+    }
+
+    /// `count` empty paragraphs of `line` pt, each an item of one list, whose label is `text`
+    /// and draws 0.01 pt high.
+    fn labelled(document: &mut Document, text: &str, (count, line): (usize, f64)) -> Vec<Block> {
+        use crate::ir::{Level, LevelTextPart, ListDefinition, ListInstance, ListItem};
+
+        let small = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(0.01)),
+        );
+        let level = Level::default().with_text([LevelTextPart::Literal(text.to_owned())]);
+        let list = document.add_list(ListDefinition::default().with_levels([level]));
+        let instance = document.add_list_instance(ListInstance::new(list));
+        let height = Spacing::default()
+            .with_line(LineSpacing::Exact(Pt(line)))
+            .with_before(Pt(0.0))
+            .with_after(Pt(0.0));
+        let item: Block = Paragraph::new(small)
+            .with_props(ParagraphProps::default().with_spacing(height))
+            .with_list(Some(ListItem::new(instance, 0, small)))
+            .into();
+        vec![item; count]
+    }
+
+    #[test]
+    fn list_labels_count_in_a_continuation_notice_laid_out_for_each_width() {
+        use crate::ir::{NoteKind, NotePosition, NoteSeparators};
+
+        // Issue #941: 1,000 empty items with labels of 31 zero-width spaces cost 1,000 by
+        // their content, and hold 31,000 characters laid out. Each of 40 pages of 40 widths
+        // asks for the notice under a footnote that does not fit, and it is too tall to be
+        // drawn: the characters laid out are past 2^20 at the 34th width.
+        let mut later = Vec::new();
+        let mut document = with_notes(
+            setup(),
+            NotePosition::PageBottom,
+            Inline::separator,
+            |document, style, mark| {
+                let notice = labelled(document, &unseen(), (1_000, 1.0));
+                let line = |inline: Inline| [holding(style, vec![inline])];
+                document.set_note_separators(
+                    NoteKind::Footnote,
+                    NoteSeparators::default()
+                        .with_separator(line(Inline::separator(style)))
+                        .with_continuation_separator(line(Inline::continuation_separator(style)))
+                        .with_continuation_notice(notice),
+                );
+                let mut noted = (0..40).map(|_| {
+                    let note = footnote(document, (style, mark), 8, spacing(0.0, 0.0));
+                    let props = spacing(0.0, 0.0).with_page_break_before(true);
+                    referencing(style, (0, 0), &[note], props)
+                });
+                let first = noted.next().into_iter().collect();
+                later = noted.collect();
+                first
+            },
+        );
+        for (width, block) in (1..).zip(later) {
+            let size = PageSize::new(Pt(300.0 + 0.05 * f64::from(width)), Pt(200.0));
+            let wider = PageSetup::new(size).with_margins(setup().margins());
+            document.add_section(Section::new(wider).with_blocks(vec![block]));
+        }
+        let (_, _, overflows) = repeated_on(&document);
+        assert!(
+            overflows
+                .iter()
+                .any(|message| message == SEPARATORS_LEFT_OUT),
+            "{overflows:?}"
+        );
+    }
+
+    #[test]
+    fn list_labels_past_the_limit_at_once_take_no_other_separator_with_them() {
+        use crate::ir::{NoteKind, NotePosition, NoteSeparators};
+
+        // 34,000 items cost 34,000 by their content, and their labels hold 1,054,000
+        // characters, more than 2^20: a continuation notice of them is laid out once and left
+        // out, while the separators, a line each, stay on both pages of the footnote.
+        let document = with_notes(
+            setup(),
+            NotePosition::PageBottom,
+            Inline::separator,
+            |document, style, mark| {
+                let notice = labelled(document, &unseen(), (34_000, 1.0));
+                let line = |inline: Inline| [holding(style, vec![inline])];
+                document.set_note_separators(
+                    NoteKind::Footnote,
+                    NoteSeparators::default()
+                        .with_separator(line(Inline::separator(style)))
+                        .with_continuation_separator(line(Inline::continuation_separator(style)))
+                        .with_continuation_notice(notice),
+                );
+                let note = footnote(document, (style, mark), 12, spacing(0.0, 0.0));
+                vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))]
+            },
+        );
+        let (_, shown, overflows) = repeated_on(&document);
+        let separators: Vec<_> = shown.iter().map(|&(_, lines)| lines).collect();
+        assert_eq!(separators, [1, 1], "{shown:?}");
+        assert_eq!(overflows, [SEPARATORS_LEFT_OUT]);
+    }
+
+    #[test]
+    fn list_labels_that_draw_nothing_count_in_a_continuation_separator() {
+        use crate::ir::{NoteKind, NotePosition, NoteSeparators};
+
+        // Issue #941: 1,000 empty items with labels of 31 zero-width spaces hold 31,000
+        // characters. A footnote going on over 60 pages repeats them on 32 within 2^20.
+        let document = with_notes(
+            setup(),
+            NotePosition::PageBottom,
+            Inline::separator,
+            |document, style, mark| {
+                let separator = labelled(document, &unseen(), (1_000, 0.01));
+                let line = |inline: Inline| [holding(style, vec![inline])];
+                document.set_note_separators(
+                    NoteKind::Footnote,
+                    NoteSeparators::default()
+                        .with_separator(line(Inline::separator(style)))
+                        .with_continuation_separator(separator),
+                );
+                let note = footnote(document, (style, mark), 360, spacing(0.0, 0.0));
+                vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))]
+            },
+        );
+        let (_, _, overflows) = repeated_on(&document);
+        assert_eq!(overflows, [SEPARATORS_LEFT_OUT]);
+    }
+
+    #[test]
+    fn list_labels_count_when_a_separator_is_laid_out_and_on_every_page() {
+        use crate::ir::{NoteKind, NotePosition, NoteSeparators};
+
+        // Items with labels of 31 letters cost 31 each laid out, and 32 drawn, a run one more
+        // than its letters. Laid out once, 850 are drawn on 37 pages within 2^20, where 38
+        // would fit had laying them out cost their content alone, one each; and so are 863,
+        // which leave 31, so that nothing else is counted.
+        for items in [850, 863] {
+            let document = with_notes(
+                setup(),
+                NotePosition::PageBottom,
+                Inline::separator,
+                |document, style, mark| {
+                    let separator = labelled(document, &"B".repeat(31), (items, 0.01));
+                    let line = |inline: Inline| [holding(style, vec![inline])];
+                    document.set_note_separators(
+                        NoteKind::Footnote,
+                        NoteSeparators::default()
+                            .with_separator(separator)
+                            .with_continuation_separator(line(Inline::continuation_separator(
+                                style,
+                            ))),
+                    );
+                    noted_lines(document, (style, mark), 45)
+                },
+            );
+            let (long, _, overflows) = repeated_on(&document);
+            assert_eq!(long, (0..37).collect::<Vec<_>>(), "{items} items");
+            assert_eq!(overflows, [SEPARATORS_LEFT_OUT]);
+        }
+    }
+
+    /// The characters 200 items with labels of [`unseen`] hold, on 20 pages and a half.
+    const ON_TWENTY_PAGES: usize = 200 * crate::lists::MAX_SHOWN_CHARS * 41 / 2;
+
+    /// On how many of 60 pages the header of the blocks `header` gives, after a line of `H`,
+    /// shows that line, with budgets of what headers draw and lay out `budgets`, and whether
+    /// the header is reported as left out.
+    fn headed_by(
+        header: impl FnOnce(&mut Document, RunStyleId) -> Vec<Block>,
+        budgets: (usize, usize),
+    ) -> (usize, bool) {
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let mut blocks: Vec<Block> = vec![holding(style, vec![Inline::text("H", style)])];
+        blocks.extend(header(&mut document, style));
+        let body: Vec<Block> = (0..60)
+            .map(|n| lines(style, 1, spacing(0.0, 0.0).with_page_break_before(n > 0)))
+            .collect();
+        document.add_section(
+            Section::new(close_frames())
+                .with_headers(HeaderFooterSet::default().with_primary(blocks))
+                .with_blocks(body),
+        );
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let laid = paginate_with(
+            &document,
+            &mut fonts,
+            &mut shaper,
+            100,
+            (budgets.0, budgets.1, tables::MAX_TABLE_REDRAWN),
+            Vec::new,
+        )
+        .expect("pages");
+        let headed = laid
+            .sink
+            .iter()
+            .filter(|page| texts(page).iter().any(|text| text.starts_with('H')))
+            .count();
+        let left_out = overflows(&fonts.into_report())
+            .iter()
+            .any(|message| message.starts_with("headers and footers are left out past"));
+        (headed, left_out)
+    }
+
+    #[test]
+    fn list_labels_count_in_what_headers_draw_and_lay_out() {
+        // Issue #941: 200 empty items with labels of 31 zero-width spaces hold 6,200
+        // characters, so the budget is enough for 20 pages, whether they count as drawn on
+        // every page or, in a table with a `PAGE` field, as laid out again for every page. It
+        // is taken part by part and page by page: the 21st still shows the header.
+        let items = |document: &mut Document| labelled(document, &unseen(), (200, 0.1));
+        let drawn = (ON_TWENTY_PAGES, usize::MAX);
+        assert_eq!(headed_by(|document, _| items(document), drawn), (21, true));
+        let relaid = headed_by(
+            |document, style| {
+                let mut blocks = items(document);
+                blocks.push(fields(style, vec![crate::ir::FieldKind::Page]));
+                vec![cell_table(blocks)]
+            },
+            (usize::MAX, ON_TWENTY_PAGES),
+        );
+        assert_eq!(relaid, (21, true));
+    }
+
+    /// A table of one cell of `blocks`.
+    fn cell_table(blocks: Vec<Block>) -> Block {
+        Table::default()
+            .with_grid([Pt(100.0)])
+            .with_rows(vec![
+                Row::default().with_cells(vec![Cell::default().with_blocks(blocks)]),
+            ])
+            .into()
+    }
+
+    #[test]
+    fn list_labels_in_a_header_s_tables_and_text_boxes_count() {
+        // As above, with the items in a cell of a table, of a table in that cell, and in a
+        // text box.
+        let items = |document: &mut Document| labelled(document, &unseen(), (200, 0.1));
+        let budgets = (ON_TWENTY_PAGES, usize::MAX);
+        let in_a_cell = headed_by(|document, _| vec![cell_table(items(document))], budgets);
+        assert_eq!(in_a_cell, (21, true));
+        let nested = headed_by(
+            |document, _| vec![cell_table(vec![cell_table(items(document))])],
+            budgets,
+        );
+        assert_eq!(nested, (21, true));
+        let in_a_box = headed_by(
+            |document, style| {
+                let shape = text_box(items(document));
+                let shown = floating_box(shape, (100.0, 100.0), (10.0, 10.0));
+                vec![holding(style, vec![shown])]
+            },
+            budgets,
+        );
+        assert_eq!(in_a_box, (21, true));
+    }
+
+    #[test]
+    fn a_header_s_ordinary_list_keeps_every_label() {
+        let header = |document: &mut Document, _| labelled(document, "1.", (20, 0.1));
+        let budgets = (MAX_FRAME_DRAWN, MAX_FRAME_LAID);
+        assert_eq!(headed_by(header, budgets), (60, false));
+    }
+
     /// The special notes of footnotes that repeat on pages.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Repeated {
@@ -19802,11 +20105,38 @@ mod tests {
         inlines
     }
 
+    /// A paragraph of exact 1 pt of `count` texts of one `B` 0.01 pt high, in two styles in
+    /// turn: each is a run of its own, which costs two to draw, the run and its character.
+    fn paragraph_of_runs(document: &mut Document, count: usize) -> Block {
+        use crate::ir::ColorValue;
+        let mut styled = |grey| {
+            let color = ColorValue::Rgb(officewright_core::Color::rgb(grey, grey, grey));
+            document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(0.01))
+                    .with_color(color),
+            )
+        };
+        let styles = [styled(0), styled(100)];
+        let height = Spacing::default()
+            .with_line(LineSpacing::Exact(Pt(1.0)))
+            .with_before(Pt(0.0))
+            .with_after(Pt(0.0));
+        Paragraph::new(styles[0])
+            .with_props(ParagraphProps::default().with_spacing(height))
+            .with_inlines((0..count).map(|index| Inline::text("B", styles[index % 2])))
+            .into()
+    }
+
     #[test]
     fn footnote_separators_cost_what_they_lay_out_or_what_they_draw() {
+        use crate::ir::{NoteKind, NoteSeparators};
         // A separator of 30,000 empty texts, which are laid out and draw nothing, and one
         // character goes on as many pages as one of 30,001 characters. One of 30,000 numbers
-        // in words goes on 11 pages, in its paragraph or in a text box it anchors.
+        // in words, which is laid out as 90,000 characters, goes on 10 pages, in its
+        // paragraph or in a text box it anchors. One of 30,000 runs of one character draws
+        // twice what laying it out costs, and goes on 16.
         let shown = |long: &dyn Fn(RunStyleId) -> Vec<Inline>| {
             let document =
                 with_long_separator(Repeated::Separator, long, |document, style, mark| {
@@ -19823,7 +20153,7 @@ mod tests {
         let left_out = vec![SEPARATORS_LEFT_OUT.to_owned()];
         assert_eq!(empty, ((0..33).collect(), left_out.clone()));
         let fields = shown(&|small| numbers_in_words(small, 30_000));
-        assert_eq!(fields, ((0..11).collect(), left_out.clone()));
+        assert_eq!(fields, ((0..10).collect(), left_out.clone()));
         let boxed = shown(&|small| {
             let text = Paragraph::new(small)
                 .with_props(spacing(0.0, 0.0))
@@ -19831,15 +20161,30 @@ mod tests {
             let text_box = text_box(vec![text.into()]);
             vec![floating_box(text_box, (260.0, 20.0), (20.0, 20.0))]
         });
-        assert_eq!(boxed, ((0..11).collect(), left_out));
+        assert_eq!(boxed, ((0..10).collect(), left_out.clone()));
+        let document = with_long_separator(
+            Repeated::Separator,
+            |_| Vec::new(),
+            |document, style, mark| {
+                let separator = paragraph_of_runs(document, 30_000);
+                let separators: NoteSeparators = document
+                    .note_separators(NoteKind::Footnote)
+                    .clone()
+                    .with_separator([separator]);
+                document.set_note_separators(NoteKind::Footnote, separators);
+                noted_lines(document, (style, mark), 40)
+            },
+        );
+        let (long, _, overflows) = repeated_on(&document);
+        assert_eq!((long, overflows), ((0..16).collect(), left_out));
     }
 
     #[test]
     fn a_footnote_notice_that_draws_more_than_is_left_takes_no_other_separator_with_it() {
         use crate::ir::{NoteKind, NoteSeparators};
         // The separator above the note, of 500,000 characters laid out and drawn once, leaves
-        // about 48,000. The notice of 20,000 numbers in words is laid out within that and
-        // draws 60,000 letters, so it is drawn on no page. The first page keeps its room, and
+        // about 48,000. The notice of 20,000 runs of one character is laid out within that
+        // and draws 40,000 runs and characters, so it is drawn on no page. The first page keeps its room, and
         // so does the second, laid out before the first is drawn; the continuation separators
         // stay. A note that ends on the second page asks for no other notice, and the loss is
         // reported all the same.
@@ -19848,22 +20193,11 @@ mod tests {
                 Repeated::Separator,
                 |small| vec![Inline::text("C".repeat(500_000), small)],
                 |document, style, mark| {
-                    let small = document.add_run_style(
-                        RunStyle::default()
-                            .with_fonts(RunFonts::new("Officewright Test"))
-                            .with_size(Pt(0.01)),
-                    );
-                    let height = Spacing::default()
-                        .with_line(LineSpacing::Exact(Pt(1.0)))
-                        .with_before(Pt(0.0))
-                        .with_after(Pt(0.0));
-                    let notice = Paragraph::new(small)
-                        .with_props(ParagraphProps::default().with_spacing(height))
-                        .with_inlines(numbers_in_words(small, 20_000));
+                    let notice = paragraph_of_runs(document, 20_000);
                     let separators: NoteSeparators = document
                         .note_separators(NoteKind::Footnote)
                         .clone()
-                        .with_continuation_notice([notice.into()]);
+                        .with_continuation_notice([notice]);
                     document.set_note_separators(NoteKind::Footnote, separators);
                     let note = footnote(document, (style, mark), count, spacing(0.0, 0.0));
                     vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))]

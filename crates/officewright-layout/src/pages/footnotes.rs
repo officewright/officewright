@@ -90,11 +90,12 @@ use crate::tables::{self, Prepared, TrialLine};
 const ROOM_STEPS: usize = 32;
 
 /// The most the separators and continuation notices of footnotes and endnotes lay out, by
-/// [`layout_cost`], for each width of a page, and draw, by [`drawn`], or by [`layout_cost`]
-/// where that is more, on every page, all together: one that no longer fits is left out,
-/// which is reported. Every page with notes repeats them, so without it a long one would
-/// cost its length on each (#889). So would the separator of endnotes in every section that
-/// has its notes at its end, where those after the first count too.
+/// [`layout_cost`] or the characters laid out where those are more, for each width of a
+/// page, and draw, by [`drawn`], or by either of the two where that is more, on every page,
+/// all together: one that no longer fits is left out, which is reported. Every page with
+/// notes repeats them, so without it a long one would cost its length on each (#889). So
+/// would the separator of endnotes in every section that has its notes at its end, where
+/// those after the first count too.
 pub(super) const MAX_SEPARATORS: usize = 1 << 20;
 
 /// How near the room its notes leave the search must land for the piece to take that room
@@ -520,8 +521,8 @@ pub(super) type NoteLayouts<'d> = HashMap<NoteId, Vec<(u64, Option<u32>, Rc<Note
 /// The special notes of footnotes and endnotes: those laid out, by the bits of their width;
 /// what they may still lay out and draw, at first what the separators of endnotes in the flow
 /// left of [`MAX_SEPARATORS`]; and what each costs, laid out at a width or drawn on a page:
-/// [`layout_cost`], or the most it has drawn where that is more. None of it is kept at
-/// checkpoints: going back does not undo what was laid out and drawn.
+/// [`layout_cost`], or the most it has held laid out or drawn where that is more. None of it
+/// is kept at checkpoints: going back does not undo what was laid out and drawn.
 pub(super) struct Specials<'d> {
     laid: HashMap<(u64, NoteKind, Special), Rc<NoteLayout<'d>>>,
     budget: usize,
@@ -1454,6 +1455,21 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             special: Some((kind, special)),
             ..self.lay_out_note(blocks, location, section, (None, kind == NoteKind::Endnote))?
         });
+        // What the layout holds, list labels included, may be more than the content costs:
+        // it is charged, for this width and on every page from now on.
+        let held = laid
+            .parts
+            .iter()
+            .map(|(_, part, _)| part.held())
+            .fold(0, usize::saturating_add);
+        // Where what is left does not cover it, nothing is taken, so that no other
+        // separator goes with it, and it is not laid out again.
+        if held > cost {
+            if let Some(rest) = self.specials.budget.checked_sub(held - cost) {
+                self.specials.budget = rest;
+            }
+            self.specials.costs.insert((kind, special), held);
+        }
         self.specials.laid.insert(key, Rc::clone(&laid));
         Ok(laid)
     }
