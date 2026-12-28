@@ -2071,7 +2071,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         let (top, text_top) = if no_leading {
             (extent.ascent, extent.letters)
         } else {
-            (extent.top(), extent.top.max(extent.leading))
+            (extent.top(), extent.top)
         };
         // The text's part of the line, or the empty line of a line of objects alone, which
         // multiple line spacing grows.
@@ -2280,11 +2280,16 @@ struct Extent {
     /// 13.43 pt, Word's 13.44, where the largest leading above the largest ascent makes
     /// 13.79; `E-symbol-font`: Liberation Sans beside the symbol font, which has Noto
     /// Sans's metrics, 14.98 pt, Word's 15.00; #657).
+    ///
+    /// The leading stands on the text alone, never on an inline object: Word makes a line of
+    /// Times New Roman or Arial text with a picture or text box of 60 pt that object's height
+    /// and the text's descent, and one of 40 pt text with an object that ends between the
+    /// text's ascent and its leading as tall as the text alone (`E-line-gap-object`, #820;
+    /// `E-textbox-vml-inline-shapes`, case 04). Nor does the leading stay on the baseline
+    /// under text lowered further than its ascent and leading (`E-line-multiple-mixed`,
+    /// cases 10 and 13).
     top: f64,
-    /// The largest leading of the line's runs.
-    leading: f64,
-    /// The tallest inline object, which stands on the baseline under the line's largest
-    /// leading: a hypothesis until a Word render.
+    /// The tallest inline object, which stands on the baseline.
     objects: f64,
     empty: bool,
 }
@@ -2296,7 +2301,6 @@ impl Default for Extent {
             letters: 0.0,
             descent: 0.0,
             top: 0.0,
-            leading: 0.0,
             objects: 0.0,
             empty: true,
         }
@@ -2310,7 +2314,6 @@ impl Extent {
         self.letters = self.letters.max(metrics.ascent.0 + shift.0);
         self.descent = self.descent.max(metrics.descent.0 - shift.0);
         self.top = self.top.max(metrics.ascent.0 + shift.0 + metrics.leading.0);
-        self.leading = self.leading.max(metrics.leading.0);
         self.empty = false;
     }
 
@@ -2323,7 +2326,7 @@ impl Extent {
 
     /// How far above the baseline the line reaches, its leading included.
     fn top(&self) -> f64 {
-        self.top.max(self.objects + self.leading)
+        self.top.max(self.objects)
     }
 }
 
@@ -3412,6 +3415,54 @@ mod tests {
         let line = layout.lines.first().expect("a line");
         assert_eq!(line.baseline, Pt(30.0));
         assert!(line.height.0 > 30.0 && line.height.0 < 35.0, "{line:?}");
+    }
+
+    #[test]
+    fn a_font_s_leading_stands_on_the_text_beside_an_object_not_on_the_object() {
+        use crate::ir::{ImageData, ImageFormat, InlineObject, ObjectContent, Picture, Size};
+        use crate::testing::patched;
+        // Word's render of E-line-gap-object (#820): beside Times New Roman and Arial text, whose
+        // fonts have a line gap, an object of 60 pt puts the baseline 60 pt below the line's
+        // top, and one between the text's ascent and that ascent and the gap leaves the line
+        // as tall as the text alone. The test font with a line gap of 300, at 10 pt: ascent
+        // 9 pt, descent 2.5 pt, leading 1.5 pt.
+        let book = book(vec![patched(minimal(), b"hhea", 8, &300i16.to_be_bytes())]);
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        for (object, height, baseline) in [
+            (5.0, 13.0, 10.5),
+            (10.0, 13.0, 10.5),
+            (11.0, 13.5, 11.0),
+            (60.0, 62.5, 60.0),
+        ] {
+            let paragraph = Paragraph::new(style).with_inlines([
+                Inline::text("A", style),
+                Inline::Object(InlineObject::new(
+                    ObjectContent::Picture(Picture::new(image)),
+                    Size::new(Pt(40.0), Pt(object)),
+                )),
+            ]);
+            let layout = lay_out(
+                &document,
+                &paragraph,
+                Pt(200.0),
+                &mut fonts,
+                &mut shaper,
+                &Location::default(),
+            );
+            let line = layout.lines.first().expect("a line");
+            assert!(
+                (line.height.0 - height).abs() < 1e-6 && (line.baseline.0 - baseline).abs() < 1e-6,
+                "{object} pt: {line:?}"
+            );
+        }
     }
 
     #[test]
@@ -4512,8 +4563,9 @@ mod tests {
         assert_eq!(measure(no_leading(), 30.0, false, 1.5), (35.75, 30.0, 5.75));
         assert_eq!(measure(vec![], 12.0, false, 2.0), (26.0, 12.0, 13.0));
         assert_eq!(measure(vec![], 5.0, false, 2.0), (26.0, 10.5, 13.0));
-        // Beside text, that of the text (a hypothesis).
-        assert_eq!(measure(vec![], 30.0, true, 1.5), (40.5, 31.5, 6.5));
+        // Beside text, that of the text with its leading (a hypothesis for the leading: Word's
+        // render of E-line-multiple-picture has Calibri, which has none).
+        assert_eq!(measure(vec![], 30.0, true, 1.5), (39.0, 30.0, 6.5));
         assert_eq!(measure(no_leading(), 30.0, true, 1.5), (38.25, 30.0, 5.75));
         // Closer than single, the line loses what its text loses (a hypothesis).
         assert_eq!(measure(vec![], 30.0, false, 0.5), (23.5, 23.5, 0.0));
@@ -4557,12 +4609,16 @@ mod tests {
         assert_eq!(measure(vec![], 0.0, 2.0), (26.0, 10.5, 13.0));
         assert_eq!(measure(vec![], 3.0, 2.0), (27.0, 13.5, 13.5));
         assert_eq!(measure(no_leading(), 3.0, 2.0), (24.0, 12.0, 12.0));
-        // Lowered by more than its ascent, the text reaches from its leading, 1.5 pt above
-        // the baseline, to 22.5 pt below it.
-        assert_eq!(measure(vec![], -20.0, 1.0), (24.0, 1.5, 0.0));
-        assert_eq!(measure(vec![], -20.0, 2.0), (48.0, 1.5, 24.0));
+        // Lowered by more than its ascent and leading, the text reaches from the baseline to
+        // 22.5 pt below it, and its leading makes the line no taller: E-line-multiple-mixed,
+        // cases 10 and 13, where Word's lines of 11 pt text lowered 14 pt are 16.4 pt tall,
+        // the 14 pt and the descent, in Liberation Sans and Times New Roman alike (#820).
+        assert_eq!(measure(vec![], -20.0, 1.0), (22.5, 0.0, 0.0));
+        assert_eq!(measure(vec![], -20.0, 2.0), (45.0, 0.0, 22.5));
         assert_eq!(measure(no_leading(), -20.0, 2.0), (45.0, 0.0, 22.5));
-        assert_eq!(measure(vec![], -20.0, 0.5), (12.0, 0.75, 0.0));
+        assert_eq!(measure(vec![], -20.0, 0.5), (11.25, 0.0, 0.0));
+        // Lowered by less than both, the part of them left above the baseline counts.
+        assert_eq!(measure(vec![], -10.0, 1.0), (13.0, 0.5, 0.0));
     }
 
     #[test]
