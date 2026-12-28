@@ -1309,7 +1309,7 @@ mod tests {
             MAX_COST - metafiles.left
         };
         let (text, character, line) = (
-            super::super::TEXT_COST,
+            super::super::PATH_COST,
             super::super::CHARACTER_COST,
             super::super::PATH_COST + 4,
         );
@@ -1317,7 +1317,8 @@ mod tests {
         assert_eq!(cost(1, [0; 4], "AAA A"), text + 5 * character);
         // The background and the lines under and through it are paths.
         assert_eq!(cost(2, [0, 1, 1, 0], "A"), text + character + 3 * line);
-        // The time is taken by a text that then cannot be drawn too.
+        // So does one that cannot be drawn, and one that shows nothing.
         assert_eq!(cost(1, [0; 4], "B"), text + character);
+        assert_eq!(cost(1, [0; 4], "   "), text + 3 * character);
     }
 }

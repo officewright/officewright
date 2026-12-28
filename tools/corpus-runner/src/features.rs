@@ -426,7 +426,18 @@ mod tests {
                 Class::NotRequired,
             ),
             (
-                "EMF and WMF pictures that hold text are drawn as grey boxes",
+                "EMF and WMF pictures whose text cannot all be drawn are drawn as grey boxes: some \
+                 of it is right-to-left text",
+                Class::NotRequired,
+            ),
+            (
+                "EMF and WMF pictures whose text cannot all be drawn are drawn as grey boxes: some \
+                 of it is in a font for vertical writing",
+                Class::NotRequired,
+            ),
+            (
+                "EMF and WMF pictures whose text cannot all be drawn are drawn as grey boxes: some \
+                 of it cannot be read, is mirrored or is part of a path",
                 Class::NotRequired,
             ),
             (
@@ -436,8 +447,8 @@ mod tests {
             ),
             (
                 "EMF and WMF pictures past the first 1048576 units of drawing in a document (one \
-                 for each line and dash, three for each curve, and 8 more for each path) are drawn \
-                 as grey boxes",
+                 for each line and dash, three for each curve, 6 for each character, and 8 more for \
+                 each path and text) are drawn as grey boxes",
                 Class::NotRequired,
             ),
             (
