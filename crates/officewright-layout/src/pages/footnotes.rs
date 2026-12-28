@@ -68,7 +68,8 @@
 //! page where a page break or a section start ends the page before. Word sets the notes of
 //! such a page otherwise (`E-columns-notes.docx`, mode 15): as one block at its foot, under
 //! one separator at the left margin, their lines balanced over the section's columns, and
-//! the text of every column ends above the block. That is not laid out yet (#510).
+//! the text of every column ends above the block. That is not laid out yet (#510), and is
+//! reported for each such section.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1588,6 +1589,18 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 })
                 .fold(body.top.0, f64::max)
         };
+        if self.columns_of(section) > 1 {
+            let mut location = Location::default();
+            location.push(Step::Field("sections"));
+            location.push(Step::Index(section));
+            self.fonts.report_once_at(
+                ReportKind::FeatureUnsupported,
+                &location,
+                "the footnotes of a page in columns are not set in one block across its foot: \
+                 each stands in the column of its reference"
+                    .to_owned(),
+            );
+        }
         let section = self.document.sections().get(section);
         let position = section.map_or(NotePosition::PageBottom, |section| {
             section.footnotes().position()

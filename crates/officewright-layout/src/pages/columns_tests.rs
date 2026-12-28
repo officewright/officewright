@@ -1328,6 +1328,43 @@ fn down(x: f64, top: f64, count: usize) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// What the report says of a section in columns with footnotes.
+const NOTES_APART: &str = "the footnotes of a page in columns are not set in one block across its \
+                           foot: each stands in the column of its reference";
+
+#[test]
+fn each_section_in_columns_with_footnotes_is_reported() {
+    // Sections of two lines, each with a note: in two columns, in one, in two, and in two that
+    // a continuous section joins to the next, so that they are laid out in one.
+    let document = with_notes(&[1; 8], |style, notes| {
+        let section = |start, columns: Columns, notes: &[NoteId]| {
+            let blocks: Vec<Block> = notes.iter().map(|&note| referencing(style, note)).collect();
+            Section::new(setup())
+                .with_start(start)
+                .with_columns(columns)
+                .with_blocks(blocks)
+        };
+        let next = SectionStart::NextPage;
+        vec![
+            section(next, two(), &notes[..2]),
+            section(next, Columns::default(), &notes[2..4]),
+            section(next, two(), &notes[4..6]),
+            section(next, two(), &notes[6..]),
+            section(SectionStart::Continuous, Columns::default(), &[]),
+        ]
+    });
+    let book = book(vec![minimal()]);
+    let mut fonts = Fonts::new(&book);
+    paginate(&document, &mut fonts, &mut Shaper::new(), 100).expect("pages");
+    let report = fonts.into_report();
+    let places: Vec<String> = report
+        .iter()
+        .filter(|entry| entry.message() == NOTES_APART)
+        .map(|entry| entry.location().to_string())
+        .collect();
+    assert_eq!(places, ["sections[0]", "sections[2]"]);
+}
+
 #[test]
 fn footnotes_are_at_the_foot_of_their_column() {
     // A line with a note of one line in each of two columns, the second after a column
@@ -1358,7 +1395,7 @@ fn footnotes_are_at_the_foot_of_their_column() {
         down(160.0, 140.0, 2),
     ];
     assert_eq!(places(page), expected.concat());
-    assert!(messages.is_empty(), "{messages:?}");
+    assert_eq!(messages, [NOTES_APART]);
 }
 
 #[test]
@@ -1382,7 +1419,7 @@ fn the_footnote_of_a_chain_that_moves_is_at_the_foot_of_its_new_column() {
     let second = [down(160.0, 20.0, 2), down(160.0, 160.0, 1)].concat();
     assert_eq!(places(page), [down(20.0, 20.0, 7), second].concat());
     assert_eq!(drawn_lines(page).len(), 1);
-    assert!(messages.is_empty(), "{messages:?}");
+    assert_eq!(messages, [NOTES_APART]);
 }
 
 #[test]
