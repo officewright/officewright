@@ -385,7 +385,7 @@ fuzz_target!(|data: &[u8]| {
                         });
                     Inline::position_tab(tab, style)
                 }
-                // As large as its text, or up to 1984 pt and more than Word's limit.
+                // As large as its text, or up to 2016 pt and more than Word's limit.
                 0 if body.first().is_some_and(|byte| byte & 2 != 0) => {
                     let choice = body.first().copied().unwrap_or(0) >> 2;
                     let size = body

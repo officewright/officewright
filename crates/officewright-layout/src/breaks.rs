@@ -24,9 +24,9 @@ pub(crate) const PLACEHOLDER_TAB: char = '\t';
 pub(crate) const PLACEHOLDER_MARK: char = '\u{2060}';
 
 /// Stands for a check box, the character that looks like one: class Alphabetic (AL), so a line
-/// ends beside it where it would beside a letter. That Word's lines do is a hypothesis: in the
-/// references each box has a space on both sides (`E-form-fields.docx`,
-/// `E-row-break-fields.docx`).
+/// ends beside it where it would beside a letter. That Word's lines do is a hypothesis: no line
+/// of the references ends beside a box (`E-form-fields.docx`, where each has a space on both
+/// sides, and `E-row-break-fields.docx`, where each starts a line).
 pub(crate) const PLACEHOLDER_CHECK_BOX: char = '\u{2610}';
 
 /// How a line may end at a place in the text.

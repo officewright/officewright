@@ -437,7 +437,7 @@ mod tests {
         };
         assert_eq!(height(&|style| style), Some(23.0));
         assert_eq!(height(&superscript), Some(23.0));
-        // The bottom of a box of 20 pt is 4.17 pt below its baseline: 22.14 / 2 - 6.88.
+        // The bottom of a box of 20 pt is 4.19 pt below its baseline: 22.14 / 2 - 6.88.
         let below = 4.19;
         for with_text in [false, true] {
             // As high as text of 10 pt, of 20 pt, and with text beside it no lower than that.
@@ -850,6 +850,34 @@ mod tests {
         let lowered = |by: f64| move |style: RunStyle| style.with_position(Pt(-by));
         assert!(report(10.0, false, &lowered(161.0)).is_empty());
         assert_eq!(report(10.0, false, &lowered(162.0)), [message("bottom")]);
+    }
+
+    #[test]
+    fn a_lowered_box_reaches_as_far_down_beside_text() {
+        // On a page 200 pt high, text on the baseline at 36 and a box that is lowered from it.
+        let report = |by: f64| {
+            let mut document = Document::default();
+            let mark = document.add_run_style(plain());
+            let lowered = document.add_run_style(plain().with_position(Pt(-by)));
+            let paragraph = Paragraph::new(mark)
+                .with_props(spaced(LineSpacing::Exact(Pt(20.0))))
+                .with_inlines([
+                    Inline::text("A", mark),
+                    Inline::check_box(false, None, lowered),
+                    Inline::text("A", mark),
+                ]);
+            document.add_section(Section::new(setup(220.0)).with_blocks([paragraph.into()]));
+            page(&document).1
+        };
+        // The text ends 2.5 pt below the baseline, and the box as far below its own.
+        assert_eq!(report(161.0), Vec::<String>::new());
+        let [message] = &report(162.0)[..] else {
+            panic!("one entry");
+        };
+        assert!(
+            message.contains("past the bottom edge of its page"),
+            "{message}"
+        );
     }
 
     #[test]
