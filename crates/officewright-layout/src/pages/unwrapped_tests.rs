@@ -398,6 +398,23 @@ fn text_that_does_not_wrap_goes_by_insets_that_leave_no_room_too() {
         let (drawn, _) = draw(&document(true, "AA"));
         assert_eq!(places(&drawn)[0], "A at 150 61", "{alignment:?}");
     }
+    // Text that wraps has a room of no width there, whose end is at 150 too: a tab to it from
+    // an indent before the inset ends the text after it there.
+    let document = boxed(CompatMode::Word2013, 60.0, |style, _| {
+        let end = PositionTab::default().with_alignment(PositionTabAlignment::End);
+        let inlines = vec![
+            Inline::text("A", style),
+            Inline::position_tab(end, style),
+            Inline::text("Á", style),
+        ];
+        let props = exact().with_indent(Indent::default().with_start(Pt(-20.0)));
+        TextBox::new()
+            .with_blocks([paragraph(style, props, inlines)])
+            .with_insets(Insets::default().with_left(Pt(50.0)).with_right(Pt(40.0)))
+            .with_fit(TextBoxFit::RunsOn)
+    });
+    let (drawn, _) = draw(&document);
+    assert_eq!(places(&drawn), ["A at 130 56", "Á at 144 56"]);
 }
 
 #[test]

@@ -1469,18 +1469,13 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         }
     }
 
-    /// How far a tab that starts at `from` may go on a line that ends at `edge`: to that end,
-    /// but where lines do not wrap to its stop, past the end too.
-    fn tab_end(&self, from: Pt, edge: Pt) -> Pt {
-        let stop = self.tabs.next(from).filter(|_| !self.wraps);
-        stop.map_or(edge, |stop| Pt(stop.position.0.max(edge.0)))
-    }
-
     /// Where the line that starts at unit `start` ends, by first fit; where lines do not wrap,
     /// at its next break or the paragraph's end, however far past the column that is.
     fn fit(&mut self, start: usize, first: bool) -> Fit {
-        let (left, edge) = self.edges(first);
-        let right = if self.wraps { edge } else { Pt(f64::INFINITY) };
+        let (left, mut right) = self.edges(first);
+        if !self.wraps {
+            right = Pt(f64::INFINITY);
+        }
         let mut cursor = Cursor::new(left);
         // How far past its end a justified line may reach: it narrows its spaces, from
         // Word 2013 on. Documents saved in earlier modes keep their spaces
@@ -1584,7 +1579,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 }
                 UnitKind::Tab { item } if self.position_tab(*item).is_some() => {
                     let tab = self.position_tab(*item).unwrap_or_default();
-                    let stop = self.position_stop(tab, edge);
+                    let stop = self.position_stop(tab, right);
                     // A line past the place ends before the tab, which goes to it on the
                     // next line (ECMA-376 Part 1, §17.3.3.23; `E-ptab`, cases 03a and 05a). A
                     // tab at the start of a line stays there and takes no room (cases 03a and
@@ -1631,8 +1626,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     } else {
                         PastEnd::Reach
                     };
-                    let end = self.tab_end(cursor.x, edge);
-                    cursor.tab(&self.tabs, end, rule, &self.objects);
+                    cursor.tab(&self.tabs, right, rule, &self.objects);
                     if from.0 <= right.0 + EPSILON && cursor.x.0 > right.0 + EPSILON {
                         beyond.get_or_insert(index);
                     }
@@ -2182,7 +2176,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     } else {
                         PastEnd::Reach
                     };
-                    let end = self.tab_end(cursor.x, right);
+                    // Where lines do not wrap, a tab goes to its stop past the end too.
+                    let stop = self.tabs.next(cursor.x).filter(|_| !self.wraps);
+                    let end = stop.map_or(right, |stop| stop.position);
                     cursor.tab(&self.tabs, end, rule, &self.objects)
                 };
                 pieces.push(Piece {
