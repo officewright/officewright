@@ -25,9 +25,12 @@ const LEVELS: usize = 9;
 /// ignores a template showing a deeper level.
 pub(crate) const MAX_LABEL_CHARS: usize = 256;
 
-/// The most characters a label is drawn with, as Word cuts it: `E-list-long-template`
-/// shows 31 of a template of 300 characters, and MS-OI29500 2.1.283 gives 31 as the limit
-/// of the expanded text.
+/// The most characters a label is drawn with: `E-list-long-template` shows 31 of a template of
+/// 300 characters, and MS-OI29500 2.1.283 b gives 31 as the limit of the text with its numbers.
+/// Two hypotheses, since no Word render has a template within the limit whose numbers take the
+/// label past it, or a placeholder of a deeper level past the 31st character: that it is the
+/// written label that is cut, rather than its template alone, and that Word looks for such a
+/// placeholder in the whole template, before the cut.
 pub(crate) const MAX_SHOWN_CHARS: usize = 31;
 
 /// The label of a list item, and what follows it.
@@ -282,9 +285,9 @@ fn read_template(template: &[LevelTextPart]) -> (Vec<Piece>, bool) {
 /// placeholder of a level below the paragraph's makes Word ignore the whole template
 /// (MS-OI29500 2.1.283 c). A legal level writes every number in decimal but that of a
 /// level without numbers (OI 2.1.278 a, b). Words and ordinals are in the language
-/// `language`, the label's: a hypothesis, as fields take theirs, until a Word reference
-/// shows a label in another language (#546). The text ends at [`MAX_SHOWN_CHARS`], and `cut` says when it
-/// does; `departures` how a number is written otherwise than its format says.
+/// `language`, the label's, as Word's are (`E-number-formats-labels`, cases 08 to 13). The
+/// text ends at [`MAX_SHOWN_CHARS`], and `cut` says when it does; `departures` how a number is
+/// written otherwise than its format says.
 fn label_text(
     template: &[Piece],
     legal: bool,
@@ -295,8 +298,6 @@ fn label_text(
 ) -> String {
     let mut text = String::new();
     let mut count = 0;
-    // Whether the template was cut before this label was written from it.
-    let cut_before = *cut;
     for piece in template {
         match *piece {
             Piece::Char(ch) => {
@@ -305,8 +306,8 @@ fn label_text(
             Piece::Level(of) => {
                 let of = usize::from(of);
                 if of > index {
-                    // Nothing is drawn, so nothing is cut at the label's bound.
-                    *cut = cut_before;
+                    // Word draws nothing of the template, however long it is.
+                    *cut = false;
                     return String::new();
                 }
                 let of_level = shown.levels.get(of).copied().flatten();
@@ -326,8 +327,9 @@ fn label_text(
                 let (mut number, departs) = number_text(value, format, language);
                 departures.add(departs);
                 // For 0 in letters or Roman numerals a label has a space where the number
-                // would be (E-number-formats-labels, cases 01 and 03: the dot stands a
-                // space's width in).
+                // would be (E-number-formats-labels, cases 01 and 03, in small letters and
+                // capital numerals: the dot stands a space's width in; that the other two
+                // formats do the same is a hypothesis).
                 let written_zero = matches!(
                     format,
                     NumberFormat::LowerLetter
@@ -874,6 +876,10 @@ mod tests {
             only(0, deeper(200), NumberFormat::Decimal),
             (String::new(), false)
         );
+        // The rest of an ignored template is not reported as cut, however long.
+        let mut long = deeper(200);
+        long.push(literal(&"x".repeat(300)));
+        assert_eq!(only(0, long, NumberFormat::Decimal), (String::new(), false));
         assert_eq!(
             only(0, deeper(300), NumberFormat::Decimal),
             ("x".repeat(MAX_SHOWN_CHARS), true)
@@ -910,7 +916,7 @@ mod tests {
     }
 
     #[test]
-    fn a_label_is_cut_at_31_characters_as_word_cuts_it() {
+    fn a_label_is_cut_at_31_characters() {
         // Word's render of E-list-long-template: "1. --0010 -----0020 -----0030 -" of a
         // template of 300 characters.
         let rest = ". --0010 -----0020 -----0030 -----0040 -----0050 -----0060";
@@ -918,6 +924,16 @@ mod tests {
         assert_eq!(
             only(0, template, NumberFormat::Decimal),
             ("1. --0010 -----0020 -----0030 -".to_owned(), true)
+        );
+        // A short template whose number takes the label past the bound: a hypothesis.
+        let letters = vec![literal("Section "), LevelTextPart::Placeholder(0)];
+        let mut document = Document::default();
+        let long = level(&letters, NumberFormat::UpperLetter).with_start(700);
+        let list = document.add_list(ListDefinition::default().with_levels([long]));
+        let one = document.add_list_instance(ListInstance::new(list));
+        assert_eq!(
+            labels(&mut document, &[(one, 0)]),
+            [format!("Section {}", "X".repeat(23))]
         );
         // A label of 31 characters is whole.
         let whole = only(0, vec![literal(&"x".repeat(31))], NumberFormat::Decimal);

@@ -197,9 +197,8 @@ pub(crate) fn report_list_formats(counters: &Counters, fonts: &mut Fonts<'_>) {
             ReportKind::ValueClamped,
             location,
             format!(
-                "list labels, and the templates they are written from, longer than the layout \
-                 writes are cut there: a label at {} characters, as Word cuts it, a template \
-                 at {}",
+                "list labels longer than {} characters are cut to that length, and the templates \
+                 they are written from are read up to {} characters",
                 crate::lists::MAX_SHOWN_CHARS,
                 crate::lists::MAX_LABEL_CHARS
             ),
@@ -556,8 +555,9 @@ struct Totals {
 
 impl Totals {
     /// The counts of a document of `pages` pages, `by_section` of them in each section of
-    /// `document`: all of them, but one less when the first section has a title page and
-    /// numbers its pages from 0 (MS-OI29500 2.1.489 a). A section counts the page it starts
+    /// `document`: all of them, but one less when the first section has a title page numbered
+    /// 0 (MS-OI29500 2.1.489 a; an odd start raises that number to 1, and the title page then
+    /// counts, a hypothesis like the raise itself). A section counts the page it starts
     /// on when it is continuous, as the section before does (Word's render of
     /// `E-section-continuous-title.docx`; that a section whose first text goes on to the
     /// next page starts there is a hypothesis, see `add_page`). The blank page of an odd or
@@ -567,7 +567,9 @@ impl Totals {
         let count = |section: usize| by_section.get(section).copied().unwrap_or(0);
         let all = u32::try_from(pages).unwrap_or(u32::MAX);
         let less = document.sections().first().is_some_and(|section| {
-            section.title_page() && section.page_numbering().start() == Some(0)
+            section.title_page()
+                && section.page_numbering().start() == Some(0)
+                && section.start() != SectionStart::OddPage
         });
         Self {
             pages: all.saturating_sub(u32::from(less)),
@@ -13286,39 +13288,45 @@ mod tests {
     #[test]
     fn numpages_leaves_out_a_title_page_numbered_0() {
         use crate::ir::{Field, FieldKind, PageNumbering};
-        let document = document(|style| {
-            let footer = vec![
-                Paragraph::new(style)
-                    .with_inlines([Inline::Field(Field::new(FieldKind::NumPages, style))])
-                    .into(),
-            ];
-            vec![
-                Section::new(close_frames())
-                    .with_title_page(true)
-                    .with_page_numbering(PageNumbering::default().with_start(Some(0)))
-                    .with_footers(
-                        HeaderFooterSet::default()
-                            .with_first(footer.clone())
-                            .with_primary(footer),
-                    )
-                    .with_blocks(
-                        (0..3)
-                            .map(|_| {
-                                lines(style, 1, spacing(0.0, 0.0).with_page_break_before(true))
-                            })
-                            .collect::<Vec<Block>>(),
-                    ),
-            ]
-        });
-        let (laid, _) = laid(&document, 100);
-        let laid = laid.expect("pages");
-        let numbers: Vec<u32> = laid.pages.iter().map(|page| page.number).collect();
-        assert_eq!(numbers, [0, 1, 2]);
-        assert!(
-            laid.pages
+        let pages = |start: SectionStart| {
+            let document = document(|style| {
+                let footer = vec![
+                    Paragraph::new(style)
+                        .with_inlines([Inline::Field(Field::new(FieldKind::NumPages, style))])
+                        .into(),
+                ];
+                vec![
+                    Section::new(close_frames())
+                        .with_start(start)
+                        .with_title_page(true)
+                        .with_page_numbering(PageNumbering::default().with_start(Some(0)))
+                        .with_footers(
+                            HeaderFooterSet::default()
+                                .with_first(footer.clone())
+                                .with_primary(footer),
+                        )
+                        .with_blocks(
+                            (0..3)
+                                .map(|_| {
+                                    lines(style, 1, spacing(0.0, 0.0).with_page_break_before(true))
+                                })
+                                .collect::<Vec<Block>>(),
+                        ),
+                ]
+            });
+            let (laid, _) = laid(&document, 100);
+            let shown = |page: &Page| (page.number, texts(page).first().cloned());
+            laid.expect("pages")
+                .pages
                 .iter()
-                .all(|page| texts(page).first().map(String::as_str) == Some("2"))
-        );
+                .map(shown)
+                .collect::<Vec<_>>()
+        };
+        let of = |numbers: [u32; 3], total: &str| numbers.map(|n| (n, Some(total.to_owned())));
+        assert_eq!(pages(SectionStart::NextPage), of([0, 1, 2], "2"));
+        assert_eq!(pages(SectionStart::EvenPage), of([0, 1, 2], "2"));
+        // An odd start numbers the title page 1, so it counts, and no number is past the total.
+        assert_eq!(pages(SectionStart::OddPage), of([1, 2, 3], "3"));
     }
 
     #[test]
@@ -13474,7 +13482,10 @@ mod tests {
         let places: Vec<String> = report
             .iter()
             .filter(|entry| {
-                entry.kind() == ReportKind::ValueClamped && entry.message().contains("list labels")
+                entry.kind() == ReportKind::ValueClamped
+                    && entry.message()
+                        == "list labels longer than 31 characters are cut to that length, and the \
+                            templates they are written from are read up to 256 characters"
             })
             .map(|entry| entry.location().to_string())
             .collect();
