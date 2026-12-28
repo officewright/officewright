@@ -38,7 +38,8 @@ section.
 
 **Tables.** Columns are fitted to their content as Word fits them, or take the grid's widths
 in fixed layout. Merged cells, borders and shading are drawn, rows are cut across pages, and
-the header rows are repeated. Floating tables stand at their place.
+the header rows are repeated. Floating tables stand at their place, are cut at the foot of the
+page and move apart where they may not overlap.
 
 **Pictures and shapes.** PNG, JPEG, EMF and WMF pictures and text boxes stand in the line or
 where they are anchored, with the text around them; text boxes have their paragraphs,
@@ -109,8 +110,9 @@ listed here, such as pictures in raised or lowered text, which are drawn on the 
 | The content of a cell merged into the one above | nothing |
 | Rows that a vertically merged cell ties together, across pages | the rows whole on the next page |
 | Rows of a table in a table cell, across pages | the rows whole on the next page, without repeated header rows |
-| Floating tables that their page has no room for, that stand in a table cell, have no paragraph right after them or hold the reference of a footnote | the table in the text |
-| Floating tables that may not overlap | tables that may overlap |
+| Floating tables that stand in a table cell, have no paragraph right after them or hold the reference of a footnote | the table in the text |
+| Floating tables that the rest of their page has no room for, where several stand before one paragraph or one is aligned at the foot of the page or of the margins | the tables in the text |
+| Floating tables of headers and footers that may not overlap | tables that may overlap |
 
 ### Pictures, shapes and text boxes
 
@@ -132,7 +134,7 @@ listed here, such as pictures in raised or lowered text, which are drawn on the 
 | Turned or mirrored EMF and WMF pictures | upright pictures |
 | Pictures turned by a quarter, in their line and for the text around them | the room of the upright picture |
 | Bitmaps, patterns and gradients inside EMF and WMF pictures | the lines, filled shapes and text of the picture; a grey box where it holds nothing else |
-| EMF and WMF pictures with text that cannot all be drawn, such as right-to-left text | a grey box |
+| EMF and WMF pictures with text that cannot all be drawn, such as right-to-left text, or with text in a font with CFF outlines at the edge of a crop | a grey box |
 | Pictures in formats other than PNG, JPEG, EMF and WMF | a grey box |
 | Outlines and colour adjustments of pictures | the plain picture |
 | What a crop cuts off a JPEG picture that is damaged or of a rare kind, or off pictures that would take too much time or memory to cut | hidden, but it can still be taken out of the PDF |
