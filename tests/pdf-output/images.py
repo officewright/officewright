@@ -46,10 +46,27 @@ def _filter(kind, row, previous, bpp):
     return bytes(out)
 
 
-def png(width, height, color_type, bits, rows, palette=None, transparency=None, interlaced=False, filters=(0,)):
+# What the files `hidden.png` and `hidden.jpg` hold beside their pictures, invented.
+HIDDEN = b"taken by Ada Example near 12.34 N 56.78 E"
+
+
+def png(
+    width,
+    height,
+    color_type,
+    bits,
+    rows,
+    palette=None,
+    transparency=None,
+    interlaced=False,
+    filters=(0,),
+    below=b"",
+    after=b"",
+):
     """A PNG file. `rows` gives the samples of each row, already at the bit depth, as a
     list of lists of pixels, each a tuple of samples. The rows use the filter types of
-    `filters` in turn."""
+    `filters` in turn. The data of the image goes on with `below` after them, and `after`
+    follows the zlib stream."""
 
     def chunk(kind, body):
         return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
@@ -93,7 +110,7 @@ def png(width, height, color_type, bits, rows, palette=None, transparency=None, 
         out += chunk(b"PLTE", bytes(c for entry in palette for c in entry))
     if transparency is not None:
         out += chunk(b"tRNS", transparency)
-    out += chunk(b"IDAT", zlib_stored(data))
+    out += chunk(b"IDAT", zlib_stored(data + below) + after)
     out += chunk(b"IEND", b"")
     return out
 
@@ -144,6 +161,27 @@ def jpeg(width, height, blocks, adobe=None):
     scan = bytes(int(bits[i : i + 8], 2) for i in range(0, len(bits), 8))
     out += scan.replace(b"\xff", b"\xff\x00")
     return out + b"\xff\xd9"
+
+
+def hiding(data):
+    """The JPEG file `data`, made here, with what others hide in one before each of its segments:
+    EXIF data, a comment and a thumbnail; and after its end another image."""
+
+    def segment(code, body):
+        return bytes([0xFF, code]) + struct.pack(">H", len(body) + 2) + body
+
+    hidden = segment(0xE1, b"Exif\0\0MM\0\x2a" + HIDDEN) + segment(0xFE, HIDDEN)
+    hidden += segment(0xE0, b"JFXX\0\x10" + HIDDEN)
+    out = data[:2]
+    at = 2
+    while data[at + 1] != 0xD9:
+        end = at + 2 + struct.unpack(">H", data[at + 2 : at + 4])[0]
+        if data[at + 1] == 0xDA:
+            while data[end] != 0xFF or data[end + 1] == 0 or 0xD0 <= data[end + 1] <= 0xD7:
+                end += 1
+        out += hidden + data[at:end]
+        at = end
+    return out + hidden + data[at:] + data[:2] + hidden
 
 
 def ycbcr(r, g, b):
@@ -264,6 +302,13 @@ def samples():
         ("alpha-decoded.png", png(64, 63, 6, 8, ramps, interlaced=True, filters=(0, 1, 2, 3, 4)), masked),
         ("photo.jpg", PHOTO, [("image", 61, 45, "rgb", 3, 8, "jpeg")]),
         ("photo-progressive.jpg", PHOTO_PROGRESSIVE, [("image", 61, 45, "rgb", 3, 8, "jpeg")]),
+        # The pictures of filtered.png and photo-progressive.jpg, in files that hold more.
+        (
+            "hidden.png",
+            png(64, 63, 2, 8, noise, filters=(0, 1, 2, 3, 4), below=HIDDEN * 9, after=HIDDEN),
+            [("image", 64, 63, "rgb", 3, 8, "image")],
+        ),
+        ("hidden.jpg", hiding(PHOTO_PROGRESSIVE), [("image", 61, 45, "rgb", 3, 8, "jpeg")]),
     ]
 
 
