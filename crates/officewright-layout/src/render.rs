@@ -939,7 +939,8 @@ impl Painter<'_, '_, '_> {
         }
         match uncut {
             Some(pdf::Uncut::Jpeg) => self.unsupported(
-                "the parts cut off cropped JPEG pictures are hidden, but stay in the PDF",
+                "the parts cut off cropped JPEG pictures that are damaged or of a rare kind are \
+                 hidden, but stay in the PDF",
             ),
             Some(_) => self.unsupported(
                 "the parts cut off cropped pictures that would take too much time or memory to \
@@ -2578,7 +2579,18 @@ mod tests {
     }
 
     #[test]
-    fn a_cropped_jpeg_image_is_clipped_and_what_stays_hidden_in_the_pdf_is_reported() {
+    fn a_cropped_jpeg_image_is_cut_to_the_pixels_left() {
+        let mut document = Document::default();
+        let data = crate::ir::ImageData::new(ImageFormat::Jpeg, images::tests::jpeg());
+        let jpeg = document.add_image(data);
+        let (drawn, all) = cropped(&document, jpeg, Crop::default().with_left(0.5));
+        assert_eq!(sizes(&drawn), [(8, 8)]);
+        assert_eq!(clipped(&drawn), ["image 10.00 140.00 40.00 40.00"]);
+        assert_eq!(all.len(), 0);
+    }
+
+    #[test]
+    fn a_damaged_cropped_jpeg_image_is_clipped_and_what_stays_in_the_pdf_is_reported() {
         let mut document = Document::default();
         let jpeg = document.add_image(crate::ir::ImageData::new(ImageFormat::Jpeg, JPEG.to_vec()));
         let (drawn, all) = cropped(&document, jpeg, Crop::default().with_left(0.5));
@@ -2591,7 +2603,8 @@ mod tests {
                 "end".to_owned()
             ]
         );
-        let hidden = "the parts cut off cropped JPEG pictures are hidden, but stay in the PDF";
+        let hidden = "the parts cut off cropped JPEG pictures that are damaged or of a rare \
+                      kind are hidden, but stay in the PDF";
         assert_eq!(all, [hidden]);
         // Nothing is cut off a picture whose crop only adds room.
         let (drawn, all) = cropped(&document, jpeg, Crop::default().with_left(-0.5));

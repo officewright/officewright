@@ -846,6 +846,7 @@ fn takes_a_program_found_by_an_alias_or_as_a_metric_compatible_substitute() {
     for (family, name) in [
         ("Times New Roman  ", "Times New Roman CYR"),
         ("Liberation Sans  ", "Arial"),
+        ("Gelasio          ", "Georgia"),
     ] {
         let document = embedding(&[(name, &named(&test_font(), family))]);
         let (_, report) = document.save_pdf_bytes(&without_system_fonts()).unwrap();

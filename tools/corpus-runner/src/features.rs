@@ -313,7 +313,8 @@ mod tests {
                 Class::Required("pictures"),
             ),
             (
-                "the parts cut off cropped JPEG pictures are hidden, but stay in the PDF",
+                "the parts cut off cropped JPEG pictures that are damaged or of a rare kind are \
+                 hidden, but stay in the PDF",
                 Class::Required("pictures"),
             ),
             (

@@ -470,8 +470,9 @@ class AbiTest(unittest.TestCase):
         book = self.new_book()
         added = c_size_t()
         self.check(lib.ow_font_book_add_dir(book, str(FONTS).encode(), byref(added)))
-        # Carlito and Liberation Sans, Serif and Mono in four styles each, and Noto Sans.
-        self.assertEqual(added.value, 17)
+        # Carlito, Gelasio and Liberation Sans, Serif and Mono in four styles each, and Noto
+        # Sans.
+        self.assertEqual(added.value, 21)
         resolver = self.resolver(book)
 
         self.resolve(resolver, "Liberation Sans")
@@ -492,6 +493,24 @@ class AbiTest(unittest.TestCase):
         self.check(lib.ow_pdf_document_from_text("Привет".encode(), 595.0, 842.0, arial, 12.0, byref(doc)))
         self.addCleanup(lib.ow_pdf_document_free, doc)
         self.assertIn(b"+LiberationSans", self.save_bytes(doc))
+
+    def test_sets_all_the_letters_of_text_that_asks_for_georgia(self):
+        # Gelasio of tests/fonts has Georgia's widths, but no Cyrillic letters and few Greek
+        # ones, and all the text is in one font.
+        book = self.new_book()
+        added = c_size_t()
+        self.check(lib.ow_font_book_add_dir(book, str(FONTS).encode(), byref(added)))
+        resolver = self.resolver(book)
+        georgia = self.resolve(resolver, "Georgia")
+        self.assertEqual(
+            self.substitutions(resolver),
+            [(OW_RESOLUTION_FALLBACK, '"Georgia" → "Liberation Serif" (fallback; not installed)')],
+        )
+        doc = c_void_p()
+        text = "Contract, Договір № 25, Συμφωνία ●"
+        self.check(lib.ow_pdf_document_from_text(text.encode(), 595.0, 842.0, georgia, 12.0, byref(doc)))
+        self.addCleanup(lib.ow_pdf_document_free, doc)
+        self.assertIn(b"+LiberationSerif", self.save_bytes(doc))
 
     def test_styles_a_family_without_some_faces_as_word_does(self):
         # Liberation Sans without its Italic face: italic text slants Regular, as Word

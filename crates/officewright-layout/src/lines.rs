@@ -21,7 +21,7 @@ use crate::ir::{
     TabLeader,
 };
 use crate::itemize::{InlinePath, Item, Itemized, TextRun, drawn_size, report_shaped, request};
-use crate::metrics::{LineMetrics, TypoRule, line_metrics};
+use crate::metrics::{LineMetrics, StandInLine, TypoRule, line_metrics};
 use crate::report::{Location, ReportKind};
 use crate::shape::{ShapedRun, Shaper, ShapingFace};
 use crate::tabs::{Stop, TabStops};
@@ -2563,9 +2563,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         let Some(Item::Text(run)) = self.itemized.items.get(item) else {
             return no_font(Pt(10.0));
         };
-        let size = run.formatted_size;
+        let (size, line_height) = (run.formatted_size, run.line_height);
         match run.face.and_then(|id| self.fonts.face(id)) {
-            Some(face) => line_metrics(face.face(), size, TypoRule::default()),
+            Some(face) => {
+                line_metrics(face.face(), size, TypoRule::default()).standing_in(line_height, size)
+            }
             None => no_font(size),
         }
     }
@@ -2585,21 +2587,25 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             .cloned()
             .unwrap_or_default();
         let face = run.face.and_then(|id| self.fonts.face(id));
-        drawn_descent(&style, face.as_deref(), (run.size, run.formatted_size))
+        drawn_descent(
+            &style,
+            (face.as_deref(), run.line_height),
+            (run.size, run.formatted_size),
+        )
     }
 
     /// How far the glyphs of the leader of a tab in run style `id` reach below the line's
     /// baseline, as [`glyph_descent`](Self::glyph_descent) gives it for text of that style.
     fn leader_descent(&mut self, id: RunStyleId) -> f64 {
         let style = self.document.run_style(id).cloned().unwrap_or_default();
-        let (face, formatted) = self.style_face(id);
+        let (face, formatted, line_height) = self.style_face(id);
         let drawn = drawn_size(
             &style,
             formatted,
             false,
             face.as_deref().map(ShapingFace::face),
         );
-        drawn_descent(&style, face.as_deref(), (drawn, formatted))
+        drawn_descent(&style, (face.as_deref(), line_height), (drawn, formatted))
     }
 
     /// How far text item `item` is raised (positive) or lowered by its position
@@ -2617,9 +2623,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
 
     /// The vertical metrics of text in run style `id`, in the face of its first font.
     fn style_metrics(&mut self, id: RunStyleId) -> LineMetrics {
-        let (face, size) = self.style_face(id);
+        let (face, size, line_height) = self.style_face(id);
         match face {
-            Some(face) => line_metrics(face.face(), size, TypoRule::default()),
+            Some(face) => {
+                line_metrics(face.face(), size, TypoRule::default()).standing_in(line_height, size)
+            }
             None => no_font(size),
         }
     }
@@ -2655,8 +2663,12 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 .is_some_and(|face| face.face().is_symbol())
     }
 
-    /// The face of run style `id`, chosen as for its text, and its size.
-    fn style_face(&mut self, id: RunStyleId) -> (Option<Arc<ShapingFace>>, Pt) {
+    /// The face of run style `id`, chosen as for its text, its size, and the line height of
+    /// the font it stands in for (`Choice::line_height`).
+    fn style_face(
+        &mut self,
+        id: RunStyleId,
+    ) -> (Option<Arc<ShapingFace>>, Pt, Option<StandInLine>) {
         let style = self.document.run_style(id).cloned().unwrap_or_default();
         let complex = style.complex_script() || style.rtl();
         let (family, size, bold, italic) = if complex {
@@ -2675,21 +2687,25 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             )
         };
         let choice = self.fonts.choose(family, bold, italic);
-        (choice.face.and_then(|id| self.fonts.face(id)), size)
+        let face = choice.face.and_then(|id| self.fonts.face(id));
+        (face, size, choice.line_height)
     }
 }
 
 /// How far glyphs of `style` and `face` reach below the baseline of their line: the descent
-/// of the face at `drawn`, the size they are drawn at, less their rise, which goes by
-/// `formatted`, the size their formatting gives.
+/// of the face at `drawn`, the size they are drawn at, or that of the font it stands in for
+/// where `line_height` gives it, less their rise, which goes by `formatted`, the size their
+/// formatting gives.
 fn drawn_descent(
     style: &RunStyle,
-    face: Option<&ShapingFace>,
+    (face, line_height): (Option<&ShapingFace>, Option<StandInLine>),
     (drawn, formatted): (Pt, Pt),
 ) -> f64 {
     let metrics = face.map_or_else(
         || no_font(drawn),
-        |face| line_metrics(face.face(), drawn, TypoRule::default()),
+        |face| {
+            line_metrics(face.face(), drawn, TypoRule::default()).standing_in(line_height, drawn)
+        },
     );
     metrics.descent.0 - rise_at(style, formatted, face)
 }
@@ -3919,6 +3935,57 @@ mod tests {
         let bottom = a.descent.0.max(b.descent.0);
         assert!((line.height.0 - (top + bottom)).abs() < 1e-9, "{line:?}");
         assert!((line.baseline.0 - top).abs() < 1e-9, "{line:?}");
+    }
+
+    #[test]
+    fn lines_in_a_stand_in_for_georgia_are_as_high_as_word_s_in_georgia() {
+        use crate::testing::with_family;
+        // Word sets lines in Georgia 1.1361 em apart (`E-line-fonts.docx`): so do lines in
+        // the font that stands in for it, with text and without, while text in that font
+        // under its own name keeps the font's 1.15 em.
+        let book = book(vec![with_family(minimal(), "Liberation Serif")]);
+        for (family, text, leader, height, baseline) in [
+            ("Georgia", "A", TabLeader::None, 13.6332, 11.016),
+            ("Georgia", "", TabLeader::None, 13.6332, 11.016),
+            ("Georgia", "", TabLeader::Dot, 13.6332, 11.016),
+            ("Liberation Serif", "A", TabLeader::None, 13.8, 10.8),
+            ("Liberation Serif", "", TabLeader::Dot, 13.8, 10.8),
+        ] {
+            let mut document = Document::default();
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new(family))
+                    .with_size(Pt(12.0)),
+            );
+            let typed = (!text.is_empty()).then(|| Inline::text(text, style));
+            let tab = (leader != TabLeader::None).then(|| Inline::tab(style));
+            let stop = crate::ir::TabStop::default().with_position(Pt(100.0));
+            let paragraph = Paragraph::new(style)
+                .with_props(ParagraphProps::default().with_tabs([stop.with_leader(leader)]))
+                .with_inlines(typed.into_iter().chain(tab));
+            let layout = lay_out(
+                &document,
+                &paragraph,
+                Pt(200.0),
+                &mut Fonts::new(&book),
+                &mut Shaper::new(),
+                &Location::default(),
+            );
+            let line = layout.lines.first().expect("a line");
+            assert!((line.height.0 - height).abs() < 1e-9, "{family}: {line:?}");
+            // Word's baseline in Georgia is 0.918 em below the top of the line, as the
+            // shading of `E-line-fonts.docx` shows it; the face's own is at its 0.9 em.
+            assert!(
+                (line.baseline.0 - baseline).abs() < 1e-9,
+                "{family}: {line:?}"
+            );
+            // The glyphs reach as far down as the line does: whether a line still fits on its
+            // page goes by Georgia's descent too, for text and for the dots of a leader.
+            assert!(
+                (line.glyph_descent.0 - (height - baseline)).abs() < 1e-9,
+                "{family}: {line:?}"
+            );
+        }
     }
 
     #[test]

@@ -1141,6 +1141,9 @@ pub unsafe extern "C" fn ow_font_resolver_new(
 /// face lacks is synthetic, italic before taking a face of another weight, as Word does,
 /// and a family with no regular face installed gives regular text its bold one. Every
 /// such substitution is added to the resolver's report (`ow_font_resolver_substitution`).
+/// Georgia gets a common serif font: Gelasio has its widths, but no Cyrillic letters and
+/// few Greek ones, and only a document converted with `ow_doc_document_save_pdf_path` or
+/// `ow_doc_document_save_pdf_bytes` can have those drawn in another font.
 /// `ow_pdf_document_add_text` draws the synthetic styles on top of the face: italic
 /// slanted by a third about the baseline, bold filled and stroked with a stroke a
 /// thirtieth of the size wide.

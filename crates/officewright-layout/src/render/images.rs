@@ -209,6 +209,24 @@ pub(super) mod tests {
         file
     }
 
+    /// The coded data of [`jpeg`]: differences of -1024 and 2040 between DC coefficients.
+    const JPEG_DATA: &[u8] = b"\x9F\xFA\xFF\x00\x0F";
+
+    /// A greyscale JPEG file of two blocks of 8 by 8 pixels, black and white.
+    pub(in crate::render) fn jpeg() -> Vec<u8> {
+        let mut file = b"\xFF\xD8\xFF\xDB\0\x43\0".to_vec();
+        file.extend([1; 64]);
+        file.extend(b"\xFF\xC0\0\x0B\x08\0\x08\0\x10\x01\x01\x11\0");
+        // The codes of the sizes 10 and 11 of a DC coefficient, 0 and 10, and that of the
+        // end of a block, 0.
+        file.extend(b"\xFF\xC4\0\x15\0\x01\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x0A\x0B");
+        file.extend(b"\xFF\xC4\0\x14\x10\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+        file.extend(b"\xFF\xDA\0\x08\x01\x01\0\0\x3F\0");
+        file.extend(JPEG_DATA);
+        file.extend(b"\xFF\xD9");
+        file
+    }
+
     /// Two ids to keep images under.
     fn ids() -> [ImageId; 2] {
         let mut document = Document::default();
@@ -300,6 +318,31 @@ pub(super) mod tests {
             images.cropped(id, beside, load),
             Ok(Cropped::Nothing)
         ));
+    }
+
+    #[test]
+    fn a_jpeg_image_is_cut_unless_it_is_damaged_or_the_allowance_is_used_up() {
+        let quarter = Crop::default().with_left(0.25);
+        let half = Crop::default().with_left(0.5);
+        let mut damaged = jpeg();
+        // The code of the first block becomes one the table does not have.
+        let data = damaged.len() - 2 - JPEG_DATA.len();
+        damaged[data] = 0xFE;
+        let widths = |file: &[u8], allowance: pdf::ImageAllowance| {
+            let [id, _] = ids();
+            let mut images = Images::new([(id, quarter), (id, half)]);
+            images.allowance = allowance;
+            let load = || Ok(file.into());
+            [quarter, half].map(|crop| left(images.cropped(id, crop, load)))
+        };
+        let allowance = pdf::ImageAllowance::default;
+        assert_eq!(widths(&jpeg(), allowance()), [Ok(12), Ok(8)]);
+        assert_eq!(widths(&damaged, allowance()), [Err(pdf::Uncut::Jpeg); 2]);
+        for (work, room) in [(10, usize::MAX), (u64::MAX, 10)] {
+            let little = allowance().with_cutting(work, room);
+            let refused = [Err(pdf::Uncut::Allowance); 2];
+            assert_eq!(widths(&jpeg(), little), refused);
+        }
     }
 
     #[test]

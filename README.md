@@ -53,12 +53,14 @@ but elsewhere too: lines and page breaks do not yet always fall where Word puts 
 
 It follows Word's rules for laying out text: the fonts the document embeds come first,
 then those you give and the system's, then for a missing font its metric-compatible
-substitute (Carlito for Calibri, Liberation for Arial, Times New Roman and Courier New)
-if it is installed or given, else one of similar design, the font the document gives as
-its other name, or a common font of the same kind; text is shaped with HarfRust, or
-without kerning and ligatures from a font whose layout tables it cannot use; lines break
-and paragraphs are spaced, kept together and kept from widows as in Word; each section
-gets its page size and margins, headers, footers and page numbers.
+substitute (Carlito for Calibri, Gelasio for Georgia, Liberation for Arial, Times New
+Roman and Courier New) if it is installed or given, else one of similar design, the font
+the document gives as its other name, or a common font of the same kind; characters the
+font lacks, such as the Cyrillic letters of text in Gelasio, are drawn in another; text
+is shaped with HarfRust, or without kerning and ligatures from a font whose layout tables
+it cannot use; lines break and paragraphs are spaced, kept together and kept from widows
+as in Word; each section gets its page size and margins, headers, footers and page
+numbers.
 List items get their numbers and bullets, counted as Word counts them. Tables get their
 columns fitted to their content as Word fits them (the grid's widths in fixed layout),
 merged cells, borders and shading, and their rows are cut across pages with the header
@@ -102,8 +104,8 @@ The main things not laid out yet:
   shadow, glow, reflection and emphasis marks;
 - right-to-left text (Arabic, Hebrew) in its reading order, and vertical text;
 - links, which keep their look but cannot be clicked, and automatic hyphenation;
-- what a crop cuts off a JPEG picture, which is hidden, but can still be taken out of the
-  PDF ([#827](https://github.com/officewright/officewright/issues/827));
+- what a crop cuts off a JPEG picture that is damaged or of a rare kind, which is hidden,
+  but can still be taken out of the PDF;
 - rotated or mirrored pictures, which are drawn upright and not mirrored, pictures in
   formats other than PNG and JPEG, such as the WMF and EMF previews most embedded objects
   are shown by, which are drawn as grey boxes, and the outlines and colour adjustments of
