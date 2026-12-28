@@ -42,9 +42,13 @@ function Stop-Dummy($Process) {
 }
 
 function Stop-Tree($Process) {
-    # cmd.exe with its ping.exe child.
+    # cmd.exe with its ping.exe child. taskkill writes an error for a process that ends by
+    # itself meanwhile, and under 'Stop' Windows PowerShell 5.1 ends the script at the first
+    # line a program writes to a redirected stderr; what counts is that the process is gone.
+    $ErrorActionPreference = 'Continue'
     $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
     if (-not $Process.HasExited) { & $taskkill /PID $Process.Id /F /T 2>&1 | Out-Null }
+    if (-not $Process.WaitForExit(15000)) { throw "process $($Process.Id) is still running" }
 }
 
 $temp = Join-Path ([System.IO.Path]::GetTempPath()) ("make-reference-test-" + [guid]::NewGuid())
@@ -102,6 +106,12 @@ try {
     } finally {
         foreach ($process in @($before, $marked, $unmarked)) { Stop-Tree $process }
     }
+    # The stand-in says that a process runs which has ended, as one that ends while it is stopped.
+    $ended = New-Object PSObject -Property @{ Id = $before.Id; HasExited = $false }
+    $ended | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($Milliseconds) $before.WaitForExit($Milliseconds) }
+    $thrown = ''
+    try { Stop-Tree $ended } catch { $thrown = $_.Exception.Message }
+    Check 'stopping a process that ends meanwhile is no error' ($thrown -eq '') $thrown
 
     # Verified stops.
     $dummy = Start-Dummy
@@ -173,16 +183,16 @@ try {
 
     # A call that stays blocked after the process was stopped: the step reports 'stuck'. The
     # call is one PowerShell cannot interrupt, as a COM call into a hung Word is; it ends by
-    # itself after 30 seconds. The step is reported after the time-out and the grace period of
+    # itself after 45 seconds. The step is reported after the time-out and the grace period of
     # 15 seconds, without waiting for the call: disposing its PowerShell would wait until then.
     $worker = New-WordWorker $progress
     $dummy = Start-Dummy
     try {
         $clock = [System.Diagnostics.Stopwatch]::StartNew()
-        $result = Invoke-WordStep $worker '$progress.Step = ''saving''; [System.Threading.Thread]::Sleep(30000)' @() 2 { @($dummy.Id) } $progress
+        $result = Invoke-WordStep $worker '$progress.Step = ''saving''; [System.Threading.Thread]::Sleep(45000)' @() 2 { @($dummy.Id) } $progress
         $seconds = $clock.Elapsed.TotalSeconds
         Check 'a step still blocked after the stop is reported as stuck' ($result.Status -eq 'stuck') "$($result.Status): $($result.Message)"
-        Check 'being stuck is reported without waiting for the blocked call' ($seconds -lt 25) "$seconds s"
+        Check 'being stuck is reported without waiting for the blocked call' ($seconds -lt 40) "$seconds s"
     } finally {
         Stop-Dummy $dummy
         $worker.Runspace.Dispose()
