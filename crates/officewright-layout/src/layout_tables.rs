@@ -2,9 +2,10 @@
 //! counted before the face is given to it, so that a damaged face cannot hold the layout
 //! up for seconds (issue #255).
 //!
-//! HarfRust (pinned at 0.14.0) reads `GSUB`, `GPOS` and `GDEF` lazily, and checks nothing
+//! HarfRust (pinned at 0.16.0) reads `GSUB`, `GPOS` and `GDEF` lazily, and checks nothing
 //! before: HarfBuzz checks a table within a budget and drops it when the check takes more,
-//! HarfRust has no such check. The first time HarfRust applies a lookup, it reads every
+//! HarfRust only drops a lookup whose reading uses up an allowance of its own, of 4 to 128
+//! million steps a table. The first time HarfRust applies a lookup, it reads every
 //! subtable of it (`LookupInfo::new`, `SubtableInfo::new`) and walks what each subtable's
 //! offsets lead to: the coverage, every pair-value record of every pair set, every rule of
 //! every rule set and, for each rule of a class-based context, every glyph of its class
@@ -23,6 +24,10 @@
 //! counting stops at a limit, so the check takes time in proportion to the table and the
 //! limits. When HarfRust is upgraded, the walks counted here must be checked against it
 //! again.
+//!
+//! It does not count the forms of these tables with glyph ids and offsets of 24 bits, for
+//! fonts of more than 65,536 glyphs, which HarfRust reads since 0.16.0: a face that has one
+//! is refused as one past the limits. None of 1,015 font files looked at has any.
 //!
 //! The limits were calibrated on 755 layout tables of 435 font files (`tests/fonts`, a
 //! Linux and a Windows installation, CJK and variable collections included): the most
@@ -64,6 +69,10 @@ const MAX_LIGATURE_WORK: u64 = 16_384;
 /// The widest span of glyphs HarfRust keeps a mark glyph set of as a page of bits
 /// (`MARK_GLYPH_SET_PAGE_BITS` in harfrust 0.14.0).
 const MARK_SET_PAGE: u64 = 512;
+
+/// The work of a structure in one of the forms with glyph ids and offsets of 24 bits, which
+/// HarfRust 0.16.0 reads and this module does not: more than any table may take.
+const UNCOUNTED: u64 = 1 << 40;
 
 /// Whether HarfRust may be given face `index` of the font file `data`: its `GSUB`,
 /// `GPOS` and `GDEF` tables each appear at most once, and the work HarfRust does with each
@@ -347,6 +356,15 @@ impl<'a> Counter<'a> {
     /// The lookups of a `GSUB` or `GPOS` table: each entry of the lookup list, and each
     /// subtable of its lookup. Returns whether they stay within the limits.
     fn lookups(&mut self) -> bool {
+        // From version 1.2 the header may name a script, a feature and a lookup list with
+        // offsets of 32 bits, which stand in for the others: this module counts nothing in
+        // that form either.
+        let version = u16_at(self.table, 0).zip(u16_at(self.table, 2));
+        if version.is_some_and(|(major, minor)| major == 1 && minor >= 2)
+            && [14, 18, 22].map(|at| u32_at(self.table, at)) != [Some(0); 3]
+        {
+            return false;
+        }
         let Some(list) = self.offset(0, 8) else {
             return true;
         };
@@ -487,6 +505,7 @@ impl<'a> Counter<'a> {
                     1 + span.min(MARK_SET_PAGE)
                 })
                 .sum(),
+            Some(3 | 4) => UNCOUNTED,
             _ => 0,
         }
     }
@@ -510,6 +529,8 @@ impl<'a> Counter<'a> {
                 }
                 _ => 0,
             }
+        } else if of_24_bits(self.gsub, kind, format) {
+            UNCOUNTED
         } else {
             match (self.gsub, kind, format) {
                 // Single, multiple, alternate and reverse chained substitution; single
@@ -624,6 +645,7 @@ impl<'a> Counter<'a> {
         match u16_at(self.table, at) {
             Some(1) if self.fits(at, 4 + 2 * count) => count as u64,
             Some(2) if self.fits(at, 4 + 6 * count) => count as u64,
+            Some(3 | 4) => UNCOUNTED,
             _ => 0,
         }
     }
@@ -650,6 +672,7 @@ impl<'a> Counter<'a> {
                     0
                 }
             }
+            Some(3 | 4) => UNCOUNTED,
             _ => 0,
         };
         self.class_defs.insert(at, glyphs);
@@ -689,6 +712,22 @@ impl<'a> Counter<'a> {
         at.checked_add(len)
             .is_some_and(|end| end <= self.table.len())
     }
+}
+
+/// Whether subtables of lookup type `kind` of `GSUB`, or of `GPOS` if not `gsub`, have
+/// glyph ids and offsets of 24 bits in the form `format`.
+fn of_24_bits(gsub: bool, kind: u16, format: u16) -> bool {
+    matches!(
+        (gsub, kind, format),
+        (_, 1, 3 | 4)
+            | (true, 2..=4 | 8, 2)
+            | (true, 5, 4..=6)
+            | (true, 6, 4 | 5)
+            | (false, 2, 3 | 4)
+            | (false, 3..=6, 2)
+            | (false, 7, 4..=6)
+            | (false, 8, 4 | 5)
+    )
 }
 
 /// The big-endian `u16` at byte `at` of `data`.
@@ -1013,6 +1052,82 @@ mod tests {
         let mut old = gdef(280);
         old[3] = 0;
         assert!(within(b"GDEF", &old));
+    }
+
+    #[test]
+    fn tables_with_glyph_ids_of_24_bits_are_refused() {
+        // Issue #405: HarfRust applies them, and nothing counts their work. Each lookup type
+        // with its first form of 24 bits, the last, and the last form before those.
+        let gsub = [
+            (1, 3, 4, 2),
+            (2, 2, 2, 1),
+            (3, 2, 2, 1),
+            (4, 2, 2, 1),
+            (5, 4, 6, 3),
+            (6, 4, 5, 3),
+            (8, 2, 2, 1),
+        ];
+        let gpos = [
+            (1, 3, 4, 2),
+            (2, 3, 4, 2),
+            (3, 2, 2, 1),
+            (4, 2, 2, 1),
+            (5, 2, 2, 1),
+            (6, 2, 2, 1),
+            (7, 4, 6, 3),
+            (8, 4, 5, 3),
+        ];
+        let empty = |format: u16| be(&[format, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        for (tag, kinds, extension) in [(b"GSUB", &gsub[..], 7), (b"GPOS", &gpos[..], 9)] {
+            for &(kind, first, last, before) in kinds {
+                for format in first..=last {
+                    let wide = shared(kind, 1, 1, &empty(format));
+                    assert!(!within(tag, &wide), "{kind} {format}");
+                    let mut extended = be(&[1, kind, 0, 8]);
+                    extended.extend(empty(format));
+                    let extended = shared(extension, 1, 1, &extended);
+                    assert!(!within(tag, &extended), "{kind} {format}");
+                }
+                let narrow = shared(kind, 1, 1, &empty(before));
+                assert!(within(tag, &narrow), "{kind} {before}");
+            }
+        }
+    }
+
+    #[test]
+    fn coverages_and_classes_with_glyph_ids_of_24_bits_are_refused() {
+        for (format, refused) in [(2, false), (3, true), (4, true), (5, false)] {
+            let empty = [format, 0, 0, 0];
+            // A single substitution by its coverage, contexts by their classes, and a mark
+            // glyph set.
+            let coverage = [&[1, 6, 0][..], &empty].concat();
+            assert_eq!(!within(b"GSUB", &shared(1, 1, 1, &be(&coverage))), refused);
+            let classes = [&[2, 0, 10, 1, 18][..], &empty, &[1, 4, 1, 0]].concat();
+            assert_eq!(!within(b"GSUB", &shared(5, 1, 1, &be(&classes))), refused);
+            let sets = [&[1, 2, 0, 0, 0, 0, 14, 1, 1, 0, 8][..], &empty].concat();
+            assert_eq!(!within(b"GDEF", &be(&sets)), refused);
+        }
+    }
+
+    #[test]
+    fn lists_with_offsets_of_32_bits_are_refused() {
+        // Issue #405: a header of version 1.2 may name a script, a feature and a lookup list
+        // that HarfRust reads in place of the others.
+        for tag in [b"GSUB", b"GPOS"] {
+            for list in 0..3 {
+                let mut table = be(&[1, 2, 0, 0, 0, 0, 0]);
+                for each in 0..3 {
+                    table.extend(be(&[0, if each == list { 26 } else { 0 }]));
+                }
+                table.extend(be(&[0]));
+                assert!(!within(tag, &table), "{list}");
+                // Version 1.1 has no such lists.
+                table[3] = 1;
+                assert!(within(tag, &table), "{list}");
+            }
+            // A header of version 1.2 that names none of them.
+            assert!(within(tag, &be(&[1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])));
+        }
     }
 
     #[test]

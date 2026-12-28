@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -576,14 +577,43 @@ const MESSAGE_WORK: u64 = 16;
 /// HarfRust calls [`Meter::go_on`] with a message before each lookup, and before each other
 /// step it can skip, and skips it when told so; the result is then given up. It also sends
 /// messages about single glyphs, which it copies the buffer for while glyphs are substituted.
+/// One lookup can do that hundreds of thousands of times with a buffer it filled itself, and
+/// HarfRust goes on whatever it is told there, so the meter leaves it by unwinding
+/// ([`GivenUp`]).
 #[derive(Debug, Default)]
 struct Meter {
     done: AtomicU64,
     stopped: AtomicBool,
 }
 
+/// What a [`Meter`] unwinds HarfRust with, for [`give_up_when_told`] to catch: no panic, so
+/// no panic hook runs. A program built to abort on a panic cannot unwind, and there HarfRust
+/// ends the lookup it is in first.
+struct GivenUp;
+
+/// Runs `shape`, which a [`Meter`] may leave by unwinding; `None` when it did. A panic goes on
+/// as if it was not caught.
+///
+/// What `shape` leaves half done is not used again: its buffer is given up with the run.
+/// HarfRust shares nothing between runs but what it has read of the font, which it keeps only
+/// once it is complete (`OnceLock`), and sends no message while it reads.
+fn give_up_when_told<T>(shape: impl FnOnce() -> T) -> Option<T> {
+    match catch_unwind(AssertUnwindSafe(shape)) {
+        Ok(shaped) => Some(shaped),
+        Err(cause) if cause.is::<GivenUp>() => None,
+        Err(cause) => resume_unwind(cause),
+    }
+}
+
+/// Whether HarfRust sends `message` before a step that visits all glyphs of its buffer, and
+/// skips the step when told so. The lookup of a rule applies at one glyph, and is not skipped.
+fn is_step(message: &str) -> bool {
+    message.starts_with("start ") && !message.contains(" recursing to lookup ")
+}
+
 impl Meter {
-    /// Has HarfRust call a new meter while it shapes `buffer`, of `characters` characters.
+    /// Has HarfRust call a new meter while it shapes `buffer`, of `characters` characters, in
+    /// [`give_up_when_told`].
     fn watch(buffer: &mut Buffer, characters: u64) -> Arc<Self> {
         let meter = Arc::new(Self::default());
         let called = Arc::clone(&meter);
@@ -591,7 +621,11 @@ impl Meter {
             let held = u64::try_from(buffer.len()).unwrap_or(u64::MAX);
             // Glyphs have positions once none is substituted any more.
             let substituting = buffer.glyph_positions().is_empty();
-            called.go_on(characters, held, substituting, message)
+            let goes_on = called.go_on(characters, held, substituting, message);
+            if !goes_on && !is_step(message) && cfg!(panic = "unwind") {
+                resume_unwind(Box::new(GivenUp));
+            }
+            goes_on
         })));
         meter
     }
@@ -599,14 +633,13 @@ impl Meter {
     /// Counts what HarfRust does where it sends `message`, with `held` glyphs in the buffer
     /// of a part of `characters` characters; returns whether it may go on.
     fn go_on(&self, characters: u64, held: u64, substituting: bool, message: &str) -> bool {
+        let step = is_step(message);
+        let stopped = self.stopped.load(Ordering::Relaxed);
         // HarfRust still asks before each of the lookups it then skips.
-        if self.stopped.load(Ordering::Relaxed) {
+        if stopped && step {
             return false;
         }
-        // A lookup of a rule applies at one glyph; every other step visits all of them.
-        let recursing = message.contains(" recursing to lookup ");
-        let step = message.starts_with("start ") && !recursing;
-        let ends = message.starts_with("end ") && !recursing;
+        let ends = message.starts_with("end ") && !message.contains(" recursing to lookup ");
         let before = self.done.load(Ordering::Relaxed);
         let done = if message.starts_with("skipped lookup ") {
             // Said after its start: the text has none of its glyphs, so it visits none.
@@ -628,7 +661,7 @@ impl Meter {
         let most_held = characters
             .saturating_mul(HELD_PER_CHARACTER)
             .saturating_add(HELD_FLOOR);
-        let stop = done > most || (step && held > most_held);
+        let stop = stopped || done > most || (step && held > most_held);
         self.stopped.store(stop, Ordering::Relaxed);
         !stop
     }
@@ -949,7 +982,8 @@ fn shape_part(
         .then(|| Meter::watch(&mut buffer, characters));
     #[cfg(test)]
     HARFRUST_CALLS.with(|calls| calls.set(calls.get() + 1));
-    if harfrust::shape(&shaper, &mut buffer, options).is_err() {
+    let shaped = give_up_when_told(|| harfrust::shape(&shaper, &mut buffer, options));
+    if shaped.is_some_and(|shaped| shaped.is_err()) {
         // HarfRust refuses a buffer only for reasons this code rules out (no direction,
         // a plan for another script); shaping nominally keeps the text all the same.
         return Err(Nominal::Tables);
@@ -1546,11 +1580,10 @@ mod tests {
     fn lookups_a_rule_applies_again_and_again_count() {
         use crate::testing::{multiplies, swaps, swaps_again};
         // Issue #405: one lookup whose rule applies another 1,000 times to a glyph, which
-        // the face's three lookups do not show. HarfRust cannot be stopped inside a lookup,
-        // but does no more than its own budget.
+        // the face's three lookups do not show. HarfRust is stopped inside it.
         let lookups = [multiplies(2, 1), swaps(), swaps_again(1, 1_000)];
         let face = face_of(&lookups, &[0, 2]);
-        assert_given_up(&face, &"A".repeat(1_000), u64::MAX);
+        assert_given_up(&face, &"A".repeat(1_000), MOST_OF_A_PIECE);
         // Four times are no more than in a real font.
         let lookups = [multiplies(2, 1), swaps(), swaps_again(1, 4)];
         let face = face_of(&lookups, &[0, 2]);
@@ -1560,6 +1593,69 @@ mod tests {
             ids(&run).iter().map(|glyph| glyph.0).collect::<Vec<_>>(),
             [3, 3]
         );
+    }
+
+    #[test]
+    fn a_lookup_that_fills_the_buffer_and_copies_it_again_and_again_is_stopped_inside() {
+        use crate::testing::{applies, multiplies, swaps};
+        // Issue #405: one lookup turns every `A` into 240 glyphs and then swaps every `Á`
+        // 5,000 times, for each of which HarfRust copies the 48,000 glyphs four times. It is
+        // the only step that visits the buffer, so nothing before or after it can stop it.
+        let filling = applies(&[(2, 0, 1), (4, 1, 5_000)]);
+        let face = face_of(&[multiplies(2, 240), swaps(), filling], &[2]);
+        let text = format!("{}{}", "A".repeat(200), "Á".repeat(56));
+        assert_given_up(&face, &text, MOST_OF_A_PIECE);
+    }
+
+    #[test]
+    fn a_panic_of_harfrust_is_not_taken_for_a_meter_that_gave_up() {
+        assert_eq!(give_up_when_told(|| 7), Some(7));
+        assert_eq!(
+            give_up_when_told(|| -> u8 { resume_unwind(Box::new(GivenUp)) }),
+            None
+        );
+        let other = catch_unwind(|| give_up_when_told(|| -> u8 { resume_unwind(Box::new(7)) }));
+        assert_eq!(other.expect_err("unwound").downcast_ref(), Some(&7));
+    }
+
+    #[test]
+    fn a_short_run_may_turn_into_a_word() {
+        use crate::testing::{joins, multiplies, swaps};
+        // One character becomes as many glyphs as any part may hold and 8 more, in a face
+        // whose work is counted, and most are joined again: U+FDFA of an Arabic font becomes
+        // a sentence. With two glyphs more it is given up.
+        for (copies, nominal) in [(132, None), (133, Some(Nominal::FaceWork))] {
+            let lookups = [
+                multiplies(2, copies),
+                multiplies(3, 2),
+                swaps(),
+                swaps(),
+                joins(60),
+            ];
+            let face = face_of(&lookups, &[0, 1, 2, 3, 4]);
+            assert!(face.metered());
+            let run = Shaper::new().shape(&face, "A", &ShapeRequest::default());
+            assert_eq!(run.nominal(), nominal, "{copies}");
+        }
+    }
+
+    #[test]
+    fn a_face_with_feature_variations_is_counted() {
+        // Issue #405: a feature that only variations name can have the face's lookups again.
+        let table = |variations: u16| -> Vec<u8> {
+            [1, 1, 0, 0, 14, 0, variations, 0]
+                .iter()
+                .flat_map(|v: &u16| v.to_be_bytes())
+                .collect()
+        };
+        for (variations, metered) in [(16, true), (0, false)] {
+            for tag in [b"GSUB", b"GPOS"] {
+                let font = crate::testing::minimal();
+                let data = crate::testing::with_table(font, tag, &table(variations));
+                let face = ShapingFace::new(FontFace::from_bytes(data, 0).expect("the test font"));
+                assert_eq!(face.metered(), metered);
+            }
+        }
     }
 
     #[test]

@@ -537,6 +537,24 @@ pub(crate) fn swaps_again(other: u16, times: u16) -> Vec<u8> {
     lookup.iter().flat_map(|v| v.to_be_bytes()).collect()
 }
 
+/// A lookup of a rule for each of `rules`: for the glyph it names first, a rule that applies
+/// the lookup it names second to it as many times as it names third.
+pub(crate) fn applies(rules: &[(u16, u16, u16)]) -> Vec<u8> {
+    let count = u16::try_from(rules.len()).expect("few");
+    let mut lookup = vec![5, 0, count];
+    let mut at = 6 + 2 * count;
+    for &(_, _, times) in rules {
+        lookup.push(at);
+        at += 8 + 4 * times + 6;
+    }
+    for &(glyph, other, times) in rules {
+        lookup.extend([3, 1, times, 8 + 4 * times]);
+        lookup.extend([0, other].repeat(usize::from(times)));
+        lookup.extend([1, 1, glyph]);
+    }
+    lookup.iter().flat_map(|v| v.to_be_bytes()).collect()
+}
+
 /// `font` (the test font) with its glyph of `Á` (glyph 4) mapped from `letter` instead, as
 /// [`with_period`] does, and a `GSUB` table whose `init`, `medi` and `fina` features turn
 /// that glyph into glyphs 1, 2 and 3 by one single substitution each, for the script

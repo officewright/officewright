@@ -29,7 +29,8 @@ const MAX_DEPTH: usize = 8;
 /// `index` of the font file `data`: the lookups of `GSUB` and `GPOS`, once for each feature
 /// that has them, as HarfRust may apply each in a stage of its own, those their rules lead
 /// to, times the glyphs `GSUB` can turn one into. An AAT table that inserts glyphs counts as
-/// [`MOST`].
+/// [`MOST`], and so does a table with feature variations, whose features this module does
+/// not read: they may have a lookup in more features than the feature list does.
 pub(crate) fn work_per_glyph(data: &[u8], index: u32) -> u64 {
     let Some(directory) = table_directory(data, index) else {
         return 0;
@@ -56,6 +57,9 @@ pub(crate) fn work_per_glyph(data: &[u8], index: u32) -> u64 {
                 let Some(table) = data.get(from..to) else {
                     continue;
                 };
+                if varies(table) {
+                    return MOST;
+                }
                 let reach = Lookups::new(table, tag == b"GSUB").all();
                 glyphs = reach.glyphs.max(glyphs);
                 work = reach.work.saturating_add(work);
@@ -77,6 +81,14 @@ pub(crate) fn work_per_glyph(data: &[u8], index: u32) -> u64 {
         }
     }
     glyphs.min(MOST_GLYPHS).saturating_mul(work).min(MOST)
+}
+
+/// Whether the `GSUB` or `GPOS` table `table` has feature variations, which its header
+/// names from version 1.1 on.
+fn varies(table: &[u8]) -> bool {
+    u16_at(table, 0) == Some(1)
+        && u16_at(table, 2).is_some_and(|minor| minor >= 1)
+        && u32_at(table, 10).is_some_and(|offset| offset != 0)
 }
 
 /// What one glyph can become and cost.
@@ -133,7 +145,7 @@ impl<'a> Lookups<'a> {
     fn all(&mut self) -> Reach {
         let uses = self.uses();
         let mut all = Reach { glyphs: 1, work: 0 };
-        for (index, (_, uses)) in (0..).zip(uses) {
+        for (index, (_, uses)) in (0..=u16::MAX).zip(uses) {
             let one = self.lookup(index, 0);
             // A lookup no feature names may still be one of a feature variation.
             let uses = uses.max(1);
