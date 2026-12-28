@@ -1499,6 +1499,12 @@ mod tests {
             // The first line ends at the soft hyphen, whose hyphen is at 36 + 6 + 6, within the
             // 20 pt past the column's edge.
             ("ArA\tA-AAA", None, end(-20.0), None, (28.0, 2), (28.0, 2)),
+            // After text at the column's edge it has no room for the hyphen in any column, before
+            // a tab that goes to the next line, where in mode 15 it needs its stop at 36; nor has
+            // one right after a tab.
+            ("ArA-lA", None, none, None, (12.0, 2), (12.0, 2)),
+            ("ArA-\tA", None, none, None, (12.0, 2), (42.0, 2)),
+            ("rr-AAAA", None, none, None, (24.0, 2), (24.0, 2)),
             // At the paragraph's end it draws none, and hangs with the space before it.
             ("rAAA -", None, none, None, (18.0, 1), (18.0, 1)),
             // A tab after centred text, to a stop before the middle between the indents: 72

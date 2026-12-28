@@ -864,7 +864,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         if let Some(stop) = self.tabs.next(self.width) {
             self.width = Pt(stop.position.0 - FITTED_WITHIN);
             let other = self.line_ends();
-            if (other.len(), &ends) < (ends.len(), &other) {
+            let units = |(end, _): &(usize, bool)| *end;
+            let further = || ends.iter().map(units).lt(other.iter().map(units));
+            if other.len() < ends.len() || other.len() == ends.len() && further() {
                 ends = other;
             }
         }
@@ -873,8 +875,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             self.width = Pt(width);
             let mut start = 0;
             let mut lack: f64 = 0.0;
-            for &end in &ends {
-                lack = lack.max(self.lack(start, end));
+            for &(end, hyphen) in &ends {
+                lack = lack.max(self.lack(start, end, hyphen));
                 start = end;
             }
             if lack <= EPSILON {
@@ -889,26 +891,28 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         Pt(width)
     }
 
-    /// The unit after the last of each line, by first fit in the column.
-    fn line_ends(&mut self) -> Vec<usize> {
+    /// The unit after the last of each line, by first fit in the column, and whether the line
+    /// draws the hyphen of the soft hyphen it ends at.
+    fn line_ends(&mut self) -> Vec<(usize, bool)> {
         let mut ends = Vec::new();
         let mut start = 0;
         while start < self.units.len() {
-            start = self.fit(start, self.starts_text(start)).end.max(start + 1);
-            ends.push(start);
+            let fit = self.fit(start, self.starts_text(start));
+            start = fit.end.max(start + 1);
+            ends.push((start, fit.hyphen));
         }
         ends
     }
 
     /// How much wider the column of a table cell has to be, at least, so that the line from
-    /// unit `start` holds the units before `end`: how far one of them is past the line's end,
-    /// or a position tab past its place. It follows [`fit`](Self::fit), without the narrowing
+    /// unit `start` holds the units before `end`, and the `hyphen` it draws: how far one of
+    /// them is past the line's end, or a position tab past its place. It follows [`fit`](Self::fit), without the narrowing
     /// of spaces, and goes on where that ends the line.
     ///
     /// A tab to a stop past the end reaches the end only, and what does not fit after it has
     /// room once the tab goes to its stop. So a second cursor, `taken`, takes every tab to its
     /// stop: where the line does not hold a unit, that is how far the unit is past the end.
-    fn lack(&mut self, start: usize, end: usize) -> f64 {
+    fn lack(&mut self, start: usize, end: usize, hyphen: bool) -> f64 {
         let (left, right) = self.edges(self.starts_text(start));
         let (mut cursor, mut taken) = (Cursor::new(left), Cursor::new(left));
         let label_end = self.label_end();
@@ -978,8 +982,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 own = cursor.x;
             }
         }
-        // A line that ends at a soft hyphen draws the hyphen.
-        if end < self.units.len() && self.ends_in_soft_hyphen(end - 1) {
+        // Beside a tab that goes to the next line a line may end at a soft hyphen that has no
+        // room for its hyphen in any column, such as after text at the column's edge.
+        if hyphen && self.ends_in_soft_hyphen(end - 1) {
             let x = Pt(cursor.x.0 + self.hyphen_width(end - 1).0);
             needs(x, x, right);
         }
