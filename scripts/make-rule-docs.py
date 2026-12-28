@@ -15379,7 +15379,8 @@ def documents() -> list[Doc]:
         table_border_dashes(),
         keepnext_last_lines(14),
         wrap_above_anchor(),
-        endnote_suppressed(),
+        endnote_suppressed(5, (2, 3, 5)),
+        endnote_suppressed(3, (1,)),
         page_field_separators(),
         table_autofit_picture(),
         table_autofit_picture(14),
@@ -16802,7 +16803,8 @@ def columns_table_widths() -> Doc:
              **every),
         case(3, "288, then 144 pt, a fixed table of 280 pt", first_wide, (2800, "dxa"), 2800,
              tbl_w=(5600, "dxa"), fixed=True),
-        case(4, "288, then 144 pt, a table of w:tblW auto", first_wide, (0, "auto"), 2880),
+        case(4, "288, then 144 pt, a table of w:tblW auto that its texts make 192 pt wide",
+             first_wide, (0, "auto"), 2880, "two lines"),
         case(5, "as case 01, texts of one line in a cell of 144 pt, two in one of 72 pt",
              first_wide, half, 2880, "two lines", **every),
         case(6, "as case 02, the first row a header row", first_narrow, half, 1440, header=True,
@@ -17371,10 +17373,12 @@ def wrap_above_anchor() -> Doc:
     return dataclasses.replace(doc, run_default_fonts=SERIF_FONTS)
 
 
-def endnote_suppressed() -> Doc:
-    suppressed = (2, 3, 5)
+def endnote_suppressed(count: int, suppressed: tuple[int, ...]) -> Doc:
+    """count sections, those of suppressed with w:noEndnote. By ECMA-376 the element counts in the
+    first section alone, where it leaves out every endnote: a document of its own asks that."""
+    first = 1 in suppressed
     pages = [[f"Section {k}" + (", w:noEndnote" if k in suppressed else ""), "line 2", "line 3"]
-             for k in range(1, 6)]
+             for k in range(1, count + 1)]
     body, last = "", ""
     for k, texts in enumerate(pages, 1):
         # w:noEndnote follows w:cols (ECMA-376 Part 1, §17.6.17).
@@ -17384,14 +17388,16 @@ def endnote_suppressed() -> Doc:
                    + para(run(f"Section {k}, {texts[2]}")))
         body += content if k == len(pages) else ending_section(content, last)
     return exact_20_doc(
-        "E-endnote-suppressed",
+        "E-endnote-suppressed" + ("-first" if first else ""),
         "What w:noEndnote does to the endnotes of a section when they stand at the ends of "
-        "sections (w:pos sectEnd in the settings): five sections of a page each with one "
-        "endnote, the second, third and fifth with w:noEndnote: which endnotes are left out and "
-        "under which section the others stand",
+        "sections (w:pos sectEnd in the settings): " + (
+            "three sections of a page each with one endnote, the first" if first else
+            "five sections of a page each with one endnote, the second, third and fifth")
+        + " with w:noEndnote: which endnotes are left out and under which section the others "
+        "stand",
         body,
         endnotes=tuple(note(run(f" Endnote of section {k}"), kind="endnote", space=EXACT_20)
-                       for k in range(1, 6)),
+                       for k in range(1, count + 1)),
         endnote_props=note_props(pos="sectEnd"),
         last_section=last,
     )
@@ -17537,6 +17543,7 @@ def table_own_fill() -> Doc:
         ("w:shd FFE699 in the w:tcPr of the table's style (to compare)",
          of(style_id="FilledCells")),
         ("as case 02, w:shd 9DC3E6 in the table's w:tblPr", of(blue, style_id="Filled")),
+        ("as case 03, w:shd 9DC3E6 in the table's w:tblPr", of(space, blue, style_id="Filled")),
     ]
     styles = "".join(
         f'<w:style w:type="table" w:customStyle="1" w:styleId="{style_id}">'

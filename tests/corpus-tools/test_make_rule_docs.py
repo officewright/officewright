@@ -4992,7 +4992,7 @@ class Packages(unittest.TestCase):
                                      f"{doc.name}: {i}")
                     for line in later:
                         self.assertNotRegex(line, r"^\s", f"{doc.name}: {i}")
-        self.assertEqual(documents_with_notes, 68)
+        self.assertEqual(documents_with_notes, 69)
 
     def test_settings_follow_the_schema_order(self):
         # CT_Settings 17.15.1.78 is a sequence (here the elements the script writes), and so
@@ -20399,7 +20399,8 @@ class LastQuestionsSecond(ColumnCases, unittest.TestCase):
         rows = [("288, then 144 pt, a table of w:tblW 5000 pct", [288, 144], (5000, "pct")),
                 ("144, then 288 pt, a table of w:tblW 5000 pct", [144, 288], (5000, "pct")),
                 ("288, then 144 pt, a fixed table of 280 pt", [288, 144], (5600, "dxa")),
-                ("288, then 144 pt, a table of w:tblW auto", [288, 144], (0, "auto")),
+                ("288, then 144 pt, a table of w:tblW auto that its texts make 192 pt wide",
+                 [288, 144], (0, "auto")),
                 ("as case 01, texts of one line in a cell of 144 pt, two in one of 72 pt",
                  [288, 144], (5000, "pct")),
                 ("as case 02, the first row a header row", [144, 288], (5000, "pct"))]
@@ -20414,7 +20415,8 @@ class LastQuestionsSecond(ColumnCases, unittest.TestCase):
                              [f"c{n:02d} below L{k:02d}" for k in range(1, 6)])
             self.assertEqual(self.table_width(tbl), own)
             self.assertEqual(self.fixed(tbl), "fixed" in label)
-            said = ["two lines"] * 2 if n == 5 else ["a", "b"]
+            wide = n in (4, 5)
+            said = ["two lines"] * 2 if wide else ["a", "b"]
             self.assertEqual(self.rows_of(tbl), [
                 [f"C{n:02d} r{r:02d} {c}" for c in said] for r in range(1, 17)])
             self.assertEqual({(tc.get(f"{W}w"), tc.get(f"{W}type"))
@@ -20434,7 +20436,14 @@ class LastQuestionsSecond(ColumnCases, unittest.TestCase):
             texts = {t for row in self.rows_of(tbl) for t in row}
             for text_ in texts:
                 self.assertEqual(self.line_count(text_, 144 - 10.8), 1)
-                self.assertEqual(self.line_count(text_, 72 - 10.8), 2 if n == 5 else 1)
+                self.assertEqual(self.line_count(text_, 72 - 10.8), 2 if wide else 1)
+                if n == 4:
+                    # Fitted to its texts, the table fills the first column in part, is too wide
+                    # for the second and stays on the page there.
+                    fitted = 2 * (carlito_width(text_, 11, LIBERATION_SANS) + 10.8)
+                    self.assertAlmostEqual(fitted, 192, delta=1)
+                    self.assertLess(144 + 20, fitted)
+                    self.assertLess(72 + 288 + 36 + fitted, 612 - 10)
 
     def test_ends_of_balanced_columns(self):
         name = "E-columns-balance-ends"
@@ -20864,11 +20873,13 @@ class LastQuestionsSecond(ColumnCases, unittest.TestCase):
         self.assertEqual(self.shape_of(sect), (None, (612, 792), (72, 72), 1))
 
     def test_suppressed_endnotes(self):
-        name = "E-endnote-suppressed"
+        self.check_suppressed_endnotes("E-endnote-suppressed", [False, True, True, False, True])
+        self.check_suppressed_endnotes("E-endnote-suppressed-first", [True, False, False])
+
+    def check_suppressed_endnotes(self, name, marked):
         self.check_defaults(name)
         sections = self.sections(name)
-        self.assertEqual([s.find(f"{W}noEndnote") is not None for s, _ in sections],
-                         [False, True, True, False, True])
+        self.assertEqual([s.find(f"{W}noEndnote") is not None for s, _ in sections], marked)
         for k, (sect, blocks) in enumerate(sections, 1):
             self.assertIsNone(sect.find(f"{W}type"))
             suppressed = sect.find(f"{W}noEndnote") is not None
@@ -20882,7 +20893,7 @@ class LastQuestionsSecond(ColumnCases, unittest.TestCase):
                 self.assertEqual(tags[tags.index("cols") + 1], "noEndnote")
         notes = self.note_texts(name, "endnote")
         self.assertEqual({i: b14_text(p[0]).strip() for i, p in notes.items() if i > 0},
-                         {k: f"Endnote of section {k}" for k in range(1, 6)})
+                         {k: f"Endnote of section {k}" for k in range(1, len(marked) + 1)})
         settings = self.xml(name, "word/settings.xml")
         self.assertEqual([e.get(f"{W}val") for e in settings.iter(f"{W}pos")], ["sectEnd"])
         self.assertIsNotNone(settings.find(f"{W}endnotePr/{W}pos"))
@@ -21003,7 +21014,8 @@ class LastQuestionsSecond(ColumnCases, unittest.TestCase):
                 (f"as case 03, {middle}", None, "Filled", "100", blue),
                 (f"w:shd {yellow} in the w:tcPr of the table's style (to compare)", None,
                  "FilledCells", None, None),
-                (f"as case 02, w:shd {blue} in the table's w:tblPr", blue, "Filled", None, None)]
+                (f"as case 02, w:shd {blue} in the table's w:tblPr", blue, "Filled", None, None),
+                (f"as case 03, w:shd {blue} in the table's w:tblPr", blue, "Filled", "100", None)]
         cases = self.check_labels_and_pages(name, [label for label, *_ in rows], (6,))
         for n, ((_, _, (tbl, *_)), (_, *facts)) in enumerate(zip(cases, rows), 1):
             props = tbl.find(f"{W}tblPr")

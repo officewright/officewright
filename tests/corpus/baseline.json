@@ -663,6 +663,7 @@
     "tests/corpus/word-rules/E-endnote-section-columns.docx": "opened",
     "tests/corpus/word-rules/E-endnote-section-end-section.docx": "opened",
     "tests/corpus/word-rules/E-endnote-section-end.docx": "opened",
+    "tests/corpus/word-rules/E-endnote-suppressed-first.docx": "opened",
     "tests/corpus/word-rules/E-endnote-suppressed.docx": "opened",
     "tests/corpus/word-rules/E-footer-tall-bottom.docx": "opened",
     "tests/corpus/word-rules/E-footnote-beneath-settings.docx": "opened",
