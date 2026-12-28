@@ -515,6 +515,65 @@ fn the_outline_goes_round_rows_that_start_and_end_elsewhere() {
 }
 
 #[test]
+fn rows_a_merged_cell_ties_have_their_gaps_shaded_up_to_its_box() {
+    // A row over all three columns and one over the second alone, which a merged cell fills, then
+    // the two the other way round. The gap between them is shaded on both sides of the box, as
+    // wide as the wider row, and none of the box is, whose sides are those of its first cell.
+    let (document, style) = document(CompatMode::Word2013);
+    let picture_of = |wide_first: bool| {
+        let merged = |first: bool| {
+            bare(style, "A").with_vertical_merge(if first {
+                VerticalMerge::Restart
+            } else {
+                VerticalMerge::Continue
+            })
+        };
+        let wide = row(vec![bare(style, "A"), merged(wide_first), bare(style, "A")]);
+        let narrow = row(vec![merged(!wide_first)]).with_grid_before(1);
+        let rows = if wide_first {
+            vec![wide, narrow]
+        } else {
+            vec![narrow, wide]
+        };
+        let props = spaced(1.0).with_borders(borders(1.0)).with_shading(grey(9));
+        let table = table(&[10.0, 12.0, 10.0], props, rows);
+        picture(&laid(&document, &table, (400.0, &[])).1)
+    };
+    assert_eq!(
+        picture_of(true),
+        drawing(&[
+            (1, "################################"),
+            (2, "#::::::::::::::::::::::::::::::#"),
+            (1, "#::######::##########::######::#"),
+            (20, "#::#....#::#........#::#....#::#"),
+            (1, "#::######::#........#::######::#"),
+            (2, "#::::::::::#........#::::::::::#"),
+            (1, "############........############"),
+            (18, "..........##........##"),
+            (1, "..........############"),
+            (2, "..........#::::::::::#"),
+            (1, "..........############"),
+        ])
+    );
+    assert_eq!(
+        picture_of(false),
+        drawing(&[
+            (1, "..........############"),
+            (2, "..........#::::::::::#"),
+            (1, "..........#::######::#"),
+            (19, "..........#::#....#::#"),
+            (1, "###########::#....#::###########"),
+            (2, "#::::::::::::#....#::::::::::::#"),
+            (1, "#::######::::#....#::::######::#"),
+            (20, "#::#....#::::#....#::::#....#::#"),
+            (1, "#::######::::######::::######::#"),
+            (2, "#::::::::::::::::::::::::::::::#"),
+            (1, "################################"),
+        ])
+    );
+}
+
+#[test]
 fn a_merged_cell_has_one_frame_over_the_gaps_it_covers() {
     // A cell over two rows, whose last one gives the frame its bottom border, 2 pt thick, but
     // not its other sides, nor its row the room of a top border; and one over two columns. The

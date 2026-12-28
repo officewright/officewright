@@ -43,6 +43,7 @@
 //!   next the gap above what goes on, repeated header rows included, both open: the outline is
 //!   closed only above the table's first row and below its last.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use officewright_core::{Color, Pt};
@@ -392,6 +393,9 @@ impl<'d> Prepared<'d, '_> {
             )
         };
         let top = |offset: usize| tops.get(offset).copied().unwrap_or(bottom);
+        // The boxes of merged cells, by their first columns: in the rows below its first, which
+        // may start and end elsewhere, a merged cell has the box of the first.
+        let mut merged: HashMap<usize, (f64, f64)> = HashMap::new();
         for (offset, row) in rows.clone().enumerate() {
             let columns = self.extent(row);
             if columns.is_empty() {
@@ -420,11 +424,21 @@ impl<'d> Prepared<'d, '_> {
             // From box to box, in the gap above the row and beside its boxes.
             let mut at = (upper.0, left);
             for placed in self.rows.get(row).into_iter().flatten() {
-                let (start, end) = self.cell_edges(row, placed);
-                if placed.merge == Merge::Continues {
-                    fill(color, (at.0, start), (from, gap), items);
-                    at.0 = end;
-                }
+                let own = self.cell_edges(row, placed);
+                let (start, end) = match placed.merge {
+                    Merge::Single => own,
+                    Merge::Spans(_) => {
+                        merged.insert(placed.columns.start, own);
+                        own
+                    }
+                    Merge::Continues => {
+                        let (start, end) =
+                            merged.get(&placed.columns.start).copied().unwrap_or(own);
+                        fill(color, (at.0, start), (from, gap), items);
+                        at.0 = end;
+                        (start, end)
+                    }
+                };
                 fill(color, (at.1, start), (gap, top(offset + 1)), items);
                 at.1 = end;
             }
