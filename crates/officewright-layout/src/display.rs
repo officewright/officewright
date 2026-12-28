@@ -359,28 +359,39 @@ pub(crate) fn float_position(
 
 /// Where the object anchored by piece `index` of `pieces`, the pieces of its line, is
 /// anchored across, which an object positioned from its character is placed from, from the
-/// start edge of the column: before the spaces directly before it on its line. Word's
-/// reference of `E-anchor-column-character` (cases 01 to 05) puts the character of an
-/// anchor that follows "…case 01, " at the end of the comma, before the run's trailing
-/// space, and that of `E-vml-anchor-relative` (case 02) one right after a letter at the
-/// end of the letter. Pieces of no width between them, such as other anchors, are passed
-/// over. Hypotheses, as no reference shows them: several spaces, spaces of runs before
-/// the run before the anchor, and spaces after a tab or an inline object are passed over
-/// as one space is; a no-break space is not a space here.
+/// start edge of the column: at the left edge of the one character right before the
+/// anchor, whatever that character is, as Word's references show it. A letter
+/// (`E-anchor-character-letter` cases 01 to 04, offset 0 and aligned left, centred and
+/// right), a space (case 05, and `E-anchor-column-character` cases 01 to 05) or the second
+/// of two spaces (case 06). An anchor with no character before it on its line is at its
+/// own place (case 07).
 ///
-/// `previous` is the piece of the anchor before this one on the line and where it is
-/// anchored, which this one shares when only spaces and pieces of no width come between
-/// them: so the pieces of a line are looked at once whatever number of anchors it holds.
+/// An anchor with a line break right after it is at its own place, at the end of the text
+/// before it: Word's reference of `E-vml-anchor-relative` (case 02) counts from the end
+/// of the letter before. That reference holds a VML picture and the others DrawingML ones,
+/// so it is a hypothesis that what follows the anchor decides it, not the kind of picture;
+/// so is that the end of the paragraph or of a wrapped line does not count as a break
+/// does. Hypotheses too, as no reference shows them: a tab, an inline object or a
+/// ligature before the anchor is one character; other anchors between are passed over.
+///
+/// `before_break` is the first piece of the line from which only pieces of no width come
+/// before a line break ([`first_before_break`]). `previous` is the piece of the anchor
+/// before this one on the line and where it is anchored, which this one shares when only
+/// pieces of no width come between them: so the pieces of a line are looked at once
+/// whatever number of anchors it holds.
 fn anchor_x(
     itemized: &Itemized,
     pieces: &[Piece],
     index: usize,
+    before_break: Option<usize>,
     previous: Option<(usize, f64)>,
 ) -> f64 {
     let Some(anchor) = pieces.get(index) else {
         return 0.0;
     };
-    let mut x = anchor.x.0;
+    if before_break.is_some_and(|first| index >= first) {
+        return anchor.x.0;
+    }
     let before = pieces.get(..index).unwrap_or(&[]);
     for (at, piece) in before.iter().enumerate().rev() {
         if let Some((_, anchored)) = previous.filter(|&(previous, _)| previous == at) {
@@ -389,21 +400,36 @@ fn anchor_x(
         match &piece.kind {
             PieceKind::Object { height: None, .. } if piece.width.0 == 0.0 => {}
             PieceKind::Text { .. } => {
-                for glyph in piece.glyphs(itemized).iter().rev() {
-                    let character = itemized
-                        .text
-                        .get(glyph.cluster..)
-                        .and_then(|text| text.chars().next());
-                    if character != Some(' ') {
-                        return x;
-                    }
-                    x = glyph.x.0;
+                // The glyphs of the last cluster are the character before the anchor.
+                let glyphs = piece.glyphs(itemized);
+                if let Some(last) = glyphs.last() {
+                    return glyphs
+                        .iter()
+                        .find(|glyph| glyph.cluster == last.cluster)
+                        .map_or(last.x.0, |glyph| glyph.x.0);
                 }
             }
-            _ => return x,
+            _ => return piece.x.0,
         }
     }
-    x
+    anchor.x.0
+}
+
+/// The first of the pieces of no width that come right before the line break of a line,
+/// or the break itself where none does; `None` for a line with no break.
+fn first_before_break(pieces: &[Piece]) -> Option<usize> {
+    let at = pieces
+        .iter()
+        .rposition(|piece| matches!(piece.kind, PieceKind::Break { .. }))?;
+    let before = pieces.get(..at).unwrap_or(&[]);
+    let anchors = before
+        .iter()
+        .rev()
+        .take_while(|piece| {
+            matches!(piece.kind, PieceKind::Object { height: None, .. }) && piece.width.0 == 0.0
+        })
+        .count();
+    Some(at - anchors)
 }
 
 /// How a tab's leader is drawn: the family it asks for, its style, the size it is
@@ -567,6 +593,7 @@ impl Painting<'_, '_, '_> {
             );
             // The last anchor of the line and where it is anchored across ([`anchor_x`]).
             let mut anchored = None;
+            let before_break = first_before_break(&line.pieces);
             for (index, piece) in line.pieces.iter().enumerate() {
                 let x = origin.x.0 + piece.x.0;
                 match &piece.kind {
@@ -628,7 +655,8 @@ impl Painting<'_, '_, '_> {
                             // within that box, and the box of a first line moved below a
                             // floating object reaches up from the line's top.
                             let line_box = (top - raise, top + line.height.0);
-                            let across = anchor_x(itemized, &line.pieces, index, anchored);
+                            let across =
+                                anchor_x(itemized, &line.pieces, index, before_break, anchored);
                             anchored = Some((index, across));
                             self.float(*item, (origin.x.0 + across, line_box, paragraph_top));
                         }

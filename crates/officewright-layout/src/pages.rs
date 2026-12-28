@@ -6056,23 +6056,11 @@ mod tests {
         document.add_section(Section::new(setup()).with_blocks(vec![paragraph.into()]));
         let (laid, report) = laid(&document, 100);
         let pages = laid.expect("pages").pages;
-        // The run after the pictures starts where they are anchored.
-        let b = pages[0]
-            .items
-            .iter()
-            .find_map(|item| match item {
-                DisplayItem::Glyphs(run)
-                    if run.clusters.iter().any(|cluster| cluster.text == "B") =>
-                {
-                    Some(run.origin.x.0)
-                }
-                _ => None,
-            })
-            .expect("the run of B");
-        assert!(b > 20.0, "{b}");
+        // The character before the pictures' anchors, "A", starts the second line at the
+        // margin: the picture from its character is 5 pt right of there.
         assert_eq!(
             picture_places(&pages[0]),
-            [(b + 5.0, 40.0), (20.0, 20.0), (20.0, 50.0)]
+            [(25.0, 40.0), (20.0, 20.0), (20.0, 50.0)]
         );
         assert!(
             !messages(&report)
@@ -6083,17 +6071,14 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_from_its_character_is_placed_before_the_spaces_before_its_anchor() {
+    fn a_picture_from_its_character_is_placed_at_the_left_of_the_character_before_its_anchor() {
         use crate::ir::VerticalReference as Y;
         use crate::ir::{HorizontalPlacement, HorizontalReference, VerticalPlacement};
-        // Word's references of `E-anchor-column-character` (cases 01 to 05), an anchor after
-        // "…case 01, ", and `E-vml-anchor-relative` (case 02), one right after a letter: the
-        // character of the anchor is at the end of the text before it, before the spaces
-        // that end that text. Four paragraphs, each with a picture 0 pt from its character
-        // and its paragraph, then "B": after "A"; after "A "; after "A", a run of a space and
-        // a picture placed at x 250 of the page; and after "A ", such a picture and "A".
-        // The first three are at the end of the first "A", the fourth at the end of the
-        // second, where its "B" starts.
+        // Word's references of `E-anchor-character-letter` (cases 01 to 07) and
+        // `E-anchor-column-character` (cases 01 to 05): at the left of the one character
+        // before the anchor, a letter or a space, and at the anchor with none before it.
+        // With a line break after the anchor, at the anchor (`E-vml-anchor-relative` case
+        // 02). The margin is at 20 pt, "A" is 6 pt wide and a space 2.5 pt.
         let mut document = Document::default();
         let style = document.add_run_style(
             RunStyle::default()
@@ -6109,72 +6094,76 @@ mod tests {
         };
         let character = (HorizontalReference::Character, 0.0);
         let page = (HorizontalReference::Page, 250.0);
+        let text = |text: &str| Inline::text(text, style);
         let paragraphs = [
-            vec![Inline::text("A", style), at(&mut document, character)],
-            vec![Inline::text("A ", style), at(&mut document, character)],
+            // After a letter.
+            vec![text("AA"), at(&mut document, character), text("A")],
+            // After a space, and after the second of two, in runs of their own.
+            vec![text("AA "), at(&mut document, character), text("A")],
             vec![
-                Inline::text("A", style),
-                Inline::text(" ", style),
+                text("AA "),
+                text(" "),
+                at(&mut document, character),
+                text("A"),
+            ],
+            // First in its paragraph.
+            vec![at(&mut document, character), text("A")],
+            // After a tab.
+            vec![
+                text("A"),
+                Inline::tab(style),
+                at(&mut document, character),
+                text("A"),
+            ],
+            // Past another anchor, and two anchors at one place.
+            vec![
+                text("AA"),
                 at(&mut document, page),
                 at(&mut document, character),
-            ],
-            vec![
-                Inline::text("A ", style),
-                at(&mut document, page),
-                Inline::text("A", style),
                 at(&mut document, character),
+                text("A"),
             ],
+            // With a line break after the anchors, and with none at the paragraph's end.
+            vec![
+                text("AA"),
+                at(&mut document, character),
+                at(&mut document, character),
+                Inline::line_break(BreakClear::None, style),
+                text("A"),
+            ],
+            vec![text("AA"), at(&mut document, character)],
         ];
-        let blocks: Vec<Block> = paragraphs
-            .into_iter()
-            .map(|mut inlines| {
-                inlines.push(Inline::text("B", style));
-                Paragraph::new(style)
-                    .with_props(spacing(0.0, 0.0))
-                    .with_inlines(inlines)
-                    .into()
-            })
-            .collect();
-        document.add_section(Section::new(setup()).with_blocks(blocks));
-        let (laid, _) = laid(&document, 10);
-        let pages = laid.expect("pages").pages;
-        let places: Vec<f64> = picture_places(&pages[0])
-            .into_iter()
-            .map(|place| place.0)
-            .filter(|&x| (x - 250.0).abs() > 0.01)
-            .collect();
-        // Where each paragraph's "B" starts.
-        let b: Vec<f64> = pages[0]
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                DisplayItem::Glyphs(run)
-                    if run.clusters.iter().any(|cluster| cluster.text == "B") =>
-                {
-                    Some(run.origin.x.0)
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(places.len(), 4, "{places:?}");
-        assert_eq!(b.len(), 4, "{b:?}");
-        assert!(places[0] > 20.0, "{places:?}");
-        assert_eq!(places[..3], [places[0]; 3], "{places:?}");
-        assert_eq!(b[0], places[0], "{b:?} {places:?}");
-        // The "B" after the spaces starts further right.
-        assert!(b[1] > places[1] + 1.0, "{b:?} {places:?}");
-        assert!(b[2] > places[2] + 1.0, "{b:?} {places:?}");
-        assert_eq!(places[3], b[3], "{b:?} {places:?}");
+        let expected = [
+            vec![26.0],
+            vec![32.0],
+            vec![34.5],
+            vec![20.0],
+            vec![26.0],
+            vec![26.0, 26.0],
+            vec![32.0, 32.0],
+            vec![26.0],
+        ];
+        for (inlines, expected) in paragraphs.into_iter().zip(expected) {
+            let mut document = document.clone();
+            document.add_section(Section::new(setup()).with_blocks(vec![holding(style, inlines)]));
+            let (laid, _) = laid(&document, 10);
+            let pages = laid.expect("pages").pages;
+            let places: Vec<f64> = picture_places(&pages[0])
+                .into_iter()
+                .map(|place| place.0)
+                .filter(|&x| (x - 250.0).abs() > 0.01)
+                .collect();
+            assert_eq!(places, expected);
+        }
     }
 
     #[test]
     fn many_anchors_on_a_line_take_time_in_proportion() {
         use crate::ir::VerticalReference as Y;
         use crate::ir::{HorizontalPlacement, HorizontalReference, VerticalPlacement};
-        // "A", then 20,000 times a run of a space and a picture 0 pt from its character:
-        // laid out in a few seconds in a debug build, where finding the character of each
-        // anchor by going back over the spaces and anchors before it took minutes. Each is
-        // at the end of "A".
+        // "A", then 20,000 pictures 0 pt from their character: laid out in a few seconds in
+        // a debug build, where finding the character of each anchor by going back over the
+        // anchors before it took minutes. Each is at the left of "A".
         const COUNT: usize = 20_000;
         let mut document = Document::default();
         let style = document.add_run_style(
@@ -6184,7 +6173,6 @@ mod tests {
         );
         let mut inlines = vec![Inline::text("A", style)];
         for _ in 0..COUNT {
-            inlines.push(Inline::text(" ", style));
             inlines.push(anchored_picture(
                 &mut document,
                 (
