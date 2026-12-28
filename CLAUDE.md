@@ -169,7 +169,7 @@ tests/fonts-word/       OFL fonts installed for Word when it renders references,
 tools/corpus-runner/    workspace member, publish = false: runs the library over a corpus, writes a JSON report
 tools/word-sweep/       asks Word on which numbers a rule depends (Python): `run.py write` makes documents of
                         hundreds of cases, one to a page under a label, from the families `family1.py` to
-                        `family4.py`, every case in two documents among other neighbours; `run.py read`
+                        `family8.py`, every case in two documents among other neighbours; `run.py read`
                         reads the numbers from Word's PDFs into one JSON table per family, a fifth of the
                         cases and some whole scans held out to check a rule already written down, and refuses
                         a PDF whose record of make-reference.ps1 names another document; `run.py check` tells
