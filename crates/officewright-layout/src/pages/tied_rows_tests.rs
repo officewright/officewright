@@ -775,6 +775,55 @@ fn the_footnotes_of_a_merged_cell_s_lines_are_on_the_pages_of_those_lines() {
 }
 
 #[test]
+fn a_note_of_a_tied_row_above_counts_as_one_its_page_holds_before_word_2013() {
+    // Rows of four lines, of one whose note has two lines, and of one whose note has one, for
+    // which the page has no room: before Word 2013 that line stays beside the note of the row
+    // above it and its own note goes to the next page, from then on it moves there with it;
+    // tied or not.
+    for (mode, tied) in MODES
+        .into_iter()
+        .flat_map(|mode| [(mode, true), (mode, false)])
+    {
+        let (mut document, style) = test_document(mode);
+        let noted = |document: &mut Document, name: &str, count: usize| {
+            let reference = Inline::note_reference(note(document, style, count), false, style);
+            let paragraph =
+                Paragraph::new(style).with_inlines([Inline::text(name, style), reference]);
+            Cell::default().with_blocks([Block::from(paragraph)])
+        };
+        let next = |at: usize| match at {
+            0 if tied => top(style, "m", 1),
+            _ if tied => on(style),
+            _ => cell(style, "m", 1),
+        };
+        let rows = vec![
+            row([next(0), cell(style, "a", 4)]),
+            row([next(1), noted(&mut document, "b", 2)]),
+            row([next(2), noted(&mut document, "c", 1)]),
+        ];
+        document.add_section(Section::new(setup()).with_blocks(vec![Block::from(table(rows))]));
+        let (pages, _) = checked(&document);
+        let texts = |page: &Page| {
+            let runs = page.items.iter().filter_map(|item| match item {
+                DisplayItem::Glyphs(run) => {
+                    let text: String = run.clusters.iter().map(|c| c.text.as_str()).collect();
+                    (text.starts_with(['b', 'c', 'N'])).then_some(text)
+                }
+                _ => None,
+            });
+            runs.collect::<Vec<_>>().join(" ")
+        };
+        let expected = if mode == CompatMode::Word2013 {
+            ["b1 N1 N2", "c2 N1"]
+        } else {
+            ["b1 c2 N1 N2", "N1"]
+        };
+        let found: Vec<String> = pages.iter().map(texts).collect();
+        assert_eq!(found, expected, "{mode:?} {tied}");
+    }
+}
+
+#[test]
 fn tied_rows_are_cut_at_the_foot_of_each_column() {
     let document = document(CompatMode::Word2013, |style| {
         vec![
