@@ -59,8 +59,8 @@ the document gives as its other name, or a common font of the same kind; charact
 font lacks, such as the Cyrillic letters of text in Gelasio, are drawn in another; text
 is shaped with HarfRust, or without kerning and ligatures from a font whose layout tables
 it cannot use; lines break and paragraphs are spaced, kept together and kept from widows
-as in Word; each section gets its page size and margins, headers, footers and page
-numbers.
+as in Word; each section gets its page size and margins, headers, footers, page numbers
+and columns, which are balanced where the next section starts below them on the page.
 List items get their numbers and bullets, counted as Word counts them. Tables get their
 columns fitted to their content as Word fits them (the grid's widths in fixed layout),
 merged cells, borders and shading, and their rows are cut across pages with the header
@@ -96,9 +96,11 @@ The main things not laid out yet:
   upright and across), boxes shaped other than as a rectangle (drawn as rectangles),
   WordArt, columns in a box, shadows and other effects, gradient and pattern fills (drawn
   in their first colour) and picture fills;
-- text in several columns (laid out in one column), mirrored margins (even pages take the
-  margins of odd pages) and a gutter at the top (laid out on the left), page borders,
-  paragraph borders in notes and beside a paragraph (`w:bar`), and line numbers;
+- columns with endnotes under them (laid out in one column), and the footnotes of columns
+  in one block across the page (each stands at the foot of the column of its reference);
+- mirrored margins (even pages take the margins of odd pages) and a gutter at the top
+  (laid out on the left), page borders, paragraph borders in notes and beside a paragraph
+  (`w:bar`), and line numbers;
 - the document grid, which sets the line height of many Chinese and Japanese documents;
 - frames and drop caps, and character borders and effects such as emboss, outline,
   shadow, glow, reflection and emphasis marks;

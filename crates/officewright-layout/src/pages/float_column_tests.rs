@@ -6,7 +6,7 @@
 use officewright_core::Pt;
 
 use super::float_table_tests::{
-    IN_THE_TEXT, NOT_APART, NOTE_OVER, body_parts, document, floating, from, from_text,
+    ABOVE, IN_THE_TEXT, NOT_APART, NOTE_OVER, body_parts, document, floating, from, from_text,
     in_the_text, line, messages, on_page, row, setup, spaced, starts, table_of, tables, tall,
     words,
 };
@@ -519,6 +519,106 @@ fn text_of_a_section_goes_around_a_floating_table_of_the_one_before_on_its_page(
     assert_eq!(
         tables(&pages[0]),
         [[20.0, 20.0, 120.0, 80.0], [20.0, 80.0, 80.0, 110.0]]
+    );
+}
+
+#[test]
+fn a_cut_table_over_the_section_above_its_columns_is_reported() {
+    // A section of four lines, down to 100, then columns: in the second, which holds nothing
+    // yet, a table of eight rows of 30 from the top of the body or from that of the columns,
+    // cut at the foot of the page.
+    let report = |y: f64| {
+        let document = document(CompatMode::Word2013, |style| {
+            let table = tall(style, 8, 40.0, on_page(200.0, y));
+            let columns = vec![last_of_column(style), table, line(style, "B")];
+            vec![
+                Section::new(setup()).with_blocks([words(style, 36)]),
+                Section::new(setup())
+                    .with_start(SectionStart::Continuous)
+                    .with_columns(two())
+                    .with_blocks(columns),
+            ]
+        });
+        let (pages, report) = checked(&document);
+        assert_eq!(body_parts(&pages[0])[0], (20.0, 36.0, 9));
+        assert_eq!(tables(&pages[0])[0][1], y);
+        report
+    };
+    let told = |message: &str| ("sections[1].blocks[1]".to_owned(), message.to_owned());
+    // It stays at the edge of its column, as in the text.
+    assert_eq!(report(20.0), [told(IN_THE_TEXT), told(ABOVE)]);
+    assert_eq!(report(100.0), [told(IN_THE_TEXT)]);
+}
+
+/// The pages of a document of a section in [`two`] columns that holds what `make` gives and
+/// one of a line below it, and its report ([`checked`]).
+fn balanced(make: impl FnOnce(RunStyleId) -> Vec<Block>) -> (Vec<Page>, Vec<(String, String)>) {
+    checked(&document(CompatMode::Word2013, |style| {
+        vec![
+            Section::new(setup())
+                .with_columns(two())
+                .with_blocks(make(style)),
+            Section::new(setup())
+                .with_start(SectionStart::Continuous)
+                .with_blocks([line(style, "B")]),
+        ]
+    }))
+}
+
+#[test]
+fn tables_a_full_column_has_no_room_for_float_once_the_columns_are_balanced() {
+    // Six lines, two tables 60 and 20 tall with their paragraph, and three lines. In full
+    // columns the tables do not fit beside their paragraph in the first and are laid out in
+    // the text; in columns of five lines their paragraph is in the second with them.
+    let (pages, _) = balanced(|style| {
+        let mut blocks: Vec<Block> = (0..6).map(|_| line(style, "A")).collect();
+        blocks.push(floating(style, (40.0, 60.0), from_text(0.0, 0.0)));
+        blocks.push(floating(style, (30.0, 20.0), from_text(60.0, 0.0)));
+        blocks.extend((0..4).map(|_| line(style, "A")));
+        blocks
+    });
+    assert_eq!(
+        tables(&pages[0]),
+        [[160.0, 40.0, 200.0, 100.0], [220.0, 40.0, 250.0, 60.0]]
+    );
+    let mut tops: Vec<(f64, f64)> = body_parts(&pages[0]).iter().map(|p| (p.0, p.1)).collect();
+    tops.sort_by(|a, b| a.partial_cmp(b).expect("numbers"));
+    assert_eq!(
+        tops,
+        [
+            (20.0, 36.0),
+            (20.0, 56.0),
+            (20.0, 76.0),
+            (20.0, 96.0),
+            (20.0, 116.0),
+            (20.0, 136.0),
+            (160.0, 36.0),
+            (160.0, 116.0),
+            (200.0, 56.0),
+            (200.0, 76.0),
+            (200.0, 96.0)
+        ]
+    );
+}
+
+#[test]
+fn a_table_left_in_the_text_before_the_columns_is_there_once_when_they_are_balanced() {
+    // On the last line of the first page a table fits in the text, but not 15 pt below its
+    // paragraph, which goes on to the columns of the next page with its other table.
+    let (pages, _) = balanced(|style| {
+        let mut blocks: Vec<Block> = (0..15).map(|_| line(style, "A")).collect();
+        blocks.push(floating(style, (40.0, 20.0), from_text(0.0, 15.0)));
+        blocks.push(floating(style, (30.0, 20.0), on_page(200.0, 150.0)));
+        blocks.extend((0..4).map(|_| line(style, "A")));
+        blocks
+    });
+    let tables: Vec<Vec<[f64; 4]>> = pages.iter().map(tables).collect();
+    assert_eq!(
+        tables,
+        [
+            [[160.0, 160.0, 200.0, 180.0]],
+            [[200.0, 150.0, 230.0, 170.0]]
+        ]
     );
 }
 

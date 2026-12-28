@@ -109,6 +109,8 @@ pub(crate) struct Fonts<'a> {
     missing: BTreeMap<&'static str, (Location, BTreeSet<char>)>,
     /// What is reported once per layout run.
     reported: HashSet<String>,
+    /// Whether what is reported by its message is left out ([`Fonts::mute`]).
+    muted: bool,
     /// The families, as the document names them, whose requests led to a substitution,
     /// with the styles so requested ([`style_bit`]): the report gives the substitutions of
     /// these requests, so that a layout pass given up takes its own out of the report.
@@ -232,6 +234,7 @@ impl<'a> Fonts<'a> {
             missing: BTreeMap::new(),
             fallbacks: HashSet::new(),
             reported: HashSet::new(),
+            muted: false,
             substituted: HashMap::new(),
             east_asian_lines: HashMap::new(),
             report: LayoutReport::default(),
@@ -738,9 +741,16 @@ impl<'a> Fonts<'a> {
             .insert(ch);
     }
 
+    /// Leaves out of the report, until called without `muted`, what
+    /// [`report_once`](Self::report_once) and [`report_once_at`](Self::report_once_at) are
+    /// given: of text laid out only to try how it fits.
+    pub(crate) fn mute(&mut self, muted: bool) {
+        self.muted = muted;
+    }
+
     /// Adds `message` to the report under `kind` once per layout run.
     pub(crate) fn report_once(&mut self, kind: ReportKind, location: &Location, message: String) {
-        if self.reported.insert(message.clone()) {
+        if !self.muted && self.reported.insert(message.clone()) {
             self.report.push(kind, location.clone(), message);
         }
     }
@@ -752,7 +762,7 @@ impl<'a> Fonts<'a> {
         location: &Location,
         message: String,
     ) {
-        if self.reported.insert(format!("{location}: {message}")) {
+        if !self.muted && self.reported.insert(format!("{location}: {message}")) {
             self.report.push(kind, location.clone(), message);
         }
     }

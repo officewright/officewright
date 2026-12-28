@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 160] = [
+pub const MESSAGES: [(&str, Option<&str>); 159] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -117,6 +117,10 @@ pub const MESSAGES: [(&str, Option<&str>); 160] = [
         "footnotes in columns stand in the column of their reference",
         Some("notes"),
     ),
+    (
+        "footnotes of sections that share a page stand in a block",
+        Some("notes"),
+    ),
     // Basic text boxes (decision 15): their paragraphs, inside the box.
     ("a vml picture's text", Some("text boxes")),
     (
@@ -148,14 +152,9 @@ pub const MESSAGES: [(&str, Option<&str>); 160] = [
     ("go around a floating object it positions from a line", None),
     ("a line does not go around a floating object it holds", None),
     ("text in columns is laid out in one column", None),
-    (
-        "text in columns that a continuous section break joins",
-        None,
-    ),
     ("text in columns that endnotes follow", None),
     ("mirrored margins are not laid out", None),
     ("a gutter at the top of the page", None),
-    ("a continuous section with another page size", None),
     (
         "columns that a continuous section follows are not balanced",
         None,
@@ -355,19 +354,14 @@ mod tests {
                 Class::Required("notes"),
             ),
             (
-                "text in columns that a continuous section break joins to another section is \
-                 laid out in one column",
-                Class::NotRequired,
-            ),
-            (
                 "text in columns that endnotes follow is laid out in one column, as are the \
                  endnotes",
                 Class::NotRequired,
             ),
             (
-                "a continuous section with another page size or other margins, or after columns, \
-                 starts on a new page",
-                Class::NotRequired,
+                "footnotes of sections that share a page stand in a block for each, where Word \
+                 sets those of a page in one",
+                Class::Required("notes"),
             ),
             (
                 "columns that a continuous section follows are not balanced: each is filled \

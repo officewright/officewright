@@ -87,7 +87,8 @@
 //! such a page otherwise (`E-columns-notes.docx`, mode 15): as one block at its foot, under
 //! one separator at the left margin, their lines balanced over the section's columns, and
 //! the text of every column ends above the block. That is not laid out yet (#510), and is
-//! reported for each such section.
+//! reported for each such section. Of sections that share a page, each has a block of its own
+//! ([`bands`](super::bands)).
 //!
 //! Hypotheses for columns until a Word render, as `E-columns-notes.docx` asks none of them: the
 //! text after a note cut in a column goes on in the next column; before Word 2013 only a note
@@ -100,6 +101,7 @@ use std::rc::Rc;
 
 use officewright_core::Pt;
 
+use super::bands::{Beneath, NotesBeside};
 use super::columns::{MAX_COLUMN_LAID, NOTE_LAID_SHARE, reaches_into};
 use super::{
     Area, Body, Content, EPSILON, Flowed, FramePart, Page, PageSink, Pager, Walk, drawn, ends_page,
@@ -755,8 +757,14 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// The bottom of what the body text of the current area may take: the area's bottom,
     /// less the room its footnotes take, the space after the last included, and that of the
     /// continuation notice of the endnotes in it, and no lower than its text where a
-    /// footnote in it goes on to the next area.
+    /// footnote in it goes on to the next area. Columns being balanced end higher
+    /// ([`Pager::column_limit`]).
     pub(super) fn text_bottom(&self) -> Result<f64> {
+        Ok(self.text_foot()?.min(self.column_limit()))
+    }
+
+    /// [`Pager::text_bottom`] for what floats, which columns being balanced leave where it is.
+    pub(super) fn text_foot(&self) -> Result<f64> {
         let notes = self.area_notes();
         let notice = self.notice_room();
         let bottom = self.body_bottom()? - notes.map_or(0.0, AreaNotes::room) - notice;
@@ -889,6 +897,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // Endnotes may go lower than the body without footnotes under them (`bottom_of`).
         let lowest = self.body_bottom()? - self.notice_room();
         let bottom = self.notes_bottom()?;
+        let limit = self.column_limit();
         let beside = self.cut_tables_end();
         let Some(held) = self.area_notes() else {
             return Ok((0, false));
@@ -915,6 +924,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // `E-line-multiple-foot-beneath-14` shows (cases 05 and 07, #753). The notes'
             // room ends with the space after the last (`E-footnote-space-after`, #726).
             let end = tail.as_ref().map_or(lowest, |tail| bottom - tail.end());
+            let end = end.min(limit);
             let reach = if older || tail.is_none() {
                 line.below_text.0
             } else {
@@ -1831,12 +1841,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// of the area, or beneath its text where the area's section places them so, under the
     /// separator; never above its text nor the top of the area, so that a line or table of a
     /// note too tall for the area runs past its bottom, where the pager reported it. On a page
-    /// that sections share, the notes of those above it take `above` over them, and those of
-    /// the ones below `below` under them.
+    /// that sections share, they stand `beside` those of the others.
     pub(super) fn paint_footnotes(
         &mut self,
         page: &mut Page,
-        (area, (above, below)): (usize, (f64, f64)),
+        (area, beside): (usize, NotesBeside),
         notes: &AreaNotes<'d>,
     ) {
         if notes.last_drawn().is_none() {
@@ -1894,15 +1903,14 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // past the bottom of the body: in case 05 of `E-line-multiple-foot-beneath-14` the
         // note is 26 pt lower than at the bottom of the page (#753).
         let older = self.document.settings().compat_mode() < CompatMode::Word2013;
-        // The area ends above the notes of the sections above it on its page.
-        let foot = body.bottom.0 + above - below;
+        let foot = body.bottom.0 + beside.foot;
         let at_bottom = (foot - notes.room()).max(text_bottom(older));
         let top = match position {
-            NotePosition::BeneathText if page.bands().nth(1).is_some() => {
+            NotePosition::BeneathText if beside.beneath == Beneath::Area => text_bottom(false),
+            NotePosition::BeneathText if beside.beneath == Beneath::Page => {
                 let ends = page.fragments.iter().map(|f| f.top.0 + f.height.0);
-                ends.fold(text_bottom(false), f64::max) + above
+                ends.fold(text_bottom(false), f64::max) + beside.above
             }
-            NotePosition::BeneathText => text_bottom(false),
             _ => at_bottom,
         };
         let texts = notes.notes.iter().filter(|placed| !placed.is_empty());

@@ -488,15 +488,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// Reports, once for `location`, that what floats there, which keeps text out from `top`
     /// down, reaches the text above on the page, which stays as it was placed: Word moves it
     /// aside or below (`E-wrap-square` case 08 and `E-wrap-top-bottom` case 02, whose
-    /// distance above reaches into the line above the paragraph). So does the continuation
-    /// separator of endnotes, above which nothing is.
+    /// distance above reaches into the line above the paragraph), also that of a section above
+    /// the current one's columns. So does the continuation separator of endnotes, above which
+    /// nothing is.
     pub(super) fn report_over_text_above(&mut self, location: &Location, top: f64) {
-        let continued = self
+        let above = self
             .pages
             .last()
-            .is_some_and(|page| page.under_separator.is_some());
-        let above = !self.area_is_empty() || self.under().is_some() || continued;
-        if above && top < self.cursor - super::EPSILON {
+            .is_some_and(|page| page.under_separator.is_some() || page.band_start() > 0);
+        if (above || !self.area_is_empty()) && top < self.cursor - super::EPSILON {
             self.report_object_over_text(location);
         }
     }

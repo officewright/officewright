@@ -18,15 +18,17 @@
 //!
 //! Footnotes of sections that share a page are in a block for each, as wide as the columns of
 //! their references, under a separator of its own, one block above the other at the foot of
-//! the page in the order of the sections. Word sets those of a page in one block, as
-//! `E-columns-notes.docx` case 03 shows, so this is reported.
+//! the page in the order of the sections, but those of a section in several columns above
+//! those of the sections before it ([`notes_beside`]). Word sets those of a page in one
+//! block, as `E-columns-notes.docx` case 03 shows, so this is reported.
 //!
 //! Hypotheses until a Word render: a column break that ends a section, from a column that is
 //! not the last, puts nothing in the next column; paragraphs of two sections with the same
 //! borders are in one box only where both sections are in one column between the same
 //! margins; a floating object that a section positions from the margins takes the side
-//! margins of the section, and the top and bottom ones of its page; and beneath the text the
-//! footnotes of all sections stand where the first section of the page has them.
+//! margins of the section, and the top and bottom ones of its page; and the footnotes of all
+//! sections stand beneath the text where the first section of the page has them there, but
+//! those of the sections above columns that end the page, which stay at its foot.
 
 use officewright_core::Pt;
 
@@ -187,6 +189,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }
         self.cursor = top;
         self.above = None;
+        // Nothing goes back past the start of a section.
+        self.bands.clear();
+        self.start_columns(index);
         Ok(Started::Below)
     }
 
@@ -203,8 +208,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     }
 
     /// Whether the current area leaves its text less room than the next page would: below
-    /// another section, or above its footnotes.
+    /// another section, above its footnotes, or in columns being balanced.
     pub(super) fn is_shortened(&self) -> bool {
+        if self.column_limit().is_finite() {
+            return true;
+        }
         self.pages
             .last()
             .and_then(|page| Some((page.body, page.areas.last()?.body)))
@@ -234,9 +242,32 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     }
 }
 
-/// For each area of `page`, whose footnotes are `notes`: the room that those of the sections
-/// above it on the page take, and those of the sections below it.
-pub(super) fn rooms_beside(page: &Page, notes: &[AreaNotes<'_>]) -> Vec<(f64, f64)> {
+/// Where the footnotes of an area stand, beside those of the other sections on its page.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct NotesBeside {
+    /// The room that those of the sections above it take.
+    pub(super) above: f64,
+    /// How far their foot, at the foot of the page, is below the bottom of the area.
+    pub(super) foot: f64,
+    pub(super) beneath: Beneath,
+}
+
+/// What footnotes that a section has beneath its text stand under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Beneath {
+    /// The text of their area.
+    Area,
+    /// All text of the page, and the footnotes of the sections above.
+    Page,
+    /// What is above them at the foot of the page.
+    Foot,
+}
+
+/// Where the footnotes of each area of `page`, `notes`, stand beside each other: those of a
+/// section below those of the sections above it where its text is in one area, which ends
+/// above them all; else above them, since the text of its first columns was laid out down to
+/// those of the sections above, before what notes its later columns have was known.
+pub(super) fn notes_beside(page: &Page, notes: &[AreaNotes<'_>]) -> Vec<NotesBeside> {
     let bands: Vec<(usize, f64)> = page
         .bands()
         .map(|band| {
@@ -246,12 +277,26 @@ pub(super) fn rooms_beside(page: &Page, notes: &[AreaNotes<'_>]) -> Vec<(f64, f6
             (count, room)
         })
         .collect();
-    let mut below: f64 = bands.iter().map(|(_, room)| room).sum();
+    let single = |&(count, room): &(usize, f64)| if count == 1 { room } else { 0.0 };
+    let mut below: f64 = bands.iter().map(single).sum();
     let mut above = 0.0;
     let mut beside = Vec::with_capacity(page.areas.len());
-    for (count, room) in bands {
-        below -= room;
-        beside.extend(std::iter::repeat_n((above, below), count));
+    let in_columns = bands.last().is_some_and(|&(count, _)| count > 1);
+    for (index, band) in bands.iter().enumerate() {
+        let &(count, room) = band;
+        below -= single(band);
+        let last = index + 1 == bands.len();
+        let notes = NotesBeside {
+            above,
+            foot: if count == 1 { above } else { 0.0 } - below,
+            beneath: match in_columns {
+                _ if bands.len() == 1 => Beneath::Area,
+                true if last => Beneath::Area,
+                true => Beneath::Foot,
+                false => Beneath::Page,
+            },
+        };
+        beside.extend(std::iter::repeat_n(notes, count));
         above += room;
     }
     beside

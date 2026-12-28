@@ -34,6 +34,7 @@ use crate::shape::Shaper;
 use crate::tables::{self, BandEnd, Context, Drawn, Prepared};
 use crate::wrap::{Around, Exclusion, MAX_EXCLUSIONS, MAX_PAGE_OUTLINE_POINTS};
 
+mod balance;
 mod bands;
 #[cfg(test)]
 mod bands_tests;
@@ -54,7 +55,8 @@ mod footnotes;
 #[cfg(test)]
 mod wrap_tests;
 
-use bands::{Started, rooms_beside};
+use balance::{Again, Balancing, Band, balance_budget};
+use bands::{Started, notes_beside};
 #[cfg(feature = "fuzzing")]
 pub(crate) use columns::narrowest_column;
 use columns::{
@@ -579,8 +581,9 @@ fn paginate_with<S: PageSink>(
 
 /// [`paginate_with`], laying the body's paragraphs out again around floating objects at
 /// most `max_wrap_laid` in a pass, by [`paragraph_cost`], and for columns of another width
-/// at most `max_column_laid` and [`COLUMN_LAID_SHARE`] times the text of the body; its
-/// footnotes at most that and [`NOTE_LAID_SHARE`] times their own text.
+/// at most `max_column_laid` and [`COLUMN_LAID_SHARE`] times the text of the body, as much
+/// again and [`balance_budget`]'s share to balance columns; its footnotes at most that and
+/// [`NOTE_LAID_SHARE`] times their own text.
 fn paginate_wrapping<S: PageSink>(
     document: &Document,
     (fonts, shaper): (&mut Fonts<'_>, &mut Shaper),
@@ -613,6 +616,8 @@ fn paginate_wrapping<S: PageSink>(
         .fold(0, usize::saturating_add)
         .saturating_mul(NOTE_LAID_SHARE)
         .saturating_add(max_column_laid);
+    let laid = laid_columns(document, &flow);
+    let max_balance_laid = balance_budget(document, &flow, &laid, max_column_laid);
     let max_column_laid = if document
         .sections()
         .iter()
@@ -663,7 +668,10 @@ fn paginate_wrapping<S: PageSink>(
             frame_budget: max_frame_drawn,
             table_budget: max_table_redrawn,
             wrap_budget: max_wrap_laid,
-            laid_columns: laid_columns(document, &flow),
+            laid_columns: laid.clone(),
+            bands: Vec::new(),
+            balancing: None,
+            balance_budget: max_balance_laid,
             column_budget: max_column_laid,
             note_budget: max_note_laid,
             frame_laid_budget: max_frame_laid,
@@ -1403,6 +1411,12 @@ struct Pager<'d, 'f, 'b, S> {
     column_budget: usize,
     /// How many columns the text of each section is laid out in.
     laid_columns: Vec<LaidColumns>,
+    /// Where the columns that a continuous section follows start on the pages held.
+    bands: Vec<Band>,
+    /// Those of the current page, while they are balanced.
+    balancing: Option<Balancing>,
+    /// What balancing columns may still lay out again. Not kept at checkpoints either.
+    balance_budget: usize,
     /// What the footnotes may still be laid out again for areas of another width that they
     /// go on to, by [`layout_cost`]. Not kept at checkpoints either.
     note_budget: usize,
@@ -1475,7 +1489,20 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // unless a section start makes one anyway. At the end of the document it makes none,
         // as in Word 2013 and later, which keeps the paragraph mark on the page of the break.
         let mut pending_break: Option<Break> = None;
+        // Where columns to balance are laid out again from, until its paragraph or table is.
+        let mut again: Option<Again> = None;
         while let Some(flowed) = flow.get(index) {
+            // Such columns start as after a section start: nothing before them moves.
+            if self.is_past_last_column() {
+                again = self.try_next(false);
+                if let Some(start) = again {
+                    start.forget(index, &mut line_counts);
+                    index = start.index;
+                    (chain, kept_lines, pending_break) = (None, None, None);
+                    (moved, broke_page) = (HashSet::new(), false);
+                    continue;
+                }
+            }
             self.endnote = flowed.endnote;
             // A floating table is placed with the paragraph after it.
             if self.floats(flow, index) {
@@ -1490,7 +1517,19 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // The sections from the last one started up to this paragraph's, those
             // without paragraphs included.
             let mut kept_top = false;
-            let mut section_here = false;
+            let next = section_started.map_or(0, |started| started + 1);
+            if next <= flowed.section && pending_break.is_none() {
+                again = self.balance(flow, index, next);
+                if let Some(start) = again {
+                    start.forget(index, &mut line_counts);
+                    index = start.index;
+                    (chain, kept_lines) = (None, None);
+                    (moved, broke_page) = (HashSet::new(), false);
+                    continue;
+                }
+            }
+            let again = again.take();
+            let mut section_here = again.is_some();
             while section_started.is_none_or(|started| started < flowed.section) {
                 section_here = true;
                 let next = section_started.map_or(0, |started| started + 1);
@@ -1618,12 +1657,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     // Nothing goes back past the next item's start now.
                     self.keep_from = usize::MAX;
                     self.release()?;
-                    for slot in layouts.iter_mut().take(index + 1).skip(dropped) {
+                    let placed_again = self
+                        .first_in_columns()
+                        .map_or(index + 1, |first| first.min(index + 1));
+                    for slot in layouts.iter_mut().take(placed_again).skip(dropped) {
                         if slot.take().is_some() {
                             self.layouts_held -= 1;
                         }
                     }
-                    dropped = dropped.max(index + 1);
+                    dropped = dropped.max(placed_again);
                     broke_page = false;
                     pending_break = ends_area.then_some(Break::Area);
                     index += 1;
@@ -1664,6 +1706,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // than the one they were laid out for, and moving a chain it starts goes back
             // here later, unless it starts at the top of a page, from where a chain does not
             // move: its first page stays until then.
+            // Columns laid out again may start in the middle of a paragraph, which stays laid
+            // out for the page it starts on.
+            let from = again.map_or(0, |start| start.line);
             let page_field = has_page_field(paragraph);
             let starts_chain = flowed.keeps_next() && !checkpoint.at_top;
             if page_field || starts_chain {
@@ -1699,14 +1744,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // mode is a hypothesis until a Word render.
             let break_kept =
                 break_before_made && self.document.settings().compat_mode() < CompatMode::Word2013;
-            let keeps_space =
-                (kept_top || self.item_before(flow, index).is_none() || break_kept) && !moved_on;
+            let keeps_space = again.map_or(
+                (kept_top || self.item_before(flow, index).is_none() || break_kept) && !moved_on,
+                |start| start.keeps_space,
+            );
             let mut here = self.place(
                 flow,
                 index,
                 (&mut *layout, *laid_for),
                 keeps_space,
-                (0, None),
+                (from, None),
             )?;
             // A `PAGE` field shows the number of the page its paragraph starts on: laid out
             // for the page it began on (or, kept from before a keep chain moved, the page it
@@ -1715,7 +1762,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let landed = here
                 .and_then(|(first, _)| self.page_at(first.page))
                 .map(|page| page.number);
-            if let Some(landed) = landed.filter(|&n| n != *laid_for && page_field) {
+            if let Some(landed) = landed.filter(|&n| n != *laid_for && page_field && from == 0) {
                 self.restore(checkpoint);
                 let values = FieldValues {
                     page: landed,
@@ -1761,7 +1808,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // A paragraph split over pages is laid out once, for its first: a `PAGE` field
             // in its later lines shows that page's number, where Word shows the number of
             // the page the field is on.
-            if page_field && field_past_first_page(layout, self.page_at(first.page), index) {
+            if page_field
+                && from == 0
+                && field_past_first_page(layout, self.page_at(first.page), index)
+            {
                 self.fonts.report_once(
                     ReportKind::FieldCached,
                     &flowed.location,
@@ -1782,8 +1832,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 .rev()
                 .skip(1)
                 .any(|line| matches!(line.end, LineEnd::PageBreak | LineEnd::ColumnBreak));
+            let before = placed.get(index).copied().flatten().filter(|_| from > 0);
             let here = Placed {
-                first,
+                first: before.map_or(first, |before| before.first),
                 last: self.here(),
             };
             if let Some(slot) = placed.get_mut(index) {
@@ -1943,6 +1994,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 (None, Some(kept)) => kept.index,
                 (None, None) => index + 1,
             };
+            let placed_again = self
+                .first_in_columns()
+                .map_or(placed_again, |first| placed_again.min(first));
             for slot in layouts.iter_mut().take(placed_again).skip(dropped) {
                 if slot.take().is_some() {
                     self.layouts_held -= 1;
@@ -2044,10 +2098,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         match section.start() {
             // After a page break, the break makes the new page, when a paragraph follows.
             SectionStart::Continuous if after_break => Ok(Started::Here),
-            SectionStart::Continuous if shares => {
-                self.report_unbalanced();
-                self.share_page(flow, item, index)
-            }
+            SectionStart::Continuous if shares => self.share_page(flow, item, index),
             SectionStart::EvenPage | SectionStart::OddPage => {
                 if wrong_parity {
                     if restarts {
@@ -2211,13 +2262,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             self.keep_notice_room(flow, index, Some((&layout.lines, first)), gap)?;
             // On an empty page, the space above never pushes the first line off the body:
             // it shrinks to the room the line leaves. Ours, not Word's.
-            let bottom = self.text_bottom()?;
+            let bottom = self.text_foot()?;
             let gap = match layout.lines.get(first) {
                 Some(line) if empty && !self.is_shortened() => {
                     gap.min((bottom - self.cursor - line.advance()).max(0.0))
                 }
                 _ => gap,
             };
+            if first == 0 {
+                self.note_first_space(keeps_space, gap);
+            }
             // The paragraphs it meets, whose styles decide whether contextual spacing leaves
             // its own spacing out: the one above it on the page, and the next.
             let neighbours = (
@@ -3191,6 +3245,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             {
                 self.report_table_over_object(&flowed.location);
             }
+            self.report_over_next_column(&flowed.location, edges.1);
             if piece.drawn.height.0 > room + EPSILON {
                 self.fonts.report_once(
                     ReportKind::Overflow,
@@ -3438,7 +3493,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             return Ok(HeaderRows::LeftOut);
         }
         // From the top of the body, or from under the separator of endnotes going on.
-        let room = self.body_bottom()? - self.cursor + EPSILON;
+        let room = self.body_bottom()?.min(self.column_limit()) - self.cursor + EPSILON;
         let section = self.pages.last().map_or(0, |page| page.section);
         if repeats.laid.is_none() {
             self.lay_out_header(prepared, repeats, section);
@@ -3855,6 +3910,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         self.cursor = body.top.0;
         self.above = None;
         self.notice = None;
+        if !blank {
+            self.start_columns(section);
+        }
         self.release()
     }
 
@@ -3889,6 +3947,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     fn hand_on(&mut self, upto: usize) -> Result<()> {
         let count = upto.saturating_sub(self.taken).min(self.pages.len());
         let made = self.page_count();
+        self.bands.retain(|band| !band.is_before(upto));
         let pages: Vec<Page> = self.pages.drain(..count).collect();
         let notes: Vec<Vec<AreaNotes<'d>>> = self
             .footnotes
@@ -3927,7 +3986,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // Its footnotes, now that nothing can add to them; their layouts are not needed
             // again.
             if let Some(notes) = notes.next() {
-                let beside = rooms_beside(&page, &notes);
+                let beside = notes_beside(&page, &notes);
                 self.report_notes_of_sections(&page, &notes);
                 for ((area, notes), beside) in notes.iter().enumerate().zip(beside) {
                     self.paint_footnotes(&mut page, (area, beside), notes);
@@ -4678,6 +4737,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         );
         let held = checkpoint.pages.saturating_sub(self.taken);
         self.pages.truncate(held);
+        self.bands.retain(|band| !band.is_after(&checkpoint));
         // The notes the dropped areas reference; the rest of a note going on there stays
         // placed in the area of its reference.
         let mut dropped: Vec<AreaNotes<'d>> = self

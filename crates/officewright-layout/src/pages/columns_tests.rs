@@ -147,7 +147,7 @@ pub(super) fn lay_unchecked(document: &Document) -> (Paginated, Vec<String>) {
     (laid, messages(&fonts.into_report()))
 }
 
-fn messages(report: &LayoutReport) -> Vec<String> {
+pub(super) fn messages(report: &LayoutReport) -> Vec<String> {
     report
         .iter()
         .map(|entry| entry.message().to_owned())
@@ -1269,7 +1269,7 @@ fn columns_narrower_than_a_letter_or_of_no_width_take_time_in_proportion() {
 }
 
 /// The longest a document of the tests above may take, far more than it does.
-const LINEAR: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const LINEAR: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A document of Word 2013 and later with the sections `make` gives from the text's style:
 /// its footnotes, whose texts are `notes` lines long each, are under an exact 20 pt line of
@@ -2441,6 +2441,34 @@ fn header_rows_under_a_floating_table_wait_for_a_row_whose_footnote_has_no_room_
     let first = vec![20.0, 40.0, 60.0];
     assert_eq!(case(100.0), [[first.clone(), vec![100.0, 120.0]]]);
     assert_eq!(case(110.0), [vec![first, vec![]], vec![vec![20.0, 40.0]]]);
+}
+
+#[test]
+fn a_table_that_reaches_into_the_next_column_is_reported() {
+    // Columns of 120 with 20 between them: a table from the edge of the first to where the
+    // second starts, and one past that; and one from the last column, which has none after it.
+    const OVER: &str = "a table is wider than its column and reaches into the next, over the text \
+                        there";
+    let case = |width: f64, before: usize| {
+        let document = document(|style, _| {
+            let cell = Cell::default().with_blocks([lines(style, 1, exact())]);
+            let table = Table::default()
+                .with_props(TableProps::default().with_layout(TableLayout::Fixed))
+                .with_grid([Pt(width)])
+                .with_rows([Row::default().with_cells([cell])]);
+            let mut blocks = one_line_each(style, before);
+            blocks.push(table.into());
+            blocks.extend(one_line_each(style, 1));
+            vec![
+                Section::new(setup())
+                    .with_columns(two())
+                    .with_blocks(blocks),
+            ]
+        });
+        let (_, messages) = lay(&document);
+        messages.iter().filter(|message| *message == OVER).count()
+    };
+    assert_eq!([case(140.0, 0), case(141.0, 0), case(141.0, 8)], [0, 1, 0]);
 }
 
 #[test]

@@ -2012,8 +2012,8 @@ mod tests {
         }
     }
 
-    /// A document whose body is `body` and a paragraph, and whose footnote 1 and endnote 1 say
-    /// "Note", the endnote at the end of its section.
+    /// A document whose body is `body` and a paragraph, and whose footnotes 1 and 2 and endnote
+    /// 1 say "Note", the endnote at the end of its section.
     fn noted_document(body: &str) -> Vec<u8> {
         let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
         let main = "application/vnd.openxmlformats-officedocument.wordprocessingml";
@@ -2044,7 +2044,7 @@ mod tests {
             (
                 "word/footnotes.xml",
                 format!(
-                    r#"<w:footnotes {w}><w:footnote w:id="1"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:footnote></w:footnotes>"#
+                    r#"<w:footnotes {w}><w:footnote w:id="1"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:footnote><w:footnote w:id="2"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:footnote></w:footnotes>"#
                 ),
             ),
             (
@@ -2152,13 +2152,12 @@ mod tests {
         }
     }
 
-    /// Text in columns is laid out, and the layout says what it leaves out of them: row 11
-    /// finds the kind of content the scan names in the layout's own words, and nothing where
-    /// the layout has nothing to say; row 12 classes every entry as degrading no required
-    /// feature. The scan does not look for endnotes, so that the entry on columns they follow
-    /// answers it only where a continuous section is there too.
+    /// Sections in and after columns are laid out on one page: the scan finds no kind of
+    /// content in them and the layout says nothing. Where it lays out something about them
+    /// otherwise than Word, footnotes in a block for each section and columns that a table
+    /// goes on to left as they are filled, row 12 classes the entry.
     #[test]
-    fn what_stays_out_of_columns_is_found_named_and_classed() {
+    fn sections_that_share_a_page_have_no_entry_but_for_their_notes_and_unbalanced_columns() {
         let ending = |properties: &str, run: &str| {
             format!(
                 "<w:p><w:pPr><w:sectPr>{properties}</w:sectPr></w:pPr>\
@@ -2168,51 +2167,45 @@ mod tests {
         let continuous = r#"<w:type w:val="continuous"/>"#;
         let two = r#"<w:cols w:num="2" w:space="720"/>"#;
         let own = r#"<w:cols w:num="2" w:equalWidth="0"><w:col w:w="2000" w:space="720"/><w:col w:w="4000"/></w:cols>"#;
-        let one = r#"<w:cols w:num="2" w:equalWidth="0"><w:col w:w="4000"/></w:cols>"#;
-        let page = r#"<w:br w:type="page"/>"#;
-        let endnote = r#"<w:endnoteReference w:id="1"/>"#;
-        let broken = format!(r#"<w:br w:type="column"/><w:t>B</w:t>{endnote}"#);
-        let cases = [
-            (ending(two, "") + &ending(continuous, ""), true),
-            (ending(own, "") + &ending(continuous, ""), true),
-            (
-                ending("", "") + &ending(&format!("{continuous}{two}"), ""),
-                true,
-            ),
-            (
-                ending(two, "") + &ending(&format!("{continuous}{two}"), ""),
-                true,
-            ),
-            (
-                ending(two, r#"<w:br w:type="column"/><w:t>B</w:t>"#) + &ending(continuous, ""),
-                true,
-            ),
-            (ending(two, &broken) + &ending(continuous, ""), true),
-            (ending(two, "") + &ending("", ""), false),
-            (ending(two, page) + &ending(continuous, ""), false),
-            (ending(one, "") + &ending(continuous, ""), false),
-            (ending("", "") + &ending(continuous, ""), false),
+        let below = format!("{continuous}{two}");
+        let laid_out = [
+            ending(two, "") + &ending(continuous, ""),
+            ending(own, "") + &ending(continuous, ""),
+            ending("", "") + &ending(&below, ""),
+            ending(two, r#"<w:br w:type="column"/><w:t>B</w:t>"#) + &ending(&below, ""),
+            ending(two, r#"<w:br w:type="page"/>"#) + &ending(continuous, ""),
         ];
-        for (body, stays_out) in &cases {
+        for body in &laid_out {
             let kinds = content::scan_bytes(noted_document(body)).unwrap().kinds;
+            assert!(kinds.is_empty(), "{kinds:?} {body}");
             let entries = unsupported(body);
-            assert_eq!(kinds.len(), usize::from(*stays_out), "{kinds:?} {body}");
-            assert_eq!(entries.is_empty(), !stays_out, "{entries:?} {body}");
-            for kind in &kinds {
-                let words = content::words(kind).unwrap();
-                assert!(
-                    entries.iter().any(|entry| content::names(entry, words)),
-                    "{kind}: {entries:?}"
-                );
-            }
-            for entry in &entries {
-                assert_eq!(
-                    features::classify("feature-unsupported", entry),
-                    features::Class::NotRequired,
-                    "{entry}"
-                );
-            }
+            assert!(entries.is_empty(), "{entries:?} {body}");
         }
+        let classes = |body: &str, about: &str| -> Vec<features::Class> {
+            let entries = unsupported(body);
+            let about = entries.iter().filter(|entry| entry.contains(about));
+            about
+                .map(|entry| features::classify("feature-unsupported", entry))
+                .collect()
+        };
+        let first = r#"<w:footnoteReference w:id="1"/>"#;
+        let second = r#"<w:footnoteReference w:id="2"/>"#;
+        assert_eq!(
+            classes(
+                &(ending("", first) + &ending(&below, second)),
+                "sections that share a page"
+            ),
+            [features::Class::Required("notes")]
+        );
+        let row = "<w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc></w:tr>";
+        let table = format!("<w:tbl>{}</w:tbl>", row.repeat(150));
+        assert_eq!(
+            classes(
+                &(table + &ending(two, "") + &ending(continuous, "")),
+                "not balanced"
+            ),
+            [features::Class::NotRequired]
+        );
     }
 
     /// The layout lays text in columns that endnotes follow out in one column, with the

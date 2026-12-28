@@ -4,18 +4,35 @@
 
 use officewright_core::{PageSize, Pt};
 
+use super::balance::{LAID_AGAIN, MAX_TRIES};
 use super::columns_tests::{
-    Filled, broken_line, document, down, drawn_lines, exact, filled, lay, lines, one_line_each,
-    paragraph, picture, pictures, places, referencing, run_of, setup, spaced, table, texts, two,
-    with_notes,
+    Filled, LINEAR, broken_line, document, document_in, down, drawn_lines, exact, filled, lay,
+    lay_unchecked, lines, messages, one_line_each, paragraph, picture, pictures, places,
+    referencing, run_of, setup, spaced, table, texts, two, wide, with_notes, words,
 };
-use super::{Page, Paginated};
+use super::{MAX_COLUMN_LAID, Page, Paginated, paginate_wrapping};
+use crate::display::DisplayItem;
+use crate::fonts::Fonts;
 use crate::ir::{
-    AnchoredObject, Block, Columns, Document, HorizontalAnchor, HorizontalPlacement,
-    HorizontalReference, ImageData, ImageFormat, Inline, NotePosition, NoteProps, ObjectContent,
-    PageSetup, Picture, RunStyleId, Section, SectionStart, Size, VerticalAnchor, VerticalPlacement,
-    VerticalReference, Wrap,
+    AnchoredObject, Block, Border, BorderStyle, Cell, Columns, CompatFlag, CompatMode, Document,
+    DocumentSettings, HorizontalAnchor, HorizontalPlacement, HorizontalReference, ImageData,
+    ImageFormat, Inline, LineSpacing, NotePosition, NoteProps, ObjectContent, PageSetup,
+    ParagraphBorders, ParagraphProps, Picture, Row, RunFonts, RunStyle, RunStyleId, Section,
+    SectionStart, Size, Table, VerticalAnchor, VerticalPlacement, VerticalReference, Wrap,
 };
+use crate::shape::Shaper;
+use crate::testing::{book, minimal};
+
+/// The modes a document is laid out in.
+const MODES: [CompatMode; 4] = [
+    CompatMode::Word2003,
+    CompatMode::Word2007,
+    CompatMode::Word2010,
+    CompatMode::Word2013,
+];
+
+const NOT_BALANCED: &str = "columns that a continuous section follows are not balanced: each is \
+                            filled before the next";
 
 const NOTES_OF_SECTIONS: &str = "footnotes of sections that share a page stand in a block for \
                                  each, where Word sets those of a page in one";
@@ -38,6 +55,18 @@ fn sides(left: f64, right: f64) -> PageSetup {
     setup().with_margins(margins.with_left(Pt(left)).with_right(Pt(right)))
 }
 
+/// A table of `count` rows of a line, none a header row.
+fn rows_of(style: RunStyleId, count: usize) -> Block {
+    let row = || {
+        let cell = Cell::default().with_blocks(one_line_each(style, 1));
+        Row::default().with_cells([cell])
+    };
+    Table::default()
+        .with_grid([Pt(100.0)])
+        .with_rows((0..count).map(|_| row()).collect::<Vec<_>>())
+        .into()
+}
+
 /// The areas of `page`: the section and the column of each, its left edge, top and width.
 fn places_of(page: &Page) -> Vec<(usize, usize, f64, f64, f64)> {
     page.areas
@@ -53,6 +82,19 @@ fn places_of(page: &Page) -> Vec<(usize, usize, f64, f64, f64)> {
             )
         })
         .collect()
+}
+
+/// Whether `message` is not about the header row of [`table`], for whose text the test font
+/// has no letter.
+fn other(message: &&String) -> bool {
+    !message.starts_with("no font has")
+}
+
+/// What each area of the only page of `document` holds, and what the report says.
+fn only_page(document: &Document) -> (Vec<Filled>, Vec<String>) {
+    let (laid, messages) = lay(document);
+    assert_eq!(laid.pages.len(), 1, "{:?}", all(&laid));
+    (filled(&laid.pages[0]), messages)
 }
 
 fn all(laid: &Paginated) -> Vec<Vec<Filled>> {
@@ -81,6 +123,18 @@ fn object(
         )
         .with_wrap(wrap),
     )
+}
+
+/// `blocks` in two columns, or in `columns`, then a continuous section of a line in one.
+fn balanced(columns: Columns, make: impl FnOnce(RunStyleId) -> Vec<Block>) -> Document {
+    document(|style, _| {
+        vec![
+            Section::new(setup())
+                .with_columns(columns)
+                .with_blocks(make(style)),
+            below(one(), one_line_each(style, 1)),
+        ]
+    })
 }
 
 #[test]
@@ -144,6 +198,131 @@ fn only_the_page_of_a_continuous_section_of_another_size_is_new() {
     assert_eq!(
         case(turned),
         [vec![run_of(0, 2, 20.0)], vec![run_of(2, 8, 20.0)]]
+    );
+}
+
+/// A line, a section of two columns, whose blocks `columns` gives, and a line: the space
+/// after what is above each section break is `after`, and that before what is below it
+/// `before`. The first and the last block of `columns` take the properties given it.
+fn spaced_breaks(
+    mode: CompatMode,
+    (after, before): (f64, f64),
+    columns: impl FnOnce(RunStyleId, ParagraphProps, ParagraphProps) -> Vec<Block>,
+) -> Document {
+    document_in(mode, |style, _| {
+        let (start, end) = (spaced(before, 0.0), spaced(0.0, after));
+        vec![
+            Section::new(setup()).with_blocks(vec![lines(style, 1, end.clone())]),
+            below(two(), columns(style, start.clone(), end)),
+            below(one(), vec![lines(style, 1, start)]),
+        ]
+    })
+}
+
+#[test]
+fn the_space_between_two_sections_is_shared_by_the_columns_of_both() {
+    // `E-columns-start.docx` cases 02a to 02d, and `-14`: the space after what is above the
+    // columns is above all of them; what the space before their first paragraph takes more is
+    // in the first alone. The next section starts below the deepest column, the space after
+    // the last paragraph counted in its own.
+    let five = |style, start, end| {
+        let mut blocks = vec![lines(style, 1, start)];
+        blocks.extend(one_line_each(style, 3));
+        blocks.push(lines(style, 1, end));
+        blocks
+    };
+    // A column break after the first line, and three lines after it.
+    let broken = |style, start, end| {
+        let line = vec![Inline::text("A", style), Inline::column_break(style)];
+        let mut blocks = vec![paragraph(style, line, start)];
+        blocks.extend(one_line_each(style, 2));
+        blocks.push(lines(style, 1, end));
+        blocks
+    };
+    for mode in MODES {
+        let older = mode != CompatMode::Word2013;
+        assert_eq!(
+            only_page(&spaced_breaks(mode, (18.0, 6.0), five)).0,
+            [
+                run_of(0, 1, 20.0),
+                run_of(1, 3, 58.0),
+                run_of(4, 2, 58.0),
+                run_of(6, 1, 118.0)
+            ],
+            "{mode:?}"
+        );
+        assert_eq!(
+            only_page(&spaced_breaks(mode, (18.0, 6.0), broken)).0,
+            [
+                run_of(0, 1, 20.0),
+                run_of(1, 1, 58.0),
+                run_of(2, 3, 58.0),
+                run_of(5, 1, 136.0)
+            ],
+            "{mode:?}"
+        );
+        // The larger space before is in the first column, in whose height Word 2013 counts it.
+        let (first, below) = if older { (3, 130.0) } else { (2, 124.0) };
+        assert_eq!(
+            only_page(&spaced_breaks(mode, (6.0, 18.0), five)).0,
+            [
+                run_of(0, 1, 20.0),
+                run_of(1, first, 58.0),
+                run_of(1 + first, 5 - first, 46.0),
+                run_of(6, 1, below)
+            ],
+            "{mode:?}"
+        );
+        assert_eq!(
+            only_page(&spaced_breaks(mode, (6.0, 18.0), broken)).0,
+            [
+                run_of(0, 1, 20.0),
+                run_of(1, 1, 58.0),
+                run_of(2, 3, 46.0),
+                run_of(5, 1, 124.0)
+            ],
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn sections_in_other_columns_share_no_border_box_but_leave_contextual_spacing_out() {
+    // Two sections of a line, continuous, between the same margins and between others. Both
+    // rules are hypotheses: no reference has such paragraphs at a section break.
+    let page = |setup: PageSetup, (above, below): (ParagraphProps, ParagraphProps)| {
+        only_page(&document_in(CompatMode::Word2013, |style, _| {
+            vec![
+                Section::new(self::setup()).with_blocks(vec![lines(style, 1, above)]),
+                Section::new(setup)
+                    .with_start(SectionStart::Continuous)
+                    .with_blocks(vec![lines(style, 1, below)]),
+            ]
+        }))
+        .0
+    };
+    // 12 pt after the first and before the second, of one style.
+    let contextual = |before, after| spaced(before, after).with_contextual_spacing(true);
+    let spaces = || (contextual(0.0, 12.0), contextual(12.0, 0.0));
+    assert_eq!(page(setup(), spaces()), [run_of(0, 2, 20.0)]);
+    assert_eq!(
+        page(sides(40.0, 40.0), spaces()),
+        [run_of(0, 1, 20.0), run_of(1, 1, 40.0)]
+    );
+    // A border of 1 pt, drawn 0.96 wide as Word's is, 3 pt away, above and below: of one
+    // box, or of two.
+    let border = Border::default()
+        .with_style(BorderStyle::Single)
+        .with_width(Pt(1.0))
+        .with_space(Pt(3.0));
+    let borders = ParagraphBorders::default()
+        .with_top(Some(border))
+        .with_bottom(Some(border));
+    let boxed = || (exact().with_borders(borders), exact().with_borders(borders));
+    assert_eq!(page(setup(), boxed()), [run_of(0, 2, 23.96)]);
+    assert_eq!(
+        page(sides(40.0, 40.0), boxed()),
+        [run_of(0, 1, 23.96), run_of(1, 1, 51.88)]
     );
 }
 
@@ -237,8 +416,6 @@ fn a_header_row_that_a_short_column_has_no_room_for_stands_on_the_next_page() {
     let rows = |page: usize, area: usize| filled(&laid.pages[page])[area].len();
     assert_eq!((rows(0, 1), rows(0, 2)), (1, 0));
     assert_eq!((rows(1, 0), rows(1, 1)), (8, 3));
-    // The test font has no letter for the text of the header row.
-    let other = |message: &&String| !message.starts_with("no font has");
     assert_eq!(messages.iter().find(other), None);
 }
 
@@ -365,6 +542,334 @@ fn text_goes_around_the_objects_of_the_sections_above_and_not_the_other_way() {
 }
 
 #[test]
+fn columns_before_a_continuous_section_are_as_high_as_the_least_that_holds_their_text() {
+    // `E-columns-fill.docx`, and `-14`, cases 01, 04, 06a, 06b and 07: lines of 20 pt, 13 in
+    // two columns and 10 in three; paragraphs of three lines and one, with widow control or
+    // kept together; and lines of 20, 60, 40 and 20 pt.
+    let fills = |columns: Columns, make: &dyn Fn(RunStyleId) -> Vec<Block>| {
+        let (page, messages) = only_page(&balanced(columns, make));
+        assert!(messages.is_empty(), "{messages:?}");
+        page
+    };
+    assert_eq!(
+        fills(two(), &|style| one_line_each(style, 13)),
+        [run_of(0, 7, 20.0), run_of(7, 6, 20.0), run_of(13, 1, 160.0)]
+    );
+    let three = two().with_count(3);
+    assert_eq!(
+        fills(three, &|style| one_line_each(style, 10)),
+        [
+            run_of(0, 4, 20.0),
+            run_of(4, 4, 20.0),
+            run_of(8, 2, 20.0),
+            run_of(10, 1, 100.0)
+        ]
+    );
+    for props in [
+        exact().with_widow_control(true),
+        exact().with_keep_lines(true),
+    ] {
+        let paragraphs = |style| {
+            let of = |count| lines(style, count, props.clone());
+            vec![of(3), of(3), of(3), of(3), of(1)]
+        };
+        assert_eq!(
+            fills(two(), &paragraphs),
+            [
+                vec![(0, 0..3, 20.0), (1, 0..3, 80.0)],
+                vec![(2, 0..3, 20.0), (3, 0..3, 80.0), (4, 0..1, 140.0)],
+                run_of(5, 1, 160.0)
+            ]
+        );
+    }
+    let heights = |style| {
+        let line = |height: f64| {
+            let spacing = spaced(0.0, 0.0)
+                .spacing()
+                .with_line(LineSpacing::Exact(Pt(height)));
+            lines(style, 1, exact().with_spacing(spacing))
+        };
+        [20.0, 20.0, 20.0, 20.0, 60.0, 40.0, 20.0]
+            .map(line)
+            .to_vec()
+    };
+    assert_eq!(
+        fills(two(), &heights),
+        [
+            run_of(0, 4, 20.0),
+            vec![(4, 0..1, 20.0), (5, 0..1, 80.0), (6, 0..1, 120.0)],
+            run_of(7, 1, 140.0)
+        ]
+    );
+    // A line leaves nothing to balance.
+    assert_eq!(
+        fills(two(), &|style| one_line_each(style, 1)),
+        [run_of(0, 1, 20.0), run_of(1, 1, 40.0)]
+    );
+}
+
+#[test]
+fn only_the_columns_of_the_last_page_are_balanced() {
+    // `E-columns-fill.docx` case 05: a page of 16 lines, and five on the next. The same as
+    // one paragraph, which goes on there.
+    let document = balanced(two(), |style| one_line_each(style, 21));
+    assert_eq!(
+        all(&lay(&document).0),
+        [
+            vec![run_of(0, 8, 20.0), run_of(8, 8, 20.0)],
+            vec![
+                run_of(16, 3, 20.0),
+                run_of(19, 2, 20.0),
+                run_of(21, 1, 80.0)
+            ],
+        ]
+    );
+    let document = balanced(two(), |style| vec![lines(style, 21, exact())]);
+    let (laid, messages) = lay(&document);
+    assert_eq!(
+        all(&laid),
+        [
+            vec![vec![(0, 0..8, 20.0)], vec![(0, 8..16, 20.0)]],
+            vec![
+                vec![(0, 16..19, 20.0)],
+                vec![(0, 19..21, 20.0)],
+                run_of(1, 1, 80.0)
+            ],
+        ]
+    );
+    assert_eq!(laid.lines, [21, 1]);
+    assert!(messages.is_empty(), "{messages:?}");
+}
+
+#[test]
+fn columns_are_balanced_before_a_continuous_section_alone() {
+    // `E-columns-fill.docx` cases 02 and 03, `E-columns-break.docx` cases 02a and 05: five
+    // lines in the first column at the end of the document, before a section on the next page,
+    // and before one on a page of another size; and a column break keeps the columns as they
+    // are.
+    let first = |second: Option<Section>| {
+        let document = document(|style, _| {
+            let mut sections = vec![
+                Section::new(setup())
+                    .with_columns(two())
+                    .with_blocks(one_line_each(style, 5)),
+            ];
+            sections.extend(second.map(|section| section.with_blocks(one_line_each(style, 1))));
+            sections
+        });
+        let (laid, messages) = lay(&document);
+        assert!(messages.is_empty(), "{messages:?}");
+        filled(&laid.pages[0])
+    };
+    let whole = [run_of(0, 5, 20.0)];
+    assert_eq!(first(None), whole);
+    for start in [SectionStart::NextPage, SectionStart::NextColumn] {
+        assert_eq!(
+            first(Some(below(one(), Vec::new()).with_start(start))),
+            whole
+        );
+    }
+    let larger = setup().with_size(PageSize::new(Pt(300.0), Pt(300.0)));
+    assert_eq!(
+        first(Some(below(one(), Vec::new()).with_page(larger))),
+        whole
+    );
+    let halves = [run_of(0, 3, 20.0), run_of(3, 2, 20.0), run_of(5, 1, 80.0)];
+    assert_eq!(first(Some(below(one(), Vec::new()))), halves);
+    // Also one before columns, as many or more.
+    for columns in [two(), two().with_count(3)] {
+        assert_eq!(first(Some(below(columns, Vec::new()))), halves);
+    }
+    let broken = balanced(two(), |style| {
+        let mut blocks = vec![broken_line(style, Inline::column_break)];
+        blocks.extend(one_line_each(style, 4));
+        blocks
+    });
+    assert_eq!(
+        only_page(&broken).0,
+        [run_of(0, 1, 20.0), run_of(1, 4, 20.0), run_of(5, 1, 100.0)]
+    );
+    // The break is on the page before: the columns of the last are balanced.
+    let broken = balanced(two(), |style| {
+        let mut blocks = vec![broken_line(style, Inline::column_break)];
+        blocks.extend(one_line_each(style, 11));
+        blocks
+    });
+    assert_eq!(
+        all(&lay(&broken).0)[1],
+        [run_of(9, 2, 20.0), run_of(11, 1, 20.0), run_of(12, 1, 60.0)]
+    );
+}
+
+#[test]
+fn an_option_keeps_columns_from_being_balanced_before_word_2013() {
+    // `E-columns-fill-nobalance.docx` and `-14`.
+    for mode in MODES {
+        let settings = DocumentSettings::default()
+            .with_compat_mode(mode)
+            .with_compat_flags([CompatFlag::Other("noColumnBalance".to_owned())]);
+        let mut document = Document::new(settings);
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        document.add_section(
+            Section::new(setup())
+                .with_columns(two())
+                .with_blocks(one_line_each(style, 5)),
+        );
+        document.add_section(below(one(), one_line_each(style, 1)));
+        let expected = if mode == CompatMode::Word2013 {
+            vec![run_of(0, 3, 20.0), run_of(3, 2, 20.0), run_of(5, 1, 80.0)]
+        } else {
+            vec![run_of(0, 5, 20.0), run_of(5, 1, 120.0)]
+        };
+        assert_eq!(only_page(&document).0, expected, "{mode:?}");
+    }
+}
+
+#[test]
+fn columns_of_their_own_widths_are_balanced_for_the_lines_each_holds() {
+    // `E-columns-shape.docx` case 03: a paragraph of 18 words in columns of 80 and 160, three
+    // and six words a line. Two lines and two: 12 words of 18. Three of 9 words, and two of
+    // the 9 others, is the least height that holds them, its lines laid out for each column.
+    let document = balanced(wide(&[80.0, 160.0]), |style| {
+        vec![paragraph(style, vec![words(18, style)], exact())]
+    });
+    let (laid, messages) = lay(&document);
+    assert_eq!(
+        all(&laid),
+        [vec![
+            vec![(0, 0..2, 20.0)],
+            vec![(0, 2..4, 20.0)],
+            run_of(1, 1, 60.0)
+        ]]
+    );
+    assert!(messages.is_empty(), "{messages:?}");
+}
+
+#[test]
+fn the_line_between_balanced_columns_ends_with_the_taller() {
+    // `E-columns-shape.docx` case 03: from the top of the columns, below a line, to the end of
+    // the first; the next columns have their own.
+    let document = document(|style, _| {
+        let lined = || two().with_separator(true);
+        vec![
+            Section::new(setup()).with_blocks(one_line_each(style, 1)),
+            below(lined(), one_line_each(style, 5)),
+            below(lined(), one_line_each(style, 2)),
+            below(one(), one_line_each(style, 1)),
+        ]
+    });
+    let (laid, _) = lay(&document);
+    let between: Vec<(f64, f64, f64)> = laid.pages[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Line(line) => Some((line.from.x.0, line.from.y.0, line.to.y.0)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(between, [(150.0, 40.0, 100.0), (150.0, 100.0, 120.0)]);
+}
+
+#[test]
+fn the_rows_of_a_table_are_balanced_with_its_header_row_in_each_column() {
+    // A header row and four rows: three rows in each column, with the header row again.
+    let document = balanced(two(), |style| vec![table(style, 5)]);
+    let (page, messages) = only_page(&document);
+    let rows = |first: usize| -> Filled {
+        (0..3)
+            .map(|n| (0, first + n..first + n + 1, 20.0 + 20.0 * n as f64))
+            .collect()
+    };
+    assert_eq!(page, [rows(0), rows(3), run_of(1, 1, 80.0)]);
+    assert_eq!(messages.iter().find(other), None);
+    // A line, a table of a header row and two rows, and two lines: the table in the first
+    // column, as the header row again in the second would make that one higher.
+    let document = balanced(two(), |style| {
+        let mut blocks = one_line_each(style, 1);
+        blocks.push(table(style, 3));
+        blocks.extend(one_line_each(style, 2));
+        blocks
+    });
+    let (page, _) = only_page(&document);
+    assert_eq!((page[0].len(), page[1].len()), (4, 2));
+    assert_eq!(page[2], run_of(4, 1, 100.0));
+}
+
+#[test]
+fn a_table_that_goes_on_from_the_page_before_keeps_its_columns_and_is_reported() {
+    // 20 rows without a header row: 16 on a page, four in the first column of the next, where
+    // it is not balanced.
+    let document = balanced(two(), |style| vec![rows_of(style, 20)]);
+    let (laid, messages) = lay(&document);
+    let last = filled(&laid.pages[1]);
+    assert_eq!(last.iter().map(Vec::len).collect::<Vec<_>>(), [4, 1]);
+    assert_eq!(messages, [NOT_BALANCED]);
+}
+
+#[test]
+fn a_floating_picture_counts_for_the_columns_as_the_lines_it_moves() {
+    // A picture 40 high with text above and below it, in the first of four lines: the lines
+    // of the first column are three with it, so that it and a line stand beside three.
+    let document = document(|style, document| {
+        let picture = picture(document, (30.0, 40.0), 0.0, Wrap::TopAndBottom);
+        let line = vec![picture, Inline::text("A", style)];
+        let mut blocks = vec![paragraph(style, line, exact())];
+        blocks.extend(one_line_each(style, 3));
+        vec![
+            Section::new(setup())
+                .with_columns(two())
+                .with_blocks(blocks),
+            below(one(), one_line_each(style, 1)),
+        ]
+    });
+    let (laid, messages) = lay(&document);
+    assert_eq!(pictures(&laid.pages[0]), [(20.0, 20.0)]);
+    assert_eq!(
+        all(&laid),
+        [vec![
+            run_of(0, 1, 20.0),
+            run_of(1, 3, 20.0),
+            run_of(4, 1, 80.0)
+        ]]
+    );
+    assert!(messages.is_empty(), "{messages:?}");
+}
+
+#[test]
+fn a_chain_kept_with_the_next_moves_as_high_columns_leave_it_room() {
+    // Two lines, a chain of three, and a line: the chain goes whole to the second column.
+    let document = balanced(two(), |style| {
+        let mut blocks = one_line_each(style, 2);
+        blocks.extend((0..2).map(|_| lines(style, 1, exact().with_keep_next(true))));
+        blocks.extend(one_line_each(style, 2));
+        blocks
+    });
+    assert_eq!(
+        only_page(&document).0,
+        [run_of(0, 2, 20.0), run_of(2, 4, 20.0), run_of(6, 1, 100.0)]
+    );
+}
+
+#[test]
+fn the_space_above_a_section_that_starts_its_page_stays_above_balanced_columns() {
+    // A paragraph with 20 pt before starts the section on its page: Word 2013 counts it in
+    // the height of the columns, so that five lines are two and three.
+    let section = |style| {
+        let mut blocks = vec![lines(style, 1, spaced(20.0, 0.0))];
+        blocks.extend(one_line_each(style, 4));
+        blocks
+    };
+    assert_eq!(
+        only_page(&balanced(two(), section)).0,
+        [run_of(0, 2, 40.0), run_of(2, 3, 20.0), run_of(5, 1, 80.0)]
+    );
+}
+
+#[test]
 fn footnotes_of_sections_that_share_a_page_are_apart_in_the_order_of_their_text() {
     // A line with a note of two lines, then columns or a section of other margins of a line
     // with a note of one: each note under a separator line of its own, the first above the
@@ -414,6 +919,39 @@ fn footnotes_of_sections_that_share_a_page_are_apart_in_the_order_of_their_text(
 }
 
 #[test]
+fn a_footnote_of_a_later_column_moves_no_other_onto_the_column_before() {
+    // A line with a note of a line, then columns of five lines and of a line with a note of
+    // two: the first column goes down to the note above it on the page, which is at the foot,
+    // the other note above it in its column, or beneath its text.
+    let page = |position: NotePosition| {
+        let document = with_notes(&[1, 2], |style, notes| {
+            let props = || NoteProps::footnotes().with_position(position);
+            let mut blocks = one_line_each(style, 5);
+            blocks.push(referencing(style, notes[1]));
+            vec![
+                Section::new(setup())
+                    .with_footnotes(props())
+                    .with_blocks(vec![referencing(style, notes[0])]),
+                below(two(), blocks).with_footnotes(props()),
+            ]
+        });
+        places(&lay(&document).0.pages[0])
+    };
+    let at = |top: f64| {
+        [
+            down(20.0, 20.0, 1),
+            down(20.0, 40.0, 5),
+            down(20.0, 160.0, 1),
+            down(160.0, 40.0, 1),
+            down(160.0, top, 2),
+        ]
+        .concat()
+    };
+    assert_eq!(page(NotePosition::PageBottom), at(100.0));
+    assert_eq!(page(NotePosition::BeneathText), at(80.0));
+}
+
+#[test]
 fn text_below_a_section_with_footnotes_stops_above_them() {
     // A line with a note of two lines, whose separator is a line: four lines more fit above
     // it, in each column of the next section; and nothing below a note that goes on.
@@ -436,4 +974,125 @@ fn text_below_a_section_with_footnotes_stops_above_them() {
     let pages = case(8);
     assert_eq!(pages[0], [run_of(0, 1, 20.0)]);
     assert_eq!(pages[1][0].len(), 5);
+}
+
+#[test]
+fn a_footnote_of_balanced_columns_stays_with_its_line_at_the_foot_of_the_page() {
+    // `E-columns-notes.docx` case 03: the lines above the notes are balanced as without them.
+    let document = with_notes(&[1], |style, notes| {
+        let mut blocks = one_line_each(style, 3);
+        blocks.push(referencing(style, notes[0]));
+        blocks.extend(one_line_each(style, 1));
+        vec![
+            Section::new(setup())
+                .with_columns(two())
+                .with_blocks(blocks),
+            below(one(), one_line_each(style, 1)),
+        ]
+    });
+    let (page, _) = only_page(&document);
+    assert_eq!(
+        page,
+        [run_of(0, 3, 20.0), run_of(3, 2, 20.0), run_of(5, 1, 80.0)]
+    );
+    let (laid, _) = lay(&document);
+    assert_eq!(
+        places(&laid.pages[0]),
+        [
+            down(20.0, 20.0, 4),
+            down(160.0, 20.0, 2),
+            down(160.0, 160.0, 1)
+        ]
+        .concat()
+    );
+}
+
+#[test]
+fn what_trying_heights_of_columns_reports_is_not_in_the_report() {
+    // Four lines kept with the next, and two: in columns of two or three lines the chain
+    // would be split, as a height that is tried has it, but not where it is laid out.
+    let document = balanced(two(), |style| {
+        let next = || lines(style, 1, exact().with_keep_next(true));
+        let mut blocks: Vec<Block> = (0..3).map(|_| next()).collect();
+        blocks.extend(one_line_each(style, 2));
+        blocks
+    });
+    let (page, messages) = only_page(&document);
+    assert_eq!(page[0], run_of(0, 4, 20.0));
+    assert!(messages.is_empty(), "{messages:?}");
+}
+
+/// How many times the columns of `document` were laid out again, whose layout may not take
+/// longer than [`LINEAR`].
+fn laid_again(document: &Document) -> (usize, Paginated, Vec<String>) {
+    LAID_AGAIN.with(|laid| laid.set(0));
+    let started = std::time::Instant::now();
+    let (laid, messages) = lay_unchecked(document);
+    assert!(started.elapsed() < LINEAR, "{:?}", started.elapsed());
+    (LAID_AGAIN.with(std::cell::Cell::get), laid, messages)
+}
+
+#[test]
+fn columns_are_laid_out_again_a_few_times_whatever_their_lines_and_pages() {
+    // Lines of a point, up to 160 a column, of a section of one page and of a long one, whose
+    // last page alone is balanced; the last time for good.
+    let thin = |style| {
+        let spacing = exact().spacing().with_line(LineSpacing::Exact(Pt(1.0)));
+        lines(style, 1, exact().with_spacing(spacing))
+    };
+    for count in [101_usize, 20_101] {
+        let document = balanced(two(), |style| (0..count).map(|_| thin(style)).collect());
+        let (again, laid, messages) = laid_again(&document);
+        assert!((2..=MAX_TRIES + 1).contains(&again), "{again}");
+        let page = filled(laid.pages.last().expect("a page"));
+        let counts: Vec<usize> = page.iter().map(Vec::len).collect();
+        let last = (count - 1) % 320 + 1;
+        assert_eq!(counts, [last.div_ceil(2), last / 2, 1]);
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+}
+
+#[test]
+fn many_short_sections_in_columns_take_time_in_proportion() {
+    // Five lines in two columns, then in three, and so on.
+    const SECTIONS: usize = 1_500;
+    let document = document(|style, _| {
+        let of = |n: usize| {
+            let columns = two().with_count(if n % 2 == 0 { 2 } else { 3 });
+            below(columns, one_line_each(style, 5))
+        };
+        (0..SECTIONS).map(of).collect()
+    });
+    let (again, laid, messages) = laid_again(&document);
+    assert!(again <= SECTIONS * (MAX_TRIES + 1), "{again}");
+    let lines = laid.pages.iter().flat_map(|page| &page.fragments);
+    assert_eq!(lines.count(), SECTIONS * 5);
+    assert!(messages.is_empty(), "{messages:?}");
+}
+
+#[test]
+fn past_what_balancing_columns_may_lay_out_again_they_are_reported() {
+    // A table of 13 rows, laid out for each height, in columns whose document gives their
+    // widths, so that every height from none on may hold it: nine tries, where eight are
+    // given, so that whether a lower one holds it is not known.
+    let document = balanced(wide(&[120.0, 120.0]), |style| vec![rows_of(style, 13)]);
+    let said = |most: usize| {
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let laid = paginate_wrapping(
+            &document,
+            (&mut fonts, &mut Shaper::new()),
+            10,
+            ((usize::MAX, usize::MAX, usize::MAX), (0, most)),
+            Vec::new,
+        );
+        let page = &laid.expect("pages").sink[0];
+        assert_eq!(
+            filled(page).iter().map(Vec::len).collect::<Vec<_>>(),
+            [7, 6, 1]
+        );
+        messages(&fonts.into_report())
+    };
+    assert_eq!(said(0), [NOT_BALANCED]);
+    assert!(said(MAX_COLUMN_LAID).is_empty());
 }

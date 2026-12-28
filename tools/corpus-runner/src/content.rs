@@ -32,7 +32,7 @@ use officewright_opc::{Limits, Package, Part, PartName};
 /// The kinds of content, each with the words of which an entry of the layout's report
 /// about it names one, in lower case: words of the messages the layout and the translation
 /// write for it, specific enough not to be found in a message about something else.
-pub const KINDS: [(&str, &[&str]); 21] = [
+pub const KINDS: [(&str, &[&str]); 20] = [
     (
         "chart",
         &["a chart is left out", "a drawing that shows no picture"],
@@ -50,17 +50,6 @@ pub const KINDS: [(&str, &[&str]); 21] = [
     ("equation", &["an equation is left out"]),
     // Formats other than PNG, JPEG, EMF and WMF (`DRAWN`) are drawn as grey boxes.
     ("picture format", &["format are drawn as grey boxes"]),
-    // Text in columns is laid out, but in one where a continuous section break joins it to
-    // another section or endnotes follow it; after columns that are laid out such a section
-    // starts a new page.
-    (
-        CONTINUOUS_IN_COLUMNS,
-        &[
-            "text in columns that a continuous section break joins",
-            "text in columns that endnotes follow",
-            "or after columns, starts on a new page",
-        ],
-    ),
     (
         "document grid",
         &["the document grid", "on a document grid"],
@@ -120,9 +109,6 @@ pub const KINDS: [(&str, &[&str]); 21] = [
     ("ruby", &["ruby"]),
     ("text fitting", &["text fitting"]),
 ];
-
-/// The kind of a continuous section in several columns, or after a section in several.
-const CONTINUOUS_IN_COLUMNS: &str = "continuous section in columns";
 
 /// The words of which an entry about content of `kind` names one; `None` for a kind this
 /// runner does not know, from a report of another version.
@@ -203,13 +189,11 @@ pub fn scan_bytes(bytes: Vec<u8>) -> Result<Scanned, String> {
         .find(|part| content_type(part).is_some_and(|kind| MAIN.contains(&kind)))
         .ok_or("the package has no main document part")?;
     let mut found = BTreeSet::new();
-    let mut sections = Sections::default();
+    // The body's sections in order.
+    let mut sections: Vec<Section> = Vec::new();
     let hiding = hiding(&main, &limits)?;
     scan_part(&main, &limits, &hiding, &mut found, Some(&mut sections))
         .map_err(|error| format!("{}: {error}", main.name()))?;
-    if sections.continuous_in_columns() {
-        found.insert(CONTINUOUS_IN_COLUMNS);
-    }
     let even = even_and_odd_headers(&main, &limits)?;
     // Each section shows the headers and footers in effect for it: its own of each kind
     // and type, else the previous section's; a first-page one only with a title page of
@@ -217,7 +201,7 @@ pub fn scan_bytes(bytes: Vec<u8>) -> Result<Scanned, String> {
     let mut current: BTreeMap<(&str, &str), &str> = BTreeMap::new();
     let mut shown_types: BTreeSet<(&str, &str)> = BTreeSet::new();
     let mut shown: Vec<PartName> = Vec::new();
-    for section in &sections.read {
+    for section in &sections {
         for (kind, which, id) in &section.references {
             current.insert((kind.as_str(), which.as_str()), id.as_str());
         }
@@ -267,50 +251,6 @@ pub fn scan_bytes(bytes: Vec<u8>) -> Result<Scanned, String> {
     })
 }
 
-/// The body's sections in order.
-#[derive(Default)]
-struct Sections {
-    read: Vec<Section>,
-    /// Whether the paragraph being read is the last of the section read last.
-    in_last_paragraph: bool,
-}
-
-impl Sections {
-    /// Notes, at the start tag of element `local` of the body, whether a page or column
-    /// break ends the section whose last paragraph is being read.
-    fn note_break(&mut self, local: &str, tag: &StartTag, names: &Names) {
-        if local == "p" {
-            self.in_last_paragraph = false;
-        }
-        let Some(section) = self.read.last_mut().filter(|_| self.in_last_paragraph) else {
-            return;
-        };
-        match local {
-            "br" => {
-                let kind = w_value(tag, names, "type");
-                section.ends_with_break = matches!(kind, Some("page" | "column"));
-            }
-            "t" | "tab" | "sym" | "drawing" | "pict" | "object" => section.ends_with_break = false,
-            _ => {}
-        }
-    }
-
-    /// Whether a continuous section is in several columns or follows a section that is, but
-    /// for one after a page or column break: where the break makes the new page, the section
-    /// stands as in Word, and the layout reports nothing. After a column break that only ends
-    /// a column it does, which this scan does not ask for.
-    fn continuous_in_columns(&self) -> bool {
-        self.read
-            .iter()
-            .zip(self.read.iter().skip(1))
-            .any(|(before, section)| {
-                section.continuous
-                    && !before.ends_with_break
-                    && (before.columns() > 1 || section.columns() > 1)
-            })
-    }
-}
-
 /// What the scan keeps of a section's properties.
 #[derive(Default)]
 struct Section {
@@ -318,28 +258,6 @@ struct Section {
     /// id).
     references: Vec<(String, String, String)>,
     title_page: bool,
-    /// It starts where the section before ends (`w:type`).
-    continuous: bool,
-    /// `w:cols/@w:num`, 0 where it gives no number the reader takes.
-    count: u16,
-    /// Its columns are of the widths of their `w:col` (`w:equalWidth` off).
-    own_widths: bool,
-    /// How many `w:col` it has.
-    widths: usize,
-    /// A page or column break is the last thing in it.
-    ends_with_break: bool,
-}
-
-impl Section {
-    /// How many columns its text is in, as the translation and the layout count them.
-    fn columns(&self) -> usize {
-        let count = usize::from(self.count);
-        match self.widths {
-            widths if !self.own_widths || widths == 0 => count.max(1),
-            widths if count == 0 => widths,
-            widths => widths.min(count),
-        }
-    }
 }
 
 /// The relationship types of the settings part.
@@ -838,8 +756,6 @@ enum Open {
     /// A section's properties, with the kinds found before them set aside while they are
     /// read, so that what they find is known.
     Section { outside: BTreeSet<&'static str> },
-    /// The columns of a section.
-    Columns,
     /// A section's page borders.
     PageBorders,
     /// The continuation separator or continuation notice of endnotes.
@@ -931,7 +847,7 @@ fn scan_part(
     limits: &Limits,
     hiding: &Hiding,
     found: &mut BTreeSet<&'static str>,
-    mut sections: Option<&mut Sections>,
+    mut sections: Option<&mut Vec<Section>>,
 ) -> Result<(), String> {
     let bytes = part.read().map_err(|error| error.to_string())?;
     let input = Input::decode(&bytes).map_err(|error| error.to_string())?;
@@ -1056,7 +972,7 @@ fn start(
     hiding: &Hiding,
     open: &mut [Open],
     found: &mut BTreeSet<&'static str>,
-    mut sections: Option<&mut Sections>,
+    sections: Option<&mut Vec<Section>>,
 ) -> Step {
     let name = tag.name();
     let local = name.local();
@@ -1076,9 +992,6 @@ fn start(
             .any(|element| matches!(element, Open::Cell | Open::Continuation));
     if names.is_w(&name) {
         let parent_section = matches!(open.last(), Some(Open::Section { .. }));
-        if let Some(sections) = sections.as_deref_mut() {
-            sections.note_break(local, tag, names);
-        }
         match local {
             "drawing" | "pict" | "object" if in_hidden_run(open, hiding) => return Step::Skip,
             "p" => {
@@ -1145,9 +1058,7 @@ fn start(
             }
             "sectPr" => {
                 if let Some(sections) = sections {
-                    sections.read.push(Section::default());
-                    sections.in_last_paragraph =
-                        matches!(open.last(), Some(Open::ParagraphProperties));
+                    sections.push(Section::default());
                 }
                 return Step::Open(Open::Section {
                     outside: std::mem::take(found),
@@ -1155,7 +1066,7 @@ fn start(
             }
             "headerReference" | "footerReference" if parent_section => {
                 let id = attribute(tag, &names.r, "id");
-                let section = sections.and_then(|sections| sections.read.last_mut());
+                let section = sections.and_then(|sections| sections.last_mut());
                 if let (Some(section), Some(id)) = (section, id) {
                     let kind = local.trim_end_matches("Reference");
                     let which = w_value(tag, names, "type").unwrap_or("default");
@@ -1165,28 +1076,9 @@ fn start(
                 }
             }
             "titlePg" if parent_section => {
-                let section = sections.and_then(|sections| sections.read.last_mut());
+                let section = sections.and_then(|sections| sections.last_mut());
                 if let Some(section) = section.filter(|_| on(w_value(tag, names, "val"))) {
                     section.title_page = true;
-                }
-            }
-            "type" if parent_section => {
-                if let Some(section) = sections.and_then(|sections| sections.read.last_mut()) {
-                    section.continuous = w_value(tag, names, "val") == Some("continuous");
-                }
-            }
-            "cols" if parent_section => {
-                if let Some(section) = sections.and_then(|sections| sections.read.last_mut()) {
-                    let count = w_value(tag, names, "num").and_then(|num| num.parse().ok());
-                    section.count = count.unwrap_or_default();
-                    section.own_widths = !on(w_value(tag, names, "equalWidth"));
-                    section.widths = 0;
-                }
-                return Step::Open(Open::Columns);
-            }
-            "col" if matches!(open.last(), Some(Open::Columns)) => {
-                if let Some(section) = sections.and_then(|sections| sections.read.last_mut()) {
-                    section.widths += 1;
                 }
             }
             "docGrid" if parent_section => {
@@ -1981,11 +1873,6 @@ pub(crate) mod tests {
     /// The start of a section where the one before ends.
     const CONTINUOUS: &str = r#"<w:type w:val="continuous"/>"#;
 
-    /// A paragraph that ends a section with the properties `content`, with a run of `run`.
-    fn ending_section(content: &str, run: &str) -> String {
-        format!("<w:p><w:pPr><w:sectPr>{content}</w:sectPr></w:pPr><w:r>{run}</w:r></w:p>")
-    }
-
     fn pict(content: &str) -> String {
         format!("<w:p><w:r><w:pict>{content}</w:pict></w:r></w:p>")
     }
@@ -2049,32 +1936,6 @@ pub(crate) mod tests {
             (
                 pict(r#"<v:shape><v:imagedata r:id="rId1"/></v:shape>"#),
                 "picture format",
-            ),
-            // A continuous section after columns, equal or of their own widths, in columns,
-            // after columns whose text goes on after a break, and one with a break of its own.
-            (
-                section(r#"<w:cols w:num="2"/>"#) + &section(CONTINUOUS),
-                "continuous section in columns",
-            ),
-            (
-                section(r#"<w:cols w:equalWidth="0"><w:col w:w="10"/><w:col w:w="10"/></w:cols>"#)
-                    + &section(CONTINUOUS),
-                "continuous section in columns",
-            ),
-            (
-                section("") + &section(&format!(r#"{CONTINUOUS}<w:cols w:num="3"/>"#)),
-                "continuous section in columns",
-            ),
-            (
-                ending_section(r#"<w:cols w:num="2"/>"#, r#"<w:br w:type="page"/><w:t>A</w:t>"#)
-                    + &section(CONTINUOUS),
-                "continuous section in columns",
-            ),
-            (
-                ending_section(r#"<w:cols w:num="2"/>"#, "")
-                    + r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#
-                    + &section(CONTINUOUS),
-                "continuous section in columns",
             ),
             (section(r#"<w:docGrid w:type="lines" w:linePitch="360"/>"#), "document grid"),
             (section(r#"<w:lnNumType w:countBy="1"/>"#), "line numbers"),
@@ -2333,25 +2194,16 @@ pub(crate) mod tests {
             // One column, the default grid and line numbering off, page borders of none.
             section(r#"<w:cols w:num="1" w:space="720"/><w:docGrid w:type="default"/><w:lnNumType w:countBy="0"/><w:pgBorders><w:top w:val="none"/><w:left w:val="nil"/></w:pgBorders><w:vAlign w:val="top"/>"#),
             section(r#"<w:cols><w:col w:w="10"/></w:cols>"#),
-            // Text in columns, which the layout lays out: one section, a second that starts a
-            // page or the next column, and a continuous one after a page or column break.
+            // Text in columns, equal or of their own widths, which the layout lays out: one
+            // section, a second that starts a page or the next column, and continuous ones in
+            // or after columns.
             section(r#"<w:cols w:num="2"/>"#),
             section(r#"<w:cols w:num="2"/>"#) + &section(r#"<w:cols w:num="2"/>"#),
             section(r#"<w:cols w:num="2"/>"#)
                 + &section(r#"<w:type w:val="nextColumn"/><w:cols w:num="2"/>"#),
-            ending_section(r#"<w:cols w:num="2"/>"#, r#"<w:t>A</w:t><w:br w:type="page"/>"#)
-                + &section(CONTINUOUS),
-            ending_section(r#"<w:cols w:num="2"/>"#, r#"<w:br w:type="column"/>"#)
-                + &section(CONTINUOUS),
-            // Continuous sections of one column: widths without w:equalWidth off, one width
-            // where w:num says two, two where it says one, and no number.
-            section(r#"<w:cols><w:col w:w="10"/><w:col w:w="10"/></w:cols>"#)
-                + &section(CONTINUOUS),
-            section(r#"<w:cols w:num="2" w:equalWidth="0"><w:col w:w="10"/></w:cols>"#)
-                + &section(CONTINUOUS),
-            section(r#"<w:cols w:num="1" w:equalWidth="0"><w:col w:w="10"/><w:col w:w="10"/></w:cols>"#)
-                + &section(CONTINUOUS),
-            section(r#"<w:cols w:num="0"/>"#) + &section(CONTINUOUS),
+            section(r#"<w:cols w:num="2"/>"#) + &section(CONTINUOUS),
+            section(r#"<w:cols w:equalWidth="0"><w:col w:w="10"/><w:col w:w="10"/></w:cols>"#)
+                + &section(&format!(r#"{CONTINUOUS}<w:cols w:num="3"/>"#)),
             // Line numbers without w:countBy, which the translation does not report either,
             // a section's right-to-left page setup, and borders of paragraphs and tables.
             section(r#"<w:lnNumType w:restart="newPage"/><w:bidi/>"#),
@@ -2711,11 +2563,6 @@ pub(crate) mod tests {
         assert_eq!(
             kinds(&section(r#"<w:lnNumType w:countBy="1"/>"#)),
             ["line numbers"]
-        );
-        let continuous = format!("<w:p/><w:sectPr>{CONTINUOUS}</w:sectPr>");
-        assert_eq!(
-            kinds(&(section(r#"<w:cols w:num="2"/>"#) + &continuous)),
-            ["continuous section in columns"]
         );
         assert_eq!(
             kinds(&section(r#"<w:textDirection w:val="tbRl"/>"#)),
@@ -3167,14 +3014,6 @@ pub(crate) mod tests {
                 "pictures in gif format are drawn as grey boxes",
             ),
             (
-                "continuous section in columns",
-                "a continuous section with another page size, other margins or several columns, or after columns, starts on a new page",
-            ),
-            (
-                "continuous section in columns",
-                "text in columns that endnotes follow is laid out in one column, as are the endnotes",
-            ),
-            (
                 "document grid",
                 "the document grid (w:docGrid) is not followed, here and in every other section that has one",
             ),
@@ -3279,14 +3118,6 @@ pub(crate) mod tests {
             (
                 "picture format",
                 "a picture is drawn as a grey box: the PNG data is damaged",
-            ),
-            (
-                "continuous section in columns",
-                "columns that a continuous section follows are not balanced: each is filled before the next",
-            ),
-            (
-                "continuous section in columns",
-                "the columns of a text box (numCol) are drawn as one, here and wherever else the document has them",
             ),
             (
                 "text box content",

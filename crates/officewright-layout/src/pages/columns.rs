@@ -14,9 +14,10 @@
 //! (cases 02 and 03), and a picture that reaches into the next column keeps the text of
 //! that out too (case 04), as floating tables do ([`float_tables`](super::float_tables)).
 //!
-//! Sections of columns and of one share their pages ([`bands`](super::bands)). Not laid out
+//! Sections of columns and of one share their pages ([`bands`](super::bands)), where columns
+//! before another section are balanced ([`balance`](super::balance)). Not laid out
 //! yet: the columns of a section with endnotes under its text, which is laid out in one
-//! ([`laid_columns`]), and columns balanced before a continuous section.
+//! ([`laid_columns`]).
 //!
 //! Hypotheses until a Word render: that endnotes at the end of the document stand under the
 //! columns of its last section as those at the end of a section do under its own;
@@ -32,12 +33,11 @@ use std::ops::Range;
 
 use officewright_core::{Color, Pt};
 
+use super::balance::past_last_column;
 use super::{Area, AreaNotes, Body, EPSILON, Flowed, Page, PageSink, Pager, body, paragraph_cost};
 use crate::display::{DisplayItem, LineItem, LineStyle, PageBox, Point};
 use crate::error::Result;
-use crate::ir::{
-    CompatFlag, CompatMode, Document, MAX_COLUMNS, Paragraph, Section, WORD_MAX_LENGTH,
-};
+use crate::ir::{Document, MAX_COLUMNS, Paragraph, Section, WORD_MAX_LENGTH};
 use crate::itemize::FieldValues;
 use crate::lines::Line;
 use crate::lists::Label;
@@ -86,7 +86,8 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
                 (ir, self.laid_columns.get(section)?.count),
                 column,
                 (current.body.top, current.body.bottom),
-            )?;
+            )
+            .or_else(|| past_last_column(self.balancing.as_ref(), current.body))?;
             current.end = end;
             let area = Area::new(body, section, column);
             page.areas.push(area);
@@ -118,53 +119,6 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
             "text in columns that endnotes follow is laid out in one column, as are the endnotes"
                 .to_owned(),
         );
-    }
-
-    /// Reports the columns of the current page, which a continuous section follows, where
-    /// Word would balance them: put as much text in each as in the others. A column break
-    /// that ends one of them keeps Word from that, as the letters
-    /// `business/letter-cfpb-validation-notice` and `-es` and `E-columns-break.docx`, cases
-    /// 02a and 02b, show, and so does the option `noColumnBalance` before Word 2013
-    /// (`E-columns-fill-nobalance-14.docx`; modes 11 and 12 as 14 are a hypothesis), which
-    /// Word 2013 and later do not heed (`E-columns-fill-nobalance.docx`).
-    pub(super) fn report_unbalanced(&mut self) {
-        let Some((page, area)) = self
-            .pages
-            .last()
-            .and_then(|page| Some((page, page.areas.last()?)))
-        else {
-            return;
-        };
-        let section = area.section;
-        let columns = self.columns_of(section);
-        let band = page.areas.get(page.band_start()..).unwrap_or_default();
-        let broken = band.iter().any(|area| area.broken);
-        let lines: usize = page
-            .fragments
-            .iter()
-            .rev()
-            .take(2)
-            .filter(|fragment| fragment.area >= page.band_start())
-            .map(|fragment| fragment.lines.len())
-            .sum();
-        let settings = self.document.settings();
-        let wanted = settings.compat_mode() >= CompatMode::Word2013
-            || !settings
-                .compat_flags()
-                .iter()
-                .any(|flag| matches!(flag, CompatFlag::Other(name) if name == "noColumnBalance"));
-        if columns > 1 && lines > 1 && !broken && wanted {
-            let mut location = Location::default();
-            location.push(Step::Field("sections"));
-            location.push(Step::Index(section));
-            self.fonts.report_once(
-                ReportKind::FeatureUnsupported,
-                &location,
-                "columns that a continuous section follows are not balanced: each is filled \
-                 before the next"
-                    .to_owned(),
-            );
-        }
     }
 
     /// Lays out the lines of the paragraph of `flowed`, laid out as `layout` for the page
@@ -246,6 +200,26 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
             let left = area.body.left.0;
             (left, left + area.body.width.0)
         })
+    }
+
+    /// Reports, once, a table of the text at `location` whose right edge, `right` of the left
+    /// one of the current column, is in the next: it runs over the text there.
+    pub(super) fn report_over_next_column(&mut self, location: &Location, right: f64) {
+        let area = self.pages.last().and_then(|page| page.areas.last());
+        let next = area.and_then(|area| {
+            let section = self.document.sections().get(area.section)?;
+            let columns = (section, self.columns_of(area.section));
+            let next = column_body(columns, area.column + 1, (Pt(0.0), Pt(0.0)))?;
+            Some(next.left.0 - area.body.left.0)
+        });
+        if next.is_some_and(|next| right > next + EPSILON) {
+            self.fonts.report_once(
+                ReportKind::Overflow,
+                location,
+                "a table is wider than its column and reaches into the next, over the text there"
+                    .to_owned(),
+            );
+        }
     }
 }
 
