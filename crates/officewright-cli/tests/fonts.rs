@@ -183,7 +183,7 @@ fn convert_by_name(test: &str, family: &str) -> io::Result<(Output, Vec<u8>, Pat
     let dir = scratch(test)?;
     let input = dir.join("in.txt");
     let output = dir.join("out.pdf");
-    fs::write(&input, "Привет, мир")?;
+    fs::write(&input, "Привет, мир\nДоговір № 25, ґанок")?;
     let fonts = test_fonts();
     let out = officewright(&[
         &"text-to-pdf",
@@ -221,6 +221,20 @@ fn warns_about_a_substituted_family() -> io::Result<()> {
         "warning: font \"Arial\" → \"Liberation Sans\" (metric-compatible substitute)\n"
     );
     assert!(String::from_utf8_lossy(&pdf).contains("+LiberationSans"));
+    fs::remove_dir_all(&dir)
+}
+
+#[test]
+fn sets_cyrillic_text_that_asks_for_georgia_in_a_font_that_has_it() -> io::Result<()> {
+    // Gelasio, which has Georgia's widths, has no Cyrillic letters, and the whole text is in
+    // one font.
+    let (out, pdf, dir) = convert_by_name("georgia", "Georgia")?;
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "warning: font \"Georgia\" → \"Liberation Serif\" (fallback; not installed)\n"
+    );
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&pdf).contains("+LiberationSerif"));
     fs::remove_dir_all(&dir)
 }
 
