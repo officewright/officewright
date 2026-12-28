@@ -3791,8 +3791,9 @@ mod tests {
 
     #[test]
     fn a_smaller_highlighted_tab_without_a_font_reaches_as_far_as_its_line() {
-        // With no font, a 6 pt tab after a 10 pt one: the line takes the 10 pt tab's 8 pt
-        // above its baseline and 2 below, and so does the small tab's box, from 20 to 30.
+        // With no font, a 6 pt tab after a 10 pt one in a paragraph whose mark is of 10 pt:
+        // the line takes the mark's 8 pt above its baseline and 2 below, and so does the
+        // small tab's box, from 20 to 30.
         let (items, _) = painted_with(Vec::new(), &[RunStyle::default()], |ids, document| {
             let small = document.add_run_style(
                 RunStyle::default()
@@ -3815,8 +3816,8 @@ mod tests {
     #[test]
     fn a_highlighted_tab_without_a_font_reaches_as_far_as_its_line() {
         // With no font at all there is no text, but a tab still takes its room: its line
-        // takes 0.8 of the size above the baseline and 0.2 below, and so does its box,
-        // from 20 to 30 at 10 pt.
+        // takes the paragraph mark's 0.8 of 10 pt above the baseline and 0.2 below, and so
+        // does the tab's box, from 20 to 30.
         let marked = RunStyle::default().with_highlight(Some(Color::rgb(255, 255, 0)));
         let (items, _) = painted_with(Vec::new(), &[marked], |ids, _| {
             (ParagraphProps::default(), vec![Inline::tab(ids[0])])
