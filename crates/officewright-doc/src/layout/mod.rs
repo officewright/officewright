@@ -244,7 +244,8 @@ struct Translator<'a> {
     left_out: Vec<ReportEntry>,
     /// Entries not listed once the list is full.
     omitted: usize,
-    /// How many times [`Translator::leave_out`] was told of something, listed or not.
+    /// How many times something was left out ([`Translator::leave_out`]) or a paragraph kept
+    /// apart that Word joins to the next, listed or not.
     gaps: usize,
     path: Vec<Step>,
     /// How many tables the current block is in.
@@ -546,6 +547,7 @@ impl<'a> Translator<'a> {
                 Block::Paragraph(paragraph) => {
                     held = None;
                     self.joined();
+                    self.gaps += usize::from(ends_deleted);
                     let listed = self.listed();
                     let (block, deleted) = self.paragraph_block(paragraph);
                     ends_deleted = deleted;

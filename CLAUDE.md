@@ -125,8 +125,9 @@ crates/
                         floating tables included) and text boxes,
                         inline or floating, with their paragraphs (insets, anchoring down the box,
                         fill and outline, the frame as tall as its text where the document fits
-                        it, and text taller than any other cut off at the bottom inset, as Word
-                        draws both), lines across their frames, inline or floating, in
+                        it, and text taller than any other cut off, as Word does both, at the
+                        bottom inset, but not in a box whose text is laid out in another way than
+                        Word's, such as vertical text), lines across their frames, inline or floating, in
                         DrawingML's preset dashes, and horizontal rules with bevelled edges, the
                         numbers of the references of footnotes and
                         endnotes (references in headers and footers show no number; those of

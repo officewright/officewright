@@ -155,14 +155,8 @@ ir_struct! {
         /// (`wps:bodyPr`'s `anchor`; in VML, `v-text-anchor` in the style of the
         /// `v:textbox` or, where Word writes it, of its shape).
         copy anchor: TextBoxAnchor = TextBoxAnchor::Top => with_anchor;
-        /// Whether the frame is as tall as the text needs, whatever height the object that
-        /// shows the box gives it (`a:spAutoFit`; in VML, `mso-fit-shape-to-text` in the
-        /// style of the `v:textbox`): the text with the insets above and below it, which
-        /// hold the reach of the outline into the frame, taller or shorter than that height.
-        /// Word's render of `word-rules/E-textbox-autofit.docx` shows it (cases 01, 02 and
-        /// 04). A box that holds a table, which is not drawn yet, or no paragraph keeps the
-        /// height given.
-        copy fitted_to_text: bool = false => with_fitted_to_text;
+        /// How tall the frame is, and what becomes of text taller than it.
+        copy fit: TextBoxFit = TextBoxFit::Cut => with_fit;
         /// The colour the box is filled with, behind its text; `None` for none.
         copy fill: Option<Color> = None => with_fill;
         /// The line drawn along the frame, centred on it; `None` for none. Its `space` and
@@ -179,11 +173,36 @@ impl TextBox {
     }
 }
 
+/// How tall the frame of a text box is, and what becomes of text taller than the room inside
+/// its insets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TextBoxFit {
+    /// The frame is as tall as the object that shows the box says, and text taller than the
+    /// room is cut off at the bottom inset. Word's render of
+    /// `word-rules/E-textbox-anchor.docx` (cases 04 to 06) shows that text is cut off,
+    /// though the default of `vertOverflow` is `overflow`; that the inset is where, not the
+    /// frame or the last whole line, is a hypothesis.
+    #[default]
+    Cut,
+    /// The frame is as tall as the text needs, whatever the object says (`a:spAutoFit`; in
+    /// VML, `mso-fit-shape-to-text` in the style of the `v:textbox`): the text with the
+    /// insets above and below it, which hold the reach of the outline into the frame.
+    /// Word's render of `word-rules/E-textbox-autofit.docx` shows it (cases 01, 02 and 04).
+    /// A box that holds a table, which is not drawn yet, or no paragraph is taken as
+    /// [`RunsOn`](Self::RunsOn).
+    ToText,
+    /// The frame is as tall as the object says, and text taller than the room runs on past
+    /// its bottom. For a box whose text is not laid out here as Word lays it out, such as
+    /// vertical text drawn across: to cut it off would hide text that Word shows.
+    RunsOn,
+}
+
 /// Where the text of a text box is down the box (ST_TextAnchoringType, without `just` and
 /// `dist`, which the producer passes as `Center` and `Top`). Centred text has half the room
 /// the text leaves in the box above it, and bottom text all of it. Text taller than the room
-/// inside the insets starts at its top with every anchor and is cut off at the bottom inset.
-/// Word's render of `word-rules/E-textbox-anchor.docx` shows all three.
+/// inside the insets starts at its top with every anchor. Word's render of
+/// `word-rules/E-textbox-anchor.docx` shows all three.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TextBoxAnchor {
@@ -676,6 +695,7 @@ no_rules!(
     AnchorHorizontalAlign,
     AnchorVerticalAlign,
     TextBoxAnchor,
+    TextBoxFit,
     Wrap,
     WrapSide
 );

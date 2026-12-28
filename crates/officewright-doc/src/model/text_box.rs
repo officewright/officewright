@@ -269,7 +269,7 @@ impl<'a> TextBox<'a> {
 
     /// Whether the box asks for text taller than it to be cut at its bottom (`wps:bodyPr`'s
     /// `vertOverflow` `clip` or `ellipsis`), rather than run on past it as `overflow`, the
-    /// default, says. Word cuts it at the bottom inset by default too, as its reference of
+    /// default, says. Word cuts it off by default too, as its reference of
     /// `word-rules/E-textbox-anchor.docx` shows.
     pub fn clips_overflow(self) -> bool {
         self.overflow() != Overflow::RunsOn

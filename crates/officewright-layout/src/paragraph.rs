@@ -9,7 +9,7 @@ use officewright_core::Pt;
 use crate::fonts::Fonts;
 use crate::ir::{
     Block, Border, BorderStyle, CompatFlag, CompatMode, Document, Inline, ObjectContent, Paragraph,
-    ParagraphProps, Size, TextBox,
+    ParagraphProps, Size, TextBox, TextBoxFit,
 };
 use crate::itemize::{FieldValues, Item, Itemized, itemize_with, shape_runs};
 use crate::lines::{Breaker, Input, Line, inline_at};
@@ -81,9 +81,8 @@ pub(crate) struct BoxLayout {
     /// The height of the text, from the space before its first paragraph to the space
     /// after its last.
     pub(crate) height: f64,
-    /// The height of the frame, for a box fitted to its text (`TextBox::fitted_to_text`):
-    /// that of the text with the insets above and below it. None for a box as tall as
-    /// written.
+    /// The height of the frame, for a box fitted to its text (`TextBoxFit::ToText`): that
+    /// of the text with the insets above and below it. None for a box as tall as written.
     pub(crate) fitted: Option<Pt>,
 }
 
@@ -354,7 +353,7 @@ fn lay_out_box(
     }
     report_list_formats(&counters, fonts);
     // The height of a table is not known, since boxes draw none.
-    let fits = text_box.fitted_to_text() && !holds_table && !paragraphs.is_empty();
+    let fits = text_box.fit() == TextBoxFit::ToText && !holds_table && !paragraphs.is_empty();
     let fitted = fits.then(|| Pt((insets.top().0 + height + insets.bottom().0).max(0.0)));
     BoxLayout {
         item,

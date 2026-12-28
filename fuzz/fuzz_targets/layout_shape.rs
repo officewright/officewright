@@ -45,7 +45,7 @@ use officewright_layout::ir::{
     PositionTab, PositionTabAlignment, PositionTabBase, Row, RowHeight, RunFonts, RunStyle,
     RunStyleId, Section, SectionStart, Shape, ShapeGeometry, ShapeLine, Size, Spacing, Suffix,
     TabKind, TabStop, Table, TableBorders, TablePosition, TableProps, TextBox, TextBoxAnchor,
-    VerticalAnchor, VerticalPlacement, VerticalReference, Wrap, WrapSide,
+    TextBoxFit, VerticalAnchor, VerticalPlacement, VerticalReference, Wrap, WrapSide,
 };
 
 const FAMILIES: [&str; 8] = [
@@ -214,7 +214,10 @@ fn floating(image: ImageId, bytes: &[u8], style: RunStyleId) -> Inline {
                         TextBoxAnchor::Bottom,
                     ][usize::from(byte(6) >> 5) % 3],
                 )
-                .with_fitted_to_text(byte(10) & 1 != 0),
+                .with_fit(
+                    [TextBoxFit::Cut, TextBoxFit::ToText, TextBoxFit::RunsOn]
+                        [usize::from(byte(10)) % 3],
+                ),
         )
     } else if byte(6) & 32 != 0 {
         // A line across the frame, or a filled rectangle with a bevel and an outline.

@@ -349,9 +349,7 @@ impl<'a> Translator<'a> {
         let outer = std::mem::replace(&mut self.text_width, Pt(inside.max(0.0)));
         let gaps = self.gaps;
         let blocks = self.blocks(text_box.blocks());
-        // Without what is left out the text is not as tall as Word's: the frame then keeps
-        // the height written, which Word fitted to all of it when it saved the document.
-        let fitted = text_box.grows_to_fit() && self.gaps == gaps;
+        let fit = text_box_fit(text_box, self.gaps == gaps);
         self.text_width = outer;
         self.in_text_box = in_text_box;
         self.path.truncate(depth);
@@ -360,7 +358,7 @@ impl<'a> Translator<'a> {
                 .with_blocks(blocks)
                 .with_insets(insets)
                 .with_anchor(anchor)
-                .with_fitted_to_text(fitted)
+                .with_fit(fit)
                 .with_fill(fill)
                 .with_outline(outline),
         )
@@ -822,6 +820,28 @@ fn wrap_side(side: Option<WrapSide>) -> ir::WrapSide {
         Some(WrapSide::Right) => ir::WrapSide::Right,
         Some(WrapSide::Largest) => ir::WrapSide::Largest,
         Some(WrapSide::BothSides) | None => ir::WrapSide::BothSides,
+    }
+}
+
+/// How tall the frame of `text_box` is, whose text is `whole` in the IR or lacks something of
+/// Word's. Word cuts off or fits the text as it lays it out itself. Where ours is laid out
+/// otherwise, its height says nothing of Word's: the frame keeps the height written, and no
+/// text is cut off. That is so for a chain of boxes, whose text is all in the first, vertical
+/// text, columns and WordArt; and, for a box fitted to its text, where something is left out
+/// or the box is shaped, since Word keeps the text inside the shape.
+fn text_box_fit(text_box: TextBox<'_>, whole: bool) -> ir::TextBoxFit {
+    let otherwise = text_box.is_linked()
+        || text_box.text_direction() != TextBoxDirection::Horizontal
+        || text_box.columns() > 1
+        || text_box.is_word_art();
+    if otherwise {
+        ir::TextBoxFit::RunsOn
+    } else if !text_box.grows_to_fit() {
+        ir::TextBoxFit::Cut
+    } else if whole && !text_box.is_shaped() {
+        ir::TextBoxFit::ToText
+    } else {
+        ir::TextBoxFit::RunsOn
     }
 }
 

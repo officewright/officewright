@@ -19,11 +19,12 @@ use crate::ir::{
     ColorValue, CompatFlag, Crop, Document, HorizontalAnchor, HorizontalPlacement,
     HorizontalReference, Inline, Insets, LineDash, LineSpacing, LinkTarget, ObjectContent,
     Paragraph, ParagraphProps, RunStyle, Shading, ShadingPattern, Shape, ShapeGeometry, Size,
-    TabKind, TabLeader, TablePosition, TextBox, TextBoxAnchor, UnderlineKind, VerticalAnchor,
-    VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
+    TabKind, TabLeader, TablePosition, TextBox, TextBoxAnchor, TextBoxFit, UnderlineKind,
+    VerticalAnchor, VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
 };
 use crate::itemize::{Item, Itemized, TextRun, drawn_size, script_offset};
 use crate::lines::{EPSILON, Piece, PieceKind, PlacedGlyph, inline_at, no_font};
+use crate::links::MIN_LINK;
 use crate::metrics::{TypoRule, line_metrics};
 use crate::paragraph::{
     ParagraphLayout, border_lines, border_measure, border_room, own_space_after, own_space_before,
@@ -2014,13 +2015,15 @@ impl Painting<'_, '_, '_> {
     /// frame, whose top left corner is at `at`: its fill, its paragraphs inside its insets
     /// and where its anchor puts them down the box, and its outline along the frame.
     ///
-    /// Text taller than the room inside the insets starts at its top and is cut off at the
-    /// bottom inset, whatever its anchor, though the default of `vertOverflow` is `overflow`
-    /// (ECMA-376 Part 1, §21.1.2.1.1): Word's render of `word-rules/E-textbox-anchor.docx`
-    /// shows three of the six lines of a box 48 pt tall, and its PDF holds the text of all
-    /// six (cases 04 to 06). Hypotheses until a Word render: `overflow` written out changes
-    /// nothing, a VML box is cut alike, a line across the inset is cut through, and pictures,
-    /// shading and borders are cut as the text is.
+    /// Text taller than the room inside the insets starts at its top, whatever its anchor,
+    /// and is cut off at the bottom inset ([`TextBoxFit::Cut`]), though the default of
+    /// `vertOverflow` is `overflow` (ECMA-376 Part 1, §21.1.2.1.1): Word's render of
+    /// `word-rules/E-textbox-anchor.docx` shows three of the six lines of a box 48 pt tall,
+    /// and its PDF holds the text of all six (cases 04 to 06). The fourth line starts at the
+    /// inset there, so that a cut at the frame or below the last whole line would look the
+    /// same. Hypotheses until a Word render: the inset is where the text is cut, a line
+    /// across it is cut through, `overflow` written out changes nothing, a VML box is cut
+    /// alike, and pictures, shading and borders are cut as the text is.
     fn text_box(
         &mut self,
         item: usize,
@@ -2043,10 +2046,10 @@ impl Painting<'_, '_, '_> {
             let insets = text_box.insets();
             // Centred text, as DrawingML describes it: Word's references of
             // `letter-cfpb-validation-notice` and its `-es` twin draw the text of a centred
-            // box where this puts it, to a few tenths of a point (#465, #541). Bottom text is
-            // a hypothesis.
+            // box where this puts it, to a few tenths of a point (#465, #541), and so does
+            // `word-rules/E-textbox-anchor.docx`, case 03, with bottom text.
             let room = height - insets.top().0 - insets.bottom().0;
-            let cut = (laid.fitted.is_none() && laid.height > room + CUTS)
+            let cut = (text_box.fit() == TextBoxFit::Cut && laid.height > room + CUTS)
                 .then(|| top + insets.top().0 + room.max(0.0));
             let free = (room - laid.height).max(0.0);
             let start = top
@@ -2056,6 +2059,7 @@ impl Painting<'_, '_, '_> {
                     TextBoxAnchor::Bottom => free,
                     _ => 0.0,
                 };
+            let first = out.len();
             if let Some(bottom) = cut {
                 // Cut at its bottom only: at the other sides nothing says that Word does.
                 out.push(DisplayItem::PushClip {
@@ -2149,15 +2153,32 @@ impl Painting<'_, '_, '_> {
                     .report(self.fonts, self.location);
                 }
             }
-            if cut.is_some() {
+            if let Some(bottom) = cut {
+                // The painter leaves out a link of which the cut leaves less than a link may
+                // be; one smaller than that in itself is left out wherever it is.
+                let cuts_links = out.iter().skip(first).any(|item| match item {
+                    DisplayItem::Link {
+                        at, width, height, ..
+                    } => width.0.min(height.0) >= MIN_LINK && bottom - at.y.0 < MIN_LINK,
+                    _ => false,
+                });
                 out.push(DisplayItem::PopClip);
-            }
-            if cuts_text {
-                self.fonts.report_once(
-                    ReportKind::Overflow,
-                    self.location,
-                    "text taller than its text box is cut off at the box's bottom inset".to_owned(),
-                );
+                if cuts_text {
+                    self.fonts.report_once_at(
+                        ReportKind::Overflow,
+                        self.location,
+                        "text taller than its text box is cut off at the box's bottom inset"
+                            .to_owned(),
+                    );
+                }
+                if cuts_links {
+                    self.fonts.report_once_at(
+                        ReportKind::Overflow,
+                        self.location,
+                        "links that a text box cuts off at its bottom inset are left out"
+                            .to_owned(),
+                    );
+                }
             }
         }
         if let Some(outline) = text_box.outline() {
