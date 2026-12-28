@@ -331,13 +331,18 @@ fn spans_a_rule_across_a_cell_that_stands_apart_from_the_others() {
     let more = r#"<w:tc><w:tcPr><w:hMerge/></w:tcPr><w:p/></w:tc>"#;
     let table = |spacing: &str| {
         format!(
-            r#"<w:tbl><w:tblPr><w:tblCellSpacing {spacing}/><w:tblBorders><w:left w:val="single" w:sz="8"/><w:right w:val="double" w:sz="4"/><w:insideV w:val="single" w:sz="24"/></w:tblBorders><w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr>{}{}{}</w:tr><w:tr><w:trPr><w:gridBefore w:val="1"/><w:gridAfter w:val="1"/></w:trPr>{}</w:tr><w:tr>{}</w:tr><w:tr>{}{more}{more}</w:tr></w:tbl>"#,
+            r#"<w:tbl><w:tblPr><w:tblCellSpacing {spacing}/><w:tblBorders><w:left w:val="single" w:sz="8"/><w:right w:val="double" w:sz="4"/><w:insideV w:val="single" w:sz="24"/></w:tblBorders><w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid><w:tr>{}{}{}</w:tr><w:tr><w:trPr><w:gridBefore w:val="1"/><w:gridAfter w:val="1"/></w:trPr>{}</w:tr><w:tr>{}</w:tr><w:tr>{}{more}{more}</w:tr><w:tr>{}</w:tr><w:tr>{}{}{}{}</w:tr></w:tbl>"#,
             cell(""),
             cell(""),
             cell(""),
             cell(""),
             cell(r#"<w:gridSpan w:val="3"/>"#),
             cell(r#"<w:hMerge w:val="restart"/>"#),
+            cell(""),
+            cell(""),
+            cell(""),
+            cell(""),
+            cell(""),
         )
     };
     let widths = |spacing: &str| -> Vec<f64> {
@@ -370,13 +375,57 @@ fn spans_a_rule_across_a_cell_that_stands_apart_from_the_others() {
             300.0 - 10.0 - 10.0 - 2.5,
             // As wide with the two cells that continue its horizontal merge.
             300.0 - 10.0 - 10.0 - 2.5,
+            // The only cell of a row that ends early: at the table's end, as it is with a
+            // `w:gridAfter` for the columns it leaves out.
+            100.0 - 10.0 - 10.0 - 2.5,
+            // A row with a cell past the grid, which has no width there.
+            100.0 - start,
+            90.0,
+            100.0 - end,
+            0.0,
         ]
     );
     // Cells that share their borders are as wide as their columns.
     assert_eq!(
         widths(r#"w:w="0" w:type="dxa""#),
-        [100.0, 100.0, 100.0, 100.0, 300.0, 300.0]
+        [
+            100.0, 100.0, 100.0, 100.0, 300.0, 300.0, 100.0, 100.0, 100.0, 100.0, 0.0
+        ]
     );
+}
+
+#[test]
+fn spans_a_rule_across_a_cell_of_a_joined_table_as_the_first_table_sets_its_cells_apart() {
+    // The rows of a table that follows another with nothing between them take its spacing and
+    // stand in its outline: so a rule there is as wide as one in the first, whatever the
+    // spacing and the borders of its own table are.
+    let widths = |first: &str, second: &str| -> Vec<f64> {
+        let table = |properties: &str| {
+            format!(
+                r#"<w:tbl><w:tblPr>{properties}<w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:p>{}</w:p></w:tc></w:tr></w:tbl>"#,
+                rule("width:0;height:1pt", "")
+            )
+        };
+        let body = format!("{}{}<w:p/>{SECTION}", table(first), table(second));
+        let translation = translate(&open(&body));
+        let ir::Block::Table(table) = &translation.document().sections()[0].blocks()[0] else {
+            panic!("a table first");
+        };
+        table
+            .rows()
+            .iter()
+            .flat_map(|row| row.cells())
+            .map(|cell| {
+                let ir::Block::Paragraph(paragraph) = &cell.blocks()[0] else {
+                    panic!("a paragraph");
+                };
+                (shape(&paragraph.inlines()[0]).1.width().0 * 1e6).round() / 1e6
+            })
+            .collect()
+    };
+    let apart = r#"<w:tblCellSpacing w:w="100" w:type="dxa"/><w:tblBorders><w:left w:val="single" w:sz="8"/></w:tblBorders>"#;
+    assert_eq!(widths(apart, ""), [100.0 - 21.0, 100.0 - 21.0]);
+    assert_eq!(widths("", apart), [100.0, 100.0]);
 }
 
 #[test]

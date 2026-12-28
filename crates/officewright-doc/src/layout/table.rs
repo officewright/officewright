@@ -321,9 +321,11 @@ impl<'a> Translator<'a> {
             // places the horizontal rules in it across that width, as its reference of
             // `word-rules/E-rule-hmerge.docx` shows (#683).
             let covered = column.saturating_add(usize::from(covers.next().unwrap_or(span)));
-            let after = usize::from(head.grid_after());
-            let at_end = covered.saturating_add(after) >= starts.len().saturating_sub(1);
-            let width = at(covered) - at(column) - spaced(table, at_start, at_end);
+            // The row's last cell, wherever the row ends, and the one at the end of the grid,
+            // past which cells have no width.
+            let at_end = covers.len() == 0 || covered >= starts.len().saturating_sub(1);
+            let props = join.map_or(table, |join| join.joined);
+            let width = at(covered) - at(column) - spaced(props, at_start, at_end);
             #[cfg(test)]
             super::work(|work| work.cell_widths += 1);
             column = end;
