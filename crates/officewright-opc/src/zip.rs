@@ -72,10 +72,11 @@ const FLAG_STRONG_ENCRYPTION: u16 = 1 << 6;
 /// entry that declares more is lying about its size.
 const MAX_DEFLATE_RATIO: u64 = 1032;
 
-/// The bytes of an entry, compressed and decompressed together, for each of which it may
-/// have a DEFLATE block that does not count against [`EXTRA_BLOCKS`]: a block takes 2 to
-/// 4 µs to start, whatever it holds, so the time grows with these bytes.
-const BYTES_PER_BLOCK: u64 = 64;
+/// How many bytes of an entry, compressed and decompressed together, make up for one DEFLATE
+/// block, which then does not count against [`EXTRA_BLOCKS`]: a block takes 2 to 4 µs to
+/// start, whatever it holds, so the time grows with these bytes. Only bytes read so far
+/// count, since the size an entry declares may be a lie.
+const BYTES_PER_BLOCK: usize = 64;
 
 /// The blocks beyond those that the entries of an archive may have together, about a
 /// second's work. Empty blocks take ten bits each and hold nothing, so without a bound a
@@ -697,8 +698,7 @@ fn inflate(record: &Record, raw: &[u8], extra_blocks: &AtomicI64) -> Result<Vec<
         | inflate_flags::TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY;
     let mut input = raw;
     let mut written = 0;
-    let bytes = record.size.saturating_add(record.compressed_size);
-    let mut blocks = bytes / BYTES_PER_BLOCK;
+    let mut blocks = 0;
     loop {
         let (status, consumed, produced) =
             decompress(&mut decompressor, input, &mut out, written, flags);
@@ -706,9 +706,11 @@ fn inflate(record: &Record, raw: &[u8], extra_blocks: &AtomicI64) -> Result<Vec<
         input = input.get(consumed..).unwrap_or_default();
         match status {
             TINFLStatus::Done => break,
-            TINFLStatus::BlockBoundary if blocks > 0 => blocks -= 1,
             TINFLStatus::BlockBoundary => {
-                if extra_blocks.fetch_sub(1, Ordering::Relaxed) <= 0 {
+                let bytes = (raw.len() - input.len()).saturating_add(written);
+                if blocks < bytes / BYTES_PER_BLOCK {
+                    blocks += 1;
+                } else if extra_blocks.fetch_sub(1, Ordering::Relaxed) <= 0 {
                     let message = "has far more deflate blocks than its data needs";
                     return Err(entry_error(record, message));
                 }

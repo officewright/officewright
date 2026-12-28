@@ -592,6 +592,12 @@ fn reads_only_so_many_blocks_more_than_the_data_needs() {
     assert_eq!(archive.entry(0).unwrap().read().unwrap(), TEXT);
     assert_eq!(entry_message(archive.entry(1).unwrap().read()), too_many);
     assert_eq!(archive.entry(2).unwrap().read().unwrap(), TEXT);
+
+    // A size the entry only declares makes up for no block: 100 MB would for 1.6 million.
+    let mut layout = build(&[TestEntry::deflated("a", TEXT).padded(80_000)], b"");
+    let compressed = central_u32(&layout, 0, 20);
+    set_sizes(&mut layout, 0, compressed, 100_000_000);
+    assert_eq!(entry_message(read_first(&layout.bytes)), too_many);
 }
 
 #[test]
