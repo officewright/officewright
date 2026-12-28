@@ -165,6 +165,9 @@ pub(crate) struct LeaderItem {
     /// The character each glyph stands for.
     pub(crate) character: char,
     pub(crate) glyph: GlyphId,
+    /// The glyph of the space drawn beside the leader, where its font has one the PDF can
+    /// embed.
+    pub(crate) space: Option<GlyphId>,
     /// The width of a cell of the grid, above 0 for a leader that is drawn.
     pub(crate) pitch: f64,
 }
@@ -173,6 +176,42 @@ impl LeaderItem {
     /// The most glyphs the leader has wherever it stands: `usize::MAX` for a pitch of 0.
     pub(crate) fn most(&self) -> usize {
         ((self.width.0 + 2.0 * EPSILON) / self.pitch).floor() as usize
+    }
+
+    /// What the leader draws where it stands now: its glyphs, and before and after them a
+    /// space of its font. Word draws a space where the tab starts, when the leader does not
+    /// start there, and another where the leader ends, when the text after it does not: they
+    /// keep the leader and the text on either side apart as words, however small the gap
+    /// (0.15 pt in generated/cv-en-leaders). Where a gap is less than half a step of 1/600 in
+    /// there is none, and the two read as one word (E-tab-leader's case 07; #524). Nothing
+    /// where no cell of the grid is wholly inside the tab.
+    pub(crate) fn runs(&self) -> Vec<GlyphItem> {
+        let Some(leader) = self.glyphs() else {
+            return Vec::new();
+        };
+        let (x, start) = (self.run.origin.x.0, leader.origin.x.0);
+        let end = start + leader.clusters.len() as f64 * self.pitch;
+        let apart = |gap: f64| (gap / WORD_GRID).round() >= 1.0;
+        let space = |at: f64| {
+            self.space.map(|glyph| GlyphItem {
+                origin: Point {
+                    x: Pt(at),
+                    y: self.run.origin.y,
+                },
+                clusters: vec![Cluster {
+                    text: " ".to_owned(),
+                    glyphs: vec![DrawnGlyph {
+                        glyph,
+                        x: Pt(0.0),
+                        y: Pt(0.0),
+                    }],
+                }],
+                ..self.run.clone()
+            })
+        };
+        let before = apart(start - x).then(|| space(x)).flatten();
+        let after = apart(x + self.width.0 - end).then(|| space(end)).flatten();
+        before.into_iter().chain([leader]).chain(after).collect()
     }
 
     /// The glyphs of the leader where it stands now, or `None` where no cell of the grid is
@@ -1473,6 +1512,15 @@ impl Painting<'_, '_, '_> {
             return;
         }
         if let Some(face) = &face {
+            // Word strikes a list label out, but not the tab after it
+            // (`E-list-label-mark-style.docx`, case 05), which the label's highlight covers
+            // (`E-list-label-mark-highlight.docx`, case 02).
+            let label = self.layout.itemized.label;
+            let style = if label.is_some_and(|label| item < label.with_suffix) {
+                style.clone().with_strike(false).with_double_strike(false)
+            } else {
+                style.clone()
+            };
             // A words-only underline leaves tabs out, as it does spaces.
             let words_only = style
                 .underline()
@@ -1630,6 +1678,7 @@ impl Painting<'_, '_, '_> {
             width: Pt(width),
             character,
             glyph,
+            space: None,
             pitch,
         };
         let most = leader.most();
@@ -1658,8 +1707,15 @@ impl Painting<'_, '_, '_> {
             );
             return;
         }
+        // Word draws a space of the leader's font on each side of it where it does not reach
+        // what is beside it (`LeaderItem::runs`). A font that has no space, or none the PDF
+        // can embed, draws none, a hypothesis; it reports nothing, since nothing else is
+        // drawn for the space.
+        let space = face
+            .glyph_id(' ')
+            .filter(|_| self.fonts.has_glyph_to_add(face_id, ' '));
         self.leaders.left -= most;
-        out.push(DisplayItem::Leader(leader));
+        out.push(DisplayItem::Leader(LeaderItem { space, ..leader }));
     }
 
     /// Adds the floating object of item `item`, if it is one, to the page's floats,
@@ -2007,7 +2063,7 @@ fn rise(run: &TextRun, style: &RunStyle, face: Option<&ShapingFace>) -> f64 {
 /// Word's subscripts drop less than the layout's. No reference shows whether
 /// `ySuperscriptYOffset` holds a superscript down likewise: in Calibri and Liberation
 /// Sans it is larger than every rise.
-fn rise_at(style: &RunStyle, size: Pt, face: Option<&ShapingFace>) -> f64 {
+pub(crate) fn rise_at(style: &RunStyle, size: Pt, face: Option<&ShapingFace>) -> f64 {
     let vertical = style.vertical();
     let shift = match vertical {
         VerticalPosition::Superscript | VerticalPosition::Subscript => {
@@ -2455,13 +2511,17 @@ fn border_rect(border: &Border, at: (f64, f64), size: (f64, f64)) -> Option<Disp
 mod tests {
     use super::*;
     use crate::ir::{
-        ImageData, ImageFormat, InlineObject, ParagraphProps, RunFonts, Size, TabKind, TabStop,
-        Underline,
+        ImageData, ImageFormat, InlineObject, LevelAlignment, ParagraphProps, RunFonts, Size,
+        Suffix, TabKind, TabStop, Underline,
     };
-    use crate::paragraph::lay_out;
+    use crate::lists::Label;
+    use crate::paragraph::lay_out_with;
     use crate::report::LayoutReport;
     use crate::shape::Shaper;
-    use crate::testing::{book, minimal, patched, renamed, with_hyphen, with_period};
+    use crate::testing::{
+        book, minimal, patched, renamed, with_damaged_glyph, with_hyphen, with_middle_dot,
+        with_period,
+    };
 
     #[test]
     fn words_are_found_by_cluster_however_many_glyphs_a_cluster_has() {
@@ -2867,7 +2927,7 @@ mod tests {
         make: impl Fn(&[crate::ir::RunStyleId], &mut Document) -> (ParagraphProps, Vec<Inline>),
     ) -> (Vec<DisplayItem>, LayoutReport) {
         let settings = crate::ir::DocumentSettings::default();
-        painted_as(settings, width, leaders, fonts, styles, make)
+        painted_as(settings, (width, None), leaders, fonts, styles, make)
     }
 
     /// [`painted_with`] in a document with `settings`.
@@ -2877,14 +2937,33 @@ mod tests {
         styles: &[RunStyle],
         make: impl Fn(&[crate::ir::RunStyleId], &mut Document) -> (ParagraphProps, Vec<Inline>),
     ) -> (Vec<DisplayItem>, LayoutReport) {
-        let mut leaders = LeaderBudget::default();
-        painted_as(settings, Pt(100.0), &mut leaders, fonts, styles, make)
+        painted_item(settings, fonts, styles, None, make)
     }
 
-    /// [`painted_in`] and [`painted_on`] in one.
+    /// [`painted_in`] with the text `label` as the paragraph's list label, in the first style
+    /// and with a tab after it.
+    fn painted_item(
+        settings: crate::ir::DocumentSettings,
+        fonts: Vec<Vec<u8>>,
+        styles: &[RunStyle],
+        label: Option<&str>,
+        make: impl Fn(&[crate::ir::RunStyleId], &mut Document) -> (ParagraphProps, Vec<Inline>),
+    ) -> (Vec<DisplayItem>, LayoutReport) {
+        let mut leaders = LeaderBudget::default();
+        painted_as(
+            settings,
+            (Pt(100.0), label),
+            &mut leaders,
+            fonts,
+            styles,
+            make,
+        )
+    }
+
+    /// [`painted_item`] and [`painted_on`] in one.
     fn painted_as(
         settings: crate::ir::DocumentSettings,
-        width: Pt,
+        (width, label): (Pt, Option<&str>),
         leaders: &mut LeaderBudget,
         fonts: Vec<Vec<u8>>,
         styles: &[RunStyle],
@@ -2909,13 +2988,19 @@ mod tests {
         let mut fonts = Fonts::new(&book);
         let mut shaper = Shaper::new();
         let location = Location::default();
-        let layout = lay_out(
+        let label = label.map(|text| Label {
+            text: text.into(),
+            style: mark,
+            suffix: Suffix::Tab,
+            alignment: LevelAlignment::Start,
+        });
+        let layout = lay_out_with(
             &document,
-            &paragraph,
+            (&paragraph, label.as_ref()),
             width,
-            &mut fonts,
-            &mut shaper,
+            (&mut fonts, &mut shaper),
             &location,
+            None,
         );
         let mut painting = Painting {
             document: &document,
@@ -2943,10 +3028,10 @@ mod tests {
     fn glyph_runs(items: &[DisplayItem]) -> Vec<GlyphItem> {
         items
             .iter()
-            .filter_map(|item| match item {
-                DisplayItem::Glyphs(glyphs) => Some(glyphs.clone()),
-                DisplayItem::Leader(leader) => leader.glyphs(),
-                _ => None,
+            .flat_map(|item| match item {
+                DisplayItem::Glyphs(glyphs) => vec![glyphs.clone()],
+                DisplayItem::Leader(leader) => leader.runs(),
+                _ => Vec::new(),
             })
             .collect()
     }
@@ -2980,6 +3065,15 @@ mod tests {
             .with_kind(TabKind::Start)
             .with_leader(leader)]);
         (props, vec![Inline::text("A", style), Inline::tab(tab)])
+    }
+
+    /// The dots of the leader drawn in `items`, without the spaces around it.
+    fn dots_of(items: &[DisplayItem]) -> GlyphItem {
+        glyph_runs(items)
+            .into_iter()
+            .find(|run| run.clusters.iter().all(|c| c.text == "."))
+            .unwrap_or_else(|| panic!("no leader: {items:?}"))
+            .clone()
     }
 
     #[test]
@@ -3023,11 +3117,7 @@ mod tests {
                 painted_with(vec![minimal(), dots.clone()], &[plain, narrow], |ids, _| {
                     leader_paragraph(ids, TabLeader::Dot, tab_style)
                 });
-            let leader = glyph_runs(&items).get(1).cloned();
-            (
-                leader.unwrap_or_else(|| panic!("no leader: {items:?}")),
-                report,
-            )
+            (dots_of(&items), report)
         };
         let (full, report) = leader_of(0);
         let (half, _) = leader_of(1);
@@ -3099,6 +3189,20 @@ mod tests {
         assert_eq!(at(24.0, 12.0), (2, Some((24.0, 2))));
         assert_eq!(at(24.1, 12.0), (2, Some((30.0, 1))));
         assert_eq!(at(25.0, 10.0), (1, None));
+        // The spaces beside it are those of where it stands: none before a leader that
+        // starts where the tab does, one after a leader that ends short of the tab's end.
+        let spaces = |x: f64| {
+            let mut leader = leader.clone();
+            (leader.run.origin.x, leader.width) = (Pt(x), Pt(14.0));
+            let runs = leader.runs();
+            runs.iter()
+                .filter(|run| run.clusters.iter().all(|c| c.text == " "))
+                .map(|run| run.origin.x.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(spaces(24.0), [36.0]);
+        assert_eq!(spaces(22.0), [22.0]);
+        assert_eq!(spaces(23.0), [23.0, 36.0]);
         // A tab that misses a cell by less than the rounding of its place holds it.
         let past = 24.0 + 0.5 * EPSILON;
         assert_eq!(at(past, 12.0 - 0.9 * EPSILON), (2, Some((24.0, 2))));
@@ -3170,9 +3274,7 @@ mod tests {
             leader_paragraph(ids, TabLeader::Dot, 1)
         });
         let runs = glyph_runs(&items);
-        let (Some(text), Some(leader)) = (runs.first(), runs.get(1)) else {
-            panic!("{items:?}");
-        };
+        let (text, leader) = (runs.first().expect("the text"), dots_of(&items));
         // At 65 % of 10 pt, and 3 pt above the baseline, the rise of the test font's
         // superscripts at 10 pt.
         assert_eq!(leader.size, Pt(6.5));
@@ -3198,7 +3300,8 @@ mod tests {
             shaded(ids, 0)
         });
         let runs = glyph_runs(&items);
-        assert!(runs.len() == 2, "{items:?}");
+        // The letter, and the leader with the space before it.
+        assert!(runs.len() == 3, "{items:?}");
         assert!(runs.iter().all(|run| run.color == Color::WHITE), "{runs:?}");
         // Highlighted: a yellow box from the end of `A` to the stop, and black dots on it.
         let (items, _) = painted_with(fonts(), &[plain, highlighted], |ids, _| shaded(ids, 1));
@@ -3210,8 +3313,91 @@ mod tests {
             panic!("{items:?}");
         };
         assert!((at.x.0 + width.0 - 90.0).abs() < 1e-9, "{at:?} {width:?}");
-        let leader = glyph_runs(&items).get(1).cloned().expect("a leader");
-        assert_eq!(leader.color, Color::BLACK);
+        assert_eq!(dots_of(&items).color, Color::BLACK);
+    }
+
+    #[test]
+    fn a_leader_has_a_space_on_each_side_where_it_does_not_reach_the_text() {
+        // Word draws a space where the tab starts and one where the leader ends, unless the
+        // leader starts or ends there (#524): in E-tab-leader's case 07 the hyphens end at
+        // the text and read as one word with it, and in generated/cv-en-leaders a gap of
+        // 0.15 pt parts them. The dots here are 6 pt wide, in cells from the page's edge,
+        // and the column starts at 50, so the tab starts at 56 after an `A`, and at 60 with
+        // an indent of 4 pt.
+        let dots = renamed(with_period(minimal()), "Officewright Dots");
+        let drawn = |indent: f64, stop: f64| {
+            let (items, _) = painted_with(
+                vec![minimal(), dots.clone()],
+                &[RunStyle::default()],
+                |ids, _| {
+                    let style = ids.first().copied().expect("a style");
+                    let props = ParagraphProps::default()
+                        .with_indent(crate::ir::Indent::default().with_start(Pt(indent)))
+                        .with_tabs([TabStop::default()
+                            .with_position(Pt(stop))
+                            .with_kind(TabKind::Start)
+                            .with_leader(TabLeader::Dot)]);
+                    (props, vec![Inline::text("A", style), Inline::tab(style)])
+                },
+            );
+            glyph_runs(&items)
+                .into_iter()
+                .skip(1)
+                .map(|run| {
+                    let text: String = run.clusters.iter().map(|c| c.text.as_str()).collect();
+                    (text, (run.origin.x.0 * 100.0).round() / 100.0)
+                })
+                .collect::<Vec<_>>()
+        };
+        let run = |text: &str, x: f64| (text.to_owned(), x);
+        // From 56 to 90: the leader starts at 60 and ends at the stop.
+        assert_eq!(drawn(0.0, 40.0), [run(" ", 56.0), run(".....", 60.0)]);
+        // From 60: it starts where the tab does.
+        assert_eq!(drawn(4.0, 40.0), [run(".....", 60.0)]);
+        // To 90.05, nearer to 90 than to the next 1/600 in, and to 90.15.
+        assert_eq!(drawn(4.0, 40.05), [run(".....", 60.0)]);
+        assert_eq!(drawn(4.0, 40.15), [run(".....", 60.0), run(" ", 90.0)]);
+        assert_eq!(
+            drawn(0.0, 43.0),
+            [run(" ", 56.0), run(".....", 60.0), run(" ", 90.0)]
+        );
+        // A font whose space cannot be subset draws its leader without them: with glyph 2
+        // damaged, the glyph before it, the space, cannot be either (#217). Nothing is
+        // drawn for the space, so nothing is reported, neither here nor where the tab is
+        // too short for a glyph of the leader: to 58, 2 pt after the `A`.
+        let damaged = renamed(
+            with_damaged_glyph(with_middle_dot(minimal()), 2),
+            "Officewright Dots",
+        );
+        for (stop, expected) in [(43.0, 2), (8.0, 1)] {
+            let (items, report) = painted_with(
+                vec![minimal(), damaged.clone()],
+                &[RunStyle::default()],
+                |ids, _| {
+                    let style = ids.first().copied().expect("a style");
+                    let props = ParagraphProps::default().with_tabs([TabStop::default()
+                        .with_position(Pt(stop))
+                        .with_kind(TabKind::Start)
+                        .with_leader(TabLeader::MiddleDot)]);
+                    (props, vec![Inline::text("A", style), Inline::tab(style)])
+                },
+            );
+            let runs = glyph_runs(&items);
+            assert_eq!(runs.len(), expected, "{stop}: {runs:?}");
+            assert!(
+                runs.iter()
+                    .skip(1)
+                    .flat_map(|run| &run.clusters)
+                    .all(|c| c.text == "\u{B7}"),
+                "{stop}: {runs:?}"
+            );
+            assert!(
+                report
+                    .iter()
+                    .all(|entry| entry.kind() != ReportKind::FontEmbedding),
+                "{stop}: {report:?}"
+            );
+        }
     }
 
     #[test]
@@ -3479,6 +3665,35 @@ mod tests {
             [Color::rgb(255, 255, 0)]
         );
         assert_eq!(glyph_runs(&items)[2].color, Color::BLACK);
+    }
+
+    #[test]
+    fn a_label_s_strike_ends_with_it_and_a_tab_in_the_text_is_struck() {
+        // `E-list-label-mark-style.docx`, case 05: Word strikes the label "A", 6 pt wide,
+        // and not the tab after it, up to the text at 40 pt. A struck tab of the text is
+        // struck to its end, the stop at 80 pt.
+        for style in [
+            RunStyle::default().with_strike(true),
+            RunStyle::default().with_double_strike(true),
+        ] {
+            let lines = if style.double_strike() { 2 } else { 1 };
+            let styles = [style, RunStyle::default()];
+            let settings = crate::ir::DocumentSettings::default();
+            let (items, _) =
+                painted_item(settings, vec![minimal()], &styles, Some("A"), |ids, _| {
+                    let stops = [40.0, 80.0].map(|at| TabStop::default().with_position(Pt(at)));
+                    (
+                        ParagraphProps::default().with_tabs(stops),
+                        vec![Inline::text("A", ids[1]), Inline::tab(ids[0])],
+                    )
+                });
+            let struck: Vec<_> = line_items(&items)
+                .iter()
+                .map(|line| (line.from.x.0, line.to.x.0))
+                .collect();
+            let expected = [(50.0, 56.0), (96.0, 130.0)];
+            assert_eq!(struck, expected.map(|part| vec![part; lines]).concat());
+        }
     }
 
     #[test]
