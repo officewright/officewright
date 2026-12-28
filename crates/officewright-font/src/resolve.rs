@@ -939,8 +939,9 @@ const STYLE_WORDS: [&str; 35] = [
 /// is in.
 fn known_generic(family: &str) -> Option<GenericFamily> {
     let mut family = family;
-    // Word takes at most 31 characters of a font's name (MS-OI29500 §17.8.3.1(a), (b)), so the
-    // last word of one that long may be cut: "Segoe UI Variable Display Semib".
+    // Word lets one type 31 characters of a font's name (MS-OI29500 §17.8.3.10(a)), though it
+    // keeps longer names it reads, so the last word of a name that long may be cut: "Segoe UI
+    // Variable Display Semib".
     let mut cut = family.encode_utf16().count() == LONGEST_NAME;
     loop {
         let generic = listed_generic(family);
@@ -957,7 +958,7 @@ fn known_generic(family: &str) -> Option<GenericFamily> {
     }
 }
 
-/// The most UTF-16 code units Word takes of a font's name.
+/// The most UTF-16 code units of a font's name one can type in Word.
 const LONGEST_NAME: usize = 31;
 
 /// The generic family of the pair or list that has the normalized name `family`.

@@ -278,6 +278,11 @@ impl Font {
     /// [`Resolution::typographic_ascent`](officewright_font::Resolution::typographic_ascent))
     /// gives its own typographic ascent in the font descriptor, as Word gives the font's.
     ///
+    /// All text in the font is drawn with this one face, so the request is best without a
+    /// [character fallback](officewright_font::FontRequest::character_fallback): Georgia then
+    /// gets a font with Cyrillic and Greek letters, where Gelasio, which has its widths, has
+    /// few of them.
+    ///
     /// ```no_run
     /// use officewright_font::{FontBook, FontRequest, FontResolver};
     /// use officewright_pdf::Font;
