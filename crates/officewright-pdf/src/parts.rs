@@ -235,11 +235,15 @@ impl CutAllowance {
     /// 256 MiB, but for what is known of the blocks of a progressive one.
     const READING: usize = 256 << 20;
 
-    /// The room for files that one part is cut out of, 16 MiB, and 256 MiB where the files are
-    /// large. Parts are compressed quickly: what is cut out of a picture of few colours, such as
-    /// a chart, takes 1.3 to 5 times as much as its file, and up to 13 times where its palette
-    /// has transparent colours. What other files take must not make a grey box of it.
+    /// The least and the most room for files that one part is cut out of, 16 and 256 MiB. What
+    /// other files take must not make a grey box of such a picture.
     const ASIDE: [usize; 2] = [16 << 20, 256 << 20];
+
+    /// How many times the bytes of such a file its part takes at most, as a rule. Parts are
+    /// compressed quickly: what is cut out of a picture of few colours, such as a chart, takes
+    /// 1.3 to 5 times as much as its file, and up to 13 times where its palette has transparent
+    /// colours.
+    const OF_ONE_PART: usize = 13;
 
     /// The parts held at a time, 48 MiB, which few pictures fill: each further reading takes
     /// time again.
@@ -269,7 +273,8 @@ impl CutAllowance {
     /// Shares the room and the memory out among the `files` of images.
     ///
     /// Files that one part alone is cut out of have [some room](Self::ASIDE) that the others do
-    /// not take.
+    /// not take: as much as their parts may take as a rule, but in memory no more than the others
+    /// leave, or the least.
     ///
     /// If the PDF is made `in_memory`, only what is left up to [`together`](Self::together)
     /// beside the files is left of the memory and of the room. The PDF may take as much as the
@@ -289,7 +294,13 @@ impl CutAllowance {
         let all = whole.saturating_add(in_one_part).saturating_add(in_parts);
         let is_large = all > self.large;
         let pick = |[small, large]: [usize; 2]| if is_large { large } else { small };
-        self.one_part.room = pick(self.aside);
+        let [least, most] = self.aside;
+        let wanted = in_one_part.saturating_mul(Self::OF_ONE_PART);
+        self.one_part.room = if is_large {
+            most
+        } else {
+            wanted.clamp(least, most)
+        };
         if !in_memory {
             return;
         }
@@ -310,7 +321,12 @@ impl CutAllowance {
         let of_a_byte = Self::scaled(left, Self::OF_A_BYTE, in_parts.max(1));
         self.by_byte.1 = self.by_byte.1.min(of_a_byte);
         let by_files = Self::scaled(in_parts, self.by_byte.1, Self::OF_A_BYTE);
-        self.room = self.room.min(left.saturating_sub(by_files));
+        left = left.saturating_sub(by_files);
+        self.room = self.room.min(left);
+        if !is_large {
+            let beside = left.saturating_sub(self.room).max(least);
+            self.one_part.room = self.one_part.room.min(beside);
+        }
     }
 
     /// Begins a file that `parts` parts are cut out of: each of its bytes adds the room
@@ -1358,32 +1374,36 @@ mod tests {
     fn files_and_what_is_written_of_them_leave_less_room_near_a_gibibyte() {
         const MIB: usize = 1 << 20;
         // Files with one part, files with several, files that are whole, the room for parts
-        // beside that of the files, that with the files with several, and what the PDF and the
-        // reading of a file may take.
-        for (one, several, whole, left, all, memory) in [
-            (0, 0, 0, 96, 96, 900),
-            (0, 100, 0, 96, 296, 800),
-            (100, 0, 0, 96, 96, 800),
-            (100, 100, 80, 96, 296, 620),
-            (0, 286, 0, 42, 614, 614),
-            (0, 0, 286, 96, 96, 614),
+        // beside that of the files, that with the files with several, what the PDF and the reading
+        // of a file may take, and the room for the files with one part that the others do not
+        // take.
+        for (one, several, whole, left, all, memory, own) in [
+            (0, 0, 0, 96, 96, 900, 16),
+            (0, 100, 0, 96, 296, 800, 16),
+            (100, 0, 0, 96, 96, 800, 256),
+            // As much as their parts take, and all that is left beside the room for all files.
+            (2, 100, 0, 96, 296, 798, 26),
+            (1, 100, 0, 96, 296, 799, 16),
+            (100, 100, 80, 96, 296, 620, 44),
+            (0, 286, 0, 42, 614, 614, 16),
+            (0, 0, 286, 96, 96, 614, 16),
             // Together they are large: what has one part takes as much as its files.
-            (0, 287, 0, 96, 670, 913),
-            (287, 0, 0, 96, 96, 913),
-            (0, 384, 0, 48, 816, 816),
-            (184, 200, 0, 96, 496, 816),
-            (300, 84, 0, 96, 264, 816),
-            (0, 100, 400, 96, 296, 700),
-            (0, 512, 0, 0, 688, 688),
-            (400, 112, 0, 64, 288, 688),
-            (0, 128, 448, 0, 176, 624),
+            (0, 287, 0, 96, 670, 913, 256),
+            (287, 0, 0, 96, 96, 913, 256),
+            (0, 384, 0, 48, 816, 816, 256),
+            (184, 200, 0, 96, 496, 816, 256),
+            (300, 84, 0, 96, 264, 816, 256),
+            (0, 100, 400, 96, 296, 700, 256),
+            (0, 512, 0, 0, 688, 688, 256),
+            (400, 112, 0, 64, 288, 688, 256),
+            (0, 128, 448, 0, 176, 624, 256),
             // The PDF takes as much as the files.
-            (0, 600, 0, 0, 600, 600),
-            (600, 0, 0, 0, 0, 600),
-            (0, 640, 0, 0, 640, 640),
-            (0, 641, 0, 0, 641, 897),
-            (500, 300, 0, 0, 300, 1056),
-            (0, 64, 800, 0, 64, 1120),
+            (0, 600, 0, 0, 600, 600, 256),
+            (600, 0, 0, 0, 0, 600, 256),
+            (0, 640, 0, 0, 640, 640, 256),
+            (0, 641, 0, 0, 641, 897, 256),
+            (500, 300, 0, 0, 300, 1056, 256),
+            (0, 64, 800, 0, 64, 1120, 256),
         ] {
             let mut allowance = CutAllowance::default();
             allowance.beside(
@@ -1398,7 +1418,7 @@ mod tests {
             assert_eq!(allowance.memory, memory * MIB, "{case}");
             let is_large = one + several + whole > 286;
             let one_part = OnePart {
-                room: if is_large { 256 } else { 16 } * MIB,
+                room: own * MIB,
                 apart: is_large.then_some(512),
             };
             assert_eq!(allowance.one_part, one_part, "{case}");
@@ -1449,8 +1469,11 @@ mod tests {
                 [50, 50, 45, 15, 15, 0, 0],
             ),
             (600, false, [256, 256, 256, 256, 256, 249, 249], shared),
-            (100, true, [16, 16, 16, 16, 16, 9, 9], shared),
-            (100, false, [16, 16, 16, 16, 16, 9, 9], shared),
+            (100, true, [256, 256, 256, 256, 256, 249, 249], shared),
+            (100, false, [256, 256, 256, 256, 256, 249, 249], shared),
+            // In memory, three times these files leave less than the room for all of them.
+            (280, true, [16, 16, 16, 16, 16, 9, 9], shared),
+            (280, false, [256, 256, 256, 256, 256, 249, 249], shared),
         ] {
             let mut allowance = CutAllowance::default();
             let of_document = Files {

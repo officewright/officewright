@@ -4355,10 +4355,10 @@ pub(crate) mod tests {
         let noise = png_of_noise(150, false);
         let twice = [[0, 0, 149, 150], [1, 0, 149, 150], [0, 1, 150, 149]];
         for (in_memory, large) in [(true, 0), (false, 0), (true, 1 << 20), (false, 1 << 20)] {
-            let uncut = |images: &[Image], aside: [usize; 2]| {
+            let uncut_with = |images: &[Image], aside: [usize; 2], together: [usize; 2]| {
                 let mut doc = document_with(&images.iter().collect::<Vec<_>>());
                 let mut allowance = ImageAllowance::default();
-                (allowance.parts.large, allowance.parts.together) = (large, [0; 2]);
+                (allowance.parts.large, allowance.parts.together) = (large, together);
                 (allowance.parts.room, allowance.parts.aside) = (0, aside);
                 doc.set_image_allowance(allowance);
                 let uncut = if in_memory {
@@ -4372,7 +4372,10 @@ pub(crate) mod tests {
                 });
                 uncut.collect::<Vec<_>>()
             };
-            let aside = CutAllowance::default().aside;
+            let uncut = |images: &[Image], aside| uncut_with(images, aside, [0; 2]);
+            let CutAllowance {
+                aside, together, ..
+            } = CutAllowance::default();
             let alone = parts_to_cut(&flat, &[of_flat]);
             assert_eq!(uncut(&alone, [1; 2]), [290], "{in_memory} {large}");
             assert_eq!(uncut(&alone, aside), [], "{in_memory} {large}");
@@ -4381,6 +4384,11 @@ pub(crate) mod tests {
             let mut images = parts_to_cut(&flat, &[of_flat]);
             images.extend(parts_to_cut(&noise, &twice));
             let of_noise = uncut(&images, aside);
+            assert!(!of_noise.is_empty(), "{in_memory} {large}");
+            assert!(!of_noise.contains(&290), "{in_memory} {large}");
+            // In a smaller document it has more than the least too: what is left in memory, and
+            // as much as such a part takes elsewhere.
+            let of_noise = uncut_with(&images, [1, aside[1]], together);
             assert!(!of_noise.is_empty(), "{in_memory} {large}");
             assert!(!of_noise.contains(&290), "{in_memory} {large}");
         }
