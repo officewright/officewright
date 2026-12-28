@@ -388,9 +388,9 @@ class Packages(unittest.TestCase):
                             if not value:
                                 continue
                         named.add(value)
-            # E-missing-fonts leaves the fonts out whose cases say so.
+            # The documents of missing fonts leave the fonts out whose cases say so.
             left_out = {name for name, entry in doc.font_entries if entry is None}
-            self.assertEqual(bool(left_out), doc.name == "E-missing-fonts")
+            self.assertEqual(bool(left_out), doc.name.startswith("E-missing-fonts"), doc.name)
             self.assertEqual(table, named - left_out, doc.name)
 
     def test_compatibility_settings_match_the_name(self):
@@ -4975,7 +4975,7 @@ class Packages(unittest.TestCase):
                     self.assertRegex(words[0], r"^ \S", f"{doc.name}: {i}")
                     for word in words[1:]:
                         self.assertNotRegex(word, r"^\s", f"{doc.name}: {i}")
-        self.assertEqual(documents_with_notes, 45)
+        self.assertEqual(documents_with_notes, 50)
 
     def test_settings_follow_the_schema_order(self):
         # CT_Settings 17.15.1.78 is a sequence (here the elements the script writes), and so

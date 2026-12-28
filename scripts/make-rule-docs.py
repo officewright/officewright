@@ -13010,12 +13010,13 @@ HEADER_BARE_ROOMS = (8, 10, 12, 14, 16, 18, 19, 21, 24, 30)
 
 def header_cut_footer(footer: bool) -> Doc:
     cases = []
-    said = "an empty footer" if footer else "no footer"
+    said = "empty footer" if footer else "no footer"
     for page, size, count in HEADER_ROOM_2_GROUPS:
         def case(lines_: int, distance: int) -> None:
             room = (size[1] - MARGIN - distance) / 20 - 12 * lines_
-            cases.append((f"{page}, header {lines_} at {distance / 20:g} pt, {said}, "
-                          f"{room:.1f} pt left", exact_lines_para("header", lines_), "",
+            # The label is the section's one line of body, and the A5 page is narrow.
+            cases.append((f"{page}, header {lines_} at {distance / 20:g}, {said}, {room:.1f} left",
+                          exact_lines_para("header", lines_), "",
                           {"size": size, "header_distance": distance}))
         for lines_ in HEADER_FOOTER_LINES.get(page, ()):
             case(lines_, 708)
