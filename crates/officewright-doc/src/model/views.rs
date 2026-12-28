@@ -302,6 +302,14 @@ impl<'a> Table<'a> {
         })
     }
 
+    /// Whether Word joins the table to the one before it, with nothing between them.
+    // reason: only the translation into the layout IR asks for it.
+    #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+    pub(crate) fn continues_the_one_before(self) -> bool {
+        let run = self.document.joined_tables.run(self.index);
+        run.is_some_and(|run| run.first() != Some(&self.index))
+    }
+
     /// The table's id, to find it again with [`Document::table`].
     pub fn id(self) -> TableId {
         self.document.table_id(self.index)
@@ -1323,7 +1331,7 @@ fn inlines<'a>(
 }
 
 /// The nodes in `children`, with each wrapper replaced by its own children.
-fn through_wrappers<'a>(
+pub(super) fn through_wrappers<'a>(
     document: &'a Document,
     children: &'a [u32],
 ) -> impl Iterator<Item = u32> + 'a {

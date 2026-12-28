@@ -21,7 +21,7 @@ use officewright_opc::{Package, Part, PartName};
 use crate::diagnostic::Diagnostics;
 use crate::model::Names;
 use crate::model::xml::Strings;
-use crate::model::{Document, DocumentKind, HeaderFooterKind, StoryKind, kind_index};
+use crate::model::{Document, DocumentKind, HeaderFooterKind, JoinedTables, StoryKind, kind_index};
 use crate::{Error, Limits, Result};
 use body::Story;
 use capture::Budget;
@@ -217,6 +217,7 @@ pub(crate) fn read(data: Vec<u8>, limits: &Limits) -> Result<Document> {
         )?;
     }
     crate::model::assign_paragraph_styles(&mut document);
+    document.joined_tables = JoinedTables::of(&document);
     document.diagnostics = diagnostics.finish();
     Ok(document)
 }
