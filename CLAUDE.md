@@ -186,13 +186,14 @@ tests/fonts-word/       OFL fonts installed for Word when it renders references,
 tools/corpus-runner/    workspace member, publish = false: runs the library over a corpus, writes a JSON report
 tools/word-sweep/       asks Word on which numbers a rule depends (Python): `run.py write` makes documents of
                         hundreds of cases, one to a page under a label, from the families `family1.py` to
-                        `family8.py`, every case in two documents among other neighbours; `run.py read`
+                        `family9.py`, every case in two documents among other neighbours; `run.py read`
                         reads the numbers from Word's PDFs into one JSON table per family, a fifth of the
                         cases and some whole scans held out to check a rule already written down, and refuses
                         a PDF whose record of make-reference.ps1 names another document; `run.py check` tells
-                        whether family 2 gives the known height of a line, before any table is used. Neither the
-                        documents nor the PDFs are committed, only the scripts and, in
-                        tests/corpus/word-sweep/, the tables with Word's version
+                        whether family 2 gives the known height of a line and family 9 family 2's lines of
+                        SimSun again, before any table is used. Neither the documents nor the PDFs are
+                        committed, only the scripts and, in tests/corpus/word-sweep/, the tables with
+                        Word's version
 tools/ooxml-validate/   small .NET tool: validates generated OOXML with Open XML SDK's OpenXmlValidator (MIT)
 corpus-ext/             gitignored: large external corpora downloaded by scripts/fetch-corpus.sh
 scripts/check.sh        PR quality gate (see below)

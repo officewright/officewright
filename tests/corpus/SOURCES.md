@@ -1163,9 +1163,10 @@ would add about 53 MB, more than a third of the corpus's limit of 150 MB, and si
 
 ## Tables of the Word sweep (`word-sweep/`)
 
-Numbers read from Microsoft Word's pages, one table for each family of `tools/word-sweep`:
-`S1.json` to `S8.json`, 10,966 cases. Word 16.0 (build 16.0.17932, Windows 10.0.26300.0
-(26H2), printer Microsoft Print to PDF) rendered the 569 documents on 2026-12-28.
+Numbers read from Microsoft Word's pages, one table for each family of `tools/word-sweep`
+that Word has rendered: `S1.json` to `S8.json`, 10,966 cases. Word 16.0 (build
+16.0.17932, Windows 10.0.26300.0 (26H2), printer Microsoft Print to PDF) rendered the 569
+documents on 2026-12-28.
 
 - The documents are those `run.py write DIR` writes, byte for byte; they are not committed.
   The last column is the SHA-256 of the list of a family's documents with their SHA-256:
