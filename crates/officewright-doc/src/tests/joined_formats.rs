@@ -6,12 +6,12 @@ use super::table_styles::{group_borders, open_with, side_widths};
 use super::*;
 
 /// A `w:tblLook` with every option on, or off.
-const ON: &str = r#"<w:tblLook w:firstRow="1" w:lastRow="1" w:firstColumn="1" w:lastColumn="1" w:noHBand="0" w:noVBand="0"/>"#;
-const OFF: &str = r#"<w:tblLook w:firstRow="0" w:lastRow="0" w:firstColumn="0" w:lastColumn="0" w:noHBand="1" w:noVBand="1"/>"#;
+pub(super) const ON: &str = r#"<w:tblLook w:firstRow="1" w:lastRow="1" w:firstColumn="1" w:lastColumn="1" w:noHBand="0" w:noVBand="0"/>"#;
+pub(super) const OFF: &str = r#"<w:tblLook w:firstRow="0" w:lastRow="0" w:firstColumn="0" w:lastColumn="0" w:noHBand="1" w:noVBand="1"/>"#;
 
 /// The styles Joined and Other, banding rows by one, and Pairs, banding rows by two, each
 /// shading the first and last row and column and the row bands.
-fn styles() -> String {
+pub(super) fn styles() -> String {
     [("Joined", 1), ("Other", 1), ("Pairs", 2)]
         .iter()
         .map(|(id, band)| {
@@ -52,7 +52,7 @@ fn table_of(properties: &str, rows: &[bool], columns: usize) -> String {
 }
 
 /// The `w:tblStyle` of a style, then `look`.
-fn in_style(style: &str, look: &str) -> String {
+pub(super) fn in_style(style: &str, look: &str) -> String {
     format!(r#"<w:tblStyle w:val="{style}"/>{look}"#)
 }
 
@@ -74,7 +74,7 @@ fn tables_of<'a>(blocks: impl Iterator<Item = Block<'a>> + 'a) -> Vec<Table<'a>>
 }
 
 /// The tables of the body.
-fn body_tables(document: &Document) -> Vec<Table<'_>> {
+pub(super) fn body_tables(document: &Document) -> Vec<Table<'_>> {
     document
         .sections()
         .flat_map(|section| tables_of(section.blocks()))
@@ -119,7 +119,7 @@ fn parts_of<'a>(formats: &mut Formats<'a>, tables: &[Table<'a>]) -> String {
 
 /// What each row of the body's tables is, in a document of these blocks with the styles
 /// of [`styles`].
-fn parts(body: &str) -> String {
+pub(super) fn parts(body: &str) -> String {
     let document = open_with(&styles(), &format!("{body}<w:p/>"));
     parts_of(&mut document.formats(), &body_tables(&document))
 }

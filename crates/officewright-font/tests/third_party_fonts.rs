@@ -37,17 +37,60 @@ fn noto_sans() -> TestResult<FontFace> {
 /// The text the subsets are made for: Latin, Cyrillic, a currency sign, a ligature.
 const TEXT: &str = "Hello, Мир! 0123 € fi";
 
+/// The box of `glyph`: left, bottom, right and top.
+fn edges(font: &FontFace, glyph: GlyphId) -> Option<[i16; 4]> {
+    let found = font.glyph_bounding_box(glyph)?;
+    Some([found.x_min(), found.y_min(), found.x_max(), found.y_max()])
+}
+
 #[test]
-fn gives_the_box_of_a_glyph_of_truetype_outlines_only() -> TestResult {
+fn gives_the_box_of_a_glyph_of_truetype_and_cff_outlines() -> TestResult {
     let font = liberation_sans()?;
     let glyph = font.glyph_id('g').unwrap();
-    let found = font.glyph_bounding_box(glyph).unwrap();
-    let edges = [found.x_min(), found.y_min(), found.x_max(), found.y_max()];
-    assert_eq!(edges, [86, -425, 1007, 1099]);
+    assert_eq!(edges(&font, glyph), Some([86, -425, 1007, 1099]));
+    // By fontTools' BoundsPen, rounded outwards.
     let font = noto_sans()?;
-    let glyph = font.glyph_id('g').unwrap();
-    font.check_subset_glyph(glyph)?;
-    assert_eq!(font.glyph_bounding_box(glyph), None);
+    for (character, expected) in [
+        ('A', [0, 0, 638, 717]),
+        ('g', [55, -240, 530, 546]),
+        ('&', [53, -10, 730, 725]),
+        ('@', [58, -89, 841, 714]),
+        ('\u{E9}', [55, -10, 513, 766]),
+        ('%', [49, -10, 782, 724]),
+        ('S', [51, -10, 502, 724]),
+        ('\u{A7}', [59, -5, 447, 765]),
+        (' ', [0; 4]),
+        ('\u{301}', [-325, 606, -124, 766]),
+        ('\u{416}', [2, 0, 901, 714]),
+    ] {
+        let glyph = font.glyph_id(character).unwrap();
+        assert_eq!(edges(&font, glyph), Some(expected), "{character:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_boxes_of_all_glyphs_make_the_box_the_font_gives() -> TestResult {
+    // `xMin`, `yMin`, `xMax` and `yMax` of the `head` table, which a program of others wrote.
+    let font = noto_sans()?;
+    let mut around = [i16::MAX, i16::MAX, i16::MIN, i16::MIN];
+    let mut empty = 0;
+    for glyph in 0..font.glyph_count() {
+        let found = edges(&font, GlyphId::new(glyph)).ok_or(format!("glyph {glyph}"))?;
+        if found == [0; 4] {
+            empty += 1;
+            continue;
+        }
+        let [left, bottom, right, top] = around;
+        around = [
+            left.min(found[0]),
+            bottom.min(found[1]),
+            right.max(found[2]),
+            top.max(found[3]),
+        ];
+    }
+    assert_eq!(around, [-621, -389, 2800, 1067]);
+    assert_eq!(empty, 34);
     Ok(())
 }
 

@@ -24,6 +24,7 @@ mod error;
 mod face;
 mod font;
 mod index;
+mod ink;
 mod name_offsets;
 mod resolve;
 mod subset;
