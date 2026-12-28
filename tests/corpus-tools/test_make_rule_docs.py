@@ -21,6 +21,7 @@ import uuid
 import zipfile
 import zlib
 from pathlib import Path
+from unittest import mock
 from xml.etree import ElementTree
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
@@ -40,6 +41,8 @@ def load(name):
 
 
 rules = load("make-rule-docs")
+# Building them takes a tenth of a second, which every test would spend again; they are frozen.
+DOCUMENTS = tuple(rules.documents())
 
 
 def part(parts, name):
@@ -111,7 +114,7 @@ def carlito_line_height(size):
 
 class CommittedDocuments(unittest.TestCase):
     def test_match_the_generator_and_sources(self):
-        self.assertEqual(rules.check(rules.documents()), [])
+        self.assertEqual(rules.check(DOCUMENTS), [])
 
 
 class Check(unittest.TestCase):
@@ -128,7 +131,7 @@ class Check(unittest.TestCase):
             original = getattr(rules, name)
             setattr(rules, name, value)
             self.addCleanup(setattr, rules, name, original)
-        self.docs = rules.documents()
+        self.docs = DOCUMENTS
 
     def sources_row(self, name: str) -> str:
         return next(line for line in self.sources.read_text(encoding="utf-8").splitlines()
@@ -292,7 +295,7 @@ class Check(unittest.TestCase):
 
 class Packages(unittest.TestCase):
     def setUp(self):
-        self.docs = rules.documents()
+        self.docs = DOCUMENTS
 
     def test_names_are_unique(self):
         names = [doc.name for doc in self.docs]
@@ -301,6 +304,16 @@ class Packages(unittest.TestCase):
     def test_bytes_do_not_depend_on_the_run(self):
         for doc in self.docs:
             self.assertEqual(rules.package(doc), rules.package(doc), doc.name)
+
+    def test_markup_that_is_not_well_formed_is_refused(self):
+        doc = DOCUMENTS[0]
+        other = f'xmlns:v="{W[1:-1]}"'
+        for markup in ("<w:p>", "<w:p w:a='1' w:a='2'/>", f"<w:p {other} w:a='1' v:a='2'/>",
+                       "<nowhere:p/>", "&nbsp;"):
+            with self.subTest(markup), self.assertRaisesRegex(
+                ValueError, r"word/document\.xml is not well-formed XML"
+            ):
+                rules.parts(dataclasses.replace(doc, body=doc.body + markup))
 
     def test_entries_are_stored_with_a_fixed_date(self):
         for doc in self.docs:
@@ -6186,7 +6199,7 @@ class Batch14A(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.docs = {doc.name: doc for doc in rules.documents()}
+        cls.docs = {doc.name: doc for doc in DOCUMENTS}
 
     def load(self, name):
         """A document's parts, its body and its compatibility mode."""
@@ -7308,7 +7321,7 @@ class PartRelationships(unittest.TestCase):
     picture its markup names."""
 
     def setUp(self):
-        self.docs = rules.documents()
+        self.docs = DOCUMENTS
 
     def test_every_story_has_a_relationship_for_each_picture_and_no_other(self):
         seen = set()
@@ -7388,7 +7401,7 @@ class FloatingObjectDocuments(unittest.TestCase):
     """The documents of batch 14 part B: every claim of a label or comment against the markup."""
 
     def setUp(self):
-        self.docs = {doc.name: doc for doc in rules.documents()}
+        self.docs = {doc.name: doc for doc in DOCUMENTS}
         self.bodies = {}
 
     def parts(self, name):
@@ -8397,7 +8410,7 @@ class EmbeddedFontDocument(unittest.TestCase):
     FONT = "Liberation Mono"
 
     def setUp(self):
-        self.doc = next(doc for doc in rules.documents() if doc.name == "E-embedded-font")
+        self.doc = next(doc for doc in DOCUMENTS if doc.name == "E-embedded-font")
         self.parts = dict(rules.parts(self.doc))
         self.font = LIBERATION_MONO.read_bytes()
 
@@ -8480,7 +8493,7 @@ class EmbeddedFontDocument(unittest.TestCase):
             if name.endswith(".rels") and name != "word/_rels/fontTable.xml.rels":
                 self.assertNotIn(b"/font\"", data, name)
         # No other document embeds a font.
-        for doc in rules.documents():
+        for doc in DOCUMENTS:
             if doc.name != self.doc.name:
                 names = [n for n, _ in rules.parts(doc)]
                 self.assertFalse([n for n in names if "fonts/" in n or n.endswith(".odttf")],
@@ -8595,7 +8608,7 @@ class BatchFourteen(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.docs = {doc.name: doc for doc in rules.documents()}
+        cls.docs = {doc.name: doc for doc in DOCUMENTS}
 
     def parts(self, name):
         return dict(rules.parts(self.docs[name]))
@@ -9015,18 +9028,6 @@ class BatchFourteenParagraphs(BatchFourteen):
         self.assertEqual(found, [(-240, "auto"), (-480, "auto"), (-480, "exact"),
                                  (-480, "atLeast")])
 
-    def test_outline_level_cases_have_the_levels_their_labels_name(self):
-        name = "E-value-outline-level"
-        found = []
-        for n, p in enumerate(self.case_paragraphs(name), 1):
-            value = int(self.val(p, f"{W}pPr/{W}outlineLvl"))
-            self.assertEqual(self.texts(p), f"Case {n:02d}: w:outlineLvl {value}")
-            self.assertEqual(len(p.find(f"{W}pPr")), 1)
-            found.append(value)
-        self.assertEqual(found, [0, -3, -2, 25, 9])
-        outside = [v for v in found if not 0 <= v <= 9]
-        self.assertEqual(outside, [-3, -2, 25], self.docs[name].purpose)
-
     def test_negative_hanging_cases_have_the_indents_their_labels_name(self):
         name = "E-value-hanging-negative"
         expected = {"left 72 pt, w:hanging -18 pt": {"left": "1440", "hanging": "-360"},
@@ -9408,79 +9409,7 @@ class BatchFourteenStyles(BatchFourteen):
         self.assertIn('w:type "unknown"', self.texts(cases[0]))
 
 
-class BatchFourteenSectionsAndWhitespace(BatchFourteen):
-    def test_sectpr_in_cell_has_the_page_sizes_its_labels_name(self):
-        name = "E-sectpr-in-cell"
-        body = self.body(name)
-        (table,) = body.iter(f"{W}tbl")
-        (inner,) = table.iter(f"{W}sectPr")
-        size = inner.find(f"{W}pgSz")
-        width, height = int(size.get(f"{W}w")) / 20, int(size.get(f"{W}h")) / 20
-        self.assertEqual((width, height), (792, 612), "Letter in landscape")
-        first_cell = table.find(f"{W}tr/{W}tc/{W}p")
-        self.assertIs(first_cell.find(f"{W}pPr/{W}sectPr"), inner)
-        self.assertIn("792 x 612 pt", self.texts(first_cell))
-        last = body.find(f"{W}sectPr").find(f"{W}pgSz")
-        self.assertEqual((int(last.get(f"{W}w")), int(last.get(f"{W}h"))), (11906, 16838))
-        self.assertEqual(len(list(body.iter(f"{W}sectPr"))), 2, "no other section break")
-        self.assertIn("(792 x 612 pt); the last section is A4 portrait",
-                      self.texts(body.find(f"{W}p")))
-
-    def positions(self, name):
-        """Per case: its label, and (relativeFrom, kind, text) across and down."""
-        found = []
-        for p in self.body(name).findall(f"{W}p"):
-            anchor = p.find(f".//{WP}anchor")
-            if anchor is None:
-                continue
-            self.assertEqual(int(anchor.find(f"{WP}extent").get("cx")) / 12700, 72)
-            self.assertEqual(int(anchor.find(f"{WP}extent").get("cy")) / 12700, 72)
-            places = []
-            for axis in ("positionH", "positionV"):
-                position = anchor.find(f"{WP}{axis}")
-                (child,) = position
-                places.append((position.get("relativeFrom"), child.tag.replace(WP, ""),
-                               child.text))
-            found.append((self.texts(p), p, places))
-        return found
-
-    def test_pos_offset_cases_have_the_whitespace_their_labels_name(self):
-        name = "E-whitespace-pos-offset"
-        cases = self.positions(name)
-        self.assertEqual(len(cases), 2)
-        for n, (label, p, places) in enumerate(cases, 1):
-            self.assertTrue(label.startswith(f"Case {n:02d}: "), label)
-            self.assertEqual(p.find(f"{W}pPr/{W}pageBreakBefore") is not None, n == 2)
-            values = []
-            for relative, kind, value in places:
-                self.assertEqual((relative, kind), ("page", "posOffset"))
-                if n == 1:
-                    self.assertEqual(value[0], "\n", "a line feed before the number")
-                    self.assertTrue(value[1:].isdigit())
-                else:
-                    self.assertTrue(value.isdigit())
-                values.append(int(value) / 12700)
-            self.assertEqual(values, [144, 216])
-        self.assertIn("144 pt from the page's left edge and 216 pt from its top", cases[0][0])
-
-    def test_align_cases_have_the_whitespace_their_labels_name(self):
-        name = "E-whitespace-align"
-        cases = self.positions(name)
-        expected = [
-            [("margin", "align", "\ncenter\n"), ("page", "posOffset", str(216 * 12700))],
-            [("page", "posOffset", str(144 * 12700)), ("margin", "align", "\nbottom\n")],
-            [("margin", "align", "center"), ("margin", "align", "bottom")],
-        ]
-        self.assertEqual([places for _, _, places in cases], expected)
-        for n, (label, p, _) in enumerate(cases, 1):
-            self.assertTrue(label.startswith(f"Case {n:02d}: "), label)
-            self.assertEqual(p.find(f"{W}pPr/{W}pageBreakBefore") is not None, n > 1)
-        self.assertIn("a line feed before and after center", cases[0][0])
-        self.assertIn("216 pt from the page's top", cases[0][0])
-        self.assertIn("a line feed before and after bottom", cases[1][0])
-        self.assertIn("144 pt from the page's left edge", cases[1][0])
-        self.assertIn("no whitespace in wp:align", cases[2][0])
-
+class BatchFourteenWhitespace(BatchFourteen):
     def test_compat_values_have_a_space_around_them(self):
         name = "E-whitespace-compat"
         values = self.compat_values(name)
@@ -9680,6 +9609,9 @@ class BatchFourteenIsolation(BatchFourteen):
         return found
 
     def test_markup_word_may_refuse_stays_in_its_own_document(self):
+        # Word does not open a document with a section break in a table cell (#33), with
+        # outline levels of -3, -2 and 25 (#41) or with line feeds around the text of
+        # wp:posOffset or wp:align (#243), so no document has any of these.
         expected = {
             "E-color-hash": {"hash colour"},
             "E-value-theme-tint-short": {"short tint"},
@@ -9687,15 +9619,11 @@ class BatchFourteenIsolation(BatchFourteen):
             "E-value-hanging-negative": {"negative hanging"},
             "E-value-spacing-minus-one": {"negative spacing"},
             "E-value-line-negative": {"negative line"},
-            "E-value-outline-level": {"outline level"},
             "E-value-ilvl-high": {"high level"},
             "E-list-long-template": {"long template"},
             "E-list-long-template-600": {"long template"},
             "E-list-template-controls": {"template control"},
-            "E-whitespace-pos-offset": {"whitespace posOffset"},
-            "E-whitespace-align": {"whitespace align"},
             "E-whitespace-compat": {"whitespace compatSetting"},
-            "E-sectpr-in-cell": {"section in a cell"},
             "E-style-id-missing": {"style without id"},
             "E-style-id-repeated": {"repeated style id"},
             "E-style-type-unknown": {"unknown style type"},
@@ -9703,6 +9631,23 @@ class BatchFourteenIsolation(BatchFourteen):
         }
         for name in self.docs:
             self.assertEqual(self.odd_markup(name), expected.get(name, set()), name)
+
+    def test_markup_no_document_may_have_is_found(self):
+        # No document has any of it left to show that odd_markup still sees it.
+        settings = f'<w:settings xmlns:w="{W[1:-1]}"/>'
+        for body, kind in (
+            ('<w:tbl><w:tr><w:tc><w:p><w:pPr><w:sectPr/></w:pPr></w:p></w:tc></w:tr></w:tbl>',
+             "section in a cell"),
+            ('<w:p><w:pPr><w:outlineLvl w:val="-1"/></w:pPr></w:p>', "outline level"),
+            ('<w:p><w:pPr><w:outlineLvl w:val="10"/></w:pPr></w:p>', "outline level"),
+            ("<w:p><wp:posOffset>\n914400\n</wp:posOffset></w:p>", "whitespace posOffset"),
+            ("<w:p><wp:align>\ncenter\n</wp:align></w:p>", "whitespace align"),
+        ):
+            document = (f'<w:document xmlns:w="{W[1:-1]}" xmlns:wp="{WP[1:-1]}"><w:body>{body}'
+                        "</w:body></w:document>")
+            parts = {"word/document.xml": document, "word/settings.xml": settings}
+            with self.subTest(body), mock.patch.object(self, "parts", return_value=parts):
+                self.assertEqual(self.odd_markup("made here"), {kind})
 
 
 FONTS_WORD = SCRIPTS.parent / "tests/fonts-word"
@@ -9739,7 +9684,7 @@ class SubscriptDropDerived(unittest.TestCase):
     }
 
     def setUp(self):
-        self.doc = next(doc for doc in rules.documents()
+        self.doc = next(doc for doc in DOCUMENTS
                         if doc.name == "E-subscript-drop-derived")
         self.parts = dict(rules.parts(self.doc))
         self.paragraphs = ElementTree.fromstring(self.parts["word/document.xml"]).findall(
@@ -9840,7 +9785,7 @@ class InlineVmlBoxPlaces(unittest.TestCase):
     BEFORE = re.compile(r"(\d+) pt space before")
 
     def body(self, name):
-        doc = next(doc for doc in rules.documents() if doc.name == name)
+        doc = next(doc for doc in DOCUMENTS if doc.name == name)
         self.assertEqual(doc.mode, 15)
         return ElementTree.fromstring(dict(rules.parts(doc))["word/document.xml"]).find(
             f"{W}body")
@@ -10007,7 +9952,7 @@ class InlineVmlBoxContexts(unittest.TestCase):
     BEFORE = re.compile(r"(\d+) pt space before")
 
     def body(self, name):
-        doc = next(doc for doc in rules.documents() if doc.name == name)
+        doc = next(doc for doc in DOCUMENTS if doc.name == name)
         self.assertEqual(doc.mode, 15)
         return ElementTree.fromstring(dict(rules.parts(doc))["word/document.xml"]).find(
             f"{W}body")
@@ -10115,7 +10060,7 @@ class WrapPastPage(unittest.TestCase):
     its markup and the page's geometry."""
 
     def setUp(self):
-        doc = next(doc for doc in rules.documents() if doc.name == "E-wrap-past-page")
+        doc = next(doc for doc in DOCUMENTS if doc.name == "E-wrap-past-page")
         self.assertEqual(doc.mode, 15)
         self.body = ElementTree.fromstring(dict(rules.parts(doc))["word/document.xml"]).find(
             f"{W}body")
@@ -10262,7 +10207,7 @@ class WrapParts(unittest.TestCase):
     SIZE = (60.0, 160.0)
 
     def doc(self, name):
-        return next(doc for doc in rules.documents() if doc.name == name)
+        return next(doc for doc in DOCUMENTS if doc.name == name)
 
     def cases(self, name):
         """Each case by number: its label and the paragraphs after it up to the next label
@@ -10663,7 +10608,7 @@ class SolidusBreak(unittest.TestCase):
     def test_cases(self):
         bodies = {}
         for name, mode in (("E-solidus-break", 15), ("E-solidus-break-14", 14)):
-            doc = next(doc for doc in rules.documents() if doc.name == name)
+            doc = next(doc for doc in DOCUMENTS if doc.name == name)
             parts = dict(rules.parts(doc))
             self.assertEqual((doc.mode, compat_mode(parts)), (mode, mode))
             self.assertTrue(doc.purpose.endswith(f"in compatibility mode {mode}"))
@@ -10804,7 +10749,7 @@ class SpaceBeforeTopTwins(unittest.TestCase):
     NOTE = " (in this mode the paragraph mark after the break may start this page)"
 
     def body(self, name):
-        doc = next(doc for doc in rules.documents() if doc.name == name)
+        doc = next(doc for doc in DOCUMENTS if doc.name == name)
         parts = dict(rules.parts(doc))
         return doc, parts, ElementTree.fromstring(parts["word/document.xml"]).find(f"{W}body")
 
@@ -10900,7 +10845,7 @@ class VmlRelativeValues(unittest.TestCase):
     def test_every_relative_position_is_one_word_takes(self):
         written = {"horizontal": set(), "vertical": set()}
         declaration = re.compile(rb"mso-position-(horizontal|vertical)-relative\s*:\s*([^;\"]*)")
-        for doc in rules.documents():
+        for doc in DOCUMENTS:
             for name, data in rules.parts(doc):
                 for axis, value in declaration.findall(data):
                     axis, value = axis.decode(), value.decode()
@@ -10915,7 +10860,7 @@ OFFICE = "{urn:schemas-microsoft-com:office:office}"
 
 
 def doc_named(name):
-    return next(doc for doc in rules.documents() if doc.name == name)
+    return next(doc for doc in DOCUMENTS if doc.name == name)
 
 
 def doc_part(doc, name):
@@ -11131,7 +11076,7 @@ class ObjectLineHeight(unittest.TestCase):
     LIBERATION = CARLITO.parents[1] / "liberation" / "LiberationSans-Regular.ttf"
 
     def docs(self):
-        found = [doc for doc in rules.documents() if doc.name.startswith("E-object-line-")]
+        found = [doc for doc in DOCUMENTS if doc.name.startswith("E-object-line-")]
         self.assertEqual({(doc.name, doc.mode, "noLeading" in doc.compat_flags)
                           for doc in found}, self.NAMES)
         return found
@@ -13021,7 +12966,7 @@ class AnchorOpenCases(unittest.TestCase):
             for _, p in self.cases(name).values():
                 self.assertLess(carlito_width(b14_text(p)) + 12, width - left - right,
                                 f"{name}: {b14_text(p)}")
-        names = [doc.name for doc in rules.documents()]
+        names = [doc.name for doc in DOCUMENTS]
         first = names.index(self.NAMES[0])
         self.assertEqual(names[first:first + len(self.NAMES)], list(self.NAMES))
 
@@ -13311,7 +13256,7 @@ class PositionCases:
         self.assertEqual(gap, 0)
         self.ascent, self.descent, self.gap = ascent, descent, gap
         self.superscript, self.offset = superscript, offset
-        self.docs = [doc for doc in rules.documents()
+        self.docs = [doc for doc in DOCUMENTS
                      if doc.name in (self.PREFIX, f"{self.PREFIX}-12")]
         self.assertEqual({(doc.name, doc.mode) for doc in self.docs},
                          {(self.PREFIX, 15), (f"{self.PREFIX}-12", 12)})
@@ -14983,7 +14928,7 @@ class RuleCellWidth(unittest.TestCase):
         self.assertEqual(shown, [[("default", "rIdheader2")]] * 2)
         header = doc_part(doc, "word/header2.xml")
         self.assertEqual("".join(header.itertext()).strip(), "")
-        self.assertEqual([e.tag for e in header], [f"{W}p"])
+        self.assertEqual([(e.tag, len(e)) for e in header], [(f"{W}p", 0)])
 
     def test_answers_differ(self):
         """The widths Word may take for each rule are clearly apart, in points."""
@@ -15183,7 +15128,7 @@ class NoteAndMergeCases:
 
     @classmethod
     def setUpClass(cls):
-        cls.docs = {doc.name: doc for doc in rules.documents()}
+        cls.docs = {doc.name: doc for doc in DOCUMENTS}
 
     def fonts(self, parts, size):
         styles = ElementTree.fromstring(parts["word/styles.xml"])

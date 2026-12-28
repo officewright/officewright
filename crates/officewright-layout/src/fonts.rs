@@ -9,14 +9,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use officewright_font::{
-    FaceId, FontBook, FontRequest, FontResolver, GenericFamily, GlyphId, ResolutionKind,
+    FaceId, FontBook, FontRequest, FontResolver, GenericFamily, GlyphId, Resolution, ResolutionKind,
 };
 use unicode_script::UnicodeScript;
 
 use crate::ir::{Document, FontDescription, FontDesign};
 use crate::report::{LayoutReport, Location, ReportKind};
 use crate::shape::ShapingFace;
-use crate::symbol::SymbolFont;
+use crate::symbol::{SymbolFont, is_symbol_family};
 
 /// The face a family and style resolve to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +30,9 @@ pub(crate) struct Choice {
     /// The face is the family itself (or the font Windows takes for its name), not a
     /// substitute or a fallback.
     pub(crate) installed: bool,
+    /// The family is a symbol font, whose characters are codes: the installed font is one,
+    /// or the one that is not installed is known to be one ([`Fonts::is_symbol`]).
+    pub(crate) symbol: bool,
     /// The face stands in for a font whose PDF Word writes with its typographic ascent
     /// (Carlito for Calibri), so its text is drawn with a PDF font that gives the face's
     /// own typographic ascent
@@ -50,13 +53,63 @@ pub(crate) struct Fonts<'a> {
     /// The faces that have a character, best first, by character, style and the first
     /// word of the requested family.
     covering: HashMap<(char, bool, bool, String), Vec<FaceId>>,
+    /// The characters [`has_glyph`](Self::has_glyph) found, a bit for each, by face and
+    /// block of 256 characters: a document asks for the same few again and again, and each
+    /// answer reads the face's character map from the start (#799). Those it did not find
+    /// are not kept, so that a glyph the PDF cannot embed is reported wherever it is met.
+    found: HashMap<(FaceId, u32), [u64; 4]>,
+    /// How many times [`has_glyph`](Self::has_glyph) asked a face, for its tests.
+    #[cfg(test)]
+    lookups: usize,
     /// The families and the fallbacks reported for them.
     fallbacks: HashSet<(String, String)>,
     /// The characters no font has, by script, with the place of the first.
     missing: BTreeMap<&'static str, (Location, BTreeSet<char>)>,
     /// What is reported once per layout run.
     reported: HashSet<String>,
+    /// The families, as the document names them, whose requests led to a substitution,
+    /// with the styles so requested ([`style_bit`]): the report gives the substitutions of
+    /// these requests, so that a layout pass given up takes its own out of the report.
+    substituted: HashMap<String, u8>,
     report: LayoutReport,
+}
+
+/// What the report of a layout run holds at a point, to go back to
+/// ([`Fonts::rewind`]).
+#[derive(Clone, Debug)]
+pub(crate) struct ReportMark {
+    fallbacks: HashSet<(String, String)>,
+    missing: BTreeMap<&'static str, (Location, BTreeSet<char>)>,
+    reported: HashSet<String>,
+    substituted: HashMap<String, u8>,
+    entries: usize,
+}
+
+/// The bit of a request's style, bold or not and italic or not, among the styles of a
+/// family whose requests led to a substitution.
+fn style_bit(bold: bool, italic: bool) -> u8 {
+    1 << (u8::from(bold) * 2 + u8::from(italic))
+}
+
+/// `substituted`, the families whose requests led to a substitution with their styles, by
+/// their names without regard to case, as the resolver compares requests.
+fn by_family(substituted: &HashMap<String, u8>) -> HashMap<String, u8> {
+    let mut families = HashMap::with_capacity(substituted.len());
+    for (name, styles) in substituted {
+        *families.entry(name.trim().to_lowercase()).or_default() |= styles;
+    }
+    families
+}
+
+/// Whether `families` ([`by_family`]) holds a request that led to `resolution`: one for
+/// its family in its style.
+fn requested(families: &HashMap<String, u8>, resolution: &Resolution) -> bool {
+    let request = resolution.request();
+    let family = request.family().trim().to_lowercase();
+    let bit = style_bit(request.is_bold(), request.is_italic());
+    families
+        .get(&family)
+        .is_some_and(|styles| styles & bit != 0)
 }
 
 impl<'a> Fonts<'a> {
@@ -67,11 +120,40 @@ impl<'a> Fonts<'a> {
             choices: HashMap::new(),
             faces: HashMap::new(),
             covering: HashMap::new(),
+            found: HashMap::new(),
+            #[cfg(test)]
+            lookups: 0,
             missing: BTreeMap::new(),
             fallbacks: HashSet::new(),
             reported: HashSet::new(),
+            substituted: HashMap::new(),
             report: LayoutReport::default(),
         }
+    }
+
+    /// What the report holds now, to go back to with [`rewind`](Self::rewind).
+    pub(crate) fn mark(&self) -> ReportMark {
+        ReportMark {
+            fallbacks: self.fallbacks.clone(),
+            missing: self.missing.clone(),
+            reported: self.reported.clone(),
+            substituted: self.substituted.clone(),
+            entries: self.report.len(),
+        }
+    }
+
+    /// Takes out of the report what was reported since `mark`, so that a layout pass whose
+    /// pages are dropped leaves nothing in it (#607). Only the report goes back: the faces
+    /// loaded and the fonts resolved stay, and what is reported again after this is
+    /// reported anew.
+    pub(crate) fn rewind(&mut self, mark: &ReportMark) {
+        self.fallbacks.clone_from(&mark.fallbacks);
+        self.missing.clone_from(&mark.missing);
+        self.reported.clone_from(&mark.reported);
+        self.substituted.clone_from(&mark.substituted);
+        self.report.truncate(mark.entries);
+        // Chosen again, a substitute is recorded again.
+        self.choices.clear();
     }
 
     /// The fonts of `book` for laying out `document`, which says what its fonts are like.
@@ -145,18 +227,48 @@ impl<'a> Fonts<'a> {
     fn resolve(&mut self, family: &str, bold: bool, italic: bool) -> Choice {
         let request = self.request(family, bold, italic);
         let resolution = self.resolver.resolve(&request);
-        Choice {
+        if resolution.is_substitution() {
+            let styles = match self.substituted.get_mut(family) {
+                Some(styles) => styles,
+                None => self.substituted.entry(family.to_owned()).or_default(),
+            };
+            *styles |= style_bit(bold, italic);
+        }
+        // The family itself, or the font Windows takes for its name; a synthesized style
+        // does not make it another font.
+        let installed = matches!(
+            resolution.kind(),
+            ResolutionKind::Exact | ResolutionKind::Alias
+        );
+        // The font of the document's other name for the family, or a substitute for that.
+        let by_other_name = resolution.alternative().is_some();
+        let choice = Choice {
             face: resolution.face(),
             synthetic_bold: resolution.synthetic_bold(),
             synthetic_italic: resolution.synthetic_italic(),
-            // The family itself, or the font Windows takes for its name; a synthesized
-            // style does not make it another font.
-            installed: matches!(
-                resolution.kind(),
-                ResolutionKind::Exact | ResolutionKind::Alias
-            ),
+            installed,
+            symbol: false,
             typographic_ascent: resolution.typographic_ascent(),
-        }
+        };
+        let symbol = match choice.face {
+            Some(face) if installed || (by_other_name && !is_symbol_family(family)) => self
+                .face(face)
+                .is_some_and(|shaping| shaping.face().is_symbol()),
+            _ => self.is_symbol(family),
+        };
+        Choice { symbol, ..choice }
+    }
+
+    /// Whether a family that is not installed is known to be a symbol font, by its name or by
+    /// the other name the document's font table gives it. The character set the table gives
+    /// ([`FontDesign::Symbol`]) does not tell: tables give the one of symbols to common text
+    /// fonts too, as LibreOffice does for a font whose first text is a `w:sym`. Word draws a font
+    /// it does not know in Wingdings when the table gives it that character set and the symbol
+    /// bit of `w:sig` (`E-missing-fonts`, case 62), which this does not follow yet (#906).
+    fn is_symbol(&self, family: &str) -> bool {
+        let described = self.described.get(&family.trim().to_lowercase());
+        let other_name = described.and_then(FontDescription::alternative_name);
+        is_symbol_family(family) || other_name.is_some_and(is_symbol_family)
     }
 
     /// A loaded face, ready to shape with.
@@ -196,13 +308,48 @@ impl<'a> Fonts<'a> {
     ///
     /// [`embeddable`]: Self::embeddable
     pub(crate) fn has_glyph(&mut self, id: FaceId, ch: char) -> bool {
+        self.glyph_for(id, ch, true)
+    }
+
+    /// As [`has_glyph`](Self::has_glyph), but a glyph that cannot be embedded is not
+    /// reported: for a character that is left out where the face cannot give it, with no
+    /// other font or missing-glyph shape in its place.
+    pub(crate) fn has_glyph_to_add(&mut self, id: FaceId, ch: char) -> bool {
+        self.glyph_for(id, ch, false)
+    }
+
+    /// Whether face `id` has a glyph for `ch` that the PDF can embed
+    /// ([`has_glyph`](Self::has_glyph)); `report` whether one that it cannot is reported.
+    fn glyph_for(&mut self, id: FaceId, ch: char, report: bool) -> bool {
+        let code = u32::from(ch);
+        let block = (id, code >> 8);
+        // The word of the block's 256 bits and the bit in it.
+        let (word, bit) = (((code >> 6) & 3) as usize, 1u64 << (code & 63));
+        let found = self.found.get(&block).and_then(|bits| bits.get(word));
+        if found.is_some_and(|bits| bits & bit != 0) {
+            return true;
+        }
+        #[cfg(test)]
+        {
+            self.lookups += 1;
+        }
         let Some(face) = self.face(id) else {
             return false;
         };
         let Some(glyph) = face.face().glyph_id(ch) else {
             return false;
         };
-        self.embeddable(id, &face, glyph)
+        let has = if report {
+            self.embeddable(id, &face, glyph)
+        } else {
+            face.face().check_subset_glyph(glyph).is_ok()
+        };
+        if has {
+            if let Some(bits) = self.found.entry(block).or_default().get_mut(word) {
+                *bits |= bit;
+            }
+        }
+        has
     }
 
     /// Whether the outlines of face `id` can be subset at all: whether subsetting it takes
@@ -293,6 +440,7 @@ impl<'a> Fonts<'a> {
             synthetic_bold: bold && weight < 600,
             synthetic_italic: italic && !is_italic,
             installed: false,
+            symbol: false,
             typographic_ascent: false,
         })
     }
@@ -346,7 +494,7 @@ impl<'a> Fonts<'a> {
     }
 
     /// The report: what happened while choosing fonts, then every substitution the
-    /// resolver made.
+    /// resolver made for the requests the report keeps.
     pub(crate) fn into_report(self) -> LayoutReport {
         let mut report = self.report;
         for (script, (location, chars)) in self.missing {
@@ -370,7 +518,12 @@ impl<'a> Fonts<'a> {
                 ),
             );
         }
+        // Once, not for each substitution: a document can name thousands of fonts.
+        let families = by_family(&self.substituted);
         for resolution in self.resolver.substitutions() {
+            if !requested(&families, resolution) {
+                continue;
+            }
             report.push(
                 ReportKind::FontSubstituted,
                 Location::default(),
@@ -384,7 +537,172 @@ impl<'a> Fonts<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{book, minimal, with_family};
+    use crate::testing::{book, minimal, renamed, with_family};
+
+    /// The messages of `fonts`' report.
+    fn messages(fonts: Fonts<'_>) -> Vec<String> {
+        fonts
+            .into_report()
+            .iter()
+            .map(|entry| entry.message().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn rewinding_takes_out_of_the_report_what_was_reported_since_the_mark() {
+        // Issue #607: a layout pass whose pages are dropped leaves nothing in the report.
+        // Before the mark: a family the book lacks, a message, a character no font has;
+        // after it, another family, the first in bold, another message, characters of
+        // another script and of the first, and a fallback.
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let place = Location::default();
+        let test = fonts.choose("Officewright Test", false, false).face;
+        let test = test.expect("the test font");
+        let unsupported = ReportKind::FeatureUnsupported;
+        fonts.choose("Before", false, false);
+        fonts.report_once(unsupported, &place, "before".to_owned());
+        fonts.missing('\u{4E00}', &place);
+        let mark = fonts.mark();
+        fonts.choose("After", false, false);
+        fonts.choose("Before", true, false);
+        fonts.report_once(unsupported, &place, "after".to_owned());
+        fonts.missing('1', &place);
+        fonts.missing('\u{4E01}', &place);
+        fonts.report_fallback("Before", test, 'Z', &place);
+        fonts.rewind(&mark);
+        // After it, what was reported before the mark is not reported again, and what was
+        // reported since is reported anew when it happens again: a message, a fallback, and
+        // a family resolved since the mark.
+        fonts.report_once(unsupported, &place, "before".to_owned());
+        fonts.report_once(unsupported, &place, "after".to_owned());
+        fonts.report_fallback("Before", test, 'Z', &place);
+        fonts.choose("After", false, false);
+        let messages = messages(fonts);
+        assert_eq!(messages.len(), 6, "{messages:?}");
+        assert_eq!(messages[..2], ["before", "after"]);
+        assert!(
+            messages[2].starts_with("\"Before\" has no glyph for some characters, such as U+005A"),
+            "{messages:?}"
+        );
+        assert!(
+            messages[3].starts_with("no font has 1 character of the Han script"),
+            "{messages:?}"
+        );
+        assert!(messages[4].starts_with("\"Before\" → "), "{messages:?}");
+        assert!(messages[5].starts_with("\"After\" → "), "{messages:?}");
+    }
+
+    #[test]
+    fn a_substitute_chosen_again_after_a_rewind_is_reported() {
+        // The choices are kept, but the report's going back forgets them: a family
+        // the book lacks, chosen just before that and again after it, is in the report.
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let mark = fonts.mark();
+        fonts.choose("After", false, false);
+        fonts.rewind(&mark);
+        fonts.choose("After", false, false);
+        let messages = messages(fonts);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].starts_with("\"After\" → "), "{messages:?}");
+    }
+
+    #[test]
+    fn the_substitutions_of_many_fonts_are_reported_in_time_in_proportion_to_them() {
+        // A document can name thousands of fonts that are not installed. Telling which
+        // substitutions to report takes each family once, not once for each substitution:
+        // 400 substitutions among 100,000 families, which took 40 million comparisons.
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        for n in 0..400 {
+            fonts.choose(&format!("Missing {n}"), false, false);
+        }
+        for n in 0..100_000 {
+            fonts.substituted.insert(format!("Other {n}"), 1);
+        }
+        let started = std::time::Instant::now();
+        let report = fonts.into_report();
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs_f64() < 2.0, "{elapsed:?}");
+        let substituted = report
+            .iter()
+            .filter(|entry| entry.kind() == ReportKind::FontSubstituted)
+            .count();
+        assert_eq!(substituted, 400);
+    }
+
+    #[test]
+    fn a_substitution_is_reported_when_its_family_is_asked_for_in_another_case() {
+        // The resolver compares requests without regard to case, and keeps the first
+        // spelling; the report goes back over that one, and another asks again.
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let mark = fonts.mark();
+        fonts.choose("Gone Font", false, false);
+        fonts.rewind(&mark);
+        fonts.choose(" GONE FONT ", false, false);
+        let substituted = messages(fonts)
+            .iter()
+            .filter(|message| message.contains("Gone Font"))
+            .count();
+        assert_eq!(substituted, 1);
+    }
+
+    #[test]
+    fn a_family_asked_for_in_two_spellings_and_styles_has_both_substitutions_reported() {
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        fonts.choose("Gone Font", true, false);
+        fonts.choose("GONE FONT", false, false);
+        let substituted = messages(fonts)
+            .iter()
+            .filter(|message| message.to_lowercase().contains("gone font"))
+            .count();
+        assert_eq!(substituted, 2);
+    }
+
+    #[test]
+    fn a_face_is_asked_once_for_a_character_it_has() {
+        // Issue #799: a document asks for the same characters again and again. The test
+        // font has a space and "A", not "B", nor the characters whose codes share the low
+        // byte or the low six bits of "A".
+        let book = book(vec![minimal(), renamed(minimal(), "Officewright Else")]);
+        let mut fonts = Fonts::new(&book);
+        let id = fonts.choose("Officewright Test", false, false).face;
+        let id = id.expect("the test font");
+        for _ in 0..3 {
+            assert!(fonts.has_glyph(id, 'A'));
+        }
+        assert_eq!(fonts.lookups, 1);
+        assert!(fonts.has_glyph(id, ' '));
+        assert_eq!(fonts.lookups, 2);
+        for lacking in ['B', '\u{1}', '\u{81}', '\u{141}', '\u{10041}'] {
+            assert!(!fonts.has_glyph(id, lacking), "{lacking:?}");
+        }
+        // Each face is asked for itself.
+        let other = fonts.choose("Officewright Else", false, false).face;
+        let other = other.expect("the other font");
+        assert_ne!(id, other);
+        let before = fonts.lookups;
+        assert!(fonts.has_glyph(other, 'A'));
+        assert_eq!(fonts.lookups, before + 1);
+    }
+
+    #[test]
+    fn a_family_asked_for_after_another_or_in_another_style_gets_its_own_answer() {
+        let book = book(vec![minimal(), renamed(minimal(), "Officewright Else")]);
+        let mut fonts = Fonts::new(&book);
+        let test = fonts.choose("Officewright Test", false, false);
+        let other = fonts.choose("Officewright Else", false, false);
+        assert_ne!(test.face, other.face);
+        assert_eq!(fonts.choose("Officewright Else", false, false), other);
+        assert_eq!(fonts.choose("Officewright Test", false, false), test);
+        let bold = fonts.choose("Officewright Test", true, false);
+        assert!(bold.synthetic_bold && !bold.synthetic_italic);
+        let italic = fonts.choose("Officewright Test", false, true);
+        assert!(italic.synthetic_italic && !italic.synthetic_bold);
+    }
 
     /// A book of one font per family.
     fn families(names: &[&str]) -> FontBook {

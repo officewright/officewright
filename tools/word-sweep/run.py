@@ -6,9 +6,10 @@
                                             TABLES/S<N>.json from the PDFs of the documents
     run.py check TABLES                     whether family 2 gives the known height of a line
 
-A table lists every case with its parameters and, unless the case is held out, what the family
-measures on its pages. --held-out N shows the held-out numbers of a family; use it once, to
-check a rule that is already written down. No family is used before check passes.
+A table names the builds of Word that made the PDFs and lists every case, on a line of its own,
+with its parameters and, unless the case is held out, what the family measures on its pages.
+--held-out N shows the held-out numbers of a family; use it once, to check a rule that is already
+written down. No family is used before check passes.
 
 PDFS holds the documents' manifest.json and, beside each PDF, the record make-reference.ps1
 wrote (<document>.json): a PDF whose record names another document than the manifest is
@@ -86,11 +87,12 @@ def measure_document(job: tuple[int, str, str, list[str], dict]) -> tuple[str, d
     return name, results
 
 
-def table_rows(cases: dict, results: dict[str, list[tuple[str, dict]]], show: bool) -> dict:
+def table_rows(cases: dict, results: dict[str, list[tuple[str, dict]]], show: bool,
+               agree=sweep.agree) -> dict:
     """A row for each case: its entry of the manifest, how many copies were measured and what
-    they gave, or "errors" or "copies_differ" when they give no answer to use. Unless show is
-    set, what a case held out gave stays out of the row, numbers and the texts of errors,
-    which can quote them."""
+    they gave, or "errors" or "copies_differ" when they give no answer to use; agree says
+    whether two copies gave the same. Unless show is set, what a case held out gave stays out
+    of the row, numbers and the texts of errors, which can quote them."""
     rows = {}
     for label, found in sorted(results.items()):
         row = dict(cases[label])
@@ -99,7 +101,7 @@ def table_rows(cases: dict, results: dict[str, list[tuple[str, dict]]], show: bo
         bad = [name if hidden else f"{name}: {result['error']}"
                for name, result in found if "error" in result]
         row["copies"] = len(good)
-        if any(not sweep.agree(good[0][1], other) for _, other in good[1:]):
+        if any(not agree(good[0][1], other) for _, other in good[1:]):
             row["copies_differ"] = True if hidden else dict(good)
         if bad:
             row["errors"] = bad
@@ -109,19 +111,31 @@ def table_rows(cases: dict, results: dict[str, list[tuple[str, dict]]], show: bo
     return rows
 
 
-def not_of_the_manifest(pdf: Path, sha256: str) -> str:
-    """Why a PDF cannot be taken for the manifest's document, by the record beside it; empty
-    when it can."""
+def not_of_the_manifest(pdf: Path, sha256: str) -> tuple[str, str]:
+    """Why a PDF cannot be taken for the manifest's document, by the record beside it, empty
+    when it can; and the build of Word the record names."""
     try:
         record = json.loads(pdf.with_suffix(".json").read_text("utf-8-sig"))
         rendered = record["sha256"]
     except FileNotFoundError:
-        return "the PDF has no record beside it"
+        return "the PDF has no record beside it", ""
     except (ValueError, KeyError, TypeError):
-        return "the record beside the PDF cannot be read"
+        return "the record beside the PDF cannot be read", ""
     if rendered != sha256:
-        return "the PDF was made from another document than the manifest's"
-    return ""
+        return "the PDF was made from another document than the manifest's", ""
+    return "", str(record.get("word_build") or "not recorded")
+
+
+def table_text(table: dict) -> str:
+    """A table as JSON with each case on a line of its own, so that a table of 1,500 cases is
+    small enough for the corpus and a change of one case is a change of one line."""
+    def line(value: object) -> str:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    head = {key: value for key, value in table.items() if key != "cases"}
+    cases = ",\n".join(f"{line(label)}:{line(row)}"
+                       for label, row in sorted(table["cases"].items()))
+    return f'{line(head)[:-1]},"cases":{{\n{cases}\n}}}}\n'
 
 
 def read(pdfs: Path, tables: Path, numbers: list[int], shown: set[int],
@@ -144,7 +158,7 @@ def read(pdfs: Path, tables: Path, numbers: list[int], shown: set[int],
         prefix = f"S{number}-"
         cases = {k: v for k, v in manifest["cases"].items() if k.startswith(prefix)}
         by_case: dict[str, list[tuple[str, dict]]] = {label: [] for label in cases}
-        jobs, missing = [], []
+        jobs, missing, builds = [], [], set()
         for name, entry in manifest["documents"].items():
             if not name.startswith(prefix):
                 continue
@@ -152,23 +166,25 @@ def read(pdfs: Path, tables: Path, numbers: list[int], shown: set[int],
             if not pdf.exists():
                 missing.append(name)
                 continue
-            why = records and not_of_the_manifest(pdf, entry["sha256"])
+            why, build = not_of_the_manifest(pdf, entry["sha256"]) if records else ("", "")
             if why:
                 for label in entry["cases"]:
                     by_case[label].append((name, {"error": why}))
                 continue
+            builds.update({build} - {""})
             jobs.append((number, name, str(pdf), entry["cases"],
                          {label: cases[label]["params"] for label in entry["cases"]}))
         with ProcessPoolExecutor(max_workers=8) as pool:
             for name, results in pool.map(measure_document, jobs):
                 for label, result in results.items():
                     by_case[label].append((name, result))
-        rows = table_rows(cases, by_case, number in shown)
+        rows = table_rows(cases, by_case, number in shown,
+                          getattr(family(number), "agree", sweep.agree))
         errors = [label for label, row in rows.items() if "errors" in row]
         unequal = [label for label, row in rows.items() if "copies_differ" in row]
-        table = {"family": number, "missing_documents": missing, "cases": rows}
-        (tables / f"S{number}.json").write_text(
-            json.dumps(table, ensure_ascii=False, indent=0, sort_keys=True) + "\n", "utf-8")
+        table = {"family": number, "word_builds": sorted(builds), "missing_documents": missing,
+                 "cases": rows}
+        (tables / f"S{number}.json").write_text(table_text(table), "utf-8")
         failed += len(errors) + len(unequal) + len(missing)
         print(f"family {number}: {len(rows)} cases, {len(errors)} with an error "
               f"{errors[:3]}, {len(unequal)} whose copies differ {unequal[:3]}, "

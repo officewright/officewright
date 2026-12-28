@@ -1340,7 +1340,7 @@ fn lists_what_a_list_label_asks_for_as_a_run_s() {
         assert_eq!(labelled(emboss, false, level).len(), 1, "{level}");
     }
     // From the next re-check: a placeholder of a deeper level makes Word ignore the whole
-    // text (MS-OI29500 2.1.283 c), a control character alone draws nothing, and the layout
+    // text (MS-OI29500 2.1.283 c), a line separator alone draws nothing, and the layout
     // reads only the first 256 characters of a text, counting a placeholder as two.
     let none_then_x = format!(
         r#"<w:numFmt w:val="none"/><w:lvlText w:val="{}x"/>"#,
@@ -1349,7 +1349,7 @@ fn lists_what_a_list_label_asks_for_as_a_run_s() {
     for level in [
         r#"<w:numFmt w:val="decimal"/><w:lvlText w:val="%2."/>"#,
         r#"<w:numFmt w:val="decimal"/><w:lvlText w:val="Article %1.%2"/>"#,
-        r#"<w:numFmt w:val="decimal"/><w:lvlText w:val="&#9;"/>"#,
+        r#"<w:numFmt w:val="decimal"/><w:lvlText w:val="&#x2028;"/>"#,
         &none_then_x,
     ] {
         assert!(labelled(emboss, false, level).is_empty(), "{level}");
@@ -1359,15 +1359,18 @@ fn lists_what_a_list_label_asks_for_as_a_run_s() {
         "%1".repeat(127)
     );
     assert_eq!(labelled(emboss, false, &none_then_x).len(), 1);
+    // A tab is drawn as a space.
+    let tab = r#"<w:numFmt w:val="decimal"/><w:lvlText w:val="&#9;"/>"#;
+    assert_eq!(labelled(emboss, false, tab).len(), 1);
     // Characters count one each against the bound.
-    let tabs_then_x = |tabs: usize| {
+    let separators_then_x = |separators: usize| {
         format!(
             r#"<w:numFmt w:val="decimal"/><w:lvlText w:val="{}x"/>"#,
-            "&#9;".repeat(tabs)
+            "&#x2028;".repeat(separators)
         )
     };
-    assert!(labelled(emboss, false, &tabs_then_x(256)).is_empty());
-    assert_eq!(labelled(emboss, false, &tabs_then_x(255)).len(), 1);
+    assert!(labelled(emboss, false, &separators_then_x(256)).is_empty());
+    assert_eq!(labelled(emboss, false, &separators_then_x(255)).len(), 1);
 }
 
 #[test]
@@ -1442,12 +1445,12 @@ fn lists_a_label_by_its_instance_s_levels_overrides_included() {
     assert!(listed(&level(0, "decimal", "&#127;"), "", &[0]));
     assert!(!listed(&level(0, "decimal", "&#8232;&#8233;"), "", &[0]));
     assert!(!listed(
-        &level(0, "decimal", &format!("{}%1", "&#9;".repeat(255))),
+        &level(0, "decimal", &format!("{}%1", "&#8232;".repeat(255))),
         "",
         &[0]
     ));
     assert!(listed(
-        &level(0, "decimal", &format!("{}%1", "&#9;".repeat(254))),
+        &level(0, "decimal", &format!("{}%1", "&#8232;".repeat(254))),
         "",
         &[0]
     ));

@@ -282,8 +282,9 @@ impl Run {
         &self.text
     }
 
-    /// The text the PDF gives for the run: the document's, but for lower-case letters drawn
-    /// as small capitals, which stand for those capitals.
+    /// The text the PDF gives for the run: the document's, but for the characters drawn as
+    /// capitals, which stand for those capitals, and those of a symbol font, which stand for
+    /// their codes.
     pub fn source(&self) -> &str {
         &self.source
     }
@@ -1130,8 +1131,9 @@ fn display_text(items: &[crate::display::DisplayItem], fonts: &mut Fonts<'_>) ->
                 )
             }
             DisplayItem::Leader(leader) => {
-                let run = leader.glyphs().map(DisplayItem::Glyphs);
-                text.push_str(&display_text(run.as_slice(), fonts));
+                let runs: Vec<DisplayItem> =
+                    leader.runs().into_iter().map(DisplayItem::Glyphs).collect();
+                text.push_str(&display_text(&runs, fonts));
                 Ok(())
             }
             DisplayItem::Rect {

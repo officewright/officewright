@@ -64,7 +64,7 @@ class CheckCorpusSize(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(
             out,
-            "tests/corpus: 0.75 MB in 2 files, of 100 MB; the largest file 0.50 MB, of 1 MB\n",
+            "tests/corpus: 0.75 MB in 2 files, of 150 MB; the largest file 0.50 MB, of 1 MB\n",
         )
 
     def test_a_file_may_take_1_mb_and_no_byte_more(self):
@@ -87,27 +87,27 @@ class CheckCorpusSize(unittest.TestCase):
             "  tests/corpus/c/over.xml: 1,000,003 bytes\n",
         )
 
-    def test_the_corpus_may_take_100_mb_and_no_byte_more(self):
-        self.write({f"tests/corpus/{i:03}.png": MB for i in range(100)})
+    def test_the_corpus_may_take_150_mb_and_no_byte_more(self):
+        self.write({f"tests/corpus/{i:03}.png": MB for i in range(150)})
         code, out, err = self.check()
         self.assertEqual((code, err), (0, ""))
-        self.assertIn("100.00 MB in 100 files", out)
+        self.assertIn("150.00 MB in 150 files", out)
         self.write({"tests/corpus/one-more.txt": 1})
         code, out, err = self.check()
         self.assertEqual((code, out), (1, ""))
         self.assertEqual(
             err,
-            "check-corpus-size: tests/corpus holds 100,000,001 bytes (100.00 MB) in its "
-            "files, more than its limit of 100 MB (100,000,000 bytes)\n",
+            "check-corpus-size: tests/corpus holds 150,000,001 bytes (150.00 MB) in its "
+            "files, more than its limit of 150 MB (150,000,000 bytes)\n",
         )
 
     def test_a_file_over_1_mb_counts_in_the_total_too(self):
-        self.write({f"tests/corpus/{i:02}.png": MB for i in range(99)})
+        self.write({f"tests/corpus/{i:03}.png": MB for i in range(149)})
         self.write({"tests/corpus/large.docx": 2 * MB})
         code, _, err = self.check()
         self.assertEqual(code, 1)
         self.assertIn("  tests/corpus/large.docx: 2,000,000 bytes\n", err)
-        self.assertIn("tests/corpus holds 101,000,000 bytes (101.00 MB) in its files", err)
+        self.assertIn("tests/corpus holds 151,000,000 bytes (151.00 MB) in its files", err)
 
     def test_only_the_files_git_tracks_in_tests_corpus_count(self):
         self.write({"tests/corpus/a.docx": 100})
@@ -164,13 +164,13 @@ class CheckCorpusSize(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         self.assertIn("0.00 MB in 1 files", out)
         self.assertIn("the largest file 0.00 MB", out)
-        # The link holds 23 bytes, which take files of 100 MB less 22 bytes one byte past
+        # The link holds 23 bytes, which take files of 150 MB less 22 bytes one byte past
         # the limit.
-        self.write({f"tests/corpus/{i:02}.png": MB for i in range(99)})
+        self.write({f"tests/corpus/{i:03}.png": MB for i in range(149)})
         self.write({"tests/corpus/last.png": MB - 22})
         code, _, err = self.check()
         self.assertEqual(code, 1)
-        self.assertIn("tests/corpus holds 100,000,001 bytes", err)
+        self.assertIn("tests/corpus holds 150,000,001 bytes", err)
 
     def test_outside_a_repository_it_says_what_git_said(self):
         # A folder of its own next to the repository, below the ceiling, so that git finds

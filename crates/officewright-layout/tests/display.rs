@@ -62,6 +62,17 @@ fn dims(item: &str) -> (i64, i64) {
     pair(size, 'x')
 }
 
+/// The size of a glyph run of the dump, the second word before its place `@X,Y`.
+fn glyph_size(item: &str) -> TestResult<i64> {
+    let words: Vec<&str> = item.split(' ').collect();
+    let place = words.iter().position(|word| word.starts_with('@'));
+    let size = place
+        .and_then(|place| place.checked_sub(2))
+        .and_then(|size| words.get(size))
+        .ok_or_else(|| format!("no size in {item}"))?;
+    Ok(size.parse()?)
+}
+
 /// The ends `X,Y X,Y` of a line of the dump.
 fn ends(item: &str) -> ((i64, i64), (i64, i64)) {
     let mut words = item.split(' ').skip(1);
@@ -131,8 +142,9 @@ fn text_is_drawn_on_its_baseline_with_its_source_text() -> TestResult {
         first.starts_with("glyphs Liberation Sans 220 #000000 @0,"),
         "{first}"
     );
-    // The capitals are drawn, the text as written is what they stand for.
-    assert!(second.contains("\"world\""), "{second}");
+    // The capitals are drawn, and they stand for themselves in the text, as in Word's
+    // PDF (#768).
+    assert!(second.contains("\"WORLD\""), "{second}");
     // Both on the baseline.
     assert_eq!(at(first).1, BASELINE);
     assert_eq!(at(second).1, BASELINE);
@@ -141,8 +153,9 @@ fn text_is_drawn_on_its_baseline_with_its_source_text() -> TestResult {
 
 #[test]
 fn capitals_that_draw_more_characters_keep_their_text_on_the_line_that_draws_it() -> TestResult {
-    // In capitals, `ß` is drawn `SS`. Broken into lines, each line's glyph runs stand for
-    // its own words as written, so that copying a page gives the text on it.
+    // In capitals, `ß` is drawn `SS`, which the text has too. Broken into lines, each
+    // line's glyph runs stand for its own words, so that copying a page gives the text on
+    // it.
     let book = book()?;
     let mut document = Document::default();
     let caps = document.add_run_style(base().with_caps(true));
@@ -158,7 +171,7 @@ fn capitals_that_draw_more_characters_keep_their_text_on_the_line_that_draws_it(
     // One word a line, the space after it hanging past the end in a run of its own.
     assert_eq!(
         texts,
-        ["straße", " ", "maße", " ", "fuß", " ", "groß"],
+        ["STRASSE", " ", "MASSE", " ", "FUSS", " ", "GROSS"],
         "{}",
         painted.text()
     );
@@ -651,9 +664,11 @@ const WORD_SHIFTS: [(&str, f64, i64, i64); 25] = [
     ("Liberation Sans", 14.0, 10, 2),
 ];
 
-/// Subscripts of `E-subscript-drop.docx` and how far Word drops them, in half points, where
-/// whole half points of the face's own descents, without Word's dots, miss.
-const WORD_DROPS: [(&str, f64, i64); 8] = [
+/// Subscripts of `E-subscript-drop.docx` and how far Word drops them, in half points: in
+/// Carlito and Liberation Sans where whole half points of the face's own descents, without
+/// Word's dots, miss; in Noto Sans, whose `OS/2` subscript offset, 75 units of 1000, holds
+/// its subscripts higher than their descent would.
+const WORD_DROPS: [(&str, f64, i64); 15] = [
     ("Carlito", 27.0, 5),
     ("Carlito", 30.0, 5),
     ("Carlito", 40.0, 7),
@@ -662,11 +677,37 @@ const WORD_DROPS: [(&str, f64, i64); 8] = [
     ("Liberation Sans", 27.0, 5),
     ("Liberation Sans", 45.0, 7),
     ("Liberation Sans", 72.0, 10),
+    ("Noto Sans", 12.0, 2),
+    ("Noto Sans", 20.0, 3),
+    ("Noto Sans", 24.0, 4),
+    ("Noto Sans", 33.0, 5),
+    ("Noto Sans", 40.0, 6),
+    ("Noto Sans", 48.0, 7),
+    ("Noto Sans", 72.0, 11),
+];
+
+/// The size Word draws a subscript at, in half points, for fonts whose `OS/2` script size
+/// is 1331 units of 2048 (Carlito, for Calibri, and Liberation Sans) and 600 of 1000 (Noto
+/// Sans), in `E-subscript-drop.docx`.
+const WORD_SCRIPT_SIZES: [(&str, f64, i64); 13] = [
+    ("Carlito", 24.0, 31),
+    ("Carlito", 25.0, 32),
+    ("Carlito", 35.0, 45),
+    ("Carlito", 72.0, 94),
+    ("Liberation Sans", 25.0, 32),
+    ("Liberation Sans", 35.0, 45),
+    ("Liberation Sans", 48.0, 62),
+    ("Noto Sans", 12.0, 14),
+    ("Noto Sans", 24.0, 29),
+    ("Noto Sans", 25.0, 30),
+    ("Noto Sans", 36.0, 43),
+    ("Noto Sans", 48.0, 58),
+    ("Noto Sans", 72.0, 86),
 ];
 
 /// How far a superscript rises and a subscript drops beside "Base" in `font` at `size`,
-/// in the dump's twips.
-fn shifts(book: &FontBook, font: &str, size: f64) -> TestResult<(i64, i64)> {
+/// in the dump's twips, and the size each is drawn at.
+fn shifts(book: &FontBook, font: &str, size: f64) -> TestResult<((i64, i64), (i64, i64))> {
     let mut document = Document::default();
     let text = RunStyle::default()
         .with_fonts(RunFonts::new(font))
@@ -686,8 +727,11 @@ fn shifts(book: &FontBook, font: &str, size: f64) -> TestResult<(i64, i64)> {
         return Err(painted.text().into());
     };
     Ok((
-        at(base).1 - at(superscript).1,
-        at(subscript).1 - at(beside).1,
+        (
+            at(base).1 - at(superscript).1,
+            at(subscript).1 - at(beside).1,
+        ),
+        (glyph_size(superscript)?, glyph_size(subscript)?),
     ))
 }
 
@@ -699,13 +743,26 @@ fn superscripts_and_subscripts_shift_as_far_as_word_shifts_them() -> TestResult 
     let book = book()?;
     for (font, size, rise, drop) in WORD_SHIFTS {
         assert_eq!(
-            shifts(&book, font, size)?,
+            shifts(&book, font, size)?.0,
             (rise * 10, drop * 10),
             "{font} {size}"
         );
     }
     for (font, size, drop) in WORD_DROPS {
-        assert_eq!(shifts(&book, font, size)?.1, drop * 10, "{font} {size}");
+        assert_eq!(shifts(&book, font, size)?.0.1, drop * 10, "{font} {size}");
+    }
+    Ok(())
+}
+
+#[test]
+fn superscripts_and_subscripts_are_drawn_at_the_size_their_font_recommends() -> TestResult {
+    let book = book()?;
+    for (font, size, drawn) in WORD_SCRIPT_SIZES {
+        assert_eq!(
+            shifts(&book, font, size)?.1,
+            (drawn * 10, drawn * 10),
+            "{font} {size}"
+        );
     }
     Ok(())
 }
@@ -1207,18 +1264,20 @@ fn a_tab_in_complex_script_text_has_the_complex_script_font() -> TestResult {
 
 #[test]
 fn text_whose_drawn_and_source_bytes_differ_keeps_its_text() -> TestResult {
-    // In capitals, `ı` (two bytes) is drawn `I` (one) and `ſ` (two) `S` (one): as many
-    // characters, fewer bytes.
+    // In Symbol, which is not installed, its codes U+F061 and U+F031 are drawn `α` and `1`
+    // and read so, as Word's tables have them, while `x` is drawn `ξ` (two bytes) and reads
+    // as its code U+F078 (three; #774): as many characters, other bytes.
     let book = book()?;
     let mut document = Document::default();
-    let caps = document.add_run_style(base().with_caps(true));
+    let symbol = document.add_run_style(base().with_fonts(RunFonts::new("Symbol")));
     let plain = document.add_run_style(base());
-    // A run after it, of plain text, has its own text too.
+    // A run after it, of plain text, has its own text too. The dump writes the codes
+    // escaped.
     let inlines = vec![
-        Inline::text("ıſxyz ıſ", caps),
+        Inline::text("\u{F061}\u{F062}xyz \u{F031}\u{F032}", symbol),
         Inline::text(" and plain words after", plain),
     ];
-    let paragraph = one_paragraph(caps, inlines);
+    let paragraph = one_paragraph(plain, inlines);
     let painted = paint(&book, &document, &[paragraph]);
     let texts: Vec<&str> = items(&painted, "glyphs")
         .iter()
@@ -1226,7 +1285,7 @@ fn text_whose_drawn_and_source_bytes_differ_keeps_its_text() -> TestResult {
         .collect();
     assert_eq!(
         texts.concat(),
-        "ıſxyz ıſ and plain words after",
+        r"αβ\u{f078}\u{f079}\u{f07a}\u{f020}12 and plain words after",
         "{}",
         painted.text()
     );

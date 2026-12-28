@@ -1093,7 +1093,7 @@ impl Reading<'_, '_, '_> {
     /// A `w:sectPr` in the properties of a paragraph ends a section after the paragraph
     /// (see [`break_section`](Self::break_section)). Word never writes one in a table cell,
     /// where its section break command splits the table instead; one found there ends no
-    /// section until a rule document shows what Word makes of it.
+    /// section. Word shows no page to match: it does not open such a document (#33).
     fn section_break(&mut self, paragraph: u32, p_pr: Span, offset: usize) {
         // Only the body has sections.
         // A text box has no sections either.

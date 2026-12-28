@@ -2,6 +2,8 @@
 Word's PDFs and the table of numbers."""
 
 import collections
+import contextlib
+import hashlib
 import io
 import json
 import re
@@ -240,6 +242,44 @@ class Reader(unittest.TestCase):
             self.assertFalse(sweep.agree({"y": [1.0, 2.0], "t": "a"}, other), other)
         self.assertFalse(sweep.agree(True, 1))
 
+    def assert_agree(self, module, measured, same, others):
+        """The copy `same` agrees with what was measured, each of `others` does not."""
+        self.assertTrue(module.agree(measured, dict(measured, **same)))
+        for other in others:
+            self.assertFalse(module.agree(measured, dict(measured, **other)), other)
+
+    def test_words_of_a_justified_line_may_drift_along_it(self):
+        measured = {"held": True, "words": 3, "x": [72.0, 140.9, 172.5], "after": "",
+                    "end": 175.1, "last": "i", "second": ["and", 72.0]}
+        self.assert_agree(run.family(1), measured, {"x": [72.0, 141.4, 173.2], "end": 175.9}, (
+            {"x": [72.0, 140.9, 173.6]}, {"end": 176.2}, {"x": [72.0, 140.9]},
+            {"x": [72.1, 140.9, 172.5]}, {"x": []}, {"held": False}, {"words": 4}, {"second": ["and", 72.1]}))
+
+    def test_right_ends_of_lines_beside_an_object_may_drift(self):
+        measured = {"pages": 1, "objects": [{"black": [76.3, 126.0, 276.9, 186.6]}],
+                    "cells": [],
+                    "lines": [[[95.3, 72.0, 191.4], [109.2, 72.0, 191.4, 285.9, 512.5]]],
+                    "beside_left": True, "first_left": [109.2, 72.0, 191.4], "first_right": []}
+
+        def lines(*second):
+            return {"lines": [[[95.3, 72.0, 191.4], list(second)]]}
+
+        self.assert_agree(run.family(8), measured, dict(
+            lines(109.2, 72.0, 192.1, 285.9, 511.7), first_left=[109.2, 72.0, 192.1]), (
+            lines(109.3, 72.0, 191.4, 285.9, 512.5), lines(109.2, 72.1, 191.4, 285.9, 512.5),
+            lines(109.2, 72.0, 191.4, 286.0, 512.5), lines(109.2, 72.0, 191.4, 285.9, 511.4),
+            lines(109.2, 72.0, 191.4), {"first_left": [109.3, 72.0, 191.4]},
+            lines(109.2, 72.0, 192.5, 285.9, 512.5),
+            {"first_left": [109.2, 72.0, 192.5]}, {"first_left": []},
+            {"objects": [{"black": [76.4, 126.0, 276.9, 186.6]}]}))
+        # The text right of the object, and a case of a series that measures neither side.
+        right = dict(measured, first_left=[], first_right=[109.2, 285.9, 512.5])
+        self.assert_agree(run.family(8), right, {"first_right": [109.2, 285.9, 511.8]}, (
+            {"first_right": [109.2, 285.9, 511.4]}, {"first_right": [109.2, 286.0, 512.5]}))
+        plain = {k: v for k, v in measured.items() if not k.startswith("first_")}
+        self.assert_agree(run.family(8), plain, lines(109.2, 72.0, 191.9, 285.9, 512.5), (
+            lines(109.2, 72.0, 192.5, 285.9, 512.5),))
+
 
 class Tables(unittest.TestCase):
     def rows(self, show: bool) -> dict:
@@ -277,6 +317,11 @@ class Tables(unittest.TestCase):
             self.assertNotIn("measured", self.rows(show)["differ"])
             self.assertEqual(self.rows(show)["differ"]["copies_differ"],
                              {"a": {"y": 1.0}, "b": {"y": 2.0}})
+
+    def test_a_family_can_say_itself_when_copies_agree(self):
+        results = {"c": [("a", {"measured": {"y": 1.0}}), ("b", {"measured": {"y": 2.0}})]}
+        rows = run.table_rows({"c": {"held_out": False}}, results, False, lambda a, b: True)
+        self.assertEqual(rows["c"]["measured"], {"y": 1.0})
 
     def test_a_case_that_cannot_be_measured_says_why(self):
         pages = sweep.read_trace(trace(text(72, 760, "S9-0001", 8) + text(72, 740, "one")))
@@ -357,6 +402,28 @@ class Reading(unittest.TestCase):
         self.assertEqual({k: (r["measured"], r["copies"]) for k, r in table["cases"].items()},
                          {f"S9-000{n}": ({"text": f"text of S9-000{n}"}, 2) for n in (1, 2, 3)})
 
+    def test_the_table_names_word_s_build_and_has_a_line_for_each_case(self):
+        for (name, entry), build in zip(self.manifest["documents"].items(),
+                                        ("16.0.17932", "16.0.17928")):
+            self.record(name, json.dumps({"sha256": entry["sha256"], "word_build": build}))
+        _, table = self.read()
+        self.assertEqual(table["word_builds"], ["16.0.17928", "16.0.17932"])
+        lines = (self.tables / "S9.json").read_text("utf-8").splitlines()
+        rows = [json.loads("{" + line.rstrip(",") + "}") for line in lines[1:-1]]
+        self.assertEqual([list(row) for row in rows], [["S9-0001"], ["S9-0002"], ["S9-0003"]])
+        self.assertEqual({k: v for row in rows for k, v in row.items()}, table["cases"])
+        self.assertTrue(lines[0].endswith('"cases":{') and lines[-1] == "}}", lines)
+        self.assertEqual(len(rows), 3)
+        # A record without a build is told apart; a refused PDF and those of another program
+        # name none.
+        documents = list(self.manifest["documents"].items())
+        for (name, entry), build in zip(documents, (None, "16.0.17932")):
+            self.record(name, json.dumps({"sha256": entry["sha256"], "word_build": build}))
+        self.assertEqual(self.read()[1]["word_builds"], ["16.0.17932", "not recorded"])
+        self.record(documents[0][0], json.dumps({"sha256": "0" * 64, "word_build": "16.0.1"}))
+        self.assertEqual(self.read()[1]["word_builds"], ["16.0.17932"])
+        self.assertEqual(self.read(records=False)[1]["word_builds"], [])
+
     def errors(self, table):
         return {e for row in table["cases"].values() for e in row.get("errors", ())}
 
@@ -389,6 +456,14 @@ class Reading(unittest.TestCase):
             code, table = self.read()
         self.assertEqual(code, 1)
         self.assertEqual({len(row["copies_differ"]) for row in table["cases"].values()}, {2})
+
+    def test_copies_a_family_says_agree_pass_the_command(self):
+        with mock.patch.object(self.Family, "measure",
+                               lambda params, pages, seen=[]: seen.append(1) or len(seen)), \
+                mock.patch.object(self.Family, "agree", lambda a, b: True, create=True):
+            code, table = self.read()
+        self.assertEqual(code, 0)
+        self.assertTrue(all("measured" in row for row in table["cases"].values()))
 
     def test_the_command_hands_on_what_it_is_given(self):
         """main: the folders, the families (all unless named), those whose held-out numbers are
@@ -1235,6 +1310,96 @@ class Families(unittest.TestCase):
             for name, entry in manifest["documents"].items():
                 data = (out / f"{name}.docx").read_bytes()
                 self.assertEqual(run.hashlib.sha256(data).hexdigest(), entry["sha256"])
+
+
+class CommittedTables(unittest.TestCase):
+    """The tables of tests/corpus/word-sweep: whole, of the cases the families write today."""
+
+    FOLDER = Path(__file__).resolve().parents[1] / "corpus" / "word-sweep"
+    # The rows of SOURCES.md: table, question, cases, held out, SHA-256 of the table and of the
+    # list of the family's documents.
+    ROW = re.compile(r"^\| `S(\d)\.json` \| [^|]+ \| (\d+) \| (\d+) \| (\w{64}) \| (\w{64}) \|$",
+                     re.MULTILINE)
+
+    def recorded(self):
+        text = (self.FOLDER.parent / "SOURCES.md").read_text("utf-8")
+        rows = {int(number): row for number, *row in self.ROW.findall(text)}
+        self.assertEqual(list(rows), list(run.FAMILIES))
+        return rows
+
+    def tables(self):
+        for number in run.FAMILIES:
+            text = (self.FOLDER / f"S{number}.json").read_text("utf-8")
+            yield number, text, json.loads(text)
+
+    def test_there_is_a_table_for_each_family_and_nothing_else(self):
+        self.assertEqual({path.name for path in self.FOLDER.iterdir()},
+                         {f"S{number}.json" for number in run.FAMILIES})
+
+    def test_a_table_is_of_one_word_and_of_every_document(self):
+        for number, text, table in self.tables():
+            self.assertEqual(table["family"], number)
+            self.assertEqual(table["word_builds"], ["16.0.17932"], number)
+            self.assertEqual(table["missing_documents"], [], number)
+            self.assertTrue(text == run.table_text(table), number)
+
+    def test_sources_md_has_the_counts_and_the_sha_256_of_every_table(self):
+        # Only the holder of the PDFs can read the tables again, so nothing else would tell a
+        # damaged number.
+        recorded = self.recorded()
+        for number, text, table in self.tables():
+            held_out = sum(row["held_out"] for row in table["cases"].values())
+            self.assertEqual(
+                recorded[number][:3],
+                [str(len(table["cases"])), str(held_out),
+                 hashlib.sha256(text.encode()).hexdigest()], number)
+
+    def test_the_documents_word_rendered_are_those_the_family_writes(self):
+        # A change of what a case writes, its markup or its place in a document, asks for new
+        # documents, Word's PDFs of them and a new table.
+        recorded = self.recorded()
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run.write(Path(folder), list(run.FAMILIES)), 0)
+            for number in run.FAMILIES:
+                listed = "".join(
+                    f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+                    for path in sorted(Path(folder).glob(f"S{number}-*.docx"),
+                                       key=lambda path: path.name))
+                self.assertEqual(hashlib.sha256(listed.encode()).hexdigest(),
+                                 recorded[number][3], number)
+
+    def test_the_cases_are_those_the_family_writes(self):
+        for number, _, table in self.tables():
+            placed = sweep.place_cache(number, run.family(number).groups())
+            written = {item.label: [item.group, item.held_out, dict(item.case.params)]
+                       for items in placed.values() for item in items}
+            self.assertEqual(
+                {label: [row["group"], row["held_out"], row["params"]]
+                 for label, row in table["cases"].items()},
+                json.loads(json.dumps(written)))
+
+    def test_every_case_has_numbers_and_only_the_held_out_ones_hide_them(self):
+        for number, _, table in self.tables():
+            self.assertEqual(set(table), {"cases", "family", "missing_documents", "word_builds"},
+                             number)
+            for label, row in table["cases"].items():
+                self.assertGreaterEqual(row["copies"], 2, label)
+                answer = "copies_differ" if "copies_differ" in row else "measured"
+                self.assertEqual(set(row), {"copies", "group", "held_out", "params", answer}, label)
+                if row["held_out"]:
+                    hidden = "held out" if answer == "measured" else True
+                    self.assertIs(type(row[answer]), type(hidden), label)
+                    self.assertEqual(row[answer], hidden, label)
+                elif answer == "measured":
+                    self.assertTrue(row[answer] and isinstance(row[answer], dict), label)
+                else:
+                    self.assertEqual(len(row[answer]), row["copies"], label)
+                    self.assertTrue(all(row[answer].values()), label)
+
+    def test_family_2_gives_the_known_height_of_a_line(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(run.check(self.FOLDER), 0)
+        self.assertIn("502 of 502 cases shown agree", out.getvalue())
 
 
 if __name__ == "__main__":
