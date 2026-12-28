@@ -1,7 +1,8 @@
 //! Resolving the formatting in effect (ECMA-376 Part 1, §17.7.2): the document defaults,
 //! in a cell what the table's style gives, the paragraph's style, its list level, the
 //! run's character style and direct formatting, combined as Word combines them (the list
-//! level over the paragraph style, see `combination`).
+//! level over the paragraph style, but for the indents of a style that names the list
+//! itself, see `combination`).
 
 mod character;
 mod paragraph;

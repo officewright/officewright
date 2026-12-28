@@ -59,7 +59,7 @@ impl Formats<'_> {
                     layer: Some(layer), ..
                 },
             )) => {
-                let named_by_style = direct.list_instance.is_none();
+                let named_by_style = !direct.gives_list();
                 let combined = self.combination((style, named_by_style), &base, &layer, table);
                 (Some(list), combined)
             }
@@ -194,7 +194,7 @@ impl Formats<'_> {
     }
 
     /// `base`, the defaults with the paragraph style at `style` laid over them, with the
-    /// layer of a list level laid over that. Where the style names the list
+    /// layer of a list level laid over that. Where the style gives the list and its level
     /// (`named_by_style`), what it gives for the indentation itself comes before the level's
     /// (`ParagraphLevel::above_list`). Kept for the next paragraph of that style
     /// and level, whichever instance of the definition it is in, as long as the cache
@@ -702,15 +702,18 @@ pub(super) struct ParagraphLevel {
     outline_level: Option<i64>,
     list_instance: Option<i64>,
     list_level: Option<i64>,
-    /// The indentation that the style naming the list (`list_instance`) gives itself, with
-    /// that of the styles based on it laid over it; of no use where no style names a list.
-    /// In Word it comes before the list level's, attribute by attribute: `ListBullet` in
-    /// business/letter-cfpb-validation-notice.docx takes its left indent from the style and
-    /// the hanging one, which the style does not give, from the level. What the naming
-    /// style inherits does not come before it: `Listcheckbox` there, based on `ListBullet`
-    /// with a list of its own, has its level's. Hypothesis until a Word render: what a
-    /// style based on the naming one gives counts as the naming one's, as LibreOffice reads
-    /// it too (its `testParaListRightIndent.docx`).
+    /// The indentation that the style naming the list or its level (`gives_list`) gives
+    /// itself, with that of the styles based on it laid over it; of no use where no style
+    /// names a list. In Word it comes before the list level's, attribute by attribute:
+    /// `ListBullet` in business/letter-cfpb-validation-notice.docx takes its left indent
+    /// from the style and the hanging one, which the style does not give, from the level.
+    /// What the naming style inherits does not come before it: `Listcheckbox` there, based
+    /// on `ListBullet` with a list of its own, has its level's. Hypotheses until a Word
+    /// render: what a style based on the naming one gives counts as the naming one's, as
+    /// LibreOffice reads it too (its `testParaListRightIndent.docx`); and a style that gives
+    /// only another level of the same list, as `Heading3` of
+    /// business/contract-usds-agile-task-order.docx does, has that level's indents and not
+    /// those of the style it is based on.
     above_list: Indentation,
     frame: Option<Frame>,
 }
@@ -723,9 +726,15 @@ impl ParagraphLevel {
         Self {
             list_instance: None,
             list_level: None,
-            above_list: Indentation::default(),
             ..Self::of(properties)
         }
+    }
+
+    /// Whether this names a list or a level of one. The level alone counts as both: Word
+    /// saves a paragraph that gives only `w:ilvl` with the `w:numId` of its style's list
+    /// added (case 03 of word-rules/E-list-level-inherit.docx, in resaved/).
+    fn gives_list(&self) -> bool {
+        self.list_instance.is_some() || self.list_level.is_some()
     }
 
     /// What one `w:pPr` gives.
@@ -757,9 +766,7 @@ impl ParagraphLevel {
             frame: properties.frame,
             ..Self::default()
         };
-        if level.list_instance.is_some() {
-            level.above_list = level.indentation;
-        }
+        level.above_list = level.indentation;
         if let Some(spacing) = &properties.spacing {
             level.before = spacing.before;
             level.after = spacing.after;
@@ -903,7 +910,7 @@ impl Layer for ParagraphLevel {
         overwrite(&mut self.shading, above.shading);
         self.tabs = self.tabs.overlay(&above.tabs);
         overwrite(&mut self.outline_level, above.outline_level);
-        if above.list_instance.is_some() {
+        if above.gives_list() {
             self.above_list = above.above_list;
         } else {
             self.above_list.overlay(&above.indentation);
