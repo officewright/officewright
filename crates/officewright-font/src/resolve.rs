@@ -1742,6 +1742,14 @@ mod tests {
             assert_eq!(resolution.kind(), ResolutionKind::Exact, "{family}");
             assert_eq!(resolution.line_height(), None, "{family}");
         }
+        // A font of a known design whose lines were not measured does not take those of its
+        // other name, whether the font for that is a fallback or stands in for it.
+        for free in ["Liberation Serif", "Gelasio"] {
+            let fonts = book(&[system(TestFont::new(free))]);
+            let resolution = fonts.resolve(&by_character("Rockwell").alternative("Georgia"));
+            assert_eq!(resolution.family(), Some(free), "{resolution}");
+            assert_eq!(resolution.line_height(), None, "{resolution}");
+        }
         // The names Windows maps to one of them.
         for (alias, height) in [("Tahoma Armenian", 12070), ("Times", 11500)] {
             let resolution = without.resolve(&by_character(alias));
