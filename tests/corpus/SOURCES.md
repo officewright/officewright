@@ -403,6 +403,17 @@ writes.
 | word-rules/E-anchor-inside-strip-mirror.docx | Written by scripts/make-rule-docs.py | BUSL-1.1 (this repository) | How wide Word makes the inside and outside margin areas with a gutter of 36 pt: a floating picture of 48 x 24 pt aligned right and centred in insideMargin, aligned left and centred in outsideMargin, aligned right in leftMargin and left in rightMargin, each on an odd and an even page; with mirrored margins (w:mirrorMargins), the margins 72 pt on the left and top and 144 pt on the right and bottom, no wrapping |
 | word-rules/E-picture-turned.docx | Written by scripts/make-rule-docs.py | BUSL-1.1 (this repository) | Where Word draws a turned or mirrored picture of 144 x 72 pt, how large and which way round, and where lines go: DrawingML rot (30, 90, 270, -90 degrees), flipH, flipV and a crop with them, floating (wrap top and bottom or square, 72 pt from the margin, 40 pt below the paragraph) and in line, effectExtent 0 and, turned by 90 degrees, the 36 pt above and below that Word writes; VML flip:x with rotation or cropleft; compatibility mode 15 |
 | word-rules/E-picture-turned-14.docx | Written by scripts/make-rule-docs.py | BUSL-1.1 (this repository) | Where Word draws a turned or mirrored picture of 144 x 72 pt, how large and which way round, and where lines go: DrawingML rot (30, 90, 270, -90 degrees), flipH, flipV and a crop with them, floating (wrap top and bottom or square, 72 pt from the margin, 40 pt below the paragraph) and in line, effectExtent 0 and, turned by 90 degrees, the 36 pt above and below that Word writes; VML flip:x with rotation or cropleft; compatibility mode 14 |
+| word-rules/E-missing-fonts.docx | Written by scripts/make-rule-docs.py | BUSL-1.1 (this repository) | The font Word takes for one that is missing, by what the font table says of it: w:family and w:pitch, w:altName, w:panose1, w:charset, or no entry at all; with Latin, Cyrillic and Chinese text, in fonts of invented names and in names of real fonts that other systems and PDF converters write; labels in Calibri |
+| word-rules/E-label-picture-line.docx | Written by scripts/make-rule-docs.py | BUSL-1.1 (this repository) | How tall Word makes a line that holds a list label of 11, 12 or 20 pt and an inline picture 5 to 20 pt tall and no text, in the body and in a table cell, and lines of several low pictures that wrap or end with a line break; Liberation Sans 11 pt; in compatibility mode 15 |
+| word-rules/E-label-picture-line-14.docx | Written by scripts/make-rule-docs.py | BUSL-1.1 (this repository) | How tall Word makes a line that holds a list label of 11, 12 or 20 pt and an inline picture 5 to 20 pt tall and no text, in the body and in a table cell, and lines of several low pictures that wrap or end with a line break; Liberation Sans 11 pt; in compatibility mode 14 |
+| word-rules/E-line-multiple-picture-12.docx | Written by scripts/make-rule-docs.py | BUSL-1.1 (this repository) | How tall Word makes a line with an inline picture 6 or 60 pt tall, alone and beside text of Calibri 11 pt, in paragraphs of 0.8, 1, 1.15, 2 and 3 lines, in the body and in a table cell; label lines in single spacing; in compatibility mode 12 |
+| word-rules/E-line-multiple-picture-11.docx | Written by scripts/make-rule-docs.py | BUSL-1.1 (this repository) | How tall Word makes a line with an inline picture 6 or 60 pt tall, alone and beside text of Calibri 11 pt, in paragraphs of 0.8, 1, 1.15, 2 and 3 lines, in the body and in a table cell; label lines in single spacing; in compatibility mode 11 |
+| word-rules/E-line-multiple-picture-noleading-14.docx | Written by scripts/make-rule-docs.py | BUSL-1.1 (this repository) | How tall Word makes a line with an inline picture 6 or 60 pt tall, alone and beside text of Calibri 11 pt, in paragraphs of 0.8, 1, 1.15, 2 and 3 lines, in the body and in a table cell; label lines in single spacing; in compatibility mode 14 with the w:compat option noLeading |
+| word-rules/E-line-multiple-mixed.docx | Written by scripts/make-rule-docs.py | BUSL-1.1 (this repository) | How tall Word makes lines of 1, 1.15 and 2 lines that hold two inline pictures of other heights in runs of 11 and 36 pt, one picture with its run, the paragraph mark or the text beside it of another size, or text lowered by w:position further than its font's ascent; Liberation Sans 11 pt; in compatibility mode 15 |
+| word-rules/E-line-multiple-mixed-14.docx | Written by scripts/make-rule-docs.py | BUSL-1.1 (this repository) | How tall Word makes lines of 1, 1.15 and 2 lines that hold two inline pictures of other heights in runs of 11 and 36 pt, one picture with its run, the paragraph mark or the text beside it of another size, or text lowered by w:position further than its font's ascent; Liberation Sans 11 pt; in compatibility mode 14 |
+| word-rules/E-underline-sizes.docx | Written by scripts/make-rule-docs.py | BUSL-1.1 (this repository) | Where Word draws double, thick and double wave underlines and how thick, at 6 to 72 pt in Calibri and at 11, 24 and 48 pt in Liberation Sans and Noto Sans; the heavy kinds at 8, 16 and 36 pt; double and thick underline across runs of 11 and 24 pt |
+| word-rules/E-symbol-run-long.docx | Written by scripts/make-rule-docs.py | BUSL-1.1 (this repository) | Where Word ends the lines of a run in a symbol font (Officewright Test Symbol) that is longer than a line, with and without spaces, alone and after a word in Calibri, and of the same text in Noto Sans |
+| word-rules/E-hint-east-asian-font.docx | Written by scripts/make-rule-docs.py | BUSL-1.1 (this repository) | The font and the width in which Word draws Greek and Cyrillic text of a run with and without w:hint eastAsia whose East Asian font is SimSun, Malgun Gothic or Times New Roman and whose other fonts are Calibri |
 
 ## Apache POI test documents (`poi/`)
 
@@ -529,22 +540,23 @@ Made from PDFs exported by Microsoft Word, Excel or PowerPoint from the document
 and says so in the Application column.
 
 The PDFs are not committed: they hold subsets of the fonts the application used,
-Microsoft's among them. The maintainer keeps them; each row gives the PDF's SHA-256. For
-every document `scripts/corpus-import.py` writes a folder `reference/<group>/<name>/` with
+Microsoft's among them. The maintainer keeps them, but for those read with poppler
+24.02.0, which are lost (below); each row gives the PDF's SHA-256. For every document
+`scripts/corpus-import.py` writes a folder `reference/<group>/<name>/` with
 `page-001.png`, ... (every page rasterized by poppler's `pdftoppm` at 110 dpi in 8-bit
-grey) and `geometry.json` (page sizes, the boxes of every line and word from
-`pdftotext -bbox-layout` in points from the top left of the page, the page count, and Word's
-page breaks). Fonts the PDF only references without embedding them are embedded into a
-temporary copy of it before rasterizing, from the maintainer's own installed font files, so
-the PNG files show Word's glyphs; the Notes name each such font by version and SHA-256, never
-by path. No Windows font is named Helvetica: Windows draws Helvetica and Helvetica,Bold with
-Arial and Arial Bold, and so do the rasters, with a note "drawn with ArialMT as Windows
-substitutes it".
+grey) and `geometry.json` (page sizes, the boxes of every line and word from `pdftotext
+-bbox-layout` in points from the top left of the page, the page count, and Word's page
+breaks). Fonts the PDF only references without embedding them are embedded into a
+temporary copy of it before rasterizing, from the maintainer's own installed font files,
+so the PNG files show Word's glyphs; the Notes name each such font by version and
+SHA-256, never by path. No Windows font is named Helvetica: Windows draws Helvetica and
+Helvetica,Bold with Arial and Arial Bold, and so do the rasters, with a note "drawn with
+ArialMT as Windows substitutes it".
 
-The PDFs are read with poppler 26, the major version whose `pdftotext` reads our PDFs in CI's
-corpus runner; `corpus-import.py` refuses another, since `pdftotext` 24.02 groups letters drawn
-over each other into other words and lines (#571). The references whose rows name poppler
-24.02.0 were read before that rule, and their PDFs are lost. Our own PDFs of those documents
+The PDFs are read with poppler 26, the major version whose `pdftotext` reads our PDFs in
+CI's corpus runner; `corpus-import.py` refuses another, since `pdftotext` 24.02 groups
+letters drawn over each other into other words and lines (#571). The references whose
+rows name poppler 24.02.0 were read before that rule. Our own PDFs of those documents
 read the same with 24.02.0 and 26.11.0.
 
 Word saves each document again before it exports it, and the PDF is made from that saved
