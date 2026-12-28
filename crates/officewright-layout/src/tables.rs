@@ -3578,32 +3578,33 @@ fn report_unsupported(table: &Table, location: &Location, fonts: &mut Fonts<'_>)
     }
 }
 
-/// Whether a border of `table` or of one of its cells that has a width is `inset` or `outset`.
+/// Whether a border of `table`, whose cells stand apart, is `inset` or `outset` and drawn: an
+/// outer one of the table, or a side of a cell, the table's border between cells where the
+/// cell has none, that has a width.
 fn has_sunk_or_raised_borders(table: &Table) -> bool {
     let borders = table.props().borders();
-    let own = [
+    let outline = [
         borders.top(),
         borders.start(),
         borders.bottom(),
         borders.end(),
-        borders.inside_horizontal(),
-        borders.inside_vertical(),
     ];
+    let across = |side| inherit(side, false, BorderSide::None, borders.inside_horizontal());
+    let down = |side| inherit(side, false, BorderSide::None, borders.inside_vertical());
     let cells = table.rows().iter().flat_map(|row| row.cells());
-    own.into_iter()
-        .chain(cells.flat_map(|cell| {
-            let borders = cell.borders();
-            [
-                borders.top(),
-                borders.start(),
-                borders.bottom(),
-                borders.end(),
-            ]
-        }))
-        .any(|side| {
-            matches!(side, BorderSide::Line(border) if border.width().0 > 0.0
-                && matches!(border.style(), BorderStyle::Inset | BorderStyle::Outset))
-        })
+    let frames = cells.flat_map(|cell| {
+        let own = cell.borders();
+        [
+            across(own.top()),
+            down(own.start()),
+            across(own.bottom()),
+            down(own.end()),
+        ]
+    });
+    outline.into_iter().chain(frames).any(|side| {
+        matches!(side, BorderSide::Line(border) if border.width().0 > 0.0
+            && matches!(border.style(), BorderStyle::Inset | BorderStyle::Outset))
+    })
 }
 
 /// Reports, once, that `paragraph`'s border beside it (`w:bar`) is not drawn, wherever it

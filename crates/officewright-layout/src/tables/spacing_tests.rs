@@ -1276,7 +1276,8 @@ fn inset_and_outset_borders_are_reported_where_cells_stand_apart() {
     // (MS-OI29500 2.1.528 b).
     let reported = |value: f64, borders: TableBorders, own: CellBorders| {
         let (_, style) = document(CompatMode::Word2013);
-        let cells = row(vec![one(style, "A"), one(style, "B").with_borders(own)]);
+        let cells = ["A", "B"].map(|text| one(style, text).with_borders(own));
+        let cells = row(cells.to_vec());
         let props = spaced(value).with_borders(borders);
         let table = table(&[40.0; 2], props, vec![cells]);
         let book = book(vec![minimal()]);
@@ -1319,7 +1320,18 @@ fn inset_and_outset_borders_are_reported_where_cells_stand_apart() {
         assert_eq!(reported(1.0, none.0, own), entry, "{own:?}");
         assert!(reported(0.0, none.0, own).is_empty(), "{own:?}");
     }
-    // Neither other borders nor those of no width, which are not drawn, are.
+    // Neither other borders nor those of no width, which are not drawn, are; nor are the
+    // table's borders between cells where every cell has its own.
+    let single = side(BorderStyle::Single, 1.0);
+    let covered = (none.1.with_top(single).with_start(single))
+        .with_bottom(single)
+        .with_end(single);
+    let between = none
+        .0
+        .with_inside_horizontal(inset)
+        .with_inside_vertical(inset);
+    assert!(reported(1.0, between, covered).is_empty());
+    assert_eq!(reported(1.0, between, none.1.with_top(single)), entry);
     let double = none.1.with_top(side(BorderStyle::Double, 1.0));
     let without_width = none.1.with_top(side(BorderStyle::Inset, 0.0));
     assert!(reported(1.0, borders(1.0), double).is_empty());
