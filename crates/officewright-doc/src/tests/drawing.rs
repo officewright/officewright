@@ -363,6 +363,80 @@ fn reports_an_image_that_cannot_be_read_once_and_reads_the_rest() {
     );
 }
 
+/// A package with one image part, `/word/media/image1.png` of `bytes`, and a picture for
+/// each of `spellings` of its name, each through a relationship of its own.
+fn image_spelled(spellings: &[&str], bytes: &[u8]) -> Vec<u8> {
+    let pictures: String = (0..spellings.len())
+        .map(|n| inline_picture(&format!("rId{n}")))
+        .collect();
+    let relationships: String = spellings
+        .iter()
+        .enumerate()
+        .map(|(n, target)| {
+            format!(r#"<Relationship Id="rId{n}" Type="{IMAGE}" Target="{target}"/>"#)
+        })
+        .collect();
+    files_package(
+        &format!("<w:p>{pictures}</w:p>"),
+        &relationships,
+        &[("word/media/image1.png", bytes)],
+        r#"<Default Extension="png" ContentType="image/png"/>"#,
+    )
+}
+
+/// Six spellings of `/word/media/image1.png`: in upper and lower case, percent-encoded and
+/// as an absolute name.
+const SPELLINGS: [&str; 6] = [
+    "media/image1.png",
+    "media/Image1.png",
+    "Media/IMAGE1.PNG",
+    "media/im%61ge1.png",
+    "media/im%41ge1.pn%67",
+    "/WORD/media/image1.png",
+];
+
+#[test]
+fn reads_an_image_part_once_however_relationships_spell_its_name() {
+    let package = image_spelled(&SPELLINGS, PNG_BYTES);
+    // Room for every part to be read once and no more: a second reading of the image goes
+    // past it.
+    let total = size_of_entries(&package);
+    let document = open_within(&package, total).unwrap();
+    assert!(messages(&document).is_empty(), "{:?}", messages(&document));
+    let shown: Vec<&[u8]> = drawings(&document)
+        .iter()
+        .map(|drawing| drawing.picture().unwrap().image().unwrap().bytes())
+        .collect();
+    assert_eq!(shown, [PNG_BYTES; 6]);
+    assert!(shown.iter().all(|bytes| std::ptr::eq(*bytes, shown[0])));
+    assert_eq!(document.images.len(), 1);
+    // The limit still stops the reading.
+    let err = open_within(&package, total - 1).unwrap_err();
+    assert!(matches!(err, Error::LimitExceeded { .. }), "{err}");
+}
+
+#[test]
+fn reports_an_image_part_it_cannot_read_once_however_relationships_spell_its_name() {
+    let mut package = image_spelled(&SPELLINGS, PNG_BYTES);
+    let at = package
+        .windows(PNG_BYTES.len())
+        .position(|window| window == PNG_BYTES)
+        .unwrap();
+    package[at + 1] ^= 0xFF;
+    let document = Document::from_bytes(package).unwrap();
+    assert!(
+        drawings(&document)
+            .iter()
+            .all(|drawing| drawing.picture().unwrap().image().is_none())
+    );
+    let messages = messages(&document);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(
+        messages[0].contains("a picture's image cannot be read: "),
+        "{messages:?}"
+    );
+}
+
 #[test]
 fn stops_at_a_limit_of_the_package_while_reading_images() {
     // The only picture is the header's, so its image is the last part read: below the
