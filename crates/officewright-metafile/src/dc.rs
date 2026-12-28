@@ -727,7 +727,8 @@ impl<'l> Dc<'l> {
     /// is mirrored or has no size. How a font is turned and stretched is in [MS-EMF] 2.1.16
     /// (GraphicsMode): in the compatible mode it stands upright on the device whatever the
     /// mapping, as high as the scale down the page makes it and as wide as its shapes are; in
-    /// the advanced one it goes with the world transformation.
+    /// the advanced one it goes with the world transformation. GDI knows none in the compatible
+    /// mode, but programs write one beside texts of that mode: its scale counts, not its turn.
     fn place(&self, written: &Written) -> (Option<Text>, Point) {
         let font = &self.state.font;
         let world = self.state.world;
@@ -744,6 +745,8 @@ impl<'l> Dc<'l> {
         } else {
             1.0
         };
+        let world_across = world.m11.hypot(world.m12);
+        let world_down = world.m21.hypot(world.m22);
         let turned = |x: f64, y: f64| {
             let (x, y) = if written.advanced {
                 (
@@ -751,14 +754,18 @@ impl<'l> Dc<'l> {
                     x * world.m12 * mirror + y * world.m22,
                 )
             } else {
-                (x, y)
+                (x * world_across, y * world_down)
             };
             Point::new(x * across, y * down)
         };
         let (run, fall) = (turned(cos, -sin), turned(sin, cos));
         let wide = run.x.hypot(run.y);
         let area = run.x * fall.y - run.y * fall.x;
-        let high = if written.advanced { area / wide } else { down };
+        let high = if written.advanced {
+            area / wide
+        } else {
+            down * world_down
+        };
         let height = font.height.abs() * high;
         let at = self.transform().apply(written.at);
         if !area.is_finite() || area <= 0.0 || !wide.is_finite() {

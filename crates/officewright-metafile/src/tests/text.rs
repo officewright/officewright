@@ -166,7 +166,8 @@ fn the_world_turns_texts_of_the_advanced_mode_alone() {
         on(2, quarter),
         drawn("text \"Ab\" em 10 at 46,3 [5 6] angle -90")
     );
-    // The other mode takes the place alone.
+    // The other mode takes the place and the scale, but not the turn, and stretches no letter.
+    assert_eq!(on(1, larger), drawn("text \"Ab\" em 30 at 6,12 [10 12]"));
     assert_eq!(on(1, quarter), drawn("text \"Ab\" em 10 at 46,3 [5 6]"));
     // A text in a mirror is not drawn, nor one of no height.
     let named = (Vec::new(), vec!["some text".to_owned()]);
