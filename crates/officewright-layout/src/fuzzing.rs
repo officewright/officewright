@@ -1448,8 +1448,10 @@ pub fn paginate(
 ///   and are filled in order;
 /// - lines are inside their area down the page, but for a single line that nothing could
 ///   move further, at the top of its area or below its table's header rows repeated
-///   there, and for the room multiple line spacing adds below the text of the last line
-///   of a paragraph's lines in the area, and lines in an area do not overlap;
+///   there, for the room multiple line spacing adds below the text of the last line of a
+///   paragraph's lines in the area, and for endnotes under their continuation separator,
+///   which may go lower by its room as far as the footer, and lines in an area do not
+///   overlap;
 /// - a table's header rows are repeated only at the top of an area, and only above more of
 ///   that table;
 /// - each paragraph is on a page with its section's setup, in the column of its section that
@@ -1667,10 +1669,21 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
                         .all(|f| f.repeated && f.paragraph == fragment.paragraph)
                 });
             let text_end = end - fragment.below_text.0;
-            if top < area.body.top.0 - 1e-6 || (text_end > area.body.bottom.0 + 1e-6 && !forced) {
+            // Endnotes go lower by the room of their continuation separator, as far as the
+            // footer, in Word 2013 and later.
+            let mut bottom = area.body.bottom.0;
+            if let (Some(room), Some(crate::pages::Endnote::Note { .. })) =
+                (page.under_separator, flowed.endnote)
+            {
+                if document.settings().compat_mode() >= crate::ir::CompatMode::Word2013 {
+                    bottom = (bottom + room.0).min(page.footer_top.0).max(bottom);
+                }
+            }
+            if top < area.body.top.0 - 1e-6 || (text_end > bottom + 1e-6 && !forced) {
                 return Err(format!(
-                    "page {number}: lines from {top} to {end} outside their area from {} to {}",
-                    area.body.top.0, area.body.bottom.0
+                    "page {number}: lines from {top} to {end} outside their area from {} to \
+                     {bottom}",
+                    area.body.top.0
                 ));
             }
         }

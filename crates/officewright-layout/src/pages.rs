@@ -47,7 +47,8 @@ use columns::{
     COLUMN_LAID_SHARE, LaidColumns, MAX_COLUMN_LAID, NOTE_LAID_SHARE, reaches_into, separators,
 };
 pub(crate) use columns::{column_body, laid_columns};
-use endnotes::{Endnote, Endnotes};
+pub(crate) use endnotes::Endnote;
+use endnotes::Endnotes;
 use footnotes::{AreaNotes, NoteLayouts, Specials, Waiting};
 
 /// Lengths closer than this are equal, so that lines that reach the bottom of the body

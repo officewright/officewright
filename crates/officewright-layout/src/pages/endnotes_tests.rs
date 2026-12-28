@@ -2089,3 +2089,85 @@ fn a_section_in_columns_with_endnotes_under_its_text_is_laid_out_in_one() {
     assert_eq!(pages, vec![one; 4]);
     assert_eq!(said, [entry(0, "endnotes"), entry(1, "joined")]);
 }
+
+#[test]
+fn endnotes_between_sections_in_columns_lose_no_line_and_end_above_the_footer() {
+    // Ten lines in two columns, a line with an endnote of 40, each of another length, and ten
+    // lines in columns again; pages of `footed`, whose body holds six lines, with a footer
+    // from 160 on. The endnote's section has a column or two, its note at its end; or it is
+    // the last, its note at the end of the document.
+    let case = |columns: Columns, last: bool, notice: Option<f64>| {
+        let mut notes = Notes::going_on_2013(20.0, notice);
+        let mut inlines = vec![Inline::note_number(notes.mark)];
+        for line in 1..=40 {
+            if line > 1 {
+                inlines.push(Inline::line_break(BreakClear::None, notes.text));
+            }
+            inlines.push(Inline::text("E".repeat(line), notes.text));
+        }
+        let content = notes.paragraph(inlines).into();
+        let note = notes
+            .document
+            .add_note(Note::new(NoteKind::Endnote, [content]));
+        let position = if last {
+            NotePosition::DocumentEnd
+        } else {
+            NotePosition::SectionEnd
+        };
+        let around: Block = notes.lines(Vec::new(), "A", 10).into();
+        let noted = notes.referencing(&[note]);
+        let mut sections = vec![(two(), around.clone()), (columns, noted)];
+        if !last {
+            sections.push((two(), around));
+        }
+        for (columns, block) in sections {
+            let section = Section::new(setup().with_margins(footed(20.0)))
+                .with_columns(columns)
+                .with_endnotes(NoteProps::endnotes().with_position(position))
+                .with_footers(footer(&notes, 1))
+                .with_blocks([block]);
+            notes.document.add_section(section);
+        }
+        #[cfg(feature = "fuzzing")]
+        crate::fuzzing::check_pages(&book(vec![minimal()]), &notes.document, 50)
+            .expect("pages as they should be");
+        let (laid, _) = notes.laid();
+        laid.pages
+    };
+    for notice in [None, Some(20.0)] {
+        for (last, columns) in [
+            (false, Columns::default()),
+            (false, two()),
+            (true, Columns::default()),
+            (true, two()),
+        ] {
+            let pages = case(columns, last, notice);
+            let (before, rest) = pages.split_at(1);
+            let (noted, after) = rest.split_at(rest.len() - usize::from(!last));
+            for page in before.iter().chain(after) {
+                assert_eq!(page.areas.len(), 2);
+                assert!(
+                    drawn(page)
+                        .iter()
+                        .all(|(text, _)| text == "A" || text == "F")
+                );
+            }
+            assert!(noted.len() > 5, "{}", noted.len());
+            let mut lines = Vec::new();
+            for (number, page) in noted.iter().enumerate() {
+                let drawn = drawn(page);
+                let count = |what: &str| drawn.iter().filter(|(text, _)| text == what).count();
+                assert_eq!((page.areas.len(), count("---"), count("F")), (1, 1, 1));
+                let goes_on = notice.is_some() && number + 1 < noted.len();
+                assert_eq!(count("C"), usize::from(goes_on));
+                for (text, y) in drawn {
+                    assert!(text == "F" || y + 4.0 <= 160.0, "{text} at {y}");
+                    if text.starts_with('E') {
+                        lines.push(text.len());
+                    }
+                }
+            }
+            assert_eq!(lines, (1..=40).collect::<Vec<_>>());
+        }
+    }
+}
