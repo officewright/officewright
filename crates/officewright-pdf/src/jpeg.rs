@@ -2135,17 +2135,18 @@ pub(crate) mod tests {
         let picture = Picture::new(512, 2048, &[(1, 1)], 3);
         let halves = [[0, 0, 512, 1024], [0, 1024, 512, 1024]];
         let halves = halves.map(|[x, y, w, h]| ImagePart::new(x, y, w, h));
-        let cut = |file: &[u8], memory: usize, pdf: Option<usize>| {
+        let cut_of = |halves: &[ImagePart], file: &[u8], memory: usize, pdf: Option<usize>| {
             let mut allowance = CutAllowance { memory, ..ANY };
             let mut blocks = SideBySide::new(vec![0; pdf.unwrap_or(0)]);
             let to = pdf.map(|_| (&mut blocks, 0));
             let before = READ.with(std::cell::Cell::get);
             let most = MAX_KEPT_BLOCKS;
-            let cuts = cut_keeping(most, file, &halves, usize::MAX, to, &mut allowance);
+            let cuts = cut_keeping(most, file, halves, usize::MAX, to, &mut allowance);
             let cuts = cuts.into_iter().map(|cut| cut.unwrap().err());
             let read = READ.with(std::cell::Cell::get) - before;
             (cuts.collect::<Vec<_>>(), read, blocks.taken())
         };
+        let cut = |file: &[u8], memory, pdf| cut_of(&halves, file, memory, pdf);
         let refused = Some(Uncut::Allowance);
         for coding in CODINGS {
             let file = picture.file(coding);
@@ -2163,6 +2164,12 @@ pub(crate) mod tests {
             // In two readings, the second beside what the first wrote.
             let (cuts, read, _) = cut(&file, both - 1, None);
             assert_eq!((cuts, read), (vec![None; 2], 2), "{coding:?}");
+            // The same with the lower half first, down to whose end the blocks are known.
+            let [upper, lower] = halves;
+            for (memory, readings) in [(both, 1), (both - 1, 2)] {
+                let (cuts, read, _) = cut_of(&[lower, upper], &file, memory, None);
+                assert_eq!((cuts, read), (vec![None; 2], readings), "{coding:?}");
+            }
             let (cuts, _, written) = cut(&file, first, Some(0));
             assert!(written >= crate::blocks::BLOCK, "{coding:?} {written}");
             assert_eq!(cuts, [None, refused], "{coding:?}");
