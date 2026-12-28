@@ -2088,6 +2088,39 @@ mod tests {
         }
     }
 
+    /// The footnotes of a section in columns are laid out, in other places than Word's, and
+    /// the layout says so: row 12 classes its entry as degrading the notes, while row 11
+    /// checks their fonts, as the entry names no story left out. Columns without footnotes
+    /// and footnotes without columns have no entry.
+    #[test]
+    fn the_entry_about_footnotes_in_columns_classes_them_and_leaves_them_checked() {
+        let section = |properties: &str, run: &str| {
+            format!(
+                "<w:p><w:pPr><w:sectPr>{properties}</w:sectPr></w:pPr>\
+                 <w:r><w:t>A</w:t></w:r><w:r>{run}</w:r></w:p>"
+            )
+        };
+        let two = r#"<w:cols w:num="2" w:space="720"/>"#;
+        let reference = r#"<w:footnoteReference w:id="1"/>"#;
+        let entries = unsupported(&section(two, reference));
+        let entries: Vec<&String> = entries.iter().collect();
+        let [entry] = entries[..] else {
+            panic!("{entries:?}");
+        };
+        assert_eq!(
+            features::classify("feature-unsupported", entry),
+            features::Class::Required("notes"),
+            "{entry}"
+        );
+        for (story, words) in STORIES_LEFT_OUT {
+            assert!(!content::names(entry, words), "{story}: {entry}");
+        }
+        for (properties, run) in [(two, ""), ("", reference)] {
+            let entries = unsupported(&section(properties, run));
+            assert!(entries.is_empty(), "{entries:?}");
+        }
+    }
+
     /// Text in columns is laid out, and the layout says what it leaves out of them: row 11
     /// finds the kind of content the scan names in the layout's own words, and nothing where
     /// the layout has nothing to say; row 12 classes every entry as degrading no required

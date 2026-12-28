@@ -109,7 +109,7 @@ pub const MESSAGES: [(&str, Option<&str>); 150] = [
     ("the number of pages changed in each of", Some("fields")),
     ("a continuation notice that does not fit", Some("notes")),
     (
-        "the footnotes of a page in columns are not set in",
+        "footnotes in columns stand in the column of their reference",
         Some("notes"),
     ),
     // Basic text boxes (decision 15): their paragraphs, inside the box.
@@ -324,8 +324,8 @@ mod tests {
                 Class::Required("notes"),
             ),
             (
-                "the footnotes of a page in columns are not set in one block across its foot: \
-                 each stands in the column of its reference",
+                "footnotes in columns stand in the column of their reference, where Word sets \
+                 those of a page in one block across its foot",
                 Class::Required("notes"),
             ),
             (
