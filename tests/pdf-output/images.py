@@ -170,6 +170,9 @@ def samples():
 
     noise = [[(sample(), sample(), sample()) for _ in range(64)] for _ in range(63)]
     adam7 = [[RED if x < 4 and y < 4 else GREEN if y < 4 else BLUE if x < 4 else WHITE for x in range(8)] for y in range(8)]
+    # Colours and an alpha that change slowly, so that they compress, filtered or not.
+    ramps = [[(4 * x, 4 * y, 2 * (x ^ y), 255 - 2 * (x + y)) for x in range(64)] for y in range(63)]
+    masked = [("image", 64, 63, "rgb", 3, 8, "image"), ("smask", 64, 63, "gray", 1, 8, "image")]
     return [
         ("rgb.png", png(2, 2, 2, 8, quadrants), [("image", 2, 2, "rgb", 3, 8, "image")]),
         (
@@ -187,13 +190,20 @@ def samples():
         (
             "gray-key.png",
             png(2, 1, 0, 8, [[(0x80,), (0x00,)]], transparency=b"\x00\x80"),
-            [("image", 2, 1, "gray", 1, 8, "image"), ("smask", 2, 1, "gray", 1, 8, "image")],
+            [("image", 2, 1, "gray", 1, 8, "image"), ("smask", 2, 1, "gray", 1, 1, "image")],
         ),
         ("gray.jpg", jpeg(16, 8, [[(0,), (255,)]]), [("image", 16, 8, "gray", 1, 8, "jpeg")]),
         ("ycbcr.jpg", jpeg(16, 8, [[ycbcr(*RED), ycbcr(*BLUE)]]), [("image", 16, 8, "rgb", 3, 8, "jpeg")]),
+        # A palette with entries between opaque and transparent: the indices go into the PDF
+        # as they are, with an alpha of 8 bits.
+        (
+            "palette-alpha.png",
+            png(2, 1, 3, 2, [[(1,), (2,)]], palette=[GREEN, RED, BLUE, WHITE], transparency=b"\xff\xff\x00\x80"),
+            [("image", 2, 1, "index", 1, 2, "image"), ("smask", 2, 1, "gray", 1, 8, "image")],
+        ),
         # The same pixels with each filter type in turn: passed through, so poppler undoes the
-        # filters; and decoded by officewright, forced by a transparent colour that no pixel
-        # has. test_images.py compares the two renders.
+        # filters; and interlaced, so decoded by officewright. test_images.py compares the two
+        # renders.
         (
             "filtered.png",
             png(64, 63, 2, 8, noise, filters=(0, 1, 2, 3, 4)),
@@ -201,7 +211,7 @@ def samples():
         ),
         (
             "filtered-decoded.png",
-            png(64, 63, 2, 8, noise, transparency=b"\x00\x01\x00\x02\x00\x03", filters=(0, 1, 2, 3, 4)),
+            png(64, 63, 2, 8, noise, interlaced=True, filters=(0, 1, 2, 3, 4)),
             [("image", 64, 63, "rgb", 3, 8, "image")],
         ),
         (
@@ -210,6 +220,10 @@ def samples():
             jpeg(16, 8, [[(0, 255, 255, 255), (255, 0, 255, 255)]], adobe=0),
             [("image", 16, 8, "cmyk", 4, 8, "jpeg")],
         ),
+        # The same pixels with an alpha channel, with each filter type in turn: the colours
+        # and the alpha go into the PDF apart, still filtered; and interlaced, so decoded.
+        ("alpha-filtered.png", png(64, 63, 6, 8, ramps, filters=(0, 1, 2, 3, 4)), masked),
+        ("alpha-decoded.png", png(64, 63, 6, 8, ramps, interlaced=True, filters=(0, 1, 2, 3, 4)), masked),
     ]
 
 

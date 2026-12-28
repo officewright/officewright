@@ -84,6 +84,7 @@ import json
 import posixpath
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -206,6 +207,19 @@ class Tools:
     update: Callable[[Path, Path, Path], None]
 
 
+def failure(status: int, stderr: bytes) -> str:
+    """How a tool failed, from its status (subprocess gives a signal that killed it as a
+    negative one) and what it printed, if anything."""
+    ended = f"failed with exit status {status}"
+    if status < 0:
+        try:
+            ended = f"was killed by {signal.Signals(-status).name}"
+        except ValueError:
+            ended = f"was killed by signal {-status}"
+    printed = stderr.decode(errors="replace").strip()
+    return f"{ended}: {printed}" if printed else ended
+
+
 def run_tool(*args: str) -> str:
     try:
         done = subprocess.run(args, check=True, capture_output=True)
@@ -213,8 +227,7 @@ def run_tool(*args: str) -> str:
         package = "qpdf" if args[0] == "qpdf" else "poppler-utils"
         raise Refused(f"{args[0]} is not installed (apt install {package})") from error
     except subprocess.CalledProcessError as error:
-        message = error.stderr.decode(errors="replace").strip()
-        raise Refused(f"{' '.join(args)} failed: {message}") from error
+        raise Refused(f"{' '.join(args)} {failure(error.returncode, error.stderr)}") from error
     return done.stdout.decode("utf-8", errors="replace")
 
 
@@ -247,13 +260,12 @@ def tool_version(tool: str) -> str:
         raise Refused(f"{tool} is not installed (apt install poppler-utils)") from error
     except OSError as error:
         raise Refused(f"{tool} cannot be started: {error.strerror}") from error
-    printed = done.stderr.decode(errors="replace")
-    match = re.search(r"version ([0-9.]+)", printed)
+    match = re.search(r"version ([0-9.]+)", done.stderr.decode(errors="replace"))
     if match:
         return match.group(1)
     # A tool that lacks a shared library, for example, ends before it prints its version.
     if done.returncode != 0:
-        raise Refused(f"{tool} -v failed with exit status {done.returncode}: {printed.strip()}")
+        raise Refused(f"{tool} -v {failure(done.returncode, done.stderr)}")
     return "unknown"
 
 

@@ -150,7 +150,7 @@ tests/corpus-tools/     tests of make-rule-docs.py and corpus-import.py, that ev
 tests/scripts/          tests of scripts/check-added-files.sh and scripts/check-corpus-size.py in throwaway git
                         repositories, of .githooks/pre-commit and scripts/nightly.sh's parts with a fake cargo, of
                         scripts/merge-main.py with a fake corpus runner, and of what the start of scripts/check.sh
-                        makes of CORPUS_JOBS (Python)
+                        makes of CORPUS_JOBS and of the steps it runs beside others (Python)
 tests/fonts/            unmodified OFL test fonts with their license files, listed in THIRD-PARTY-NOTICES.md;
                         outside every crate, so never published
 tests/fonts-word/       OFL fonts installed for Word when it renders references, with their license files, listed
@@ -411,7 +411,7 @@ The agent must not decide these alone:
 
 ## Quality gates
 
-`scripts/check.sh` (every PR on Linux and Windows, and nightly on macOS; a few minutes), failing on the first error:
+`scripts/check.sh` (every PR on Linux and Windows, and nightly on macOS; a few minutes), failing on the first error. The steps marked `&` need no build: they start before clippy and run beside it and the tests, and before the corpus runner, whose time-outs want the machine to itself, the script waits for them, prints the output of each whole, those that failed last, and fails naming every one that did (`beside` and `finish_beside` in the script, tested with each step broken in `tests/scripts/test_check.py`):
 
 ```
 cargo fmt --all --check
@@ -423,18 +423,18 @@ cargo test --workspace --all-features
 cargo fmt --check and cargo clippy -D warnings on the fuzz/ workspace (Linux/macOS; cargo-fuzz does not run on Windows)
 cargo deny check && cargo machete
 cargo package --list -p officewright-pdf, -font, -layout, -cli: no third-party data in the published crates
-typos && taplo fmt --check && shellcheck scripts/*.sh .githooks/pre-commit && actionlint
-scripts/check-corpus-size.py: every file of tests/corpus at most 1 MB, tests/corpus at most 100 MB
-scripts/check-added-files.sh: no tracked Python bytecode, no file naming a home directory; its tests, those of
-  check-corpus-size.py, of merge-main.py, of nightly.sh's parts, of the pre-commit hook and of check.sh's
-  CORPUS_JOBS in tests/scripts
-tests/corpus-tools (Python unittest): committed rule documents and their SOURCES.md rows equal make-rule-docs.py output;
+& typos; taplo fmt --check; shellcheck scripts/*.sh .githooks/pre-commit; actionlint
+& scripts/check-corpus-size.py: every file of tests/corpus at most 1 MB, tests/corpus at most 100 MB
+& scripts/check-added-files.sh: no tracked Python bytecode, no file naming a home directory
+& tests/scripts (Python unittest): check-added-files.sh, check-corpus-size.py, merge-main.py, nightly.sh's parts, the
+  pre-commit hook, and check.sh's CORPUS_JOBS and the steps it runs beside others
+& tests/corpus-tools (Python unittest): committed rule documents and their SOURCES.md rows equal make-rule-docs.py output;
   corpus-import.py refusals; every file in tests/fonts and tests/fonts-word is listed with its SHA-256 in
   THIRD-PARTY-NOTICES.md, and check-test-fonts.sh's pins are its; the symbol, DMAP and subscript fonts are
   what make-symbol-font.py, make-dmap-font.py and make-subscript-fonts.py write
 tests/corpus-tools/poppler (Linux, macOS): fonts corpus-import.py embeds are what poppler draws; the links it reads
   are the ones qpdf's JSON gives
-tests/corpus-tools/test_make_reference.ps1 (Windows): a Word step that hangs is stopped, checked and never waited on forever
+& tests/corpus-tools/test_make_reference.ps1 (Windows): a Word step that hangs is stopped, checked and never waited on forever
 scripts/install-capi.sh target/capi --debug, copy the header, git diff --exit-code crates/officewright-ffi/include/officewright.h
 scripts/check-capi.sh target/capi (release.yml runs the same script on every unpacked archive):
   installed files; officewright.pc is relocatable; macOS install name is @rpath/...
@@ -447,7 +447,8 @@ PDF output of officewright text-to-pdf (tests/pdf-output): qpdf --check without 
   whole font; characters that share a glyph read back through ActualText; the example primitives' page in both fonts:
   qpdf --check, pdffonts, pdftotext reads every text as written (ligatures, small capitals, a cluster of three glyphs),
   pdftoppm renders the subset exactly as the whole font and the shapes, colours and clips where the page puts them;
-  the example images' page: pdfimages lists every JPEG and PNG as passed through or decoded with a soft mask, pdftoppm
+  the example images' page: pdfimages lists every JPEG and PNG as passed through, with a soft mask where its alpha
+  needs one, or with its colours and alpha taken apart or decoded, pdftoppm
   shows their colours and transparency, a PNG with every filter type renders the same decoded by officewright as
   unfiltered by poppler, the committed fuzz seeds equal images.py's output; the example synthetic's page: qpdf --check,
   pdftotext reads every line, pdftoppm shows synthetic italic slanted by a third and synthetic bold bolder; the example
