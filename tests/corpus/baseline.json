@@ -3274,7 +3274,7 @@
     "tests/corpus/word-rules/E-vml-crop-rotate.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9394,
+      "ssim_mean": 0.966,
       "ssim_min": 0.9039,
       "text_score": 1.0
     },
