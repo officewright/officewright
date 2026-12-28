@@ -46,6 +46,22 @@ const BAR_TAB_WIDTH: Pt = Pt(0.14);
 pub(crate) const NOT_AROUND_FRAME_FLOATS: &str = "text does not wrap around the floating \
     objects of headers, footers and notes yet: it runs over or under them";
 
+/// What is reported of a picture turned by a quarter, in a line of text or with text around
+/// it, which Word gives the room of its turned frame.
+const ROOM_OF_UPRIGHT_FRAME: &str = "text leaves pictures turned by about 90 or 270 degrees the \
+    room of their upright frame, not of the turned one: they may cover text";
+
+/// Whether `content` is a picture that Word gives the room of its turned frame, another one
+/// than that of its frame of `size`: the frame of a picture turned by 90, 270 and -90 degrees,
+/// but not by 30 (`E-picture-turned` cases 01 to 12). That the frame turns from 45 degrees on
+/// is a hypothesis, which no Word render shows yet.
+fn takes_turned_room(content: &ObjectContent, size: Size) -> bool {
+    let ObjectContent::Picture(picture) = content else {
+        return false;
+    };
+    size.width() != size.height() && (45.0..135.0).contains(&picture.rotation().rem_euclid(180.0))
+}
+
 /// The most glyphs a tab leader is drawn with. A longer one, which only a tiny font in a
 /// wide tab makes, is drawn as a dotted, dashed or solid line instead, and reported.
 const MAX_LEADER_GLYPHS: usize = 4096;
@@ -1837,6 +1853,9 @@ impl Painting<'_, '_, '_> {
             return;
         };
         let (x, y) = float_position(object, &page, anchor);
+        if object.wrap() != Wrap::None && takes_turned_room(object.content(), object.size()) {
+            self.report_room_of_upright_frame();
+        }
         let points = self.exclusions.as_ref().map_or(0, |(_, points)| *points);
         match (
             &mut self.exclusions,
@@ -1901,6 +1920,9 @@ impl Painting<'_, '_, '_> {
         let Some(Inline::Object(object)) = inline_at(self.paragraph.inlines(), path) else {
             return;
         };
+        if takes_turned_room(object.content(), object.size()) {
+            self.report_room_of_upright_frame();
+        }
         let extent = object.effect_extent();
         let raise = if object.raised_by_space_before() {
             raise
@@ -1912,6 +1934,14 @@ impl Painting<'_, '_, '_> {
             y: Pt(top + extent.top().0 - raise),
         };
         self.content(item, object.content(), (at, object.size()), out);
+    }
+
+    fn report_room_of_upright_frame(&mut self) {
+        self.fonts.report_once(
+            ReportKind::FeatureUnsupported,
+            self.location,
+            ROOM_OF_UPRIGHT_FRAME.to_owned(),
+        );
     }
 
     /// Adds to `out` what `content`, shown by the object of item `item`, draws in its

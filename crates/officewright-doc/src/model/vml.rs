@@ -363,7 +363,9 @@ impl<'a> VmlPicture<'a> {
         crop(self.shape, &self.document.names, &mut |_, _, _| {})
     }
 
-    /// The rotation clockwise, in degrees (`rotation` of its `style`).
+    /// The rotation clockwise, in degrees (`rotation` of its `style`). Word turns the
+    /// picture first and mirrors it then, so one that is mirrored one way only shows turned
+    /// counter-clockwise.
     pub fn rotation(self) -> f64 {
         self.style()
             .read("rotation", angle, &mut |_, _, _| {})

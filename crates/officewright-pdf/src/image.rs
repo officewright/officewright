@@ -887,13 +887,15 @@ impl Image {
                 // The part is the lower right of the JPEG file's image. The form's space is
                 // the part in pixels, and what is before the part lies outside its box.
                 let (width, height) = (inner.width, inner.height);
-                let content = draw_operators(
-                    0,
+                let matrix = [
+                    cut.width.into(),
+                    0.0,
+                    0.0,
+                    cut.height.into(),
                     -f64::from(cut.left),
                     0.0,
-                    cut.width.into(),
-                    cut.height.into(),
-                );
+                ];
+                let content = draw_operators(0, matrix);
                 let entries = format!(
                     " /Type /XObject /Subtype /Form /BBox [0 0 {width} {height}] \
                      /Matrix [{} 0 0 {} 0 0] /Resources << /XObject << /Im0 {} 0 R >> >>",
@@ -2515,16 +2517,11 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-/// The operators that draw an image resource `/Im<resource>` into the rectangle with its
-/// lower-left corner at (`x`, `y`): an image fills the unit square of its space.
-pub(crate) fn draw_operators(resource: usize, x: f64, y: f64, width: f64, height: f64) -> String {
-    format!(
-        "q\n{} 0 0 {} {} {} cm\n/Im{resource} Do\nQ\n",
-        number(width),
-        number(height),
-        number(x),
-        number(y)
-    )
+/// The operators that draw an image resource `/Im<resource>` where `matrix` takes the unit
+/// square, which an image fills in its own space.
+pub(crate) fn draw_operators(resource: usize, matrix: [f64; 6]) -> String {
+    let matrix = matrix.map(number).join(" ");
+    format!("q\n{matrix} cm\n/Im{resource} Do\nQ\n")
 }
 
 #[cfg(test)]
@@ -3107,6 +3104,9 @@ pub(crate) mod tests {
         let file = |width| Image::from_bytes(Png::new(width, 7, 0, 1).encode()).unwrap();
         assert_eq!(digest(&image), digest(file(9)));
         assert_ne!(digest(&image), digest(file(8)));
+        // The same part of another file is told apart by the file.
+        let elsewhere = part_of(&Png::new(8, 7, 0, 1), [3, 2, 5, 4]).unwrap();
+        assert_ne!(digest(&part), digest(&elsewhere));
         for other in [[2, 2, 5, 4], [3, 1, 5, 4], [3, 2, 4, 4], [3, 2, 5, 3]] {
             let other = part_of(&png, other).unwrap();
             assert_ne!(part, other);

@@ -573,12 +573,21 @@ impl<'a> Translator<'a> {
                 "a VML picture's text (v:textbox) is left out, here and wherever else the document has some",
             );
         }
+        // Word turns a VML picture first and mirrors it then, where the IR, as DrawingML, has
+        // it mirrored first: mirrored one way, it is turned the other way round
+        // (`word-rules/E-picture-turned.docx`, case 13); mirrored both ways, the same way.
+        let (across, down) = (picture.flip_horizontal(), picture.flip_vertical());
+        let rotation = if across == down {
+            picture.rotation()
+        } else {
+            -picture.rotation()
+        };
         let content = ir::ObjectContent::Picture(
             ir::Picture::new(image)
                 .with_crop(picture.crop().map(crop))
-                .with_rotation(picture.rotation())
-                .with_flip_horizontal(picture.flip_horizontal())
-                .with_flip_vertical(picture.flip_vertical()),
+                .with_rotation(rotation)
+                .with_flip_horizontal(across)
+                .with_flip_vertical(down),
         );
         let size = ir::Size::new(width, height);
         Some(match picture.anchor() {

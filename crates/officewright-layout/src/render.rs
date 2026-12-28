@@ -13,6 +13,7 @@ use officewright_font::{FaceId, FontBook, FontOrigin, GlyphId};
 use officewright_pdf as pdf;
 
 use self::images::{Cropped, Images};
+use self::turn::Turn;
 use crate::display::{
     DisplayItem, DrawnGlyph, GlyphItem, ImageItem, LineItem, LineStyle, Point, UnderlineDashes,
 };
@@ -25,6 +26,7 @@ use crate::shape::Shaper;
 
 mod images;
 mod metafiles;
+mod turn;
 
 /// The most pages a document is laid out on unless [`RenderOptions`] say otherwise.
 pub const DEFAULT_MAX_PAGES: usize = 100_000;
@@ -567,6 +569,7 @@ impl Painter<'_, '_, '_> {
                 Drawn::Image(image, at) => {
                     pdf_page.draw_image(&image, at.0, at.1, at.2, at.3)?;
                 }
+                Drawn::Turned(image, matrix) => pdf_page.draw_image_placed(&image, matrix)?,
                 Drawn::PushClip(path) => pdf_page.push_clip(&path)?,
                 Drawn::PopClip => pdf_page.pop_clip()?,
             }
@@ -886,27 +889,45 @@ impl Painter<'_, '_, '_> {
     /// (`word-rules/E-vml-crop-rotate.docx`, cases 02 to 07); a grey box of the part of its
     /// frame on the page when its format cannot be drawn, or when the frame or the image is
     /// larger than a PDF holds, which is reported; nothing when it has no width or height or
-    /// is wholly off the page. A crop that leaves nothing is not followed, and is reported. A
-    /// rotation or mirroring is not drawn yet, and is reported.
+    /// is wholly off the page. All of it is turned and mirrored about the frame's centre
+    /// ([`Turn`]). A crop that leaves nothing is not followed, and is reported.
     fn image(&mut self, item: &ImageItem, flip: impl Fn(Pt) -> Pt, page: Area) -> Vec<Drawn> {
         let (left, width, height) = (item.at.x.0, item.width.0, item.height.0);
         let bottom = flip(Pt(item.at.y.0 + height)).0;
         let corner = (left + width, bottom + height);
-        if width < MIN_PICTURE || height < MIN_PICTURE || !page.reaches((left, bottom), corner, 0.0)
-        {
+        if width < MIN_PICTURE || height < MIN_PICTURE {
             return Vec::new();
         }
-        if item.rotation != 0.0 || item.flip_horizontal || item.flip_vertical {
-            self.unsupported("turned or mirrored pictures are drawn upright and not mirrored");
-        }
         let frame = (Pt(left), Pt(bottom), Pt(width), Pt(height));
-        let visible = page.clip(left, bottom, width, height);
-        // The box of the whole image: `None` when the crop leaves nothing of it.
-        let whole = item.crop.map_or(Some(frame), |crop| uncropped(frame, crop));
         let metafile = self
             .document
             .image(item.image)
             .filter(|data| matches!(data.format(), ImageFormat::Emf | ImageFormat::Wmf));
+        // Vector graphics are drawn upright.
+        let asked = Turn::of(item, frame);
+        let turn = asked.filter(|_| metafile.is_none());
+        // The part of the upright frame on the page, and that of the frame as it is drawn:
+        // `None` also for one that only touches the page.
+        let visible = page.clip(left, bottom, width, height);
+        let shown = match turn {
+            Some(turn) => turn.on_page(frame, page.width, page.height),
+            None => visible.map(rectangle),
+        };
+        let reaches = match turn {
+            Some(_) => shown.is_some(),
+            None => page.reaches((left, bottom), corner, 0.0),
+        };
+        if !reaches {
+            return Vec::new();
+        }
+        if asked.is_some() && turn.is_none() {
+            self.unsupported(
+                "turned or mirrored EMF and WMF pictures are drawn upright and not mirrored",
+            );
+        }
+        let holds = |at: Bounds| turn.map_or_else(|| pdf_holds(at), |turn| turn.pdf_holds(at));
+        // The box of the whole image: `None` when the crop leaves nothing of it.
+        let whole = item.crop.map_or(Some(frame), |crop| uncropped(frame, crop));
         if let Some(data) = metafile {
             let Some(visible) = visible else {
                 return Vec::new();
@@ -928,7 +949,7 @@ impl Painter<'_, '_, '_> {
             if drawn.is_some() && whole.is_none() {
                 self.unsupported("pictures cropped to nothing are drawn whole");
             }
-            return drawn.unwrap_or_else(|| grey_box(Some(visible)));
+            return drawn.unwrap_or_else(|| grey_box(Some(rectangle(visible))));
         }
         let document = self.document;
         let load = || image_data(document, item.image);
@@ -951,18 +972,18 @@ impl Painter<'_, '_, '_> {
             }
         };
         let image = image.map_err(|why| self.unsupported(why)).ok();
-        let Some(image) = image.filter(|_| pdf_holds(frame) && pdf_holds(at)) else {
-            if !pdf_holds(frame) {
+        let Some(image) = image.filter(|_| holds(frame) && holds(at)) else {
+            if !holds(frame) {
                 self.unsupported(format!(
                     "pictures larger than {PDF_LIMIT} pt or reaching farther from the page's \
                      corner, more than a PDF holds, are drawn as grey boxes"
                 ));
-            } else if !pdf_holds(at) {
+            } else if !holds(at) {
                 self.unsupported(ENLARGED);
             }
-            return grey_box(visible);
+            return grey_box(shown);
         };
-        if at.2.0 < MIN_PICTURE || at.3.0 < MIN_PICTURE {
+        if at.2.0 < MIN_PICTURE || at.3.0 < MIN_PICTURE || turn.is_some() && Turn::too_small(at) {
             return Vec::new();
         }
         match uncut {
@@ -976,15 +997,15 @@ impl Painter<'_, '_, '_> {
             ),
             None => {}
         }
+        let picture = match turn {
+            Some(turn) => Drawn::Turned(image, turn.matrix(at)),
+            None => Drawn::Image(image, at),
+        };
         if !reaches_past(at, frame) {
-            return vec![Drawn::Image(image, at)];
+            return vec![picture];
         }
-        visible.map_or_else(Vec::new, |(x, y, w, h)| {
-            vec![
-                Drawn::PushClip(pdf::GraphicsPath::rect(x, y, w, h)),
-                Drawn::Image(image, at),
-                Drawn::PopClip,
-            ]
+        shown.map_or_else(Vec::new, |path| {
+            vec![Drawn::PushClip(path), picture, Drawn::PopClip]
         })
     }
 
@@ -1039,10 +1060,15 @@ fn too_thick() -> String {
     )
 }
 
-/// The grey box of the part of a picture's frame that is on the page, `visible`.
-fn grey_box(visible: Option<Bounds>) -> Vec<Drawn> {
-    visible
-        .map(|(x, y, w, h)| Drawn::Fill(pdf::GraphicsPath::rect(x, y, w, h), PLACEHOLDER))
+/// The path around a box.
+fn rectangle((left, bottom, width, height): Bounds) -> pdf::GraphicsPath {
+    pdf::GraphicsPath::rect(left, bottom, width, height)
+}
+
+/// The grey box of the part of a picture's frame that is on the page, `shown`.
+fn grey_box(shown: Option<pdf::GraphicsPath>) -> Vec<Drawn> {
+    shown
+        .map(|path| Drawn::Fill(path, PLACEHOLDER))
         .into_iter()
         .collect()
 }
@@ -1054,6 +1080,9 @@ enum Drawn {
     Stroke(pdf::GraphicsPath, pdf::Stroke),
     /// An image, with its box: left, bottom, width and height.
     Image(pdf::Image, (Pt, Pt, Pt, Pt)),
+    /// An image turned or mirrored, with the matrix that takes the unit square to where it
+    /// goes.
+    Turned(pdf::Image, [f64; 6]),
     /// Keeps what follows, up to the next `PopClip`, to a path.
     PushClip(pdf::GraphicsPath),
     PopClip,
@@ -2385,6 +2414,11 @@ mod tests {
                 Drawn::PushClip(path) => format!("clip {path:?}"),
                 Drawn::PopClip => "end".to_owned(),
                 Drawn::Image(_, at) => format!("image {}", rounded(&[*at]).concat()),
+                Drawn::Turned(_, matrix) => {
+                    // Without the sign of a zero.
+                    let matrix = matrix.map(|value| format!("{:.2}", value + 0.0));
+                    format!("turned {}", matrix.join(" "))
+                }
                 _ => "other".to_owned(),
             })
             .collect()
@@ -2811,7 +2845,9 @@ mod tests {
         drawn
             .iter()
             .filter_map(|item| match item {
-                Drawn::Image(image, _) => Some((image.width(), image.height())),
+                Drawn::Image(image, _) | Drawn::Turned(image, _) => {
+                    Some((image.width(), image.height()))
+                }
                 _ => None,
             })
             .collect()
@@ -2893,6 +2929,26 @@ mod tests {
         // Nothing is cut off a picture whose crop only adds room.
         let (drawn, all) = cropped(&document, jpeg, Crop::default().with_left(-0.5));
         assert_eq!((sizes(&drawn), all.len()), (vec![(8, 8)], 0));
+    }
+
+    /// What `item` of `document` draws, as `clipped` writes it, and the messages of the report.
+    fn turned(document: &Document, item: ImageItem) -> (Vec<String>, Vec<String>) {
+        let items = [DisplayItem::Image(item)];
+        let (drawn, report) = painted(document, crate::testing::minimal(), &items);
+        let all = messages(&report).iter().map(ToString::to_string).collect();
+        (clipped(&drawn), all)
+    }
+
+    /// The path through `points`, closed, as `clipped` writes a clip to it.
+    fn clip_through(points: &[(f64, f64)]) -> String {
+        let mut points = points.iter();
+        let (x, y) = points.next().expect("a point");
+        let mut path = pdf::GraphicsPath::new(Pt(*x), Pt(*y));
+        for (x, y) in points {
+            path.line_to(Pt(*x), Pt(*y));
+        }
+        path.close();
+        format!("clip {path:?}")
     }
 
     #[test]
@@ -2995,36 +3051,253 @@ mod tests {
     }
 
     #[test]
-    fn a_turned_or_mirrored_image_is_drawn_upright_and_reported() {
+    fn pictures_are_turned_and_mirrored_about_the_centre_of_their_frame() {
         let mut document = Document::default();
         let png = document.add_image(crate::ir::ImageData::new(ImageFormat::Png, PIXEL.to_vec()));
-        let plain = picture(png, 10.0, 20.0, 40.0, 40.0);
-        let items = [
-            ImageItem {
-                rotation: 90.0,
-                ..plain
-            },
+        // 40 by 20 pt around (50, 100).
+        let plain = picture(png, 30.0, 90.0, 40.0, 20.0);
+        let item = |rotation: f64, flip_horizontal: bool, flip_vertical: bool| ImageItem {
+            rotation,
+            flip_horizontal,
+            flip_vertical,
+            ..plain
+        };
+        let cases = [
+            // Word's PDF of E-vml-crop-rotate, cases 08 and 09: a picture turned by 90 degrees
+            // is as wide as its frame is high, around the same centre; clockwise, its lower
+            // left corner is the upper left one then.
+            (
+                item(90.0, false, false),
+                "0.00 -40.00 20.00 0.00 40.00 120.00",
+            ),
+            (
+                item(-270.0, false, false),
+                "0.00 -40.00 20.00 0.00 40.00 120.00",
+            ),
+            (
+                item(450.0, false, false),
+                "0.00 -40.00 20.00 0.00 40.00 120.00",
+            ),
+            (
+                item(180.0, false, false),
+                "-40.00 0.00 0.00 -20.00 70.00 110.00",
+            ),
+            (
+                item(270.0, false, false),
+                "0.00 40.00 -20.00 0.00 60.00 80.00",
+            ),
+            // Cases 10 to 12: left to right, top to bottom, and both.
+            (item(0.0, true, false), "-40.00 0.00 0.00 20.00 70.00 90.00"),
+            (
+                item(0.0, false, true),
+                "40.00 0.00 0.00 -20.00 30.00 110.00",
+            ),
+            (
+                item(0.0, true, true),
+                "-40.00 0.00 0.00 -20.00 70.00 110.00",
+            ),
+            // Mirrored first, then turned.
+            (item(90.0, true, false), "0.00 40.00 20.00 0.00 40.00 80.00"),
+            (
+                item(90.0, false, true),
+                "0.00 -40.00 -20.00 0.00 60.00 120.00",
+            ),
+            // Any angle: 30 degrees clockwise.
+            (
+                item(30.0, false, false),
+                "34.64 -20.00 10.00 17.32 27.68 101.34",
+            ),
+        ];
+        for (item, matrix) in cases {
+            let (drawn, all) = turned(&document, item);
+            assert_eq!(drawn, [format!("turned {matrix}")]);
+            assert!(all.is_empty(), "{all:?}");
+        }
+        // A whole turn is none.
+        for rotation in [0.0, 360.0, -720.0] {
+            let (drawn, _) = turned(&document, item(rotation, false, false));
+            assert_eq!(drawn, ["image 30.00 90.00 40.00 20.00"]);
+        }
+    }
+
+    #[test]
+    fn a_cropped_picture_is_cut_before_it_is_turned_or_mirrored() {
+        let mut document = Document::default();
+        let jpeg = document.add_image(crate::ir::ImageData::new(ImageFormat::Jpeg, JPEG.to_vec()));
+        let half = ImageItem {
+            crop: Some(Crop::default().with_left(0.5)),
+            ..picture(jpeg, 30.0, 90.0, 40.0, 20.0)
+        };
+        // The right half of the image fills the frame, so the whole of it is 80 pt wide,
+        // from 40 pt left of the frame. Mirrored, those 40 pt are right of the frame.
+        let (drawn, all) = turned(
+            &document,
             ImageItem {
                 flip_horizontal: true,
-                ..plain
+                ..half
             },
+        );
+        let frame = [(70.0, 90.0), (30.0, 90.0), (30.0, 110.0), (70.0, 110.0)];
+        assert_eq!(
+            drawn,
+            [
+                clip_through(&frame),
+                "turned -80.00 0.00 0.00 20.00 110.00 90.00".to_owned(),
+                "end".to_owned()
+            ]
+        );
+        let hidden = "the parts cut off cropped JPEG pictures that are damaged or of a rare kind are \
+                      hidden, but stay in the PDF";
+        assert_eq!(all, [hidden]);
+        // Turned by a quarter, they are above it, and the clip turns with the picture.
+        let (drawn, _) = turned(
+            &document,
             ImageItem {
-                flip_vertical: true,
-                ..plain
+                rotation: 90.0,
+                ..half
             },
-        ];
-        for item in items {
-            let (drawn, report) = painted(
-                &document,
-                crate::testing::minimal(),
-                &[DisplayItem::Image(item)],
-            );
-            assert_eq!(clipped(&drawn), ["image 10.00 140.00 40.00 40.00"]);
+        );
+        let frame = [(40.0, 120.0), (40.0, 80.0), (60.0, 80.0), (60.0, 120.0)];
+        assert_eq!(
+            drawn,
+            [
+                clip_through(&frame),
+                "turned 0.00 -80.00 20.00 0.00 40.00 160.00".to_owned(),
+                "end".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn the_part_cut_out_of_an_image_is_turned_and_mirrored_too() {
+        let mut document = Document::default();
+        let mut add = |format, data| document.add_image(crate::ir::ImageData::new(format, data));
+        let png = add(ImageFormat::Png, images::tests::png(8, 8));
+        let jpeg = add(ImageFormat::Jpeg, images::tests::jpeg());
+        for image in [png, jpeg] {
+            let half = ImageItem {
+                crop: Some(Crop::default().with_left(0.5)),
+                ..picture(image, 30.0, 90.0, 40.0, 20.0)
+            };
+            let quarter = ImageItem {
+                rotation: 90.0,
+                ..half
+            };
+            let mirrored = ImageItem {
+                flip_horizontal: true,
+                ..half
+            };
+            // The part fills the frame, so that nothing is left to clip or to report.
+            for (item, matrix) in [
+                (quarter, "0.00 -40.00 20.00 0.00 40.00 120.00"),
+                (mirrored, "-40.00 0.00 0.00 20.00 70.00 90.00"),
+            ] {
+                let expected = (vec![format!("turned {matrix}")], vec![]);
+                assert_eq!(turned(&document, item), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_turned_or_mirrored_metafile_is_drawn_upright_and_reported() {
+        let black: &[(u32, &[i32])] = &[(37, &[i32::MIN | 4]), (43, &[0, 0, 50, 100])];
+        let mut document = Document::default();
+        let data = crate::testing::emf(100, 100, black);
+        let emf = document.add_image(crate::ir::ImageData::new(ImageFormat::Emf, data));
+        let plain = picture(emf, 10.0, 20.0, 40.0, 20.0);
+        let (upright, all) = turned(&document, plain);
+        assert_eq!(upright[0], clip(10.0, 160.0, 40.0, 20.0));
+        assert!(all.is_empty(), "{all:?}");
+        let quarter = ImageItem {
+            rotation: 90.0,
+            ..plain
+        };
+        let across = ImageItem {
+            flip_horizontal: true,
+            ..plain
+        };
+        let down = ImageItem {
+            flip_vertical: true,
+            ..plain
+        };
+        let said = "turned or mirrored EMF and WMF pictures are drawn upright and not mirrored";
+        for item in [quarter, across, down] {
             assert_eq!(
-                messages(&report),
-                ["turned or mirrored pictures are drawn upright and not mirrored"]
+                turned(&document, item),
+                (upright.clone(), vec![said.into()])
             );
         }
+        // Off the page as it is drawn: nothing, and nothing to report.
+        let past = ImageItem {
+            rotation: 90.0,
+            ..picture(emf, -45.0, 90.0, 40.0, 60.0)
+        };
+        assert_eq!(turned(&document, past), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_turned_picture_is_kept_to_the_page_and_to_what_a_pdf_holds() {
+        let mut document = Document::default();
+        let png = document.add_image(crate::ir::ImageData::new(ImageFormat::Png, PIXEL.to_vec()));
+        let gif = document.add_image(crate::ir::ImageData::new(
+            ImageFormat::Other("gif".into()),
+            vec![1, 2],
+        ));
+        let quarter = |image, x, y, width, height| ImageItem {
+            rotation: 90.0,
+            ..picture(image, x, y, width, height)
+        };
+        let paths = |item: ImageItem| {
+            let items = [DisplayItem::Image(item)];
+            let (drawn, report) = painted(&document, crate::testing::minimal(), &items);
+            let paths: Vec<_> = fills(&drawn).into_iter().map(|(path, _)| path).collect();
+            (paths, drawn.len(), messages(&report).len())
+        };
+        // Its frame is off the page, left of it, but turned it reaches 15 pt into it; and
+        // the other way round.
+        let (drawn, _) = turned(&document, quarter(png, -15.0, 90.0, 20.0, 60.0));
+        assert_eq!(drawn, ["turned 0.00 -20.00 60.00 0.00 -35.00 90.00"]);
+        let (drawn, _) = turned(&document, quarter(png, -45.0, 90.0, 60.0, 20.0));
+        assert!(drawn.is_empty(), "{drawn:?}");
+        // The grey box of a picture no PDF takes is turned and cut to the page.
+        let (boxes, count, _) = paths(quarter(gif, -15.0, 90.0, 20.0, 60.0));
+        let part = [(0.0, 70.0), (25.0, 70.0), (25.0, 90.0), (0.0, 90.0)];
+        assert_eq!((count, boxes.len()), (1, 1));
+        assert_eq!(format!("clip {:?}", boxes[0]), clip_through(&part));
+        // Larger than a PDF holds: a grey box over the page, and a note.
+        let (boxes, count, notes) = paths(ImageItem {
+            rotation: 45.0,
+            ..picture(png, -20_000.0, -20_000.0, 40_000.0, 40_000.0)
+        });
+        assert_eq!((boxes.len(), count, notes), (1, 1, 1));
+        // Within what a PDF holds upright, but not turned: a corner is 37,627 pt to the right.
+        let wide = picture(png, -1_000.0, -15_900.0, 32_000.0, 32_000.0);
+        let (drawn, all) = turned(&document, wide);
+        assert_eq!(
+            drawn,
+            ["image -1000.00 -15900.00 32000.00 32000.00"],
+            "{all:?}"
+        );
+        assert!(all.is_empty(), "{all:?}");
+        let (boxes, count, notes) = paths(ImageItem {
+            rotation: 45.0,
+            ..wide
+        });
+        assert_eq!((boxes.len(), count, notes), (1, 1, 1));
+        // The same upwards alone: the highest corner is 37,627 pt up, none is past 22,677 pt
+        // to a side.
+        let high = picture(png, -15_950.0, -30_800.0, 32_000.0, 32_000.0);
+        let (drawn, all) = turned(&document, high);
+        assert_eq!(drawn, ["image -15950.00 -1000.00 32000.00 32000.00"]);
+        assert!(all.is_empty(), "{all:?}");
+        let (boxes, count, notes) = paths(ImageItem {
+            rotation: 45.0,
+            ..high
+        });
+        assert_eq!((boxes.len(), count, notes), (1, 1, 1));
+        // Too narrow to show anything.
+        let (drawn, all) = turned(&document, quarter(png, 10.0, 10.0, 0.01, 10.0));
+        assert_eq!((drawn.len(), all.len()), (0, 0));
     }
 
     /// 32 by 32 pixels, interlaced: every row has the same byte everywhere, and the filter
@@ -3366,6 +3639,78 @@ mod tests {
         };
         let drawn = painter.drawn(Pt(100.0), Pt(200.0), items);
         (drawn, painter.paint(Pt(100.0), Pt(200.0), items))
+    }
+
+    #[test]
+    fn a_pdf_takes_every_turned_picture_the_painter_draws() {
+        // At and around the limits of what a PDF holds, turned and mirrored, whole and
+        // cropped: an error of officewright-pdf would leave the document without its PDF.
+        let mut document = Document::default();
+        let png = document.add_image(crate::ir::ImageData::new(ImageFormat::Png, PIXEL.to_vec()));
+        let jpeg = document.add_image(crate::ir::ImageData::new(ImageFormat::Jpeg, JPEG.to_vec()));
+        let book = crate::testing::book(vec![crate::testing::minimal()]);
+        let sides = [
+            0.01,
+            0.01 + 1e-9,
+            0.02,
+            50.0,
+            PDF_LIMIT - 1e-9,
+            PDF_LIMIT,
+            40_000.0,
+        ];
+        let places = [-PDF_LIMIT, -16_383.5, -0.005, 0.0, 99.99];
+        let turns = [
+            1e-7,
+            30.0,
+            32.0,
+            45.0,
+            90.0,
+            180.0,
+            270.0,
+            359.999_999,
+            -1e300,
+        ];
+        let crops = [
+            None,
+            Some(Crop::default().with_left(0.5)),
+            Some(Crop::default().with_top(0.999_9)),
+            Some(Crop::default().with_right(-3.0)),
+        ];
+        let mut drawn = 0;
+        for (image, crop) in [png, jpeg].into_iter().flat_map(|i| crops.map(|c| (i, c))) {
+            let mut items = Vec::new();
+            for (width, height) in sides.iter().flat_map(|w| sides.map(|h| (*w, h))) {
+                for (x, y) in places.iter().flat_map(|x| places.map(|y| (*x, y))) {
+                    items.extend(turns.map(|rotation| {
+                        DisplayItem::Image(ImageItem {
+                            crop,
+                            rotation,
+                            flip_horizontal: rotation == 30.0,
+                            ..picture(image, x, y, width, height)
+                        })
+                    }));
+                }
+            }
+            let mut fonts = Fonts::new(&book);
+            let mut painter = Painter {
+                document: &document,
+                fonts: &mut fonts,
+                pdf_fonts: HashMap::new(),
+                images: Images::default(),
+                pdf: pdf::Document::new(),
+                notes: Notes::default(),
+                links: Links::default(),
+            };
+            let page = painter.drawn(Pt(100.0), Pt(200.0), &items);
+            drawn += page
+                .iter()
+                .filter(|item| matches!(item, Drawn::Turned(..)))
+                .count();
+            painter
+                .paint(Pt(100.0), Pt(200.0), &items)
+                .unwrap_or_else(|err| panic!("{crop:?}: {err}"));
+        }
+        assert!(drawn > 1000, "{drawn} turned pictures");
     }
 
     /// The start of a glyph run and the offsets of its glyphs.
