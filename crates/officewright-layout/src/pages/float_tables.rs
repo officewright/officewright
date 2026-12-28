@@ -1,4 +1,4 @@
-//! The floating tables of the body and its endnotes (`crate::ir::TablePosition`): each is drawn on the page
+//! The floating tables of the body (`crate::ir::TablePosition`): each is drawn on the page
 //! of the first line of the paragraph after it, its anchor, where its position says
 //! ([`display::table_position`]), and the lines of that paragraph and of those after it on
 //! the page go around it as around a picture wrapped square (`crate::wrap`). Word's
@@ -275,8 +275,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let height = table.drawn.height.0;
             if from_paragraph(table) {
                 // One moved up to end on the page reaches below the text where that ends at
-                // the page's edge, as with a bottom margin of nothing, or as that of
-                // endnotes may (`Pager::bottom_of`).
+                // the page's edge, as with a bottom margin of nothing.
                 place.raised || place.at.1 + height > bottom + super::EPSILON
             } else {
                 height > page_height + super::EPSILON

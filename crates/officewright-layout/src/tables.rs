@@ -209,8 +209,12 @@ pub(crate) fn positioned(table: &Table, depth: usize) -> bool {
                 })
 }
 
-/// Reports, once, that a floating table is laid out in the text.
+/// Reports, once, that a floating table is laid out in the text. A table of a note is not
+/// one: Word ignores its position (MS-OI29500 §17.4.57(b)), so there is nothing to report.
 pub(crate) fn report_in_text(location: &Location, fonts: &mut Fonts<'_>) {
+    if location.in_note() {
+        return;
+    }
     fonts.report_once(
         ReportKind::FeatureUnsupported,
         location,

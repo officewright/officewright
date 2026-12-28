@@ -45,11 +45,15 @@
 //! and reported, where it does not fit; endnotes whose first lines do not fit beside the rest
 //! of a footnote go to the next page with their separator; a page break that ends the text's
 //! last paragraph sends the notes to the next page, and a last paragraph kept with the next
-//! is kept with the separator; floating pictures, text boxes and tables of the notes are
-//! placed as the body's, their text and the separator go around them and around those of the
-//! text above, but the continuation separator and notice do not, which is reported, and a
-//! separator longer than any room they leave it is as long as the widest; the list numbers of each note count from their start, as those of a
-//! footnote do; and a note whose only references are hidden is left out with them.
+//! is kept with the separator; floating pictures and text boxes of the notes are placed as
+//! the body's, their text and the separator go around them and around the floating objects
+//! and tables of the text above, but the continuation separator and notice do not, which is
+//! reported, and a separator longer than any room they leave it is as long as the widest;
+//! the list numbers of each note count from their start, as those of a footnote do; and a
+//! note whose only references are hidden is left out with them.
+//!
+//! A table of a note does not float, whatever its position: it is laid out in the text,
+//! since Word ignores the position (MS-OI29500 §17.4.57(b)).
 
 use std::collections::HashSet;
 
@@ -206,6 +210,8 @@ impl Endnotes {
             .blocks(blocks)?;
             for flowed in out.iter_mut().skip(start) {
                 flowed.endnote = Some(endnote);
+                // Word reads no position of a table in a note (MS-OI29500 §17.4.57(b)).
+                flowed.floats = false;
             }
             report_list_formats(&counters, fonts);
             Ok(())
@@ -322,11 +328,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .last()
             .and_then(|page| page.fragments.first())
             .is_none_or(|top| {
-                (top.paragraph..index).all(|above| {
-                    self.floats(flow, above)
-                        || flow
-                            .get(above)
-                            .is_some_and(|part| part.endnote == Some(Endnote::Separator))
+                flow.get(top.paragraph..index).is_some_and(|above| {
+                    above
+                        .iter()
+                        .all(|part| part.endnote == Some(Endnote::Separator))
                 })
             });
         if !alone || self.holds_continued_notes() || least + needed <= room + EPSILON {
@@ -337,9 +342,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
 
     /// Whether the endnotes under the separator before part `from` of `flow` end within
     /// `room`, from part `index` on, and of a paragraph from the line given on. They are
-    /// measured without the floating tables, which take no room, and as if their text went
-    /// around nothing: where going around an object takes the rest to the next page after
-    /// all, the notice finds no room, and is left out and reported.
+    /// measured as if their text went around nothing: where going around an object takes the
+    /// rest to the next page after all, the notice finds no room, and is left out and
+    /// reported.
     fn rest_fits(
         &mut self,
         flow: &[Flowed<'d>],
@@ -352,10 +357,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // What only measuring draws takes nothing from what the document may draw.
         let leaders = self.leaders;
         let mut above: Option<&Flowed<'d>> = None;
-        for (at, part) in flow.iter().enumerate().skip(index) {
-            if self.floats(flow, at) {
-                continue;
-            }
+        for part in flow.iter().skip(index) {
             let Some(endnote @ Endnote::Note { from: notes, .. }) = part.endnote else {
                 break;
             };

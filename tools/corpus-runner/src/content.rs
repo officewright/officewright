@@ -732,11 +732,11 @@ enum Open {
     Object { preview: bool, drawing: bool },
     /// The paragraphs of a text box.
     TextBox,
-    /// The body, a header, a footer or an endnote, and whether a floating table of its text still waits
+    /// The body, a header or a footer, and whether a floating table of its text still waits
     /// for the paragraph after it, which it is anchored to: past other floating tables only.
     /// The layout puts such a table at its place, and one without a paragraph in the text.
     Story { waiting: bool },
-    /// A table of the text of the body, a header, a footer or an endnote: whether it floats, and whether
+    /// A table of the text of the body, a header or a footer: whether it floats, and whether
     /// it holds the reference of a footnote, with which the layout leaves it in the text.
     StoryTable { floats: bool, note: bool },
     /// A table cell.
@@ -1127,6 +1127,9 @@ fn start(
             "framePr" => {
                 found.insert("text frame");
             }
+            // Word ignores the position of a table in a note (MS-OI29500 §17.4.57(b)): the
+            // reader leaves it out, and there is nothing to report.
+            "tblpPr" if content_type(part).is_some_and(|kind| NOTES.contains(&kind)) => {}
             "tblpPr" => match open
                 .iter_mut()
                 .rev()
@@ -1215,11 +1218,6 @@ fn start(
                     Some("continuationSeparator" | "continuationNotice")
                 ) {
                     return Step::Open(Open::Continuation);
-                }
-                // The layout lays endnotes out as text of the body, their floating tables
-                // too.
-                if open.len() == 1 {
-                    return Step::Open(Open::Story { waiting: false });
                 }
             }
             _ => {}
@@ -2128,19 +2126,23 @@ pub(crate) mod tests {
                 );
             }
         }
-        // So does the layout with their floating tables, each note a story of its own.
+        // A table of a note does not float: Word ignores its position, so there is nothing
+        // to report, with a paragraph after it or none, in the text or in a cell.
         let floating = r#"<w:tbl><w:tblPr><w:tblpPr w:tblpY="10"/></w:tblPr><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>"#;
-        let next = format!(r#"{floating}</w:endnote><w:endnote w:id="2"><w:p/>"#);
-        for (content, found) in [
-            (format!("{floating}<w:p/>"), false),
-            (format!("<w:p/>{floating}"), true),
-            (next, true),
-        ] {
-            let found: &[&str] = if found { &["floating table"] } else { &[] };
-            assert_eq!(kinds("endnotes", &content), found, "{content}");
+        let cell = format!("<w:tbl><w:tr><w:tc>{floating}<w:p/></w:tc></w:tr></w:tbl>");
+        for notes in ["footnotes", "endnotes"] {
+            for content in [
+                format!("{floating}<w:p/>"),
+                format!("<w:p/>{floating}"),
+                cell.clone(),
+            ] {
+                assert_eq!(
+                    kinds(notes, &content),
+                    Vec::<String>::new(),
+                    "{notes} {content}"
+                );
+            }
         }
-        let content = format!("{floating}<w:p/>");
-        assert_eq!(kinds("footnotes", &content), ["floating table"]);
         assert_eq!(
             kinds("endnotes", &anchored("<wp:wrapTight/>")),
             ["text wrapping"]
