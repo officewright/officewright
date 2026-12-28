@@ -928,7 +928,8 @@ mod tests {
                 .with_result([inline(height)]);
             Paragraph::new(big).with_inlines([Inline::Field(field)])
         };
-        // Beside text a picture's run adds nothing, however low the picture (a hypothesis).
+        // Beside text a low picture's run gives the line its empty line in mode 15 (the Word
+        // sweep, family 3, #795), and nothing in older modes (a hypothesis).
         let low_beside = |height: f64| {
             let low = Inline::Object(object(height).with_style(Some(big)));
             Paragraph::new(big).with_inlines([Inline::text("A", small), low])
@@ -1011,7 +1012,7 @@ mod tests {
                 (turned(19.0, 20.0), vec![23.0], vec![23.0]),
                 (in_field(5.0), vec![11.5], vec![23.0]),
                 (in_field(20.0), vec![20.0], vec![23.0]),
-                (low_beside(5.0), vec![11.5], vec![11.5]),
+                (low_beside(5.0), vec![23.0], vec![11.5]),
                 (broken(5.0), vec![11.5, 11.5], vec![23.0, 11.5]),
                 (broken(20.0), vec![20.0, 11.5], vec![23.0, 11.5]),
             ] {
@@ -1114,8 +1115,8 @@ mod tests {
         use crate::fonts::Fonts;
         use crate::ir::{
             CompatMode, DocumentSettings, ImageData, ImageFormat, Inline, InlineObject, Level,
-            LevelTextPart, ListDefinition, ListInstance, ListItem, ObjectContent, Picture,
-            RunFonts, RunStyle, Size, Suffix,
+            LevelTextPart, LineSpacing, ListDefinition, ListInstance, ListItem, ObjectContent,
+            ParagraphProps, Picture, RunFonts, RunStyle, Size, Spacing, Suffix,
         };
         use crate::testing::{book, minimal};
         // A picture 5 pt high in a run of 10 pt stands at the bottom of an empty line of that
@@ -1126,13 +1127,16 @@ mod tests {
         // In mode 14 the 20 pt label makes the line as tall as a line of its text, 23 pt, and
         // so does a mark of 20 pt, whose empty line it is (E-label-picture-line-14, case 13;
         // E-line-multiple-mixed-14, case 5).
+        //
+        // In a line of at least 6 pt no empty line counts, and the label as it does in a single
+        // one (a hypothesis).
         let book = book(vec![minimal()]);
         let style = |size: f64| {
             RunStyle::default()
                 .with_fonts(RunFonts::new("Officewright Test"))
                 .with_size(Pt(size))
         };
-        let lines = |mode: CompatMode, mark_is_big: bool, label_is_big: bool| {
+        let lines = |mode: CompatMode, mark_is_big: bool, label_is_big: bool, line| {
             let mut document = Document::new(DocumentSettings::default().with_compat_mode(mode));
             let (small, big) = (
                 document.add_run_style(style(10.0)),
@@ -1150,7 +1154,9 @@ mod tests {
                 ObjectContent::Picture(Picture::new(image)),
                 Size::new(Pt(30.0), Pt(5.0)),
             );
+            let spacing = Spacing::default().with_line(line);
             let paragraph = Paragraph::new(mark)
+                .with_props(ParagraphProps::default().with_spacing(spacing))
                 .with_list(Some(ListItem::new(instance, 0, label)))
                 .with_inlines([Inline::Object(picture.with_style(Some(small)))]);
             let mut fonts = Fonts::new(&book);
@@ -1172,17 +1178,22 @@ mod tests {
                 .map(|line| (line.height.0, line.baseline.0))
                 .collect::<Vec<_>>()
         };
-        for (mode, mark_is_big, label_is_big, height) in [
-            (CompatMode::Word2013, true, false, 11.5),
-            (CompatMode::Word2013, true, true, 18.0),
-            (CompatMode::Word2010, false, false, 11.5),
-            (CompatMode::Word2010, false, true, 23.0),
-            (CompatMode::Word2010, true, false, 23.0),
+        let (single, at_least) = (LineSpacing::Multiple(1.0), LineSpacing::AtLeast(Pt(6.0)));
+        for (mode, mark_is_big, label_is_big, line, height) in [
+            (CompatMode::Word2013, true, false, single, 11.5),
+            (CompatMode::Word2013, true, true, single, 18.0),
+            (CompatMode::Word2010, false, false, single, 11.5),
+            (CompatMode::Word2010, false, true, single, 23.0),
+            (CompatMode::Word2010, true, false, single, 23.0),
+            (CompatMode::Word2013, true, false, at_least, 9.0),
+            (CompatMode::Word2013, true, true, at_least, 18.0),
+            (CompatMode::Word2010, true, false, at_least, 11.5),
+            (CompatMode::Word2010, false, true, at_least, 23.0),
         ] {
             assert_eq!(
-                lines(mode, mark_is_big, label_is_big),
+                lines(mode, mark_is_big, label_is_big, line),
                 [(height, height)],
-                "{mode:?}, 20 pt mark {mark_is_big}, label {label_is_big}"
+                "{mode:?}, 20 pt mark {mark_is_big}, label {label_is_big}, {line:?}"
             );
         }
     }

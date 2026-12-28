@@ -2244,6 +2244,24 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // that is not the mark's; and that multiple line spacing grows the label's line, and
         // adds nothing to a line that wraps without a label.
         //
+        // In mode 15 the run of a picture gives a line of text its empty line as the least
+        // height too, the room it adds above the text: a picture of 8 or 20 pt in a run of
+        // 28 pt beside 11 pt text makes lines of 64.4 pt at 2 lines, twice that run's empty
+        // line of 32.2 pt, and one of 40 pt a line of 42.3 pt, the picture and the text's
+        // descent, and of 74.4 pt at 2 lines (the Word sweep, family 3, #795;
+        // E-line-multiple-mixed, cases 8, 22 and 36). In mode 14 the run adds nothing to such
+        // a tall picture's line (E-line-multiple-mixed-14, cases 22 and 36); that it adds
+        // nothing beside a low picture either, and nothing in modes 11 and 12, are hypotheses
+        // until a Word render.
+        //
+        // In a line of at least a height no empty line counts: it is as tall as the taller of
+        // the minimum and the picture, which stands at its bottom. A picture of 8 pt in a run
+        // of 11 pt makes lines of 8, 12 and 20 pt with minimums of 6, 12 and 20 pt (the Word
+        // sweep, family 3, #795, in mode 15; in mode 14 it has a minimum of 40 pt alone).
+        // Hypotheses until a Word render: that so it is in the older modes with a lower
+        // minimum, beside text in a smaller font than the picture's run, and for a DrawingML
+        // text box, and that a list label counts there as in a single line.
+        //
         // Pictures stand at the bottom of that line, which is its baseline: nothing of the line
         // is below them, and the room they leave is above them (#802). Word draws pictures of
         // 1 to 12.6 pt there in E-object-line-height, its twin in mode 14 and the two with
@@ -2258,37 +2276,47 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // Other objects do not. An inline VML text box that ends between the ascent and the
         // empty line stands at the line's top (E-line-gap-object, cases 62 and 69), and a line
         // of 0 pt and a horizontal rule of 1.5 pt stand on the baseline of the empty line
-        // (E-cut-lines-shapes). Beside text every object stands on the text's baseline, and its
-        // run adds nothing to the height (E-line-multiple-mixed, case 8).
+        // (E-cut-lines-shapes). Beside text every object stands on the text's baseline.
         //
         // Hypotheses until a Word render: that a VML text box no taller than the ascent stands
         // on the empty line's baseline, that a taller line or rule stands at the line's top,
-        // that one of these keeps the pictures of its line from the bottom, and that in lines
-        // of at least a height the room the minimum adds is above a picture, as above text.
+        // that one of these keeps the pictures of its line from the bottom, that its run adds
+        // nothing beside text, and that its empty line counts in lines of at least a height.
         let mut least: f64 = 0.0;
-        if !text && !objects.is_empty() {
-            let by_mark = self.document.settings().compat_mode() < CompatMode::Word2013;
-            let empty_lines = if by_mark && !on_baseline {
-                let mark = last.then(|| self.style_metrics(self.paragraph.mark()));
-                labels.into_iter().chain(breaks).chain(mark).collect()
-            } else {
-                objects
-            };
-            for metrics in empty_lines {
-                let leading = if no_leading { 0.0 } else { metrics.leading.0 };
-                least = least.max(metrics.ascent.0 + metrics.descent.0 + leading);
-                if on_baseline && extent.objects <= metrics.ascent.0 {
-                    extent.add_undrawn(metrics);
-                }
+        let spacing = self.line_spacing();
+        let mut empty_lines = Vec::new();
+        if on_baseline {
+            if !text {
+                empty_lines = objects;
+            }
+        } else if !objects.is_empty() {
+            let older = self.document.settings().compat_mode() < CompatMode::Word2013;
+            if matches!(spacing, LineSpacing::AtLeast(_)) {
+                // No empty line counts.
+            } else if !older {
+                empty_lines = objects;
+            } else if !text {
+                empty_lines = breaks;
+                empty_lines.extend(last.then(|| self.style_metrics(self.paragraph.mark())));
+            }
+            if older && !text {
+                empty_lines.extend(labels);
             }
         }
-        let (mut top, text_top) = if no_leading {
-            (extent.ascent, extent.letters)
+        for metrics in empty_lines {
+            let leading = if no_leading { 0.0 } else { metrics.leading.0 };
+            least = least.max(metrics.ascent.0 + metrics.descent.0 + leading);
+            if on_baseline && extent.objects <= metrics.ascent.0 {
+                extent.add_undrawn(metrics);
+            }
+        }
+        let (mut top, text_top, level_top) = if no_leading {
+            (extent.ascent, extent.letters, extent.level_ascent)
         } else {
-            (extent.top(), extent.top)
+            (extent.top(), extent.top, extent.level_top)
         };
-        // The text's part of the line, or the empty line of a line of objects alone, which
-        // multiple line spacing grows.
+        // The text's part of the line, or the empty line of its pictures' runs where that is
+        // taller, which lines closer than single take their share of.
         let text_part = least.max(text_top + extent.descent);
         let lacking = (least - top - extent.descent).max(0.0);
         if on_baseline {
@@ -2297,28 +2325,35 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             top += lacking;
         }
         let natural = top + extent.descent;
-        let (height, baseline, below_text) = match self.line_spacing() {
+        let (height, baseline, below_text) = match spacing {
             // The room multiple lines add goes below the text, and at the foot of a page
             // it may reach past the bottom of the body: Word keeps the last of the four
             // lines spaced 3 on page 1 of E-line-multiple, whose text fits, its shading
             // reaching 3.8 pt below the bottom margin. That document is in compatibility
             // mode 15; that older modes do the same is a hypothesis until a Word render.
             //
-            // The factor grows the text's part of the line only, not a picture's: the line
-            // of a picture 71.05 pt tall alone in form-gsa-dira-dias-template, in a run of
-            // Calibri 10 pt and spaced 1.15, is 1.9 pt taller than single in Word, 0.15 of
-            // that font's empty line of 12.2 pt being 1.83 (#795). Hypotheses until a Word
-            // render (#859): that the text beside a picture gives its line the same room, that
-            // a picture between the font's ascent and the empty line gives that of the empty
-            // line, and that the empty line is that of the picture's run where the paragraph
-            // mark has another font (there both have the same).
+            // The room is that of the line's fonts, whatever makes the line taller: a picture,
+            // of 71.05 pt alone in form-gsa-dira-dias-template, in a run of Calibri 10 pt and
+            // spaced 1.15, whose line is 1.9 pt taller than single in Word, 0.15 of that font's
+            // empty line of 12.2 pt being 1.83 (#795), or beside text
+            // (E-line-multiple-picture), or text lowered by 14 pt, to whose line of 16.3 pt
+            // Word adds at 2 lines the 12.65 pt of its font (E-line-multiple-mixed and -14,
+            // cases 24, 25, 27, 28, 38, 39, 41 and 42; #922). An empty line that counts above
+            // counts here too. Hypotheses until a Word render: that so it is with raised text
+            // and in modes 11 and 12. Not laid out yet: a list label beside text counts here
+            // with its ascent and leading over the text's descent, where Word's lines 1.15
+            // apart in the list on page 4 of contract-hhs-teaming-agreement take the room of
+            // the text's font alone.
             LineSpacing::Multiple(factor) if factor >= 1.0 => {
-                let room = text_part * (factor - 1.0);
+                let fonts = least.max(level_top + extent.level_descent);
+                let room = fonts * (factor - 1.0);
                 (natural + room, top, room)
             }
             // Lines closer than single are scaled whole: the text keeps its place in
-            // the line (E-line-multiple, 0.5 and 0.83 lines). A line that an inline object
-            // makes taller than its text loses what the text's part loses (a hypothesis, #859).
+            // the line (E-line-multiple, 0.5 and 0.83 lines). A line that a picture makes
+            // taller than its text loses what the text's part loses (E-line-multiple-picture,
+            // 0.8 lines). That raised and lowered text is scaled with its shift is a hypothesis
+            // until a Word render.
             LineSpacing::Multiple(factor) => {
                 let lost = 1.0 - factor;
                 let height = natural - text_part * lost;
@@ -2579,6 +2614,11 @@ struct Extent {
     /// under text lowered further than its ascent and leading (`E-line-multiple-mixed`,
     /// cases 10 and 13).
     top: f64,
+    /// `letters`, `top` and `descent` as they would be with no text raised or lowered, which
+    /// give the room multiple line spacing adds.
+    level_ascent: f64,
+    level_top: f64,
+    level_descent: f64,
     /// The tallest inline object, which stands on the baseline.
     objects: f64,
     empty: bool,
@@ -2594,6 +2634,9 @@ impl Default for Extent {
             letters: 0.0,
             descent: 0.0,
             top: 0.0,
+            level_ascent: 0.0,
+            level_top: 0.0,
+            level_descent: 0.0,
             objects: 0.0,
             empty: true,
             glyphs: f64::NEG_INFINITY,
@@ -2618,6 +2661,9 @@ impl Extent {
         self.top = self.top.max(metrics.ascent.0 + shift.0 + metrics.leading.0);
         self.glyphs = self.glyphs.max(glyphs);
         self.empty = false;
+        self.level_ascent = self.level_ascent.max(metrics.ascent.0);
+        self.level_top = self.level_top.max(metrics.ascent.0 + metrics.leading.0);
+        self.level_descent = self.level_descent.max(metrics.descent.0);
     }
 
     /// Adds an object `height` tall that stands on the baseline.
@@ -5236,6 +5282,88 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_s_run_counts_beside_text_in_mode_15_and_no_empty_line_at_least_a_height() {
+        use crate::ir::{
+            DocumentSettings, ImageData, ImageFormat, InlineObject, ObjectContent, Picture, Shape,
+            ShapeGeometry, Size,
+        };
+        // The test font's line is 11.5 pt at 10 pt, the size of the text, and 23 pt at 20 pt,
+        // that of the object's run; the mark has the size of the text.
+        let book = book(vec![minimal()]);
+        let measure = |mode: CompatMode, text: bool, shape: bool, object: f64, line| {
+            let mut document = Document::new(DocumentSettings::default().with_compat_mode(mode));
+            let mut style = |size: f64| {
+                document.add_run_style(
+                    RunStyle::default()
+                        .with_fonts(RunFonts::new("Officewright Test"))
+                        .with_size(Pt(size)),
+                )
+            };
+            let (small, big) = (style(10.0), style(20.0));
+            let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+            let content = if shape {
+                ObjectContent::Shape(Shape::new(ShapeGeometry::LineDown))
+            } else {
+                ObjectContent::Picture(Picture::new(image))
+            };
+            let object = InlineObject::new(content, Size::new(Pt(40.0), Pt(object)));
+            let mut inlines = vec![Inline::Object(object.with_style(Some(big)))];
+            inlines.extend(text.then(|| Inline::text("A", small)));
+            let props = ParagraphProps::default().with_spacing(Spacing::default().with_line(line));
+            let layout = lay_out(
+                &document,
+                &Paragraph::new(small)
+                    .with_props(props)
+                    .with_inlines(inlines),
+                Pt(200.0),
+                &mut Fonts::new(&book),
+                &mut Shaper::new(),
+                &Location::default(),
+            );
+            let line = layout.lines.first().expect("a line");
+            (line.height.0, line.baseline.0, line.below_text.0)
+        };
+        let (old, new) = (CompatMode::Word2010, CompatMode::Word2013);
+        let (single, double) = (LineSpacing::Multiple(1.0), LineSpacing::Multiple(2.0));
+        // A picture of 5 pt beside the text: the line is its run's empty line, twice at 2 lines,
+        // the text's descent of 2.5 pt below the baseline (the Word sweep, family 3, #795:
+        // pictures of 8 and 20 pt in a run of 28 pt beside 11 pt text).
+        assert_eq!(measure(new, true, false, 5.0, single), (23.0, 20.5, 0.0));
+        assert_eq!(measure(new, true, false, 5.0, double), (46.0, 20.5, 23.0));
+        // One of 30 pt makes the line itself, and the run gives the room
+        // (E-line-multiple-mixed, cases 8 and 36).
+        assert_eq!(measure(new, true, false, 30.0, single), (32.5, 30.0, 0.0));
+        assert_eq!(measure(new, true, false, 30.0, double), (55.5, 30.0, 23.0));
+        // In mode 14 the text alone gives it (cases 8 and 36 of E-line-multiple-mixed-14).
+        assert_eq!(measure(old, true, false, 5.0, single), (11.5, 9.0, 0.0));
+        assert_eq!(measure(old, true, false, 30.0, double), (44.0, 30.0, 11.5));
+        // In lines of at least a height a picture alone stands at the bottom of the minimum, or
+        // makes the line (the sweep: a picture of 8 pt with minimums of 6 and 12 pt).
+        let at_least = |height: f64| LineSpacing::AtLeast(Pt(height));
+        for mode in [old, new] {
+            for (minimum, height) in [(3.0, 5.0), (8.0, 8.0), (30.0, 30.0)] {
+                assert_eq!(
+                    measure(mode, false, false, 5.0, at_least(minimum)),
+                    (height, height, 0.0),
+                    "{mode:?}, at least {minimum} pt"
+                );
+            }
+            // Beside text the run counts there no more (a hypothesis).
+            assert_eq!(
+                measure(mode, true, false, 5.0, at_least(3.0)),
+                (11.5, 9.0, 0.0)
+            );
+        }
+        // The run of a drawn line adds nothing beside text, and its empty line counts in lines
+        // of at least a height (hypotheses).
+        assert_eq!(measure(new, true, true, 5.0, double), (23.0, 9.0, 11.5));
+        assert_eq!(
+            measure(new, false, true, 5.0, at_least(3.0)),
+            (23.0, 18.0, 0.0)
+        );
+    }
+
+    #[test]
     fn multiple_line_spacing_grows_raised_and_lowered_text_with_its_leading() {
         use crate::ir::{CompatFlag, DocumentSettings};
         use crate::testing::patched;
@@ -5266,18 +5394,21 @@ mod tests {
             (line.height.0, line.baseline.0, line.below_text.0)
         };
         let no_leading = || vec![CompatFlag::NoLeading];
-        // The whole line grows, for it is all text: its height is the factor times that of
-        // the same line spaced single, below which the room goes.
+        // The room below the text is the font's line, 13 pt, or 11.5 pt without the leading,
+        // however far the text is raised (a hypothesis) or lowered.
         assert_eq!(measure(vec![], 0.0, 2.0), (26.0, 10.5, 13.0));
-        assert_eq!(measure(vec![], 3.0, 2.0), (27.0, 13.5, 13.5));
-        assert_eq!(measure(no_leading(), 3.0, 2.0), (24.0, 12.0, 12.0));
+        assert_eq!(measure(vec![], 3.0, 2.0), (26.5, 13.5, 13.0));
+        assert_eq!(measure(no_leading(), 3.0, 2.0), (23.5, 12.0, 11.5));
         // Lowered by more than its ascent and leading, the text reaches from the baseline to
         // 22.5 pt below it, and its leading makes the line no taller: E-line-multiple-mixed,
         // cases 10 and 13, where Word's lines of 11 pt text lowered 14 pt are 16.4 pt tall,
         // the 14 pt and the descent, in Liberation Sans and Times New Roman alike (#820).
         assert_eq!(measure(vec![], -20.0, 1.0), (22.5, 0.0, 0.0));
-        assert_eq!(measure(vec![], -20.0, 2.0), (45.0, 0.0, 22.5));
-        assert_eq!(measure(no_leading(), -20.0, 2.0), (45.0, 0.0, 22.5));
+        // At 2 lines Word adds the 12.65 pt of their font to them (cases 38 and 41, and those
+        // of E-line-multiple-mixed-14; #922).
+        assert_eq!(measure(vec![], -20.0, 2.0), (35.5, 0.0, 13.0));
+        assert_eq!(measure(no_leading(), -20.0, 2.0), (34.0, 0.0, 11.5));
+        // Closer than single the line is scaled whole (a hypothesis).
         assert_eq!(measure(vec![], -20.0, 0.5), (11.25, 0.0, 0.0));
         // Lowered by less than both, the part of them left above the baseline counts.
         assert_eq!(measure(vec![], -10.0, 1.0), (13.0, 0.5, 0.0));
