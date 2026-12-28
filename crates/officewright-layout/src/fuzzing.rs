@@ -209,7 +209,13 @@ pub fn check_shaping(face: &FontFace, texts: &[&str]) -> Result<(), String> {
     let whole = ShapingFace::new(face.clone());
     // A face that a run refuses shapes no other run with HarfRust, so the long one has its own.
     let in_pieces = ShapingFace::new(face.clone()).in_pieces();
-    let long: String = texts.concat().chars().cycle().take(600).collect();
+    // Its first cut is among 40 marks of one letter, where no two pieces agree, so that the
+    // letter is shaped by itself; at the second cut the pieces can agree.
+    let characters = texts.concat();
+    let mut characters = characters.chars().cycle();
+    let mut long: String = characters.by_ref().take(240).collect();
+    long.extend(std::iter::repeat_n('\u{301}', 40));
+    long.extend(characters.take(320));
     let runs = texts.iter().map(|text| (&whole, *text));
     let runs = runs.chain([(&in_pieces, long.as_str())]);
     let mut shaper = Shaper::new();
@@ -1886,14 +1892,15 @@ mod tests {
     #[test]
     fn the_shaping_check_reaches_the_pieces_of_a_long_run() {
         // Issue #849: with each of the six settings HarfRust shapes both texts whole, and the
-        // long run they make together in three pieces, which agree at every cut.
+        // long run they make together in three pieces, with the letter across the first cut
+        // once more by itself; at the second cut the pieces agree.
         use crate::shape::HARFRUST_CALLS;
 
         let face = FontFace::from_bytes(minimal(), 0).expect("the test font");
         let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
         assert_eq!(check_shaping(&face, &["A", " \u{C1}A"]), Ok(()));
         let calls = HARFRUST_CALLS.with(std::cell::Cell::get) - calls;
-        assert_eq!(calls, 6 * (2 + 3));
+        assert_eq!(calls, 6 * (2 + 3 + 1));
     }
 
     #[test]
