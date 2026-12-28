@@ -273,8 +273,9 @@ class Reader(unittest.TestCase):
         measured = {"held": True, "words": 3, "x": [72.0, 140.9, 172.5], "after": "",
                     "end": 175.1, "last": "i", "second": ["and", 72.0]}
         self.assert_agree(run.family(1), measured, {"x": [72.0, 141.4, 173.2], "end": 175.9}, (
-            {"x": [72.0, 140.9, 173.6]}, {"end": 176.2}, {"x": [72.0, 140.9]},
-            {"x": [72.1, 140.9, 172.5]}, {"x": []}, {"held": False}, {"words": 4}, {"second": ["and", 72.1]}))
+            {"x": [72.0, 140.9, 173.6]}, {"x": [72.0, 142.0, 172.5]}, {"end": 176.2},
+            {"x": [72.0, 140.9]}, {"x": [72.1, 140.9, 172.5]}, {"x": []}, {"held": False},
+            {"words": 4}, {"second": ["and", 72.1]}))
 
     def test_right_ends_of_lines_beside_an_object_may_drift(self):
         measured = {"pages": 1, "objects": [{"black": [76.3, 126.0, 276.9, 186.6]}],
@@ -429,7 +430,9 @@ class Reading(unittest.TestCase):
             self.record(name, json.dumps({"sha256": entry["sha256"], "word_build": build}))
         _, table = self.read()
         self.assertEqual(table["word_builds"], ["16.0.17928", "16.0.17932"])
-        lines = (self.tables / "S9.json").read_text("utf-8").splitlines()
+        text = (self.tables / "S9.json").read_text("utf-8")
+        self.assertEqual(text.count('"S9-0001":'), 1)
+        lines = text.splitlines()
         rows = [json.loads("{" + line.rstrip(",") + "}") for line in lines[1:-1]]
         self.assertEqual([list(row) for row in rows], [["S9-0001"], ["S9-0002"], ["S9-0003"]])
         self.assertEqual({k: v for row in rows for k, v in row.items()}, table["cases"])
