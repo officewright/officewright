@@ -905,7 +905,12 @@ impl Painter<'_, '_, '_> {
             let Some(visible) = visible else {
                 return Vec::new();
             };
-            let (at, metafiles) = (whole.unwrap_or(frame), &mut self.images.metafiles);
+            let at = whole.unwrap_or(frame);
+            if overlap(at, frame).is_none() {
+                self.unsupported(BESIDE);
+                return Vec::new();
+            }
+            let metafiles = &mut self.images.metafiles;
             let drawn = metafiles.draw(item.image, data.bytes(), at, visible, &mut self.notes);
             if drawn.is_some() && whole.is_none() {
                 self.unsupported("pictures cropped to nothing are drawn whole");
@@ -919,7 +924,7 @@ impl Painter<'_, '_, '_> {
                 Ok(Cropped::Part(image, pixels)) => (Ok(image), pixels.within(whole), None),
                 Ok(Cropped::Whole(image, why)) => (Ok(image), whole, Some(why)),
                 Ok(Cropped::Nothing) => {
-                    self.unsupported("pictures whose crop lies beside their image are left out");
+                    self.unsupported(BESIDE);
                     return Vec::new();
                 }
                 Err(why) => (Err(why), frame, None),
@@ -1004,6 +1009,9 @@ fn image_data(document: &Document, id: ImageId) -> std::result::Result<Arc<[u8]>
         }
     }
 }
+
+/// The message for a picture whose crop leaves none of its image, only room beside it.
+const BESIDE: &str = "pictures whose crop lies beside their image are left out";
 
 /// The message for a picture whose crop makes the whole of it too large.
 const ENLARGED: &str =
@@ -2587,6 +2595,10 @@ mod tests {
                 assert_eq!(all, Vec::from_iter(said), "{crop:?}");
             }
         }
+        // Only room beside the picture is left: nothing of it shows, which is reported.
+        let beside = Crop::default().with_left(1.5).with_right(-1.0);
+        let (drawn, all) = cropped(&document, picture_of_box, beside);
+        assert_eq!((drawn.len(), all), (0, vec![BESIDE.to_owned()]));
         // One that cannot be read: a grey box, named once and as nothing else.
         let (drawn, all) = cropped(&document, damaged, nothing);
         assert_eq!(clipped(&drawn), ["other"]);
