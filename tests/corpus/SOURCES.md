@@ -1043,6 +1043,33 @@ would add about 53 MB, more than a third of the corpus's limit of 150 MB, and si
 | `business/report-gsa-certificate-policy.docx` | size | 138 | 15 | 6.7 | 107e9b78619efa1f02057e06f18c5d57a706862113c29408aa962ed2016c45bc | 8079a00c216dc6b852575b6c08152dd4dc7346184ff5765c2d27e7fce3a5d152 |
 | `business/report-gsa-csp-capabilities.docx` | Word counts 30 pages and its PDF has 35; the 34 page-break marks of its re-saved copy do not fall where the PDF's pages begin (its page 2 begins at "Revision History", which has no mark) | 30 (PDF 35) | 15 | 2.3 | 27a6762eefa7672782699cc560bca2bb583a252ce4efa359e613c0b9cb208d33 | 1fdca4937cfbafb2fa3bfa4965c3495d4b517ccd31030fe9f116ee2a538248a0 |
 
+## Tables of the Word sweep (`word-sweep/`)
+
+Numbers read from Microsoft Word's pages, one table for each family of `tools/word-sweep`:
+`S1.json` to `S8.json`, 10,966 cases. Word 16.0 (build 16.0.17932, Windows 10.0.26300.0
+(26H2), printer Microsoft Print to PDF) rendered the 569 documents on 2026-12-28.
+
+- The documents are those `run.py write` writes, byte for byte; they are not committed.
+- The PDFs are not committed: they hold subsets of Microsoft's fonts. The maintainer keeps
+  them.
+- `run.py read` read the numbers from the PDFs. A case has a line of its own, with its
+  parameters and what its family measures on its pages, in points from the top left of the
+  page. Every case stands in two documents, some in a third; where they give other numbers,
+  the line has those of each document under `copies_differ`.
+- 2,687 cases are held out: their line says "held out" in place of the numbers, so that a
+  rule found in a table can be checked on numbers its author has not seen.
+
+| Table | What the family asks | Cases | Held out |
+|-------|----------------------|-------|----------|
+| `S1.json` | the narrowing of the spaces of justified lines | 1993 | 544 |
+| `S2.json` | the pitch of lines: font, size, w:line, space before and after, top margin | 1250 | 266 |
+| `S3.json` | the height of a line that holds a picture or an inline box | 983 | 192 |
+| `S4.json` | the size and the shift of small capitals, superscripts and subscripts | 982 | 202 |
+| `S5.json` | footnotes: whether the line with the reference stays when its note does not fit | 1430 | 385 |
+| `S6.json` | the space between Chinese and Latin text, and hanging punctuation | 1248 | 351 |
+| `S7.json` | the space above the first paragraph of a page, and breaks that start a paragraph | 1523 | 295 |
+| `S8.json` | floating tables and the room beside floating objects | 1557 | 452 |
+
 ## External corpora
 
 Not committed. `scripts/fetch-corpus.sh` downloads them into `corpus-ext/`; their

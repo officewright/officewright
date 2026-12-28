@@ -2,6 +2,7 @@
 Word's PDFs and the table of numbers."""
 
 import collections
+import contextlib
 import io
 import json
 import re
@@ -1308,6 +1309,55 @@ class Families(unittest.TestCase):
             for name, entry in manifest["documents"].items():
                 data = (out / f"{name}.docx").read_bytes()
                 self.assertEqual(run.hashlib.sha256(data).hexdigest(), entry["sha256"])
+
+
+class CommittedTables(unittest.TestCase):
+    """The tables of tests/corpus/word-sweep: whole, of the cases the families write today."""
+
+    FOLDER = Path(__file__).resolve().parents[1] / "corpus" / "word-sweep"
+
+    def tables(self):
+        for number in run.FAMILIES:
+            text = (self.FOLDER / f"S{number}.json").read_text("utf-8")
+            yield number, text, json.loads(text)
+
+    def test_there_is_a_table_for_each_family_and_nothing_else(self):
+        self.assertEqual({path.name for path in self.FOLDER.iterdir()},
+                         {f"S{number}.json" for number in run.FAMILIES})
+
+    def test_a_table_is_of_one_word_and_of_every_document(self):
+        for number, text, table in self.tables():
+            self.assertEqual(table["family"], number)
+            self.assertEqual(table["word_builds"], ["16.0.17932"], number)
+            self.assertEqual(table["missing_documents"], [], number)
+            self.assertTrue(text == run.table_text(table), number)
+
+    def test_the_cases_are_those_the_family_writes(self):
+        for number, _, table in self.tables():
+            placed = sweep.place_cache(number, run.family(number).groups())
+            written = {item.label: [item.group, item.held_out, dict(item.case.params)]
+                       for items in placed.values() for item in items}
+            self.assertEqual(
+                {label: [row["group"], row["held_out"], row["params"]]
+                 for label, row in table["cases"].items()},
+                json.loads(json.dumps(written)))
+
+    def test_every_case_has_numbers_and_only_the_held_out_ones_hide_them(self):
+        for _, _, table in self.tables():
+            for label, row in table["cases"].items():
+                self.assertNotIn("errors", row, label)
+                self.assertGreaterEqual(row["copies"], 2, label)
+                self.assertNotEqual("measured" in row, "copies_differ" in row, label)
+                found = row.get("measured", row.get("copies_differ"))
+                if row["held_out"]:
+                    self.assertIn(found, ("held out", True), label)
+                else:
+                    self.assertIsInstance(found, dict, label)
+
+    def test_family_2_gives_the_known_height_of_a_line(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(run.check(self.FOLDER), 0)
+        self.assertIn("502 of 502 cases shown agree", out.getvalue())
 
 
 if __name__ == "__main__":

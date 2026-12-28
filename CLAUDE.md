@@ -135,6 +135,8 @@ tests/pdf-output/       checks text-to-pdf output, in Helvetica and with Liberat
                         Windows has no official poppler build, and the golden snapshot proves the bytes are the same)
 tests/corpus/           small curated real documents (committed) + SOURCES.md + baseline.json
 tests/corpus/word-rules/  documents written by scripts/make-rule-docs.py, one undocumented Word rule each
+tests/corpus/word-sweep/  what tools/word-sweep read from Word's pages, one JSON table per family, the numbers of
+                          the held-out cases left out
 tests/corpus/poi/        unmodified Apache POI test documents (Apache-2.0) with POI's LICENSE and NOTICE
 tests/corpus/business/    business documents of US federal agencies (public domain, CC0) and of the
                           European Commission (CC BY 4.0), cleaned by scripts/import-public-docs.py
