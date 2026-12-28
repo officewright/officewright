@@ -113,9 +113,9 @@ impl NoteNumbers {
         (numbers.numbers != self.numbers).then_some(numbers)
     }
 
-    /// Whether a note numbered again on each page is on none of `pages`, the notes each
-    /// page holds, so that it keeps the number through its section: an endnote, or a
-    /// footnote no page lays out.
+    /// Whether a note numbered again on each page is on none of `pages`, the footnotes each
+    /// page holds, so that it keeps the number through its section: an endnote, which goes
+    /// after the text of many pages, or a footnote no page lays out.
     pub(crate) fn unplaced(&self, pages: &[Vec<NoteId>]) -> bool {
         let placed: HashSet<NoteId> = pages.iter().flatten().copied().collect();
         self.paged.keys().any(|note| !placed.contains(note))
