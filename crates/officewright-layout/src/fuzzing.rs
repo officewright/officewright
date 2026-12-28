@@ -1884,6 +1884,19 @@ mod tests {
     }
 
     #[test]
+    fn the_shaping_check_reaches_the_pieces_of_a_long_run() {
+        // Issue #849: with each of the six settings HarfRust shapes both texts whole, and the
+        // long run they make together in three pieces, which agree at every cut.
+        use crate::shape::HARFRUST_CALLS;
+
+        let face = FontFace::from_bytes(minimal(), 0).expect("the test font");
+        let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
+        assert_eq!(check_shaping(&face, &["A", " \u{C1}A"]), Ok(()));
+        let calls = HARFRUST_CALLS.with(std::cell::Cell::get) - calls;
+        assert_eq!(calls, 6 * (2 + 3));
+    }
+
+    #[test]
     fn a_cluster_of_many_glyphs_gives_its_text_once() {
         // In this font each `A` is a cluster of 32 glyphs: the line's text, and its word,
         // hold each `A` once.
