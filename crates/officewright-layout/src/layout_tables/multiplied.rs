@@ -31,8 +31,8 @@ const MAX_STEPS: u64 = 1 << 20;
 /// The bytes of a face's file for each byte that [`Costs`] keeps of it at most, with
 /// [`KEPT_FLOOR`] on top, since they may be kept as long as the layout: an entry of a lookup
 /// list takes two bytes, and all may name the same lookup. Past it, a lookup counts at every
-/// glyph as at its costliest. The real fonts measured need at most a byte for 14, and 29 KB
-/// in all (Noto Sans Newa, Gulzar; 992 files, 2026-12-28).
+/// glyph as at its costliest. The real fonts measured need at most a byte for 16, and 25 KB
+/// in all (Noto Sans Soyombo, Harmattan; 992 files, 2026-12-28).
 const BYTES_PER_KEPT: usize = 4;
 
 /// The bytes that may be kept of any face besides.

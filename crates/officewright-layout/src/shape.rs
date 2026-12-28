@@ -269,7 +269,8 @@ const DOCUMENT_WORK_FLOOR: u64 = 1 << 27;
 
 /// What it costs, in visits, that HarfRust reads a face, for each lookup of it: it keeps 16
 /// bytes or more for each as long as the layout, while an entry of a lookup list takes two in
-/// the file, so [`DOCUMENT_WORK_FLOOR`] bounds the memory many faces can take.
+/// the file, so [`DOCUMENT_WORK_FLOOR`] bounds the memory many faces can take. The real face
+/// with the most lookups, Harmattan's 1,778, takes a 2,300th of that.
 const READING_WORK: u64 = 32;
 
 /// The work a run or part of a run of `characters` characters may take.
