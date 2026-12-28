@@ -363,7 +363,7 @@ fn render(
 /// page to page.
 struct PdfPages<'a> {
     document: &'a Document,
-    pdf_fonts: HashMap<(FaceId, bool), Option<pdf::Font>>,
+    pdf_fonts: PdfFonts,
     images: &'a RefCell<Images>,
     pdf: pdf::Document,
     /// What painting reported, for the report of the layout pass whose PDF this is.
@@ -530,14 +530,16 @@ impl PageSink for PdfPages<'_> {
     }
 }
 
+/// The PDF font of every face drawn so far, apart for a face drawn as itself and as the
+/// substitute of a font Word writes with its typographic ascent (`true`); for one that cannot
+/// be embedded what the report says of it.
+type PdfFonts = HashMap<(FaceId, bool), std::result::Result<pdf::Font, String>>;
+
 /// Paints pages of display items into a PDF.
 struct Painter<'a, 'f, 'b> {
     document: &'a Document,
     fonts: &'f mut Fonts<'b>,
-    /// The PDF font of every face drawn so far, apart for a face drawn as itself and as
-    /// the substitute of a font Word writes with its typographic ascent (`true`); `None`
-    /// for one that cannot be embedded.
-    pdf_fonts: HashMap<(FaceId, bool), Option<pdf::Font>>,
+    pdf_fonts: PdfFonts,
     /// The PDF images of the pictures drawn so far.
     images: Images,
     pdf: pdf::Document,
@@ -890,52 +892,61 @@ impl Painter<'_, '_, '_> {
     }
 
     /// The PDF font of face `id`, made once, with what its license or format restricts
-    /// reported; `None`, reported once, when it cannot be embedded. Where the face stands
+    /// reported; `None`, reported, when it cannot be embedded. Where the face stands
     /// in for a font whose PDF Word writes with its typographic ascent (`typographic`,
     /// Carlito for Calibri), a PDF font of its own gives the face's typographic ascent, so
     /// that the face's text as itself keeps the font Word writes for it.
     fn font(&mut self, id: FaceId, typographic: bool) -> Option<pdf::Font> {
-        if let Some(font) = self.pdf_fonts.get(&(id, typographic)) {
-            return font.clone();
-        }
-        let face = self.fonts.face(id);
-        let font = face.and_then(|face| {
-            let name = face.face().names().family().unwrap_or("a font").to_owned();
-            let font = if typographic {
-                pdf::Font::from_face_with_typographic_ascent(face.face().clone())
-            } else {
-                pdf::Font::from_face(face.face().clone())
-            };
-            match font {
-                Ok(font) => {
-                    for note in font.embedding_notes() {
-                        self.note(
-                            ReportKind::FontEmbedding,
-                            &Location::default(),
-                            format!("{name}: {note}"),
-                        );
-                    }
-                    Some(font)
-                }
-                Err(err) => {
-                    // With the causes, which say why the font cannot be used.
-                    let mut why = err.to_string();
-                    let mut cause = std::error::Error::source(&err);
-                    while let Some(inner) = cause {
-                        why = format!("{why}: {inner}");
-                        cause = inner.source();
-                    }
-                    self.note(
-                        ReportKind::FontEmbedding,
-                        &Location::default(),
-                        format!("the text in {name} is not drawn: {why}"),
-                    );
-                    None
-                }
+        let made = match self.pdf_fonts.get(&(id, typographic)) {
+            Some(made) => made.clone(),
+            None => {
+                let made = self.embed(id, typographic);
+                self.pdf_fonts.insert((id, typographic), made.clone());
+                made
             }
-        });
-        self.pdf_fonts.insert((id, typographic), font.clone());
-        font
+        };
+        // At every use, since what is noted for a picture goes with it when it is not drawn.
+        let kind = ReportKind::FontEmbedding;
+        match made {
+            Ok(font) => {
+                let notes = font.embedding_notes();
+                if let Some(face) = self.fonts.face(id).filter(|_| !notes.is_empty()) {
+                    let name = face.face().names().family().unwrap_or("a font");
+                    for note in notes {
+                        self.note(kind, &Location::default(), format!("{name}: {note}"));
+                    }
+                }
+                Some(font)
+            }
+            Err(message) => {
+                self.note(kind, &Location::default(), message);
+                None
+            }
+        }
+    }
+
+    /// The PDF font of face `id`, or what the report says when it cannot be embedded.
+    fn embed(&mut self, id: FaceId, typographic: bool) -> std::result::Result<pdf::Font, String> {
+        let Some(face) = self.fonts.face(id) else {
+            return Err("the text in a font that cannot be read is not drawn".to_owned());
+        };
+        let face = face.face();
+        let font = if typographic {
+            pdf::Font::from_face_with_typographic_ascent(face.clone())
+        } else {
+            pdf::Font::from_face(face.clone())
+        };
+        font.map_err(|err| {
+            // With the causes, which say why the font cannot be used.
+            let mut why = err.to_string();
+            let mut cause = std::error::Error::source(&err);
+            while let Some(inner) = cause {
+                why = format!("{why}: {inner}");
+                cause = inner.source();
+            }
+            let name = face.names().family().unwrap_or("a font");
+            format!("the text in {name} is not drawn: {why}")
+        })
     }
 
     /// What picture `item` draws: the part of its image that its crop leaves, stretched over
@@ -999,8 +1010,10 @@ impl Painter<'_, '_, '_> {
             let Some(inside) = overlap(at, visible) else {
                 return Vec::new();
             };
-            let metafiles = &mut self.images.metafiles;
-            let drawn = metafiles.draw(item.image, data.bytes(), at, inside, &mut self.notes);
+            // Apart from the painter, who draws their text.
+            let mut metafiles = std::mem::take(&mut self.images.metafiles);
+            let drawn = metafiles.draw(item.image, data.bytes(), at, inside, self);
+            self.images.metafiles = metafiles;
             if drawn.is_some() && whole.is_none() {
                 self.unsupported("pictures cropped to nothing are drawn whole");
             }
@@ -2786,11 +2799,11 @@ mod tests {
 
     #[test]
     fn what_metafiles_leave_out_is_reported_however_often_the_document_is_laid_out() {
-        // A picture with a gradient and a box, one of a gradient alone, one with a text and a
-        // box, and one that cannot be read.
+        // A picture with a gradient and a box, one of a gradient alone, one with a box and a
+        // letter the font lacks, and one that cannot be read.
         let gradient: (u32, &[i32]) = (118, &[]);
         let square: (u32, &[i32]) = (43, &[0, 0, 50, 50]);
-        let text = [0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 76, 0, 0, 0, 0, 0, 0, 65];
+        let text = [0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 76, 0, 0, 0, 0, 0, 0, 66];
         let text: (u32, &[i32]) = (84, &text);
         let files = [
             crate::testing::emf(100, 100, &[gradient, square]),
@@ -2808,7 +2821,7 @@ mod tests {
                     "EMF and WMF pictures that hold only what is not drawn",
                 ],
             ),
-            (2, &["EMF and WMF pictures that hold text"]),
+            (2, &["EMF and WMF pictures whose text cannot all be drawn"]),
             (3, &["EMF and WMF pictures that cannot be read"]),
         ] {
             for field in [false, true] {
@@ -2822,6 +2835,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_fonts_of_metafiles_are_reported_however_often_the_document_is_laid_out() {
+        // A letter in GDI's own font, which a picture has before it asks for one and which is
+        // not there; the font that is may be embedded for viewing and printing alone.
+        let text = [0, 0, 0, 0, 1, 0, 0, 0, 50, 1, 76, 0, 0, 0, 0, 0, 0, 65];
+        let picture = crate::testing::emf(100, 100, &[(84, &text)]);
+        let printing =
+            crate::testing::patched(crate::testing::minimal(), b"OS/2", 8, &4_u16.to_be_bytes());
+        let book = crate::testing::book(vec![printing]);
+        let reported = |field| {
+            let document = metafiles_on_three_pages(&[picture.clone(), picture.clone()], field);
+            let rendered = render_pdf(&document, &book, &RenderOptions::new());
+            let mut messages = messages(rendered.expect("a PDF").report());
+            // The font has no digits for the number of pages.
+            messages.retain(|message| !message.contains("U+0033"));
+            messages
+        };
+        let once = reported(false);
+        assert_eq!(reported(true), once);
+        for part in [
+            "\"System\" bold →",
+            "such as U+0041",
+            "viewing and printing",
+        ] {
+            let said = once.iter().filter(|message| message.contains(part));
+            assert_eq!(said.count(), 1, "{part}: {once:?}");
+        }
+        assert_eq!(once.len(), 3, "{once:?}");
     }
 
     #[test]
@@ -4251,6 +4294,7 @@ mod tests {
                 width: Pt(2.0),
                 bottom: Pt(2.0),
             },
+            areas: Vec::new(),
             fragments: Vec::new(),
             frame_items: 0,
             floats: Vec::new(),
@@ -4267,6 +4311,7 @@ mod tests {
                 color: Color::BLACK,
             }],
             blank: false,
+            column_broken: false,
             footer_top: Pt(2.0),
             under_separator: None,
             notice_bottom: None,

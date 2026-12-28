@@ -13,12 +13,25 @@
 //! the margins that is taller than the page. With either go all the tables measured from
 //! the paragraph, which it moves down, so that they keep their order. Hypotheses, as no
 //! reference shows such a table: Word cuts it too, but may have text beside its last rows.
+//!
+//! In a section of several columns a table is on the page of its paragraph's first line, and
+//! measured from the column of that line where its position says so. The text of that column
+//! and of those after it goes around the part of it that reaches into them; that of the
+//! columns before stays as it was placed, which is reported. The letters
+//! `business/letter-cfpb-validation-notice` and `-es` show a table of the first column with
+//! the text of that one below it. Hypotheses until a Word render: that text of the next
+//! column goes around a table as around a picture (`E-columns-objects.docx` case 04), that
+//! what it leaves no room there goes on past that column ([`Pager::objects_reach_in`]), a
+//! table of the text among it, and that a floating table laid out in the text stands at the
+//! edge of its column.
+
+use officewright_core::Pt;
 
 use super::{Body, Flowed, Page, PageSink, Pager, Repeats, page_box};
 use crate::display::{self, DisplayItem, GlyphItem, PageBox};
 use crate::error::Result;
 use crate::fonts::Fonts;
-use crate::ir::{PageSetup, TablePosition, VerticalReference};
+use crate::ir::{TablePosition, VerticalReference};
 use crate::report::{Location, ReportKind};
 use crate::tables::{self, Context, Drawn, Prepared};
 use crate::wrap::{Exclusion, MAX_EXCLUSIONS};
@@ -33,6 +46,8 @@ pub(super) struct FloatingTable {
     edges: (f64, f64),
     /// The number of the page it is laid out for, when a `PAGE` field in it shows it.
     page: Option<u32>,
+    /// The width of the column it is laid out for.
+    width: Pt,
 }
 
 /// Where a floating table goes on the current page.
@@ -147,7 +162,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
 
     /// Lays out the floating tables of paragraph `index` of `flow` for the current page
     /// into `tables`, but for those that show the same there as where they were laid out
-    /// before.
+    /// before, in a column as wide.
     pub(super) fn lay_out_floating(
         &mut self,
         flow: &[Flowed<'d>],
@@ -156,10 +171,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     ) -> Result<()> {
         if let Some(tables) = tables {
             let shown = self.pages.last().map(|page| page.number);
-            for table in tables
-                .iter_mut()
-                .filter(|table| table.page.is_some() && table.page != shown)
-            {
+            let width = self.body()?.width;
+            for table in tables.iter_mut().filter(|table| {
+                table.width != width || (table.page.is_some() && table.page != shown)
+            }) {
                 if let Some(again) = self.floating_table(flow, table.index)? {
                     *table = again;
                 }
@@ -210,6 +225,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             drawn,
             edges: prepared.edges(),
             page: Repeats::new(table.rows()).page_field.then_some(values.page),
+            width,
         }))
     }
 
@@ -241,15 +257,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .collect()
     }
 
-    /// The current page's box, by the section it started in.
+    /// The current page's box, by the section it started in, for what is in its current area.
     pub(super) fn current_page_box(&self) -> Option<PageBox> {
         let page = self.pages.last()?;
-        let setup = self
-            .document
-            .sections()
-            .get(page.section)
-            .map_or_else(PageSetup::default, |section| *section.page());
-        Some(page_box(&setup, page.number))
+        let area = page.areas.last()?;
+        let setup = self.setup_of(page.section);
+        Some(page_box(&setup, page.number).in_column(&area.body))
     }
 
     /// Leaves in the text the tables that cannot float with paragraph `index` of `flow`:
@@ -301,14 +314,18 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     }
 
     /// Moves `prepared`, a floating table that is laid out in the text, to its place across
-    /// the page.
+    /// the page. In one of several columns it stays at the column's edge, as any table of the
+    /// text: its place may be in another column, whose text does not go around it.
     pub(super) fn move_across(
         &self,
         prepared: &mut Prepared<'_, '_>,
         position: &TablePosition,
     ) -> Result<()> {
         let left = self.body()?.left.0;
-        if let Some(page) = self.current_page_box() {
+        if let Some(page) = self
+            .current_page_box()
+            .filter(|_| self.column_edges().is_none())
+        {
             let (start, end) = prepared.edges();
             let (x, _) = display::table_position(position, &page, (start, end, 0.0), self.cursor);
             prepared.move_by(x - left);
@@ -316,16 +333,24 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         Ok(())
     }
 
+    /// Whether the current page holds floating tables.
+    pub(super) fn has_floating_tables(&self) -> bool {
+        self.pages
+            .last()
+            .is_some_and(|page| !page.tables.is_empty())
+    }
+
     /// The bottom of what a floating table of the current page keeps text out of, where a
     /// piece of a table of the text from `top` to `bottom`, with its edges at `edges` from
-    /// the body's left edge, would run into it.
+    /// the area's left edge, would run into it.
     pub(super) fn floating_table_met(
         &self,
         (top, bottom): (f64, f64),
         edges: (f64, f64),
     ) -> Option<f64> {
         let page = self.pages.last()?;
-        let (left, right) = (page.body.left.0 + edges.0, page.body.left.0 + edges.1);
+        let from = page.areas.last()?.body.left.0;
+        let (left, right) = (from + edges.0, from + edges.1);
         page.tables
             .iter()
             .filter_map(|table| page.exclusions.get(table.exclusion))
@@ -381,6 +406,27 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 location,
                 "a floating table, or what it holds, reaches past an edge of its page, and \
                  does not show there"
+                    .to_owned(),
+            );
+        }
+    }
+
+    /// Reports, once, a table of the text, or of a footnote, in one of several columns of
+    /// `page` that draws `items` from `ends.0` down to `ends.1`, where it or what it holds
+    /// reaches past an edge of the page: one that keeps its widths may be wider than what the
+    /// page has from the last column on.
+    pub(super) fn report_column_past_page_edge(
+        &mut self,
+        location: &Location,
+        (ends, items): ((f64, f64), &[DisplayItem]),
+        page: &PageBox,
+    ) {
+        if page.has_columns() && past_page_edge(self.fonts, ends, items, page) {
+            self.fonts.report_once(
+                ReportKind::Overflow,
+                location,
+                "a table, or what it holds, reaches past an edge of its page, and does not \
+                 show there"
                     .to_owned(),
             );
         }

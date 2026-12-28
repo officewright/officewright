@@ -53,6 +53,8 @@ pub use paragraph::{
     ParagraphProps, PositionTab, PositionTabAlignment, PositionTabBase, Shading, ShadingPattern,
     Spacing, StyleKey, TabKind, TabLeader, TabStop,
 };
+pub(crate) use rules::WORD_MAX_LENGTH;
+pub(crate) use section::MAX_COLUMNS;
 pub use section::{
     Column, Columns, HeaderFooterSet, Margins, NumberFormat, Orientation, PageNumbering, PageSetup,
     PageVerticalAlign, Section, SectionStart,
@@ -236,6 +238,17 @@ impl Document {
     /// The note with this id; `None` for an id of another document.
     pub fn note(&self, id: NoteId) -> Option<&Note> {
         self.entry(id.document, id.index, &self.notes, |counts| counts.notes)
+    }
+
+    /// Its footnotes and endnotes.
+    pub(crate) fn notes(&self) -> &[Note] {
+        &self.notes
+    }
+
+    /// Whether it has any footnote or endnote.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn has_notes(&self) -> bool {
+        !self.notes.is_empty()
     }
 
     /// Sets the lines that separate the notes of a kind from the text.

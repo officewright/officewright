@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -183,6 +183,20 @@ struct RequestKey {
     alternative: Option<String>,
     unknown_generic: GenericFamily,
     character_fallback: bool,
+}
+
+/// What the report says of a [`Resolution`].
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Outcome {
+    family: String,
+    bold: bool,
+    italic: bool,
+    face: Option<FaceId>,
+    kind: ResolutionKind,
+    synthetic_bold: bool,
+    synthetic_italic: bool,
+    unrequested_bold: bool,
+    line_height: Option<&'static MeasuredLine>,
 }
 
 /// How a [`FontRequest`] was resolved.
@@ -415,17 +429,19 @@ impl Resolution {
             || self.unrequested_bold
     }
 
-    /// Whether two resolutions report the same thing.
-    fn same_outcome(&self, other: &Self) -> bool {
-        name_key(&self.request.family) == name_key(&other.request.family)
-            && self.request.bold == other.request.bold
-            && self.request.italic == other.request.italic
-            && self.face == other.face
-            && self.kind == other.kind
-            && self.synthetic_bold == other.synthetic_bold
-            && self.synthetic_italic == other.synthetic_italic
-            && self.unrequested_bold == other.unrequested_bold
-            && self.line_height == other.line_height
+    /// What it has in common with every resolution that reports the same thing.
+    fn outcome(&self) -> Outcome {
+        Outcome {
+            family: name_key(&self.request.family),
+            bold: self.request.bold,
+            italic: self.request.italic,
+            face: self.face,
+            kind: self.kind,
+            synthetic_bold: self.synthetic_bold,
+            synthetic_italic: self.synthetic_italic,
+            unrequested_bold: self.unrequested_bold,
+            line_height: self.line_height,
+        }
     }
 }
 
@@ -634,7 +650,7 @@ const SIMILAR_DESIGNS: [(&str, &str, GenericFamily); 1] =
 
 /// How Word sets the lines of a family on single line spacing, in ten-thousandths of the
 /// font size.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 struct MeasuredLine {
     /// The family's normalized name.
     key: &'static str,
@@ -1346,6 +1362,8 @@ pub struct FontResolver<'a> {
     book: BookRef<'a>,
     cache: HashMap<RequestKey, Resolution>,
     substitutions: Vec<Resolution>,
+    /// The outcomes of `substitutions`.
+    reported: HashSet<Outcome>,
 }
 
 /// The book of a [`FontResolver`], borrowed or shared.
@@ -1398,6 +1416,7 @@ impl<'a> FontResolver<'a> {
             book,
             cache: HashMap::new(),
             substitutions: Vec::new(),
+            reported: HashSet::new(),
         }
     }
 
@@ -1411,13 +1430,10 @@ impl<'a> FontResolver<'a> {
     /// substitution is added to the report the first time it is resolved.
     pub fn resolve(&mut self, request: &FontRequest) -> &Resolution {
         let book = &*self.book;
-        let substitutions = &mut self.substitutions;
+        let (substitutions, reported) = (&mut self.substitutions, &mut self.reported);
         self.cache.entry(request.key()).or_insert_with(|| {
             let resolution = book.resolve(request);
-            let reported = substitutions
-                .iter()
-                .any(|known| known.same_outcome(&resolution));
-            if resolution.is_substitution() && !reported {
+            if resolution.is_substitution() && reported.insert(resolution.outcome()) {
                 substitutions.push(resolution.clone());
             }
             resolution
@@ -2611,5 +2627,19 @@ mod tests {
                 "\"Test Sans\" bold → \"Test Sans\" with synthetic bold",
             ]
         );
+    }
+
+    #[test]
+    fn the_report_of_many_families_is_made_in_time() {
+        let book = book(&[system(TestFont::new("Liberation Sans"))]);
+        let mut resolver = FontResolver::new(&book);
+        let start = std::time::Instant::now();
+        for number in 0..40_000 {
+            resolver.resolve(&FontRequest::new(format!("Family {number}")));
+        }
+        let taken = start.elapsed();
+        assert_eq!(resolver.substitutions().len(), 40_000);
+        // A tenth of what a file may take. Comparing each with all before it takes minutes.
+        assert!(taken.as_secs() < 3, "{taken:?}");
     }
 }

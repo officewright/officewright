@@ -371,6 +371,8 @@ pub(crate) struct PageBox {
     /// The left, top, right and bottom edges of the area inside the margins its section
     /// sets.
     pub(crate) margins: [f64; 4],
+    /// The left and right edges of the column the paragraph is in.
+    pub(crate) column: [f64; 2],
     pub(crate) odd: bool,
 }
 
@@ -408,9 +410,9 @@ pub(crate) fn stack(items: Vec<DisplayItem>, mut floats: Vec<Float>) -> Vec<Disp
 /// paragraph on this page.
 ///
 /// Across, the references follow ECMA-376 Part 1, ST_RelFromH and ST_AlignH: the inside
-/// margin is the left one on odd pages and the right one on even pages; a column is the
-/// area inside the margins, as every section is laid out in one column. Word's renders
-/// confirm the page down and the column across, with a negative offset
+/// margin is the left one on odd pages and the right one on even pages; a column is the one
+/// the anchor's line is in, also in a section of more than one (`E-columns-objects` case
+/// 05). Word's renders confirm the page down and the column across, with a negative offset
 /// (`letter-cfpb-validation-notice`), and that the offset positions the frame, not the box
 /// its effects reach (the header logo of `report-hhs-usability-test-plan`,
 /// `E-anchor-effects` cases 01 and 02), while an alignment positions that box: a picture
@@ -473,7 +475,8 @@ fn position(
         HorizontalReference::InsideMargin => (right, page.width),
         HorizontalReference::OutsideMargin if page.odd => (right, page.width),
         HorizontalReference::OutsideMargin => (0.0, left),
-        HorizontalReference::Margin | HorizontalReference::Column => (left, right),
+        HorizontalReference::Margin => (left, right),
+        HorizontalReference::Column => (page.column[0], page.column[1]),
     };
     let across = match horizontal.placement() {
         HorizontalPlacement::Offset(offset) => start + offset.0,
@@ -2367,7 +2370,7 @@ fn word_spans(itemized: &Itemized, placed: &[PlacedGlyph]) -> Vec<(f64, f64)> {
 
 /// Which decoration of a face.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Decoration {
+pub(crate) enum Decoration {
     Underline,
     Strikeout,
 }
@@ -2396,7 +2399,7 @@ fn underline_on_grid(face: &FontFace, scale: f64) -> (f64, f64) {
 /// points at `scale` points per unit: from the face, else from the usual proportions
 /// (an underline a tenth of an em below the baseline, a strikeout three tenths above,
 /// a twentieth of an em thick).
-fn decoration(face: &FontFace, which: Decoration, scale: f64) -> (f64, f64) {
+pub(crate) fn decoration(face: &FontFace, which: Decoration, scale: f64) -> (f64, f64) {
     let units_per_em = f64::from(face.units_per_em().max(1));
     let metrics = match which {
         Decoration::Underline => face.underline_metrics(),
@@ -2718,6 +2721,7 @@ mod tests {
             width: 600.0,
             height: 800.0,
             margins: [72.0, 72.0, 528.0, 728.0],
+            column: [72.0, 528.0],
             odd,
         };
         let at = |across: (HorizontalReference, HorizontalPlacement),
@@ -2898,6 +2902,7 @@ mod tests {
             width: 600.0,
             height: 800.0,
             margins: [72.0, 72.0, 528.0, 728.0],
+            column: [72.0, 528.0],
             odd: true,
         };
         let at = |across: (HorizontalReference, HorizontalPlacement),

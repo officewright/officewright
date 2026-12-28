@@ -109,8 +109,8 @@ fn page_size_non_negative(size: &PageSize, checker: &mut Checker<'_>) -> Result<
 /// Word requires a page's width and height to be at least the margins across it and at
 /// most 22 inches (MS-OI29500 2.1.220 b). The margins are clamped first, each to at most
 /// 22 inches, so when they add up to more than that the page is as large as Word allows.
-/// Word also counts the widths of explicit columns towards the minimum width; columns
-/// are not laid out yet, so they are left out here.
+/// Word also counts the widths of explicit columns towards the minimum width; they are left
+/// out here: columns that reach past the right margin are laid out so.
 fn page_size_within_margins(setup: &mut PageSetup, clamper: &mut Clamper) {
     let margins = setup.margins;
     let across = margins.left.0 + margins.right.0 + margins.gutter.0;
@@ -185,7 +185,7 @@ pub enum Orientation {
 }
 
 ir_struct! {
-    /// The columns of a section's body text. Only one column is laid out yet.
+    /// The columns of a section's body text, which it fills one after the other.
     #[derive(Clone, Debug, PartialEq)]
     pub struct Columns {
         /// The number of columns of equal width, when [`widths`](Self::widths) is empty.
@@ -202,11 +202,14 @@ ir_struct! {
     clamp column_count;
 }
 
+/// The most columns Word allows a section (MS-OI29500 2.1.213 a).
+pub(crate) const MAX_COLUMNS: u16 = 45;
+
 /// Word allows 1 to 45 columns (MS-OI29500 2.1.213 a), and requires the number of
 /// explicit columns to be that count (2.1.213 c). Explicit columns of which `validate`
 /// rejects one, a width or a spacing that is negative or not a number, are left to it.
 fn column_count(columns: &mut Columns, clamper: &mut Clamper) {
-    const MAX: u16 = 45;
+    const MAX: u16 = MAX_COLUMNS;
     if columns.count == 0 || columns.count > MAX {
         let clamped = columns.count.clamp(1, MAX);
         clamper.clamped(format!(
