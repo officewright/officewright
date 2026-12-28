@@ -14088,11 +14088,12 @@ def picture_turned_angles() -> Doc:
 # point, and every frame keeps that scale, so that a point (x, y) stands x / 20 pt right of and
 # y / 20 pt below the top left corner of the whole picture, which a crop puts to the left of its
 # frame or above it. The edges are x = 1800 for one crop, x = 1080 and y = 450 for the other.
+# On the grey page of a reference the polygon that others lie on is lighter than each of them.
 CROP_SIZE = (3600, 1800)
 CROP_LINE = 40  # The width of the lines; no point is nearer to an edge than 60.
 CROP_SHAPES = (
     # (what both crops make of it, line or polygon, its colour, its points), in the order drawn
-    ("crossing", "polygon", "2060E0",
+    ("crossing", "polygon", "80B0F0",
      ((400, 1020), (1480, 380), (2300, 860), (2060, 1640), (860, 1700))),
     ("crossing", "line", "E02020",
      ((180, 1500), (700, 240), (1240, 1160), (1640, 300), (2150, 980), (2750, 560),

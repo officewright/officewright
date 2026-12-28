@@ -17781,6 +17781,15 @@ class PictureCropMetafile(unittest.TestCase):
         for n, one in enumerate(colors):
             for other in colors[:n]:
                 self.assertGreater(max(abs(a - b) for a, b in zip(one, other)), 60)
+        # The shapes that lie on the polygon, all but the hidden ones, stay visible on it when
+        # the page is grey, as a reference's page is.
+        greys = {color: sum(share * value for share, value in zip(
+            (0.299, 0.587, 0.114), bytes.fromhex(color))) for _, color, *_ in shapes}
+        claimed = self.claimed()
+        (ground, line), visible = claimed["crossing"], claimed["visible"]
+        self.assertEqual(ground[0], "polygon")
+        for _, color, _ in (line, *visible):
+            self.assertGreater(abs(greys[color] - greys[ground[1]]), 40, color)
         # 2 pt or more between any two points of a shape, across and down.
         for _, color, _, points in shapes:
             for axis in zip(*points):
@@ -17834,9 +17843,13 @@ class PictureCropMetafile(unittest.TestCase):
         body, children = b19_paragraphs(self.doc)
         self.assertEqual([e.tag for e in body.iter() if e.tag in (f"{W}br", f"{W}rFonts",
                                                                  f"{W}pageBreakBefore")], [])
-        # A line of 12.65 pt for each label and 6 pt above it, and the descent under a picture.
+        # A line of 12.65 pt for each label and the space the document sets above a paragraph,
+        # and the descent under a picture.
         self.assertEqual(len(children), 2 * 6 + 2)
-        self.assertLess(sum(high + 12.65 + 6 + 3 for *_, (_, high) in self.cases()) + 12.65, 697.9)
+        above = sum(int(b19_spacing(p, "before") or 0) / 20 for p in children[:-1])
+        self.assertGreater(above, 0)
+        self.assertLess(sum(high + 12.65 + 3 for *_, (_, high) in self.cases()) + 12.65 + above,
+                        697.9)
 
 
 if __name__ == "__main__":
