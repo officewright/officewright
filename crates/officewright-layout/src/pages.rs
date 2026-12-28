@@ -2156,8 +2156,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// character for the paragraphs after it.
     ///
     /// In a section of several columns, the lines go around the objects that reach into
-    /// their column only: a hypothesis until a Word render, for one that text wraps above
-    /// and below (#785).
+    /// their column only: around a square one as Word's render of `E-columns-objects.docx`
+    /// case 04 shows; for one that text wraps above and below, a hypothesis.
     fn wrap(
         &mut self,
         flowed: &Flowed<'_>,
@@ -2619,7 +2619,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         while band < count {
             // A table whose first row goes to the next column is fitted to the width of that
             // one; in a column of another width that it goes on to from its first rows, it
-            // keeps its widths, a hypothesis until a Word render (#785).
+            // keeps its widths, a hypothesis until a Word render.
             let column = self.body()?.width;
             if pieces == 0 && column != width {
                 width = column;

@@ -65,8 +65,10 @@
 //! In a section of several columns, all this holds for each column as for a page: the notes
 //! of the lines in a column are at its foot, as wide as it, under a separator of its own,
 //! and what does not fit goes on at the foot of the next column, or of the first of the next
-//! page where a page break or a section start ends the page before. Hypotheses until a Word
-//! render (#785).
+//! page where a page break or a section start ends the page before. Word sets the notes of
+//! such a page otherwise (`E-columns-notes.docx`, mode 15): as one block at its foot, under
+//! one separator at the left margin, their lines balanced over the section's columns, and
+//! the text of every column ends above the block. That is not laid out yet (#510).
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;

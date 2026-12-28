@@ -3,18 +3,24 @@
 //!
 //! Text that does not fit in a column goes on in the next, and from the last of them to a new
 //! page; so does what follows a column break, while a page break starts a new page from any
-//! column. The keep and widow rules, table header rows repeated and footnotes hold for a
-//! column as for a page of one column. The letters `business/letter-cfpb-validation-notice`
-//! and `-es` show the text of columns of their own widths and of equal ones where
-//! [`column_body`] puts it, and column breaks.
+//! column. The letters `business/letter-cfpb-validation-notice` and `-es` show the text of
+//! columns of their own widths and of equal ones where [`column_body`] puts it, and column
+//! breaks, as `E-columns-break.docx` does (cases 01, 03 and 04).
 //!
-//! Hypotheses until a Word render (#785): columns that the spaces between them leave no
-//! room have no width, and columns of their own widths may reach past the right margin; the
-//! top of a column is as the top of a page for the space above a paragraph; the keep rules
-//! take a column for a page; the lines of a paragraph that goes on to a column of another
-//! width are fitted to that; a table that goes on to one keeps its widths; a floating object
-//! keeps text out of the columns it reaches into only; the line between columns, where a
-//! section asks for it, is as [`separators`] says.
+//! A column is as a page of one column for the keep and widow rules and for the space above
+//! a paragraph that goes on to its top, which is dropped (`E-columns-keep.docx`; `-14` too
+//! but for its case 01, #936), and for the header rows of a table, repeated in it
+//! (`E-columns-objects.docx` case 01). A table wider than its column reaches out of it
+//! (cases 02 and 03), and a picture that reaches into the next column keeps the text of
+//! that out too (case 04).
+//!
+//! Hypotheses until a Word render: columns that the spaces between them leave no room have
+//! no width; the space above a paragraph after a column break is as at the top of a page;
+//! the lines of a paragraph that goes on to a column of another width are fitted to that; a
+//! table that goes on to one keeps its widths.
+//!
+//! Footnotes are laid out for a column as for a page, which Word does otherwise: see
+//! [`footnotes`](super::footnotes).
 
 use officewright_core::{Color, Pt};
 
@@ -50,7 +56,8 @@ pub(super) const MAX_COLUMN_LAID: usize = 1 << 16;
 /// of it, each about 250 bytes a character in columns a few letters wide.
 pub(super) const NOTE_LAID_SHARE: usize = 1;
 
-/// How wide the line between columns is: a hypothesis until a Word render (#785).
+/// How wide the line between columns is: a hypothesis, as Word's renders at 110 dpi show a
+/// line of about this width and no more.
 const SEPARATOR_WIDTH: Pt = Pt(0.5);
 
 impl<S: PageSink> Pager<'_, '_, '_, S> {
@@ -208,8 +215,9 @@ impl PageBox {
 
 /// The lines between the columns of `page` where its section asks for them: in the middle of
 /// the gap before each column up to the last that text is in, from the top of the columns to
-/// the bottom of the text of the deepest, [`SEPARATOR_WIDTH`] wide and black, under the text.
-/// Hypotheses until a Word render (#785).
+/// the bottom of the text of the deepest, black, as Word's render of `E-columns-shape.docx`
+/// shows (cases 01 and 02), and [`SEPARATOR_WIDTH`] wide. That the text is drawn over it,
+/// and that no line stands before a column without text, are hypotheses.
 pub(super) fn separators(document: &Document, page: &Page) -> Vec<DisplayItem> {
     let Some(first) = page.areas.first().filter(|area| {
         let section = document.sections().get(area.section);
@@ -257,9 +265,9 @@ pub(super) fn column_count(section: &Section) -> usize {
 /// Column `column` of `section`, from `top` to `bottom` down the page, if it has so many:
 /// the area between its margins, where it has one column, whatever width the document gives
 /// that; else columns of equal width, which take what the spaces between them leave, or
-/// those of their own widths, one after the other from the left margin. Columns that the
-/// spaces leave nothing have no width, and those of their own widths may reach past the
-/// right margin: hypotheses until a Word render (#785).
+/// those of their own widths, one after the other from the left margin, also past the right
+/// one (`E-columns-shape.docx` case 04). That columns the spaces leave nothing have no width
+/// is a hypothesis until a Word render.
 pub(crate) fn column_body(
     section: &Section,
     column: usize,

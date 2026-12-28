@@ -378,9 +378,8 @@ pub(crate) fn stack(items: Vec<DisplayItem>, mut floats: Vec<Float>) -> Vec<Disp
 ///
 /// Across, the references follow ECMA-376 Part 1, ST_RelFromH and ST_AlignH: the inside
 /// margin is the left one on odd pages and the right one on even pages; a column is the one
-/// the anchor's line is in: that it is so in a section of more than one is a hypothesis
-/// until a Word render (#785). Word's renders
-/// confirm the page down and the column across, with a negative offset
+/// the anchor's line is in, also in a section of more than one (`E-columns-objects` case
+/// 05). Word's renders confirm the page down and the column across, with a negative offset
 /// (`letter-cfpb-validation-notice`), and that the offset positions the frame, not the box
 /// its effects reach (the header logo of `report-hhs-usability-test-plan`,
 /// `E-anchor-effects` cases 01 and 02), while an alignment positions that box: a picture

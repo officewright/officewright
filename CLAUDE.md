@@ -93,8 +93,10 @@ crates/
                         page lays out, such as endnotes, numbered through the section), and
                         footnotes under their separator at the bottom of the page of their
                         reference or beneath its text, in columns at the foot of the column of
-                        their reference and as wide as it, a note that does not fit below its line
-                        cut where its widow control lets it, with the continuation notice, and
+                        their reference and as wide as it (not yet: in one block at the foot of
+                        the page, balanced over its columns, as Word sets them), a note that does
+                        not fit below its line cut where its widow control lets it, with the
+                        continuation notice, and
                         going on at the top of the next page's or column's notes under the
                         continuation separator, and a line whose note cannot start on its page moving to the
                         next page with it (Word 2013 and later) or staying there while the note

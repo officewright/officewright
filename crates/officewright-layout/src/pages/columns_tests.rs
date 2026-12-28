@@ -2014,8 +2014,8 @@ fn a_paragraph_that_begins_with_a_column_break_starts_with_the_text_after_it() {
     // A line, then a list item with 24 pt above it that begins with a column break: its
     // label, its first-line indent of 30 pt and the space above it go with its text to the
     // second column, whose 160 pt that is fitted to. At the top of the column the space is
-    // dropped from Word 2013 on and kept before, as at the top of a page: hypotheses until a
-    // Word render (#785).
+    // dropped from Word 2013 on and kept before, as after a page break: hypotheses until a
+    // Word render.
     for (mode, down) in [(CompatMode::Word2013, 0.0), (CompatMode::Word2010, 24.0)] {
         let document = document_in(mode, |style, document| {
             let level = Level::default().with_text([LevelTextPart::Literal("Á".into())]);
