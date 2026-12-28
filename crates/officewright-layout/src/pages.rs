@@ -2725,6 +2725,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             prepared.least(next)
         };
         if above + least > room {
+            // The line below the header rows was found through their cells all the same.
+            self.table_budget = self
+                .table_budget
+                .saturating_sub(prepared.header_line_cells());
             self.fonts.report_once(
                 ReportKind::FeatureUnsupported,
                 prepared.location(),
@@ -5628,9 +5632,132 @@ mod tests {
                 "{cut}"
             );
         }
-        // Two pages of ten cells each.
-        let (_, copied, found, noted) = laid(false, 29);
-        assert_eq!((copied, found, noted), (2, 2, true));
+        // Two pages of ten cells each, also where the budget holds them exactly.
+        for budget in [20, 29] {
+            let (_, copied, found, noted) = laid(false, budget);
+            assert_eq!((copied, found, noted), (2, 2, true), "{budget}");
+        }
+    }
+
+    #[test]
+    fn header_rows_that_leave_the_next_row_no_room_count_in_the_budget_too() {
+        use crate::ir::RowHeight;
+        // A header row of ten empty cells, 120 pt high, fits a page of 160 alone but not
+        // with a row of 60 pt: it is repeated nowhere. Finding that goes through its cells
+        // on every page, so they count in what table rows may draw again.
+        let laid = |budget: usize| {
+            let document = document(|style| {
+                let header = row_of(style, &[0; 10], false)
+                    .with_header(true)
+                    .with_height(RowHeight::Exact(Pt(120.0)));
+                let row = |_| row_of(style, &[1], false).with_height(RowHeight::Exact(Pt(60.0)));
+                let mut rows = vec![header];
+                rows.extend((0..12).map(row));
+                one_section(vec![table_with(rows, 0.0).into()])
+            });
+            let book = book(vec![minimal()]);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            tables::HEADER_LINES.with(|lines| lines.set(0));
+            let laid = paginate_with(
+                &document,
+                &mut fonts,
+                &mut shaper,
+                100,
+                (MAX_FRAME_DRAWN, MAX_FRAME_LAID, budget),
+                Vec::new,
+            )
+            .expect("pages");
+            let messages = messages(&fonts.into_report());
+            let past = messages
+                .iter()
+                .any(|message| message.starts_with("table header rows are not repeated past"));
+            let found = tables::HEADER_LINES.with(std::cell::Cell::get);
+            (laid.sink.len(), laid.headers_copied, found, past)
+        };
+        assert_eq!(laid(tables::MAX_TABLE_REDRAWN), (7, 0, 5, false));
+        // Two pages of ten cells each; on the first of them the row is the one under the
+        // header row in the table, whose line is that of the two rows as they are.
+        assert_eq!(laid(29), (7, 0, 1, true));
+    }
+
+    #[test]
+    fn past_the_budget_no_later_table_repeats_its_header_rows() {
+        // A table with a header row of ten cells, then one with a header row of one, which
+        // what is left of a budget of 15 would still draw. Once a header row is left out,
+        // nothing of the budget is left.
+        let document = document(|style| {
+            let table = |cells: usize| -> Block {
+                let header = row_of(style, &vec![0; cells], false).with_header(true);
+                let mut rows = vec![header];
+                rows.extend((0..30).map(|_| row_of(style, &[1], false)));
+                table_with(rows, 0.0).into()
+            };
+            one_section(vec![table(10), table(1)])
+        });
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let laid = paginate_with(
+            &document,
+            &mut fonts,
+            &mut shaper,
+            100,
+            (MAX_FRAME_DRAWN, MAX_FRAME_LAID, 15),
+            Vec::new,
+        )
+        .expect("pages");
+        assert_eq!(laid.headers_copied, 1);
+    }
+
+    #[test]
+    fn the_room_below_two_header_rows_is_that_below_the_last() {
+        // Header rows of 20 pt, the first with a line of 1 pt below it, over rows that stay
+        // on one page and leave room for a line of 1 pt below the last header row, not for
+        // one of 3 pt.
+        use crate::ir::{Border, BorderSide, CellBorders};
+        let line = |width| BorderSide::Line(Border::default().with_width(Pt(width)));
+        for (width, copied) in [(1.0, 2), (3.0, 0)] {
+            let document = document_in(CompatMode::Word2010, |style| {
+                let cell = |borders, count, after| {
+                    Cell::default().with_borders(borders).with_blocks([lines(
+                        style,
+                        count,
+                        spacing(0.0, after),
+                    )])
+                };
+                let below = |width| CellBorders::default().with_bottom(line(width));
+                let own = CellBorders::default()
+                    .with_top(line(1.0))
+                    .with_bottom(line(1.0));
+                let header = |width| {
+                    Row::default()
+                        .with_header(true)
+                        .with_cells([cell(below(width), 1, 0.0)])
+                };
+                let row = |_| {
+                    Row::default()
+                        .with_cant_split(true)
+                        .with_cells([cell(own, 5, 16.0)])
+                };
+                let mut rows = vec![header(1.0), header(width)];
+                rows.extend((0..3).map(row));
+                one_section(vec![table_with(rows, 0.0).into()])
+            });
+            let book = book(vec![minimal()]);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            let laid = paginate_with(
+                &document,
+                &mut fonts,
+                &mut shaper,
+                100,
+                (MAX_FRAME_DRAWN, MAX_FRAME_LAID, tables::MAX_TABLE_REDRAWN),
+                Vec::new,
+            )
+            .expect("pages");
+            assert_eq!(laid.headers_copied, copied, "{width}");
+        }
     }
 
     #[test]
