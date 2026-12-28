@@ -10,23 +10,40 @@
 //! right under the last note of the one before (`E-endnote-section-end.docx`, case 02).
 //!
 //! Notes that go on to another page do so under their continuation separator, at the top of
-//! its body, and with their continuation notice under what stays, if they have one. No
-//! render shows endnotes that go on yet, so this is a hypothesis, made after how footnotes
-//! do: that the separator is there also where the page ends between two notes, and not
-//! where only the separator above the first was on the page before; that the space between
-//! it and what follows is that between two paragraphs; that the notice comes under the last
-//! line with its own space before, takes its room from the notes of the page only where not
-//! all of the rest fits, and is left out, and reported, where it does not fit; and that the
-//! notes are cut over pages by the keep rules and the widow control of the text.
+//! its body, and with their continuation notice under what stays, if they have one.
 //!
-//! Further hypotheses until a Word render: the space after the text's last paragraph meets the
-//! separator's space before as between two paragraphs; a page break that ends the text's
-//! last paragraph sends the notes to the next page; a section's notes come at its end also
-//! where it has text in columns; the separator is kept on the page of
-//! the first lines under it, as that of footnotes is; footnotes stay at the bottom of a page
-//! that endnotes share with them; the list numbers of each note count from their start, as
-//! those of a footnote do; a note whose only references are hidden is left out with them;
-//! and the older modes place endnotes as mode 15 does, the only one a render shows.
+//! Hypotheses, which the documents of #837 ask Word, without a render yet:
+//!
+//! - the keep rules and the widow control of the text cut the notes over pages, also one
+//!   longer than a page, and the continuation separator is above the rest, as long as that
+//!   of footnotes (`E-endnote-pages.docx`; cases of its own at the end of the document in
+//!   `-end` and `-end-off`);
+//! - the separator is kept on the page of the first lines under it, as that of footnotes is,
+//!   and is not followed by the continuation separator where it moves (case 08 there, and
+//!   `-room-end`);
+//! - the notice comes under the last line with its own space before, and takes its room from
+//!   the notes of the page (`E-endnote-pages-notice.docx`);
+//! - footnotes stay at the bottom of a page that endnotes share with them, which takes the
+//!   endnotes that fit above them (`E-endnote-beside.docx`, cases 01, 02 and 09);
+//! - the space after the text's last paragraph meets the separator's space before as between
+//!   two paragraphs, and so does the separator's space after with the first note's before
+//!   (cases 03 to 06 there);
+//! - tables and pictures are laid out as in the text (cases 07 and 08 there);
+//! - a section's notes come at its end, in the width of its page, also where it has text in
+//!   columns (`E-endnote-section-columns.docx`);
+//! - the older modes place endnotes as mode 15 does, the only one a render shows
+//!   (`E-endnote-pages-14.docx`, `E-endnote-beside-14.docx`).
+//!
+//! Hypotheses that no document asks yet: the continuation separator is there also where the
+//! page ends between two notes, and the space between it and what follows is that between two
+//! paragraphs; the notice takes room only where not all of the rest fits, gives way to a
+//! first line or a table that has the page to itself under the separator, and is left out,
+//! and reported, where it does not fit; endnotes whose first lines do not fit beside the rest
+//! of a footnote go to the next page with their separator; a page break that ends the text's
+//! last paragraph sends the notes to the next page, and a last paragraph kept with the next
+//! is kept with the separator; the text goes around floating objects anchored in the notes as
+//! around its own; the list numbers of each note count from their start, as those of a
+//! footnote do; and a note whose only references are hidden is left out with them.
 
 use std::collections::HashSet;
 

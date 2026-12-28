@@ -550,8 +550,8 @@ fn paginate_wrapping<S: PageSink>(
                 pager.fonts.report_once(
                     ReportKind::FeatureUnsupported,
                     &Location::default(),
-                    "notes that start their numbers again on each page but that no page lays \
-                     out are numbered through their section"
+                    "notes that start their numbers again on each page are numbered through \
+                     their section where they are endnotes or no page lays them out"
                         .to_owned(),
                 );
             }
@@ -6118,16 +6118,15 @@ mod tests {
     fn what_the_pdf_leaves_out_is_reported() {
         use crate::ir::{
             AnchoredObject, DocumentSettings, HorizontalAnchor, Hyphenation, ImageData,
-            ImageFormat, Note, NoteKind, ObjectContent, Picture, Size, VerticalAnchor,
+            ImageFormat, ObjectContent, Picture, Size, VerticalAnchor,
         };
 
         // Issue #303: each feature left out has its entry, once, however often it occurs,
         // at the first place it occurs.
         let floating = "floating pictures are not drawn yet";
-        let notes = "endnotes are not laid out yet";
         let right_to_left = "right-to-left text is laid out from left to right";
         let hyphenation = "automatic hyphenation is not done";
-        let all = [floating, notes, right_to_left, hyphenation];
+        let all = [floating, right_to_left, hyphenation];
         let at = |report: &LayoutReport, what: &str| {
             entries_at(report, ReportKind::FeatureUnsupported, what)
         };
@@ -6145,7 +6144,6 @@ mod tests {
                 .with_rtl(true),
         );
         let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
-        let note = document.add_note(Note::new(NoteKind::Endnote, []));
         let anchored = || {
             Inline::anchored(AnchoredObject::new(
                 ObjectContent::Picture(Picture::new(image)),
@@ -6159,15 +6157,10 @@ mod tests {
         let long = "A ".repeat(60);
         document.add_section(Section::new(setup()).with_blocks(vec![
             paragraph(vec![Inline::text(&long, style)]),
-            paragraph(vec![
-                anchored(),
-                Inline::text("A", style),
-                Inline::note_reference(note, false, style),
-            ]),
+            paragraph(vec![anchored(), Inline::text("A", style)]),
             paragraph(vec![
                 anchored(),
                 Inline::text("\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}", style),
-                Inline::note_reference(note, false, style),
             ]),
             paragraph(vec![Inline::text("Latin", rtl)]),
         ]));
@@ -6176,7 +6169,6 @@ mod tests {
         // Floating pictures are drawn: no entry says they are not.
         assert_eq!(at(&report, floating), [""; 0], "{:?}", messages(&report));
         for (what, place) in [
-            (notes, "sections[0].blocks[1]"),
             (right_to_left, "sections[0].blocks[2]"),
             (hyphenation, "sections[0].blocks[0]"),
         ] {
@@ -6699,11 +6691,12 @@ mod tests {
         };
         let (number, text) = (baseline("1").expect("1"), baseline("A").expect("A"));
         assert!(number < text, "{number} {text}");
-        // The endnote's text is still left out, and that is reported.
+        // Nothing of the notes is left out.
         assert!(
-            messages(&report)
+            !report
+                .entries()
                 .iter()
-                .any(|m| m == "endnotes are not laid out yet: their texts are left out"),
+                .any(|entry| entry.kind() == ReportKind::FeatureUnsupported),
             "{report:?}"
         );
     }
@@ -17078,14 +17071,14 @@ mod tests {
     }
 
     #[test]
-    fn footnotes_in_nested_tables_and_endnotes_are_reported_as_left_out() {
+    fn footnotes_in_nested_tables_are_reported_as_left_out() {
         use crate::ir::{Note, NoteKind, NotePosition};
         const TABLES: &str = "footnotes referenced in tables nested in table cells are not laid \
                               out yet: their texts are left out";
-        const ENDNOTES: &str = "endnotes are not laid out yet: their texts are left out";
         // A footnote referenced in the body, in a table's cell, there in the stored result of
         // a field the layout does not compute (which it lays out) or of one it computes
-        // (which it does not), an endnote, and a footnote in a nested table's cell.
+        // (which it does not), and a footnote and an endnote in a nested table's cell: only
+        // the footnote is left out.
         let reported = |place: usize| {
             let document = with_notes(
                 setup(),
@@ -17111,6 +17104,8 @@ mod tests {
                             )],
                         )
                     };
+                    let nested =
+                        |note| cell(cell(referencing(style, (0, 0), &[note], spacing(0.0, 0.0))));
                     match place {
                         0 => vec![referencing(style, (0, 0), &[footnote], spacing(0.0, 0.0))],
                         1 => vec![cell(referencing(
@@ -17121,28 +17116,20 @@ mod tests {
                         ))],
                         2 => vec![cell(in_result(crate::ir::FieldKind::Other("QUOTE".into())))],
                         3 => vec![cell(in_result(crate::ir::FieldKind::Page))],
-                        5 => vec![cell(cell(referencing(
-                            style,
-                            (0, 0),
-                            &[footnote],
-                            spacing(0.0, 0.0),
-                        )))],
-                        _ => vec![referencing(style, (0, 0), &[endnote], spacing(0.0, 0.0))],
+                        4 => vec![nested(footnote)],
+                        _ => vec![nested(endnote)],
                     }
                 },
             );
             let (laid, report) = laid(&document, 10);
             laid.expect("pages");
             let messages = messages(&report);
-            [TABLES, ENDNOTES].map(|m| messages.iter().any(|r| r == m))
+            messages.iter().any(|r| r == TABLES)
         };
-        assert_eq!(reported(0), [false, false]);
-        assert_eq!(reported(1), [false, false]);
-        assert_eq!(reported(2), [false, false]);
-        assert_eq!(reported(3), [false, false]);
-        assert_eq!(reported(4), [false, true]);
-        // In a table nested in a cell.
-        assert_eq!(reported(5), [true, false]);
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(reported),
+            [false, false, false, false, true, false]
+        );
     }
 
     /// A table of fixed layout, without borders, of one row whose cells hold `cells`.
@@ -18769,8 +18756,9 @@ mod tests {
     #[test]
     fn notes_numbered_again_on_each_page_that_no_page_lays_out_are_reported() {
         use crate::ir::{Note, NoteKind};
-        const NUMBERED: &str = "notes that start their numbers again on each page but that no \
-                                page lays out are numbered through their section";
+        const NUMBERED: &str = "notes that start their numbers again on each page are numbered \
+                                through their section where they are endnotes or no page lays \
+                                them out";
         // A footnote of a table nested in a table cell, which no page lays out yet, beside
         // one of the body (review of #603): the nested table's keeps its number through
         // the section, and that is reported.
@@ -18792,8 +18780,8 @@ mod tests {
         });
         let (_, reported) = noted_pages(&document);
         assert!(reported.iter().any(|m| m == NUMBERED), "{reported:?}");
-        // An endnote of a section that numbers its endnotes again on each page: the
-        // pages place footnotes only, so it is numbered through the section.
+        // An endnote of a section that numbers its endnotes again on each page is
+        // numbered through the section.
         let document = numbered_on_each_page(true, |document, style, _| {
             let note = document.add_note(Note::new(NoteKind::Endnote, []));
             vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))]

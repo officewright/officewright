@@ -3,18 +3,18 @@
 //! font at 10 pt. A line's baseline is 16 pt below its top, a separator's line 2.25 pt above
 //! where that baseline would be, and a note's number 3 pt above its line's.
 
-use officewright_core::{PageSize, Pt};
+use officewright_core::{Color, PageSize, Pt};
 
 use super::{Endnote, Page, Paginated, flow, paginate};
 use crate::display::DisplayItem;
 use crate::fonts::Fonts;
 use crate::ir::{
-    AnchoredObject, Block, BreakClear, Cell, Document, Field, FieldKind, HeaderFooterSet,
-    HorizontalAnchor, ImageData, ImageFormat, Inline, InlineObject, Level, LevelTextPart,
-    LineSpacing, ListDefinition, ListInstance, ListItem, Margins, Note, NoteId, NoteKind,
-    NotePosition, NoteProps, NoteSeparators, ObjectContent, PageSetup, Paragraph, ParagraphProps,
-    Picture, Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size, Spacing, Table,
-    TextBox, VerticalAnchor, VerticalPosition, Wrap,
+    AnchoredObject, Block, Border, BorderStyle, BreakClear, Cell, ColorValue, Document, Field,
+    FieldKind, HeaderFooterSet, HorizontalAnchor, ImageData, ImageFormat, Inline, InlineObject,
+    Level, LevelTextPart, LineSpacing, ListDefinition, ListInstance, ListItem, Margins, Note,
+    NoteId, NoteKind, NotePosition, NoteProps, NoteSeparators, ObjectContent, PageSetup, Paragraph,
+    ParagraphBorders, ParagraphProps, Picture, Row, RunFonts, RunStyle, RunStyleId, Section,
+    SectionStart, Size, Spacing, Table, TextBox, VerticalAnchor, VerticalPosition, Wrap,
 };
 use crate::report::{LayoutReport, ReportKind};
 use crate::shape::Shaper;
@@ -1408,5 +1408,66 @@ fn endnotes_for_the_end_of_the_document_wait_for_it() {
             at("i", 133.0),
             at("E", 136.0)
         ]]
+    );
+}
+
+#[test]
+fn what_an_endnote_holds_is_laid_out_as_in_the_body() {
+    // A note of a bordered paragraph beside a picture and of a table: the borders are drawn,
+    // the text goes beside the picture and the cell's text under both, and the report names
+    // nothing left out.
+    let mut notes = Notes::new();
+    let image = notes
+        .document
+        .add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+    let picture = Inline::anchored(
+        AnchoredObject::new(
+            ObjectContent::Picture(Picture::new(image)),
+            Size::new(Pt(50.0), Pt(20.0)),
+            HorizontalAnchor::default(),
+            VerticalAnchor::default(),
+        )
+        .with_wrap(Wrap::Square),
+    );
+    let red = Color::rgb(255, 0, 0);
+    let border = Border::default()
+        .with_style(BorderStyle::Single)
+        .with_width(Pt(0.5))
+        .with_color(ColorValue::Rgb(red));
+    let bordered = notes
+        .lines(vec![picture], "E", 1)
+        .with_props(exact().with_borders(ParagraphBorders::default().with_bottom(Some(border))));
+    let cell = table(notes.lines(Vec::new(), "N", 1).into());
+    let note = notes
+        .document
+        .add_note(Note::new(NoteKind::Endnote, [bordered.into(), cell]));
+    let block = notes.referencing(&[note]);
+    notes.section(vec![block]);
+    let (laid, report) = notes.laid();
+    let page = &laid.pages[0];
+    let left = page.items.iter().find_map(|item| match item {
+        DisplayItem::Glyphs(run) if run.clusters.iter().any(|c| c.text == "E") => {
+            Some((run.origin.x.0, run.origin.y.0))
+        }
+        _ => None,
+    });
+    assert_eq!(left, Some((70.0, 76.0)));
+    let drawn = drawn(page);
+    assert!(
+        drawn.iter().any(|(text, y)| text == "N" && *y > 96.0),
+        "{drawn:?}"
+    );
+    let red_rects = page
+        .items
+        .iter()
+        .filter(|item| matches!(item, DisplayItem::Rect { color, .. } if *color == red))
+        .count();
+    assert_eq!(red_rects, 1);
+    assert!(
+        !report
+            .entries()
+            .iter()
+            .any(|entry| entry.kind() == ReportKind::FeatureUnsupported),
+        "{report:?}"
     );
 }
