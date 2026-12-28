@@ -281,6 +281,12 @@ pub(crate) fn with_dotted_circle(font: Vec<u8>) -> Vec<u8> {
     remapped(font, 3, 0xC1, 0x25CC)
 }
 
+/// `font` with the left side bearing `bearing` for its glyph `glyph`, one with an advance width
+/// of its own.
+pub(crate) fn with_side_bearing(font: Vec<u8>, glyph: usize, bearing: i16) -> Vec<u8> {
+    patched(font, b"hmtx", 4 * glyph + 2, &bearing.to_be_bytes())
+}
+
 /// `font`, a TrueType font with long `loca` offsets such as the test font, with glyph
 /// `glyph` damaged: its `loca` entry starts it past the end of `glyf`, so that it, and the
 /// glyph before it, which ends there, cannot be subset (#217).
@@ -456,6 +462,97 @@ pub(crate) fn with_multiplied_a_and_unused_lookups(
     gsub[6..8].copy_from_slice(&feature_list.to_be_bytes());
     gsub[8..10].copy_from_slice(&lookup_list.to_be_bytes());
     with_table(font, b"GSUB", &gsub)
+}
+
+/// `font` with a `GSUB` table of the lookups `lookups`, of which the feature `ccmp` of its
+/// `DFLT` script applies those of `applied`, in order; the others are for rules
+/// ([`swaps_again`]).
+pub(crate) fn with_lookups(font: Vec<u8>, lookups: &[Vec<u8>], applied: &[u16]) -> Vec<u8> {
+    with_layout(font, (b"GSUB", b"ccmp"), lookups, applied)
+}
+
+/// `font` with a table `table` (`GSUB` or `GPOS`) as [`with_lookups`] makes it, for the
+/// feature `feature`.
+pub(crate) fn with_layout(
+    font: Vec<u8>,
+    (table, feature): (&[u8; 4], &[u8; 4]),
+    lookups: &[Vec<u8>],
+    applied: &[u16],
+) -> Vec<u8> {
+    let be = |values: &[u16]| -> Vec<u8> { values.iter().flat_map(|v| v.to_be_bytes()).collect() };
+    let small = |value: usize| u16::try_from(value).expect("within 64 KB");
+    let mut layout = be(&[1, 0, 10, 0, 0]);
+    layout.extend(be(&[1]));
+    layout.extend(b"DFLT");
+    layout.extend(be(&[8, 4, 0, 0, 0xFFFF, 1, 0]));
+    let feature_list = small(layout.len());
+    layout.extend(be(&[1]));
+    layout.extend(feature);
+    layout.extend(be(&[8, 0, small(applied.len())]));
+    layout.extend(be(applied));
+    let lookup_list = small(layout.len());
+    layout.extend(be(&[small(lookups.len())]));
+    let mut offset = 2 + 2 * lookups.len();
+    for lookup in lookups {
+        layout.extend(be(&[small(offset)]));
+        offset += lookup.len();
+    }
+    layout.extend(lookups.concat());
+    layout[6..8].copy_from_slice(&feature_list.to_be_bytes());
+    layout[8..10].copy_from_slice(&lookup_list.to_be_bytes());
+    with_table(font, table, &layout)
+}
+
+/// A lookup that turns glyph `from` into `copies` glyphs 3.
+pub(crate) fn multiplies(from: u16, copies: u16) -> Vec<u8> {
+    let mut lookup = vec![2, 0, 1, 8, 1, 8 + 2 + 2 * copies, 1, 8, copies];
+    lookup.extend(vec![3; usize::from(copies)]);
+    lookup.extend([1, 1, from]);
+    lookup.iter().flat_map(|v| v.to_be_bytes()).collect()
+}
+
+/// A lookup that turns glyph 3 into glyph 4 and glyph 4 into glyph 3.
+pub(crate) fn swaps() -> Vec<u8> {
+    [1u16, 0, 1, 8, 2, 10, 2, 4, 3, 1, 2, 3, 4]
+        .iter()
+        .flat_map(|v| v.to_be_bytes())
+        .collect()
+}
+
+/// A lookup that joins `copies` glyphs 3 into glyph 2.
+pub(crate) fn joins(copies: u16) -> Vec<u8> {
+    let mut lookup = vec![4, 0, 1, 8, 1, 14 + 2 * copies, 1, 8, 1, 4, 2, copies];
+    lookup.extend(vec![3; usize::from(copies) - 1]);
+    lookup.extend([1, 1, 3]);
+    lookup.iter().flat_map(|v| v.to_be_bytes()).collect()
+}
+
+/// A lookup whose one rule, for glyph 3 or 4, applies lookup `other` to it `times` times.
+pub(crate) fn swaps_again(other: u16, times: u16) -> Vec<u8> {
+    let mut lookup = vec![5, 0, 1, 8, 3, 1, times, 8 + 4 * times];
+    for _ in 0..times {
+        lookup.extend([0, other]);
+    }
+    lookup.extend([1, 2, 3, 4]);
+    lookup.iter().flat_map(|v| v.to_be_bytes()).collect()
+}
+
+/// A lookup of a rule for each of `rules`: for the glyph it names first, a rule that applies
+/// the lookup it names second to it as many times as it names third.
+pub(crate) fn applies(rules: &[(u16, u16, u16)]) -> Vec<u8> {
+    let count = u16::try_from(rules.len()).expect("few");
+    let mut lookup = vec![5, 0, count];
+    let mut at = 6 + 2 * count;
+    for &(_, _, times) in rules {
+        lookup.push(at);
+        at += 8 + 4 * times + 6;
+    }
+    for &(glyph, other, times) in rules {
+        lookup.extend([3, 1, times, 8 + 4 * times]);
+        lookup.extend([0, other].repeat(usize::from(times)));
+        lookup.extend([1, 1, glyph]);
+    }
+    lookup.iter().flat_map(|v| v.to_be_bytes()).collect()
 }
 
 /// `font` (the test font) with its glyph of `Á` (glyph 4) mapped from `letter` instead, as

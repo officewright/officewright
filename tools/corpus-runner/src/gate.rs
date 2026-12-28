@@ -905,6 +905,9 @@ pub fn degradations(report: &Report) -> Degradations {
         };
         out.checked += 1;
         for entry in entries {
+            if file.broken_links.contains(&entry.message) {
+                continue;
+            }
             let feature = match features::classify(&entry.kind, &entry.message) {
                 features::Class::Required(feature) => feature.to_owned(),
                 features::Class::Unclassified => format!("{UNCLASSIFIED}{}", entry.message),
@@ -1214,6 +1217,7 @@ mod tests {
             content: None,
             content_error: None,
             stories_not_shown: None,
+            broken_links: Vec::new(),
         }
     }
 
@@ -2242,6 +2246,130 @@ mod tests {
             ("", reference),
         ] {
             assert_eq!(section(properties, run), [""; 0]);
+        }
+    }
+
+    /// Row 12 counts a link the PDF lacks unless it is broken in the document itself: one to a
+    /// bookmark no part of the document has. The layout's words are the same for both.
+    #[test]
+    fn a_link_left_out_counts_unless_the_document_lacks_its_bookmark() {
+        let counted = |anchor: &str, target: &str| {
+            let body = format!(
+                r#"<w:p><w:hyperlink w:anchor="{anchor}"><w:r><w:t>See</w:t></w:r></w:hyperlink></w:p><w:p>{target}</w:p>"#
+            );
+            let entries: Vec<_> = unsupported(&body)
+                .iter()
+                .map(|message| entry("feature-unsupported", message))
+                .collect();
+            let bookmarks = content::scan_bytes(noted_document(&body))
+                .unwrap()
+                .bookmarks;
+            let mut file = rendered("c/a.docx", &[], &["Carlito-Regular"], &[], &[]);
+            file.broken_links = features::broken_links(&entries, bookmarks.as_ref());
+            assert!(features::broken_links(&entries, None).is_empty());
+            let (left_out, broken) = (entries.len(), file.broken_links.len());
+            file.layout_report = Some(entries);
+            let found = degradations(&Report::new(vec![file])).found;
+            assert!(
+                found.iter().all(|(_, feature)| feature == "links"),
+                "{found:?}"
+            );
+            (left_out, broken, found.len())
+        };
+        let bookmark = |name: &str, content: &str| {
+            format!(
+                r#"<w:bookmarkStart w:id="0" w:name="{name}"/>{content}<w:bookmarkEnd w:id="0"/>"#
+            )
+        };
+        let text = "<w:r><w:t>A</w:t></w:r>";
+        let deleted = format!(
+            r#"<w:del w:id="1" w:author="A">{}</w:del>{text}"#,
+            bookmark("Terms", "<w:r><w:delText>B</w:delText></w:r>")
+        );
+        let long = "n".repeat(70);
+        // The anchor, the document's bookmark, the links left out, those of them that are
+        // broken and the features that count.
+        for (anchor, target, expected) in [
+            ("Terms", bookmark("Terms", text), (0, 0, 0)),
+            ("Terms", bookmark("Other", text), (1, 1, 0)),
+            ("Terms", bookmark("Terms2", text), (1, 1, 0)),
+            ("Terms", deleted.clone(), (1, 0, 1)),
+            ("Terms", bookmark("TERMS", text), (1, 0, 1)),
+            ("_top", text.to_owned(), (1, 0, 1)),
+            ("_topic", text.to_owned(), (1, 1, 0)),
+            (&long, text.to_owned(), (1, 1, 0)),
+            (&long, bookmark(&long.to_uppercase(), text), (1, 0, 1)),
+        ] {
+            assert_eq!(counted(anchor, &target), expected, "{anchor}: {target}");
+        }
+        // A broken link excuses no other: this one's bookmark is there.
+        let both = format!(
+            r#"{text}</w:p><w:p><w:hyperlink w:anchor="Gone">{text}</w:hyperlink></w:p><w:p>{deleted}"#
+        );
+        assert_eq!(counted("Terms", &both), (2, 1, 1));
+    }
+
+    /// Row 12 classes what the layout says of borders of paragraphs in other styles than
+    /// single, thick and double, and of numbers in words and ordinals in other languages than
+    /// English and German, as degrading no required feature. A bar beside the paragraph and a
+    /// pattern of stripes degrade one, and English numbers have no entry.
+    #[test]
+    fn the_entries_about_border_styles_and_numbers_in_words_are_classed() {
+        let classes = |properties: &str, run: &str| -> Vec<features::Class> {
+            unsupported(&format!("<w:p><w:pPr>{properties}</w:pPr>{run}</w:p>"))
+                .iter()
+                .map(|entry| features::classify("feature-unsupported", entry))
+                .collect()
+        };
+        let text = "<w:r><w:t>A</w:t></w:r>";
+        let border = |side: &str, style: &str| {
+            format!(
+                r#"<w:pBdr><w:{side} w:val="{style}" w:sz="12" w:space="1" w:color="auto"/></w:pBdr>"#
+            )
+        };
+        let page = |format: &str, language: &str| {
+            format!(
+                r#"<w:fldSimple w:instr=" PAGE \* {format} "><w:r><w:rPr><w:lang w:val="{language}"/></w:rPr><w:t>1</w:t></w:r></w:fldSimple>"#
+            )
+        };
+        let required = features::Class::Required;
+        for (properties, run, expected) in [
+            (
+                border("top", "thinThickSmallGap"),
+                text.to_owned(),
+                vec![features::Class::NotRequired],
+            ),
+            (
+                border("bottom", "dotted"),
+                text.to_owned(),
+                vec![features::Class::NotRequired],
+            ),
+            (border("top", "double"), text.to_owned(), vec![]),
+            (border("top", "thick"), text.to_owned(), vec![]),
+            (
+                border("bar", "single"),
+                text.to_owned(),
+                vec![required("paragraph borders")],
+            ),
+            (
+                r#"<w:shd w:val="horzStripe" w:color="auto" w:fill="auto"/>"#.to_owned(),
+                text.to_owned(),
+                vec![required("shading")],
+            ),
+            (
+                String::new(),
+                page("CardText", "fr-FR"),
+                vec![features::Class::NotRequired],
+            ),
+            (
+                String::new(),
+                page("Ordinal", "fr-FR"),
+                vec![features::Class::NotRequired],
+            ),
+            (String::new(), page("CardText", "en-US"), vec![]),
+            (String::new(), page("Ordinal", "de-DE"), vec![]),
+        ] {
+            assert_eq!(classes(&properties, &run), expected, "{properties}{run}");
         }
     }
 

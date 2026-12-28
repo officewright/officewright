@@ -16,6 +16,7 @@ use self::images::{Cropped, Images};
 use self::turn::Turn;
 use crate::display::{
     DisplayItem, DrawnGlyph, GlyphItem, ImageItem, LineItem, LineStyle, Point, UnderlineDashes,
+    drawn_upright,
 };
 use crate::error::{Error, Result};
 use crate::fonts::Fonts;
@@ -903,9 +904,8 @@ impl Painter<'_, '_, '_> {
             .document
             .image(item.image)
             .filter(|data| matches!(data.format(), ImageFormat::Emf | ImageFormat::Wmf));
-        // Vector graphics are drawn upright.
         let asked = Turn::of(item, frame);
-        let turn = asked.filter(|_| metafile.is_none());
+        let turn = asked.filter(|_| !drawn_upright(self.document, item.image));
         // The part of the upright frame on the page, and that of the frame as it is drawn:
         // `None` also for one that only touches the page.
         let visible = page.clip(left, bottom, width, height);
@@ -2626,29 +2626,33 @@ mod tests {
         // The format is only a name: the reader tells which of the two it is.
         let named_wmf = add(ImageFormat::Wmf, crate::testing::emf(100, 100, black));
         let damaged = add(ImageFormat::Wmf, b"no picture".to_vec());
-        let black_box = |x: f64, width: f64| {
-            let (left, right) = (Pt(x), Pt(x + width));
-            let mut path = pdf::GraphicsPath::new(left, Pt(180.0));
-            path.line_to(right, Pt(180.0))
-                .line_to(right, Pt(140.0))
-                .line_to(left, Pt(140.0))
-                .close();
+        // The box from 10 to 30 pt, from its first corner on.
+        let black_box = |corners: [(f64, f64); 4]| {
+            let [first, rest @ ..] = corners.map(|(x, y)| (Pt(x), Pt(y)));
+            let mut path = pdf::GraphicsPath::new(first.0, first.1);
+            for (x, y) in rest {
+                path.line_to(x, y);
+            }
+            path.close();
             [(path.with_fill_rule(pdf::FillRule::EvenOdd), Color::BLACK)]
         };
+        let corners = [(10.0, 180.0), (30.0, 180.0), (30.0, 140.0), (10.0, 140.0)];
+        let from_edge = [(30.0, 180.0), (30.0, 140.0), (10.0, 140.0), (10.0, 180.0)];
         let inside = [clip(10.0, 140.0, 40.0, 40.0), "other".into(), "end".into()];
-        // Without a quarter of the picture on its left: the box takes a third of the frame.
+        // Without a quarter of the picture on each side: the box takes half of the frame, and
+        // its left half is cut off.
         let quarter = Crop::default().with_left(0.25).with_right(0.25);
         let nothing = Crop::default().with_left(0.5).with_right(0.5);
         let whole = "pictures cropped to nothing are drawn whole";
         for image in [picture_of_box, named_wmf] {
-            for (crop, x, width, said) in [
-                (Crop::default(), 10.0, 20.0, None),
-                (quarter, -10.0, 40.0, None),
-                (nothing, 10.0, 20.0, Some(whole)),
+            for (crop, corners, said) in [
+                (Crop::default(), corners, None),
+                (quarter, from_edge, None),
+                (nothing, corners, Some(whole)),
             ] {
                 let (drawn, all) = cropped(&document, image, crop);
                 assert_eq!(clipped(&drawn), inside, "{crop:?}");
-                assert_eq!(fills(&drawn), black_box(x, width), "{crop:?}");
+                assert_eq!(fills(&drawn), black_box(corners), "{crop:?}");
                 assert_eq!(all, Vec::from_iter(said), "{crop:?}");
             }
         }
@@ -3229,6 +3233,21 @@ mod tests {
             ..picture(emf, -45.0, 90.0, 40.0, 60.0)
         };
         assert_eq!(turned(&document, past), (vec![], vec![]));
+        // The grey box of one that cannot be read is upright too.
+        let broken = document.add_image(crate::ir::ImageData::new(ImageFormat::Wmf, vec![1, 2, 3]));
+        let boxed = |rotation: f64| {
+            let item = ImageItem {
+                rotation,
+                ..picture(broken, 10.0, 20.0, 40.0, 20.0)
+            };
+            let items = [DisplayItem::Image(item)];
+            let (drawn, report) = painted(&document, crate::testing::minimal(), &items);
+            let said = messages(&report).iter().any(|it| it == said);
+            (format!("{:?}", fills(&drawn)), drawn.len(), said)
+        };
+        let (upright, count, _) = boxed(0.0);
+        assert_eq!(count, 1);
+        assert_eq!(boxed(90.0), (upright, 1, true));
     }
 
     #[test]

@@ -59,14 +59,16 @@ the document gives as its other name, or a common font of the same kind; charact
 font lacks, such as the Cyrillic letters of text in Gelasio, are drawn in another; text
 is shaped with HarfRust, or without kerning and ligatures from a font whose layout tables
 it cannot use; lines break and paragraphs are spaced, kept together and kept from widows
-as in Word; each section gets its page size and margins, headers, footers, page numbers
-and columns, which are balanced where the next section starts below them on the page.
+as in Word; each section gets its page size and margins, its columns, balanced where the
+next section starts below them on the page, headers, footers and page numbers.
 List items get their numbers and bullets, counted as Word counts them. Tables get their
 columns fitted to their content as Word fits them (the grid's widths in fixed layout),
 merged cells, borders and shading, and their rows are cut across pages with the header
-rows repeated. It draws PNG, JPEG, EMF and WMF pictures in the line and floating ones
-where they are anchored, text boxes in the line and floating with their paragraphs,
-insets, fill and line, the numbers of references to footnotes and endnotes, footnotes
+rows repeated; floating tables stand at their place. It draws PNG, JPEG, EMF and WMF
+pictures and text boxes in the line and floating ones where they are anchored, with the
+text around them, the boxes with their paragraphs, insets, fill and outline, lines and
+horizontal rules, links that can be clicked, the numbers of references to footnotes and
+endnotes, endnotes at the end of the document or of their section, footnotes
 under their separator at the bottom of the page of their reference, or beneath the
 page's text where the section places them so (a note that does not fit below its line is
 cut where its widow control lets it: what fits stays, followed by the continuation
@@ -80,34 +82,47 @@ Rust return it as a report.
 
 The main things not laid out yet:
 
-- in tables: spacing between cells, floating tables (laid out in the text where they are
-  anchored), right-to-left tables, vertical text in cells, the content of a cell merged
+- in tables: spacing between cells, borders of several lines other than double ones (drawn
+  as one line), right-to-left tables, vertical text in cells, the content of a cell merged
   into the one above, and, across pages, rows that a vertically merged cell ties together
   and the rows of a table in a table cell, which move whole to the next page (the header
   rows of such a table are not repeated);
+- floating tables that their page has no room for, that stand in a table cell or have no
+  paragraph right after them, or that hold the reference of a footnote, which are laid out in
+  the text, and those that may not overlap, which are not moved apart;
 - list numbers in formats such as Hebrew letters or Chinese counting, which are written in
   decimal, and picture bullets, for which the level's text stands in;
-- endnotes, and the notes of references in tables nested in table cells;
-- text wrapping around floating pictures and text boxes (it runs over or under them),
-  floating pictures and text boxes in table cells, and shapes, charts, SmartArt, VML
-  shapes other than pictures and text boxes, and equations;
-- tables and floating objects in text boxes; text boxes in a group of shapes, a chain of
-  linked boxes (its text all goes into the first), turned boxes and vertical text (drawn
-  upright and across), boxes shaped other than as a rectangle (drawn as rectangles),
-  WordArt, columns in a box, shadows and other effects, gradient and pattern fills (drawn
-  in their first colour) and picture fills;
-- columns with endnotes under them (laid out in one column), and the footnotes of columns
-  in one block across the page (each stands at the foot of the column of its reference);
-- mirrored margins (even pages take the margins of odd pages) and a gutter at the top
-  (laid out on the left), page borders, paragraph borders in notes and beside a paragraph
-  (`w:bar`), and line numbers;
+- footnotes whose reference is in a table nested in a table cell, which are left out, and
+  footnotes in columns, which stand in the column of their reference, and of sections that
+  share a page, which stand in a block for each, where Word sets those of a page in one
+  block across it;
+- text wrapping for lines above the paragraph that anchors a floating object, for tables and
+  footnotes, and around the floating objects of headers, footers and notes: such text runs
+  over or under the object;
+- floating pictures and text boxes in table cells, shapes other than lines and text boxes,
+  groups of shapes and drawing canvases, with the pictures and text boxes in them, charts,
+  SmartArt and equations;
+- WordArt, such as a "DRAFT" across the page, which is left out;
+- tables and floating objects in text boxes; a chain of linked boxes (its text all goes into
+  the first), turned boxes and vertical text (drawn upright and across), boxes shaped other
+  than as a rectangle (drawn as rectangles), columns in a box, shadows and other effects,
+  gradient and pattern fills (drawn in their first colour) and picture fills;
+- columns that endnotes follow, which are laid out in one column, and columns above a section
+  that starts below them on the page, where a table or footnote goes on to them from the page
+  before: each is filled before the next, where Word balances them;
+- mirrored margins (even pages take the margins of odd pages) and a gutter at the top (laid
+  out on the left), text centred or set at the bottom of its pages (laid out from the top),
+  page borders, paragraph borders in notes, beside a paragraph (`w:bar`) and of several lines
+  other than double ones (drawn as one line), and line numbers;
 - the document grid, which sets the line height of many Chinese and Japanese documents;
 - frames and drop caps, and character borders and effects such as emboss, outline,
   shadow, glow, reflection and emphasis marks;
-- right-to-left text (Arabic, Hebrew) in its reading order, and vertical text;
-- links, which keep their look but cannot be clicked, and automatic hyphenation;
-- what a crop cuts off a JPEG picture that is damaged or of a rare kind, which is hidden,
-  but can still be taken out of the PDF;
+- right-to-left text (Arabic, Hebrew) in its reading order, vertical text, and phonetic
+  guides (ruby), which are left out with the text they stand over;
+- automatic hyphenation;
+- what a crop cuts off a JPEG picture that is damaged or of a rare kind, or off pictures that
+  would take too much time or memory to cut, which is hidden, but can still be taken out of
+  the PDF;
 - rotated or mirrored EMF and WMF pictures, which are drawn upright, pictures in
   formats other than PNG, JPEG, EMF and WMF, which are drawn as grey boxes, and the outlines
   and colour adjustments of pictures;
@@ -119,9 +134,9 @@ The main things not laid out yet:
   their check boxes, which are left out, and page numbers in table header rows repeated on later pages or in a table
   row cut across pages, which show the number of one page.
 
-Of this list, the report names everything but links
-([#303](https://github.com/officewright/officewright/issues/303)) and the rows of a
-table in a table cell that move whole to the next page. It also names smaller
+Of this list, the report names everything but table borders of several lines
+([#862](https://github.com/officewright/officewright/issues/862)) and the rows of a table
+in a table cell that move whole to the next page. It also names smaller
 differences that the list leaves out, such as pictures in raised or lowered text, which
 are drawn on the baseline. Comments are left out and tracked changes are shown as
 accepted, as in Word's PDF of a document without markup, except that deleted paragraph

@@ -1171,6 +1171,48 @@ fn memory_is_measured_after_the_rendering() -> io::Result<()> {
     Ok(())
 }
 
+/// The links a document breaks itself, to bookmarks no part of it has, go into the report:
+/// `report-gsa-csp-capabilities.docx` links to six such names.
+#[test]
+fn the_links_a_rendered_document_breaks_itself_are_reported() -> io::Result<()> {
+    let corpus = Corpus::new("broken-links")?;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    std::fs::copy(
+        root.join("tests/corpus/business/report-gsa-csp-capabilities.docx"),
+        corpus.dir.join("docs/links.docx"),
+    )?;
+    let fonts = root.join("tests/fonts");
+    let (code, output) = corpus.run(
+        &[
+            "--render",
+            "pdfs",
+            "--font-dir",
+            fonts.to_str().unwrap(),
+            "--report",
+            "report.json",
+            "docs/links.docx",
+        ],
+        None,
+    )?;
+    assert_eq!(code, 0, "{output}");
+    let report: serde_json::Value = serde_json::from_str(&corpus.read("report.json")?).unwrap();
+    let mut names: Vec<&str> = report["files"][0]["broken_links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message.as_str()?.split('"').nth(1))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "17dp8vu", "1pxezwc", "2p2csry", "3dy6vkm", "4d34og8", "qsh70q"
+        ]
+        .map(|id| format!("bookmark=id.{id}"))
+    );
+    Ok(())
+}
+
 /// A rendered document's content that the layout does not lay out goes into the report,
 /// and gate row 11 finds the layout's entry about it.
 #[test]

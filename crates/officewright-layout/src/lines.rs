@@ -13,7 +13,7 @@ use officewright_core::Pt;
 use crate::breaks::{
     BreakMap, Opportunity, PLACEHOLDER_BREAK, PLACEHOLDER_MARK, PLACEHOLDER_OBJECT, PLACEHOLDER_TAB,
 };
-use crate::display::rise_at;
+use crate::display::{rise_at, room_past_frame};
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
     Alignment, BreakKind, CompatFlag, CompatMode, Document, Inline, InlineObject, LevelAlignment,
@@ -729,12 +729,14 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         units
     }
 
-    /// The width and height an inline object takes: its size and the room its
-    /// effects take.
+    /// The width and height an inline object takes: its size and the room it takes past
+    /// its frame ([`room_past_frame`]).
     fn object_size(&self, path: &InlinePath) -> (Pt, Pt) {
         match inline_at(self.paragraph.inlines(), path) {
             Some(Inline::Object(object)) => {
-                let (size, extent) = (object.size(), object.effect_extent());
+                let size = object.size();
+                let shown = (object.content(), size);
+                let extent = room_past_frame(self.document, shown, object.effect_extent());
                 (
                     Pt((size.width().0 + extent.left().0 + extent.right().0).max(0.0)),
                     Pt((size.height().0 + extent.top().0 + extent.bottom().0).max(0.0)),

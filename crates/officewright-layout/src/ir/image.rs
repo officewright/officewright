@@ -64,7 +64,10 @@ ir_struct! {
         /// The rotation clockwise, in degrees (`a:xfrm`'s `rot` counts 60000 to a degree,
         /// clockwise as in Word, MS-OI29500 2.1.1283 a). A negative value turns
         /// counter-clockwise; nothing brings it within a turn. What the crop leaves is
-        /// mirrored first and turned then, about the centre of the frame.
+        /// mirrored first and turned then, about the centre of the frame. One turned by about a
+        /// quarter takes the room of its turned frame, of the same centre, in its line and from
+        /// the text around it, in Word 2010's mode and later. An EMF or WMF picture is drawn
+        /// upright and not mirrored, and takes the room of its upright frame.
         copy rotation: f64 => with_rotation;
         /// Whether the picture is mirrored left to right.
         copy flip_horizontal: bool => with_flip_horizontal;
@@ -247,7 +250,8 @@ ir_struct! {
         /// The size of its frame (`wp:extent`).
         copy size: Size => with_size;
         /// How far effects such as shadows reach beyond the frame on each side
-        /// (`wp:effectExtent`); the object takes this much more room in the line. Word
+        /// (`wp:effectExtent`), beyond the turned frame of a picture that takes the room of
+        /// that ([`Picture::rotation`]); the object takes this much more room in the line. Word
         /// adds `l`, `r` and `t` at the left, right and top, where the standard says
         /// bottom (MS-OI29500 2.1.1352 a).
         copy effect_extent: Insets => with_effect_extent;
@@ -441,7 +445,8 @@ ir_struct! {
     /// as shares of the frame's width and height from its top left corner. Office reads a
     /// wrapping polygon's points in a space of 21600 by 21600 over the frame (MS-OI29500's
     /// notes on ECMA-376 Part 1, §20.4.2.9 and §20.4.2.14), so that the producer passes
-    /// `x / 21600` and `y / 21600`. A point may lie outside the frame.
+    /// `x / 21600` and `y / 21600`. A point may lie outside the frame. The outline of a picture
+    /// turns as the picture is drawn turned.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct WrapPoint {
         /// Across, 0 at the frame's left edge and 1 at its right.

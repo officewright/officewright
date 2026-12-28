@@ -841,12 +841,14 @@ fn endnotes_below_the_body_end_above_the_footer_of_the_kind_their_page_has() {
 fn endnotes_below_the_body_end_above_what_floats_in_the_footer() {
     // A picture 10 pt high in a footer that starts at 180, by its place on the page: from 160
     // on, below the notes, over the bottom of the body, and in the body, whose text it is over
-    // anyway; and one in the header, at 160.
+    // anyway; and one in the header, at 160. Turned by a quarter, the picture of 50 by 10
+    // reaches 20 pt further up and down than its upright frame.
     let lines = |notes: &Notes| notes.lines(Vec::new(), "E", 40).into();
-    let floating = |place: f64, header: bool| {
+    let turned = |place: f64, header: bool, rotation: f64| {
         let notes = Notes::going_on_2013(20.0, None);
         ends_of(notes, footed(0.0), lines, |notes, section| {
-            let picture = picture(notes, (VerticalReference::Page, place), Wrap::None);
+            let place = (VerticalReference::Page, place);
+            let picture = turned_picture(notes, place, Wrap::None, rotation);
             let with = notes.lines(vec![picture], "F", 1).into();
             let without = notes.lines(Vec::new(), "F", 1).into();
             let (above, below) = if header {
@@ -859,7 +861,11 @@ fn endnotes_below_the_body_end_above_what_floats_in_the_footer() {
                 .with_footers(HeaderFooterSet::default().with_primary([below]))
         })[1]
     };
+    let floating = |place: f64, header: bool| turned(place, header, 0.0);
     assert_eq!(floating(160.0, false), 160.0);
+    assert_eq!(turned(180.0, false, 90.0), 160.0);
+    assert_eq!(turned(180.0, false, 30.0), 180.0);
+    assert_eq!(turned(125.0, false, 90.0), 140.0);
     assert_eq!(floating(180.0, false), 180.0);
     assert_eq!(floating(135.0, false), 140.0);
     assert_eq!(floating(130.0, false), 180.0);
@@ -921,12 +927,22 @@ fn tables_and_the_notice_of_endnotes_end_above_the_footer_too() {
 
 /// A picture of 50 by 10 pt, anchored `place.1` below the top of `place.0`.
 fn picture(notes: &mut Notes, place: (VerticalReference, f64), wrap: Wrap) -> Inline {
+    turned_picture(notes, place, wrap, 0.0)
+}
+
+/// [`picture`] turned by `rotation` degrees.
+fn turned_picture(
+    notes: &mut Notes,
+    place: (VerticalReference, f64),
+    wrap: Wrap,
+    rotation: f64,
+) -> Inline {
     let image = notes
         .document
         .add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
     Inline::anchored(
         AnchoredObject::new(
-            ObjectContent::Picture(Picture::new(image)),
+            ObjectContent::Picture(Picture::new(image).with_rotation(rotation)),
             Size::new(Pt(50.0), Pt(10.0)),
             HorizontalAnchor::default(),
             VerticalAnchor::default()

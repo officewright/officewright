@@ -67,6 +67,9 @@ pub struct Formats<'a> {
     table_styles: StyleLevels<table::TableStyleLevel>,
     /// What is worked out once per table, by the table's node.
     tables: HashMap<u32, Arc<table::TableContext>>,
+    /// Where the rows of each table are among those its conditional formats count, by the
+    /// table's node.
+    counted_rows: HashMap<u32, table::CountedRows>,
     /// The table each row and cell of a table worked out so far belongs to.
     table_of: HashMap<u32, u32>,
     /// The index of the default table style, once looked up.
@@ -128,6 +131,8 @@ pub(crate) struct Work {
     pub(crate) combinations: usize,
     /// Tables whose rows and cells were worked out.
     pub(crate) tables: usize,
+    /// Rows counted to place each table's among those of the tables it is joined with.
+    pub(crate) counted_rows: usize,
     /// Cells whose properties in effect were worked out.
     pub(crate) cells: usize,
     /// What a table style gives paragraphs and runs worked out for a set of conditions.
@@ -167,6 +172,7 @@ impl<'a> Formats<'a> {
             from_default_style: HashMap::new(),
             table_styles: StyleLevels::default(),
             tables: HashMap::new(),
+            counted_rows: HashMap::new(),
             table_of: HashMap::new(),
             default_table_style: None,
             #[cfg(test)]

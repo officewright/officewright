@@ -1563,9 +1563,9 @@ impl Reading<'_, '_, '_> {
             }
             return Ok(None);
         };
-        // Each part is read once, however many relationships lead to it, and so is one
-        // that cannot be read.
-        if let Some(&index) = self.c.document.image_parts.get(name.as_str()) {
+        // Each part is read once, however many relationships lead to it and however they
+        // spell its name, and so is one that cannot be read.
+        if let Some(&index) = self.c.document.image_parts.get(&name) {
             return Ok(index);
         }
         let Some(part) = self.part.package().part(&name) else {
@@ -1586,10 +1586,7 @@ impl Reading<'_, '_, '_> {
                     .diagnose(offset, DiagnosticKind::UnexpectedContent, || {
                         format!("a picture's image cannot be read: {err}")
                     });
-                self.c
-                    .document
-                    .image_parts
-                    .insert(name.as_str().into(), None);
+                self.c.document.image_parts.insert(name, None);
                 return Ok(None);
             }
         };
@@ -1599,9 +1596,7 @@ impl Reading<'_, '_, '_> {
             content_type: part.content_type().unwrap_or_default().into(),
             bytes: bytes.into(),
         });
-        document
-            .image_parts
-            .insert(name.as_str().into(), Some(index));
+        document.image_parts.insert(name, Some(index));
         Ok(Some(index))
     }
 

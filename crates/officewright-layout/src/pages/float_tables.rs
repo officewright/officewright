@@ -609,7 +609,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         page: &PageBox,
         (location, floats): (&Location, bool),
     ) {
-        let past = put_on_page(items, at, (page.width, page.height), self.fonts);
+        let past = put_on_page(
+            self.document,
+            items,
+            at,
+            (page.width, page.height),
+            self.fonts,
+        );
         let table = if floats {
             "a floating table"
         } else if page.has_columns() {

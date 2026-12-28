@@ -38,6 +38,20 @@ fn noto_sans() -> TestResult<FontFace> {
 const TEXT: &str = "Hello, Мир! 0123 € fi";
 
 #[test]
+fn gives_the_box_of_a_glyph_of_truetype_outlines_only() -> TestResult {
+    let font = liberation_sans()?;
+    let glyph = font.glyph_id('g').unwrap();
+    let found = font.glyph_bounding_box(glyph).unwrap();
+    let edges = [found.x_min(), found.y_min(), found.x_max(), found.y_max()];
+    assert_eq!(edges, [86, -425, 1007, 1099]);
+    let font = noto_sans()?;
+    let glyph = font.glyph_id('g').unwrap();
+    font.check_subset_glyph(glyph)?;
+    assert_eq!(font.glyph_bounding_box(glyph), None);
+    Ok(())
+}
+
+#[test]
 fn reads_liberation_sans() -> TestResult {
     let font = liberation_sans()?;
     assert_eq!(font.outline_format(), Some(OutlineFormat::TrueType));
