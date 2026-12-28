@@ -1575,6 +1575,88 @@ fn footnotes_that_the_space_under_the_last_line_leaves_no_room_stay_at_the_foot_
     assert_eq!(page(BENEATH), expected.concat());
 }
 
+#[test]
+fn footnotes_on_a_page_are_where_its_first_section_has_them() {
+    // A line with a note of two lines, then a line of another section with a note of one: all
+    // beneath the text or all at the foot of the page, whatever the second section asks for.
+    let page = |first: NotePosition, second: NotePosition| {
+        let document = with_notes(&[2, 1], |style, notes| {
+            vec![
+                Section::new(setup())
+                    .with_footnotes(notes_at(first))
+                    .with_blocks(vec![referencing(style, notes[0])]),
+                below(one(), vec![referencing(style, notes[1])])
+                    .with_footnotes(notes_at(second))
+                    .with_page(sides(60.0, 40.0)),
+            ]
+        });
+        places(&lay(&document).0.pages[0])
+    };
+    let at = |tops: [f64; 2]| {
+        [
+            down(20.0, 20.0, 1),
+            down(20.0, tops[0], 2),
+            down(60.0, 40.0, 1),
+            down(60.0, tops[1], 1),
+        ]
+        .concat()
+    };
+    assert_eq!(page(BENEATH, FOOT), at([80.0, 140.0]));
+    assert_eq!(page(FOOT, BENEATH), at([100.0, 160.0]));
+}
+
+#[test]
+fn a_floating_object_over_text_above_another_column_is_reported() {
+    // A line across the page, and a picture that the first of two columns below it anchors:
+    // over the end of that line, above the second column, or beside it.
+    let case = |across: f64, up: f64| {
+        let document = document(|style, document| {
+            let place = (
+                (HorizontalReference::Column, across),
+                (VerticalReference::Paragraph, -up),
+            );
+            let picture = object(document, (40.0, 10.0), place, Wrap::TopAndBottom);
+            let blocks = vec![paragraph(
+                style,
+                vec![picture, Inline::text("A", style)],
+                exact(),
+            )];
+            vec![
+                Section::new(setup()).with_blocks(one_line_each(style, 1)),
+                below(two(), blocks),
+            ]
+        });
+        lay(&document).1
+    };
+    let over = "text above the paragraph that anchors a floating object does not wrap around it \
+                yet: it runs over or under it";
+    assert_eq!(case(150.0, 15.0), [over]);
+    assert_eq!(case(150.0, 0.0), [""; 0]);
+}
+
+#[test]
+fn a_chain_a_table_ends_moves_again_from_columns_too_short_for_it() {
+    // Under five lines, columns of three: two lines kept with a table whose first row takes
+    // two go past both, to the next page.
+    let document = document(|style, _| {
+        let next = || lines(style, 1, exact().with_keep_next(true));
+        let cell = Cell::default().with_blocks([lines(style, 2, exact())]);
+        let row = Row::default().with_cant_split(true).with_cells([cell]);
+        let table = Table::default().with_grid([Pt(100.0)]).with_rows([row]);
+        vec![
+            Section::new(setup()).with_blocks(one_line_each(style, 5)),
+            below(
+                two(),
+                vec![lines(style, 1, exact()), next(), next(), table.into()],
+            ),
+        ]
+    });
+    let pages = all(&lay(&document).0);
+    assert_eq!(pages[0][1], run_of(5, 1, 120.0));
+    let rows = vec![(8, 0..1, 60.0)];
+    assert_eq!(pages[1], [[run_of(6, 2, 20.0), rows].concat()]);
+}
+
 /// A page break after a picture `high` in the first of two columns, then `rest` lines, and a
 /// section in one column.
 fn break_after_a_picture(high: f64, line_end: fn(RunStyleId) -> Inline, rest: usize) -> Document {

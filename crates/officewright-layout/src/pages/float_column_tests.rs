@@ -5,6 +5,7 @@
 
 use officewright_core::Pt;
 
+use super::bands_tests::inline_picture;
 use super::float_table_tests::{
     ABOVE, IN_THE_TEXT, NOT_APART, NOTE_OVER, body_parts, document, floating, from, from_text,
     in_the_text, line, messages, on_page, row, setup, spaced, starts, table_of, tables, tall,
@@ -15,8 +16,9 @@ use crate::display::DisplayItem;
 use crate::fonts::Fonts;
 use crate::ir::{
     AnchorHorizontalAlign, Block, Cell, Column, Columns, CompatMode, Document, HorizontalPlacement,
-    HorizontalReference, Inline, Note, NoteKind, Paragraph, PreferredWidth, Row, RowHeight,
-    RunFonts, RunStyle, RunStyleId, Section, SectionStart, VerticalPlacement, VerticalReference,
+    HorizontalReference, Inline, Note, NoteKind, NotePosition, NoteProps, Paragraph,
+    PreferredWidth, Row, RowHeight, RunFonts, RunStyle, RunStyleId, Section, SectionStart,
+    VerticalPlacement, VerticalReference,
 };
 use crate::shape::Shaper;
 use crate::testing::{book, minimal};
@@ -716,21 +718,22 @@ impl Numbers {
 }
 
 /// How many letters of each kind a document shows: of paragraphs, tables of the text, floating
-/// tables, footnotes and endnotes.
-type Shown = [usize; 5];
+/// tables, footnotes and endnotes; and how many pictures.
+type Shown = [usize; 6];
 
 /// The letters of those kinds. A header row, which is shown again, holds an `H`.
 const KINDS: [char; 5] = ['A', 'T', 'F', 'N', 'E'];
 
-/// A document of random text, tables, floating tables and notes in columns, and the letters
-/// it holds.
+/// A document of random text, pictures, tables, floating tables and notes in columns, and the
+/// letters and pictures it holds.
 fn random(numbers: &mut Numbers) -> (Document, Shown) {
     let mode = numbers.pick(&[CompatMode::Word2010, CompatMode::Word2013]);
     let mut document = document(mode, |_| Vec::new());
     let style = test_font(&mut document);
-    let mut shown = [0; 5];
+    let mut shown = [0; 6];
     let endnotes = numbers.below(5) == 0;
     for section in 0..=numbers.below(3) {
+        let notes = numbers.pick(&[NotePosition::PageBottom, NotePosition::BeneathText]);
         let columns = match numbers.below(6) {
             0 => Columns::default(),
             1 => Columns::default().with_widths([70.0, 170.0].map(|width| {
@@ -767,6 +770,17 @@ fn random(numbers: &mut Numbers) -> (Document, Shown) {
                     }
                     let note = document.add_note(Note::new(kind, content));
                     inlines.push(Inline::note_reference(note, true, style));
+                }
+                if numbers.below(12) == 0 {
+                    // Most higher than the body, which is 160 high.
+                    let height = numbers.pick(&[40.0, 165.0, 170.0]);
+                    shown[5] += 1;
+                    let mut picture = vec![inline_picture(&mut document, (50.0, height))];
+                    if numbers.below(2) == 0 {
+                        picture.push(Inline::page_break(style));
+                    }
+                    let at = numbers.pick(&[0, inlines.len()]);
+                    inlines.splice(at..at, picture);
                 }
                 if numbers.below(8) == 0 {
                     inlines.push(Inline::column_break(style));
@@ -859,6 +873,7 @@ fn random(numbers: &mut Numbers) -> (Document, Shown) {
         ]);
         let made = Section::new(setup())
             .with_columns(columns)
+            .with_footnotes(NoteProps::footnotes().with_position(notes))
             .with_blocks(blocks);
         document.add_section(if section > 0 {
             made.with_start(start)
@@ -904,15 +919,20 @@ fn told(report: &[(String, String)], one: char, other: char) -> bool {
 }
 
 #[test]
-fn random_text_tables_and_notes_in_columns_are_all_shown_and_none_over_another_unreported() {
+fn random_text_pictures_tables_and_notes_in_columns_are_all_shown_and_none_over_another_unreported()
+{
     let mut numbers = Numbers(510);
     let mut meeting = 0;
     for case in 0..RANDOM_DOCUMENTS {
         let (document, expected) = random(&mut numbers);
         let (pages, report) = checked(&document);
-        let mut shown = [0; 5];
+        let mut shown = [0; 6];
         let mut meet = false;
         for (number, page) in pages.iter().enumerate() {
+            let pictures = page.items.iter();
+            shown[5] += pictures
+                .filter(|item| matches!(item, DisplayItem::Image(_)))
+                .count();
             let runs = runs(page);
             for (at, run) in runs.iter().enumerate() {
                 for (kind, count) in KINDS.iter().zip(&mut shown) {
