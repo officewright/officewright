@@ -2421,9 +2421,17 @@ pub(crate) struct Trial<'l, 'd> {
 }
 
 impl Trial<'_, '_> {
-    /// The least room that puts the same piece: its height and the border below it.
+    /// The room the piece takes: its height and the border below it.
     pub(crate) fn room(&self) -> f64 {
         self.height + self.below
+    }
+
+    /// The least room that puts the same piece as `room`, which put this one. It is `room`
+    /// itself for a piece taller than that, as the first on a page that holds nothing else
+    /// may be: the height of what makes it so tall, such as a nested table, would put more
+    /// lines of the other cells beside it.
+    pub(crate) fn least_room(&self, room: f64) -> f64 {
+        self.room().min(room)
     }
 }
 

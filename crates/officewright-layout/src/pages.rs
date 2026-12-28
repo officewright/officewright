@@ -18146,6 +18146,72 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_taller_than_its_room_takes_no_line_whose_note_was_not_weighed() {
+        use crate::ir::{NotePosition, RowHeight};
+        // A row of two cells at the top of the page: the first holds a nested table whose row
+        // is at least 140 or 100 pt high, then a line; the second a paragraph of three lines
+        // kept together, then one of two lines. The page takes the nested table and only the
+        // first line of the second cell: the note of its second line could not start under
+        // the table. A piece as high as the table has room for the other lines too, but
+        // their notes were not weighed, and went on no page (#971). At 140 the second line
+        // references a note of nine lines; at 100 the first line references one of one line,
+        // which goes under the table, and the second and the fourth one of two lines each,
+        // which widow control keeps whole.
+        let cases = [(140.0, [0, 9, 0], 0, (2, 0)), (100.0, [1, 2, 0], 2, (2, 1))];
+        for mode in [CompatMode::Word2013, CompatMode::Word2010] {
+            for (height, kept, fourth, first) in cases {
+                let document = with_notes_in(
+                    mode,
+                    setup(),
+                    NotePosition::PageBottom,
+                    Inline::separator,
+                    |document, style, mark| {
+                        // A paragraph whose lines reference a note of so many lines each, or
+                        // none.
+                        let mut paragraph = |notes: &[usize], props: ParagraphProps| -> Block {
+                            let mut inlines = Vec::new();
+                            for (at, &lines) in notes.iter().enumerate() {
+                                if at > 0 {
+                                    inlines.push(Inline::line_break(BreakClear::None, style));
+                                }
+                                inlines.push(Inline::text("A", style));
+                                if lines > 0 {
+                                    let props = spacing(0.0, 0.0);
+                                    let note = footnote(document, (style, mark), lines, props);
+                                    inlines.push(Inline::note_reference(note, false, style));
+                                }
+                            }
+                            Paragraph::new(style)
+                                .with_props(props)
+                                .with_inlines(inlines)
+                                .into()
+                        };
+                        let free = || spacing(0.0, 0.0).with_widow_control(false);
+                        let nested = Row::default()
+                            .with_height(RowHeight::AtLeast(Pt(height)))
+                            .with_cells([Cell::default().with_blocks([paragraph(&[0], free())])]);
+                        let nested = table_with(vec![nested], 0.0).into();
+                        let row = Row::default().with_cells([
+                            Cell::default().with_blocks([nested, paragraph(&[0], free())]),
+                            Cell::default().with_blocks([
+                                paragraph(&kept, spacing(0.0, 0.0).with_keep_lines(true)),
+                                paragraph(&[fourth, 0], free()),
+                            ]),
+                        ]);
+                        vec![table_with(vec![row], 0.0).into()]
+                    },
+                );
+                let (pages, _) = noted_pages(&document);
+                assert_eq!(texts_and_notes(&pages, 0), first, "{mode:?}: {pages:?}");
+                let shown = (0..pages.len()).map(|page| texts_and_notes(&pages, page));
+                let shown = shown.fold((0, 0), |all, page| (all.0 + page.0, all.1 + page.1));
+                let notes = kept.iter().sum::<usize>() + fourth;
+                assert_eq!(shown, (7, notes), "{height}, {mode:?}: {pages:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_note_is_weighed_against_no_note_of_a_line_widow_control_keeps_off_the_piece() {
         use crate::ir::NotePosition;
         // A row of two cells at the top of the page (re-check of #577): the first of three

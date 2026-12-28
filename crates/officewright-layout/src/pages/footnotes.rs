@@ -1276,7 +1276,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         Ok(prepared
             .trial(laid, Some(above), flags)
             .map_or((above, Vec::new()), |trial| {
-                (trial.room(), self.note_ids(&trial.lines))
+                (trial.least_room(above), self.note_ids(&trial.lines))
             }))
     }
 
@@ -1342,7 +1342,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             return Ok(Some(TableFit {
                 notes,
                 end,
-                room: Some(trial.room()),
+                room: Some(trial.least_room(room)),
                 cut: false,
             }));
         }
@@ -1417,7 +1417,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         Ok(Some(TableFit {
             notes,
             end: plan.tail.map_or(end, |tail| tail.end()),
-            room: Some(trial.room()),
+            room: Some(trial.least_room(room)),
             cut,
         }))
     }
