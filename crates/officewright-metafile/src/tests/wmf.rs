@@ -111,18 +111,11 @@ fn a_picture_without_a_place_takes_its_first_window() {
     let picture = read(&records).expect("a picture");
     assert_eq!((picture.width(), picture.height()), (100.0, 50.0));
     assert_eq!(steps(&picture), ["stroke #000000 1: M0,0 L100,50"]);
-    // Without a window, or with one that is set after something is drawn: as large as what is
-    // drawn, inside the clips, a line with its width.
+    // Without a window: as large as what is drawn, inside the clips, a line with its width.
     let clip = (0x0416, i16s(&[80, 150, 0, 30]));
-    let late = (0x020C, i16s(&[1, 1]));
-    for records in [
-        &records[2..],
-        &[&records[2..], std::slice::from_ref(&late)].concat(),
-    ] {
-        let picture = read(records).expect("a picture");
-        assert_eq!((picture.width(), picture.height()), (101.0, 51.0));
-        assert_eq!(steps(&picture), ["stroke #000000 1: M0.5,0.5 L100.5,50.5"]);
-    }
+    let picture = read(&records[2..]).expect("a picture");
+    assert_eq!((picture.width(), picture.height()), (101.0, 51.0));
+    assert_eq!(steps(&picture), ["stroke #000000 1: M0.5,0.5 L100.5,50.5"]);
     let picture = read(&[&[clip], &records[2..]].concat()).expect("a picture");
     assert_eq!((picture.width(), picture.height()), (90.5, 51.0));
     assert_eq!(
@@ -139,7 +132,8 @@ fn a_picture_without_a_place_takes_its_first_window() {
     assert_eq!((picture.width(), picture.height()), (100.0, 50.0));
     // What follows the end is not read.
     let line = (0x0213, i16s(&[7, 9]));
-    let ended = [line.clone(), (0, Vec::new()), late.clone(), line];
+    let late = (0x020C, i16s(&[1, 1]));
+    let ended = [line.clone(), (0, Vec::new()), late, line];
     for records in [&ended[..], &ended[1..]] {
         let size = read(records).map(|picture| (picture.width(), picture.height()));
         assert_eq!(size.ok(), (records.len() == 4).then_some((10.0, 8.0)));
@@ -149,6 +143,88 @@ fn a_picture_without_a_place_takes_its_first_window() {
             read(nothing).expect_err("no size").to_string(),
             "metafile: a WMF picture that does not say its size at byte 0"
         );
+    }
+}
+
+#[test]
+fn a_window_that_comes_late_is_the_pictures_all_the_same() {
+    let read = |records: &[Record]| {
+        let picture = Metafile::from_bytes(&bare_wmf(records), &Limits::default());
+        let picture = picture.expect("a picture");
+        assert_eq!(left_out(&picture), [""; 0]);
+        let size = (picture.width(), picture.height());
+        (size, steps(&picture))
+    };
+    let mode = |mode: i16| (0x0103, i16s(&[mode]));
+    let window = |down: i16, across: i16| (0x020C, i16s(&[down, across]));
+    let line = |down: i16, across: i16| (0x0213, i16s(&[down, across]));
+    let origin = (0x020B, i16s(&[10, 20]));
+
+    // What is drawn before a picture without a place sets its window is in that window.
+    let early = [
+        line(50, 100),
+        origin.clone(),
+        window(50, 100),
+        line(60, 120),
+    ];
+    assert_eq!(
+        read(&early),
+        (
+            (100.0, 50.0),
+            vec![
+                "stroke #000000 1: M-20,-10 L80,40".to_owned(),
+                "stroke #000000 1: M80,40 L100,50".to_owned()
+            ]
+        )
+    );
+    // So it is after a box, and after a text that draws nothing.
+    let black = bytes().u32(&[0x0000_0042]).i16(&[10, 10, 0, 0]).0;
+    let nothing = (0x0521, i16s(&[0, 0, 0]));
+    for first in [(0x061D, black), nothing] {
+        let late = [first, mode(8), window(1000, 1000), line(1000, 1000)];
+        let (size, drawn) = read(&late);
+        assert_eq!(size, (1000.0, 1000.0));
+        assert_eq!(
+            drawn.last().map(String::as_str),
+            Some("stroke #000000 1: M0,0 L1000,1000")
+        );
+    }
+
+    // The modes that have a scale of their own take no extent: the picture is as large as what
+    // it draws, before and after the drawing, or has the extent of another mode.
+    let drawn = |scale: &str| vec![format!("stroke #000000 1: {scale}")];
+    let whole = ((101.0, 51.0), drawn("M0.5,0.5 L100.5,50.5"));
+    assert_eq!(read(&[mode(1), window(1, 1), line(50, 100)]), whole);
+    assert_eq!(read(&[mode(1), line(50, 100), window(1, 1)]), whole);
+    // Twentieths of a point, ten of which are a pixel of 1/144 in.
+    let twips = read(&[mode(6), window(1, 1), line(500, 1000)]);
+    assert_eq!(twips, ((101.0, 51.0), drawn("M0.5,50.5 L100.5,0.5")));
+    for scaled in [7, 8] {
+        let records = [mode(1), window(1, 1), mode(scaled), window(50, 100)];
+        let (size, _) = read(&with(&records, &[line(50, 100)]));
+        assert_eq!(size, (100.0, 50.0), "{scaled}");
+    }
+
+    // An extent that is not the picture's leaves its units as large as they are.
+    for records in [
+        &[mode(1), window(900, 900), mode(8), line(50, 100)][..],
+        &[
+            (0x001E, Vec::new()),
+            mode(1),
+            (0x0127, i16s(&[-1])),
+            window(900, 900),
+            line(50, 100),
+        ],
+    ] {
+        assert_eq!(read(records), whole);
+    }
+    // It only turns them around.
+    for (down, across, line_drawn) in [
+        (-900, 900, "M0.5,50.5 L100.5,0.5"),
+        (900, -900, "M100.5,0.5 L0.5,50.5"),
+    ] {
+        let turned = read(&[mode(1), window(down, across), mode(8), line(50, 100)]);
+        assert_eq!(turned, ((101.0, 51.0), drawn(line_drawn)));
     }
 }
 

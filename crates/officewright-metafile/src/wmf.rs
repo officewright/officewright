@@ -14,6 +14,7 @@ use crate::{Error, Limits, Metafile, Point, Result, emf};
 /// The first bytes of the header that places a picture (META_PLACEABLE).
 const PLACEABLE: u32 = 0x9AC6_CDD7;
 const EOF: u16 = 0;
+const SET_MAP_MODE: u16 = 0x0103;
 const SET_WINDOW_ORIGIN: u16 = 0x020B;
 const SET_WINDOW_EXTENT: u16 = 0x020C;
 const RECORD_HEADER: usize = 6;
@@ -93,6 +94,7 @@ pub(crate) fn read(data: &[u8], limits: &Limits) -> Result<Metafile> {
         dc: Dc::new(limits, shown, pixel, true),
         objects: Objects::default(),
         per_millimetre: inch / 25.4,
+        own_units: placed.is_none(),
     };
     // The picture's frame is a window of its own units; the records may set another, which
     // is then drawn into the same frame.
@@ -131,26 +133,24 @@ const UNITS_IN_INCH: f64 = 144.0;
 /// Past what numbers of 16 bits reach, in units of a picture that does not say its size.
 const FARTHEST: f64 = 65536.0;
 
-/// The frame of a picture without a header that places it: the first window its records set
-/// before they draw anything.
+/// The frame of a picture without a header that places it: the first window its records set,
+/// even after they draw something. The mapping modes with a scale of their own take no extent
+/// (SetWindowExtEx), so one that is set in them is not the picture's size.
 fn window(mut records: Records<'_>) -> Result<Option<Placed>> {
     let mut origin = Point::default();
+    let mut takes_extents = true;
     while let Some(record) = records.next()? {
         let mut fields = Fields::new(record.data);
         match record.kind {
+            EOF => break,
+            SET_MAP_MODE => takes_extents = !matches!(fields.u16(), Some(1..=6)),
             SET_WINDOW_ORIGIN => origin = reversed(&mut fields).unwrap_or(origin),
-            SET_WINDOW_EXTENT => {
+            SET_WINDOW_EXTENT if takes_extents => {
                 return Ok(reversed(&mut fields).map(|extent| Placed {
                     frame: Rect::new(origin.x, origin.y, origin.x + extent.x, origin.y + extent.y)
                         .sorted(),
                     inch: UNITS_IN_INCH,
                 }));
-            }
-            // The end, and lines, shapes, regions, bitmaps and texts.
-            EOF | 0x0213 | 0x0324 | 0x0325 | 0x0538 | 0x0418 | 0x0419 | 0x041B | 0x041F
-            | 0x0521 | 0x0548 | 0x061C | 0x061D | 0x0817 | 0x081A | 0x0830 | 0x0A32 | 0x0228
-            | 0x0429 | 0x012A | 0x012B | 0x0922 | 0x0940 | 0x0B23 | 0x0B41 | 0x0D33 | 0x0F43 => {
-                break;
             }
             _ => {}
         }
@@ -276,6 +276,9 @@ struct Player<'l> {
     dc: Dc<'l>,
     objects: Objects,
     per_millimetre: f64,
+    /// Whether a unit of the picture stays as large as it is whatever window is set, as in a
+    /// picture that does not say its size.
+    own_units: bool,
 }
 
 impl Player<'_> {
@@ -294,12 +297,17 @@ impl Player<'_> {
         let dc = &mut self.dc;
         match record.kind {
             // The mapping of logical units.
-            0x0103 => {
+            SET_MAP_MODE => {
                 let both = (self.per_millimetre, self.per_millimetre);
                 dc.state.mode = field!(map_mode(field!(fields.u16()).into(), both));
             }
             SET_WINDOW_ORIGIN => dc.state.window.0 = field!(reversed(&mut fields)),
-            SET_WINDOW_EXTENT => dc.state.window.1 = field!(reversed(&mut fields)),
+            SET_WINDOW_EXTENT => {
+                dc.state.window.1 = field!(reversed(&mut fields));
+                if self.own_units {
+                    dc.keep_units();
+                }
+            }
             // The viewport is in the units of a device that is not the picture's frame, so
             // the frame stays.
             0x020D | 0x020E | 0x0211 | 0x0412 => {}

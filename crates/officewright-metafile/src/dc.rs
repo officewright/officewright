@@ -386,6 +386,12 @@ impl<'l> Dc<'l> {
         }
     }
 
+    /// Makes the viewport as large as the window: a unit stays one, whichever way it runs.
+    pub(crate) fn keep_units(&mut self) {
+        let extent = self.state.window.1;
+        self.state.viewport.1 = Point::new(extent.x.abs(), extent.y.abs());
+    }
+
     /// From logical units to those of the picture.
     fn transform(&self) -> Transform {
         let State {
