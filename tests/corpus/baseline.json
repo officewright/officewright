@@ -1622,8 +1622,8 @@
     "tests/corpus/word-rules/E-barcode-pictures.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9475,
-      "ssim_min": 0.9057,
+      "ssim_mean": 0.9858,
+      "ssim_min": 0.9823,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-bold-italic-missing.docx": {
@@ -2106,11 +2106,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-form-fields.docx": {
-      "line_agreement": 0.5833,
+      "line_agreement": 0.6167,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.9624,
       "ssim_min": 0.894,
-      "text_score": 0.9633
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-greek-caps.docx": {
       "line_agreement": 0.9231,

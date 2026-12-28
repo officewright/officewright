@@ -48,7 +48,7 @@ pub const KINDS: [(&str, &[&str]); 21] = [
     ),
     ("embedded object", &["an embedded object"]),
     ("equation", &["an equation is left out"]),
-    // Formats other than PNG and JPEG are drawn as same-size placeholders (phase 1).
+    // Formats other than PNG, JPEG, EMF and WMF (`DRAWN`) are drawn as grey boxes.
     ("picture format", &["format are drawn as grey boxes"]),
     ("columns", &["text in columns"]),
     (
@@ -602,13 +602,18 @@ const VML_SHAPES: [&str; 8] = [
     "curve",
 ];
 
-/// The picture formats the layout draws.
-const DRAWN: [&str; 5] = [
+/// The picture formats the layout draws: of EMF and WMF pictures what the report does not
+/// name.
+const DRAWN: [&str; 9] = [
     "image/png",
     "image/x-png",
     "image/jpeg",
     "image/jpg",
     "image/pjpeg",
+    "image/x-emf",
+    "image/emf",
+    "image/x-wmf",
+    "image/wmf",
 ];
 
 /// The text directions of horizontal lines (`w:textDirection`): Transitional `lrTb`, Strict
@@ -1769,8 +1774,8 @@ pub(crate) mod tests {
 
     /// A Word document whose body is `body`, with three headers (header1 to header3.xml,
     /// relationships rId3 to rId5) holding `headers`, settings `settings`, a styles part
-    /// `styles` and pictures rId1 (EMF) and rId2 (PNG). The body's sections name the headers
-    /// they show.
+    /// `styles` and pictures rId1 (GIF), rId2 (PNG), and rId8 to rId11 (EMF and WMF, each by
+    /// its two content types). The body's sections name the headers they show.
     fn package(body: &str, headers: [&str; 3], settings: &str, styles: &str) -> Vec<u8> {
         let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
         package_with(
@@ -1798,7 +1803,11 @@ pub(crate) mod tests {
 <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
 <Default Extension="xml" ContentType="application/xml"/>
 <Default Extension="emf" ContentType="image/x-emf"/>
+<Default Extension="gif" ContentType="image/gif"/>
 <Default Extension="png" ContentType="image/png"/>
+<Default Extension="wmf" ContentType="image/x-wmf"/>
+<Override PartName="/word/media/image4.emf" ContentType="image/emf"/>
+<Override PartName="/word/media/image6.wmf" ContentType="image/wmf"/>
 <Override PartName="/word/document.xml" ContentType="{main}.document.main+xml"/>
 <Override PartName="/word/header1.xml" ContentType="{main}.header+xml"/>
 <Override PartName="/word/header2.xml" ContentType="{main}.header+xml"/>
@@ -1809,7 +1818,7 @@ pub(crate) mod tests {
         let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
         let rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
         let document_rels = format!(
-            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{rel}/image" Target="media/image1.emf"/><Relationship Id="rId2" Type="{rel}/image" Target="media/image2.png"/><Relationship Id="rId3" Type="{rel}/header" Target="header1.xml"/><Relationship Id="rId4" Type="{rel}/header" Target="header2.xml"/><Relationship Id="rId5" Type="{rel}/header" Target="header3.xml"/><Relationship Id="rId6" Type="{settings_type}" Target="settings.xml"/><Relationship Id="rId7" Type="{styles_type}" Target="styles.xml"/></Relationships>"#
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{rel}/image" Target="media/image1.gif"/><Relationship Id="rId2" Type="{rel}/image" Target="media/image2.png"/><Relationship Id="rId3" Type="{rel}/header" Target="header1.xml"/><Relationship Id="rId4" Type="{rel}/header" Target="header2.xml"/><Relationship Id="rId5" Type="{rel}/header" Target="header3.xml"/><Relationship Id="rId6" Type="{settings_type}" Target="settings.xml"/><Relationship Id="rId7" Type="{styles_type}" Target="styles.xml"/><Relationship Id="rId8" Type="{rel}/image" Target="media/image3.emf"/><Relationship Id="rId9" Type="{rel}/image" Target="media/image4.emf"/><Relationship Id="rId10" Type="{rel}/image" Target="media/image5.wmf"/><Relationship Id="rId11" Type="{rel}/image" Target="media/image6.wmf"/></Relationships>"#
         );
         let story = |root: &str, content: &str| {
             format!(
@@ -1830,8 +1839,12 @@ pub(crate) mod tests {
             ("word/header3.xml", three.as_bytes()),
             ("word/settings.xml", settings.as_bytes()),
             ("word/styles.xml", styles.as_bytes()),
-            ("word/media/image1.emf", b"EMF"),
+            ("word/media/image1.gif", b"GIF"),
             ("word/media/image2.png", b"PNG"),
+            ("word/media/image3.emf", b"EMF"),
+            ("word/media/image4.emf", b"EMF"),
+            ("word/media/image5.wmf", b"WMF"),
+            ("word/media/image6.wmf", b"WMF"),
         ])
     }
 
@@ -2178,6 +2191,10 @@ pub(crate) mod tests {
             shape(&format!(r#"<wps:bodyPr vert="horz"/><wps:spPr><a:xfrm rot="0"/></wps:spPr>{TEXT}"#)),
             pict(r#"<v:rect style="rotation:0"><v:textbox style="layout-flow:horizontal"/></v:rect>"#),
             pict(r#"<v:shape><v:imagedata r:id="rId2"/></v:shape>"#),
+            pict(r#"<v:shape><v:imagedata r:id="rId8"/></v:shape>"#),
+            pict(r#"<v:shape><v:imagedata r:id="rId9"/></v:shape>"#),
+            pict(r#"<v:shape><v:imagedata r:id="rId10"/></v:shape>"#),
+            pict(r#"<v:shape><v:imagedata r:id="rId11"/></v:shape>"#),
             // A turned picture is not a turned text box; wrapping in front of the text.
             pict(r#"<v:shape style="rotation:90"><v:imagedata r:id="rId2"/><w10:wrap type="none"/></v:shape>"#),
             // An embedded object shown by its preview picture; a shape type defines only.
@@ -3002,7 +3019,7 @@ pub(crate) mod tests {
             ("equation", "an equation is left out"),
             (
                 "picture format",
-                "pictures in emf format are drawn as grey boxes",
+                "pictures in gif format are drawn as grey boxes",
             ),
             ("columns", "text in columns is laid out in one column"),
             (
