@@ -3729,6 +3729,8 @@ mod tests {
                 color: Color::BLACK,
             }],
             blank: false,
+            footer_top: Pt(2.0),
+            under_separator: None,
         };
         painter.page(&page).expect("the page");
         let pdf = String::from_utf8_lossy(&painter.pdf.to_bytes().expect("the PDF")).into_owned();
