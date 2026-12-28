@@ -1023,27 +1023,23 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// follows them. For a paragraph that goes around no floating objects.
     pub(crate) fn lines_from(mut self, kept: Vec<Line>) -> Vec<Line> {
         let start = kept.last().map_or(0, |last| {
-            let (at, wraps) = (last.range.end, last.end == LineEnd::Wrap);
             let item = last.pieces.last().map(|piece| piece.kind.item());
-            self.cut_at(at, item, wraps)
+            self.cut_at(last.range.end, item)
         });
         self.lines_after(kept, start)
     }
 
     /// The unit that starts what follows the lines of an earlier layout that end before byte
     /// `at` of the break text with a piece of item `last`: the first from there on, but for
-    /// what takes no text and is on those lines already. Where the last of them `wraps`, the
-    /// text around the cut is shaped again as [`settle`](Self::settle) does, and a cluster
-    /// that the text now has across the cut is taken apart there.
-    fn cut_at(&mut self, at: usize, last: Option<usize>, wraps: bool) -> usize {
+    /// what takes no text and is on those lines already. The text around the cut is shaped
+    /// again as [`settle`](Self::settle) does where a line wraps, and a cluster that the text
+    /// now has across the cut is taken apart there.
+    fn cut_at(&mut self, at: usize, last: Option<usize>) -> usize {
         let placed = |unit: &Unit| {
             unit.range.start < at
                 || (unit.range.is_empty() && last.is_some_and(|last| unit.kind.item() <= last))
         };
         let after = self.units.partition_point(placed);
-        if !wraps {
-            return after;
-        }
         let across = after.checked_sub(1).filter(|&before| {
             self.units
                 .get(before)

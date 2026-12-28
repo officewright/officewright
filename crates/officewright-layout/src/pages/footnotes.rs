@@ -158,10 +158,9 @@ pub(super) struct At {
 }
 
 /// A footnote's content laid out, or a separator's or the continuation notice's, at
-/// `width`: its paragraphs and tables, each with its top from the top of the first, and the
-/// height from the top of the first to the bottom of the last. Of a footnote also what
-/// laying it out costs, by `layout_cost`, and where it has a `PAGE` field, the number of the
-/// page it was laid out for; of a special note, which it is.
+/// `width`: its paragraphs and tables, each with its top from the top of the first. Of a
+/// footnote also what laying it out costs, by `layout_cost`, and where it has a `PAGE` field,
+/// the number of the page it was laid out for; of a special note, which it is.
 ///
 /// What a footnote shows on a page it goes on to may be other parts than those it was laid
 /// out with, `renumbered` for that page, in order (`page_numbers`): the layouts of a note
@@ -169,7 +168,6 @@ pub(super) struct At {
 pub(super) struct NoteLayout<'d> {
     parts: Rc<Vec<(Flowed<'d>, LaidPart, f64)>>,
     renumbered: Vec<Renumbered>,
-    pub(super) height: f64,
     width: f64,
     cost: usize,
     page: Option<u32>,
@@ -221,10 +219,6 @@ impl<'d> NoteLayout<'d> {
         let mut next = Self {
             parts: Rc::clone(&self.parts),
             renumbered: Vec::new(),
-            height: self
-                .parts
-                .last()
-                .map_or(0.0, |(_, laid, top)| top + laid.height()),
             special: self.special,
             ..*self
         };
@@ -248,11 +242,13 @@ impl<'d> NoteLayout<'d> {
             laid,
             taller,
         });
-        let height = self
-            .parts
-            .last()
-            .map_or(0.0, |(_, laid, top)| top + laid.height());
-        self.height = height + taller;
+    }
+
+    /// The height from the top of the first part to the bottom of the last.
+    pub(super) fn height(&self) -> f64 {
+        let last = self.parts.len().checked_sub(1);
+        last.and_then(|last| self.part(last))
+            .map_or(0.0, |(_, laid, top)| top + laid.height())
     }
 
     /// The top of `at` from the top of the content.
@@ -263,7 +259,7 @@ impl<'d> NoteLayout<'d> {
                 top + down.copied().unwrap_or(0.0)
             }
             Some((.., top)) => top,
-            None => self.height,
+            None => self.height(),
         }
     }
 
@@ -466,7 +462,7 @@ impl<'d> AreaNotes<'d> {
     /// none without notes.
     pub(super) fn room(&self) -> f64 {
         match &self.notice {
-            Some((notice, top, after)) => top + notice.height + after,
+            Some((notice, top, after)) => top + notice.height() + after,
             None => self
                 .last_drawn()
                 .map_or(0.0, |note| note.bottom + note.after),
@@ -1112,7 +1108,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     } else {
                         self.gap(separator.last(), layout.starting(from))
                     };
-                    (separator.height + gap, Some(separator))
+                    (separator.height() + gap, Some(separator))
                 }
             };
             let end = layout.end();
@@ -1133,7 +1129,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .map_or(0.0, |last| trailing_space(self.document, last));
                 let notice_room = notice
                     .first()
-                    .map_or(0.0, |_| before + notice.height + after);
+                    .map_or(0.0, |_| before + notice.height() + after);
                 let left = room - top - notice_room;
                 to = layout.cut(from, left, true, trailing);
                 if to == from && rules.force && tail.is_none() {
@@ -1751,7 +1747,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             return Ok(Rc::new(NoteLayout {
                 parts: Rc::default(),
                 renumbered: Vec::new(),
-                height: 0.0,
                 width,
                 cost: 0,
                 page: None,
@@ -1838,7 +1833,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         Ok(NoteLayout {
             parts: Rc::new(parts),
             renumbered: Vec::new(),
-            height,
             width: width.0,
             cost: 0,
             page: None,
@@ -1924,7 +1918,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // before only, as the continuation notice is.
         let separator = notes.separator.iter().map(|separator| {
             let span = (At::default(), separator.end());
-            (separator, span, (0.0, separator.height), false)
+            (separator, span, (0.0, separator.height()), false)
         });
         let placed = notes
             .notes
@@ -1936,7 +1930,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             });
         let notice = notes.notice.iter().map(|(notice, y, _)| {
             let span = (At::default(), notice.end());
-            (notice, span, (*y, y + notice.height), true)
+            (notice, span, (*y, y + notice.height()), true)
         });
         // What ends above the part painted next and where, for the space laid out above its
         // first paragraph.
