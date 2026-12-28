@@ -17664,6 +17664,76 @@ mod tests {
     }
 
     #[test]
+    fn a_floating_table_goes_to_the_page_of_the_block_after_it_and_its_footnote() {
+        use crate::ir::{
+            HorizontalAnchor, HorizontalPlacement, HorizontalReference, NotePosition,
+            TablePosition, VerticalAnchor, VerticalPlacement, VerticalReference,
+        };
+        // Lines of text, a table `T` floating at the top of the paragraph after it, and that
+        // paragraph, a line `B` referencing a note of three lines, which cannot start under
+        // it. The line goes to page 2 with its note, and the table with the line. Before Word
+        // 2013 both stay where the page holds a note already, and the note goes there alone.
+        let place = TablePosition::default()
+            .with_horizontal(
+                HorizontalAnchor::default()
+                    .with_relative_to(HorizontalReference::Column)
+                    .with_placement(HorizontalPlacement::Offset(Pt(200.0))),
+            )
+            .with_vertical(
+                VerticalAnchor::default()
+                    .with_relative_to(VerticalReference::Paragraph)
+                    .with_placement(VerticalPlacement::Offset(Pt(0.0))),
+            );
+        let modes = [
+            CompatMode::Word2007,
+            CompatMode::Word2010,
+            CompatMode::Word2013,
+        ];
+        for (mode, held) in modes.map(|mode| [(mode, false), (mode, true)]).concat() {
+            let document = with_notes_in(
+                mode,
+                setup(),
+                NotePosition::PageBottom,
+                Inline::separator,
+                |document, style, mark| {
+                    let before = footnote(document, (style, mark), 1, spacing(0.0, 0.0));
+                    let note = footnote(document, (style, mark), 3, spacing(0.0, 0.0));
+                    let before: &[_] = if held { &[before] } else { &[] };
+                    let cell = Cell::default()
+                        .with_blocks([holding(style, vec![Inline::text("T", style)])]);
+                    let table = table_with(vec![Row::default().with_cells([cell])], 0.0);
+                    let props = table.props().clone().with_position(Some(place));
+                    let line = vec![
+                        Inline::text("B", style),
+                        Inline::note_reference(note, false, style),
+                    ];
+                    vec![
+                        referencing(style, (0, 0), before, spacing(0.0, 0.0)),
+                        lines(style, if held { 3 } else { 5 }, spacing(0.0, 0.0)),
+                        table.with_grid([Pt(40.0)]).with_props(props).into(),
+                        holding(style, line),
+                    ]
+                },
+            );
+            let (pages, _) = noted_pages(&document);
+            let on = |text: &str| -> Vec<(usize, f64)> {
+                let pages = pages.iter().enumerate();
+                pages
+                    .flat_map(|(page, drawn)| drawn.1.iter().map(move |line| (page, line)))
+                    .filter(|(_, line)| line.0.starts_with(text))
+                    .map(|(page, line)| (page, line.1))
+                    .collect()
+            };
+            let stays = held && mode < CompatMode::Word2013;
+            let line = if stays { (0, 116.0) } else { (1, 36.0) };
+            assert_eq!(on("B"), [line], "{mode:?} {held}: {pages:?}");
+            assert_eq!(on("T"), [line], "{mode:?} {held}: {pages:?}");
+            let notes = on("N").into_iter().filter(|(page, _)| *page == 1).count();
+            assert_eq!(notes, 3, "{mode:?} {held}: {pages:?}");
+        }
+    }
+
+    #[test]
     fn a_floating_table_takes_no_room_from_header_rows_beside_the_rest_of_a_footnote() {
         use crate::ir::{
             HorizontalPlacement, HorizontalReference, TablePosition, VerticalPlacement,
