@@ -6,13 +6,14 @@
 //! and `E-wrap-vml.docx` show the rules here. A line meets an object when its box, from its
 //! top to its bottom, overlaps the object's band: from the top of the object's frame less
 //! the effects it draws above it (`wp:effectExtent`) and its distance above (`distT`) to
-//! the bottom of the frame, the effects below it and its distance below (`distB`). On page
-//! 8 of `business/letter-dol-cobra-election-notice`, the form's first line goes 1.5 pt
-//! below the frame of the instruction box above it, as far as the box's effects reach, with
-//! no distance. The ninth line of case 01 of `E-wrap-square`, whose top is 0.56 pt above
-//! the bottom of the picture, goes beside it, the tenth starts at the margin; in case 09,
-//! 36 pt below the paragraph's top, the third line, whose bottom reaches 4.3 pt into the
-//! band, goes beside it. A line beside an object wrapped square starts its distance at the
+//! the bottom of the frame, the effects below it and its distance below (`distB`); the frame of
+//! a picture drawn turned by about a quarter is its turned one, in Word 2010's mode and later
+//! ([`room_past_frame`]). On page 8 of `business/letter-dol-cobra-election-notice`, the form's
+//! first line goes 1.5 pt below the frame of the instruction box above it, as far as the box's
+//! effects reach, with no distance. The ninth line of case 01 of `E-wrap-square`, whose top is
+//! 0.56 pt above the bottom of the picture, goes beside it, the tenth starts at the margin; in
+//! case 09, 36 pt below the paragraph's top, the third line, whose bottom reaches 4.3 pt into
+//! the band, goes beside it. A line beside an object wrapped square starts its distance at the
 //! right (`distR`) past the frame, or ends its distance at the left (`distL`) before it: at
 //! 189 pt for a picture of 108 pt at the margin of 72 pt and 9 pt (case 01), 180 with no
 //! distances (case 07), 198 with 18 pt (case 08); case 02, at the right margin, ends the
@@ -76,15 +77,24 @@
 //! 18 pt above and below the whole picture (case 06) keep the line above it and the line
 //! below it beside it; and through a U open at the top (case 08), each line beside its arms
 //! has a part in the opening, its distance from each arm, but the line that reaches its
-//! bottom bar. Hypotheses: text goes into an opening only
-//! where the object lets it go on both sides; effects do not widen a polygon; and a line
-//! with no room beside a polygon goes below the polygon's band, as beside a frame.
+//! bottom bar. In Word 2010's mode and later a picture's polygon turns as the picture is drawn
+//! turned ([`rotation`]), about the middle of its frame, by any angle, and is not mirrored with
+//! it: LibreOffice's `position-and-rotation.docx` and `tdf95970.docx`, written by Word 2010 and
+//! 2013, hold pictures turned by 110 degrees and, mirrored, by 12.9, and the steps of the
+//! polygons Word drew around them are level and upright only so. No Word render has such a
+//! picture, but the text of the first says which of its words are left of it, and they are.
+//! Hypotheses: a polygon turns with its picture in Word 2007's mode and older ones too, where
+//! the picture's frame is taken not to turn; text goes into an opening only where the object
+//! lets it go on both sides; effects do not widen a polygon; and a line with no room beside a
+//! polygon goes below the polygon's band, as beside a frame.
 
 use officewright_core::Pt;
 
 use std::sync::Arc;
 
-use crate::ir::{AnchoredObject, TablePosition, Wrap, WrapSide};
+use crate::display::room_past_frame;
+use crate::edges::rotation;
+use crate::ir::{AnchoredObject, Document, Insets, Size, TablePosition, Wrap, WrapSide};
 
 /// Lengths closer than this are equal: a line that reaches a band only by rounding does
 /// not meet it.
@@ -256,15 +266,39 @@ fn across(points: &[(f64, f64)], top: f64, bottom: f64) -> Vec<(f64, f64)> {
 }
 
 impl Exclusion {
-    /// What `object` keeps text out of, as [`Exclusion::within`] with any outline.
+    /// What `object` keeps text out of in a document in Word 2013's mode, as
+    /// [`Exclusion::within`] with any outline.
     #[cfg(test)]
     pub(crate) fn of(object: &AnchoredObject, at: (f64, f64)) -> Option<Self> {
-        Self::within(object, at, MAX_OUTLINE_POINTS)
+        use crate::ir::{CompatMode, DocumentSettings};
+
+        let settings = DocumentSettings::default().with_compat_mode(CompatMode::Word2013);
+        Self::within(&Document::new(settings), object, at, MAX_OUTLINE_POINTS)
     }
 
-    /// What `object`, the top left corner of its frame at `at`, keeps text out of: nothing
-    /// when text does not wrap around it. Its outline is one of at most `points` points,
-    /// those the page has left of [`MAX_PAGE_OUTLINE_POINTS`]: an object whose outline
+    /// How far what this object keeps text out of reaches past its frame of `size`, the top left
+    /// corner at `at`, at each side: without end at the left and right where no text goes beside
+    /// it, and `None` where text goes around its outline.
+    pub(crate) fn past_frame(&self, (x, y): (f64, f64), size: Size) -> Option<Insets> {
+        if self.outline.is_some() {
+            return None;
+        }
+        let (left, right) = match self.side {
+            Some(_) => (x - self.left, self.right - x - size.width().0),
+            None => (f64::INFINITY, f64::INFINITY),
+        };
+        Some(
+            Insets::default()
+                .with_left(Pt(left))
+                .with_top(Pt(y - self.top))
+                .with_right(Pt(right))
+                .with_bottom(Pt(self.bottom - y - size.height().0)),
+        )
+    }
+
+    /// What `object` of `document`, the top left corner of its frame at `at`, keeps text out
+    /// of: nothing when text does not wrap around it. Its outline is one of at most `points`
+    /// points, those the page has left of [`MAX_PAGE_OUTLINE_POINTS`]: an object whose outline
     /// has more goes around its frame.
     ///
     /// Effects may be negative (`wp:effectExtent` is an ST_Coordinate), and those at two
@@ -274,6 +308,7 @@ impl Exclusion {
     /// reaches past that middle still goes beside it or below it, as beside a frame of no
     /// width, and the parts of a line beside the band never overlap (`Exclusion::beside`).
     pub(crate) fn within(
+        document: &Document,
         object: &AnchoredObject,
         (x, y): (f64, f64),
         points: usize,
@@ -283,11 +318,11 @@ impl Exclusion {
             Wrap::TopAndBottom => None,
             Wrap::Square | Wrap::Tight | Wrap::Through => Some(object.wrap_side()),
         };
-        let (size, effects, distances) =
-            (object.size(), object.effect_extent(), object.distances());
+        let (size, distances) = (object.size(), object.distances());
+        let effects = room_past_frame(document, (object.content(), size), object.effect_extent());
         let (width, height) = (size.width().0, size.height().0);
         if let Some(outline) =
-            outline(object, (x, y)).filter(|outline| outline.points.len() <= points)
+            outline(document, object, (x, y)).filter(|outline| outline.points.len() <= points)
         {
             let (left, above, right, below) = outline.distances;
             let (mut top, mut bottom, mut start, mut end) = (
@@ -445,10 +480,15 @@ impl Exclusion {
     }
 }
 
-/// The outline of `object`, the top left corner of its frame at `at`, that text goes
-/// around: its wrap polygon over its frame, for an object wrapped tight or through whose
-/// polygon has three points at least and [`MAX_OUTLINE_POINTS`] at most.
-pub(crate) fn outline(object: &AnchoredObject, (x, y): (f64, f64)) -> Option<Outline> {
+/// The outline of `object` of `document`, the top left corner of its frame at `at`, that text
+/// goes around: its wrap polygon over its frame, turned as a picture is drawn turned
+/// ([`rotation`]) about the middle of that, for an object wrapped tight or through whose polygon
+/// has three points at least and [`MAX_OUTLINE_POINTS`] at most.
+pub(crate) fn outline(
+    document: &Document,
+    object: &AnchoredObject,
+    (x, y): (f64, f64),
+) -> Option<Outline> {
     let through = match object.wrap() {
         Wrap::Tight => false,
         Wrap::Through => true,
@@ -460,10 +500,18 @@ pub(crate) fn outline(object: &AnchoredObject, (x, y): (f64, f64)) -> Option<Out
     }
     let (width, height) = (object.size().width().0, object.size().height().0);
     let distances = object.distances();
+    let (sin, cos) = rotation(document, object.content()).to_radians().sin_cos();
+    let (middle_x, middle_y) = (x + width / 2.0, y + height / 2.0);
     Some(Outline {
         points: polygon
             .iter()
-            .map(|point| (x + point.x() * width, y + point.y() * height))
+            .map(|point| ((point.x() - 0.5) * width, (point.y() - 0.5) * height))
+            .map(|(across, down)| {
+                (
+                    middle_x + across * cos - down * sin,
+                    middle_y + across * sin + down * cos,
+                )
+            })
             .collect(),
         through,
         distances: (
@@ -906,6 +954,107 @@ mod tests {
                 if (start - 147.88).abs() < 0.01 && *end == 523.3),
             "{room:?}"
         );
+    }
+
+    #[test]
+    fn a_picture_s_outline_turns_with_it_about_the_middle_of_its_frame() {
+        use crate::ir::{
+            Document, HorizontalAnchor, ImageData, ImageFormat, Insets, ObjectContent, Picture,
+            Size, VerticalAnchor, WrapPoint,
+        };
+        // A triangle pointing right in a frame of 60 by 30 from 100 across and 200 down: from
+        // its left side to the middle of its right one. The middle is at 130, 215.
+        let turned = |format: ImageFormat, rotation: f64, mirrored: bool| {
+            let mut document = Document::default();
+            let image = document.add_image(ImageData::new(format, &b"not read here"[..]));
+            let content = Picture::new(image)
+                .with_rotation(rotation)
+                .with_flip_horizontal(mirrored);
+            let object = AnchoredObject::new(
+                ObjectContent::Picture(content),
+                Size::new(Pt(60.0), Pt(30.0)),
+                HorizontalAnchor::default(),
+                VerticalAnchor::default(),
+            )
+            .with_wrap(Wrap::Tight)
+            .with_wrap_polygon(
+                [(0.0, 0.0), (0.0, 1.0), (1.0, 0.5)]
+                    .map(|(x, y)| WrapPoint::default().with_x(x).with_y(y)),
+            )
+            .with_distances(
+                Insets::default()
+                    .with_left(Pt(1.0))
+                    .with_top(Pt(2.0))
+                    .with_right(Pt(3.0))
+                    .with_bottom(Pt(4.0)),
+            );
+            let at = (100.0, 200.0);
+            Exclusion::within(&document, &object, at, MAX_OUTLINE_POINTS).expect("wraps")
+        };
+        // The slanted sides of a triangle turned by 30 degrees: its left side leans right as it
+        // goes up, and its point is lower.
+        let half = 3.0_f64.sqrt() / 2.0;
+        let by_30 = |x: f64, y: f64| (130.0 + x * half - y * 0.5, 215.0 + x * 0.5 + y * half);
+        let upright = [(100.0, 200.0), (100.0, 230.0), (160.0, 215.0)];
+        let (png, emf, wmf) = (&ImageFormat::Png, &ImageFormat::Emf, &ImageFormat::Wmf);
+        for (format, rotation, mirrored, expected) in [
+            (png, 0.0, false, upright),
+            // These are drawn upright, whatever turns them.
+            (emf, 90.0, false, upright),
+            (wmf, 30.0, true, upright),
+            // Clockwise: it points down.
+            (
+                png,
+                90.0,
+                false,
+                [(145.0, 185.0), (115.0, 185.0), (130.0, 245.0)],
+            ),
+            // The polygon is not mirrored with the picture.
+            (
+                png,
+                90.0,
+                true,
+                [(145.0, 185.0), (115.0, 185.0), (130.0, 245.0)],
+            ),
+            (
+                png,
+                -90.0,
+                false,
+                [(115.0, 245.0), (145.0, 245.0), (130.0, 185.0)],
+            ),
+            (
+                png,
+                30.0,
+                false,
+                [by_30(-30.0, -15.0), by_30(-30.0, 15.0), by_30(30.0, 0.0)],
+            ),
+        ] {
+            let exclusion = turned(format.clone(), rotation, mirrored);
+            let points = &exclusion.outline.as_ref().expect("an outline").points;
+            assert!(
+                points.len() == expected.len()
+                    && points.iter().zip(&expected).all(|(got, want)| {
+                        (got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9
+                    }),
+                "{rotation}: {points:?}"
+            );
+            // The band is as wide and high as the turned outline, with the distances.
+            let of = |least: fn(f64, f64) -> f64, across: bool| {
+                expected
+                    .map(|(x, y)| if across { x } else { y })
+                    .into_iter()
+                    .reduce(least)
+                    .expect("points")
+            };
+            for (got, want) in [
+                (exclusion.left, of(f64::min, true) - 1.0),
+                (exclusion.top, of(f64::min, false) - 2.0),
+                (exclusion.right, of(f64::max, true) + 3.0),
+                (exclusion.bottom, of(f64::max, false) + 4.0),
+            ] {
+                assert!((got - want).abs() < 1e-9, "{rotation}: {exclusion:?}");
+            }
+        }
     }
 
     #[test]

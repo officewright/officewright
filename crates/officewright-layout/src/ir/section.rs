@@ -328,6 +328,17 @@ pub enum NumberFormat {
     Hex,
     /// *, †, ‡, §, then the same doubled.
     Chicago,
+    /// 一, 二, …, 九, 十, 十一, …, 九十九, 一○○, 一○一: Chinese digits, from 100 on one
+    /// for each decimal digit.
+    ChineseCounting,
+    /// 一, 二, …, 九, then 二十, 二十一, 一百, 一百零一: Chinese digits with the names of
+    /// their powers of ten. 0 and 10 to 19 are laid out as decimal and reported, since
+    /// the standard and Microsoft's notes leave open how Word writes them.
+    ChineseCountingThousand,
+    /// 壹, 贰, …, 玖, 壹拾, 壹拾壹, 壹佰, 壹佰零壹: as
+    /// [`ChineseCountingThousand`](Self::ChineseCountingThousand), in the characters of
+    /// amounts of money.
+    ChineseLegalSimplified,
     /// A bullet: the template of the list level, without a number.
     Bullet,
     /// No number.

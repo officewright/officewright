@@ -163,6 +163,24 @@ fn files_package(
     zip(&entries)
 }
 
+/// The declared sizes of all the entries of `package` together: the least
+/// [`Limits::max_total_size`] that lets each be read once, and none a second time but an
+/// empty one.
+fn size_of_entries(package: &[u8]) -> u64 {
+    officewright_opc::zip::Archive::new(package.to_vec(), &officewright_opc::Limits::new())
+        .unwrap()
+        .entries()
+        .map(|entry| entry.size())
+        .sum()
+}
+
+/// Opens `package` with room for `total` bytes of parts to be read.
+fn open_within(package: &[u8], total: u64) -> Result<Document> {
+    LoadOptions::new()
+        .with_limits(Limits::new().with_max_total_size(total))
+        .open_bytes(package)
+}
+
 /// One line per block, with the kinds of what is inside.
 fn outline(document: &Document) -> Vec<String> {
     let mut out = Vec::new();
@@ -4744,6 +4762,7 @@ mod form_fields;
 mod format;
 #[cfg(feature = "pdf")]
 mod hidden_layout;
+mod joined_formats;
 #[cfg(feature = "pdf")]
 mod joined_tables;
 #[cfg(feature = "pdf")]
