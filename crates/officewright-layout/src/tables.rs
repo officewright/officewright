@@ -47,6 +47,9 @@ thread_local! {
     pub(crate) static FIT_TRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How often the margins of a cell were looked up on this thread: likewise.
     static MARGIN_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How often the borders between repeated header rows and the row under them were
+    /// worked out on this thread: likewise.
+    pub(crate) static HEADER_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The most that table rows draw again on later pages, on all pages together, as page
@@ -512,6 +515,15 @@ impl<'d, 'l> Prepared<'d, 'l> {
             .map_or(0.0, |rows| self.thickness(rows.end))
     }
 
+    /// The cells of the last header row, which every page that repeats the header rows goes
+    /// through for the line below them, and may draw a border for.
+    pub(crate) fn header_line_cells(&self) -> usize {
+        self.header_bands()
+            .checked_sub(1)
+            .and_then(|last| self.rows.get(self.last_row(last)?))
+            .map_or(0, Vec::len)
+    }
+
     /// Lays out the header bands whole, one under the other: each band, and the height
     /// they take with the border below the last.
     pub(crate) fn header(&self, context: &mut Context<'d, '_, '_>) -> (Vec<Drawn>, f64) {
@@ -550,7 +562,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// at the column's start edge.
     pub(crate) fn band(&self, band: usize, context: &mut Context<'d, '_, '_>) -> Drawn {
         let mut laid = self.lay_out(band, context);
-        laid.above = band.checked_sub(1).and_then(|above| self.last_row(above));
+        let above = band.checked_sub(1).and_then(|above| self.last_row(above));
+        self.put_under(&mut laid, above);
         let mut redraw = usize::MAX;
         self.piece(&mut laid, (None, &mut redraw), (true, false), context)
             .map_or_else(Drawn::default, |piece| piece.drawn)
@@ -635,7 +648,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             cells,
             continued,
             put: None,
-            above: None,
+            above: Above::default(),
         }
     }
 
@@ -762,11 +775,12 @@ impl<'d, 'l> Prepared<'d, 'l> {
         let mut lines = Vec::new();
         self.paint_table_shading((above + height, bottom), closed, &mut behind, context.fonts);
         let tops = [0.0, above + height];
-        self.paint_lower_strokes((rows.clone(), &tops, closed, laid.above), &mut behind);
+        self.paint_lower_strokes((rows.clone(), &tops, closed, &laid.above), &mut behind);
         let row = rows.start;
         let placed_cells = self.rows.get(row).into_iter().flatten();
         let laid_cells = laid.cells.first().into_iter().flatten();
         let mut contents = contents.into_iter();
+        let upper = self.upper(row, &laid.above);
         for (placed, cell) in placed_cells.zip(laid_cells) {
             let Some(cell) = cell else {
                 continue;
@@ -776,7 +790,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             };
             let left = self.cell_edges(placed).0;
             self.paint_cell_shading(
-                (row..row + 1, &self.upper(row, laid.above)),
+                (row..row + 1, &upper),
                 placed,
                 &tops,
                 &mut behind,
@@ -789,7 +803,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             );
             content.extend(drawn.items);
         }
-        self.paint_borders((rows, &tops, bottom, closed, laid.above), &mut lines);
+        self.paint_borders((rows, &tops, bottom, closed, &laid.above), &mut lines);
         // A later piece draws the cells' shading and borders again, within `redraw`.
         let cost = behind.len() + lines.len();
         let decorated = !continued || cost <= *redraw;
@@ -1234,9 +1248,9 @@ impl<'d, 'l> Prepared<'d, 'l> {
         tops.push(y);
         let mut items = Vec::new();
         self.paint_table_shading((y, bottom), last, &mut items, context.fonts);
-        self.paint_lower_strokes((rows.clone(), &tops, last, laid.above), &mut items);
+        self.paint_lower_strokes((rows.clone(), &tops, last, &laid.above), &mut items);
         let first = (
-            self.upper(rows.start, laid.above),
+            self.upper(rows.start, &laid.above),
             self.room_above(laid, rows.start),
         );
         // Shading, then content, cell by cell.
@@ -1370,7 +1384,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 }
             }
         }
-        self.paint_borders((rows, &tops, bottom, last, laid.above), &mut items);
+        self.paint_borders((rows, &tops, bottom, last, &laid.above), &mut items);
         Drawn {
             height: Pt(bottom),
             items,
@@ -1489,7 +1503,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// a hypothesis until a Word render.
     fn room_above(&self, laid: &LaidBand<'d>, row: usize) -> f64 {
         if row == laid.rows.start && !self.borders_inside {
-            self.upper(row, laid.above).room
+            self.upper(row, &laid.above).room
         } else {
             self.thickness(row)
         }
@@ -1503,25 +1517,39 @@ impl<'d, 'l> Prepared<'d, 'l> {
         }
     }
 
-    /// The borders above row `row` of a page that shows row `above` right above it. Below
-    /// header rows repeated at the top of the page they are those of the last of these and
+    /// Puts `laid` on a page right under row `above`, or at the top of it or of the table.
+    /// Below header rows repeated at the top of the page they are those of the last of these and
     /// of the row, by the rules for any two rows. On page 2 of Word's renders of
     /// `E-table-style-header-rows-3-on`, `-off` and `-14` that is the header row's line of
     /// 3 pt, where the row has one of 0.5 pt in the table. That a border of the row itself
-    /// goes on over a header row that has none is a hypothesis until a Word render.
-    fn upper(&self, row: usize, above: Option<usize>) -> Across<'_> {
-        match above {
-            Some(above) if above + 1 != row => {
-                let (segments, room) = horizontal_line(
-                    &self.covering(above),
-                    &self.covering(row),
-                    &self.table.props().borders(),
-                );
-                Across {
-                    segments: Cow::Owned(segments),
-                    room,
-                }
-            }
+    /// goes on over a header row that has none, and that one it does without (`nil`) takes
+    /// away the header row's line, are hypotheses until a Word render.
+    pub(crate) fn put_under(&self, laid: &mut LaidBand<'d>, above: Option<usize>) {
+        if laid.above.row == above {
+            return;
+        }
+        let row = laid.rows.start;
+        let line = above.filter(|above| above + 1 != row).map(|above| {
+            #[cfg(test)]
+            HEADER_LINES.with(|lines| lines.set(lines.get() + 1));
+            let (segments, room) = horizontal_line(
+                &self.covering(above),
+                &self.covering(row),
+                &self.table.props().borders(),
+            );
+            let segments = Cow::Owned(segments);
+            (row, Across { segments, room })
+        });
+        laid.above = Above { row: above, line };
+    }
+
+    /// The borders above row `row` of a band with `above` right above it on its page.
+    fn upper<'a>(&'a self, row: usize, above: &'a Above) -> Across<'a> {
+        match &above.line {
+            Some((below, line)) if *below == row => Across {
+                segments: Cow::Borrowed(&line.segments),
+                room: line.room,
+            },
             _ => self.line(row),
         }
     }
@@ -1529,22 +1557,22 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// The lines across that a band of `rows` draws, each with the rows above and below it
     /// that the page shows: the one above each row ([`Self::upper`]) and, where the band is
     /// `closed`, the one below the last; `above` as in [`Self::paint_borders`].
-    fn lines_across(
-        &self,
+    fn lines_across<'a>(
+        &'a self,
         rows: &Range<usize>,
         closed: bool,
-        above: Option<usize>,
-    ) -> impl Iterator<Item = (Across<'_>, (Option<usize>, Option<usize>))> {
+        above: &'a Above,
+    ) -> impl Iterator<Item = (Across<'a>, (Option<usize>, Option<usize>))> {
         let (start, end) = (rows.start, rows.end);
         (start..end + usize::from(closed)).map(move |line| {
-            let above = if line > start {
+            let before = if line > start {
                 line.checked_sub(1)
             } else {
-                above
+                above.row
             };
             (
                 self.upper(line, above),
-                (above, (line < end).then_some(line)),
+                (before, (line < end).then_some(line)),
             )
         })
     }
@@ -1819,7 +1847,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// strokes of double borders across are drawn before ([`Self::paint_lower_strokes`]).
     fn paint_borders(
         &self,
-        (rows, tops, bottom, closed, above): (Range<usize>, &[f64], f64, bool, Option<usize>),
+        (rows, tops, bottom, closed, above): (Range<usize>, &[f64], f64, bool, &Above),
         items: &mut Vec<DisplayItem>,
     ) {
         for ((line, beside), top) in self.lines_across(&rows, closed, above).zip(tops) {
@@ -1838,10 +1866,10 @@ impl<'d, 'l> Prepared<'d, 'l> {
             let before = if offset > 0 {
                 row.checked_sub(1)
             } else {
-                above
+                above.row
             };
-            let lines = (&self.upper(row, before), &self.line(row + 1));
-            if let Some(above) = above.filter(|_| offset == 0) {
+            let lines = (&self.upper(row, above), &self.line(row + 1));
+            if let Some(above) = above.row.filter(|_| offset == 0) {
                 let (ys, beside) = ((None, top, Some(top)), (None, Some(row)));
                 self.paint_vertical(above, ys, (lines.0, lines.0), beside, items);
             }
@@ -1860,7 +1888,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// case 01 (#825).
     fn paint_lower_strokes(
         &self,
-        (rows, tops, closed, above): (Range<usize>, &[f64], bool, Option<usize>),
+        (rows, tops, closed, above): (Range<usize>, &[f64], bool, &Above),
         items: &mut Vec<DisplayItem>,
     ) {
         for ((line, beside), top) in self.lines_across(&rows, closed, above).zip(tops) {
@@ -2296,10 +2324,19 @@ pub(crate) struct LaidBand<'d> {
     /// The height of the pieces of its row already put on pages, below their top
     /// borders; `None` while none is.
     put: Option<f64>,
-    /// The row right above it on its page, the borders of the two being one: that of the
-    /// band before it, or the last of the header rows repeated; `None` at the top of a page
-    /// or of the table.
-    pub(crate) above: Option<usize>,
+    /// What its page shows right above it ([`Prepared::put_under`]).
+    above: Above,
+}
+
+/// What a page shows right above a band.
+#[derive(Default)]
+struct Above {
+    /// The row above it, the borders of the two being one: that of the band before it, or
+    /// the last of the header rows repeated; `None` at the top of a page or of the table.
+    row: Option<usize>,
+    /// Below repeated header rows, the band's first row and the borders above it on this
+    /// page, kept since finding them goes through the cells of both rows.
+    line: Option<(usize, Across<'static>)>,
 }
 
 /// A cell's content laid out, with its margins, and the first of its units no page has
@@ -3728,7 +3765,7 @@ mod tests {
             let mut put = |room: Option<f64>| {
                 let mut laid = prepared.lay_out(2, &mut context);
                 let mut budget = usize::MAX;
-                laid.above = Some(0);
+                prepared.put_under(&mut laid, Some(0));
                 let flags = (false, true);
                 let trial = prepared.trial(&laid, room, flags).map(|trial| trial.height);
                 let (whole, least) = (prepared.whole_height(&laid), prepared.least(&laid));
@@ -3766,7 +3803,7 @@ mod tests {
             // A row of 300 pt at least that such a page cuts fills it, down to the border
             // below it, which the next row draws.
             let mut laid = prepared.lay_out(3, &mut context);
-            laid.above = Some(0);
+            prepared.put_under(&mut laid, Some(0));
             let mut budget = usize::MAX;
             let room = (Some(250.0), &mut budget);
             let piece = prepared.piece(&mut laid, room, (true, true), &mut context);
