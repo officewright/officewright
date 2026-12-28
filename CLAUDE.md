@@ -68,7 +68,14 @@ crates/
                         table's rows inside their lines, a nested table's header rows are not
                         repeated, and a PAGE field in repeated header rows or in a row cut over
                         pages shows the number of one page only),
-                        and draws floating pictures where they are anchored (stacked behind or in
+                        and draws the part of a picture its crop leaves over its whole frame, as Word
+                        does, the PDF holding only the pixels left of a PNG image, as long as
+                        cutting a document's images takes no more than `ImageAllowance` of
+                        officewright-pdf allows; past that the rest of a picture stays in the
+                        PDF, hidden, and is reported (not yet: what a crop cuts off a JPEG image
+                        stays in the PDF, hidden, and is reported, and turned and mirrored
+                        pictures are drawn upright),
+                        and floating pictures where they are anchored (stacked behind or in
                         front of the text, the body's lines from the anchor paragraph on going
                         around those of the body that wrap text: square around the frame,
                         tight around the wrap polygon from its leftmost to its rightmost point
@@ -135,6 +142,8 @@ tests/pdf-output/       checks text-to-pdf output, in Helvetica and with Liberat
                         Windows has no official poppler build, and the golden snapshot proves the bytes are the same)
 tests/corpus/           small curated real documents (committed) + SOURCES.md + baseline.json
 tests/corpus/word-rules/  documents written by scripts/make-rule-docs.py, one undocumented Word rule each
+tests/corpus/word-sweep/  what tools/word-sweep read from Word's pages, one JSON table per family, the numbers of
+                          the held-out cases left out
 tests/corpus/poi/        unmodified Apache POI test documents (Apache-2.0) with POI's LICENSE and NOTICE
 tests/corpus/business/    business documents of US federal agencies (public domain, CC0) and of the
                           European Commission (CC BY 4.0), cleaned by scripts/import-public-docs.py
@@ -436,7 +445,8 @@ cargo package --list -p officewright-pdf, -font, -layout, -metafile, -cli: no th
 & tests/corpus-tools (Python unittest): committed rule documents and their SOURCES.md rows equal make-rule-docs.py output;
   corpus-import.py refusals; every file in tests/fonts and tests/fonts-word is listed with its SHA-256 in
   THIRD-PARTY-NOTICES.md, and check-test-fonts.sh's pins are its; the symbol, DMAP and subscript fonts are
-  what make-symbol-font.py, make-dmap-font.py and make-subscript-fonts.py write
+  what make-symbol-font.py, make-dmap-font.py and make-subscript-fonts.py write; the tables of tests/corpus/word-sweep
+  have the SHA-256 SOURCES.md gives, and the documents tools/word-sweep writes are still those they were read from
 tests/corpus-tools/poppler (Linux, macOS): fonts corpus-import.py embeds are what poppler draws; the links it reads
   are the ones qpdf's JSON gives
 & tests/corpus-tools/test_make_reference.ps1 (Windows): a Word step that hangs is stopped, checked and never waited on forever
@@ -455,7 +465,8 @@ PDF output of officewright text-to-pdf (tests/pdf-output): qpdf --check without 
   the example images' page: pdfimages lists every JPEG and PNG as passed through, with a soft mask where its alpha
   needs one, or with its colours and alpha taken apart or decoded, pdftoppm
   shows their colours and transparency, a PNG with every filter type renders the same decoded by officewright as
-  unfiltered by poppler, the committed fuzz seeds equal images.py's output; the example synthetic's page: qpdf --check,
+  unfiltered by poppler, a part cut out of a PNG taken back out of the PDF with pdfimages holds the part's pixels and
+  no others, the committed fuzz seeds equal images.py's output; the example synthetic's page: qpdf --check,
   pdftotext reads every line, pdftoppm shows synthetic italic slanted by a third and synthetic bold bolder; the example
   links' file: qpdf --check, each page's link annotations, the one action the annotations of each target share, and
   the name tree of the named destinations as qpdf --json gives them, every destination pdfinfo -dests lists, with its
