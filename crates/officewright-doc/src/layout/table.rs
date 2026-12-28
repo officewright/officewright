@@ -67,10 +67,10 @@ impl<'a> Translator<'a> {
                 };
                 self.path
                     .extend([Step::Field("rows"), Step::Index(rows.len())]);
-                let first = rows.is_empty();
-                let exceptional = self.row_table_props(row, &part.props, props, first);
-                let own = exceptional.as_deref().unwrap_or(&part.props);
                 let this = ahead.next_if(|(_, next)| next.place().1 == row.place().1);
+                let ends = [rows.is_empty(), ahead.peek().is_none()];
+                let exceptional = self.row_table_props(row, &part.props, props, ends);
+                let own = exceptional.as_deref().unwrap_or(&part.props);
                 let join = (parts.len() > 1 || exceptional.is_some()).then(|| {
                     // A row without cells, which is left out, has nothing to place.
                     let next = this.and_then(|_| ahead.peek().copied());
@@ -231,9 +231,10 @@ impl<'a> Translator<'a> {
     /// The properties of a row's table with the borders and the cell margins of the row's
     /// own table property exceptions (`w:tblPrEx`) over them, side by side; none for a row
     /// without either. `table` are the properties of the row's own table, `joined` those of
-    /// the table it is joined into, and `first` says whether the row is that one's first.
-    /// The exceptions that are not applied are listed; their look is, in the formatting in
-    /// effect.
+    /// the table it is joined into, and `ends` says whether the row is that one's first and
+    /// last. The exceptions that are not applied are listed; their look is, in the formatting
+    /// in effect. Where the cells stand apart, the outline round them is the joined table's,
+    /// so the row's own outer borders beside it are listed too.
     ///
     /// Word looks for a cell's border in the cell, then in the table style, then in these
     /// exceptions, then in the table (MS-OI29500 §17.4.66(a)). It saves the tables it joins as
@@ -252,10 +253,21 @@ impl<'a> Translator<'a> {
         row: TableRow<'a>,
         table: &ir::TableProps,
         joined: &ir::TableProps,
-        first: bool,
+        ends: [bool; 2],
     ) -> Option<Box<ir::TableProps>> {
         let exceptions = row.table_property_exceptions();
-        let left_out = exceptions_left_out(&exceptions, joined, first);
+        let written = exceptions.borders().is_some();
+        let own = (written || exceptions.cell_margins().is_some()).then(|| {
+            let (borders, margins) = self.formats.row_borders_and_margins(row, &exceptions);
+            let borders = self.table_borders(borders.as_ref());
+            (borders, table_margins(margins.as_ref()))
+        });
+        let mut left_out = exceptions_left_out(&exceptions, joined, ends[0]);
+        if let Some((borders, _)) = own.filter(|_| written && joined.cell_spacing().0 > 0.0) {
+            if !same_outline(&borders, &joined.borders(), ends) {
+                left_out.push("outer borders");
+            }
+        }
         if !left_out.is_empty() {
             self.leave_out(ReportKind::FeatureUnsupported, || {
                 format!(
@@ -264,16 +276,12 @@ impl<'a> Translator<'a> {
                 )
             });
         }
-        if exceptions.borders().is_none() && exceptions.cell_margins().is_none() {
-            return None;
-        }
-        let (borders, margins) = self.formats.row_borders_and_margins(row, &exceptions);
-        let borders = self.table_borders(borders.as_ref());
+        let (borders, margins) = own?;
         Some(Box::new(
             table
                 .clone()
                 .with_borders(borders)
-                .with_cell_margins(table_margins(margins.as_ref())),
+                .with_cell_margins(margins),
         ))
     }
 
@@ -364,12 +372,17 @@ impl<'a> Translator<'a> {
                     .copied()
                     .unwrap_or_default()
             };
+            let at_start = column == usize::from(head.grid_before());
             // The cell's text is as wide as all the columns it covers once the cells that
             // continue its horizontal merge widen it: the layout lays it out so, and Word
             // places the horizontal rules in it across that width, as its reference of
             // `word-rules/E-rule-hmerge.docx` shows (#683).
-            let covered = covers.next().unwrap_or(span);
-            let width = at(column.saturating_add(usize::from(covered))) - at(column);
+            let covered = column.saturating_add(usize::from(covers.next().unwrap_or(span)));
+            // The row's last cell, wherever the row ends, and the one at the end of the grid,
+            // past which cells have no width.
+            let at_end = covers.len() == 0 || covered >= starts.len().saturating_sub(1);
+            let props = join.map_or(table, |join| join.joined);
+            let width = at(covered) - at(column) - spaced(props, at_start, at_end);
             #[cfg(test)]
             super::work(|work| work.cell_widths += 1);
             column = end;
@@ -652,7 +665,7 @@ const DELETED_ROW: &str = "a table row deleted or moved away as a tracked change
 /// The entry of the table properties a table joined to the one before it does not keep
 /// (#701): its rows take the joined table's, where Word keeps the table's own as their
 /// row exceptions (`w:tblPrEx`).
-const JOINED_PROPERTIES: &str = "the row's table property exceptions are not applied: the rows of a table that follows another with nothing between them take that table's width, layout, indent, alignment, cell spacing and right-to-left order, and its shading where they have none";
+const JOINED_PROPERTIES: &str = "the row's table property exceptions are not applied: the rows of a table that follows another with nothing between them take that table's width, layout, indent, alignment, cell spacing and right-to-left order, its shading where they have none, and, where its cells stand apart, its shading and outer borders whatever theirs are";
 
 /// Two edges of joined grids nearer than this, in points, are one edge.
 const SAME_EDGE: f64 = 1e-6;
@@ -811,8 +824,15 @@ impl<'j> Join<'j> {
             .with_grid_after(joined_columns(self.edges, end, after))
     }
 
+    /// Whether the cells stand apart ([`spaced`]): then the layout has frames of the borders
+    /// between cells at the table's edges too, and the table's shading in the gaps alone.
+    fn apart(&self) -> bool {
+        self.joined.cell_spacing().0 > 0.0
+    }
+
     /// A cell of the row that starts at column `from` of the own grid, with its span in the
-    /// joined grid and what it takes of its row's cell margins and shading.
+    /// joined grid and what it takes of its row's cell margins and shading: no shading where
+    /// the cells stand apart, since the gaps beside it are the joined table's.
     fn cell(&self, cell: ir::Cell, from: usize) -> ir::Cell {
         let span = joined_span(self.edges, from, cell.grid_span());
         // What differs from the joined table's, for a cell without its own.
@@ -820,7 +840,7 @@ impl<'j> Join<'j> {
         let margins = margins.filter(|own| *own != self.joined.cell_margins());
         let margins = cell.margins().or(margins);
         let shading = self.own.shading();
-        let shading = shading.filter(|_| shading != self.joined.shading());
+        let shading = shading.filter(|_| !self.apart() && shading != self.joined.shading());
         let shading = cell.shading().or(shading);
         cell.with_grid_span(span)
             .with_margins(margins)
@@ -852,7 +872,8 @@ impl<'j> Join<'j> {
     /// row's exceptions is a hypothesis: no reference has their borders in a first row or
     /// beside a shorter one. A side with cells across from a part of it alone takes the
     /// inside border, since the IR's cell has one border a side; where that is the joined
-    /// table's, the layout draws the joined table's outer border along the rest of it.
+    /// table's, the layout draws the joined table's outer border along the rest of it. Where
+    /// the cells stand apart every side takes the inside border, as in the layout.
     fn sides(
         &self,
         sides: ir::CellBorders,
@@ -862,7 +883,7 @@ impl<'j> Join<'j> {
         type Side = fn(&ir::TableBorders) -> ir::BorderSide;
         let (own, joined) = (self.own.borders(), self.joined.borders());
         let side = |written: ir::BorderSide, outer: bool, edge: Side, inside: Side| {
-            let taken = if outer { edge } else { inside };
+            let taken = if outer && !self.apart() { edge } else { inside };
             match (written, taken(&own)) {
                 (ir::BorderSide::Inherit, border) if border == taken(&joined) => written,
                 (ir::BorderSide::Inherit, ir::BorderSide::Inherit) => ir::BorderSide::None,
@@ -870,8 +891,9 @@ impl<'j> Join<'j> {
                 _ => written,
             }
         };
-        let apart = |cells: &Range<usize>| columns.end <= cells.start || cells.end <= columns.start;
-        let (above, below) = (apart(&self.above), apart(&self.below));
+        let beside =
+            |cells: &Range<usize>| columns.end <= cells.start || cells.end <= columns.start;
+        let (above, below) = (beside(&self.above), beside(&self.below));
         let [first, last] = ends;
         let (across, down): (Side, Side) = (|b| b.inside_horizontal(), |b| b.inside_vertical());
         sides
@@ -909,6 +931,26 @@ fn joined_grid(parts: &mut [Part]) -> Vec<Pt> {
         .collect()
 }
 
+/// What the spacing between the cells of a table takes from the columns of one of them, as the
+/// layout sets them apart: the spacing at each of its sides and, at the table's edges, the
+/// spacing again and the table's outer border there.
+fn spaced(table: &ir::TableProps, at_start: bool, at_end: bool) -> f64 {
+    let spacing = table.cell_spacing().0;
+    if spacing <= 0.0 {
+        return 0.0;
+    }
+    let edge = |at_edge: bool, side: ir::BorderSide| match side {
+        _ if !at_edge => 0.0,
+        ir::BorderSide::Line(border) if border.style() == ir::BorderStyle::Double => {
+            spacing + border.width().0 * 3.0
+        }
+        ir::BorderSide::Line(border) => spacing + border.width().0,
+        _ => spacing,
+    };
+    let borders = table.borders();
+    2.0 * spacing + edge(at_start, borders.start()) + edge(at_end, borders.end())
+}
+
 /// How many rows a table has.
 fn rows_of(table: Table<'_>) -> usize {
     table
@@ -919,7 +961,8 @@ fn rows_of(table: Table<'_>) -> usize {
 
 /// Whether the rows of a table of properties `own` lose nothing by taking those of the
 /// table they are joined into, `joined`, besides the borders, cell margins and shading
-/// their cells keep.
+/// their cells keep: where cells stand apart, the shading and the outer borders beside them
+/// are those of `joined`.
 fn takes_the_props_of(own: &ir::TableProps, joined: &ir::TableProps) -> bool {
     own.width() == joined.width()
         && own.layout() == joined.layout()
@@ -927,7 +970,22 @@ fn takes_the_props_of(own: &ir::TableProps, joined: &ir::TableProps) -> bool {
         && own.alignment() == joined.alignment()
         && own.cell_spacing() == joined.cell_spacing()
         && own.bidi_visual() == joined.bidi_visual()
-        && (own.shading().is_some() || joined.shading().is_none())
+        && if joined.cell_spacing().0 > 0.0 {
+            own.shading() == joined.shading()
+                && same_outline(&own.borders(), &joined.borders(), [false, true])
+        } else {
+            own.shading().is_some() || joined.shading().is_none()
+        }
+}
+
+/// Whether the outer borders of `own` beside rows are those of `joined`: at their sides and,
+/// as `ends` says that the table's first and last are among them, above and below.
+fn same_outline(own: &ir::TableBorders, joined: &ir::TableBorders, ends: [bool; 2]) -> bool {
+    let [first, last] = ends;
+    own.start() == joined.start()
+        && own.end() == joined.end()
+        && (!first || own.top() == joined.top())
+        && (!last || own.bottom() == joined.bottom())
 }
 
 /// The names of a row's table property exceptions that are not applied: those but the

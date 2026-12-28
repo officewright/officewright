@@ -13832,9 +13832,9 @@ mod tests {
             );
             let cell = Cell::default().with_blocks([lines(style, 1, spacing(0.0, 0.0))]);
             // A table in a header reports what it lays out otherwise than Word, here the
-            // spacing between its cells.
+            // order of its columns.
             let table: Block = Table::default()
-                .with_props(crate::ir::TableProps::default().with_cell_spacing(Pt(2.0)))
+                .with_props(crate::ir::TableProps::default().with_bidi_visual(true))
                 .with_rows(vec![Row::default().with_cells(vec![cell])])
                 .into();
             let hebrew = Paragraph::new(style).with_inlines([Inline::Field(
@@ -13851,7 +13851,7 @@ mod tests {
         });
         let (_, report) = laid(&document, 100);
         let all = messages(&report);
-        for expected in ["table cells", "decimal", "chapter"] {
+        for expected in ["right-to-left tables", "decimal", "chapter"] {
             assert!(
                 all.iter().any(|m| m.contains(expected)),
                 "{expected}: {all:?}"

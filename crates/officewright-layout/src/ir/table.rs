@@ -98,13 +98,15 @@ ir_struct! {
         copy alignment: TableAlignment = TableAlignment::Start => with_alignment;
         /// The margins inside every cell, unless a cell has its own.
         copy cell_margins: CellMargins = CellMargins::default() => with_cell_margins;
-        /// The space between cells, and between the cells and the table's edge. With none,
-        /// adjacent cells share their borders.
+        /// The space each cell keeps on each of its sides (`w:tblCellSpacing`): the gap
+        /// between two cells, and between a cell and the table's edge, is twice as wide, and
+        /// each cell has all its borders. With none, adjacent cells share theirs.
         copy cell_spacing: Pt = Pt(0.0) => with_cell_spacing, check rules::non_negative,
             clamp table_length;
         /// The borders of the table: the outer edges and the lines between cells.
         copy borders: TableBorders = TableBorders::default() => with_borders;
-        /// The shading behind the whole table.
+        /// The shading behind the whole table; in one with cell spacing, of the gaps between
+        /// its cells alone (MS-OI29500 2.1.143 a).
         copy shading: Option<Shading> = None => with_shading;
         /// Where the table floats, if it does (`w:tblpPr`): out of the text, at a position
         /// of its own. None for a table in the text.

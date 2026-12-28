@@ -82,11 +82,11 @@ Rust return it as a report.
 
 The main things not laid out yet:
 
-- in tables: spacing between cells, borders of several lines other than double ones (drawn
-  as one line), right-to-left tables, vertical text in cells, the content of a cell merged
-  into the one above, and, across pages, rows that a vertically merged cell ties together
-  and the rows of a table in a table cell, which move whole to the next page (the header
-  rows of such a table are not repeated);
+- in tables: borders of several lines other than double ones (drawn as one line),
+  right-to-left tables, vertical text in cells, the content of a cell merged into the one
+  above, and, across pages, rows that a vertically merged cell ties together and the rows of
+  a table in a table cell, which move whole to the next page (the header rows of such a
+  table are not repeated);
 - floating tables that their page has no room for, that stand in a table cell or have no
   paragraph right after them, or that hold the reference of a footnote, which are laid out in
   the text, and those that may not overlap, which are not moved apart;
