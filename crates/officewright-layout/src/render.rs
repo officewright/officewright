@@ -3237,6 +3237,17 @@ mod tests {
             ..wide
         });
         assert_eq!((boxes.len(), count, notes), (1, 1, 1));
+        // The same upwards alone: the highest corner is 37,627 pt up, none is past 22,677 pt
+        // to a side.
+        let high = picture(png, -15_950.0, -30_800.0, 32_000.0, 32_000.0);
+        let (drawn, all) = turned(&document, high);
+        assert_eq!(drawn, ["image -15950.00 -1000.00 32000.00 32000.00"]);
+        assert!(all.is_empty(), "{all:?}");
+        let (boxes, count, notes) = paths(ImageItem {
+            rotation: 45.0,
+            ..high
+        });
+        assert_eq!((boxes.len(), count, notes), (1, 1, 1));
         // Too narrow to show anything.
         let (drawn, all) = turned(&document, quarter(png, 10.0, 10.0, 0.01, 10.0));
         assert_eq!((drawn.len(), all.len()), (0, 0));

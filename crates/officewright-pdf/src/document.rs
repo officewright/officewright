@@ -2206,6 +2206,14 @@ mod tests {
                     f64::MAX
                 ),
             ),
+            // A short lower side and a long left one that is nearly parallel to it.
+            (
+                [1.0, 0.0, 1000.0, 1.0, 0.0, 0.0],
+                format!(
+                    "distance between the sides of an image {} is outside the 0.01 to 32767 range",
+                    1.0 / 1000.0_f64.hypot(1.0)
+                ),
+            ),
             (
                 [3.0, 4.0, 6.0, 8.0, 0.0, 0.0],
                 "distance between the sides of an image 0 is outside the 0.01 to 32767 range"
