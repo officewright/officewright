@@ -4,7 +4,6 @@
 //! of 180 by 100 in Word's PDF).
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use officewright_core::Pt;
@@ -26,8 +25,6 @@ const ON_EDGE: f64 = 1e-6;
 pub(super) struct Images {
     /// The file of each picture that a crop leaves a part of, or why it cannot be drawn.
     files: HashMap<ImageId, Result<pdf::ImageFile, String>>,
-    /// The parts of them drawn so far, which every page that draws one shares.
-    parts: HashMap<(ImageId, Pixels), pdf::Image>,
     /// Each that is shown whole, or why it cannot be drawn.
     whole: HashMap<ImageId, Result<pdf::Image, String>>,
     /// What the pictures shown whole may still take.
@@ -73,13 +70,8 @@ impl Images {
         if pixels.are_all() {
             return Ok(Some((self.whole(id, load)?, pixels)));
         }
-        let part = match self.parts.entry((id, pixels)) {
-            Entry::Occupied(part) => Some(part.get().clone()),
-            Entry::Vacant(place) => file
-                .part(pixels.part)
-                .map(|part| place.insert(part).clone()),
-        };
-        Ok(part.map(|part| (part, pixels)))
+        // Equal parts of one file are one image of the PDF.
+        Ok(file.part(pixels.part).map(|part| (part, pixels)))
     }
 }
 
@@ -284,7 +276,11 @@ pub(super) mod tests {
             assert_eq!(left(images.cropped(id, same, load)), 10);
             assert_eq!(images.whole(id, load).map(|image| image.width()), Ok(20));
         }
-        assert_eq!((read.get(), images.parts.len()), (2, 2));
+        assert_eq!(read.get(), 2);
+        // Crops that leave the same pixels leave the same image.
+        let mut part = |crop| images.cropped(id, crop, load).unwrap().unwrap().0;
+        assert_eq!(part(half), part(same));
+        assert_ne!(part(half), part(tenth));
     }
 
     #[test]
@@ -296,7 +292,6 @@ pub(super) mod tests {
         let (image, _) = images.cropped(id, wider, load).unwrap().unwrap();
         // The image itself, and no part that is still to be cut.
         assert_eq!(images.whole(id, load), Ok(image));
-        assert_eq!(images.parts.len(), 0);
         // Nothing is left by one that leaves only the room it adds.
         let beside = Crop::default().with_left(1.0).with_right(-1.0);
         assert_eq!(images.cropped(id, beside, load), Ok(None));

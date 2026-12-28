@@ -942,3 +942,56 @@ fn counts_the_named_instances_of_a_variable_font_in_the_limit() {
     );
     assert!(past(1000));
 }
+
+#[test]
+fn every_way_of_saving_reports_a_damaged_picture_that_is_cropped() {
+    /// A JPEG file of 8 by 8 pixels without the tables its scan needs.
+    const DAMAGED: &[u8] = b"\xFF\xD8\xFF\xC0\x00\x0B\x08\x00\x08\x00\x08\x01\x01\x11\x00\
+        \xFF\xC4\x00\x03\x00\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00\x12\x34\xFF\xD9";
+
+    let document = |crop: &str| {
+        let picture = super::drawing::inline_picture("rIdPicture")
+            .replace(r#"<a:srcRect l="10000" b="-5000"/>"#, crop)
+            .replace(r#" rot="-5400000" flipH="1""#, "");
+        assert!(picture.contains(crop) && !picture.contains("rot="));
+        let package = files_package(
+            &format!("<w:p>{picture}</w:p>"),
+            r#"<Relationship Id="rIdPicture" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/picture.jpg"/>"#,
+            &[("word/media/picture.jpg", DAMAGED)],
+            r#"<Default Extension="jpg" ContentType="image/jpeg"/>"#,
+        );
+        Document::from_bytes(package).unwrap()
+    };
+    let options = without_system_fonts();
+    let said = |report: &LayoutReport| {
+        let all = entries(report).into_iter();
+        all.filter(|entry| entry.contains("picture"))
+            .collect::<Vec<_>>()
+    };
+
+    // What the crop cuts off does not go into the PDF, and each way of saving says so.
+    let cropped = document(r#"<a:srcRect l="50000"/>"#);
+    let (bytes, report) = cropped.save_pdf_bytes(&options).unwrap();
+    assert!(!names(&bytes, DAMAGED) && !names(&bytes, b"/DCTDecode"));
+    let grey_box = said(&report);
+    assert_eq!(grey_box.len(), 1, "{grey_box:?}");
+    assert!(
+        grey_box[0].contains(
+            "cropped JPEG pictures that are damaged or of a rare kind are drawn as grey boxes"
+        ),
+        "{grey_box:?}"
+    );
+    let mut written = Vec::new();
+    let report = cropped.save_pdf(&mut written, &options).unwrap();
+    assert_eq!((said(&report), &written), (grey_box.clone(), &bytes));
+    let path = std::env::temp_dir().join(format!("ow-cropped-{}.pdf", std::process::id()));
+    let report = cropped.save_pdf_path(&path, &options).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(said(&report), grey_box);
+
+    // Without a crop it is drawn as it is.
+    let (bytes, report) = document("").save_pdf_bytes(&options).unwrap();
+    assert!(names(&bytes, DAMAGED));
+    assert_eq!(said(&report), [""; 0]);
+}
