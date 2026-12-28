@@ -912,8 +912,13 @@ impl Painter<'_, '_, '_> {
                 self.unsupported(BESIDE);
                 return Vec::new();
             }
+            // The room a crop adds stays empty, whatever the picture draws past its own box: a
+            // hypothesis until a Word render.
+            let Some(inside) = overlap(at, visible) else {
+                return Vec::new();
+            };
             let metafiles = &mut self.images.metafiles;
-            let drawn = metafiles.draw(item.image, data.bytes(), at, visible, &mut self.notes);
+            let drawn = metafiles.draw(item.image, data.bytes(), at, inside, &mut self.notes);
             if drawn.is_some() && whole.is_none() {
                 self.unsupported("pictures cropped to nothing are drawn whole");
             }
@@ -2614,6 +2619,40 @@ mod tests {
             let (drawn, _) = painted(&document, crate::testing::minimal(), &[item]);
             assert_eq!(clipped(&drawn).first(), shown.first());
         }
+    }
+
+    #[test]
+    fn a_metafile_leaves_the_room_a_crop_adds_empty() {
+        // A white box far past the picture on all sides.
+        let past: &[(u32, &[i32])] = &[(37, &[i32::MIN | 8]), (43, &[-100, -100, 200, 200])];
+        let mut document = Document::default();
+        let mut add = |data| document.add_image(crate::ir::ImageData::new(ImageFormat::Emf, data));
+        let picture_of_box = add(crate::testing::emf(100, 100, past));
+        let damaged = add(b"no picture".to_vec());
+        let none = Crop::default();
+        for (crop, room) in [
+            (
+                none.with_left(-0.5).with_right(-0.5),
+                clip(20.0, 140.0, 20.0, 40.0),
+            ),
+            (none.with_top(-1.0), clip(10.0, 140.0, 40.0, 20.0)),
+        ] {
+            let (drawn, all) = cropped(&document, picture_of_box, crop);
+            assert_eq!(clipped(&drawn), [room, "other".into(), "end".into()]);
+            assert_eq!(all, [""; 0]);
+            // A grey box takes the frame, as that of another picture does.
+            let (drawn, _) = cropped(&document, damaged, crop);
+            let frame = pdf::GraphicsPath::rect(Pt(10.0), Pt(140.0), Pt(40.0), Pt(40.0));
+            assert_eq!(fills(&drawn), [(frame, PLACEHOLDER)]);
+        }
+        // Of the frame only room is on the page, 100 pt wide.
+        let item = ImageItem {
+            crop: Some(none.with_left(-3.0)),
+            ..picture(picture_of_box, 80.0, 20.0, 40.0, 40.0)
+        };
+        let item = DisplayItem::Image(item);
+        let (drawn, report) = painted(&document, crate::testing::minimal(), &[item]);
+        assert_eq!((drawn.len(), messages(&report)), (0, Vec::new()));
     }
 
     /// Three pages, the first with the EMF pictures `files`, laid out once; twice with
