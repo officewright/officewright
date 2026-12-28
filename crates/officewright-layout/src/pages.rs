@@ -59,7 +59,7 @@ use columns::{
 pub(crate) use columns::{column_body, laid_columns};
 pub(crate) use endnotes::Endnote;
 use endnotes::Endnotes;
-use float_tables::{FloatingTable, FrameTable, PageTable, TableFrame, TablePlace};
+use float_tables::{CutTable, FloatingTable, FrameTable, PageTable, TableFrame, TablePlace};
 pub(crate) use footnotes::references_footnote;
 use footnotes::{AreaNotes, NoteLayouts, Specials, Waiting};
 
@@ -171,6 +171,9 @@ pub(crate) struct Fragment {
     pub(crate) below_text: Pt,
     /// Whether it is a table's header rows repeated at the top of a page.
     pub(crate) repeated: bool,
+    /// Whether it is a piece of a cut floating table, which the paragraph after it may go
+    /// beside: it may start above the end of that piece.
+    pub(crate) beside: bool,
     /// The width of the column its lines are laid out for, or that its table is fitted to;
     /// `None` for the pieces of a table after its first, which keep that width.
     pub(crate) fitted: Option<Pt>,
@@ -218,7 +221,7 @@ impl<'a> Flowed<'a> {
     }
 
     /// The table with the labels of its paragraphs, unless it is a paragraph.
-    fn table(&self) -> Option<(&'a Table, &[Option<Label>])> {
+    pub(crate) fn table(&self) -> Option<(&'a Table, &[Option<Label>])> {
         match &self.content {
             Content::Table(table, labels) => Some((*table, labels)),
             Content::Paragraph(..) => None,
@@ -631,6 +634,7 @@ fn paginate_wrapping<S: PageSink>(
             above: None,
             last_piece: None,
             tables_in_text: HashSet::new(),
+            tables_cut: HashMap::new(),
             next_number: 1,
             leaders: LeaderBudget::default(),
             frame_budget: max_frame_drawn,
@@ -1272,7 +1276,7 @@ impl Repeats {
 
 /// An area of a page: the page by its place among those made, and the area by its place on
 /// the page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Place {
     page: usize,
     area: usize,
@@ -1348,6 +1352,8 @@ struct Pager<'d, 'f, 'b, S> {
     /// paragraph (`Pager::leave_in_text`), by their place in the flow. Not kept at
     /// checkpoints: a table stays in the text once it is.
     tables_in_text: HashSet<usize>,
+    /// Those among them cut between their rows as Word cuts a floating table.
+    tables_cut: HashMap<usize, CutTable>,
     /// The number of the next page.
     next_number: u32,
     /// The leader glyphs the run may still draw.
@@ -1518,6 +1524,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             previous,
                         )
                     });
+                    // A table cut on the page the text before it ends on moves no chain,
+                    // wherever its first row goes; one cut on a later page, where the first
+                    // line of its paragraph goes, moves it as that line would.
+                    let cut = self.tables_cut.get(&index).map(|cut| cut.area);
+                    let ends = ends.filter(|&(.., previous)| cut.is_none() || cut != previous);
                     let decided = ends.map(|(_, movable, previous)| (movable, previous));
                     let (first, pieces, ends_area) = match (
                         self.place_table((flow, index), (table, labels), decided)?,
@@ -1525,6 +1536,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     ) {
                         (Some(table), _) => table,
                         (None, Some((start, ..))) => {
+                            // Where its paragraph goes with the chain, whether and where the
+                            // table is cut is decided again.
+                            if self.tables_cut.remove(&index).is_some() {
+                                self.tables_in_text.remove(&index);
+                            }
                             if let Some((kept, Some(Some((before, laid_for))))) =
                                 kept.map(|kept| (kept, layouts.get_mut(kept.index)))
                             {
@@ -1568,6 +1584,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     if let Some(slot) = placed.get_mut(index) {
                         *slot = Some(here);
                     }
+                    self.beside_cut_table(flow, index);
                     chain = None;
                     kept_lines = None;
                     // Nothing goes back past the next item's start now.
@@ -2332,10 +2349,31 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // text. Where it goes on to the next page, they go with it.
             let stays = fit == rest || (breaks && fit > 0) || taken > 0;
             let floating = tables.as_deref().unwrap_or_default();
+            // Whether it would stay were no table beside it, which a table to be cut at the
+            // foot of the page asks. Where it would not, the page takes no line, and the next
+            // lays them out again.
+            let past_foot = places
+                .iter()
+                .any(|place| place.frame.ends().1 > bottom + EPSILON);
+            let alone = stays
+                || first == 0 && past_foot && {
+                    let around = (top, space, limit, past_page.is_some());
+                    self.wrap(
+                        flowed,
+                        (paragraph, label),
+                        (layout, laid_for),
+                        0,
+                        around,
+                        &[],
+                    );
+                    let lines = (flowed.section, paragraph, neighbours.1);
+                    let (fit, breaks) = self.fitting_with_notes(lines, layout, (0, bare), top)?;
+                    let fit = (fit, breaks, layout.lines.len());
+                    lines_taken(fit, (0, keep_lines, widow_control, bare)) > 0
+                };
             if first == 0
                 && cut.is_none()
-                && stays
-                && self.leave_in_text(flow, index, (floating, &places), bottom)
+                && self.leave_in_text(flow, index, (floating, &places), (bottom, stays, alone))
             {
                 return Ok(None);
             }
@@ -2789,29 +2827,14 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .chain(own.into_iter().flatten())
             .collect();
         // The lines above the paragraph on its page stay as they were placed, where the band
-        // of an object reaches up to them: Word moves them aside or below it
-        // (`E-wrap-square` case 08 and `E-wrap-top-bottom` case 02, whose distance above
-        // reaches into the line above the paragraph).
-        // So does the continuation separator of endnotes, above which nothing is.
+        // of an object reaches up to them.
         let edges = self.column_edges();
-        let continued = self
-            .pages
-            .last()
-            .is_some_and(|page| page.under_separator.is_some());
-        if (!self.area_is_empty() || continued)
-            && exclusions.iter().any(|exclusion| {
-                exclusion.top < self.cursor - EPSILON
-                    && edges.is_none_or(|edges| reaches_into(exclusion, edges))
-            })
-        {
-            self.fonts.report_once(
-                ReportKind::FeatureUnsupported,
-                &flowed.location,
-                "text above the paragraph that anchors a floating object does not wrap around \
-                 it yet: it runs over or under it"
-                    .to_owned(),
-            );
-        }
+        let highest = exclusions
+            .iter()
+            .filter(|exclusion| edges.is_none_or(|edges| reaches_into(exclusion, edges)))
+            .map(|exclusion| exclusion.top)
+            .fold(f64::INFINITY, f64::min);
+        self.report_over_text_above(&flowed.location, highest);
         // The objects of the lines the page takes past the most it wraps around, which the
         // lines laid out around its objects (`wrap`) left out too: text runs over or under
         // them.
@@ -2868,6 +2891,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .map(|(at, frame)| PageTable {
                         exclusion: from + at,
                         frame,
+                        cut: None,
                     }),
             );
             page.exclusions.extend(exclusions.into_iter().take(room));
@@ -2883,6 +2907,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .and_then(|last| layout.lines.get(last))
                     .map_or(Pt(0.0), |line| line.below_text),
                 repeated: false,
+                beside: false,
                 fitted: Some(layout.width),
             });
         }
@@ -2934,11 +2959,20 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         while self.area_notes().is_some_and(AreaNotes::closed) {
             self.next_area(flowed.section)?;
         }
+        // A cut table starts at its position, in the area that was measured in.
+        let cut = self.tables_cut.get(&index).map(|cut| (cut.area, cut.top));
+        while cut.is_some_and(|(area, _)| self.here() < area) {
+            self.next_area(flowed.section)?;
+        }
+        let cut = cut.map(|(_, top)| top);
         let mut width = self.body()?.width;
-        let mut prepared = self.prepare_table(flowed, table, labels, width)?;
+        let mut prepared = self.prepare_table((flowed, cut.is_some()), table, labels, width)?;
         let mut edges = prepared.edges();
         // Where the table starts below the floating tables it would run into.
         let mut start = f64::NEG_INFINITY;
+        // The top of a cut table on the page it starts on, at its position, above the
+        // cursor too, until it goes on to another.
+        let mut at = cut;
         let cell_notes = footnotes::has_footnote(self.document, table, 0);
         let count = prepared.band_count();
         let header = prepared.header_bands();
@@ -2961,7 +2995,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let column = self.body()?.width;
             if pieces == 0 && column != width {
                 width = column;
-                prepared = self.prepare_table(flowed, table, labels, width)?;
+                prepared = self.prepare_table((flowed, cut.is_some()), table, labels, width)?;
                 edges = prepared.edges();
                 repeats.laid = None;
             }
@@ -2970,6 +3004,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let at_top = self.area_is_empty();
             let empty =
                 (repeated || at_top) && !self.holds_continued_notes() && !self.objects_reach_in();
+            // Below the top of the body, the rows that do not fit at a cut table's position
+            // go on to the next page.
+            let empty = empty && at.is_none_or(|at| at <= self.cursor + EPSILON);
             // The space below the paragraph above (design 8.6: a table has no
             // spacing of its own).
             let above = self
@@ -2980,7 +3017,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let gap = above.map_or(0.0, |above| {
                 paragraph::space_after(self.document, above.props()).0
             });
-            let mut top = (self.cursor + gap).max(start);
+            let mut top = at
+                .filter(|_| pieces == 0)
+                .unwrap_or(self.cursor + gap)
+                .max(start);
             if pieces == 0 {
                 self.keep_notice_room(flow, index, None, gap)?;
             }
@@ -3094,6 +3134,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 self.close_table_page(closing.take());
                 // The floating tables it started below are in an area before.
                 start = f64::NEG_INFINITY;
+                at = None;
                 repeated = self.next_table_page(
                     (index, flowed.section),
                     (&prepared, band, header),
@@ -3149,6 +3190,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let end = top + piece.drawn.height.0 + below;
             let fitted = (pieces == 0).then_some(width);
             let drawn = (piece.drawn, &prepared);
+            if pieces == 0 && at.is_some() {
+                let position = table.props().position();
+                let above = position.map_or(0.0, |position| position.distances().top().0);
+                self.report_over_text_above(&flowed.location, top - above);
+            }
             self.put_band((index, pieces), drawn, top, false, fitted);
             self.put_footnotes(notes, flowed.section, end)?;
             pieces += 1;
@@ -3164,6 +3210,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 closing = None;
                 // The floating tables it started below are in an area before.
                 start = f64::NEG_INFINITY;
+                at = None;
                 repeated = self.next_table_page(
                     (index, flowed.section),
                     (&prepared, band, header),
@@ -3171,6 +3218,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     &mut pieces,
                 )?;
             }
+        }
+        if let Some(cut) = self.tables_cut.get_mut(&index) {
+            cut.edges = edges;
         }
         Ok(Some((
             first_place.unwrap_or_else(|| self.here()),
@@ -3210,7 +3260,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// floating table laid out in the text for want of room keeps its place across the page.
     fn prepare_table<'l>(
         &mut self,
-        flowed: &Flowed<'d>,
+        (flowed, cut): (&Flowed<'d>, bool),
         table: &'d Table,
         labels: &'l [Option<Label>],
         width: Pt,
@@ -3230,7 +3280,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             return Ok(Prepared::new(table, labels, width, location, &mut context));
         };
         let mut prepared = Prepared::floating(table, labels, width, &flowed.location, &mut context);
-        tables::report_in_text(&flowed.location, self.fonts);
+        // A cut table is where Word puts it, but in one of several columns, where it stays
+        // at the column's edge.
+        if !cut || self.column_edges().is_some() {
+            tables::report_in_text(&flowed.location, self.fonts);
+        }
         self.move_across(&mut prepared, position)?;
         Ok(prepared)
     }
@@ -3515,6 +3569,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             height: drawn.height,
             below_text: Pt(0.0),
             repeated,
+            beside: self.tables_cut.contains_key(&index),
             fitted,
         });
         self.cursor = top + drawn.height.0;
@@ -4429,7 +4484,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             band: Exclusion::around_table(
                                 (x + left, x + right),
                                 (y, y + height),
-                                position.distances(),
+                                &position,
                             ),
                         });
                     }

@@ -3742,7 +3742,7 @@ fn translates_where_a_table_floats() {
     assert_eq!(
         place(r#"w:vertAnchor="page" w:horzAnchor="page" w:tblpX="85" w:tblpY="1""#),
         (
-            (HorizontalReference::Page, across(4.25)),
+            (HorizontalReference::Page, across(4.2)),
             (VerticalReference::Page, down(0.0))
         )
     );
@@ -3757,10 +3757,27 @@ fn translates_where_a_table_floats() {
     assert_eq!(
         place(r#"w:tblpX="-40" w:tblpY="2""#),
         (
-            (HorizontalReference::Column, across(-2.0)),
-            (VerticalReference::Margin, down(0.1))
+            (HorizontalReference::Column, across(-2.05)),
+            (VerticalReference::Margin, down(0.05))
         )
     );
+    // One twip before what is written, across and down from the page or the margins; down
+    // from the text the value counts whole.
+    assert_eq!(
+        place(r#"w:vertAnchor="margin" w:horzAnchor="margin" w:tblpX="-12" w:tblpY="-4""#),
+        (
+            (HorizontalReference::Margin, across(-0.65)),
+            (VerticalReference::Margin, down(-0.25))
+        )
+    );
+    assert_eq!(
+        place(r#"w:vertAnchor="text" w:tblpY="-4""#).1,
+        (VerticalReference::Paragraph, down(-0.2))
+    );
+    for (written, align) in [("-4", Across::Center), ("-8", Across::Right)] {
+        let ((_, placement), _) = place(&format!(r#"w:tblpX="{written}""#));
+        assert_eq!(placement, HorizontalPlacement::Align(align), "{written}");
+    }
     // An alignment wins over a distance, but not down from the text, where there is none.
     for (name, across, down) in [
         ("center", Across::Center, Down::Center),

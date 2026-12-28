@@ -556,9 +556,13 @@ fn on_page(align: AnchorHorizontalAlign, page: &PageBox) -> AnchorHorizontalAlig
 /// of `form-gsa-pacs-series-form` and of `E-table-float-align` case 01 (Word 2013's mode)
 /// have the edge, or the outer edge of the border, on it. One that is centred has its
 /// middle between the edges of the page, the margins or the column
-/// (`E-table-float-center-margins`), and one at the right ends at the right edge: a
-/// hypothesis. Down, the outer edge of its top border, or of its bottom border where it is
-/// at the bottom, is at the position (`E-table-float-align`).
+/// (`E-table-float-center-margins`). One at the right has the right outer edge of its
+/// border there in Word 2013's mode, and in earlier modes, where the text of the first
+/// cell stands that far from the edge it is measured from, as far past it: a cell margin,
+/// or half the border where that is wider. In those modes the text of the first cell is
+/// kept on the page, its border and margin not (the Word sweep, floating tables, rules of
+/// section a). Down, the outer edge of its top border, or of its bottom border where it
+/// is at the bottom, is at the position (`E-table-float-align`).
 ///
 /// A table that would end below the page is moved up to end at the page's bottom, though
 /// not above its top: the footer tables of the documents `contract-hhs-sow-usability-testing`,
@@ -581,16 +585,22 @@ pub(crate) fn table_position(
             paragraph_top,
         ),
     );
-    let from_edge = match table.horizontal().placement() {
-        HorizontalPlacement::Offset(_) => true,
-        HorizontalPlacement::Align(align) => on_page(align, page) == AnchorHorizontalAlign::Left,
+    // How far the outer edge of the table is left of what a position places: nothing from
+    // Word 2013's mode on, a cell margin before.
+    let pulled = (-left).max(0.0);
+    let x = match table.horizontal().placement() {
+        HorizontalPlacement::Offset(_) => x,
+        HorizontalPlacement::Align(align) => match on_page(align, page) {
+            AnchorHorizontalAlign::Left => x,
+            AnchorHorizontalAlign::Right => x - left + pulled,
+            _ => x - left,
+        },
     };
-    let x = if from_edge { x } else { x - left };
     // A table that fits the page is kept on it, as Word keeps floating objects there (a
     // hypothesis until a Word render of a table past an edge of its page); a taller one
     // ends at the page's bottom at most.
     let x = if right - left <= page.width {
-        x.min(page.width - right).max(-left)
+        x.min(page.width - right).max((-left).min(0.0))
     } else {
         x
     };

@@ -3312,25 +3312,25 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-table-float-many.docx": {
-      "line_agreement": 0.5285,
+      "line_agreement": 0.7561,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9417,
+      "ssim_mean": 0.9579,
       "ssim_min": 0.8776,
-      "text_score": 0.9504
+      "text_score": 0.9689
     },
     "tests/corpus/word-rules/E-table-float-pages-14.docx": {
-      "line_agreement": 0.86,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.8698,
-      "ssim_min": 0.0,
-      "text_score": 0.6154
+      "ssim_mean": 0.9938,
+      "ssim_min": 0.9856,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-table-float-pages.docx": {
-      "line_agreement": 0.815,
-      "page_break_agreement": 0.7,
-      "ssim_mean": 0.7999,
+      "line_agreement": 0.98,
+      "page_break_agreement": 0.8,
+      "ssim_mean": 0.81,
       "ssim_min": 0.0,
-      "text_score": 0.469
+      "text_score": 0.6647
     },
     "tests/corpus/word-rules/E-table-float-text-14.docx": {
       "line_agreement": 0.9706,

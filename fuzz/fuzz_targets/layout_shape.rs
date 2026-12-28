@@ -122,8 +122,8 @@ fn place(bytes: &[u8]) -> (HorizontalAnchor, VerticalAnchor) {
 
 /// A floating table of a paragraph in `style` in each cell, whose place `bytes` give, and
 /// its width, the least height of its rows, their number and that of its columns, whether
-/// the first is a header row, and the distances from the text; the paragraph's text follows
-/// them.
+/// the first is a header row, and the distances from the text; the paragraph's text, of up
+/// to 64 bytes, follows them.
 fn floating_table(bytes: &[u8], style: RunStyleId) -> Table {
     let byte = |index: usize| bytes.get(index).copied().unwrap_or(0);
     let (horizontal, vertical) = place(bytes);
@@ -138,7 +138,9 @@ fn floating_table(bytes: &[u8], style: RunStyleId) -> Table {
                 .with_right(distance(10))
                 .with_bottom(distance(11)),
         );
-    let text = String::from_utf8_lossy(bytes.get(12..).unwrap_or_default());
+    // Every cell holds the text, up to 64 times: a long one would take seconds an input.
+    let end = bytes.len().min(12 + 64);
+    let text = String::from_utf8_lossy(bytes.get(12..end).unwrap_or_default());
     let cell = Cell::default().with_blocks([Paragraph::new(style)
         .with_inlines([Inline::text(text, style)])
         .into()]);

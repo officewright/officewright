@@ -139,6 +139,9 @@ ir_struct! {
         /// the others).
         copy distances: Insets = Insets::default() => with_distances,
             check insets_non_negative;
+        /// How far text stays from a side of it where [`distances`](Self::distances) gives
+        /// no space.
+        copy text_gap: Pt = Pt(0.0) => with_text_gap, check rules::non_negative;
         /// Whether it may overlap other floating tables (`w:tblOverlap`). Not laid out yet:
         /// one that may not and does is reported.
         copy allow_overlap: bool = true => with_allow_overlap;
