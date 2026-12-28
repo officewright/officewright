@@ -505,6 +505,28 @@ mod tests {
             drawn(&[(&[-200, 300, 900, 100, -200, 300], RRCURVETO)]),
             Some([-30, 0, 530, 700])
         );
+        // From elsewhere than the origin.
+        assert_eq!(
+            drawn(&[
+                (&[300, 40], RMOVETO),
+                (&[0, 100, 100, 0, 0, -100], RRCURVETO)
+            ]),
+            Some([300, 40, 400, 115])
+        );
+        // One control point alone is past the ends: up to 44.4, and as far down.
+        assert_eq!(
+            drawn(&[(&[0, 100, 50, -100, 50, 0], RRCURVETO)]),
+            Some([0, 0, 100, 45])
+        );
+        assert_eq!(
+            drawn(&[(&[50, 0, 0, -100, 50, 100], RRCURVETO)]),
+            Some([0, -45, 100, 0])
+        );
+        // Up to 60.9; where it would turn again, at -123, is past its end.
+        assert_eq!(
+            drawn(&[(&[0, 100, 50, -40, 50, -60], RRCURVETO)]),
+            Some([0, 0, 100, 61])
+        );
         // One end of it is as far as it goes, although its points are not between its ends.
         assert_eq!(
             drawn(&[(&[0, 30, 40, 30, 40, -60], RRCURVETO), (&[0, 300], RLINETO)]),
@@ -677,7 +699,9 @@ mod tests {
         for (ways, operator) in [
             (&[30, 40, 60, 81][..], RLINETO),
             (&[30, 40, 60, 79], RLINETO),
+            (&[30, 41, 30, 39, -90, -120], RRCURVETO),
             (&[30, 40, 60, 81, -10, -11], RRCURVETO),
+            (&[30, 40, 30, 40, 10, 0], RRCURVETO),
         ] {
             assert_ne!(drawn(&[far, (ways, operator)]), nothing, "{ways:?}");
         }

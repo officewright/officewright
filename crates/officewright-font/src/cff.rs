@@ -3159,6 +3159,42 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(boxed(&[&[139, 14]]), Some([0; 4]));
+        // With more than the width before endchar, viewers draw nothing of the outline.
+        for more in [&[139, 139][..], &[139, 139, 139]] {
+            assert_eq!(boxed(&[&AT, &[21], &RECTANGLE, more, end]), None);
+        }
+        // hflex, flex, hflex1 and flex1, each against its two curves as rrcurveto draws them.
+        let bytes = |ways: &[i32]| -> Vec<u8> {
+            let byte = |way: &i32| u8::try_from(way + 139).unwrap();
+            ways.iter().map(byte).collect()
+        };
+        for (operator, ways, curves) in [
+            (
+                34,
+                &[50, 60, 90, 40, 45, 55, 35][..],
+                [50, 0, 60, 90, 40, 0, 45, 0, 55, -90, 35, 0],
+            ),
+            (
+                35,
+                &[50, 5, 60, 90, 40, 8, 45, -9, 55, -70, 35, 20, 50],
+                [50, 5, 60, 90, 40, 8, 45, -9, 55, -70, 35, 20],
+            ),
+            (
+                36,
+                &[50, 15, 60, 90, 40, 45, 55, -65, 35],
+                [50, 15, 60, 90, 40, 0, 45, 0, 55, -65, 35, -40],
+            ),
+            (
+                37,
+                &[50, 15, 60, 90, 40, 5, 45, -5, 55, -65, 35],
+                [50, 15, 60, 90, 40, 5, 45, -5, 55, -65, 35, -40],
+            ),
+        ] {
+            let plain = boxed(&[&AT, &[21], &bytes(&curves), &[8], end]);
+            assert!(plain.is_some_and(|found| found != [0; 4]));
+            let flex = boxed(&[&AT, &[21], &bytes(ways), &[12, operator], end]);
+            assert_eq!(flex, plain, "{operator}");
+        }
         // A program that just ends, which viewers draw too.
         assert_eq!(boxed(&[&AT, &[21], &RECTANGLE]), there);
         // What comes after endchar is not drawn.
@@ -3414,6 +3450,9 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(box_work(1000), 16_000);
         assert_eq!(box_work(1 << 22), MAX_CHECK_WORK);
+        assert_eq!(box_work(1 << 23), MAX_CHECK_WORK);
+        // 16 times that is one past the greatest number.
+        assert_eq!(box_work(usize::MAX / 16 + 1), MAX_CHECK_WORK);
         assert_eq!(box_work(usize::MAX), MAX_CHECK_WORK);
 
         let font = crate::testing::TestFont::new("Test Sans")
