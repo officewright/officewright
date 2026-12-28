@@ -381,6 +381,28 @@ impl TablePosition {
     pub fn y(&self) -> Option<Pt> {
         self.y
     }
+
+    /// Whether a table with this `w:tblpPr` floats. Word ignores one with `tblpX` and
+    /// `tblpY` 0 whose horizontal anchor is the text and vertical anchor is not; without
+    /// anchors it takes the text horizontally and the margin vertically, so a `w:tblpPr`
+    /// without attributes, which Word ignores too, is such a one (MS-OI29500 §17.4.57(b),
+    /// (c)). Word also ignores one in a note, which the caller sees to, and in a text box
+    /// or a comment, which is not seen to (#1041).
+    pub(crate) fn floats(&self) -> bool {
+        // A distance as written, 0 when it is not: Word writes 1 twip for 0 to avoid this
+        // case (§17.4.57(e)). A position given as an alignment (`tblpXSpec`, `tblpYSpec`),
+        // which wins over the distance, is no distance of 0: Word 2007 writes tables placed
+        // at the bottom of the margin so (n779642.docx of LibreOffice's tests), the margin
+        // being what Word measures from without a vertical anchor (§17.4.57(c)).
+        let at_zero = |distance: Option<Pt>, aligned: bool| {
+            !aligned && distance.is_none_or(|distance| distance.0 == 0.0)
+        };
+        let ignored = at_zero(self.x, self.horizontal_alignment.is_some())
+            && at_zero(self.y, self.vertical_alignment.is_some())
+            && self.horizontal_anchor.unwrap_or(PositionAnchor::Text) == PositionAnchor::Text
+            && self.vertical_anchor.unwrap_or(PositionAnchor::Margin) != PositionAnchor::Text;
+        !ignored
+    }
 }
 
 /// The properties of a table as written (`w:tblPr`), or those a row sets for the table

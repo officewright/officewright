@@ -298,11 +298,12 @@ struct Translator<'a> {
     /// table's cells, which Word may widen or narrow as it fits the table.
     text_width: Pt,
     /// The width of the text of the section being translated: [`text_width`](Self::text_width)
-    /// in its body, and that of its notes, wherever their references are.
+    /// in its body, that of its notes, wherever their references are, and, from compatibility
+    /// mode 15 on, that of its horizontal rules, in whatever they stand.
     section_width: Pt,
-    /// The width of the lines of the paragraph being translated: [`text_width`](Self::text_width)
-    /// less its indents at the start and the end.
-    paragraph_width: Pt,
+    /// What the indents of the paragraph being translated take off its lines, those at the
+    /// start and at the end together.
+    paragraph_indents: Pt,
 }
 
 /// The most bytes of distinct link targets the translation makes: one target in the
@@ -436,7 +437,7 @@ impl<'a> Translator<'a> {
             link_keys: HashMap::new(),
             text_width: Pt(0.0),
             section_width: Pt(0.0),
-            paragraph_width: Pt(0.0),
+            paragraph_indents: Pt(0.0),
             link_targets: HashSet::new(),
             link_bytes: 0,
         }
@@ -564,20 +565,15 @@ impl<'a> Translator<'a> {
                     self.joined();
                     ends_deleted = false;
                     // Word joins the tables that follow with nothing between them into one
-                    // (#701), but not a table that floats: its re-saved copies of
-                    // business/form-gsa-reseller-form.docx and form-gsa-pacs-series-form.docx
-                    // keep a table and the floating table after it apart. A floating table
-                    // is kept apart from the table after it too, which no reference shows
-                    // yet.
+                    // (#701); which they are is found once, for the formatting in effect
+                    // too, when the document is read.
                     let mut run = vec![table];
-                    if matches!(top.peek(), Some(Block::Table(_))) && !self.table_floats(table) {
-                        while let Some(&Block::Table(next)) = top.peek() {
-                            if self.table_floats(next) {
-                                break;
-                            }
-                            top.next();
-                            run.push(next);
+                    while let Some(&Block::Table(next)) = top.peek() {
+                        if !next.continues_the_one_before() {
+                            break;
                         }
+                        top.next();
+                        run.push(next);
                     }
                     if let Some(table) = self.tables(&run) {
                         out.push(table.into());

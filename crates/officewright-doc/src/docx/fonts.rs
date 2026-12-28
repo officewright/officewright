@@ -4,7 +4,8 @@
 //! in `w:sectPr`. An `mc:AlternateContent` directly under `w:fonts` is kept whole, and
 //! the fonts in the branch it takes are read.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use officewright_opc::mce::Processor;
 use officewright_opc::xml::{Event, Input};
@@ -223,9 +224,36 @@ fn panose(value: &str) -> Option<[u8; 10]> {
     Some(bytes)
 }
 
+/// The most different programs kept of one font part, each a copy of the whole part, since
+/// [`EmbeddedFontReference::program`] gives a program as one slice. A font is obfuscated
+/// with one key, so a document that is right needs one. The second is for a key that is
+/// wrong and still gives the first four bytes of a font: written before the right one, it
+/// does not take the font away. More would cost memory in proportion to the keys written,
+/// not to what the package holds.
+const MAX_PROGRAMS_OF_A_PART: usize = 2;
+
+/// A font embedded in a part the package has, whose program is still to be read.
+struct Request<'d> {
+    /// The name of the font that embeds it.
+    font: &'d str,
+    embedded: &'d mut EmbeddedFontReference,
+    /// The key of its `w:fontKey`, if it has one.
+    key: Option<[u8; 16]>,
+}
+
+/// Which font a diagnostic of the font table `place` is about.
+fn describe(place: &str, font: &str, embedded: &EmbeddedFontReference) -> String {
+    format!(
+        "{place}: the w:{} of the font {}",
+        embedded.style.to_xml(),
+        shorten(font)
+    )
+}
+
 /// Reads the programs of the fonts the font table embeds, from the parts its
-/// relationships lead to: each part read, and reported, once per key, however many fonts
-/// name it.
+/// relationships lead to: each part once, however many fonts name it, under however many
+/// keys and spellings of its name. A part the package does not have or cannot read is
+/// reported once, one that is no font with a key once for that key.
 ///
 /// Word obfuscates an embedded font (ECMA-376 Part 1, §17.8.1): its first 32 bytes are
 /// XORed with the 16 bytes of the GUID of `w:fontKey`, twice over: the bytes its
@@ -234,24 +262,23 @@ fn panose(value: &str) -> Option<[u8; 10]> {
 /// order of the GUID's fields. A program that starts as a font with the key is taken so;
 /// one that does only without it is taken as it is; one that does neither is reported
 /// and left out. Only the first four bytes are checked, so a program that starts as a
-/// font may still be damaged further on. Only a limit of the package stops the
-/// reading.
+/// font may still be damaged further on. Keys that give the same program share it; one
+/// past the [`MAX_PROGRAMS_OF_A_PART`] different ones a part may have is reported and
+/// left out. Only a limit of the package stops the reading.
 pub(super) fn read_programs(
     document: &mut Document,
     part: &Part<'_>,
     diagnostics: &mut Diagnostics,
 ) -> Result<()> {
     let place = part.name().as_str();
-    let mut read: HashMap<(PartName, Option<[u8; 16]>), Option<Program>> = HashMap::new();
+    // What is asked of each part the package has, in the order the font table names them,
+    // and where each part is in it.
+    let mut parts: Vec<(Part<'_>, Vec<Request<'_>>)> = Vec::new();
+    let mut index: HashMap<&PartName, usize> = HashMap::new();
+    let mut missing: HashSet<PartName> = HashSet::new();
     for font in &mut document.fonts {
         for embedded in &mut font.embedded {
-            let what = || {
-                format!(
-                    "{place}: the w:{} of the font {}",
-                    embedded.style.to_xml(),
-                    shorten(&font.name)
-                )
-            };
+            let what = || describe(place, &font.name, embedded);
             let Some(relationship) = part.relationships().get(&embedded.relationship_id) else {
                 diagnostics.push(DiagnosticKind::UnexpectedContent, || {
                     format!(
@@ -286,46 +313,116 @@ pub(super) fn read_programs(
                     continue;
                 }
             };
-            let entry = (name, key);
-            if let Some(program) = read.get(&entry) {
-                embedded.program = program.clone();
-                continue;
-            }
-            let program = match part.package().part(&entry.0) {
-                None => {
+            let Some(font_part) = part.package().part(&name) else {
+                if !missing.contains(&name) {
                     diagnostics.push(DiagnosticKind::UnexpectedContent, || {
                         format!(
                             "{} is in {}, which the package does not have",
                             what(),
-                            shorten(entry.0.as_str())
+                            shorten(name.as_str())
                         )
                     });
-                    None
+                    // A name can be far longer than the target that gives it, so names are
+                    // kept only as long as diagnostics are.
+                    if !diagnostics.is_full() {
+                        missing.insert(name);
+                    }
                 }
-                Some(font_part) => match font_part.read() {
-                    Ok(bytes) => {
-                        let program = deobfuscate(bytes, key);
-                        if program.is_none() {
-                            diagnostics.push(DiagnosticKind::UnexpectedContent, || {
-                                format!("{} is not a TrueType or OpenType font", what())
-                            });
-                        }
-                        program.map(|bytes| Program(bytes.into()))
-                    }
-                    Err(err @ officewright_opc::Error::LimitExceeded { .. }) => {
-                        return Err(err.into());
-                    }
-                    Err(err) => {
-                        diagnostics.push(DiagnosticKind::UnexpectedContent, || {
-                            format!("{} cannot be read: {err}", what())
-                        });
-                        None
-                    }
-                },
+                continue;
             };
-            embedded.program = program.clone();
-            read.insert(entry, program);
+            let at = *index.entry(font_part.name()).or_insert(parts.len());
+            if at == parts.len() {
+                parts.push((font_part, Vec::new()));
+            }
+            if let Some((_, requests)) = parts.get_mut(at) {
+                requests.push(Request {
+                    font: &font.name,
+                    embedded,
+                    key,
+                });
+            }
         }
+    }
+    for (font_part, requests) in parts {
+        read_programs_of(&font_part, requests, place, diagnostics)?;
+    }
+    Ok(())
+}
+
+/// Reads `part` and gives each of `requests`, those of the font table `place` that name
+/// it, its program.
+fn read_programs_of(
+    part: &Part<'_>,
+    requests: Vec<Request<'_>>,
+    place: &str,
+    diagnostics: &mut Diagnostics,
+) -> Result<()> {
+    let bytes = match part.read() {
+        Ok(bytes) => bytes,
+        Err(err @ officewright_opc::Error::LimitExceeded { .. }) => return Err(err.into()),
+        Err(err) => {
+            if let Some(Request { font, embedded, .. }) = requests.first() {
+                diagnostics.push(DiagnosticKind::UnexpectedContent, || {
+                    format!("{} cannot be read: {err}", describe(place, font, embedded))
+                });
+            }
+            return Ok(());
+        }
+    };
+    // The programs of one part differ in their obfuscated start only: the different ones,
+    // and which of them each key gives.
+    let start = bytes.get(..OBFUSCATED).unwrap_or(&bytes);
+    let mut starts: Vec<Vec<u8>> = Vec::new();
+    let mut by_key: HashMap<Option<[u8; 16]>, Option<usize>> = HashMap::new();
+    let mut wanted: Vec<(&mut EmbeddedFontReference, usize)> = Vec::new();
+    for Request {
+        font,
+        embedded,
+        key,
+    } in requests
+    {
+        let given = *by_key.entry(key).or_insert_with(|| {
+            let refusal = match font_start(start, key) {
+                None => "is not a TrueType or OpenType font".to_owned(),
+                Some(start) => {
+                    if let Some(known) = starts.iter().position(|known| *known == start) {
+                        return Some(known);
+                    }
+                    if starts.len() < MAX_PROGRAMS_OF_A_PART {
+                        starts.push(start);
+                        return Some(starts.len() - 1);
+                    }
+                    format!(
+                        "is left out: other keys already give {MAX_PROGRAMS_OF_A_PART} different \
+                         fonts of {}",
+                        shorten(part.name().as_str())
+                    )
+                }
+            };
+            diagnostics.push(DiagnosticKind::UnexpectedContent, || {
+                format!("{} {refusal}", describe(place, font, embedded))
+            });
+            None
+        });
+        if let Some(given) = given {
+            wanted.push((embedded, given));
+        }
+    }
+    if starts.is_empty() {
+        return Ok(());
+    }
+    // The first program takes the place of the part's bytes, and the second is a copy of
+    // it, so that no more than two copies of the part are ever in memory.
+    let mut program: Arc<[u8]> = bytes.into();
+    let mut programs: Vec<Program> = Vec::new();
+    for start in starts {
+        if let Some(place) = Arc::make_mut(&mut program).get_mut(..start.len()) {
+            place.copy_from_slice(&start);
+        }
+        programs.push(Program(Arc::clone(&program)));
+    }
+    for (embedded, given) in wanted {
+        embedded.program = programs.get(given).cloned();
     }
     Ok(())
 }
@@ -354,26 +451,23 @@ fn font_key(value: &str) -> Option<[u8; 16]> {
     Some(bytes)
 }
 
-/// The font program of an embedded font part: with a key, its first 32 bytes XORed with
-/// the key twice over, unless only the bytes as they are start as a font.
-fn deobfuscate(mut bytes: Vec<u8>, key: Option<[u8; 16]>) -> Option<Vec<u8>> {
-    let Some(key) = key else {
-        return is_font(&bytes).then_some(bytes);
-    };
-    let plain = is_font(&bytes);
-    for (byte, k) in bytes.iter_mut().zip(key.iter().chain(key.iter())) {
-        *byte ^= k;
-    }
-    if is_font(&bytes) {
-        return Some(bytes);
-    }
-    if plain {
-        for (byte, k) in bytes.iter_mut().zip(key.iter().chain(key.iter())) {
-            *byte ^= k;
-        }
-        return Some(bytes);
-    }
-    None
+/// How many bytes at the start of a font part are obfuscated (ECMA-376 Part 1, §17.8.1).
+const OBFUSCATED: usize = 32;
+
+/// The first [`OBFUSCATED`] bytes of the font program a part gives that starts with
+/// `start`, those bytes of the part: XORed with the key twice over, or as they are when
+/// there is no key or only they start as a font. `None` when neither does.
+fn font_start(start: &[u8], key: Option<[u8; 16]>) -> Option<Vec<u8>> {
+    let with_key = key.map(|key| {
+        start
+            .iter()
+            .zip(key.iter().chain(&key))
+            .map(|(byte, k)| byte ^ k)
+            .collect::<Vec<u8>>()
+    });
+    with_key
+        .filter(|start| is_font(start))
+        .or_else(|| is_font(start).then(|| start.to_vec()))
 }
 
 /// Whether bytes start as a font file: TrueType, OpenType with CFF outlines, an old

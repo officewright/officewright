@@ -29,7 +29,7 @@ impl<'a> Translator<'a> {
     /// grids; and the rows of each later table keep that table's borders, cell margins
     /// and shading, which Word's copy writes as their row exceptions (`w:tblPrEx`). Other
     /// table properties of a later table that differ from the first's are listed. The
-    /// caller passes no table that floats: Word keeps one apart.
+    /// caller passes the tables Word joins ([`crate::model::JoinedTables`]), or one.
     pub(super) fn tables(&mut self, tables: &[Table<'a>]) -> Option<ir::Table> {
         if self.table_depth >= ir::MAX_TABLE_DEPTH {
             self.leave_out(ReportKind::FeatureUnsupported, || {
@@ -229,18 +229,10 @@ impl<'a> Translator<'a> {
             .with_bidi_visual(properties.right_to_left().unwrap_or(false))
     }
 
-    /// Whether a table floats here; built in a function of its own, so that the properties
-    /// it reads take no room in the frame of the blocks that nest tables (#187).
-    #[inline(never)]
-    pub(super) fn table_floats(&mut self, table: Table<'a>) -> bool {
-        let properties = self.formats.table_properties(table);
-        self.floats_here(&properties)
-    }
-
     /// Whether a table of these properties floats here: Word ignores a `w:tblpPr` in a
     /// note (MS-OI29500 §17.4.57(b)).
     fn floats_here(&self, properties: &TableProperties) -> bool {
-        !self.in_note && floats(properties.position())
+        !self.in_note && properties.position().is_some_and(TablePosition::floats)
     }
 
     /// A row, or none when it has no cells; that is listed. `starts` are where the columns
@@ -269,6 +261,8 @@ impl<'a> Translator<'a> {
         // In tests, where the last cell's blocks were built.
         #[cfg(test)]
         let mut built_at = 0;
+        // The columns each cell built covers, with those of the cells that continue it.
+        let mut covers = merged_spans(row).into_iter();
         for content in row.content() {
             // A bookmark between cells starts at the next paragraph, the next cell's first.
             let cell = match content {
@@ -288,9 +282,8 @@ impl<'a> Translator<'a> {
                 if let Some(last) = open.take() {
                     let widened = last.grid_span().saturating_add(span);
                     open = Some(last.with_grid_span(widened));
-                    // The cells after it start past the columns it covers. The text width
-                    // of the cell it widens is that of its own columns: its blocks are
-                    // translated before the cells that widen it are read.
+                    // The cells after it start past the columns it covers. The cell it
+                    // widens was built with the text width of all of them.
                     column = column.saturating_add(usize::from(span));
                     #[cfg(test)]
                     if open
@@ -323,9 +316,14 @@ impl<'a> Translator<'a> {
                     .unwrap_or_default()
             };
             let at_start = column == usize::from(head.grid_before());
+            // The cell's text is as wide as all the columns it covers once the cells that
+            // continue its horizontal merge widen it: the layout lays it out so, and Word
+            // places the horizontal rules in it across that width, as its reference of
+            // `word-rules/E-rule-hmerge.docx` shows (#683).
+            let covered = column.saturating_add(usize::from(covers.next().unwrap_or(span)));
             let after = usize::from(head.grid_after());
-            let at_end = end.saturating_add(after) >= starts.len().saturating_sub(1);
-            let width = at(end) - at(column) - spaced(table, at_start, at_end);
+            let at_end = covered.saturating_add(after) >= starts.len().saturating_sub(1);
+            let width = at(covered) - at(column) - spaced(table, at_start, at_end);
             #[cfg(test)]
             super::work(|work| work.cell_widths += 1);
             column = end;
@@ -527,11 +525,8 @@ impl<'a> Translator<'a> {
     #[inline(never)]
     fn merge(&mut self, cell: TableCell<'a>) -> (u16, bool, Box<TableCellProperties>) {
         let properties = Box::new(self.formats.cell_properties(cell));
-        let span = properties
-            .grid_span()
-            .and_then(|span| u16::try_from(span.max(1)).ok())
-            .unwrap_or(1);
-        let continues = properties.horizontal_merge() == Some(CellMerge::Continue);
+        let (span, continues) =
+            span_and_continues(properties.grid_span(), properties.horizontal_merge());
         (span, continues, properties)
     }
 
@@ -564,6 +559,40 @@ impl<'a> Translator<'a> {
             Some(_) => border(self, written).map_or(ir::BorderSide::None, ir::BorderSide::Line),
         }
     }
+}
+
+/// A cell's span, 1 for none or one out of range, and whether it continues a horizontal
+/// merge, from its `w:gridSpan` and `w:hMerge`.
+fn span_and_continues(grid_span: Option<i64>, merge: Option<CellMerge>) -> (u16, bool) {
+    let span = grid_span
+        .and_then(|span| u16::try_from(span.max(1)).ok())
+        .unwrap_or(1);
+    (span, merge == Some(CellMerge::Continue))
+}
+
+/// The columns each cell of a row that the row's translation builds covers: its own span
+/// with those of the cells after it that continue its horizontal merge (`w:hMerge`), which
+/// widen it, in the order of the cells. The row's cells are read ahead once, for their
+/// `w:gridSpan` and `w:hMerge` only, which a table style does not give, so that a cell
+/// knows the cells that widen it before its blocks are translated. Built here, so that
+/// its temporaries take no room in the frame of [`Translator::row`], which recurses.
+#[inline(never)]
+fn merged_spans(row: TableRow<'_>) -> Vec<u16> {
+    let mut spans: Vec<u16> = Vec::new();
+    for content in row.content() {
+        let RowContent::Cell(cell) = content else {
+            continue;
+        };
+        let (grid_span, merge) = cell.span_and_merge();
+        let (span, continues) = span_and_continues(grid_span, merge);
+        // As the translation of the row does, a cell that continues a merge widens the
+        // cell before it, and a first cell that continues one starts a cell of its own.
+        match spans.last_mut() {
+            Some(last) if continues => *last = last.saturating_add(span),
+            _ => spans.push(span),
+        }
+    }
+    spans
 }
 
 /// The entry of a table row deleted or moved away as a tracked change.
@@ -849,31 +878,6 @@ fn alignment(justification: Option<TableJustification>) -> ir::TableAlignment {
 /// §17.4.87(d)), so a negative one is 0.
 fn spacing(width: Option<TableWidth>) -> Pt {
     length(width).map_or(Pt(0.0), |length| Pt(length.0.max(0.0)))
-}
-
-/// Whether a table floats. Word ignores a `w:tblpPr` with `tblpX` and `tblpY` 0 whose
-/// horizontal anchor is the text and vertical anchor is not; without anchors it takes
-/// the text horizontally and the margin vertically, so a `w:tblpPr` without attributes,
-/// which Word ignores too, is such a one (MS-OI29500 §17.4.57(b), (c)). Word also
-/// ignores one in a note, which the caller sees to, and in a text box or a comment,
-/// whose tables this translation does not reach yet.
-fn floats(position: Option<&TablePosition>) -> bool {
-    let Some(position) = position else {
-        return false;
-    };
-    // A distance as written, 0 when it is not: Word writes 1 twip for 0 to avoid this
-    // case (§17.4.57(e)). A position given as an alignment (`tblpXSpec`, `tblpYSpec`),
-    // which wins over the distance, is no distance of 0: Word 2007 writes tables placed
-    // at the bottom of the margin so (n779642.docx of LibreOffice's tests), the margin
-    // being what Word measures from without a vertical anchor (§17.4.57(c)).
-    let at_zero = |distance: Option<Pt>, aligned: bool| {
-        !aligned && distance.is_none_or(|distance| distance.0 == 0.0)
-    };
-    let ignored = at_zero(position.x(), position.horizontal_alignment().is_some())
-        && at_zero(position.y(), position.vertical_alignment().is_some())
-        && position.horizontal_anchor().unwrap_or(PositionAnchor::Text) == PositionAnchor::Text
-        && position.vertical_anchor().unwrap_or(PositionAnchor::Margin) != PositionAnchor::Text;
-    !ignored
 }
 
 /// Where a floating table is. Without anchors Word measures from the text across and from
