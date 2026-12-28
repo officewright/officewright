@@ -6,6 +6,8 @@ pub(crate) mod drawing;
 mod field;
 pub(crate) mod fonts;
 pub(crate) mod format;
+#[cfg(feature = "pdf")]
+mod nested_fields;
 pub(crate) mod numbering;
 pub(crate) mod properties;
 mod resolve;
@@ -35,6 +37,8 @@ pub use fonts::{
     EmbeddedFontReference, EmbeddedFontStyle, FontDeclaration, FontFamily, FontPitch, FontSignature,
 };
 pub use format::{CharacterFormat, FontFamilies, ListFormat, ParagraphFormat};
+#[cfg(feature = "pdf")]
+pub(crate) use nested_fields::nested_form_fields;
 pub use numbering::{
     LegacyNumbering, LevelOverride, LevelSuffix, ListDefinition, ListInstance, ListLevel,
     MultiLevelType, Numbering,

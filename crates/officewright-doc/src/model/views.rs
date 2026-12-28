@@ -630,10 +630,7 @@ impl<'a> Run<'a> {
                 RunItem::FieldChar {
                     kind: FieldCharKind::Begin,
                     element,
-                } => Detail::FormField(FormField {
-                    document,
-                    element: *element,
-                }),
+                } => Detail::FormField(FormField::new(document, *element)),
                 _ => Detail::None,
             };
             (RunContent::new(document, item), detail)
@@ -856,6 +853,24 @@ pub(crate) struct FormField<'a> {
 #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
 // reason: only the translation into the layout IR reads it.
 impl<'a> FormField<'a> {
+    pub(super) fn new(document: &'a Document, element: Span) -> Self {
+        Self { document, element }
+    }
+
+    /// The mark's element, which no other mark has.
+    pub(crate) fn element(self) -> Span {
+        self.element
+    }
+
+    /// Whether the mark holds form field data.
+    pub(super) fn has_data(self) -> bool {
+        let names = &self.document.names;
+        self.document
+            .element(self.element)
+            .children_through_alternates(names.mc)
+            .any(|data| data.is(&names.w, "ffData"))
+    }
+
     /// The form fields that the data are for, of those that Word draws from them: one, as
     /// Word writes them.
     pub(crate) fn kinds(self) -> Vec<FormKind> {
@@ -907,7 +922,9 @@ impl<'a> FormField<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FormKind {
     CheckBox,
-    /// A drop-down list, with its chosen entry, if that is not empty.
+    /// A drop-down list, with the text of its chosen entry; none for the empty entry that a
+    /// list without entries, or with a default past them, shows. That a chosen entry whose
+    /// text is empty shows nothing at all is a hypothesis until a Word render.
     DropDown(Option<Box<str>>),
 }
 

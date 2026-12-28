@@ -27,7 +27,7 @@ use officewright_layout::ir;
 use officewright_layout::{LayoutReport, Location, ReportEntry, ReportKind};
 
 use crate::model::xml::Span;
-use crate::model::{Block, Document, Formats};
+use crate::model::{Block, Document, Formats, nested_form_fields};
 
 #[cfg(test)]
 thread_local! {
@@ -277,6 +277,8 @@ struct Translator<'a> {
     /// The bookmark start Word keeps of each name: the last (MS-OI29500 §17.13.6.2(c)),
     /// by where it was read.
     last_bookmarks: HashMap<&'a str, Span>,
+    /// The marks that form fields begin with inside another field.
+    nested_forms: HashSet<Span>,
     /// The names of the bookmarks met among blocks, between rows or between cells, which
     /// start at the next paragraph of their blocks, or end the last one.
     pending_bookmarks: Vec<String>,
@@ -426,6 +428,7 @@ impl<'a> Translator<'a> {
             deleted_mark: None,
             ends_deleted: false,
             last_bookmarks: last_bookmarks(document),
+            nested_forms: nested_form_fields(document),
             pending_bookmarks: Vec::new(),
             last_body: false,
             link_keys: HashMap::new(),
