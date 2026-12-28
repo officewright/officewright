@@ -604,6 +604,7 @@
     "tests/corpus/word-rules/E-highlight-spacing.docx": "opened",
     "tests/corpus/word-rules/E-highlight-tall.docx": "opened",
     "tests/corpus/word-rules/E-highlight.docx": "opened",
+    "tests/corpus/word-rules/E-hint-east-asian-font.docx": "opened",
     "tests/corpus/word-rules/E-italic-missing.docx": "opened",
     "tests/corpus/word-rules/E-justify-narrow-11.docx": "opened",
     "tests/corpus/word-rules/E-justify-narrow-12.docx": "opened",
@@ -616,6 +617,8 @@
     "tests/corpus/word-rules/E-keepnext-chain.docx": "opened",
     "tests/corpus/word-rules/E-keepnext-last-lines-section.docx": "opened",
     "tests/corpus/word-rules/E-keepnext-last-lines.docx": "opened",
+    "tests/corpus/word-rules/E-label-picture-line-14.docx": "opened",
+    "tests/corpus/word-rules/E-label-picture-line.docx": "opened",
     "tests/corpus/word-rules/E-line-at-least.docx": "opened",
     "tests/corpus/word-rules/E-line-exact.docx": "opened",
     "tests/corpus/word-rules/E-line-fonts-truetype.docx": "opened",
@@ -627,7 +630,12 @@
     "tests/corpus/word-rules/E-line-multiple-foot-beneath-14.docx": "opened",
     "tests/corpus/word-rules/E-line-multiple-foot-beneath.docx": "opened",
     "tests/corpus/word-rules/E-line-multiple-foot.docx": "opened",
+    "tests/corpus/word-rules/E-line-multiple-mixed-14.docx": "opened",
+    "tests/corpus/word-rules/E-line-multiple-mixed.docx": "opened",
+    "tests/corpus/word-rules/E-line-multiple-picture-11.docx": "opened",
+    "tests/corpus/word-rules/E-line-multiple-picture-12.docx": "opened",
     "tests/corpus/word-rules/E-line-multiple-picture-14.docx": "opened",
+    "tests/corpus/word-rules/E-line-multiple-picture-noleading-14.docx": "opened",
     "tests/corpus/word-rules/E-line-multiple-picture.docx": "opened",
     "tests/corpus/word-rules/E-line-multiple.docx": "opened",
     "tests/corpus/word-rules/E-link-boxes.docx": "opened",
@@ -652,6 +660,7 @@
     "tests/corpus/word-rules/E-lowered-foot-12.docx": "opened",
     "tests/corpus/word-rules/E-lowered-foot-measure.docx": "opened",
     "tests/corpus/word-rules/E-lowered-foot.docx": "opened",
+    "tests/corpus/word-rules/E-missing-fonts.docx": "opened",
     "tests/corpus/word-rules/E-number-formats-labels.docx": "opened",
     "tests/corpus/word-rules/E-number-formats-languages.docx": "opened",
     "tests/corpus/word-rules/E-number-formats-letters.docx": "opened",
@@ -725,6 +734,7 @@
     "tests/corpus/word-rules/E-superscript.docx": "opened",
     "tests/corpus/word-rules/E-sym-plain-font.docx": "opened",
     "tests/corpus/word-rules/E-symbol-font.docx": "opened",
+    "tests/corpus/word-rules/E-symbol-run-long.docx": "opened",
     "tests/corpus/word-rules/E-tab-decimal-cell.docx": "opened",
     "tests/corpus/word-rules/E-tab-hanging-14.docx": "opened",
     "tests/corpus/word-rules/E-tab-hanging-noindenttab-14.docx": "opened",
@@ -837,6 +847,7 @@
     "tests/corpus/word-rules/E-theme-font-lang-zgh.docx": "opened",
     "tests/corpus/word-rules/E-theme-fonts.docx": "opened",
     "tests/corpus/word-rules/E-underline-24.docx": "opened",
+    "tests/corpus/word-rules/E-underline-sizes.docx": "opened",
     "tests/corpus/word-rules/E-underline-trailspace-indent.docx": "opened",
     "tests/corpus/word-rules/E-underline-trailspace-margin.docx": "opened",
     "tests/corpus/word-rules/E-underline-trailspace.docx": "opened",
@@ -911,10 +922,10 @@
     },
     "tests/corpus/business/contract-hhs-teaming-agreement.docx": {
       "line_agreement": 0.9864,
-      "page_break_agreement": 0.8333,
-      "ssim_mean": 0.914,
-      "ssim_min": 0.5567,
-      "text_score": 0.9844
+      "page_break_agreement": 1.0,
+      "ssim_mean": 0.9627,
+      "ssim_min": 0.8872,
+      "text_score": 0.9997
     },
     "tests/corpus/business/contract-usds-statement-of-objectives.docx": {
       "line_agreement": 0.3404,
@@ -968,9 +979,9 @@
     "tests/corpus/business/form-gsa-pacs-series-form.docx": {
       "line_agreement": 0.9731,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.7752,
-      "ssim_min": 0.0,
-      "text_score": 0.8115
+      "ssim_mean": 0.8604,
+      "ssim_min": 0.68,
+      "text_score": 0.9997
     },
     "tests/corpus/business/form-gsa-reseller-form.docx": {
       "line_agreement": 1.0,
@@ -1036,7 +1047,7 @@
       "line_agreement": 0.7491,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.751,
-      "ssim_min": 0.5781,
+      "ssim_min": 0.5945,
       "text_score": 0.9814
     },
     "tests/corpus/business/report-usds-tech-challenge-playbook.docx": {
@@ -1047,39 +1058,39 @@
       "text_score": 0.9714
     },
     "tests/corpus/generated/contract-de-open.docx": {
-      "line_agreement": 0.88,
-      "page_break_agreement": 0.0,
+      "line_agreement": 0.9,
+      "page_break_agreement": 1.0,
       "ssim_mean": 0.9958,
       "ssim_min": 0.9919,
       "text_score": 0.995
     },
     "tests/corpus/generated/contract-de.docx": {
-      "line_agreement": 0.88,
-      "page_break_agreement": 0.0,
+      "line_agreement": 0.9,
+      "page_break_agreement": 1.0,
       "ssim_mean": 0.9905,
       "ssim_min": 0.9813,
       "text_score": 0.995
     },
     "tests/corpus/generated/contract-ru-open.docx": {
-      "line_agreement": 0.96,
+      "line_agreement": 1.0,
       "ssim_mean": 0.9779,
       "ssim_min": 0.9779,
       "text_score": 0.999
     },
     "tests/corpus/generated/contract-ru.docx": {
-      "line_agreement": 0.96,
+      "line_agreement": 1.0,
       "ssim_mean": 0.9534,
       "ssim_min": 0.9534,
       "text_score": 0.999
     },
     "tests/corpus/generated/contract-uk-open.docx": {
-      "line_agreement": 0.9583,
+      "line_agreement": 1.0,
       "ssim_mean": 0.9813,
       "ssim_min": 0.9813,
       "text_score": 0.999
     },
     "tests/corpus/generated/contract-uk.docx": {
-      "line_agreement": 0.9583,
+      "line_agreement": 1.0,
       "ssim_mean": 0.9569,
       "ssim_min": 0.9569,
       "text_score": 0.999

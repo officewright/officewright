@@ -375,7 +375,10 @@ class Packages(unittest.TestCase):
                             if not value:
                                 continue
                         named.add(value)
-            self.assertEqual(table, named, doc.name)
+            # E-missing-fonts leaves the fonts out whose cases say so.
+            left_out = {name for name, entry in doc.font_entries if entry is None}
+            self.assertEqual(bool(left_out), doc.name == "E-missing-fonts")
+            self.assertEqual(table, named - left_out, doc.name)
 
     def test_compatibility_settings_match_the_name(self):
         for doc in self.docs:
@@ -421,6 +424,7 @@ class Packages(unittest.TestCase):
                 "E-whitespace-compat": {"doNotUseIndentAsNumberingTabStop"},
                 "E-object-line-height-noleading": {"noLeading"},
                 "E-object-line-height-noleading-14": {"noLeading"},
+                "E-line-multiple-picture-noleading-14": {"noLeading"},
                 "E-columns-fill-nobalance": {"noColumnBalance"},
                 "E-columns-fill-nobalance-14": {"noColumnBalance"},
             }.get(doc.name, set())
@@ -14960,6 +14964,27 @@ class RuleCellWidth(unittest.TestCase):
         self.assertEqual(len(ids), len(set(ids)))
         self.assertEqual(compat(doc), ([], 15))
 
+    def test_the_forms_pages_show_no_cases_of_the_header(self):
+        """A section without header references takes over those of the one before it, so the
+        sections of the forms name a header of their own, which is empty."""
+        doc = doc_named("E-rule-cell-width")
+        _, children = b19_paragraphs(doc)
+        (end,) = [i for i, c in enumerate(children)
+                  if b14_text(c) == "The page of the header's cases ends here."]
+        sections = [sect for c in children[end + 1:] for sect in (
+            [c] if c.tag == f"{W}sectPr" else c.findall(f"{W}pPr/{W}sectPr"))]
+        shown, taken = [], [("default", "rIdheader1")]
+        for sect in sections:
+            refs = [(ref.get(f"{W}type"), ref.get(f"{REL_ID}id"))
+                    for ref in sect.findall(f"{W}headerReference")]
+            taken = refs or taken
+            shown.append(taken)
+            self.assertIsNone(sect.find(f"{W}titlePg"))
+        self.assertEqual(shown, [[("default", "rIdheader2")]] * 2)
+        header = doc_part(doc, "word/header2.xml")
+        self.assertEqual("".join(header.itertext()).strip(), "")
+        self.assertEqual([e.tag for e in header], [f"{W}p"])
+
     def test_answers_differ(self):
         """The widths Word may take for each rule are clearly apart, in points."""
         doc, found, last = self.forms()
@@ -15941,6 +15966,452 @@ class PictureTurned(unittest.TestCase):
                         self.assertNotEqual(len(beside[0]), len(beside[1]))
                         self.assertNotEqual({x for _, x in beside[0]},
                                             {x for _, x in beside[1]})
+
+
+def b19g_font_table(doc):
+    """What the font table says of each font: {name: [(element, w:val), ...]}."""
+    return {f.get(f"{W}name"): [(c.tag.removeprefix(W), c.get(f"{W}val")) for c in f]
+            for f in doc_part(doc, "word/fontTable.xml")}
+
+
+def b19g_run_font(case, r):
+    """The one font a run names in all four slots, and its size in points or None."""
+    fonts = r.find(f"{W}rPr/{W}rFonts")
+    (font,) = {fonts.get(f"{W}{slot}") for slot in ("ascii", "hAnsi", "eastAsia", "cs")}
+    size = r.find(f"{W}rPr/{W}sz")
+    return font, None if size is None else int(size.get(f"{W}val")) / 2
+
+
+class MissingFonts(unittest.TestCase):
+    """#843: each label read against the font its sample names and that font's entry."""
+
+    PANOSE = {"Arial": "020B0604020202020204", "Times New Roman": "02020603050405020304",
+              "Courier New": "02070309020205020404", "Calibri": "020F0502020204030204",
+              "Georgia": "02040502050405020303", "Comic Sans MS": "030F0702030302020204",
+              "no font (all 0)": "0" * 20}
+    ORDER = ["altName", "panose1", "charset", "family", "pitch", "sig"]
+    # The code pages of w:sig: Latin 1 (bit 0), Cyrillic (2), Simplified Chinese (18), symbols
+    # (31), as OpenType's OS/2 numbers them.
+    CODE_PAGES = {"00": 1, "CC": 1 | 1 << 2, "86": 1 | 1 << 18, "02": 1 << 31}
+    # Its Unicode ranges: Basic Latin and Latin-1 (0, 1), Cyrillic (9), CJK ideographs (59).
+    RANGES = {"00": 3, "CC": 3 | 1 << 9, "86": 3 | 1 << 59, "02": 0}
+
+    def setUp(self):
+        self.doc = doc_named("E-missing-fonts")
+        self.table = b19g_font_table(self.doc)
+        _, children = b19_paragraphs(self.doc)
+        self.cases = []
+        self.assertEqual(len(children) % 2, 1)
+        for n, (label, sample) in enumerate(zip(children[::2], children[1::2]), 1):
+            number, said = b19_label(self, label)
+            self.assertEqual(number, n)
+            self.assertIsNotNone(label.find(f"{W}pPr/{W}keepNext"))
+            (r,) = sample.findall(f"{W}r")
+            font, size = b19g_run_font(self, r)
+            self.assertIsNone(size)
+            self.cases.append((said, font, b14_text(sample)))
+
+    def expected(self, said):
+        """The entry a label describes, None for a font the table leaves out."""
+        said = re.sub(r'^"[^"]+", ', "", said)
+        said = re.sub(r", (Cyrillic|Chinese) text$", "", said)
+        if said == "no entry in the font table":
+            return None
+        if said == "an empty entry":
+            return []
+        entry = {"charset": "00", "pitch": "variable", "sig": None}
+        if said.endswith(", no w:sig"):
+            said = said.removesuffix(", no w:sig")
+            del entry["sig"]
+        no_charset = said.endswith(", no w:charset")
+        said = said.removesuffix(", no w:charset").replace("02 (symbol)", "02")
+        alt = re.search(r', w:altName "([^"]+)"$', said)
+        if alt:
+            entry["altName"] = alt.group(1)
+            said = said[:alt.start()]
+        shape = re.search(r", w:panose1 of (.+)$", said)
+        if shape:
+            entry["panose1"] = self.PANOSE[shape.group(1)]
+            said = said[:shape.start()]
+        for piece in said.split(", "):
+            name, value = re.fullmatch(r"w:(family|pitch|charset) (.+)", piece).groups()
+            entry[name] = value
+        if no_charset:
+            del entry["charset"]
+        return [(name, entry[name]) for name in self.ORDER
+                if entry.get(name, "not written") != "not written"]
+
+    def test_entries(self):
+        self.assertEqual(len(self.cases), 85)
+        for n, (said, font, _) in enumerate(self.cases, 1):
+            with self.subTest(case=n, said=said):
+                self.assertEqual(self.table.get(font), self.expected(said))
+                named = re.match(r'"([^"]+)", ', said)
+                self.assertEqual(font, named.group(1) if named else f"Absent Face {n:02d}")
+        # w:sig is that of a font of the entry's character set.
+        for font in doc_part(self.doc, "word/fontTable.xml"):
+            sig, charset = font.find(f"{W}sig"), font.find(f"{W}charset")
+            if sig is None:
+                continue
+            code = "00" if charset is None else charset.get(f"{W}val")
+            self.assertEqual(int(sig.get(f"{W}csb0"), 16), self.CODE_PAGES[code])
+            ranges = [int(sig.get(f"{W}usb{k}"), 16) << 32 * k for k in range(4)]
+            self.assertEqual(sum(ranges), self.RANGES[code])
+            self.assertEqual(int(sig.get(f"{W}csb1"), 16), 0)
+            self.assertEqual({len(sig.get(f"{W}{part}")) for part in
+                              ("usb0", "usb1", "usb2", "usb3", "csb0", "csb1")}, {8})
+        # No two cases give the same altName; an absent one carries its case's number.
+        names = [alt.get(f"{W}val") for alt in
+                 doc_part(self.doc, "word/fontTable.xml").iter(f"{W}altName")]
+        self.assertEqual((len(names), len(set(names))), (15, 15))
+        absent = re.findall(r"Other Face (\d\d)", " ".join(said for said, *_ in self.cases))
+        self.assertEqual(absent, [f"{n:02d}" for n, (said, *_) in enumerate(self.cases, 1)
+                                  if "Other Face" in said])
+        self.assertEqual(len(absent), 7)
+        # Every case has a font of its own, so no entry answers for two.
+        self.assertEqual(len({font for _, font, _ in self.cases}), len(self.cases))
+        # No other font of the document is described.
+        others = self.table.keys() - {font for _, font, _ in self.cases}
+        self.assertEqual({name: self.table[name] for name in others}, {"Calibri": []})
+
+    def test_text(self):
+        for n, (said, _, sample) in enumerate(self.cases, 1):
+            with self.subTest(case=n):
+                cyrillic = any("\u0400" <= c <= "\u04ff" for c in sample)
+                chinese = any("\u4e00" <= c <= "\u9fff" for c in sample)
+                self.assertEqual((cyrillic, chinese), (said.endswith("Cyrillic text"),
+                                                       said.endswith("Chinese text")))
+                # Capitals and digits, whose widths tell the fonts apart, one line.
+                self.assertIn("0123456789", sample)
+                self.assertIn("ABC" if not cyrillic else "АБВ", sample)
+
+    def test_cases(self):
+        families = [said for said, *_ in self.cases[:18]]
+        self.assertEqual(families, [f"w:family {family}, w:pitch {pitch}"
+                                    for family in ("swiss", "roman", "modern", "script",
+                                                   "decorative", "auto")
+                                    for pitch in ("variable", "fixed", "default")])
+        said = [said for said, *_ in self.cases]
+        self.assertEqual(sum("w:altName" in s for s in said), 15)
+        self.assertEqual(sum(s.endswith("no w:sig") for s in said), 10)
+        self.assertEqual(sum("w:panose1" in s for s in said), 11)
+        self.assertEqual(sum(s.startswith('"') for s in said), 16)
+        self.assertEqual(len(set(said)), len(said))
+
+    def test_the_font_table_refuses(self):
+        for described in ((("Other", ""),), (("Calibri", ""), ("Calibri", None))):
+            with self.assertRaises(ValueError):
+                rules.font_table_xml(["Calibri"], (), described)
+
+
+def b19g_after(case, element, n):
+    """The paragraph after a case, from whose place the height of the case is read."""
+    case.assertEqual(b14_text(element), f"After case {n:02d}.")
+    case.assertIsNone(element.find(f"{W}pPr"))
+
+
+class LabelPictureLine(unittest.TestCase):
+    """#845: list items holding a picture alone and lines of several pictures; each label
+    read against its paragraph."""
+
+    ITEM = re.compile(r"(in the body|in a cell), a label of (\d+) pt, a picture (\d+) pt tall "
+                      r"and no text")
+    SEVERAL = re.compile(r"four pictures (\d+) pt tall (that wrap, two to a line|"
+                         r"each but the last before a line break)")
+
+    def test_cases(self):
+        doc = doc_named("E-label-picture-line")
+        numbering = doc_part(doc, "word/numbering.xml")
+        levels = {a.get(f"{W}abstractNumId"): a.find(f"{W}lvl")
+                  for a in numbering.findall(f"{W}abstractNum")}
+        label_of = {i.get(f"{W}numId"): levels[i.find(f"{W}abstractNumId").get(f"{W}val")]
+                    for i in numbering.findall(f"{W}num")}
+        _, children = b19_paragraphs(doc)
+        self.assertEqual(b14_text(children[-2]), "End of the document.")
+        items, several = [], []
+        for n, k in enumerate(range(0, len(children) - 2, 3), 1):
+            number, said = b19_label(self, children[k])
+            self.assertEqual(number, n)
+            self.assertLess(carlito_width(b14_text(children[k]), 11, LIBERATION) + 6,
+                            rules.TEXT_W / 20)
+            self.assertIsNotNone(children[k].find(f"{W}pPr/{W}keepNext"))
+            b19g_after(self, children[k + 2], n)
+            p = children[k + 1]
+            one = self.ITEM.fullmatch(said)
+            if one:
+                where, size, height = one.groups()
+                if where == "in a cell":
+                    (p,) = b19_cell(self, p, rules.TEXT_W // 2).findall(f"{W}p")
+                level = label_of[p.find(f"{W}pPr/{W}numPr/{W}numId").get(f"{W}val")]
+                self.assertEqual(level.find(f"{W}rPr/{W}sz").get(f"{W}val"), str(2 * int(size)))
+                self.assertEqual(level.find(f"{W}lvlText").get(f"{W}val"), "%1.")
+                heights, across, breaks = [int(height)], 72, 0
+                items.append((where, int(size), int(height)))
+            else:
+                height, how = self.SEVERAL.fullmatch(said).groups()
+                self.assertIsNone(p.find(f"{W}pPr/{W}numPr"))
+                breaks = 3 if "break" in how else 0
+                heights, across = [int(height)] * 4, 200
+                several.append((int(height), breaks))
+            # The height is read from the paragraph after it, so both stand on one page.
+            self.assertIsNotNone(p.find(f"{W}pPr/{W}keepNext"), said)
+            extents = [(int(e.get("cx")) / 12700, int(e.get("cy")) / 12700)
+                       for e in p.iter(f"{WP}extent")]
+            self.assertEqual(extents, [(across, h) for h in heights], said)
+            self.assertEqual(b14_text(p), "")
+            # The pictures' runs and the mark are of the document's own size.
+            self.assertEqual([r for r in p.iter(f"{W}rPr")], [])
+            order = [e.tag for r in p.findall(f"{W}r") for e in r]
+            between = [f"{W}br"] if breaks else []
+            self.assertEqual(order, ([f"{W}drawing"] + between) * (len(heights) - 1)
+                             + [f"{W}drawing"])
+        self.assertEqual(items, [(where, size, height)
+                                 for where in ("in the body", "in a cell")
+                                 for size in (11, 12, 20) for height in (5, 9, 10, 12, 14, 20)])
+        self.assertEqual(several, [(height, breaks) for height in (5, 10, 14)
+                                   for breaks in (0, 3)])
+        # Two pictures of 200 pt share a line, a third does not fit.
+        self.assertTrue(2 * 200 < rules.TEXT_W / 20 < 3 * 200)
+        ids = [e.get("id") for e in doc_part(doc, "word/document.xml").iter(f"{WP}docPr")]
+        self.assertEqual(len(ids), 36 + 24)
+        self.assertEqual(len(set(ids)), len(ids))
+
+    def test_defaults(self):
+        fonts, size = run_defaults(doc_named("E-label-picture-line"))[:2]
+        self.assertEqual((fonts, size), run_defaults(doc_named("E-line-multiple-mixed"))[:2])
+
+    def test_twins(self):
+        b19_twins(self, ["E-label-picture-line", "E-label-picture-line-14"], [15, 14])
+
+
+class LineMultipleMixed(unittest.TestCase):
+    """#859: lines of multiple spacing of two pictures or of lowered text; each label read
+    against its paragraph."""
+
+    LABEL = re.compile(r"w:line (\d+) auto \(([\d.]+) lines\), (.*)")
+    PICTURES = re.compile(r"pictures (\d+) pt tall \(run (\d+) pt\), (\d+) pt tall "
+                          r"\(run (\d+) pt\)")
+    ONE = re.compile(r"picture (\d+) pt tall \(run (\d+) pt\), (mark|text) (\d+) pt")
+    TEXT = re.compile(r"(Liberation Sans|Times New Roman) 11 pt, "
+                      r"(not lowered \(to compare\)|lowered 14 pt|"
+                      r"lowered 14 pt with its mark)")
+
+    @staticmethod
+    def lowered(r_pr):
+        position = r_pr.find(f"{W}position")
+        return None if position is None else int(position.get(f"{W}val"))
+
+    def test_cases(self):
+        doc = doc_named("E-line-multiple-mixed")
+        _, children = b19_paragraphs(doc)
+        self.assertEqual(b14_text(children[-2]), "End of the document.")
+        found = []
+        for n, k in enumerate(range(0, len(children) - 2, 3), 1):
+            number, said = b19_label(self, children[k])
+            self.assertEqual(number, n)
+            self.assertLess(carlito_width(b14_text(children[k]), 11, LIBERATION) + 6,
+                            rules.TEXT_W / 20)
+            self.assertIsNone(children[k].find(f"{W}pPr/{W}spacing"))
+            b19g_after(self, children[k + 2], n)
+            value, lines_, rest = self.LABEL.fullmatch(said).groups()
+            self.assertEqual(float(lines_), int(value) / 240)
+            p = children[k + 1]
+            # The height is read from the paragraphs around it, so all stand on one page.
+            for kept in (children[k], p):
+                self.assertIsNotNone(kept.find(f"{W}pPr/{W}keepNext"), said)
+            self.assertEqual((b19_spacing(p, "line"), b19_spacing(p, "lineRule")),
+                             (value, "auto"))
+            mark = p.find(f"{W}pPr/{W}rPr")
+            pictures = self.PICTURES.fullmatch(rest)
+            if pictures:
+                shown = []
+                for r in p.findall(f"{W}r"):
+                    (extent,) = r.iter(f"{WP}extent")
+                    shown += [int(extent.get("cy")) // 12700,
+                              int(r.find(f"{W}rPr/{W}sz").get(f"{W}val")) // 2]
+                self.assertEqual(shown, [int(v) for v in pictures.groups()])
+                self.assertIsNone(mark)
+                self.assertEqual(b14_text(p), "")
+                found.append((int(value), tuple(shown)))
+                continue
+            one = self.ONE.fullmatch(rest)
+            if one:
+                height, size, kind, other = one.groups()
+                r, *beside = p.findall(f"{W}r")
+                (extent,) = r.iter(f"{WP}extent")
+                self.assertEqual(int(extent.get("cy")) / 12700, int(height))
+                sizes = [int(e.find(f"{W}sz").get(f"{W}val")) / 2
+                         for e in (r.find(f"{W}rPr"), *(b.find(f"{W}rPr") for b in beside), mark)]
+                text_sizes = [int(other)] if kind == "text" else []
+                self.assertEqual(sizes, [int(size), *text_sizes, int(other)])
+                self.assertEqual([b14_text(b) for b in beside], ["Hxgp"] * len(text_sizes))
+                found.append((int(value), (kind, *map(int, (height, size, other)))))
+                continue
+            font, how = self.TEXT.fullmatch(rest).groups()
+            (r,) = p.findall(f"{W}r")
+            self.assertEqual(b14_text(p), "Hxgp")
+            self.assertEqual(b19g_run_font(self, r), (font, None))
+            self.assertEqual({f.get(f"{W}ascii") for f in mark.iter(f"{W}rFonts")}, {font})
+            low = None if how.startswith("not") else -28
+            self.assertEqual(self.lowered(r.find(f"{W}rPr")), low)
+            self.assertEqual(self.lowered(mark), low if how.endswith("mark") else None)
+            found.append((int(value), (font, how)))
+        texts = [(font, how) for font in ("Liberation Sans", "Times New Roman")
+                 for how in ("not lowered (to compare)", "lowered 14 pt",
+                             "lowered 14 pt with its mark")]
+        self.assertEqual(found, [(value, case) for value in (240, 276, 480)
+                                 for case in [(12, 36, 40, 11), (40, 36, 12, 11),
+                                              (40, 11, 12, 36), (12, 11, 16, 36),
+                                              ("mark", 12, 11, 36), ("mark", 12, 36, 11),
+                                              ("mark", 11, 11, 11), ("text", 40, 36, 11),
+                                              *texts]])
+        # The third single picture is taller than the font's ascent, lower than its line.
+        ascent, descent = win_metrics(LIBERATION, 11)
+        self.assertTrue(ascent < 11 < ascent + descent)
+        # Lowered by more than the ascent: the text's top is below the line it was on.
+        for font in (LIBERATION, LIBERATION_SERIF):
+            ascent, _ = win_metrics(font, 11)[:2]
+            self.assertLess(ascent, 14)
+
+    def test_twins(self):
+        b19_twins(self, ["E-line-multiple-mixed", "E-line-multiple-mixed-14"], [15, 14])
+
+
+class LineMultiplePictureOlder(unittest.TestCase):
+    """The older modes of E-line-multiple-picture and mode 14 without leading."""
+
+    def test_twins(self):
+        b19_twins(self, ["E-line-multiple-picture", "E-line-multiple-picture-12",
+                         "E-line-multiple-picture-11"], [15, 12, 11])
+
+    def test_no_leading(self):
+        plain, bare = (doc_named(f"E-line-multiple-picture{suffix}-14")
+                       for suffix in ("", "-noleading"))
+        both = [[(e.tag.removeprefix(W), e.get(f"{W}val"))
+                 for e in doc_part(doc, "word/settings.xml").find(f"{W}compat")]
+                for doc in (plain, bare)]
+        self.assertEqual([e for e in both[1] if e[0] == "noLeading"], [("noLeading", None)])
+        self.assertEqual([e for e in both[1] if e[0] != "noLeading"], both[0])
+        self.assertIn(("compatSetting", "14"), both[0])
+        body = [doc_part(doc, "word/document.xml") for doc in (plain, bare)]
+        self.assertEqual(*(ElementTree.tostring(b) for b in body))
+        self.assertTrue(bare.purpose.endswith("mode 14 with the w:compat option noLeading"))
+
+
+class UnderlineSizes(unittest.TestCase):
+    """#798: underlines at more sizes and in more fonts; each label read against its line."""
+
+    LABEL = re.compile(r"([\w, ]+) at (\d+) pt in (Calibri|Liberation Sans|Noto Sans)")
+    ACROSS = re.compile(r"(double|thick) across runs of 11, 24 and 11 pt in Calibri")
+
+    def runs(self, p):
+        """(text, font, size, w:u) of each run."""
+        found = []
+        for r in p.findall(f"{W}r"):
+            line = r.find(f"{W}rPr/{W}u")
+            found.append((b14_text(r), *b19g_run_font(self, r),
+                          None if line is None else line.get(f"{W}val")))
+        return found
+
+    def test_cases(self):
+        _, children = b19_paragraphs(doc_named("E-underline-sizes"))
+        self.assertEqual(len(children), 2 * 27 + 1)
+        found, across = [], []
+        for n, (label, p) in enumerate(zip(children[::2], children[1::2]), 1):
+            number, said = b19_label(self, label)
+            self.assertEqual(number, n)
+            self.assertIsNotNone(label.find(f"{W}pPr/{W}keepNext"))
+            # Room below the sample, so that no stroke touches the next label.
+            self.assertEqual(b19_spacing(p, "after"), "360")
+            joined = self.ACROSS.fullmatch(said)
+            if joined:
+                kind = joined.group(1)
+                self.assertEqual(self.runs(p), [("Hxg", "Calibri", size, kind)
+                                                for size in (11, 24, 11)])
+                across.append(kind)
+                continue
+            kinds, size, font = self.LABEL.fullmatch(said).groups()
+            size = int(size)
+            expected = []
+            for kind in kinds.split(", "):
+                expected += [(" ", font, size, None), ("Hxg", font, size, kind)]
+            self.assertEqual(self.runs(p), expected[1:], said)
+            found.append((kinds, size, font))
+        three = "double, thick, wavyDouble"
+        self.assertEqual(found, [
+            *((three, size, "Calibri") for size in (6, 8, 9, 10, 12, 14, 16, 18, 20, 28, 36, 48,
+                                                    72)),
+            *((three, size, font) for font in ("Liberation Sans", "Noto Sans")
+              for size in (11, 24, 48)),
+            *((kinds, size, "Calibri") for size in (8, 16, 36)
+              for kinds in ("dottedHeavy, dashedHeavy, dashLongHeavy",
+                            "dashDotHeavy, dashDotDotHeavy, wavyHeavy"))])
+        self.assertEqual(across, ["double", "thick"])
+
+
+class SymbolRunLong(unittest.TestCase):
+    """#740, item 2: runs of the symbol font longer than a line; each label read against its
+    paragraph."""
+
+    def test_cases(self):
+        _, children = b19_paragraphs(doc_named("E-symbol-run-long"))
+        self.assertEqual(len(children), 2 * 5 + 1)
+        font_file = ROOT / "tests/fonts-word/noto-truetype/NotoSans-Regular.ttf"
+        # The symbol font has the widths of the font it is made from.
+        widths = {}
+        texts = []
+        for n, (label, p) in enumerate(zip(children[::2], children[1::2]), 1):
+            number, said = b19_label(self, label)
+            self.assertEqual(number, n)
+            runs = p.findall(f"{W}r")
+            before = "".join(b14_text(r) for r in runs[:-1])
+            self.assertEqual(before, {2: "Before ", 3: "Here is some text before "}.get(n, ""))
+            for r in runs[:-1]:
+                self.assertIsNone(r.find(f"{W}rPr"))
+            font, size = b19g_run_font(self, runs[-1])
+            self.assertEqual((font, size), ("Noto Sans" if n == 5 else
+                                            "Officewright Test Symbol", None))
+            value = b14_text(runs[-1])
+            self.assertEqual(" " in value, "without spaces" not in said)
+            widths[n] = carlito_width(value, 11, font_file)
+            texts.append(value)
+        line = rules.TEXT_W / 20
+        for n in (1, 2, 4):
+            self.assertGreater(widths[n], 2 * line, n)
+        # The third fits on a line, but not on the one the word before it has begun.
+        self.assertLess(widths[3], line)
+        self.assertGreater(widths[3] + carlito_width("Here is some text before "), line)
+        self.assertEqual(texts[0], texts[4])
+        self.assertEqual(texts[0], texts[1])
+
+
+class HintEastAsianFont(unittest.TestCase):
+    """#740, item 3: Greek and Cyrillic in a run with w:hint eastAsia; each label read against
+    its run."""
+
+    def test_cases(self):
+        _, children = b19_paragraphs(doc_named("E-hint-east-asian-font"))
+        found = []
+        for n, (label, p) in enumerate(zip(children[::2], children[1::2]), 1):
+            number, said = b19_label(self, label)
+            self.assertEqual(number, n)
+            east, hint = re.fullmatch(r'w:eastAsia="([^"]+)", (w:hint="eastAsia"|no w:hint)',
+                                      said).groups()
+            (r,) = p.findall(f"{W}r")
+            fonts = {name.removeprefix(W): value
+                     for name, value in r.find(f"{W}rPr/{W}rFonts").items()}
+            expected = {"ascii": "Calibri", "hAnsi": "Calibri", "cs": "Calibri",
+                        "eastAsia": east}
+            if not hint.startswith("no"):
+                expected["hint"] = "eastAsia"
+            self.assertEqual(fonts, expected)
+            text_ = b14_text(p)
+            self.assertTrue(any("\u0370" <= c <= "\u03ff" for c in text_))
+            self.assertTrue(any("\u0400" <= c <= "\u04ff" for c in text_))
+            found.append((east, "hint" in expected))
+        self.assertEqual(found, [(east, hint) for east in ("SimSun", "Malgun Gothic",
+                                                           "Times New Roman")
+                                 for hint in (True, False)])
 
 
 if __name__ == "__main__":

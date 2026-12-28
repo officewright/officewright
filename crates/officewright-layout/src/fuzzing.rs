@@ -946,6 +946,8 @@ pub fn check_lines(
         }
         None => 0.0,
     };
+    // The first-line indent and the label are on the first line of the text, after the page
+    // and column breaks the paragraph begins with.
     let mut end = 0;
     for (index, line) in layout.lines.iter().enumerate() {
         if line.range.start != end {
@@ -955,15 +957,13 @@ pub fn check_lines(
             ));
         }
         end = line.range.end;
-        let label_room = if index == 0 { label_room } else { 0.0 };
+        let first =
+            crate::pages::beside_text(&layout, index).map_or(index == 0, std::cmp::Ordering::is_eq);
+        let label_room = if first { label_room } else { 0.0 };
         let room = width
             - indent.start().0
             - indent.end().0
-            - if index == 0 {
-                indent.first_line().0
-            } else {
-                0.0
-            }
+            - if first { indent.first_line().0 } else { 0.0 }
             + label_room;
         // After an absolute position tab from the margins the line goes on past the end
         // indent, to the column's edge.
@@ -1128,6 +1128,11 @@ fn display_text(items: &[crate::display::DisplayItem], fonts: &mut Fonts<'_>) ->
                     twips(run.origin.y),
                     glyphs.join(" ")
                 )
+            }
+            DisplayItem::Leader(leader) => {
+                let run = leader.glyphs().map(DisplayItem::Glyphs);
+                text.push_str(&display_text(run.as_slice(), fonts));
+                Ok(())
             }
             DisplayItem::Rect {
                 at,
@@ -1660,6 +1665,10 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
             let finite = match item {
                 DisplayItem::Glyphs(run) => {
                     run.origin.x.0.is_finite() && run.origin.y.0.is_finite()
+                }
+                DisplayItem::Leader(leader) => {
+                    let at = leader.run.origin;
+                    at.x.0.is_finite() && at.y.0.is_finite() && leader.width.0.is_finite()
                 }
                 DisplayItem::Rect {
                     at, width, height, ..

@@ -780,6 +780,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     };
                     widest = widest.max(self.stretch_width(stretch + hyphen, first, leading));
                     first = false;
+                } else if self.starts_text(index + 1) {
+                    // A page or column break the paragraph begins with.
+                    leading = 0.0;
                 } else if first && !matches!(unit.kind, UnitKind::Break { .. }) {
                     leading += spaces;
                 } else {
@@ -834,7 +837,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             let line = self.place(start, fit, first);
             widest = widest.max(line.start.0 + line.width.0);
             start = end;
-            first = false;
+            first = self.starts_text(start);
         }
         Pt(widest + end_indent)
     }
@@ -876,7 +879,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         let mut ends = Vec::new();
         let mut start = 0;
         while start < self.units.len() {
-            start = self.fit(start, ends.is_empty()).end.max(start + 1);
+            start = self.fit(start, self.starts_text(start)).end.max(start + 1);
             ends.push(start);
         }
         ends
@@ -887,8 +890,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// it.
     fn ends_lines_at(&mut self, ends: &[usize]) -> bool {
         let mut start = 0;
-        for (index, &end) in ends.iter().enumerate() {
-            if self.fit(start, index == 0).end.max(start + 1) != end {
+        for &end in ends {
+            if self.fit(start, self.starts_text(start)).end.max(start + 1) != end {
                 return false;
             }
             start = end;
@@ -903,7 +906,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // Where the next line would start down the page, among floating objects.
         let mut y = self.around.map(|around| around.origin.1);
         loop {
-            let first = lines.is_empty();
+            let first = self.starts_text(start);
             let before = lines.last().map(|line| line.height.0);
             let (end, line, last) = self.around(
                 lines.len(),
@@ -1224,6 +1227,17 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 })
                 .unwrap_or(first)
         }
+    }
+
+    /// Whether a line that starts at unit `start` is the first of the paragraph's text, with
+    /// its first-line indent and label: before it come at most the page and column breaks
+    /// the paragraph begins with (`Itemized::leading`).
+    fn starts_text(&self, start: usize) -> bool {
+        start.checked_sub(1).is_none_or(|before| {
+            self.units
+                .get(before)
+                .is_some_and(|unit| unit.kind.item() < self.itemized.leading)
+        })
     }
 
     /// The edges of a line, from the start edge of the column: the paragraph's indents,

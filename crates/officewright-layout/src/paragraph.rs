@@ -1334,7 +1334,9 @@ mod tests {
     #[test]
     fn a_paragraph_is_measured_by_its_widest_word_and_its_widest_line() {
         use crate::fonts::Fonts;
-        use crate::ir::{BreakClear, Indent, Inline, RunFonts, RunStyle};
+        use crate::ir::{
+            BreakClear, Indent, Inline, PositionTab, PositionTabBase, RunFonts, RunStyle,
+        };
         use crate::testing::{book, minimal};
         // The test font at 10 pt: `A` 6 pt, a space 2.5 pt.
         let book = book(vec![minimal()]);
@@ -1421,6 +1423,24 @@ mod tests {
             ]
         };
         assert_eq!(measure(after_break(), hanging).0, 54.0);
+        // One that starts with a page break puts it on the first line of its text, whose
+        // indent counts (#791).
+        let after_page = || vec![Inline::page_break(style), Inline::text("AAAA", style)];
+        assert_eq!(measure(after_page(), hanging), (24.0, 24.0));
+        assert_eq!(measure(after_page(), indented), (44.0, 44.0));
+        // So it does before an absolute position tab: the text ends at 20 + 6, before the
+        // place of the tab, the indent at 30, where 12 pt follow.
+        let tab = PositionTab::default().with_base(PositionTabBase::Indents);
+        let tabbed = vec![
+            Inline::page_break(style),
+            Inline::text("A", style),
+            Inline::position_tab(tab, style),
+            Inline::text("AA", style),
+        ];
+        let out = Indent::default()
+            .with_start(Pt(30.0))
+            .with_first_line(Pt(-10.0));
+        assert!((42.0..42.02).contains(&measure(tabbed, out).1));
         // The widest line counts its own indent: the first line indented 20 pt, the second
         // not.
         let two = vec![

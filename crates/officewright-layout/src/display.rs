@@ -95,6 +95,8 @@ pub(crate) struct Point {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum DisplayItem {
     Glyphs(GlyphItem),
+    /// The leader of a tab, whose glyphs its place on the page decides.
+    Leader(LeaderItem),
     /// A rectangle filled with a colour, from its top left corner.
     Rect {
         at: Point,
@@ -145,6 +147,63 @@ pub(crate) struct GlyphItem {
     /// Where the run starts, on its baseline.
     pub(crate) origin: Point,
     pub(crate) clusters: Vec<Cluster>,
+}
+
+/// The leader of a tab: glyphs of one character on a grid that starts at the left edge of
+/// the page, one in every cell of it wholly inside the tab. What is laid out first and
+/// moved to its place later, such as the content of a table cell, moves the tab over the
+/// grid, so the glyphs are made only when they are drawn ([`LeaderItem::glyphs`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LeaderItem {
+    /// How the glyphs look, and where the tab starts, on its baseline; no clusters.
+    pub(crate) run: GlyphItem,
+    /// The width of the tab.
+    pub(crate) width: Pt,
+    /// The character each glyph stands for.
+    pub(crate) character: char,
+    pub(crate) glyph: GlyphId,
+    /// The width of a cell of the grid, above 0 for a leader that is drawn.
+    pub(crate) pitch: f64,
+}
+
+impl LeaderItem {
+    /// The most glyphs the leader has wherever it stands: `usize::MAX` for a pitch of 0.
+    pub(crate) fn most(&self) -> usize {
+        ((self.width.0 + 2.0 * EPSILON) / self.pitch).floor() as usize
+    }
+
+    /// The glyphs of the leader where it stands now, or `None` where no cell of the grid is
+    /// wholly inside the tab.
+    pub(crate) fn glyphs(&self) -> Option<GlyphItem> {
+        let x = self.run.origin.x.0;
+        // The cells from `first` to before `end`.
+        let first = ((x - EPSILON) / self.pitch).ceil();
+        let end = ((x + self.width.0 + EPSILON) / self.pitch).floor();
+        let count = (end - first) as usize;
+        if count == 0 {
+            return None;
+        }
+        // Each glyph stands for the leader's character, as in Word's PDF text, which reads
+        // the dots of a dot leader (E-tab-leader's reference); the tab itself has no text.
+        let clusters = (0..count)
+            .map(|index| Cluster {
+                text: self.character.to_string(),
+                glyphs: vec![DrawnGlyph {
+                    glyph: self.glyph,
+                    x: Pt(index as f64 * self.pitch),
+                    y: Pt(0.0),
+                }],
+            })
+            .collect();
+        Some(GlyphItem {
+            origin: Point {
+                x: Pt(first * self.pitch),
+                y: self.run.origin.y,
+            },
+            clusters,
+            ..self.run.clone()
+        })
+    }
 }
 
 /// Glyphs that stand for some text together.
@@ -1335,7 +1394,9 @@ impl Painting<'_, '_, '_> {
     /// The glyphs stand on a grid that starts at the left edge of the page, its pitch the
     /// glyph's advance at the tab's size and character scale rounded to 1/600 in, one in
     /// every cell wholly between the start of the tab and the text after it: so the
-    /// leader ends up to a pitch before the stop. A leader that would take more than
+    /// leader ends up to a pitch before the stop. In a table cell the grid starts there
+    /// too (Word's references of `generated/contract-ru`, `contract-uk` and
+    /// `contract-de`, #789). A leader that could take more than
     /// [`MAX_LEADER_GLYPHS`] glyphs, or whose pitch rounds to nothing, is a dotted,
     /// dashed or solid line instead, and reported; what Word draws there is a
     /// hypothesis.
@@ -1393,18 +1454,31 @@ impl Painting<'_, '_, '_> {
             return;
         }
         let pitch = on_grid(advance);
-        // The cells from `first` to before `end`, each wholly within the tab.
-        let (first, fit) = if pitch > 0.0 {
-            let first = ((x - EPSILON) / pitch).ceil();
-            let end = ((x + width + EPSILON) / pitch).floor();
-            (first, end - first)
-        } else {
-            (0.0, f64::INFINITY)
+        let leader = LeaderItem {
+            run: GlyphItem {
+                face: face_id,
+                size: look.size,
+                color: look.color,
+                h_scale: look.scale,
+                synthetic_bold: choice.synthetic_bold,
+                synthetic_italic: choice.synthetic_italic,
+                typographic_ascent: choice.typographic_ascent,
+                origin: Point {
+                    x: Pt(x),
+                    y: Pt(baseline),
+                },
+                clusters: Vec::new(),
+            },
+            width: Pt(width),
+            character,
+            glyph,
+            pitch,
         };
-        if fit < 1.0 {
+        let most = leader.most();
+        if most == 0 {
             return;
         }
-        if fit > MAX_LEADER_GLYPHS as f64 || fit > self.leaders.left as f64 {
+        if most > MAX_LEADER_GLYPHS || most > self.leaders.left {
             self.fonts.report_once(
                 ReportKind::FeatureUnsupported,
                 self.location,
@@ -1426,35 +1500,8 @@ impl Painting<'_, '_, '_> {
             );
             return;
         }
-        let count = fit as usize;
-        self.leaders.left -= count;
-        // Each glyph stands for the leader's character, as in Word's PDF text, which reads
-        // the dots of a dot leader (E-tab-leader's reference); the tab itself has no text.
-        let text = character.to_string();
-        let clusters = (0..count)
-            .map(|index| Cluster {
-                text: text.clone(),
-                glyphs: vec![DrawnGlyph {
-                    glyph,
-                    x: Pt(index as f64 * pitch),
-                    y: Pt(0.0),
-                }],
-            })
-            .collect();
-        out.push(DisplayItem::Glyphs(GlyphItem {
-            face: face_id,
-            size: look.size,
-            color: look.color,
-            h_scale: look.scale,
-            synthetic_bold: choice.synthetic_bold,
-            synthetic_italic: choice.synthetic_italic,
-            typographic_ascent: choice.typographic_ascent,
-            origin: Point {
-                x: Pt(first * pitch),
-                y: Pt(baseline),
-            },
-            clusters,
-        }));
+        self.leaders.left -= most;
+        out.push(DisplayItem::Leader(leader));
     }
 
     /// Adds the floating object of item `item`, if it is one, to the page's floats,
@@ -2515,9 +2562,34 @@ mod tests {
         painted_in(crate::ir::DocumentSettings::default(), fonts, styles, make)
     }
 
+    /// [`painted_with`] laid out `width` wide, its leaders on the budget `leaders`.
+    fn painted_on(
+        width: Pt,
+        leaders: &mut LeaderBudget,
+        fonts: Vec<Vec<u8>>,
+        styles: &[RunStyle],
+        make: impl Fn(&[crate::ir::RunStyleId], &mut Document) -> (ParagraphProps, Vec<Inline>),
+    ) -> (Vec<DisplayItem>, LayoutReport) {
+        let settings = crate::ir::DocumentSettings::default();
+        painted_as(settings, width, leaders, fonts, styles, make)
+    }
+
     /// [`painted_with`] in a document with `settings`.
     fn painted_in(
         settings: crate::ir::DocumentSettings,
+        fonts: Vec<Vec<u8>>,
+        styles: &[RunStyle],
+        make: impl Fn(&[crate::ir::RunStyleId], &mut Document) -> (ParagraphProps, Vec<Inline>),
+    ) -> (Vec<DisplayItem>, LayoutReport) {
+        let mut leaders = LeaderBudget::default();
+        painted_as(settings, Pt(100.0), &mut leaders, fonts, styles, make)
+    }
+
+    /// [`painted_in`] and [`painted_on`] in one.
+    fn painted_as(
+        settings: crate::ir::DocumentSettings,
+        width: Pt,
+        leaders: &mut LeaderBudget,
         fonts: Vec<Vec<u8>>,
         styles: &[RunStyle],
         make: impl Fn(&[crate::ir::RunStyleId], &mut Document) -> (ParagraphProps, Vec<Inline>),
@@ -2544,12 +2616,11 @@ mod tests {
         let layout = lay_out(
             &document,
             &paragraph,
-            Pt(100.0),
+            width,
             &mut fonts,
             &mut shaper,
             &location,
         );
-        let mut leaders = LeaderBudget::default();
         let mut painting = Painting {
             document: &document,
             paragraph: &paragraph,
@@ -2557,7 +2628,7 @@ mod tests {
             fonts: &mut fonts,
             location: &location,
             background: None,
-            leaders: &mut leaders,
+            leaders,
             page: None,
             floats: Vec::new(),
             exclusions: None,
@@ -2572,12 +2643,13 @@ mod tests {
         (items, fonts.into_report())
     }
 
-    /// The glyph runs of `items`.
-    fn glyph_runs(items: &[DisplayItem]) -> Vec<&GlyphItem> {
+    /// The glyph runs of `items`, those of leaders where they stand among them.
+    fn glyph_runs(items: &[DisplayItem]) -> Vec<GlyphItem> {
         items
             .iter()
             .filter_map(|item| match item {
-                DisplayItem::Glyphs(glyphs) => Some(glyphs),
+                DisplayItem::Glyphs(glyphs) => Some(glyphs.clone()),
+                DisplayItem::Leader(leader) => leader.glyphs(),
                 _ => None,
             })
             .collect()
@@ -2669,7 +2741,7 @@ mod tests {
                 painted_with(vec![minimal(), dots.clone()], &[plain, narrow], |ids, _| {
                     leader_paragraph(ids, TabLeader::Dot, tab_style)
                 });
-            let leader = glyph_runs(&items).get(1).map(|run| (*run).clone());
+            let leader = glyph_runs(&items).get(1).cloned();
             (
                 leader.unwrap_or_else(|| panic!("no leader: {items:?}")),
                 report,
@@ -2722,6 +2794,92 @@ mod tests {
     }
 
     #[test]
+    fn a_leader_has_a_glyph_for_each_cell_of_the_grid_inside_its_tab() {
+        let dots = renamed(with_period(minimal()), "Officewright Dots");
+        let (items, _) = painted_with(vec![minimal(), dots], &[RunStyle::default()], |ids, _| {
+            leader_paragraph(ids, TabLeader::Dot, 0)
+        });
+        let leader = items.iter().find_map(|item| match item {
+            DisplayItem::Leader(leader) => Some(leader.clone()),
+            _ => None,
+        });
+        let leader = leader.expect("a leader");
+        assert_eq!(leader.pitch, 6.0);
+        // The most glyphs a tab of `width` can have, and where they start and how many they
+        // are where it stands at `x`.
+        let at = |x: f64, width: f64| {
+            let mut leader = leader.clone();
+            (leader.run.origin.x, leader.width) = (Pt(x), Pt(width));
+            let glyphs = leader.glyphs();
+            let glyphs = glyphs.map(|run| (run.origin.x.0, run.clusters.len()));
+            (leader.most(), glyphs)
+        };
+        assert_eq!(at(24.0, 12.0), (2, Some((24.0, 2))));
+        assert_eq!(at(24.1, 12.0), (2, Some((30.0, 1))));
+        assert_eq!(at(25.0, 10.0), (1, None));
+        // A tab that misses a cell by less than the rounding of its place holds it.
+        let past = 24.0 + 0.5 * EPSILON;
+        assert_eq!(at(past, 12.0 - 0.9 * EPSILON), (2, Some((24.0, 2))));
+    }
+
+    #[test]
+    fn a_leader_of_too_many_glyphs_is_a_line_and_reported() {
+        let dots = renamed(with_period(minimal()), "Officewright Dots");
+        // The leaders of tabs to `stops` in `style`, by the glyphs of each or none for a
+        // line, what is left of a budget of `left`, and whether the report names a line.
+        let leaders = |stops: &[f64], style: RunStyle, left: usize| {
+            let mut budget = LeaderBudget { left };
+            let fonts = vec![minimal(), dots.clone()];
+            let (items, report) = painted_on(Pt(1000.0), &mut budget, fonts, &[style], |ids, _| {
+                let style = ids.first().copied().expect("a style");
+                let tabs = stops.iter().map(|&stop| {
+                    TabStop::default()
+                        .with_position(Pt(stop))
+                        .with_kind(TabKind::Start)
+                        .with_leader(TabLeader::Dot)
+                });
+                let props = ParagraphProps::default().with_tabs(tabs);
+                (props, stops.iter().map(|_| Inline::tab(style)).collect())
+            });
+            let drawn: Vec<Option<usize>> = items
+                .iter()
+                .filter_map(|item| match item {
+                    DisplayItem::Leader(leader) => Some(leader.glyphs().map(|r| r.clusters.len())),
+                    DisplayItem::Line(_) => Some(None),
+                    _ => None,
+                })
+                .collect();
+            let reported = report.entries().iter().any(|entry| {
+                entry.kind() == ReportKind::FeatureUnsupported
+                    && entry.message().contains("is drawn as a line")
+            });
+            (drawn, budget.left, reported)
+        };
+        // A period is 6 pt wide, so a tab of 60 pt has ten at most, and nine from 50 pt on.
+        let plain = RunStyle::default();
+        let two = [60.0, 120.0];
+        assert_eq!(
+            leaders(&two, plain.clone(), 20),
+            (vec![Some(9), Some(9)], 0, false)
+        );
+        assert_eq!(leaders(&two, plain, 19), (vec![Some(9), None], 9, true));
+        // At a character scale of 2 % it is 0.12 pt wide, the finest pitch there is: a tab
+        // of 480 pt has 4,000 at most, one of 492 pt more than a leader is drawn with.
+        let fine = RunStyle::default().with_scale(2);
+        let all = MAX_RUN_LEADER_GLYPHS;
+        assert_eq!(
+            leaders(&[480.0], fine.clone(), all),
+            (vec![Some(3999)], all - 4000, false)
+        );
+        assert_eq!(leaders(&[492.0], fine, all), (vec![None], all, true));
+        // The superscript's 1 % is less than half of that pitch, which rounds to nothing.
+        let finest = RunStyle::default()
+            .with_scale(1)
+            .with_vertical(VerticalPosition::Superscript);
+        assert_eq!(leaders(&[60.0], finest, all), (vec![None], all, true));
+    }
+
+    #[test]
     fn a_superscript_tab_draws_its_leader_at_the_superscript_s_size_and_height() {
         let dots = renamed(with_period(minimal()), "Officewright Dots");
         let plain = RunStyle::default();
@@ -2770,7 +2928,7 @@ mod tests {
             panic!("{items:?}");
         };
         assert!((at.x.0 + width.0 - 90.0).abs() < 1e-9, "{at:?} {width:?}");
-        let leader = glyph_runs(&items).get(1).copied().expect("a leader");
+        let leader = glyph_runs(&items).get(1).cloned().expect("a leader");
         assert_eq!(leader.color, Color::BLACK);
     }
 
