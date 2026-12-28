@@ -13353,11 +13353,12 @@ def number_formats_chinese_large() -> Doc:
 # Liberation Sans at 11 pt, in units of 1/2048 em: "on " 2847, "fil-" 2161, "min-" 3982.
 SOFT_PARTS = {"fil-tration": 2161, "min-ing": 3982}
 SOFT_PAST = (-0.4, 0.2, 0.6, 1, 1.4, 1.8, 2.2, 2.6, 3, 3.6)
-# With 25 spaces Word holds a part with a hyphen, by #914's rule for a word, up to 5.02 pt past
-# the end for "fil-" and up to 8.37 pt for "min-"; and from 6.44 pt on the room that a line
-# without "min-" leaves is less than the hyphenation zone, or from 3.39 pt on if the space
-# before the word does not count.
-SOFT_FAR = {"fil-tration": (4.4, 4.8, 5.2, 5.6), "min-ing": (5, 6.2, 6.7, 8.2, 8.6)}
+# Word holds a part with a hyphen, by #914's rule for a word, with 5 spaces up to a quarter of
+# them, 3.82 pt past the end (#958), and with 25 up to 5.02 pt for "fil-" and up to 8.37 pt for
+# "min-"; and from 6.44 pt on the room that a line without "min-" leaves is less than the
+# hyphenation zone, or from 3.39 pt on if the space before the word does not count.
+SOFT_FAR = {5: {"fil-tration": (4, 4.4), "min-ing": (4, 4.4)},
+            25: {"fil-tration": (4.4, 4.8, 5.2, 5.6), "min-ing": (5, 6.2, 6.7, 8.2, 8.6)}}
 
 
 def justify_soft_hyphen() -> Doc:
@@ -13366,8 +13367,7 @@ def justify_soft_hyphen() -> Doc:
     for soft in (True, False):
         for count in (5, 25):
             for word, part in SOFT_PARTS.items():
-                far = SOFT_FAR[word] if count == 25 else ()
-                for past in (*(SOFT_PAST if soft else SOFT_PAST[1::4]), *far):
+                for past in (*(SOFT_PAST if soft else SOFT_PAST[1::4]), *SOFT_FAR[count][word]):
                     n += 1
                     line = round((count * 2847 + part) * 11 * 20 / 2048 - past * 20)
                     said = "a soft hyphen" if soft else "a hyphen"
@@ -13382,7 +13382,7 @@ def justify_soft_hyphen() -> Doc:
     return Doc(
         "E-justify-soft-hyphen",
         "Justified lines of Liberation Sans 11 pt that end at a word with a soft hyphen whose "
-        "first part ends 0.4 pt before to 3.6 pt past the line's end, with 25 spaces up to 8.6 "
+        "first part ends 0.4 pt before to 4.4 pt past the line's end, with 25 spaces up to 8.6 "
         "pt: with 5 and 25 spaces and a part that leaves more and less room than the "
         "hyphenation zone, and a few with a hyphen in its place: how far Word narrows the "
         "spaces to keep the part",

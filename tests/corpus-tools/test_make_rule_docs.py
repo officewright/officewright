@@ -17263,23 +17263,27 @@ class JustifySoftHyphen(unittest.TestCase):
             self.assertGreater(abs(room - 18), 0.2)
             found.append((kind, count, f"{part_}-{rest}", float(past)))
         pasts = (-0.4, 0.2, 0.6, 1, 1.4, 1.8, 2.2, 2.6, 3, 3.6)
-        far = {"fil-tration": (4.4, 4.8, 5.2, 5.6), "min-ing": (5, 6.2, 6.7, 8.2, 8.6)}
+        far = {5: {"fil-tration": (4, 4.4), "min-ing": (4, 4.4)},
+               25: {"fil-tration": (4.4, 4.8, 5.2, 5.6), "min-ing": (5, 6.2, 6.7, 8.2, 8.6)}}
         self.assertEqual(found, [
             (kind, count, word, past)
             for kind, those in (("soft hyphen", pasts), ("hyphen", (0.2, 1.8, 3.6)))
-            for count in (5, 25) for word in far
-            for past in (*those, *(far[word] if count == 25 else ()))])
-        # With 25 spaces the pasts lie close on both sides of what #914's rule for a word gives
-        # for the part, W * S / (2 R + S), and of where the room without "min-", with the space
-        # before it or without, falls below the zone.
+            for count in far for word, past_ends in far[count].items()
+            for past in (*those, *past_ends)])
+        # The pasts lie close on both sides of what #914's rule for a word gives for the part, a
+        # quarter of 5 spaces (#958) and W * S / (2 R + S) with 25; with 25 also of where the
+        # room without "min-", with the space before it or without, falls below the zone.
         space = wide(" ")
-        for word, past_ends in far.items():
+        for word in far[5]:
             part = wide(word.split("-")[0] + "-")
-            limits = [(part + space) * 25 / (2 * 24 + 25)]
-            limits += [part + space - 18, part - 18] if word == "min-ing" else []
-            for limit in limits:
-                near = [past for past in (*pasts, *past_ends) if abs(past - limit) < 0.4]
-                self.assertTrue(near and min(near) < limit < max(near), (word, limit))
+            limits = [(5, 5 * space / 4), (25, (part + space) * 25 / (2 * 24 + 25))]
+            if word == "min-ing":
+                limits += [(25, part + space - 18), (25, part - 18)]
+            for count, limit in limits:
+                near = [past for past in (*pasts, *far[count][word]) if abs(past - limit) < 0.4]
+                self.assertTrue(near and min(near) < limit < max(near), (count, word, limit))
+        self.assertIn("ends 0.4 pt before to 4.4 pt past the line's end, with 25 spaces up to 8.6 "
+                      "pt: ", doc.purpose)
 
 
 class TablesJoinedBands(ColumnsAndFloats, unittest.TestCase):
