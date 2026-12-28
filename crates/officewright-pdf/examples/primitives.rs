@@ -9,17 +9,21 @@
 //! widths: a small stand-in for the layout engine, which shapes text. The page shows
 //! ligatures, letter spacing, a horizontally scaled run, a slanted one, a stroked one, an
 //! ellipsis drawn as three full stops, small capitals, a raised digit, a highlight, a
-//! dashed frame, a dotted line, a double line, a wavy line, a triangle, a clipped circle
-//! and two nested clips. Text extraction must return every text as written.
+//! dashed frame, a dotted line, a double line, a wavy line, a triangle, a clipped circle,
+//! two nested clips, two stars filled by the even-odd and the nonzero rule, and a clip by
+//! the even-odd rule. Text extraction must return every text as written.
 //! tests/pdf-output/test_primitives.py checks the page at the positions given here.
 
 use std::error::Error;
 
 use officewright_font::FontFace;
 use officewright_pdf::{
-    Color, Document, Font, GlyphId, GlyphRun, GraphicsPath, LineCap, PageSize, PlacedGlyph, Pt,
-    Stroke,
+    Color, Document, FillRule, Font, GlyphId, GlyphRun, GraphicsPath, LineCap, PageSize,
+    PlacedGlyph, Pt, Stroke,
 };
+
+/// The colour of the stars and of what the even-odd clip leaves.
+const GREEN: Color = Color::rgb(0, 128, 0);
 
 /// The ligatures tried, longest first, with the presentation form a font maps to the
 /// ligature glyph.
@@ -298,8 +302,41 @@ fn main() -> Result<(), Box<dyn Error>> {
     page.pop_clip()?;
     page.pop_clip()?;
 
+    // Two stars around (122, 220) and (242, 220), each drawn in one line: the even-odd rule
+    // leaves the middle of the first out.
+    for (x, rule) in [(122.0, FillRule::EvenOdd), (242.0, FillRule::Nonzero)] {
+        page.fill_path(&star(x, 220.0, 45.0).with_fill_rule(rule), GREEN)?;
+    }
+
+    // A clip to a square from (320, 170) to (420, 270) without the one from (350, 200) to
+    // (390, 240).
+    let mut frame = GraphicsPath::rect(Pt(320.0), Pt(170.0), Pt(100.0), Pt(100.0))
+        .with_fill_rule(FillRule::EvenOdd);
+    frame.add_rect(Pt(350.0), Pt(200.0), Pt(40.0), Pt(40.0));
+    page.push_clip(&frame)?;
+    page.fill_path(
+        &GraphicsPath::rect(Pt(300.0), Pt(150.0), Pt(140.0), Pt(140.0)),
+        GREEN,
+    )?;
+    page.pop_clip()?;
+
     doc.save(out)?;
     Ok(())
+}
+
+/// A star with five points, drawn in one line that crosses itself.
+fn star(cx: f64, cy: f64, r: f64) -> GraphicsPath {
+    let point = |i: u32| {
+        let angle = f64::from(90 + 144 * i).to_radians();
+        (Pt(cx + r * angle.cos()), Pt(cy + r * angle.sin()))
+    };
+    let (x, y) = point(0);
+    let mut path = GraphicsPath::new(x, y);
+    for (x, y) in (1..5).map(point) {
+        path.line_to(x, y);
+    }
+    path.close();
+    path
 }
 
 /// A circle as four cubic Bézier curves.
