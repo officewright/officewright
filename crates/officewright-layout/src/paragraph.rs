@@ -30,6 +30,9 @@ const AUTO_SPACING: Pt = Pt(14.0);
 pub(crate) struct ParagraphLayout {
     /// The width of the column it is laid out for.
     pub(crate) width: Pt,
+    /// How much less room the borders of its table cell leave it than the cell's margins do,
+    /// which an object that takes all the room of its line follows (`InlineObject::placed`).
+    pub(crate) narrower: Pt,
     /// Its text and pieces, as the lines refer to them.
     pub(crate) itemized: Itemized,
     pub(crate) lines: Vec<Line>,
@@ -107,7 +110,7 @@ pub(crate) fn lay_out_with(
         width,
         tools,
         (location, fields),
-        (true, false, None),
+        (true, None, None),
     )
 }
 
@@ -126,16 +129,17 @@ pub(crate) fn lay_out_around(
         width,
         tools,
         (location, fields),
-        (true, false, Some(around)),
+        (true, None, Some(around)),
     )
 }
 
 /// [`lay_out_with`] for a paragraph in a table cell, where a tab to a stop past the end of
-/// its line does otherwise than in the body before mode 15 (`Breaker::past_end`).
+/// its line does otherwise than in the body before mode 15 (`Breaker::past_end`). The cell's
+/// content is `width` wide, `narrower` less than its margins leave it, for its borders.
 pub(crate) fn lay_out_in_cell(
     document: &Document,
     paragraph: (&Paragraph, Option<&Label>),
-    width: Pt,
+    (width, narrower): (Pt, Pt),
     tools: (&mut Fonts<'_>, &mut Shaper),
     location: &Location,
     fields: Option<&FieldValues>,
@@ -146,22 +150,23 @@ pub(crate) fn lay_out_in_cell(
         width,
         tools,
         (location, fields),
-        (true, true, None),
+        (true, Some(narrower), None),
     )
 }
 
 /// [`lay_out_with`], laying out the text boxes of the paragraph's objects when `boxes`
 /// holds, as it does but in a text box: no box is laid out in a box, which
 /// `Document::validate` refuses, so that a document that was not validated cannot make the
-/// layout recurse without bound. `cell` says the paragraph is in a table cell, `around`
-/// what floating objects its lines go around.
+/// layout recurse without bound. `cell` says the paragraph is in a table cell, and how much
+/// less room its borders leave it than its margins do; `around`, what floating objects its
+/// lines go around.
 fn lay_out_paragraph(
     document: &Document,
     (paragraph, label): (&Paragraph, Option<&Label>),
     width: Pt,
     (fonts, shaper): (&mut Fonts<'_>, &mut Shaper),
     (location, fields): (&Location, Option<&FieldValues>),
-    (boxes, cell, around): (bool, bool, Option<&Around<'_>>),
+    (boxes, cell, around): (bool, Option<Pt>, Option<&Around<'_>>),
 ) -> ParagraphLayout {
     let itemized = itemize_with(
         document,
@@ -210,6 +215,7 @@ fn lay_out_paragraph(
     };
     ParagraphLayout {
         width,
+        narrower: cell.unwrap_or(Pt(0.0)),
         itemized,
         lines,
         boxes,
@@ -301,7 +307,7 @@ fn lay_out_box(
             width,
             (fonts, shaper),
             (location, fields),
-            (false, false, None),
+            (false, None, None),
         );
         if layout
             .itemized
@@ -356,14 +362,15 @@ const MEASURE_WIDTH: Pt = Pt(1.0e6);
 /// The narrowest width `paragraph` of `document` fits in with no word broken between its
 /// characters, and the width it takes with no line wrapped, its indents included, starting
 /// with `label` when it is a list item: what a table that fits its columns to their
-/// content measures each cell's paragraphs by (design 8.2). `location` is its place, for
-/// the report; its fields show the values `fields` gives, as when it is laid out.
+/// content measures each cell's paragraphs by (design 8.2), in a cell whose borders leave
+/// its text `narrower` less room than its margins do. `location` is its place, for the
+/// report; its fields show the values `fields` gives, as when it is laid out.
 pub(crate) fn content_widths(
     document: &Document,
     (paragraph, label): (&Paragraph, Option<&Label>),
     (fonts, shaper): (&mut Fonts<'_>, &mut Shaper),
     location: &Location,
-    fields: Option<&FieldValues>,
+    (fields, narrower): (Option<&FieldValues>, Pt),
 ) -> (Pt, Pt) {
     let itemized = itemize_with(
         document,
@@ -379,7 +386,7 @@ pub(crate) fn content_widths(
         width: MEASURE_WIDTH,
         location,
         // Widths only: no line's height is read.
-        cell: true,
+        cell: Some(narrower),
         around: None,
         in_box: false,
     };
@@ -762,7 +769,7 @@ mod tests {
                     (&long, None),
                     (&mut fonts, &mut shaper),
                     &location,
-                    None,
+                    (None, Pt(0.0)),
                 );
             } else {
                 lay_out(
@@ -834,7 +841,7 @@ mod tests {
                 Pt(30.0),
                 (&mut fonts, &mut shaper),
                 (&location, None),
-                (boxes, false, None),
+                (boxes, None, None),
             );
             assert_eq!(layout.lines.len(), lines, "boxes {boxes}");
         }
@@ -1019,7 +1026,7 @@ mod tests {
                 lay_out_in_cell(
                     &document,
                     (paragraph, None),
-                    Pt(200.0),
+                    (Pt(200.0), Pt(0.0)),
                     tools,
                     &location,
                     None,
@@ -1153,7 +1160,7 @@ mod tests {
             let layout = lay_out_in_cell(
                 &document,
                 (paragraph, label.as_ref()),
-                Pt(100.0),
+                (Pt(100.0), Pt(0.0)),
                 (&mut fonts, &mut shaper),
                 &location,
                 None,
@@ -1224,7 +1231,7 @@ mod tests {
             let layout = lay_out_in_cell(
                 &document,
                 (&paragraph, label.as_ref()),
-                Pt(200.0),
+                (Pt(200.0), Pt(0.0)),
                 (&mut fonts, &mut Shaper::new()),
                 &location,
                 None,
@@ -1368,14 +1375,14 @@ mod tests {
                 (&paragraph, None),
                 (&mut fonts, &mut shaper),
                 &location,
-                None,
+                (None, Pt(0.0)),
             );
             let mut count = |width: f64| {
                 let with = (&mut fonts, &mut shaper);
                 lay_out_in_cell(
                     &document,
                     (&paragraph, None),
-                    Pt(width),
+                    (Pt(width), Pt(0.0)),
                     with,
                     &location,
                     None,
@@ -1467,9 +1474,9 @@ mod tests {
             let content = (&paragraph, label.as_ref());
             let (mut fonts, mut shaper) = (Fonts::new(&book), Shaper::new());
             let with = (&mut fonts, &mut shaper);
-            let width = content_widths(&document, content, with, &location, None).1;
+            let width = content_widths(&document, content, with, &location, (None, Pt(0.0))).1;
             let with = (&mut fonts, &mut shaper);
-            let cell = lay_out_in_cell(&document, content, width, with, &location, None);
+            let cell = lay_out_in_cell(&document, content, (width, Pt(0.0)), with, &location, None);
             (width.0, cell.lines.len())
         };
         let (space, tab, bare) = (
@@ -1668,7 +1675,14 @@ mod tests {
                 let paragraph = paragraph.with_props(props);
                 let mut measure = |paragraph: &Paragraph| {
                     let with = (&mut fonts, &mut shaper);
-                    content_widths(&document, (paragraph, None), with, &location, None).1
+                    content_widths(
+                        &document,
+                        (paragraph, None),
+                        with,
+                        &location,
+                        (None, Pt(0.0)),
+                    )
+                    .1
                 };
                 let width = measure(&paragraph);
                 // A line that may narrow its spaces takes the room of the spaces it has.
@@ -1679,7 +1693,7 @@ mod tests {
                     let cell = lay_out_in_cell(
                         &document,
                         (&paragraph, None),
-                        width,
+                        (width, Pt(0.0)),
                         with,
                         &location,
                         None,
@@ -1821,7 +1835,7 @@ mod tests {
                 (&paragraph, None),
                 (&mut fonts, &mut shaper),
                 &Location::default(),
-                None,
+                (None, Pt(0.0)),
             );
             (min.0, max.0)
         };
@@ -1943,7 +1957,7 @@ mod tests {
             (&paragraph, None),
             (&mut fonts, &mut shaper),
             &Location::default(),
-            None,
+            (None, Pt(0.0)),
         );
         assert_eq!((min.0, max.0), (24.0, 30.0));
     }

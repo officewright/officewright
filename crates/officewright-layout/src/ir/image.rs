@@ -264,6 +264,26 @@ ir_struct! {
         /// `word-rules/E-object-line-height.docx`, #729). `None` takes the style of the
         /// paragraph's mark.
         copy style: Option<RunStyleId> => with_style;
+        /// How the object follows the room between its paragraph's indents, where it takes
+        /// all of that room whatever its width, as a horizontal rule does (`o:hr`); `None`
+        /// for an object that takes the room of its own size.
+        copy line_room: Option<LineRoom> => with_line_room;
+    }
+}
+
+ir_struct! {
+    /// How an inline object that takes all the room between its paragraph's indents follows
+    /// a table cell whose borders leave its text less room than its margins do. The producer
+    /// gives its size and its [`effect_extent`](InlineObject::effect_extent) for the room
+    /// inside the margins; which borders a cell has beside its text, the layout alone knows.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct LineRoom {
+        /// Where the object stands in the room, and past which end of it an object wider than
+        /// the room reaches: `Left` for any value but `Center` and `Right`.
+        copy alignment: AnchorHorizontalAlign = AnchorHorizontalAlign::Left => with_alignment;
+        /// Whether its width is all of the room or a share of it, so that a narrower room makes
+        /// it narrower; else it keeps the width of its size.
+        copy scales: bool = false => with_scales;
     }
 }
 
@@ -277,7 +297,37 @@ impl InlineObject {
             effect_extent: Insets::default(),
             raised_by_space_before: false,
             style: None,
+            line_room: None,
         }
+    }
+
+    /// Its size and the room its effects take, in a line with `narrower` less room than they
+    /// are given for: those it has, but for an object that takes all the room of its line
+    /// ([`line_room`](Self::line_room)), which takes what the line has.
+    pub(crate) fn placed(&self, narrower: Pt) -> (Size, Insets) {
+        let (size, effects) = (self.size, self.effect_extent);
+        let Some(line) = self.line_room.filter(|_| narrower.0 > 0.0) else {
+            return (size, effects);
+        };
+        let room = effects.left().0 + size.width().0 + effects.right().0;
+        let left = (room - narrower.0).max(0.0);
+        let width = if !line.scales() {
+            size.width().0
+        } else if room > 0.0 {
+            size.width().0 / room * left
+        } else {
+            0.0
+        };
+        let free = left - width;
+        let start = match line.alignment() {
+            AnchorHorizontalAlign::Center => free / 2.0,
+            AnchorHorizontalAlign::Right => free,
+            _ => 0.0,
+        };
+        (
+            size.with_width(Pt(width)),
+            effects.with_left(Pt(start)).with_right(Pt(free - start)),
+        )
     }
 }
 

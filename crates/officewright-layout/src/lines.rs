@@ -478,8 +478,9 @@ pub(crate) struct Input<'p> {
     /// The paragraph's place, for the report.
     pub(crate) location: &'p Location,
     /// Whether the paragraph is in a table cell, which decides what a tab to a stop past
-    /// the end of its line does (see `past_end`).
-    pub(crate) cell: bool,
+    /// the end of its line does (see `past_end`), and how much less room the borders of the
+    /// cell leave its text than the cell's margins do.
+    pub(crate) cell: Option<Pt>,
     /// The floating objects its lines go around, if any.
     pub(crate) around: Option<&'p Around<'p>>,
     /// Whether the paragraph is in a text box.
@@ -512,6 +513,8 @@ pub(crate) struct Breaker<'p, 'f, 'b> {
     label_shift: Pt,
     /// Whether the paragraph is in a table cell.
     cell: bool,
+    /// How much less room the borders of that cell leave its text than its margins do.
+    narrower: Pt,
     /// The floating objects its lines go around, if any.
     around: Option<&'p Around<'p>>,
     /// The part of the column floating objects leave the line being fitted, which narrows
@@ -570,7 +573,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             overflow_reported: false,
             splice: None,
             label_shift: Pt(0.0),
-            cell,
+            cell: cell.is_some(),
+            narrower: cell.unwrap_or(Pt(0.0)),
             around,
             room: None,
             part_follows: false,
@@ -734,7 +738,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     fn object_size(&self, path: &InlinePath) -> (Pt, Pt) {
         match inline_at(self.paragraph.inlines(), path) {
             Some(Inline::Object(object)) => {
-                let (size, extent) = (object.size(), object.effect_extent());
+                let (size, extent) = object.placed(self.narrower);
                 (
                     Pt((size.width().0 + extent.left().0 + extent.right().0).max(0.0)),
                     Pt((size.height().0 + extent.top().0 + extent.bottom().0).max(0.0)),
@@ -3727,7 +3731,7 @@ mod tests {
             (&paragraph, None),
             (&mut fonts, &mut shaper),
             &Location::default(),
-            None,
+            (None, Pt(0.0)),
         );
         // The narrowest is `ÁÁ` and its hyphen, which was measured.
         assert_eq!((min, max), (Pt(18.0), Pt(24.0)));
@@ -3769,7 +3773,7 @@ mod tests {
             paragraph: &paragraph,
             width: Pt(300.0),
             location: &location,
-            cell: false,
+            cell: None,
             around: None,
             in_box: false,
         };
@@ -5035,7 +5039,7 @@ mod tests {
                 paragraph: &paragraph,
                 width: Pt(30.0),
                 location: &location,
-                cell,
+                cell: cell.then_some(Pt(0.0)),
                 around: None,
                 in_box,
             };
@@ -5067,7 +5071,7 @@ mod tests {
             paragraph: &paragraph,
             width: Pt(100.0),
             location: &location,
-            cell: false,
+            cell: None,
             around: None,
             in_box: false,
         };

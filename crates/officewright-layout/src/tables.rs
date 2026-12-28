@@ -418,8 +418,13 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 ] {
                     location.push(step);
                 }
-                let (min, max) = block_widths(cell.blocks(), &mut labels, &mut location, context);
-                let margins = self.content_margins(row, placed, cell);
+                let (margins, narrower) = self.content_margins(row, placed, cell);
+                let (min, max) = block_widths(
+                    (cell.blocks(), narrower),
+                    &mut labels,
+                    &mut location,
+                    context,
+                );
                 let sides = margins.start().0 + margins.end().0;
                 // A cell that keeps its content on one line (`w:noWrap`) needs its widest
                 // line where the table fits its columns, when its preferred width is auto or
@@ -789,7 +794,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
         labels: &mut Labels<'_>,
         context: &mut Context<'d, '_, '_>,
     ) -> LaidCell<'d> {
-        let margins = self.content_margins(row, placed, cell).with_top(top);
+        let (margins, narrower) = self.content_margins(row, placed, cell);
+        let margins = margins.with_top(top);
         let width = self.content_width(placed, &margins);
         let mut location = self.location.clone();
         for step in [
@@ -814,7 +820,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         } else {
             stack(
                 cell.blocks(),
-                (width, background),
+                ((width, narrower), background),
                 labels,
                 &mut location,
                 context,
@@ -1746,7 +1752,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
 
     /// The margins of the content of `cell`, which `placed` places in row `row`: its own, those
     /// at its start and its end at least as wide as the half of the border there that lies in
-    /// the cell, so that its lines are beside the text.
+    /// the cell, so that its lines are beside the text; and how much less room that leaves the
+    /// content than its own margins do.
     ///
     /// In Word 2013's mode text starts at the inner edge of a border that reaches further into
     /// the cell than its margin: in cells without a margin, beside borders of 0.5 pt whose
@@ -1756,9 +1763,10 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// (`E-table-indent-14`, table C: at 72.02 and 171.98, in the middle of the borders).
     /// Hypotheses until a Word render: the same at the end of a cell; for borders of several
     /// lines, in earlier modes too, where their lines would else be drawn over the text; for
-    /// the widest of the borders beside rows merged into one cell; and in what a column needs
-    /// for its content.
-    fn content_margins(&self, row: usize, placed: &Placed, cell: &Cell) -> CellMargins {
+    /// the widest of the borders beside rows merged into one cell; in what a column needs for
+    /// its content; and for a horizontal rule, which takes the room of the text, from one
+    /// border's inner edge to the other's ([`InlineObject::placed`](crate::ir::InlineObject)).
+    fn content_margins(&self, row: usize, placed: &Placed, cell: &Cell) -> (CellMargins, Pt) {
         let margins = self.margins(cell);
         let rows = match placed.merge {
             Merge::Spans(count) => count,
@@ -1772,9 +1780,10 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 .map(|border| across(border) / 2.0);
             Pt(halves.fold(margin.0, f64::max))
         };
-        margins
-            .with_start(beside(margins.start(), placed.columns.start))
-            .with_end(beside(margins.end(), placed.columns.end))
+        let start = beside(margins.start(), placed.columns.start);
+        let end = beside(margins.end(), placed.columns.end);
+        let narrower = (start.0 - margins.start().0) + (end.0 - margins.end().0);
+        (margins.with_start(start).with_end(end), Pt(narrower))
     }
 
     /// The least height of row `row`, whose height rule says at least `least`, below its
@@ -2754,7 +2763,7 @@ enum Part<'d> {
     /// field.
     Paragraph {
         paragraph: &'d Paragraph,
-        layout: ParagraphLayout,
+        layout: Box<ParagraphLayout>,
         location: Location,
         page_field: bool,
         /// Its top border where it starts its box, its bottom border or the border between
@@ -3087,8 +3096,8 @@ impl<'d> Stacked<'d> {
     }
 }
 
-/// Lays out `blocks`, a cell's content, one under the other, `width` wide, on
-/// `background`, as a header stacks its paragraphs: the space above the first and below the
+/// Lays out `blocks`, a cell's content, one under the other, `width` wide, `narrower` less
+/// than the cell's margins leave them, on `background`, as a header stacks its paragraphs: the space above the first and below the
 /// last, but no automatic one ([`paragraph::first_space_before`],
 /// [`paragraph::last_space_after`]), and between each two, all in its height; each nested
 /// table band by band.
@@ -3097,7 +3106,7 @@ impl<'d> Stacked<'d> {
 /// 2013's mode; a hypothesis for earlier modes).
 fn stack<'d>(
     blocks: &'d [Block],
-    (width, background): (Pt, Option<Color>),
+    ((width, narrower), background): ((Pt, Pt), Option<Color>),
     labels: &mut Labels<'_>,
     location: &mut Location,
     context: &mut Context<'d, '_, '_>,
@@ -3150,7 +3159,7 @@ fn stack<'d>(
                 let layout = paragraph::lay_out_in_cell(
                     document,
                     (paragraph, label),
-                    width,
+                    (width, narrower),
                     (&mut *context.fonts, &mut *context.shaper),
                     location,
                     context.values,
@@ -3210,7 +3219,7 @@ fn stack<'d>(
                 }
                 stacked.parts.push(Part::Paragraph {
                     paragraph,
-                    layout,
+                    layout: Box::new(layout),
                     location: location.clone(),
                     page_field: has_page_field(blocks.get(index..=index).unwrap_or(&[])),
                     borders: Box::new((borders, joined)),
@@ -3271,10 +3280,11 @@ fn stack<'d>(
 }
 
 /// The narrowest and the widest `blocks`, the content of a cell, are laid out: those of
-/// their widest paragraph or nested table (Word's renders of `E-table-autofit-*`). Each
-/// paragraph takes its label from `labels`; `location` is the cell's, for the report.
+/// their widest paragraph or nested table (Word's renders of `E-table-autofit-*`). The
+/// borders of the cell leave them `narrower` less room than its margins do. Each paragraph
+/// takes its label from `labels`; `location` is the cell's, for the report.
 fn block_widths<'d>(
-    blocks: &'d [Block],
+    (blocks, narrower): (&'d [Block], Pt),
     labels: &mut Labels<'_>,
     location: &mut Location,
     context: &mut Context<'d, '_, '_>,
@@ -3290,7 +3300,7 @@ fn block_widths<'d>(
                     (paragraph, label),
                     (&mut *context.fonts, &mut *context.shaper),
                     location,
-                    context.values,
+                    (context.values, narrower),
                 );
                 (min.0, max.0)
             }
@@ -5652,6 +5662,121 @@ mod tests {
             let laid = |margins| beside_borders((new, TableLayout::Fixed), triple, margins, false);
             assert_eq!(laid(margins), laid(wanted));
         }
+    }
+
+    #[test]
+    fn a_horizontal_rule_in_a_cell_is_between_its_borders() {
+        use crate::ir::{
+            AnchorHorizontalAlign as At, InlineObject, Insets, LineRoom, ObjectContent, Shape,
+            ShapeGeometry, Size,
+        };
+        // A rule in a cell of 120 pt, given for the room inside its margins, aligned `at` in it:
+        // as wide as `share` of that room, or 200 pt wide without one, as from Word 2013 on.
+        // Where the rule starts from the first grid line and how wide it is, the columns, and
+        // whether the report says that an object is wider than its line.
+        let red = Color::rgb(255, 0, 0);
+        let laid_out = |(mode, layout): (CompatMode, TableLayout),
+                        border: BorderSide,
+                        margin: f64,
+                        (at, share): (At, Option<f64>),
+                        follows: bool| {
+            let (document, style) = document(mode);
+            let room = 120.0 - 2.0 * margin;
+            let width = share.map_or(200.0, |share| room * share);
+            let left = match at {
+                At::Center => (room - width) / 2.0,
+                At::Right => room - width,
+                _ => 0.0,
+            };
+            let effects = Insets::default()
+                .with_left(Pt(left))
+                .with_right(Pt(room - width - left));
+            let line_room = LineRoom::default()
+                .with_alignment(at)
+                .with_scales(share.is_some());
+            let shape = Shape::new(ShapeGeometry::Rectangle).with_fill(Some(red));
+            let rule =
+                InlineObject::new(ObjectContent::Shape(shape), Size::new(Pt(width), Pt(2.0)))
+                    .with_effect_extent(effects)
+                    .with_line_room(follows.then_some(line_room));
+            let rule = Paragraph::new(style).with_inlines([Inline::Object(rule)]);
+            let margins = CellMargins::default()
+                .with_start(Pt(margin))
+                .with_end(Pt(margin));
+            let table = Table::default()
+                .with_grid([Pt(120.0); 2])
+                .with_props(
+                    TableProps::default()
+                        .with_layout(layout)
+                        .with_cell_margins(margins),
+                )
+                .with_rows([row(vec![
+                    cell(vec![rule.into()]).with_borders(boxed(border)),
+                    cell(vec![lines(style, 1, "A")]).with_borders(boxed(border)),
+                ])]);
+            let (at, bands) = laid(&document, &table, (400.0, &[]));
+            let drawn = bands.iter().flat_map(|band| &band.items);
+            let mut rules = drawn.filter_map(|item| match item {
+                DisplayItem::Rect {
+                    at, width, color, ..
+                } if *color == red => Some((at.x.0, width.0)),
+                _ => None,
+            });
+            let (x, width) = rules.next().expect("a rule");
+            let round = |at: f64| (at * 1000.0).round() / 1000.0;
+            let columns: Vec<f64> = at.windows(2).map(|pair| round(pair[1] - pair[0])).collect();
+            let past = reported(&document, &table, 400.0)
+                .iter()
+                .any(|message| message.contains("an inline object is wider than its line"));
+            ((round(x - at[0]), round(width)), columns, past)
+        };
+        let (old, new) = (CompatMode::Word2010, CompatMode::Word2013);
+        let half = Some(0.5);
+        for (mode, kind, border, margin, inner) in [
+            (old, BorderStyle::Triple, 3.0, 5.4, 7.5),
+            (new, BorderStyle::Triple, 3.0, 5.4, 7.5),
+            (old, BorderStyle::Double, 6.0, 5.4, 9.0),
+            (new, BorderStyle::Single, 0.5, 0.0, 0.25),
+            // Borders inside the margins, and one the text of earlier modes starts under.
+            (old, BorderStyle::Triple, 1.5, 5.4, 5.4),
+            (new, BorderStyle::Single, 6.0, 5.4, 5.4),
+            (old, BorderStyle::Single, 12.0, 5.4, 5.4),
+        ] {
+            let border = side(kind, border);
+            let room = 120.0 - 2.0 * inner;
+            for (at, share, start, width) in [
+                (At::Left, Some(1.0), 0.0, room),
+                (At::Center, Some(1.0), 0.0, room),
+                (At::Left, half, 0.0, room / 2.0),
+                (At::Center, half, room / 4.0, room / 2.0),
+                (At::Right, half, room / 2.0, room / 2.0),
+                // Out past the end, on both sides alike, and past the start.
+                (At::Left, None, 0.0, 200.0),
+                (At::Center, None, room / 2.0 - 100.0, 200.0),
+                (At::Right, None, room - 200.0, 200.0),
+            ] {
+                let case = format!("{kind:?} {mode:?} {margin} {at:?} {share:?}");
+                let laid =
+                    |layout, margin| laid_out((mode, layout), border, margin, (at, share), true);
+                let (found, columns, past) = laid(TableLayout::Fixed, margin);
+                assert!((found.0 - inner - start).abs() < 0.002, "{case}: {found:?}");
+                assert!((found.1 - width).abs() < 0.002, "{case}: {found:?}");
+                assert_eq!((columns, past), (vec![120.0; 2], false), "{case}");
+                // A column fitted to its content is as wide as with margins of that width.
+                let fitted = laid(TableLayout::Autofit, margin);
+                assert_eq!(fitted, laid(TableLayout::Autofit, inner), "{case}");
+                assert_eq!((fitted.1[0], fitted.2), (120.0, false), "{case}");
+            }
+        }
+        // Any other object as wide as the room inside the margins runs over the border.
+        let triple = side(BorderStyle::Triple, 3.0);
+        let fixed = (old, TableLayout::Fixed);
+        let other = laid_out(fixed, triple, 5.4, (At::Left, Some(1.0)), false);
+        assert_eq!((other.0, other.2), ((7.5, 109.2), true));
+        // Borders that leave no room at all: a rule of no width, or one still as wide.
+        let wide = side(BorderStyle::Triple, 30.0);
+        let (found, _, past) = laid_out(fixed, wide, 5.4, (At::Right, None), true);
+        assert_eq!((found, past), ((75.0 - 200.0, 200.0), false));
     }
 
     #[test]

@@ -185,7 +185,9 @@ impl<'a> Translator<'a> {
     /// - It is aligned in the room of its paragraph, in the cell or the box, and sticks out
     ///   of it where it is wider: past the end aligned left, past the start aligned right,
     ///   on both sides alike centred, and past the page's edge too. In its line it takes
-    ///   that room, whatever its width, so that a table keeps its columns.
+    ///   that room, whatever its width, so that a table keeps its columns. Beside borders
+    ///   that reach further into the cell than its margins, that is the room they leave the
+    ///   text, which the layout works out ([`ir::LineRoom`]): a hypothesis until a Word render.
     ///
     /// Before mode 15 it is as wide as the room of its paragraph, in the cell or the box, or
     /// its share of that. No reference shows those modes: LibreOffice's
@@ -228,10 +230,10 @@ impl<'a> Translator<'a> {
             .map_or_else(|| whole * rule.share().unwrap_or(1.0), |width| width.0);
         // What the rule leaves of the room, negative where it sticks out.
         let free = room - width;
-        let left = match rule.align() {
-            AnchorHorizontalAlign::Center => free / 2.0,
-            AnchorHorizontalAlign::Right => free,
-            _ => 0.0,
+        let (left, alignment) = match rule.align() {
+            AnchorHorizontalAlign::Center => (free / 2.0, ir::AnchorHorizontalAlign::Center),
+            AnchorHorizontalAlign::Right => (free, ir::AnchorHorizontalAlign::Right),
+            _ => (0.0, ir::AnchorHorizontalAlign::Left),
         };
         let fill = rule.fill().and_then(|fill| {
             if fill.opacity() < 1.0 || fill.kind() != FillKind::Solid {
@@ -256,12 +258,16 @@ impl<'a> Translator<'a> {
             .with_left(Pt(left))
             .with_right(Pt(free - left))
             .with_bottom(Pt(-RULE_BELOW_BASELINE.0));
+        let line_room = ir::LineRoom::default()
+            .with_alignment(alignment)
+            .with_scales(mode < CompatibilityMode::WORD_2013 && rule.own_width().is_none());
         Some(
             ir::InlineObject::new(
                 ir::ObjectContent::Shape(shape),
                 ir::Size::new(Pt(width), height),
             )
             .with_effect_extent(effect_extent)
+            .with_line_room(Some(line_room))
             .into(),
         )
     }

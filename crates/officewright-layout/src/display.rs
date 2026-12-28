@@ -1968,7 +1968,7 @@ impl Painting<'_, '_, '_> {
         if takes_turned_room(object.content(), object.size()) {
             self.report_room_of_upright_frame();
         }
-        let extent = object.effect_extent();
+        let (size, extent) = object.placed(self.layout.narrower);
         let raise = if object.raised_by_space_before() {
             raise
         } else {
@@ -1978,7 +1978,7 @@ impl Painting<'_, '_, '_> {
             x: Pt(x + extent.left().0),
             y: Pt(top + extent.top().0 - raise),
         };
-        self.content(item, object.content(), (at, object.size()), out);
+        self.content(item, object.content(), (at, size), out);
     }
 
     fn report_room_of_upright_frame(&mut self) {
