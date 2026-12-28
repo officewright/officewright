@@ -12809,6 +12809,59 @@ mod tests {
     }
 
     #[test]
+    fn a_box_goes_on_under_a_paragraph_where_a_header_is_cut_inside_the_next() {
+        use crate::ir::BorderStyle::{Double, Triple};
+        // A header too tall for its page, of paragraphs of two lines of 20 pt in one box, from
+        // 10 pt down to 90: the first paragraph whole and one line of the second. The border
+        // between the two closes the inner frames, as inside a page, and the side borders end
+        // with that line, with nothing across under it.
+        for (style, count, between, end) in [
+            (
+                Double,
+                3.0,
+                vec!["#.#####", "#......", "#.#####"],
+                "#.#....",
+            ),
+            (
+                Triple,
+                5.0,
+                vec!["#.#.###", "#.#....", "#.#####", "#.#....", "#.#.###"],
+                "#.#.#..",
+            ),
+        ] {
+            let document = document(|text| {
+                let props = spacing(0.0, 0.0).with_borders(box_of(style, style));
+                let paragraphs = (0..15).map(|_| lines(text, 2, props.clone()));
+                let set =
+                    HeaderFooterSet::default().with_primary(paragraphs.collect::<Vec<Block>>());
+                let section = Section::new(close_frames()).with_headers(set);
+                vec![section.with_blocks(vec![lines(text, 1, spacing(0.0, 0.0))])]
+            });
+            let (laid, _) = laid(&document, 10);
+            let laid = laid.expect("pages");
+            let page = &laid.pages[0];
+            // The three lines of the header and the one of the body.
+            assert_eq!(run_baselines(page).len(), 4, "{style:?}");
+            let width = count * 0.48;
+            let out = 1.5 + 0.96 + width;
+            let (left, right) = (20.0 - out, 280.0 + out);
+            let top = 10.0 + width + 0.96 + 40.0 + 0.96;
+            let rows = between.len();
+            let gap = red_squares(page, (left, top), (7, rows));
+            assert_eq!(gap, between, "{style:?}");
+            let red = officewright_core::Color::rgb(255, 0, 0);
+            let ends = rects_of(page, red).into_iter().map(|rect| rect.1 + rect.3);
+            let ends = ends.fold(0.0, f64::max);
+            assert!(
+                all_close(&[ends], &[top + width + 20.0]),
+                "{style:?}: {ends}"
+            );
+            let [corner, _] = lower_corners(page, left, right, 3);
+            assert_eq!(corner, [end, end, end, "......."], "{style:?}");
+        }
+    }
+
+    #[test]
     fn the_lines_of_a_box_around_paragraphs_are_nested_frames() {
         use crate::ir::{Border, BorderStyle, ParagraphBorders};
         // Two paragraphs of one line in a box, the corner at its top left, its bottom right and
