@@ -2376,9 +2376,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         )?;
         let bottom = self.notes_top()?;
         let mut items = Vec::new();
+        let edges = self.current_page_box();
         for (table, place) in tables.into_iter().flatten().zip(&places) {
             let mut drawn = table.drawn.items;
             tables::shift(&mut drawn, place.at.0, place.at.1);
+            if let Some(edges) = &edges {
+                self.report_past_page_edge(&flowed.location, &drawn, edges);
+            }
             items.append(&mut drawn);
         }
         tables::report_bar(paragraph, &flowed.location, self.fonts);
@@ -3852,6 +3856,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             table_position(&position, &page, (left, right, height), at.y.0);
                         let mut table = drawn.items.clone();
                         tables::shift(&mut table, x, y);
+                        self.report_past_page_edge(&part.location, &table, &page);
                         items.extend(table);
                         frames.push(TableFrame::new(&position, (x, y), (left, right), height));
                         tables.push(FrameTable {

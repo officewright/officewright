@@ -15,7 +15,7 @@
 //! reference shows such a table: Word cuts it too, but may have text beside its last rows.
 
 use super::{Body, Flowed, Page, PageSink, Pager, Repeats, page_box};
-use crate::display::{self, PageBox};
+use crate::display::{self, DisplayItem, PageBox};
 use crate::error::Result;
 use crate::ir::{PageSetup, TablePosition, VerticalReference};
 use crate::report::{Location, ReportKind};
@@ -231,7 +231,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     }
 
     /// The current page's box, by the section it started in.
-    fn current_page_box(&self) -> Option<PageBox> {
+    pub(super) fn current_page_box(&self) -> Option<PageBox> {
         let page = self.pages.last()?;
         let setup = self
             .document
@@ -353,6 +353,24 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         }
     }
 
+    /// Reports, once, a floating table whose `items` are partly past the edge of `page`.
+    pub(super) fn report_past_page_edge(
+        &mut self,
+        location: &Location,
+        items: &[DisplayItem],
+        page: &PageBox,
+    ) {
+        if past_page_edge(items, page) {
+            self.fonts.report_once(
+                ReportKind::Overflow,
+                location,
+                "a floating table wider or taller than its page reaches past an edge of it, \
+                 and its text there does not show"
+                    .to_owned(),
+            );
+        }
+    }
+
     /// Reports, once, a floating table of the header or footer of `page` that its text from
     /// `top` to `bottom`, of the body or its footnotes, runs over.
     pub(super) fn report_over_frame_tables(&mut self, page: &Page, (top, bottom): (f64, f64)) {
@@ -368,6 +386,25 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             );
         }
     }
+}
+
+/// Whether text of `items`, those of a floating table on its page, is past an edge of
+/// `page`, where no reader sees it: a table wider or taller than the page reaches there.
+fn past_page_edge(items: &[DisplayItem], page: &PageBox) -> bool {
+    items.iter().any(|item| {
+        let DisplayItem::Glyphs(run) = item else {
+            return false;
+        };
+        let start = run.origin.x.0;
+        let end = run
+            .clusters
+            .iter()
+            .flat_map(|cluster| &cluster.glyphs)
+            .last()
+            .map_or(start, |glyph| start + glyph.x.0);
+        let (above, below) = (run.origin.y.0 < 0.0, run.origin.y.0 > page.height);
+        start < -super::EPSILON || end > page.width + super::EPSILON || above || below
+    })
 }
 
 /// Those of `tables`, floating tables of the header or footer of a page, that reach into

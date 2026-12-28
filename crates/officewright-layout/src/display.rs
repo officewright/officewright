@@ -489,12 +489,21 @@ pub(crate) fn table_position(
         HorizontalPlacement::Offset(_) => true,
         HorizontalPlacement::Align(align) => on_page(align, page) == AnchorHorizontalAlign::Left,
     };
-    let y = if y + height > page.height {
-        y.min((page.height - height).max(0.0))
+    let x = if from_edge { x } else { x - left };
+    // A table that fits the page is kept on it, as Word keeps floating objects there (a
+    // hypothesis until a Word render of a table past an edge of its page); a taller one
+    // ends at the page's bottom at most.
+    let x = if right - left <= page.width {
+        x.min(page.width - right).max(-left)
     } else {
-        y
+        x
     };
-    (if from_edge { x } else { x - left }, y)
+    let y = if height <= page.height {
+        y.min(page.height - height).max(0.0)
+    } else {
+        y.min(0.0)
+    };
+    (x, y)
 }
 
 /// How a tab's leader is drawn: the family it asks for, its style, the size it is

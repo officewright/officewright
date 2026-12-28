@@ -1171,13 +1171,13 @@ fn a_table_of_the_text_starts_below_a_floating_table_it_would_run_into() {
     // paragraph of one line, and a table of the text after that. It starts where the
     // floating one ends with its distance to the text, at 75, or beside it where they
     // are apart.
-    let laid = |x: f64, width: f64| {
+    let laid_beside = |x: f64, width: f64, floating_width: f64| {
         let (pages, report) = body(|style| {
             let below = Insets::default().with_bottom(Pt(5.0));
             vec![
                 floating(
                     style,
-                    (100.0, 50.0),
+                    (floating_width, 50.0),
                     from_text(x, 0.0).with_distances(below),
                 ),
                 words(style, 1),
@@ -1190,6 +1190,7 @@ fn a_table_of_the_text_starts_below_a_floating_table_it_would_run_into() {
         let last = parts.last().map(|part| part.1);
         (tables(&pages[0])[1..].to_vec(), last)
     };
+    let laid = |x: f64, width: f64| laid_beside(x, width, 100.0);
     assert_eq!(
         laid(160.0, 170.0),
         (
@@ -1206,7 +1207,7 @@ fn a_table_of_the_text_starts_below_a_floating_table_it_would_run_into() {
     );
     // One at its left, ending where it starts.
     assert_eq!(
-        laid(-100.0, 160.0),
+        laid_beside(-20.0, 160.0, 20.0),
         (
             vec![[20.0, 40.0, 180.0, 60.0], [20.0, 60.0, 180.0, 80.0]],
             Some(96.0)
@@ -1760,4 +1761,75 @@ fn a_table_that_starts_below_several_floating_tables_is_laid_out_once() {
     let laid = crate::tables::BANDS_LAID.with(std::cell::Cell::get);
     // The floating tables' one band each, and the table of the text's.
     assert_eq!(laid, 4);
+}
+
+#[test]
+fn a_floating_table_placed_past_an_edge_of_the_page_is_kept_on_it() {
+    // Past the right, the left and the top edge of a page 300 by 200, in the body, in a
+    // header, and aligned at the bottom of margins the table is taller than.
+    let off = |position: TablePosition| {
+        let (pages, report) =
+            body(|style| vec![floating(style, (100.0, 40.0), position), line(style, "A")]);
+        assert_eq!(report, []);
+        tables(&pages[0])[0]
+    };
+    assert_eq!(off(on_page(1000.0, 100.0)), [200.0, 100.0, 300.0, 140.0]);
+    assert_eq!(off(on_page(-1000.0, 100.0)), [0.0, 100.0, 100.0, 140.0]);
+    assert_eq!(off(from_text(0.0, -1000.0)), [20.0, 0.0, 120.0, 40.0]);
+    let bottom = from(
+        (
+            HorizontalReference::Page,
+            HorizontalPlacement::Offset(Pt(30.0)),
+        ),
+        (
+            VerticalReference::Margin,
+            VerticalPlacement::Align(AnchorVerticalAlign::Bottom),
+        ),
+    );
+    let (pages, _) = body(|style| vec![floating(style, (100.0, 190.0), bottom), line(style, "A")]);
+    assert_eq!(tables(&pages[0])[0], [30.0, 0.0, 130.0, 190.0]);
+    let (page, report) = header_page(CompatMode::Word2013, |style| {
+        let table = floating(style, (100.0, 40.0), on_page(1000.0, -50.0));
+        vec![table, line(style, "H")]
+    });
+    assert_eq!(tables(&page)[0], [200.0, 0.0, 300.0, 40.0]);
+    // The table now reaches into the body, which the header's report says.
+    assert_eq!(report.len(), 1);
+}
+
+#[test]
+fn a_floating_table_wider_than_the_page_with_text_past_its_edge_is_reported() {
+    // Its second column starts 320 pt from the page's left edge. The same table in a header
+    // is reported too, and one whose text is all on the page is not.
+    let wide = |x: f64, text_in_last: bool| {
+        move |style| {
+            let cell = |content: &str| Cell::default().with_blocks([line(style, content)]);
+            let last = if text_in_last { cell("T") } else { cell("") };
+            let rows = vec![Row::default().with_cells([cell("T"), last])];
+            let table = table_of(rows, 300.0, Some(on_page(x, 50.0))).with_grid([Pt(300.0); 2]);
+            Block::from(table)
+        }
+    };
+    let past = "a floating table wider or taller than its page reaches past an edge of it, \
+                and its text there does not show";
+    let lay_body = |text_in_last| {
+        let document = document(CompatMode::Word2013, |style| {
+            vec![
+                Section::new(setup())
+                    .with_blocks([wide(20.0, text_in_last)(style), line(style, "A")]),
+            ]
+        });
+        let (_, report) = lay(&document);
+        report
+            .entries()
+            .iter()
+            .filter(|entry| entry.message() == past)
+            .count()
+    };
+    assert_eq!((lay_body(true), lay_body(false)), (1, 0));
+    let document = document(CompatMode::Word2013, |style| {
+        headed(style, vec![wide(20.0, true)(style), line(style, "H")])
+    });
+    let (_, report) = lay(&document);
+    assert!(report.entries().iter().any(|entry| entry.message() == past));
 }
