@@ -2225,8 +2225,9 @@ mod tests {
             assert_eq!(err.to_string(), message, "{matrix:?}");
         }
         assert!(page.content.is_empty() && page.images.things().is_empty());
-        // The least and the largest sides, turned, are within it.
-        let turn = |side: f64| (side * 0.3_f64.cos(), side * 0.3_f64.sin());
+        // The least and the largest sides, turned, are within it, though rounding leaves
+        // these a hair less than 0.01 pt apart.
+        let turn = |side: f64| (side * 0.2_f64.cos(), side * 0.2_f64.sin());
         let ((a, b), (d, c)) = (turn(30000.0), turn(0.01));
         page.draw_image_placed(&image, [a, b, -c, d, 0.0, 0.0])
             .unwrap();
