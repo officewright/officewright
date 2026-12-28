@@ -5,7 +5,8 @@ use crate::ir::{Border, BorderStyle};
 
 /// How wide the thin lines and the gaps of a border with small gaps are, in points, whatever
 /// the width of the border. Word's render of `E-table-border-strokes` shows it for borders of
-/// 0.5 and 1.5 pt; that wider ones have the same is a hypothesis until a Word render.
+/// 0.5 and 1.5 pt; that narrower and wider ones have the same is a hypothesis until a Word
+/// render.
 const SMALL_GAP: f64 = 0.75;
 
 /// One line of a border.
@@ -38,13 +39,6 @@ impl Strokes {
     /// Whether the border has several lines.
     pub(crate) fn several(&self) -> bool {
         self.last.is_some()
-    }
-
-    /// The lines in order.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = Stroke> {
-        [Some(self.first), self.middle, self.last]
-            .into_iter()
-            .flatten()
     }
 }
 
@@ -161,7 +155,11 @@ mod tests {
         for (style, width, expected) in cases {
             let border = Border::default().with_style(style).with_width(Pt(width));
             let lines = strokes(&border, border_measure);
-            let drawn: Vec<(f64, f64)> = lines.iter().map(|line| (line.at, line.width)).collect();
+            let drawn: Vec<(f64, f64)> = [Some(lines.first), lines.middle, lines.last]
+                .into_iter()
+                .flatten()
+                .map(|line| (line.at, line.width))
+                .collect();
             let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
             assert!(
                 drawn.len() == expected.len()

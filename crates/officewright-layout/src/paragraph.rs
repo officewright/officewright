@@ -316,14 +316,15 @@ fn lay_out_box(
             );
         }
         // Its borders' room, as in the body (#597).
-        let (top_border, bottom_border, _) = box_borders(
+        let (room_above, room_below) = box_borders(
             box_neighbour(text_box, index.checked_sub(1)),
             inner.props(),
             box_neighbour(text_box, index.checked_add(1)),
-        );
-        height += top_border.map_or(0.0, border_room);
+        )
+        .rooms();
+        height += room_above;
         let top = height;
-        height += layout.height().0 + bottom_border.map_or(0.0, border_room);
+        height += layout.height().0 + room_below;
         paragraphs.push((index, layout, top));
         above = Some(inner);
     }
@@ -566,6 +567,26 @@ pub(crate) fn border_room_below(props: &ParagraphProps, below: Option<&Paragraph
     border.map_or(0.0, border_room)
 }
 
+/// The borders a paragraph draws above and below its lines, and whether the paragraphs above
+/// and below it share its box.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BoxBorders {
+    pub(crate) top: Option<Border>,
+    /// The bottom border of the box, or the border between this paragraph and the next one in
+    /// it where `shares_below`.
+    pub(crate) bottom: Option<Border>,
+    pub(crate) shares_above: bool,
+    pub(crate) shares_below: bool,
+}
+
+impl BoxBorders {
+    /// The room the top and the bottom border take.
+    pub(crate) fn rooms(&self) -> (f64, f64) {
+        let room = |border: Option<Border>| border.map_or(0.0, border_room);
+        (room(self.top), room(self.bottom))
+    }
+}
+
 /// The borders a paragraph with `props` draws in a story where the paragraph `above` it
 /// and the paragraph `below` it are its neighbours, as in the body (`Pager::place`,
 /// `Pager::put`): its top border unless the paragraph above shares its box, its bottom
@@ -575,16 +596,20 @@ pub(crate) fn box_borders(
     above: Option<&ParagraphProps>,
     props: &ParagraphProps,
     below: Option<&ParagraphProps>,
-) -> (Option<Border>, Option<Border>, bool) {
+) -> BoxBorders {
     let borders = props.borders();
     let shares_above = above.is_some_and(|above| same_border_box(above, props));
-    let top = borders.top().filter(|_| !shares_above);
-    let bottom = if below.is_some_and(|below| same_border_box(props, below)) {
-        borders.between()
-    } else {
-        borders.bottom()
-    };
-    (top, bottom, shares_above)
+    let shares_below = below.is_some_and(|below| same_border_box(props, below));
+    BoxBorders {
+        top: borders.top().filter(|_| !shares_above),
+        bottom: if shares_below {
+            borders.between()
+        } else {
+            borders.bottom()
+        },
+        shares_above,
+        shares_below,
+    }
 }
 
 /// The room `border` takes across its line: its lines and the gaps between them

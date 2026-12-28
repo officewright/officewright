@@ -2342,7 +2342,7 @@ mod tests {
         let required = features::Class::Required;
         for (properties, run, expected) in [
             (
-                border("top", "thinThickSmallGap"),
+                border("top", "thinThickLargeGap"),
                 text.to_owned(),
                 vec![features::Class::NotRequired],
             ),
@@ -2353,6 +2353,7 @@ mod tests {
             ),
             (border("top", "double"), text.to_owned(), vec![]),
             (border("top", "thick"), text.to_owned(), vec![]),
+            (border("top", "thinThickSmallGap"), text.to_owned(), vec![]),
             (
                 border("bar", "single"),
                 text.to_owned(),

@@ -28,7 +28,7 @@ use crate::ir::{
 use crate::itemize::{FieldValues, Item};
 use crate::lists::Label;
 use crate::pages;
-use crate::paragraph::{self, ParagraphLayout};
+use crate::paragraph::{self, BoxBorders, ParagraphLayout};
 use crate::report::{Location, ReportKind, Step};
 use crate::shape::Shaper;
 
@@ -419,7 +419,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                     location.push(step);
                 }
                 let (min, max) = block_widths(cell.blocks(), &mut labels, &mut location, context);
-                let margins = self.margins(cell);
+                let margins = self.content_margins(row, placed, cell);
                 let sides = margins.start().0 + margins.end().0;
                 // A cell that keeps its content on one line (`w:noWrap`) needs its widest
                 // line where the table fits its columns, when its preferred width is auto or
@@ -789,7 +789,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         labels: &mut Labels<'_>,
         context: &mut Context<'d, '_, '_>,
     ) -> LaidCell<'d> {
-        let margins = self.margins(cell).with_top(top);
+        let margins = self.content_margins(row, placed, cell).with_top(top);
         let width = self.content_width(placed, &margins);
         let mut location = self.location.clone();
         for step in [
@@ -1744,6 +1744,39 @@ impl<'d, 'l> Prepared<'d, 'l> {
             .unwrap_or_else(|| self.table.props().cell_margins())
     }
 
+    /// The margins of the content of `cell`, which `placed` places in row `row`: its own, those
+    /// at its start and its end at least as wide as the half of the border there that lies in
+    /// the cell, so that its lines are beside the text.
+    ///
+    /// In Word 2013's mode text starts at the inner edge of a border that reaches further into
+    /// the cell than its margin: in cells without a margin, beside borders of 0.5 pt whose
+    /// middles are at 72.25 and 172.25 pt, at 72.50 and 172.58 (Word's render of
+    /// `E-table-indent-15`, table C; that of `E-table-cell-margins-nil`, case 02, shows the
+    /// same). In earlier modes it starts at the margin, over that half of a border of one line
+    /// (`E-table-indent-14`, table C: at 72.02 and 171.98, in the middle of the borders).
+    /// Hypotheses until a Word render: the same at the end of a cell; for borders of several
+    /// lines, in earlier modes too, where their lines would else be drawn over the text; for
+    /// the widest of the borders beside rows merged into one cell; and in what a column needs
+    /// for its content.
+    fn content_margins(&self, row: usize, placed: &Placed, cell: &Cell) -> CellMargins {
+        let margins = self.margins(cell);
+        let rows = match placed.merge {
+            Merge::Spans(count) => count,
+            _ => 1,
+        };
+        let beside = |margin: Pt, line: usize| {
+            let rows = row..row.saturating_add(rows).min(self.vertical.len());
+            let borders = rows.filter_map(|row| self.vertical_border(row, line));
+            let halves = borders
+                .filter(|border| self.borders_inside || lines_of(border).several())
+                .map(|border| across(border) / 2.0);
+            Pt(halves.fold(margin.0, f64::max))
+        };
+        margins
+            .with_start(beside(margins.start(), placed.columns.start))
+            .with_end(beside(margins.end(), placed.columns.end))
+    }
+
     /// The least height of row `row`, whose height rule says at least `least`, below its
     /// top border: Word adds the cells' top and bottom margins to it, and the border, which
     /// [`thickness`](Self::thickness) gives. Its render of
@@ -1791,7 +1824,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
         borders.get(index).map(|(_, border)| border)
     }
 
-    /// The width of a cell's content: its columns less its margins.
+    /// The width of a cell's content: its columns less `margins`, those of its content
+    /// ([`Self::content_margins`]).
     fn content_width(&self, placed: &Placed, margins: &CellMargins) -> Pt {
         let (left, right) = self.cell_edges(placed);
         Pt((right - left - margins.start().0 - margins.end().0).max(0.0))
@@ -1918,7 +1952,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
             self.vertical_border(0, line)
                 .filter(|_| self.borders_inside)
                 .map_or(0.0, |border| match border.style() {
-                    // Of a double border only half of one of its lines counts.
+                    // Half of one of its lines, less than the half of its room that lies
+                    // outside the grid: it falls short of the edge by a line's width (#887).
                     BorderStyle::Double => border.width().0 / 2.0,
                     _ => across(border) / 2.0,
                 })
@@ -2725,7 +2760,7 @@ enum Part<'d> {
         /// Its top border where it starts its box, its bottom border or the border between
         /// it and the next paragraph of its box, and the space above it through which its
         /// side borders reach where the paragraph above shares its box (#597).
-        borders: Box<(Option<Border>, Option<Border>, f64)>,
+        borders: Box<(BoxBorders, f64)>,
     },
     /// A nested table: what each of its bands draws, and the line below each, which
     /// closes it where a page ends under it; with whether it has a `PAGE` field.
@@ -2965,13 +3000,14 @@ impl<'d> Stacked<'d> {
                     borders,
                     ..
                 }) => {
-                    let (top_border, bottom_border, joined) = **borders;
+                    let (mut borders, joined) = **borders;
                     let lines = first.index..last.index + 1;
                     // The borders of the lines this piece of the row holds: the top border
                     // with its first line, the bottom one with its last.
-                    let top_border = top_border.filter(|_| first.index == 0);
-                    let bottom_border =
-                        bottom_border.filter(|_| last.index + 1 >= layout.lines.len());
+                    borders.top = borders.top.filter(|_| first.index == 0);
+                    borders.bottom = borders
+                        .bottom
+                        .filter(|_| last.index + 1 >= layout.lines.len());
                     // The side borders reach up through the space above only to a paragraph
                     // of the same box that this piece holds too.
                     let joined = if first.index == 0 && at > units.start {
@@ -3002,19 +3038,14 @@ impl<'d> Stacked<'d> {
                     let gap = painting.paint_shading(
                         lines.clone(),
                         origin,
-                        (top_border, bottom_border),
+                        (borders.top, borders.bottom),
                         above.map(|above| (above, joined)),
                         &mut items,
                     );
                     if let Some(gap) = gap {
                         gap.lay(&mut items);
                     }
-                    painting.paint_borders(
-                        lines.clone(),
-                        origin,
-                        (top_border, bottom_border, joined),
-                        &mut items,
-                    );
+                    painting.paint_borders(lines.clone(), origin, (&borders, joined), &mut items);
                     painting.paint(lines, origin, &mut items);
                 }
                 Some(Part::Table {
@@ -3113,13 +3144,9 @@ fn stack<'d>(
                     Some(Block::Paragraph(below)) => Some(below.props()),
                     _ => None,
                 };
-                let (top_border, bottom_border, shares_above) =
-                    paragraph::box_borders(above.map(Paragraph::props), props, below);
-                let joined = if shares_above { space } else { 0.0 };
-                let rooms = (
-                    top_border.map_or(0.0, paragraph::border_room),
-                    bottom_border.map_or(0.0, paragraph::border_room),
-                );
+                let borders = paragraph::box_borders(above.map(Paragraph::props), props, below);
+                let joined = if borders.shares_above { space } else { 0.0 };
+                let rooms = borders.rooms();
                 let layout = paragraph::lay_out_in_cell(
                     document,
                     (paragraph, label),
@@ -3186,7 +3213,7 @@ fn stack<'d>(
                     layout,
                     location: location.clone(),
                     page_field: has_page_field(blocks.get(index..=index).unwrap_or(&[])),
-                    borders: Box::new((top_border, bottom_border, joined)),
+                    borders: Box::new((borders, joined)),
                 });
                 above = Some(paragraph);
             }
@@ -3937,7 +3964,7 @@ mod tests {
 
     use super::*;
     use crate::ir::{
-        BreakClear, CellBorders, DocumentSettings, Inline, LevelAlignment, LineSpacing,
+        Alignment, BreakClear, CellBorders, DocumentSettings, Inline, LevelAlignment, LineSpacing,
         ParagraphProps, Row, RunFonts, RunStyle, RunStyleId, Shading, Spacing, Suffix,
         TableBorders, TableProps,
     };
@@ -5515,6 +5542,246 @@ mod tests {
         };
         assert_eq!(beside(side(BorderStyle::Single, 6.0)), 0);
         assert_eq!(beside(side(BorderStyle::Single, 0.5)), 1);
+    }
+
+    /// Where the cells of a table put their text from the table's first grid line, and how wide
+    /// its columns are: two rows of two cells with `border` on every side and the margins
+    /// `margins` at their start and end, each with a paragraph at the start that wraps, one at
+    /// the end and a table as wide as the cell; the cells of the first column are one where
+    /// `merged`.
+    fn beside_borders(
+        (mode, layout): (CompatMode, TableLayout),
+        border: BorderSide,
+        margins: (f64, f64),
+        merged: bool,
+    ) -> (Vec<(f64, f64, String)>, Vec<f64>) {
+        let (document, style) = document(mode);
+        let at_end = |text| -> Block {
+            Paragraph::new(style)
+                .with_props(
+                    ParagraphProps::default()
+                        .with_alignment(Alignment::End)
+                        .with_spacing(Spacing::default().with_line(LineSpacing::Exact(Pt(20.0)))),
+                )
+                .with_inlines([Inline::text(text, style)])
+                .into()
+        };
+        let one = |merge| {
+            let inner = Table::default()
+                .with_grid([Pt(20.0)])
+                .with_props(TableProps::default().with_width(PreferredWidth::Percent(100.0)))
+                .with_rows([row(vec![cell(vec![at_end("A")])])]);
+            let blocks = vec![
+                lines(style, 1, "A A A A A A A A"),
+                at_end("A"),
+                inner.into(),
+                lines(style, 1, "A"),
+            ];
+            cell(blocks)
+                .with_borders(boxed(border))
+                .with_vertical_merge(merge)
+        };
+        let (first, rest) = if merged {
+            (VerticalMerge::Restart, VerticalMerge::Continue)
+        } else {
+            (VerticalMerge::None, VerticalMerge::None)
+        };
+        let margins = CellMargins::default()
+            .with_start(Pt(margins.0))
+            .with_end(Pt(margins.1));
+        let table = Table::default()
+            .with_grid([Pt(60.0), Pt(80.0)])
+            .with_props(
+                TableProps::default()
+                    .with_layout(layout)
+                    .with_cell_margins(margins),
+            )
+            .with_rows([
+                row(vec![one(first), one(VerticalMerge::None)]),
+                row(vec![one(rest), one(VerticalMerge::None)]),
+            ]);
+        let (at, bands) = laid(&document, &table, (400.0, &[]));
+        let round = |at: f64| (at * 1000.0).round() / 1000.0;
+        let text = bands.iter().flat_map(glyphs);
+        let text = text.map(|(x, y, text)| (round(x - at[0]), round(y), text));
+        let columns = at.windows(2).map(|pair| round(pair[1] - pair[0]));
+        (text.collect(), columns.collect())
+    }
+
+    #[test]
+    fn the_text_of_a_cell_is_beside_its_borders() {
+        // As if the cell had a margin as wide as the half of the border that lies in it, where
+        // that is wider: its text at the start and at the end, the lines it is broken into, a
+        // table in it and the width of a column fitted to it. In modes before Word 2013's a
+        // border of one line leaves the text at the margin.
+        let (old, new) = (CompatMode::Word2010, CompatMode::Word2013);
+        for (kind, width, margin, wanted) in [
+            // `E-table-indent-15` and `-14`, table C.
+            (BorderStyle::Single, 0.5, 0.0, (0.0, 0.25)),
+            (BorderStyle::Single, 0.5, 5.4, (5.4, 5.4)),
+            (BorderStyle::Single, 12.0, 5.4, (5.4, 6.0)),
+            (BorderStyle::Dashed, 3.0, 1.0, (1.0, 1.5)),
+            // One line where Word draws several: as wide as that.
+            (BorderStyle::ThinThickLargeGap, 3.0, 1.0, (1.0, 1.5)),
+            (BorderStyle::Double, 6.0, 5.4, (9.0, 9.0)),
+            (BorderStyle::Double, 3.0, 5.4, (5.4, 5.4)),
+            (BorderStyle::Triple, 1.5, 2.9, (3.75, 3.75)),
+            (BorderStyle::Triple, 3.0, 5.4, (7.5, 7.5)),
+            (BorderStyle::ThinThickSmallGap, 6.0, 0.0, (3.75, 3.75)),
+            (BorderStyle::ThickThinSmallGap, 6.0, 0.0, (3.75, 3.75)),
+        ] {
+            let border = side(kind, width);
+            for (mode, wanted) in [(old, wanted.0), (new, wanted.1)] {
+                for layout in [TableLayout::Fixed, TableLayout::Autofit] {
+                    for merged in [false, true] {
+                        let laid = |margin| {
+                            beside_borders((mode, layout), border, (margin, margin), merged)
+                        };
+                        let own = laid(margin);
+                        let case = format!("{kind:?} {width} {mode:?} {layout:?} {merged}");
+                        assert_eq!(own, laid(wanted), "{case}");
+                        // The first line starts there.
+                        assert_eq!(own.0[0].0, wanted, "{case}");
+                    }
+                }
+            }
+        }
+        // Each side by itself.
+        let triple = side(BorderStyle::Triple, 3.0);
+        for (margins, wanted) in [((5.4, 9.0), (7.5, 9.0)), ((9.0, 5.4), (9.0, 7.5))] {
+            let laid = |margins| beside_borders((new, TableLayout::Fixed), triple, margins, false);
+            assert_eq!(laid(margins), laid(wanted));
+        }
+    }
+
+    #[test]
+    fn a_merged_cell_s_text_is_beside_the_widest_border_of_its_rows() {
+        let (document, style) = document(CompatMode::Word2013);
+        let none = CellBorders::default();
+        let (thin, wide) = (
+            side(BorderStyle::Single, 0.5),
+            side(BorderStyle::Triple, 3.0),
+        );
+        // Three rows, the first two of the first column one cell: a triple border beside the
+        // second or the third, and one between the columns.
+        for (rows, text) in [([thin, wide, thin], 7.5), ([thin, thin, wide], 5.4)] {
+            let merges = [
+                VerticalMerge::Restart,
+                VerticalMerge::Continue,
+                VerticalMerge::None,
+            ];
+            let rows = rows.iter().zip(merges).map(|(border, merge)| {
+                let one = cell(vec![lines(style, 1, "A")])
+                    .with_borders(none.with_start(*border))
+                    .with_vertical_merge(merge);
+                row(vec![one, cell(vec![lines(style, 1, "N")])])
+            });
+            let margins = CellMargins::default().with_start(Pt(5.4)).with_end(Pt(5.4));
+            let table = Table::default()
+                .with_grid([Pt(60.0); 2])
+                .with_props(fixed_props().with_cell_margins(margins))
+                .with_rows(rows.collect::<Vec<_>>());
+            let (at, bands) = laid(&document, &table, (400.0, &[]));
+            let first = bands.iter().flat_map(glyphs).next().expect("text");
+            assert!((first.0 - at[0] - text).abs() < 1e-9, "{first:?} {at:?}");
+        }
+    }
+
+    #[test]
+    fn borders_of_three_lines_close_the_ends_of_other_borders() {
+        // Hypotheses, as in the test above.
+        let none = CellBorders::default();
+        let own = (BorderSide::None, BorderSide::None);
+        let triple = |squares: f64| side(BorderStyle::Triple, squares * SQUARE);
+        let single = |squares: f64| side(BorderStyle::Single, squares * SQUARE);
+        // The lines across reach the outer edges of the single borders they end at.
+        let wide = none
+            .with_top(triple(1.0))
+            .with_start(single(4.0))
+            .with_end(single(4.0));
+        assert_eq!(
+            small_boxes(own, &[&[wide]], false),
+            [
+                "#############",
+                "",
+                "#############",
+                "",
+                "#############",
+                "####.....####",
+                "####.....####",
+                "####.....####",
+                "####.....####",
+                "####.....####",
+            ]
+        );
+        // The line in the middle of a border down ends in that of the border across, though a
+        // single border goes on below it.
+        let above = none.with_bottom(triple(1.0));
+        let rows: [&[_]; 2] = [
+            &[above.with_end(triple(1.0)), above],
+            &[none.with_end(single(1.0)), none],
+        ];
+        assert_eq!(
+            small_boxes(own, &rows, false),
+            [
+                "......#.#.#",
+                "......#.#.#",
+                "......#.#.#",
+                "......#.#.#",
+                "......#.#.#",
+                "......#.#.#",
+                "......#.#.#",
+                "......#.#.#",
+                "......#.#.#",
+                "......#.#.#",
+                "#######.#.########",
+                "........#",
+                "##################",
+                "",
+                "##################",
+                "........#",
+                "........#",
+                "........#",
+                "........#",
+                "........#",
+            ]
+        );
+        // Of two borders across of unlike widths it ends at the far edge of the wider one's
+        // line in the middle.
+        let unlike = [
+            none.with_bottom(triple(1.0)).with_end(triple(1.0)),
+            none.with_bottom(triple(3.0)),
+        ];
+        assert_eq!(
+            small_boxes(own, &[&unlike], false),
+            [
+                "......#.#.#",
+                "......#.#.#",
+                "......#.#.#",
+                "......#.#.#",
+                "......#.#.#",
+                "......#.#.#",
+                "......#.#.#",
+                "......#.#.#",
+                "......#.#.#",
+                "......#.#.#",
+                "......#.#.########",
+                "......#.#.########",
+                "......#.#.########",
+                "......#.#",
+                "......#.#",
+                "#######.#",
+                "........##########",
+                "##################",
+                "........##########",
+                "#########",
+                "........#",
+                "........#",
+                "........##########",
+                ".........#########",
+                ".........#########",
+            ]
+        );
     }
 
     #[test]
@@ -8591,10 +8858,10 @@ mod tests {
     }
 
     #[test]
-    fn a_cell_s_text_runs_between_its_margins_whatever_its_borders() {
+    fn a_cell_s_text_runs_between_its_margins_over_borders_inside_them() {
         // Word's renders of E-table-autofit-*: in Word 2013's mode a cell's text takes its
-        // column less its margins, however thick its borders. Five `A` of 30 pt fit a
-        // column of 40.8 pt with 6 pt borders on one line.
+        // column less its margins where its borders do not reach past them. Five `A` of
+        // 30 pt fit a column of 40.8 pt with 6 pt borders on one line.
         let (document, style) = document(CompatMode::Word2013);
         let table = Table::default()
             .with_grid([Pt(40.8)])

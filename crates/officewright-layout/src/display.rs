@@ -12,7 +12,7 @@ use std::sync::Arc;
 use officewright_core::{Color, Pt};
 use officewright_font::{FaceId, FontFace, GlyphId};
 
-use crate::borders::Strokes;
+use crate::borders::{Stroke, Strokes};
 use crate::edges::{off_page, past_lines};
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
@@ -27,7 +27,7 @@ use crate::itemize::{Item, Itemized, TextRun, drawn_size, script_offset};
 use crate::lines::{EPSILON, Piece, PieceKind, PlacedGlyph, inline_at, no_font};
 use crate::metrics::{TypoRule, line_metrics};
 use crate::paragraph::{
-    ParagraphLayout, border_measure, border_room, border_strokes, own_space_after,
+    BoxBorders, ParagraphLayout, border_measure, border_room, border_strokes, own_space_after,
     own_space_before, same_border_box,
 };
 use crate::report::{Location, ReportKind};
@@ -1079,27 +1079,31 @@ impl Painting<'_, '_, '_> {
     }
 
     /// The paragraph's borders around `lines` of it, the first with its top at `origin.y`,
-    /// in a column whose start edge is at `origin.x`, across the shading's box: the top
-    /// border above them, its space between it and the first line, where `top` says the part
-    /// starts the paragraph's box; the bottom border, or the one between it and the next
-    /// paragraph of its box, below them where `bottom` gives that border; and the side
-    /// borders beside the lines, the room of those two and `joined` above them, the space
-    /// between it and the paragraph above in the same box. The top and bottom borders reach
-    /// the outer edges of the side borders, which close the corners, as Word's references of
-    /// `E-para-shading-borders` and `-sides` show. Word draws single, thick and double
-    /// borders as filled rectangles of their width as it lays them out ([`border_measure`];
-    /// `E-cut-lines-text`), and so are the other borders whose lines are known drawn
-    /// ([`border_strokes`]); the other styles are drawn as a line of their kind and reported
-    /// (#1029).
+    /// in a column whose start edge is at `origin.x`, across the shading's box: those `borders`
+    /// gives above and below the lines, which are none where the lines are not its first or
+    /// last, or where the paragraph above draws the one between the two; and the side borders
+    /// beside the lines, the room of those two and `joined` above them, the space between it
+    /// and the paragraph above in the same box. The top and bottom borders reach the outer
+    /// edges of the side borders, which close the corners, as Word's references of
+    /// `E-para-shading-borders` and `-sides` show for borders of one line. Those of several
+    /// lines are nested frames, as Word draws them around the cells of a table
+    /// (`E-table-border-strokes`): the outermost lines meet at the corner, so do the innermost
+    /// ones and those in the middle ([`nest`]), and the border between two paragraphs of a box
+    /// closes the inner frame of each. A hypothesis until Word renders `E-para-border-strokes`,
+    /// as no reference has a corner of such borders around a paragraph. Word draws single,
+    /// thick and double borders as filled rectangles of their width as it lays them out
+    /// ([`border_measure`]; `E-cut-lines-text`), and so are the other borders whose lines are
+    /// known drawn ([`border_strokes`]); the other styles are drawn as a line of their kind and
+    /// reported (#1029).
     pub(crate) fn paint_borders(
         &mut self,
         lines: Range<usize>,
         origin: Point,
-        (top, bottom, joined): (Option<Border>, Option<Border>, f64),
+        (borders, joined): (&BoxBorders, f64),
         out: &mut Vec<DisplayItem>,
     ) {
         let props = self.paragraph.props();
-        let borders = props.borders();
+        let (first, last) = (props.borders().start(), props.borders().end());
         let indent = props.indent();
         let start = origin.x.0
             + indent
@@ -1116,67 +1120,91 @@ impl Painting<'_, '_, '_> {
             .iter()
             .map(crate::lines::Line::advance)
             .sum();
-        let above = top.map_or(0.0, border_room);
-        let below = bottom.map_or(0.0, border_room);
+        let (above, below) = borders.rooms();
         let (box_top, box_bottom) = (origin.y.0 - above, origin.y.0 + height + below);
         // Each side border reaches out from the box by its room.
         let reach = |border: Option<Border>| border.map_or(0.0, border_room);
-        let span = (start - reach(borders.start()), end + reach(borders.end()));
-        if let Some(border) = top {
-            self.band(&border, span, box_top, out);
+        let span = (start - reach(first), end + reach(last));
+        let beside = (nest(first, Side::First), nest(last, Side::Last));
+        if let Some(border) = borders.top {
+            self.band(&border, (Side::First, box_top), (span, beside), out);
         }
-        if let Some(border) = bottom {
+        let closing = if borders.shares_below {
+            Side::Between
+        } else {
+            Side::Last
+        };
+        if let Some(border) = borders.bottom {
             let y = origin.y.0 + height + border_measure(border.space().0);
-            self.band(&border, span, y, out);
+            self.band(&border, (closing, y), (span, beside), out);
         }
         let sides = (box_top - joined, box_bottom);
-        if let Some(border) = borders.start() {
-            self.side(&border, span.0, sides, out);
+        let across = (
+            nest(borders.top, Side::First),
+            nest(borders.bottom, closing),
+        );
+        if let Some(border) = first {
+            self.side(&border, (Side::First, span.0), (sides, across), out);
         }
-        if let Some(border) = borders.end() {
+        if let Some(border) = last {
             let x = end + border_measure(border.space().0);
-            self.side(&border, x, sides, out);
+            self.side(&border, (Side::Last, x), (sides, across), out);
         }
     }
 
-    /// One border across `span` with its top at `y`.
-    fn band(&mut self, border: &Border, span: (f64, f64), y: f64, out: &mut Vec<DisplayItem>) {
-        let Some(strokes) = self.known_strokes(border) else {
-            let width = border_measure(border.width().0);
-            let middle = y + width / 2.0;
-            let laid = border.with_width(Pt(width));
-            border_line(&laid, (span.0, middle), (span.1, middle), out);
-            return;
-        };
-        out.extend(strokes.iter().filter_map(|stroke| {
-            let size = (span.1 - span.0, stroke.width);
-            border_rect(border, (span.0, y + stroke.at), size)
-        }));
+    /// One border across, `side` of its box, with its top at `y`: from `span.0` to `span.1`,
+    /// each line as far in from there as `beside` says for the borders down it meets.
+    fn band(
+        &mut self,
+        border: &Border,
+        (side, y): (Side, f64),
+        (span, beside): ((f64, f64), (Nest, Nest)),
+        out: &mut Vec<DisplayItem>,
+    ) {
+        let known = self.known_strokes(border);
+        for (stroke, place) in side.places(&border_strokes(border)) {
+            let (from, to) = (span.0 + beside.0.at(place), span.1 - beside.1.at(place));
+            if known {
+                let size = (to - from, stroke.width);
+                out.extend(border_rect(border, (from, y + stroke.at), size));
+            } else {
+                let middle = y + stroke.at + stroke.width / 2.0;
+                let laid = border.with_width(Pt(stroke.width));
+                border_line(&laid, (from, middle), (to, middle), out);
+            }
+        }
     }
 
-    /// One side border with its outer edge at `x`, from `span.0` down to `span.1`.
-    fn side(&mut self, border: &Border, x: f64, span: (f64, f64), out: &mut Vec<DisplayItem>) {
-        let Some(strokes) = self.known_strokes(border) else {
-            let width = border_measure(border.width().0);
-            let middle = x + width / 2.0;
-            let laid = border.with_width(Pt(width));
-            border_line(&laid, (middle, span.0), (middle, span.1), out);
-            return;
-        };
-        out.extend(strokes.iter().filter_map(|stroke| {
-            let size = (stroke.width, span.1 - span.0);
-            border_rect(border, (x + stroke.at, span.0), size)
-        }));
+    /// One border down, `side` of its box, with its left edge at `x`: from `span.0` to
+    /// `span.1`, each line as far in from there as `across` says for the borders it meets.
+    fn side(
+        &mut self,
+        border: &Border,
+        (side, x): (Side, f64),
+        (span, across): ((f64, f64), (Nest, Nest)),
+        out: &mut Vec<DisplayItem>,
+    ) {
+        let known = self.known_strokes(border);
+        for (stroke, place) in side.places(&border_strokes(border)) {
+            let (from, to) = (span.0 + across.0.at(place), span.1 - across.1.at(place));
+            if known {
+                let size = (stroke.width, to - from);
+                out.extend(border_rect(border, (x + stroke.at, from), size));
+            } else {
+                let middle = x + stroke.at + stroke.width / 2.0;
+                let laid = border.with_width(Pt(stroke.width));
+                border_line(&laid, (middle, from), (middle, to), out);
+            }
+        }
     }
 
-    /// The lines `border` is drawn as, where they are known: those of a single and a thick
-    /// border and of the borders of several lines [`border_strokes`] has. Any other style is
+    /// Whether [`border_strokes`] gives the lines of `border` as Word draws them: those of a
+    /// single and a thick border and of the borders of several lines it has. Any other style is
     /// drawn as a plain line of its kind, which this reports, once.
-    fn known_strokes(&mut self, border: &Border) -> Option<Strokes> {
-        let strokes = border_strokes(border);
+    fn known_strokes(&mut self, border: &Border) -> bool {
         let plain = matches!(border.style(), BorderStyle::Single | BorderStyle::Thick);
-        if plain || strokes.several() {
-            return Some(strokes);
+        if plain || border_strokes(border).several() {
+            return true;
         }
         self.fonts.report_once(
             ReportKind::FeatureUnsupported,
@@ -1186,7 +1214,7 @@ impl Painting<'_, '_, '_> {
              as a plain line of its kind"
                 .to_owned(),
         );
-        None
+        false
     }
 
     /// The background of a piece of text or a tab in `style`, `span` its start and width: the
@@ -2053,12 +2081,12 @@ impl Painting<'_, '_, '_> {
                 let lines = 0..inner.lines.len();
                 // Its borders, as the box keeps room for them (#597).
                 let above = crate::paragraph::box_neighbour(text_box, block.checked_sub(1));
-                let (top_border, bottom_border, shares_above) = crate::paragraph::box_borders(
+                let borders = crate::paragraph::box_borders(
                     above,
                     paragraph.props(),
                     crate::paragraph::box_neighbour(text_box, block.checked_add(1)),
                 );
-                let joined = match above.filter(|_| shares_above) {
+                let joined = match above.filter(|_| borders.shares_above) {
                     Some(above) => {
                         crate::paragraph::space_between(self.document, above, paragraph.props()).0
                     }
@@ -2067,19 +2095,14 @@ impl Painting<'_, '_, '_> {
                 let gap = painting.paint_shading(
                     lines.clone(),
                     origin,
-                    (top_border, bottom_border),
+                    (borders.top, borders.bottom),
                     above.map(|above| (above, joined)),
                     out,
                 );
                 if let Some(gap) = gap {
                     gap.lay(out);
                 }
-                painting.paint_borders(
-                    lines.clone(),
-                    origin,
-                    (top_border, bottom_border, joined),
-                    out,
-                );
+                painting.paint_borders(lines.clone(), origin, (&borders, joined), out);
                 painting.paint(lines, origin, out);
                 if let Some(page) = self.page {
                     let of = (self.document, paragraph);
@@ -2636,6 +2659,86 @@ fn pattern_share(pattern: ShadingPattern) -> Share {
         | P::ThinReverseDiagonalStripe
         | P::ThinDiagonalStripe => Share::Approximate(0.25),
         _ => Share::Approximate(0.5),
+    }
+}
+
+/// Which border of a paragraph's box one is: its top or left one, its bottom or right one, or
+/// the one between two paragraphs of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    First,
+    Last,
+    Between,
+}
+
+/// Which of the nested frames of a box a line is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Outer,
+    Middle,
+    Inner,
+}
+
+impl Side {
+    /// The lines of a border on this side of a box, each with its frame: a border of one line
+    /// is of the outer frame, but between two paragraphs, where the first and the last line
+    /// close the inner frame of each.
+    fn places(self, strokes: &Strokes) -> impl Iterator<Item = (Stroke, Place)> {
+        let (first, last) = match self {
+            Self::First => (Place::Outer, Place::Inner),
+            Self::Last if strokes.several() => (Place::Inner, Place::Outer),
+            Self::Last => (Place::Outer, Place::Outer),
+            Self::Between => (Place::Inner, Place::Inner),
+        };
+        [
+            Some((strokes.first, first)),
+            strokes.middle.map(|stroke| (stroke, Place::Middle)),
+            strokes.last.map(|stroke| (stroke, last)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+/// How far in from the outer edge of a border the lines of each frame that meet it end: at the
+/// outer edge of its own line of that frame.
+#[derive(Clone, Copy, Debug, Default)]
+struct Nest {
+    middle: f64,
+    inner: f64,
+}
+
+impl Nest {
+    fn at(self, place: Place) -> f64 {
+        match place {
+            Place::Outer => 0.0,
+            Place::Middle => self.middle,
+            Place::Inner => self.inner,
+        }
+    }
+}
+
+/// The [`Nest`] of `border` on `side` of a box: nothing without a border, whose lines run on to
+/// the edge, or in one of one line. A line of the middle frame goes on to the outer edge of a
+/// border that has none in the middle, as in a table. Down the page the outer and the middle
+/// frame go on past the border between two paragraphs, and the inner one of the paragraph above
+/// it ends at its first line.
+fn nest(border: Option<Border>, side: Side) -> Nest {
+    let Some(strokes) = border.map(|border| border_strokes(&border)) else {
+        return Nest::default();
+    };
+    let from_end = |stroke: Stroke| strokes.room() - stroke.at - stroke.width;
+    let (inner, middle) = match side {
+        Side::First => (
+            strokes.last.map_or(0.0, |last| last.at),
+            strokes.middle.map(|middle| middle.at),
+        ),
+        Side::Last => (from_end(strokes.first), strokes.middle.map(from_end)),
+        Side::Between => (from_end(strokes.first), None),
+    };
+    Nest {
+        middle: middle.unwrap_or(0.0),
+        inner,
     }
 }
 
