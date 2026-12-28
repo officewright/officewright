@@ -1,5 +1,6 @@
-//! Which tables Word joins into one: those that follow each other with nothing between
-//! them (#701). Worked out once, when the document is read, for the formatting in effect,
+//! Which tables are joined into one, as Word lays them out: those that follow each other
+//! with nothing between them (#701), though the copy Word saves keeps those of different
+//! styles apart. Worked out once, when the document is read, for the formatting in effect,
 //! which counts the rows of joined tables of one style through them all, and for the
 //! translation into the layout IR, which makes one table of them.
 
@@ -27,7 +28,8 @@ impl JoinedTables {
     /// So does floating: Word's re-saved copies of `business/form-gsa-reseller-form.docx`
     /// and `form-gsa-pacs-series-form.docx` keep a table and the floating table after it
     /// apart. A floating table is kept apart from the table after it too, which no
-    /// reference shows yet.
+    /// reference shows yet. The position that makes a table float is ignored in notes; that
+    /// Word ignores it in text boxes too is #1041.
     pub(crate) fn of(document: &Document) -> Self {
         let mut joined = Self::default();
         let sections = document.sections.iter();

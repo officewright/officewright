@@ -387,7 +387,7 @@ impl TablePosition {
     /// anchors it takes the text horizontally and the margin vertically, so a `w:tblpPr`
     /// without attributes, which Word ignores too, is such a one (MS-OI29500 §17.4.57(b),
     /// (c)). Word also ignores one in a note, which the caller sees to, and in a text box
-    /// or a comment, which is not seen to.
+    /// or a comment, which is not seen to (#1041).
     pub(crate) fn floats(&self) -> bool {
         // A distance as written, 0 when it is not: Word writes 1 twip for 0 to avoid this
         // case (§17.4.57(e)). A position given as an alignment (`tblpXSpec`, `tblpYSpec`),

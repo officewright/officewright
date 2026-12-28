@@ -150,11 +150,18 @@ fn counts_the_rows_of_two_joined_tables_of_one_style_as_word_does() {
         joined_with(table_of(&off, &four, 3)),
         "first A B A | - - - -"
     );
-    // Case 04, the first table's options off: the bands count from its first row, and the
-    // second table has no first row.
+    // Case 04, the first table's options off: the second table has no first row, and its
+    // options do not move the bands by one.
     assert_eq!(
         parts(&format!("{}{}", table_of(&off, &four, 3), joined(4))),
         "- - - - | A B A last"
+    );
+    // Not in the reference: after an odd number of rows the bands still count from the
+    // first table's first row, a hypothesis (case 09 of E-tables-joined-bands, #1042).
+    let five = table_of(&off, &[false; 5], 3);
+    assert_eq!(
+        parts(&format!("{five}{}", joined(4))),
+        "- - - - - | B A B last"
     );
     // Case 05, a header row at the top of each table.
     let headed = table_of(&on, &header, 3);
@@ -633,7 +640,8 @@ fn counts_joined_tables_in_cells_text_boxes_headers_and_notes() {
             "{place}"
         );
         // Word ignores the position of a table in a note, which does not float (MS-OI29500
-        // §17.4.57(b)).
+        // §17.4.57(b)). It ignores that of a table in a text box too, which floats here
+        // all the same (#1041).
         let expected = if place == "note" {
             "first A | B last"
         } else {
@@ -645,6 +653,47 @@ fn counts_joined_tables_in_cells_text_boxes_headers_and_notes() {
             "{place}"
         );
     }
+}
+
+#[test]
+fn counts_joined_tables_in_rows_and_cells_that_a_content_control_wraps() {
+    // As a repeating section of a form has them.
+    let control = |inside: &str| format!("<w:sdt><w:sdtContent>{inside}</w:sdtContent></w:sdt>");
+    let cell = format!("<w:tc>{}{}<w:p/></w:tc>", joined(2), joined(2));
+    let row = |inside: &str| format!("<w:tr>{inside}</w:tr>");
+    for (wrapped, inside) in [
+        ("the row", control(&row(&cell))),
+        ("the cell", row(&control(&cell))),
+        ("both", control(&row(&control(&cell)))),
+    ] {
+        let body = format!("<w:tbl><w:tblPr/><w:tblGrid/>{inside}</w:tbl><w:p/>");
+        let document = open_with(&styles(), &body);
+        let outer = body_tables(&document)[0].rows().next().unwrap();
+        let tables = tables_of(outer.cells().next().unwrap().blocks());
+        assert_eq!(
+            parts_of(&mut document.formats(), &tables),
+            "first A | B last",
+            "{wrapped}"
+        );
+    }
+}
+
+#[test]
+fn gives_a_last_row_its_row_properties_as_its_own_table_s_options_say() {
+    let style = r#"<w:style w:type="table" w:styleId="Row"><w:name w:val="Row"/><w:tblStylePr w:type="lastRow"><w:trPr><w:cantSplit/></w:trPr></w:tblStylePr></w:style>"#;
+    let kept = |first: &str, second: &str| {
+        let table = |look| table_of(&in_style("Row", look), &[false; 2], 1);
+        let document = open_with(style, &format!("{}{}<w:p/>", table(first), table(second)));
+        let mut formats = document.formats();
+        body_tables(&document)
+            .iter()
+            .flat_map(|table| table.rows())
+            .map(|row| formats.row_properties(row).cant_split() == Some(true))
+            .collect::<Vec<bool>>()
+    };
+    assert_eq!(kept(ON, ON), [false, false, false, true]);
+    assert_eq!(kept(OFF, ON), [false, false, false, true]);
+    assert_eq!(kept(ON, OFF), [false; 4]);
 }
 
 #[test]

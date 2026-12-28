@@ -231,17 +231,26 @@ fn cell_of(document: &Document, node: &Node) -> Option<u32> {
 ///   one beside a table that has one, counts by itself (cases 02 and 06);
 /// - each row takes the options of its own table's `w:tblLook`, so the last row is
 ///   formatted when the last table's options say so, whatever the first table's do (case
-///   03), and nothing formats the first row of a table after the first (case 04);
-/// - the first table's options say whether the bands start below the first row (case 04).
+///   03), and nothing formats the first row of a table after the first, whose options do
+///   not move the bands either (case 04).
 ///
-/// The style compared is the one in effect: tables without a `w:tblStyle` have the default
-/// table style, and Word saves two of them as one table
+/// Word saves two tables without a `w:tblStyle` as one table
 /// (`word-rules/E-table-header-repeat-off.docx`, case 03), as it does two of one style and
-/// not two of different styles. Hypotheses, which no reference shows yet: three tables or
-/// more count as two do; tables of one style with one of another between them do not count
-/// together; the header rows at the top (`w:tblHeader`) may go on in the next table; and
-/// the groups of cells whose edges a format's borders follow go on from table to table, as
-/// its rows do.
+/// not two of different styles.
+///
+/// Hypotheses, which no reference shows yet (#1042):
+///
+/// - the first table's options say whether the bands start below the first row: bands that
+///   start again in the second table would look the same in case 04, whose first table has
+///   four rows;
+/// - the style compared is the one in effect: a table without a `w:tblStyle` counts together
+///   with one that names the default table style, or a style the document does not have;
+/// - three tables or more count as two do, and tables of one style with one of another
+///   between them do not count together;
+/// - the header rows at the top (`w:tblHeader`) may go on in the next table;
+/// - the groups of cells whose edges a format's borders follow go on from table to table, as
+///   its rows do;
+/// - rows that a tracked change deletes count, as they are drawn.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct CountedRows {
     /// How many rows the tables before it have.
@@ -493,13 +502,13 @@ impl<'a> Formats<'a> {
     /// The parts of its table a cell is in, which select the table style's conditional
     /// formats, in the order Word applies them; the whole table is not listed.
     ///
-    /// Word joins tables that follow each other with nothing between them into one, unless
+    /// Tables that follow each other with nothing between them are laid out as one, unless
     /// one of them floats. Of those, the tables in a row that have one style count as one
-    /// table for the first row, the last row and the row bands: only the first of them has
-    /// a first row and only the last a last row, and the bands run on from table to table,
-    /// starting below the first row when the first table's options ([`TableLook`]) turn
-    /// its format on. Each row takes the options of its own table, and columns are counted
-    /// in each table on its own.
+    /// table for the first row, the last row and the row bands, as Word counts them: only
+    /// the first of them has a first row and only the last a last row, and the bands run on
+    /// from table to table. They start below the first row when the first table's options
+    /// ([`TableLook`]) turn its format on, a rule no page of Word's shows yet. Each row
+    /// takes the options of its own table, and columns are counted in each table on its own.
     pub fn cell_conditions(&mut self, cell: TableCell<'a>) -> Vec<TableStyleCondition> {
         let (document, index) = cell.place();
         if !std::ptr::eq(document, self.document) {
