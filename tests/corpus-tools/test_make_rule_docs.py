@@ -4977,11 +4977,13 @@ class Packages(unittest.TestCase):
                         self.assertEqual(first.find(f"{W}t").text, mark, doc.name)
                     # One space follows the mark; no later line or paragraph of the note starts
                     # with one, since Word draws a space at the start of a line.
-                    words = [t.text for t in by_id[i].iter(f"{W}t")][1 if mark else 0:]
-                    self.assertRegex(words[0], r"^ \S", f"{doc.name}: {i}")
-                    for word in words[1:]:
-                        self.assertNotRegex(word, r"^\s", f"{doc.name}: {i}")
-        self.assertEqual(documents_with_notes, 60)
+                    first, *later = [line for p in by_id[i].iter(f"{W}p")
+                                     for line, _ in b14_lines(p)]
+                    self.assertRegex(first.removeprefix(mark or ""), r"^ \S",
+                                     f"{doc.name}: {i}")
+                    for line in later:
+                        self.assertNotRegex(line, r"^\s", f"{doc.name}: {i}")
+        self.assertEqual(documents_with_notes, 63)
 
     def test_settings_follow_the_schema_order(self):
         # CT_Settings 17.15.1.78 is a sequence (here the elements the script writes), and so
@@ -19493,6 +19495,127 @@ class TurnedFrameText(ColumnsAndFloats, unittest.TestCase):
         for page in (1, 2):
             self.assertLess(sum(max(h) for (at, _), h in heights.items() if at == page),
                             self.HEIGHT - self.PITCH)
+
+
+class LineSpaceFonts(unittest.TestCase):
+    """#1050: white space in a font with higher lines than its text; each label read against
+    every run, line break and paragraph mark of its case."""
+
+    NAME, TIMES = "E-line-space-fonts", "Times New Roman"
+    LABEL = re.compile(r"(Lucida Sans Unicode|Noto Sans|Times New Roman 24 pt), "
+                       r"(.+?)(, lines of 1\.5| of a footnote)?")
+    # The lines of a case by its label, what is in the other font between brackets, a line
+    # break at the end of a line but the last.
+    LINES = {
+        "the letter x in line 2": "Hxgy line 2 [x] goes on\n",
+        "one space inside line 2": "Hxgy line 2[ ]goes on\n",
+        "three spaces inside line 2": "Hxgy line 2[   ]goes on\n",
+        "one no-break space inside line 2": "Hxgy line 2[\u00a0]goes on\n",
+        "one tab inside line 2": "Hxgy line 2[\t]goes on\n",
+        "one en space inside line 2": "Hxgy line 2[\u2002]goes on\n",
+        "a space on either side of a word in line 2": "Hxgy line 2[ ]goes[ ]on\n",
+        "one space at the start of line 2": "[ ]Hxgy line 2\n",
+        "one space at the end of line 2, before a line break": "Hxgy line 2[ ]\n",
+        "line 2 of three spaces alone": "[   ]\n",
+        "one space where line 2 wraps": "Hxgy line 2[ ]" + "x" * 70,
+        "the line break after line 2": "Hxgy line 2[\n]",
+        "the paragraph mark after line 3": "Hxgy line 2\n",
+        "three spaces at the end of line 3, before the paragraph mark": "Hxgy line 2\n",
+    }
+    # Those of the other font's cases without a letter to compare them with, and the marks.
+    ALONE = {"a paragraph of three spaces alone": "[   ]", "the mark of an empty paragraph": ""}
+    MARKS = {"the paragraph mark after line 3", "the mark of an empty paragraph"}
+
+    def written(self, p, font, size):
+        """A paragraph's text with what is in the font at the size between brackets; the rest
+        is Times New Roman 12 pt, the default or named."""
+        out = ""
+        for r in p.findall(f"{W}r"):
+            if r.find(f"{W}footnoteRef") is not None:
+                continue
+            piece = "".join({f"{W}t": e.text or "", f"{W}tab": "\t", f"{W}br": "\n"}[e.tag]
+                            for e in r if e.tag != f"{W}rPr")
+            if r.find(f"{W}rPr") is None or b19g_run_font(self, r) == (self.TIMES, 12):
+                out += piece
+            else:
+                self.assertEqual(b19g_run_font(self, r), (font, size))
+                out += f"[{piece}]"
+        return out
+
+    def test_cases(self):
+        doc = doc_named(self.NAME)
+        self.assertEqual(run_defaults(doc), ({self.TIMES}, 12))
+        notes = {n.get(f"{W}id"): n for n in doc_part(doc, "word/footnotes.xml")
+                 if n.get(f"{W}type") is None}
+        _, children = b19_paragraphs(doc)
+        self.assertEqual([b14_text(e) for e in children[-2:]], ["End of the document.", ""])
+        found = []
+        for n, (label, p, after) in enumerate(zip(*[iter(children[:-2])] * 3), 1):
+            number, said = b19_label(self, label)
+            self.assertEqual(number, n)
+            self.assertLess(carlito_width(b14_text(label), 12, LIBERATION_SERIF) + 12, TEXT_PT)
+            b19g_after(self, after, n)
+            # The case is whole on one page, with its label and the line after it.
+            kept = [[e.tag[len(W):] for e in q.find(f"{W}pPr")] for q in (label, p)]
+            self.assertEqual([kept[0], kept[1][:2]], [["keepNext"], ["keepNext", "keepLines"]])
+            if n == 1:
+                self.assertEqual(said, "Times New Roman alone")
+                self.assertEqual(self.written(p, None, None),
+                                 "Hxgy line 1\nHxgy line 2\nHxgy line 3")
+                continue
+            font, what, where = self.LABEL.fullmatch(said).groups()
+            font, size = (self.TIMES, 24) if font.endswith("24 pt") else (font, 12)
+            if where == " of a footnote":
+                (ref,) = p.iter(f"{W}footnoteReference")
+                self.assertEqual(b14_text(p), "The text that holds the reference")
+                (p,) = notes.pop(ref.get(f"{W}id"))
+            line = p.find(f"{W}pPr/{W}spacing")
+            self.assertEqual(None if line is None else line.attrib,
+                             {f"{W}line": "360", f"{W}lineRule": "auto"}
+                             if where == ", lines of 1.5" else None)
+            mark = p.find(f"{W}pPr")
+            self.assertEqual(None if mark.find(f"{W}rPr") is None else b19g_run_font(self, mark),
+                             (font, 12) if what in self.MARKS else None)
+            expected = self.ALONE.get(what)
+            if expected is None:
+                last = {"one space where line 2 wraps": "",
+                        "three spaces at the end of line 3, before the paragraph mark":
+                            "Hxgy line 3[   ]"}.get(what, "Hxgy line 3")
+                expected = "Hxgy line 1\n" + self.LINES[what] + last
+                if where == " of a footnote":
+                    # The space after the note's mark.
+                    expected = " " + expected
+            self.assertEqual(self.written(p, font, size), expected, said)
+            found.append((font, size, what, where))
+        self.assertEqual(notes, {})
+        letter, space, *_ = self.LINES
+        sizes = [(self.TIMES, 24, what, None) for what in list(self.LINES)[:5]]
+        for font in ("Lucida Sans Unicode", "Noto Sans"):
+            own = [case for case in found if case[0] == font]
+            self.assertEqual(sorted(own, key=str), sorted(
+                [(font, 12, what, None) for what in [*self.LINES, *self.ALONE]]
+                + [(font, 12, what, where) for what in (letter, space)
+                   for where in (", lines of 1.5", " of a footnote")], key=str))
+        self.assertEqual([case for case in found if case[0] == self.TIMES], sizes)
+
+    def test_the_space_ends_the_line_that_wraps(self):
+        word = "x" * 70
+        self.assertLess(carlito_width(word, 12, LIBERATION_SERIF) + 12, TEXT_PT)
+        self.assertGreater(carlito_width("Hxgy line 2" + word, 12, LIBERATION_SERIF), TEXT_PT + 12)
+
+    def test_the_fonts_lines_are_higher(self):
+        # Times New Roman's line, that of its metric twin, against Noto Sans's typographic
+        # metrics and what Word gave Lucida Sans Unicode (#1050).
+        def height(font, table, at):
+            ascent, descent, gap = struct.unpack(">hhh", font_tables(font)[table][at:at + 6])
+            (units,) = struct.unpack(">H", font_tables(font)[b"head"][18:20])
+            return 12 * (ascent - descent + gap) / units
+        times = height(LIBERATION_SERIF, b"hhea", 4)
+        for other in (height(NOTO_TRUETYPE, b"OS/2", 68), 12 * 1.5369):
+            self.assertGreater(other, times + 2)
+
+    def test_twins(self):
+        b19_twins(self, [self.NAME, f"{self.NAME}-14", f"{self.NAME}-12"], [15, 14, 12])
 
 
 if __name__ == "__main__":
