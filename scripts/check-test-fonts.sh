@@ -3,8 +3,8 @@
 # upstream source THIRD-PARTY-NOTICES.md names for it. tests/corpus-tools/test_test_fonts.py
 # compares the files with the SHA-256 the notices list, and that the pins below are the
 # notices'; this compares them with upstream. Liberation comes from its release archive,
-# whose SHA-256 is checked first; Carlito and Noto Sans (its CFF and TrueType builds) from
-# shallow, partial, sparse clones of the pinned commits, which git verifies, and so does
+# whose SHA-256 is checked first; Carlito, Gelasio and Noto Sans (its CFF and TrueType builds)
+# from shallow, partial, sparse clones of the pinned commits, which git verifies, and so does
 # Libre Barcode 128 from Google Fonts' repository. The symbol font
 # of tests/fonts-word/test-symbol, the DMAP font of tests/fonts-word/test-dmap and the
 # subscript fonts of tests/fonts-word/test-descent and tests/fonts-word/test-subscript are
@@ -19,6 +19,8 @@ liberation_url=https://github.com/liberationfonts/liberation-fonts/files/7261482
 liberation_sha256=7191c669bf38899f73a2094ed00f7b800553364f90e2637010a69c0e268f25d0
 carlito_url=https://github.com/googlefonts/carlito
 carlito_commit=3a810cab78ebd6e2e4eed42af9e8453c4f9b850a
+gelasio_url=https://github.com/SorkinType/Gelasio
+gelasio_commit=7ab20e7e5c42791e603b9ee3201a0b49849cfdb2
 noto_url=https://github.com/notofonts/notofonts.github.io
 noto_commit=28b15b4b43b7bed62b5cf6e6b0b5ff5846270535
 librebarcode_url=https://github.com/google/fonts
@@ -37,7 +39,7 @@ cannot() {
 
 # The pins are the ones the notices give.
 for pin in "$liberation_url" "$liberation_sha256" "$carlito_url" "$carlito_commit" \
-	"$noto_url" "$noto_commit" "$librebarcode_url" "$librebarcode_commit"; do
+	"$gelasio_url" "$gelasio_commit" "$noto_url" "$noto_commit" "$librebarcode_url" "$librebarcode_commit"; do
 	grep -qF "$pin" THIRD-PARTY-NOTICES.md || fail "$pin is not in THIRD-PARTY-NOTICES.md"
 done
 
@@ -82,6 +84,7 @@ clone() { # directory url commit paths...
 	[ "$(git -C "$dir" rev-parse HEAD)" = "$commit" ] || cannot "get commit $commit from $url"
 }
 clone "$work/carlito" "$carlito_url" "$carlito_commit" /fonts/ttf/ /OFL.txt
+clone "$work/gelasio" "$gelasio_url" "$gelasio_commit" /fonts/ttf/ /OFL.txt
 clone "$work/noto" "$noto_url" "$noto_commit" /fonts/NotoSans/unhinted/otf/NotoSans-Regular.otf \
 	/fonts/NotoSans/unhinted/ttf/NotoSans-Regular.ttf /fonts/NotoSans/unhinted/ttf/NotoSans-Bold.ttf \
 	/fonts/NotoSans/unhinted/ttf/NotoSans-BoldItalic.ttf /fonts/LICENSE
@@ -109,6 +112,8 @@ while IFS= read -r -d '' file; do
 	tests/fonts/liberation/*) upstream=$work/liberation-fonts-ttf-2.1.5/$name ;;
 	tests/fonts/carlito/OFL.txt) upstream=$work/carlito/OFL.txt ;;
 	tests/fonts/carlito/*) upstream=$work/carlito/fonts/ttf/$name ;;
+	tests/fonts/gelasio/OFL.txt) upstream=$work/gelasio/OFL.txt ;;
+	tests/fonts/gelasio/*) upstream=$work/gelasio/fonts/ttf/$name ;;
 	tests/fonts/noto/LICENSE | tests/fonts-word/noto-truetype/LICENSE | tests/fonts-word/test-symbol/LICENSE | \
 		tests/fonts-word/test-dmap/LICENSE | tests/fonts-word/test-descent/LICENSE | \
 		tests/fonts-word/test-subscript/LICENSE)

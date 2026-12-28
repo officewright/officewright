@@ -7,9 +7,9 @@
 use std::path::{Path, PathBuf};
 
 use officewright_core::Pt;
-use officewright_font::{FontBook, FontFace};
+use officewright_font::{FontBook, FontFace, FontRequest};
 use officewright_layout::fuzzing::{self, TypoMetrics};
-use officewright_layout::ir::{Document, Inline, RunFonts, RunStyle};
+use officewright_layout::ir::{Document, Inline, Paragraph, RunFonts, RunStyle};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -98,6 +98,99 @@ fn line_heights_are_words_for_the_metric_twins() -> TestResult {
         }
     }
     assert_eq!(checked, 12);
+    Ok(())
+}
+
+/// The line heights that fonts standing in for Microsoft's take are those of Word's pages.
+#[test]
+fn line_heights_of_stand_ins_are_words_for_the_fonts_they_replace() -> TestResult {
+    let pitches = word_pitches()?;
+    let mut book = FontBook::new();
+    book.add_dir(repository().join("tests/fonts"))?;
+    for family in ["Georgia"] {
+        let resolution = book.resolve(&FontRequest::new(family).character_fallback(true));
+        let em = resolution.line_height().ok_or("no line height")?;
+        for size in [11.0, 12.0] {
+            let name = format!("{family} {size} pt");
+            let (_, word) = pitches
+                .iter()
+                .find(|(paragraph, _)| *paragraph == name)
+                .ok_or_else(|| format!("no paragraph {name}"))?;
+            let ours = f64::from(em) / 10_000.0 * size;
+            assert!(
+                (ours - word).abs() < 0.02,
+                "{name}: ours {ours:.4}, Word {word:.4}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The line height of Georgia is the least-squares one of what Word shows.
+#[test]
+fn the_line_height_of_georgia_is_measured_to_its_fourth_digit() -> TestResult {
+    // How far the last of twelve lines is below the first, in pt, by size: the cases of
+    // Georgia that the group `named` of family 2 of `tools/word-sweep` shows. Word puts
+    // baselines on the dots of its printer, 0.12 pt apart.
+    let sweep = [
+        (8.0, 99.96),
+        (9.0, 112.44),
+        (10.0, 124.92),
+        (10.5, 131.28),
+        (11.0, 137.52),
+        (12.0, 149.88),
+        (14.0, 174.99),
+        (36.0, 449.93),
+    ];
+    let resolution = book()?.resolve(&FontRequest::new("Georgia").character_fallback(true));
+    let height = f64::from(resolution.line_height().ok_or("no line height")?);
+    let (mut products, mut squares) = (0.0, 0.0);
+    for (size, word) in sweep {
+        let ems = 11.0 * size;
+        let ours = height / 10_000.0 * ems;
+        assert!((ours - word).abs() < 0.12, "{size} pt: {ours:.3}, {word}");
+        products += ems * word;
+        squares += ems * ems;
+    }
+    let least_squares = products / squares * 10_000.0;
+    assert!((height - least_squares).abs() <= 0.5, "{least_squares:.2}");
+    Ok(())
+}
+
+/// Text in the font that stands in for Georgia stands where Word's text in Georgia does.
+#[test]
+fn baselines_of_a_stand_in_are_words_for_the_font_it_replaces() -> TestResult {
+    // The first baseline below the top of the text, in pt. First by page 7 of the reference
+    // of `E-line-fonts`, whose shading begins at that top: the middle of what the pixel rows
+    // of the letters' feet allow (10.07 to 10.12 and 10.89 to 11.07). Then the cases of
+    // Georgia in the group `named` of family 2 of `tools/word-sweep`, whose text begins
+    // 84 pt down each page. Word puts baselines on the dots of its printer, 0.12 pt apart.
+    let shading = [(11.0, 10.09), (12.0, 10.98)];
+    let sweep = [
+        (8.0, 7.34),
+        (9.0, 8.30),
+        (10.0, 9.26),
+        (10.5, 9.62),
+        (11.0, 10.10),
+        (12.0, 11.06),
+        (14.0, 12.86),
+        (36.0, 33.02),
+    ];
+    let book = book()?;
+    for (size, word) in shading.into_iter().chain(sweep) {
+        let mut document = Document::default();
+        let georgia = RunStyle::default()
+            .with_fonts(RunFonts::new("Georgia"))
+            .with_size(Pt(size));
+        let id = document.add_run_style(georgia);
+        let paragraph = Paragraph::new(id).with_inlines([Inline::text("Hxgp", id)]);
+        let laid = fuzzing::lay_out(&book, &document, &paragraph, 400.0);
+        let ours = laid.lines().first().ok_or("no line")?.baseline();
+        assert!(
+            (ours - word).abs() < 0.12,
+            "{size} pt: ours {ours:.3}, Word {word:.3}"
+        );
+    }
     Ok(())
 }
 
@@ -207,6 +300,160 @@ fn draws_each_character_in_a_font_that_has_it() -> TestResult {
     Ok(())
 }
 
+/// The text of each stretch of `text` in Georgia that is drawn in one family, with that
+/// family.
+fn in_georgia(book: &FontBook, text: &str, bold: bool) -> Vec<(String, String)> {
+    let georgia = RunStyle::default()
+        .with_fonts(RunFonts::new("Georgia"))
+        .with_bold(bold);
+    let mut stretches: Vec<(String, String)> = Vec::new();
+    for (text, family) in families(book, georgia, |id| vec![Inline::text(text, id)]) {
+        match stretches.last_mut() {
+            Some((before, last)) if *last == family => before.push_str(&text),
+            _ => stretches.push((text, family)),
+        }
+    }
+    stretches
+}
+
+#[test]
+fn draws_what_gelasio_lacks_of_georgia_in_liberation_serif() -> TestResult {
+    // Gelasio has the Latin letters, digits and punctuation, no Cyrillic letters, no bullet
+    // and, of the Greek letters, Σ, μ, Ε, Ω, Ρ and Ι among others: a Greek word is in one
+    // font.
+    let (gelasio, liberation) = ("Gelasio", "Liberation Serif");
+    let book = book()?;
+    for bold in [false, true] {
+        for (text, expected) in [
+            (
+                "Договір № 25",
+                vec![("Договір", liberation), (" № 25", gelasio)],
+            ),
+            (
+                "Συμφωνία 25, ΓΕΩΡΓΙΑ",
+                vec![
+                    ("Συμφωνία", liberation),
+                    (" 25, ", gelasio),
+                    ("ΓΕΩΡΓΙΑ", liberation),
+                ],
+            ),
+            ("● Item", vec![("●", liberation), (" Item", gelasio)]),
+            // A mark takes its letter along, with the marks that letter has already; one
+            // that shows nothing does not, nor one Gelasio has.
+            (
+                "Xa\u{301}\u{338}b",
+                vec![
+                    ("X", gelasio),
+                    ("a\u{301}\u{338}", liberation),
+                    ("b", gelasio),
+                ],
+            ),
+            ("a\u{301}b\u{200D}c", vec![("a\u{301}b\u{200D}c", gelasio)]),
+        ] {
+            let expected: Vec<(String, String)> = expected
+                .into_iter()
+                .map(|(text, family)| (text.to_owned(), family.to_owned()))
+                .collect();
+            assert_eq!(in_georgia(&book, text, bold), expected, "bold: {bold}");
+        }
+    }
+    // Neither has Ԕ, which comes from the font that has it.
+    let runs = in_georgia(&book, "Ԕ", false);
+    assert_eq!(runs, [("Ԕ".to_owned(), "Noto Sans".to_owned())]);
+    // Nor is a letter that has a mark none of the two draws torn from its text.
+    let runs = in_georgia(&book, "a\u{20DD}b", false);
+    assert_eq!(runs, [("a\u{20DD}b".to_owned(), gelasio.to_owned())]);
+    Ok(())
+}
+
+#[test]
+fn another_font_of_the_run_helps_out_with_all_its_characters() -> TestResult {
+    // Text in Calibri whose East Asian font is Georgia: Ԛ, which neither Carlito nor Gelasio
+    // has, comes from the font for the rest of Georgia, before any other font that has it.
+    let book = book()?;
+    let fonts = RunFonts::new("Calibri").with_east_asia("Georgia");
+    let style = RunStyle::default().with_fonts(fonts);
+    let runs = families(&book, style, |id| vec![Inline::text("Ԛ", id)]);
+    assert_eq!(runs, [("Ԛ".to_owned(), "Liberation Serif".to_owned())]);
+    Ok(())
+}
+
+#[test]
+fn a_line_that_mixes_gelasio_and_liberation_serif_is_as_high_as_one_in_georgia() -> TestResult {
+    let book = book()?;
+    for bold in [false, true] {
+        let mut document = Document::default();
+        let style = RunStyle::default()
+            .with_fonts(RunFonts::new("Georgia"))
+            .with_size(Pt(12.0))
+            .with_bold(bold);
+        let id = document.add_run_style(style);
+        let mut baseline = None;
+        for text in [
+            "Contract 25",
+            "",
+            "Договір № 25, від 12.03.2026",
+            "Договір",
+            "Συμφωνία 25",
+            "● Item",
+            "a\u{338}b",
+        ] {
+            let paragraph = Paragraph::new(id).with_inlines([Inline::text(text, id)]);
+            let laid = fuzzing::lay_out(&book, &document, &paragraph, 400.0);
+            let [line] = laid.lines() else {
+                return Err(format!("{text}: {} lines", laid.lines().len()).into());
+            };
+            // 1.1361 em, as Word sets Georgia, and the baseline where the Latin line has it.
+            let height = line.height();
+            assert!((height - 13.6332).abs() < 1e-9, "{text}, {bold}: {height}");
+            let first = *baseline.get_or_insert(line.baseline());
+            assert!(
+                (line.baseline() - first).abs() < 1e-9,
+                "{text}, {bold}: {} is not {first}",
+                line.baseline()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_report_names_both_fonts_that_stand_in_for_georgia() -> TestResult {
+    let book = book()?;
+    let messages = |text: &str| -> Vec<String> {
+        let mut document = Document::default();
+        let georgia = RunStyle::default().with_fonts(RunFonts::new("Georgia"));
+        let id = document.add_run_style(georgia);
+        let paragraph = fuzzing::paragraph(&book, &document, &[Inline::text(text, id)]);
+        let report = paragraph.report().iter();
+        report.map(|entry| entry.message().to_owned()).collect()
+    };
+    let gelasio = "\"Georgia\" → \"Gelasio\" (metric-compatible substitute), on lines as high \
+                   as those of \"Georgia\", with the same baseline";
+    assert_eq!(messages("Contract"), [gelasio]);
+    for text in ["25 Договір", "● Item"] {
+        let ch = text
+            .chars()
+            .find(|ch| "Д●".contains(*ch))
+            .ok_or("no char")?;
+        let lacks = format!(
+            "\"Georgia\" has no glyph for some characters, such as U+{:04X} '{ch}'; they are \
+             drawn in \"Liberation Serif\"",
+            u32::from(ch)
+        );
+        assert_eq!(messages(text), [lacks.as_str(), gelasio], "{text}");
+    }
+    assert_eq!(
+        messages("Ω"),
+        [
+            "\"Georgia\" has glyphs for only some letters of the Greek script; all of them are \
+             drawn in \"Liberation Serif\"",
+            gelasio
+        ]
+    );
+    Ok(())
+}
+
 #[test]
 fn draws_list_bullets_of_missing_symbol_fonts() -> TestResult {
     let book = book()?;
@@ -238,8 +485,13 @@ fn every_paragraph_keeps_what_the_layout_relies_on() -> TestResult {
         "مرحبا بالعالم",
         "漢字かなカナ 한국어",
         "e\u{301} a\u{308}\u{332} \u{1F600} \u{200D}\u{FE0F}",
+        "\u{149}\u{338} ß\u{338} a\u{301}\u{338}\u{200D}b =\u{338} μΩ ●\u{338}",
     ];
     let styles = [
+        RunStyle::default().with_fonts(RunFonts::new("Georgia")),
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Georgia"))
+            .with_caps(true),
         RunStyle::default().with_fonts(RunFonts::new("Calibri")),
         RunStyle::default()
             .with_fonts(RunFonts::new("Times New Roman"))
