@@ -164,7 +164,8 @@ pub enum FillRule {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Pen {
-    /// The width in the picture's units, above 0.
+    /// The width in the picture's units, above 0. Of a pen that a picture scales more on one
+    /// axis than on the other it is the root of the product of both widths.
     pub width: f64,
     /// The colour.
     pub color: Color,

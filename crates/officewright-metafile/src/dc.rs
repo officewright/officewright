@@ -20,6 +20,9 @@ pub(crate) struct PenObject {
     pub(crate) width: Option<f64>,
     pub(crate) cap: LineCap,
     pub(crate) join: LineJoin,
+    /// Whether the gaps between its dashes take the background's colour while that is opaque:
+    /// for the pens of CreatePen, not for those of ExtCreatePen (SetBkMode).
+    pub(crate) fills_gaps: bool,
 }
 
 /// The line a pen draws.
@@ -43,6 +46,7 @@ pub(crate) enum Line {
 pub(crate) const MAX_DASHES: usize = 16;
 const DASH: u32 = 1;
 const ALTERNATE: u32 = 8;
+const GEOMETRIC_PEN: u32 = 0x0001_0000;
 
 impl PenObject {
     const BLACK: Self = Self {
@@ -51,6 +55,7 @@ impl PenObject {
         width: None,
         cap: LineCap::Round,
         join: LineJoin::Round,
+        fills_gaps: true,
     };
 
     /// A pen of `style` ([MS-EMF] 2.1.25, PenStyle; [MS-WMF] 2.1.1.23), its own dashes
@@ -99,7 +104,19 @@ impl PenObject {
                 0x2000 => LineJoin::Miter,
                 _ => LineJoin::Round,
             },
+            fills_gaps: true,
         }
+    }
+
+    /// A pen of ExtCreatePen ([MS-EMF] 2.2.20, LogPenEx). Without PS_GEOMETRIC it is one
+    /// pixel wide, and its own dashes are in pixels.
+    pub(crate) fn extended(style: u32, width: f64, color: Color, styled: &[f64]) -> Self {
+        let mut pen = Self::new(style, width, color, styled);
+        pen.fills_gaps = false;
+        if style & GEOMETRIC_PEN == 0 {
+            pen.width = None;
+        }
+        pen
     }
 }
 
@@ -233,8 +250,10 @@ pub(crate) struct State {
     pub(crate) world: Transform,
     pub(crate) pen: PenObject,
     pub(crate) brush: Brush,
-    /// What the box behind a text is filled with.
+    /// What the box behind a text is filled with, and the gaps between dashes while the
+    /// background is `opaque`.
     pub(crate) background: Color,
+    pub(crate) opaque: bool,
     pub(crate) rule: FillRule,
     /// How colours mix with what lies under them (ROP2).
     pub(crate) mix: u32,
@@ -249,18 +268,31 @@ pub(crate) struct State {
 
 /// GDI's default way to draw: the colour covers what lies under it.
 const COPY_PEN: u32 = 13;
+/// The mode of a background that lets what lies under it show ([MS-EMF] 2.1.4).
+pub(crate) const TRANSPARENT: u32 = 1;
 /// The most clips that are followed at one time.
 const MAX_CLIPS: usize = 64;
 /// How far clips move at once: past any picture.
 const FARTHEST: f64 = 1e12;
+
+/// A path records make.
+#[derive(Debug, Default)]
+struct Outline {
+    path: Path,
+    /// Whether EndPath has come: nothing more is added to it.
+    ended: bool,
+    /// Whether a line from where the last figure ends goes on with it. After a move to that
+    /// very point, or once the figure is closed, it starts another one.
+    goes_on: bool,
+}
 
 /// Plays records: what GDI remembers, and the steps drawn so far.
 pub(crate) struct Dc<'l> {
     limits: &'l Limits,
     pub(crate) state: State,
     saved: Vec<State>,
-    /// The path between BeginPath and the call that uses it up, and whether it is open.
-    path: Option<(Path, bool)>,
+    /// The path between BeginPath and the call that uses it up.
+    path: Option<Outline>,
     /// The size of the picture in device units, whose top left corner is the origin.
     size: (f64, f64),
     /// From the device's units to the picture's, which move with the frame.
@@ -290,6 +322,7 @@ impl<'l> Dc<'l> {
                 pen: PenObject::BLACK,
                 brush: Brush::Solid(Color::WHITE),
                 background: Color::WHITE,
+                opaque: true,
                 rule: FillRule::EvenOdd,
                 mix: COPY_PEN,
                 miter_limit: 10.0,
@@ -402,12 +435,12 @@ impl<'l> Dc<'l> {
     // Paths.
 
     pub(crate) fn begin_path(&mut self) {
-        self.path = Some((Path::default(), true));
+        self.path = Some(Outline::default());
     }
 
     pub(crate) fn end_path(&mut self) {
-        if let Some((_, open)) = &mut self.path {
-            *open = false;
+        if let Some(outline) = &mut self.path {
+            outline.ended = true;
         }
     }
 
@@ -416,19 +449,38 @@ impl<'l> Dc<'l> {
     }
 
     pub(crate) fn close_figure(&mut self) {
-        if let Some((path, true)) = &mut self.path {
-            if !path.is_empty() {
-                path.push(Segment::Close);
+        if let Some(outline) = self.outline() {
+            if outline.path.end().is_some() {
+                outline.path.push(Segment::Close);
             }
         }
     }
 
+    /// The path drawing is added to, if there is one.
+    fn outline(&mut self) -> Option<&mut Outline> {
+        self.path.as_mut().filter(|outline| !outline.ended)
+    }
+
+    pub(crate) fn move_to(&mut self, point: Point) {
+        self.state.position = point;
+        self.start_figure();
+    }
+
+    /// Lets the next line start a figure of its own.
+    fn start_figure(&mut self) {
+        if let Some(outline) = self.outline() {
+            outline.goes_on = false;
+        }
+    }
+
     pub(crate) fn draw_path(&mut self, fill: bool, stroke: bool) -> Result<()> {
-        let Some((path, _)) = self.path.take() else {
+        let Some(Outline { mut path, .. }) = self.path.take() else {
             return Ok(());
         };
         if fill {
             self.fill(&path, self.state.rule, self.state.brush)?;
+            // Filling and stroking in one draws the closing lines too ([MS-EMF] 2.3.5.38).
+            path = path.closed();
         }
         if stroke {
             self.stroke(path)?;
@@ -448,8 +500,9 @@ impl<'l> Dc<'l> {
         if path.is_empty() {
             return Ok(());
         }
-        if let Some((open, true)) = &mut self.path {
-            open.extend(&path);
+        if let Some(outline) = self.outline() {
+            outline.path.extend(&path);
+            outline.goes_on = false;
             return self.count(path.len());
         }
         if fill {
@@ -501,26 +554,30 @@ impl<'l> Dc<'l> {
                 dashes.iter().map(|length| length * unit).collect()
             }
         };
-        let (cap, join) = (pen.cap, pen.join);
-        let Some(color) = self.mixed(pen.color) else {
-            return Ok(());
-        };
+        let (cap, join, color) = (pen.cap, pen.join, pen.color);
+        let gaps = pen.fills_gaps && self.state.opaque && !dashes.is_empty();
         if !width.is_finite() || !dashes.iter().all(|length| length.is_finite()) {
             self.omit(Omission::Damaged);
             return Ok(());
         }
-        if self.prepare(&path)? {
-            self.steps.push(Step::Stroke {
-                path,
-                pen: Pen {
-                    width,
-                    color,
-                    dashes,
-                    cap,
-                    join,
-                    miter_limit: self.state.miter_limit,
-                },
-            });
+        let behind = gaps.then(|| (path.clone(), self.state.background, Vec::new()));
+        for (path, color, dashes) in behind.into_iter().chain([(path, color, dashes)]) {
+            let Some(color) = self.mixed(color) else {
+                return Ok(());
+            };
+            if self.prepare(&path)? {
+                self.steps.push(Step::Stroke {
+                    path,
+                    pen: Pen {
+                        width,
+                        color,
+                        dashes,
+                        cap,
+                        join,
+                        miter_limit: self.state.miter_limit,
+                    },
+                });
+            }
         }
         Ok(())
     }
@@ -605,19 +662,29 @@ impl<'l> Dc<'l> {
         }
     }
 
-    /// Cuts `rect` out of the area that is drawn in.
+    /// Cuts `rect` out of the area that is drawn in: together with what the last such clip cuts
+    /// out, while there is room in it. The full ones before it are not looked at, since a
+    /// picture may have a record for every few bytes of it.
     fn cut_out(&mut self, rect: Rect) {
         if !rect.is_finite() {
             return self.omit(Omission::Damaged);
         }
-        for clip in &mut self.state.clips {
-            if let Clip::Without(holes) = clip {
-                if let Some(pieces) = rect.without(holes, MAX_PIECES) {
-                    if holes.len() + pieces.len() <= MAX_HOLES {
-                        Arc::make_mut(holes).extend(pieces);
-                        return;
-                    }
+        let last = self
+            .state
+            .clips
+            .iter_mut()
+            .rev()
+            .find_map(|clip| match clip {
+                Clip::Without(holes) => Some(holes),
+                _ => None,
+            });
+        if let Some(holes) = last {
+            let room = MAX_HOLES.saturating_sub(holes.len()).min(MAX_PIECES);
+            if let Some(pieces) = rect.without(holes, room) {
+                if !pieces.is_empty() {
+                    Arc::make_mut(holes).extend(pieces);
                 }
+                return;
             }
         }
         self.add_clip(Clip::Without(Arc::new(vec![rect])));
@@ -648,7 +715,7 @@ impl<'l> Dc<'l> {
         }
     }
 
-    /// Cuts an area whose figures do not overlap out of the area that is drawn in.
+    /// Cuts what is inside of `area` by the even-odd rule out of the area that is drawn in.
     fn exclude(&mut self, area: &Path) {
         let mut path = around(self.size);
         path.extend(area);
@@ -675,14 +742,16 @@ impl<'l> Dc<'l> {
     }
 
     pub(crate) fn clip_path(&mut self, mode: u32) {
-        let Some((path, _)) = self.path.take() else {
+        let Some(Outline { path, .. }) = self.path.take() else {
             return;
         };
         let rule = self.state.rule;
         match self.combine(mode) {
             Some(true) if path.is_empty() => self.clip_to(Rect::default()),
             Some(true) => self.clip_to_path(path, rule),
-            Some(false) => self.exclude(&path),
+            Some(false) if rule == FillRule::EvenOdd => self.exclude(&path),
+            // What is outside of figures that go around each other is no path of theirs.
+            Some(false) => self.omit(Omission::Clips),
             None => {}
         }
     }
@@ -808,13 +877,22 @@ impl<'l> Dc<'l> {
     /// then nothing is drawn.
     pub(crate) fn poly_draw(&mut self, points: &[Point], kinds: &[u8]) -> Result<Option<()>> {
         let mut path = Path::default();
-        path.push(Segment::Move(self.state.position));
-        let mut start = self.state.position;
-        let mut position = start;
+        let mut position = self.state.position;
+        let mut start = position;
+        // Whether the next line starts a figure.
+        let mut moved = true;
+        let moves_first = kinds.first().is_some_and(|kind| kind & !1 == 6);
         let mut pairs = points.iter().zip(kinds);
         while let Some((&point, &kind)) = pairs.next() {
-            position = point;
+            if kind & !1 == 6 {
+                (position, start, moved) = (point, point, true);
+                continue;
+            }
+            if std::mem::take(&mut moved) {
+                path.push(Segment::Move(position));
+            }
             let mut last = kind;
+            position = point;
             match kind & !1 {
                 2 => path.push(Segment::Line(point)),
                 4 => {
@@ -826,18 +904,20 @@ impl<'l> Dc<'l> {
                     position = end;
                     last = kind;
                 }
-                6 => {
-                    path.push(Segment::Move(point));
-                    start = point;
-                }
                 _ => return Ok(None),
             }
             if last & 1 != 0 {
                 path.push(Segment::Close);
-                position = start;
+                (position, moved) = (start, true);
             }
         }
+        if moves_first {
+            self.start_figure();
+        }
         self.draw_on(&path)?;
+        if moved {
+            self.start_figure();
+        }
         self.state.position = position;
         Ok(Some(()))
     }
@@ -848,13 +928,13 @@ impl<'l> Dc<'l> {
         let transform = self.transform();
         let placed = path.map(|point| transform.apply(point));
         let start = transform.apply(self.state.position);
-        if let Some((open, true)) = &mut self.path {
-            let goes_on = open.ends().is_some_and(|(end, _)| end == start)
-                && open.segments().last() != Some(&Segment::Close);
-            let skip = usize::from(goes_on);
-            for &segment in placed.segments().iter().skip(skip) {
-                open.push(segment);
+        if let Some(outline) = self.outline() {
+            // It may have moved by another transformation or a saved state.
+            let goes_on = outline.goes_on && outline.path.end() == Some(start);
+            for &segment in placed.segments().iter().skip(usize::from(goes_on)) {
+                outline.path.push(segment);
             }
+            outline.goes_on = true;
             return self.count(placed.len());
         }
         self.stroke(placed)
@@ -889,7 +969,7 @@ impl<'l> Dc<'l> {
             (Line::Inside, Some(width)) => width / 2.0,
             _ => 0.0,
         };
-        if inside == 0.0 || matches!(self.path, Some((_, true))) {
+        if inside == 0.0 || self.outline().is_some() {
             return self.draw(&make(rect), true);
         }
         let transform = self.transform();
@@ -929,8 +1009,12 @@ impl<'l> Dc<'l> {
         }
         let (from, to) = (rect.angle(start), rect.angle(end));
         // GDI draws against the clock as the device shows it, unless told otherwise; the
-        // angles grow with the clock where y grows downwards there too.
-        let with_the_clock = self.state.clockwise == (self.transform().determinant() >= 0.0);
+        // angles grow with the clock where y grows downwards there too. With a world
+        // transformation, which only the advanced mode has, the arc is turned around with
+        // the rest ([MS-EMF] 2.1.16, GraphicsMode).
+        let turned =
+            self.state.world == Transform::IDENTITY && self.transform().determinant() < 0.0;
+        let with_the_clock = self.state.clockwise != turned;
         let full = std::f64::consts::TAU;
         let mut sweep = (to - from).rem_euclid(full);
         if !with_the_clock {
@@ -969,7 +1053,7 @@ impl<'l> Dc<'l> {
             });
         }
         self.draw_on(&path)?;
-        if let Some((end, _)) = arc.ends() {
+        if let Some(end) = arc.end() {
             self.state.position = end;
         }
         Ok(())

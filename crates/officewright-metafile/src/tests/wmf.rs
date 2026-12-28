@@ -1,6 +1,6 @@
 //! Windows metafiles of the older kind: what each record draws.
 
-use super::{bare_wmf, bytes, emf, i16s, left_out, steps, wmf};
+use super::{bare_wmf, bytes, emf, i16s, left_out, number, steps, wmf};
 use crate::{Error, Limits, Metafile};
 
 type Record = (u16, Vec<u8>);
@@ -115,7 +115,10 @@ fn a_picture_without_a_place_takes_its_first_window() {
     // drawn, inside the clips, a line with its width.
     let clip = (0x0416, i16s(&[80, 150, 0, 30]));
     let late = (0x020C, i16s(&[1, 1]));
-    for records in [&records[2..], &[&records[2..], &[late]].concat()] {
+    for records in [
+        &records[2..],
+        &[&records[2..], std::slice::from_ref(&late)].concat(),
+    ] {
         let picture = read(records).expect("a picture");
         assert_eq!((picture.width(), picture.height()), (101.0, 51.0));
         assert_eq!(steps(&picture), ["stroke #000000 1: M0.5,0.5 L100.5,50.5"]);
@@ -130,11 +133,81 @@ fn a_picture_without_a_place_takes_its_first_window() {
             "unclip"
         ]
     );
+    // A window whose extents go up and to the left.
+    let picture = read(&[(0x020C, i16s(&[-50, -100])), (0x0213, i16s(&[-50, -100]))]);
+    let picture = picture.expect("a picture");
+    assert_eq!((picture.width(), picture.height()), (100.0, 50.0));
+    // What follows the end is not read.
+    let line = (0x0213, i16s(&[7, 9]));
+    let ended = [line.clone(), (0, Vec::new()), late.clone(), line];
+    for records in [&ended[..], &ended[1..]] {
+        let size = read(records).map(|picture| (picture.width(), picture.height()));
+        assert_eq!(size.ok(), (records.len() == 4).then_some((10.0, 8.0)));
+    }
     for nothing in [&[][..], &[(0x0521, i16s(&[1, 65, 0, 0]))]] {
         assert_eq!(
             read(nothing).expect_err("no size").to_string(),
             "metafile: a WMF picture that does not say its size at byte 0"
         );
+    }
+}
+
+#[test]
+fn a_picture_without_a_size_is_as_large_as_all_it_draws() {
+    let read = |records: &[Record]| Metafile::from_bytes(&bare_wmf(records), &Limits::default());
+    let size = |records: &[Record]| {
+        let picture = read(records).expect("a picture");
+        (number(picture.width()), number(picture.height()))
+    };
+    let line = |from: [i16; 2], to: [i16; 2]| [(0x0214, i16s(&from)), (0x0213, i16s(&to))];
+    let box_of = |lines: &[[Record; 2]]| size(&lines.concat());
+    let (near, far) = (line([10, 20], [12, 24]), line([40, 90], [44, 97]));
+    let both = ("78".to_owned(), "35".to_owned());
+    assert_eq!(box_of(&[near.clone(), far.clone()]), both);
+    assert_eq!(box_of(&[far.clone(), near.clone()]), both);
+    // An arc reaches past its ends, here the upper part of a circle in a box that ends a pixel
+    // early, but not as far as the points its curve is made of.
+    let (_, height) = size(&[(0x0817, i16s(&[0, 10, 0, 90, 100, 100, 0, 0]))]);
+    // The same to the right.
+    let (width, _) = size(&[(0x0817, i16s(&[10, 100, 90, 100, 100, 100, 0, 0]))]);
+    for (reach, slope) in [(height, 49.5_f64 / 40.5), (width, 50.5 / 40.5)] {
+        let reach: f64 = reach.parse().expect("a number");
+        let expected = 49.5 - 49.5 * slope.atan().sin() + 1.0;
+        assert!((reach - expected).abs() < 0.05, "{reach} {expected}");
+    }
+    // Only what clips let through counts, and nothing that has no area.
+    let clip = (0x0416, i16s(&[30, 50, 0, 0]));
+    let clipped = [
+        &[(0x001E, Vec::new()), clip][..],
+        &far,
+        &near,
+        &[(0x0127, i16s(&[-1]))],
+    ];
+    assert_eq!(size(&clipped.concat()), ("5".into(), "3".into()));
+    let after = [&clipped.concat()[..], &far].concat();
+    assert_eq!(size(&after), both);
+    let copy = |height: i16, width: i16| {
+        let data = bytes().u32(&[0x0000_0042]).i16(&[height, width, 500, 500]);
+        (0x061D, data.0)
+    };
+    for flat in [copy(0, 9), copy(9, 0)] {
+        assert_eq!(
+            size(&[&near[..], &[flat]].concat()),
+            ("5".into(), "3".into())
+        );
+    }
+    // Drawing that reaches so far that no number says how large it is.
+    for by in 0..15 {
+        let scale = |by: i16| (0x0410, i16s(&[by, 1, by, 1]));
+        let mut records = Vec::new();
+        records.extend(vec![scale(i16::MAX); 67]);
+        records.push(scale(1000));
+        let end = 1_i16 << by;
+        records.extend(line([-end, -end], [end, end]));
+        match read(&records) {
+            Ok(picture) => assert!(by < 9 && picture.width().is_finite(), "{by}"),
+            Err(error) => assert!(by >= 9, "{by}: {error}"),
+        }
     }
 }
 
@@ -168,8 +241,23 @@ fn an_enhanced_metafile_in_a_picture_is_drawn_in_its_place() {
     };
     let enhanced = (20.0, vec!["stroke #000000 1: M0,0 L7,8".to_owned()]);
     assert_eq!(draw(&own), enhanced);
-    // Not all of it, a damaged one, or another comment: the picture's own records.
+    // One after the end is not of the picture, and what is no enhanced metafile is not read.
+    let plain_first = [
+        &own[..1],
+        &own[2..3],
+        &[(0, Vec::new())],
+        &[comment(&whole, 0)],
+    ]
+    .concat();
     let plain = (100.0, vec!["stroke #000000 1: M0,0 L100,50".to_owned()]);
+    assert_eq!(draw(&plain_first), plain);
+    let mut other = whole.clone();
+    other[40] = 0;
+    assert_eq!(
+        draw(&[own[0].clone(), own[2].clone(), comment(&other, 0)]),
+        plain
+    );
+    // Not all of it, a damaged one, or another comment: the picture's own records.
     assert_eq!(draw(&own[..3]), plain);
     let damaged = [&own[..3], &[comment(&second[..60], 0)]].concat();
     assert_eq!(draw(&damaged), plain);
@@ -432,8 +520,8 @@ fn errors_say_what_and_where() {
 #[test]
 fn records_that_change_nothing_leave_nothing_out() {
     for kind in [
-        0x020D, 0x020E, 0x0211, 0x0412, 0x0035, 0x0037, 0x0102, 0x0105, 0x0107, 0x0108, 0x012E,
-        0x0139, 0x0209, 0x020A, 0x0231, 0x0234, 0x0436, 0x0626,
+        0x020D, 0x020E, 0x0211, 0x0412, 0x0035, 0x0037, 0x0105, 0x0107, 0x0108, 0x012E, 0x0139,
+        0x0209, 0x020A, 0x0231, 0x0234, 0x0436, 0x0626,
     ] {
         assert_eq!(left_out(&open(&[(kind, vec![0; 8])])), [""; 0], "{kind:X}");
     }
@@ -503,7 +591,45 @@ fn dashes_of_a_thin_pen_are_pixels() {
     let records = [pen(1, 0, 0), select(0), (0x0213, i16s(&[0, 50]))];
     let file = wmf([0, 0, 2000, 500], 1440, &records);
     let picture = Metafile::from_bytes(&file, &Limits::default()).expect("a picture");
-    assert_eq!(steps(&picture), ["stroke #000000 10 [180 60]: M0,0 L50,0"]);
+    assert_eq!(
+        steps(&picture),
+        [
+            "stroke #FFFFFF 10: M0,0 L50,0",
+            "stroke #000000 10 [180 60]: M0,0 L50,0"
+        ]
+    );
+}
+
+#[test]
+fn a_transparent_background_leaves_the_gaps_between_dashes_open() {
+    let line = (0x0213, i16s(&[0, 50]));
+    let drawn = |mode: i16| {
+        let mode = (0x0102, i16s(&[mode]));
+        draw(&[pen(1, 0, 0), select(0), mode, line.clone()]).len()
+    };
+    assert_eq!((drawn(1), drawn(2)), (1, 2));
+}
+
+#[test]
+fn a_box_with_round_corners_has_their_height_first() {
+    // Corners 20 high and 40 wide: straight from 20 to 79 across, from 10 to 39 down.
+    let steps = draw(&with(
+        &filled(),
+        &[(0x061C, i16s(&[20, 40, 50, 100, 0, 0]))],
+    ));
+    for straight in ["L79,0", "L99,39", "L20,49", "L0,10"] {
+        assert!(steps[0].contains(straight), "{straight} {}", steps[0]);
+    }
+}
+
+#[test]
+fn a_raster_operation_does_not_mix() {
+    let copy = bytes().u32(&[0x0000_0042]).i16(&[9, 9, 0, 0]).0;
+    let records = [(0x0104, i16s(&[11])), (0x061D, copy)];
+    assert_eq!(
+        draw(&records),
+        ["fill #000000 nonzero: M0,0 L9,0 L9,9 L0,9 Z"]
+    );
 }
 
 #[test]

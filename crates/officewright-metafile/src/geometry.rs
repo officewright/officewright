@@ -108,17 +108,35 @@ impl Path {
         }
     }
 
-    /// The box around its points; `None` for a path without any.
+    /// The box around what it draws; `None` for a path without any points.
     pub(crate) fn bounds(&self) -> Option<Rect> {
         let mut bounds: Option<Rect> = None;
         let mut add = |at: Point| {
             let at = Rect::new(at.x, at.y, at.x, at.y);
             bounds = Some(bounds.map_or(at, |bounds| bounds.union(at)));
         };
+        let mut from = Point::default();
         for segment in &self.segments {
             match *segment {
-                Segment::Move(to) | Segment::Line(to) => add(to),
-                Segment::Curve(a, b, to) => [a, b, to].into_iter().for_each(&mut add),
+                Segment::Move(to) | Segment::Line(to) => {
+                    add(to);
+                    from = to;
+                }
+                Segment::Curve(a, b, to) => {
+                    add(to);
+                    for t in turns([from.x, a.x, b.x, to.x]).chain(turns([from.y, a.y, b.y, to.y]))
+                    {
+                        let at = |[p, q, r, s]: [f64; 4]| {
+                            let u = 1.0 - t;
+                            u * u * (u * p + 3.0 * t * q) + t * t * (3.0 * u * r + t * s)
+                        };
+                        add(Point::new(
+                            at([from.x, a.x, b.x, to.x]),
+                            at([from.y, a.y, b.y, to.y]),
+                        ));
+                    }
+                    from = to;
+                }
                 Segment::Close => {}
             }
         }
@@ -133,22 +151,44 @@ impl Path {
         })
     }
 
-    /// Where the last figure ends, and where it started.
-    pub(crate) fn ends(&self) -> Option<(Point, Point)> {
-        let start = self
-            .segments
-            .iter()
-            .rev()
-            .find_map(|segment| match segment {
-                Segment::Move(point) => Some(*point),
-                _ => None,
-            })?;
-        let end = match *self.segments.last()? {
-            Segment::Move(point) | Segment::Line(point) | Segment::Curve(_, _, point) => point,
-            Segment::Close => start,
-        };
-        Some((end, start))
+    /// Where the last figure ends; `None` for a closed one.
+    pub(crate) fn end(&self) -> Option<Point> {
+        match *self.segments.last()? {
+            Segment::Move(point) | Segment::Line(point) | Segment::Curve(_, _, point) => {
+                Some(point)
+            }
+            Segment::Close => None,
+        }
     }
+
+    /// The path with every figure closed.
+    pub(crate) fn closed(&self) -> Self {
+        let mut closed = Self::default();
+        let mut open = false;
+        for &segment in &self.segments {
+            if open && matches!(segment, Segment::Move(_)) {
+                closed.push(Segment::Close);
+            }
+            open = segment != Segment::Close;
+            closed.push(segment);
+        }
+        if open {
+            closed.push(Segment::Close);
+        }
+        closed
+    }
+}
+
+/// Where a cubic curve turns back on an axis, on which its points are at these numbers: between
+/// 0, its start, and 1, its end.
+fn turns([p, q, r, s]: [f64; 4]) -> impl Iterator<Item = f64> {
+    // A third of its derivative, a·t² + b·t + c.
+    let (a, b, c) = (s - 3.0 * r + 3.0 * q - p, 2.0 * (r - 2.0 * q + p), q - p);
+    let root = (b * b - 4.0 * a * c).sqrt();
+    // Where a is 0 the first two are no numbers; the third is right for that case alone.
+    [(root - b) / (2.0 * a), (-root - b) / (2.0 * a), -c / b]
+        .into_iter()
+        .filter(|t| (0.0..=1.0).contains(t))
 }
 
 /// A rectangle by its edges; `right` and `bottom` may lie before `left` and `top`.
@@ -230,15 +270,21 @@ impl Rect {
     /// What `others` leave of the rectangle, in upright pieces; `None` for more than `most` of
     /// them.
     pub(crate) fn without(self, others: &[Self], most: usize) -> Option<Vec<Self>> {
+        let shared = |piece: Self, other: Self| {
+            let cut = piece.intersection(other);
+            (cut.width() > 0.0 && cut.height() > 0.0).then_some(cut)
+        };
         let mut left = vec![self];
         for &other in others {
+            if left.iter().all(|&piece| shared(piece, other).is_none()) {
+                continue;
+            }
             let mut pieces = Vec::with_capacity(left.len());
             for piece in left {
-                let cut = piece.intersection(other);
-                if cut.width() <= 0.0 || cut.height() <= 0.0 {
+                let Some(cut) = shared(piece, other) else {
                     pieces.push(piece);
                     continue;
-                }
+                };
                 let around = [
                     Self::new(piece.left, piece.top, piece.right, cut.top),
                     Self::new(piece.left, cut.top, cut.left, cut.bottom),
@@ -256,7 +302,7 @@ impl Rect {
             }
             left = pieces;
         }
-        Some(left)
+        (left.len() <= most).then_some(left)
     }
 
     pub(crate) fn intersection(self, other: Self) -> Self {

@@ -140,6 +140,10 @@ packaged=$(cargo package --list --allow-dirty --quiet -p officewright-layout)
 if printf '%s\n' "$packaged" | grep -E '^(data/|tests/(shaping|fonts|symbol_table)\.rs$)'; then
 	fail "officewright-layout would publish the file above"
 fi
+packaged=$(cargo package --list --allow-dirty --quiet -p officewright-metafile)
+if printf '%s\n' "$packaged" | grep -E '^tests/files\.rs$'; then
+	fail "officewright-metafile would publish the file above"
+fi
 packaged=$(cargo package --list --allow-dirty --quiet -p officewright-cli)
 if printf '%s\n' "$packaged" | grep -E '^tests/fonts\.rs$'; then
 	fail "officewright-cli would publish the file above"

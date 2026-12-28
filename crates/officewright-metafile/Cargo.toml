@@ -7,6 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 license-file.workspace = true
 repository.workspace = true
+# Reads the corpus and the fuzz seeds, which the published crate does not have.
+exclude = ["tests/files.rs"]
 
 [dependencies]
 officewright-core.workspace = true

@@ -1,10 +1,85 @@
-//! The fuzz seeds of the target `metafile`: one picture of each format with every record the
-//! reader knows.
+//! The tests that read files of the repository outside the crate, which leaves them out of what
+//! it publishes: the barcodes of a corpus document that Word drew, `E-barcode-pictures`, whose
+//! reference shows the same pictures as PNG, EMF and WMF, and the fuzz seeds of the target
+//! `metafile`, one picture of each format with every record the reader knows.
+
+#[cfg(test)]
+#[path = "../src/tests/build.rs"]
+mod build;
 
 use std::path::Path;
 
-use super::{bytes, emf, i16s, i32s, wmf};
-use crate::{Limits, Metafile};
+use build::{bytes, emf, i16s, i32s, left_out, number, steps, wmf};
+// `build.rs` names these as items of its crate.
+use officewright_metafile::{
+    FillRule, Limits, LineCap, LineJoin, Metafile, Path as Outline, Point, Segment, Step,
+};
+use officewright_opc::{Package, PartName};
+
+#[test]
+fn barcodes_are_read_whole() {
+    let path = "../../tests/corpus/word-rules/E-barcode-pictures.docx";
+    let file =
+        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).expect("the document");
+    let package =
+        Package::from_bytes(file, &officewright_opc::Limits::default()).expect("a DOCX file");
+    let read = |name: &str| {
+        let name = PartName::new(&format!("/word/media/{name}")).expect("a part name");
+        let data = package
+            .part(&name)
+            .expect("the picture")
+            .read()
+            .expect("its bytes");
+        Metafile::from_bytes(&data, &Limits::default()).expect("a picture")
+    };
+    // The size, the number of modules and the first of them. The frame of the EMF pictures
+    // is in hundredths of a millimetre, so their sizes are not whole.
+    for (name, width, height, modules, first) in [
+        (
+            "image3.emf",
+            "3743.527",
+            "801.947",
+            1840,
+            "M200,0 L241,0 L241,21 L200,21 Z",
+        ),
+        (
+            "image4.emf",
+            "580.729",
+            "581.684",
+            125,
+            "M80,80 L221,80 L221,101 L80,101 Z",
+        ),
+        (
+            "image5.wmf",
+            "5610",
+            "1200",
+            1840,
+            "M300,0 L351,0 L351,21 L300,21 Z",
+        ),
+        (
+            "image6.wmf",
+            "1740",
+            "1740",
+            125,
+            "M240,240 L651,240 L651,291 L240,291 Z",
+        ),
+    ] {
+        let picture = read(name);
+        assert_eq!(
+            (number(picture.width()), number(picture.height())),
+            (width.into(), height.into()),
+            "{name}"
+        );
+        assert_eq!(left_out(&picture), [""; 0], "{name}");
+        let steps = steps(&picture);
+        assert_eq!(steps.len(), modules, "{name}");
+        assert_eq!(steps[0], format!("fill #000000: {first}"), "{name}");
+        assert!(
+            steps.iter().all(|step| step.starts_with("fill #000000: M")),
+            "{name}"
+        );
+    }
+}
 
 fn every_emf_record() -> Vec<u8> {
     let bounds = [0_i32; 4];
@@ -109,6 +184,7 @@ fn every_emf_record() -> Vec<u8> {
         (74, bytes().i32(&bounds).i32(&[64]).raw(&region).0),
         (75, i32s(&[0, 5])),
         (20, i32s(&[7])),
+        (18, i32s(&[1])),
         (25, i32s(&[0xFFFF])),
         (
             84,
@@ -172,6 +248,7 @@ fn every_wmf_record() -> Vec<u8> {
         (0x041F, bytes().u32(&[0xFF]).i16(&[9, 9]).0),
         (0x0127, i16s(&[-1])),
         (0x012C, i16s(&[2])),
+        (0x0102, i16s(&[1])),
         (0x0104, i16s(&[7])),
         (0x0201, bytes().u32(&[0xFFFF]).0),
         (0x061D, copy.clone().i16(&place).0),

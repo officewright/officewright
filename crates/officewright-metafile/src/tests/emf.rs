@@ -1,7 +1,7 @@
 //! Enhanced metafiles: what each record draws, on a device whose units are the picture's.
 
 use super::{bytes, emf, i16s, i32s, left_out, steps};
-use crate::{Error, Limits, Metafile};
+use crate::{Error, Limits, Metafile, Step};
 
 const RED: i32 = 0xFF;
 const BLUE: i32 = 0xFF_0000;
@@ -159,7 +159,7 @@ fn a_poly_draw_mixes_lines_curves_and_moves() {
     assert_eq!(
         draw(&[(56, data), (54, i32s(&[60, 60]))]),
         [
-            "stroke #000000 1: M0,0 M1,1 L9,1 C9,5 9,7 7,9 Z L0,9 M50,50 L60,50",
+            "stroke #000000 1: M1,1 L9,1 C9,5 9,7 7,9 Z M1,1 L0,9 M50,50 L60,50",
             "stroke #000000 1: M60,50 L60,60"
         ]
     );
@@ -271,7 +271,10 @@ fn pens_have_dashes_ends_and_corners() {
     // A pen of one pixel has dashes of its own; a wider one of the same kind has none.
     assert_eq!(
         draw(&after(&[&pen(1, 1, 0)], &[line()])),
-        ["stroke #000000 1 [18 6]: M0,0 L50,0"]
+        [
+            "stroke #FFFFFF 1: M0,0 L50,0",
+            "stroke #000000 1 [18 6]: M0,0 L50,0"
+        ]
     );
     assert_eq!(
         draw(&after(&[&pen(1, 3, 0)], &[line()])),
@@ -764,7 +767,7 @@ fn windows_has_pens_and_brushes_of_its_own() {
 
 #[test]
 fn records_that_change_nothing_leave_nothing_out() {
-    let settings = [13, 16, 18, 48, 65, 98, 100, 101];
+    let settings = [13, 16, 48, 65, 98, 100, 101];
     let ranges = [21..=24, 50..=52, 104..=106, 109..=113, 119..=121];
     for kind in settings.into_iter().chain(ranges.into_iter().flatten()) {
         assert_eq!(left_out(&open(&[(kind, Vec::new())])), [""; 0], "{kind}");
@@ -958,7 +961,10 @@ fn dashes_of_a_pen_s_own_grow_with_the_picture() {
     let most = format!("stroke #FF0000 4 [{}]: M0,0 L100,0", ["2"; 16].join(" "));
     assert_eq!(line(&styled(2, &[1; 16])), [most]);
     // Every other pixel.
-    assert_eq!(line(&pen(8, 0, 0)), ["stroke #000000 1 [1 1]: M0,0 L100,0"]);
+    assert_eq!(
+        line(&pen(8, 0, 0))[1],
+        "stroke #000000 1 [1 1]: M0,0 L100,0"
+    );
 }
 
 #[test]
@@ -1199,4 +1205,430 @@ fn the_header_says_how_large_the_device_is() {
     let mut unsigned = good;
     unsigned[40] = 0;
     assert_eq!(size(&unsigned), refused("neither an EMF nor a WMF header"));
+}
+
+/// A path between BeginPath and EndPath, used by the record `end`.
+fn path(records: &[Record], end: Record) -> Vec<Record> {
+    let mut all = vec![(59, Vec::new())];
+    all.extend_from_slice(records);
+    all.extend([(60, Vec::new()), end]);
+    all
+}
+
+fn go(x: i32, y: i32) -> Record {
+    (27, i32s(&[x, y]))
+}
+
+fn line_to(x: i32, y: i32) -> Record {
+    (54, i32s(&[x, y]))
+}
+
+const CLOSE: Record = (61, Vec::new());
+
+/// The path `records` make, as StrokePath draws it.
+fn outlined(records: &[Record]) -> String {
+    let steps = draw(&path(records, (64, i32s(&[0; 4]))));
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    steps[0].replace("stroke #000000 1: ", "")
+}
+
+#[test]
+fn a_figure_of_a_path_goes_on_until_a_move_a_close_or_a_shape() {
+    // A move to the very point where the last figure ends starts another one.
+    let corner = [go(0, 0), line_to(10, 0), line_to(10, 10)];
+    let next = [go(10, 10), line_to(20, 10), line_to(20, 20), CLOSE];
+    assert_eq!(
+        outlined(&[&corner[..], &next].concat()),
+        "M0,0 L10,0 L10,10 M10,10 L20,10 L20,20 Z"
+    );
+    // A line after a close starts one where the position is; a second close closes nothing.
+    let closed = [&corner[..], &[CLOSE, CLOSE, line_to(9, 9)]].concat();
+    assert_eq!(outlined(&closed), "M0,0 L10,0 L10,10 Z M10,10 L9,9");
+    // A polyline is a figure of its own, wherever it ends, and so is what follows it.
+    let after_shape = [
+        go(5, 5),
+        line_to(7, 7),
+        poly(4, &[1, 1, 7, 7]),
+        line_to(8, 8),
+    ];
+    assert_eq!(outlined(&after_shape), "M5,5 L7,7 M1,1 L7,7 M7,7 L8,8");
+    // Lines, curves and arcs go on with one figure.
+    let on = [
+        go(0, 0),
+        poly(6, &[5, 0, 5, 5]),
+        poly(5, &[6, 5, 7, 5, 8, 5]),
+        line_to(9, 5),
+    ];
+    assert_eq!(outlined(&on), "M0,0 L5,0 L5,5 C6,5 7,5 8,5 L9,5");
+    // A transformation in between moves the point, and the figure ends.
+    let moved = [
+        go(1, 1),
+        line_to(2, 2),
+        world(35, [1.0, 0.0, 0.0, 1.0, 5.0, 0.0], &[]),
+        line_to(3, 3),
+    ];
+    assert_eq!(outlined(&moved), "M1,1 L2,2 M7,2 L8,3");
+}
+
+#[test]
+fn a_poly_draw_goes_on_with_a_figure_of_a_path_unless_it_moves() {
+    let drawn = |points: &[i32], kinds: &[u8]| {
+        let count = i32::try_from(kinds.len()).expect("few points");
+        (
+            56,
+            bytes().i32(&[0, 0, 0, 0, count]).i32(points).raw(kinds).0,
+        )
+    };
+    let line = [go(0, 0), line_to(5, 0)];
+    let with = |record| [&line[..], &[record, line_to(9, 9)]].concat();
+    assert_eq!(outlined(&with(drawn(&[5, 5], &[2]))), "M0,0 L5,0 L5,5 L9,9");
+    assert_eq!(
+        outlined(&with(drawn(&[5, 0, 5, 5], &[6, 2]))),
+        "M0,0 L5,0 M5,0 L5,5 L9,9"
+    );
+    // One that only moves, and one that ends in a move.
+    assert_eq!(outlined(&with(drawn(&[5, 0], &[6]))), "M0,0 L5,0 M5,0 L9,9");
+    assert_eq!(
+        outlined(&with(drawn(&[5, 5, 5, 5], &[2, 6]))),
+        "M0,0 L5,0 L5,5 M5,5 L9,9"
+    );
+}
+
+#[test]
+fn a_path_that_is_filled_and_stroked_is_closed() {
+    let corner = [go(0, 0), line_to(10, 0), line_to(10, 10)];
+    let more = [&corner[..], &[go(20, 0), line_to(30, 0), CLOSE], &corner].concat();
+    let open = "M0,0 L10,0 L10,10";
+    assert_eq!(
+        draw(&path(&more, (63, i32s(&[0; 4])))),
+        [
+            format!("fill #FFFFFF: {open} M20,0 L30,0 Z {open}"),
+            format!("stroke #000000 1: {open} Z M20,0 L30,0 Z {open} Z")
+        ]
+    );
+    assert_eq!(
+        draw(&path(&corner, (64, i32s(&[0; 4])))),
+        [format!("stroke #000000 1: {open}")]
+    );
+}
+
+#[test]
+fn a_long_figure_takes_time_in_proportion_to_its_length() {
+    // Each line that looked for the start of its figure made this take minutes.
+    let lines: Vec<_> = (0..400_000).map(|at| line_to(at % 199, at % 97)).collect();
+    let picture = open(&path(&lines, (64, i32s(&[0; 4]))));
+    let [Step::Stroke { path, .. }] = picture.steps() else {
+        panic!("not one line");
+    };
+    assert_eq!(path.segments().len(), 400_001);
+}
+
+#[test]
+fn a_cosmetic_pen_is_a_pixel_wide_whatever_the_scale() {
+    // A window of 20 by 10 on a viewport of 200 by 100.
+    let scaled = [
+        (17, i32s(&[8])),
+        (9, i32s(&[20, 10])),
+        (11, i32s(&[200, 100])),
+    ];
+    let extended = |style: i32, dashes: &[i32]| {
+        let count = i32::try_from(dashes.len()).expect("few dashes");
+        let pen = bytes()
+            .i32(&[2, 0, 0, 0, 0, style, 1, 0, RED, 0, count])
+            .i32(dashes)
+            .0;
+        draw(&after(
+            &[&scaled, &[(95, pen), select(2)]],
+            &[line_to(10, 0)],
+        ))
+    };
+    assert_eq!(extended(0, &[]), ["stroke #FF0000 1: M0,0 L100,0"]);
+    assert_eq!(extended(1, &[]), ["stroke #FF0000 1 [18 6]: M0,0 L100,0"]);
+    assert_eq!(
+        extended(7, &[4, 2]),
+        ["stroke #FF0000 1 [4 2]: M0,0 L100,0"]
+    );
+    assert_eq!(
+        extended(0x1_0007, &[4, 2]),
+        ["stroke #FF0000 10 [40 20]: M0,0 L100,0"]
+    );
+}
+
+#[test]
+fn gaps_between_dashes_have_the_colour_of_an_opaque_background() {
+    let line = |before: &[Record]| draw(&after(&[&pen(2, 1, 0), before], &[line_to(9, 0)]));
+    let dots = "stroke #000000 1 [3 3]: M0,0 L9,0";
+    let yellow = (25, i32s(&[0xFFFF]));
+    assert_eq!(
+        line(std::slice::from_ref(&yellow)),
+        ["stroke #FFFF00 1: M0,0 L9,0", dots]
+    );
+    assert_eq!(line(&[yellow.clone(), (18, i32s(&[1]))]), [dots]);
+    assert_eq!(line(&[yellow, (18, i32s(&[1])), (18, i32s(&[2]))]).len(), 2);
+    // Nothing is drawn where the mix leaves everything as it was.
+    assert_eq!(line(&[(20, i32s(&[11]))]), [""; 0]);
+}
+
+#[test]
+fn an_arc_turns_with_the_world_but_not_with_the_window() {
+    // A quarter of a pie from the right to the top.
+    let pie = || (47, i32s(&[0, 0, 40, 40, 40, 20, 20, 0]));
+    let shape = |before: &[Record]| {
+        let steps = draw(&after(&[&[select(NULL_PEN)], before], &[pie()]));
+        let [step] = &steps[..] else {
+            panic!("not one shape");
+        };
+        (step.matches('C').count(), step.clone())
+    };
+    let (curves, plain) = shape(&[]);
+    assert_eq!(curves, 1);
+    assert!(plain.starts_with("fill #FFFFFF: M40,20 C40,"), "{plain}");
+    assert!(plain.ends_with(" 20,0 L20,20 Z"), "{plain}");
+    let mirror = world(35, [1.0, 0.0, 0.0, -1.0, 0.0, 100.0], &[]);
+    let (curves, mirrored) = shape(std::slice::from_ref(&mirror));
+    assert_eq!(curves, 1);
+    assert!(mirrored.ends_with(" 20,100 L20,80 Z"), "{mirrored}");
+    assert_eq!(shape(&[mirror, (57, i32s(&[2]))]).0, 3);
+    assert_eq!(shape(&[(57, i32s(&[2]))]).0, 3);
+    // Turned around by the window alone it stays against the clock on the device: the other
+    // three quarters.
+    let window = [
+        (17, i32s(&[8])),
+        (9, i32s(&[200, -100])),
+        (11, i32s(&[200, 100])),
+    ];
+    assert_eq!(shape(&window).0, 3);
+    // An arc whose rays are one is the whole ellipse.
+    let whole = (45, i32s(&[0, 0, 40, 40, 40, 20, 50, 20]));
+    for direction in [1, 2] {
+        let steps = draw(&[(57, i32s(&[direction])), whole.clone()]);
+        assert_eq!(steps[0].matches('C').count(), 4);
+    }
+}
+
+#[test]
+fn clips_hold_until_they_change() {
+    let line = |x| line_to(x, 0);
+    let clip = |right: i32| (30, i32s(&[0, 0, right, 50]));
+    let count = |records: &[Record], start: &str| {
+        let steps = draw(records);
+        steps.iter().filter(|step| step.starts_with(start)).count()
+    };
+    let hole = |left: i32| (29, i32s(&[left, 0, left + 5, 5]));
+    let triangle = |x: i32| {
+        path(
+            &[go(x, 0), line_to(50, 0), line_to(0, 50), CLOSE],
+            (67, i32s(&[1])),
+        )
+    };
+    let twice =
+        |clip: &[Record], other: &[Record]| [clip, &[line(1), line(2)], other, &[line(3)]].concat();
+    assert_eq!(
+        draw(&twice(&[clip(90)], &[clip(80)])),
+        [
+            "clip nonzero: M0,0 L90,0 L90,50 L0,50 Z",
+            "stroke #000000 1: M0,0 L1,0",
+            "stroke #000000 1: M1,0 L2,0",
+            "unclip",
+            "clip nonzero: M0,0 L80,0 L80,50 L0,50 Z",
+            "stroke #000000 1: M2,0 L3,0",
+            "unclip"
+        ]
+    );
+    assert_eq!(count(&twice(&[hole(9)], &[hole(20)]), "clip"), 2);
+    // A hole in a hole changes nothing.
+    assert_eq!(count(&twice(&[hole(9)], &[hole(9)]), "clip"), 1);
+    let one = triangle(0);
+    assert_eq!(count(&twice(&one, &[]), "clip"), 1);
+    let other = [&[(33, Vec::new())][..], &one, &[line(1)]].concat();
+    let back = [&[(34, i32s(&[-1]))][..], &triangle(9)].concat();
+    assert_eq!(count(&[&other[..], &back, &[line(2)]].concat(), "clip"), 2);
+}
+
+#[test]
+fn holes_need_room_in_their_clip() {
+    // Small boxes in a row, and one around all of them: two pieces above and below, and one
+    // more than boxes between them.
+    let clips = |boxes: i32| {
+        let mut records: Vec<_> = (0..boxes)
+            .map(|at| (29, i32s(&[at * 10 + 5, 5, at * 10 + 10, 10])))
+            .collect();
+        records.extend([(29, i32s(&[0, 0, 190, 20])), line_to(9, 9)]);
+        let steps = draw(&records);
+        steps.iter().filter(|step| step.starts_with("clip")).count()
+    };
+    assert_eq!((clips(13), clips(14)), (1, 2));
+    // Boxes beside, above and below each other, and one that only some pieces meet.
+    let around = "clip: M-200,-100 L400,-100 L400,200 L-200,200 Z";
+    let holes = |boxes: &[[i32; 4]]| {
+        let mut records: Vec<_> = boxes.iter().map(|at| (29, i32s(at))).collect();
+        records.push(line_to(9, 9));
+        draw(&records)[0].replace(around, "")
+    };
+    assert_eq!(
+        holes(&[[0, 0, 10, 10], [20, 5, 30, 15], [5, 20, 15, 30]]),
+        " M0,0 L10,0 L10,10 L0,10 Z M20,5 L30,5 L30,15 L20,15 Z M5,20 L15,20 L15,30 L5,30 Z"
+    );
+    assert_eq!(
+        holes(&[[20, 20, 30, 30], [12, 0, 15, 15], [10, 10, 30, 30]]),
+        " M20,20 L30,20 L30,30 L20,30 Z M12,0 L15,0 L15,15 L12,15 Z \
+         M10,10 L12,10 L12,15 L10,15 Z M15,10 L30,10 L30,15 L15,15 Z \
+         M10,15 L30,15 L30,20 L10,20 Z M10,20 L20,20 L20,30 L10,30 Z"
+    );
+}
+
+/// ExtSelectClipRgn with `boxes`.
+fn region(mode: i32, boxes: &[[i32; 4]]) -> Record {
+    let count = i32::try_from(boxes.len()).expect("few boxes");
+    let data = bytes()
+        .i32(&[32 + count * 16, mode, 32, 1, count, count * 16, 0, 0, 0, 0])
+        .i32(boxes.as_flattened());
+    (75, data.0)
+}
+
+#[test]
+fn a_mode_says_what_a_new_clip_does_to_the_old_ones() {
+    let old = || (30, i32s(&[0, 0, 40, 40]));
+    let clips = |records: &[Record]| {
+        let mut steps = draw(&[records, &[line_to(9, 9)]].concat());
+        steps.retain(|step| step.starts_with("clip"));
+        steps
+    };
+    let one = "clip nonzero: M0,0 L40,0 L40,40 L0,40 Z";
+    // RGN_COPY.
+    assert_eq!(
+        clips(&[old(), region(5, &[[50, 0, 60, 10]])]),
+        ["clip nonzero: M50,0 L60,0 L60,10 L50,10 Z"]
+    );
+    // RGN_DIFF, of a region and of a path by either fill mode.
+    let around = "clip: M-200,-100 L400,-100 L400,200 L-200,200 Z";
+    assert_eq!(
+        clips(&[old(), region(4, &[[1, 1, 5, 5], [7, 1, 9, 5]])]),
+        [
+            one.into(),
+            format!("{around} M1,1 L5,1 L5,5 L1,5 Z M7,1 L9,1 L9,5 L7,5 Z")
+        ]
+    );
+    let triangle = [go(1, 1), line_to(9, 1), line_to(1, 9), CLOSE];
+    assert_eq!(
+        clips(&path(&triangle, (67, i32s(&[4])))),
+        [format!("{around} M1,1 L9,1 L1,9 Z")]
+    );
+    let winding = [
+        &[(19, i32s(&[2]))][..],
+        &path(&triangle, (67, i32s(&[4]))),
+        &[line_to(9, 9)],
+    ]
+    .concat();
+    let picture = open(&winding);
+    assert_eq!(steps(&picture).len(), 1);
+    assert_eq!(left_out(&picture), ["clips that are not followed"]);
+    // A path has its fill mode as a clip too.
+    let winding = [&[(19, i32s(&[2]))][..], &path(&triangle, (67, i32s(&[1])))].concat();
+    assert_eq!(clips(&winding), ["clip nonzero: M1,1 L9,1 L1,9 Z"]);
+    // Nothing is inside of an empty path or region.
+    let nothing = ["clip nonzero: M0,0 L0,0 L0,0 L0,0 Z"];
+    assert_eq!(clips(&path(&[], (67, i32s(&[1])))), nothing);
+    assert_eq!(clips(&[region(1, &[])]), nothing);
+    // SetMetaRgn puts the clips aside; what comes later adds to them.
+    assert_eq!(
+        clips(&[old(), (28, Vec::new()), region(5, &[[1, 1, 5, 5]])]),
+        [one, "clip nonzero: M1,1 L5,1 L5,5 L1,5 Z"]
+    );
+}
+
+#[test]
+fn clips_that_are_turned_moved_or_far_away() {
+    let clips = |records: &[Record]| {
+        let mut steps = draw(&[records, &[line_to(9, 9)]].concat());
+        steps.retain(|step| step.starts_with("clip"));
+        steps
+    };
+    // A box that a transformation turns is a path, cut out or not.
+    let turned = world(35, [0.0, 1.0, -1.0, 0.5, 50.0, 0.0], &[]);
+    let boxed = |kind| [turned.clone(), (kind, i32s(&[0, 0, 10, 20]))];
+    let shape = "M50,0 L50,10 L30,20 L30,10 Z";
+    assert_eq!(clips(&boxed(30)), [format!("clip nonzero: {shape}")]);
+    let around = "clip: M-200,-100 L400,-100 L400,200 L-200,200 Z";
+    assert_eq!(clips(&boxed(29)), [format!("{around} {shape}")]);
+    // OffsetClipRgn moves a path too.
+    let triangle = path(
+        &[go(1, 1), line_to(9, 1), line_to(1, 9), CLOSE],
+        (67, i32s(&[1])),
+    );
+    let moved = [&triangle[..], &[(26, i32s(&[20, 3]))]].concat();
+    assert_eq!(clips(&moved), ["clip: M21,4 L29,4 L21,12 Z"]);
+    // Too far on either axis, and the clips stay where they are.
+    for by in [[i32::MAX, 0], [0, i32::MAX]] {
+        let far = [
+            (30, i32s(&[0, 0, 40, 40])),
+            world(35, [1e4, 0.0, 0.0, 1e4, 0.0, 0.0], &[]),
+            (26, i32s(&by)),
+            line_to(0, 9),
+        ];
+        let picture = open(&far);
+        assert_eq!(left_out(&picture), ["damaged records"], "{by:?}");
+        assert_eq!(
+            steps(&picture)[0],
+            "clip nonzero: M0,0 L40,0 L40,40 L0,40 Z"
+        );
+    }
+    // The region of the device moves with the frame.
+    let file = emf(
+        (20, 10),
+        (200, 100),
+        &[region(4, &[[25, 15, 30, 20]]), line_to(20, 10)],
+    );
+    let picture = Metafile::from_bytes(&file, &Limits::default()).expect("a picture");
+    assert!(steps(&picture)[0].ends_with(" M5,5 L10,5 L10,10 L5,10 Z"));
+}
+
+#[test]
+fn every_segment_counts_once_drawn_moved_or_set() {
+    let fits = |records: &[Record], most: usize| {
+        let file = emf((0, 0), (200, 100), records);
+        let limits = |most| Limits::new().with_max_segments(most);
+        assert!(
+            Metafile::from_bytes(&file, &limits(most)).is_ok(),
+            "{most} are too few"
+        );
+        assert!(
+            Metafile::from_bytes(&file, &limits(most - 1)).is_err(),
+            "{} are enough",
+            most - 1
+        );
+    };
+    let line = || line_to(9, 9);
+    let hole = || (29, i32s(&[1, 1, 5, 5]));
+    fits(&[line()], 2);
+    // The box of the clip has five, and the frame around a hole as many.
+    fits(&[(30, i32s(&[0, 0, 5, 5])), line()], 7);
+    fits(&[hole(), line()], 12);
+    // Moved, a hole counts as one more, and a path as all of it.
+    fits(&[hole(), (26, i32s(&[1, 1])), line()], 13);
+    let triangle = path(&[go(1, 1), line_to(9, 1), line_to(1, 9)], (67, i32s(&[1])));
+    // Two lines of two segments each, one that goes on; the clip of three; the line.
+    fits(&[&triangle[..], &[line()]].concat(), 4 + 3 + 2);
+    fits(
+        &[&triangle[..], &[(26, i32s(&[1, 1])), line()]].concat(),
+        4 + 3 + 3 + 2,
+    );
+    let shape = path(&[poly(4, &[0, 0, 5, 5, 9, 9])], (64, i32s(&[0; 4])));
+    fits(&shape, 6);
+}
+
+#[test]
+fn stock_brushes_fill_regions() {
+    let fill = |handle: i32| {
+        let data = bytes()
+            .i32(&[0, 0, 0, 0, 48, handle])
+            .i32(&[32, 1, 1, 16, 0, 0, 9, 9])
+            .i32(&[0, 0, 9, 9]);
+        (71, data.0)
+    };
+    assert_eq!(
+        draw(&[fill(BLACK_BRUSH)]),
+        ["fill #000000 nonzero: M0,0 L9,0 L9,9 L0,9 Z"]
+    );
+    assert_eq!(left_out(&open(&[fill(7)])), ["damaged records"]);
 }

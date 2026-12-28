@@ -6,8 +6,8 @@ use officewright_core::Color;
 
 use crate::bytes::Fields;
 use crate::dc::{
-    Arcs, Brush, Dc, Line, MAX_DASHES, Object, PenObject, color, draws_without_source, map_mode,
-    point, points,
+    Arcs, Brush, Dc, Line, MAX_DASHES, Object, PenObject, TRANSPARENT, color, draws_without_source,
+    map_mode, point, points,
 };
 use crate::geometry::{Rect, Transform};
 use crate::picture::{FillRule, Omission};
@@ -252,6 +252,7 @@ impl Player<'_> {
                     FillRule::EvenOdd
                 };
             }
+            18 => dc.state.opaque = field!(fields.u32()) != TRANSPARENT,
             20 => dc.state.mix = field!(fields.u32()),
             25 => dc.state.background = field!(color(&mut fields)),
             57 => dc.state.clockwise = field!(fields.u32()) == 2,
@@ -269,7 +270,7 @@ impl Player<'_> {
                 }
                 dc.state.miter_limit = limit;
             }
-            27 => dc.state.position = field!(point(&mut fields, false)),
+            27 => dc.move_to(field!(point(&mut fields, false))),
             33 => dc.save()?,
             34 => dc.restore(field!(fields.i32())),
             // Objects.
@@ -369,9 +370,10 @@ impl Player<'_> {
             }
             71 => {
                 field!(fields.take(20)); // bounds and size
-                let brush = match self.objects.get(&field!(fields.u32())) {
-                    Some(&Object::Brush(brush)) => brush,
-                    _ => return Ok(None),
+                let handle = field!(fields.u32());
+                let own = self.objects.get(&handle).cloned();
+                let Some(Object::Brush(brush)) = stock(handle).or(own) else {
+                    return Ok(None);
                 };
                 dc.fill_region(&field!(region(&mut fields)), Some(brush))?;
             }
@@ -434,7 +436,6 @@ impl Player<'_> {
             // colour management, flattened paths and messages to a printer.
             13
             | 16
-            | 18
             | 21..=24
             | 48
             | 50..=52
@@ -464,7 +465,7 @@ impl Player<'_> {
         let dashes = (0..count)
             .map(|_| fields.u32().map(f64::from))
             .collect::<Option<Vec<_>>>()?;
-        let mut pen = PenObject::new(style, width.into(), color, &dashes);
+        let mut pen = PenObject::extended(style, width.into(), color, &dashes);
         match Brush::new(brush, color) {
             Brush::Solid(_) => {}
             Brush::None => pen.line = Line::None,

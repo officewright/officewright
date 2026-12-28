@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use crate::bytes::Fields;
 use crate::dc::{
-    Arcs, Brush, Dc, MapMode, Object, PenObject, color, draws_without_source, map_mode, point,
-    points,
+    Arcs, Brush, Dc, MapMode, Object, PenObject, TRANSPARENT, color, draws_without_source,
+    map_mode, point, points,
 };
 use crate::geometry::Rect;
 use crate::picture::{FillRule, Omission};
@@ -317,6 +317,7 @@ impl Player<'_> {
                 *extent = Point::new(extent.x * x / x_by, extent.y * y / y_by);
             }
             // What drawing looks like.
+            0x0102 => dc.state.opaque = u32::from(field!(fields.u16())) != TRANSPARENT,
             0x0104 => dc.state.mix = field!(fields.u16()).into(),
             0x0106 => {
                 dc.state.rule = if field!(fields.u16()) == 2 {
@@ -326,7 +327,7 @@ impl Player<'_> {
                 };
             }
             0x0201 => dc.state.background = field!(color(&mut fields)),
-            0x0214 => dc.state.position = field!(reversed(&mut fields)),
+            0x0214 => dc.move_to(field!(reversed(&mut fields))),
             0x001E => dc.save()?,
             0x0127 => dc.restore(field!(fields.i16()).into()),
             // Objects.
@@ -451,8 +452,8 @@ impl Player<'_> {
             }
             // What changes nothing here: settings of texts, bitmaps and palettes, and
             // messages to a printer.
-            0x0035 | 0x0037 | 0x0102 | 0x0105 | 0x0107 | 0x0108 | 0x012E | 0x0139 | 0x0209
-            | 0x020A | 0x0231 | 0x0234 | 0x0436 | 0x0626 => {}
+            0x0035 | 0x0037 | 0x0105 | 0x0107 | 0x0108 | 0x012E | 0x0139 | 0x0209 | 0x020A
+            | 0x0231 | 0x0234 | 0x0436 | 0x0626 => {}
             0x0149 => {
                 if field!(fields.u16()) & 1 != 0 {
                     dc.omit(Omission::Other);
