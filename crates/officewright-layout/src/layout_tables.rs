@@ -46,7 +46,7 @@ use std::collections::HashMap;
 
 mod multiplied;
 
-pub(crate) use multiplied::work_per_glyph;
+pub(crate) use multiplied::{Costs, costs, most_per_glyph};
 
 /// The most subtable references a layout table may hold, whatever its size.
 pub(crate) const MAX_REFERENCES: u64 = 32_768;

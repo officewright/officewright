@@ -23,6 +23,7 @@ use officewright_core::Pt;
 use officewright_font::{FontFace, GlyphId};
 
 use crate::ir::{Ligatures, RunStyle};
+use crate::layout_tables::Costs;
 
 /// A face prepared for shaping: the face, and HarfRust's view of the same bytes.
 #[derive(Clone)]
@@ -45,9 +46,11 @@ pub(crate) struct ShapingFace {
     /// by which the shaper counts the work HarfRust does for its runs
     /// ([`crate::layout_tables::lookups`]).
     lookups: u64,
-    /// Whether one glyph can cause much more work in it than its lookups each visiting it
-    /// once ([`UNMETERED_PER_GLYPH`]), read from its tables when HarfRust first shapes it.
-    multiplies: Arc<OnceLock<bool>>,
+    /// Whether one glyph can cause much more work in it than its lookups do visiting it once
+    /// each ([`UNMETERED_PER_GLYPH`]), read from its tables when HarfRust first shapes it.
+    heavy: Arc<OnceLock<bool>>,
+    /// What each of its lookups can take, read when its work is first counted.
+    costs: Arc<OnceLock<Costs>>,
 }
 
 impl ShapingFace {
@@ -84,18 +87,27 @@ impl ShapingFace {
             font,
             refused: Arc::new(AtomicU8::new(0)),
             lookups,
-            multiplies: Arc::default(),
+            heavy: Arc::default(),
+            costs: Arc::default(),
         }
+    }
+
+    /// What the face's lookups can take.
+    fn costs(&self) -> &Costs {
+        self.costs
+            .get_or_init(|| crate::layout_tables::costs(self.face.data(), self.face.index()))
     }
 
     /// Whether the face's long runs are shaped in pieces, and HarfRust's work for each is
     /// counted as it goes ([`Meter`]): not for most fonts, as both take time.
     fn metered(&self) -> bool {
-        self.lookups > WHOLE_RUN_LOOKUPS
-            || *self.multiplies.get_or_init(|| {
-                crate::layout_tables::work_per_glyph(self.face.data(), self.face.index())
-                    > UNMETERED_PER_GLYPH
-            })
+        let (data, index) = (self.face.data(), self.face.index());
+        // Most fonts are below the limit by the bound that is quicker to read.
+        let heavy = || {
+            crate::layout_tables::most_per_glyph(data, index) > UNMETERED_PER_GLYPH
+                && self.costs().per_glyph > UNMETERED_PER_GLYPH
+        };
+        self.lookups > WHOLE_RUN_LOOKUPS || *self.heavy.get_or_init(heavy)
     }
 
     /// Why the face's runs are shaped from the character map from now on, if they are.
@@ -225,23 +237,45 @@ const MAX_GLYPHS_PER_CHARACTER: usize = 32;
 /// in a run and 53 in a document; the Word documents of `corpus-ext/` at most 64 in
 /// either. This is 4.47 times the largest. HarfRust 0.16.0 gives up on Noto Sans Duployan
 /// before this counts its work (#481).
+///
+/// What [`Meter`] counts takes less than this too, measured with HarfRust 0.16.0
+/// (2026-12-28) in 962 such files and 30 fonts of Google Fonts whose glyphs depend most on
+/// those around them: of 320 characters, sample texts of 15 scripts, the marks of 22 without
+/// a base, each mark repeated, and every Unicode block a font has, in order and at random,
+/// take at most 4,828 a character (the Urdu text in Gulzar), 3.4 times less, and in the
+/// other fonts at most 2,668 (all the Arabic letters in Noto Nastaliq Urdu), but for Noto
+/// Sans Duployan (#481). A shorter text takes at most 3,295 a character past
+/// [`RUN_WORK_FLOOR`].
 const WORK_PER_CHARACTER: u64 = 16_384;
 
 /// The work any run may take however short it is, so that a short run in a face of many
 /// lookups, whose glyphs a character are not yet averaged out, is not refused.
 const RUN_WORK_FLOOR: u64 = 1 << 16;
 
-/// The work a layout may take beyond [`WORK_PER_CHARACTER`] for each character HarfRust
-/// has shaped: past it, every later run is shaped nominally, and that is reported, so
-/// that many faces, or many runs each under their own floor, cannot add up to more work
-/// than the count sees.
-const DOCUMENT_WORK_FLOOR: u64 = 1 << 22;
+/// The most work a layout may take on average for each character HarfRust has shaped, with
+/// [`DOCUMENT_WORK_FLOOR`] on top: past it, every later run is shaped nominally, and that
+/// is reported, so that many faces, or many runs that each take what a run may, cannot add
+/// up. It is below what a run may take, for a font made to stay just under that: such work
+/// can take 0.4 ms a character, the text of the heaviest real font measured, Gulzar, 0.02
+/// ms ([`WORK_PER_CHARACTER`]).
+const DOCUMENT_WORK_PER_CHARACTER: u64 = WORK_PER_CHARACTER / 2;
 
-/// The work `characters` characters may take, with `floor` on top.
-fn allowance(characters: u64, floor: u64) -> u64 {
+/// The work any layout may take besides, however short its text: as much as 8,192
+/// characters may at the most a run may take for each, a few seconds.
+const DOCUMENT_WORK_FLOOR: u64 = 1 << 27;
+
+/// The work a run or part of a run of `characters` characters may take.
+fn run_allowance(characters: u64) -> u64 {
     characters
         .saturating_mul(WORK_PER_CHARACTER)
-        .saturating_add(floor)
+        .saturating_add(RUN_WORK_FLOOR)
+}
+
+/// The work a layout of `characters` characters may take.
+fn document_allowance(characters: u64) -> u64 {
+    characters
+        .saturating_mul(DOCUMENT_WORK_PER_CHARACTER)
+        .saturating_add(DOCUMENT_WORK_FLOOR)
 }
 
 /// The non-breaking hyphen, U+2011, which a font that has no glyph for it draws with its
@@ -387,6 +421,15 @@ impl Shaper {
 
     pub(crate) fn new() -> Self {
         Self::with_capacity(Self::DEFAULT_CAPACITY)
+    }
+
+    /// A shaper that has done the work any layout may take however short its text, so that a
+    /// test takes it past its allowance with little text.
+    #[cfg(test)]
+    pub(crate) fn at_the_floor() -> Self {
+        let mut shaper = Self::new();
+        shaper.work.done = DOCUMENT_WORK_FLOOR;
+        shaper
     }
 
     pub(crate) fn with_capacity(capacity: usize) -> Self {
@@ -540,27 +583,17 @@ const WHOLE_RUN_LOOKUPS: u64 = WORK_PER_CHARACTER / 256;
 
 /// The most work one glyph may cause in such a face for its runs to be shaped whole and
 /// their work not counted as it goes, as the face's tables bound it
-/// ([`work_per_glyph`](crate::layout_tables::work_per_glyph)): four visits by each lookup.
-const UNMETERED_PER_GLYPH: u64 = 4 * WHOLE_RUN_LOOKUPS;
+/// ([`Costs::per_glyph`]): an eighth of what a run may take for each character, and a
+/// quarter of what a layout may on average ([`DOCUMENT_WORK_PER_CHARACTER`]), so that no
+/// text in it can come near either.
+const UNMETERED_PER_GLYPH: u64 = WORK_PER_CHARACTER / 8;
 
-/// The most work HarfRust may do for each character of a part of a run whose work is counted
-/// as it goes ([`Meter`]), with [`RUN_WORK_FLOOR`] on top; past it the part is given up, and
-/// the face's later runs are shaped nominally.
-///
-/// Real text takes far less, measured with HarfRust 0.16.0 (2026-12-28) in 962 font files
-/// (`tests/fonts`, `tests/fonts-word`, a Linux installation): of 320 characters, sample
-/// texts of 15 scripts, the marks of 22 without a base, each mark repeated, and every
-/// Unicode block a font has, in order and at random, take at most 1,967 a character (all
-/// the Arabic letters in Noto Nastaliq Urdu), but for Noto Sans Duployan (#481). This is
-/// 4.2 times the largest. A run of a single character takes at most 10,217, which the floor
-/// covers.
-const METERED_PER_CHARACTER: u64 = 8192;
-
-/// How many glyphs for each of its characters such a part may hold when a lookup starts,
+/// How many glyphs for each of its characters a part of a run whose work is counted as it
+/// goes ([`Meter`]) may hold when a lookup starts,
 /// besides [`HELD_FLOOR`]: a lookup that multiplies them copies all of them for each, as
 /// HarfRust shows the buffer to its [`Meter`], so that a part of many glyphs would cost
 /// more in one lookup than all its lookups may. The most a real font holds past the floor
-/// is 1.8 (Vietnamese in Noto Sans Math), in the measurement of [`METERED_PER_CHARACTER`].
+/// is 1.8 (Vietnamese in Noto Sans Math), in the measurement of [`WORK_PER_CHARACTER`].
 const HELD_PER_CHARACTER: u64 = 8;
 
 /// The glyphs any part may hold there however short it is: a character of a real font can
@@ -570,9 +603,20 @@ const HELD_FLOOR: u64 = 256;
 /// What a message of HarfRust's costs, in visits of a glyph: it writes the text of each.
 const MESSAGE_WORK: u64 = 16;
 
+/// The lookup that HarfRust starts where it sends `message`, and whether a rule applies it.
+fn lookup_of(message: &str) -> Option<(usize, bool)> {
+    let rest = message.strip_prefix("start ")?;
+    let (index, nested) = match rest.strip_prefix("recursing to lookup ") {
+        Some(index) => (index, true),
+        None => (rest.strip_prefix("lookup ")?, false),
+    };
+    Some((index.split(' ').next()?.parse().ok()?, nested))
+}
+
 /// The work HarfRust does for a part of a run, counted as it goes, which its result does not
 /// show: a font can turn a character into many glyphs, have thousands of lookups visit each,
-/// and join them into one again (#405).
+/// and join them into one again (#405), or have a lookup try thousands of rules at each that
+/// do not match (#1034; [`Costs`]).
 ///
 /// HarfRust calls [`Meter::go_on`] with a message before each lookup, and before each other
 /// step it can skip, and skips it when told so; the result is then given up. It also sends
@@ -583,6 +627,8 @@ const MESSAGE_WORK: u64 = 16;
 #[derive(Debug, Default)]
 struct Meter {
     done: AtomicU64,
+    /// The work counted for the last step that visits all glyphs.
+    started: AtomicU64,
     stopped: AtomicBool,
 }
 
@@ -613,15 +659,30 @@ fn is_step(message: &str) -> bool {
 
 impl Meter {
     /// Has HarfRust call a new meter while it shapes `buffer`, of `characters` characters, in
-    /// [`give_up_when_told`].
-    fn watch(buffer: &mut Buffer, characters: u64) -> Arc<Self> {
+    /// `face` and in [`give_up_when_told`].
+    fn watch(buffer: &mut Buffer, characters: u64, face: &ShapingFace) -> Arc<Self> {
+        face.costs();
+        let costs = Arc::clone(&face.costs);
         let meter = Arc::new(Self::default());
         let called = Arc::clone(&meter);
         buffer.set_message_function(Some(Box::new(move |buffer, _, message| {
             let held = u64::try_from(buffer.len()).unwrap_or(u64::MAX);
             // Glyphs have positions once none is substituted any more.
             let substituting = buffer.glyph_positions().is_empty();
-            let goes_on = called.go_on(characters, held, substituting, message);
+            // The visits of the lookup the message says HarfRust starts, of every glyph or,
+            // where a rule applies it, of one; every other step visits each glyph once.
+            let visits = || {
+                let lookup = lookup_of(message).zip(costs.get());
+                lookup.map_or(held, |((index, nested), costs)| {
+                    if nested {
+                        costs.visit(substituting, index)
+                    } else {
+                        let glyphs = buffer.glyph_infos().iter().map(|info| info.glyph_id);
+                        costs.visits(substituting, index, glyphs)
+                    }
+                })
+            };
+            let goes_on = called.go_on(characters, held, substituting, message, visits);
             if !goes_on && !is_step(message) && cfg!(panic = "unwind") {
                 resume_unwind(Box::new(GivenUp));
             }
@@ -631,37 +692,52 @@ impl Meter {
     }
 
     /// Counts what HarfRust does where it sends `message`, with `held` glyphs in the buffer
-    /// of a part of `characters` characters; returns whether it may go on.
-    fn go_on(&self, characters: u64, held: u64, substituting: bool, message: &str) -> bool {
+    /// of a part of `characters` characters and `visits` telling the work of what it says
+    /// HarfRust starts; returns whether it may go on.
+    fn go_on(
+        &self,
+        characters: u64,
+        held: u64,
+        substituting: bool,
+        message: &str,
+        visits: impl FnOnce() -> u64,
+    ) -> bool {
         let step = is_step(message);
         let stopped = self.stopped.load(Ordering::Relaxed);
         // HarfRust still asks before each of the lookups it then skips.
         if stopped && step {
             return false;
         }
-        let ends = message.starts_with("end ") && !message.contains(" recursing to lookup ");
+        let recursing = message.contains(" recursing to lookup ");
+        let ends = message.starts_with("end ") && !recursing;
+        let started = if step || (recursing && message.starts_with("start ")) {
+            visits()
+        } else {
+            0
+        };
         let before = self.done.load(Ordering::Relaxed);
         let done = if message.starts_with("skipped lookup ") {
             // Said after its start: the text has none of its glyphs, so it visits none.
-            before.saturating_sub(held)
+            before.saturating_sub(self.started.load(Ordering::Relaxed))
         } else if step {
-            before.saturating_add(held)
+            self.started.store(started, Ordering::Relaxed);
+            before.saturating_add(started)
         } else if substituting && !ends {
             // Said of single glyphs. The buffer is copied for it, which takes about an
             // eighth of a visit for each glyph.
-            before.saturating_add(held / 8)
+            before.saturating_add(held / 8).saturating_add(started)
         } else {
-            before
+            before.saturating_add(started)
         }
         .saturating_add(MESSAGE_WORK);
-        self.done.store(done, Ordering::Relaxed);
-        let most = characters
-            .saturating_mul(METERED_PER_CHARACTER)
-            .saturating_add(RUN_WORK_FLOOR);
         let most_held = characters
             .saturating_mul(HELD_PER_CHARACTER)
             .saturating_add(HELD_FLOOR);
-        let stop = stopped || done > most || (step && held > most_held);
+        let stop = stopped || done > run_allowance(characters) || (step && held > most_held);
+        // A step HarfRust is told to skip takes no work.
+        if !(stop && step) {
+            self.done.store(done, Ordering::Relaxed);
+        }
         self.stopped.store(stop, Ordering::Relaxed);
         !stop
     }
@@ -937,11 +1013,11 @@ fn shape_part(
     // visit, so a part that would take more than its allowance even so is not given to
     // HarfRust, nor one that would take the layout past its own.
     let least = characters.saturating_mul(face.lookups);
-    if least > allowance(characters, RUN_WORK_FLOOR) {
+    if least > run_allowance(characters) {
         face.refuse(Nominal::FaceWork);
         return Err(Nominal::FaceWork);
     }
-    let layout = allowance(work.characters.saturating_add(kept), DOCUMENT_WORK_FLOOR);
+    let layout = document_allowance(work.characters.saturating_add(kept));
     if work.done.saturating_add(least) > layout {
         work.over = true;
         return Err(Nominal::DocumentWork);
@@ -979,7 +1055,7 @@ fn shape_part(
     let options = ShapeOptions::new().features(&features).plan(Some(&plan));
     let meter = face
         .metered()
-        .then(|| Meter::watch(&mut buffer, characters));
+        .then(|| Meter::watch(&mut buffer, characters, face));
     #[cfg(test)]
     HARFRUST_CALLS.with(|calls| calls.set(calls.get() + 1));
     let shaped = give_up_when_told(|| harfrust::shape(&shaper, &mut buffer, options));
@@ -1002,7 +1078,7 @@ fn shape_part(
     };
     work.done = work.done.saturating_add(done);
     work.characters = work.characters.saturating_add(kept);
-    if work.done > allowance(work.characters, DOCUMENT_WORK_FLOOR) {
+    if work.done > document_allowance(work.characters) {
         work.over = true;
     }
     if stopped {
@@ -1034,7 +1110,7 @@ fn shape_part(
     }
     // A run shaped whole that passes its allowance is kept, as HarfRust has done its work,
     // but the face's later runs are shaped without HarfRust.
-    if done > allowance(characters, RUN_WORK_FLOOR) {
+    if done > run_allowance(characters) {
         face.refuse(Nominal::FaceWork);
     }
     let raw = buffer
@@ -1389,9 +1465,8 @@ mod tests {
         assert!(shaper.shape(&face, spaces, &request).is_nominal());
     }
 
-    /// The most a part of a run of 320 characters counts before it is given up, and a tenth
-    /// more for the step it was in.
-    const MOST_OF_A_PIECE: u64 = (320 * METERED_PER_CHARACTER + RUN_WORK_FLOOR) / 10 * 11;
+    /// The most a part of a run of 320 characters counts before it is given up.
+    const MOST_OF_A_PIECE: u64 = 320 * WORK_PER_CHARACTER + RUN_WORK_FLOOR;
 
     /// The face of the test font with the lookups `lookups`.
     fn face_of(lookups: &[Vec<u8>], applied: &[u16]) -> ShapingFace {
@@ -1454,25 +1529,26 @@ mod tests {
     #[test]
     fn lookups_that_find_nothing_to_do_count_for_each_glyph() {
         use crate::testing::{joins, multiplies};
-        // `A` turns into 8 glyphs, which the last lookup joins into one. The 1,800 between
-        // look for glyph 4 (`Á`) with glyph 3 after it, and the text ends with its only `Á`.
-        let misses: Vec<u8> = [5_u16, 0, 1, 8, 3, 2, 0, 10, 16, 1, 1, 4, 1, 1, 3]
+        // `A` turns into 8 glyphs, which the last lookup joins into one. The 2,200 between
+        // look for two of glyph 4 (`Á`), and the text ends with its only one.
+        let misses: Vec<u8> = [5_u16, 0, 1, 8, 3, 2, 0, 10, 10, 1, 1, 4]
             .iter()
             .flat_map(|v| v.to_be_bytes())
             .collect();
         let mut lookups = vec![multiplies(2, 8)];
-        lookups.extend(vec![misses; 1_800]);
+        lookups.extend(vec![misses; 2_200]);
         lookups.push(joins(8));
-        let applied: Vec<u16> = (0..1_802).collect();
+        let applied: Vec<u16> = (0..2_202).collect();
         let face = face_of(&lookups, &applied);
         assert_given_up(&face, &format!("{}Á", "A".repeat(199)), MOST_OF_A_PIECE);
     }
 
-    /// What a meter counts after `messages`, with 800 glyphs in the buffer.
+    /// What a meter counts after `messages`, with 800 glyphs in the buffer, whose visits by
+    /// what the messages say starts cost 5,000.
     fn counted(substituting: bool, messages: &[&str]) -> u64 {
         let meter = Meter::default();
         for message in messages {
-            assert!(meter.go_on(1_000, 800, substituting, message));
+            assert!(meter.go_on(1_000, 800, substituting, message, || 5_000));
         }
         meter.read().0
     }
@@ -1480,21 +1556,53 @@ mod tests {
     #[test]
     fn each_message_counts_as_the_work_it_tells_of() {
         let start = "start lookup 3 feature 'ccmp'";
-        assert_eq!(counted(true, &[start]), 800 + 16);
+        assert_eq!(counted(true, &[start]), 5_000 + 16);
         assert_eq!(
             counted(true, &[start, "end lookup 3 feature 'ccmp'"]),
-            800 + 32
+            5_000 + 32
         );
         let skipped = "skipped lookup 3 feature 'ccmp' because no glyph matches";
         assert_eq!(counted(true, &[start, skipped]), 32);
         // The buffer is copied for a message about single glyphs until they have positions.
-        for one in [
-            "start recursing to lookup 4 at 7",
-            "end recursing to lookup 4",
-            "replacing glyph at 7 (single substitution)",
+        for (one, visits) in [
+            ("start recursing to lookup 4 at 7", 5_000),
+            ("end recursing to lookup 4", 0),
+            ("replacing glyph at 7 (single substitution)", 0),
         ] {
-            assert_eq!(counted(true, &[one]), 100 + 16, "{one}");
-            assert_eq!(counted(false, &[one]), 16, "{one}");
+            assert_eq!(counted(true, &[one]), visits + 100 + 16, "{one}");
+            assert_eq!(counted(false, &[one]), visits + 16, "{one}");
+        }
+    }
+
+    #[test]
+    fn a_step_that_would_pass_the_limit_is_not_counted_as_done() {
+        let meter = Meter::default();
+        let start = "start lookup 3 feature 'ccmp'";
+        assert!(meter.go_on(1, 1, true, start, || WORK_PER_CHARACTER));
+        assert!(!meter.go_on(1, 1, true, start, || RUN_WORK_FLOOR));
+        assert_eq!(meter.read(), (WORK_PER_CHARACTER + 16, true));
+        // HarfRust asks before every lookup after that too.
+        assert!(!meter.go_on(1, 1, true, start, || 0));
+    }
+
+    #[test]
+    fn a_message_names_the_lookup_that_starts() {
+        assert_eq!(
+            lookup_of("start lookup 37 feature 'ccmp'"),
+            Some((37, false))
+        );
+        assert_eq!(
+            lookup_of("start recursing to lookup 4 at 7"),
+            Some((4, true))
+        );
+        for other in [
+            "end lookup 37 feature 'ccmp'",
+            "skipped lookup 37 feature 'ccmp' because no glyph matches",
+            "end recursing to lookup 4",
+            "start table kerx",
+            "start lookup",
+        ] {
+            assert_eq!(lookup_of(other), None, "{other}");
         }
     }
 
@@ -1551,7 +1659,7 @@ mod tests {
         let font = crate::testing::minimal();
         let data = crate::testing::with_layout(font, (b"GPOS", b"mark"), &[moves], &[0]);
         let face = ShapingFace::new(FontFace::from_bytes(data, 0).expect("the test font"));
-        face.multiplies.set(true).expect("not read yet");
+        face.heavy.set(true).expect("not read yet");
         let mut work = Work::default();
         let request = ShapeRequest::default();
         let text = "A".repeat(256);
@@ -1562,26 +1670,31 @@ mod tests {
 
     #[test]
     fn the_layout_counts_the_work_a_font_hides() {
-        use crate::testing::{joins, multiplies, swaps};
-        // The run comes back as one glyph, after 60 lookups swapped 8 in turn.
-        let mut lookups = vec![multiplies(2, 8)];
-        lookups.extend(vec![swaps(); 60]);
-        lookups.push(joins(8));
+        use crate::testing::{joins, multiplies};
+        // The run comes back as one glyph, after 60 lookups looked at 40 in turn for a glyph 3
+        // with glyph 4 after it.
+        let misses = [5_u16, 0, 1, 8, 3, 2, 0, 10, 16, 1, 1, 3, 1, 1, 4];
+        let mut lookups = vec![multiplies(2, 40)];
+        lookups.extend(vec![
+            misses.iter().flat_map(|v| v.to_be_bytes()).collect();
+            60
+        ]);
+        lookups.push(joins(40));
         let applied: Vec<u16> = (0..62).collect();
         let face = face_of(&lookups, &applied);
         let mut work = Work::default();
         let request = ShapeRequest::default();
         let run = shape(&face, "A", &request, &mut Plans::default(), &mut work);
         assert_eq!((run.nominal(), run.glyphs().len()), (None, 1));
-        assert!(work.done > 8 * 60, "{work:?}");
+        assert!(work.done > 40 * 60, "{work:?}");
     }
 
     #[test]
     fn lookups_a_rule_applies_again_and_again_count() {
         use crate::testing::{multiplies, swaps, swaps_again};
-        // Issue #405: one lookup whose rule applies another 1,000 times to a glyph, which
+        // Issue #405: one lookup whose rule applies another 4,000 times to a glyph, which
         // the face's three lookups do not show. HarfRust is stopped inside it.
-        let lookups = [multiplies(2, 1), swaps(), swaps_again(1, 1_000)];
+        let lookups = [multiplies(2, 1), swaps(), swaps_again(1, 4_000)];
         let face = face_of(&lookups, &[0, 2]);
         assert_given_up(&face, &"A".repeat(1_000), MOST_OF_A_PIECE);
         // Four times are no more than in a real font.
@@ -1593,6 +1706,74 @@ mod tests {
             ids(&run).iter().map(|glyph| glyph.0).collect::<Vec<_>>(),
             [3, 3]
         );
+    }
+
+    /// A lookup for each glyph of `glyphs`, in order, that tries `rules` rules at it, each of
+    /// that glyph 20 times and one the text does not have after it.
+    fn misses(glyphs: &[u16], rules: u16) -> Vec<Vec<u8>> {
+        let lookup = |&glyph: &u16| {
+            // One rule set after the coverage; the rules share one rule.
+            let mut lookup = vec![5, 0, 1, 8, 1, 8, 1, 14, 1, 1, glyph, rules];
+            lookup.extend(vec![2 + 2 * rules; usize::from(rules)]);
+            lookup.extend([21, 0]);
+            lookup.extend([glyph; 19]);
+            lookup.push(9);
+            lookup.iter().flat_map(|v| v.to_be_bytes()).collect()
+        };
+        glyphs.iter().map(lookup).collect()
+    }
+
+    #[test]
+    fn rules_of_different_glyphs_do_not_add_up_to_a_watched_face() {
+        // Three subtables of a lookup, 300 rules of 21 steps each, 1,575 visits: 4,725 in
+        // all, past the limit, but each for a glyph of its own.
+        let subtables: Vec<Vec<u8>> = misses(&[2, 3, 4], 300)
+            .iter()
+            .map(|lookup| lookup[8..].to_vec())
+            .collect();
+        let mut lookup: Vec<u8> = [5_u16, 0, 3].iter().flat_map(|v| v.to_be_bytes()).collect();
+        for place in 0..3 {
+            let offset = u16::try_from(12 + place * subtables[0].len()).expect("small");
+            lookup.extend(offset.to_be_bytes());
+        }
+        lookup.extend(subtables.concat());
+        assert!(!face_of(&[lookup], &[0]).metered());
+        // One glyph with the rules of all three.
+        assert!(face_of(&misses(&[2], 900), &[0]).metered());
+    }
+
+    #[test]
+    fn rules_that_do_not_match_count_as_the_work_they_take() {
+        // Issue #1034: a lookup that tries 4,000 rules of 21 glyphs at each `A`, 21,000
+        // visits' worth, is not given a part of a run. HarfRust's result, a glyph for each
+        // character in a face of one lookup, does not show it.
+        let face = face_of(&misses(&[2], 4_000), &[0]);
+        assert!(face.metered());
+        assert_given_up(&face, &"A".repeat(1_000), 1_000);
+        // Several lookups of a fifth of that each add up.
+        let face = face_of(&misses(&[2; 6], 800), &[0, 1, 2, 3, 4, 5]);
+        assert_given_up(&face, &"A".repeat(320), MOST_OF_A_PIECE);
+        // Where a rule applies it, 50 times to each `Á`, it counts as well.
+        let mut lookups = misses(&[4], 4_000);
+        lookups.push(crate::testing::swaps_again(0, 50));
+        let face = face_of(&lookups, &[1]);
+        assert_given_up(&face, &"Á".repeat(20), MOST_OF_A_PIECE);
+    }
+
+    #[test]
+    fn rules_of_glyphs_the_text_does_not_have_cost_it_nothing() {
+        // The rules are for `Á` (glyph 4) alone: a text of `A`s and one of a few `Á`s keep
+        // the face, and one of nothing else gives it up.
+        let request = ShapeRequest::default();
+        let face = face_of(&misses(&[4], 4_000), &[0]);
+        let few = format!("{}Á{}", "A".repeat(200), "A".repeat(119));
+        for text in ["A".repeat(320), few] {
+            let mut work = Work::default();
+            let run = shape(&face, &text, &request, &mut Plans::default(), &mut work);
+            assert_eq!(run.nominal(), None);
+            assert!(work.done < 30_000, "{work:?}");
+        }
+        assert_given_up(&face, &"Á".repeat(320), 1_000);
     }
 
     #[test]
@@ -1737,7 +1918,7 @@ mod tests {
         let request = ShapeRequest::default();
         let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
         let mut work = Work {
-            done: allowance(1, DOCUMENT_WORK_FLOOR),
+            done: document_allowance(1),
             ..Work::default()
         };
         let run = shape(&face, "A", &request, &mut Plans::default(), &mut work);
@@ -1750,7 +1931,7 @@ mod tests {
         // A run that takes the layout past it is kept, as HarfRust has done its work, and
         // the later ones are not shaped: one lookup short of the allowance, `A` makes two.
         let mut work = Work {
-            done: allowance(1, DOCUMENT_WORK_FLOOR) - 1,
+            done: document_allowance(1) - 1,
             ..Work::default()
         };
         let run = shape(&face, "A", &request, &mut Plans::default(), &mut work);
@@ -1790,27 +1971,32 @@ mod tests {
 
     #[test]
     fn the_layout_s_allowance_grows_with_the_characters_it_shapes() {
-        // Issue #405: runs that each take just under their characters' allowance never
-        // take the layout past its own, however many there are, as a document of long
-        // text in a face of many lookups does.
-        let face = counted_face(1, WORK_PER_CHARACTER - 1);
+        // Issue #405: runs that each take just under what a layout may for their characters
+        // never take it past its allowance, however many there are, as a document of long
+        // text in a face of many lookups does; not even with the work any layout may take
+        // done before.
+        let face = counted_face(1, DOCUMENT_WORK_PER_CHARACTER - 1);
         let text = "A".repeat(100);
-        let mut work = Work::default();
+        let request = ShapeRequest::default();
+        let mut plans = Plans::default();
+        let mut work = Work {
+            done: DOCUMENT_WORK_FLOOR,
+            ..Work::default()
+        };
         for _ in 0..10 {
-            let run = shape(
-                &face,
-                &text,
-                &ShapeRequest::default(),
-                &mut Plans::default(),
-                &mut work,
-            );
+            let run = shape(&face, &text, &request, &mut plans, &mut work);
             assert_eq!(run.nominal(), None);
         }
-        // Almost four times the floor's worth of work, and the layout is not past its
-        // allowance.
-        assert!(work.done > 3 * DOCUMENT_WORK_FLOOR, "{work:?}");
         assert!(!work.over, "{work:?}");
-        assert_eq!(face.refused(), None);
+        // Runs that take what a run may, more than that, do so only as long as the work any
+        // layout may take lasts.
+        let heavy = counted_face(1, WORK_PER_CHARACTER - 1);
+        let run = shape(&heavy, &text, &request, &mut plans, &mut work);
+        assert_eq!(run.nominal(), Some(Nominal::DocumentWork));
+        let mut work = Work::default();
+        let run = shape(&heavy, &text, &request, &mut plans, &mut work);
+        assert_eq!((run.nominal(), work.over), (None, false));
+        assert_eq!((face.refused(), heavy.refused()), (None, None));
     }
 
     #[test]
@@ -1831,7 +2017,7 @@ mod tests {
             &mut work,
         );
         assert_eq!(run.nominal(), None);
-        assert_eq!(work.done, allowance(64, RUN_WORK_FLOOR));
+        assert_eq!(work.done, run_allowance(64));
         assert_eq!(face.refused(), None);
         let calls = HARFRUST_CALLS.with(std::cell::Cell::get);
         let run = shape(
