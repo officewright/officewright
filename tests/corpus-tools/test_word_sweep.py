@@ -392,6 +392,23 @@ class Reading(unittest.TestCase):
         self.assertEqual({k: (r["measured"], r["copies"]) for k, r in table["cases"].items()},
                          {f"S9-000{n}": ({"text": f"text of S9-000{n}"}, 2) for n in (1, 2, 3)})
 
+    def test_the_table_names_word_s_build_and_has_a_line_for_each_case(self):
+        for (name, entry), build in zip(self.manifest["documents"].items(),
+                                        ("16.0.17932", "16.0.17928")):
+            self.record(name, json.dumps({"sha256": entry["sha256"], "word_build": build}))
+        _, table = self.read()
+        self.assertEqual(table["word_builds"], ["16.0.17928", "16.0.17932"])
+        lines = (self.tables / "S9.json").read_text("utf-8").splitlines()
+        rows = [json.loads("{" + line.rstrip(",") + "}") for line in lines[1:-1]]
+        self.assertEqual([list(row) for row in rows], [["S9-0001"], ["S9-0002"], ["S9-0003"]])
+        self.assertEqual({k: v for row in rows for k, v in row.items()}, table["cases"])
+        self.assertTrue(lines[0].endswith('"cases":{') and lines[-1] == "}}", lines)
+        # Records without a build, and PDFs of another program, name none.
+        for name, entry in self.manifest["documents"].items():
+            self.record(name, json.dumps({"sha256": entry["sha256"]}))
+        self.assertEqual(self.read()[1]["word_builds"], [])
+        self.assertEqual(self.read(records=False)[1]["word_builds"], [])
+
     def errors(self, table):
         return {e for row in table["cases"].values() for e in row.get("errors", ())}
 

@@ -6,8 +6,8 @@
                                             TABLES/S<N>.json from the PDFs of the documents
     run.py check TABLES                     whether family 2 gives the known height of a line
 
-A table lists every case with its parameters and, unless the case is held out, what the family
-measures on its pages. --held-out N shows the held-out numbers of a family; use it once, to
+A table names the build of Word and lists every case, on a line of its own, with its parameters
+and, unless the case is held out, what the family measures on its pages. --held-out N shows the held-out numbers of a family; use it once, to
 check a rule that is already written down. No family is used before check passes.
 
 PDFS holds the documents' manifest.json and, beside each PDF, the record make-reference.ps1
@@ -110,19 +110,31 @@ def table_rows(cases: dict, results: dict[str, list[tuple[str, dict]]], show: bo
     return rows
 
 
-def not_of_the_manifest(pdf: Path, sha256: str) -> str:
-    """Why a PDF cannot be taken for the manifest's document, by the record beside it; empty
-    when it can."""
+def not_of_the_manifest(pdf: Path, sha256: str) -> tuple[str, str]:
+    """Why a PDF cannot be taken for the manifest's document, by the record beside it, empty
+    when it can; and the build of Word the record names."""
     try:
         record = json.loads(pdf.with_suffix(".json").read_text("utf-8-sig"))
         rendered = record["sha256"]
     except FileNotFoundError:
-        return "the PDF has no record beside it"
+        return "the PDF has no record beside it", ""
     except (ValueError, KeyError, TypeError):
-        return "the record beside the PDF cannot be read"
+        return "the record beside the PDF cannot be read", ""
     if rendered != sha256:
-        return "the PDF was made from another document than the manifest's"
-    return ""
+        return "the PDF was made from another document than the manifest's", ""
+    return "", str(record.get("word_build", ""))
+
+
+def table_text(table: dict) -> str:
+    """A table as JSON with each case on a line of its own, so that a table of 1,500 cases is
+    small enough for the corpus and a change of one case is a change of one line."""
+    def line(value: object) -> str:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    head = {key: value for key, value in table.items() if key != "cases"}
+    cases = ",\n".join(f"{line(label)}:{line(row)}"
+                       for label, row in sorted(table["cases"].items()))
+    return f'{line(head)[:-1]},"cases":{{\n{cases}\n}}}}\n'
 
 
 def read(pdfs: Path, tables: Path, numbers: list[int], shown: set[int],
@@ -145,7 +157,7 @@ def read(pdfs: Path, tables: Path, numbers: list[int], shown: set[int],
         prefix = f"S{number}-"
         cases = {k: v for k, v in manifest["cases"].items() if k.startswith(prefix)}
         by_case: dict[str, list[tuple[str, dict]]] = {label: [] for label in cases}
-        jobs, missing = [], []
+        jobs, missing, builds = [], [], set()
         for name, entry in manifest["documents"].items():
             if not name.startswith(prefix):
                 continue
@@ -153,7 +165,8 @@ def read(pdfs: Path, tables: Path, numbers: list[int], shown: set[int],
             if not pdf.exists():
                 missing.append(name)
                 continue
-            why = records and not_of_the_manifest(pdf, entry["sha256"])
+            why, build = not_of_the_manifest(pdf, entry["sha256"]) if records else ("", "")
+            builds.update({build} - {""})
             if why:
                 for label in entry["cases"]:
                     by_case[label].append((name, {"error": why}))
@@ -168,9 +181,9 @@ def read(pdfs: Path, tables: Path, numbers: list[int], shown: set[int],
                           getattr(family(number), "agree", sweep.agree))
         errors = [label for label, row in rows.items() if "errors" in row]
         unequal = [label for label, row in rows.items() if "copies_differ" in row]
-        table = {"family": number, "missing_documents": missing, "cases": rows}
-        (tables / f"S{number}.json").write_text(
-            json.dumps(table, ensure_ascii=False, indent=0, sort_keys=True) + "\n", "utf-8")
+        table = {"family": number, "word_builds": sorted(builds), "missing_documents": missing,
+                 "cases": rows}
+        (tables / f"S{number}.json").write_text(table_text(table), "utf-8")
         failed += len(errors) + len(unequal) + len(missing)
         print(f"family {number}: {len(rows)} cases, {len(errors)} with an error "
               f"{errors[:3]}, {len(unequal)} whose copies differ {unequal[:3]}, "
