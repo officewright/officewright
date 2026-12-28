@@ -1720,3 +1720,24 @@ fn a_floating_table_below_a_last_line_of_multiple_spacing_is_laid_out_in_the_tex
     assert!(boxes.iter().all(|at| at[3] <= 180.0), "{boxes:?}");
     assert_eq!(report, [in_the_text(7)]);
 }
+
+#[test]
+fn no_word_is_lost_below_a_floating_table_almost_as_tall_as_the_page() {
+    // The floating table is from 30 to 190. The paragraph after it, tried below the line
+    // before it first, goes to the next page, where its first line cannot go below the table
+    // and runs over it instead.
+    let (pages, report) = body(|style| {
+        vec![
+            words(style, 1),
+            floating(style, (260.0, 160.0), on_page(20.0, 30.0)),
+            words(style, 30),
+        ]
+    });
+    let parts: Vec<_> = pages.iter().flat_map(body_parts).collect();
+    assert!(parts.iter().all(|part| part.1 < 200.0), "{parts:?}");
+    assert_eq!(parts.iter().map(|part| part.2).sum::<usize>(), 31);
+    let [(_, message)] = &report[..] else {
+        panic!("{report:?}");
+    };
+    assert!(message.starts_with("a line does not go around a floating object it holds"));
+}

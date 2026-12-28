@@ -2033,7 +2033,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         })
                         .and_then(|line| line.pieces.first())
                         .map(item_of)
-                        .filter(|&item| limit.is_none_or(|limit| item < limit));
+                        // Also the guess's own item: a line laid out before may be guessed
+                        // off the page for the room it took there.
+                        .filter(|&item| limit.is_none_or(|bound| item < bound) || limit == guess);
                     if let Some(item) = item {
                         past_page = Some(item);
                         (guess, limit) = (None, Some(item));
