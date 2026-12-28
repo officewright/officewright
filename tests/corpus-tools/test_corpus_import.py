@@ -464,12 +464,29 @@ class Import(unittest.TestCase):
                 (0, (works, missing), "pdftoppm is not installed (apt install poppler-utils)"),
                 (0, (works, denied), "pdftoppm cannot be started: Permission denied"),
                 (127, (works, library), "pdftoppm -v failed with exit status 127: "
-                                        "error while loading shared libraries: libpoppler.so.157")):
+                                        "error while loading shared libraries: libpoppler.so.157"),
+                (1, (works, b""), "pdftoppm -v failed with exit status 1"),
+                (-11, (works, b""), "pdftoppm -v was killed by SIGSEGV"),
+                (-15, (works, b"out of memory\n"), "pdftoppm -v was killed by SIGTERM: "
+                                                   "out of memory"),
+                (-200, (works, b" \n"), "pdftoppm -v was killed by signal 200")):
             with self.subTest(message=message):
                 with self.versions(status, pdftotext=printed[0], pdftoppm=printed[1]):
                     with self.assertRaises(importer.Refused) as caught:
                         importer.poppler_version()
                 self.assertEqual(str(caught.exception), message)
+
+    def test_says_how_a_tool_failed_on_a_file(self):
+        for status, printed, message in (
+                (3, b"pdf.pdf: not a PDF file\n", "failed with exit status 3: pdf.pdf: not a PDF file"),
+                (1, b"", "failed with exit status 1"),
+                (-11, b"", "was killed by SIGSEGV")):
+            with self.subTest(message=message):
+                failed = subprocess.CalledProcessError(status, ["pdfinfo"], b"", printed)
+                with mock.patch.object(importer.subprocess, "run", side_effect=failed):
+                    with self.assertRaises(importer.Refused) as caught:
+                        importer.TOOLS.info(Path("pdf.pdf"))
+                self.assertEqual(str(caught.exception), f"pdfinfo pdf.pdf {message}")
 
     def test_rasters_are_grey_pngs_of_each_page(self):
         self.run_import()

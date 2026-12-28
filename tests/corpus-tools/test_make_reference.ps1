@@ -110,6 +110,24 @@ try {
         Check 'a running process is stopped and checked' ($stop.Stopped -and $dummy.WaitForExit(5000)) $stop.Detail
         $again = Stop-ProcessVerified $dummy.Id
         Check 'a process that is gone counts as stopped' ($again.Stopped -and $again.Detail -match 'already exited') $again.Detail
+        # taskkill writes an error for a process it does not find, which must end nothing: under
+        # 'Stop', Windows PowerShell 5.1 ends a script at the first line a program writes to a
+        # redirected stderr. Get-Process here says that the process still runs, as one does
+        # that nothing can stop; $dummy keeps Windows from giving its id to another.
+        $refused = New-Object PSObject -Property @{ Stopped = $true; Detail = '' }
+        $thrown = ''
+        try {
+            $refused = & {
+                function Get-Process { 'still running' }
+                Stop-ProcessVerified $dummy.Id 1
+            }
+        } catch {
+            $thrown = $_.Exception.Message
+        }
+        Check 'an error of taskkill does not end the script' ($thrown -eq '') $thrown
+        # The message alone: how PowerShell shows an error names the script's folder too.
+        $expected = "^process $($dummy.Id) is still running \(Stop-Process failed: .*; taskkill: [^\r\n]*$($dummy.Id)[^\r\n]*\)$"
+        Check 'what taskkill said is reported' (-not $refused.Stopped -and $refused.Detail -match $expected) $refused.Detail
     } finally {
         Stop-Dummy $dummy
     }
