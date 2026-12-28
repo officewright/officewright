@@ -55,10 +55,12 @@ It follows Word's rules for laying out text: the fonts the document embeds come 
 then those you give and the system's, then for a missing font its metric-compatible
 substitute (Carlito for Calibri, Gelasio for Georgia, Liberation for Arial, Times New
 Roman and Courier New) if it is installed or given, else one of similar design, the font
-the document gives as its other name, or a common font of the same kind; text is shaped
-with HarfRust, or without kerning and ligatures from a font whose layout tables it
-cannot use; lines break and paragraphs are spaced, kept together and kept from widows as
-in Word; each section gets its page size and margins, headers, footers and page numbers.
+the document gives as its other name, or a common font of the same kind; characters the
+font lacks, such as the Cyrillic letters of text in Gelasio, are drawn in another; text
+is shaped with HarfRust, or without kerning and ligatures from a font whose layout tables
+it cannot use; lines break and paragraphs are spaced, kept together and kept from widows
+as in Word; each section gets its page size and margins, headers, footers and page
+numbers.
 List items get their numbers and bullets, counted as Word counts them. Tables get their
 columns fitted to their content as Word fits them (the grid's widths in fixed layout),
 merged cells, borders and shading, and their rows are cut across pages with the header
@@ -192,12 +194,12 @@ syllables. Text is not shaped yet, so scripts that need shaping or right-to-left
 (Arabic, Hebrew, the Indic scripts…) are refused. `--font` also takes a family name,
 looked up among the system fonts and the folders given with `--font-dir`
 (`--no-system-fonts` leaves the system out); when the family is missing, its
-metric-compatible substitute (Carlito for Calibri, Gelasio for Georgia, Liberation for
-Arial, Times New Roman and Courier New) is used, else a font of similar design (Caladea
-for Cambria, which lays out differently than Cambria in Word) or a common font of the
-same kind. Characters a font cannot show are reported with their line and column;
-substitutions and restrictions in the font's license are printed as warnings. Page
-content and embedded fonts are compressed with the Flate filter.
+metric-compatible substitute (Carlito for Calibri, Liberation for Arial, Times New Roman
+and Courier New) is used, else a font of similar design (Caladea for Cambria, which lays
+out differently than Cambria in Word) or a common font of the same kind. Characters a font
+cannot show are reported with their line and column; substitutions and restrictions in the
+font's license are printed as warnings. Page content and embedded fonts are compressed
+with the Flate filter.
 
 ## C library
 

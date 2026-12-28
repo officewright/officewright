@@ -155,11 +155,15 @@ fn line_height(face: &FontFace, size: f64) -> TestResult<f64> {
     Ok(f64::from(win + external_leading) * size / f64::from(face.units_per_em()))
 }
 
+/// The request of a caller that draws the characters a font lacks in other fonts: that
+/// gets every pair, Georgia's too.
+fn request(family: &str) -> FontRequest {
+    FontRequest::new(family).character_fallback(true)
+}
+
 /// The face the resolver takes for `family` from tests/fonts, and how it took it.
 fn resolve(book: &FontBook, family: &str) -> TestResult<(ResolutionKind, FontFace)> {
-    let resolution = FontResolver::new(book)
-        .resolve(&FontRequest::new(family))
-        .clone();
+    let resolution = FontResolver::new(book).resolve(&request(family)).clone();
     let face = book.load(resolution.face().ok_or("no face")?)?;
     Ok((resolution.kind(), face))
 }
@@ -216,7 +220,7 @@ fn the_resolver_takes_the_measured_fonts() -> TestResult {
     // substitute for is measured: its substitute is in tests/fonts and in PAIRS.
     let mut resolver = FontResolver::new(&book);
     for family in rows()?.keys() {
-        let resolution = resolver.resolve(&FontRequest::new(family.as_str()));
+        let resolution = resolver.resolve(&request(family));
         assert_eq!(
             resolution.uninstalled_substitute(),
             None,
@@ -304,7 +308,7 @@ fn substitutes_space_lines_as_word_spaced_the_original() -> TestResult {
     let measured = substitutes.chain([("Liberation Sans", false), ("Noto Sans", false)]);
     for (family, substitute) in measured {
         let (_, face) = resolve(&book, family)?;
-        let given = book.resolve(&FontRequest::new(family)).line_height();
+        let given = book.resolve(&request(family)).line_height();
         let name = face.names().family().unwrap_or("?").to_owned();
         // Word honours USE_TYPO_METRICS for some fonts and not for others, so the line
         // height of a substitute that sets it cannot be compared yet, unless it is given.

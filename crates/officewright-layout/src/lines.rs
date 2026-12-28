@@ -19,7 +19,7 @@ use crate::ir::{
     Paragraph, RunStyleId, TabKind, TabLeader,
 };
 use crate::itemize::{InlinePath, Item, Itemized, TextRun, report_shaped, request};
-use crate::metrics::{LineMetrics, TypoRule, line_metrics};
+use crate::metrics::{LineMetrics, StandInLine, TypoRule, line_metrics};
 use crate::report::{Location, ReportKind};
 use crate::shape::{ShapedRun, Shaper, ShapingFace};
 use crate::tabs::{Stop, TabStops};
@@ -2224,7 +2224,10 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
 
     /// The face of run style `id`, chosen as for its text, its size, and the line height of
     /// the font it stands in for (`Choice::line_height`).
-    fn style_face(&mut self, id: RunStyleId) -> (Option<Arc<ShapingFace>>, Pt, Option<u16>) {
+    fn style_face(
+        &mut self,
+        id: RunStyleId,
+    ) -> (Option<Arc<ShapingFace>>, Pt, Option<StandInLine>) {
         let style = self.document.run_style(id).cloned().unwrap_or_default();
         let complex = style.complex_script() || style.rtl();
         let (family, size, bold, italic) = if complex {

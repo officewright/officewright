@@ -37,26 +37,49 @@ pub(crate) struct LineMetrics {
     pub(crate) leading: Pt,
 }
 
+/// How high the lines of a font are that another font stands in for, and how the baseline
+/// parts them, in shares of the font size. Every face that draws text of the font takes it,
+/// so that a line that mixes them is as high as one in a single face.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StandInLine {
+    /// Above the baseline.
+    ascent: f64,
+    /// Below the baseline, as a positive distance.
+    descent: f64,
+}
+
+impl StandInLine {
+    /// Lines `height` thousandths of the font size high, whose baseline parts them as the
+    /// ascent and descent of `face` do; `None` for a face that has no height of its own.
+    pub(crate) fn parted_as(face: &FontFace, height: u16) -> Option<Self> {
+        let own = line_metrics(face, Pt(1.0), TypoRule::default());
+        Self::parted(own, height)
+    }
+
+    fn parted(own: LineMetrics, height: u16) -> Option<Self> {
+        let sum = own.ascent.0 + own.descent.0;
+        let scale = f64::from(height) / 1000.0 / sum;
+        (sum > 0.0).then_some(Self {
+            ascent: own.ascent.0 * scale,
+            descent: own.descent.0 * scale,
+        })
+    }
+}
+
 impl LineMetrics {
     /// The height of a single-spaced line.
     pub(crate) fn height(self) -> Pt {
         Pt(self.ascent.0 + self.descent.0 + self.leading.0)
     }
 
-    /// The metrics of a face that stands in for a font whose lines are `line_height`
-    /// thousandths of `size` high, if that is known: a line of that height without leading,
-    /// whose baseline parts it as the face's own ascent and descent do.
-    pub(crate) fn standing_in(self, line_height: Option<u16>, size: Pt) -> Self {
-        let own = self.ascent.0 + self.descent.0;
-        let Some(height) = line_height.filter(|_| own > 0.0) else {
-            return self;
-        };
-        let scale = f64::from(height) / 1000.0 * size.0 / own;
-        Self {
-            ascent: Pt(self.ascent.0 * scale),
-            descent: Pt(self.descent.0 * scale),
+    /// The metrics at `size` of a face that stands in for a font whose lines are as
+    /// `line_height` says, if that is known: a line of that height without leading.
+    pub(crate) fn standing_in(self, line_height: Option<StandInLine>, size: Pt) -> Self {
+        line_height.map_or(self, |line| Self {
+            ascent: Pt(line.ascent * size.0),
+            descent: Pt(line.descent * size.0),
             leading: Pt(0.0),
-        }
+        })
     }
 }
 
@@ -119,21 +142,30 @@ mod tests {
     #[test]
     fn a_stand_in_takes_the_line_height_of_the_font_it_replaces() {
         let own = LineMetrics {
-            ascent: Pt(9.0),
-            descent: Pt(3.0),
-            leading: Pt(2.0),
+            ascent: Pt(0.75),
+            descent: Pt(0.25),
+            leading: Pt(0.125),
         };
         assert_eq!(own.standing_in(None, Pt(10.0)), own);
-        let stand_in = own.standing_in(Some(1600), Pt(10.0));
-        assert_eq!((stand_in.ascent, stand_in.descent), (Pt(12.0), Pt(4.0)));
-        assert_eq!((stand_in.leading, stand_in.height()), (Pt(0.0), Pt(16.0)));
+        let line = StandInLine::parted(own, 2000);
+        assert!(line.is_some());
+        // Any face that draws text of the font takes the same line.
+        let other = LineMetrics {
+            ascent: Pt(10.0),
+            ..own
+        };
+        for face in [own, other] {
+            let stand_in = face.standing_in(line, Pt(10.0));
+            assert_eq!((stand_in.ascent, stand_in.descent), (Pt(15.0), Pt(5.0)));
+            assert_eq!((stand_in.leading, stand_in.height()), (Pt(0.0), Pt(20.0)));
+        }
         // A face with no height of its own has no baseline to part a line at.
         let none = LineMetrics {
             ascent: Pt(0.0),
             descent: Pt(0.0),
             leading: Pt(0.0),
         };
-        assert_eq!(none.standing_in(Some(1600), Pt(10.0)), none);
+        assert_eq!(StandInLine::parted(none, 2000), None);
     }
 
     #[test]
