@@ -327,6 +327,8 @@ pub(crate) struct Dc<'l> {
     offset: Point,
     /// A pixel of the device, in its units.
     pixel: f64,
+    /// How much higher than wide a pixel of the device is.
+    shape: f64,
     /// Whether boxes end a pixel before their right and their bottom, as GDI draws them.
     exclusive: bool,
     /// The byte offset of the record being played, for errors.
@@ -338,6 +340,7 @@ pub(crate) struct Dc<'l> {
 }
 
 impl<'l> Dc<'l> {
+    /// On a device whose pixels are square, unless [`with_shape`](Self::with_shape) says other.
     pub(crate) fn new(limits: &'l Limits, frame: Rect, pixel: f64, exclusive: bool) -> Self {
         let one = Point::new(1.0, 1.0);
         Self {
@@ -369,12 +372,21 @@ impl<'l> Dc<'l> {
             size: (frame.width(), frame.height()),
             offset: Point::new(-frame.left, -frame.top),
             pixel,
+            shape: 1.0,
             exclusive,
             at: 0,
             steps: Vec::new(),
             segments: 0,
             open: Vec::new(),
             omissions: BTreeSet::new(),
+        }
+    }
+
+    /// On a device of `per_millimetre` units across and down.
+    pub(crate) fn with_shape(self, (across, down): (f64, f64)) -> Self {
+        Self {
+            shape: across / down,
+            ..self
         }
     }
 
@@ -724,16 +736,18 @@ impl<'l> Dc<'l> {
     }
 
     /// `written` in the picture, and the way it runs in logical units; `None` for a text that
-    /// is mirrored or has no size. How a font is turned is in [MS-EMF] 2.1.16 (GraphicsMode):
-    /// in the compatible mode it stands upright on the device whatever the mapping, in the
-    /// advanced one it goes with the world transformation. GDI knows none in the compatible
-    /// mode, but programs write one beside texts of that mode: its scale counts, not its turn.
+    /// is mirrored or has no size. How a font is turned and stretched is in [MS-EMF] 2.1.16
+    /// (GraphicsMode): in the advanced mode it goes with the world transformation, in the
+    /// compatible one it stands upright on the device whatever the mapping, as high as the
+    /// scale down the page makes it and as wide as its shapes are. GDI knows no world
+    /// transformation in the compatible mode, but programs write one beside texts of that mode:
+    /// its scale counts, not its turn.
     ///
-    /// The letters are stretched as the mapping stretches the places between them. [MS-EMF]
-    /// scales only their height in the compatible mode, which on a device whose pixels are not
-    /// square would leave gaps between the letters of the pictures Word itself writes there:
-    /// their places are those of letters stretched with the page. A hypothesis until a Word
-    /// render (#898).
+    /// A device whose pixels the header gives as narrower than high, or wider, is the exception:
+    /// a mapping that makes up for them stretches the letters too, up to the shape of a pixel.
+    /// The pictures Word writes on such a device give their letters places that fit only that,
+    /// and those whose mapping leaves the pixels as they are places that fit letters in their
+    /// own shapes. A hypothesis until a Word render (#898).
     fn place(&self, written: &Written) -> (Option<Text>, Point) {
         let font = &self.state.font;
         let world = self.state.world;
@@ -750,26 +764,37 @@ impl<'l> Dc<'l> {
         } else {
             1.0
         };
-        let world_across = world.m11.hypot(world.m12);
-        let world_down = world.m21.hypot(world.m22);
+        // The scales of the compatible mode, for places and for letters.
+        let places = (
+            across * world.m11.hypot(world.m12),
+            down * world.m21.hypot(world.m22),
+        );
+        let (least, most) = (self.shape.min(1.0), self.shape.max(1.0));
+        let letters = places.1 * (places.0 / places.1).max(least).min(most);
         let turned = |x: f64, y: f64| {
-            let (x, y) = if written.advanced {
-                (
-                    x * world.m11 + y * world.m21 * mirror,
-                    x * world.m12 * mirror + y * world.m22,
-                )
-            } else {
-                (x * world_across, y * world_down)
-            };
-            Point::new(x * across, y * down)
+            if !written.advanced {
+                return Point::new(x * letters, y * places.1);
+            }
+            Point::new(
+                (x * world.m11 + y * world.m21 * mirror) * across,
+                (x * world.m12 * mirror + y * world.m22) * down,
+            )
         };
         let (run, fall) = (turned(cos, -sin), turned(sin, cos));
         let wide = run.x.hypot(run.y);
         let area = run.x * fall.y - run.y * fall.x;
         let high = area / wide;
+        // How long a unit along the line is.
+        let unit = if written.advanced {
+            wide
+        } else {
+            (cos * places.0).hypot(sin * places.1)
+        };
         let height = font.height.abs() * high;
         let at = self.transform().apply(written.at);
-        if !area.is_finite() || area <= 0.0 || !wide.is_finite() {
+        // Letters keep a width where the scale across is nothing, which leaves none to see.
+        let flat = !written.advanced && places.0 <= 0.0;
+        if !area.is_finite() || area <= 0.0 || !wide.is_finite() || flat {
             return (None, along);
         }
         let alignment = self.state.alignment;
@@ -782,15 +807,15 @@ impl<'l> Dc<'l> {
                 _ => FontSize::Line(height),
             },
             stretch: wide / high,
-            average_width: (font.width > 0.0).then_some(font.width * wide),
+            average_width: (font.width > 0.0).then_some(font.width * unit),
             color: self.state.text_color,
             background: self.state.opaque.then_some(self.state.background),
             at,
             align: alignment.along(),
             origin: alignment.across(),
-            advances: written.advances.iter().map(|by| by * wide).collect(),
-            character_spacing: character_spacing * wide,
-            word_spacing: word_spacing * wide,
+            advances: written.advances.iter().map(|by| by * unit).collect(),
+            character_spacing: character_spacing * unit,
+            word_spacing: word_spacing * unit,
             // Without the sign of a zero.
             angle: (-run.y).atan2(run.x).to_degrees() + 0.0,
             right_to_left: written.right_to_left || alignment.right_to_left(),
