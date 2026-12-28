@@ -305,6 +305,8 @@ mod tests {
             let kept = kept.unwrap();
             assert!(fits, "{piece}");
             assert_eq!(kept.len(), data.len());
+            // The room to grow is given back, since the parts wait for the PDF to be written.
+            assert!(kept.room() < kept.data.len() + kept.data.len() / 100);
             let stream = kept.into_kept();
             assert_eq!(decompress_to_vec_zlib(&stream).unwrap(), data);
             // Too little room shows long before the end.
