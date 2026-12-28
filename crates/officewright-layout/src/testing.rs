@@ -37,6 +37,11 @@ pub(crate) fn with_typo_metrics(font: Vec<u8>) -> Vec<u8> {
     patched(font, b"OS/2", 62, &selection.to_be_bytes())
 }
 
+/// `font` with the code pages `pages` (`ulCodePageRange1` of the `OS/2` table).
+pub(crate) fn with_code_pages(font: Vec<u8>, pages: u32) -> Vec<u8> {
+    patched(font, b"OS/2", 78, &pages.to_be_bytes())
+}
+
 /// `font` with the family name changed from "Officewright Test" to another of the same
 /// length, so that a book can hold both.
 pub(crate) fn renamed(font: Vec<u8>, family: &str) -> Vec<u8> {
