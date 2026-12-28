@@ -1207,9 +1207,13 @@ impl Frame {
 
     /// The work of cutting the part in `mcus`, which are kept, but for writing its file.
     fn cutting(&self, mcus: Mcus) -> u64 {
-        let (all, at_edges) = mcus.count();
-        PART.saturating_add(work_of(all * self.in_mcu(), PART_BLOCK))
-            .saturating_add(work_of(at_edges * self.in_mcu(), EDGE_BLOCK))
+        PART.saturating_add(work_of(mcus.count().0 * self.in_mcu(), PART_BLOCK))
+            .saturating_add(self.edges(mcus))
+    }
+
+    /// The work of hiding once what the blocks at the edges of the part in `mcus` hold beyond it.
+    fn edges(&self, mcus: Mcus) -> u64 {
+        work_of(mcus.count().1 * self.in_mcu(), EDGE_BLOCK)
     }
 
     /// Makes room for the blocks that are kept, those of the last row first if `last_first`.
@@ -1254,6 +1258,8 @@ impl Frame {
         self.hiding(part, mcus.rows, |frame| {
             let mut file = frame.begin(part, colours, work, *room)?;
             if file.size > side_by_side {
+                // Its edges are hidden again as its rows are written.
+                work.take_all(frame.edges(mcus))?;
                 *room = room.checked_sub(file.size)?;
                 return Some(Written::Begun(file));
             }
@@ -2091,6 +2097,44 @@ pub(crate) mod tests {
             let short = |above| write(&file, MAX_KEPT_BLOCKS, above, room - 1);
             assert!(short(Some(0)) == short(None), "{sizes:?}");
         }
+    }
+
+    #[test]
+    fn the_edges_of_a_part_written_side_by_side_are_counted_twice() {
+        let sizes = [(2, 2), (1, 1), (1, 1)];
+        let file = Picture::new(80, 80, &sizes, 3).file(CODINGS[0]);
+        // The parts of `parts_are_cut_only_within_the_allowance`: 72, 24 and 6 of their blocks are
+        // in MCUs at their edges.
+        let parts = [[1, 1, 63, 63], [16, 16, 32, 32], [79, 79, 1, 1]];
+        let parts = parts.map(|[x, y, w, h]| ImagePart::new(x, y, w, h));
+        let cut = |above: Option<usize>, work: u64| {
+            let mut allowance = CutAllowance { work, ..ANY };
+            let mut blocks = SideBySide::new(Vec::new());
+            let to = above.map(|above| (&mut blocks, above));
+            let cuts = cut_keeping(
+                MAX_KEPT_BLOCKS,
+                &file,
+                &parts,
+                usize::MAX,
+                to,
+                &mut allowance,
+            );
+            let cuts = cuts.into_iter().map(|cut| cut.unwrap().err());
+            (cuts.collect::<Vec<_>>(), work - allowance.work)
+        };
+        let (cuts, alone) = cut(None, u64::MAX);
+        assert_eq!(cuts, [None; 3]);
+        let (cuts, side_by_side) = cut(Some(0), u64::MAX);
+        assert_eq!(cuts, [None; 3]);
+        assert_eq!(side_by_side - alone, (72 + 24 + 6) * EDGE_BLOCK);
+        // A file that is not large enough for that is written whole.
+        assert_eq!(cut(Some(file.len()), u64::MAX), (vec![None; 3], alone));
+        // Just enough, and a little less: the last part is not cut, and the others are.
+        assert_eq!(cut(Some(0), side_by_side).0, [None; 3]);
+        assert_eq!(
+            cut(Some(0), side_by_side - 1).0,
+            [None, None, Some(Uncut::Allowance)]
+        );
     }
 
     /// The part of `file`, whatever it takes.
