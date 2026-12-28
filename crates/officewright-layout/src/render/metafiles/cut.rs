@@ -849,13 +849,22 @@ impl Written {
         }
     }
 
-    /// The closed `outline`.
+    /// The closed `outline`, without the steps that go nowhere, such as the one from the end of a
+    /// figure to its start where they are the same: poppler draws all edges of a shape that has
+    /// one a little darker or lighter.
     fn outline(&mut self, outline: &[Node]) {
-        if let Some((first, rest)) = outline.split_first() {
-            self.start(first.to);
-            rest.iter().for_each(|node| self.node(node));
-            self.close();
+        let Some((first, rest)) = outline.split_first() else {
+            return;
+        };
+        let mut from = first.to;
+        self.start(from);
+        for node in rest {
+            if node.curve.is_some() || node.to != from {
+                self.node(node);
+            }
+            from = node.to;
         }
+        self.close();
     }
 
     fn piece(&mut self, piece: &Piece) {
@@ -1048,6 +1057,12 @@ mod tests {
                 "60 40 m 100 40 l 100 60 l 60 60 l h 70 45 m 90 45 l 90 55 l 70 55 l h",
                 "80 40 m 60 40 l 60 60 l 80 60 l 80 55 l 70 55 l 70 45 l 80 45 l h",
                 Some("80 40 m 60 40 l 60 60 l 80 60 l h 80 45 m 70 45 l 70 55 l 80 55 l h"),
+            ),
+            // One that goes back to its start before it is closed: no step goes nowhere there.
+            (
+                "60 40 m 60 60 l 100 60 l 100 40 l 60 40 l h",
+                "80 60 m 60 60 l 60 40 l 80 40 l h",
+                None,
             ),
             // The points that bend a curve change places where the hole is gone around the other
             // way.
