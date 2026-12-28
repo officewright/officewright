@@ -22,7 +22,8 @@
 //!
 //! Hypotheses until a Word render: a floating object counts for the lines it moves alone, a
 //! floating table in the text as its rows, and columns before a section on a page of another
-//! size are not balanced.
+//! size are not balanced. A height at which a footnote goes on from its column, or a floating
+//! table is cut, does not hold the text.
 //!
 //! The height is found by laying the columns out again ([`Pager::balance`]) with their text
 //! kept to one ([`Pager::column_limit`]), half the way between the greatest that was too low
@@ -34,8 +35,9 @@
 //! columns at first reported stays there.
 //!
 //! Not balanced, which the report says: columns that a table goes on to from the page before,
-//! columns with a cut floating table, those that a footnote goes on to or on from, and those
-//! past the limit. Their text is laid out as filled: each column before the next.
+//! those that a footnote goes on to or on from, those whose text no height holds, such as
+//! paragraphs kept together that are higher than a column, and those past the limit. Their
+//! text is laid out as filled: each column before the next.
 
 use officewright_core::Pt;
 
@@ -291,9 +293,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             return None;
         }
         let from = self.first_part(flow, fragments.first()?);
-        let cut = fragments.iter().any(|part| part.beside);
-        let Some(from) = from.filter(|_| !cut && self.balance_budget > 0 && !self.notes_go_on())
-        else {
+        let Some(from) = from.filter(|_| self.balance_budget > 0 && !self.notes_go_on()) else {
             self.report_unbalanced(section);
             return None;
         };
@@ -330,7 +330,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// The part of the flow that the first piece on the page of columns is of, `first`, with
     /// the floating tables before a paragraph that starts with it, unless some of them are in
     /// the text before the columns, and its first line there; `None` for a table that goes on
-    /// from the page before, or that follows one of the same paragraph there.
+    /// from the page before.
     fn first_part(&self, flow: &[Flowed<'d>], first: &Fragment) -> Option<(usize, usize)> {
         let index = first.paragraph;
         let part = flow.get(index)?;
@@ -338,7 +338,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let tables = Self::first_table_of(flow, index);
         match part.content {
             Content::Table(..) if line > 0 || first.repeated => None,
-            Content::Table(..) if part.floats && tables < index => None,
             Content::Paragraph(..)
                 if line == 0 && (tables..index).all(|table| self.floats(flow, table)) =>
             {
@@ -410,7 +409,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let height = columns.height.unwrap_or_default();
         if holds {
             columns.best = height;
-            columns.between.1 = self.height_taken().unwrap_or(height).min(height);
+            columns.between.1 = height;
         } else {
             columns.between.0 = height;
         }

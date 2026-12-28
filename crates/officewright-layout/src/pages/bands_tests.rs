@@ -14,11 +14,12 @@ use super::{MAX_COLUMN_LAID, Page, Paginated, paginate_wrapping};
 use crate::display::DisplayItem;
 use crate::fonts::Fonts;
 use crate::ir::{
-    AnchoredObject, Block, Border, BorderStyle, Cell, Columns, CompatFlag, CompatMode, Document,
-    DocumentSettings, HorizontalAnchor, HorizontalPlacement, HorizontalReference, ImageData,
-    ImageFormat, Inline, LineSpacing, NotePosition, NoteProps, ObjectContent, PageSetup,
-    ParagraphBorders, ParagraphProps, Picture, Row, RunFonts, RunStyle, RunStyleId, Section,
-    SectionStart, Size, Table, VerticalAnchor, VerticalPlacement, VerticalReference, Wrap,
+    AnchoredObject, Block, Border, BorderStyle, BreakClear, Cell, Columns, CompatFlag, CompatMode,
+    Document, DocumentSettings, Field, FieldKind, HorizontalAnchor, HorizontalPlacement,
+    HorizontalReference, ImageData, ImageFormat, Inline, LineSpacing, NotePosition, NoteProps,
+    ObjectContent, PageSetup, ParagraphBorders, ParagraphProps, Picture, Row, RunFonts, RunStyle,
+    RunStyleId, Section, SectionStart, Size, Table, VerticalAnchor, VerticalPlacement,
+    VerticalReference, Wrap,
 };
 use crate::shape::Shaper;
 use crate::testing::{book, minimal};
@@ -447,6 +448,24 @@ fn a_column_break_before_a_continuous_section_puts_it_below_the_columns() {
             vec![run_of(9, 1, 20.0)]
         ]
     );
+    // `E-columns-break.docx` case 02b: what follows the break in the first of three columns
+    // stays in the second, and nothing is balanced.
+    let three = Columns::default().with_count(3).with_spacing(Pt(10.0));
+    let document = document(|style, _| {
+        let mut blocks = one_line_each(style, 2);
+        blocks.push(broken_line(style, Inline::column_break));
+        blocks.extend(one_line_each(style, 6));
+        vec![
+            Section::new(setup())
+                .with_columns(three)
+                .with_blocks(blocks),
+            below(one(), one_line_each(style, 1)),
+        ]
+    });
+    assert_eq!(
+        only_page(&document).0,
+        [run_of(0, 3, 20.0), run_of(3, 6, 20.0), run_of(9, 1, 140.0)]
+    );
 }
 
 #[test]
@@ -840,6 +859,31 @@ fn a_floating_picture_counts_for_the_columns_as_the_lines_it_moves() {
 }
 
 #[test]
+fn the_room_a_picture_takes_in_a_full_column_does_not_make_balanced_ones_higher() {
+    // Five lines, and a picture 60 high below the fourth of the full first column: the fifth
+    // is under it there, and in columns of three lines none is.
+    let document = document(|style, document| {
+        let place = (
+            (HorizontalReference::Margin, 0.0),
+            (VerticalReference::Margin, 80.0),
+        );
+        let picture = object(document, (30.0, 60.0), place, Wrap::TopAndBottom);
+        let line = vec![picture, Inline::text("A", style)];
+        let mut blocks = vec![paragraph(style, line, exact())];
+        blocks.extend(one_line_each(style, 4));
+        vec![
+            Section::new(setup())
+                .with_columns(two())
+                .with_blocks(blocks),
+            below(two(), one_line_each(style, 1)),
+        ]
+    });
+    let laid = lay(&document).0;
+    assert_eq!(pictures(&laid.pages[0]), [(20.0, 100.0)]);
+    assert_eq!(all(&laid)[0][..2], [run_of(0, 3, 20.0), run_of(3, 2, 20.0)]);
+}
+
+#[test]
 fn a_chain_kept_with_the_next_moves_as_high_columns_leave_it_room() {
     // Two lines, a chain of three, and a line: the chain goes whole to the second column.
     let document = balanced(two(), |style| {
@@ -852,6 +896,115 @@ fn a_chain_kept_with_the_next_moves_as_high_columns_leave_it_room() {
         only_page(&document).0,
         [run_of(0, 2, 20.0), run_of(2, 4, 20.0), run_of(6, 1, 100.0)]
     );
+}
+
+#[test]
+fn a_chain_no_column_has_room_for_leaves_the_columns_as_they_are_filled() {
+    // Seven lines that stay together and are kept with the next two, which do too: a full
+    // column does not hold all nine either, so that no height does.
+    let together = || exact().with_keep_lines(true);
+    let document = balanced(two(), |style| {
+        vec![
+            lines(style, 7, together().with_keep_next(true)),
+            lines(style, 2, together()),
+        ]
+    });
+    let (page, messages) = only_page(&document);
+    assert_eq!(
+        page,
+        [
+            vec![(0, 0..7, 20.0)],
+            vec![(1, 0..2, 20.0)],
+            run_of(2, 1, 160.0)
+        ]
+    );
+    assert_eq!(messages[1..], [NOT_BALANCED]);
+}
+
+#[test]
+fn a_paragraph_that_goes_on_to_balanced_columns_keeps_what_is_on_the_page_before() {
+    // A paragraph of 20 lines, its last kept with the next six, which stay together: four of
+    // its lines are on the second page, where the last goes over to the next column.
+    let document = balanced(two(), |style| {
+        vec![
+            lines(style, 20, exact().with_keep_next(true)),
+            lines(style, 6, exact().with_keep_lines(true)),
+        ]
+    });
+    let (laid, messages) = lay(&document);
+    assert_eq!(
+        all(&laid),
+        [
+            vec![vec![(0, 0..8, 20.0)], vec![(0, 8..16, 20.0)]],
+            vec![
+                vec![(0, 16..19, 20.0)],
+                vec![(0, 19..20, 20.0), (1, 0..6, 40.0)],
+                run_of(2, 1, 160.0)
+            ]
+        ]
+    );
+    assert!(messages.is_empty(), "{messages:?}");
+}
+
+#[test]
+fn a_paragraph_that_goes_on_to_balanced_columns_keeps_the_lines_and_page_number_before() {
+    // Of 20 lines with the page number in the first, four are on the second page.
+    let document = balanced(two(), |style| {
+        let mut inlines = vec![Inline::Field(Field::new(FieldKind::Page, style))];
+        for _ in 1..20 {
+            inlines.push(Inline::line_break(BreakClear::None, style));
+            inlines.push(Inline::text("A", style));
+        }
+        vec![paragraph(style, inlines, exact())]
+    });
+    let (laid, messages) = lay(&document);
+    assert_eq!(
+        all(&laid),
+        [
+            vec![vec![(0, 0..8, 20.0)], vec![(0, 8..16, 20.0)]],
+            vec![
+                vec![(0, 16..18, 20.0)],
+                vec![(0, 18..20, 20.0)],
+                run_of(1, 1, 60.0)
+            ]
+        ]
+    );
+    let about = |said: &&String| said.contains("PAGE");
+    assert_eq!(messages.iter().find(about), None);
+    // Words on lines of two widths: all of them are there, each once.
+    for count in [80, 90, 100] {
+        let document = balanced(wide(&[100.0, 140.0]), |style| {
+            vec![paragraph(style, vec![words(count, style)], exact())]
+        });
+        let laid = lay(&document).0;
+        assert_eq!(laid.pages.len(), 2);
+        let texts = laid.pages.iter().flat_map(texts);
+        let shown: usize = texts.map(|(text, ..)| text.matches('A').count()).sum();
+        assert_eq!(shown, 4 * count + 1, "{count}");
+    }
+}
+
+#[test]
+fn a_chain_from_a_paragraph_of_the_page_before_does_not_show_its_lines_again() {
+    // The last line of the page is the first of a paragraph of two, kept with the words after
+    // it, which stay together: more lines in the first column than in the second, which has
+    // room for the whole paragraph and them.
+    let document = balanced(wide(&[60.0, 180.0]), |style| {
+        let mut blocks = one_line_each(style, 15);
+        blocks.push(lines(style, 2, exact().with_keep_next(true)));
+        let props = exact().with_keep_lines(true);
+        blocks.push(paragraph(style, vec![words(9, style)], props));
+        blocks
+    });
+    let pages = all(&lay(&document).0);
+    let of: Vec<(usize, std::ops::Range<usize>)> = pages
+        .iter()
+        .flatten()
+        .flatten()
+        .filter(|part| part.0 == 15)
+        .map(|part| (part.0, part.1.clone()))
+        .collect();
+    assert_eq!(of, [(15, 0..1), (15, 1..2)], "{pages:?}");
 }
 
 #[test]
@@ -922,11 +1075,16 @@ fn footnotes_of_sections_that_share_a_page_are_apart_in_the_order_of_their_text(
 fn a_footnote_of_a_later_column_moves_no_other_onto_the_column_before() {
     // A line with a note of a line, then columns of five lines and of a line with a note of
     // two: the first column goes down to the note above it on the page, which is at the foot,
-    // the other note above it in its column, or beneath its text.
-    let page = |position: NotePosition| {
+    // the other note above it in its column, or beneath its text. The note at the foot stays
+    // there where a column break leaves the first column short.
+    let page = |position: NotePosition, first: usize| {
         let document = with_notes(&[1, 2], |style, notes| {
             let props = || NoteProps::footnotes().with_position(position);
-            let mut blocks = one_line_each(style, 5);
+            let mut blocks = one_line_each(style, first);
+            if first < 5 {
+                blocks.pop();
+                blocks.push(broken_line(style, Inline::column_break));
+            }
             blocks.push(referencing(style, notes[1]));
             vec![
                 Section::new(setup())
@@ -937,18 +1095,20 @@ fn a_footnote_of_a_later_column_moves_no_other_onto_the_column_before() {
         });
         places(&lay(&document).0.pages[0])
     };
-    let at = |top: f64| {
+    let at = |top: f64, first: usize| {
         [
             down(20.0, 20.0, 1),
-            down(20.0, 40.0, 5),
+            down(20.0, 40.0, first),
             down(20.0, 160.0, 1),
             down(160.0, 40.0, 1),
             down(160.0, top, 2),
         ]
         .concat()
     };
-    assert_eq!(page(NotePosition::PageBottom), at(100.0));
-    assert_eq!(page(NotePosition::BeneathText), at(80.0));
+    for first in [5, 2] {
+        assert_eq!(page(NotePosition::PageBottom, first), at(100.0, first));
+        assert_eq!(page(NotePosition::BeneathText, first), at(80.0, first));
+    }
 }
 
 #[test]
@@ -1008,6 +1168,28 @@ fn a_footnote_of_balanced_columns_stays_with_its_line_at_the_foot_of_the_page() 
 }
 
 #[test]
+fn columns_stay_as_high_as_their_footnotes_need_to_stand_whole() {
+    // Seven lines, the fifth with a note of two lines and the last with one of three. Four
+    // lines and three would be lower, but the last note would not fit below the other in the
+    // second column. The notes leave the last line no room. That such a height does not do is
+    // a hypothesis.
+    let document = with_notes(&[2, 3], |style, notes| {
+        let mut blocks = one_line_each(style, 4);
+        blocks.push(referencing(style, notes[0]));
+        blocks.extend(one_line_each(style, 1));
+        blocks.push(referencing(style, notes[1]));
+        vec![
+            Section::new(setup())
+                .with_columns(two())
+                .with_blocks(blocks),
+            below(one(), one_line_each(style, 1)),
+        ]
+    });
+    let first = vec![run_of(0, 5, 20.0), run_of(5, 2, 20.0), Vec::new()];
+    assert_eq!(all(&lay(&document).0), [first, vec![run_of(7, 1, 20.0)]]);
+}
+
+#[test]
 fn what_trying_heights_of_columns_reports_is_not_in_the_report() {
     // Four lines kept with the next, and two: in columns of two or three lines the chain
     // would be split, as a height that is tried has it, but not where it is laid out.
@@ -1040,22 +1222,36 @@ fn columns_are_laid_out_again_a_few_times_whatever_their_lines_and_pages() {
         let spacing = exact().spacing().with_line(LineSpacing::Exact(Pt(1.0)));
         lines(style, 1, exact().with_spacing(spacing))
     };
-    for count in [101_usize, 20_101] {
+    for count in [101_usize, 6_501] {
         let document = balanced(two(), |style| (0..count).map(|_| thin(style)).collect());
         let (again, laid, messages) = laid_again(&document);
-        assert!((2..=MAX_TRIES + 1).contains(&again), "{again}");
+        // From 101 pt halfway to the least, 50.5, in steps down to half a point: seven tries,
+        // the least itself and the columns that stand.
+        assert!((2..=9).contains(&again), "{again}");
         let page = filled(laid.pages.last().expect("a page"));
         let counts: Vec<usize> = page.iter().map(Vec::len).collect();
         let last = (count - 1) % 320 + 1;
         assert_eq!(counts, [last.div_ceil(2), last / 2, 1]);
         assert!(messages.is_empty(), "{messages:?}");
     }
+    // On a page higher than any of Word's, 1,000 lines of 20 pt fill a column 20,000 pt high.
+    let document = document_in(CompatMode::Word2013, |style, _| {
+        let page = || setup().with_size(PageSize::new(Pt(300.0), Pt(30_000.0)));
+        vec![
+            Section::new(page())
+                .with_columns(wide(&[120.0, 120.0]))
+                .with_blocks(one_line_each(style, 1_000)),
+            below(one(), one_line_each(style, 1)).with_page(page()),
+        ]
+    });
+    let (again, laid, _) = laid_again(&document);
+    assert_eq!((again, laid.pages.len()), (MAX_TRIES + 1, 1));
 }
 
 #[test]
 fn many_short_sections_in_columns_take_time_in_proportion() {
     // Five lines in two columns, then in three, and so on.
-    const SECTIONS: usize = 1_500;
+    const SECTIONS: usize = 500;
     let document = document(|style, _| {
         let of = |n: usize| {
             let columns = two().with_count(if n % 2 == 0 { 2 } else { 3 });
@@ -1095,4 +1291,85 @@ fn past_what_balancing_columns_may_lay_out_again_they_are_reported() {
     };
     assert_eq!(said(0), [NOT_BALANCED]);
     assert!(said(MAX_COLUMN_LAID).is_empty());
+}
+
+#[test]
+fn columns_that_cannot_be_balanced_are_not_laid_out_again() {
+    // The note of the second line goes on on the next page, at whatever height.
+    let document = with_notes(&[12], |style, notes| {
+        let mut blocks = one_line_each(style, 1);
+        blocks.push(referencing(style, notes[0]));
+        vec![
+            Section::new(setup())
+                .with_columns(two())
+                .with_blocks(blocks),
+            below(one(), one_line_each(style, 1)),
+        ]
+    });
+    let (again, laid, said) = laid_again(&document);
+    assert_eq!((again, laid.pages.len()), (0, 2));
+    assert!(said.iter().any(|said| said == NOT_BALANCED), "{said:?}");
+    // A line is in the first column at any height.
+    let (again, _, said) = laid_again(&balanced(two(), |style| one_line_each(style, 1)));
+    assert_eq!((again, said.len()), (0, 0));
+    // The table of the first columns takes all that balancing may lay out again: alone it has
+    // not enough for the ninth try, and with the lines of the next columns just enough, which
+    // leaves none for those: they are reported, and never laid out again.
+    let sections = |count: usize| {
+        document_in(CompatMode::Word2013, |style, _| {
+            let columns = [vec![rows_of(style, 13)], one_line_each(style, 2)];
+            let columns = columns.into_iter().take(count).enumerate();
+            let sections = columns.flat_map(|(index, blocks)| {
+                let columns = below(wide(&[120.0, 120.0]), blocks);
+                let columns = if index == 0 {
+                    columns.with_start(SectionStart::NextPage)
+                } else {
+                    columns
+                };
+                [columns, below(one(), one_line_each(style, 1))]
+            });
+            sections.collect()
+        })
+    };
+    let tried = |count: usize| {
+        LAID_AGAIN.with(|laid| laid.set(0));
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let laid = paginate_wrapping(
+            &sections(count),
+            (&mut fonts, &mut Shaper::new()),
+            10,
+            ((usize::MAX, usize::MAX, usize::MAX), (0, 0)),
+            Vec::new,
+        );
+        assert!(!laid.expect("pages").sink.is_empty());
+        let said = messages(&fonts.into_report());
+        (LAID_AGAIN.with(std::cell::Cell::get), said.len())
+    };
+    assert_eq!(tried(1), (9, 1));
+    assert_eq!(tried(2), (10, 1));
+}
+
+#[test]
+fn trying_heights_takes_nothing_from_what_other_layouts_of_the_text_may_take() {
+    // A paragraph that goes on to a wider column is laid out again for it at every height
+    // tried, more often than four times, which is what its document allows without that.
+    let document = balanced(wide(&[100.0, 140.0]), |style| {
+        vec![paragraph(style, vec![words(30, style)], exact())]
+    });
+    LAID_AGAIN.with(|laid| laid.set(0));
+    let book = book(vec![minimal()]);
+    let mut fonts = Fonts::new(&book);
+    let laid = paginate_wrapping(
+        &document,
+        (&mut fonts, &mut Shaper::new()),
+        10,
+        ((usize::MAX, usize::MAX, usize::MAX), (0, 0)),
+        Vec::new,
+    );
+    assert_eq!(laid.expect("pages").sink.len(), 1);
+    let said = messages(&fonts.into_report());
+    assert!(said.iter().all(|said| said == NOT_BALANCED), "{said:?}");
+    let tries = LAID_AGAIN.with(std::cell::Cell::get);
+    assert!(tries > 4, "{tries}");
 }

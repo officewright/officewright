@@ -61,7 +61,8 @@ crates/
                         its page, in columns and between side margins of its own, the columns
                         above it balanced (not yet: columns with endnotes under them, laid out in
                         one, and balanced columns that a table or a footnote goes on to from the
-                        page before, each filled before the next), with Word's
+                        page before, or whose text no height holds, each filled before the
+                        next), with Word's
                         keep and widow rules, headers, footers, page numbers, list labels (counted per
                         list definition, as Word counts) and tables (columns fitted to their content
                         as Word fits them, or the grid's widths for fixed layout, merged cells,

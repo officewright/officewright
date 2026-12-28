@@ -1529,7 +1529,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
             }
             let again = again.take();
-            let mut section_here = again.is_some();
+            let mut section_here = false;
             while section_started.is_none_or(|started| started < flowed.section) {
                 section_here = true;
                 let next = section_started.map_or(0, |started| started + 1);
@@ -3493,7 +3493,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             return Ok(HeaderRows::LeftOut);
         }
         // From the top of the body, or from under the separator of endnotes going on.
-        let room = self.body_bottom()?.min(self.column_limit()) - self.cursor + EPSILON;
+        let room = self.body_bottom()? - self.cursor + EPSILON;
         let section = self.pages.last().map_or(0, |page| page.section);
         if repeats.laid.is_none() {
             self.lay_out_header(prepared, repeats, section);

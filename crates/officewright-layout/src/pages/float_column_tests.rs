@@ -623,6 +623,50 @@ fn a_table_left_in_the_text_before_the_columns_is_there_once_when_they_are_balan
 }
 
 #[test]
+fn a_table_that_full_columns_cut_stands_whole_in_balanced_ones() {
+    // Six lines, a table 60 tall with its paragraph, and three lines: beside the seventh line
+    // of the full first column is room for the first 40 of the table alone; in columns of
+    // five lines that line is the second of the second column.
+    let (pages, report) = balanced(|style| {
+        let mut blocks: Vec<Block> = (0..6).map(|_| line(style, "A")).collect();
+        blocks.push(floating(style, (40.0, 60.0), from_text(0.0, 0.0)));
+        blocks.extend((0..4).map(|_| line(style, "A")));
+        blocks
+    });
+    assert_eq!(tables(&pages[0]), [[160.0, 40.0, 200.0, 100.0]]);
+    assert!(
+        report.iter().all(|(_, said)| !said.contains("balanced")),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn columns_are_as_high_as_a_table_needs_to_stand_whole() {
+    // Three columns of eight lines, a table 100 tall 20 below the line of its paragraph, and
+    // four more lines. In columns of five lines that paragraph is the fourth of the second,
+    // and the table would pass the foot of the body and go on in the third; in columns of six
+    // it stands whole.
+    let (pages, _) = checked(&document(CompatMode::Word2013, |style| {
+        let mut blocks: Vec<Block> = (0..8).map(|_| line(style, "A")).collect();
+        blocks.push(floating(style, (40.0, 100.0), from_text(0.0, 20.0)));
+        blocks.extend((0..5).map(|_| line(style, "A")));
+        let three = Columns::default().with_count(3).with_spacing(Pt(10.0));
+        vec![
+            Section::new(setup())
+                .with_columns(three)
+                .with_blocks(blocks),
+            Section::new(setup())
+                .with_start(SectionStart::Continuous)
+                .with_blocks([line(style, "B")]),
+        ]
+    }));
+    assert_eq!(tables(&pages[0]), [[110.0, 80.0, 150.0, 180.0]]);
+    let parts = body_parts(&pages[0]);
+    let first = parts.iter().filter(|part| part.0 < 110.0 && part.1 < 140.0);
+    assert_eq!(first.count(), 6, "{parts:?}");
+}
+
+#[test]
 fn a_footnote_is_over_the_floating_tables_of_its_own_column_only() {
     // The note's line is at the foot of the first column, from 160 to 180, the table there or
     // in the second.
