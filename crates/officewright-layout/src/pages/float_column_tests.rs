@@ -341,6 +341,90 @@ fn a_column_that_a_floating_table_covers_is_passed_over() {
 }
 
 #[test]
+fn a_row_taller_than_its_column_goes_past_it_only_where_a_floating_table_reaches_in() {
+    // The row of 170 is cut off in the second column where nothing is beside it: a table of
+    // the first column that ends in the gap, or one over both that ends at the top of the
+    // body, leaves the column its room.
+    let place = |width: f64, y: f64, height: f64| {
+        let (pages, report) = columned(two(), |style| {
+            vec![
+                floating(style, (width, height), on_page(20.0, y)),
+                last_of_column(style),
+                table_of(vec![row(style, 170.0)], 100.0, None).into(),
+            ]
+        });
+        assert_eq!(report, []);
+        let row = |page: &Page| {
+            tables(page)
+                .into_iter()
+                .find(|table| table[3] - table[1] > 150.0)
+        };
+        pages
+            .iter()
+            .enumerate()
+            .find_map(|(number, page)| row(page).map(|row| (number, row[0], row[1])))
+    };
+    assert_eq!(place(130.0, 20.0, 40.0), Some((0, 160.0, 20.0)));
+    assert_eq!(place(260.0, 0.0, 20.0), Some((0, 160.0, 20.0)));
+    assert_eq!(place(260.0, 0.0, 30.0), Some((1, 20.0, 20.0)));
+}
+
+#[test]
+fn header_rows_are_not_left_alone_in_a_column_a_floating_table_reaches_into() {
+    // The row of ten lines, which stays on one page, is taller than any: it goes past the
+    // second column, which the floating table leaves less room, and the header row is
+    // repeated above its lines on the next page only.
+    let (pages, report) = columned(two(), |style| {
+        let header = Row::default()
+            .with_height(RowHeight::Exact(Pt(30.0)))
+            .with_header(true)
+            .with_cells([Cell::default().with_blocks([line(style, "H")])]);
+        let lines = (0..10).map(|_| line(style, "L"));
+        let tall = Row::default()
+            .with_cant_split(true)
+            .with_cells([Cell::default().with_blocks(lines)]);
+        vec![
+            floating(style, (100.0, 40.0), on_page(150.0, 20.0)),
+            line(style, "B"),
+            table_of(vec![header, row(style, 30.0), tall], 60.0, None).into(),
+        ]
+    });
+    assert_eq!(report, []);
+    let columns = |text: &str| -> Vec<Vec<f64>> {
+        let of = |page: &Page| starts(page, text).into_iter().map(|(x, _)| x).collect();
+        pages.iter().map(of).collect()
+    };
+    assert_eq!(columns("H"), [vec![25.0], vec![25.0, 165.0]]);
+    let lines: Vec<usize> = columns("L").iter().map(Vec::len).collect();
+    assert_eq!(lines, [0, 10]);
+}
+
+#[test]
+fn a_table_fitted_to_the_next_column_starts_below_what_its_new_width_meets() {
+    // As wide as its column: 80 in the first, which is full, and from 120 to 240 in the
+    // second, where a floating table stands from 220.
+    let columns = Columns::default().with_widths([80.0, 120.0].map(|width| {
+        Column::default()
+            .with_width(Pt(width))
+            .with_spacing(Pt(20.0))
+    }));
+    let (pages, report) = columned(columns, |style| {
+        let table = table_of(vec![row(style, 30.0)], 10.0, None);
+        let props = table.props().clone();
+        let props = props.with_width(PreferredWidth::Percent(100.0));
+        let mut blocks = vec![floating(style, (20.0, 40.0), on_page(220.0, 20.0))];
+        blocks.extend(full_column(style));
+        blocks.push(table.with_props(props).into());
+        blocks
+    });
+    assert_eq!((pages.len(), report), (1, vec![]));
+    assert_eq!(
+        tables(&pages[0]),
+        [[220.0, 20.0, 240.0, 60.0], [120.0, 60.0, 240.0, 90.0]]
+    );
+}
+
+#[test]
 fn floating_tables_of_two_columns_that_may_not_overlap_and_do_are_reported() {
     let report = |width: f64| {
         let (_, report) = columned(two(), |style| {
