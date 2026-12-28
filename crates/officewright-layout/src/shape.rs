@@ -23,7 +23,7 @@ use officewright_core::Pt;
 use officewright_font::{FontFace, GlyphId};
 
 use crate::ir::{Ligatures, RunStyle};
-use crate::layout_tables::Costs;
+use crate::layout_tables::{Costs, Start};
 
 /// A face prepared for shaping: the face, and HarfRust's view of the same bytes.
 #[derive(Clone)]
@@ -242,9 +242,9 @@ const MAX_GLYPHS_PER_CHARACTER: usize = 32;
 /// (2026-12-28) in 962 such files and 30 fonts of Google Fonts whose glyphs depend most on
 /// those around them: of 320 characters, sample texts of 15 scripts, the marks of 22 without
 /// a base, each mark repeated, and every Unicode block a font has, in order and at random,
-/// take at most 4,828 a character (the Urdu text in Gulzar), 3.4 times less, and in the
-/// other fonts at most 2,668 (all the Arabic letters in Noto Nastaliq Urdu), but for Noto
-/// Sans Duployan (#481). A shorter text takes at most 3,295 a character past
+/// take at most 6,822 a character (the Urdu text in Gulzar), 2.4 times less, and in the
+/// other fonts at most 2,559 (all the Arabic letters in Noto Nastaliq Urdu), but for Noto
+/// Sans Duployan (#481). A shorter text takes at most 5,309 a character past
 /// [`RUN_WORK_FLOOR`].
 const WORK_PER_CHARACTER: u64 = 16_384;
 
@@ -256,12 +256,12 @@ const RUN_WORK_FLOOR: u64 = 1 << 16;
 /// [`DOCUMENT_WORK_FLOOR`] on top: past it, every later run is shaped nominally, and that
 /// is reported, so that many faces, or many runs that each take what a run may, cannot add
 /// up. It is below what a run may take, for a font made to stay just under that: such work
-/// can take 0.4 ms a character, the text of the heaviest real font measured, Gulzar, 0.02
-/// ms ([`WORK_PER_CHARACTER`]).
+/// can take 0.5 ms a character, 61 ns a visit, the text of the heaviest real font measured,
+/// Gulzar, 0.02 ms ([`WORK_PER_CHARACTER`]).
 const DOCUMENT_WORK_PER_CHARACTER: u64 = WORK_PER_CHARACTER / 2;
 
 /// The work any layout may take besides, however short its text: as much as 8,192
-/// characters may at the most a run may take for each, a few seconds.
+/// characters may at the most a run may take for each, eight seconds in a font made for it.
 const DOCUMENT_WORK_FLOOR: u64 = 1 << 27;
 
 /// The work a run or part of a run of `characters` characters may take.
@@ -618,6 +618,13 @@ fn lookup_of(message: &str) -> Option<(usize, bool)> {
 /// and join them into one again (#405), or have a lookup try thousands of rules at each that
 /// do not match (#1034; [`Costs`]).
 ///
+/// The count is an upper bound of what a font can have HarfRust do: a lookup counts with
+/// every rule it has for each glyph of the buffer as if all of them went on to their last
+/// glyph, a change its rules make counts as a glyph that it goes on to visit and that costs it
+/// most, and what the count takes itself is part of it. So one allowance bounds them all
+/// ([`run_allowance`]). The glyphs a rule passes over while it matches, such as marks a lookup
+/// ignores, are not in it: HarfRust bounds those itself, by 4,096 for each character.
+///
 /// HarfRust calls [`Meter::go_on`] with a message before each lookup, and before each other
 /// step it can skip, and skips it when told so; the result is then given up. It also sends
 /// messages about single glyphs, which it copies the buffer for while glyphs are substituted.
@@ -627,8 +634,12 @@ fn lookup_of(message: &str) -> Option<(usize, bool)> {
 #[derive(Debug, Default)]
 struct Meter {
     done: AtomicU64,
-    /// The work counted for the last step that visits all glyphs.
+    /// The visits counted for the last step that visits all glyphs.
     started: AtomicU64,
+    /// What a visit of the lookup of that step costs at most.
+    most: AtomicU64,
+    /// The glyphs the buffer held at the last message.
+    held: AtomicU64,
     stopped: AtomicBool,
 }
 
@@ -669,20 +680,29 @@ impl Meter {
             let held = u64::try_from(buffer.len()).unwrap_or(u64::MAX);
             // Glyphs have positions once none is substituted any more.
             let substituting = buffer.glyph_positions().is_empty();
-            // The visits of the lookup the message says HarfRust starts, of every glyph or,
-            // where a rule applies it, of one; every other step visits each glyph once.
-            let visits = || {
+            // What the lookup costs that the message says HarfRust starts, at every glyph or,
+            // where a rule applies it, at one; every other step visits each glyph once.
+            let start = || {
                 let lookup = lookup_of(message).zip(costs.get());
-                lookup.map_or(held, |((index, nested), costs)| {
-                    if nested {
-                        costs.visit(substituting, index)
-                    } else {
-                        let glyphs = buffer.glyph_infos().iter().map(|info| info.glyph_id);
-                        costs.visits(substituting, index, glyphs)
-                    }
-                })
+                let Some(((index, nested), costs)) = lookup else {
+                    return Start {
+                        visits: held,
+                        finding: 0,
+                        most: 1,
+                    };
+                };
+                if nested {
+                    let most = costs.most(substituting, index);
+                    return Start {
+                        visits: most,
+                        finding: 0,
+                        most,
+                    };
+                }
+                let glyphs = buffer.glyph_infos().iter().map(|info| info.glyph_id);
+                costs.start(substituting, index, glyphs)
             };
-            let goes_on = called.go_on(characters, held, substituting, message, visits);
+            let goes_on = called.go_on(characters, held, substituting, message, start);
             if !goes_on && !is_step(message) && cfg!(panic = "unwind") {
                 resume_unwind(Box::new(GivenUp));
             }
@@ -692,7 +712,7 @@ impl Meter {
     }
 
     /// Counts what HarfRust does where it sends `message`, with `held` glyphs in the buffer
-    /// of a part of `characters` characters and `visits` telling the work of what it says
+    /// of a part of `characters` characters and `start` telling the work of what it says
     /// HarfRust starts; returns whether it may go on.
     fn go_on(
         &self,
@@ -700,7 +720,7 @@ impl Meter {
         held: u64,
         substituting: bool,
         message: &str,
-        visits: impl FnOnce() -> u64,
+        start: impl FnOnce() -> Start,
     ) -> bool {
         let step = is_step(message);
         let stopped = self.stopped.load(Ordering::Relaxed);
@@ -710,24 +730,37 @@ impl Meter {
         }
         let recursing = message.contains(" recursing to lookup ");
         let ends = message.starts_with("end ") && !recursing;
-        let started = if step || (recursing && message.starts_with("start ")) {
-            visits()
-        } else {
-            0
-        };
+        let nested = recursing && message.starts_with("start ");
         let before = self.done.load(Ordering::Relaxed);
+        let held_before = self.held.swap(held, Ordering::Relaxed);
         let done = if message.starts_with("skipped lookup ") {
-            // Said after its start: the text has none of its glyphs, so it visits none.
+            // Said after its start: the text has none of its glyphs, so it visits none. To
+            // find out what it would take was work all the same.
             before.saturating_sub(self.started.load(Ordering::Relaxed))
         } else if step {
-            self.started.store(started, Ordering::Relaxed);
-            before.saturating_add(started)
-        } else if substituting && !ends {
-            // Said of single glyphs. The buffer is copied for it, which takes about an
-            // eighth of a visit for each glyph.
-            before.saturating_add(held / 8).saturating_add(started)
+            let start = start();
+            self.started.store(start.visits, Ordering::Relaxed);
+            self.most.store(start.most, Ordering::Relaxed);
+            before
+                .saturating_add(start.visits)
+                .saturating_add(start.finding)
         } else {
-            before.saturating_add(started)
+            let mut done = before;
+            if nested {
+                done = done.saturating_add(start().visits);
+            }
+            if substituting && !ends {
+                // Said of single glyphs. The buffer is copied for it, which takes about an
+                // eighth of a visit for each glyph.
+                done = done.saturating_add(held / 8);
+                // The lookup that runs may go on to a glyph that a rule of it changed, through
+                // the rules of another lookup, and to each it added: those were not among the
+                // glyphs it was counted for.
+                let changed = u64::from(nested) + held.saturating_sub(held_before);
+                let most = self.most.load(Ordering::Relaxed);
+                done = done.saturating_add(changed.saturating_mul(most));
+            }
+            done
         }
         .saturating_add(MESSAGE_WORK);
         let most_held = characters
@@ -1543,46 +1576,70 @@ mod tests {
         assert_given_up(&face, &format!("{}Á", "A".repeat(199)), MOST_OF_A_PIECE);
     }
 
-    /// What a meter counts after `messages`, with 800 glyphs in the buffer, whose visits by
-    /// what the messages say starts cost 5,000.
-    fn counted(substituting: bool, messages: &[&str]) -> u64 {
+    /// The start of a lookup that costs `visits`.
+    fn start_of(visits: u64) -> Start {
+        Start {
+            visits,
+            finding: 0,
+            most: 1,
+        }
+    }
+
+    /// What a meter counts after `messages`, each with how many glyphs are in the buffer,
+    /// whose visits by what the messages say starts cost 5,000, took 300 to find out, and
+    /// cost 70 at one glyph at most.
+    fn counted(substituting: bool, messages: &[(&str, u64)]) -> u64 {
         let meter = Meter::default();
-        for message in messages {
-            assert!(meter.go_on(1_000, 800, substituting, message, || 5_000));
+        let start = || Start {
+            visits: 5_000,
+            finding: 300,
+            most: 70,
+        };
+        for (message, held) in messages {
+            assert!(meter.go_on(1_000, *held, substituting, message, start));
         }
         meter.read().0
     }
 
     #[test]
     fn each_message_counts_as_the_work_it_tells_of() {
-        let start = "start lookup 3 feature 'ccmp'";
-        assert_eq!(counted(true, &[start]), 5_000 + 16);
-        assert_eq!(
-            counted(true, &[start, "end lookup 3 feature 'ccmp'"]),
-            5_000 + 32
-        );
+        let start = ("start lookup 3 feature 'ccmp'", 800);
+        let started = 5_000 + 300 + 16;
+        assert_eq!(counted(true, &[start]), started);
+        let end = ("end lookup 3 feature 'ccmp'", 800);
+        assert_eq!(counted(true, &[start, end]), started + 16);
+        // What it took to find out that a skipped lookup would cost stays counted.
         let skipped = "skipped lookup 3 feature 'ccmp' because no glyph matches";
-        assert_eq!(counted(true, &[start, skipped]), 32);
+        assert_eq!(counted(true, &[start, (skipped, 800)]), 300 + 32);
         // The buffer is copied for a message about single glyphs until they have positions.
-        for (one, visits) in [
-            ("start recursing to lookup 4 at 7", 5_000),
-            ("end recursing to lookup 4", 0),
-            ("replacing glyph at 7 (single substitution)", 0),
+        // A lookup that a rule applies may change a glyph the one that runs goes on to.
+        for (one, visits, changed) in [
+            ("start recursing to lookup 4 at 7", 5_000, 70),
+            ("end recursing to lookup 4", 0, 0),
+            ("replacing glyph at 7 (single substitution)", 0, 0),
         ] {
-            assert_eq!(counted(true, &[one]), visits + 100 + 16, "{one}");
-            assert_eq!(counted(false, &[one]), visits + 16, "{one}");
+            let counted = |substituting| counted(substituting, &[start, (one, 800)]) - started;
+            assert_eq!(counted(true), visits + changed + 100 + 16, "{one}");
+            assert_eq!(counted(false), visits + 16, "{one}");
         }
+        // The lookup that runs may go on to each glyph added since the last message.
+        let more = ("multiplied glyphs at 7,8,9", 808);
+        let twice = [start, more, more];
+        assert_eq!(counted(true, &twice), started + 8 * 70 + 2 * (101 + 16));
+        // Those there when a lookup starts are in its visits.
+        let next = ("start lookup 4 feature 'ccmp'", 900);
+        assert_eq!(counted(true, &[start, next]), 2 * started);
     }
 
     #[test]
     fn a_step_that_would_pass_the_limit_is_not_counted_as_done() {
         let meter = Meter::default();
         let start = "start lookup 3 feature 'ccmp'";
-        assert!(meter.go_on(1, 1, true, start, || WORK_PER_CHARACTER));
-        assert!(!meter.go_on(1, 1, true, start, || RUN_WORK_FLOOR));
+        assert!(meter.go_on(1, 1, true, start, || start_of(WORK_PER_CHARACTER)));
+        assert!(!meter.go_on(1, 1, true, start, || start_of(RUN_WORK_FLOOR)));
         assert_eq!(meter.read(), (WORK_PER_CHARACTER + 16, true));
         // HarfRust asks before every lookup after that too.
-        assert!(!meter.go_on(1, 1, true, start, || 0));
+        assert!(!meter.go_on(1, 1, true, start, || start_of(0)));
     }
 
     #[test]
@@ -1725,8 +1782,8 @@ mod tests {
 
     #[test]
     fn rules_of_different_glyphs_do_not_add_up_to_a_watched_face() {
-        // Three subtables of a lookup, 300 rules of 21 steps each, 1,575 visits: 4,725 in
-        // all, past the limit, but each for a glyph of its own.
+        // Three subtables of a lookup, 300 rules of 21 steps each, 787 visits: 2,362 in all,
+        // past the limit, but each for a glyph of its own.
         let subtables: Vec<Vec<u8>> = misses(&[2, 3, 4], 300)
             .iter()
             .map(|lookup| lookup[8..].to_vec())
@@ -1744,14 +1801,14 @@ mod tests {
 
     #[test]
     fn rules_that_do_not_match_count_as_the_work_they_take() {
-        // Issue #1034: a lookup that tries 4,000 rules of 21 glyphs at each `A`, 21,000
-        // visits' worth, is not given a part of a run. HarfRust's result, a glyph for each
-        // character in a face of one lookup, does not show it.
-        let face = face_of(&misses(&[2], 4_000), &[0]);
+        // Issue #1034: a lookup that tries 8,000 rules of 21 steps at each `A`, 21,000 visits'
+        // worth, is not given a part of a run. HarfRust's result, a glyph for each character
+        // in a face of one lookup, does not show it.
+        let face = face_of(&misses(&[2], 8_000), &[0]);
         assert!(face.metered());
         assert_given_up(&face, &"A".repeat(1_000), 1_000);
         // Several lookups of a fifth of that each add up.
-        let face = face_of(&misses(&[2; 6], 800), &[0, 1, 2, 3, 4, 5]);
+        let face = face_of(&misses(&[2; 6], 1_600), &[0, 1, 2, 3, 4, 5]);
         assert_given_up(&face, &"A".repeat(320), MOST_OF_A_PIECE);
         // Where a rule applies it, 50 times to each `Á`, it counts as well.
         let mut lookups = misses(&[4], 4_000);
@@ -1765,7 +1822,7 @@ mod tests {
         // The rules are for `Á` (glyph 4) alone: a text of `A`s and one of a few `Á`s keep
         // the face, and one of nothing else gives it up.
         let request = ShapeRequest::default();
-        let face = face_of(&misses(&[4], 4_000), &[0]);
+        let face = face_of(&misses(&[4], 8_000), &[0]);
         let few = format!("{}Á{}", "A".repeat(200), "A".repeat(119));
         for text in ["A".repeat(320), few] {
             let mut work = Work::default();
@@ -1774,6 +1831,39 @@ mod tests {
             assert!(work.done < 30_000, "{work:?}");
         }
         assert_given_up(&face, &"Á".repeat(320), 1_000);
+    }
+
+    #[test]
+    fn a_glyph_that_a_rule_of_a_rule_changes_counts_for_the_lookup_that_goes_on_to_it() {
+        // The text has `A` alone, for which the lookup has one rule. It applies a rule of
+        // another lookup, which turns the `A` after it into `Á`, and the first lookup then
+        // goes on to that, for which it has 8,000 rules.
+        let be =
+            |values: &[u16]| -> Vec<u8> { values.iter().flat_map(|v| v.to_be_bytes()).collect() };
+        let turns = be(&[1, 0, 1, 8, 1, 6, 2, 1, 1, 2]);
+        // Two glyphs by their coverages, and the lookup applied to the second.
+        let next = be(&[5, 0, 1, 8, 3, 2, 1, 14, 14, 1, 0, 1, 1, 2]);
+        let first = [3_u16, 1, 1, 12, 0, 1, 1, 1, 2];
+        let mut outer = be(&[5, 0, 2, 10, 10 + 2 * 9]);
+        outer.extend(be(&first));
+        outer.extend(&misses(&[4], 8_000)[0][8..]);
+        let face = face_of(&[turns, next, outer], &[2]);
+        assert_given_up(&face, &"A".repeat(320), MOST_OF_A_PIECE);
+    }
+
+    #[test]
+    fn finding_out_what_skipped_lookups_would_take_counts() {
+        // 40 lookups with 100 rules for `Á`, which the text does not have: HarfRust skips
+        // them, but the 200 glyphs were looked up for each.
+        let face = face_of(&misses(&[4; 40], 100), &(0..40).collect::<Vec<_>>());
+        assert!(face.metered());
+        let mut work = Work::default();
+        let request = ShapeRequest::default();
+        let text = "A".repeat(200);
+        let run = shape(&face, &text, &request, &mut Plans::default(), &mut work);
+        assert_eq!(run.nominal(), None);
+        // More than the 8,000 visits that the glyphs and lookups count as at least.
+        assert!((9_000..12_000).contains(&work.done), "{work:?}");
     }
 
     #[test]

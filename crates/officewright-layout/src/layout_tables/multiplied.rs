@@ -17,25 +17,41 @@ const MOST: u64 = 1 << 20;
 /// harfrust 0.16.0).
 const MOST_GLYPHS: u64 = 256;
 
-/// The most rules, sets of rules, subtables and records this module reads of a table; one
-/// that has more counts as [`MOST`].
+/// The most steps this module takes to read the tables of a face, for each byte of its file,
+/// with [`READING_FLOOR`] on top, and in all: a rule, a set of rules, a subtable, a record or
+/// a glyph of a coverage each. What it has not read by then counts as [`MOST`]. Tables can
+/// name the same rule or glyphs again and again, so that a small file would take long and its
+/// [`Costs`] much memory. The real fonts measured take at most 0.9 steps for each byte of a
+/// table and 84,345 in all (Noto Sans Grantha both; 992 files, 2026-12-28).
+const STEPS_PER_BYTE: u64 = 4;
 const MAX_STEPS: u64 = 1 << 20;
+
+/// The glyphs at which the cost of a lookup changes that [`Costs`] keeps, for this many bytes
+/// of the file one, with [`READING_FLOOR`] on top; a lookup that has more costs as much at
+/// every glyph as at its costliest. The real fonts measured have at most one for each 9.8
+/// bytes of a table (Noto Sans Phags-pa).
+const BYTES_PER_CHANGE: usize = 4;
+
+/// The steps and changes that the tables of a small file may take besides.
+const READING_FLOOR: usize = 1 << 10;
 
 /// How deep a rule may lead to lookups whose rules lead to others; deeper counts as
 /// [`MOST`].
 const MAX_DEPTH: usize = 8;
 
-/// How many steps of a try take as long as a lookup's visit of a glyph it substitutes, about
-/// 20 ns. A step is a rule or ligature HarfRust looks at, or a glyph it lists: 6 ns each
-/// where all but the last match, measured with HarfRust 0.16.0 in fonts made for it.
-const STEPS_PER_VISIT: u64 = 4;
+/// How many steps of a try count as a lookup's visit of a glyph. A step is a rule or ligature
+/// HarfRust looks at, or a glyph it compares: 7 ns each at most, measured with HarfRust 0.16.0
+/// in fonts made for it, so that eight take up to 61 ns, where the visit of a glyph a lookup
+/// substitutes takes 20 to 25. As many as this module counts happen only in such a font: a real
+/// one takes far less for the text that costs it most (Gulzar a twentieth).
+const STEPS_PER_VISIT: u64 = 8;
 
 /// The steps of a glyph that a rule gives by a coverage, which HarfRust searches: 9 to 17 ns.
 const COVERAGE_STEPS: u64 = 3;
 
-/// The steps of a glyph before those a rule takes that it gives by a class, which HarfRust
-/// searches the class definition for each time: 25 ns. It remembers the class of the others.
-const CLASS_BEFORE_STEPS: u64 = 4;
+/// The steps of each subtable of a lookup after the first: HarfRust asks each whether it has
+/// the glyph, 13 ns where its digest lets the glyph through.
+const SUBTABLE_STEPS: u64 = 2;
 
 /// The most visits that a lookup's tries at its costliest glyph may take for them to count at
 /// every glyph: telling the glyphs apart takes longer than they do.
@@ -51,6 +67,18 @@ pub(crate) struct Costs {
     positioning: Vec<Visit>,
 }
 
+/// What a lookup that starts on a buffer of glyphs costs, in visits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Start {
+    /// What it costs to visit all of them.
+    pub(crate) visits: u64,
+    /// What it took to find that out: the glyphs it was looked up for, each of which takes a
+    /// search as long as a visit.
+    pub(crate) finding: u64,
+    /// What a visit costs at the glyph where it costs most.
+    pub(crate) most: u64,
+}
+
 /// What a lookup's visit of a glyph costs, in visits of a lookup that has nothing to try:
 /// the subtables, rules and ligatures it may try there without a match come on top. What the
 /// lookups its rules apply cost does not.
@@ -58,8 +86,10 @@ pub(crate) struct Costs {
 struct Visit {
     /// What it costs at any glyph.
     any: u64,
-    /// What it costs more at some: from each of these glyphs to the next. Few glyphs of a
-    /// real font have many rules, but those can have thousands.
+    /// What it costs where it costs most.
+    most: u64,
+    /// What it costs more than at any at some: from each of these glyphs to the next. Few
+    /// glyphs of a real font have many rules, but those can have thousands.
     more: Vec<(u32, u64)>,
 }
 
@@ -68,6 +98,7 @@ impl Visit {
     fn same(any: u64) -> Self {
         Self {
             any,
+            most: any,
             more: Vec::new(),
         }
     }
@@ -77,11 +108,6 @@ impl Visit {
         let next = self.more.partition_point(|&(from, _)| from <= glyph);
         let more = next.checked_sub(1).and_then(|last| self.more.get(last));
         self.any + more.map_or(0, |&(_, more)| more)
-    }
-
-    /// What it costs where it costs most.
-    fn most(&self) -> u64 {
-        self.any + self.more.iter().map(|&(_, more)| more).max().unwrap_or(0)
     }
 }
 
@@ -94,25 +120,39 @@ impl Costs {
         }
     }
 
-    /// What lookup `index` of `GSUB`, or of `GPOS` if not `substituting`, costs where it
-    /// visits all of `glyphs`.
-    pub(crate) fn visits(
+    /// What lookup `index` of `GSUB`, or of `GPOS` if not `substituting`, costs that starts on
+    /// `glyphs`.
+    pub(crate) fn start(
         &self,
         substituting: bool,
         index: usize,
         glyphs: impl ExactSizeIterator<Item = u32>,
-    ) -> u64 {
+    ) -> Start {
         let count = u64::try_from(glyphs.len()).unwrap_or(u64::MAX);
-        match self.lookup(substituting, index) {
-            None => count,
-            Some(visit) if visit.more.is_empty() => count.saturating_mul(visit.any),
-            Some(visit) => glyphs.fold(0, |all: u64, glyph| all.saturating_add(visit.at(glyph))),
+        let Some(visit) = self.lookup(substituting, index) else {
+            return Start {
+                visits: count,
+                finding: 0,
+                most: 1,
+            };
+        };
+        let (visits, finding) = if visit.more.is_empty() {
+            (count.saturating_mul(visit.any), 0)
+        } else {
+            let all = glyphs.fold(0, |all: u64, glyph| all.saturating_add(visit.at(glyph)));
+            (all, count)
+        };
+        Start {
+            visits,
+            finding,
+            most: visit.most,
         }
     }
 
-    /// What that lookup costs where it visits a single glyph, whichever it is.
-    pub(crate) fn visit(&self, substituting: bool, index: usize) -> u64 {
-        self.lookup(substituting, index).map_or(1, Visit::most)
+    /// What a visit of that lookup costs at the glyph where it costs most.
+    pub(crate) fn most(&self, substituting: bool, index: usize) -> u64 {
+        self.lookup(substituting, index)
+            .map_or(1, |visit| visit.most)
     }
 }
 
@@ -142,6 +182,8 @@ fn read(data: &[u8], index: u32, by_glyph: bool) -> Costs {
     let tables = u16_at(data, directory.saturating_add(4)).unwrap_or(0);
     let (mut glyphs, mut work) = (1, 0);
     let mut unbounded = false;
+    // For all tables together, since the limit is that of the file.
+    let mut left = Reading::of(data.len());
     for i in 0..usize::from(tables) {
         let record = directory.saturating_add(12 + 16 * i);
         let Some(tag) = data.get(record..record.saturating_add(4)) else {
@@ -163,9 +205,10 @@ fn read(data: &[u8], index: u32, by_glyph: bool) -> Costs {
                     continue;
                 };
                 unbounded |= varies(table);
-                let mut lookups = Lookups::new(table, tag == b"GSUB");
+                let mut lookups = Lookups::new(table, tag == b"GSUB", left);
                 lookups.by_glyph = by_glyph;
                 let reach = lookups.all();
+                left = lookups.left;
                 glyphs = reach.glyphs.max(glyphs);
                 work = reach.work.saturating_add(work);
                 if tag == b"GSUB" {
@@ -249,6 +292,21 @@ impl Reach {
     }
 }
 
+/// The steps it takes to find the class of a glyph in the class definition at `at` of `table`,
+/// for each glyph a rule gives by a class: one for each two times that the search halves the
+/// ranges, as HarfRust takes 40 ns among 3,000 and among 5,000 of them and 30 among 1,500. It
+/// remembers the classes of some glyphs, but not of those before the ones a rule takes, nor in
+/// every subtable, nor each class (`SyllableSlot`, `MAX_CACHED_SUBTABLES` and `MappingCache` in
+/// harfrust 0.16.0), so all count as searched for.
+fn class_steps(table: &[u8], at: usize) -> u64 {
+    let ranges = match u16_at(table, at) {
+        Some(2) => u16_at(table, at.saturating_add(2)).unwrap_or(0),
+        _ => 0,
+    };
+    let halvings = ranges.checked_ilog2().map_or(0, |halvings| halvings + 1);
+    u64::from(halvings / 2).max(1)
+}
+
 /// The class of `glyph` in the class definition at `at` of `table`: 0 where it gives none.
 fn class_of(table: &[u8], at: usize, glyph: u16) -> u16 {
     let field = |bytes: usize| u16_at(table, at.saturating_add(bytes)).unwrap_or(0);
@@ -278,6 +336,28 @@ fn class_of(table: &[u8], at: usize, glyph: u16) -> u16 {
     }
 }
 
+/// What this module may still read of a face.
+#[derive(Clone, Copy, Debug)]
+struct Reading {
+    steps: u64,
+    /// The changes its [`Costs`] may still keep.
+    changes: usize,
+}
+
+impl Reading {
+    /// For a file of `bytes` bytes.
+    fn of(bytes: usize) -> Self {
+        let steps = u64::try_from(bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(STEPS_PER_BYTE)
+            .saturating_add(READING_FLOOR as u64);
+        Self {
+            steps: steps.min(MAX_STEPS),
+            changes: bytes / BYTES_PER_CHANGE + READING_FLOOR,
+        }
+    }
+}
+
 /// The lookups of a `GSUB` or `GPOS` table.
 struct Lookups<'a> {
     counter: Counter<'a>,
@@ -290,22 +370,25 @@ struct Lookups<'a> {
     visits: Vec<Visit>,
     /// Whether glyphs are told apart in them.
     by_glyph: bool,
-    steps: u64,
+    left: Reading,
 }
 
 impl<'a> Lookups<'a> {
-    fn new(table: &'a [u8], gsub: bool) -> Self {
+    fn new(table: &'a [u8], gsub: bool, left: Reading) -> Self {
         let counter = Counter::new(table, gsub);
         // Offset 0: no lookup list.
         let list = counter.offset(0, 8).filter(|&list| list != 0);
         let count = list.and_then(|list| u16_at(table, list)).unwrap_or(0);
+        // The list may say it has more than the table has room for.
+        let room = table.len().saturating_sub(list.unwrap_or(0)) / 2;
+        let count = usize::from(count).min(room);
         Self {
             list: list.unwrap_or(0),
             counter,
-            known: vec![None; usize::from(count)],
-            visits: vec![Visit::same(1); usize::from(count)],
+            known: vec![None; count],
+            visits: vec![Visit::same(1); count],
             by_glyph: true,
-            steps: 0,
+            left,
         }
     }
 
@@ -368,10 +451,16 @@ impl<'a> Lookups<'a> {
         uses
     }
 
-    /// Counts a step; returns whether there may be more.
+    /// Takes a step; returns whether it was still allowed.
     fn step(&mut self) -> bool {
-        self.steps = self.steps.saturating_add(1);
-        self.steps <= MAX_STEPS
+        self.steps(1)
+    }
+
+    /// Takes `count` steps; returns whether they were still allowed.
+    fn steps(&mut self, count: u64) -> bool {
+        let left = self.left.steps.checked_sub(count);
+        self.left.steps = left.unwrap_or(0);
+        left.is_some()
     }
 
     /// What lookup `index` can make of one glyph, reached through `depth` others.
@@ -387,8 +476,6 @@ impl<'a> Lookups<'a> {
             *visits = Visit::same(MOST);
         }
         let mut reach = Reach::ONE;
-        // The subtables after the first are steps too: HarfRust asks each whether it has
-        // the glyph.
         let mut subtables = 0_u64;
         let mut tried = Vec::new();
         if let Some(lookup) = self.counter.offset(self.list, 2 + 2 * usize::from(index)) {
@@ -407,8 +494,9 @@ impl<'a> Lookups<'a> {
                 }
             }
         }
-        let visit = self.visit(1 + subtables.saturating_sub(1) / STEPS_PER_VISIT, &tried);
-        reach.work = reach.work.saturating_add(visit.most() - 1).min(MOST);
+        let subtables = SUBTABLE_STEPS * subtables.saturating_sub(1);
+        let visit = self.visit(1 + subtables / STEPS_PER_VISIT, &tried);
+        reach.work = reach.work.saturating_add(visit.most - 1).min(MOST);
         if let Some(visits) = self.visits.get_mut(usize::from(index)) {
             *visits = visit;
         }
@@ -462,8 +550,12 @@ impl<'a> Lookups<'a> {
                     count(u32::from(first), u32::from(last), *steps);
                     continue;
                 }
+                let search = match tries {
+                    Tries::ByClass(_, classes) => class_steps(table, *classes),
+                    Tries::Same(_) | Tries::ByPlace(_) => 1,
+                };
                 for glyph in first..=last {
-                    if !self.step() {
+                    if !self.steps(search) {
                         return Visit::same(any + all);
                     }
                     let steps = match tries {
@@ -495,11 +587,17 @@ impl<'a> Lookups<'a> {
                 _ => more.push((glyph, visits)),
             }
         }
-        let visit = Visit { any, more };
-        if visit.most() - any <= SAME_FOR_ALL {
-            return Visit::same(visit.most());
+        let most = any + more.iter().map(|&(_, more)| more).max().unwrap_or(0);
+        if most - any <= SAME_FOR_ALL {
+            return Visit::same(most);
         }
-        visit
+        let Some(left) = self.left.changes.checked_sub(more.len()) else {
+            return Visit::same(most);
+        };
+        self.left.changes = left;
+        // It may be kept as long as the layout.
+        more.shrink_to_fit();
+        Visit { any, most, more }
     }
 
     /// What the subtable at `at` of lookup type `kind` can make of one glyph, and what it
@@ -538,8 +636,8 @@ impl<'a> Lookups<'a> {
                 );
             }
             (true, 6, Some(3)) | (false, 8, Some(3)) => {
-                let steps = (COVERAGE_STEPS, COVERAGE_STEPS);
-                let (reach, steps) = self.chained_rule(at.saturating_add(2), 0, steps, depth);
+                let (reach, steps) =
+                    self.chained_rule(at.saturating_add(2), 0, [COVERAGE_STEPS; 3], depth);
                 return (reach, Tries::Same(steps));
             }
             // The one that goes backwards: coverages before and after the glyph.
@@ -552,6 +650,14 @@ impl<'a> Lookups<'a> {
             }
             _ => return (Reach::ONE, Tries::NONE),
         };
+        // The steps of each glyph a rule lists: before those it takes, of those, and after them.
+        let each = match (classes, chained) {
+            (None, _) => [1; 3],
+            // A context that is not chained has the one class definition.
+            (Some(field), false) => [self.class_steps(at, field); 3],
+            (Some(field), true) => [field - 2, field, field + 2].map(|f| self.class_steps(at, f)),
+        };
+        let [_, taken, _] = each;
         let mut reach = Reach::ONE;
         let mut tries = Vec::new();
         for set in self.counter.offsets(at, sets.0, sets.1) {
@@ -569,15 +675,14 @@ impl<'a> Lookups<'a> {
                     return (Reach::MOST, Tries::Same(MOST));
                 }
                 let (one, tried) = if chained {
-                    let before = classes.map_or(1, |_| CLASS_BEFORE_STEPS);
-                    self.chained_rule(rule, 1, (before, 1), depth)
+                    self.chained_rule(rule, 1, each, depth)
                 } else {
                     // The first glyph is the one the set is for.
                     let glyphs = u16_at(table, rule).unwrap_or(0).saturating_sub(1);
                     let records = rule.saturating_add(2);
                     (
                         self.records(records, 2 * usize::from(glyphs), depth),
-                        u64::from(glyphs),
+                        taken * u64::from(glyphs),
                     )
                 };
                 reach = reach.max(one);
@@ -594,6 +699,16 @@ impl<'a> Lookups<'a> {
             None => Tries::ByPlace(tries),
         };
         (reach, tries)
+    }
+
+    /// The steps of a glyph that a rule of the context at `at` gives by a class of the class
+    /// definition its field `field` leads to.
+    fn class_steps(&self, at: usize, field: usize) -> u64 {
+        match self.counter.offset(at, field) {
+            Some(classes) if classes != at => class_steps(self.counter.table, classes),
+            // Null: every glyph is of class 0.
+            _ => 1,
+        }
     }
 
     /// What the ligature substitution at `at` tries: every ligature that begins with the
@@ -632,13 +747,14 @@ impl<'a> Lookups<'a> {
     }
 
     /// What the chained rule whose count of glyphs before is at `at` makes of one glyph, and
-    /// the steps it takes for the glyphs it lists: `before` each for those before, `others`
-    /// for the rest. The count of the glyphs it takes counts `implied` that it does not list.
+    /// the steps it takes for the glyphs it lists: `each` for one before those it takes, one of
+    /// them and one after them. The count of the glyphs it takes counts `implied` that it does
+    /// not list.
     fn chained_rule(
         &mut self,
         at: usize,
         implied: u16,
-        (before, others): (u64, u64),
+        each: [u64; 3],
         depth: usize,
     ) -> (Reach, u64) {
         let table = self.counter.table;
@@ -649,7 +765,8 @@ impl<'a> Lookups<'a> {
         let ahead = after(input, taken);
         let later = u16_at(table, ahead).unwrap_or(0);
         let reach = self.records(after(ahead, later), 0, depth);
-        let steps = before * u64::from(earlier) + others * (u64::from(taken) + u64::from(later));
+        let lists = each.into_iter().zip([earlier, taken, later]);
+        let steps = lists.map(|(each, glyphs)| each * u64::from(glyphs)).sum();
         (reach, steps)
     }
 
@@ -759,7 +876,7 @@ mod tests {
     /// What lookup 0 of those costs at each of the glyphs 2 to 5.
     fn at_each(lookups: &[Vec<u8>]) -> [u64; 4] {
         let costs = costs_of(lookups);
-        [2, 3, 4, 5].map(|glyph| costs.visits(true, 0, std::iter::once(glyph)))
+        [2, 3, 4, 5].map(|glyph| costs.start(true, 0, std::iter::once(glyph)).visits)
     }
 
     #[test]
@@ -845,11 +962,11 @@ mod tests {
         // Two glyphs taken, two records.
         assert_eq!(of(by_sets(5, 1, &[0], rule(&[2, 2, 3]))), made(0));
         assert_eq!(of(by_sets(5, 2, &[0, 0], rule(&[2, 2, 3]))), made(0));
-        // One glyph before, two taken, two after, two records.
-        let chained = [1, 3, 2, 3, 2, 3, 3, 2];
+        // Three glyphs before, three taken, of which two are listed, three after, two records.
+        let chained = [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2];
         assert_eq!(of(by_sets(6, 1, &[0], rule(&chained))), made(1));
         // By classes; without those of the glyphs taken, all are of class 0, of no rules.
-        assert_eq!(of(by_sets(6, 2, &[0, 0, 2, 0], rule(&chained))), made(2));
+        assert_eq!(of(by_sets(6, 2, &[0, 0, 2, 0], rule(&chained))), made(1));
         assert_eq!(of(by_sets(6, 2, &[0, 0, 0, 0], rule(&chained))), made(0));
         // By coverages: the subtable is the rule, which lists all the glyphs it takes.
         let whole = |kind: u16, lists: &[u16]| {
@@ -857,11 +974,12 @@ mod tests {
             lookup.extend(rule(lists));
             be(&lookup)
         };
-        assert_eq!(of(whole(5, &[2, 2, 0, 0])), made(1));
-        assert_eq!(of(whole(6, &[1, 0, 2, 0, 0, 2, 0, 0, 2])), made(3));
+        let chained = [3, 0, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0, 2];
+        assert_eq!(of(whole(5, &[3, 2, 0, 0, 0])), made(1));
+        assert_eq!(of(whole(6, &chained)), made(3));
         // Through an extension.
         let mut extension = be(&[7, 0, 1, 8, 1, 6, 0, 8]);
-        extension.extend(&whole(6, &[1, 0, 2, 0, 0, 2, 0, 0, 2])[8..]);
+        extension.extend(&whole(6, &chained)[8..]);
         assert_eq!(of(extension), made(3));
         // In `GPOS`, whose lookups make no glyphs, but cost their visits.
         let gpos = |lookup: Vec<u8>| {
@@ -872,7 +990,7 @@ mod tests {
         assert_eq!(gpos(be(&[1, 0, 0])), 2);
         // Both lookups are the one context, whose rule leads to itself.
         assert_eq!(gpos(whole(7, &[2, 2, 0, 0])), MOST);
-        assert_eq!(gpos(whole(8, &[1, 0, 2, 0, 0, 2, 0, 0, 2])), MOST);
+        assert_eq!(gpos(whole(8, &chained)), MOST);
     }
 
     #[test]
@@ -885,36 +1003,46 @@ mod tests {
         assert_eq!(of(&[lookup.clone()]), MOST);
         // Ten of them are read: each applies a lookup the table does not have 1,000 times.
         lookup[16..18].copy_from_slice(&10_u16.to_be_bytes());
-        // Trying them takes ten steps, two visits.
-        assert_eq!(of(&[lookup]), 1_003);
+        // Trying them takes ten steps, one visit.
+        assert_eq!(of(&[lookup]), 1_002);
     }
 
     #[test]
     fn what_a_lookup_tries_counts_at_the_glyphs_that_have_it() {
         // Issue #1034. Glyph 3 has 100 rules of two glyphs, a step each and one for the
-        // other glyph: 200 steps, 50 visits. Glyph 4 has none, 5 ten.
+        // other glyph: 200 steps, 25 visits. Glyph 4 has none, 5 ten.
         let sets = [Some(100), None, Some(10)];
         let contexts = by_sets(1, &[1, 3, 3, 4, 5], &[], &sets, &[2, 0, 9]);
         assert_eq!(
             at_each(&[lookup(5, std::slice::from_ref(&contexts))]),
-            [1, 51, 1, 1 + 5]
+            [1, 26, 1, 1 + 2]
         );
         // The same through an extension, and in `GPOS`.
         let mut extension = be(&[1, 5, 0, 8]);
         extension.extend(&contexts);
-        assert_eq!(at_each(&[lookup(7, &[extension])]), [1, 51, 1, 6]);
+        assert_eq!(at_each(&[lookup(7, &[extension])]), [1, 26, 1, 3]);
         let gpos = lookup(7, &[contexts]);
         let data = crate::testing::with_layout(minimal(), (b"GPOS", b"kern"), &[gpos], &[0]);
         let costs = costs(&data, 0);
-        assert_eq!(costs.visits(false, 0, [3, 3, 2].into_iter()), 51 + 51 + 1);
-        assert_eq!((costs.visit(false, 0), costs.per_glyph), (51, 51));
+        // To find it out takes a visit for each glyph too.
+        let start = |visits, finding, most| Start {
+            visits,
+            finding,
+            most,
+        };
+        let glyphs = [3, 3, 2].into_iter();
+        assert_eq!(costs.start(false, 0, glyphs), start(26 + 26 + 1, 3, 26));
+        assert_eq!((costs.most(false, 0), costs.per_glyph), (26, 26));
         // A lookup the table does not have, and one of the other table.
-        assert_eq!(costs.visits(false, 1, [3, 3].into_iter()), 2);
-        assert_eq!((costs.visit(false, 1), costs.visit(true, 0)), (1, 1));
+        assert_eq!(costs.start(false, 1, [3, 3].into_iter()), start(2, 0, 1));
+        assert_eq!((costs.most(false, 1), costs.most(true, 0)), (1, 1));
+        // One that costs the same at every glyph is not looked up for each.
+        let same = costs_of(&[swaps()]);
+        assert_eq!(same.start(true, 0, [3, 3].into_iter()), start(2, 0, 1));
         // A coverage of ranges gives each glyph its place: 3 is the second, 5 the fourth.
         let sets = [Some(20), Some(40), Some(60), Some(80)];
         let ranges = by_sets(1, &[2, 2, 2, 3, 0, 4, 5, 2], &[], &sets, &[2, 0, 9]);
-        assert_eq!(at_each(&[lookup(5, &[ranges])]), [11, 21, 31, 41]);
+        assert_eq!(at_each(&[lookup(5, &[ranges])]), [6, 11, 16, 21]);
     }
 
     #[test]
@@ -922,28 +1050,28 @@ mod tests {
         // Two subtables of a lookup, each with 100 rules of two steps for a glyph of its own.
         let rules = |glyph| by_sets(1, &[1, 1, glyph], &[], &[Some(100)], &[2, 0, 9]);
         let data = with_lookups(minimal(), &[lookup(5, &[rules(3), rules(5)])], &[0]);
-        assert_eq!(costs(&data, 0).per_glyph, 1 + 50);
-        assert_eq!(most_per_glyph(&data, 0), 1 + 100);
+        assert_eq!(costs(&data, 0).per_glyph, 1 + 25);
+        assert_eq!(most_per_glyph(&data, 0), 1 + 50);
     }
 
     #[test]
     fn rules_by_classes_count_at_the_glyphs_of_the_class() {
-        // Glyphs 2 to 5, of classes 0, 1, 2 and none; class 1 has 100 rules, class 0 ten.
+        // Glyphs 2 to 5, of classes 0, 1, 2 and none; class 1 has 100 rules, class 0 ten. A rule
+        // takes a step, and one for each class it lists.
         let coverage = [1, 4, 2, 3, 4, 5];
         let sets = [Some(10), Some(100), None];
         for classes in [&[1_u16, 2, 3, 0, 1, 2][..], &[2, 2, 3, 3, 1, 4, 4, 2]] {
             let plain = by_sets(2, &coverage, &[classes], &sets, &[2, 0, 9]);
-            assert_eq!(at_each(&[lookup(5, &[plain])]), [6, 51, 1, 6]);
-            // One glyph before, one more taken, one after: a step for each of the last two
-            // and four for the one before, and one for the rule: 7 steps.
+            assert_eq!(at_each(&[lookup(5, &[plain])]), [3, 26, 1, 3]);
+            // One glyph before, one more taken, one after: 4 steps.
             let rule = [1, 9, 2, 9, 1, 9, 0];
             let chained = by_sets(2, &coverage, &[&[], classes, &[]], &sets, &rule);
-            assert_eq!(at_each(&[lookup(6, &[chained])]), [18, 176, 1, 18]);
+            assert_eq!(at_each(&[lookup(6, &[chained])]), [6, 51, 1, 6]);
         }
         // Without a class definition all four are of class 0.
         let mut plain = by_sets(2, &coverage, &[&[]], &sets, &[2, 0, 9]);
         plain[4..6].fill(0);
-        assert_eq!(at_each(&[lookup(5, &[plain])]), [6; 4]);
+        assert_eq!(at_each(&[lookup(5, &[plain])]), [3; 4]);
         // A coverage that gives the four glyphs as one range.
         let range = by_sets(
             2,
@@ -952,11 +1080,37 @@ mod tests {
             &sets,
             &[2, 0, 9],
         );
-        assert_eq!(at_each(&[lookup(5, &[range])]), [6, 51, 1, 6]);
-        // By glyphs, the one before takes a step like the others: 4 steps.
+        assert_eq!(at_each(&[lookup(5, &[range])]), [3, 26, 1, 3]);
+        // By glyphs, each takes one step: 4 steps.
         let rule = [1, 9, 2, 9, 1, 9, 0];
         let chained = by_sets(1, &[1, 1, 3], &[], &[Some(100)], &rule);
-        assert_eq!(at_each(&[lookup(6, &[chained])]), [1, 101, 1, 1]);
+        assert_eq!(at_each(&[lookup(6, &[chained])]), [1, 51, 1, 1]);
+    }
+
+    #[test]
+    fn a_class_among_many_ranges_takes_more_steps_to_find() {
+        let ranges = |count: u16| -> Vec<u16> {
+            let ranges = (0..count).flat_map(|i| [10 + 2 * i, 10 + 2 * i, 1]);
+            [2, count].into_iter().chain(ranges).collect()
+        };
+        let steps = |count| class_steps(&be(&ranges(count)), 0);
+        assert_eq!(
+            [0, 1, 7, 8, 100, 1_500, 5_000].map(steps),
+            [1, 1, 1, 2, 3, 5, 6]
+        );
+        // A list of classes is not searched, and what is no class definition is not either.
+        assert_eq!(class_steps(&be(&[1, 0, 5_000]), 0), 1);
+        assert_eq!(class_steps(&[], 0), 1);
+        // 100 rules of one glyph before, one more taken and one after, whose class definitions
+        // have so many ranges that the search takes 5, 2 and 4 steps: 12 with the rule.
+        let (before, taken, after) = (ranges(1_024), ranges(16), ranges(256));
+        let parts: [&[u16]; 3] = [&before, &taken, &after];
+        let rule = [1, 9, 2, 9, 1, 9, 0];
+        let chained = by_sets(2, &[1, 1, 3], &parts, &[Some(100)], &rule);
+        assert_eq!(at_each(&[lookup(6, &[chained])]), [1, 151, 1, 1]);
+        // A context that is not chained has the one: here of 5 steps, 6 with the rule.
+        let plain = by_sets(2, &[1, 1, 3], &[&before], &[Some(100)], &[2, 0, 9]);
+        assert_eq!(at_each(&[lookup(5, &[plain])]), [1, 76, 1, 1]);
     }
 
     #[test]
@@ -983,7 +1137,7 @@ mod tests {
     fn ligatures_and_coverages_count_too() {
         // 100 ligatures of glyph 3 and three more glyphs: a step for each glyph.
         let ligatures = by_sets(1, &[1, 1, 3], &[], &[Some(100)], &[4, 4, 9, 9, 9]);
-        assert_eq!(at_each(&[lookup(4, &[ligatures])]), [1, 101, 1, 1]);
+        assert_eq!(at_each(&[lookup(4, &[ligatures])]), [1, 51, 1, 1]);
         // A context by coverages is one rule, of three steps for each: here of 40 glyphs
         // that share the coverage of glyph 3.
         let shared = |fields: &[u16], count: usize| {
@@ -999,7 +1153,7 @@ mod tests {
         for offset in &mut plain[3..43] {
             *offset = 2 * 43;
         }
-        assert_eq!(at_each(&[lookup(5, &[be(&plain)])]), [1, 31, 1, 1]);
+        assert_eq!(at_each(&[lookup(5, &[be(&plain)])]), [1, 16, 1, 1]);
         // 20 glyphs before, one taken, 19 after: the first coverage is the one taken.
         let mut chained = vec![3, 20];
         chained.extend([2 * 48; 20]);
@@ -1008,7 +1162,7 @@ mod tests {
         chained.push(0);
         chained.extend([1, 1, 4, 1, 1, 3]);
         assert_eq!(chained.len(), 45 + 6);
-        assert_eq!(at_each(&[lookup(6, &[be(&chained)])]), [1, 1, 31, 1]);
+        assert_eq!(at_each(&[lookup(6, &[be(&chained)])]), [1, 1, 16, 1]);
         // The substitution that goes backwards: the glyph's coverage, 20 before, 20 after.
         let mut backwards = vec![1, 2 * 45, 20];
         backwards.extend([2 * 48; 20]);
@@ -1017,7 +1171,7 @@ mod tests {
         backwards.push(0);
         backwards.extend([1, 1, 4, 1, 1, 3]);
         assert_eq!(backwards.len(), 45 + 6);
-        assert_eq!(at_each(&[lookup(8, &[be(&backwards)])]), [1, 1, 31, 1]);
+        assert_eq!(at_each(&[lookup(8, &[be(&backwards)])]), [1, 1, 16, 1]);
     }
 
     #[test]
@@ -1026,17 +1180,17 @@ mod tests {
             |coverage: &[u16], count: u16| by_sets(1, coverage, &[], &[Some(count)], &[2, 0, 9]);
         // Glyph 3 is in both, 4 in the second, whose one set is that of its first glyph.
         let both = [rules(&[1, 1, 3], 100), rules(&[1, 2, 3, 4], 20)];
-        assert_eq!(at_each(&[lookup(5, &both)]), [1, 61, 1, 1]);
-        // The subtables after the first are a step each, at every glyph: 40 of them here.
+        assert_eq!(at_each(&[lookup(5, &both)]), [1, 31, 1, 1]);
+        // The subtables after the first are two steps each, at every glyph: 40 of them here.
         let mut many = vec![be(&[2, 6, 0, 1, 0]); 40];
         many.push(rules(&[1, 1, 3], 100));
-        assert_eq!(at_each(&[lookup(5, &many)]), [11, 61, 11, 11]);
+        assert_eq!(at_each(&[lookup(5, &many)]), [11, 36, 11, 11]);
         // Few steps count at every glyph: 5 visits do not, 4 do.
         assert_eq!(
-            at_each(&[lookup(5, &[rules(&[1, 1, 3], 10)])]),
+            at_each(&[lookup(5, &[rules(&[1, 1, 3], 20)])]),
             [1, 6, 1, 1]
         );
-        assert_eq!(at_each(&[lookup(5, &[rules(&[1, 1, 3], 8)])]), [5; 4]);
+        assert_eq!(at_each(&[lookup(5, &[rules(&[1, 1, 3], 16)])]), [5; 4]);
     }
 
     #[test]
@@ -1044,7 +1198,7 @@ mod tests {
         let rules = by_sets(1, &[1, 1, 3], &[], &[Some(100)], &[2, 0, 9]);
         // Two applications of it, besides the visit of the rule and its own.
         let lookups = [lookup(5, &[rules]), swaps_again(0, 2)];
-        assert_eq!(of(&lookups), 51 + 1 + 2 * 51);
+        assert_eq!(of(&lookups), 26 + 1 + 2 * 26);
     }
 
     #[test]
@@ -1066,12 +1220,82 @@ mod tests {
         };
         // 100 rules of two steps for its first glyph, then two coverages of three steps.
         let rules = by_sets(1, &coverage, &[], &[Some(100)], &[2, 0, 9]);
-        let every = 1 + 199 / 4 + 200 * 200 / 4;
+        let every = 1 + 2 * 199 / 8 + 200 * 200 / 8;
         assert_eq!(shared(rules), [every; 4]);
         let mut coverages = vec![3, 2, 0, 10, 10];
         coverages.extend(&coverage);
-        let every = 1 + 199 / 4 + 200 * 6 / 4;
+        let every = 1 + 2 * 199 / 8 + 200 * 6 / 8;
         assert_eq!(shared(be(&coverages)), [every; 4]);
+    }
+
+    #[test]
+    fn a_range_of_glyphs_is_read_no_further_than_the_file_is_large() {
+        // 100 rules for glyph 3, by classes: the only one of class 1 among as many glyphs as
+        // `last` in one range, which takes six bytes however long it is.
+        let costs_with = |last: u16| {
+            let sets = [None, Some(100)];
+            let rules = by_sets(2, &[2, 1, 0, last, 0], &[&[1, 3, 1, 1]], &sets, &[2, 0, 9]);
+            at_each(&[lookup(5, &[rules])])
+        };
+        assert_eq!(costs_with(100), [1, 26, 1, 1]);
+        assert_eq!(costs_with(65_534), [26; 4]);
+        // To find a class among 1,000 ranges, 6 KB, takes five steps for each glyph.
+        let ranges = (0..1_000).flat_map(|i| [3 + 2 * i, 3 + 2 * i, 1 + i.min(1)]);
+        let classes: Vec<u16> = [2, 1_000].into_iter().chain(ranges).collect();
+        let costs_with = |last: u16| {
+            let sets = [None, Some(100)];
+            let rules = by_sets(2, &[2, 1, 0, last, 0], &[&classes], &sets, &[2, 0, 9]);
+            at_each(&[lookup(5, &[rules])])
+        };
+        assert_eq!(costs_with(2_000), [1, 76, 1, 1]);
+        assert_eq!(costs_with(10_000), [76; 4]);
+    }
+
+    #[test]
+    fn what_is_kept_of_a_file_is_bounded_by_its_size() {
+        // 400 lookups are one, whose costs change from each of 2,000 glyphs to the next:
+        // 800,000 changes, 12 MB.
+        let classes: Vec<u16> = [1, 0, 2_000]
+            .into_iter()
+            .chain([1, 2].repeat(1_000))
+            .collect();
+        let rule: Vec<u16> = [40, 0].into_iter().chain([2; 39]).collect();
+        let sets = [None, Some(1), Some(2)];
+        let shared = by_sets(2, &[2, 1, 0, 1_999, 0], &[&classes], &sets, &rule);
+        // Lookups of no bytes start where the last one does. `GPOS` has the same ones.
+        let same = |kind| {
+            let mut lookups = vec![Vec::new(); 399];
+            lookups.push(lookup(kind, std::slice::from_ref(&shared)));
+            lookups
+        };
+        let data = with_lookups(minimal(), &same(5), &[0]);
+        let data = crate::testing::with_layout(data, (b"GPOS", b"kern"), &same(7), &[0]);
+        let costs = costs(&data, 0);
+        let kept: usize = costs
+            .substituting
+            .iter()
+            .chain(&costs.positioning)
+            .map(|visit| visit.more.len())
+            .sum();
+        assert!(kept > 1_000, "{kept}");
+        assert!(
+            kept <= data.len() / BYTES_PER_CHANGE + READING_FLOOR,
+            "{kept}"
+        );
+        // Those past the limit cost as much at every glyph as at the costliest.
+        let most = costs.most(true, 0);
+        assert!(most > 1 && costs.substituting.iter().all(|visit| visit.most >= most));
+    }
+
+    #[test]
+    fn a_lookup_list_has_no_more_lookups_than_its_table_has_room_for() {
+        let mut data = with_lookups(minimal(), &[swaps()], &[0]);
+        let at = data
+            .windows(4)
+            .rposition(|at| at == be(&[1, 4]))
+            .expect("the lookup list");
+        data[at..at + 2].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert!(costs(&data, 0).substituting.len() < 100);
     }
 
     #[test]
