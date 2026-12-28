@@ -3277,7 +3277,7 @@ fn translates_tables_with_their_rows_and_cells() {
     assert_eq!(
         left_out,
         [
-            "sections[0].blocks[0].rows[1]: the row's table property exceptions are not applied",
+            "sections[0].blocks[0].rows[1]: the row's table property exceptions (shading) are not applied; the table's are used",
             "sections[0].blocks[0].rows[2].cells[0]: a cell that does not end with a paragraph gets an empty one",
             "sections[0].blocks[0].rows[2].cells[1]: a cell that does not end with a paragraph gets an empty one",
             "sections[0].blocks[0].rows[3]: a row without cells is left out",
@@ -5338,7 +5338,9 @@ fn translates_tables_with_their_style() {
         .collect();
     assert_eq!(
         left_out,
-        ["the table properties of the table style's conditional formats are not applied"]
+        [
+            "the table properties (cell spacing) of the table style's conditional formats are not applied"
+        ]
     );
     // What the style gives the text of its cells: bold.
     let ir = translation.document();
