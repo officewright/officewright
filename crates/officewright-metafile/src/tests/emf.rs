@@ -935,8 +935,11 @@ fn a_mapping_mode_comes_with_extents() {
     assert_eq!(far(&[mode(7)]), ends("100,100"));
     assert_eq!(far(&[mode(7), window(4000, 4000)]), ends("25,25"));
     assert_eq!(far(&[mode(7), window(1000, 8000)]), ends("25,25"));
+    let viewport = (11, i32s(&[1000, 1000]));
+    assert_eq!(far(&[mode(7), viewport]), ends("50,-50"));
     // Each axis for itself: what the mode before had, and what is set since.
     assert_eq!(far(&[mode(3), mode(8)]), ends("10,10"));
+    assert_eq!(far(&[mode(3), mode(1), mode(8)]), ends("100,-100"));
     assert_eq!(far(&[mode(3), mode(8), window(2000, 2000)]), ends("50,100"));
     let left = [mode(8), window(50, 20), mode(7)];
     assert_eq!(far(&left), ends("100,100"));
