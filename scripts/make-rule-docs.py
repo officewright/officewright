@@ -176,7 +176,8 @@ def ppr(
     mark: str | None = None,
     sect: str | None = None,
 ) -> str:
-    """mark is the content of the paragraph mark's w:rPr; borders is a w:pBdr."""
+    """mark is the content of the paragraph mark's w:rPr; borders is a w:pBdr; shading is the
+    colour of a plain fill or a whole w:shd."""
     parts = []
     if p_style:
         parts.append(f'<w:pStyle w:val="{p_style}"/>')
@@ -196,7 +197,8 @@ def ppr(
     if borders:
         parts.append(borders)
     if shading:
-        parts.append(f'<w:shd w:val="clear" w:color="auto" w:fill="{shading}"/>')
+        parts.append(shading if shading.startswith("<")
+                     else f'<w:shd w:val="clear" w:color="auto" w:fill="{shading}"/>')
     if tabs:
         # A stop is (w:val, w:pos) or (w:val, w:pos, w:leader).
         stops = "".join(
@@ -11988,12 +11990,15 @@ STROKE_SIZES = (4, 12)
 STROKE_GRID = [2880, 2880]
 
 
-def stroked_table(style_name: str, eighths: int) -> str:
-    """Two rows of two columns, fixed layout, every one of the six borders of this style and
-    width."""
+def stroked_table(style_name: str, eighths: int, color: str = "000000",
+                  sides: dict[str, str] | None = None) -> str:
+    """Two rows of two columns, fixed layout, every one of the six borders of this style, width
+    and colour, or only those of sides, each of the style that it gives."""
+    styles = sides or dict.fromkeys(("top", "left", "bottom", "right", "insideH", "insideV"),
+                                    style_name)
     borders = "".join(
-        f'<w:{side} w:val="{style_name}" w:sz="{eighths}" w:space="0" w:color="000000"/>'
-        for side in ("top", "left", "bottom", "right", "insideH", "insideV"))
+        f'<w:{side} w:val="{name}" w:sz="{eighths}" w:space="0" w:color="{color}"/>'
+        for side, name in styles.items())
     rows = "".join(
         "<w:tr>" + "".join(
             f'<w:tc><w:tcPr><w:tcW w:w="{width}" w:type="dxa"/></w:tcPr>'
@@ -14117,11 +14122,12 @@ def color_ref(color: str) -> int:
     return int.from_bytes(bytes.fromhex(color), "little")
 
 
-def crop_emf() -> bytes:
-    """The drawing of CROP_SHAPES as an EMF picture, on a device of exactly 1440 pixels an inch,
-    with the records GDI writes for short coordinates."""
+def shapes_emf(shapes: tuple, size: tuple[int, int], more: tuple[bytes, ...] = ()) -> bytes:
+    """A drawing as an EMF picture of size units, on a device of exactly 1440 pixels an inch,
+    with the records GDI writes for short coordinates: shapes like CROP_SHAPES, then the records
+    more, which may make one object, the next after the shapes'."""
     records = []
-    for n, (_, kind, color, points) in enumerate(CROP_SHAPES, 1):
+    for n, (_, kind, color, points) in enumerate(shapes, 1):
         if kind == "line":
             # EMR_CREATEPEN (38): index, PS_SOLID, width (x, y), colour.
             records.append(emf_record(38, struct.pack("<IIiiI", n, 0, CROP_LINE, 0,
@@ -14136,14 +14142,14 @@ def crop_emf() -> bytes:
         records += [emf_record(37, struct.pack("<I", n)), emf_record(draw, struct.pack(
             f"<4iI{2 * len(points)}h", min(xs), min(ys), max(xs), max(ys), len(points),
             *itertools.chain(*points)))]
-    return emf_file(records, *CROP_SIZE, handles=len(CROP_SHAPES) + 1, per_inch=1440,
-                    device=(14400, 14400, 254, 254))
+    return emf_file([*records, *more], *size, handles=len(shapes) + 1 + bool(more),
+                    per_inch=1440, device=(14400, 14400, 254, 254))
 
 
-def crop_wmf() -> bytes:
-    """The drawing of CROP_SHAPES as a placeable WMF picture."""
+def shapes_wmf(shapes: tuple, size: tuple[int, int], more: tuple[bytes, ...] = ()) -> bytes:
+    """The drawing of shapes_emf() as a placeable WMF picture."""
     records = [wmf_record(0x02FA, 5, 0, 0, 0, 0)]  # META_CREATEPENINDIRECT PS_NULL, object 0
-    for n, (_, kind, color, points) in enumerate(CROP_SHAPES, 1):
+    for n, (_, kind, color, points) in enumerate(shapes, 1):
         words = color_ref(color) & 0xFFFF, color_ref(color) >> 16
         if kind == "line":
             records.append(wmf_record(0x02FA, 0, CROP_LINE, 0, *words))  # PS_SOLID
@@ -14154,11 +14160,12 @@ def crop_wmf() -> bytes:
                     # META_POLYLINE or META_POLYGON: how many points, then each as x, y.
                     wmf_record(0x0325 if kind == "line" else 0x0324, len(points),
                                *itertools.chain(*points))]
-    return wmf_file(records, *CROP_SIZE, objects=len(CROP_SHAPES) + 1)
+    return wmf_file([*records, *more], *size, objects=len(shapes) + 1 + bool(more))
 
 
 def picture_crop_metafile() -> Doc:
-    media = (("image1.emf", crop_emf()), ("image2.wmf", crop_wmf()))
+    media = (("image1.emf", shapes_emf(CROP_SHAPES, CROP_SIZE)),
+             ("image2.wmf", shapes_wmf(CROP_SHAPES, CROP_SIZE)))
     body, n = "", 0
     for name, _ in media:
         for said, crop in CROPS:
@@ -15184,6 +15191,12 @@ def documents() -> list[Doc]:
         table_header_repeat_after(15),
         table_header_repeat_after(14),
         note_number_start(),
+        picture_turned_metafile(),
+        table_border_strokes_gaps(),
+        para_border_strokes(),
+        shading_patterns(),
+        para_border_bar(),
+        para_border_bar_mirror(),
     ]
 
 
@@ -16828,6 +16841,380 @@ def note_number_start() -> Doc:
         note_pages(pages),
         footnotes=tuple(note(run(f" Case {n:02d} footnote.")) for n in range(1, len(pages) + 1)),
         last_section=pages[-1][1],
+    )
+
+
+# What the borders, shading patterns and turned metafiles of the first release need to know of
+# Word (#1009), in Liberation Sans 11 pt.
+# A drawing of 144 x 72 pt, 20 units to the point, that looks different from every side: a frame,
+# a filled triangle in the top left corner, a line from there to the opposite corner, and the word
+# "Turned" in the top right one.
+TURNED_SIZE = (2880, 1440)
+TURNED_SHAPES = (
+    ("the frame", "line", "404040", ((20, 20), (2860, 20), (2860, 1420), (20, 1420), (20, 20))),
+    ("the triangle", "polygon", "E02020", ((60, 60), (760, 60), (60, 620))),
+    ("the line", "line", "2040E0", ((420, 380), (2820, 1380))),
+)
+# The word, its place (left end of the baseline), the size of its font and its advances in
+# Liberation Sans (Arial's), in units.
+TURNED_WORD = ("Turned", (1200, 500), 480, (293, 267, 160, 267, 267, 267))
+TURNED_FACE = "Liberation Sans"
+
+
+def turned_word_emf() -> tuple[bytes, ...]:
+    """The records of TURNED_WORD in an EMF picture after TURNED_SHAPES, black, transparent
+    around, the reference point on the baseline."""
+    word, (x, y), size, advances = TURNED_WORD
+    index = len(TURNED_SHAPES) + 1
+    face = TURNED_FACE.encode("utf-16-le").ljust(64, b"\0")
+    # LOGFONTW: height, width, escapement, orientation, weight; italic, underline, strike-out,
+    # character set, precisions, quality, pitch and family; then the rest of an EXTLOGFONTW.
+    font = struct.pack("<5i8B", -size, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0x22) + face
+    letters = word.encode("utf-16-le")
+    letters += b"\0" * (-len(letters) % 4)
+    bounds = struct.pack("<4i", x, y - size, x + sum(advances), y + size // 4)
+    # From the pixels of the device, 1440 an inch, to hundredths of a millimetre.
+    scale = 2540 / 1440
+    text_at = 8 + 16 + 12 + 40
+    return (
+        emf_record(82, struct.pack("<I", index) + font.ljust(320, b"\0")),
+        emf_record(37, struct.pack("<I", index)),  # EMR_SELECTOBJECT
+        emf_record(18, struct.pack("<I", 1)),  # EMR_SETBKMODE TRANSPARENT
+        emf_record(22, struct.pack("<I", 24)),  # EMR_SETTEXTALIGN TA_BASELINE
+        emf_record(24, struct.pack("<I", 0)),  # EMR_SETTEXTCOLOR
+        # EMR_EXTTEXTOUTW: bounds, GM_COMPATIBLE and its scales; the reference point, the
+        # count, where the letters start, no options, no rectangle, where the advances start.
+        emf_record(84, bounds + struct.pack("<Iff", 1, scale, scale)
+                   + struct.pack("<2i3I4iI", x, y, len(word), text_at, 0, 0, 0, 0, 0,
+                                 text_at + len(letters))
+                   + letters + struct.pack(f"<{len(word)}I", *advances)),
+    )
+
+
+def turned_word_wmf() -> tuple[bytes, ...]:
+    """The same records in a WMF picture."""
+    word, (x, y), size, advances = TURNED_WORD
+
+    def words(data: bytes) -> list[int]:
+        return [w for (w,) in struct.iter_unpack("<H", data + b"\0" * (len(data) % 2))]
+
+    font = (struct.pack("<5h8B", -size, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0x22)
+            + TURNED_FACE.encode("ascii") + b"\0")
+    return (
+        wmf_record(0x02FB, *words(font)),  # META_CREATEFONTINDIRECT
+        wmf_record(0x012D, len(TURNED_SHAPES) + 1),  # META_SELECTOBJECT
+        wmf_record(0x0102, 1),  # META_SETBKMODE TRANSPARENT
+        wmf_record(0x012E, 24),  # META_SETTEXTALIGN TA_BASELINE
+        wmf_record(0x0209, 0, 0),  # META_SETTEXTCOLOR
+        # META_EXTTEXTOUT: y, x, the count, no options; the letters and their advances.
+        wmf_record(0x0A32, y, x, len(word), 0, *words(word.encode("ascii")), *advances),
+    )
+
+
+def picture_turned_metafile() -> Doc:
+    media = (("image1.emf", shapes_emf(TURNED_SHAPES, TURNED_SIZE, turned_word_emf())),
+             ("image2.wmf", shapes_wmf(TURNED_SHAPES, TURNED_SIZE, turned_word_wmf())))
+    width, height = (side / 20 for side in TURNED_SIZE)
+    in_line = [
+        # (label, a:xfrm's attributes, a:srcRect, effect extent, space before and after)
+        ("not turned", "", "", (0, 0, 0, 0), 0),
+        ("rot 5400000 (90 degrees)", ' rot="5400000"', "", TURNED_EFFECTS, 0),
+        ("rot 10800000 (180 degrees)", ' rot="10800000"', "", (0, 0, 0, 0), 0),
+        ("rot 16200000 (270 degrees)", ' rot="16200000"', "", TURNED_EFFECTS, 0),
+        ("rot 1800000 (30 degrees)", ' rot="1800000"', "", (0, 0, 0, 0), 36),
+        ("flipH", ' flipH="1"', "", (0, 0, 0, 0), 0),
+        ("flipV", ' flipV="1"', "", (0, 0, 0, 0), 0),
+        ("flipH and rot 5400000 (90 degrees)", ' rot="5400000" flipH="1"', "",
+         TURNED_EFFECTS, 0),
+        ("the right half cropped off, rot 5400000 (90 degrees)", ' rot="5400000"',
+         '<a:srcRect r="50000"/>', (0, 0, 0, 0), 0),
+    ]
+    body, n = "", 0
+    for name, _ in media:
+        kind, first = name[-3:].upper(), n
+        for label, turn, crop, effects, room in in_line:
+            n += 1
+            wide = width / 2 if crop else width
+            body += labelled_case(n, f"{kind}, in line, {label}", space=spacing(before=6),
+                                  page_break_before=n > 1 and n - first in (1, 5, 9))
+            body += para(picture_run(inline_drawing(
+                n, wide, height, drawing_picture(name, wide, height, turn=turn, crop=crop),
+                effects=effects)), space=spacing(before=room, after=room))
+        n += 1
+        body += labelled_case(n, f"{kind}, floating, top and bottom, rot 5400000 (90 degrees)",
+                              space=spacing(before=6))
+        body += para(picture_run(anchored_drawing(
+            n, width, height, drawing_picture(name, width, height, turn=' rot="5400000"'),
+            across=("margin", TURNED_ACROSS), down=("paragraph", TURNED_DOWN),
+            wrap=TOP_AND_BOTTOM, effects=TURNED_EFFECTS))
+            + lines([f"C{n:02d} anchor paragraph, line {k}" for k in (1, 2, 3)]))
+        body += para(run(f"C{n:02d} the line below"))
+        for label, extra, after in (("rotation:90", ";rotation:90", 168),
+                                    ("flip:x", ";flip:x", 120)):
+            n += 1
+            # Not wrapped: 54 pt down, the turned picture starts 18 pt below the top of the
+            # anchor paragraph, and the space after that paragraph keeps the next line clear.
+            body += labelled_case(n, f"{kind}, VML, floating, not wrapped, {label}",
+                                  space=spacing(before=6), page_break_before=extra != ";flip:x")
+            body += para(vml_floating(name, f"t{n}", (width, height), n,
+                                      ("margin", TURNED_ACROSS), ("text", 54), extra,
+                                      first=n == len(in_line) + 2)
+                         + run(f"C{n:02d} the anchor paragraph"), space=spacing(after=after))
+            body += para(run(f"C{n:02d} the line below"))
+    return Doc(
+        "E-picture-turned-metafile",
+        "How Word turns and mirrors an EMF and a WMF picture of 144 x 72 pt, and what becomes of "
+        "its text: a red triangle in its top left corner, a blue line from there to the opposite "
+        "corner, a grey frame and the word \"Turned\" in Liberation Sans 24 pt at the top right; "
+        "in line, not turned, turned by 90, 180, 270 and 30 degrees, flipH, flipV, flipH with "
+        "90 degrees, and turned by 90 degrees with the right half cropped off; floating, "
+        "turned by 90 degrees; and in VML with rotation:90 and with flip:x",
+        body + para(run("End of the document.")),
+        run_default_fonts=LIBERATION_FONTS,
+        media=media,
+    )
+
+
+# The border styles that E-table-border-strokes leaves out, and the widths asked of each.
+GAP_STYLES = tuple(f"{strokes}{gap}Gap" for gap in ("Medium", "Large")
+                   for strokes in ("thinThick", "thickThin", "thinThickThin"))
+RELIEF_STYLES = ("threeDEmboss", "threeDEngrave", "outset", "inset")
+STROKE_WIDTHS = (4, 12, 24)
+# (style, width, colour): waves, dashDotStroked at the one width Word offers, and the styles
+# with a relief, whose two sides are told apart in automatic colour and in a blue.
+OTHER_STROKES = (
+    *((name, eighths, "000000") for name in ("wave", "doubleWave") for eighths in (6, 12)),
+    ("dashDotStroked", 24, "000000"),
+    *((name, eighths, color) for name in RELIEF_STYLES
+      for eighths, color in ((6, "auto"), (24, "auto"), (24, "548DD4"))),
+)
+
+
+def stroke_label(name: str, eighths: int, color: str) -> str:
+    return f"{name}, w:sz {eighths} ({eighths / 8:g} pt), {color}"
+
+
+def table_border_strokes_gaps() -> Doc:
+    cases = [(name, eighths, "000000") for name in GAP_STYLES for eighths in STROKE_WIDTHS]
+    cases += [(name, 24, "000000") for name in STROKE_STYLES] + list(OTHER_STROKES)
+    tables = [(f"all six table borders {stroke_label(*case)}", stroked_table(*case))
+              for case in cases]
+    # As the tables that frame the headers of three documents of tests/corpus/business.
+    sides = {"top": "thinThickLargeGap", "left": "thinThickLargeGap",
+             "bottom": "thickThinLargeGap", "right": "thickThinLargeGap"}
+    tables.append(("top, left thinThickLargeGap, bottom, right thickThinLargeGap, 3 pt, 548DD4",
+                   stroked_table("", 24, "548DD4", sides)))
+    body = ""
+    for n, (label, table_xml) in enumerate(tables, 1):
+        body += (
+            page_para(run(f"Case {n:02d}: {label}"), page_break_before=n % 5 == 1 and n > 1)
+            + table_xml
+            + page_para(run(f"Between the tables of case {n:02d}; below, single 0.5 pt"))
+            + stroked_table("single", 4)
+            + page_para(run(f"After case {n:02d}."))
+        )
+    return Doc(
+        "E-table-border-strokes-gaps",
+        "Table borders of the styles E-table-border-strokes leaves out, on all six sides of a 2 "
+        "by 2 fixed table, each followed by the same table in single 0.5 pt: the styles of "
+        "medium and large gaps at 0.5, 1.5 and 3 pt; that document's five styles at 3 pt; wave "
+        "and doubleWave at 0.75 and 1.5 pt, dashDotStroked at 3 pt; the four styles with a "
+        "relief at 0.75 and 3 pt; and a frame of thinThickLargeGap and thickThinLargeGap in "
+        "548DD4: the strokes and gaps Word draws and how far text and rows move",
+        body + page_para(run("End of the document.")),
+        run_default_fonts=LIBERATION_FONTS,
+    )
+
+
+BOX_SIDES = ("top", "left", "bottom", "right")
+# Every style of ST_Border that draws lines but single, thick and double.
+PARAGRAPH_STROKES = (
+    *((name, eighths, "000000") for name in (
+        "dotted", "dashed", "dashSmallGap", "dotDash", "dotDotDash", "triple",
+        "thinThickSmallGap", "thickThinSmallGap", "thinThickThinSmallGap", *GAP_STYLES)
+      for eighths in STROKE_WIDTHS),
+    *OTHER_STROKES,
+)
+
+
+def stroked_box(name: str, eighths: int, color: str = "000000",
+                sides: tuple[str, ...] = BOX_SIDES) -> str:
+    """A w:pBdr of lines of this style on these sides, 1 pt from the text above and below it, or
+    between two paragraphs, and 4 pt beside it."""
+    return "<w:pBdr>" + "".join(
+        f'<w:{side} w:val="{name}" w:sz="{eighths}" '
+        f'w:space="{4 if side in ("left", "right") else 1}" w:color="{color}"/>'
+        for side in sides) + "</w:pBdr>"
+
+
+def para_border_strokes() -> Doc:
+    def boxed(n: int, borders: str, label: str, new_page: bool) -> str:
+        return (labelled_case(n, label, space=spacing(before=6), page_break_before=new_page)
+                + para(run(f"C{n:02d} the paragraph with borders"), borders=borders)
+                + para(run(f"C{n:02d} the paragraph after it")))
+
+    # Nine cases to a page, three styles of three widths.
+    body = "".join(boxed(n, stroked_box(*case), stroke_label(*case), n > 1 and n % 9 == 1)
+                   for n, case in enumerate(PARAGRAPH_STROKES, 1))
+    n = len(PARAGRAPH_STROKES) + 1
+    between = stroked_box("triple", 12, sides=(*BOX_SIDES, "between"))
+    body += (labelled_case(n, "two paragraphs with w:between, triple, 1.5 pt",
+                           space=spacing(before=6), page_break_before=True)
+             + para(run(f"C{n:02d} the first paragraph"), borders=between)
+             + para(run(f"C{n:02d} the second paragraph"), borders=between)
+             + para(run(f"C{n:02d} the paragraph after them")))
+    notes = {"footnote": [], "endnote": []}
+    for kind, entries in notes.items():
+        for name in ("single", "thinThickSmallGap"):
+            n += 1
+            entries.append(
+                note(run(f" C{n:02d} the note with borders"), kind=kind,
+                     borders=stroked_box(name, 12))
+                + para(run(f"C{n:02d} the paragraph after it"),
+                       p_style=f"{kind.capitalize()}Text"))
+            body += para(run(f"Case {n:02d}: a paragraph of {'an' if kind == 'endnote' else 'a'} "
+                             f"{kind}, {name}, 1.5 pt") + note_reference(len(entries), kind),
+                         space=spacing(before=6))
+    return Doc(
+        "E-para-border-strokes",
+        "Paragraph borders on all four sides, w:space 1 above and below and 4 beside, in every "
+        "style of ST_Border that draws lines but single, thick and double, each on a paragraph "
+        "of one line with one without borders after it: the strokes and gaps Word draws and how "
+        "far the text below moves; at 0.5, 1.5 and 3 pt, wave and doubleWave at 0.75 and 1.5 "
+        "pt, dashDotStroked at 3 pt, the four styles with a relief at 0.75 and 3 pt; triple "
+        "with w:between; and single and thinThickSmallGap in footnotes and endnotes",
+        body,
+        run_default_fonts=LIBERATION_FONTS,
+        footnotes=tuple(notes["footnote"]),
+        endnotes=tuple(notes["endnote"]),
+    )
+
+
+PATTERNS = ("horzStripe", "vertStripe", "reverseDiagStripe", "diagStripe", "horzCross",
+            "diagCross", "thinHorzStripe", "thinVertStripe", "thinReverseDiagStripe",
+            "thinDiagStripe", "thinHorzCross", "thinDiagCross", "pct12", "pct37")
+PATTERN_WIDTH = 2880
+
+
+def patterned(pattern: str, color: str = "000000", fill: str = "auto") -> str:
+    """A w:shd of this pattern in color on fill."""
+    return f'<w:shd w:val="{pattern}" w:color="{color}" w:fill="{fill}"/>'
+
+
+def shading_patterns() -> Doc:
+    tall = spacing(line=("exact", 72))
+    red = ("FF0000", "FFFF00")
+    ids = itertools.count(1)
+
+    def filled_paragraph(value: str, shading: str, height: str = tall) -> str:
+        return para(run(value), shading=shading, space=height,
+                    ind={"right": TEXT_W - PATTERN_WIDTH})
+
+    def case(label: str, content: Callable[[str], str], new_page: bool = False) -> str:
+        n = next(ids)
+        return (labelled_case(n, label, space=spacing(before=12), page_break_before=new_page)
+                + content(f"C{n:02d}"))
+
+    def both(pattern: str) -> Callable[[str], str]:
+        row = Row(((para(run("cell")), patterned(pattern)),),
+                  '<w:trHeight w:val="1440" w:hRule="exact"/>')
+        return lambda name: (
+            filled_paragraph(f"{name} paragraph", patterned(pattern)) + spacer(8)
+            + propertied_table(table_props(measure("tblW", PATTERN_WIDTH), FIXED), [row],
+                               [PATTERN_WIDTH]))
+
+    def runs(pattern: str) -> Callable[[str], str]:
+        size = '<w:sz w:val="48"/><w:szCs w:val="48"/>'
+        return lambda name: para(
+            styled_run(f"{name} black", size + patterned(pattern)) + run("  ", size=24)
+            + styled_run(f"{name} red on yellow", size + patterned(pattern, *red)))
+
+    body = "".join(case(f"{pattern}, black on no fill, a paragraph and a table cell of 72 pt",
+                        both(pattern), k > 0 and k % 3 == 0) for k, pattern in enumerate(PATTERNS))
+    body += "".join(case(
+        f"{pattern}, red on yellow, a paragraph of 72 pt",
+        lambda name, pattern=pattern: filled_paragraph(name, patterned(pattern, *red)), new_page)
+        for pattern, new_page in (("diagStripe", True), ("thinHorzStripe", False)))
+    body += "".join(case(f"{pattern} on two runs of 24 pt, black on no fill and red on yellow",
+                         runs(pattern)) for pattern in ("diagStripe", "thinHorzStripe"))
+    body += case("thinHorzStripe, black on no fill, two paragraphs of 72 pt, 10.3 pt apart",
+                 lambda name: filled_paragraph(f"{name} upper", patterned("thinHorzStripe"))
+                 + spacer(10.3)
+                 + filled_paragraph(f"{name} lower", patterned("thinHorzStripe")))
+    return Doc(
+        "E-shading-patterns",
+        "How Word draws the patterns of w:shd: the twelve of stripes and crosses, pct12 and "
+        "pct37, black on no fill, each on a paragraph with a line of exactly 72 pt, 144 pt wide, "
+        "and in a table cell of that size; diagStripe and thinHorzStripe in red on yellow, and "
+        "on runs of text; and thinHorzStripe on two paragraphs 10.3 pt apart, which shows "
+        "whether a pattern starts at its box or at the page",
+        body + para(run("End of the document.")),
+        run_default_fonts=LIBERATION_FONTS,
+    )
+
+
+def bar(eighths: int, space: int) -> str:
+    return f'<w:bar w:val="single" w:sz="{eighths}" w:space="{space}" w:color="FF0000"/>'
+
+
+def barred(n: int, borders: str, first: int = 1, last: int = 3) -> str:
+    """A paragraph of lines numbered first to last with these children of its w:pBdr."""
+    return para(lines([f"C{n:02d} line {k}" for k in range(first, last + 1)]),
+                borders=f"<w:pBdr>{borders}</w:pBdr>")
+
+
+def para_border_bar() -> Doc:
+    def sides(*names: str) -> str:
+        return "".join(border(side).replace('w:space="0"', 'w:space="4"') for side in names)
+
+    def in_cell(n: int) -> str:
+        return propertied_table(
+            table_props(measure("tblW", 6000), SIX_LINES, FIXED),
+            [Row((barred(n, bar(12, 4)), para(run(f"C{n:02d} the cell beside it"))))],
+            [3000, 3000])
+
+    cases = [
+        ("w:bar single 0.5 pt, w:space 4", lambda n: barred(n, bar(4, 4))),
+        ("w:bar single 1.5 pt, w:space 4", lambda n: barred(n, bar(12, 4))),
+        ("w:bar single 3 pt, w:space 4", lambda n: barred(n, bar(24, 4))),
+        ("w:bar single 1.5 pt, w:space 0", lambda n: barred(n, bar(12, 0))),
+        ("w:bar single 1.5 pt, w:space 10", lambda n: barred(n, bar(12, 10))),
+        ("w:bar 1.5 pt, w:space 4, and a left border", lambda n: barred(
+            n, sides("left") + bar(12, 4))),
+        ("w:bar 1.5 pt, w:space 4, and borders on all four sides", lambda n: barred(
+            n, sides(*BOX_SIDES) + bar(12, 4))),
+        ("w:bar 1.5 pt, w:space 4, on two paragraphs that follow each other",
+         lambda n: barred(n, bar(12, 4), 1, 2) + barred(n, bar(12, 4), 3, 4)),
+        ("w:bar 1.5 pt, w:space 4, in a table cell", in_cell),
+    ]
+    body = "".join(labelled_case(n, label, space=spacing(before=12)) + make(n)
+                   for n, (label, make) in enumerate(cases, 1))
+    return Doc(
+        "E-para-border-bar",
+        "Whether and where Word draws the border w:bar of a paragraph's w:pBdr, single and red: "
+        "at 0.5, 1.5 and 3 pt, 0, 4 and 10 pt from the text, with a black left border, with four "
+        "of them, on two paragraphs that follow each other and in a table cell; the margins of "
+        "facing pages not mirrored",
+        body + para(run("End of the document.")),
+        run_default_fonts=LIBERATION_FONTS,
+    )
+
+
+def para_border_bar_mirror() -> Doc:
+    body = "".join(
+        labelled_case(n, f"w:bar single 1.5 pt, w:space 4, on an {parity} page, and a paragraph "
+                      "without it", page_break_before=n > 1)
+        + barred(n, bar(12, 4)) + para(run(f"C{n:02d} the paragraph without borders"))
+        for n, parity in enumerate(("odd", "even"), 1))
+    return Doc(
+        "E-para-border-bar-mirror",
+        "On which side Word draws the border w:bar of a paragraph on an odd and on an even page "
+        "when the margins of facing pages are mirrored (w:mirrorMargins), the inside margin 108 "
+        "pt and the outside one 72 pt",
+        body + para(run("End of the document.")),
+        run_default_fonts=LIBERATION_FONTS,
+        mirror_margins=True,
+        last_section=section(sides=(2160, MARGIN)),
     )
 
 

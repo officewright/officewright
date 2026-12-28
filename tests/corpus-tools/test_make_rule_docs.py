@@ -4980,7 +4980,7 @@ class Packages(unittest.TestCase):
                     self.assertRegex(words[0], r"^ \S", f"{doc.name}: {i}")
                     for word in words[1:]:
                         self.assertNotRegex(word, r"^\s", f"{doc.name}: {i}")
-        self.assertEqual(documents_with_notes, 53)
+        self.assertEqual(documents_with_notes, 54)
 
     def test_settings_follow_the_schema_order(self):
         # CT_Settings 17.15.1.78 is a sequence (here the elements the script writes), and so
@@ -18445,6 +18445,205 @@ class NoteNumberStart(unittest.TestCase):
             {"numFmt": "decimal", "numStart": "5"},
             {"numFmt": "decimal", "numStart": "30", "numRestart": "continuous"},
             {"numFmt": "decimal"}])
+
+
+def metafile_records(name, data):
+    """The records of an EMF or WMF picture as (kind, payload), its header checked against them
+    ([MS-EMF] 2.3.4.2, [MS-WMF] 2.3.2.2)."""
+    found = []
+    if name.endswith(".emf"):
+        at, (length, count, handles) = 88, struct.unpack("<IIH", data[48:58])
+        while at < len(data):
+            kind, size = struct.unpack("<II", data[at:at + 8])
+            found.append((kind, data[at + 8:at + size]))
+            at += size
+        makes, header = {38, 39, 82}, (length, count - 1, handles - 1)
+        whole = (len(data), len(found))
+    else:
+        at, (length, handles, largest) = 40, struct.unpack("<IHI", data[28:38])
+        sizes = []
+        while at < len(data):
+            size, kind = struct.unpack("<IH", data[at:at + 6])
+            found.append((kind, data[at + 6:at + 2 * size]))
+            sizes.append(size)
+            at += 2 * size
+        makes, header = {0x02FA, 0x02FC, 0x02FB}, (2 * length + 22, largest, handles)
+        whole = (len(data), max(sizes))
+    return found, header == (*whole, sum(kind in makes for kind, _ in found))
+
+
+class PictureTurnedMetafile(ColumnsAndFloats, unittest.TestCase):
+    """E-picture-turned-metafile: one drawing with a word in both formats, and each case's label
+    against its markup."""
+
+    NAME = "E-picture-turned-metafile"
+
+    def test_both_formats_hold_the_word(self):
+        words = []
+        for name, data in doc_named(self.NAME).media:
+            records, sound = metafile_records(name, data)
+            self.assertTrue(sound, name)
+            of = dict(records)
+            if name.endswith(".emf"):
+                (height,) = struct.unpack("<i", of[82][4:8])
+                face = of[82][32:96].decode("utf-16-le")
+                x, y, count, at, options = struct.unpack("<2i3I", of[84][28:48])
+                (advances_at,) = struct.unpack("<I", of[84][64:68])
+                word = of[84][at - 8:at - 8 + 2 * count].decode("utf-16-le")
+                advances = struct.unpack(f"<{count}I", of[84][advances_at - 8:])
+                align = struct.unpack("<I", of[22])[0]
+            else:
+                (height,) = struct.unpack("<h", of[0x02FB][:2])
+                face = of[0x02FB][18:].decode("ascii")
+                y, x, count, options = struct.unpack("<4h", of[0x0A32][:8])
+                word = of[0x0A32][8:8 + count].decode("ascii")
+                advances = struct.unpack(f"<{count}h", of[0x0A32][8 + count + count % 2:])
+                align = struct.unpack("<H", of[0x012E])[0]
+            words.append((word, face.rstrip("\0"), height, (x, y), advances, options, align))
+        self.assertEqual(words[0], words[1])
+        word, face, height, (x, y), advances, options, align = words[0]
+        self.assertEqual((word, face, height, options, align),
+                         ("Turned", "Liberation Sans", -480, 0, 24))
+        for letter, advance in zip(word, advances, strict=True):
+            self.assertAlmostEqual(advance / 20, carlito_width(letter, 24, LIBERATION_SANS),
+                                   delta=0.1)
+        # Inside the frame, and nothing else of the drawing under it.
+        self.assertLess(x + sum(advances), 2860 - 40)
+        self.assertGreater(y - 0.75 * 480, 20 + 40)
+
+    def test_cases(self):
+        sizes, turns = [], {"in line": [], "floating": [], "VML": []}
+        rels = {rel.get("Id"): rel.get("Target") for rel in doc_part(
+            doc_named(self.NAME), "word/_rels/document.xml.rels")}
+        for label, _, blocks in self.cases(self.NAME):
+            said = label.split(", ", 1)
+            kind = next(kind for kind in turns if said[1].startswith(kind))
+            block = blocks[0]
+            embed = [e.get(f"{REL_ID}embed") or e.get(f"{REL_ID}id") for e in block.iter()
+                     if e.tag == f"{DML}blip" or e.tag.endswith("}imagedata")]
+            self.assertEqual([rels[i][-3:].upper() for i in embed], [said[0]], label)
+            sizes.append((said[0], kind))
+            if kind == "VML":
+                style = next(e.get("style") for e in block.iter() if e.get("style"))
+                self.assertIn(";" + label.rsplit(", ", 1)[1], style)
+                continue
+            (xfrm,) = block.iter(f"{DML}xfrm")
+            given = "".join(f" {k} {v}" if k == "rot" else f" {k}" for k, v in xfrm.attrib.items())
+            for word in given.split():
+                self.assertIn(word, label)
+            self.assertEqual("rot" in label, "rot" in xfrm.attrib)
+            self.assertEqual("flip" in label, any(k.startswith("flip") for k in xfrm.attrib))
+            crop = [dict(e.attrib) for e in block.iter(f"{DML}srcRect")]
+            self.assertEqual(crop, [{"r": "50000"}] if "cropped" in label else [])
+        self.assertEqual(sizes, [(form, kind) for form in ("EMF", "WMF") for kind in (
+            ["in line"] * 9 + ["floating"] + ["VML"] * 2)])
+
+
+class StrokesAndPatterns(ColumnsAndFloats, unittest.TestCase):
+    """The borders and shading patterns of E-table-border-strokes-gaps, E-para-border-strokes,
+    E-shading-patterns and E-para-border-bar."""
+
+    WIDTHS = (4, 12, 24)
+    RELIEF = {("auto", 6), ("auto", 24), ("548DD4", 24)}
+
+    def line(self, element):
+        return tuple(element.get(f"{W}{name}") for name in ("val", "sz", "color"))
+
+    def said(self, label):
+        """The (style, width in eighths, colour) a label names."""
+        match = re.search(r"(\w+), w:sz (\d+) \(([\d.]+) pt\), (\w+)$", label)
+        self.assertEqual(float(match[3]), int(match[2]) / 8, label)
+        return match[1], match[2], match[4]
+
+    def test_tables(self):
+        cases = self.cases("E-table-border-strokes-gaps")
+        found = {}
+        for label, _, blocks in cases[:-1]:
+            tables = [b for b in blocks if b.tag == f"{W}tbl"]
+            stroked, control = ({self.line(side) for side in t.find(f"{W}tblPr/{W}tblBorders")}
+                                for t in tables)
+            self.assertEqual(stroked, {self.said(label)})
+            self.assertEqual(control, {("single", "4", "000000")})
+            (line,) = stroked
+            found.setdefault(line[0], set()).add((line[2], int(line[1])))
+        gaps = {f"{name}{gap}Gap" for name in ("thinThick", "thickThin", "thinThickThin")
+                for gap in ("Medium", "Large")}
+        self.assertEqual(found, {
+            **{name: {("000000", w) for w in self.WIDTHS} for name in gaps},
+            **{name: {("000000", 24)} for name in rules.STROKE_STYLES},
+            "wave": {("000000", 6), ("000000", 12)}, "doubleWave": {("000000", 6), ("000000", 12)},
+            "dashDotStroked": {("000000", 24)},
+            **dict.fromkeys(("threeDEmboss", "threeDEngrave", "outset", "inset"), self.RELIEF)})
+        frame = cases[-1][2][0].find(f"{W}tblPr/{W}tblBorders")
+        self.assertEqual([(side.tag[len(W):], *self.line(side)) for side in frame], [
+            (side, f"{strokes}LargeGap", "24", "548DD4") for side, strokes in (
+                ("top", "thinThick"), ("left", "thinThick"), ("bottom", "thickThin"),
+                ("right", "thickThin"))])
+
+    def test_paragraphs(self):
+        cases = self.cases("E-para-border-strokes")
+        found = {}
+        for label, _, blocks in cases[:-5]:
+            sides = blocks[0].find(f"{W}pPr/{W}pBdr")
+            self.assertEqual([side.tag[len(W):] for side in sides],
+                             ["top", "left", "bottom", "right"])
+            self.assertEqual({self.line(side) for side in sides}, {self.said(label)})
+            self.assertIsNone(blocks[1].find(f"{W}pPr/{W}pBdr"))
+            style, width, color = self.said(label)
+            found.setdefault(style, set()).add((color, int(width)))
+        # Every style that draws lines: ST_Border without nil, none and the art borders.
+        self.assertEqual(set(found) | {"single", "thick", "double"}, {
+            "single", "thick", "double", "dotted", "dashed", "dotDash", "dotDotDash", "triple",
+            "dashSmallGap", "dashDotStroked", "wave", "doubleWave", "threeDEmboss",
+            "threeDEngrave", "outset", "inset",
+            *(f"{name}{gap}Gap" for name in ("thinThick", "thickThin", "thinThickThin")
+              for gap in ("Small", "Medium", "Large"))})
+        self.assertEqual({len(widths) for widths in found.values()}, {1, 2, 3})
+        self.assertIn(f"{W}between", [e.tag for e in cases[-5][2][0].iter()])
+        for part, kind in (("word/footnotes.xml", "footnote"), ("word/endnotes.xml", "endnote")):
+            notes = [n for n in doc_part(doc_named("E-para-border-strokes"), part)
+                     if n.get(f"{W}type") is None]
+            self.assertEqual([{self.line(s) for s in n[0].find(f"{W}pPr/{W}pBdr")} for n in notes],
+                             [{(style, "12", "000000")} for style in ("single",
+                                                                      "thinThickSmallGap")])
+            self.assertEqual(sum(f"of a {kind}," in label or f"of an {kind}," in label
+                                 for label, *_ in cases[-4:]), 2)
+
+    def test_patterns(self):
+        cases = self.cases("E-shading-patterns")
+        found = [(label, [self.shd(s) for b in blocks for s in b.iter(f"{W}shd")])
+                 for label, _, blocks in cases]
+        black, red = ("000000", "auto"), ("FF0000", "FFFF00")
+        for label, shades in found:
+            name = re.match(r"\w+", label)[0]
+            colors = ([black, red] if "two runs" in label else [red] if "red" in label
+                      else [black] * 2)
+            self.assertEqual(shades, [(name, *color) for color in colors], label)
+        self.assertEqual([re.match(r"\w+", label)[0] for label, _ in found[:14]],
+                         list(rules.PATTERNS))
+        self.assertEqual(len(found), 19)
+
+    def shd(self, element):
+        return tuple(element.get(f"{W}{name}") for name in ("val", "color", "fill"))
+
+    def test_bars(self):
+        for name, count in (("E-para-border-bar", 9), ("E-para-border-bar-mirror", 2)):
+            cases = self.cases(name)
+            self.assertEqual(len(cases), count)
+            for label, _, blocks in cases:
+                bars = [e for b in blocks for e in b.iter(f"{W}bar")]
+                self.assertEqual(len(bars), 2 if "two paragraphs" in label else 1, label)
+                width = re.search(r"([\d.]+) pt", label)[1]
+                space = re.search(r"w:space (\d+)", label)[1]
+                self.assertEqual({(int(b.get(f"{W}sz")) / 8, b.get(f"{W}space"),
+                                   b.get(f"{W}color")) for b in bars},
+                                 {(float(width), space, "FF0000")}, label)
+        body, _ = b19_paragraphs(doc_named("E-para-border-bar-mirror"))
+        margins = body.find(f"{W}sectPr/{W}pgMar")
+        self.assertEqual([margins.get(f"{W}{side}") for side in ("left", "right")],
+                         ["2160", "1440"])
+        self.assertIsNotNone(doc_part(doc_named("E-para-border-bar-mirror"),
+                                      "word/settings.xml").find(f"{W}mirrorMargins"))
 
 
 if __name__ == "__main__":
