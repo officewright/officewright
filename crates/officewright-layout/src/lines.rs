@@ -4703,6 +4703,19 @@ mod tests {
             let indented = tab_in(20.0, mode, Some(50.0), &middle, 1);
             assert_eq!(indented, Some((44.0, 50.0)));
         }
+        // The stops the line is broken by are those too: a word of 60 pt fits after the
+        // stop at 196 and ends at 256, where from 216 it would not.
+        let make = |small, _, _: &mut Document| {
+            vec![
+                Inline::text(words(4), small),
+                Inline::tab(small),
+                Inline::text("AAAAAAAAAA", small),
+            ]
+        };
+        let paragraph = (minimal(), ParagraphProps::default(), make);
+        let mode = (CompatMode::Word2007, false);
+        let (layout, _) = lay_around_in(mode, paragraph, &middle, Vec::new());
+        assert_eq!(layout.lines.len(), 1);
         let mode = CompatMode::Word2013;
         assert_eq!(tab(mode, None, &middle, 4), Some((184.0, 216.0)));
         assert_eq!(tab(mode, Some(50.0), &middle, 4), Some((184.0, 216.0)));
