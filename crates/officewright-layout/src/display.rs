@@ -2083,8 +2083,9 @@ impl Painting<'_, '_, '_> {
                 );
                 painting.paint(lines, origin, out);
                 if let Some(page) = self.page {
-                    let lines = (self.document, inner, 0..inner.lines.len());
-                    past_lines(lines, origin, (page.width, page.height), self.fonts)
+                    let of = (self.document, paragraph);
+                    let lines = (inner, 0..inner.lines.len());
+                    past_lines(of, lines, origin, (page.width, page.height), self.fonts)
                         .report(self.fonts, self.location);
                 }
             }

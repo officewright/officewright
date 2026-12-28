@@ -2681,8 +2681,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .last()
             .map(|page| page_box(&self.setup_of(page.section), page.number).in_column(&area));
         if let Some(page) = page {
-            let placed = (self.document, layout, lines.clone());
-            past_lines(placed, origin, (page.width, page.height), self.fonts)
+            let of = (self.document, paragraph);
+            let placed = (layout, lines.clone());
+            past_lines(of, placed, origin, (page.width, page.height), self.fonts)
                 .report(self.fonts, &flowed.location);
         }
         // Bar tabs run through the paragraph's own space before and after, as far as the page
@@ -4376,8 +4377,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         );
                         painting.paint_with_space_before(lines.clone(), at, space, items);
                         anchored = painting.floats;
-                        let drawn = (self.document, &**layout, lines);
-                        past = past_lines(drawn, at, (page.width, page.height), self.fonts);
+                        let (of, drawn) = ((self.document, paragraph), (&**layout, lines));
+                        past = past_lines(of, drawn, at, (page.width, page.height), self.fonts);
                     }
                     (FramePart::Table(drawn, ends), _) => {
                         // The bands of a table the cut crosses, closed by the line below the
