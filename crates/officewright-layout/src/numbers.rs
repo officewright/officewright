@@ -1,5 +1,7 @@
 //! Numbers as text, in the formats of page numbers, fields and list labels.
 
+use std::ops::Range;
+
 use crate::ir::{FieldCase, NumberFormat};
 
 /// The marks of [`NumberFormat::Chicago`], in order; after the last they start again,
@@ -17,12 +19,13 @@ const CHICAGO_REPEATS: u32 = 30;
 /// references `E-number-formats` and `E-number-formats-letters` show).
 const MAX_LETTERS: u32 = 30;
 
-/// The most thousands a Roman numeral writes, as repeated `M`, so that no number makes a
-/// long text. Word writes 10000 as ten `M` (`E-number-formats-letters`) and 64999, 65000
-/// and 100000 as its error text (`E-number-formats-limits`, #707); where between 10001
-/// and 64999 it stops no reference shows yet, so the layout writes every number as a
-/// numeral, cut at this many thousands.
-const MAX_THOUSANDS: u32 = 64;
+/// The largest number written as a Roman numeral, its thousands as repeated `M`: Word
+/// writes 32767 as thirty-two `M` and `DCCLXVII`, and gives its error text from 32768 on,
+/// in capitals and small letters alike (`E-number-formats-roman`, cases 11 and 12, #707).
+/// The references show it for the switches `\* ROMAN` and `\* roman` only: that a page
+/// number in the format of its section stops at the same number, with the same text, is a
+/// hypothesis. No numeral is longer than 43 letters (31888).
+const MAX_ROMAN: u32 = 32_767;
 
 /// The largest number written in hex. Word writes 32768 as `8000` and 65536 as its error
 /// text (`E-number-formats-limits`, #707); that it stops after `FFFF`, the largest number
@@ -33,6 +36,59 @@ const MAX_HEX: u32 = 0xFFFF;
 /// article Q97591 (Word 97), whose limits for letters and Roman numerals Word's
 /// references show to be out of date, until a reference shows this one.
 const MAX_WORDS: u32 = 999_999;
+
+/// The largest number written in `chineseCounting`: MS-OI29500 2.1.548 o says that Word
+/// displays no value above it. A hypothesis until a reference of Word shows it.
+const MAX_CHINESE_COUNTING: u32 = 217_483_647;
+
+/// The largest number written in `chineseCountingThousand` and `chineseLegalSimplified`:
+/// MS-OI29500 2.1.548 j says that Word writes nothing after it. A hypothesis until a
+/// reference of Word shows it.
+const MAX_CHINESE_GROUPS: u32 = 999_999;
+
+/// The characters of `chineseCounting` for 0 to 9 (ECMA-376 Part 1, §17.18.59). The
+/// standard's list and the numFmt extensions of MS-DOCX (2.4) give U+25CB, a circle, for
+/// zero, though the standard's example is printed with U+3007.
+const CHINESE_COUNTING: [char; 10] = [
+    '\u{25CB}', '一', '二', '三', '四', '五', '六', '七', '八', '九',
+];
+
+/// The characters of a Chinese format that names the powers of ten.
+struct ChineseGroups {
+    /// 0 to 9.
+    digits: [char; 10],
+    /// The names of 10, 100, 1000 and 10,000.
+    ten: char,
+    hundred: char,
+    thousand: char,
+    ten_thousand: char,
+    /// The numbers in which a zero stands for the thousands they do not have.
+    zero_for_thousands: Range<u32>,
+}
+
+/// The characters of `chineseCountingThousand` (ECMA-376 Part 1, §17.18.59). For missing
+/// thousands the standard writes a zero from 10,000 to 100,000; Word does not
+/// (MS-OI29500 2.1.548 e).
+const CHINESE_THOUSANDS: ChineseGroups = ChineseGroups {
+    digits: ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'],
+    ten: '十',
+    hundred: '百',
+    thousand: '千',
+    ten_thousand: '万',
+    zero_for_thousands: 0..0,
+};
+
+/// The characters of `chineseLegalSimplified` (ECMA-376 Part 1, §17.18.59), whose digits
+/// begin at 0 (MS-OI29500 2.1.548 p). For 10,000 the standard has U+4E07 and Word U+842C
+/// (MS-OI29500 2.1.548 q).
+const CHINESE_LEGAL: ChineseGroups = ChineseGroups {
+    digits: ['零', '壹', '贰', '叁', '肆', '伍', '陆', '柒', '捌', '玖'],
+    ten: '拾',
+    hundred: '佰',
+    thousand: '仟',
+    ten_thousand: '\u{842C}',
+    zero_for_thousands: 10_000..100_000,
+};
 
 /// What Word writes for a number its format cannot represent.
 pub(crate) const UNREPRESENTABLE: &str = "Error! Number cannot be represented in specified format.";
@@ -70,7 +126,7 @@ impl Words {
 pub(crate) enum Written {
     /// As the format says.
     Text(String),
-    /// In decimal, since the layout does not write the format.
+    /// In decimal, since the layout does not write the format, or not this number in it.
     Decimal(String),
     /// Not at all: the format cannot represent the number, and Word writes
     /// [`UNREPRESENTABLE`] in a field.
@@ -81,7 +137,7 @@ pub(crate) enum Written {
 /// the report.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Departures {
-    /// In decimal, since the layout does not write the format.
+    /// In decimal, since the layout does not write the format, or not this number in it.
     pub(crate) unsupported: bool,
     /// In decimal, since the format cannot represent the number.
     pub(crate) unrepresentable: bool,
@@ -164,6 +220,9 @@ pub(crate) fn written(number: u32, format: &NumberFormat, words: Words) -> Writt
         NumberFormat::NumberInDash => format!("- {number} -"),
         NumberFormat::LowerLetter => return letters(number, false),
         NumberFormat::UpperLetter => return letters(number, true),
+        NumberFormat::LowerRoman | NumberFormat::UpperRoman if number > MAX_ROMAN => {
+            return Written::Unrepresentable;
+        }
         NumberFormat::LowerRoman => roman(number).to_lowercase(),
         NumberFormat::UpperRoman => roman(number),
         NumberFormat::Ordinal => match words {
@@ -188,6 +247,23 @@ pub(crate) fn written(number: u32, format: &NumberFormat, words: Words) -> Writt
         NumberFormat::Hex if number > MAX_HEX => return Written::Unrepresentable,
         NumberFormat::Hex => format!("{number:X}"),
         NumberFormat::Chicago => chicago(number),
+        NumberFormat::ChineseCounting if number > MAX_CHINESE_COUNTING => {
+            return Written::Unrepresentable;
+        }
+        NumberFormat::ChineseCounting => chinese_counting(number),
+        NumberFormat::ChineseCountingThousand | NumberFormat::ChineseLegalSimplified
+            if number > MAX_CHINESE_GROUPS =>
+        {
+            return Written::Unrepresentable;
+        }
+        // The standard has no form for 0. For 10 it gives 一十 (ECMA-376 Part 1,
+        // §17.18.59) where MS-DOCX 2.4 gives 十, which leaves its 一十一 to 一十九 in
+        // doubt too. These stay decimal until a reference of Word shows them.
+        NumberFormat::ChineseCountingThousand if matches!(number, 0 | 10..=19) => {
+            return Written::Decimal(number.to_string());
+        }
+        NumberFormat::ChineseCountingThousand => chinese_groups(number, &CHINESE_THOUSANDS),
+        NumberFormat::ChineseLegalSimplified => chinese_groups(number, &CHINESE_LEGAL),
         NumberFormat::Bullet | NumberFormat::None => String::new(),
         NumberFormat::Other(_) => return Written::Decimal(number.to_string()),
     };
@@ -243,8 +319,8 @@ fn letters(number: u32, upper: bool) -> Written {
     Written::Text(std::iter::repeat_n(letter, repeats as usize).collect())
 }
 
-/// `number` in capital Roman numerals, thousands as repeated `M` up to
-/// [`MAX_THOUSANDS`]; 0 as nothing, as Word writes it.
+/// `number`, at most [`MAX_ROMAN`], in capital Roman numerals, thousands as repeated `M`;
+/// 0 as nothing, as Word writes it.
 fn roman(number: u32) -> String {
     const PARTS: [(u32, &str); 13] = [
         (1000, "M"),
@@ -261,7 +337,7 @@ fn roman(number: u32) -> String {
         (4, "IV"),
         (1, "I"),
     ];
-    let mut rest = number.min(MAX_THOUSANDS * 1000 + 999);
+    let mut rest = number;
     let mut text = String::new();
     for (value, part) in PARTS {
         while rest >= value {
@@ -298,6 +374,78 @@ fn chicago(number: u32) -> String {
     let repeats = place / 4 + 1;
     let mark = CHICAGO.get(index).copied().unwrap_or('*');
     std::iter::repeat_n(mark, repeats as usize).collect()
+}
+
+/// `number` in `chineseCounting`: 一 to 九, 十, 十一 to 九十九, and from 100 on a character
+/// for each decimal digit, as in 一○一. Word's reference `generated/contract-zh` shows 1 to
+/// 8. The rest is a hypothesis until a reference shows it: it follows ECMA-376 Part 1,
+/// §17.18.59, for 11 to 19 and for whole tens its example (十一, 二十), since its steps,
+/// taken literally, would write 一十一 and 二十○.
+fn chinese_counting(number: u32) -> String {
+    let digit = |value: u32| CHINESE_COUNTING.get(value as usize);
+    if !(10..100).contains(&number) {
+        let digits = number.to_string();
+        return digits
+            .chars()
+            .filter_map(|ch| ch.to_digit(10).and_then(digit))
+            .collect();
+    }
+    let (tens, ones) = (number / 10, number % 10);
+    let mut text = String::new();
+    if tens > 1 {
+        text.extend(digit(tens));
+    }
+    text.push('十');
+    if ones > 0 {
+        text.extend(digit(ones));
+    }
+    text
+}
+
+/// `number`, at most [`MAX_CHINESE_GROUPS`], with the digit and the name of each of its
+/// powers of ten in the characters of `set`, by the steps of ECMA-376 Part 1, §17.18.59:
+/// 一百一十, 壹仟零壹拾. A zero stands for missing hundreds only from 1000 to 10,000 and for
+/// missing tens only from 100 to 1000, as those steps say, so that 1101 has none. Where
+/// the standard's examples differ from its steps (九九 for 99, 一百一 for 101) the steps
+/// hold. No reference of Word shows any of these numbers: all of it is a hypothesis until
+/// one does.
+fn chinese_groups(number: u32, set: &ChineseGroups) -> String {
+    let digit = |value: u32| set.digits.get(value as usize);
+    let mut text = String::new();
+    if number == 0 {
+        text.extend(digit(0));
+        return text;
+    }
+    let ten_thousands = number / 10_000;
+    if ten_thousands > 0 {
+        // 100,000 is ten ten thousands, 一十万.
+        if ten_thousands >= 10 {
+            text.extend(digit(ten_thousands / 10));
+            text.push(set.ten);
+        }
+        if ten_thousands % 10 > 0 {
+            text.extend(digit(ten_thousands % 10));
+        }
+        text.push(set.ten_thousand);
+    }
+    let groups = [
+        (1000, set.thousand, &set.zero_for_thousands),
+        (100, set.hundred, &(1000..10_000)),
+        (10, set.ten, &(100..1000)),
+    ];
+    for (size, name, zero) in groups {
+        let count = number / size % 10;
+        if count > 0 {
+            text.extend(digit(count));
+            text.push(name);
+        } else if number % size > 0 && zero.contains(&number) {
+            text.extend(digit(0));
+        }
+    }
+    if number % 10 > 0 {
+        text.extend(digit(number % 10));
+    }
+    text
 }
 
 /// The English words of 0 to 19.
@@ -756,6 +904,9 @@ mod tests {
             DollarText,
             Hex,
             Chicago,
+            ChineseCounting,
+            ChineseCountingThousand,
+            ChineseLegalSimplified,
             Bullet,
             None,
             Other("hebrew1".into()),
@@ -766,9 +917,12 @@ mod tests {
 
     #[test]
     fn large_numbers_stay_short() {
-        // 64 thousands and 30 marks at most: 4294967295 is the 15th place of the 120 marks.
-        assert!(text(u32::MAX, NumberFormat::UpperRoman).len() < 100);
+        // 30 marks at most: 4294967295 is the 15th place of the 120 marks.
         assert_eq!(text(u32::MAX, NumberFormat::Chicago), "\u{2021}".repeat(4));
+        assert_eq!(
+            written(u32::MAX, &NumberFormat::UpperRoman, Words::English),
+            Written::Unrepresentable
+        );
         assert_eq!(
             written(u32::MAX, &NumberFormat::Hex, Words::English),
             Written::Unrepresentable
@@ -868,6 +1022,47 @@ mod tests {
         }
     }
 
+    /// Roman numerals as Word's references write them: `E-number-formats-roman` at its
+    /// cases 01, 04, 09, 11, 12 and 18, `E-number-formats-limits`, which has capitals
+    /// only, at 64999, 65000 and 100000 (#707).
+    #[test]
+    fn roman_numerals_stop_after_32767() {
+        let cases = [
+            (10_001, Some("MMMMMMMMMMI")),
+            (16_383, Some("MMMMMMMMMMMMMMMMCCCLXXXIII")),
+            (31_888, Some("MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMDCCCLXXXVIII")),
+            (32_767, Some("MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMDCCLXVII")),
+            (32_768, None),
+            (64_000, None),
+            (64_999, None),
+            (65_000, None),
+            (100_000, None),
+        ];
+        for (number, word) in cases {
+            for (format, word) in [
+                (NumberFormat::UpperRoman, word.map(str::to_owned)),
+                (NumberFormat::LowerRoman, word.map(str::to_lowercase)),
+            ] {
+                assert_eq!(
+                    written(number, &format, Words::English),
+                    word.map_or(Written::Unrepresentable, Written::Text),
+                    "{number} in {format:?}"
+                );
+            }
+        }
+        // A list label or a note writes such a number in decimal and says so.
+        assert_eq!(
+            number_text(32_768, &NumberFormat::UpperRoman, None),
+            (
+                "32768".to_owned(),
+                Departures {
+                    unrepresentable: true,
+                    ..Departures::default()
+                }
+            )
+        );
+    }
+
     /// Hex as Word's reference `E-number-formats-limits` writes it, cases 03 to 05 (#707):
     /// 32767 and 32768 in hex digits, 65536 not at all; 65535 as `FFFF` follows `MAX_HEX`,
     /// whose limit between them is a hypothesis.
@@ -922,6 +1117,211 @@ mod tests {
         assert_eq!(
             number_text(121, &NumberFormat::Chicago, None),
             ("*".to_owned(), Departures::default())
+        );
+    }
+
+    /// The numbers at the boundaries of the Chinese formats, each as `chineseCounting`,
+    /// `chineseCountingThousand` and `chineseLegalSimplified` write it. Word's reference
+    /// `generated/contract-zh` shows 1 to 8 in the first; the rest follows ECMA-376
+    /// Part 1, §17.18.59, and MS-OI29500 2.1.548, hypotheses until a reference shows them.
+    #[test]
+    fn chinese_numbers_are_written_as_the_standard_and_microsoft_s_notes_say() {
+        let of = |text: &str| match text.strip_prefix("decimal ") {
+            Some(number) => Written::Decimal(number.to_owned()),
+            None if text == UNREPRESENTABLE => Written::Unrepresentable,
+            None => Written::Text(text.to_owned()),
+        };
+        let error = UNREPRESENTABLE;
+        let cases = [
+            (0, "\u{25CB}", "decimal 0", "零"),
+            (1, "一", "一", "壹"),
+            (2, "二", "二", "贰"),
+            (3, "三", "三", "叁"),
+            (4, "四", "四", "肆"),
+            (5, "五", "五", "伍"),
+            (6, "六", "六", "陆"),
+            (7, "七", "七", "柒"),
+            (8, "八", "八", "捌"),
+            (9, "九", "九", "玖"),
+            (10, "十", "decimal 10", "壹拾"),
+            (11, "十一", "decimal 11", "壹拾壹"),
+            (19, "十九", "decimal 19", "壹拾玖"),
+            (20, "二十", "二十", "贰拾"),
+            (21, "二十一", "二十一", "贰拾壹"),
+            (99, "九十九", "九十九", "玖拾玖"),
+            (100, "一\u{25CB}\u{25CB}", "一百", "壹佰"),
+            (101, "一\u{25CB}一", "一百零一", "壹佰零壹"),
+            (110, "一一\u{25CB}", "一百一十", "壹佰壹拾"),
+            (1000, "一\u{25CB}\u{25CB}\u{25CB}", "一千", "壹仟"),
+            (1001, "一\u{25CB}\u{25CB}一", "一千零一", "壹仟零壹"),
+            (1010, "一\u{25CB}一\u{25CB}", "一千零一十", "壹仟零壹拾"),
+            (9999, "九九九九", "九千九百九十九", "玖仟玖佰玖拾玖"),
+            (
+                10_000,
+                "一\u{25CB}\u{25CB}\u{25CB}\u{25CB}",
+                "一万",
+                "壹\u{842C}",
+            ),
+            (
+                999_999,
+                "九九九九九九",
+                "九十九万九千九百九十九",
+                "玖拾玖\u{842C}玖仟玖佰玖拾玖",
+            ),
+            (
+                1_000_000,
+                "一\u{25CB}\u{25CB}\u{25CB}\u{25CB}\u{25CB}\u{25CB}",
+                error,
+                error,
+            ),
+            (217_483_647, "二一七四八三六四七", error, error),
+            (217_483_648, error, error, error),
+            (u32::MAX, error, error, error),
+        ];
+        for (number, counting, thousand, legal) in cases {
+            for (format, expected) in [
+                (NumberFormat::ChineseCounting, counting),
+                (NumberFormat::ChineseCountingThousand, thousand),
+                (NumberFormat::ChineseLegalSimplified, legal),
+            ] {
+                assert_eq!(
+                    written(number, &format, Words::English),
+                    of(expected),
+                    "{number} in {format:?}"
+                );
+            }
+        }
+    }
+
+    /// Where the steps of ECMA-376 Part 1, §17.18.59, write a zero for the powers of ten a
+    /// number does not have: for the hundreds only below 10,000 and for the tens only
+    /// below 1000, and for the thousands only in `chineseLegalSimplified`, since Word
+    /// leaves that zero out in `chineseCountingThousand` (MS-OI29500 2.1.548 e). 105, 1005
+    /// and 10,005 are the standard's own samples. Hypotheses until a reference shows them.
+    #[test]
+    fn a_zero_stands_for_missing_powers_of_ten_where_the_standard_says() {
+        let cases = [
+            (105, "一百零五", "壹佰零伍"),
+            (1005, "一千零五", "壹仟零伍"),
+            (1100, "一千一百", "壹仟壹佰"),
+            (1101, "一千一百一", "壹仟壹佰壹"),
+            (10_005, "一万五", "壹\u{842C}零伍"),
+            (10_010, "一万一十", "壹\u{842C}零壹拾"),
+            (10_100, "一万一百", "壹\u{842C}零壹佰"),
+            (11_005, "一万一千五", "壹\u{842C}壹仟伍"),
+            (50_000, "五万", "伍\u{842C}"),
+            (100_000, "一十万", "壹拾\u{842C}"),
+            (100_005, "一十万五", "壹拾\u{842C}伍"),
+            (120_000, "一十二万", "壹拾贰\u{842C}"),
+        ];
+        for (number, thousand, legal) in cases {
+            assert_eq!(
+                chinese_groups(number, &CHINESE_THOUSANDS),
+                thousand,
+                "{number}"
+            );
+            assert_eq!(chinese_groups(number, &CHINESE_LEGAL), legal, "{number}");
+        }
+    }
+
+    /// The code points ECMA-376 Part 1, §17.18.59, lists, but for the ten thousand of
+    /// `chineseLegalSimplified`, for which Word has U+842C (MS-OI29500 2.1.548 q). Other
+    /// characters look like some of them, as U+3007 does like U+25CB.
+    #[test]
+    fn chinese_numbers_use_the_characters_the_standard_lists() {
+        let points = |text: String| text.chars().map(u32::from).collect::<Vec<_>>();
+        let ones = [
+            0x4E00, 0x4E8C, 0x4E09, 0x56DB, 0x4E94, 0x516D, 0x4E03, 0x516B, 0x4E5D,
+        ];
+        let legal_ones = [
+            0x58F9, 0x8D30, 0x53C1, 0x8086, 0x4F0D, 0x9646, 0x67D2, 0x634C, 0x7396,
+        ];
+        assert_eq!(
+            points(text(123_456_789, NumberFormat::ChineseCounting)),
+            ones
+        );
+        assert_eq!(
+            points(text(100, NumberFormat::ChineseCounting)),
+            [0x4E00, 0x25CB, 0x25CB]
+        );
+        assert_eq!(points(text(10, NumberFormat::ChineseCounting)), [0x5341]);
+        for (number, (one, legal_one)) in (1..).zip(ones.into_iter().zip(legal_ones)) {
+            assert_eq!(
+                points(text(number, NumberFormat::ChineseCountingThousand)),
+                [one]
+            );
+            assert_eq!(
+                points(text(number, NumberFormat::ChineseLegalSimplified)),
+                [legal_one]
+            );
+        }
+        assert_eq!(
+            points(text(11_110, NumberFormat::ChineseCountingThousand)),
+            [
+                0x4E00, 0x4E07, 0x4E00, 0x5343, 0x4E00, 0x767E, 0x4E00, 0x5341
+            ]
+        );
+        assert_eq!(
+            points(text(11_110, NumberFormat::ChineseLegalSimplified)),
+            [
+                0x58F9, 0x842C, 0x58F9, 0x4EDF, 0x58F9, 0x4F70, 0x58F9, 0x62FE
+            ]
+        );
+        assert_eq!(
+            points(text(101, NumberFormat::ChineseCountingThousand)),
+            [0x4E00, 0x767E, 0x96F6, 0x4E00]
+        );
+        assert_eq!(
+            points(text(0, NumberFormat::ChineseLegalSimplified)),
+            [0x96F6]
+        );
+    }
+
+    #[test]
+    fn the_report_names_only_the_chinese_numbers_written_in_decimal() {
+        let none = Departures::default();
+        let unsupported = Departures {
+            unsupported: true,
+            ..none
+        };
+        let unrepresentable = Departures {
+            unrepresentable: true,
+            ..none
+        };
+        let departures = |number, format| number_text(number, &format, Some("zh-CN")).1;
+        for number in (0..=130).chain([1000, 1010, 9999, 10_000, 999_999]) {
+            assert_eq!(
+                departures(number, NumberFormat::ChineseCounting),
+                none,
+                "{number}"
+            );
+            assert_eq!(
+                departures(number, NumberFormat::ChineseLegalSimplified),
+                none,
+                "{number}"
+            );
+            let decimal = matches!(number, 0 | 10..=19);
+            assert_eq!(
+                departures(number, NumberFormat::ChineseCountingThousand),
+                if decimal { unsupported } else { none },
+                "{number}"
+            );
+        }
+        // A number past a format's end, and a format the layout does not write.
+        for format in [
+            NumberFormat::ChineseCounting,
+            NumberFormat::ChineseCountingThousand,
+            NumberFormat::ChineseLegalSimplified,
+        ] {
+            assert_eq!(
+                number_text(u32::MAX, &format, None),
+                (u32::MAX.to_string(), unrepresentable),
+                "{format:?}"
+            );
+        }
+        assert_eq!(
+            number_text(3, &NumberFormat::Other("taiwaneseCounting".into()), None),
+            ("3".to_owned(), unsupported)
         );
     }
 

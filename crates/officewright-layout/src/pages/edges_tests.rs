@@ -10,11 +10,11 @@ use super::paginate;
 use crate::ReportKind;
 use crate::fonts::Fonts;
 use crate::ir::{
-    AnchoredObject, Block, Border, Cell, CellVerticalAlign, Document, Field, FieldKind,
-    HeaderFooterSet, HorizontalAnchor, HorizontalPlacement, HorizontalReference, ImageData,
-    ImageFormat, Indent, Inline, InlineObject, Insets, LineSpacing, Margins, Note, NoteKind,
-    ObjectContent, PageSetup, Paragraph, ParagraphProps, Picture, Row, RowHeight, RunFonts,
-    RunStyle, RunStyleId, Section, Shape, ShapeGeometry, ShapeLine, Size, Spacing, Table,
+    AnchoredObject, Block, Border, Cell, CellVerticalAlign, CompatMode, Document, DocumentSettings,
+    Field, FieldKind, HeaderFooterSet, HorizontalAnchor, HorizontalPlacement, HorizontalReference,
+    ImageData, ImageFormat, Indent, Inline, InlineObject, Insets, LineSpacing, Margins, Note,
+    NoteKind, ObjectContent, PageSetup, Paragraph, ParagraphProps, Picture, Row, RowHeight,
+    RunFonts, RunStyle, RunStyleId, Section, Shape, ShapeGeometry, ShapeLine, Size, Spacing, Table,
     TableLayout, TableProps, TextBox, Underline, VerticalAnchor, VerticalPlacement,
     VerticalReference,
 };
@@ -24,7 +24,16 @@ use crate::testing::{book, minimal};
 /// A document whose one section holds the blocks `make` gives, on pages with a bottom margin
 /// of `bottom`.
 fn document(bottom: f64, make: impl FnOnce(RunStyleId, &mut Document) -> Vec<Block>) -> Document {
-    let mut document = Document::default();
+    document_in(CompatMode::Word2007, bottom, make)
+}
+
+/// [`document`] in the compatibility mode `mode`.
+fn document_in(
+    mode: CompatMode,
+    bottom: f64,
+    make: impl FnOnce(RunStyleId, &mut Document) -> Vec<Block>,
+) -> Document {
+    let mut document = Document::new(DocumentSettings::default().with_compat_mode(mode));
     let style = document.add_run_style(
         RunStyle::default()
             .with_fonts(RunFonts::new("Officewright Test"))
@@ -90,7 +99,12 @@ fn row(
 }
 
 fn picture(document: &mut Document, rotation: f64) -> ObjectContent {
-    let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+    picture_in(ImageFormat::Png, document, rotation)
+}
+
+/// [`picture`] in `format`.
+fn picture_in(format: ImageFormat, document: &mut Document, rotation: f64) -> ObjectContent {
+    let image = document.add_image(ImageData::new(format, &b"not read here"[..]));
     ObjectContent::Picture(Picture::new(image).with_rotation(rotation))
 }
 
@@ -346,6 +360,35 @@ fn a_picture_in_a_line_is_measured_as_it_is_turned() {
         });
         let expected = edge.map(at_first).unwrap_or_default();
         assert_eq!(past(&document), expected, "{size:?} {rotation}");
+    }
+}
+
+#[test]
+fn a_picture_turned_by_a_quarter_is_measured_in_the_room_of_its_turned_frame() {
+    // In Word 2013's mode, and in Word 2007's, where the upright frame has the place in the
+    // line. The place is from the top margin at 20 and `start` right of the left margin at 20.
+    for (size, start, rotation, modern, older) in [
+        // From 60 to 80 across and 20 to 270 down; or the middle at 185, 30, and 125 pt up.
+        ((250.0, 20.0), 40.0, 90.0, Some("bottom"), Some("top")),
+        // From 198 to 298, or from 213 to 313.
+        ((130.0, 100.0), 178.0, 90.0, None, Some("right")),
+        // From 202 to 302, or from 217 to 317.
+        ((130.0, 100.0), 182.0, -90.0, Some("right"), Some("right")),
+        // From 172 to 302, or from 157 to 287.
+        ((100.0, 130.0), 152.0, 90.0, Some("right"), None),
+    ] {
+        for (mode, edge) in [
+            (CompatMode::Word2013, modern),
+            (CompatMode::Word2010, modern),
+            (CompatMode::Word2007, older),
+        ] {
+            let document = document_in(mode, 20.0, |style, document| {
+                let content = picture(document, rotation);
+                vec![in_line((style, content), size, start, [0.0; 4])]
+            });
+            let expected = edge.map(at_first).unwrap_or_default();
+            assert_eq!(past(&document), expected, "{size:?} {start} {mode:?}");
+        }
     }
 }
 
@@ -721,5 +764,43 @@ fn a_floating_picture_wholly_outside_its_page_is_reported() {
         });
         let expected = if named { at_first("off") } else { vec![] };
         assert_eq!(past(&document), expected, "{at:?} {rotation}");
+    }
+}
+
+#[test]
+fn emf_and_wmf_pictures_are_measured_as_they_are_drawn_upright() {
+    for (format, in_line_at, in_cell, floats) in [
+        (ImageFormat::Png, "bottom", Some("bottom"), None),
+        (ImageFormat::Emf, "right", None, Some("off")),
+        (ImageFormat::Wmf, "right", None, Some("off")),
+    ] {
+        // 250 by 20 in a line: upright from 60 to 310 across, turned from 20 to 270 down.
+        let document = document_in(CompatMode::Word2013, 20.0, |style, document| {
+            let content = picture_in(format.clone(), document, 90.0);
+            vec![in_line((style, content), (250.0, 20.0), 40.0, [0.0; 4])]
+        });
+        assert_eq!(past(&document), at_first(in_line_at), "{format:?}");
+        // At the bottom of a row that ends 20 above the foot of the page, 52 wide and 10 high
+        // or, turned in the room of its upright frame, 52 high about the same middle.
+        let document = document_in(CompatMode::Word2007, 20.0, |style, document| {
+            let size = Size::new(Pt(52.0), Pt(10.0));
+            let object = InlineObject::new(picture_in(format.clone(), document, 90.0), size);
+            let content = vec![holding(
+                style,
+                ParagraphProps::default(),
+                Inline::Object(object),
+            )];
+            vec![row((0.0, 100.0, 160.0), CellVerticalAlign::Bottom, content).into()]
+        });
+        let expected = in_cell.map(at_first).unwrap_or_default();
+        assert_eq!(past(&document), expected, "{format:?}");
+        // 40 by 20, floating 12 below the page: a corner of it turned by 60 degrees shows.
+        let document = document_in(CompatMode::Word2013, 20.0, |style, document| {
+            let content = picture_in(format.clone(), document, 60.0);
+            let object = floating(content, (40.0, 20.0), (100.0, 212.0));
+            vec![holding(style, exact(), object)]
+        });
+        let expected = floats.map(at_first).unwrap_or_default();
+        assert_eq!(past(&document), expected, "{format:?}");
     }
 }
