@@ -5,15 +5,15 @@
 //! HarfRust (pinned at 0.16.0) reads `GSUB`, `GPOS` and `GDEF` lazily, and checks nothing
 //! before: HarfBuzz checks a table within a budget and drops it when the check takes more,
 //! HarfRust only drops a lookup whose reading uses up an allowance of its own, of 4 to 128
-//! million steps for the three tables of a face together. The first time HarfRust applies a lookup, it reads every
-//! subtable of it (`LookupInfo::new`, `SubtableInfo::new`) and walks what each subtable's
-//! offsets lead to: the coverage, every pair-value record of every pair set, every rule of
-//! every rule set and, for each rule of a class-based context, every glyph of its class
-//! definition. When it first shapes, it also walks the coverage of every mark glyph set of
-//! `GDEF` (`GdefCache::new`). Lookups, subtables, pair sets and coverages may be shared
-//! through offsets, and HarfRust walks a shared one again for each reference, so a few
-//! kilobytes can ask for billions of steps. And every subtable a glyph may match costs
-//! time again for each glyph of each run.
+//! million steps for the three tables of a face together. The first time HarfRust applies a
+//! lookup, it reads every subtable of it (`build_lookup_at`, `Source::build`) and walks what
+//! each subtable's offsets lead to: the coverage, every pair-value record of every pair set,
+//! every rule of every rule set and, for each rule of a class-based context, every glyph of
+//! its class definition. When it first shapes, it also walks the coverage of every mark glyph
+//! set of `GDEF` (`CachedGdef::new`). Lookups, subtables, pair sets and coverages may be
+//! shared through offsets, and HarfRust walks a shared one again for each reference, so a few
+//! kilobytes can ask for billions of steps. And every subtable a glyph may match costs time
+//! again for each glyph of each run.
 //!
 //! This module counts those walks as HarfRust 0.14.0 makes them; what 0.16.0 walks beyond
 //! them, such as the glyphs each rule lists, its allowance bounds. There are three limits per
@@ -564,12 +564,12 @@ impl<'a> Counter<'a> {
                 // Contexts by classes: every rule, the class definition's glyphs for each,
                 // and every rule again for the rule sets' digests.
                 (true, 5, 2) | (false, 7, 2) => {
-                    let class_def = self.offset(at, 4).map_or(0, |at| self.class_def(at));
+                    let class_def = self.class_def_at(at, 4);
                     self.class_rules(at, 6, 8, class_def)
                 }
                 (true, 6, 2) | (false, 8, 2) => {
-                    let input = self.offset(at, 6).map_or(0, |at| self.class_def(at));
-                    let ahead = self.offset(at, 8).map_or(0, |at| self.class_def(at));
+                    let input = self.class_def_at(at, 6);
+                    let ahead = self.class_def_at(at, 8);
                     self.class_rules(at, 10, 12, input.max(ahead))
                 }
                 // Contexts by coverages: the first two.
@@ -668,6 +668,14 @@ impl<'a> Counter<'a> {
         }
     }
 
+    /// The glyphs of the class definition an offset at `at + field` leads to: none for a
+    /// null one, which leaves every glyph in class 0.
+    fn class_def_at(&mut self, at: usize, field: usize) -> u64 {
+        self.offset(at, field)
+            .filter(|&class_def| class_def != at)
+            .map_or(0, |class_def| self.class_def(class_def))
+    }
+
     /// The glyphs of the class definition at `at`, which HarfRust walks one by one.
     fn class_def(&mut self, at: usize) -> u64 {
         if let Some(&glyphs) = self.class_defs.get(&at) {
@@ -705,8 +713,8 @@ impl<'a> Counter<'a> {
     }
 
     /// The structure an `Offset16` at `at + field` leads to, from `at`; `None` when the
-    /// table does not hold the offset. Offset 0 leads to `at` itself: read-fonts reads
-    /// most offsets of layout tables as never null, and so does HarfRust.
+    /// table does not hold the offset. Offset 0 leads to `at` itself, as HarfRust reads those
+    /// of lookups and subtables; it reads every other one as leading nowhere.
     fn offset(&self, at: usize, field: usize) -> Option<usize> {
         let offset = u16_at(self.table, at.checked_add(field)?)?;
         Some(at.saturating_add(usize::from(offset)))
@@ -981,6 +989,31 @@ mod tests {
         };
         assert!(within(b"GSUB", &shared(5, 1, 1, &context(126))));
         assert!(!within(b"GSUB", &shared(5, 1, 1, &context(127))));
+    }
+
+    #[test]
+    fn a_null_class_definition_is_no_work() {
+        // Issue #1056: read as an offset, it leads to the subtable, which has the format of a
+        // class definition by ranges, one of them of 65,535 glyphs here. One rule set lists
+        // a rule 127 times.
+        let rules = |rule: &[u16]| [&[127][..], &[2 + 2 * 127; 127], rule].concat();
+        let by_ranges = [2, 1, 0, 65_534, 1];
+        // Coverage at 10, class definition at 18, the rule set at 28.
+        let plain = |classes: u16| {
+            let head = [2, 10, classes, 1, 28, 1, 1, 2, 0];
+            be(&[&head[..], &by_ranges, &rules(&[1, 0])].concat())
+        };
+        assert!(!within(b"GSUB", &shared(5, 1, 1, &plain(18))));
+        assert!(within(b"GSUB", &shared(5, 1, 1, &plain(0))));
+        // The classes of the glyphs before, taken and after; coverage at 14, class definition
+        // at 24, the rule set at 34.
+        let chained = |taken: u16, after: u16| {
+            let head = [2, 14, 0, taken, after, 1, 34, 1, 1, 2, 0, 0];
+            be(&[&head[..], &by_ranges, &rules(&[0, 1, 0, 0])].concat())
+        };
+        assert!(!within(b"GPOS", &shared(8, 1, 1, &chained(24, 0))));
+        assert!(!within(b"GPOS", &shared(8, 1, 1, &chained(0, 24))));
+        assert!(within(b"GPOS", &shared(8, 1, 1, &chained(0, 0))));
     }
 
     #[test]
