@@ -287,6 +287,12 @@ impl Document {
     /// assert_eq!(err.to_string(), "run_styles[0].size: NaN is not a finite length");
     /// ```
     pub fn validate(&self) -> Result<()> {
+        self.validated().map(|_| ())
+    }
+
+    /// Checks the document as [`validate`](Self::validate) does, and gives the crop of every
+    /// picture that has one, with its image.
+    pub(crate) fn validated(&self) -> Result<Vec<(ImageId, Crop)>> {
         let mut checker = Checker::new(self);
         checker.visit("settings", &self.settings)?;
         checker.visit("fonts", &self.fonts)?;
@@ -302,7 +308,8 @@ impl Document {
         if self.sections.is_empty() {
             return Err(checker.error("has no section"));
         }
-        checker.visit("sections", &self.sections)
+        checker.visit("sections", &self.sections)?;
+        Ok(checker.into_crops())
     }
 
     /// Brings the values that a document may hold, but Word does not accept, within

@@ -64,6 +64,15 @@ ir_struct! {
         /// Whether the picture is mirrored top to bottom.
         copy flip_vertical: bool => with_flip_vertical;
     }
+    check note_crop;
+}
+
+/// Notes the picture's crop for [`Document::validated`](super::Document::validated).
+fn note_crop(picture: &Picture, checker: &mut Checker<'_>) -> Result<()> {
+    if let Some(crop) = picture.crop {
+        checker.add_crop(picture.image, crop);
+    }
+    Ok(())
 }
 
 impl Picture {

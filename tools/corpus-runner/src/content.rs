@@ -2949,7 +2949,7 @@ pub(crate) mod tests {
             ),
             (
                 "rotated text box",
-                "cropped, turned or mirrored pictures are drawn whole and upright",
+                "turned or mirrored pictures are drawn upright and not mirrored",
             ),
             (
                 "picture format",

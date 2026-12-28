@@ -226,8 +226,9 @@ pub(crate) fn report_list_formats(counters: &Counters, fonts: &mut Fonts<'_>) {
             ReportKind::ValueClamped,
             location,
             format!(
-                "list labels, and the templates they are written from, longer than {} \
-                 characters are cut there",
+                "list labels longer than {} characters are cut to that length, and the templates \
+                 they are written from are read up to {} characters",
+                crate::lists::MAX_SHOWN_CHARS,
                 crate::lists::MAX_LABEL_CHARS
             ),
         );
@@ -592,17 +593,21 @@ struct Totals {
 
 impl Totals {
     /// The counts of a document of `pages` pages, `by_section` of them in each section of
-    /// `document`: all of them, but one less when the first section has a title page and
-    /// numbers its pages from 0 (MS-OI29500 2.1.489 a). A section counts the page it starts
+    /// `document`: all of them, but one less when the first section has a title page numbered
+    /// 0 (MS-OI29500 2.1.489 a; an odd start raises that number to 1, and the title page then
+    /// counts, a hypothesis like the raise itself). A section counts the page it starts
     /// on when it is continuous, as the section before does (Word's render of
     /// `E-section-continuous-title.docx`; that a section whose first text goes on to the
-    /// next page starts there is a hypothesis, see `add_page`), and the blank page of its
-    /// odd or even start, a hypothesis until Word shows it (#298).
+    /// next page starts there is a hypothesis, see `add_page`). The blank page of an odd or
+    /// even start counts in the pages of the document but in no section's (Word's render
+    /// of `E-section-restart-parity.docx`).
     fn of(pages: usize, by_section: &[u32], document: &Document) -> Self {
         let count = |section: usize| by_section.get(section).copied().unwrap_or(0);
         let all = u32::try_from(pages).unwrap_or(u32::MAX);
         let less = document.sections().first().is_some_and(|section| {
-            section.title_page() && section.page_numbering().start() == Some(0)
+            section.title_page()
+                && section.page_numbering().start() == Some(0)
+                && section.start() != SectionStart::OddPage
         });
         Self {
             pages: all.saturating_sub(u32::from(less)),
@@ -1676,22 +1681,18 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // An odd or even start whose first page would have a number of the wrong parity
         // raises the number by one. The skipped number becomes a blank page only when the
         // section continues the numbering of the one before; the first section, and one
-        // that starts its numbering again, start on the next page, numbered one more
-        // (Word's renders of `E-section-odd.docx` and `E-section-odd-first.docx`, #301).
-        // Numbering that starts again at 0 is laid out as before those renders until Word
-        // shows it (#298): its number is not raised, and after the first section the
-        // skipped number is a blank page.
-        let raises = section
-            .page_numbering()
-            .start()
-            .is_some_and(|start| start > 0);
+        // that starts its numbering again, at 0 too, start on the next page, numbered one
+        // more (Word's renders of `E-section-odd.docx`, `E-section-odd-first.docx` and
+        // `E-section-restart-parity.docx`; that a first section numbered from 0 does so is
+        // a hypothesis).
+        let restarts = section.page_numbering().start().is_some();
         let wrong_parity = match section.start() {
             SectionStart::OddPage => self.next_number % 2 == 0,
             SectionStart::EvenPage => self.next_number % 2 == 1,
             _ => false,
         };
         let Some(current) = self.pages.last() else {
-            if wrong_parity && (raises || section.page_numbering().start().is_none()) {
+            if wrong_parity {
                 self.next_number = self.next_number.saturating_add(1);
             }
             self.new_page(index, section.page())?;
@@ -1718,7 +1719,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             }
             SectionStart::EvenPage | SectionStart::OddPage => {
                 if wrong_parity {
-                    if raises {
+                    if restarts {
                         self.next_number = self.next_number.saturating_add(1);
                     } else {
                         self.add_page(index, section.page(), true)?;
@@ -3159,14 +3160,18 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         for mut page in pages {
             // A page counts for its own section, and for every continuous one that starts
             // on it: Word's render of `E-section-continuous-title.docx` counts the page a
-            // continuous section starts on in that section's SECTIONPAGES as well.
+            // continuous section starts on in that section's SECTIONPAGES as well. A blank
+            // page before an odd or even start counts for none
+            // (`E-section-restart-parity.docx`).
             let last = self.last_section(&page);
-            for taken in self
-                .taken_by_section
-                .get_mut(page.section..=last)
-                .unwrap_or_default()
-            {
-                *taken = taken.saturating_add(1);
+            if !page.blank {
+                for taken in self
+                    .taken_by_section
+                    .get_mut(page.section..=last)
+                    .unwrap_or_default()
+                {
+                    *taken = taken.saturating_add(1);
+                }
             }
             self.taken += 1;
             // Its footnotes, now that nothing can add to them; their layouts are not needed
@@ -10551,15 +10556,55 @@ mod tests {
             let odd = document(|style| vec![section(style, SectionStart::OddPage, restart)]);
             assert_eq!(summary(&odd), [(0, number, false)], "{restart:?}");
         }
-        // Numbering that starts again at 0 is laid out as before #301 until Word shows it
-        // (#298): not raised in the first section, a blank page in a later one.
+        // Numbering that starts again at 0 is raised like any other, with no blank page
+        // (E-section-restart-parity).
         let zero = document(|style| {
             vec![
                 section(style, SectionStart::OddPage, Some(0)),
                 section(style, SectionStart::OddPage, Some(0)),
             ]
         });
-        assert_eq!(summary(&zero), [(0, 0, false), (1, 0, true), (1, 1, false)]);
+        assert_eq!(summary(&zero), [(0, 1, false), (1, 1, false)]);
+    }
+
+    #[test]
+    fn a_blank_page_counts_in_the_document_s_pages_and_in_no_section_s() {
+        use crate::ir::FieldKind;
+        // E-section-restart-parity: "page PAGE of NUMPAGES, SECTIONPAGES in this section"
+        // after a section restarted at 5 on an even page, then one that continues the
+        // numbering on an even page, behind a blank page.
+        let document = document(|style| {
+            let section = |start, restart, pages: usize| {
+                let footer = vec![fields(
+                    style,
+                    vec![
+                        FieldKind::Page,
+                        FieldKind::NumPages,
+                        FieldKind::SectionPages,
+                    ],
+                )];
+                let blocks = (0..pages)
+                    .map(|_| lines(style, 1, spacing(0.0, 0.0).with_page_break_before(true)));
+                Section::new(close_frames())
+                    .with_start(start)
+                    .with_page_numbering(crate::ir::PageNumbering::default().with_start(restart))
+                    .with_footers(HeaderFooterSet::default().with_primary(footer))
+                    .with_blocks(blocks.collect::<Vec<_>>())
+            };
+            vec![
+                section(SectionStart::NextPage, None, 1),
+                section(SectionStart::EvenPage, Some(5), 1),
+                section(SectionStart::EvenPage, None, 2),
+            ]
+        });
+        let (laid, _) = laid(&document, 100);
+        let footers: Vec<String> = laid
+            .expect("pages")
+            .pages
+            .iter()
+            .map(|page| texts(page).first().cloned().unwrap_or_default())
+            .collect();
+        assert_eq!(footers, ["151", "651", "", "852", "952"]);
     }
 
     #[test]
@@ -14143,39 +14188,45 @@ mod tests {
     #[test]
     fn numpages_leaves_out_a_title_page_numbered_0() {
         use crate::ir::{Field, FieldKind, PageNumbering};
-        let document = document(|style| {
-            let footer = vec![
-                Paragraph::new(style)
-                    .with_inlines([Inline::Field(Field::new(FieldKind::NumPages, style))])
-                    .into(),
-            ];
-            vec![
-                Section::new(close_frames())
-                    .with_title_page(true)
-                    .with_page_numbering(PageNumbering::default().with_start(Some(0)))
-                    .with_footers(
-                        HeaderFooterSet::default()
-                            .with_first(footer.clone())
-                            .with_primary(footer),
-                    )
-                    .with_blocks(
-                        (0..3)
-                            .map(|_| {
-                                lines(style, 1, spacing(0.0, 0.0).with_page_break_before(true))
-                            })
-                            .collect::<Vec<Block>>(),
-                    ),
-            ]
-        });
-        let (laid, _) = laid(&document, 100);
-        let laid = laid.expect("pages");
-        let numbers: Vec<u32> = laid.pages.iter().map(|page| page.number).collect();
-        assert_eq!(numbers, [0, 1, 2]);
-        assert!(
-            laid.pages
+        let pages = |start: SectionStart| {
+            let document = document(|style| {
+                let footer = vec![
+                    Paragraph::new(style)
+                        .with_inlines([Inline::Field(Field::new(FieldKind::NumPages, style))])
+                        .into(),
+                ];
+                vec![
+                    Section::new(close_frames())
+                        .with_start(start)
+                        .with_title_page(true)
+                        .with_page_numbering(PageNumbering::default().with_start(Some(0)))
+                        .with_footers(
+                            HeaderFooterSet::default()
+                                .with_first(footer.clone())
+                                .with_primary(footer),
+                        )
+                        .with_blocks(
+                            (0..3)
+                                .map(|_| {
+                                    lines(style, 1, spacing(0.0, 0.0).with_page_break_before(true))
+                                })
+                                .collect::<Vec<Block>>(),
+                        ),
+                ]
+            });
+            let (laid, _) = laid(&document, 100);
+            let shown = |page: &Page| (page.number, texts(page).first().cloned());
+            laid.expect("pages")
+                .pages
                 .iter()
-                .all(|page| texts(page).first().map(String::as_str) == Some("2"))
-        );
+                .map(shown)
+                .collect::<Vec<_>>()
+        };
+        let of = |numbers: [u32; 3], total: &str| numbers.map(|n| (n, Some(total.to_owned())));
+        assert_eq!(pages(SectionStart::NextPage), of([0, 1, 2], "2"));
+        assert_eq!(pages(SectionStart::EvenPage), of([0, 1, 2], "2"));
+        // An odd start numbers the title page 1, so it counts, and no number is past the total.
+        assert_eq!(pages(SectionStart::OddPage), of([1, 2, 3], "3"));
     }
 
     #[test]
@@ -14331,7 +14382,10 @@ mod tests {
         let places: Vec<String> = report
             .iter()
             .filter(|entry| {
-                entry.kind() == ReportKind::ValueClamped && entry.message().contains("list labels")
+                entry.kind() == ReportKind::ValueClamped
+                    && entry.message()
+                        == "list labels longer than 31 characters are cut to that length, and the \
+                            templates they are written from are read up to 256 characters"
             })
             .map(|entry| entry.location().to_string())
             .collect();

@@ -11,15 +11,16 @@ use std::sync::Arc;
 use officewright_font::{
     FaceId, FontBook, FontRequest, FontResolver, GenericFamily, GlyphId, Resolution, ResolutionKind,
 };
-use unicode_script::UnicodeScript;
+use unicode_script::{Script, UnicodeScript};
 
 use crate::ir::{Document, FontDescription, FontDesign};
+use crate::metrics::StandInLine;
 use crate::report::{LayoutReport, Location, ReportKind};
 use crate::shape::ShapingFace;
-use crate::symbol::SymbolFont;
+use crate::symbol::{SymbolFont, is_symbol_family};
 
 /// The face a family and style resolve to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Choice {
     /// `None` when the book has no font at all.
     pub(crate) face: Option<FaceId>,
@@ -30,11 +31,39 @@ pub(crate) struct Choice {
     /// The face is the family itself (or the font Windows takes for its name), not a
     /// substitute or a fallback.
     pub(crate) installed: bool,
+    /// The family is a symbol font, whose characters are codes: the installed font is one,
+    /// or the one that is not installed is known to be one ([`Fonts::is_symbol`]).
+    pub(crate) symbol: bool,
     /// The face stands in for a font whose PDF Word writes with its typographic ascent
     /// (Carlito for Calibri), so its text is drawn with a PDF font that gives the face's
     /// own typographic ascent
     /// ([`Resolution::typographic_ascent`](officewright_font::Resolution::typographic_ascent)).
     pub(crate) typographic_ascent: bool,
+    /// How high its lines are and where their baseline is, where the face stands in for a
+    /// font whose line height is known
+    /// ([`Resolution::line_height`](officewright_font::Resolution::line_height),
+    /// [`Resolution::line_baseline`](officewright_font::Resolution::line_baseline)).
+    pub(crate) line_height: Option<StandInLine>,
+}
+
+impl Choice {
+    /// The face of `resolution`, on lines of its own height, as one of no symbol font.
+    fn of(resolution: &Resolution) -> Self {
+        Self {
+            face: resolution.face(),
+            synthetic_bold: resolution.synthetic_bold(),
+            synthetic_italic: resolution.synthetic_italic(),
+            // The family itself, or the font Windows takes for its name; a synthesized
+            // style does not make it another font.
+            installed: matches!(
+                resolution.kind(),
+                ResolutionKind::Exact | ResolutionKind::Alias
+            ),
+            symbol: false,
+            typographic_ascent: resolution.typographic_ascent(),
+            line_height: None,
+        }
+    }
 }
 
 /// The fonts of a layout run.
@@ -45,6 +74,9 @@ pub(crate) struct Fonts<'a> {
     /// The choices made so far, by family as asked for, each for neither bold nor italic,
     /// bold, italic, and both: text asks for each character.
     choices: HashMap<String, [Option<Choice>; 4]>,
+    /// The fonts for what a chosen face lacks ([`rest`](Self::rest)), by family, bold and
+    /// italic.
+    rests: HashMap<(String, bool, bool), Option<Choice>>,
     /// Every face loaded so far; `None` for one whose file could not be read.
     faces: HashMap<FaceId, Option<Arc<ShapingFace>>>,
     /// The faces that have a character, best first, by character, style and the first
@@ -115,6 +147,7 @@ impl<'a> Fonts<'a> {
             resolver: FontResolver::new(book),
             described: HashMap::new(),
             choices: HashMap::new(),
+            rests: HashMap::new(),
             faces: HashMap::new(),
             covering: HashMap::new(),
             found: HashMap::new(),
@@ -197,7 +230,8 @@ impl<'a> Fonts<'a> {
         let request = FontRequest::new(family)
             .bold(bold)
             .italic(italic)
-            .generic_if_unknown(GenericFamily::Serif);
+            .generic_if_unknown(GenericFamily::Serif)
+            .character_fallback(true);
         // No other font has the pictures of a symbol font, and Word has the common ones: a
         // code that no table maps ([`SymbolFont`]) is drawn as a character of a font
         // without serifs.
@@ -223,7 +257,7 @@ impl<'a> Fonts<'a> {
 
     fn resolve(&mut self, family: &str, bold: bool, italic: bool) -> Choice {
         let request = self.request(family, bold, italic);
-        let resolution = self.resolver.resolve(&request);
+        let resolution = self.resolver.resolve(&request).clone();
         if resolution.is_substitution() {
             let styles = match self.substituted.get_mut(family) {
                 Some(styles) => styles,
@@ -231,18 +265,84 @@ impl<'a> Fonts<'a> {
             };
             *styles |= style_bit(bold, italic);
         }
-        Choice {
-            face: resolution.face(),
-            synthetic_bold: resolution.synthetic_bold(),
-            synthetic_italic: resolution.synthetic_italic(),
-            // The family itself, or the font Windows takes for its name; a synthesized
-            // style does not make it another font.
-            installed: matches!(
-                resolution.kind(),
-                ResolutionKind::Exact | ResolutionKind::Alias
-            ),
-            typographic_ascent: resolution.typographic_ascent(),
+        let line_height = resolution.line_height().and_then(|height| {
+            let face = self.face(resolution.face()?)?;
+            StandInLine::new(face.face(), height, resolution.line_baseline())
+        });
+        // The font of the document's other name for the family, or a substitute for that.
+        let by_other_name = resolution.alternative().is_some();
+        let choice = Choice {
+            line_height,
+            ..Choice::of(&resolution)
+        };
+        let symbol = match choice.face {
+            Some(face) if choice.installed || (by_other_name && !is_symbol_family(family)) => self
+                .face(face)
+                .is_some_and(|shaping| shaping.face().is_symbol()),
+            _ => self.is_symbol(family),
+        };
+        Choice { symbol, ..choice }
+    }
+
+    /// Whether a family that is not installed is known to be a symbol font, by its name or by
+    /// the other name the document's font table gives it. The character set the table gives
+    /// ([`FontDesign::Symbol`]) does not tell: tables give the one of symbols to common text
+    /// fonts too, as LibreOffice does for a font whose first text is a `w:sym`. Word draws a font
+    /// it does not know in Wingdings when the table gives it that character set and the symbol
+    /// bit of `w:sig` (`E-missing-fonts`, case 62), which this does not follow yet (#906).
+    fn is_symbol(&self, family: &str) -> bool {
+        let described = self.described.get(&family.trim().to_lowercase());
+        let other_name = described.and_then(FontDescription::alternative_name);
+        is_symbol_family(family) || other_name.is_some_and(is_symbol_family)
+    }
+
+    /// The font for the characters of `family` in bold and italic that the font chosen for
+    /// it lacks, before any other font that has them: the one a caller gets that sets all
+    /// its text in one font ([`FontRequest::character_fallback`]), such as Liberation Serif
+    /// for Georgia, which Gelasio stands in for without Cyrillic letters. Its lines are as
+    /// high as the chosen font's, so that a line may mix the two. `None` where it is the
+    /// chosen font itself, as for every family but those.
+    pub(crate) fn rest(&mut self, family: &str, bold: bool, italic: bool) -> Option<Choice> {
+        let key = (family.to_owned(), bold, italic);
+        if let Some(rest) = self.rests.get(&key) {
+            return *rest;
         }
+        let chosen = self.choose(family, bold, italic);
+        let request = self.request(family, bold, italic).character_fallback(false);
+        // Not by the resolver, whose report names the chosen font for the family: what this
+        // one draws is reported by its characters.
+        let resolution = self.resolver.book().resolve(&request);
+        let rest = (resolution.face() != chosen.face).then(|| Choice {
+            line_height: chosen.line_height,
+            ..Choice::of(&resolution)
+        });
+        self.rests.insert(key, rest);
+        rest
+    }
+
+    /// The face that draws `ch` of text in `family`, bold and italic as given: `chosen`, the
+    /// one chosen for it, or that for what it lacks ([`rest`](Self::rest)); `None` when
+    /// neither has the character.
+    ///
+    /// A face that has only some Greek letters, as Gelasio has the capitals that look like
+    /// Latin ones, Ω, μ and π, draws none where the other font has them, so that no Greek
+    /// word is set in two fonts.
+    pub(crate) fn drawing(
+        &mut self,
+        ch: char,
+        chosen: Choice,
+        family: &str,
+        bold: bool,
+        italic: bool,
+    ) -> Option<Choice> {
+        let mut has = |choice: &Choice, ch| choice.face.is_some_and(|id| self.has_glyph(id, ch));
+        let has_it = has(&chosen, ch);
+        if has_it && (ch.script() != Script::Greek || has(&chosen, 'α')) {
+            return Some(chosen);
+        }
+        self.rest(family, bold, italic)
+            .filter(|rest| rest.face.is_some_and(|id| self.has_glyph(id, ch)))
+            .or(has_it.then_some(chosen))
     }
 
     /// A loaded face, ready to shape with.
@@ -414,7 +514,9 @@ impl<'a> Fonts<'a> {
             synthetic_bold: bold && weight < 600,
             synthetic_italic: italic && !is_italic,
             installed: false,
+            symbol: false,
             typographic_ascent: false,
+            line_height: None,
         })
     }
 
@@ -427,13 +529,7 @@ impl<'a> Fonts<'a> {
         ch: char,
         location: &Location,
     ) {
-        let name = self
-            .resolver
-            .book()
-            .face(fallback)
-            .and_then(|face| face.names().family())
-            .unwrap_or("another font")
-            .to_owned();
+        let name = self.name(fallback);
         if self.fallbacks.insert((family.to_lowercase(), name.clone())) {
             self.report.push(
                 ReportKind::FontSubstituted,
@@ -446,6 +542,32 @@ impl<'a> Fonts<'a> {
                 ),
             );
         }
+    }
+
+    /// Reports that the letters of the script of `ch` in text in `family`, only some of which
+    /// the font chosen for it has, are all drawn in the face `other`
+    /// ([`drawing`](Self::drawing)).
+    pub(crate) fn report_script(
+        &mut self,
+        family: &str,
+        other: FaceId,
+        ch: char,
+        location: &Location,
+    ) {
+        let (name, script) = (self.name(other), ch.script().full_name());
+        let message = format!(
+            "\"{family}\" has glyphs for only some letters of the {script} script; all of them \
+             are drawn in \"{name}\""
+        );
+        self.report_once(ReportKind::FontSubstituted, location, message);
+    }
+
+    /// The family name of face `id`, for the report.
+    fn name(&self, id: FaceId) -> String {
+        let face = self.resolver.book().face(id);
+        face.and_then(|face| face.names().family())
+            .unwrap_or("another font")
+            .to_owned()
     }
 
     /// Counts `ch`, at `location`, as drawn with the missing-glyph shape because no font
