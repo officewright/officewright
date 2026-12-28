@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import itertools
 import re
 import struct
 import sys
@@ -12423,6 +12424,112 @@ def tab_decimal_cell() -> Doc:
     )
 
 
+# Where a tab character goes in a cell with a single decimal stop (#923). Word's references
+# disagree: at the next default stop in E-tab-decimal-cell (stop at 100 pt, the cell's text
+# 189.2 pt wide), at the decimal stop itself in generated/invoice-en-decimal (stop at 65 pt,
+# text 104.2 pt wide). They differ in the distance to the next default stop, in the width of
+# the cell, in font and column, and in how the stop falls on the printer's dots (600 to the
+# inch): 65 pt rounds up, 100 pt down. Each group varies one of these. A case is a row of a
+# table: the cell asked, and its label beside it.
+WIDE_CELL, NARROW_CELL = 4000, 2300
+CELL_SIDES = 216
+PLACE_NUMBER, PLACE_SHORT = "5,582.50", "412.80"
+# How far before the default stop at 108 pt the decimal stop stands, in points.
+PLACE_DISTANCES = (1, 2, 4, 6, 7, 7.2, 7.5, 8, 10, 12, 18, 24, 35)
+# The widths of the cell's text about those at which a number from 65 or 72 pt still fits.
+PLACE_WIDTHS = (95, 100, 104.2, 107.5, 108.5, 120, 143, 145, 189.2)
+
+
+def tab_decimal_place(mode: int = 15) -> Doc:
+    n = 0
+
+    def pair(label: str, size: int, content: str, first: bool = True) -> tuple[int, bool, list]:
+        nonlocal n
+        n += 1
+        asked = cell(content, width(size, "dxa"))
+        said = cell(para(run(f"Case {n:02d}: {label}")), width(TEXT_W - size, "dxa"))
+        return size, first, [asked, said] if first else [said, asked]
+
+    def tabbed(value: str, stop: int, half_points: int | None = None, **props) -> str:
+        font = (f'<w:rFonts {LIBERATION_FONTS}/><w:sz w:val="{half_points}"/>'
+                f'<w:szCs w:val="{half_points}"/>') if half_points else ""
+        return para(solidus_run(value, font), tabs=[("decimal", stop)], mark=font or None, **props)
+
+    def tables(rows: list[tuple[int, bool, list]]) -> str:
+        body = ""
+        for (size, first), group in itertools.groupby(rows, key=lambda row: row[:2]):
+            grid = [size, TEXT_W - size]
+            body += rule_table([row for _, _, row in group], grid if first else grid[::-1],
+                               tbl_w=(TEXT_W, "dxa"), fixed=True) + para()
+        return body
+
+    rows = [pair(f"stop {distance:g} pt before 108", WIDE_CELL,
+                 tabbed(TAB + "1,234.50", twips(108 - distance)))
+            for distance in PLACE_DISTANCES]
+    for room in PLACE_WIDTHS:
+        for stop in (65, 64):
+            for value in (PLACE_NUMBER, PLACE_SHORT):
+                rows.append(pair(f"text width {room:g} pt, stop at {stop} pt, [tab]{value}",
+                                 twips(room) + CELL_SIDES, tabbed(TAB + value, twips(stop), 18)))
+    for first in (True, False):
+        for half_points in (18, 22):
+            rows.append(pair(f"{'first' if first else 'second'} column, {half_points / 2:g} pt, "
+                             "stop at 65 pt", NARROW_CELL,
+                             tabbed(TAB + PLACE_NUMBER, 1300, half_points), first))
+    for before, value in (("Total", PLACE_NUMBER), ("1.50", "22.75")):
+        rows.append(pair(f"{before}[tab]{value}, stop at 65 pt", NARROW_CELL,
+                         tabbed(before + TAB + value, 1300, 18)))
+    # One twip is 0.42 dots, so that rounding changes the place every two or three twips.
+    for size, middle, value, half_points in ((NARROW_CELL, 1300, PLACE_NUMBER, 18),
+                                             (WIDE_CELL, 2000, "1,234.50", None)):
+        for stop in range(middle - 6, middle + 7):
+            rows.append(pair(f"stop at {stop} twips", size,
+                             tabbed(TAB + value, stop, half_points)))
+
+    # Without a tab character, the stop at 100 pt.
+    amount, stops = "1,234.50", [("decimal", 2000)]
+
+    def aligned(label: str, content: str = "", **props) -> tuple[int, bool, list]:
+        return pair(f"no tab character, {label}", WIDE_CELL,
+                    para(content or run(amount), **{"tabs": stops, **props}))
+
+    rows += [aligned(f"aligned {jc}", jc=jc) for jc in ("center", "right", "both")]
+    rows += [
+        aligned("two lines by a line break", run(amount) + line_break_run() + run("7.5")),
+        aligned("lines by wrapping", run(f"Amounts of 12.50 and of {amount} that are to be paid "
+                                         "within thirty days of the notice")),
+        aligned("a list label", list_item=(1, 0)),
+        aligned("left indent 36 pt, hanging 18 pt", ind={"left": 720, "hanging": 360}),
+        aligned("a left stop at 40 pt before it", tabs=[("left", 800), *stops]),
+        aligned("a dot leader", tabs=[("decimal", 2000, "dot")]),
+        aligned("the stop at 220 pt, past the cell's edge", tabs=[("decimal", 4400)]),
+    ]
+    body = tables(rows)
+    n += 1
+    fitted = para(run(amount), tabs=stops)
+    body += (labelled_case(n, "no tab character, a table fitted to its content")
+             + rule_table([[cell(fitted), cell(para(run("beside")))]], [TEXT_W // 2] * 2)
+             + para())
+    n += 1
+    body += labelled_case(n, "no tab character, in a text box") + para(
+        inline_box(n, 216, 36, fitted))
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-tab-decimal-place{suffix}",
+        "Where a tab character goes in a table cell whose paragraph has a single decimal tab "
+        "stop: the stop at several distances before the next default stop, cells of several "
+        "widths, the first and the second column, two sizes, text before the tab, and stops "
+        "one twip apart; and which paragraphs without a tab character Word aligns at the "
+        "stop: other alignments, several lines, a list label, a hanging indent, a second "
+        "stop, a leader, a stop past the cell's edge, a fitted table and a text box; in "
+        f"compatibility mode {mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+        numbering=(abstract_num(0, "5C3A0923", [level(0, "decimal", "%1.", left=360, hanging=360)])
+                   + num(1, 0)),
+    )
+
+
 # A break at the start of a paragraph (#791). In Word's references of
 # tests/corpus/business/form-gsa-pacs-series-form and report-hhs-usability-test-plan, a list
 # label and a first-line indent go to the line after a leading page break. Lines are of
@@ -14355,6 +14462,7 @@ def documents() -> list[Doc]:
         autospacing_first(15),
         autospacing_first(14),
         tab_decimal_cell(),
+        *(tab_decimal_place(mode) for mode in (15, 14, 12, 11)),
         *(list_break_first(mode) for mode in (15, 14, 12)),
         *(cell_widow(mode) for mode in (15, 14, 12, 11)),
         line_multiple_picture(15),
