@@ -75,6 +75,9 @@ pub(crate) struct Page {
     /// Whether it is a blank page an odd- or even-page section start put in, which has
     /// no header or footer.
     pub(crate) blank: bool,
+    /// The top of its footer, or of a floating object of the footer that starts higher and
+    /// ends below the body; the bottom edge of the page where it has no footer.
+    pub(crate) footer_top: Pt,
     /// The room that the continuation separator of endnotes takes at the top of its body, if
     /// it is there.
     pub(crate) under_separator: Option<Pt>,
@@ -2968,6 +2971,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let mut body = body(setup);
         let mut items = Vec::new();
         let mut floats = Vec::new();
+        let mut below = setup.size().height().0;
         if !blank {
             self.report_margins(section, setup, number);
         }
@@ -3067,6 +3071,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 (page, header_cut),
             );
             let footer_top = footer_bottom - footer_cut.map_or(footer.height, |cut| cut.bottom);
+            let of_header = floats.len();
             self.paint_frame(
                 &footer,
                 Point {
@@ -3076,6 +3081,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 (&mut items, &mut floats),
                 (page, footer_cut),
             );
+            if !footer.parts.is_empty() {
+                below = floats
+                    .iter()
+                    .skip(of_header)
+                    .filter(|float| float.bottom > body.bottom)
+                    .fold(below.min(footer_top), |below, float| below.min(float.top.0));
+            }
         }
         // The header's and footer's floating objects are stacked at once with them: nothing
         // adds to their layer.
@@ -3092,6 +3104,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             floats: Vec::new(),
             exclusions: Vec::new(),
             blank,
+            footer_top: Pt(below),
             under_separator: None,
         });
         self.footnotes.push(PageNotes::default());

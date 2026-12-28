@@ -15,7 +15,7 @@ use crate::ir::{
     ListItem, Margins, Note, NoteId, NoteKind, NotePosition, NoteProps, NoteSeparators,
     NumberFormat, ObjectContent, PageSetup, Paragraph, ParagraphBorders, ParagraphProps, Picture,
     Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size, Spacing, Table, TextBox,
-    VerticalAnchor, VerticalPlacement, VerticalPosition, Wrap,
+    VerticalAnchor, VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
 };
 use crate::report::{LayoutReport, ReportKind};
 use crate::shape::Shaper;
@@ -730,6 +730,181 @@ fn only_endnotes_go_below_the_body_under_their_continuation_separator() {
     let mut beside = [top(2), vec![at("A", 96.0), at("---", 113.75)]].concat();
     beside.extend([at("E", 136.0), at("E", 156.0), at("N", 176.0)]);
     assert_eq!(sections(8, &noted, 1), [beside, top(1)]);
+}
+
+/// A page 200 pt high whose body ends at 140, with its footer `distance` from its bottom edge.
+fn footed(distance: f64) -> Margins {
+    let margins = setup().margins();
+    margins
+        .with_bottom(Pt(60.0))
+        .with_header(Pt(0.0))
+        .with_footer(Pt(distance))
+}
+
+/// Where the last text of each page ends but for its footer, the bottom of its line of 20 pt:
+/// lines of an endnote, in the form `content` gives it, of a section with `margins` and what
+/// `make` adds. The continuation separator above them takes 40 pt with the space after it, so
+/// they may go down to 180 on the pages after the first.
+fn ends_of(
+    mut notes: Notes,
+    margins: Margins,
+    content: impl FnOnce(&Notes) -> Block,
+    make: impl FnOnce(&mut Notes, Section) -> Section,
+) -> Vec<f64> {
+    let note = content(&notes);
+    let note = notes
+        .document
+        .add_note(Note::new(NoteKind::Endnote, [note]));
+    let block = notes.referencing(&[note]);
+    let section = Section::new(setup().with_margins(margins)).with_blocks([block]);
+    let section = make(&mut notes, section);
+    notes.document.add_section(section);
+    let (laid, report) = notes.laid();
+    let overflow = |entry: &&crate::report::ReportEntry| entry.kind() == ReportKind::Overflow;
+    assert_eq!(report.entries().iter().find(overflow), None);
+    laid.pages
+        .iter()
+        .map(|page| {
+            drawn(page)
+                .iter()
+                .filter(|(text, _)| text != "F")
+                .map(|(_, y)| y + 4.0)
+                .fold(0.0, f64::max)
+        })
+        .collect()
+}
+
+/// The footer of `count` lines of 20 pt.
+fn footer(notes: &Notes, count: usize) -> HeaderFooterSet {
+    HeaderFooterSet::default().with_primary([notes.lines(Vec::new(), "F", count).into()])
+}
+
+#[test]
+fn endnotes_below_the_body_end_above_the_footer_of_their_page() {
+    let lines = |notes: &Notes| notes.lines(Vec::new(), "E", 40).into();
+    let notes = || Notes::going_on_2013(20.0, None);
+    let below = |distance: f64, count: usize| {
+        ends_of(notes(), footed(distance), lines, |notes, section| {
+            section.with_footers(footer(notes, count))
+        })[1..4]
+            .to_vec()
+    };
+    // Without a footer, all of the separator's room is theirs; so it is with one that starts
+    // where that ends.
+    let bare = ends_of(notes(), footed(20.0), lines, |_, section| section);
+    assert_eq!(bare[..4], [140.0, 180.0, 180.0, 180.0]);
+    assert_eq!(below(0.0, 1), [180.0; 3]);
+    // One from 160 on, and one from 155, leave a line of the two.
+    assert_eq!(below(20.0, 1), [160.0; 3]);
+    assert_eq!(below(25.0, 1), [140.0; 3]);
+    // One that reaches past the margin ends the body at its top, 120, and one that does so
+    // where the margin is fixed, over the body, takes no line of it.
+    assert_eq!(below(20.0, 3), [120.0; 3]);
+    let fixed = footed(20.0).with_bottom(Pt(-60.0));
+    let ends = ends_of(notes(), fixed, lines, |notes, section| {
+        section.with_footers(footer(notes, 3))
+    });
+    assert_eq!(ends[..3], [140.0; 3]);
+}
+
+#[test]
+fn endnotes_below_the_body_end_above_the_footer_of_the_kind_their_page_has() {
+    let lines = |notes: &Notes| notes.lines(Vec::new(), "E", 40).into();
+    let kinds = |even: bool, make: &dyn Fn(HeaderFooterSet, Block) -> HeaderFooterSet| {
+        let settings = DocumentSettings::default()
+            .with_compat_mode(CompatMode::Word2013)
+            .with_even_and_odd_headers(even);
+        let notes = Notes::of(settings).continued(20.0, None);
+        ends_of(notes, footed(20.0), lines, |notes, section| {
+            let line = notes.lines(Vec::new(), "F", 1).into();
+            section
+                .with_title_page(true)
+                .with_footers(make(HeaderFooterSet::default(), line))
+        })[..4]
+            .to_vec()
+    };
+    // Pages 2 and 4 are even; the first has no notes below its body.
+    let even = kinds(true, &|set, line| set.with_even([line]));
+    assert_eq!(even, [140.0, 160.0, 180.0, 160.0]);
+    let odd = kinds(true, &|set, line| set.with_primary([line]));
+    assert_eq!(odd, [140.0, 180.0, 160.0, 180.0]);
+    let first = kinds(false, &|set, line| set.with_first([line]));
+    assert_eq!(first, [140.0, 180.0, 180.0, 180.0]);
+    let others = kinds(false, &|set, line| set.with_primary([line]));
+    assert_eq!(others, [140.0, 160.0, 160.0, 160.0]);
+}
+
+#[test]
+fn endnotes_below_the_body_end_above_what_floats_in_the_footer() {
+    // A picture 10 pt high in a footer that starts at 180, by its place on the page: from 160
+    // on, below the notes, over the bottom of the body, and in the body, whose text it is over
+    // anyway; and one in the header, at 160.
+    let lines = |notes: &Notes| notes.lines(Vec::new(), "E", 40).into();
+    let floating = |place: f64, header: bool| {
+        let notes = Notes::going_on_2013(20.0, None);
+        ends_of(notes, footed(0.0), lines, |notes, section| {
+            let picture = picture(notes, (VerticalReference::Page, place), Wrap::None);
+            let with = notes.lines(vec![picture], "F", 1).into();
+            let without = notes.lines(Vec::new(), "F", 1).into();
+            let (above, below) = if header {
+                (with, without)
+            } else {
+                (without, with)
+            };
+            section
+                .with_headers(HeaderFooterSet::default().with_primary([above]))
+                .with_footers(HeaderFooterSet::default().with_primary([below]))
+        })[1]
+    };
+    assert_eq!(floating(160.0, false), 160.0);
+    assert_eq!(floating(180.0, false), 180.0);
+    assert_eq!(floating(135.0, false), 140.0);
+    assert_eq!(floating(130.0, false), 180.0);
+    assert_eq!(floating(160.0, true), 180.0);
+}
+
+#[test]
+fn tables_and_the_notice_of_endnotes_end_above_the_footer_too() {
+    let row = |notes: &Notes| {
+        let line = notes.lines(Vec::new(), "E", 1).into();
+        Row::default().with_cells([Cell::default().with_blocks([line])])
+    };
+    let rows = |notes: &Notes| -> Block {
+        Table::default()
+            .with_grid([Pt(100.0)])
+            .with_rows((0..40).map(|_| row(notes)))
+            .into()
+    };
+    let lines = |notes: &Notes| -> Block { notes.lines(Vec::new(), "E", 40).into() };
+    for (count, end) in [(0, 180.0), (1, 160.0)] {
+        let footers = |notes: &mut Notes, section: Section| match count {
+            0 => section,
+            count => section.with_footers(footer(notes, count)),
+        };
+        let notes = Notes::going_on_2013(20.0, None);
+        assert_eq!(ends_of(notes, footed(20.0), rows, footers)[1..4], [end; 3]);
+        // The notice is the last on each of these pages: none is left out, which is reported.
+        let notes = Notes::going_on_2013(20.0, Some(20.0));
+        assert_eq!(ends_of(notes, footed(20.0), lines, footers)[1..4], [end; 3]);
+    }
+}
+
+/// A picture of 50 by 10 pt, anchored `place.1` below the top of `place.0`.
+fn picture(notes: &mut Notes, place: (VerticalReference, f64), wrap: Wrap) -> Inline {
+    let image = notes
+        .document
+        .add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+    Inline::anchored(
+        AnchoredObject::new(
+            ObjectContent::Picture(Picture::new(image)),
+            Size::new(Pt(50.0), Pt(10.0)),
+            HorizontalAnchor::default(),
+            VerticalAnchor::default()
+                .with_relative_to(place.0)
+                .with_placement(VerticalPlacement::Offset(Pt(place.1))),
+        )
+        .with_wrap(wrap),
+    )
 }
 
 #[test]

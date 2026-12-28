@@ -28,14 +28,17 @@
 //!   two paragraphs, and so does the separator's space after with the first note's before
 //!   (cases 03 to 06 there);
 //! - tables and pictures are laid out as in the text (cases 07 and 08 there);
-//! - the older modes place endnotes as mode 15 does but for that room
-//!   (`E-endnote-pages-14.docx`, `E-endnote-beside-14.docx`).
+//! - mode 14 places endnotes as mode 15 does but for that room (`E-endnote-pages-14.docx`,
+//!   `E-endnote-beside-14.docx`).
 //!
 //! Not yet: where a section's text is in columns, Word sets its notes in columns too, as even
 //! as those of the text, under one separator above the first (`E-endnote-section-columns.docx`,
 //! cases 01 to 03). They take the width of the body here, as the text does.
 //!
-//! Hypotheses that no document asks yet: the continuation separator is there also where the
+//! Hypotheses that no document asks yet: Word 2003 and 2007 place endnotes as mode 14 does;
+//! those that go below the body for the room of the continuation separator end above the
+//! footer of their page and what floats in it, as no render has a footer there
+//! ([`Pager::bottom_of`]); the continuation separator is there also where the
 //! page ends between two notes, and the space between it and what follows is that between two
 //! paragraphs; the notice takes room only where not all of the rest fits, gives way to a
 //! first line or a table that has the page to itself under the separator, and is left out,
@@ -463,8 +466,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// case 07 fills, the last to 10 pt past the bottom margin, and that of
     /// `E-endnote-pages-14.docx` has 57. Hypotheses: that tables and the continuation notice
     /// go as low, and so do the endnotes of a later section on the page, but not the text
-    /// between them, nor endnotes above footnotes; and that nothing goes past the edge of the
-    /// page.
+    /// between them, nor endnotes above footnotes; and that nothing goes below the top of the
+    /// page's footer ([`Page::footer_top`]), or the edge of the page where there is none: page
+    /// 14 has no footer.
     pub(super) fn bottom_of(&self, page: &Page) -> f64 {
         let bottom = page.body.bottom.0;
         let lower = matches!(self.endnote, Some(Endnote::Note { .. }))
@@ -474,7 +478,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 .last()
                 .is_none_or(|notes| notes.room() == 0.0);
         match page.under_separator {
-            Some(room) if lower => (bottom + room.0).min(page.height.0).max(bottom),
+            Some(room) if lower => (bottom + room.0).min(page.footer_top.0).max(bottom),
             _ => bottom,
         }
     }

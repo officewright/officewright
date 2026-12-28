@@ -3001,6 +3001,7 @@ mod tests {
                 color: Color::BLACK,
             }],
             blank: false,
+            footer_top: Pt(2.0),
             under_separator: None,
         };
         painter.page(&page).expect("the page");
