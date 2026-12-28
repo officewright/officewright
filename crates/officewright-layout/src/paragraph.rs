@@ -1136,11 +1136,12 @@ mod tests {
         let none = Indent::default();
         let start = none.with_start(Pt(10.0)).with_end(Pt(4.0));
         let end = none.with_end(Pt(20.0));
+        let only_start = none.with_start(Pt(10.0));
         let (margins, indents) = (PositionTabBase::Margins, PositionTabBase::Indents);
         type Tabbed<'a> = (PositionTabAlignment, &'a str);
         // The text before the first tab, the tabs, each with the text after it, their base
         // and the indents; the width, and the lines the paragraph takes in it.
-        let cases: [(&str, &[Tabbed<'_>], _, _, f64, usize); 11] = [
+        let cases: [(&str, &[Tabbed<'_>], _, _, f64, usize); 14] = [
             // A tab to the end takes no room of its own.
             ("AA", &[(End, "A")], margins, none, 18.0, 1),
             // The middle of the column is not before the end of the text before the tab.
@@ -1167,6 +1168,26 @@ mod tests {
             // line in every column: the widest line counts.
             ("AA", &[(Start, "AAA")], margins, none, 18.0, 2),
             ("A", &[(End, "AA"), (Center, "A")], margins, none, 18.0, 2),
+            // The next line starts at the start indent.
+            (
+                "A",
+                &[(End, "A"), (Center, "AAAA"), (End, "A")],
+                margins,
+                only_start,
+                40.0,
+                2,
+            ),
+            // So does a second tab to the middle after text there, and text after a second
+            // tab to the end.
+            (
+                "A",
+                &[(Center, "AAAAA"), (Center, "A")],
+                margins,
+                none,
+                36.0,
+                2,
+            ),
+            ("A", &[(End, "A"), (End, "AAA")], margins, none, 18.0, 2),
         ];
         for (before, tabs, base, indent, width, lines) in cases {
             let mut inlines = vec![Inline::text(before, style)];

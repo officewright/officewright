@@ -1316,4 +1316,22 @@ mod tests {
             (63.0, 189.0, 0.0, 108.0)
         );
     }
+
+    #[test]
+    fn a_line_is_clear_up_to_the_first_object_past_a_place() {
+        // Bands from 0 to 20 down the page, as far across as given.
+        let band = |left, right| square(WrapSide::BothSides, (left, right), (0.0, 20.0));
+        let clear = |bands: &[Exclusion], line| clear(bands, line, 100.0, 200.0);
+        let line = (10.0, 30.0);
+        assert_eq!(clear(&[], line), 200.0);
+        assert_eq!(
+            clear(&[band(160.0, 170.0), band(150.0, 190.0)], line),
+            150.0
+        );
+        // One across the place leaves nothing after it; one before it or past the end, and
+        // one the line passes below, leave all.
+        assert_eq!(clear(&[band(80.0, 120.0)], line), 100.0);
+        assert_eq!(clear(&[band(20.0, 100.0), band(210.0, 220.0)], line), 200.0);
+        assert_eq!(clear(&[band(150.0, 190.0)], (20.0, 40.0)), 200.0);
+    }
 }

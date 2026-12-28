@@ -1878,6 +1878,37 @@ fn spaces_before_an_object_of_no_width_hang_and_no_room_is_no_room() -> TestResu
 }
 
 #[test]
+fn a_line_that_a_tab_takes_past_the_end_indent_has_the_room_up_to_the_columns_edge() -> TestResult {
+    use officewright_layout::ir::{PositionTab, PositionTabAlignment, PositionTabBase};
+
+    // An end indent of 40 pt in a column of 200: the text after a tab to the end of the
+    // margins ends at 200, and after one to the end of the indents at 160.
+    let book = book()?;
+    let (document, style) = liberation(11.0);
+    for (base, end) in [
+        (PositionTabBase::Margins, 200.0),
+        (PositionTabBase::Indents, 160.0),
+    ] {
+        let tab = PositionTab::default()
+            .with_alignment(PositionTabAlignment::End)
+            .with_base(base);
+        let props = ParagraphProps::default().with_indent(Indent::default().with_end(Pt(40.0)));
+        let inlines = vec![
+            Inline::text("before", style),
+            Inline::position_tab(tab, style),
+            Inline::text("after", style),
+        ];
+        let tabbed = paragraph(style, props, inlines);
+        fuzzing::check_lines(&book, &document, &tabbed, 200.0)?;
+        let laid = fuzzing::lay_out(&book, &document, &tabbed, 200.0);
+        let last = laid.lines().first().and_then(|line| line.words().last());
+        let last = last.ok_or("no word")?.end();
+        assert!((last - end).abs() < 1e-6, "{last}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_hyphen_that_does_not_fit_after_shaping_again_is_dropped_before_giving_up() -> TestResult {
     // Kerned, "f" and the hyphen fit; shaped on its own, "f" is wider and the hyphen
     // no longer fits. The line ends at the soft hyphen without one, and nothing is

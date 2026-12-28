@@ -884,8 +884,19 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             }
             least = least.max(within(&ends, halves, offset));
             let text = tabs.get(index + 1).map_or(end, |&(next, ..)| next) - x;
+            // Text after a tab at the end that has text there already starts the next line.
+            let full = ends
+                .last()
+                .is_some_and(|&end| end + text > EPSILON - end_indent);
+            if full {
+                least = least.max(within(&ends, 2, -end_indent));
+                ends = [indent.start().0, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            }
             for end in &mut ends {
                 *end += text;
+            }
+            if full {
+                continue;
             }
             if let Some(end) = ends.get_mut(halves) {
                 *end = end.max(offset + if halves == 1 { text / 2.0 } else { 0.0 });
@@ -972,7 +983,6 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         mut make: impl FnMut(&mut Self, usize, bool) -> (usize, Line, bool),
     ) -> (usize, Line, bool) {
         self.room = None;
-        self.clear = None;
         let Some(around) = self.around else {
             return make(self, start, first);
         };
@@ -5033,6 +5043,48 @@ mod tests {
         assert_eq!(
             layout.lines.iter().map(part_extents).collect::<Vec<_>>(),
             [vec![(0.0, 77.0), (130.0, 154.0)], vec![(0.0, 6.0)]]
+        );
+    }
+
+    #[test]
+    fn a_position_tab_before_a_word_too_wide_for_a_part_goes_on_with_it() {
+        // A tab to the start, and a word of 120 pt that no line may end before (a word
+        // joiner starts it): the left part, 100 pt, stays empty, though it holds the tab's
+        // place, and the right one takes both, and then what is left of the word.
+        let make = |small, _| {
+            vec![
+                position_tab(PositionTabAlignment::Start, PositionTabBase::Margins, small),
+                Inline::text("\u{2060}AAAAAAAAAAAAAAAAAAAA", small),
+            ]
+        };
+        let (layout, _) = lay_around(make, &object_in_the_middle(), Vec::new());
+        let parts: Vec<_> = layout.lines.iter().map(part_extents).collect();
+        assert_eq!(parts, [vec![(160.0, 256.0)], vec![(0.0, 24.0)]]);
+    }
+
+    #[test]
+    fn a_line_that_a_tab_makes_higher_ends_at_the_object_it_then_meets() {
+        // An object in the end indent of 30 from 20 down the page: a line of 11.5 pt would
+        // pass above it, but this one is 34.5 high.
+        let object = [crate::wrap::Exclusion {
+            top: 20.0,
+            left: 240.0,
+            right: 260.0,
+            ..object_in_the_middle()[0].clone()
+        }];
+        let make = |small, big| {
+            vec![
+                Inline::text("A", big),
+                position_tab(PositionTabAlignment::End, PositionTabBase::Margins, small),
+                Inline::text("A", small),
+            ]
+        };
+        let props =
+            ParagraphProps::default().with_indent(crate::ir::Indent::default().with_end(Pt(30.0)));
+        let (layout, _) = lay_around_with(props, make, &object, Vec::new());
+        assert_eq!(
+            extents(&layout),
+            [[(0.0, 18.0), (18.0, 234.0), (234.0, 240.0)]]
         );
     }
 
