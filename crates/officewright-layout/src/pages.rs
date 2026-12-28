@@ -14,7 +14,7 @@ use std::sync::Arc;
 use officewright_core::Pt;
 
 use crate::display::{
-    self, DisplayItem, Float, LeaderBudget, PageBox, Painting, Point, table_position,
+    self, DisplayItem, Float, LeaderBudget, PageBox, Painting, PlacedGap, Point, table_position,
 };
 use crate::edges::{PastEdges, past_lines};
 use crate::error::{Error, Result};
@@ -48,6 +48,8 @@ mod float_column_tests;
 mod float_table_tests;
 mod float_tables;
 mod footnotes;
+#[cfg(test)]
+mod shading_tests;
 #[cfg(test)]
 mod wrap_tests;
 
@@ -139,20 +141,43 @@ pub(crate) struct Area {
 }
 
 impl Page {
-    /// Draws the borders of each paragraph as they are where the next one of its box is not
-    /// below it in its area, unless it is: which is known only once nothing can add to the
-    /// page.
-    fn close_boxes(&mut self) {
+    /// Changes its items as its fragments say, once nothing can add to the page or take from
+    /// it: puts the fill of the space above a shaded paragraph behind what the one above it
+    /// draws, and draws the borders of a paragraph as they are where the next one of its box is
+    /// not below it in its area, unless it is.
+    ///
+    /// Until then its items only grow at their end, so that going back to a [`Checkpoint`]
+    /// takes off what was drawn since, all of it and nothing else.
+    fn settle(&mut self) {
+        // The items that go, or the place among them, and those that come there.
+        let mut changes: Vec<(Range<usize>, Vec<DisplayItem>)> = Vec::new();
         // Whether the fragment below goes on with the box.
         let mut below = false;
-        // From the last to the first, so that what comes before each keeps its place.
         for fragment in self.fragments.iter_mut().rev() {
             let joined = std::mem::replace(&mut below, fragment.joins);
-            let closed = fragment.closed.take().filter(|_| !joined);
-            if let Some(closed) = closed.filter(|it| it.items.end <= self.items.len()) {
-                self.items.splice(closed.items, closed.borders);
+            if let Some(closed) = fragment.closed.take().filter(|_| !joined) {
+                changes.push((closed.items, closed.borders));
+            }
+            if let Some(gap) = fragment.gap.take() {
+                changes.push((gap.before..gap.before, vec![gap.item]));
             }
         }
+        if changes.is_empty() {
+            return;
+        }
+        changes.sort_by_key(|(places, _)| places.start);
+        let more: usize = changes.iter().map(|(_, items)| items.len()).sum();
+        let mut settled = Vec::with_capacity(self.items.len().saturating_add(more));
+        let mut items = std::mem::take(&mut self.items).into_iter();
+        let mut at = 0;
+        for (places, new) in changes {
+            settled.extend(items.by_ref().take(places.start.saturating_sub(at)));
+            settled.extend(new);
+            at = places.end;
+            items.by_ref().take(places.len()).for_each(drop);
+        }
+        settled.extend(items);
+        self.items = settled;
     }
 
     /// The parts of paragraphs in its area `area`.
@@ -196,8 +221,11 @@ pub(crate) struct Fragment {
     /// Whether its paragraph goes on with the box of the one above it in its area.
     pub(crate) joins: bool,
     /// The borders of its paragraph as they are where the next paragraph of its box is not
-    /// below it in its area, if they differ there ([`Page::close_boxes`]).
+    /// below it in its area, if they differ there ([`Page::settle`]).
     pub(crate) closed: Option<Box<ClosedBox>>,
+    /// The fill of the space between its paragraph and the one above it, where both are
+    /// shaded, until it is put behind what that one draws ([`Page::settle`]).
+    pub(crate) gap: Option<Box<PlacedGap>>,
 }
 
 /// The borders a paragraph has where the next one of its box is on another page or in another
@@ -2901,11 +2929,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             self.report_exclusions_left_out(&flowed.location);
         }
         if let Some(page) = self.pages.last_mut() {
-            // The paragraph above is on the page already.
-            if let Some(gap) = gap {
-                gap.lay(&mut page.items);
-            }
             let before = page.items.len();
+            // The paragraph above is on the page already.
+            let gap = gap.map(|gap| Box::new(gap.place(&page.items, page.frame_items..before)));
             let closed = closed.map(|borders| {
                 Box::new(ClosedBox {
                     items: before + drawn.start..before + drawn.end,
@@ -2943,6 +2969,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 fitted: Some(layout.width),
                 joins,
                 closed,
+                gap,
             });
         }
         // Its bottom border, or the border between it and the next paragraph of its box,
@@ -3607,6 +3634,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             fitted,
             joins: false,
             closed: None,
+            gap: None,
         });
         self.cursor = top + drawn.height.0;
         self.above = Some(index);
@@ -3915,7 +3943,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
             }
             self.taken += 1;
-            page.close_boxes();
+            page.settle();
             let text = page.fragments.iter().map(|fragment| {
                 let top = fragment.top.0;
                 (top, top + fragment.height.0)
@@ -4413,6 +4441,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 };
                 let mut anchored = Vec::new();
                 let mut past = PastEdges::default();
+                // The fill of the space above it, put behind what the part above draws only
+                // once this one stays.
+                let mut fill: Option<PlacedGap> = None;
                 match (laid.as_ref(), part.paragraph()) {
                     (FramePart::Paragraph(layout, _), Some(paragraph)) => {
                         self.frames_walked = self.frames_walked.saturating_add(walked);
@@ -4459,9 +4490,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             above.map(|above| (above, joined)),
                             items,
                         );
-                        if let Some(gap) = gap {
-                            gap.lay(items);
-                        }
+                        fill = gap.map(|gap| gap.place(items, 0..start));
                         painting.paint_borders(lines.clone(), at, (&borders, joined), items);
                         painting.paint_with_space_before(lines.clone(), at, space, items);
                         anchored = painting.floats;
@@ -4536,6 +4565,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .iter()
                     .skip(start)
                     .chain(anchored.iter().flat_map(|float| &float.items))
+                    .chain(fill.iter().map(|fill| &fill.item))
                     .map(drawn)
                     .sum::<usize>()
                     .max(walked)
@@ -4543,6 +4573,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 if cost <= self.frame_budget {
                     self.frame_budget -= cost;
                     floats.extend(anchored);
+                    if let Some(fill) = fill {
+                        fill.lay(items);
+                    }
                     past.report(self.fonts, &part.location);
                     continue;
                 }

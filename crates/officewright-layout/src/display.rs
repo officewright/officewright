@@ -823,20 +823,44 @@ pub(crate) struct Gap {
     under: Color,
 }
 
+/// That fill, and which of the items drawn it goes before.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PlacedGap {
+    pub(crate) before: usize,
+    pub(crate) item: DisplayItem,
+}
+
 impl Gap {
-    /// Puts the fill into `items`, which hold what the upper paragraph draws, behind all
-    /// of it: before its own fill, the last of its width and colour, which it draws first.
-    /// At the end where `items` hold none.
-    pub(crate) fn lay(self, items: &mut Vec<DisplayItem>) {
-        let DisplayItem::Rect { at, width, .. } = &self.item else {
-            return;
+    /// Where the fill goes among `items`, those `above` of which are what is drawn up to the
+    /// end of the upper paragraph: behind all that this one draws, so before its own fill,
+    /// the last of its width and colour, which it draws first. At the end of those where they
+    /// hold none.
+    pub(crate) fn place(self, items: &[DisplayItem], above: Range<usize>) -> PlacedGap {
+        let (x, width) = match &self.item {
+            DisplayItem::Rect { at, width, .. } => (at.x, *width),
+            _ => (Pt(0.0), Pt(0.0)),
         };
-        let (x, width) = (at.x, *width);
-        let upper = items.iter().rposition(|item| {
+        let drawn = items.get(above.clone()).unwrap_or(&[]);
+        let upper = drawn.iter().rposition(|item| {
             matches!(item, DisplayItem::Rect { at, width: other, color, .. }
                 if at.x == x && *other == width && *color == self.under)
         });
-        items.insert(upper.unwrap_or(items.len()), self.item);
+        PlacedGap {
+            before: upper.map_or(above.end, |upper| above.start + upper),
+            item: self.item,
+        }
+    }
+
+    /// Puts the fill into `items` at its [place](Self::place).
+    pub(crate) fn lay(self, items: &mut Vec<DisplayItem>, above: Range<usize>) {
+        self.place(items, above).lay(items);
+    }
+}
+
+impl PlacedGap {
+    /// Puts the fill into `items`, those its place was found among.
+    pub(crate) fn lay(self, items: &mut Vec<DisplayItem>) {
+        items.insert(self.before.min(items.len()), self.item);
     }
 }
 
@@ -2255,6 +2279,7 @@ impl Painting<'_, '_, '_> {
                     }
                     None => 0.0,
                 };
+                let before = out.len();
                 let gap = painting.paint_shading(
                     lines.clone(),
                     origin,
@@ -2263,7 +2288,7 @@ impl Painting<'_, '_, '_> {
                     out,
                 );
                 if let Some(gap) = gap {
-                    gap.lay(out);
+                    gap.lay(out, first..before);
                 }
                 painting.paint_borders(lines.clone(), origin, (&borders, joined), out);
                 painting.paint(lines, origin, out);

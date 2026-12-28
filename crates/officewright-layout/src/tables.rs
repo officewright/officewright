@@ -3045,6 +3045,7 @@ impl<'d> Stacked<'d> {
                         // only through the lines.
                         bar_reach: (0.0, 0.0),
                     };
+                    let before = items.len();
                     let gap = painting.paint_shading(
                         lines.clone(),
                         origin,
@@ -3053,7 +3054,7 @@ impl<'d> Stacked<'d> {
                         &mut items,
                     );
                     if let Some(gap) = gap {
-                        gap.lay(&mut items);
+                        gap.lay(&mut items, 0..before);
                     }
                     painting.paint_borders(lines.clone(), origin, (&borders, joined), &mut items);
                     painting.paint(lines, origin, &mut items);
