@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 147] = [
+pub const MESSAGES: [(&str, Option<&str>); 148] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -141,6 +141,7 @@ pub const MESSAGES: [(&str, Option<&str>); 147] = [
         "text in the columns before the one that anchors a floating object",
         None,
     ),
+    ("the columns of a right-to-left section", None),
     ("the document grid", None),
     ("spacing in line units on a document grid", None),
     ("vertical text", None),
@@ -330,6 +331,11 @@ mod tests {
             (
                 "text in the columns before the one that anchors a floating object does not \
                  wrap around it yet: it runs over or under it",
+                Class::NotRequired,
+            ),
+            (
+                "the columns of a right-to-left section (w:bidi) are laid out from left to \
+                 right, here and in every other section that has them",
                 Class::NotRequired,
             ),
             (
