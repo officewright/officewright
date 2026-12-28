@@ -4302,10 +4302,7 @@ fn translates_pictures_with_their_images() {
     // Formats by their signatures, whatever the package calls them, else by the content
     // type.
     assert_eq!(image(&inlines[2]).format(), &ir::ImageFormat::Jpeg);
-    assert_eq!(
-        image(&inlines[3]).format(),
-        &ir::ImageFormat::Other("emf".into())
-    );
+    assert_eq!(image(&inlines[3]).format(), &ir::ImageFormat::Emf);
     assert_eq!(
         image(&inlines[4]).format(),
         &ir::ImageFormat::Other("gif".into())
@@ -5118,10 +5115,9 @@ fn translates_the_preview_of_an_embedded_object_as_a_picture() {
     let ir::ObjectContent::Picture(picture) = inline.content() else {
         panic!("a picture");
     };
-    // A metafile, which the layout shows as a placeholder of the preview's size.
     assert_eq!(
         ir.image(picture.image()).unwrap().format(),
-        &ir::ImageFormat::Other("emf".into())
+        &ir::ImageFormat::Emf
     );
     let ir::Inline::Anchored(floating) = &inlines[1] else {
         panic!("a floating preview");
@@ -5302,6 +5298,30 @@ fn numbers_endnotes_as_the_sections_say_only_as_word_does() {
             &placed().with_format(ir::NumberFormat::LowerLetter)
         ]
     );
+}
+
+#[test]
+fn says_which_fonts_of_the_font_table_are_for_east_asian_text() {
+    // Issue #893. Shift-JIS, Hangul, Johab, GB2312 and Big5; then Western, symbol, the numbers
+    // beside those five, Hebrew, Cyrillic and a font without a character set.
+    let east_asian = ["80", "81", "82", "86", "88"];
+    let others = ["00", "02", "7F", "83", "85", "87", "89", "B1", "CC"];
+    let table: String = east_asian
+        .iter()
+        .chain(&others)
+        .map(|set| format!(r#"<w:font w:name="{set}"><w:charset w:val="{set}"/></w:font>"#))
+        .collect();
+    let table = format!(r#"<w:fonts xmlns:w="{W}">{table}<w:font w:name="none"/></w:fonts>"#);
+    let document = with_parts("<w:p/>", &[("fontTable", "fontTable.xml", table)]);
+    let translation = translate(&document);
+    let fonts = translation.document().fonts();
+    assert_eq!(fonts.len(), east_asian.len() + others.len() + 1);
+    let named: Vec<&str> = fonts
+        .iter()
+        .filter(|font| font.east_asian())
+        .map(ir::FontDescription::name)
+        .collect();
+    assert_eq!(named, east_asian);
 }
 
 #[test]

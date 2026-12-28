@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use officewright_core::Pt;
 use officewright_font::{FontBook, FontFace, FontRequest};
 use officewright_layout::fuzzing::{self, TypoMetrics};
-use officewright_layout::ir::{Document, Inline, Paragraph, RunFonts, RunStyle};
+use officewright_layout::ir::{Document, FontDescription, Inline, Paragraph, RunFonts, RunStyle};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -293,8 +293,12 @@ fn draws_each_character_in_a_font_that_has_it() -> TestResult {
         messages.contains(&"no font has 1 character of the Han script, such as U+4E2D '中'; the missing-glyph shape is drawn"),
         "{messages:?}"
     );
+    // Which font Word has 中 in, and on lines how high, the layout does not know.
     assert!(
-        messages.contains(&"\"Calibri\" → \"Carlito\" (metric-compatible substitute)"),
+        messages.contains(
+            &"\"Calibri\" → \"Carlito\" (metric-compatible substitute), East Asian text on lines \
+              as high as those of \"SimSun\" and \"MS Gothic\", with the same baseline"
+        ),
         "{messages:?}"
     );
     Ok(())
@@ -413,6 +417,41 @@ fn a_line_that_mixes_gelasio_and_liberation_serif_is_as_high_as_one_in_georgia()
                 line.baseline()
             );
         }
+    }
+    Ok(())
+}
+
+/// Word has the fonts whose metric twins stand in for them here, and sets their text on their
+/// own lines, whatever the font table says of them.
+#[test]
+fn a_font_whose_twin_is_there_has_its_line_whatever_character_set_the_font_table_gives()
+-> TestResult {
+    // Review of #955: LibreOffice 3 wrote Liberation Serif with the Japanese character set.
+    // The lines of 10 pt text, and what stands in for the font.
+    for (font, height, twin) in [
+        ("Times New Roman", 11.499, "Liberation Serif"),
+        ("Calibri", 12.207, "Carlito"),
+    ] {
+        let mut document = Document::default();
+        document.add_font(FontDescription::new(font).with_east_asian(true));
+        let style = RunStyle::default().with_fonts(RunFonts::new(font));
+        let id = document.add_run_style(style.with_size(Pt(10.0)));
+        let inlines = [Inline::text("Column 1", id)];
+        let paragraph = Paragraph::new(id).with_inlines(inlines.clone());
+        let laid = fuzzing::lay_out(&book()?, &document, &paragraph, 400.0);
+        let [line] = laid.lines() else {
+            return Err(format!("{font}: {} lines", laid.lines().len()).into());
+        };
+        let found = line.height();
+        assert!((found - height).abs() < 1e-3, "{font}: {found}");
+        let report = fuzzing::paragraph(&book()?, &document, &inlines);
+        let messages: Vec<&str> = report
+            .report()
+            .iter()
+            .map(|entry| entry.message())
+            .collect();
+        let replaced = format!("\"{font}\" → \"{twin}\" (metric-compatible substitute)");
+        assert_eq!(messages, [replaced]);
     }
     Ok(())
 }

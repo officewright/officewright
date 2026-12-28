@@ -360,7 +360,7 @@ impl Paragraph {
 /// Itemizes and shapes the `inlines` of a paragraph of `document` with the fonts of
 /// `book`, as the layout does.
 pub fn paragraph(book: &FontBook, document: &Document, inlines: &[Inline]) -> Paragraph {
-    let mut fonts = Fonts::new(book);
+    let mut fonts = Fonts::for_document(book, document);
     let mut shaper = Shaper::new();
     let location = Location::default();
     let itemized = itemize(document, inlines, &mut fonts, &location);
@@ -448,7 +448,7 @@ pub fn check_paragraph(
     document: &Document,
     inlines: &[Inline],
 ) -> Result<(), String> {
-    let mut fonts = Fonts::new(book);
+    let mut fonts = Fonts::for_document(book, document);
     let location = Location::default();
     let itemized = itemize(document, inlines, &mut fonts, &location);
     let mut shaper = Shaper::new();
@@ -474,6 +474,7 @@ pub fn check_paragraph(
                 && before.synthetic_italic == run.synthetic_italic
                 && before.typographic_ascent == run.typographic_ascent
                 && before.line_height == run.line_height
+                && before.cell == run.cell
                 && before.script == run.script
                 && before.language == run.language;
             if cut {
@@ -741,7 +742,7 @@ pub fn lay_out(
 ) -> LaidOut {
     use crate::lines::{LineEnd, PieceKind};
 
-    let mut fonts = Fonts::new(book);
+    let mut fonts = Fonts::for_document(book, document);
     let mut shaper = Shaper::new();
     let location = Location::default();
     let layout = laid_out(
@@ -911,7 +912,7 @@ pub fn check_lines(
     paragraph: &crate::ir::Paragraph,
     width: f64,
 ) -> Result<(), String> {
-    let mut fonts = Fonts::new(book);
+    let mut fonts = Fonts::for_document(book, document);
     let mut shaper = Shaper::new();
     let location = Location::default();
     let layout = laid_out(
@@ -1247,7 +1248,7 @@ pub fn paint(
 ) -> Painted {
     use crate::display::{Painting, Point};
 
-    let mut fonts = Fonts::new(book);
+    let mut fonts = Fonts::for_document(book, document);
     let mut shaper = Shaper::new();
     let location = Location::default();
     let mut items = Vec::new();
@@ -1400,7 +1401,7 @@ pub fn paginate(
     document: &Document,
     max_pages: usize,
 ) -> Result<Paginated, String> {
-    let mut fonts = Fonts::new(book);
+    let mut fonts = Fonts::for_document(book, document);
     let mut shaper = Shaper::new();
     let laid = crate::pages::paginate(document, &mut fonts, &mut shaper, max_pages)
         .map_err(|err| err.to_string())?;
@@ -1458,7 +1459,7 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
     use crate::display::DisplayItem;
     use crate::ir::SectionStart;
 
-    let mut fonts = Fonts::new(book);
+    let mut fonts = Fonts::for_document(book, document);
     let mut shaper = Shaper::new();
     let sections = document.sections();
     let (flow, _) = crate::pages::flow(document, &mut fonts).map_err(|err| err.to_string())?;

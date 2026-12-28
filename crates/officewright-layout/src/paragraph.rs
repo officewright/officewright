@@ -395,7 +395,9 @@ pub(crate) fn content_widths(
 /// Contextual spacing leaves out a paragraph's own space next to a paragraph of the
 /// same style (ECMA-376 Part 1, §17.3.1.9). Automatic spacing is 14 pt
 /// (`E-autospacing.docx`), and the legacy option `doNotUseHTMLParagraphAutoSpacing`
-/// turns it off, so that the explicit values apply (`E-autospacing-nohtml.docx`).
+/// turns it off, so that the explicit values apply (`E-autospacing-nohtml.docx`). Word puts
+/// no automatic space between two items of a list (`E-autospacing-first.docx`, cases 24 and
+/// 25), where the layout does not follow it yet.
 pub(crate) fn space_between(
     document: &Document,
     above: &ParagraphProps,
@@ -448,12 +450,26 @@ pub(crate) fn space_before(document: &Document, props: &ParagraphProps) -> Pt {
     }
 }
 
-/// The space above the first paragraph of the document, with `props`: its own, but no
-/// automatic space. Word's render of `business/letter-cfo-controller-alert` (mode 14),
-/// whose first paragraph has 5 pt before and automatic spacing, starts its first line at
-/// the top margin (#833). That the other modes do the same is a hypothesis until a Word
-/// render, as is that automatic space stays wherever else a page, a cell or a text box
-/// starts with such a paragraph.
+/// The space above the first paragraph of the document or of a table cell, with `props`:
+/// its own, but no automatic space. Word's renders, all of paragraphs with 5 pt before and
+/// automatic spacing:
+///
+/// - `business/letter-cfo-controller-alert` (mode 14) starts the document's first line at
+///   the top margin (#833).
+/// - `business/form-ec-state-aid-notification-de`, `-el` and `-bg` (mode 14) start the first
+///   line of 17 cells right below the row's top border: its box ends 13.4 to 14.3 pt below
+///   the border, one line's height (#879).
+/// - `business/contract-hhs-sow-usability-testing`, `business/report-hhs-usability-test-plan`
+///   and `-report` (mode 12) centre the text of a footer's cells level with that of the cell
+///   beside them without the space.
+/// - `E-autospacing-first` and `E-autospacing-first-14` (modes 15 and 14) do so for the
+///   document's first line (case 01) and for a cell's (cases 12, 16 and 18).
+///
+/// They also show none above the first paragraph of a text box (case 20) and of a header
+/// (case 27), where the layout does not follow Word yet. Hypotheses: the same in mode 11;
+/// that where the document turns automatic spacing off, the explicit space stands there as
+/// between paragraphs; and that automatic space stays above a cell's first paragraph after a
+/// nested table.
 pub(crate) fn first_space_before(document: &Document, props: &ParagraphProps) -> Pt {
     if auto_spacing(document) && props.spacing().before_auto() {
         Pt(0.0)
@@ -491,6 +507,19 @@ pub(crate) fn space_after(document: &Document, props: &ParagraphProps) -> Pt {
         AUTO_SPACING
     } else {
         spacing.after()
+    }
+}
+
+/// The space below the last paragraph of a table cell, with `props`: its own, but no automatic
+/// space, as above the first ([`first_space_before`]). In Word's renders of
+/// `E-autospacing-first` and `E-autospacing-first-14` (modes 15 and 14) the row ends right
+/// below its line (cases 14, 16 and 18). Hypotheses: the same in modes 11 and 12, and that the
+/// explicit space stands there where the document turns automatic spacing off.
+pub(crate) fn last_space_after(document: &Document, props: &ParagraphProps) -> Pt {
+    if auto_spacing(document) && props.spacing().after_auto() {
+        Pt(0.0)
+    } else {
+        space_after(document, props)
     }
 }
 
