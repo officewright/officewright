@@ -596,9 +596,10 @@ impl ImageAllowance {
         self
     }
 
-    /// Has no more than `bytes` of the compressed parts of one file in memory at a time while a
-    /// document is written, but for the last part: the others wait for another reading of it. A
-    /// PNG image of more bytes than that is not in memory as a whole then either.
+    /// Has about `bytes` of the compressed parts of one file in memory at a time while a document
+    /// is written, or one part that takes more: the others wait for another reading of the file.
+    /// The rows of a PNG image that take more than `bytes`, as its parts do, are not in memory
+    /// together either; its parts are then cut side by side, and take up to twice `bytes`.
     #[must_use]
     pub fn with_held(mut self, bytes: usize) -> Self {
         self.parts.held = bytes;
@@ -2756,7 +2757,7 @@ fn palette_mask(alpha: &[u8]) -> Option<Option<(u8, u8)>> {
 
 #[cfg(test)]
 thread_local! {
-    /// How many PNG files [`inflate`] has decompressed on this thread.
+    /// How many times the data of a PNG file was decompressed on this thread.
     static INFLATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
