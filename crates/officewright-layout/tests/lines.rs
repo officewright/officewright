@@ -728,6 +728,147 @@ fn end_centre_and_decimal_tabs_align_the_text_after_them() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_table_cell_aligns_text_without_a_tab_character_at_its_single_decimal_stop() -> TestResult {
+    use officewright_core::PageSize;
+    use officewright_layout::ir::{
+        Alignment, Block, Cell, Margins, PageSetup, PreferredWidth, Row, Section, TabKind, Table,
+        TableLayout, TableProps,
+    };
+
+    // The cases of `E-tab-decimal-cell` (#790): Calibri 11 in cells of 200 pt and in the
+    // body. `x` is where the first glyph is, from where text without a tab stop starts.
+    let book = book()?;
+    let x = |in_cell: bool, alignment: Alignment, stops: &[(f64, TabKind)], text: &str| {
+        let (mut document, style) = calibri(11.0);
+        let props = ParagraphProps::default()
+            .with_alignment(alignment)
+            .with_tabs(stops.iter().map(|&(position, kind)| {
+                TabStop::default()
+                    .with_position(Pt(position))
+                    .with_kind(kind)
+            }));
+        let mut inlines = Vec::new();
+        for (index, part) in text.split('\t').enumerate() {
+            if index > 0 {
+                inlines.push(Inline::tab(style));
+            }
+            if !part.is_empty() {
+                inlines.push(Inline::text(part, style));
+            }
+        }
+        let plain = Paragraph::new(style).with_inlines([Inline::text("Plain", style)]);
+        let blocks: Vec<Block> = vec![plain.into(), paragraph(style, props, inlines).into()];
+        let blocks = if in_cell {
+            let table = Table::default()
+                .with_grid([Pt(200.0)])
+                .with_props(
+                    TableProps::default()
+                        .with_width(PreferredWidth::Points(Pt(200.0)))
+                        .with_layout(TableLayout::Fixed),
+                )
+                .with_rows([Row::default().with_cells([Cell::default().with_blocks(blocks)])]);
+            vec![table.into()]
+        } else {
+            blocks
+        };
+        let page = PageSetup::new(PageSize::new(Pt(595.3), Pt(841.9)))
+            .with_margins(Margins::default().with_left(Pt(MARGIN)));
+        document.add_section(Section::new(page).with_blocks(blocks));
+        let laid = fuzzing::paginate(&book, &document, 2)?;
+        let dump = laid.pages().first().ok_or("no page")?.text();
+        // The glyphs are at `@x,y`, in twentieths of a point.
+        let xs: Vec<f64> = dump
+            .lines()
+            .filter(|line| line.starts_with("glyphs "))
+            .filter_map(|line| line.split_once('@')?.1.split_once(',')?.0.parse().ok())
+            .collect();
+        match (xs.first(), xs.get(1)) {
+            (Some(plain), Some(first)) => Ok((first - plain) / 20.0),
+            _ => Err(format!("two texts expected: {dump}")),
+        }
+    };
+    let (document, style) = calibri(11.0);
+    let width = |text: &str| width_of(&book, &document, style, text);
+    let decimal = [(100.0, TabKind::Decimal)];
+    let two = [(60.0, TabKind::Decimal), (150.0, TabKind::Decimal)];
+    let start = Alignment::Start;
+    for (what, x, expected) in [
+        // Cases 01, 03 and 05: the decimal point at the stop, or the end of the number.
+        (
+            "an amount",
+            x(true, start, &decimal, "1,234.50")?,
+            100.0 - width("1,234"),
+        ),
+        (
+            "a digit",
+            x(true, start, &decimal, "7")?,
+            100.0 - width("7"),
+        ),
+        (
+            "three decimals",
+            x(true, start, &decimal, "12,345.678")?,
+            100.0 - width("12,345"),
+        ),
+        // Text too long for the room before the stop starts at the line's start, as in case 11.
+        (
+            "long text",
+            x(true, start, &decimal, "The amount due this month")?,
+            0.0,
+        ),
+        // Case 02: the tab character goes to the decimal stop, as in the body (case 25),
+        // until it is known what it does in a cell. Case 10: text before it stays where it is.
+        (
+            "a tab first",
+            x(true, start, &decimal, "\t1,234.50")?,
+            100.0 - width("1,234"),
+        ),
+        (
+            "text and a tab",
+            x(true, start, &decimal, "Total\t1,234.50")?,
+            0.0,
+        ),
+        // Cases 13, 18 and 21: two decimal stops, a centre and an end stop.
+        ("two stops", x(true, start, &two, "1.5")?, 0.0),
+        (
+            "a centre stop",
+            x(true, start, &[(100.0, TabKind::Center)], "1,234.50")?,
+            0.0,
+        ),
+        (
+            "an end stop",
+            x(true, start, &[(150.0, TabKind::End)], "1,234.50")?,
+            0.0,
+        ),
+        // Case 24: outside a table.
+        ("the body", x(false, start, &decimal, "1,234.50")?, 0.0),
+        // Hypotheses: a justified paragraph is aligned too; one at the end stays there, and a
+        // stop past the end of the line aligns nothing.
+        (
+            "justified",
+            x(true, Alignment::Both, &decimal, "1,234.50")?,
+            100.0 - width("1,234"),
+        ),
+        (
+            "a stop past the end",
+            x(true, start, &[(300.0, TabKind::Decimal)], "1,234.50")?,
+            0.0,
+        ),
+    ] {
+        // The dump's places are rounded to twentieths of a point.
+        assert!(
+            (x - expected).abs() < 0.06,
+            "{what}: {x}, expected {expected}"
+        );
+    }
+    // Aligned at the end the text ends where text without a stop does.
+    let end = |stops: &[(f64, TabKind)]| x(true, Alignment::End, stops, "1,234.50");
+    assert_eq!(end(&decimal)?, end(&[])?);
+    let centre = |stops: &[(f64, TabKind)]| x(true, Alignment::Center, stops, "1,234.50");
+    assert_eq!(centre(&decimal)?, centre(&[])?);
+    Ok(())
+}
+
 /// A document in compatibility mode `mode` whose text is in `family` at 11 pt, and that
 /// style.
 fn eleven_points_in(mode: CompatMode, family: &str) -> (Document, RunStyleId) {

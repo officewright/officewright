@@ -488,6 +488,8 @@ pub(crate) struct Breaker<'p, 'f, 'b> {
     splice: Option<Splice>,
     /// How far the list label moves the first line's start.
     label_shift: Pt,
+    /// The decimal stop a table cell aligns the first line at without a tab character.
+    cell_stop: Option<Stop>,
     /// Whether the paragraph is in a table cell.
     cell: bool,
     /// The floating objects its lines go around, if any.
@@ -545,6 +547,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             overflow_reported: false,
             splice: None,
             label_shift: Pt(0.0),
+            cell_stop: None,
             cell,
             around,
             room: None,
@@ -555,7 +558,51 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         breaker.scales = breaker.measure_items();
         breaker.units = breaker.make_units(shaped);
         breaker.label_shift = breaker.label_shift();
+        breaker.cell_stop = breaker.cell_stop();
         breaker
+    }
+
+    /// The decimal stop at which a table cell aligns the first line of the paragraph without
+    /// a tab character in it: Word puts a tab of its own into a cell whose paragraph has a
+    /// single stop, a decimal one (MS-OI29500 2.1.556 d). Word's render of
+    /// `E-tab-decimal-cell` puts the decimal point of "1,234.50" and "12,345.678" at the stop
+    /// and the end of "7" (cases 01, 03 and 05), and gives paragraphs with two decimal stops,
+    /// with a centre or an end stop, and outside a table no such tab (cases 13 to 27).
+    ///
+    /// A paragraph with a tab character is laid out as in the body, its tabs going to the
+    /// decimal stop. Word does otherwise, but its renders disagree on where the text after
+    /// the tab goes: in `E-tab-decimal-cell` to the automatic stop after the decimal one,
+    /// 8 pt on (cases 02, 04, 06 to 10 and 12, which are not laid out as Word does yet), and
+    /// in `invoice-en-decimal` and its twin to the decimal stop itself, 7 pt before the next
+    /// automatic one, in a narrower cell (#790).
+    ///
+    /// The render has one line of start-aligned text in each cell, in mode 15. Hypotheses
+    /// until a Word render: that every mode has the tab, and only on the paragraph's first
+    /// line; that a justified paragraph has it, and one aligned otherwise, one with a list
+    /// label, one with a stop of another kind beside the decimal one, one whose hanging
+    /// indent makes a stop before it and one in a text box do not; that a stop past the
+    /// line's end gives none; that an inline picture ends at the stop, as a word does; that
+    /// the stop's leader is not drawn; and that a table which fits its columns to their
+    /// content gives the text the room before the stop too.
+    fn cell_stop(&self) -> Option<Stop> {
+        let props = self.paragraph.props();
+        let aligned = matches!(props.alignment(), Alignment::Start | Alignment::Both);
+        if !self.cell
+            || self.in_box
+            || !aligned
+            || props.tabs().len() != 1
+            || self.itemized.label.is_some()
+            || self
+                .units
+                .iter()
+                .any(|unit| matches!(unit.kind, UnitKind::Tab { .. }))
+        {
+            return None;
+        }
+        let (left, right) = self.edges(true);
+        self.tabs
+            .next(left)
+            .filter(|stop| stop.kind == TabKind::Decimal && stop.position.0 <= right.0 + EPSILON)
     }
 
     /// How far a list label moves the start of the first line from where the paragraph's
@@ -1200,6 +1247,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     fn fit(&mut self, start: usize, first: bool) -> Fit {
         let (left, right) = self.edges(first);
         let mut cursor = Cursor::new(left);
+        if let Some(stop) = self.cell_stop.filter(|_| first) {
+            cursor.wait_at(stop);
+        }
         // How far past its end a justified line may reach: it narrows its spaces, from
         // Word 2013 on. Documents saved in earlier modes keep their spaces
         // (`E-justify-narrow-11`, `-12` and `-14`; the EC documents of business/, mode 14,
@@ -1767,6 +1817,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         let end = fit.end;
         let (left, right) = self.edges(first);
         let mut cursor = Cursor::new(left);
+        if let Some(stop) = self.cell_stop.filter(|_| first) {
+            cursor.wait_at(stop);
+        }
         let mut pieces: Vec<Piece> = Vec::new();
         // Where the pieces after a pending tab start in `pieces`.
         let mut segment = 0;
@@ -2575,7 +2628,8 @@ struct Cursor {
     last_spaces: f64,
 }
 
-/// A centred, end or decimal tab that waits for the text after it.
+/// A centred, end or decimal tab, or the stop of a table cell ([`Breaker::cell_stop`]),
+/// that waits for the text after it.
 #[derive(Clone, Copy, Debug)]
 struct Pending {
     /// Where the tab starts.
@@ -2682,6 +2736,20 @@ impl Cursor {
         }
     }
 
+    /// Aligns the text added from here on at `stop`, a centre, end or decimal one, until the
+    /// next tab.
+    fn wait_at(&mut self, stop: Stop) {
+        self.pending = Some(Pending {
+            start: self.x,
+            stop,
+            text: 0.0,
+            before_separator: None,
+            number_end: None,
+            in_number: false,
+        });
+        self.x = Pt(stop.position.0.max(self.x.0));
+    }
+
     /// Settles the pending tab: its width, and the places of the pieces from
     /// `segment` on, which until then are offsets from where the tab starts. Returns
     /// where the text after it starts, `None` without a pending tab.
@@ -2782,15 +2850,7 @@ impl Cursor {
         };
         match stop.kind {
             TabKind::Center | TabKind::End | TabKind::Decimal => {
-                self.pending = Some(Pending {
-                    start,
-                    stop,
-                    text: 0.0,
-                    before_separator: None,
-                    number_end: None,
-                    in_number: false,
-                });
-                self.x = Pt(stop.position.0.max(start.0));
+                self.wait_at(stop);
                 (start, Pt(self.x.0 - start.0), stop.leader)
             }
             _ => {
