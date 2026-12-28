@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 148] = [
+pub const MESSAGES: [(&str, Option<&str>); 149] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -140,6 +140,7 @@ pub const MESSAGES: [(&str, Option<&str>); 148] = [
     ("automatic hyphenation", None),
     ("the cell's text fitting", None),
     ("format are drawn as grey boxes", None),
+    ("emf and wmf pictures", None),
     ("a drawing that shows no picture", None),
     ("a chart is left out", None),
     ("a vml drawing", None),
@@ -409,7 +410,16 @@ mod tests {
                 Class::NotRequired,
             ),
             (
-                "pictures in emf format are drawn as grey boxes",
+                "pictures in gif format are drawn as grey boxes",
+                Class::NotRequired,
+            ),
+            (
+                "text in EMF and WMF pictures is not drawn",
+                Class::NotRequired,
+            ),
+            (
+                "EMF and WMF pictures that cannot be read are drawn as grey boxes: metafile: a \
+                 damaged header at byte 0",
                 Class::NotRequired,
             ),
             (

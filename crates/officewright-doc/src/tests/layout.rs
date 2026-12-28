@@ -4246,10 +4246,7 @@ fn translates_pictures_with_their_images() {
     // Formats by their signatures, whatever the package calls them, else by the content
     // type.
     assert_eq!(image(&inlines[2]).format(), &ir::ImageFormat::Jpeg);
-    assert_eq!(
-        image(&inlines[3]).format(),
-        &ir::ImageFormat::Other("emf".into())
-    );
+    assert_eq!(image(&inlines[3]).format(), &ir::ImageFormat::Emf);
     assert_eq!(
         image(&inlines[4]).format(),
         &ir::ImageFormat::Other("gif".into())
@@ -5062,10 +5059,9 @@ fn translates_the_preview_of_an_embedded_object_as_a_picture() {
     let ir::ObjectContent::Picture(picture) = inline.content() else {
         panic!("a picture");
     };
-    // A metafile, which the layout shows as a placeholder of the preview's size.
     assert_eq!(
         ir.image(picture.image()).unwrap().format(),
-        &ir::ImageFormat::Other("emf".into())
+        &ir::ImageFormat::Emf
     );
     let ir::Inline::Anchored(floating) = &inlines[1] else {
         panic!("a floating preview");

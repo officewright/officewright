@@ -11,6 +11,7 @@ use officewright_core::Pt;
 use officewright_pdf as pdf;
 
 use super::Bounds;
+use super::metafiles::Metafiles;
 use crate::ir::{Crop, ImageId};
 
 /// How far off a pixel's edge a side of a crop still counts as on it, in pixels: Word writes
@@ -27,6 +28,8 @@ pub(super) struct Images {
     read: HashMap<ImageId, Result<Read, String>>,
     /// What the pictures may still take.
     pub(super) allowance: pdf::ImageAllowance,
+    /// The EMF and WMF pictures, which are drawn as vector graphics.
+    pub(super) metafiles: Metafiles,
 }
 
 /// A picture that was read.

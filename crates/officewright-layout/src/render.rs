@@ -24,6 +24,7 @@ use crate::report::{LayoutReport, Location, ReportKind};
 use crate::shape::Shaper;
 
 mod images;
+mod metafiles;
 
 /// The most pages a document is laid out on unless [`RenderOptions`] say otherwise.
 pub const DEFAULT_MAX_PAGES: usize = 100_000;
@@ -896,6 +897,21 @@ impl Painter<'_, '_, '_> {
         let visible = page.clip(left, bottom, width, height);
         // The box of the whole image: `None` when the crop leaves nothing of it.
         let whole = item.crop.map_or(Some(frame), |crop| uncropped(frame, crop));
+        let metafile = self
+            .document
+            .image(item.image)
+            .filter(|data| matches!(data.format(), ImageFormat::Emf | ImageFormat::Wmf));
+        if let Some(data) = metafile {
+            let Some(visible) = visible else {
+                return Vec::new();
+            };
+            let (at, metafiles) = (whole.unwrap_or(frame), &mut self.images.metafiles);
+            let drawn = metafiles.draw(item.image, data.bytes(), at, visible, &mut self.notes);
+            if drawn.is_some() && whole.is_none() {
+                self.unsupported("pictures cropped to nothing are drawn whole");
+            }
+            return drawn.unwrap_or_else(|| grey_box(Some(visible)));
+        }
         let document = self.document;
         let load = || image_data(document, item.image);
         let (image, at, uncut) = match (item.crop, whole) {
@@ -924,15 +940,9 @@ impl Painter<'_, '_, '_> {
                      corner, more than a PDF holds, are drawn as grey boxes"
                 ));
             } else if !pdf_holds(at) {
-                self.unsupported(
-                    "pictures enlarged by their crop past what a PDF holds are drawn as grey \
-                     boxes",
-                );
+                self.unsupported(ENLARGED);
             }
-            return visible
-                .map(|(x, y, w, h)| Drawn::Fill(pdf::GraphicsPath::rect(x, y, w, h), PLACEHOLDER))
-                .into_iter()
-                .collect();
+            return grey_box(visible);
         };
         if at.2.0 < MIN_PICTURE || at.3.0 < MIN_PICTURE {
             return Vec::new();
@@ -988,7 +998,23 @@ fn image_data(document: &Document, id: ImageId) -> std::result::Result<Arc<[u8]>
         ImageFormat::Other(name) => {
             Err(format!("pictures in {name} format are drawn as grey boxes"))
         }
+        // Drawn as vector graphics (`Metafiles`).
+        ImageFormat::Emf | ImageFormat::Wmf => {
+            Err("EMF and WMF pictures are drawn as grey boxes".to_owned())
+        }
     }
+}
+
+/// The message for a picture whose crop makes the whole of it too large.
+const ENLARGED: &str =
+    "pictures enlarged by their crop past what a PDF holds are drawn as grey boxes";
+
+/// The grey box of the part of a picture's frame that is on the page, `visible`.
+fn grey_box(visible: Option<Bounds>) -> Vec<Drawn> {
+    visible
+        .map(|(x, y, w, h)| Drawn::Fill(pdf::GraphicsPath::rect(x, y, w, h), PLACEHOLDER))
+        .into_iter()
+        .collect()
 }
 
 /// What the painter draws on a page, made before the page is borrowed.
@@ -2271,23 +2297,23 @@ mod tests {
     #[test]
     fn pictures_are_flipped_and_kept_to_what_a_pdf_holds() {
         let mut document = Document::default();
-        let emf = document.add_image(crate::ir::ImageData::new(
-            ImageFormat::Other("emf".into()),
+        let gif = document.add_image(crate::ir::ImageData::new(
+            ImageFormat::Other("gif".into()),
             vec![1, 2],
         ));
         let cropped = ImageItem {
             crop: Some(Crop::default().with_left(0.1)),
-            ..picture(emf, 60.0, 20.0, 10.0, 10.0)
+            ..picture(gif, 60.0, 20.0, 10.0, 10.0)
         };
         let items = [
             // A grey box of the picture's size, 140 to 180 pt up.
-            DisplayItem::Image(picture(emf, 10.0, 20.0, 30.0, 40.0)),
+            DisplayItem::Image(picture(gif, 10.0, 20.0, 30.0, 40.0)),
             // No width or no height, or wholly off the page: nothing.
-            DisplayItem::Image(picture(emf, 10.0, 20.0, 0.0, 0.0)),
-            DisplayItem::Image(picture(emf, 10.0, 20.0, 0.0, 20.0)),
-            DisplayItem::Image(picture(emf, 500.0, 500.0, 10.0, 10.0)),
+            DisplayItem::Image(picture(gif, 10.0, 20.0, 0.0, 0.0)),
+            DisplayItem::Image(picture(gif, 10.0, 20.0, 0.0, 20.0)),
+            DisplayItem::Image(picture(gif, 500.0, 500.0, 10.0, 10.0)),
             // Larger than a PDF holds: the part on the page.
-            DisplayItem::Image(picture(emf, 10.0, 20.0, 40_000.0, 40_000.0)),
+            DisplayItem::Image(picture(gif, 10.0, 20.0, 40_000.0, 40_000.0)),
             // Its crop takes nothing off the box that stands for it.
             DisplayItem::Image(cropped),
         ];
@@ -2308,7 +2334,7 @@ mod tests {
             ]
         );
         let all = messages(&report);
-        assert!(all.iter().any(|m| m.contains("emf")), "{all:?}");
+        assert!(all.iter().any(|m| m.contains("gif")), "{all:?}");
         assert!(!all.iter().any(|m| m.contains("cropped")), "{all:?}");
     }
 
@@ -2518,6 +2544,61 @@ mod tests {
                 all,
                 ["pictures enlarged by their crop past what a PDF holds are drawn as grey boxes"]
             );
+        }
+    }
+
+    #[test]
+    fn a_metafile_shows_the_part_its_crop_leaves_on_the_page_as_paths() {
+        // A black box over the left half of the picture, without an outline.
+        let black: &[(u32, &[i32])] = &[
+            (37, &[i32::MIN | 4]),
+            (37, &[i32::MIN | 8]),
+            (43, &[0, 0, 50, 100]),
+        ];
+        let mut document = Document::default();
+        let mut add = |format, data| document.add_image(crate::ir::ImageData::new(format, data));
+        let picture_of_box = add(ImageFormat::Emf, crate::testing::emf(100, 100, black));
+        // The format is only a name: the reader tells which of the two it is.
+        let named_wmf = add(ImageFormat::Wmf, crate::testing::emf(100, 100, black));
+        let damaged = add(ImageFormat::Wmf, b"no picture".to_vec());
+        let black_box = |x: f64, width: f64| {
+            let (left, right) = (Pt(x), Pt(x + width));
+            let mut path = pdf::GraphicsPath::new(left, Pt(180.0));
+            path.line_to(right, Pt(180.0))
+                .line_to(right, Pt(140.0))
+                .line_to(left, Pt(140.0))
+                .close();
+            [(path.with_fill_rule(pdf::FillRule::EvenOdd), Color::BLACK)]
+        };
+        let inside = [clip(10.0, 140.0, 40.0, 40.0), "other".into(), "end".into()];
+        // Without a quarter of the picture on its left: the box takes a third of the frame.
+        let quarter = Crop::default().with_left(0.25).with_right(0.25);
+        let nothing = Crop::default().with_left(0.5).with_right(0.5);
+        let whole = "pictures cropped to nothing are drawn whole";
+        for image in [picture_of_box, named_wmf] {
+            for (crop, x, width, said) in [
+                (Crop::default(), 10.0, 20.0, None),
+                (quarter, -10.0, 40.0, None),
+                (nothing, 10.0, 20.0, Some(whole)),
+            ] {
+                let (drawn, all) = cropped(&document, image, crop);
+                assert_eq!(clipped(&drawn), inside, "{crop:?}");
+                assert_eq!(fills(&drawn), black_box(x, width), "{crop:?}");
+                assert_eq!(all, Vec::from_iter(said), "{crop:?}");
+            }
+        }
+        // One that cannot be read: a grey box, named once and as nothing else.
+        let (drawn, all) = cropped(&document, damaged, nothing);
+        assert_eq!(clipped(&drawn), ["other"]);
+        assert_eq!(fills(&drawn)[0].1, PLACEHOLDER);
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert!(all[0].starts_with("EMF and WMF pictures that cannot be read"));
+
+        // Only what is on the page, 100 pt wide, and nothing of a picture past it.
+        for (x, shown) in [(80.0, vec![clip(80.0, 140.0, 20.0, 40.0)]), (120.0, vec![])] {
+            let item = DisplayItem::Image(picture(picture_of_box, x, 20.0, 40.0, 40.0));
+            let (drawn, _) = painted(&document, crate::testing::minimal(), &[item]);
+            assert_eq!(clipped(&drawn).first(), shown.first());
         }
     }
 
