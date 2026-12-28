@@ -89,16 +89,24 @@ impl std::error::Error for Uncut {}
 
 /// What cutting parts out of the images of a document may still take.
 ///
-/// The images a document only shows whole need none of it: a document of a few kilobytes can
-/// ask for any number of parts of an image that take seconds together, and as many megabytes.
+/// The images a document only shows whole need none of it. A document of a few kilobytes can
+/// ask for any number of parts of an image that take seconds together, and as many megabytes;
+/// one with a hundred photos takes seconds too, and may. So the document has some work and
+/// room, and more for each byte of the files that parts are cut out of: what a part takes that
+/// is not in proportion to them is what is limited.
+///
+/// Work is counted, so that the same document always gives the same PDF. A unit is a tenth of a
+/// nanosecond on the slower cores of a desktop computer of 2024, by which the constants here
+/// and in `jpeg.rs` were measured.
 #[derive(Debug)]
 pub(crate) struct CutAllowance {
-    /// The work, as [`PixelRows::cost`] and [`WRITTEN`](Self::WRITTEN) count it, and the
-    /// constants of `jpeg.rs` that of JPEG files.
+    /// The work, as [`PixelRows::cost`], [`Reading`] and the constants of `jpeg.rs` count it.
     pub(crate) work: u64,
     /// The bytes of the compressed parts and of the files of JPEG parts, which are kept until
     /// the PDF is written.
     pub(crate) room: usize,
+    /// The work and the room that each byte of a file adds.
+    pub(crate) by_byte: (u64, usize),
 }
 
 impl Default for CutAllowance {
@@ -106,22 +114,48 @@ impl Default for CutAllowance {
         Self {
             work: Self::WORK,
             room: Self::ROOM,
+            by_byte: (Self::WORK_BY_BYTE, Self::ROOM_BY_BYTE),
         }
     }
 }
 
 impl CutAllowance {
-    /// The work of a document: about ten seconds on a desktop computer of 2024 for the images
-    /// that take the longest. A report of 120 screenshots of 2560 by 1440 pixels and 0.7 MB each, cropped by a
-    /// tenth, takes less, and five seconds.
-    const WORK: u64 = 4 << 30;
+    /// The work of a document beside that of its files: nine seconds.
+    const WORK: u64 = 90_000_000_000;
 
-    /// The room of a document, 96 MiB: enough for the same report, or for six parts of a photo of
-    /// 12 million pixels, or thirty when it is a JPEG file.
+    /// The work for each byte of a file, a hundred nanoseconds, so that a document with 100 MB
+    /// of cropped pictures takes less than twenty seconds. Photos of 12 million pixels take 45
+    /// to 80 for each byte of a JPEG file of 3.3 to 0.9 MB, and 25 of a PNG file; screenshots
+    /// of 8 million pixels take 50, and 120 with an alpha. Pictures that compress better take
+    /// more, but are small: the work beside that of the files is enough for 150 of them.
+    const WORK_BY_BYTE: u64 = 1000;
+
+    /// The room of a document beside that of its files, 96 MiB.
     const ROOM: usize = 96 << 20;
 
-    /// How many bytes read take as long as writing a byte of the compressed part.
-    const WRITTEN: u64 = 25;
+    /// The room for each byte of a file. The parts of photos take no more than the file as a
+    /// rule, and those of screenshots half as much again.
+    const ROOM_BY_BYTE: usize = 2;
+
+    /// The work of a byte of a compressed part.
+    const WRITTEN: u64 = 200;
+
+    /// Exactly `work` and `room`, whatever the size of the files.
+    pub(crate) fn fixed(work: u64, room: usize) -> Self {
+        Self {
+            work,
+            room,
+            by_byte: (0, 0),
+        }
+    }
+
+    /// Adds what a file of `length` bytes allows, which parts are cut out of.
+    pub(crate) fn add_file(&mut self, length: usize) {
+        let (work, room) = self.by_byte;
+        let bytes = u64::try_from(length).unwrap_or(u64::MAX);
+        self.work = self.work.saturating_add(bytes.saturating_mul(work));
+        self.room = self.room.saturating_add(length.saturating_mul(room));
+    }
 
     /// The compressed rows of `part` of an image whose rows are `data`, as `rows` says, and,
     /// if `check_set` asks for that, whether every bit of its pixels is set.
@@ -156,6 +190,37 @@ impl CutAllowance {
 /// as long, four times for one colour; it makes the part of a screenshot a fifth smaller and
 /// that of a photo larger.
 pub(crate) const CUT_LEVEL: u8 = 1;
+
+/// What reading a PNG file takes that parts are cut out of.
+#[derive(Clone, Copy)]
+pub(crate) struct Reading {
+    /// The bytes of the file.
+    pub(crate) file: usize,
+    /// The bytes of its rows, decompressed.
+    pub(crate) rows: usize,
+    /// The pixels that are taken apart, those that take longer counted more often.
+    pub(crate) pixels: u64,
+}
+
+impl Reading {
+    /// The work of a byte of the file, of one of its rows, and of a pixel that is taken apart.
+    const BYTE: u64 = 90;
+    const ROW_BYTE: u64 = 10;
+    const PIXEL: u64 = 60;
+
+    /// The work of a block of compressed data, which is known once the data is decompressed.
+    const BLOCK: u64 = 43_000;
+
+    fn cost(self) -> u64 {
+        let of = |count: usize, each: u64| {
+            let count = u64::try_from(count).unwrap_or(u64::MAX);
+            count.saturating_mul(each)
+        };
+        of(self.file, Self::BYTE)
+            .saturating_add(of(self.rows, Self::ROW_BYTE))
+            .saturating_add(self.pixels.saturating_mul(Self::PIXEL))
+    }
+}
 
 /// The parts to cut out of an image, each with what is cut of it so far.
 pub(crate) struct Cuts(Vec<(ImagePart, Cut)>);
@@ -210,8 +275,62 @@ impl Cuts {
         )
     }
 
+    /// Whether one of the parts is the whole image.
+    pub(crate) fn whole(&self) -> bool {
+        self.0.iter().any(|(_, cut)| matches!(cut, Cut::Whole))
+    }
+
+    /// Whether a part is still to be cut.
+    pub(crate) fn wanted(&self) -> bool {
+        self.0
+            .iter()
+            .any(|(_, cut)| matches!(cut, Cut::Planes { .. }))
+    }
+
+    /// Takes the work of `reading` the PNG file off `allowance`, with what the file adds to it,
+    /// if a part is to be cut out of its `rows`. When no part can be cut after it, none is, and
+    /// nothing is taken.
+    pub(crate) fn read_png(
+        &mut self,
+        reading: Reading,
+        rows: PixelRows,
+        allowance: &mut CutAllowance,
+    ) {
+        if !self.wanted() {
+            return;
+        }
+        allowance.add_file(reading.file);
+        let cuts = self.0.iter_mut();
+        let cuts = cuts.filter(|(_, cut)| matches!(cut, Cut::Planes { .. }));
+        let mut any = false;
+        for (part, cut) in cuts {
+            let cost = rows.cost(*part, false);
+            let needed = cost.map(|cost| cost.saturating_add(reading.cost()));
+            if needed.is_some_and(|needed| needed <= allowance.work) {
+                any = true;
+            } else {
+                *cut = Cut::Uncut(Uncut::Allowance);
+            }
+        }
+        if any {
+            allowance.work = allowance.work.saturating_sub(reading.cost());
+        }
+    }
+
+    /// Takes the work of the `blocks` of the PNG file's data off `allowance`.
+    pub(crate) fn read_blocks(&self, blocks: usize, allowance: &mut CutAllowance) {
+        if self.wanted() {
+            let blocks = u64::try_from(blocks).unwrap_or(u64::MAX);
+            let work = blocks.saturating_mul(Reading::BLOCK);
+            allowance.work = allowance.work.saturating_sub(work);
+        }
+    }
+
     /// Cuts the parts out of `data`, the JPEG file of the image.
     pub(crate) fn cut_jpeg(&mut self, data: &[u8], allowance: &mut CutAllowance) {
+        if self.wanted() {
+            allowance.add_file(data.len());
+        }
         let cuts = self.0.iter_mut();
         let (parts, cuts): (Vec<_>, Vec<_>) = cuts
             .filter(|(_, cut)| matches!(cut, Cut::Planes { .. }))
@@ -275,12 +394,14 @@ impl PixelRows {
     /// the image, and those of an image as long as this are more than a million pixels.
     const LONGEST: usize = 1 << 22;
 
-    /// The work of cutting a part, whatever it is, in bytes: the compressor's own memory is
-    /// cleared.
-    const PART: u64 = 1 << 17;
+    /// The work of cutting a part, whatever it is: the compressor's own memory is cleared.
+    const PART: u64 = 400_000;
 
-    /// The work of a row, however short it is, in bytes.
-    const ROW: u64 = 16;
+    /// The work of a row, however short it is, of a byte whose filter is undone, and of one of
+    /// the part, which is compressed.
+    const ROW: u64 = 200;
+    const UNFILTERED: u64 = 25;
+    const CUT: u64 = 12;
 
     /// The bits of `pixels` pixels.
     fn bits(self, pixels: u32) -> Option<usize> {
@@ -301,8 +422,8 @@ impl PixelRows {
         self.filtered && self.bits_per_pixel % 8 == 0 && !check_set
     }
 
-    /// The work of cutting `part`: the bytes whose filter is undone and those compressed, with
-    /// something for each row; `None` if the rows are too long.
+    /// The work of cutting `part`, but for what the bytes of the compressed part take; `None` if
+    /// the rows are too long.
     fn cost(self, part: ImagePart, check_set: bool) -> Option<u64> {
         let row = self.row(self.width).filter(|&row| row <= Self::LONGEST)?;
         let bytes = |length: usize| u64::try_from(length).unwrap_or(u64::MAX);
@@ -322,8 +443,8 @@ impl PixelRows {
         };
         Some(
             (Self::PART + rows * Self::ROW)
-                .saturating_add(unfiltered)
-                .saturating_add(part_row.saturating_mul(own)),
+                .saturating_add(unfiltered.saturating_mul(Self::UNFILTERED))
+                .saturating_add(part_row.saturating_mul(own).saturating_mul(Self::CUT)),
         )
     }
 
@@ -460,21 +581,33 @@ mod tests {
     use crate::image::tests::specified_paeth;
 
     #[test]
-    fn a_document_has_the_work_and_the_room_for_120_screenshots_and_no_more_than_seconds() {
-        let allowance = CutAllowance::default();
-        let rows = PixelRows {
-            width: 2560,
-            bits_per_pixel: 24,
+    fn a_document_has_the_work_and_the_room_for_150_screenshots_and_no_more_than_seconds() {
+        let mut allowance = CutAllowance::default();
+        // 3840 by 2160 pixels in 950,000 bytes, with an alpha that is opaque everywhere, a
+        // tenth cut off the left, and 1,200,000 bytes of what is left, compressed.
+        let rows = |channels: usize| PixelRows {
+            width: 3840,
+            bits_per_pixel: 8 * channels,
             filtered: true,
         };
-        // A tenth off the left, and 750,000 bytes of what is left, compressed.
-        let work = rows
-            .cost(ImagePart::new(256, 0, 2304, 1440), false)
-            .unwrap();
-        assert!(120 * (work + 25 * 750_000) <= allowance.work);
-        assert!(120 * 750_000 <= allowance.room);
-        // Measured, a byte of work takes up to 2.4 ns, and the PDF doubles the room.
-        assert!(allowance.work <= 4 << 30 && allowance.room <= 100 << 20);
+        let reading = Reading {
+            file: 950_000,
+            rows: 2160 * (1 + 4 * 3840),
+            pixels: 3840 * 2160,
+        };
+        let part = ImagePart::new(384, 0, 3456, 2160);
+        let work = rows(3).cost(part, false).unwrap() + reading.cost();
+        for _ in 0..150 {
+            allowance.add_file(reading.file);
+            allowance.work -= work + 1_200_000 * CutAllowance::WRITTEN;
+            allowance.room -= 1_200_000;
+        }
+        // A unit is a tenth of a nanosecond: 100 MB of files take less than twenty seconds.
+        let mut allowance = CutAllowance::default();
+        assert!(allowance.work <= 10 * 10_000_000_000 && allowance.room <= 100 << 20);
+        allowance.add_file(100_000_000);
+        assert!(allowance.work <= 20 * 10_000_000_000);
+        assert!(allowance.room <= 300_000_000 + (1 << 20));
     }
 
     #[test]

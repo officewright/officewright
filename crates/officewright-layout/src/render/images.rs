@@ -3,7 +3,6 @@
 //! (`word-rules/E-vml-crop-rotate.docx`: a tenth off an image of 200 by 100 pixels leaves one
 //! of 180 by 100 in Word's PDF).
 
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -19,23 +18,27 @@ use crate::ir::{Crop, ImageId};
 const ON_EDGE: f64 = 1e-6;
 
 /// The pictures drawn so far, in all the passes of the layout: a document that shows its
-/// number of pages is laid out and painted more than once, and its pictures are read once.
+/// number of pages is laid out and painted more than once, and its pictures are read once: one
+/// for all its crops, and once more if it is also shown whole.
 #[derive(Default)]
 pub(super) struct Images {
     /// The crops of each in the document, whose parts are cut out of it as it is read.
     crops: HashMap<ImageId, Vec<Crop>>,
-    /// Each as it was read, or why it cannot be drawn.
-    read: HashMap<ImageId, Result<Read, String>>,
+    /// The parts of each that its crops leave, or why it cannot be drawn.
+    cut: HashMap<ImageId, Result<Parts, String>>,
+    /// Each that is shown whole, or why it cannot be drawn.
+    whole: HashMap<ImageId, Result<pdf::Image, String>>,
     /// What the pictures may still take.
     pub(super) allowance: pdf::ImageAllowance,
     /// The EMF and WMF pictures, which are drawn as vector graphics.
     pub(super) metafiles: Metafiles,
 }
 
-/// A picture that was read.
-struct Read {
-    whole: pdf::Image,
-    /// The parts of it that the document's crops leave, or why they are not cut out.
+/// The parts of a picture that the document's crops leave.
+struct Parts {
+    /// The width and height of the picture in pixels.
+    of: (u32, u32),
+    /// Each part, or why it is not cut out.
     parts: HashMap<Pixels, Result<pdf::Image, pdf::Uncut>>,
 }
 
@@ -66,7 +69,21 @@ impl Images {
         id: ImageId,
         load: impl FnOnce() -> Result<Arc<[u8]>, String>,
     ) -> Result<pdf::Image, String> {
-        self.read(id, load).map(|read| read.whole.clone())
+        // A crop that only adds room has it whole too.
+        match self.cut.get(&id) {
+            Some(Ok(Parts { of, parts })) => {
+                if let Some(Ok(whole)) = parts.get(&Pixels::all(*of)) {
+                    return Ok(whole.clone());
+                }
+            }
+            Some(Err(why)) => return Err(why.clone()),
+            None => {}
+        }
+        let allowance = &mut self.allowance;
+        let whole = self.whole.entry(id).or_insert_with(|| {
+            pdf::Image::from_bytes_within(load()?, allowance).map_err(not_drawn)
+        });
+        whole.clone()
     }
 
     /// What `crop`, one of those of the document, leaves of image `id`: all its pixels when it
@@ -75,46 +92,38 @@ impl Images {
         &mut self,
         id: ImageId,
         crop: Crop,
-        load: impl FnOnce() -> Result<Arc<[u8]>, String>,
+        load: impl Fn() -> Result<Arc<[u8]>, String>,
     ) -> Result<Cropped, String> {
-        let Read { whole, parts } = self.read(id, load)?;
-        let Some(pixels) = Pixels::left_by(crop, whole.width(), whole.height()) else {
+        let crops = &mut self.crops;
+        let allowance = &mut self.allowance;
+        let cut = self.cut.entry(id).or_insert_with(|| {
+            let crops = crops.remove(&id).unwrap_or_default();
+            Parts::new(load()?, &crops, allowance)
+        });
+        let Parts { of, parts } = cut.as_ref().map_err(Clone::clone)?;
+        let Some(pixels) = Pixels::left_by(crop, of.0, of.1) else {
             return Ok(Cropped::Nothing);
         };
-        Ok(match parts.get(&pixels) {
-            Some(Ok(part)) => Cropped::Part(part.clone(), pixels),
-            Some(Err(why)) => Cropped::Whole(whole.clone(), *why),
-            None => Cropped::Whole(whole.clone(), pdf::Uncut::Outside),
-        })
-    }
-
-    /// Image `id` with the parts the document shows of it, read the first time.
-    fn read(
-        &mut self,
-        id: ImageId,
-        load: impl FnOnce() -> Result<Arc<[u8]>, String>,
-    ) -> Result<&Read, String> {
-        let entry = match self.read.entry(id) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let crops = self.crops.remove(&id).unwrap_or_default();
-                let read = load().and_then(|data| Read::new(data, &crops, &mut self.allowance));
-                entry.insert(read)
-            }
+        let why = match parts.get(&pixels) {
+            Some(Ok(part)) => return Ok(Cropped::Part(part.clone(), pixels)),
+            Some(Err(why)) => *why,
+            None => pdf::Uncut::Outside,
         };
-        entry.as_ref().map_err(Clone::clone)
+        Ok(Cropped::Whole(self.whole(id, load)?, why))
     }
 }
 
-impl Read {
-    /// The image of the file `data` with the parts that `crops` leave of it.
+impl Parts {
+    /// The parts that `crops` leave of the image of the file `data`.
     fn new(
         data: Arc<[u8]>,
         crops: &[Crop],
         allowance: &mut pdf::ImageAllowance,
     ) -> Result<Self, String> {
+        let mut of = (0, 0);
         let mut pixels = Vec::new();
-        let (whole, parts) = pdf::Image::from_bytes_with_parts(data, allowance, |width, height| {
+        let parts = pdf::Image::from_bytes_with_parts(data, allowance, |width, height| {
+            of = (width, height);
             let left = crops
                 .iter()
                 .filter_map(|&crop| Pixels::left_by(crop, width, height));
@@ -122,12 +131,17 @@ impl Read {
             pixels.extend(left.filter(|&part| seen.insert(part)));
             pixels.iter().map(|part| part.part).collect()
         })
-        .map_err(|error| format!("a picture is drawn as a grey box: {error}"))?;
+        .map_err(not_drawn)?;
         Ok(Self {
-            whole,
+            of,
             parts: pixels.into_iter().zip(parts).collect(),
         })
     }
+}
+
+/// How a picture is drawn that `error` is said of, for the report.
+fn not_drawn(error: pdf::Error) -> String {
+    format!("a picture is drawn as a grey box: {error}")
 }
 
 /// A part of an image, and the size of the image in pixels.
@@ -138,6 +152,14 @@ pub(super) struct Pixels {
 }
 
 impl Pixels {
+    /// All pixels of an image of width and height `of`.
+    fn all(of: (u32, u32)) -> Self {
+        Self {
+            part: pdf::ImagePart::new(0, 0, of.0, of.1),
+            of,
+        }
+    }
+
     /// The pixels of an image `width` by `height` that `crop` leaves, those it leaves in part
     /// included; `None` if it leaves only room it adds.
     fn left_by(crop: Crop, width: u32, height: u32) -> Option<Self> {
@@ -285,8 +307,8 @@ pub(super) mod tests {
         // Another crop that leaves the pixels of a crop before it.
         let same = Crop::default().with_left(0.501);
         let mut images = Images::new([tenth, half, half, same, third].map(|crop| (id, crop)));
-        // Room for two parts, and not for one more: each has the compressor clear its memory.
-        images.allowance = pdf::ImageAllowance::default().with_cutting(300_000, usize::MAX);
+        // Work for two parts, and not for one more: each has the compressor clear its memory.
+        images.allowance = pdf::ImageAllowance::default().with_cutting(1_000_000, usize::MAX);
         let read = Cell::new(0);
         let load = || {
             read.set(read.get() + 1);
@@ -303,7 +325,8 @@ pub(super) mod tests {
                 Err(pdf::Uncut::Allowance)
             );
         }
-        assert_eq!(read.get(), 1);
+        // Once for its crops, and once for the whole.
+        assert_eq!(read.get(), 2);
     }
 
     #[test]
