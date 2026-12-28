@@ -891,7 +891,10 @@ impl Painter<'_, '_, '_> {
             (Some(crop), Some(whole)) => match self.images.cropped(item.image, crop, load) {
                 Cropped::Part(image, pixels) => (Some(image), pixels.within(whole), None),
                 Cropped::Whole(image, why) => (Some(image), whole, Some(why)),
-                Cropped::Nothing => return Vec::new(),
+                Cropped::Nothing => {
+                    self.unsupported("pictures whose crop lies beside their image are left out");
+                    return Vec::new();
+                }
                 Cropped::Failed => (None, frame, None),
             },
             (_, whole) => {
@@ -2528,7 +2531,11 @@ mod tests {
         assert_eq!(clipped(&drawn), ["image 10.00 160.00 40.00 20.00"]);
         // Only room is left: nothing of the image shows.
         let (drawn, all) = cropped(&document, png, none.with_left(1.5).with_right(-1.0));
-        assert_eq!((drawn.len(), all.len()), (0, 0));
+        assert_eq!(drawn.len(), 0);
+        assert_eq!(
+            all,
+            ["pictures whose crop lies beside their image are left out"]
+        );
     }
 
     #[test]
