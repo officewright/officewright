@@ -967,7 +967,15 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             line.above = Pt(room.above);
             line.objects.clone_from(&self.objects);
             tallest = tallest.max(line.height.0);
-            let settled = wrap::room(around.exclusions, top, line.height.0, edges) == room;
+            // The objects past the line's end are those of its own height too (#741):
+            // one it meets only at the height it takes leaves its room as it is.
+            let settled = wrap::room(around.exclusions, top, line.height.0, edges) == room
+                && self.objects_past_end(
+                    around.exclusions,
+                    column,
+                    top + room.above,
+                    line.height.0,
+                ) == self.objects;
             round += 1;
             if settled || round > WRAP_ROUNDS {
                 if !settled {

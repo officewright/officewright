@@ -2381,6 +2381,68 @@ fn before_word_2013_a_tab_takes_no_stop_past_the_end_of_a_line_over_an_object_it
 }
 
 #[test]
+fn a_stop_past_a_line_s_end_is_judged_by_the_line_s_own_height() {
+    use crate::ir::{TabKind, TabStop};
+
+    // #741, in mode 12: the lines of a paragraph differ in height, in single spacing, with
+    // a start stop at 275 from the margin, at 295, and a picture in the right margin, from
+    // 290 to 300. The room of a line is first taken for a line as high as the one before;
+    // whether the line meets the picture is told by the height it takes.
+    let text_after_tab = |picture_down: f64, height: f64, big_first: bool| {
+        let document = document(|style, document| {
+            let big = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(40.0)),
+            );
+            let object = picture(
+                document,
+                (10.0, height),
+                at(270.0),
+                from_paragraph(picture_down),
+                Wrapping::square([0.0; 4]),
+            );
+            let props = ParagraphProps::default()
+                .with_spacing(Spacing::default().with_before(Pt(0.0)).with_after(Pt(0.0)))
+                .with_tabs([TabStop::default()
+                    .with_position(Pt(275.0))
+                    .with_kind(TabKind::Start)]);
+            let mut inlines = vec![object];
+            if big_first {
+                // A first line 46 high with 8 words, then a line 11.5 high with the tab.
+                inlines.extend([Inline::text("A ", big), words(10, style)]);
+            } else {
+                // A first line 11.5 high with 9 words, then a line 46 high with the tab.
+                inlines.extend([
+                    words(9, style),
+                    Inline::text(" ", style),
+                    Inline::text("A", big),
+                ]);
+            }
+            inlines.extend([Inline::tab(style), Inline::text("BB BB", style)]);
+            vec![
+                Paragraph::new(style)
+                    .with_props(props)
+                    .with_inlines(inlines)
+                    .into(),
+            ]
+        });
+        let (laid, _) = lay(&document);
+        parts(&laid.pages[0])
+            .into_iter()
+            .find(|(_, _, text)| text.starts_with("BB"))
+            .map(|(x, y, _)| (x, y))
+    };
+    // The second word after the tab goes to a third line, which meets the picture, so the
+    // paragraph is laid out around it. The line of the tab, from 66 to 77.5, is above the
+    // picture, from 79: the stop is taken, though a line as high as the first would meet the picture.
+    assert_eq!(text_after_tab(59.0, 50.0, true), Some((295.0, 75.0)));
+    // The line of the tab, from 31.5 to 77.5, meets the picture, from 50: the stop is not
+    // taken, though a line as high as the first would not meet it.
+    assert_eq!(text_after_tab(30.0, 60.0, false), Some((20.0, 86.5)));
+}
+
+#[test]
 fn a_line_laid_out_beside_an_object_past_its_end_is_laid_out_again_where_none_is() {
     // A picture in the right margin, from 290 to 300 and from 20 to 180 down, beside the 7
     // lines of 9 words of the first paragraph and the first line of the second, from 160,
