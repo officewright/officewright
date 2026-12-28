@@ -89,6 +89,7 @@ pub(crate) fn row_properties(
 
 /// The span and the part in a horizontal merge a `w:tcPr` sets (`w:gridSpan`, `w:hMerge`),
 /// as [`cell_properties`] reads them, without reading the rest.
+#[cfg(feature = "pdf")]
 pub(crate) fn cell_span_and_merge(
     tc_pr: Element<'_>,
     names: &Names,
