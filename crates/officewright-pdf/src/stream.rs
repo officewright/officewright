@@ -240,6 +240,7 @@ mod tests {
     use miniz_oxide::inflate::decompress_to_vec_zlib;
 
     use super::*;
+    use crate::parts::CUT_LEVEL;
 
     /// The dictionary and the data of a stream object.
     fn split(object: &[u8]) -> (String, &[u8]) {
@@ -270,8 +271,13 @@ mod tests {
             noise(300_000),
             [noise(40_000), vec![0; 100_000], noise(1000)].concat(),
         ] {
-            for level in [2, PICTURE_LEVEL, LEVEL] {
-                let stream = compress_to_vec_zlib(&data, level);
+            for level in [CUT_LEVEL, PICTURE_LEVEL, LEVEL] {
+                // What the lowest level makes of data depends on the pieces it comes in.
+                let stream = match level {
+                    CUT_LEVEL => zlib(&data, usize::MAX, level).unwrap(),
+                    _ => compress_to_vec_zlib(&data, level),
+                };
+                assert_eq!(decompress_to_vec_zlib(&stream).unwrap(), data);
                 assert_eq!(zlib(&data, stream.len(), level).as_ref(), Some(&stream));
                 assert_eq!(zlib(&data, usize::MAX, level), Some(stream.clone()));
                 assert_eq!(zlib(&data, stream.len() - 1, level), None);
@@ -289,7 +295,7 @@ mod tests {
         let data: Vec<u8> = (0..500_000).map(|_| noise()).collect();
         for piece in [1, 1000, Zlib::PIECE, 3 * Zlib::PIECE + 1] {
             let write = |room: usize| {
-                let mut out = Zlib::new(2, room);
+                let mut out = Zlib::new(CUT_LEVEL, room);
                 let mut pieces = data.chunks(piece);
                 let fits = pieces.all(|piece| {
                     let fits = out.write(piece).is_some();

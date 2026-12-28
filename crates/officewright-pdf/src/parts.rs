@@ -152,9 +152,10 @@ impl CutAllowance {
     }
 }
 
-/// How the parts are compressed (RFC 1951, as zlib counts levels). The levels above take up
-/// to nine times as long for a photo, whose part is 13 % smaller then.
-const CUT_LEVEL: u8 = 2;
+/// How the parts are compressed (RFC 1951, as zlib counts levels). The level above takes twice
+/// as long, four times for one colour; it makes the part of a screenshot a fifth smaller and
+/// that of a photo larger.
+pub(crate) const CUT_LEVEL: u8 = 1;
 
 /// The parts to cut out of an image, each with what is cut of it so far.
 pub(crate) struct Cuts(Vec<(ImagePart, Cut)>);

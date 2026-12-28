@@ -3403,7 +3403,7 @@ pub(crate) mod tests {
             panic!("{part:?}");
         };
         let room = samples.data.room() + alpha.as_ref().unwrap().data.room();
-        assert!(room < 4000, "{room} bytes");
+        assert!(room < 7000, "{room} bytes");
     }
 
     #[test]
