@@ -498,6 +498,8 @@ class Doc:
     # w:themeFontLang (w:val, w:eastAsia, w:bidi), which select them.
     theme_scripts: tuple[tuple[str, str], ...] = ()
     theme_font_lang: tuple[str, str, str] = ("en-US", "en-US", "ar-SA")
+    # The East Asian language of the document defaults' runs (w:lang w:eastAsia).
+    default_east_asian_lang: str = "en-US"
     # The w:compatSetting elements as written, in place of those of mode and compat_values,
     # for a document about how Word reads their values (#243).
     compat_settings_written: str = ""
@@ -12989,6 +12991,170 @@ def header_cut_footer(footer: bool) -> Doc:
     )
 
 
+# The space between Chinese and Latin text and the marks that hang past a line's end (#794).
+# In Word's references of generated/notice-zh and generated/contract-zh Word does both; in the
+# documents of the Word sweep (tools/word-sweep, family 6) it does neither. Those two have
+# zh-CN as the East Asian language of the document defaults and of w:themeFontLang and an East
+# Asian font in the defaults, and their digits stand in the run of the Chinese text.
+#
+# E-east-asian-spacing-*: which of these turns the two on, a document for each choice of the
+# three, and in it the languages of the runs and of the paragraph mark. The marks and the
+# space themselves are asked by the two documents after these, whose defaults are all Chinese.
+HAN_TEXT = "本合同条款由双方共同确认后生效并各执壹份为凭证此后"
+HAN_LANGS = (None, "zh-CN", "en-US")
+
+
+def han_run(value: str, size: float, lang: str | None = None, hint: bool = False) -> str:
+    """A run of Chinese text in SimSun, one em a character, its Latin text in Times New Roman."""
+    fonts = 'w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="SimSun"'
+    if hint:
+        fonts += ' w:hint="eastAsia"'
+    props = f'<w:rFonts {fonts}/><w:sz w:val="{half_points(size)}"/><w:szCs w:val="{half_points(size)}"/>'
+    return solidus_run(value, props + (f'<w:lang w:eastAsia="{lang}"/>' if lang else ""))
+
+
+def small_label(n: int, label: str) -> str:
+    return para(run(f"Case {n:02d}: {label}", size=8), keep_next=True, space=spacing(before=3))
+
+
+def han_line(count: float, size: float) -> dict[str, int]:
+    """The right indent that leaves a line count characters of the size wide."""
+    return {"right": TEXT_W - round(count * size * 20)}
+
+
+def han_document(name: str, purpose: str, body: str, **options) -> Doc:
+    """A document whose defaults are those of the Chinese business documents."""
+    settings = {
+        "default_east_asian_lang": "zh-CN",
+        "theme_font_lang": ("en-US", "zh-CN", "ar-SA"),
+        "run_default_fonts": ('w:ascii="Times New Roman" w:hAnsi="Times New Roman" '
+                              'w:eastAsia="SimSun" w:cs="Times New Roman"'),
+    }
+    return Doc(name, purpose, body + para(run("End of the document.")), **{**settings, **options})
+
+
+def east_asian_spacing(defaults: str, theme: str, font: str) -> Doc:
+    body, n = "", 0
+    for mark in HAN_LANGS:
+        for lang in HAN_LANGS:
+            for together in (True, False):
+                n += 1
+                said = "one run" if together else "digits in runs of their own"
+                body += small_label(n, f"w:lang of the mark {mark or 'none'}, of the runs "
+                                       f"{lang or 'none'}, {said}")
+                pieces = ["日期", "2026", "年", "3", "月", "12", "日止"]
+                content = "".join(han_run(piece, 12, lang)
+                                  for piece in (["".join(pieces)] if together else pieces))
+                props = {"mark": f'<w:lang w:eastAsia="{mark}"/>' if mark else None}
+                body += para(content, **props)
+                # Half of the comma, the 21st character, has room.
+                body += para(han_run(HAN_TEXT[:20] + "，" + HAN_TEXT[:6], 12, lang),
+                             jc="both", ind=han_line(20.5, 12), **props)
+    short = "-".join(("zh" if defaults == "zh-CN" else "en", "zh" if theme == "zh-CN" else "en",
+                      font.lower()))
+    return han_document(
+        f"E-east-asian-spacing-{short}",
+        "Whether Word sets a space between Chinese characters and digits and lets a comma hang "
+        f"past the line's end where the document defaults have the East Asian language "
+        f"{defaults} and the font {font} and w:themeFontLang has {theme}: the paragraph mark "
+        "and the runs with no language, zh-CN and en-US, the digits in the run of the "
+        "Chinese text and in runs of their own",
+        body,
+        default_east_asian_lang=defaults,
+        theme_font_lang=("en-US", theme, "ar-SA"),
+        run_default_fonts=('w:ascii="Times New Roman" w:hAnsi="Times New Roman" '
+                           f'w:eastAsia="{font}" w:cs="Times New Roman"'),
+    )
+
+
+# What stands between two Chinese characters: digits, letters of three scripts, and marks.
+SPACE_SIGNS = ("7", "x", "Ω", "Я", "é", "%", "(", ")", "-", ".", ",", "/", "$", "+", "“", "，",
+               "2026", "A4", "3%", "(7)", "-7", "7.")
+SPACE_OTHERS = (("Hiragana", "あい"), ("Katakana", "アイ"), ("Hangul", "한글"), ("Bopomofo", "ㄅㄆ"),
+                ("full-width digits", "１２"), ("a circled digit", "①②"))
+
+
+def east_asian_latin_space() -> Doc:
+    cases = [(f"[{sign}] between Chinese characters, {size} pt",
+              para(han_run(f"中文{sign}中文{sign}中文", size)))
+             for size in (12, 16) for sign in SPACE_SIGNS]
+    off = '<w:{0} w:val="0"/>'
+    for name in ("autoSpaceDE", "autoSpaceDN"):
+        cases += [(f"[{sign}], w:{name} 0", para(han_run(f"中文{sign}中文{sign}中文", 12),
+                                                 space=off.format(name)))
+                  for sign in ("7", "x")]
+    for sign in ("7", "x"):
+        cases += [
+            (f"[{sign}] with a space typed on both sides",
+             para(han_run(f"中文 {sign} 中文 {sign} 中文", 12))),
+            (f"[{sign}] of 24 pt between characters of 12 pt",
+             para(han_run("中文", 12) + han_run(sign, 24) + han_run("中文", 12))),
+            (f"[{sign}] of 12 pt between characters of 24 pt",
+             para(han_run("中文", 24) + han_run(sign, 12) + han_run("中文", 24))),
+            (f"[{sign}] first in its paragraph and last", para(han_run(f"{sign}中文{sign}", 12))),
+            (f"[{sign}] after a tab and before one",
+             para(han_run(f"中文{TAB}{sign}中文{sign}{TAB}中文", 12))),
+        ]
+        for count, where in ((10.3, "after ten characters, at the line's end"),
+                             (10.1, "after ten characters, at the next line's start")):
+            digits = sign * (1 if count == 10.3 else 4)
+            cases.append((f"[{digits}] {where}",
+                          para(han_run(HAN_TEXT[:10] + digits + HAN_TEXT[:9], 12),
+                               ind=han_line(count + 0.5 * (count == 10.3), 12))))
+        cases.append((f"[{sign}] five times in a justified line",
+                      para(han_run("".join(HAN_TEXT[2 * k:2 * k + 2] + sign for k in range(12)),
+                                   12), jc="both", ind=han_line(20.4, 12))))
+    for script, sample in SPACE_OTHERS:
+        cases.append((f"{script} beside 7 and x", para(han_run(f"{sample}7{sample}x{sample}", 12))))
+    body = "".join(small_label(n, label) + content for n, (label, content) in enumerate(cases, 1))
+    return han_document(
+        "E-east-asian-latin-space",
+        "The space Word sets between Chinese characters and other text, on each side: digits, "
+        "Latin, Greek and Cyrillic letters and marks at 12 and 16 pt, w:autoSpaceDE and "
+        "w:autoSpaceDN off, a space typed, two sizes, a paragraph's ends, a tab, a line's end, "
+        "a justified line, and kana, Hangul and full-width digits in place of the Chinese",
+        body,
+    )
+
+
+HANGING_MARKS = "，。、；：！？）」』】》”’％%,.)]"
+
+
+def east_asian_hanging() -> Doc:
+    def line(tail: str, count: float, size: float = 12, jc: str = "left", **props) -> str:
+        return para(han_run(HAN_TEXT[:20] + tail + HAN_TEXT[:6], size, hint=True), jc=jc,
+                    ind=han_line(count, size), **props)
+
+    cases = [(f"[{mark}] after 20 characters, room for {room:g} em of it, {jc}",
+              line(mark, 20 + room, jc=jc))
+             for jc in ("left", "both") for room in (0.5, 0) for mark in HANGING_MARKS]
+    cases += [(f"[，] after 20 characters, room for {room:g} em of it, {size} pt, {jc}",
+               line("，", 20 + room, size, jc))
+              for jc in ("left", "both") for size in (12, 16)
+              for room in (-0.5, -0.1, 0.1, 0.25, 0.4, 0.6, 0.75, 0.9, 1)]
+    for jc in ("left", "both"):
+        cases += [
+            (f"[，] with w:overflowPunct 0, {jc}",
+             line("，", 20.5, jc=jc, space='<w:overflowPunct w:val="0"/>')),
+            (f"[，] with w:kinsoku 0, {jc}",
+             line("，", 20.5, jc=jc, space='<w:kinsoku w:val="0"/>')),
+            (f"[）。] with room for half of the first, {jc}", line("）。", 20.5, jc=jc)),
+            (f"[）。] with room for one and a half, {jc}", line("）。", 21.5, jc=jc)),
+            (f"[。”] with room for half of the first, {jc}", line("。”", 20.5, jc=jc)),
+            (f"[，] last in its paragraph, {jc}",
+             para(han_run(HAN_TEXT[:20] + "，", 12), jc=jc, ind=han_line(20.5, 12))),
+        ]
+    body = "".join(small_label(n, label) + content for n, (label, content) in enumerate(cases, 1))
+    return han_document(
+        "E-east-asian-hanging",
+        "Which marks Word lets hang past the end of a line of Chinese text and by how much: 20 "
+        "marks with room for half an em and for none, left-aligned and justified; a comma with "
+        "rooms from half an em too little to a whole one, at 12 and 16 pt; w:overflowPunct and "
+        "w:kinsoku off; two marks in a row; and a mark that ends its paragraph",
+        body,
+    )
+
+
 # Line breaks inside Korean words (#806). In Word's reference of E-solidus-break case 20,
 # Word moves a whole Hangul word to the next line. There a syllable of Malgun Gothic at 11 pt
 # is 11.03 pt wide ("한국/조선" 48.36 pt with a solidus of Calibri); no reference measures
@@ -14511,6 +14677,10 @@ def documents() -> list[Doc]:
         header_cut_room_2(),
         header_cut_footer(True),
         header_cut_footer(False),
+        *(east_asian_spacing(defaults, theme, font) for defaults in ("zh-CN", "en-US")
+          for theme in ("zh-CN", "en-US") for font in ("SimSun", "Calibri")),
+        east_asian_latin_space(),
+        east_asian_hanging(),
         hangul_break(),
         lowered_foot_measure(),
         anchor_character_letter(),
@@ -15074,7 +15244,7 @@ def styles_xml(doc: Doc) -> str:
             f"<w:rFonts {doc.run_default_fonts}/>{doc.run_defaults_extra}"
             f'<w:sz w:val="{half_points(doc.run_default_size)}"/>'
             f'<w:szCs w:val="{half_points(doc.run_default_size)}"/>'
-            '<w:lang w:val="en-US" w:eastAsia="en-US" w:bidi="ar-SA"/>'
+            f'<w:lang w:val="en-US" w:eastAsia="{doc.default_east_asian_lang}" w:bidi="ar-SA"/>'
             "</w:rPr></w:rPrDefault>"
         )
     normal_default = ' w:default="1"' if doc.normal_default else ""
