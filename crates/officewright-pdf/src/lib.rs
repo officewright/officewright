@@ -45,6 +45,8 @@ mod glyphs;
 mod helvetica;
 mod image;
 mod link;
+mod numbered;
+mod parts;
 mod path;
 mod pixels;
 mod planes;
@@ -68,6 +70,8 @@ pub use officewright_core::Color;
 pub use officewright_core::{PageSize, Pt};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
 pub use officewright_font::GlyphId;
+#[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
+pub use parts::{ImagePart, Uncut};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
 pub use path::{FillRule, GraphicsPath, LineCap, LineJoin, Stroke};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]

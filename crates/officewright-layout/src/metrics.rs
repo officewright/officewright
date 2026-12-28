@@ -37,10 +37,56 @@ pub(crate) struct LineMetrics {
     pub(crate) leading: Pt,
 }
 
+/// How high the lines of a font are that another font stands in for, and how the baseline
+/// parts them, in shares of the font size. Every face that draws text of the font takes it,
+/// so that a line that mixes them is as high as one in a single face.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StandInLine {
+    /// Above the baseline.
+    ascent: f64,
+    /// Below the baseline, as a positive distance.
+    descent: f64,
+}
+
+impl StandInLine {
+    /// Lines `height` ten-thousandths of the font size high, whose baseline is `baseline`
+    /// ten-thousandths below their top, or where that is not known, parts them as the ascent
+    /// and descent of `face` do; `None` then for a face that has no height of its own.
+    pub(crate) fn new(face: &FontFace, height: u16, baseline: Option<u16>) -> Option<Self> {
+        let Some(baseline) = baseline else {
+            let own = line_metrics(face, Pt(1.0), TypoRule::default());
+            return Self::parted(own, height);
+        };
+        Some(Self {
+            ascent: f64::from(baseline) / 10_000.0,
+            descent: (f64::from(height) - f64::from(baseline)) / 10_000.0,
+        })
+    }
+
+    fn parted(own: LineMetrics, height: u16) -> Option<Self> {
+        let sum = own.ascent.0 + own.descent.0;
+        let scale = f64::from(height) / 10_000.0 / sum;
+        (sum > 0.0).then_some(Self {
+            ascent: own.ascent.0 * scale,
+            descent: own.descent.0 * scale,
+        })
+    }
+}
+
 impl LineMetrics {
     /// The height of a single-spaced line.
     pub(crate) fn height(self) -> Pt {
         Pt(self.ascent.0 + self.descent.0 + self.leading.0)
+    }
+
+    /// The metrics at `size` of a face that stands in for a font whose lines are as
+    /// `line_height` says, if that is known: a line of that height without leading.
+    pub(crate) fn standing_in(self, line_height: Option<StandInLine>, size: Pt) -> Self {
+        line_height.map_or(self, |line| Self {
+            ascent: Pt(line.ascent * size.0),
+            descent: Pt(line.descent * size.0),
+            leading: Pt(0.0),
+        })
     }
 }
 
@@ -98,6 +144,47 @@ mod tests {
             round(metrics.descent),
             round(metrics.leading),
         )
+    }
+
+    #[test]
+    fn a_stand_in_takes_the_line_height_of_the_font_it_replaces() {
+        let own = LineMetrics {
+            ascent: Pt(0.75),
+            descent: Pt(0.25),
+            leading: Pt(0.125),
+        };
+        assert_eq!(own.standing_in(None, Pt(10.0)), own);
+        let line = StandInLine::parted(own, 20_000);
+        assert!(line.is_some());
+        // Any face that draws text of the font takes the same line.
+        let other = LineMetrics {
+            ascent: Pt(10.0),
+            ..own
+        };
+        for face in [own, other] {
+            let stand_in = face.standing_in(line, Pt(10.0));
+            assert_eq!((stand_in.ascent, stand_in.descent), (Pt(15.0), Pt(5.0)));
+            assert_eq!((stand_in.leading, stand_in.height()), (Pt(0.0), Pt(20.0)));
+        }
+        // A baseline that is known is where the lines have it, whatever the face.
+        let face = crate::testing::face(crate::testing::minimal());
+        let measured = StandInLine::new(&face, 11_250, Some(10_000));
+        let stand_in = own.standing_in(measured, Pt(8.0));
+        assert_eq!((stand_in.ascent, stand_in.descent), (Pt(8.0), Pt(1.0)));
+        let height = stand_in.height();
+        assert_eq!((stand_in.leading, height), (Pt(0.0), Pt(9.0)));
+        // The test font's own parts the line at 0.9 of its 1.15 em.
+        let parted = StandInLine::new(&face, 11_250, None);
+        let stand_in = own.standing_in(parted, Pt(8.0));
+        assert!((stand_in.ascent.0 - 9.0 * 0.9 / 1.15).abs() < 1e-9);
+        assert!((stand_in.height().0 - 9.0).abs() < 1e-9);
+        // A face with no height of its own has no baseline to part a line at.
+        let none = LineMetrics {
+            ascent: Pt(0.0),
+            descent: Pt(0.0),
+            leading: Pt(0.0),
+        };
+        assert_eq!(StandInLine::parted(none, 20_000), None);
     }
 
     #[test]

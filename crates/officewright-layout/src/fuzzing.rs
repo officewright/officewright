@@ -282,8 +282,9 @@ impl Run {
         &self.text
     }
 
-    /// The text the PDF gives for the run: the document's, but for lower-case letters drawn
-    /// as small capitals, which stand for those capitals.
+    /// The text the PDF gives for the run: the document's, but for the characters drawn as
+    /// capitals, which stand for those capitals, and those of a symbol font, which stand for
+    /// their codes.
     pub fn source(&self) -> &str {
         &self.source
     }
@@ -472,6 +473,7 @@ pub fn check_paragraph(
                 && before.synthetic_bold == run.synthetic_bold
                 && before.synthetic_italic == run.synthetic_italic
                 && before.typographic_ascent == run.typographic_ascent
+                && before.line_height == run.line_height
                 && before.script == run.script
                 && before.language == run.language;
             if cut {
