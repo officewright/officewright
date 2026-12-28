@@ -18728,9 +18728,9 @@ mod tests {
     fn a_row_its_header_rows_never_leave_room_goes_beside_the_rest_of_a_footnote() {
         // A header row of seven lines (140 pt) leaves a page 20 pt, too little for the row of
         // two lines after it, kept on a page: no page repeats the header row, as in Word, so
-        // that is not reported, and the row does not wait for a page without notes. It stands on the
-        // page of the note's last two lines, which starts at 20 with 60 pt of notes: the
-        // seven lines before took the page above whole.
+        // that is not reported, and the row does not wait for a page without notes. It stands
+        // on the page of the note's last two lines, which starts at 20 with 60 pt of notes:
+        // the seven lines before took the page above whole.
         use crate::ir::NotePosition;
         for place in note_places() {
             let (pages, left_out) = noted_rows(place, |document, style| {
