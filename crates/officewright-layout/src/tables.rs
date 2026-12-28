@@ -717,7 +717,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         };
         let rows = laid.rows.clone();
         let below = self.thickness(rows.end);
-        let above = self.thickness(rows.start);
+        let above = self.thickness(laid.upper());
         let room = room.unwrap_or(f64::INFINITY);
         let done = self.cut_done(laid, &takes);
         let height = self.cut_content(laid, &takes, room)?;
@@ -752,7 +752,14 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 break;
             };
             let left = self.cell_edges(placed).0;
-            self.paint_cell_shading(row..row + 1, placed, &tops, &mut behind, context.fonts);
+            let upper = laid.upper();
+            self.paint_cell_shading(
+                (row..row + 1, upper),
+                placed,
+                &tops,
+                &mut behind,
+                context.fonts,
+            );
             shift(
                 &mut drawn.items,
                 left + cell.margins.start().0,
@@ -813,7 +820,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 // no exact height, that Word could hold.
                 let alone = self.cuts(&rows);
                 for ((row, height), cells) in rows.clone().zip(&heights).zip(&laid.cells) {
-                    top += self.thickness(row);
+                    top += self.room_above(laid, row);
                     for laid_cell in cells.iter().flatten() {
                         let units = laid_cell.next..laid_cell.content.units.len();
                         let frame = LineFrame {
@@ -849,7 +856,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 } else {
                     0.0
                 };
-                let above = self.thickness(rows.start);
+                let above = self.thickness(laid.upper());
                 let height = above + self.cut_content(laid, &takes, room)? + below;
                 let mut lines = Vec::new();
                 let mut last = Vec::new();
@@ -894,7 +901,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             let whole: f64 = rows
                 .clone()
                 .zip(&heights)
-                .map(|(row, height)| self.thickness(row) + height)
+                .map(|(row, height)| self.room_above(laid, row) + height)
                 .sum();
             let fits = room.is_none_or(|room| whole + below <= room + EPSILON);
             let splits = split && self.cuts(&rows);
@@ -907,7 +914,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         }
         // A row of its own, cut where the lines of its cells allow.
         let room = room.unwrap_or(f64::INFINITY);
-        let above = self.thickness(rows.start);
+        let above = self.thickness(laid.upper());
         let cells = laid.cells.first()?;
         let space = |cell: &LaidCell<'_>| {
             room - above - below - cell.margins.top().0 - cell.margins.bottom().0
@@ -968,7 +975,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// hypothesis: no Word render cuts such a row.
     fn cut_content(&self, laid: &LaidBand<'d>, takes: &[usize], room: f64) -> Option<f64> {
         let rows = laid.rows.clone();
-        let (above, below) = (self.thickness(rows.start), self.thickness(rows.end));
+        let (above, below) = (self.thickness(laid.upper()), self.thickness(rows.end));
         let done = self.cut_done(laid, takes);
         let mut height: f64 = laid
             .cells
@@ -1032,7 +1039,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         let whole: f64 = rows
             .clone()
             .zip(&heights)
-            .map(|(row, height)| self.thickness(row) + height)
+            .map(|(row, height)| self.room_above(laid, row) + height)
             .sum();
         whole + self.thickness(rows.end)
     }
@@ -1073,7 +1080,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 margins(cell) + cell.content.extent(cell.next, end)
             })
             .fold(0.0, f64::max);
-        self.thickness(rows.start) + piece.min(lines) + below
+        self.thickness(laid.upper()) + piece.min(lines) + below
     }
 
     /// The height of each row of `laid` laid out whole, below its top border: its tallest
@@ -1193,13 +1200,14 @@ impl<'d, 'l> Prepared<'d, 'l> {
         let mut y = 0.0;
         for (offset, row) in rows.clone().enumerate() {
             tops.push(y);
-            y += self.thickness(row) + heights.get(offset).copied().unwrap_or(0.0);
+            y += self.room_above(laid, row) + heights.get(offset).copied().unwrap_or(0.0);
         }
         let bottom = y + if last { self.thickness(rows.end) } else { 0.0 };
         tops.push(y);
         let mut items = Vec::new();
         self.paint_table_shading((y, bottom), last, &mut items, context.fonts);
         self.paint_lower_strokes((rows.clone(), &tops, last, laid.above), &mut items);
+        let upper = laid.upper();
         // Shading, then content, cell by cell.
         for (offset, row) in rows.clone().enumerate() {
             let row_cells = self.rows.get(row).into_iter().flatten();
@@ -1215,8 +1223,10 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 let top = tops.get(offset).copied().unwrap_or(0.0);
                 let below = tops.get(end).copied().unwrap_or(y);
                 let (left, right) = self.cell_edges(placed);
+                let upper = if offset > 0 { row } else { upper };
+                let border = self.thickness(upper);
                 self.paint_cell_shading(
-                    row..row + end - offset,
+                    (row..row + end - offset, upper),
                     placed,
                     tops.get(offset..=end).unwrap_or(&[]),
                     &mut items,
@@ -1228,7 +1238,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                 // The content below the row's top border and the cell's top margin,
                 // aligned in the room the row leaves it.
                 let margins = &cell.margins;
-                let content_top = top + self.thickness(row) + margins.top().0;
+                let content_top = top + border + margins.top().0;
                 let room = below - content_top - margins.bottom().0;
                 // A merge's content reaches down to the border below it, over its bottom
                 // margin (`E-table-vmerge-heights.docx`, case 07): only what goes past
@@ -1270,7 +1280,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                     // `E-table-vmerge-heights.docx`, case 15, it has no margins), the box is
                     // cut across at the cell's grid lines, and the pictures of a nested table
                     // are drawn whole too.
-                    let clip_top = top + self.thickness(row);
+                    let clip_top = top + border;
                     let clip_bottom = content_top + reach;
                     let (pictures, rest): (Vec<_>, Vec<_>) = content
                         .into_iter()
@@ -1340,7 +1350,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// has such a border. That it does so at the sides too is a hypothesis.
     fn paint_cell_shading(
         &self,
-        rows: Range<usize>,
+        (rows, upper): (Range<usize>, usize),
         placed: &Placed,
         tops: &[f64],
         items: &mut Vec<DisplayItem>,
@@ -1374,13 +1384,10 @@ impl<'d, 'l> Prepared<'d, 'l> {
             (left + gap(columns.start), right - gap(columns.end))
         };
         let top = tops.first().copied().unwrap_or(0.0);
-        let room = self.thickness(rows.start);
+        let room = self.thickness(upper);
         // The stretches of the cell's top with their borders: where each starts, the
         // columns without a border among them.
-        let segments = self
-            .horizontal
-            .get(rows.start)
-            .map_or(&[][..], Vec::as_slice);
+        let segments = self.horizontal.get(upper).map_or(&[][..], Vec::as_slice);
         let first = segments.partition_point(|segment| segment.columns.end <= columns.start);
         let mut stretches: Vec<(usize, Option<f64>)> = Vec::new();
         let mut add = |at: usize, width: Option<f64>| {
@@ -1435,6 +1442,15 @@ impl<'d, 'l> Prepared<'d, 'l> {
             }
             row = next;
         }
+    }
+
+    /// The room of the borders above row `row` of `laid` on its page.
+    fn room_above(&self, laid: &LaidBand<'d>, row: usize) -> f64 {
+        self.thickness(if row == laid.rows.start {
+            laid.upper()
+        } else {
+            row
+        })
     }
 
     /// The room the borders along grid line `line` take: above row `line`, or below the
@@ -1708,9 +1724,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
         (rows, tops, bottom, closed, above): (Range<usize>, &[f64], f64, bool, Option<usize>),
         items: &mut Vec<DisplayItem>,
     ) {
-        for (line, beside) in lines_across(&rows, closed, above) {
-            let top = tops.get(line - rows.start).copied().unwrap_or(0.0);
-            self.paint_horizontal((line, top), beside, false, items);
+        for ((line, beside), top) in lines_across(&rows, closed, above).zip(tops) {
+            self.paint_horizontal((line, *top), beside, false, items);
         }
         for (offset, row) in rows.clone().enumerate() {
             let top = tops.get(offset).copied().unwrap_or(0.0);
@@ -1739,9 +1754,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
         (rows, tops, closed, above): (Range<usize>, &[f64], bool, Option<usize>),
         items: &mut Vec<DisplayItem>,
     ) {
-        for (line, beside) in lines_across(&rows, closed, above) {
-            let top = tops.get(line - rows.start).copied().unwrap_or(0.0);
-            self.paint_horizontal((line, top), beside, true, items);
+        for ((line, beside), top) in lines_across(&rows, closed, above).zip(tops) {
+            self.paint_horizontal((line, *top), beside, true, items);
         }
     }
 
@@ -1887,6 +1901,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         (above, next): (Option<usize>, Option<usize>),
         items: &mut Vec<DisplayItem>,
     ) {
+        let upper = upper_line(row, above);
         for (at, border) in self.vertical.get(row).into_iter().flatten() {
             let (left, right) = (at.checked_sub(1), Some(*at));
             let ahead = |row: Option<usize>| row.and_then(|row| self.vertical_border(row, *at));
@@ -1932,8 +1947,8 @@ impl<'d, 'l> Prepared<'d, 'l> {
             for &(aside, near, far) in strokes {
                 let from = match top {
                     None => line,
-                    Some(top) => end(row, near, far, ahead(above), single)
-                        .map_or(top, |past| top + self.thickness(row) / 2.0 - past),
+                    Some(top) => end(upper, near, far, ahead(above), single)
+                        .map_or(top, |past| top + self.thickness(upper) / 2.0 - past),
                 };
                 let to = end(row + 1, near, far, ahead(next), single)
                     .map_or(below, |past| line + self.thickness(row + 1) / 2.0 + past);
@@ -2195,6 +2210,11 @@ struct LaidCell<'d> {
 }
 
 impl LaidBand<'_> {
+    /// The grid line above its first row on its page ([`upper_line`]).
+    fn upper(&self) -> usize {
+        upper_line(self.rows.start, self.above)
+    }
+
     /// Whether a piece of it is on a page.
     pub(crate) fn started(&self) -> bool {
         self.put.is_some()
@@ -3262,9 +3282,17 @@ fn weight(border: &Border) -> f64 {
     border.width().0 * 8.0 * number
 }
 
+/// The grid line above row `row` of a page that shows row `above` right above it. Below header
+/// rows repeated at the top of the page it is the line below them, as on the page where the
+/// row after them follows: a hypothesis until a Word render, as is that a border of the row's
+/// own above it is not drawn there.
+fn upper_line(row: usize, above: Option<usize>) -> usize {
+    above.map_or(row, |above| above + 1)
+}
+
 /// The lines across that a band of `rows` draws, each with the rows above and below it that
-/// the page shows: the one above each row and, where the band is `closed`, the one below the
-/// last; `above` as in [`Prepared::paint_borders`].
+/// the page shows: the one above each row ([`upper_line`]) and, where the band is `closed`,
+/// the one below the last; `above` as in [`Prepared::paint_borders`].
 fn lines_across(
     rows: &Range<usize>,
     closed: bool,
@@ -3277,7 +3305,10 @@ fn lines_across(
         } else {
             above
         };
-        (line, (above, (line < end).then_some(line)))
+        (
+            upper_line(line, above),
+            (above, (line < end).then_some(line)),
+        )
     })
 }
 

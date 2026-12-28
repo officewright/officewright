@@ -2463,6 +2463,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     };
                     laid.get_or_insert_with(|| prepared.lay_out(band, &mut context))
                 };
+                current.above = if closing.is_some() {
+                    band.checked_sub(1)
+                } else {
+                    header.checked_sub(1).filter(|_| repeated)
+                }
+                .and_then(|above| prepared.last_row(above));
                 // The footnotes its cells reference take room from the piece.
                 let mut piece_room = room;
                 if cell_notes {
@@ -2478,12 +2484,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     measured: &mut measured,
                 };
                 let budget = &mut self.table_budget;
-                current.above = if closing.is_some() {
-                    band.checked_sub(1)
-                } else {
-                    header.checked_sub(1).filter(|_| repeated)
-                }
-                .and_then(|above| prepared.last_row(above));
                 prepared.piece(current, (Some(piece_room), budget), flags, &mut context)
             };
             let Some(piece) = piece else {
@@ -2680,12 +2680,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // that stays on one page, and fits a page alone, is kept whole: below the header
         // rows, or on the page without them (a hypothesis until a Word render).
         let above = height - prepared.header_below();
-        let whole = (prepared.cant_split(band) && !next.started())
-            .then(|| prepared.whole_height(next))
-            .filter(|&whole| whole <= room);
-        let least = match whole {
-            Some(whole) => whole,
-            None => prepared.least(next),
+        next.above = None;
+        let whole =
+            prepared.cant_split(band) && !next.started() && prepared.whole_height(next) <= room;
+        next.above = header
+            .checked_sub(1)
+            .and_then(|last| prepared.last_row(last));
+        let least = if whole {
+            prepared.whole_height(next)
+        } else {
+            prepared.least(next)
         };
         if above + least > room {
             self.fonts.report_once(
@@ -5096,9 +5100,10 @@ mod tests {
     fn the_borders_below_repeated_header_rows_are_those_below_the_header_rows() {
         // Double borders below a header row, all round the cells or only round the table:
         // on page 2 they meet the borders of the header row repeated above them as on page 1
-        // they meet those of the header row, and at the top of a page without header rows
-        // they are the frame of what the page shows.
-        use crate::ir::{Border, BorderSide, BorderStyle, TableBorders};
+        // they meet those of the header row, also where only the header row's cells have them,
+        // and at the top of a page without header rows they are the frame of what the page
+        // shows.
+        use crate::ir::{Border, BorderSide, BorderStyle, CellBorders, TableBorders};
         let side =
             |style| BorderSide::Line(Border::default().with_style(style).with_width(Pt(1.0)));
         let (single, double) = (side(BorderStyle::Single), side(BorderStyle::Double));
@@ -5117,18 +5122,36 @@ mod tests {
             lines.sort_by(|a, b| a.partial_cmp(b).expect("numbers"));
             lines
         };
-        for inside in [single, double] {
+        for (inside, own) in [(single, false), (double, false), (single, true)] {
             let on_pages = |header: bool| {
                 let document = document(|style| {
-                    let row = |header| row_of(style, &[1, 1], false).with_header(header);
+                    let framed = CellBorders::default()
+                        .with_top(double)
+                        .with_start(double)
+                        .with_bottom(double)
+                        .with_end(double);
+                    let row = |header| {
+                        let row = row_of(style, &[1, 1], false).with_header(header);
+                        let cells = row.cells().iter().map(|cell| {
+                            let borders = if own && header {
+                                framed
+                            } else {
+                                CellBorders::default()
+                            };
+                            cell.clone().with_borders(borders)
+                        });
+                        let cells: Vec<_> = cells.collect();
+                        row.with_cells(cells)
+                    };
                     let rows = (0..12).map(|index| row(header && index == 0)).collect();
                     let table = table_with(rows, 0.0);
+                    let outside = if own { single } else { double };
                     let props = table.props().clone().with_borders(
                         TableBorders::default()
-                            .with_top(double)
-                            .with_start(double)
-                            .with_bottom(double)
-                            .with_end(double)
+                            .with_top(outside)
+                            .with_start(outside)
+                            .with_bottom(outside)
+                            .with_end(outside)
                             .with_inside_horizontal(inside)
                             .with_inside_vertical(inside),
                     );
@@ -5148,6 +5171,68 @@ mod tests {
                 let first = borders(&pages[0], 60.0);
                 assert!(first.len() > 6, "{first:?}");
                 assert_eq!(borders(&pages[1], 60.0), first);
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_under_repeated_header_rows_is_the_page_under_the_header_rows() {
+        // A header row with a border below it 9 pt thick over shaded rows with none between
+        // them: page 2, with the header row repeated, is page 1 again, borders, shading, text
+        // and all, for rows of a line, whether pages may cut them or not, and for one row of
+        // many lines that two pages cut. So it is where every line of the rows has a
+        // footnote, but for the notes' numbers.
+        use crate::ir::{
+            Border, BorderSide, BorderStyle, CellBorders, ColorValue, NotePosition, Shading,
+        };
+        let below = Border::default()
+            .with_style(BorderStyle::Double)
+            .with_width(Pt(3.0));
+        let grey = ColorValue::Rgb(officewright_core::Color::rgb(200, 200, 200));
+        let shaded = |blocks: Vec<Block>| {
+            Cell::default()
+                .with_shading(Some(Shading::default().with_fill(grey)))
+                .with_blocks(blocks)
+        };
+        for (rows, count, whole) in [(30, 1, false), (30, 1, true), (1, 30, false)] {
+            for noted in [false, true] {
+                let document = with_notes_in(
+                    CompatMode::Word2013,
+                    setup(),
+                    NotePosition::PageBottom,
+                    Inline::separator,
+                    |document, style, mark| {
+                        let header = shaded(vec![lines(style, 1, spacing(0.0, 0.0))]).with_borders(
+                            CellBorders::default().with_bottom(BorderSide::Line(below)),
+                        );
+                        let mut all = vec![Row::default().with_header(true).with_cells([header])];
+                        for _ in 0..rows {
+                            let line = |_| {
+                                let note = noted.then(|| {
+                                    footnote(document, (style, mark), 1, spacing(0.0, 0.0))
+                                });
+                                referencing(style, (0, 0), note.as_slice(), spacing(0.0, 0.0))
+                            };
+                            let text = (0..count).map(line).collect();
+                            all.push(
+                                Row::default()
+                                    .with_cant_split(whole)
+                                    .with_cells([shaded(text)]),
+                            );
+                        }
+                        vec![table_with(all, 0.0).into()]
+                    },
+                );
+                let pages = laid(&document, 100).0.expect("pages").pages;
+                assert!(pages.len() > 2, "{rows} {count} {noted}");
+                let drawn = |page: &Page| -> Vec<String> {
+                    let of = |item: &DisplayItem| match item {
+                        DisplayItem::Glyphs(run) if noted => format!("text at {:?}", run.origin),
+                        item => format!("{item:?}"),
+                    };
+                    page.items.iter().map(of).collect()
+                };
+                assert_eq!(drawn(&pages[1]), drawn(&pages[0]), "{rows} {count} {noted}");
             }
         }
     }
