@@ -14,10 +14,12 @@
 //! (cases 02 and 03), and a picture that reaches into the next column keeps the text of
 //! that out too (case 04).
 //!
-//! Not laid out yet: the columns of a section that shares its page with another, or that Word
-//! balances, are laid out in one ([`laid_columns`]).
+//! Not laid out yet: the columns of a section that shares its page with another, that Word
+//! balances, or that has endnotes under its text, are laid out in one ([`laid_columns`]).
 //!
-//! Hypotheses until a Word render: columns that the spaces between them leave no room have
+//! Hypotheses until a Word render: that endnotes at the end of the document stand under the
+//! columns of its last section as those at the end of a section do under its own;
+//! columns that the spaces between them leave no room have
 //! no width; the space above a paragraph after a column break is as at the top of a page;
 //! the lines of a paragraph that goes on to a column of another width are fitted to that; a
 //! table that goes on to one keeps its widths.
@@ -75,7 +77,7 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
             let ir = self.document.sections().get(section)?;
             let area = Area {
                 body: column_body(
-                    (ir, *self.column_counts.get(section)?),
+                    (ir, self.laid_columns.get(section)?.count),
                     column,
                     (current.body.top, current.body.bottom),
                 )?,
@@ -96,20 +98,31 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
         self.continue_footnotes(section)
     }
 
-    /// Reports section `index` where it has several columns and is laid out in one
-    /// ([`laid_columns`]).
-    pub(super) fn report_one_column(&mut self, index: usize, section: &Section) {
-        if column_count(section) > self.columns_of(index) {
-            let mut location = Location::default();
-            location.push(Step::Field("sections"));
-            location.push(Step::Index(index));
-            self.fonts.report_once(
-                ReportKind::FeatureUnsupported,
-                &location,
+    /// Reports section `index` where it has several columns and is laid out in one, for each
+    /// thing that keeps it so ([`laid_columns`]).
+    pub(super) fn report_one_column(&mut self, index: usize) {
+        let Some(laid) = self.laid_columns.get(index).copied() else {
+            return;
+        };
+        let mut location = Location::default();
+        location.push(Step::Field("sections"));
+        location.push(Step::Index(index));
+        for (kept, message) in [
+            (
+                laid.joined,
                 "text in columns that a continuous section break joins to another section is \
-                 laid out in one column"
-                    .to_owned(),
-            );
+                 laid out in one column",
+            ),
+            (
+                laid.noted,
+                "text in columns that endnotes follow is laid out in one column, as are the \
+                 endnotes",
+            ),
+        ] {
+            if kept {
+                let kind = ReportKind::FeatureUnsupported;
+                self.fonts.report_once(kind, &location, message.to_owned());
+            }
         }
     }
 
@@ -212,7 +225,7 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
 
     /// How many columns the text of section `section` is laid out in ([`laid_columns`]).
     pub(super) fn columns_of(&self, section: usize) -> usize {
-        self.column_counts.get(section).copied().unwrap_or(1)
+        self.laid_columns.get(section).map_or(1, |laid| laid.count)
     }
 
     /// The left and right edges of the current area, where it is one of several columns.
@@ -284,9 +297,22 @@ pub(super) fn column_count(section: &Section) -> usize {
     count.clamp(1, usize::from(MAX_COLUMNS))
 }
 
-/// How many columns the text of each section of `document` is laid out in: those it has, or
-/// one where a continuous section break joins it to another section in a way that is not
-/// laid out yet, which is reported.
+/// How the columns of a section are laid out ([`laid_columns`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LaidColumns {
+    /// How many its text is laid out in.
+    pub(crate) count: usize,
+    /// Whether it has several and is laid out in one for a continuous section break that
+    /// joins it to another section.
+    joined: bool,
+    /// Whether it has several and is laid out in one for the endnotes under its text.
+    noted: bool,
+}
+
+/// How many columns the text of each section of `document`, whose text and endnotes are
+/// `flow`, is laid out in: those it has, or one where a continuous section break joins it to
+/// another section in a way that is not laid out yet, or where endnotes follow its text,
+/// which is reported.
 ///
 /// - The section goes on, on the same page, below a section laid out in one column.
 /// - A continuous section follows it, and no column break in it keeps Word from balancing
@@ -296,31 +322,47 @@ pub(super) fn column_count(section: &Section) -> usize {
 /// In several columns, such a section would leave its page or the next one to itself, and
 /// take more pages than in one, as `E-rule-cell-width.docx`, `E-columns-fill.docx` and
 /// `E-columns-start.docx` show.
-pub(crate) fn laid_columns(document: &Document) -> Vec<usize> {
+///
+/// Word sets endnotes at the end of a section in its columns too, under those of its text,
+/// both as even as they can be (`E-endnote-section-columns.docx`, cases 01 to 03). That it
+/// does so with those at the end of the document, under a last section in columns, is a
+/// hypothesis: no render shows them.
+pub(crate) fn laid_columns(document: &Document, flow: &[Flowed<'_>]) -> Vec<LaidColumns> {
     let sections = document.sections();
     let continuous = |section: &Section| section.start() == SectionStart::Continuous;
-    let mut counts: Vec<usize> = Vec::with_capacity(sections.len());
+    let mut with_endnotes = vec![false; sections.len()];
+    for part in flow.iter().filter(|part| part.endnote.is_some()) {
+        if let Some(noted) = with_endnotes.get_mut(part.section) {
+            *noted = true;
+        }
+    }
+    let mut all: Vec<LaidColumns> = Vec::with_capacity(sections.len());
     // The section before, where it is laid out in one column.
     let mut above: Option<&Section> = None;
-    for (index, section) in sections.iter().enumerate() {
-        let mut count = column_count(section);
-        if count > 1 {
+    for ((index, section), noted) in sections.iter().enumerate().zip(with_endnotes) {
+        let mut laid = LaidColumns {
+            count: column_count(section),
+            joined: false,
+            noted: false,
+        };
+        if laid.count > 1 {
             let goes_on = continuous(section)
                 && above
                     .is_some_and(|above| above.page() == section.page() && !ends_with_break(above));
             let next = sections.get(index + 1);
-            let joined = goes_on
+            laid.joined = goes_on
                 || (next.is_some_and(continuous)
                     && !ends_with_break(section)
                     && !has_column_break(section));
-            if joined {
-                count = 1;
+            laid.noted = noted;
+            if laid.joined || laid.noted {
+                laid.count = 1;
             }
         }
-        above = (count == 1).then_some(section);
-        counts.push(count);
+        above = (laid.count == 1).then_some(section);
+        all.push(laid);
     }
-    counts
+    all
 }
 
 /// The inlines of the paragraphs of `section`, those in its tables left out.

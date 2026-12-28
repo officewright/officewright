@@ -43,7 +43,9 @@ mod wrap_tests;
 
 #[cfg(feature = "fuzzing")]
 pub(crate) use columns::narrowest_column;
-use columns::{COLUMN_LAID_SHARE, MAX_COLUMN_LAID, NOTE_LAID_SHARE, reaches_into, separators};
+use columns::{
+    COLUMN_LAID_SHARE, LaidColumns, MAX_COLUMN_LAID, NOTE_LAID_SHARE, reaches_into, separators,
+};
 pub(crate) use columns::{column_body, laid_columns};
 use endnotes::{Endnote, Endnotes};
 use footnotes::{AreaNotes, NoteLayouts, Specials, Waiting};
@@ -578,7 +580,7 @@ fn paginate_wrapping<S: PageSink>(
             frame_budget: max_frame_drawn,
             table_budget: max_table_redrawn,
             wrap_budget: max_wrap_laid,
-            column_counts: laid_columns(document),
+            laid_columns: laid_columns(document, &flow),
             column_budget: max_column_laid,
             note_budget: max_note_laid,
             frame_laid_budget: max_frame_laid,
@@ -1200,7 +1202,7 @@ struct Pager<'d, 'f, 'b, S> {
     /// by [`paragraph_cost`]. Not kept at checkpoints either.
     column_budget: usize,
     /// How many columns the text of each section is laid out in.
-    column_counts: Vec<usize>,
+    laid_columns: Vec<LaidColumns>,
     /// What the footnotes may still be laid out again for areas of another width that they
     /// go on to, by [`layout_cost`]. Not kept at checkpoints either.
     note_budget: usize,
@@ -1756,7 +1758,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .to_owned(),
             );
         }
-        self.report_one_column(index, section);
+        self.report_one_column(index);
         if let Some(start) = section.page_numbering().start() {
             self.next_number = start;
         }

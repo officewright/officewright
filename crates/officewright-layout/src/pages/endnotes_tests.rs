@@ -9,14 +9,14 @@ use super::{Endnote, Page, Paginated, flow, paginate};
 use crate::display::DisplayItem;
 use crate::fonts::Fonts;
 use crate::ir::{
-    AnchoredObject, Block, Border, BorderStyle, BreakClear, Cell, ColorValue, CompatMode, Document,
-    DocumentSettings, Field, FieldKind, HeaderFooterSet, HorizontalAnchor, ImageData, ImageFormat,
-    Inline, InlineObject, Level, LevelTextPart, LineSpacing, ListDefinition, ListInstance,
-    ListItem, Margins, Note, NoteId, NoteKind, NotePosition, NoteProps, NoteSeparators,
-    NumberFormat, ObjectContent, PageSetup, Paragraph, ParagraphBorders, ParagraphProps, Picture,
-    Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size, Spacing, TabKind, TabLeader,
-    TabStop, Table, TextBox, VerticalAnchor, VerticalPlacement, VerticalPosition,
-    VerticalReference, Wrap,
+    AnchoredObject, Block, Border, BorderStyle, BreakClear, Cell, ColorValue, Columns, CompatMode,
+    Document, DocumentSettings, Field, FieldKind, HeaderFooterSet, HorizontalAnchor, ImageData,
+    ImageFormat, Inline, InlineObject, Level, LevelTextPart, LineSpacing, ListDefinition,
+    ListInstance, ListItem, Margins, Note, NoteId, NoteKind, NotePosition, NoteProps,
+    NoteSeparators, NumberFormat, ObjectContent, PageSetup, Paragraph, ParagraphBorders,
+    ParagraphProps, Picture, Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size,
+    Spacing, TabKind, TabLeader, TabStop, Table, TextBox, VerticalAnchor, VerticalPlacement,
+    VerticalPosition, VerticalReference, Wrap,
 };
 use crate::report::{LayoutReport, ReportKind};
 use crate::shape::Shaper;
@@ -2011,4 +2011,81 @@ fn what_an_endnote_holds_is_laid_out_as_in_the_body() {
             .any(|entry| entry.kind() == ReportKind::FeatureUnsupported),
         "{report:?}"
     );
+}
+
+/// Two columns of 120, 20 apart.
+fn two() -> Columns {
+    Columns::default().with_count(2).with_spacing(Pt(20.0))
+}
+
+/// The widths of the areas of each page of `notes`, and of what the report says of sections
+/// laid out in one column, the place and which it is.
+fn columned(notes: &Notes) -> (Vec<Vec<f64>>, Vec<(String, &'static str)>) {
+    let (laid, report) = notes.laid();
+    let widths = |page: &Page| page.areas.iter().map(|area| area.body.width.0).collect();
+    let said = |message: &str| match message {
+        "text in columns that endnotes follow is laid out in one column, as are the endnotes" => {
+            Some("endnotes")
+        }
+        "text in columns that a continuous section break joins to another section is laid out in \
+         one column" => Some("joined"),
+        _ => None,
+    };
+    let entries = report.entries().iter();
+    (
+        laid.pages.iter().map(widths).collect(),
+        entries
+            .filter_map(|entry| Some((entry.location().to_string(), said(entry.message())?)))
+            .collect(),
+    )
+}
+
+#[test]
+fn a_section_in_columns_with_endnotes_under_its_text_is_laid_out_in_one() {
+    // Three sections in two columns, each of a line, a column break and a line, where the
+    // first `referencing` reference an endnote each. A document's report has each entry once,
+    // at the first section it is about.
+    let case = |position: NotePosition, referencing: usize, start: SectionStart| {
+        let mut notes = Notes::new();
+        for section in 0..3 {
+            let mut inlines = vec![Inline::text("A", notes.text)];
+            if section < referencing {
+                let note = notes.endnote("E", 1);
+                inlines.push(Inline::note_reference(note, false, notes.text));
+            }
+            inlines.push(Inline::column_break(notes.text));
+            inlines.push(Inline::text("A", notes.text));
+            let block = notes.paragraph(inlines).into();
+            let section = Section::new(setup())
+                .with_start(start)
+                .with_columns(two())
+                .with_endnotes(NoteProps::endnotes().with_position(position))
+                .with_blocks([block]);
+            notes.document.add_section(section);
+        }
+        columned(&notes)
+    };
+    let (columns, one) = (vec![120.0, 120.0], vec![260.0]);
+    let entry = |section: usize, what: &'static str| (format!("sections[{section}]"), what);
+    let page = SectionStart::NextPage;
+    // Without endnotes, all of them are in columns; with them at the end of the document, all
+    // but the last, whose column break starts a page then.
+    let (pages, said) = case(NotePosition::DocumentEnd, 0, page);
+    assert_eq!(pages, vec![columns.clone(); 3]);
+    assert_eq!(said, []);
+    let (pages, said) = case(NotePosition::DocumentEnd, 2, page);
+    assert_eq!(
+        pages,
+        [columns.clone(), columns.clone(), one.clone(), one.clone()]
+    );
+    assert_eq!(said, [entry(2, "endnotes")]);
+    // At the end of their sections, those that reference them.
+    let (pages, said) = case(NotePosition::SectionEnd, 2, page);
+    assert_eq!(pages, [vec![one.clone(); 4], vec![columns]].concat());
+    assert_eq!(said, [entry(0, "endnotes")]);
+    // What a continuous section break joins is reported besides: the second section goes on
+    // below the first, and the third below the second.
+    let (pages, said) = case(NotePosition::SectionEnd, 2, SectionStart::Continuous);
+    assert_eq!(pages, vec![one; 4]);
+    assert_eq!(said, [entry(0, "endnotes"), entry(1, "joined")]);
 }

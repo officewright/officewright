@@ -51,11 +51,13 @@ pub const KINDS: [(&str, &[&str]); 21] = [
     // Formats other than PNG and JPEG are drawn as same-size placeholders (phase 1).
     ("picture format", &["format are drawn as grey boxes"]),
     // Text in columns is laid out, but in one where a continuous section break joins it to
-    // another section; after columns that are laid out such a section starts a new page.
+    // another section or endnotes follow it; after columns that are laid out such a section
+    // starts a new page.
     (
         CONTINUOUS_IN_COLUMNS,
         &[
             "text in columns that a continuous section break joins",
+            "text in columns that endnotes follow",
             "or after columns, starts on a new page",
         ],
     ),
@@ -2994,6 +2996,10 @@ pub(crate) mod tests {
             (
                 "continuous section in columns",
                 "a continuous section with another page size, other margins or several columns, or after columns, starts on a new page",
+            ),
+            (
+                "continuous section in columns",
+                "text in columns that endnotes follow is laid out in one column, as are the endnotes",
             ),
             (
                 "document grid",

@@ -1468,8 +1468,8 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
     let mut shaper = Shaper::new();
     let sections = document.sections();
     let (flow, _) = crate::pages::flow(document, &mut fonts).map_err(|err| err.to_string())?;
-    let counts = crate::pages::laid_columns(document);
-    let columned = |index: usize| Some((sections.get(index)?, *counts.get(index)?));
+    let counts = crate::pages::laid_columns(document, &flow);
+    let columned = |index: usize| Some((sections.get(index)?, counts.get(index)?.count));
     let setup_of = |section: usize| sections.get(section).map(|section| *section.page());
     let bound = |lines: usize| lines + 2 * sections.len() + 1;
     let laid = match crate::pages::paginate(document, &mut fonts, &mut shaper, max_pages) {

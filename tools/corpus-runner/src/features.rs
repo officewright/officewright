@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 154] = [
+pub const MESSAGES: [(&str, Option<&str>); 155] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -142,6 +142,7 @@ pub const MESSAGES: [(&str, Option<&str>); 154] = [
         "text in columns that a continuous section break joins",
         None,
     ),
+    ("text in columns that endnotes follow", None),
     ("mirrored margins are not laid out", None),
     ("a gutter at the top of the page", None),
     ("a continuous section with another page size", None),
@@ -335,6 +336,11 @@ mod tests {
             (
                 "text in columns that a continuous section break joins to another section is \
                  laid out in one column",
+                Class::NotRequired,
+            ),
+            (
+                "text in columns that endnotes follow is laid out in one column, as are the \
+                 endnotes",
                 Class::NotRequired,
             ),
             (

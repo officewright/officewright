@@ -33,7 +33,8 @@
 //!
 //! Not yet: where a section's text is in columns, Word sets its notes in columns too, as even
 //! as those of the text, under one separator above the first (`E-endnote-section-columns.docx`,
-//! cases 01 to 03). They take the width of the body here, as the text does.
+//! cases 01 to 03). Such a section is laid out in one column here
+//! ([`laid_columns`](super::laid_columns)), and its notes with it, at the width of the body.
 //!
 //! Hypotheses that no document asks yet: Word 2003 and 2007 place endnotes as mode 14 does;
 //! those that go below the body for the room of the continuation separator end above the

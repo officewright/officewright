@@ -58,10 +58,10 @@ crates/
                         Word's rules on top, and flows paragraphs onto the pages of each section, column
                         after column where it has several, equal or of their own widths, each paragraph
                         fitted to the width of every column it is in, a line between them where the
-                        section asks for one (not yet: columns on the page of another section, and
-                        columns balanced where a continuous section follows them, both laid out in
-                        one, and a continuous section with other margins, or after columns, on the
-                        page of the one before), with Word's
+                        section asks for one (not yet: columns on the page of another section,
+                        columns balanced where a continuous section follows them, and columns with
+                        endnotes under them, all laid out in one, and a continuous section with
+                        other margins, or after columns, on the page of the one before), with Word's
                         keep and widow rules, headers, footers, page numbers, list labels (counted per
                         list definition, as Word counts) and tables (columns fitted to their content
                         as Word fits them, or the grid's widths for fixed layout, merged cells,
