@@ -67,10 +67,10 @@ impl<'a> Translator<'a> {
                 };
                 self.path
                     .extend([Step::Field("rows"), Step::Index(rows.len())]);
-                let first = rows.is_empty();
-                let exceptional = self.row_table_props(row, &part.props, props, first);
-                let own = exceptional.as_deref().unwrap_or(&part.props);
                 let this = ahead.next_if(|(_, next)| next.place().1 == row.place().1);
+                let ends = [rows.is_empty(), ahead.peek().is_none()];
+                let exceptional = self.row_table_props(row, &part.props, props, ends);
+                let own = exceptional.as_deref().unwrap_or(&part.props);
                 let join = (parts.len() > 1 || exceptional.is_some()).then(|| {
                     // A row without cells, which is left out, has nothing to place.
                     let next = this.and_then(|_| ahead.peek().copied());
@@ -231,9 +231,10 @@ impl<'a> Translator<'a> {
     /// The properties of a row's table with the borders and the cell margins of the row's
     /// own table property exceptions (`w:tblPrEx`) over them, side by side; none for a row
     /// without either. `table` are the properties of the row's own table, `joined` those of
-    /// the table it is joined into, and `first` says whether the row is that one's first.
-    /// The exceptions that are not applied are listed; their look is, in the formatting in
-    /// effect.
+    /// the table it is joined into, and `ends` says whether the row is that one's first and
+    /// last. The exceptions that are not applied are listed; their look is, in the formatting
+    /// in effect. Where the cells stand apart, the outline round them is the joined table's,
+    /// so the row's own outer borders beside it are listed too.
     ///
     /// Word looks for a cell's border in the cell, then in the table style, then in these
     /// exceptions, then in the table (MS-OI29500 §17.4.66(a)). It saves the tables it joins as
@@ -252,10 +253,21 @@ impl<'a> Translator<'a> {
         row: TableRow<'a>,
         table: &ir::TableProps,
         joined: &ir::TableProps,
-        first: bool,
+        ends: [bool; 2],
     ) -> Option<Box<ir::TableProps>> {
         let exceptions = row.table_property_exceptions();
-        let left_out = exceptions_left_out(&exceptions, joined, first);
+        let written = exceptions.borders().is_some();
+        let own = (written || exceptions.cell_margins().is_some()).then(|| {
+            let (borders, margins) = self.formats.row_borders_and_margins(row, &exceptions);
+            let borders = self.table_borders(borders.as_ref());
+            (borders, table_margins(margins.as_ref()))
+        });
+        let mut left_out = exceptions_left_out(&exceptions, joined, ends[0]);
+        if let Some((borders, _)) = own.filter(|_| written && joined.cell_spacing().0 > 0.0) {
+            if !same_outline(&borders, &joined.borders(), ends) {
+                left_out.push("outer borders");
+            }
+        }
         if !left_out.is_empty() {
             self.leave_out(ReportKind::FeatureUnsupported, || {
                 format!(
@@ -264,16 +276,12 @@ impl<'a> Translator<'a> {
                 )
             });
         }
-        if exceptions.borders().is_none() && exceptions.cell_margins().is_none() {
-            return None;
-        }
-        let (borders, margins) = self.formats.row_borders_and_margins(row, &exceptions);
-        let borders = self.table_borders(borders.as_ref());
+        let (borders, margins) = own?;
         Some(Box::new(
             table
                 .clone()
                 .with_borders(borders)
-                .with_cell_margins(table_margins(margins.as_ref())),
+                .with_cell_margins(margins),
         ))
     }
 
@@ -963,14 +971,21 @@ fn takes_the_props_of(own: &ir::TableProps, joined: &ir::TableProps) -> bool {
         && own.cell_spacing() == joined.cell_spacing()
         && own.bidi_visual() == joined.bidi_visual()
         && if joined.cell_spacing().0 > 0.0 {
-            let outline = |props: &ir::TableProps| {
-                let borders = props.borders();
-                (borders.start(), borders.bottom(), borders.end())
-            };
-            own.shading() == joined.shading() && outline(own) == outline(joined)
+            own.shading() == joined.shading()
+                && same_outline(&own.borders(), &joined.borders(), [false, true])
         } else {
             own.shading().is_some() || joined.shading().is_none()
         }
+}
+
+/// Whether the outer borders of `own` beside rows are those of `joined`: at their sides and,
+/// as `ends` says that the table's first and last are among them, above and below.
+fn same_outline(own: &ir::TableBorders, joined: &ir::TableBorders, ends: [bool; 2]) -> bool {
+    let [first, last] = ends;
+    own.start() == joined.start()
+        && own.end() == joined.end()
+        && (!first || own.top() == joined.top())
+        && (!last || own.bottom() == joined.bottom())
 }
 
 /// The names of a row's table property exceptions that are not applied: those but the

@@ -701,6 +701,53 @@ mod translated {
     }
 
     #[test]
+    fn frames_the_cells_of_a_row_that_stand_apart_and_lists_its_outer_borders() {
+        // Where cells stand apart, the frames show a row's own borders between cells, at the
+        // table's edges too, and the outline is the table's alone: the row's own there is
+        // listed, where the row lies beside it.
+        let listed = |sizes: [[u32; 6]; 3], spacing: &str| {
+            let rows = sizes.map(|sizes| row(&borders(sizes), "", 2));
+            let properties = format!("{spacing}{}", borders([8; 6]));
+            let translation = translated("", &table(&properties, &rows));
+            let frames = [0, 1, 2].map(|row| row_sides(&translation, row));
+            (frames, left_out(&translation))
+        };
+        let apart = r#"<w:tblCellSpacing w:w="100" w:type="dxa"/>"#;
+        let entry = |at: usize| {
+            format!(
+                ".rows[{at}]: the row's table property exceptions (outer borders) are not applied; the table's are used"
+            )
+        };
+        let (frames, entries) = listed([[8, 8, 8, 8, 4, 12]; 3], apart);
+        for row in &frames {
+            assert_eq!(
+                row[..],
+                [["0.5", "1.5", "0.5", "1.5"], ["0.5", "1.5", "0.5", "1.5"]]
+            );
+        }
+        assert!(entries.is_empty(), "{entries:?}");
+        // Top, left, bottom and right: the sides are beside every row, the top beside the
+        // first and the bottom beside the last.
+        let (own, sides) = ([8; 6], [[0, 1, 2], [0, 1, 2]]);
+        for (at, rows) in [(0, &[0][..]), (1, &sides[0]), (2, &[2]), (3, &sides[1])] {
+            let mut other = own;
+            other[at] = 24;
+            let expected: Vec<String> = rows.iter().map(|&row| entry(row)).collect();
+            assert_eq!(listed([other; 3], apart).1, expected, "side {at}");
+            assert!(listed([other; 3], "").1.is_empty(), "side {at}");
+        }
+        // A row that sets no borders loses none, though its own table's are not the outline's:
+        // the entry of the joined tables names those.
+        let [first, second] =
+            [8, 24].map(|size| format!("{apart}{}", borders([size, size, size, size, 8, 8])));
+        let first = table(&first, &[row("", "", 2)]);
+        let second = table(&second, &[row(&margins(&[("left", 100)]), "", 2)]);
+        let entries = left_out(&translated("", &format!("{first}{second}")));
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(!entries[0].contains("(outer borders)"), "{entries:?}");
+    }
+
+    #[test]
     fn compares_the_exceptions_of_a_joined_table_s_row_with_the_first_table_s() {
         // The IR's table is aligned as the first; the second is centred.
         let [start, center] = ["left", "center"].map(|jc| format!(r#"<w:jc w:val="{jc}"/>"#));
