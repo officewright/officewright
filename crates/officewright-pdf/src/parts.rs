@@ -954,6 +954,13 @@ impl ByRows<'_> {
         }
     }
 
+    /// Gives all parts up, since the file is damaged, after `blocks` of its data.
+    pub(crate) fn give_up(self, blocks: usize) {
+        let written = self.parts.iter().map(RowPart::written).sum();
+        let work = Self::work(written, blocks);
+        self.allowance.work = self.allowance.work.saturating_sub(work);
+    }
+
     /// Ends the parts after the last row of the image, whose file has `blocks`.
     pub(crate) fn finish(mut self, blocks: usize) {
         self.allowance.work = self.allowance.work.saturating_sub(Self::work(0, blocks));

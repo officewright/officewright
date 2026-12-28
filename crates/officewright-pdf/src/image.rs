@@ -597,13 +597,14 @@ impl ImageAllowance {
     }
 
     /// Has about `bytes` of the compressed parts of one file in memory at a time while a document
-    /// is written, or one part that takes more: the others wait for another reading of the file.
+    /// is written, at least 1, or one part that takes more: the others wait for another reading of
+    /// the file.
     /// The rows of a PNG image that take more than `bytes`, as its parts do, are not in memory
     /// together either, unless the image has more than 49,152 rows; its parts are then cut side
     /// by side, and take up to twice `bytes`.
     #[must_use]
     pub fn with_held(mut self, bytes: usize) -> Self {
-        self.parts.held = bytes;
+        self.parts.held = bytes.max(1);
         self
     }
 
@@ -2352,8 +2353,9 @@ fn read_png(
         };
         return Ok(read(format, None, cuts));
     }
-    let (rows, blocks) = inflate(&compressed, size, allowance)?;
+    let (rows, blocks) = inflate(&compressed, size, allowance);
     cuts.read_blocks(blocks, &mut allowance.parts);
+    let rows = rows?;
     check_filters(header, &rows)?;
     if pass_through {
         cuts.cut_samples(samples, &rows, &mut allowance.parts);
@@ -2505,7 +2507,7 @@ fn cut_by_rows(
     // The beginning of a row whose end is not decompressed yet.
     let mut begun: Vec<u8> = Vec::new();
     let mut ring = vec![0; RING];
-    let read = decompress_each(
+    let (read, result) = decompress_each(
         compressed,
         size,
         blocks,
@@ -2528,14 +2530,13 @@ fn cut_by_rows(
                 piece = rest;
             }
         },
-    )?;
-    match damage {
-        Some(damage) => Err(damage),
-        None => {
-            by_rows.finish(read);
-            Ok(())
-        }
+    );
+    let result = result.and(damage.map_or(Ok(()), Err));
+    match &result {
+        Ok(()) => by_rows.finish(read),
+        Err(_) => by_rows.give_up(read),
     }
+    result
 }
 
 /// The parts of the JPEG file `data` that `parts` names.
@@ -2787,21 +2788,22 @@ const RING: usize = 1 << 16;
 /// Decompresses the zlib stream `compressed` and checks that it holds at least `size`
 /// bytes; data after them is ignored, as decoders ignore it. Its blocks are counted, and those
 /// that are more than its length lets expect are taken off `allowance`. Returns the data and
-/// how many blocks it had.
+/// how many blocks were read, those of damaged data included.
 fn inflate(
     compressed: &[u8],
     size: usize,
     allowance: &mut ImageAllowance,
-) -> std::result::Result<(Vec<u8>, usize), Problem> {
+) -> (std::result::Result<Vec<u8>, Problem>, usize) {
     let mut data = vec![0; size];
     let left = &mut allowance.blocks;
-    let blocks = decompress_each(compressed, size, left, &mut data, false, |_, _| ())?;
-    Ok((data, blocks))
+    let (blocks, result) = decompress_each(compressed, size, left, &mut data, false, |_, _| ());
+    (result.map(|()| data), blocks)
 }
 
 /// Decompresses `compressed` as [`inflate`] does, with `left` of the blocks that the allowance
 /// has, into `out`: all of it, or if `out` is a `ring`, over what is there each time it is full.
 /// Calls `each` with each piece of the first `size` bytes, and the blocks before its end.
+/// Returns how many blocks were read, whether or not they are damaged.
 fn decompress_each(
     compressed: &[u8],
     size: usize,
@@ -2809,7 +2811,7 @@ fn decompress_each(
     out: &mut [u8],
     ring: bool,
     mut each: impl FnMut(&[u8], usize),
-) -> std::result::Result<usize, Problem> {
+) -> (usize, std::result::Result<(), Problem>) {
     #[cfg(test)]
     INFLATED.with(|times| times.set(times.get() + 1));
     let mut flags = TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY;
@@ -2831,18 +2833,17 @@ fn decompress_each(
         at += to;
         match status {
             // The stream holds more than `size` bytes, whatever comes after them.
-            _ if written > size => break Ok(blocks),
+            _ if written > size => break Ok(()),
             TINFLStatus::BlockBoundary => {
                 if blocks == most {
-                    *left = 0;
-                    return Err(Problem::AllowanceUsedUp);
+                    break Err(Problem::AllowanceUsedUp);
                 }
                 blocks += 1;
             }
             TINFLStatus::HasMoreOutput if ring => at = 0,
             // The output is full: the stream holds more than `size` bytes, or as many.
-            TINFLStatus::HasMoreOutput => break Ok(blocks),
-            TINFLStatus::Done if written == size => break Ok(blocks),
+            TINFLStatus::HasMoreOutput => break Ok(()),
+            TINFLStatus::Done if written == size => break Ok(()),
             TINFLStatus::Done => {
                 break Err(malformed(format!(
                     "the PNG image data decompresses to {written} bytes, not {size}"
@@ -2856,7 +2857,7 @@ fn decompress_each(
         }
     };
     *left -= blocks.saturating_sub(expected).min(*left);
-    result
+    (blocks, result)
 }
 
 /// The error for a row, at byte `at` of the image's rows, that has no filter type there is.
@@ -3816,6 +3817,7 @@ pub(crate) mod tests {
             assert_eq!(times, 1, "{what}");
             // Each part alone, since one takes all that is held.
             assert_eq!(write(1), (at_once.clone(), 6), "{what}");
+            assert_eq!(write(0), (at_once.clone(), 6), "{what}");
             let (some, times) = write(3000);
             assert!((2..=6).contains(&times), "{what}: {times}");
             assert_eq!(some, at_once, "{what}");
@@ -4516,8 +4518,8 @@ pub(crate) mod tests {
         let written = usize::MAX - allowance.parts.room;
         let size = png.rows().len();
         let data = compress_to_vec_zlib(&png.rows(), 6);
-        let (_, blocks) = inflate(&data, size, &mut ImageAllowance::default())
-            .unwrap_or_else(|_| panic!("not decompressed"));
+        let (rows, blocks) = inflate(&data, size, &mut ImageAllowance::default());
+        assert!(rows.is_ok());
         let blocks = blocks as u64 * 43_000;
         let all = u64::MAX - allowance.parts.work;
         (all - blocks - 200 * written as u64, blocks, written)
@@ -4610,6 +4612,22 @@ pub(crate) mod tests {
             (1 << 40) - allowance.parts.work
         };
         assert_eq!(work(100) - work(0), 100 * (43_000 + 5 * 90));
+        // Damage that shows only after them, in rows in memory and row by row.
+        for held in [ALL_HELD, 1] {
+            let work = |blocks: usize| {
+                let empty = [0, 0, 0, 0xFF, 0xFF].repeat(blocks);
+                let mut stream = [&data[..2], &empty, &data[2..]].concat();
+                *stream.last_mut().unwrap() ^= 1;
+                let parts = parts_to_cut(&png.encode_with(&stream), &[[1, 0, 39, 30]]);
+                let mut allowance = ImageAllowance::default().with_cutting(1 << 40, 1 << 40);
+                allowance = allowance.with_held(held);
+                let cut = Image::cut(&[&parts[0]], false, &mut allowance);
+                assert_eq!(cut, [Some(Err(Uncut::Png))]);
+                assert_eq!(allowance.parts.room, 1 << 40);
+                (1 << 40) - allowance.parts.work
+            };
+            assert_eq!(work(100) - work(0), 100 * (43_000 + 5 * 90), "{held}");
+        }
     }
 
     #[test]
