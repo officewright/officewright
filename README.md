@@ -53,12 +53,14 @@ but elsewhere too: lines and page breaks do not yet always fall where Word puts 
 
 It follows Word's rules for laying out text: the fonts the document embeds come first,
 then those you give and the system's, then for a missing font its metric-compatible
-substitute (Carlito for Calibri, Liberation for Arial, Times New Roman and Courier New)
-if it is installed or given, else one of similar design, the font the document gives as
-its other name, or a common font of the same kind; text is shaped with HarfRust, or
-without kerning and ligatures from a font whose layout tables it cannot use; lines break
-and paragraphs are spaced, kept together and kept from widows as in Word; each section
-gets its page size and margins, headers, footers and page numbers.
+substitute (Carlito for Calibri, Gelasio for Georgia, Liberation for Arial, Times New
+Roman and Courier New) if it is installed or given, else one of similar design, the font
+the document gives as its other name, or a common font of the same kind; characters the
+font lacks, such as the Cyrillic letters of text in Gelasio, are drawn in another; text
+is shaped with HarfRust, or without kerning and ligatures from a font whose layout tables
+it cannot use; lines break and paragraphs are spaced, kept together and kept from widows
+as in Word; each section gets its page size and margins, headers, footers and page
+numbers.
 List items get their numbers and bullets, counted as Word counts them. Tables get their
 columns fitted to their content as Word fits them (the grid's widths in fixed layout),
 merged cells, borders and shading, and their rows are cut across pages with the header

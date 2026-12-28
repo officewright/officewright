@@ -197,20 +197,21 @@ fn reads_a_collection_of_real_fonts() -> TestResult {
 #[test]
 fn resolves_arial_to_liberation_sans() {
     let mut book = FontBook::new();
-    // Carlito and Liberation Sans, Serif and Mono in four styles each, and Noto Sans.
-    assert_eq!(book.add_dir(fonts_dir()).unwrap(), 17);
+    // Carlito, Gelasio and Liberation Sans, Serif and Mono in four styles each, and Noto
+    // Sans.
+    assert_eq!(book.add_dir(fonts_dir()).unwrap(), 21);
     assert!(book.skipped().is_empty(), "{:?}", book.skipped());
     let mut resolver = FontResolver::new(&book);
     let arial = resolver.resolve(&FontRequest::new("Arial")).clone();
     assert_eq!(arial.kind(), ResolutionKind::MetricCompatible);
     let font = book.load(arial.face().unwrap()).unwrap();
     assert_eq!(font.names().family(), Some("Liberation Sans"));
-    // Georgia has no metric-compatible substitute; the common serif font stands in.
-    let georgia = resolver
-        .resolve(&FontRequest::new("Georgia").generic(GenericFamily::Serif))
+    // Garamond has no metric-compatible substitute; the common serif font stands in.
+    let garamond = resolver
+        .resolve(&FontRequest::new("Garamond").generic(GenericFamily::Serif))
         .clone();
-    assert_eq!(georgia.kind(), ResolutionKind::Fallback);
-    assert_eq!(georgia.family(), Some("Liberation Serif"));
+    assert_eq!(garamond.kind(), ResolutionKind::Fallback);
+    assert_eq!(garamond.family(), Some("Liberation Serif"));
     let noto = resolver.resolve(&FontRequest::new("noto sans"));
     assert_eq!(noto.kind(), ResolutionKind::Exact);
     assert_eq!(resolver.substitutions().len(), 2);
