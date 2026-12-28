@@ -27,8 +27,11 @@
 //! borders are in one box only where both sections are in one column between the same
 //! margins; a floating object that a section positions from the margins takes the side
 //! margins of the section, and the top and bottom ones of its page; and the footnotes of all
-//! sections stand beneath the text where the first section of the page has them there, but
-//! those of the sections above columns that end the page, which stay at its foot.
+//! sections stand beneath the text where the first section of the page has them there, but at
+//! its foot where they do not all fit beneath it, and those of the sections above columns
+//! that end the page.
+
+use std::ops::Range;
 
 use officewright_core::Pt;
 
@@ -72,7 +75,7 @@ impl Page {
     }
 
     /// The areas of each section that shares it, by their places.
-    pub(super) fn bands(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    pub(super) fn bands(&self) -> impl Iterator<Item = Range<usize>> + '_ {
         let mut from = 0;
         std::iter::from_fn(move || {
             let columns = self.areas.get(from..).filter(|rest| !rest.is_empty())?;
@@ -255,7 +258,7 @@ pub(super) struct NotesBeside {
 pub(super) enum Beneath {
     /// The text of their area.
     Area,
-    /// All text of the page, and the footnotes of the sections above.
+    /// All text of the page, and the footnotes of the sections above: they all fit there.
     Page,
     /// What is above them at the foot of the page.
     Foot,
@@ -264,37 +267,51 @@ pub(super) enum Beneath {
 /// Where the footnotes of each area of `page`, `notes`, stand beside each other: those of a
 /// section below those of the sections above it where its text is in one area, which ends
 /// above them all; else above them, since the text of its first columns was laid out down to
-/// those of the sections above, before what notes its later columns have was known.
+/// those of the sections above, before what notes its later columns have was known. The areas
+/// of a last section without text there are left out: its text starts on the next page, and
+/// the footnotes of the section above it stand as where no section shares the page.
 pub(super) fn notes_beside(page: &Page, notes: &[AreaNotes<'_>]) -> Vec<NotesBeside> {
-    let bands: Vec<(usize, f64)> = page
+    let mut bands: Vec<(Range<usize>, f64)> = page
         .bands()
         .map(|band| {
-            let count = band.len();
-            let rooms = notes.get(band).unwrap_or_default();
+            let rooms = notes.get(band.clone()).unwrap_or_default();
             let room = rooms.iter().map(AreaNotes::room).fold(0.0, f64::max);
-            (count, room)
+            (band, room)
         })
         .collect();
-    let single = |&(count, room): &(usize, f64)| if count == 1 { room } else { 0.0 };
+    let is_empty = |(band, room): &(Range<usize>, f64)| {
+        *room == 0.0
+            && band
+                .clone()
+                .all(|area| page.area_fragments(area).is_empty())
+    };
+    if bands.last().is_some_and(is_empty) {
+        bands.pop();
+    }
+    let single = |(band, room): &(Range<usize>, f64)| if band.len() == 1 { *room } else { 0.0 };
     let mut below: f64 = bands.iter().map(single).sum();
     let mut above = 0.0;
     let mut beside = Vec::with_capacity(page.areas.len());
-    let in_columns = bands.last().is_some_and(|&(count, _)| count > 1);
+    let ends = page.fragments.iter().map(|f| f.top.0 + f.height.0);
+    let rooms: f64 = bands.iter().map(|(_, room)| room).sum();
+    let fit = ends.fold(0.0, f64::max) + rooms <= page.body.bottom.0 + EPSILON;
+    let in_columns = bands.last().is_some_and(|(band, _)| band.len() > 1);
     for (index, band) in bands.iter().enumerate() {
-        let &(count, room) = band;
+        let (areas, room) = band;
         below -= single(band);
         let last = index + 1 == bands.len();
         let notes = NotesBeside {
             above,
-            foot: if count == 1 { above } else { 0.0 } - below,
-            beneath: match in_columns {
-                _ if bands.len() == 1 => Beneath::Area,
-                true if last => Beneath::Area,
-                true => Beneath::Foot,
-                false => Beneath::Page,
+            foot: if areas.len() == 1 { above } else { 0.0 } - below,
+            beneath: if bands.len() == 1 || in_columns && last {
+                Beneath::Area
+            } else if in_columns || !fit {
+                Beneath::Foot
+            } else {
+                Beneath::Page
             },
         };
-        beside.extend(std::iter::repeat_n(notes, count));
+        beside.extend(std::iter::repeat_n(notes, areas.len()));
         above += room;
     }
     beside

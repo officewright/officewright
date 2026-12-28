@@ -18,7 +18,7 @@ use crate::ir::{
     Document, DocumentSettings, Field, FieldKind, HorizontalAnchor, HorizontalPlacement,
     HorizontalReference, ImageData, ImageFormat, Inline, LineSpacing, NotePosition, NoteProps,
     NumberFormat, ObjectContent, PageNumbering, PageSetup, ParagraphBorders, ParagraphProps,
-    Picture, Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size, Table,
+    Picture, Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size, Spacing, Table,
     VerticalAnchor, VerticalPlacement, VerticalReference, Wrap,
 };
 use crate::shape::Shaper;
@@ -1454,4 +1454,113 @@ fn trying_heights_takes_nothing_from_what_other_layouts_of_the_text_may_take() {
     assert!(said.iter().all(|said| said == NOT_BALANCED), "{said:?}");
     let tries = LAID_AGAIN.with(std::cell::Cell::get);
     assert!(tries > 4, "{tries}");
+}
+
+const BENEATH: NotePosition = NotePosition::BeneathText;
+const FOOT: NotePosition = NotePosition::PageBottom;
+
+fn notes_at(position: NotePosition) -> NoteProps {
+    NoteProps::footnotes().with_position(position)
+}
+
+/// `first` lines and a column break, then a line with a note of `note` lines in the second of
+/// two columns, and a section of `below` lines in one column, with the notes beneath the text.
+fn note_in_the_second_column(first: usize, note: usize, rest: usize) -> Document {
+    with_notes(&[note], |style, notes| {
+        let mut blocks = one_line_each(style, first - 1);
+        blocks.push(broken_line(style, Inline::column_break));
+        blocks.push(referencing(style, notes[0]));
+        vec![
+            Section::new(setup())
+                .with_columns(two())
+                .with_footnotes(notes_at(BENEATH))
+                .with_blocks(blocks),
+            below(one(), one_line_each(style, rest)).with_footnotes(notes_at(BENEATH)),
+        ]
+    })
+}
+
+#[test]
+fn a_footnote_beneath_the_text_of_the_shorter_column_is_on_the_page() {
+    // Six lines, and a line with a note of five in the second column, which has room for it
+    // beneath its own text alone: the text of the next section goes to the next page, and the
+    // note stands as where no section shares the page.
+    let (laid, _) = lay(&note_in_the_second_column(6, 5, 1));
+    let expected = [
+        down(20.0, 20.0, 6),
+        down(160.0, 20.0, 1),
+        down(160.0, 60.0, 5),
+    ];
+    assert_eq!(places(&laid.pages[0]), expected.concat());
+    assert_eq!(places(&laid.pages[1]), down(20.0, 20.0, 1));
+    // Three lines, and a note of two: a line below them, and the note beneath that.
+    let (laid, _) = lay(&note_in_the_second_column(3, 2, 1));
+    let expected = [
+        down(20.0, 20.0, 4),
+        down(160.0, 20.0, 1),
+        down(160.0, 120.0, 2),
+    ];
+    assert_eq!(places(&laid.pages[0]), expected.concat());
+    // Two lines below them leave the note just its room, and a third goes to the next page.
+    let (laid, _) = lay(&note_in_the_second_column(3, 2, 3));
+    let expected = [
+        down(20.0, 20.0, 5),
+        down(160.0, 20.0, 1),
+        down(160.0, 140.0, 2),
+    ];
+    assert_eq!(places(&laid.pages[0]), expected.concat());
+    assert_eq!(places(&laid.pages[1]), down(20.0, 20.0, 1));
+}
+
+#[test]
+fn the_rest_of_a_footnote_in_columns_is_beneath_their_text_where_the_next_section_starts() {
+    // Four lines, the last with a note of ten, in two columns: the first holds three lines of
+    // it beneath its text, and the second the other seven, beneath which nothing fits.
+    let document = with_notes(&[10], |style, notes| {
+        let mut blocks = one_line_each(style, 3);
+        blocks.push(referencing(style, notes[0]));
+        vec![
+            Section::new(setup())
+                .with_columns(two())
+                .with_footnotes(notes_at(BENEATH))
+                .with_blocks(blocks),
+            below(one(), one_line_each(style, 1)).with_footnotes(notes_at(BENEATH)),
+        ]
+    });
+    let (laid, _) = lay_unchecked(&document);
+    let expected = [
+        down(20.0, 20.0, 4),
+        down(20.0, 120.0, 3),
+        down(160.0, 40.0, 7),
+    ];
+    assert_eq!(places(&laid.pages[0]), expected.concat());
+}
+
+#[test]
+fn footnotes_that_the_space_under_the_last_line_leaves_no_room_stay_at_the_foot_of_the_page() {
+    // A line with a note of two, and a line of another section that multiple spacing makes so
+    // high that the notes would run off the page beneath it: Word lets that space reach over
+    // them. They stand where they do at the foot of the page.
+    let page = |position: NotePosition| {
+        let document = with_notes(&[2], |style, notes| {
+            let spacing = Spacing::default().with_line(LineSpacing::Multiple(12.0));
+            let props = exact().with_spacing(spacing);
+            vec![
+                Section::new(setup())
+                    .with_footnotes(notes_at(position))
+                    .with_blocks(vec![referencing(style, notes[0])]),
+                below(one(), vec![lines(style, 1, props)]).with_page(sides(60.0, 40.0)),
+            ]
+        });
+        let (laid, _) = lay(&document);
+        assert_eq!(laid.pages.len(), 1);
+        places(&laid.pages[0])
+    };
+    let expected = [
+        down(20.0, 20.0, 1),
+        down(20.0, 140.0, 2),
+        vec![(60.0, 49.0)],
+    ];
+    assert_eq!(page(FOOT), expected.concat());
+    assert_eq!(page(BENEATH), expected.concat());
 }
