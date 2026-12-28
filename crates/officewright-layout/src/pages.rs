@@ -3848,7 +3848,7 @@ mod tests {
         RowHeight, RunFonts, RunStyle, RunStyleId, Spacing, Table, VerticalMerge,
     };
     use crate::report::LayoutReport;
-    use crate::testing::{book, minimal};
+    use crate::testing::{book, minimal, with_combining_acute};
 
     /// Pages 200 pt high, 300 wide, with 20 pt margins: a body 160 pt high, eight lines
     /// of 20 pt.
@@ -6139,8 +6139,6 @@ mod tests {
                 text("A"),
             ],
             vec![text("AA"), at(&mut document, character)],
-            // After a letter with a combining mark, which is one character with it.
-            vec![text("Aq\u{301}"), at(&mut document, character), text("A")],
         ];
         let expected = [
             vec![26.0],
@@ -6150,7 +6148,6 @@ mod tests {
             vec![26.0],
             vec![26.0, 26.0],
             vec![32.0, 32.0],
-            vec![26.0],
             vec![26.0],
         ];
         for (inlines, expected) in paragraphs.into_iter().zip(expected) {
@@ -6164,6 +6161,80 @@ mod tests {
                 .filter(|&x| (x - 250.0).abs() > 0.01)
                 .collect();
             assert_eq!(places, expected);
+        }
+    }
+
+    #[test]
+    fn a_picture_from_its_character_takes_the_character_as_it_is_laid_out() {
+        use crate::ir::VerticalReference as Y;
+        use crate::ir::{HorizontalPlacement, HorizontalReference, VerticalPlacement};
+        // Hypotheses, as no reference shows them. With no character before it, an anchor
+        // is where its line starts, here 10 pt past the margin at 20 pt. A letter with a
+        // combining mark is one character, whose left is the letter's. A note reference
+        // that shows no number, as in a header, is passed over.
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let anchor = anchored_picture(
+            &mut document,
+            (
+                HorizontalReference::Character,
+                HorizontalPlacement::Offset(Pt(0.0)),
+            ),
+            (Y::Paragraph, VerticalPlacement::Offset(Pt(0.0))),
+        );
+        let note = document.add_note(crate::ir::Note::new(
+            crate::ir::NoteKind::Footnote,
+            vec![lines(style, 1, spacing(0.0, 0.0))],
+        ));
+        let text = |text: &str| Inline::text(text, style);
+        let indented =
+            spacing(0.0, 0.0).with_indent(crate::ir::Indent::default().with_first_line(Pt(10.0)));
+        let paragraph = |props, inlines: Vec<Inline>| {
+            Block::from(
+                Paragraph::new(style)
+                    .with_props(props)
+                    .with_inlines(inlines),
+            )
+        };
+        let first = paragraph(indented, vec![anchor.clone(), text("A")]);
+        let marked = paragraph(
+            spacing(0.0, 0.0),
+            vec![text("AA\u{301}"), anchor.clone(), text("A")],
+        );
+        let reference = paragraph(
+            spacing(0.0, 0.0),
+            vec![
+                text("AA"),
+                Inline::note_reference(note, false, style),
+                anchor,
+                text("A"),
+            ],
+        );
+        let body = document.clone();
+        let header = HeaderFooterSet::default().with_primary(vec![reference]);
+        for (blocks, headers, expected) in [
+            (vec![first], HeaderFooterSet::default(), 30.0),
+            (vec![marked], HeaderFooterSet::default(), 26.0),
+            (vec![lines(style, 1, spacing(0.0, 0.0))], header, 26.0),
+        ] {
+            let mut document = body.clone();
+            document.add_section(
+                Section::new(setup())
+                    .with_headers(headers)
+                    .with_blocks(blocks),
+            );
+            let fonts = book(vec![with_combining_acute(minimal())]);
+            let mut fonts = Fonts::new(&fonts);
+            let laid = paginate(&document, &mut fonts, &mut Shaper::new(), 10).expect("pages");
+            let places: Vec<f64> = picture_places(&laid.pages[0])
+                .into_iter()
+                .map(|place| place.0)
+                .collect();
+            assert_eq!(places, [expected]);
         }
     }
 
