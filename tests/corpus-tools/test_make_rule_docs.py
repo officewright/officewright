@@ -21,6 +21,7 @@ import uuid
 import zipfile
 import zlib
 from pathlib import Path
+from unittest import mock
 from xml.etree import ElementTree
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
@@ -9618,6 +9619,23 @@ class BatchFourteenIsolation(BatchFourteen):
         }
         for name in self.docs:
             self.assertEqual(self.odd_markup(name), expected.get(name, set()), name)
+
+    def test_markup_no_document_may_have_is_found(self):
+        # No document has any of it left to show that odd_markup still sees it.
+        settings = f'<w:settings xmlns:w="{W[1:-1]}"/>'
+        for body, kind in (
+            ('<w:tbl><w:tr><w:tc><w:p><w:pPr><w:sectPr/></w:pPr></w:p></w:tc></w:tr></w:tbl>',
+             "section in a cell"),
+            ('<w:p><w:pPr><w:outlineLvl w:val="-1"/></w:pPr></w:p>', "outline level"),
+            ('<w:p><w:pPr><w:outlineLvl w:val="10"/></w:pPr></w:p>', "outline level"),
+            ("<w:p><wp:posOffset>\n914400\n</wp:posOffset></w:p>", "whitespace posOffset"),
+            ("<w:p><wp:align>\ncenter\n</wp:align></w:p>", "whitespace align"),
+        ):
+            document = (f'<w:document xmlns:w="{W[1:-1]}" xmlns:wp="{WP[1:-1]}"><w:body>{body}'
+                        "</w:body></w:document>")
+            parts = {"word/document.xml": document, "word/settings.xml": settings}
+            with self.subTest(body), mock.patch.object(self, "parts", return_value=parts):
+                self.assertEqual(self.odd_markup("made here"), {kind})
 
 
 FONTS_WORD = SCRIPTS.parent / "tests/fonts-word"
