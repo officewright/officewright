@@ -153,7 +153,7 @@ impl<'p> Cutter<'p> {
             }
             self.spend(count(&outlines).saturating_sub(before))?;
             for outline in &outlines {
-                out.outline(outline, &edges);
+                out.outline(outline);
             }
         }
         Ok(out.path.map(|path| path.with_fill_rule(rule)))
@@ -214,14 +214,9 @@ impl<'p> Cutter<'p> {
     }
 
     /// `point` of the picture on the page.
-    fn at(&self, point: metafile::Point, edges: &Edges) -> At {
+    fn at(&self, point: metafile::Point) -> At {
         let (x, y) = self.place.of(point);
-        let at = (x.clamp(-FAR, FAR), y.clamp(-FAR, FAR));
-        if edges.holds(at) {
-            edges.nearest(at)
-        } else {
-            at
-        }
+        (x.clamp(-FAR, FAR), y.clamp(-FAR, FAR))
     }
 
     /// Whether all points of a figure, those that bend its curves too, are within `edges`.
@@ -256,19 +251,19 @@ impl<'p> Cutter<'p> {
     /// curves are those that show wholly.
     fn outline(&mut self, (start, segments): Figure<'_>) -> Result<Vec<Node>, TooMany> {
         let edges = self.edges;
-        let mut from = self.at(start, &edges);
+        let mut from = self.at(start);
         let mut outline = vec![Node::straight(from)];
         for segment in segments {
             let (a, b, to) = match *segment {
                 Segment::Line(to) => {
-                    from = self.at(to, &edges);
+                    from = self.at(to);
                     outline.push(Node::straight(from));
                     continue;
                 }
                 Segment::Curve(a, b, to) => (a, b, to),
                 _ => continue,
             };
-            let [a, b, to] = [a, b, to].map(|point| self.at(point, &edges));
+            let [a, b, to] = [a, b, to].map(|point| self.at(point));
             let points = [from, a, b, to];
             if points.iter().all(|&point| edges.holds(point)) {
                 let curve = Some((a, b));
@@ -332,7 +327,7 @@ impl<'p> Cutter<'p> {
         line: &Line,
     ) -> Result<(Vec<Run>, bool), TooMany> {
         let edges = line.edges;
-        let start = self.at(start, &edges);
+        let start = self.at(start);
         let (mut runs, mut from, mut closed) = (Vec::new(), start, false);
         for segment in segments {
             let mut corner = true;
@@ -354,7 +349,7 @@ impl<'p> Cutter<'p> {
             };
             let points = match *segment {
                 Segment::Line(to) => {
-                    from = straight(from, self.at(to, &edges));
+                    from = straight(from, self.at(to));
                     continue;
                 }
                 Segment::Close => {
@@ -363,7 +358,7 @@ impl<'p> Cutter<'p> {
                     continue;
                 }
                 Segment::Curve(a, b, to) => {
-                    let [a, b, to] = [a, b, to].map(|point| self.at(point, &edges));
+                    let [a, b, to] = [a, b, to].map(|point| self.at(point));
                     [from, a, b, to]
                 }
                 _ => continue,
@@ -781,9 +776,10 @@ impl Run {
         back.find(|&point| point != to).unwrap_or(to)
     }
 
-    /// Gives `piece` where each part of it that `line` leaves starts and ends, in order: what is
-    /// within the line's edges, and a short piece at its start and its end when the tip of the
-    /// corner there shows.
+    /// Gives `piece` where each part of it that `line` leaves starts and ends: what is within the
+    /// line's edges, or a short piece at each end where the tip of the corner shows. Never both:
+    /// towards an edge to which one of its two lines goes, a corner's tip is no farther than half
+    /// the width from it, so that it does not show past an edge that the line comes in by.
     fn shown(&self, line: &Line, tip: bool, next_tip: bool, mut piece: impl FnMut(Stop, Stop)) {
         let [from, .., to] = self.points;
         let (start, end) = ((0.0, 0.0, from), (1.0, self.length, to));
@@ -791,8 +787,18 @@ impl Run {
             return piece(start, end);
         }
         let straight = self.kind == Kind::Straight;
-        let within = line.edges.stretch(from, to).filter(|_| straight);
-        let within = within.map(|(first, last)| {
+        // The way from an end to a point towards the other one, half the line's width long. That
+        // of a curve goes straight on, and is no share of it.
+        let short = |from: At, to: At| {
+            let (length, way) = (distance(from, to), towards(from, to));
+            let far = line.half.min(length);
+            let share = if straight { far / length } else { 0.25 };
+            (share, far, (from.0 + far * way.0, from.1 + far * way.1))
+        };
+        if tip {
+            piece(start, short(from, self.leaves_to()));
+        }
+        if let Some((first, last)) = line.edges.stretch(from, to) {
             let stop = |share: f64| {
                 let at = (
                     from.0 + share * (to.0 - from.0),
@@ -800,45 +806,14 @@ impl Run {
                 );
                 (share, share * self.length, line.edges.nearest(at))
             };
-            (
+            piece(
                 if first == 0.0 { start } else { stop(first) },
                 if last == 1.0 { end } else { stop(last) },
-            )
-        });
-        if !tip && !next_tip {
-            if let Some((start, end)) = within {
-                piece(start, end);
-            }
-            return;
+            );
         }
-        // The way from an end to a point towards the other one, half the line's width long. That
-        // of a curve goes straight on, and is no share of it.
-        let short = |from: At, to: At| {
-            let (length, way) = (distance(from, to), towards(from, to));
-            let far = line.half.min(length);
-            let share = if straight { far / length } else { 0.25 };
-            let at = if far == length {
-                to
-            } else {
-                (from.0 + far * way.0, from.1 + far * way.1)
-            };
-            (share, far, at)
-        };
-        let first = tip.then(|| (start, short(from, self.leaves_to())));
-        let last = next_tip.then(|| {
+        if next_tip {
             let (share, far, at) = short(to, self.arrives_from());
-            ((1.0 - share, (self.length - far).max(0.0), at), end)
-        });
-        let mut parts: Vec<(Stop, Stop)> = [first, within, last].into_iter().flatten().collect();
-        parts.sort_by(|a, b| a.0.0.total_cmp(&b.0.0));
-        let mut parts = parts.into_iter().peekable();
-        while let Some((start, mut end)) = parts.next() {
-            while let Some((_, next)) = parts.next_if(|(next, _)| next.0 <= end.0) {
-                if next.0 > end.0 {
-                    end = next;
-                }
-            }
-            piece(start, end);
+            piece((1.0 - share, (self.length - far).max(0.0), at), end);
         }
     }
 }
@@ -874,21 +849,13 @@ impl Written {
         }
     }
 
-    /// The closed `outline`, each point of which is within `edges` but for rounding.
-    fn outline(&mut self, outline: &[Node], edges: &Edges) {
-        let Some((first, rest)) = outline.split_first() else {
-            return;
-        };
-        let mut from = edges.nearest(first.to);
-        self.start(from);
-        for node in rest {
-            let to = edges.nearest(node.to);
-            if node.curve.is_some() || to != from {
-                self.node(&Node { to, ..*node });
-            }
-            from = to;
+    /// The closed `outline`.
+    fn outline(&mut self, outline: &[Node]) {
+        if let Some((first, rest)) = outline.split_first() {
+            self.start(first.to);
+            rest.iter().for_each(|node| self.node(node));
+            self.close();
         }
-        self.close();
     }
 
     fn piece(&mut self, piece: &Piece) {
@@ -1082,6 +1049,16 @@ mod tests {
                 "80 40 m 60 40 l 60 60 l 80 60 l 80 55 l 70 55 l 70 45 l 80 45 l h",
                 Some("80 40 m 60 40 l 60 60 l 80 60 l h 80 45 m 70 45 l 70 55 l 80 55 l h"),
             ),
+            // The points that bend a curve change places where the hole is gone around the other
+            // way.
+            (
+                "60 40 m 100 40 l 100 60 l 60 60 l h 90 45 m 90 55 l 75 55 l 65 55 70 50 75 45 c h",
+                "80 40 m 60 40 l 60 60 l 80 60 l 80 55 l 75 55 l 70 50 65 45 75 45 c 80 45 l h",
+                Some(
+                    "80 40 m 60 40 l 60 60 l 80 60 l h \
+                     80 45 m 75 45 l 65 45 70 50 75 55 c 80 55 l h",
+                ),
+            ),
             // Two teeth of a comb whose back is hidden: nothing joins them.
             (
                 "90 35 m 60 40 l 90 45 l 60 50 l 90 55 l h",
@@ -1171,6 +1148,15 @@ mod tests {
                     assert!(near(&points, point) < 0.03, "{path} {point:?}");
                 }
             }
+        }
+        // The outer edge of a line of 30 pt around a tight bend has no corners to see: they are
+        // what the turn between two pieces makes them.
+        let thick = line(SOLID, 30, &[], "30 10 m 55 22 25 22 50 10 c");
+        let points = parsed(&thick[0]).0.remove(0).0;
+        assert!(points.len() > 20, "{thick:?}");
+        for turn in points.windows(3) {
+            let turn = dot(towards(turn[0], turn[1]), towards(turn[1], turn[2]));
+            assert!(15.0 * (1.0 - turn) / 4.0 < 0.03, "{turn}: {thick:?}");
         }
         // One wholly past the edge.
         let outside = "0 10 m 30 25 60 25 90 10 c";
@@ -1279,7 +1265,7 @@ mod tests {
         // A tip that passes by a corner of what shows, and one that does not.
         assert_eq!(line(pointed, 8, &[], "-41 101 m 8 38 l -55 88 l"), [""; 0]);
         assert_eq!(line(pointed, 8, &[], "-41 107 m 8 44 l -55 94 l").len(), 1);
-        // The short piece and what is left within the room are one where they meet.
+        // A corner farther out than half the width of a line that comes in there: only that line.
         assert_eq!(
             line(pointed, 10, &[], "120 40 m 86 50 l 70 55 l"),
             ["stroke 10 [] Butt Miter 85 49.6875 m 70 45 l"]
@@ -1521,6 +1507,40 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_that_ends_at_its_frame_is_drawn_as_it_is() {
+        // Its points at the frame's edges are on them but for rounding, wherever the frame is.
+        let round = "0 50 m 0 100 100 100 100 50 c 100 0 0 0 0 50 c h";
+        for step in 1..200 {
+            let step = f64::from(step);
+            let frame = (step * 0.7, step / 3.0, step * 1.3, step * 0.9);
+            let whole = bounds(frame.0, frame.1, frame.2, frame.3);
+            let (lines, _) = shown(&path_of(round, How::Nonzero), whole, frame);
+            assert_eq!(lines[0].matches(" c").count(), 2, "{frame:?} {lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_from_far_away_ends_where_the_picture_does() {
+        // It ends in what shows and starts so far from it that where it crosses the edge, as a
+        // share of the line, is rounded by more than the picture is wide.
+        let mut records = pen(SOLID, 1, &[]);
+        records.extend(path_of("2147483647 50 m 50 50 l", How::Line));
+        let mut drawn = 0;
+        for doubled in 0..60 {
+            // As much lower as it is wider, so that the line stays a point wide.
+            let scale = 2f64.powi(doubled);
+            let (width, height) = (100.0 * scale, 100.0 / scale);
+            let whole = bounds(50.0 - width / 2.0, 50.0 - height / 2.0, width, height);
+            let (lines, _) = shown(&records, whole, SHOWN);
+            for (x, _) in lines.iter().flat_map(|line| parsed(line).0.remove(0).0) {
+                assert!((19.5..=80.5).contains(&x), "{doubled} {lines:?}");
+                drawn += 1;
+            }
+        }
+        assert!(drawn > 40, "{drawn}");
+    }
+
+    #[test]
     fn a_pointed_corner_farther_out_than_a_pdf_holds_is_left_out() {
         // A line of the greatest width on a page of the greatest size: the tip of its corner
         // shows, though the corner itself is 34200 pt from the page's left edge.
@@ -1710,10 +1730,16 @@ mod tests {
                 points(1, "m ");
                 for _ in 0..2 + self.below(6) {
                     let curved = curves && self.below(3) == 0;
+                    // One of three curves in what shows.
+                    let inside = curved && self.below(3) == 0;
                     let mut points = |many: usize, what: &str| {
                         for _ in 0..many {
-                            let mut number = || 5 * self.below(29) - 20;
-                            path += &format!("{} {} ", number(), number());
+                            let (x, y) = if inside {
+                                (20 + 5 * self.below(13), 30 + 5 * self.below(9))
+                            } else {
+                                (5 * self.below(29) - 20, 5 * self.below(29) - 20)
+                            };
+                            path += &format!("{x} {y} ");
                         }
                         path += what;
                     };

@@ -840,7 +840,7 @@ mod tests {
         let text = [
             0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 76, 0, 0, 0, 0, 0, 0, 'A' as i32,
         ];
-        let records: [(u32, &[i32]); 12] = [
+        let records: [(u32, &[i32]); 14] = [
             (SELECT, &stock(8)),
             (18, &[1]),
             SAVE,
@@ -851,7 +851,9 @@ mod tests {
             (CLIP, &[0, 0, 50, 50]),
             (RECTANGLE, &[0, 0, 100, 100]),
             (TEXT, &text),
-            (34, &[-2]),
+            RESTORE,
+            (RECTANGLE, &[0, 0, 100, 100]),
+            RESTORE,
             (RECTANGLE, &[0, 0, 20, 100]),
         ];
         let file = emf(100, 100, &records);
