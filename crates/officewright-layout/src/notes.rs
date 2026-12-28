@@ -70,17 +70,8 @@ impl NoteNumbers {
                 index,
                 numbers: &mut numbers,
                 next: &mut next,
-                frames: false,
             };
             walk.blocks(section.blocks(), 0);
-            walk.frames = true;
-            let sets = [section.headers(), section.footers()];
-            for blocks in sets
-                .iter()
-                .flat_map(|set| [set.primary(), set.first(), set.even()])
-            {
-                walk.blocks(blocks, 0);
-            }
         }
         numbers
     }
@@ -194,9 +185,6 @@ struct Walk<'a, 'd> {
     index: usize,
     numbers: &'a mut NoteNumbers,
     next: &'a mut Counters,
-    /// Whether the blocks walked are a header's or footer's, whose references take no
-    /// number.
-    frames: bool,
 }
 
 impl Walk<'_, '_> {
@@ -218,7 +206,7 @@ impl Walk<'_, '_> {
         self.inlines(paragraph.inlines(), true);
     }
 
-    /// Numbers the references of `inlines`, but not those of headers and footers, those of
+    /// Numbers the references of `inlines`, those of
     /// the stored result of a field the layout does not compute too, one field deep, as
     /// the itemizer lays results out. A text box's references are passed over, as Word
     /// ignores them.
@@ -229,7 +217,7 @@ impl Walk<'_, '_> {
                     note,
                     custom_mark,
                     style,
-                } if !custom_mark && !self.frames => self.reference(*note, *style),
+                } if !custom_mark => self.reference(*note, *style),
                 Inline::Field(field) if results && !crate::itemize::computed(field.kind()) => {
                     self.inlines(field.result(), false);
                 }
