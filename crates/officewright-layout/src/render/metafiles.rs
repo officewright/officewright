@@ -8,7 +8,7 @@ use officewright_core::Pt;
 use officewright_metafile::{self as metafile, Limits, Metafile, Omission, Segment, Step};
 use officewright_pdf as pdf;
 
-use super::{Bounds, Drawn, ENLARGED, MAX_LINE_WIDTH, Notes, PDF_LIMIT};
+use super::{Bounds, Drawn, ENLARGED, MAX_LINE_WIDTH, Notes, PDF_LIMIT, too_thick};
 use crate::ir::ImageId;
 use crate::report::{Location, ReportKind};
 
@@ -21,6 +21,9 @@ const MAX_COST: usize = 1 << 22;
 /// What a path costs besides its segments: its settings and its place among what a page draws
 /// take about as much memory and time as this many of them.
 const PATH_COST: usize = 8;
+
+/// The miter limit of every line in a PDF, which officewright-pdf leaves at the default.
+const MITER_LIMIT: f64 = 10.0;
 
 /// The deepest that a picture's clips are nested: what a PDF nests, but for the clip of the
 /// display list around the picture and that of the picture's frame.
@@ -205,6 +208,7 @@ fn steps(picture: &Metafile, place: &Place, visible: Bounds, notes: &mut Notes) 
     let mut clips: Vec<bool> = Vec::new();
     let mut set = 0;
     let (mut distorted, mut too_deep) = (false, false);
+    let (mut thinned, mut other_corners) = (false, false);
     for step in picture.steps() {
         match step {
             Step::Fill {
@@ -215,16 +219,20 @@ fn steps(picture: &Metafile, place: &Place, visible: Bounds, notes: &mut Notes) 
                 }
             }
             Step::Stroke { path, pen, .. } => {
-                let stroke = place.stroke(pen);
+                let width = place.width(pen);
+                let pointed = pen.join == metafile::LineJoin::Miter;
                 // How many halves of its width the line reaches from its path: more at the
                 // corner of a square end, and at a corner that comes to a point.
-                let halves = match pen.join {
-                    metafile::LineJoin::Miter => pen.miter_limit.max(1.5),
-                    _ => 1.5,
+                let halves = if pointed {
+                    pen.miter_limit.max(1.5)
+                } else {
+                    1.5
                 };
-                let reach = stroke.width().0 / 2.0 * halves;
+                let reach = width / 2.0 * halves;
                 if let Some(path) = place.path(path, visible, reach, &mut distorted) {
-                    drawn.push(Drawn::Stroke(path, stroke));
+                    thinned |= width > MAX_LINE_WIDTH;
+                    other_corners |= pointed && pen.miter_limit != MITER_LIMIT;
+                    drawn.push(Drawn::Stroke(path, place.stroke(pen)));
                 }
             }
             Step::PushClip { path, rule, .. } => {
@@ -264,6 +272,19 @@ fn steps(picture: &Metafile, place: &Place, visible: Bounds, notes: &mut Notes) 
             notes,
             format!(
                 "more than {MAX_CLIPS} clips at one time in EMF and WMF pictures cut off nothing"
+            ),
+        );
+    }
+    if thinned {
+        notes.add(ReportKind::ValueClamped, &Location::default(), too_thick());
+    }
+    if other_corners {
+        unsupported(
+            notes,
+            format!(
+                "pointed corners of lines in EMF and WMF pictures are cut off where they would be \
+                 longer than {MITER_LIMIT} times the line's width, whatever other limit the \
+                 picture sets"
             ),
         );
     }
@@ -363,13 +384,22 @@ impl Place {
         made.filter(|_| shows)
     }
 
-    /// The line `pen` draws. A picture stretched more one way than the other gets lines of the
-    /// width between: a hypothesis until a Word render, which could make them thicker in one
-    /// direction.
+    /// How long a unit of a line's width and dashes is on the page. A picture stretched more
+    /// one way than the other gets lines of the width between: a hypothesis until a Word
+    /// render, which could make them thicker in one direction.
+    fn scale(&self) -> f64 {
+        self.across.sqrt() * self.down.sqrt()
+    }
+
+    /// How wide `pen` is on the page.
+    fn width(&self, pen: &metafile::Pen) -> f64 {
+        pen.width * self.scale()
+    }
+
+    /// The line `pen` draws, at most [`MAX_LINE_WIDTH`] wide.
     fn stroke(&self, pen: &metafile::Pen) -> pdf::Stroke {
-        let scale = self.across.sqrt() * self.down.sqrt();
-        let width = (pen.width * scale).clamp(0.0, MAX_LINE_WIDTH);
-        let stroke = pdf::Stroke::new(Pt(width), pen.color)
+        let scale = self.scale();
+        let stroke = pdf::Stroke::new(Pt(self.width(pen).clamp(0.0, MAX_LINE_WIDTH)), pen.color)
             .with_cap(match pen.cap {
                 metafile::LineCap::Round => pdf::LineCap::Round,
                 metafile::LineCap::Square => pdf::LineCap::Square,
@@ -619,6 +649,55 @@ mod tests {
         let (lines, _) = drawn(&mut Metafiles::default(), id, &file, tiny, tiny);
         let line = lines.expect("a drawing").remove(1);
         assert!(line.starts_with("stroke 0.005 [] "), "{line}");
+    }
+
+    #[test]
+    fn a_line_thicker_or_with_longer_dashes_than_a_pdf_holds_is_made_to_fit() {
+        // A unit of a line is the root of 0.5 by 0.4 pt long.
+        let line = |style: i32, width: i32, dashes: &[i32]| {
+            let pen = pen(style, width, dashes);
+            inside(&[(PEN, &pen), (SELECT, &[1]), LINE])
+        };
+        let (lines, notes) = line(0x1_0007, 5, &[100_000, 5]);
+        assert!(lines[0].starts_with("stroke 2.236 [32767.0, 2.236] "));
+        assert_eq!(notes, [""; 0]);
+        let (lines, notes) = line(0x1_0000, 20_000, &[]);
+        assert!(lines[0].starts_with("stroke 4095.875 [] "), "{lines:?}");
+        assert_eq!(notes, [too_thick()]);
+        // One that would show only at its full width, and one that would not show even so.
+        for (y, notes) in [(10_000, vec![too_thick()]), (30_000, Vec::new())] {
+            let pen = pen(0x1_0000, 20_000, &[]);
+            let level = [0, 0, 99, 99, 2, y << 16, y << 16 | 100];
+            let drawn = inside(&[(PEN, &pen), (SELECT, &[1]), (87, &level)]);
+            assert_eq!(drawn.1, notes, "{y}");
+        }
+    }
+
+    #[test]
+    fn a_limit_for_pointed_corners_that_the_pdf_does_not_have_is_reported() {
+        let mitred = 0x1_2200;
+        for (style, limit, x, reported) in [
+            (mitred, Some(2), 50, true),
+            (mitred, Some(20), 50, true),
+            // The limit a PDF has, set and by default.
+            (mitred, Some(10), 50, false),
+            (mitred, None, 50, false),
+            // No pointed corners, and a line that does not show.
+            (0x1_0200, Some(2), 50, false),
+            (0x1_1200, Some(2), 50, false),
+            (mitred, Some(2), 500, false),
+        ] {
+            let limit = limit.map(|limit| [limit]);
+            let pen = pen(style, 5, &[]);
+            let at = |x: i32, y: i32| y << 16 | x;
+            let corner = [0, 0, 99, 99, 3, at(x, 90), at(x, 10), at(x + 9, 90)];
+            let mut records: Vec<(u32, &[i32])> = Vec::new();
+            records.extend(limit.iter().map(|limit| (58, &limit[..])));
+            records.extend([(PEN, &pen[..]), (SELECT, &[1]), (87, &corner)]);
+            let (_, notes) = inside(&records);
+            let named = notes.iter().any(|note| note.starts_with("pointed corners"));
+            assert_eq!((named, notes.len()), (reported, usize::from(reported)));
+        }
     }
 
     #[test]

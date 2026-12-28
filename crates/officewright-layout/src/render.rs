@@ -686,14 +686,7 @@ impl Painter<'_, '_, '_> {
         if line.width.0 <= MAX_LINE_WIDTH {
             return *line;
         }
-        self.note(
-            ReportKind::ValueClamped,
-            &Location::default(),
-            format!(
-                "lines thicker than {MAX_LINE_WIDTH} pt are drawn that thick, which keeps \
-                 their dashes and the margin they are cut to within what a PDF holds"
-            ),
-        );
+        self.note(ReportKind::ValueClamped, &Location::default(), too_thick());
         LineItem {
             width: Pt(MAX_LINE_WIDTH),
             ..*line
@@ -1023,6 +1016,14 @@ const BESIDE: &str = "pictures whose crop lies beside their image are left out";
 /// The message for a picture whose crop makes the whole of it too large.
 const ENLARGED: &str =
     "pictures enlarged by their crop past what a PDF holds are drawn as grey boxes";
+
+/// The message for a line thicker than [`MAX_LINE_WIDTH`].
+fn too_thick() -> String {
+    format!(
+        "lines thicker than {MAX_LINE_WIDTH} pt are drawn that thick, which keeps their dashes \
+         and the margin they are cut to within what a PDF holds"
+    )
+}
 
 /// The grey box of the part of a picture's frame that is on the page, `visible`.
 fn grey_box(visible: Option<Bounds>) -> Vec<Drawn> {
