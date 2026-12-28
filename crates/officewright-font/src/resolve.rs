@@ -566,7 +566,13 @@ impl fmt::Display for Resolution {
             f.write_str(", in bold: the family has no regular face installed")?;
         }
         if let Some(line) = self.line_height {
-            write!(f, ", on lines as high as those of \"{}\"", line.family)?;
+            // Text the face has no glyphs for is drawn in another one, whose lines this does
+            // not know.
+            write!(
+                f,
+                ", the text it draws on lines as high as those of \"{}\"",
+                line.family
+            )?;
             if line.baseline.is_some() {
                 f.write_str(", with the same baseline")?;
             }
@@ -1836,8 +1842,8 @@ mod tests {
         assert_eq!(
             georgia.to_string(),
             "\"Georgia\" bold → \"Liberation Serif\" (fallback; metric-compatible substitute \
-             \"Gelasio\" is not installed) with synthetic bold, on lines as high as those of \
-             \"Georgia\", with the same baseline"
+             \"Gelasio\" is not installed) with synthetic bold, \
+             the text it draws on lines as high as those of \"Georgia\", with the same baseline"
         );
         // The report names no baseline where only the height was measured.
         let height_only = Resolution {
@@ -1855,7 +1861,7 @@ mod tests {
         assert!(
             height_only
                 .to_string()
-                .ends_with(", on lines as high as those of \"Georgia\"")
+                .ends_with(", the text it draws on lines as high as those of \"Georgia\"")
         );
         // Whatever the document gives as Georgia's other name, Word has Georgia.
         let request = by_character("Georgia").alternative("Arial");
@@ -2002,8 +2008,10 @@ mod tests {
                 assert_eq!(lines, (Some(line.height), line.baseline), "{resolution}");
                 let east_asian = line.native_key.is_some();
                 assert_eq!(resolution.line_is_east_asian(), east_asian, "{resolution}");
-                let reported =
-                    format!(", on lines as high as those of \"{family}\", with the same baseline");
+                let reported = format!(
+                    ", the text it draws on lines as high as those of \"{family}\", with the \
+                     same baseline"
+                );
                 assert!(resolution.to_string().ends_with(&reported), "{resolution}");
                 // A substitute with the same metrics has the lines from its own tables.
                 let has_twin = METRIC_COMPATIBLE
@@ -2436,8 +2444,8 @@ mod tests {
         assert_eq!(georgia.line_height(), Some(11361));
         assert_eq!(
             georgia.to_string(),
-            "\"Georgia\" → \"Gelasio\" (metric-compatible substitute), on lines as high as \
-             those of \"Georgia\", with the same baseline"
+            "\"Georgia\" → \"Gelasio\" (metric-compatible substitute), \
+             the text it draws on lines as high as those of \"Georgia\", with the same baseline"
         );
         // As the other name of a font nothing is known of, too.
         let other = fonts.resolve(&by_character("Nowhere Serif").alternative("Georgia"));
@@ -2501,7 +2509,8 @@ mod tests {
             system(TestFont::new("Times New Roman")),
         ]);
         // Caladea alone has other lines than the font it stands in for.
-        let cambria = ", on lines as high as those of \"Cambria\", with the same baseline";
+        let cambria =
+            ", the text it draws on lines as high as those of \"Cambria\", with the same baseline";
         for (family, lines) in [
             ("Calibri", ""),
             ("Cambria", cambria),

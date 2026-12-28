@@ -2498,9 +2498,10 @@ mod tests {
                 "\"MS Gothic\" → \"Liberation Serif\" (fallback; not installed), on lines as high \
                  as those of \"SimSun\" and \"MS Gothic\", with the same baseline",
                 "\"Georgia\" → \"Liberation Serif\" (fallback; metric-compatible substitute \
-                 \"Gelasio\" is not installed), on lines as high as those of \"Georgia\", with the \
-                 same baseline, East Asian text on lines as high as those of \"SimSun\" and \
-                 \"MS Gothic\", with the same baseline",
+                 \"Gelasio\" is not installed), \
+                 the text it draws on lines as high as those of \"Georgia\", with the same \
+                 baseline, East Asian text on lines as high as those of \"SimSun\" and \"MS \
+                 Gothic\", with the same baseline",
                 "\"Liberation Serif\" bold → \"Liberation Serif\" with synthetic bold",
                 "\"Absent Song\" → \"Liberation Serif\" (fallback; not installed)",
             ]

@@ -535,7 +535,8 @@ fn text_of_every_font_with_measured_lines_is_on_them() -> TestResult {
                 let [message] = messages[..] else {
                     return Err(format!("{case}: {messages:?}").into());
                 };
-                let named = format!("on lines as high as those of \"{family}\"");
+                let named =
+                    format!(", the text it draws on lines as high as those of \"{family}\"");
                 assert!(message.contains(&named), "{case}: {message}");
                 assert_eq!(message.contains(SIM_SUN), common, "{case}: {message}");
             }
@@ -545,6 +546,71 @@ fn text_of_every_font_with_measured_lines_is_on_them() -> TestResult {
     let twice = native.iter().flat_map(|&(_, family)| [family, family]);
     assert!(east_asian.iter().copied().eq(twice), "{east_asian:?}");
     assert_eq!(latin.len(), 27, "{latin:?}");
+    Ok(())
+}
+
+/// Text in a font Word has is on the common line of East Asian fonts where nobody measured its
+/// own, whatever other name the document's font table gives it; that of a font Word lacks is on
+/// the lines of its other name.
+#[test]
+fn text_of_a_font_word_has_is_not_on_the_lines_of_its_other_name() -> TestResult {
+    let mut book = FontBook::new();
+    let sans = repository().join("tests/fonts/liberation/LiberationSans-Regular.ttf");
+    book.add_bytes(std::fs::read(sans)?, FontOrigin::User)?;
+    let common = (12.96875, "\"SimSun\" and \"MS Gothic\"");
+    for (name, (height, lines)) in [
+        ("SimSun", common),
+        ("ＭＳ ゴシック", common),
+        ("PMingLiU", common),
+        ("Absent Song", (17.15, "\"Microsoft YaHei\"")),
+    ] {
+        let mut document = Document::default();
+        let described = FontDescription::new(name).with_east_asian(true);
+        document.add_font(described.with_alternative_name(Some("Microsoft YaHei".into())));
+        let style = RunStyle::default().with_fonts(RunFonts::new(name));
+        let id = document.add_run_style(style.with_size(Pt(10.0)));
+        for text in ["A", "中"] {
+            let paragraph = Paragraph::new(id).with_inlines([Inline::text(text, id)]);
+            let laid = fuzzing::lay_out(&book, &document, &paragraph, 400.0);
+            let line = laid.lines().first().ok_or("no line")?;
+            assert!(
+                (line.height() - height).abs() < 1e-9,
+                "{text} in {name}: {line:?}"
+            );
+            let entry = format!("on lines as high as those of {lines}, with the same baseline");
+            let mut messages = laid.report().iter().map(|entry| entry.message());
+            assert!(
+                messages.any(|message| message.ends_with(&entry)),
+                "{name}: {entry}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The report says of a missing font's lines only that the text its stand-in draws is on them:
+/// a letter that one lacks is on the lines of the font that draws it.
+#[test]
+fn the_report_claims_measured_lines_only_for_what_the_stand_in_draws() -> TestResult {
+    let mut book = FontBook::new();
+    let fonts = repository().join("tests/fonts");
+    let gelasio = std::fs::read(fonts.join("gelasio/Gelasio-Regular.ttf"))?;
+    book.add_bytes_as(gelasio, FontOrigin::User, "Caladea")?;
+    let serif = std::fs::read(fonts.join("liberation/LiberationSerif-Regular.ttf"))?;
+    book.add_bytes(serif, FontOrigin::User)?;
+    let mut document = Document::default();
+    let style = RunStyle::default().with_fonts(RunFonts::new("Cambria"));
+    let id = document.add_run_style(style.with_size(Pt(10.0)));
+    for (text, height) in [("Contract", 11.723), ("Привет", 11.499)] {
+        let paragraph = Paragraph::new(id).with_inlines([Inline::text(text, id)]);
+        let laid = fuzzing::lay_out(&book, &document, &paragraph, 400.0);
+        let line = laid.lines().first().ok_or("no line")?;
+        assert!((line.height() - height).abs() < 1e-3, "{text}: {line:?}");
+        let mut messages = laid.report().iter().map(|entry| entry.message());
+        let entry = ", the text it draws on lines as high as those of \"Cambria\", with the same \
+                     baseline";
+        assert!(messages.any(|message| message.ends_with(entry)), "{text}");
+    }
     Ok(())
 }
 
@@ -559,8 +625,9 @@ fn the_report_names_both_fonts_that_stand_in_for_georgia() -> TestResult {
         let report = paragraph.report().iter();
         report.map(|entry| entry.message().to_owned()).collect()
     };
-    let gelasio = "\"Georgia\" → \"Gelasio\" (metric-compatible substitute), on lines as high \
-                   as those of \"Georgia\", with the same baseline";
+    let gelasio = "\"Georgia\" → \"Gelasio\" (metric-compatible substitute), \
+                   the text it draws on lines as high as those of \"Georgia\", with the same \
+                   baseline";
     assert_eq!(messages("Contract"), [gelasio]);
     for text in ["25 Договір", "● Item"] {
         let ch = text

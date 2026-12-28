@@ -1136,8 +1136,9 @@ mod tests {
                  bold, on lines as high as those of \"SimSun\" and \"MS Gothic\", with the same \
                  baseline",
                 "\"Georgia\" → \"Liberation Serif\" (fallback; metric-compatible substitute \
-                 \"Gelasio\" is not installed), on lines as high as those of \"Georgia\", with the \
-                 same baseline",
+                 \"Gelasio\" is not installed), \
+                 the text it draws on lines as high as those of \"Georgia\", with the same \
+                 baseline",
                 "\"Times New Roman\" → \"Liberation Serif\" (metric-compatible substitute)",
                 "\"InstalledSong\" → \"Installed Song\" (no family of that name; matched by \
                  PostScript name)",
