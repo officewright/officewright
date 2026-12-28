@@ -238,7 +238,7 @@ fn windows_viewports_and_transforms_place_what_is_drawn() {
         ["stroke #000000 1: M20,0 L40,10"]
     );
     // The same on both axes: the smaller of the two scales.
-    let same = after(&[&window, &[(17, i32s(&[7]))]], &[line()]);
+    let same = after(&[&[(17, i32s(&[7]))], &window[1..]], &[line()]);
     assert_eq!(draw(&same), ["stroke #000000 1: M10,0 L20,10"]);
     // The window twice as wide, by its extent and by a ratio.
     let wider = after(&[&window, &[(32, i32s(&[2, 1, 1, 1]))]], &[line()]);
@@ -920,6 +920,40 @@ fn mapping_modes_have_units_of_their_own() {
     for ratio in [[1, 0, 1, 1], [1, 1, 1, 0]] {
         assert_eq!(left_out(&open(&[(32, i32s(&ratio))])), ["damaged records"]);
     }
+}
+
+/// tdf133448 of LibreOffice's documents sets the window alone.
+#[test]
+fn a_mapping_mode_comes_with_extents() {
+    // On a device of 1000 by 2000 units, 10 to a millimetre.
+    let mode = |mode: i32| (17, i32s(&[mode]));
+    let window = |x: i32, y: i32| (9, i32s(&[x, y]));
+    let far = |records: &[Record]| draw(&after(&[records], &[(54, i32s(&[100, -100]))]));
+    let ends = |end: &str| [format!("stroke #000000 1: M0,0 L{end}")];
+    // The same units on both axes: tenths of a millimetre upwards, and the viewport is that
+    // of the device until a record sets it.
+    assert_eq!(far(&[mode(7)]), ends("100,100"));
+    assert_eq!(far(&[mode(7), window(4000, 4000)]), ends("25,25"));
+    assert_eq!(far(&[mode(7), window(1000, 8000)]), ends("25,25"));
+    // Each axis for itself: what the mode before had, and what is set since.
+    assert_eq!(far(&[mode(3), mode(8)]), ends("10,10"));
+    assert_eq!(far(&[mode(3), mode(8), window(2000, 2000)]), ends("50,100"));
+    let left = [mode(8), window(50, 20), mode(7)];
+    assert_eq!(far(&left), ends("100,100"));
+    // A mode of fixed units takes no extents, then or later.
+    let ignored = [
+        window(10, 10),
+        (11, i32s(&[50, 50])),
+        (31, i32s(&[3, 1, 3, 1])),
+        (32, i32s(&[1, 2, 1, 2])),
+    ];
+    assert_eq!(far(&ignored), ends("100,-100"));
+    assert_eq!(far(&after(&[&ignored], &[mode(8)])), ends("100,-100"));
+    assert_eq!(far(&after(&[&[mode(2)], &ignored], &[])), ends("100,100"));
+    assert_eq!(
+        far(&after(&[&[mode(2)], &ignored], &[mode(8)])),
+        ends("100,100")
+    );
 }
 
 #[test]

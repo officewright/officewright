@@ -6,8 +6,8 @@ use officewright_core::Color;
 
 use crate::bytes::Fields;
 use crate::dc::{
-    Arcs, Brush, Dc, Line, MAX_DASHES, Object, PenObject, TRANSPARENT, color, draws_without_source,
-    map_mode, point, points,
+    Arcs, Brush, Dc, Line, MAX_DASHES, MapMode, Object, PenObject, TRANSPARENT, color,
+    draws_without_source, map_mode, point, points,
 };
 use crate::geometry::{Rect, Transform};
 use crate::picture::{FillRule, Omission};
@@ -31,6 +31,8 @@ pub(crate) fn is_emf(data: &[u8]) -> bool {
 struct Header {
     /// The picture's frame in the device's units.
     frame: Rect,
+    /// The size of the device in its units.
+    device: Point,
     /// The device's units in a millimetre, across and down.
     per_millimetre: (f64, f64),
 }
@@ -76,6 +78,7 @@ fn header(data: &[u8]) -> Option<Header> {
             frame.bottom * per_millimetre.1 / 100.0,
         )
         .sorted(),
+        device: Point::new(device.0.into(), device.1.into()),
         per_millimetre,
     })
 }
@@ -96,6 +99,7 @@ pub(crate) fn read(data: &[u8], limits: &Limits) -> Result<Metafile> {
     let mut player = Player {
         dc: Dc::new(limits, header.frame, 1.0, false),
         objects: BTreeMap::new(),
+        device: header.device,
         per_millimetre: header.per_millimetre,
     };
     while let Some(record) = records.next()? {
@@ -157,10 +161,42 @@ impl<'a> Records<'a> {
 struct Player<'l> {
     dc: Dc<'l>,
     objects: BTreeMap<u32, Object>,
+    device: Point,
     per_millimetre: (f64, f64),
 }
 
 impl Player<'_> {
+    /// Sets the mapping mode with the extents it comes with (Microsoft's article "Coordinate
+    /// Mapping"): a mode of fixed units has the device's, one with the same units on both axes
+    /// starts with those of tenths of a millimetre, and the freest one keeps those it finds.
+    fn map(&mut self, mode: MapMode) {
+        let device = self.device;
+        let units = |x: f64, y: f64| {
+            let window = Point::new(device.x / x, device.y / y);
+            (window, Point::new(device.x, -device.y))
+        };
+        let state = &mut self.dc.state;
+        state.mode = mode;
+        (state.window.1, state.viewport.1) = match mode {
+            MapMode::Text => (Point::new(1.0, 1.0), Point::new(1.0, 1.0)),
+            MapMode::Fixed(x, y) => units(x, y),
+            MapMode::Isotropic => units(self.per_millimetre.0 / 10.0, self.per_millimetre.1 / 10.0),
+            MapMode::Anisotropic => return,
+        };
+    }
+
+    /// The extent of the window or of the viewport, for a record that changes it. A mode of
+    /// fixed units ignores the change (SetWindowExtEx).
+    fn extent(&mut self, viewport: bool) -> Option<&mut Point> {
+        let state = &mut self.dc.state;
+        let (_, extent) = if viewport {
+            &mut state.viewport
+        } else {
+            &mut state.window
+        };
+        matches!(state.mode, MapMode::Isotropic | MapMode::Anisotropic).then_some(extent)
+    }
+
     /// Plays a record. `None` when it is damaged, and then it draws nothing.
     fn play(&mut self, record: &Record<'_>) -> Result<Option<()>> {
         let mut fields = Fields::new(record.data);
@@ -214,24 +250,26 @@ impl Player<'_> {
                 field!(dc.poly_draw(&points, kinds)?);
             }
             // The mapping of logical units.
-            9 => dc.state.window.1 = field!(point(&mut fields, false)),
+            kind @ (9 | 11) => {
+                let size = field!(point(&mut fields, false));
+                if let Some(extent) = self.extent(kind == 11) {
+                    *extent = size;
+                }
+            }
             10 => dc.state.window.0 = field!(point(&mut fields, false)),
-            11 => dc.state.viewport.1 = field!(point(&mut fields, false)),
             12 => dc.state.viewport.0 = field!(point(&mut fields, false)),
             17 => {
-                dc.state.mode = field!(map_mode(field!(fields.u32()), self.per_millimetre));
+                let mode = field!(map_mode(field!(fields.u32()), self.per_millimetre));
+                self.map(mode);
             }
             kind @ (31 | 32) => {
                 let [x, x_by, y, y_by] = field!(numbers(&mut fields));
                 if x_by == 0.0 || y_by == 0.0 {
                     return Ok(None);
                 }
-                let extent = if kind == 31 {
-                    &mut dc.state.viewport.1
-                } else {
-                    &mut dc.state.window.1
-                };
-                *extent = Point::new(extent.x * x / x_by, extent.y * y / y_by);
+                if let Some(extent) = self.extent(kind == 31) {
+                    *extent = Point::new(extent.x * x / x_by, extent.y * y / y_by);
+                }
             }
             35 => dc.state.world = field!(transform(&mut fields)),
             36 => {
