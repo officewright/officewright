@@ -346,9 +346,9 @@ impl<'a> Translator<'a> {
         };
         let in_text_box = std::mem::replace(&mut self.in_text_box, true);
         let inside = text_box.width().unwrap_or_default().0 - insets.left().0 - insets.right().0;
-        let outer = self.enter_column(Pt(inside.max(0.0)));
+        let outer = std::mem::replace(&mut self.text_width, Pt(inside.max(0.0)));
         let blocks = self.blocks(text_box.blocks());
-        (self.text_width, self.column_width) = outer;
+        self.text_width = outer;
         self.in_text_box = in_text_box;
         self.path.truncate(depth);
         ir::ObjectContent::text_box(

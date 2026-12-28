@@ -59,9 +59,9 @@ impl Translator<'_> {
             vec![Step::Field("notes"), Step::Index(self.notes_added)],
         );
         self.in_note = true;
-        let outer = self.enter_column(self.section_width);
+        let outer = std::mem::replace(&mut self.text_width, self.section_width);
         let blocks = self.blocks(note.blocks());
-        (self.text_width, self.column_width) = outer;
+        self.text_width = outer;
         self.in_note = false;
         self.path = path;
         let kind = if endnote {
@@ -97,9 +97,9 @@ impl Translator<'_> {
                 let path =
                     std::mem::replace(&mut self.path, vec![Step::Field(place), Step::Field(field)]);
                 self.in_note = true;
-                let outer = self.enter_column(self.section_width);
+                let outer = std::mem::replace(&mut self.text_width, self.section_width);
                 let blocks = self.blocks_in(None, note.blocks(), false);
-                (self.text_width, self.column_width) = outer;
+                self.text_width = outer;
                 self.in_note = false;
                 self.path = path;
                 if let Some(part) = parts.get_mut(slot) {

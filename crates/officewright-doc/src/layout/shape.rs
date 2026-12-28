@@ -171,10 +171,31 @@ impl<'a> Translator<'a> {
         })
     }
 
-    /// A horizontal rule as an IR shape in the line of text: as wide as it says, else its
-    /// share of the paragraph's width, all of it where it gives neither, and placed across
-    /// that width as it is aligned, the room beside it taken in the line. None when it is
-    /// hidden, which Word does not show, or has no height, which is listed.
+    /// A horizontal rule as an IR shape in the line of text. None when it is hidden, which
+    /// Word does not show, or has no height, which is listed.
+    ///
+    /// Word's reference of `word-rules/E-rule-cell-width.docx` shows how wide it is and
+    /// where it stands:
+    ///
+    /// - It is as wide as the text of its section, or as one column of it, less the indents
+    ///   of its paragraph (case 75), or its share of that (`o:hrpct`), in a table cell, a
+    ///   nested table, a text box and a header as in the body. The width in its `style`
+    ///   changes nothing (cases 04, 05 and 71, among others).
+    /// - It is aligned in the room of its paragraph, in the cell or the box, and sticks out
+    ///   of it where it is wider: past the end aligned left, past the start aligned right,
+    ///   on both sides alike centred, and past the page's edge too. In its line it takes
+    ///   that room, whatever its width, so that a table keeps its columns.
+    ///
+    /// Hypotheses until a Word render, since no rule of that document has an `o:hrpct` of 0
+    /// or stands in a note: with 0 the width in the `style` counts, as Word writes a rule
+    /// given a width of its own, or all of the text's where none is written; a share is one
+    /// of the width between the indents; and a rule in a note is as wide as one in the body.
+    ///
+    /// Not as Word has it: a table fitted to its content keeps the column of a rule as wide
+    /// as its grid says, where Word fits it to the column's text alone (case 77), and in a
+    /// section of several columns a rule in the header is as wide as the first, and one in
+    /// a later column stands across the first one's width (`word-rules/E-columns-shape.docx`,
+    /// case 07, #937).
     pub(super) fn horizontal_rule(&mut self, rule: HorizontalRule<'a>) -> Option<ir::Inline> {
         if rule.is_hidden() {
             return None;
@@ -185,20 +206,14 @@ impl<'a> Translator<'a> {
             });
             return None;
         };
-        let room = self.paragraph_width.0.max(0.0);
-        // In a table cell a rule without a width of its own is as wide as the text its
-        // table stands in, and a centred one sticks out of a narrower cell on both sides,
-        // as Word draws it in its reference of `word-rules/E-rule-hmerge.docx`. The room it
-        // takes in its line stays the cell's. Hypotheses until a Word render: a rule
-        // aligned to one side sticks out on the other, a share is one of that same width,
-        // and a rule with a width of its own that does not fit starts where the text does.
-        let (width, free) = match rule.width() {
-            Some(width) => (width.0, (room - width.0).max(0.0)),
-            None => {
-                let width = self.rule_width.0.max(0.0) * rule.share().unwrap_or(1.0);
-                (width, room - width)
-            }
-        };
+        let between_indents = |width: Pt| (width.0 - self.paragraph_indents.0).max(0.0);
+        let room = between_indents(self.text_width);
+        let width = rule.own_width().map_or_else(
+            || between_indents(self.section_width) * rule.share().unwrap_or(1.0),
+            |width| width.0,
+        );
+        // What the rule leaves of the room, negative where it sticks out.
+        let free = room - width;
         let left = match rule.align() {
             AnchorHorizontalAlign::Center => free / 2.0,
             AnchorHorizontalAlign::Right => free,

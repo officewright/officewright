@@ -324,9 +324,9 @@ impl<'a> Translator<'a> {
                     .unwrap_or_default()
             };
             // The cell's text is as wide as all the columns it covers once the cells that
-            // continue its horizontal merge widen it: the layout lays it out so, and what
-            // the translation sizes from the text's width, such as a horizontal rule, has
-            // to be as wide (#683).
+            // continue its horizontal merge widen it: the layout lays it out so, and Word
+            // places the horizontal rules in it across that width, as its reference of
+            // `word-rules/E-rule-hmerge.docx` shows (#683).
             let covered = covers.next().unwrap_or(span);
             let width = at(column.saturating_add(usize::from(covered))) - at(column);
             #[cfg(test)]

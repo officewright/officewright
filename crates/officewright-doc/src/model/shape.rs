@@ -305,14 +305,26 @@ impl<'a> HorizontalRule<'a> {
         Some(Self { document, shape })
     }
 
-    /// Its width (`width` of its `style`); none for 0 or none written, which makes it as
-    /// wide as the text. Where the rule is a share of the text's width
-    /// ([`share`](Self::share)), Word writes the width that share was when it saved the
-    /// document.
+    /// Its width as written (`width` of its `style`); none for 0 or none written.
+    ///
+    /// Word draws a rule as wide as its share of the text's width ([`share`](Self::share)),
+    /// all of it where no share is written, whatever this width is: that is what its
+    /// reference of `word-rules/E-rule-cell-width.docx` shows. The width counts only beside
+    /// an `o:hrpct` of 0, which Word writes for a rule given a width of its own; that Word
+    /// draws the rule so wide then is a hypothesis. For a share, Word writes the width that
+    /// share was when it saved the document.
     pub fn width(self) -> Option<Pt> {
         vml::shape_style(self.shape)
             .read("width", vml::size, &mut |_, _, _| {})
             .filter(|width| width.0 > 0.0)
+    }
+
+    /// The width it is drawn at whatever the text's is: [`width`](Self::width) where
+    /// `o:hrpct` is 0. None for a rule that is a share of the text's width, or all of it.
+    #[cfg(feature = "pdf")]
+    pub(crate) fn own_width(self) -> Option<Pt> {
+        let tenths = tenths(self.shape, &self.document.names, &mut |_, _, _| {});
+        self.width().filter(|_| tenths == Some(0.0))
     }
 
     /// Its height (`height` of its `style`); none when not written.
@@ -398,6 +410,14 @@ fn flag(shape: Element<'_>, names: &Names, name: &str, report: Report<'_>) -> bo
 
 /// The share of the text's width a rule spans ([`HorizontalRule::share`]).
 fn share(shape: Element<'_>, names: &Names, report: Report<'_>) -> Option<f64> {
+    tenths(shape, names, report)
+        .filter(|tenths| *tenths > 0.0)
+        // Word offers no more than all of the text's width.
+        .map(|tenths| tenths.min(1000.0) / 1000.0)
+}
+
+/// A rule's `o:hrpct` as written, in tenths of a percent of the text's width.
+fn tenths(shape: Element<'_>, names: &Names, report: Report<'_>) -> Option<f64> {
     attribute(
         shape,
         names,
@@ -411,9 +431,6 @@ fn share(shape: Element<'_>, names: &Names, report: Report<'_>) -> Option<f64> {
         },
         report,
     )
-    .filter(|tenths| *tenths > 0.0)
-    // Word offers no more than all of the text's width.
-    .map(|tenths| tenths.min(1000.0) / 1000.0)
 }
 
 /// Where a rule stands across the text ([`HorizontalRule::align`]).

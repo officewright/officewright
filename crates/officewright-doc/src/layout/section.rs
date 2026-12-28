@@ -305,7 +305,6 @@ pub(super) fn section<'a>(t: &mut Translator<'a>, section: Section<'a>) -> ir::S
         ],
     );
     t.text_width = text_width(&page, &columns);
-    t.column_width = t.text_width;
     t.section_width = t.text_width;
     let headers = t.header_footer_set(section, true);
     let footers = t.header_footer_set(section, false);
