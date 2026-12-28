@@ -55,7 +55,7 @@
     Documents to render, or folders whose documents (matching -Pattern) are rendered.
 
 .PARAMETER OutputDir
-    Local folder for the results. Not a network path and not inside OneDrive.
+    Local folder for the results. Not a network path, not OneDrive's folder nor one inside it.
 
 .PARAMETER TimeoutSeconds
     How long Word may take to start, or to save and export one document.
@@ -144,6 +144,15 @@ function Stop-WithError([string] $Message) {
 function Resolve-UserPath([string] $Path) {
     # Relative to the PowerShell location, which .NET's current directory does not follow.
     return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+}
+
+function Get-OneDriveRoot([string] $Folder, [string[]] $Roots) {
+    # The one of $Roots, OneDrive's folders, that $Folder is or lies in; '' when none is.
+    $path = $Folder.TrimEnd('\') + '\'
+    foreach ($root in $Roots) {
+        if ($root -and $path.StartsWith($root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { return $root }
+    }
+    return ''
 }
 
 function Get-Sha256([string] $Path) {
@@ -570,6 +579,7 @@ function Get-FontRecord($Font, $Themes) {
         if (-not $Themes.Seen.ContainsKey($name)) {
             $kind = $null
             try { $kind = & $Themes.Classify $name } catch { $kind = $null }
+            if ($Themes.ContainsKey('Fault')) { throw $Themes.Fault }
             $Themes.Seen[$name] = $kind
         }
         $theme = $Themes.Seen[$name]
@@ -686,18 +696,80 @@ function Get-RunRecords($Range, [DateTime] $Deadline, $Themes) {
     return , $runs.ToArray()
 }
 
-function Get-RunReaderFault($Range) {
+function Remove-ComObject($Object) {
+    # Releases an object of Word; the tests' stand-ins are none.
+    if ([System.Runtime.InteropServices.Marshal]::IsComObject($Object)) {
+        [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($Object)
+    }
+}
+
+function Close-Scratch($Scratch, [string] $Purpose) {
+    # Closes a scratch document without saving it. Left open, it would stop the next document
+    # as a document of the user's, so a failure must reach the step's error.
+    try {
+        [void]$Scratch.Close(0)
+    } catch {
+        throw "the scratch document for $Purpose did not close: $($_.Exception.Message)"
+    } finally {
+        Remove-ComObject $Scratch
+    }
+}
+
+function Get-PlaceholderTheme($Word, [string] $Placeholder, $Themes, $Progress) {
+    # The theme font a placeholder of Word's font box stands for, $null when Word does not
+    # tell: set on the text of a scratch document, the placeholder makes Word write that
+    # theme font into the document's XML. A scratch document that does not close is noted in
+    # $Themes.Fault, with which the export ends: any other error costs only this value, or
+    # the runs.
+    $step = $Progress.Step
+    $Progress.Step = 'Documents.Add (classifying a theme font)'
+    $scratch = $null
+    $kind = $null
+    try {
+        $scratch = $Word.Documents.Add()
+        [void]$scratch.Range().InsertAfter('x')
+        $range = $scratch.Range(0, 1)
+        $range.Font.Name = $Placeholder
+        $kind = Get-ThemeKind ([string]$range.WordOpenXML)
+    } catch { }
+    if ($null -ne $scratch) {
+        try { Close-Scratch $scratch 'classifying a theme font' } catch { $Themes.Fault = $_.Exception.Message }
+    }
+    $Progress.Step = $step
+    return $kind
+}
+
+function Test-WordRunReader($Word, $Progress) {
+    # The run reader's check (Get-RunReaderFault) on a scratch document: "aaaaa" not bold,
+    # "bbb" bold, "cc". A check that cannot be made costs the runs, not the paragraphs.
+    $Progress.Step = 'Documents.Add (checking the run reader)'
+    $scratch = $null
+    try {
+        $scratch = $Word.Documents.Add()
+        [void]$scratch.Range(0, 0).InsertAfter('aaaaabbbcc')
+        $scratch.Range(0, 10).Font.Bold = 0
+        $scratch.Range(5, 8).Font.Bold = -1
+        $Progress.Step = 'checking the run reader'
+        $fault = Get-RunReaderFault $scratch.Paragraphs.Item(1).Range
+    } catch {
+        $fault = "the scratch document could not be set up: $($_.Exception.Message)"
+    }
+    if ($null -ne $scratch) { Close-Scratch $scratch 'checking the run reader' }
+    return $fault
+}
+
+function Get-RunReaderFault($Range, [int] $Seconds = 60) {
     # '' when Get-RunRecords reads the runs of a paragraph that starts with five characters
     # not bold and three bold; otherwise what it read, for the console only (Word's messages
     # are in the language of its user interface). A Word that dropped the unit or the count
     # of MoveEnd would give one run per character, which no other check notices.
     $themes = @{ Fonts = @{}; Seen = @{}; Classify = { $null } }
     try {
-        $runs = Get-RunRecords $Range ([DateTime]::UtcNow.AddSeconds(60)) $themes
+        $runs = Get-RunRecords $Range ([DateTime]::UtcNow.AddSeconds($Seconds)) $themes
     } catch {
         return "reading failed: $($_.Exception.Message)"
     }
-    if ($null -eq $runs) { return 'reading took longer than a minute' }
+    if ($null -eq $runs) { return "reading took longer than $Seconds seconds" }
     if ($runs.Count -ge 2 -and $runs[0].length -eq 5 -and $runs[1].length -eq 3 -and
         $runs[0].font.bold -eq $false -and $runs[1].font.bold -eq $true) { return '' }
     $read = @($runs | Select-Object -First 12 | ForEach-Object { "$($_.length) bold=$($_.font.bold)" })
@@ -721,7 +793,7 @@ function Read-Story($Range, [string] $Name, [DateTime] $Deadline, $Themes, $Prog
     return New-Object PSObject -Property @{ Records = $records.ToArray(); Complete = $complete }
 }
 
-function Export-Formatting($Document, [int] $BudgetSeconds, $Themes, $Progress, [bool] $RunReaderOk = $true) {
+function Export-Formatting($Document, [int] $BudgetSeconds, $Themes, $Progress, [bool] $RunReaderOk = $true, [double] $RunFloorSeconds = 5) {
     # Every paragraph of every story with the formatting Word computes for it. Then, in a
     # second pass, its runs of formatting, kept only if that pass takes no longer than the
     # first, so that the whole export takes at most twice as long as without runs, and only
@@ -781,8 +853,8 @@ function Export-Formatting($Document, [int] $BudgetSeconds, $Themes, $Progress, 
         }
     }
     $paragraphSeconds = $clock.Elapsed.TotalSeconds
-    # A floor of five seconds keeps small documents from losing their runs to timer noise.
-    $runBudget = [math]::Max($paragraphSeconds, 5)
+    # A floor ($RunFloorSeconds) keeps small documents from losing their runs to timer noise.
+    $runBudget = [math]::Max($paragraphSeconds, $RunFloorSeconds)
     $runDeadline = [DateTime]::UtcNow.AddSeconds($runBudget)
     $clipped = $runDeadline -gt $deadline
     if ($clipped) { $runDeadline = $deadline }
@@ -813,6 +885,8 @@ function Export-Formatting($Document, [int] $BudgetSeconds, $Themes, $Progress, 
                 [void]$collected.Add($runs)
             }
         } catch {
+            # A scratch document left open ends the export, not only its runs.
+            if ($Themes.ContainsKey('Fault')) { throw }
             $runsKept = $false
             $note = 'left out: reading them failed'
             $runError = $_.Exception.Message
@@ -894,7 +968,8 @@ function Get-FormattingFunctions {
     $names = @(
         'ConvertTo-PointValue', 'ConvertTo-Flag', 'ConvertTo-HexColor', 'Get-ThemeColorName', 'Get-AlignmentName',
         'Get-LineRuleName', 'Get-StoryName', 'Get-TextExcerpt', 'Get-ThemeKind', 'Get-FontRecord',
-        'Get-ParagraphRecord', 'Get-RunRecords', 'Get-RunReaderFault', 'Read-Story', 'Export-Formatting'
+        'Get-ParagraphRecord', 'Get-RunRecords', 'Get-RunReaderFault', 'Read-Story', 'Export-Formatting',
+        'Remove-ComObject', 'Close-Scratch', 'Get-PlaceholderTheme', 'Test-WordRunReader'
     )
     return ($names | ForEach-Object {
             "function $_ {`n$((Get-Item "function:$_").ScriptBlock.ToString())`n}"
@@ -989,32 +1064,7 @@ if ($word.Documents.Count -gt 0) {
     # Not ours, as in the rendering step.
     return New-Object PSObject -Property @{ Foreign = $true }
 }
-# The run reader's check on a scratch document: "aaaaa" not bold, "bbb" bold, "cc". A check
-# that cannot be made costs the runs, not the paragraphs.
-$progress.Step = 'Documents.Add (checking the run reader)'
-$runReaderFault = ''
-$scratch = $null
-try {
-    $scratch = $word.Documents.Add()
-    $scratch.Range(0, 0).InsertAfter('aaaaabbbcc')
-    $scratch.Range(0, 10).Font.Bold = 0
-    $scratch.Range(5, 8).Font.Bold = -1
-    $progress.Step = 'checking the run reader'
-    $runReaderFault = Get-RunReaderFault $scratch.Paragraphs.Item(1).Range
-} catch {
-    $runReaderFault = "the scratch document could not be set up: $($_.Exception.Message)"
-} finally {
-    if ($null -ne $scratch) {
-        try {
-            $scratch.Close(0)
-        } catch {
-            # Left open, it would stop the next document as a document of the user's.
-            throw "the scratch document for checking the run reader did not close: $($_.Exception.Message)"
-        } finally {
-            [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($scratch)
-        }
-    }
-}
+$runReaderFault = Test-WordRunReader $word $progress
 $progress.Step = 'Documents.Open (formatting)'
 $doc = $word.Documents.Open($Resaved, $false, $true, $false)
 try {
@@ -1031,31 +1081,7 @@ try {
             $fonts["$($pair[0])EastAsia"] = [string]$pair[1].Item(3).Name
         }
     } catch { }
-    # A placeholder of Word's font box set on the text of a scratch document makes Word
-    # write the theme font it stands for into that document's XML.
-    $classify = {
-        param($Placeholder)
-        $step = $progress.Step
-        $progress.Step = 'Documents.Add (classifying a theme font)'
-        $scratch = $global:word.Documents.Add()
-        try {
-            $scratch.Range().InsertAfter('x')
-            $range = $scratch.Range(0, 1)
-            $range.Font.Name = $Placeholder
-            $xml = [string]$range.WordOpenXML
-        } finally {
-            try {
-                $scratch.Close(0)
-            } catch {
-                # Left open, it would stop the next document as a document of the user's.
-                throw "the scratch document for classifying a theme font did not close: $($_.Exception.Message)"
-            } finally {
-                [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($scratch)
-            }
-            $progress.Step = $step
-        }
-        Get-ThemeKind $xml
-    }
+    $classify = { param($Placeholder) Get-PlaceholderTheme $global:word $Placeholder $Themes $Progress }
     $themes = @{ Fonts = $fonts; Seen = @{}; Classify = $classify }
     $result = Export-Formatting $doc $BudgetSeconds $themes $progress ($runReaderFault -eq '')
     # For the console: the export carries only the fixed note.
@@ -1063,7 +1089,7 @@ try {
 } finally {
     $progress.Step = 'closing the re-saved copy (formatting)'
     $doc.Close(0)
-    [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($doc)
+    Remove-ComObject $doc
 }
 # The main thread writes the JSON, outside this step's time-out.
 $result
@@ -1099,10 +1125,9 @@ $outDir = Resolve-UserPath $OutputDir
 if ($outDir.StartsWith('\\')) {
     Stop-WithError "-OutputDir must be a folder on a local disk, not the network path $outDir"
 }
-foreach ($oneDrive in @($env:OneDrive, $env:OneDriveCommercial, $env:OneDriveConsumer)) {
-    if ($oneDrive -and $outDir.StartsWith($oneDrive.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
-        Stop-WithError "-OutputDir is inside OneDrive ($oneDrive); choose a folder such as C:\officewright-ref\out"
-    }
+$oneDrive = Get-OneDriveRoot $outDir @($env:OneDrive, $env:OneDriveCommercial, $env:OneDriveConsumer)
+if ($oneDrive) {
+    Stop-WithError "-OutputDir is in OneDrive ($oneDrive); choose a folder such as C:\officewright-ref\out"
 }
 $drive = New-Object System.IO.DriveInfo ([System.IO.Path]::GetPathRoot($outDir))
 if ($drive.DriveType -ne [System.IO.DriveType]::Fixed) {
