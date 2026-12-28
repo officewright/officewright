@@ -4,7 +4,7 @@
 use super::*;
 
 /// A document whose styles part holds `styles` and whose body is `body`.
-fn open_with(styles: &str, body: &str) -> Document {
+pub(super) fn open_with(styles: &str, body: &str) -> Document {
     let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
     let styles = format!(r#"<w:styles xmlns:w="{W}">{styles}</w:styles>"#);
     let extra = [
@@ -338,7 +338,7 @@ fn cell_at(document: &Document, row: usize, column: usize) -> TableCell<'_> {
 }
 
 /// The widths in points of a cell's top, bottom, start and end borders in effect.
-fn side_widths<'a>(formats: &mut Formats<'a>, cell: TableCell<'a>) -> [Option<f64>; 4] {
+pub(super) fn side_widths<'a>(formats: &mut Formats<'a>, cell: TableCell<'a>) -> [Option<f64>; 4] {
     let properties = formats.cell_properties(cell);
     let width = |side: Option<&Border>| side.and_then(Border::width).map(|width| width.0);
     match properties.borders() {
@@ -357,7 +357,7 @@ fn side_widths<'a>(formats: &mut Formats<'a>, cell: TableCell<'a>) -> [Option<f6
 
 /// `w:tcBorders` whose sides tell themselves apart by their width: top 1 pt, bottom
 /// 1.5 pt, start 2 pt, end 2.5 pt, inside horizontal 3 pt, inside vertical 3.5 pt.
-fn group_borders() -> &'static str {
+pub(super) fn group_borders() -> &'static str {
     r#"<w:tcPr><w:tcBorders><w:top w:val="single" w:sz="8"/><w:bottom w:val="single" w:sz="12"/><w:start w:val="single" w:sz="16"/><w:end w:val="single" w:sz="20"/><w:insideH w:val="single" w:sz="24"/><w:insideV w:val="single" w:sz="28"/></w:tcBorders></w:tcPr>"#
 }
 
