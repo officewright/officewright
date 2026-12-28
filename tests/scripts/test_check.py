@@ -122,6 +122,12 @@ case $call in $FAKE_FAILURE*)
 	;;
 esac
 """
+# A tail that never ends when nobody reads what it writes.
+TAIL = """#!/bin/sh
+trap '' PIPE
+PATH=${PATH#*:}
+tail "$@" 2>/dev/null || sleep 1000
+"""
 TOOLS = """cargo typos taplo shellcheck actionlint python3 python git cp qpdf pdftotext pdffonts
 pdftoppm pdfinfo pdftohtml cc c++ nm readelf cl dumpbin cygpath powershell.exe""".split()
 # The steps beside others, by the start of their names, and the whole call of each.
@@ -259,7 +265,9 @@ class Beside(unittest.TestCase):
                 self.assertEqual(len(stopped), 1, log)
 
     def test_the_steps_are_stopped_when_nobody_reads_the_output_any_more(self):
-        # As `check.sh 2>&1 | head` does: the build fails after the reader has gone.
+        # As `check.sh 2>&1 | head` does: the build fails after the reader has gone. In Git Bash
+        # a program that then writes to the pipe may wait forever; `tail` stands for it here.
+        self.write("bin/tail", TAIL)
         env = self.prepare(
             LINUX, failure="cargo test --workspace", seconds="300", until=("closed", 1)
         )
@@ -275,7 +283,10 @@ class Beside(unittest.TestCase):
             run.stdout.close()
             with self.log.open("a", encoding="utf-8") as log:
                 log.write("closed now\n")
-            self.assertNotEqual(run.wait(), 0)
+            try:
+                self.assertNotEqual(run.wait(timeout=60), 0)
+            finally:
+                run.kill()
         self.assertEqual(list((self.tree / "temp").iterdir()), [])
         for call in BESIDE.values():
             with self.subTest(call):

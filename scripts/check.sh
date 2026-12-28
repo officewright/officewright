@@ -48,7 +48,9 @@ finish_beside() {
 stop_beside() {
 	local i running
 	# Nobody may read the output any more (a closed terminal, `check.sh | head`): the steps are
-	# stopped all the same.
+	# stopped all the same. The script prints every line itself, and none after one that failed:
+	# in Git Bash a program that starts to write to such a pipe after another one has died of it
+	# waits forever.
 	trap '' PIPE
 	# Only those: the number of a step that has ended may be another process's by now.
 	running=$'\n'$(jobs -pr)$'\n'
@@ -58,8 +60,8 @@ stop_beside() {
 		*) continue ;;
 		esac
 		{
-			step "${beside_names[i]}, stopped before its end"
-			tail -n 5 "$beside_logs/$i"
+			step "${beside_names[i]}, stopped before its end" &&
+				printf '%s\n' "$(tail -n 5 "$beside_logs/$i")"
 		} 2>/dev/null || true
 		kill "${beside_pids[i]}" 2>/dev/null || true
 	done
