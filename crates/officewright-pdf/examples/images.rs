@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             continue;
         };
         let part = ImagePart::new(left, top, width, height);
-        let (_, parts) =
+        let parts =
             Image::from_bytes_with_parts(std::fs::read(&path)?, &mut allowance, |_, _| vec![part])?;
         for part in parts {
             draw(&part?)?;

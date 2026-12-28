@@ -3849,6 +3849,33 @@ fn translates_where_a_table_floats() {
 }
 
 #[test]
+fn translates_the_spacing_between_cells_in_twips_alone() {
+    // Word takes a spacing in percent, or of type `auto` or `nil`, for none (MS-OI29500 2.1.152
+    // to 2.1.154), and so a row that has such a one under a table with none is like it.
+    let spacing = |written: &str| {
+        let body = format!(
+            r#"<w:tbl><w:tblPr>{written}</w:tblPr><w:tr><w:trPr>{written}</w:trPr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/>"#
+        );
+        let translation = translate(&open(&body));
+        assert!(translation.left_out().is_empty(), "{written}");
+        tables(&translation)[0].props().cell_spacing()
+    };
+    for (value, kind, expected) in [
+        ("15", "dxa", 0.75),
+        ("100", "dxa", 5.0),
+        ("0", "dxa", 0.0),
+        ("-15", "dxa", 0.0),
+        ("50", "pct", 0.0),
+        ("15", "auto", 0.0),
+        ("15", "nil", 0.0),
+    ] {
+        let written = format!(r#"<w:tblCellSpacing w:w="{value}" w:type="{kind}"/>"#);
+        assert_eq!(spacing(&written), Pt(expected), "{written}");
+    }
+    assert_eq!(spacing(""), Pt(0.0));
+}
+
+#[test]
 fn lists_row_and_cell_properties_the_ir_has_no_place_for() {
     let body = r#"<w:tbl><w:tblPr><w:jc w:val="center"/><w:tblCellSpacing w:w="20" w:type="dxa"/></w:tblPr>
         <w:tr><w:trPr><w:jc w:val="center"/><w:tblCellSpacing w:w="20" w:type="dxa"/><w:hidden w:val="0"/></w:trPr><w:tc><w:p/></w:tc></w:tr>

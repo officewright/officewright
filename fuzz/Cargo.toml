@@ -65,6 +65,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "glyph_box"
+path = "fuzz_targets/glyph_box.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "jpeg_header"
 path = "fuzz_targets/jpeg_header.rs"
 test = false

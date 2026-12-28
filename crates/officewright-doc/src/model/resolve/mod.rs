@@ -1,7 +1,8 @@
 //! Resolving the formatting in effect (ECMA-376 Part 1, §17.7.2): the document defaults,
 //! in a cell what the table's style gives, the paragraph's style, its list level, the
 //! run's character style and direct formatting, combined as Word combines them (the list
-//! level over the paragraph style, see `combination`).
+//! level over the paragraph style, but for the indents of a style that names the list
+//! itself, see `combination`).
 
 mod character;
 mod paragraph;
@@ -75,10 +76,9 @@ pub struct Formats<'a> {
     /// The index of the default table style, once looked up.
     default_table_style: Option<Option<usize>>,
     /// The defaults and a paragraph style with a list level laid over them, by the
-    /// style, where the level comes from and the table layer below the style, if any; at
-    /// most [`MAX_COMBINATIONS`] at a time.
-    combinations:
-        HashMap<(Option<usize>, paragraph::LayerSource, Option<u64>), Arc<ParagraphLevel>>,
+    /// style and whether it names the list, where the level comes from and the table layer
+    /// below the style, if any; at most [`MAX_COMBINATIONS`] at a time.
+    combinations: HashMap<paragraph::CombinationKey, Arc<ParagraphLevel>>,
     /// What table styles give the paragraphs and runs of cells, by the table style and
     /// the set of conditions of the cells.
     table_texts: HashMap<(usize, u16), Arc<table::TableText>>,
