@@ -1,0 +1,21 @@
+[package]
+name = "officewright-metafile"
+description = "EMF and WMF pictures as drawing steps, for the officewright layout engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+license-file.workspace = true
+repository.workspace = true
+# Reads the corpus and the fuzz seeds, which the published crate does not have.
+exclude = ["tests/files.rs"]
+
+[dependencies]
+officewright-core.workspace = true
+
+[dev-dependencies]
+# Reads the corpus document whose pictures a test draws.
+officewright-opc.workspace = true
+
+[lints]
+workspace = true

@@ -55,6 +55,11 @@ impl LayoutReport {
             message,
         });
     }
+
+    /// Keeps the first `len` entries, and drops the rest.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.entries.truncate(len);
+    }
 }
 
 impl Extend<ReportEntry> for LayoutReport {
@@ -221,6 +226,16 @@ impl Location {
     pub fn index(mut self, index: usize) -> Self {
         self.steps.push(Step::Index(index));
         self
+    }
+
+    /// Whether it is in a footnote, an endnote or a separator of theirs.
+    pub(crate) fn in_note(&self) -> bool {
+        matches!(
+            self.steps.first(),
+            Some(Step::Field(
+                "notes" | "footnote_separators" | "endnote_separators"
+            ))
+        )
     }
 
     pub(crate) fn push(&mut self, step: Step) {

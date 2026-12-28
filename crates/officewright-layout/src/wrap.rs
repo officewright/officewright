@@ -1,5 +1,6 @@
 //! Text wrapped around floating objects (#511): the band of the page each floating object
-//! of the body keeps text out of, and the room that leaves a line.
+//! of the body keeps text out of, and the room that leaves a line. A floating table keeps
+//! text out as an object wrapped square on both sides ([`Exclusion::around_table`]).
 //!
 //! Word's renders of `E-wrap-square.docx`, `E-wrap-top-bottom.docx`, `E-wrap-textbox.docx`
 //! and `E-wrap-vml.docx` show the rules here. A line meets an object when its box, from its
@@ -82,7 +83,7 @@ use officewright_core::Pt;
 
 use std::sync::Arc;
 
-use crate::ir::{AnchoredObject, Wrap, WrapSide};
+use crate::ir::{AnchoredObject, Insets, Wrap, WrapSide};
 
 /// Lengths closer than this are equal: a line that reaches a band only by rounding does
 /// not meet it.
@@ -90,9 +91,8 @@ const EPSILON: f64 = 1e-6;
 
 /// What the lines of a paragraph go around: the floating objects of its page.
 pub(crate) struct Around<'a> {
-    /// The first lines as laid out before, which stay as they are: the room above each,
-    /// and the parts of the column it had (`Line::above`, `Line::parts`).
-    pub(crate) kept: Vec<(Pt, Vec<(Pt, Pt)>)>,
+    /// The first lines as laid out before, which stay as they are.
+    pub(crate) kept: Vec<Kept>,
     /// What the floating objects keep text out of.
     pub(crate) exclusions: &'a [Exclusion],
     /// Where the column's start edge is across the page, and the top of the first line
@@ -100,6 +100,19 @@ pub(crate) struct Around<'a> {
     pub(crate) origin: (f64, f64),
     /// The height of that line as laid out before, which fitting it starts from.
     pub(crate) estimate: f64,
+}
+
+/// A line as laid out before, which stays as it is (`Around::kept`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Kept {
+    /// The room above it (`Line::above`).
+    pub(crate) above: Pt,
+    /// The parts of the column it had (`Line::parts`).
+    pub(crate) rooms: Vec<(Pt, Pt)>,
+    /// The objects it met past its end (`Line::objects`).
+    pub(crate) objects: Vec<(Pt, Pt)>,
+    /// The width of the column it was laid out for (`Line::column`).
+    pub(crate) column: Pt,
 }
 
 /// The narrowest room beside a floating object that takes text. Word fills a side of 20 pt
@@ -313,6 +326,27 @@ impl Exclusion {
             side,
             outline: None,
         })
+    }
+
+    /// What a floating table keeps text out of, across the page from `left` to `right` and
+    /// down it from `top` to `bottom`, with its `distances` from the text at each side: text
+    /// goes on at both its sides, as beside an object wrapped square (Word's render of
+    /// `E-table-float-center-margins`).
+    pub(crate) fn around_table(
+        (left, right): (f64, f64),
+        (top, bottom): (f64, f64),
+        distances: Insets,
+    ) -> Self {
+        let (top, bottom) = band(top - distances.top().0, bottom + distances.bottom().0, top);
+        let (left, right) = band(left - distances.left().0, right + distances.right().0, left);
+        Self {
+            top,
+            bottom,
+            left,
+            right,
+            side: Some(WrapSide::BothSides),
+            outline: None,
+        }
     }
 
     /// How many outline points the object goes around (`MAX_PAGE_OUTLINE_POINTS`).

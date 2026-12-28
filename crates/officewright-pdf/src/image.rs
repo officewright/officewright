@@ -1,19 +1,28 @@
 //! Raster images: JPEG files passed through with the DCTDecode filter (some damaged ones
-//! cut after their only scan), and PNG files passed
-//! through with the PNG predictors of the FlateDecode filter where PDF can show them as
-//! they are, decoded otherwise (ISO 32000-1, 8.9 and 7.4.4.4).
+//! cut after their only scan), and PNG files passed through with the PNG predictors of the
+//! FlateDecode filter where PDF can show their colours as they are, taken apart or decoded
+//! otherwise (ISO 32000-1, 8.9 and 7.4.4.4).
 
 use std::borrow::Cow;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{fmt, fs};
 
-use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_zlib_with_limit};
+use miniz_oxide::inflate::core::inflate_flags::{
+    TINFL_FLAG_PARSE_ZLIB_HEADER, TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY,
+    TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+};
+use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
+use miniz_oxide::inflate::{DecompressError, TINFLStatus};
 
 use crate::document::number;
-use crate::stream::stream_object;
-use crate::{Compression, Error, Result};
+use crate::parts::{Cut, CutAllowance, CutPlane, Cuts, ImagePart, PixelRows, Uncut};
+use crate::pixels::Pixels;
+use crate::planes::{Rows, unfiltered_rows};
+use crate::stream::{Kept, stream_object};
+use crate::{Compression, Error, Result, jpeg};
 
 /// The most bytes of pixel data a PNG may have once decompressed, and once decoded: 256
 /// MiB, room for an RGBA image of 67 million pixels while a document stays well within a
@@ -23,21 +32,22 @@ pub(crate) const MAX_PNG_DATA: u64 = 1 << 28;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 /// A raster image to draw on pages with [`Page::draw_image`](crate::Page::draw_image): a
-/// JPEG or PNG file.
+/// JPEG or PNG file, or pixels ([`from_pixels`](Self::from_pixels)).
 ///
 /// A JPEG file goes into the PDF as it is, except a sequential one whose only scan is
 /// followed by what libjpeg fails on: that goes in up to the end of the scan, with an end of
 /// image, which draws the same picture. So does a PNG file whenever PDF can show it
 /// unchanged: greyscale, colour or palette images without interlacing, with no
-/// transparency or with fully transparent palette entries that form one range. Other PNG
-/// files, with an alpha channel, other transparency or interlacing, are decoded, and
-/// their transparency becomes a soft mask; 16-bit samples are then reduced to 8 bits.
+/// transparency or with fully transparent palette entries that form one range. Any other
+/// transparency becomes a soft mask. Files with an alpha channel, whose samples are parted
+/// into colours and mask, and interlaced ones, which are decoded, are reduced from 16 bits a
+/// sample to 8.
 /// Colour profiles and gamma are ignored, as Word's PDF export ignores them; colours are
 /// written as sRGB device colours.
 ///
 /// Cloning is cheap: the image data is shared. Two images are equal if they were read
-/// from the same data, and a document embeds each image once however often it is drawn.
-/// An `Image` is `Send` and `Sync`.
+/// from the same data or made of the same pixels, and a document embeds each image once
+/// however often it is drawn. An `Image` is `Send` and `Sync`.
 ///
 /// One of the drawing primitives the layout engine paints with: public, but exempt from
 /// semantic versioning until officewright 1.0 (feature `unstable-drawing`).
@@ -71,21 +81,65 @@ impl fmt::Debug for Image {
 
 impl PartialEq for Image {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner) || self.inner.source == other.inner.source
+        let (one, other) = (&self.inner, &other.inner);
+        Arc::ptr_eq(one, other)
+            || one.part == other.part && one.source == other.source && one.same_pixels(other)
     }
 }
 
 impl Eq for Image {}
 
+/// Takes no longer for a long file than for a short one: the file was hashed as it was read.
+impl Hash for Image {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self.inner.digest, self.inner.part).hash(state);
+    }
+}
+
+/// A hash of `data`, the same in every run.
+fn digest(data: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    data.hash(&mut hasher);
+    hasher.finish()
+}
+
 struct Inner {
-    /// The file, which tells images apart.
+    /// The file, which tells images apart; empty for one made of pixels
+    /// ([`Image::from_pixels`]), whose pixels do.
     source: Arc<[u8]>,
+    /// A hash of the file, or of the pixels of an image made of them.
+    digest: u64,
+    /// The part of the file's image that this is; `None` for the whole of it.
+    part: Option<ImagePart>,
     width: u32,
     height: u32,
     encoding: Encoding,
 }
 
 impl Inner {
+    /// Whether an image of the same file shows the same as this one: it does unless both are
+    /// made of pixels, which are then compared.
+    fn same_pixels(&self, other: &Self) -> bool {
+        match (&self.encoding, &other.encoding) {
+            (
+                Encoding::Decoded {
+                    samples,
+                    space,
+                    alpha,
+                },
+                Encoding::Decoded {
+                    samples: other_samples,
+                    space: other_space,
+                    alpha: other_alpha,
+                },
+            ) if self.source.is_empty() => {
+                (self.width, self.height) == (other.width, other.height)
+                    && (samples, space, alpha) == (other_samples, other_space, other_alpha)
+            }
+            _ => true,
+        }
+    }
+
     /// The compressed data of a PNG file, joined; borrowed from the file when it is one
     /// chunk, as it usually is, or from the copy.
     fn png_data<'a>(&'a self, data: &'a PngData) -> Cow<'a, [u8]> {
@@ -147,6 +201,12 @@ enum Encoding {
         /// follows it is left out ([`read_jpeg`]).
         end: Option<usize>,
     },
+    /// A part cut out of a JPEG file, as a file of its own.
+    JpegPart {
+        components: u8,
+        adobe: bool,
+        cut: jpeg::Cut,
+    },
     /// The zlib stream of a PNG file's `IDAT` chunks, whose rows the PNG predictors undo.
     Png {
         data: PngData,
@@ -154,13 +214,159 @@ enum Encoding {
         bits: u8,
         /// The range of palette indices that are fully transparent.
         mask: Option<(u8, u8)>,
+        /// The alpha of each pixel, where the file gives a transparent colour or palette
+        /// entries that `mask` cannot express.
+        alpha: Option<Plane>,
     },
     /// Decoded samples, 8 bits each, and the alpha of each pixel unless all are opaque.
+    /// They are kept compressed: a document may show a hundred screenshots of 4 million
+    /// pixels each, which would take over a gigabyte until it is written (#834).
     Decoded {
-        samples: Vec<u8>,
+        samples: Plane,
         space: ColorSpace,
-        alpha: Option<Vec<u8>>,
+        alpha: Option<Plane>,
     },
+}
+
+impl Encoding {
+    /// How a part of a JPEG file encoded so goes into a PDF, which `cut` is; `None` for another
+    /// image.
+    fn of_jpeg_part(&self, cut: jpeg::Cut) -> Option<Self> {
+        match *self {
+            Self::Jpeg {
+                components, adobe, ..
+            } => Some(Self::JpegPart {
+                components,
+                adobe,
+                cut,
+            }),
+            _ => None,
+        }
+    }
+
+    /// How a part of an image encoded so goes into a PDF, of which `samples` and `alpha` were
+    /// cut out of the image's rows; `None` for a JPEG file, whose rows are not read.
+    fn of_part(&self, samples: CutPlane, alpha: Option<CutPlane>) -> Option<Self> {
+        let plane = |cut: CutPlane, bits: u8, channels: u8| Plane {
+            data: cut.data,
+            bits,
+            channels: channels.into(),
+            filtered: cut.filtered,
+        };
+        Some(match self {
+            Self::Jpeg { .. } | Self::JpegPart { .. } => return None,
+            Self::Png {
+                space,
+                bits,
+                mask,
+                alpha: whole,
+                ..
+            } => Self::Png {
+                data: PngData::Copied(samples.data.into_kept()),
+                space: space.clone(),
+                bits: *bits,
+                mask: *mask,
+                alpha: whole
+                    .as_ref()
+                    .zip(alpha)
+                    .map(|(whole, alpha)| plane(alpha, whole.bits, 1)),
+            },
+            Self::Decoded { space, .. } => Self::Decoded {
+                samples: plane(samples, 8, space.components()),
+                space: space.clone(),
+                alpha: alpha.map(|alpha| plane(alpha, 8, 1)),
+            },
+        })
+    }
+}
+
+/// Samples of an image: its colours or its alpha.
+#[derive(PartialEq, Hash)]
+struct Plane {
+    data: Kept,
+    /// The bits of a sample: 8, or 1 for an alpha that is all or nothing. Each row begins at
+    /// a byte.
+    bits: u8,
+    /// The samples in a pixel.
+    channels: usize,
+    /// Whether each row still has its PNG filter, and the byte of its type before it. Then
+    /// the data is kept compressed: the filters are undone with Flate only.
+    filtered: bool,
+}
+
+impl Plane {
+    fn new(data: Kept, channels: usize) -> Self {
+        Self {
+            data,
+            bits: 8,
+            channels,
+            filtered: false,
+        }
+    }
+
+    /// The plane of `rows` of `width` pixels that are filtered, as [`Rows::plane`] gives
+    /// them, for an image whose file has `compressed` bytes of data and of which `taken`
+    /// bytes are kept already.
+    fn filtered(
+        rows: Vec<u8>,
+        (width, channels): (usize, usize),
+        allowance: &mut ImageAllowance,
+        (compressed, taken): (usize, usize),
+    ) -> std::result::Result<Self, Problem> {
+        let data = allowance.keep(rows, compressed, taken)?;
+        if data.is_compressed() {
+            return Ok(Self {
+                data,
+                bits: 8,
+                channels,
+                filtered: true,
+            });
+        }
+        let rows = data.data().unwrap_or_default();
+        let samples = unfiltered(&rows, width, channels);
+        let data = allowance.keep(samples, compressed, taken)?;
+        Ok(Self::new(data, channels))
+    }
+
+    /// The samples of a plane whose rows have `width` pixels.
+    fn samples(&self, width: usize) -> Option<Cow<'_, [u8]>> {
+        let data = self.data.data()?;
+        Some(if self.filtered {
+            Cow::Owned(unfiltered(&data, width, self.channels))
+        } else {
+            data
+        })
+    }
+
+    /// The image object of the plane, whose rows have `width` pixels.
+    fn object(&self, entries: &str, width: usize, compression: Compression) -> Vec<u8> {
+        if !self.filtered {
+            return self.data.stream_object(entries, compression);
+        }
+        match compression {
+            Compression::Flate => {
+                let parameters = format!(
+                    " /DecodeParms << /Predictor 15 /Colors {} /Columns {width} >>{entries}",
+                    self.channels
+                );
+                self.data.stream_object(&parameters, compression)
+            }
+            Compression::None => {
+                let samples = self.samples(width).unwrap_or_default();
+                stream_object(entries, &samples, compression)
+            }
+        }
+    }
+}
+
+/// The samples of filtered `rows` of `width` pixels.
+fn unfiltered(rows: &[u8], width: usize, channels: usize) -> Vec<u8> {
+    let mut samples = Vec::with_capacity(rows.len());
+    unfiltered_rows(rows, width * channels, channels, |row| {
+        samples.extend_from_slice(row);
+        true
+    });
+    samples
 }
 
 impl fmt::Debug for Encoding {
@@ -176,17 +382,31 @@ impl fmt::Debug for Encoding {
                 .field("adobe", adobe)
                 .field("end", end)
                 .finish(),
+            Self::JpegPart {
+                components,
+                adobe,
+                cut,
+            } => f
+                .debug_struct("JpegPart")
+                .field("components", components)
+                .field("adobe", adobe)
+                .field("bytes", &cut.data.len())
+                .field("size", &(cut.width, cut.height))
+                .field("before", &(cut.left, cut.top))
+                .finish(),
             Self::Png {
                 data,
                 space,
                 bits,
                 mask,
+                alpha,
             } => f
                 .debug_struct("Png")
                 .field("data", &data.len())
                 .field("space", space)
                 .field("bits", bits)
                 .field("mask", mask)
+                .field("alpha", &alpha.is_some())
                 .finish(),
             Self::Decoded {
                 samples,
@@ -194,7 +414,7 @@ impl fmt::Debug for Encoding {
                 alpha,
             } => f
                 .debug_struct("Decoded")
-                .field("samples", &samples.len())
+                .field("samples", &samples.data.len())
                 .field("space", space)
                 .field("alpha", &alpha.is_some())
                 .finish(),
@@ -203,7 +423,7 @@ impl fmt::Debug for Encoding {
 }
 
 /// The colour space of an image's samples.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ColorSpace {
     Gray,
     Rgb,
@@ -237,6 +457,132 @@ impl ColorSpace {
     }
 }
 
+/// What the images of a document may take over what the size of their files lets expect, in
+/// room and in work: one for all the images of a document, given to
+/// [`Image::from_bytes_within`], [`Image::from_bytes_with_parts`] and
+/// [`Image::from_pixels`].
+///
+/// The pixels of a PNG file that is interlaced, has an alpha channel or gives a transparency
+/// that PDF has no entry for are taken apart, and compressed again. For the files programs
+/// write that takes about as much as the file. A file made for it can hold a thousand times
+/// as much: its filters turn a few bytes into noise, or its rows repeat at a distance that
+/// is out of reach once the pixels are apart. Some such files together would take gigabytes
+/// and minutes. An image that needs more room than is left is refused, and uses the rest up,
+/// since compressing it that far took the time already; then only images that take no more
+/// than their files let expect are read. An image with more pixels than are left is refused
+/// before they are read. One whose compressed data has far more blocks than its length lets
+/// expect, each of which takes time however little it holds, is refused once they are more
+/// than are left.
+///
+/// Parts cut out of the images take work and room of their own, which an image that is only
+/// shown whole needs none of. A part that needs more than is left is not cut.
+///
+/// One of the drawing primitives the layout engine paints with: public, but exempt from
+/// semantic versioning until officewright 1.0 (feature `unstable-drawing`).
+#[derive(Debug)]
+pub struct ImageAllowance {
+    /// The bytes that images may still take over [`TIMES`](Self::TIMES) their files.
+    left: usize,
+    /// The pixels that may still be taken apart over
+    /// [`PIXELS_PER_BYTE`](Self::PIXELS_PER_BYTE) of the files.
+    pixels: u64,
+    /// The blocks of compressed data that PNG files may still have over one for each
+    /// [`BYTES_PER_BLOCK`](Self::BYTES_PER_BLOCK) of theirs.
+    blocks: usize,
+    /// What cutting parts out of the images may still take.
+    parts: CutAllowance,
+}
+
+impl ImageAllowance {
+    /// The bytes of a document unless [`new`](Self::new) sets another number: 32 MiB. Of
+    /// the PNG files in the corpora none takes more than a few kilobytes of it, and samples
+    /// that hardly compress take some seconds to fill it.
+    const DEFAULT: usize = 1 << 25;
+
+    /// How many times the data of its file an image may take before the allowance is
+    /// touched.
+    const TIMES: usize = 4;
+
+    /// The pixels of a document, as [`Header::work`] counts them. Drawings of a few lines at
+    /// 600 dpi and scans in black and white have a hundred and more for each byte of their
+    /// files, and a report has dozens of them, which take a third of this. All of it takes
+    /// ten to twenty seconds, with what the files' bytes allow beside it.
+    const PIXELS: u64 = 1 << 30;
+
+    /// How many pixels for each byte of its file's data an image may have before the
+    /// allowance is touched: a screenshot has 10 to 50.
+    const PIXELS_PER_BYTE: u64 = 64;
+
+    /// The blocks of a document. Each has tables of its own to set up, which takes two to four
+    /// microseconds, and an empty one can be ten bits long (RFC 1951): a file of a megabyte
+    /// would take two seconds. Of the PNG files in the corpora none has a thousand more than
+    /// its length allows.
+    const BLOCKS: usize = 1 << 18;
+
+    /// How many bytes of its file's data an image may have for each block before the allowance
+    /// is touched. Programs write blocks of kilobytes, and shorter ones only where they end one
+    /// after each row or so.
+    const BYTES_PER_BLOCK: usize = 64;
+
+    /// An allowance of `bytes` over four times the data of the files.
+    pub fn new(bytes: usize) -> Self {
+        Self {
+            left: bytes,
+            pixels: Self::PIXELS,
+            blocks: Self::BLOCKS,
+            parts: CutAllowance::default(),
+        }
+    }
+
+    /// Allows `work` and `room` for cutting parts out of the images
+    /// ([`Image::from_bytes_with_parts`]). The work is counted in bytes: those of the rows
+    /// whose PNG filter is undone and of those compressed, 25 for each byte of a compressed
+    /// part, and something for each row and each part. A JPEG file, whose pixels are not
+    /// decoded, counts for as much as takes the same time: by its bytes, its blocks of 8 by 8
+    /// samples, how often its scans go over them, and the bytes of its parts. The room is the
+    /// bytes of the compressed parts.
+    #[must_use]
+    pub fn with_cutting(mut self, work: u64, room: usize) -> Self {
+        self.parts = CutAllowance { work, room };
+        self
+    }
+
+    /// Takes the `pixels` of an image whose file has `compressed` bytes of data, which are
+    /// to be taken apart, as [`Header::work`] counts them.
+    fn work(&mut self, pixels: u64, compressed: usize) -> std::result::Result<(), Problem> {
+        let compressed = u64::try_from(compressed).unwrap_or(u64::MAX);
+        let over = pixels.saturating_sub(compressed.saturating_mul(Self::PIXELS_PER_BYTE));
+        self.pixels = self
+            .pixels
+            .checked_sub(over)
+            .ok_or(Problem::AllowanceUsedUp)?;
+        Ok(())
+    }
+
+    /// `samples` as they are kept for an image whose file has `compressed` bytes of data,
+    /// and of which `taken` bytes are kept already.
+    fn keep(
+        &mut self,
+        samples: Vec<u8>,
+        compressed: usize,
+        taken: usize,
+    ) -> std::result::Result<Kept, Problem> {
+        let expected = compressed.saturating_mul(Self::TIMES).saturating_sub(taken);
+        let Some(kept) = Kept::within(samples, expected.saturating_add(self.left)) else {
+            self.left = 0;
+            return Err(Problem::AllowanceUsedUp);
+        };
+        self.left -= kept.room().saturating_sub(expected).min(self.left);
+        Ok(kept)
+    }
+}
+
+impl Default for ImageAllowance {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT)
+    }
+}
+
 impl Image {
     /// Reads a JPEG or PNG file.
     ///
@@ -252,7 +598,9 @@ impl Image {
             path: path.to_owned(),
             source,
         })?;
-        Self::read(data.into(), Some(path))
+        let mut allowance = ImageAllowance::default();
+        Self::read(data.into(), Some(path), &mut allowance, |_, _| Vec::new())
+            .map(|(image, _)| image)
     }
 
     /// Reads a JPEG or PNG file in memory.
@@ -268,28 +616,177 @@ impl Image {
     ///   of a critical PNG chunk, missing or invalid headers, or compressed data that
     ///   does not decompress to the size its header gives.
     /// - [`Error::ImageTooLarge`] for a PNG whose pixel data would exceed 256 MiB.
+    /// - [`Error::DecodedImagesTooLarge`] for a PNG that needs more than an
+    ///   [`ImageAllowance`] of its own.
     pub fn from_bytes(data: impl Into<Arc<[u8]>>) -> Result<Self> {
-        Self::read(data.into(), None)
+        Self::from_bytes_within(data, &mut ImageAllowance::default())
     }
 
-    fn read(source: Arc<[u8]>, path: Option<&Path>) -> Result<Self> {
+    /// Reads a JPEG or PNG file in memory for a document whose decoded images share
+    /// `allowance`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`from_bytes`](Self::from_bytes); [`Error::DecodedImagesTooLarge`] is for a
+    /// PNG that needs more than is left of `allowance`.
+    pub fn from_bytes_within(
+        data: impl Into<Arc<[u8]>>,
+        allowance: &mut ImageAllowance,
+    ) -> Result<Self> {
+        Self::read(data.into(), None, allowance, |_, _| Vec::new()).map(|(image, _)| image)
+    }
+
+    /// Reads a JPEG or PNG file in memory, and cuts out of it the parts `parts` names once it
+    /// gets the image's width and height, each an image of its own, in their order: a PDF that
+    /// draws one holds no other pixel of the file. A part keeps the image's colours, bit depth
+    /// and transparency, and the whole palette of an image that has one, with the colours of
+    /// the rest too. All parts are cut while the image is read, which decompresses it once.
+    ///
+    /// A part of a JPEG file is not decoded and encoded again: its blocks of 8 by 8 samples stay
+    /// as they are, but those that an edge of the part cuts.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`from_bytes_within`](Self::from_bytes_within) if the image cannot be read, and
+    /// for a part that is not cut:
+    ///
+    /// - [`Uncut::Outside`] if it is empty or reaches past the image.
+    /// - [`Uncut::Jpeg`] for any part but the whole of a JPEG file that is damaged where the part
+    ///   needs it, whose components together have more than ten blocks in an MCU, once what
+    ///   divides the blocks of all of them is taken out, or that has several components with
+    ///   one identifier and not all of them in one scan.
+    /// - [`Uncut::Allowance`] if cutting it takes more than is left of `allowance`, or the rows
+    ///   of the image have more than 4 MiB, or the part of a JPEG file has more than about two
+    ///   million blocks of 8 by 8 samples (45 million pixels in colour, or 90 million where four
+    ///   pixels share a sample of colour), or the image down to the part's end four times that.
+    ///
+    /// ```
+    /// use officewright_pdf::{Image, ImageAllowance, ImagePart, Uncut};
+    ///
+    /// // A PNG of a red pixel and a green one beside it.
+    /// let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x01\x08\x02\0\0\0{@\xe8\xdd\
+    ///     \0\0\0\x0fIDATx\xdac\xf8\xcf\xc0\xc0\xf0\x9f\x01\0\x07\xff\x01\xff\xb8\x045\xe0\
+    ///     \0\0\0\0IEND\xaeB`\x82";
+    /// let mut allowance = ImageAllowance::default();
+    /// let (_, parts) = Image::from_bytes_with_parts(&png[..], &mut allowance, |width, _| {
+    ///     vec![ImagePart::new(0, 0, 1, 1), ImagePart::new(1, 0, width, 1)]
+    /// })?;
+    /// assert_eq!(parts[0].as_ref().map(|red| (red.width(), red.height())), Ok((1, 1)));
+    /// assert_eq!(parts[1], Err(Uncut::Outside));
+    /// # Ok::<(), officewright_pdf::Error>(())
+    /// ```
+    pub fn from_bytes_with_parts(
+        data: impl Into<Arc<[u8]>>,
+        allowance: &mut ImageAllowance,
+        parts: impl FnOnce(u32, u32) -> Vec<ImagePart>,
+    ) -> Result<(Self, Vec<std::result::Result<Self, Uncut>>)> {
+        Self::read(data.into(), None, allowance, parts)
+    }
+
+    /// Makes an image of decoded pixels, for a document whose decoded images share
+    /// `allowance`. They are kept compressed until the document is written.
+    ///
+    /// ```
+    /// use officewright_pdf::{Image, ImageAllowance, Pixels};
+    ///
+    /// // A red pixel beside a green one that is half transparent.
+    /// let pixels = Pixels::rgb(2, 1, vec![255, 0, 0, 0, 255, 0]).with_alpha(vec![255, 128]);
+    /// let image = Image::from_pixels(pixels, &mut ImageAllowance::default())?;
+    /// assert_eq!((image.width(), image.height()), (2, 1));
+    /// # Ok::<(), officewright_pdf::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::MalformedImage`] for an image without pixels, and for another number of
+    ///   samples or alphas than its size asks for.
+    /// - [`Error::ImageTooLarge`] for more than 256 MiB of samples and alphas, the limit of
+    ///   PNG files.
+    /// - [`Error::DecodedImagesTooLarge`] for an image that needs more than is left of
+    ///   `allowance`.
+    pub fn from_pixels(pixels: Pixels, allowance: &mut ImageAllowance) -> Result<Self> {
+        let (width, height) = (pixels.width, pixels.height);
+        let encoding = encode(pixels, allowance).map_err(|problem| problem.error(None))?;
+        let digest = match &encoding {
+            Encoding::Decoded {
+                samples,
+                space,
+                alpha,
+            } => digest((width, height, samples, space, alpha)),
+            Encoding::Jpeg { .. } | Encoding::JpegPart { .. } | Encoding::Png { .. } => 0,
+        };
+        Ok(Self {
+            inner: Arc::new(Inner {
+                source: Arc::new([]),
+                digest,
+                part: None,
+                width,
+                height,
+                encoding,
+            }),
+        })
+    }
+
+    fn read(
+        source: Arc<[u8]>,
+        path: Option<&Path>,
+        allowance: &mut ImageAllowance,
+        parts: impl FnOnce(u32, u32) -> Vec<ImagePart>,
+    ) -> Result<(Self, Vec<std::result::Result<Self, Uncut>>)> {
         let path = || path.map(Path::to_owned);
-        let (width, height, encoding) = if source.starts_with(PNG_SIGNATURE) {
-            read_png(&source).map_err(|problem| problem.error(path()))?
+        let (width, height, encoding, cuts) = if source.starts_with(PNG_SIGNATURE) {
+            read_png(&source, allowance, parts).map_err(|problem| problem.error(path()))?
         } else if source.starts_with(b"\xFF\xD8") {
-            read_jpeg(&source).map_err(|problem| problem.error(path()))?
+            let (width, height, encoding) =
+                read_jpeg(&source).map_err(|problem| problem.error(path()))?;
+            let mut cuts = Cuts::new(parts(width, height), width, height);
+            // What follows the only scan of a file is no part of its picture.
+            let file = match encoding {
+                Encoding::Jpeg { end: Some(end), .. } => source.get(..end),
+                _ => None,
+            };
+            cuts.cut_jpeg(file.unwrap_or(&source), &mut allowance.parts);
+            (width, height, encoding, cuts)
         } else {
             return Err(Error::UnsupportedImage {
                 path: path(),
                 reason: "it is neither a JPEG nor a PNG file".to_owned(),
             });
         };
-        Ok(Self {
+        let image = Self {
             inner: Arc::new(Inner {
+                digest: digest(&source),
                 source,
+                part: None,
                 width,
                 height,
                 encoding,
+            }),
+        };
+        let cuts = cuts.finish().into_iter();
+        let parts = cuts.map(|(part, cut)| image.part(part, cut)).collect();
+        Ok((image, parts))
+    }
+
+    /// `part` of the image, of which `cut` was cut out of its rows.
+    fn part(&self, part: ImagePart, cut: Cut) -> std::result::Result<Self, Uncut> {
+        let whole = &self.inner.encoding;
+        let encoding = match cut {
+            Cut::Whole => return Ok(self.clone()),
+            Cut::Planes { samples, alpha } => {
+                samples.and_then(|samples| whole.of_part(samples, alpha))
+            }
+            Cut::Jpeg(file) => whole.of_jpeg_part(file),
+            Cut::Uncut(why) => return Err(why),
+        };
+        Ok(Self {
+            inner: Arc::new(Inner {
+                source: Arc::clone(&self.inner.source),
+                digest: self.inner.digest,
+                part: Some(part),
+                width: part.width(),
+                height: part.height(),
+                encoding: encoding.ok_or(Uncut::Outside)?,
             }),
         })
     }
@@ -309,44 +806,63 @@ impl Image {
         matches!(self.inner.encoding, Encoding::Png { bits: 16, .. })
     }
 
-    /// How many objects the image takes in a PDF: one, and one more for a soft mask.
+    /// Tells whether the image is still held somewhere.
+    #[cfg(test)]
+    pub(crate) fn watch(&self) -> impl Fn() -> bool + use<> {
+        let image = Arc::downgrade(&self.inner);
+        move || image.strong_count() > 0
+    }
+
+    /// The bytes of data that the image's objects hold in a PDF, or some fewer.
+    pub(crate) fn data_len(&self, compression: Compression) -> u64 {
+        let plane = |plane: &Plane| match compression {
+            Compression::Flate => plane.data.room(),
+            Compression::None => plane.data.len(),
+        };
+        let bytes = match &self.inner.encoding {
+            Encoding::Jpeg { end, .. } => end.unwrap_or(self.inner.source.len()),
+            Encoding::JpegPart { cut, .. } => cut.data.len(),
+            Encoding::Png { data, .. } => data.len(),
+            Encoding::Decoded { samples, .. } => plane(samples),
+        };
+        u64::try_from(bytes).unwrap_or(u64::MAX)
+    }
+
+    /// How many objects the image takes in a PDF: one, and one more for a soft mask or for
+    /// the form that clips a part of a JPEG file.
     pub(crate) fn object_count(&self) -> usize {
         match &self.inner.encoding {
-            Encoding::Decoded { alpha: Some(_), .. } => 2,
+            Encoding::Decoded { alpha: Some(_), .. } | Encoding::Png { alpha: Some(_), .. } => 2,
+            Encoding::JpegPart { cut, .. } if cut.left > 0 || cut.top > 0 => 2,
             _ => 1,
         }
     }
 
-    /// The image's objects, the first numbered `first`: the image XObject and its soft
-    /// mask, if any.
+    /// The image's objects, the first numbered `first`, which is what draws the image into
+    /// the unit square: the image XObject and its soft mask, if any, or for a part of a JPEG
+    /// file whose image begins before the part, a form XObject that clips it.
     pub(crate) fn objects(&self, first: usize, compression: Compression) -> Vec<Vec<u8>> {
         let inner = &self.inner;
-        let size = format!(
-            " /Type /XObject /Subtype /Image /Width {} /Height {}",
-            inner.width, inner.height
-        );
+        let size = size_entries(inner.width, inner.height);
+        let width = usize::try_from(inner.width).unwrap_or(usize::MAX);
+        let mask_entry = |alpha: &Option<Plane>| match alpha {
+            Some(_) => format!(" /SMask {} 0 R", first + 1),
+            None => String::new(),
+        };
+        let mask_object = |alpha: &Plane| {
+            let entries = format!(
+                "{size} /ColorSpace /DeviceGray /BitsPerComponent {}",
+                alpha.bits
+            );
+            alpha.object(&entries, width, compression)
+        };
         match &inner.encoding {
             Encoding::Jpeg {
                 components,
                 adobe,
                 end,
             } => {
-                let space = match components {
-                    1 => ColorSpace::Gray,
-                    3 => ColorSpace::Rgb,
-                    _ => ColorSpace::Cmyk,
-                };
-                // Adobe's applications write CMYK JPEG files inverted, and mark them with
-                // the APP14 segment.
-                let decode = if *adobe && *components == 4 {
-                    " /Decode [1 0 1 0 1 0 1 0]"
-                } else {
-                    ""
-                };
-                let entries = format!(
-                    " /Filter /DCTDecode{size} /ColorSpace {} /BitsPerComponent 8{decode}",
-                    space.entry()
-                );
+                let entries = jpeg_entries(&size, *components, *adobe);
                 let cut;
                 let data = match end.and_then(|end| inner.source.get(..end)) {
                     Some(scan) => {
@@ -357,11 +873,47 @@ impl Image {
                 };
                 vec![stream_object(&entries, data, Compression::None)]
             }
+            Encoding::JpegPart {
+                components,
+                adobe,
+                cut,
+            } => {
+                let size = size_entries(cut.width, cut.height);
+                let entries = jpeg_entries(&size, *components, *adobe);
+                let image = stream_object(&entries, &cut.data, Compression::None);
+                if (cut.left, cut.top) == (0, 0) {
+                    return vec![image];
+                }
+                // The part is the lower right of the JPEG file's image. The form's space is
+                // the part in pixels, and what is before the part lies outside its box.
+                let (width, height) = (inner.width, inner.height);
+                let matrix = [
+                    cut.width.into(),
+                    0.0,
+                    0.0,
+                    cut.height.into(),
+                    -f64::from(cut.left),
+                    0.0,
+                ];
+                let content = draw_operators(0, matrix);
+                let entries = format!(
+                    " /Type /XObject /Subtype /Form /BBox [0 0 {width} {height}] \
+                     /Matrix [{} 0 0 {} 0 0] /Resources << /XObject << /Im0 {} 0 R >> >>",
+                    1.0 / width as f32,
+                    1.0 / height as f32,
+                    first + 1
+                );
+                vec![
+                    stream_object(&entries, content.as_bytes(), Compression::None),
+                    image,
+                ]
+            }
             Encoding::Png {
                 data,
                 space,
                 bits,
                 mask,
+                alpha,
             } => {
                 let data = inner.png_data(data);
                 let mask =
@@ -369,36 +921,57 @@ impl Image {
                 let entries = format!(
                     " /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors {} \
                      /BitsPerComponent {bits} /Columns {} >>{size} /ColorSpace {} \
-                     /BitsPerComponent {bits}{mask}",
+                     /BitsPerComponent {bits}{mask}{}",
                     space.components(),
                     inner.width,
-                    space.entry()
+                    space.entry(),
+                    mask_entry(alpha)
                 );
-                vec![stream_object(&entries, &data, Compression::None)]
+                let mut objects = vec![stream_object(&entries, &data, Compression::None)];
+                objects.extend(alpha.as_ref().map(mask_object));
+                objects
             }
             Encoding::Decoded {
                 samples,
                 space,
                 alpha,
             } => {
-                let smask = if alpha.is_some() {
-                    format!(" /SMask {} 0 R", first + 1)
-                } else {
-                    String::new()
-                };
                 let entries = format!(
-                    "{size} /ColorSpace {} /BitsPerComponent 8{smask}",
-                    space.entry()
+                    "{size} /ColorSpace {} /BitsPerComponent 8{}",
+                    space.entry(),
+                    mask_entry(alpha)
                 );
-                let mut objects = vec![stream_object(&entries, samples, compression)];
-                if let Some(alpha) = alpha {
-                    let entries = format!("{size} /ColorSpace /DeviceGray /BitsPerComponent 8");
-                    objects.push(stream_object(&entries, alpha, compression));
-                }
+                let mut objects = vec![samples.object(&entries, width, compression)];
+                objects.extend(alpha.as_ref().map(mask_object));
                 objects
             }
         }
     }
+}
+
+/// The dictionary entries of an image XObject of this size.
+fn size_entries(width: u32, height: u32) -> String {
+    format!(" /Type /XObject /Subtype /Image /Width {width} /Height {height}")
+}
+
+/// The dictionary entries of a JPEG file's image XObject, with those of its `size`.
+fn jpeg_entries(size: &str, components: u8, adobe: bool) -> String {
+    let space = match components {
+        1 => ColorSpace::Gray,
+        3 => ColorSpace::Rgb,
+        _ => ColorSpace::Cmyk,
+    };
+    // Adobe's applications write CMYK JPEG files inverted, and mark them with the APP14
+    // segment.
+    let decode = if adobe && components == 4 {
+        " /Decode [1 0 1 0 1 0 1 0]"
+    } else {
+        ""
+    };
+    format!(
+        " /Filter /DCTDecode{size} /ColorSpace {} /BitsPerComponent 8{decode}",
+        space.entry()
+    )
 }
 
 /// What is wrong with an image, before the error names its file.
@@ -407,6 +980,8 @@ enum Problem {
     Malformed(String),
     Unsupported(String),
     TooLarge,
+    /// The decoded image needs more than is left of its [`ImageAllowance`].
+    AllowanceUsedUp,
 }
 
 impl Problem {
@@ -415,6 +990,7 @@ impl Problem {
             Self::Malformed(reason) => Error::MalformedImage { path, reason },
             Self::Unsupported(reason) => Error::UnsupportedImage { path, reason },
             Self::TooLarge => Error::ImageTooLarge { path },
+            Self::AllowanceUsedUp => Error::DecodedImagesTooLarge { path },
         }
     }
 }
@@ -1111,6 +1687,17 @@ impl Header {
         }
     }
 
+    /// The work of taking the image apart, in pixels of about the same time: a pixel of the
+    /// slowest kinds takes four times as long as one of the others. That is measured: 4 to 13
+    /// ns with at most 8 bits a sample and without interlacing, and up to 29 ns for 16 bits,
+    /// interlaced. Interlaced grey is as fast as grey that is not.
+    fn work(self) -> u64 {
+        let pixels = u64::from(self.width) * u64::from(self.height);
+        let interlaced = self.interlaced && self.color_type != 0;
+        let times = (1 + u64::from(interlaced)) * (1 + u64::from(self.bits == 16));
+        pixels.saturating_mul(times)
+    }
+
     /// The bytes of a row of `width` pixels, without its filter byte.
     fn row_bytes(self, width: u64) -> u64 {
         (width * self.channels() * u64::from(self.bits)).div_ceil(8)
@@ -1176,10 +1763,70 @@ struct Pass {
     height: u64,
 }
 
+/// The encoding of decoded `pixels`, once their number is checked.
+fn encode(
+    pixels: Pixels,
+    allowance: &mut ImageAllowance,
+) -> std::result::Result<Encoding, Problem> {
+    let Pixels {
+        width,
+        height,
+        samples,
+        channels,
+        alpha,
+        source_len,
+    } = pixels;
+    let count = u64::from(width) * u64::from(height);
+    if count == 0 {
+        return Err(malformed(format!("it is {width} × {height} pixels large")));
+    }
+    let bytes = |channels: u8| count.saturating_mul(u64::from(channels));
+    if bytes(channels + u8::from(alpha.is_some())) > MAX_PNG_DATA {
+        return Err(Problem::TooLarge);
+    }
+    let given = [
+        ("samples", Some(samples.len()), bytes(channels)),
+        ("alphas", alpha.as_ref().map(Vec::len), bytes(1)),
+    ];
+    for (what, given, needed) in given {
+        if given.is_some_and(|given| u64::try_from(given) != Ok(needed)) {
+            return Err(malformed(format!(
+                "it has {} {what} instead of {needed} for {width} × {height} pixels",
+                given.unwrap_or_default()
+            )));
+        }
+    }
+    let source = source_len.unwrap_or_else(|| samples.len() + alpha.as_ref().map_or(0, Vec::len));
+    allowance.work(count, source)?;
+    let alpha = alpha.filter(|alpha| alpha.iter().any(|&alpha| alpha != 255));
+    let samples = allowance.keep(samples, source, 0)?;
+    let alpha = match alpha {
+        Some(alpha) => Some(Plane::new(
+            allowance.keep(alpha, source, samples.room())?,
+            1,
+        )),
+        None => None,
+    };
+    Ok(Encoding::Decoded {
+        samples: Plane::new(samples, usize::from(channels)),
+        space: if channels == 1 {
+            ColorSpace::Gray
+        } else {
+            ColorSpace::Rgb
+        },
+        alpha,
+    })
+}
+
 /// Reads a PNG file (PNG specification, third edition): its header, palette, transparency
 /// and compressed data, checking the CRC of every critical chunk and that the data
-/// decompresses to the size the header gives.
-fn read_png(data: &[u8]) -> std::result::Result<(u32, u32, Encoding), Problem> {
+/// decompresses to the size the header gives. The parts `parts` names for its width and height
+/// are cut out of its rows.
+fn read_png(
+    data: &[u8],
+    allowance: &mut ImageAllowance,
+    parts: impl FnOnce(u32, u32) -> Vec<ImagePart>,
+) -> std::result::Result<(u32, u32, Encoding, Cuts), Problem> {
     let mut at = PNG_SIGNATURE.len();
     let mut header = None;
     let mut palette = None;
@@ -1296,16 +1943,23 @@ fn read_png(data: &[u8]) -> std::result::Result<(u32, u32, Encoding), Problem> {
         }
         _ => ColorSpace::Rgb,
     };
-    // Passed through: images without interlacing or alpha, and palette images whose
-    // transparency a colour key expresses. A transparent colour of a greyscale or true
-    // colour image is decoded too.
-    let pass_through = match (header.interlaced, header.color_type, &transparency) {
-        (false, 0 | 2 | 3, None) => Some(None),
-        (false, 3, Some(alpha)) => palette_mask(alpha),
+    // The colours are passed through unless the image is interlaced or has an alpha channel.
+    let pass_through = !header.interlaced && matches!(header.color_type, 0 | 2 | 3);
+    // The colour key that expresses a palette's transparency, if one does.
+    let key = match &transparency {
+        Some(alpha) if pass_through && header.color_type == 3 => palette_mask(alpha),
         _ => None,
     };
-    if pass_through.is_none() {
-        // The decoded samples and alpha: as many as 8 + 8 bytes for each pixel of 1 bit.
+    let keyed = transparency.as_deref().filter(|_| key.is_none());
+    // An alpha of one bit is enough unless a palette has entries between.
+    let alpha_bits = match keyed {
+        Some(alpha) if header.color_type == 3 && alpha.iter().any(|a| !matches!(a, 0 | 255)) => 8,
+        _ => 1,
+    };
+    if !pass_through || keyed.is_some() {
+        // Each pixel is taken apart, which takes far longer than its share of the data where
+        // that is a bit: its colours and its alpha count as a byte for each sample, even
+        // where the colours are passed through.
         let pixels = u64::from(header.width) * u64::from(header.height);
         let color = if matches!(header.color_type, 0 | 4) {
             1
@@ -1316,13 +1970,40 @@ fn read_png(data: &[u8]) -> std::result::Result<(u32, u32, Encoding), Problem> {
         if pixels.saturating_mul(color + alpha) > MAX_PNG_DATA {
             return Err(Problem::TooLarge);
         }
+        allowance.work(header.work(), compressed.len())?;
     }
-    let rows = inflate(&compressed, size)?;
+    let rows = inflate(&compressed, size, allowance)?;
     check_filters(header, &rows)?;
-    if let Some(mask) = pass_through {
+    let (width, height) = (header.width, header.height);
+    let mut cuts = Cuts::new(parts(width, height), width, height);
+    let samples_of = |channels: u8, bits: u8, filtered: bool| PixelRows {
+        width,
+        bits_per_pixel: usize::from(channels) * usize::from(bits),
+        filtered,
+    };
+    if pass_through {
+        let samples = samples_of(space.components(), header.bits, true);
+        cuts.cut_samples(samples, &rows, &mut allowance.parts);
+        let alpha = keyed
+            .and_then(|keyed| keyed_alpha(header, &rows, palette.as_deref(), keyed, alpha_bits));
+        drop(rows);
+        let alpha = match alpha {
+            Some(alpha) => {
+                cuts.cut_alpha(
+                    samples_of(1, alpha_bits, false),
+                    &alpha,
+                    &mut allowance.parts,
+                );
+                Some(Plane {
+                    bits: alpha_bits,
+                    ..Plane::new(allowance.keep(alpha, compressed.len(), 0)?, 1)
+                })
+            }
+            None => None,
+        };
         return Ok((
-            header.width,
-            header.height,
+            width,
+            height,
             Encoding::Png {
                 data: match chunks {
                     Some(mut places) => {
@@ -1333,25 +2014,135 @@ fn read_png(data: &[u8]) -> std::result::Result<(u32, u32, Encoding), Problem> {
                 },
                 space,
                 bits: header.bits,
-                mask,
+                mask: key.flatten(),
+                alpha,
             },
+            cuts,
         ));
     }
+    if !header.interlaced {
+        let encoding = split(header, rows, space, compressed.len(), allowance, &mut cuts)?;
+        return Ok((width, height, encoding, cuts));
+    }
     let (samples, alpha) = decode(header, &rows, palette.as_deref(), transparency.as_deref());
+    // Compressing takes room of its own, so what is read is given back first.
+    drop(rows);
     let space = match space {
         ColorSpace::Indexed(_) => ColorSpace::Rgb,
         space => space,
     };
-    let alpha = alpha.filter(|alpha| alpha.iter().any(|&a| a != 255));
+    cuts.cut_samples(
+        samples_of(space.components(), 8, false),
+        &samples,
+        &mut allowance.parts,
+    );
+    let samples = allowance.keep(samples, compressed.len(), 0)?;
+    let alpha = match alpha.filter(|alpha| alpha.iter().any(|&a| a != 255)) {
+        Some(alpha) => {
+            cuts.cut_alpha(samples_of(1, 8, false), &alpha, &mut allowance.parts);
+            Some(allowance.keep(alpha, compressed.len(), samples.room())?)
+        }
+        None => None,
+    };
     Ok((
-        header.width,
-        header.height,
+        width,
+        height,
         Encoding::Decoded {
-            samples,
+            samples: Plane::new(samples, usize::from(space.components())),
             space,
-            alpha,
+            alpha: alpha.map(|alpha| Plane::new(alpha, 1)),
         },
+        cuts,
     ))
+}
+
+/// The alpha of each pixel, of `bits` bits, that the `transparency` of a file without an
+/// alpha channel and without interlacing gives its checked `rows`; `None` if every pixel is
+/// opaque.
+fn keyed_alpha(
+    header: Header,
+    rows: &[u8],
+    palette: Option<&[u8]>,
+    transparency: &[u8],
+    bits: u8,
+) -> Option<Vec<u8>> {
+    let width = usize::try_from(header.width).unwrap_or(usize::MAX);
+    let length = usize::try_from(header.row_bytes(header.width.into())).unwrap_or(usize::MAX);
+    let pixel = usize::try_from(header.channels()).unwrap_or(1) * usize::from(header.bits);
+    let height = usize::try_from(header.height).unwrap_or(usize::MAX);
+    let row_bytes = width.saturating_mul(bits.into()).div_ceil(8);
+    let mut samples = Vec::with_capacity(row_bytes.saturating_mul(height));
+    let mut opaque = true;
+    unfiltered_rows(rows, length, pixel.div_ceil(8), |row| {
+        let alpha = (0..width).map(|i| pixel_at(header, row, i, palette, Some(transparency)).1);
+        let mut byte = 0;
+        for (i, alpha) in alpha.enumerate() {
+            opaque &= alpha == 255;
+            if bits == 8 {
+                samples.push(alpha);
+                continue;
+            }
+            byte |= u8::from(alpha == 255) << (7 - i % 8);
+            if i % 8 == 7 || i + 1 == width {
+                samples.push(std::mem::take(&mut byte));
+            }
+        }
+        true
+    });
+    (!opaque).then_some(samples)
+}
+
+/// The colours and the alpha of the checked rows `data` of an image that has both and is not
+/// interlaced, each filtered as it is ([`Rows::plane`]); its file has them in `compressed`
+/// bytes. The parts of `cuts` are cut out of both.
+fn split(
+    header: Header,
+    data: Vec<u8>,
+    space: ColorSpace,
+    compressed: usize,
+    allowance: &mut ImageAllowance,
+    cuts: &mut Cuts,
+) -> std::result::Result<Encoding, Problem> {
+    let plane_of = |channels: usize| PixelRows {
+        width: header.width,
+        bits_per_pixel: 8 * channels,
+        filtered: true,
+    };
+    let width = usize::try_from(header.width).unwrap_or(usize::MAX);
+    let channels = usize::from(space.components());
+    let rows = Rows {
+        data: &data,
+        width,
+        channels: channels + 1,
+        bytes: usize::from(header.bits / 8),
+    };
+    let alpha = rows.plane(channels..channels + 1);
+    let mut opaque = true;
+    unfiltered_rows(&alpha, width, 1, |row| {
+        opaque = row.iter().all(|&a| a == 255);
+        opaque
+    });
+    let alpha = if opaque {
+        None
+    } else {
+        cuts.cut_alpha(plane_of(1), &alpha, &mut allowance.parts);
+        Some(Plane::filtered(
+            alpha,
+            (width, 1),
+            allowance,
+            (compressed, 0),
+        )?)
+    };
+    let taken = alpha.as_ref().map_or(0, |alpha| alpha.data.room());
+    let samples = rows.plane(0..channels);
+    // Compressing takes room of its own, so what is read is given back first.
+    drop(data);
+    cuts.cut_samples(plane_of(channels), &samples, &mut allowance.parts);
+    Ok(Encoding::Decoded {
+        samples: Plane::filtered(samples, (width, channels), allowance, (compressed, taken))?,
+        space,
+        alpha,
+    })
 }
 
 /// The header's fields, checked (PNG specification, 11.2.2).
@@ -1430,24 +2221,64 @@ fn palette_mask(alpha: &[u8]) -> Option<Option<(u8, u8)>> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many PNG files [`inflate`] has decompressed on this thread.
+    static INFLATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Decompresses the zlib stream `compressed` and checks that it holds at least `size`
-/// bytes; data after them is ignored, as decoders ignore it.
-fn inflate(compressed: &[u8], size: usize) -> std::result::Result<Vec<u8>, Problem> {
-    match decompress_to_vec_zlib_with_limit(compressed, size) {
-        Ok(data) if data.len() == size => Ok(data),
-        Ok(data) => Err(malformed(format!(
-            "the PNG image data decompresses to {} bytes, not {size}",
-            data.len()
-        ))),
-        // The output is full: the stream holds more than `size` bytes.
-        Err(err) if err.status == TINFLStatus::HasMoreOutput => {
-            let mut data = err.output;
-            data.truncate(size);
-            Ok(data)
+/// bytes; data after them is ignored, as decoders ignore it. Its blocks are counted, and those
+/// that are more than its length lets expect are taken off `allowance`.
+fn inflate(
+    compressed: &[u8],
+    size: usize,
+    allowance: &mut ImageAllowance,
+) -> std::result::Result<Vec<u8>, Problem> {
+    #[cfg(test)]
+    INFLATED.with(|times| times.set(times.get() + 1));
+    let flags = TINFL_FLAG_PARSE_ZLIB_HEADER
+        | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF
+        | TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY;
+    let expected = compressed.len() / ImageAllowance::BYTES_PER_BLOCK;
+    let most = expected.saturating_add(allowance.blocks);
+    let mut blocks = 0;
+    let mut decompressor = Box::<DecompressorOxide>::default();
+    let mut data = vec![0; compressed.len().saturating_mul(2).min(size)];
+    let (mut read, mut written) = (0, 0);
+    let result = loop {
+        let rest = compressed.get(read..).unwrap_or_default();
+        let (status, from, to) = decompress(&mut decompressor, rest, &mut data, written, flags);
+        read += from;
+        written += to;
+        match status {
+            TINFLStatus::BlockBoundary => {
+                if blocks == most {
+                    allowance.blocks = 0;
+                    return Err(Problem::AllowanceUsedUp);
+                }
+                blocks += 1;
+            }
+            TINFLStatus::HasMoreOutput if data.len() < size => {
+                data.resize(data.len().saturating_mul(2).min(size), 0);
+            }
+            // The output is full: the stream holds more than `size` bytes, or as many.
+            TINFLStatus::HasMoreOutput => break Ok(data),
+            TINFLStatus::Done if written == size => break Ok(data),
+            TINFLStatus::Done => {
+                break Err(malformed(format!(
+                    "the PNG image data decompresses to {written} bytes, not {size}"
+                )));
+            }
+            status => {
+                let output = Vec::new();
+                let error = DecompressError { status, output };
+                break Err(malformed(format!("the PNG image data is damaged: {error}")));
+            }
         }
-        // On other errors the output is not cut to what was decompressed.
-        Err(err) => Err(malformed(format!("the PNG image data is damaged: {err}"))),
-    }
+    };
+    allowance.blocks -= blocks.saturating_sub(expected).min(allowance.blocks);
+    result
 }
 
 /// Fails unless every row of every pass starts with one of the five filter types.
@@ -1520,48 +2351,76 @@ fn decode(
     (samples, has_alpha.then_some(alpha))
 }
 
-/// Undoes a row's filter (PNG specification, 7.3 and 9), given the row above it.
-fn unfilter(filter: u8, row: &mut [u8], previous: &[u8], bytes_per_pixel: usize) {
-    for i in 0..row.len() {
-        let left = i
-            .checked_sub(bytes_per_pixel)
-            .and_then(|j| row.get(j))
-            .copied()
-            .unwrap_or(0);
-        let up = previous.get(i).copied().unwrap_or(0);
-        let up_left = i
-            .checked_sub(bytes_per_pixel)
-            .and_then(|j| previous.get(j))
-            .copied()
-            .unwrap_or(0);
-        let predictor = match filter {
-            1 => left,
-            2 => up,
-            3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
-            4 => paeth(left, up, up_left),
-            _ => 0,
-        };
-        if let Some(byte) = row.get_mut(i) {
-            *byte = byte.wrapping_add(predictor);
-        }
+/// Undoes a row's filter (PNG specification, 7.3 and 9), given the row above it. A row is whole
+/// pixels, or bytes of pixels of less than a byte.
+pub(crate) fn unfilter(filter: u8, row: &mut [u8], previous: &[u8], bytes_per_pixel: usize) {
+    // A PNG pixel takes one of these numbers of bytes: each has loops of its own.
+    match bytes_per_pixel {
+        1 => unfilter_pixels::<1>(filter, row, previous),
+        2 => unfilter_pixels::<2>(filter, row, previous),
+        3 => unfilter_pixels::<3>(filter, row, previous),
+        4 => unfilter_pixels::<4>(filter, row, previous),
+        6 => unfilter_pixels::<6>(filter, row, previous),
+        _ => unfilter_pixels::<8>(filter, row, previous),
     }
 }
 
-/// The Paeth predictor (PNG specification, 9.4).
-fn paeth(a: u8, b: u8, c: u8) -> u8 {
-    let p = i16::from(a) + i16::from(b) - i16::from(c);
-    let (pa, pb, pc) = (
-        (p - i16::from(a)).abs(),
-        (p - i16::from(b)).abs(),
-        (p - i16::from(c)).abs(),
-    );
-    if pa <= pb && pa <= pc {
-        a
-    } else if pb <= pc {
-        b
-    } else {
-        c
+/// [`unfilter`] for pixels of `N` bytes.
+fn unfilter_pixels<const N: usize>(filter: u8, row: &mut [u8], previous: &[u8]) {
+    let (mut left, mut up_left) = ([0; N], [0; N]);
+    let pixels = row.chunks_exact_mut(N).zip(previous.chunks_exact(N));
+    match filter {
+        1 => {
+            for (pixel, _) in pixels {
+                for (byte, left) in pixel.iter_mut().zip(&mut left) {
+                    *left = byte.wrapping_add(*left);
+                    *byte = *left;
+                }
+            }
+        }
+        2 => {
+            for (byte, &up) in row.iter_mut().zip(previous) {
+                *byte = byte.wrapping_add(up);
+            }
+        }
+        3 => {
+            for (pixel, up) in pixels {
+                for ((byte, left), &up) in pixel.iter_mut().zip(&mut left).zip(up) {
+                    *left = byte.wrapping_add(average(*left, up));
+                    *byte = *left;
+                }
+            }
+        }
+        4 => {
+            for (pixel, up) in pixels {
+                let before = left.iter_mut().zip(&mut up_left);
+                for ((byte, (left, up_left)), &up) in pixel.iter_mut().zip(before).zip(up) {
+                    *left = byte.wrapping_add(paeth(*left, up, *up_left));
+                    *byte = *left;
+                    *up_left = up;
+                }
+            }
+        }
+        _ => {}
     }
+}
+
+/// What the filter type 3 predicts (PNG specification, 9.2).
+pub(crate) fn average(left: u8, up: u8) -> u8 {
+    ((u16::from(left) + u16::from(up)) / 2) as u8
+}
+
+/// The Paeth predictor (PNG specification, 9.4) of the bytes to the left, above and above to
+/// the left. It gives what the distances of the specification do: the larger of `a` and `b` if
+/// `c` is so low that `a + b - c` is nearest to that, the smaller if it is so high, else `c`.
+/// Without a branch, since on the rows of a photo no branch here can be foreseen.
+pub(crate) fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let (low, high) = (a.min(b), a.max(b));
+    let turn = 3 * i16::from(c) - i16::from(a) - i16::from(b);
+    // All bits, or none.
+    let mask = |all: bool| u8::from(all).wrapping_neg();
+    let (is_high, is_low) = (mask(turn <= i16::from(low)), mask(i16::from(high) <= turn));
+    (high & is_high) | (!is_high & ((low & is_low) | (c & !is_low)))
 }
 
 /// The colour, as up to three 8-bit samples, and the alpha of pixel `i` of an unfiltered
@@ -1601,18 +2460,11 @@ fn pixel_at(
     // A colour is transparent if its samples equal those of the tRNS chunk, compared at
     // the image's bit depth (11.3.2.1).
     let keyed = |values: &[u16]| -> u8 {
-        let key: Vec<u16> = (0..values.len())
-            .map(|c| {
-                transparency
-                    .and_then(|t| u16_at(t, 2 * c))
-                    .unwrap_or(u16::MAX)
-            })
-            .collect();
-        if transparency.is_some() && key == values {
-            0
-        } else {
-            255
-        }
+        let is_key = transparency.is_some_and(|key| {
+            let mut samples = values.iter().enumerate();
+            samples.all(|(c, &value)| u16_at(key, 2 * c) == Some(value))
+        });
+        if is_key { 0 } else { 255 }
     };
     match header.color_type {
         0 => {
@@ -1665,21 +2517,17 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-/// The operators that draw an image resource `/Im<resource>` into the rectangle with its
-/// lower-left corner at (`x`, `y`): an image fills the unit square of its space.
-pub(crate) fn draw_operators(resource: usize, x: f64, y: f64, width: f64, height: f64) -> String {
-    format!(
-        "q\n{} 0 0 {} {} {} cm\n/Im{resource} Do\nQ\n",
-        number(width),
-        number(height),
-        number(x),
-        number(y)
-    )
+/// The operators that draw an image resource `/Im<resource>` where `matrix` takes the unit
+/// square, which an image fills in its own space.
+pub(crate) fn draw_operators(resource: usize, matrix: [f64; 6]) -> String {
+    let matrix = matrix.map(number).join(" ");
+    format!("q\n{matrix} cm\n/Im{resource} Do\nQ\n")
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use miniz_oxide::deflate::compress_to_vec_zlib;
+    use miniz_oxide::inflate::decompress_to_vec_zlib;
 
     use super::*;
 
@@ -1904,15 +2752,68 @@ pub(crate) mod tests {
         }
     }
 
-    fn decoded(image: &Image) -> (&[u8], &ColorSpace, Option<&[u8]>) {
-        match &image.inner.encoding {
+    /// The colours of an image as samples of 8 bits, with their colour space, and its alpha,
+    /// however they are kept.
+    fn decoded(image: &Image) -> (Vec<u8>, ColorSpace, Option<Vec<u8>>) {
+        let width = image.inner.width as usize;
+        let (samples, space, alpha) = match &image.inner.encoding {
             Encoding::Decoded {
                 samples,
                 space,
                 alpha,
-            } => (samples, space, alpha.as_deref()),
+            } => (
+                samples.samples(width).unwrap().into_owned(),
+                space.clone(),
+                alpha,
+            ),
+            Encoding::Png {
+                data,
+                space,
+                bits,
+                mask: None,
+                alpha,
+            } => {
+                let header = Header {
+                    width: image.inner.width,
+                    height: image.inner.height,
+                    bits: *bits,
+                    color_type: match space {
+                        ColorSpace::Gray => 0,
+                        ColorSpace::Indexed(_) => 3,
+                        _ => 2,
+                    },
+                    interlaced: false,
+                };
+                let rows = decompress_to_vec_zlib(&image.inner.png_data(data)).unwrap();
+                let (palette, space) = match space {
+                    ColorSpace::Indexed(palette) => (Some(&palette[..]), ColorSpace::Rgb),
+                    space => (None, space.clone()),
+                };
+                (decode(header, &rows, palette, None).0, space, alpha)
+            }
             other => panic!("not decoded: {other:?}"),
-        }
+        };
+        let alpha = alpha.as_ref().map(|alpha| {
+            let samples = alpha.samples(width).unwrap();
+            if alpha.bits == 8 {
+                return samples.into_owned();
+            }
+            let rows = samples.chunks(width.div_ceil(8));
+            rows.flat_map(|row| {
+                // The bits after the last pixel of a row are zero.
+                let after = 0x7F_u8 >> ((width - 1) % 8);
+                assert_eq!(row[row.len() - 1] & after, 0);
+                (0..width).map(|i| {
+                    if row[i / 8] << (i % 8) & 0x80 == 0 {
+                        0
+                    } else {
+                        255
+                    }
+                })
+            })
+            .collect()
+        });
+        (samples, space, alpha)
     }
 
     const KINDS: [(u8, &[u8]); 5] = [
@@ -1938,6 +2839,7 @@ pub(crate) mod tests {
                         space,
                         bits: written,
                         mask,
+                        alpha: None,
                     } = &image.inner.encoding
                     else {
                         panic!("type {color_type} at {bits} bits was not passed through");
@@ -1970,45 +2872,654 @@ pub(crate) mod tests {
         }
     }
 
+    impl Png {
+        /// The image of the part from column `x` and row `y` on.
+        fn cut(&self, x: u32, y: u32, width: u32, height: u32) -> Self {
+            let pixels = (y..y + height)
+                .flat_map(|row| (x..x + width).map(move |column| row * self.width + column))
+                .map(|pixel| self.pixels[pixel as usize].clone())
+                .collect();
+            Self {
+                width,
+                height,
+                pixels,
+                ..self.clone()
+            }
+        }
+    }
+
+    /// The parts the tests cut out of an image: each side and corner, one pixel, and a
+    /// part away from all sides, as far as the image has room for them.
+    fn parts(width: u32, height: u32) -> Vec<[u32; 4]> {
+        let (w, h) = (width, height);
+        let mut parts = vec![[0, 0, 1, 1], [w - 1, h - 1, 1, 1], [w / 2, h / 2, 1, 1]];
+        if w > 1 {
+            parts.extend([[1, 0, w - 1, h], [0, 0, w - 1, h]]);
+        }
+        if h > 1 {
+            parts.extend([[0, 1, w, h - 1], [0, 0, w, h - 1]]);
+        }
+        if w > 2 && h > 2 {
+            parts.push([1, 1, w - 2, h - 2]);
+        }
+        parts
+    }
+
+    /// The image of `png`, and `parts` of it: column, row, width and height of each.
+    fn with_parts(
+        png: &Png,
+        parts: &[[u32; 4]],
+        allowance: &mut ImageAllowance,
+    ) -> (Image, Vec<std::result::Result<Image, Uncut>>) {
+        Image::from_bytes_with_parts(png.encode(), allowance, |width, height| {
+            assert_eq!((width, height), (png.width, png.height));
+            let parts = parts.iter();
+            parts
+                .map(|&[x, y, w, h]| ImagePart::new(x, y, w, h))
+                .collect()
+        })
+        .unwrap()
+    }
+
+    /// The part of `png` with column, row, width and height `part`.
+    fn part_of(png: &Png, part: [u32; 4]) -> std::result::Result<Image, Uncut> {
+        let (_, mut parts) = with_parts(png, &[part], &mut ImageAllowance::default());
+        parts.remove(0)
+    }
+
     #[test]
-    fn decodes_every_kind_of_png_as_the_specification_says() {
+    fn the_parts_of_every_kind_of_png_show_its_pixels() {
         for (color_type, depths) in KINDS {
-            for &bits in depths {
+            let plain = matches!(color_type, 0 | 2 | 3);
+            let ways = [(false, false), (true, false), (false, true), (true, true)];
+            for (&bits, (interlaced, keyed)) in
+                depths.iter().flat_map(|bits| ways.map(|way| (bits, way)))
+            {
+                if keyed && !plain {
+                    continue;
+                }
                 for (width, height) in SIZES {
-                    for interlaced in [false, true] {
-                        let mut png = Png::new(width, height, color_type, bits);
-                        png.interlaced = interlaced;
-                        if !interlaced && matches!(color_type, 0 | 2 | 3) {
-                            // Passed through; transparency makes them decoded.
-                            png.transparency = Some(match color_type {
-                                0 => png.pixels[0].iter().flat_map(|v| v.to_be_bytes()).collect(),
-                                2 => png.pixels[0].iter().flat_map(|v| v.to_be_bytes()).collect(),
-                                _ => vec![0, 128, 0, 255, 0],
-                            });
+                    let mut png = Png {
+                        interlaced,
+                        ..Png::new(width, height, color_type, bits)
+                    };
+                    if keyed {
+                        png.transparency = Some(match color_type {
+                            // An entry between, 128, takes an alpha of 8 bits; without it one is
+                            // enough, since no range has all that are transparent.
+                            3 => vec![0, if matches!(bits, 1 | 8) { 128 } else { 255 }, 0, 255, 0],
+                            _ => png.pixels[0].iter().flat_map(|v| v.to_be_bytes()).collect(),
+                        });
+                    }
+                    let parts = parts(width, height);
+                    let before = INFLATED.with(std::cell::Cell::get);
+                    let (image, cut) = with_parts(&png, &parts, &mut ImageAllowance::default());
+                    assert_eq!(INFLATED.with(std::cell::Cell::get) - before, 1);
+                    assert_eq!(image, Image::from_bytes(png.encode()).unwrap());
+                    assert_eq!(cut.len(), parts.len());
+                    for ([x, y, w, h], part) in parts.into_iter().zip(cut) {
+                        let what = format!(
+                            "{color_type} {bits} {interlaced} {keyed} {width}x{height} {x} {y} {w} {h}"
+                        );
+                        let part = part.expect(&what);
+                        assert_eq!((part.width(), part.height()), (w, h), "{what}");
+                        if (w, h) == (width, height) {
+                            assert_eq!(part, image, "{what}");
+                            continue;
                         }
-                        let image = Image::from_bytes(png.encode()).unwrap();
-                        let (samples, space, alpha) = decoded(&image);
-                        let (expected, expected_alpha) = png.expected();
-                        let case = format!(
-                            "type {color_type}, {bits} bits, {width} x {height}, interlaced {interlaced}"
-                        );
-                        assert_eq!(samples, expected, "{case}");
-                        assert_eq!(
-                            *space,
-                            if matches!(color_type, 0 | 4) {
-                                ColorSpace::Gray
-                            } else {
-                                ColorSpace::Rgb
-                            },
-                            "{case}"
-                        );
-                        let transparent = expected_alpha.iter().any(|&a| a != 255);
-                        assert_eq!(alpha, transparent.then_some(&expected_alpha[..]), "{case}");
-                        assert!(!image.needs_pdf_15());
+                        let cut = png.cut(x, y, w, h);
+                        let (samples, _, alpha) = decoded(&part);
+                        let (color, opacity) = cut.expected();
+                        assert_eq!(samples, color, "{what}");
+                        let opaque = opacity.iter().all(|&a| a == 255);
+                        assert_eq!(alpha, (!opaque).then_some(opacity), "{what}");
+                        assert_eq!(part.object_count(), if opaque { 1 } else { 2 });
+                        // Written without compression too, and drawn from the same samples.
+                        let written = part.objects(5, Compression::None);
+                        assert_eq!(written.len(), part.object_count(), "{what}");
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_rows_of_a_part_keep_their_filters_and_no_bit_beside_the_part() {
+        for (color_type, depths) in KINDS.iter().filter(|(t, _)| matches!(t, 0 | 2 | 3)) {
+            for (&bits, filter) in depths.iter().flat_map(|b| (0..=5).map(move |f| (b, f))) {
+                for (width, height) in SIZES {
+                    let png = Png {
+                        filter,
+                        ..Png::new(width, height, *color_type, bits)
+                    };
+                    let parts = parts(width, height);
+                    let (image, cut) = with_parts(&png, &parts, &mut ImageAllowance::default());
+                    for ([x, y, w, h], part) in parts.into_iter().zip(cut) {
+                        if (w, h) == (width, height) {
+                            continue;
+                        }
+                        let what = format!(
+                            "{color_type} {bits} {filter} {width}x{height} {x} {y} {w} {h}"
+                        );
+                        let part = part.expect(&what);
+                        let (
+                            Encoding::Png {
+                                data,
+                                space,
+                                bits: written,
+                                mask,
+                                alpha,
+                            },
+                            Encoding::Png { space: whole, .. },
+                        ) = (&part.inner.encoding, &image.inner.encoding)
+                        else {
+                            panic!("{what}: not passed through");
+                        };
+                        assert_eq!((space, *written, *mask), (whole, bits, None), "{what}");
+                        assert!(alpha.is_none(), "{what}");
+                        let cut = png.cut(x, y, w, h);
+                        let bpp = (cut.pixels[0].len() * usize::from(bits)).div_ceil(8);
+                        let rows = decompress_to_vec_zlib(&part.inner.png_data(data)).unwrap();
+                        let expected: Vec<Vec<u8>> = cut
+                            .pixels
+                            .chunks(w as usize)
+                            .map(|row| cut.row(row))
+                            .collect();
+                        let mut previous = vec![0; expected[0].len()];
+                        let mut read = Vec::new();
+                        for (i, row) in rows.chunks(1 + previous.len()).enumerate() {
+                            let kind = if filter == 5 {
+                                (y as usize + i) % 5
+                            } else {
+                                filter.into()
+                            };
+                            assert_eq!(usize::from(row[0]), kind, "{what}");
+                            let mut row = row[1..].to_vec();
+                            unfilter(kind as u8, &mut row, &previous, bpp);
+                            previous.clone_from(&row);
+                            read.push(row);
+                        }
+                        assert_eq!(read, expected, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_keeps_the_colour_key_and_drops_the_soft_mask_of_what_is_opaque() {
+        // Entry 1 of the palette is transparent.
+        let mut png = Png::new(4, 4, 3, 2);
+        png.transparency = Some(vec![255, 0]);
+        let part = part_of(&png, [1, 1, 2, 2]).unwrap();
+        assert!(matches!(
+            part.inner.encoding,
+            Encoding::Png {
+                mask: Some((1, 1)),
+                ..
+            }
+        ));
+        // Only the last pixel is transparent.
+        let mut png = Png::new(2, 1, 6, 8);
+        png.pixels = vec![vec![1, 2, 3, 255], vec![4, 5, 6, 0]];
+        let alpha = |png: &Png, part| decoded(&part_of(png, part).unwrap()).2;
+        assert_eq!(alpha(&png, [0, 0, 1, 1]), None);
+        assert_eq!(alpha(&png, [1, 0, 1, 1]), Some(vec![0]));
+        // Only the first rows of the part are opaque.
+        for interlaced in [false, true] {
+            let mut png = Png {
+                interlaced,
+                ..Png::new(40, 40, 6, 8)
+            };
+            png.pixels = (0..1600)
+                .map(|pixel| vec![1, 2, 3, if pixel < 800 { 255 } else { 9 }])
+                .collect();
+            assert_eq!(
+                alpha(&png, [0, 10, 40, 20]),
+                Some([[255; 400], [9; 400]].concat())
+            );
+            // Or its first columns.
+            for (i, pixel) in png.pixels.iter_mut().enumerate() {
+                pixel[3] = if i % 40 < 39 { 255 } else { 9 };
+            }
+            assert_eq!(alpha(&png, [3, 0, 36, 40]), None);
+            assert_eq!(
+                alpha(&png, [3, 39, 37, 1]),
+                Some([&[255; 36][..], &[9]].concat())
+            );
+        }
+    }
+
+    #[test]
+    fn tells_parts_of_one_file_apart() {
+        let png = Png::new(9, 7, 0, 1);
+        let image = Image::from_bytes(png.encode()).unwrap();
+        let part = part_of(&png, [3, 2, 5, 4]).unwrap();
+        assert_ne!(part, image);
+        let again = part_of(&png, [3, 2, 5, 4]).unwrap();
+        assert_eq!(part, again);
+        // Each is looked up by its hash.
+        assert_eq!(digest(&part), digest(&again));
+        assert_ne!(digest(&part), digest(&image));
+        let file = |width| Image::from_bytes(Png::new(width, 7, 0, 1).encode()).unwrap();
+        assert_eq!(digest(&image), digest(file(9)));
+        assert_ne!(digest(&image), digest(file(8)));
+        // The same part of another file is told apart by the file.
+        let elsewhere = part_of(&Png::new(8, 7, 0, 1), [3, 2, 5, 4]).unwrap();
+        assert_ne!(digest(&part), digest(&elsewhere));
+        for other in [[2, 2, 5, 4], [3, 1, 5, 4], [3, 2, 4, 4], [3, 2, 5, 3]] {
+            let other = part_of(&png, other).unwrap();
+            assert_ne!(part, other);
+            assert_ne!(digest(&part), digest(&other));
+        }
+        // Reaching past the image, or empty.
+        for part in [
+            [9, 0, 1, 1],
+            [0, 7, 1, 1],
+            [5, 0, 5, 1],
+            [0, 4, 1, 4],
+            [0, 0, 0, 1],
+            [0, 0, 1, 0],
+            [u32::MAX, 0, 1, 1],
+            [0, u32::MAX, 1, 1],
+        ] {
+            assert_eq!(part_of(&png, part), Err(Uncut::Outside), "{part:?}");
+        }
+    }
+
+    /// The parts of the JPEG file `data`, column, row, width and height of each.
+    fn jpeg_parts(
+        data: &[u8],
+        parts: &[[u32; 4]],
+        allowance: &mut ImageAllowance,
+    ) -> Vec<std::result::Result<Image, Uncut>> {
+        Image::from_bytes_with_parts(data, allowance, |_, _| {
+            let parts = parts.iter();
+            parts
+                .map(|&[x, y, w, h]| ImagePart::new(x, y, w, h))
+                .collect()
+        })
+        .unwrap()
+        .1
+    }
+
+    /// The part of the JPEG file `data` with column, row, width and height `part`.
+    fn jpeg_part(data: &[u8], part: [u32; 4]) -> Image {
+        let mut parts = jpeg_parts(data, &[part], &mut ImageAllowance::default());
+        parts.remove(0).unwrap()
+    }
+
+    #[test]
+    fn cuts_only_the_whole_out_of_a_damaged_jpeg_file() {
+        // Its Huffman table is cut off.
+        let data = jpeg(0xC0, 8, 4, 6, 3, false);
+        let image = Image::from_bytes(&data[..]).unwrap();
+        let mut allowance = ImageAllowance::default();
+        let parts = [[0, 0, 1, 1], [0, 0, 4, 6], [0, 0, 4, 7]];
+        assert_eq!(
+            jpeg_parts(&data, &parts, &mut allowance),
+            [Err(Uncut::Jpeg), Ok(image), Err(Uncut::Outside)]
+        );
+    }
+
+    /// Blocks of a component in an MCU, as most colour photos have them.
+    const COLOUR: [(u32, u32); 3] = [(2, 2), (1, 1), (1, 1)];
+
+    #[test]
+    fn a_part_of_a_jpeg_file_is_drawn_from_its_own_corner() {
+        let file = crate::jpeg::tests::file((70, 50), &COLOUR, 70, 0);
+        let objects = |part: &Image| -> Vec<String> {
+            let objects = part.objects(8, Compression::Flate);
+            assert_eq!(objects.len(), part.object_count());
+            let text = |object: &Vec<u8>| String::from_utf8_lossy(object).into_owned();
+            objects.iter().map(text).collect()
+        };
+        let entries = |width: u32, height: u32| {
+            format!(
+                " /Filter /DCTDecode /Type /XObject /Subtype /Image /Width {width} /Height \
+                 {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 >>\nstream\n"
+            )
+        };
+        let mut allowance = ImageAllowance::default();
+        let parts = [[32, 16, 25, 20], [37, 23, 25, 20], [37, 23, 25, 19]];
+        let parts = jpeg_parts(&file, &parts, &mut allowance);
+        let [Ok(at_mcu), Ok(within), Ok(other)] = &parts[..] else {
+            panic!("{parts:?}")
+        };
+        // From an MCU on, the JPEG file's image is the part.
+        assert_eq!((at_mcu.width(), at_mcu.height()), (25, 20));
+        let [drawn] = &objects(at_mcu)[..] else {
+            panic!("one object")
+        };
+        assert!(drawn.contains(&entries(25, 20)), "{drawn}");
+        // Within an MCU, it begins 5 columns and 7 rows before.
+        assert_eq!((within.width(), within.height()), (25, 20));
+        let [form, drawn] = &objects(within)[..] else {
+            panic!("two objects")
+        };
+        assert!(drawn.contains(&entries(30, 27)), "{drawn}");
+        assert_eq!(
+            form,
+            "<< /Length 30 /Type /XObject /Subtype /Form /BBox [0 0 25 20] /Matrix [0.04 0 0 \
+             0.05 0 0] /Resources << /XObject << /Im0 9 0 R >> >> >>\nstream\nq\n30 0 0 27 -5 0 \
+             cm\n/Im0 Do\nQ\n\nendstream"
+        );
+        assert_eq!(*within, jpeg_part(&file, [37, 23, 25, 20]));
+        assert_ne!(within, other);
+        // Within an MCU from the left or from the top alone, as most crops are.
+        for (part, size, drawn_at) in [
+            ([37, 16, 25, 20], (30, 20), "\n30 0 0 20 -5 0 cm\n"),
+            ([32, 23, 25, 20], (25, 27), "\n25 0 0 27 0 0 cm\n"),
+        ] {
+            let part = jpeg_part(&file, part);
+            let [form, drawn] = &objects(&part)[..] else {
+                panic!("two objects")
+            };
+            assert!(drawn.contains(&entries(size.0, size.1)), "{drawn}");
+            assert!(form.contains(drawn_at), "{form}");
+        }
+    }
+
+    #[test]
+    fn a_part_of_a_jpeg_file_keeps_its_colour_space_and_inverted_inks() {
+        for (count, space) in [(1, "DeviceGray"), (4, "DeviceCMYK")] {
+            let mut file = crate::jpeg::tests::file((40, 20), &vec![(1, 1); count], 40, 0);
+            file.splice(2..2, *b"\xFF\xEE\0\x0EAdobe\0\x64\0\0\0\0\0");
+            let part = jpeg_part(&file, [8, 8, 9, 9]);
+            let object = part.objects(1, Compression::Flate).concat();
+            let object = String::from_utf8_lossy(&object);
+            assert!(
+                object.contains(&format!("/ColorSpace /{space} ")),
+                "{object}"
+            );
+            assert_eq!(object.contains("/Decode [1 0 1 0 1 0 1 0]"), count == 4);
+            assert!(object.contains("Adobe\0"));
+        }
+    }
+
+    #[test]
+    fn a_pdf_of_a_part_of_a_jpeg_file_does_not_depend_on_what_is_beyond_it() {
+        for sizes in [&[(1, 1)][..], &COLOUR] {
+            let pdf = |beyond: u64, width: u32| {
+                let file = crate::jpeg::tests::file((70, 50), sizes, 48, beyond);
+                let mut doc = crate::Document::new();
+                doc.add_page(crate::PageSize::A4)
+                    .unwrap()
+                    .draw_image(
+                        &jpeg_part(&file, [3, 5, width, 40]),
+                        crate::Pt(0.0),
+                        crate::Pt(0.0),
+                        crate::Pt(90.0),
+                        crate::Pt(80.0),
+                    )
+                    .unwrap();
+                doc.to_bytes().unwrap()
+            };
+            assert!(pdf(1, 45) == pdf(2, 45));
+            // One column more, and it does.
+            assert!(pdf(1, 46) != pdf(2, 46));
+        }
+    }
+
+    #[test]
+    fn a_part_is_cut_out_of_the_only_scan_of_a_jpeg_file_whatever_follows_it() {
+        let file = crate::jpeg::tests::file((40, 20), &COLOUR, 40, 0);
+        let part = [9, 3, 20, 9];
+        let expected = jpeg_part(&file, part).objects(1, Compression::Flate);
+        // A second frame header, which libjpeg refuses when it comes to it.
+        let more = [&file[..file.len() - 2], b"\xFF\xC0\0\x02\xFF\xD9"].concat();
+        let image = Image::from_bytes(&more[..]).unwrap();
+        assert!(matches!(
+            image.inner.encoding,
+            Encoding::Jpeg { end: Some(_), .. }
+        ));
+        let cut = jpeg_part(&more, part).objects(1, Compression::Flate);
+        assert!(cut == expected);
+    }
+
+    #[test]
+    fn parts_of_jpeg_files_take_the_allowance_of_the_document() {
+        let file = crate::jpeg::tests::file((70, 50), &COLOUR, 70, 0);
+        let parts = [[3, 5, 40, 40], [0, 0, 70, 50], [3, 5, 40, 40]];
+        let cut = |work: u64, room: usize| {
+            let mut allowance = ImageAllowance::default().with_cutting(work, room);
+            let parts = jpeg_parts(&file, &parts, &mut allowance);
+            let cut: Vec<_> = parts.iter().map(|part| part.as_ref().err()).collect();
+            assert_eq!(cut[1], None, "the whole image takes nothing");
+            assert!(cut.iter().flatten().all(|&&why| why == Uncut::Allowance));
+            let cut = [cut[0].is_none(), cut[2].is_none()];
+            (
+                cut,
+                work - allowance.parts.work,
+                room - allowance.parts.room,
+            )
+        };
+        let ([true, true], work, room) = cut(1 << 40, 1 << 40) else {
+            panic!("not cut");
+        };
+        assert_eq!(cut(work, room), ([true, true], work, room));
+        assert_eq!(cut(work - 1, room).0, [true, false]);
+        assert_eq!(cut(work, room - 1).0, [true, false]);
+        assert_eq!(cut(work, 0).0, [false, false]);
+        assert_eq!(cut(9, room), ([false, false], 0, 0));
+    }
+
+    /// The work of cutting `part`, in bytes read and written, but for that of its compressed
+    /// bytes, and the bytes of the compressed part.
+    fn work(png: &Png, part: [u32; 4]) -> (u64, usize) {
+        let mut allowance = ImageAllowance::default().with_cutting(u64::MAX, usize::MAX);
+        let (_, parts) = with_parts(png, &[part], &mut allowance);
+        assert!(parts[0].is_ok());
+        let written = usize::MAX - allowance.parts.room;
+        (
+            u64::MAX - allowance.parts.work - 25 * written as u64,
+            written,
+        )
+    }
+
+    #[test]
+    fn cuts_parts_only_within_the_allowance() {
+        // Half of 100 rows of 100 bytes and that of their filter type. The filters are undone
+        // of the rows down to the part's first, and below it of the first pixel; an interlaced
+        // image is decoded and has none. Each part counts for 131,072 bytes, and each row for 16.
+        for (interlaced, y, expected) in [
+            (false, 0, 131_072 + 50 * 16 + 101 + 49 * 2 + 50 * 101),
+            (false, 50, 131_072 + 100 * 16 + 51 * 101 + 49 * 2 + 50 * 101),
+            (true, 0, 131_072 + 50 * 16 + 50 * 100),
+            (true, 50, 131_072 + 50 * 16 + 50 * 100),
+        ] {
+            let png = Png {
+                interlaced,
+                filter: 0,
+                ..Png::new(100, 100, 0, 8)
+            };
+            let part = [0, y, 100, 50];
+            let (read, room) = work(&png, part);
+            assert_eq!(read, expected, "{interlaced} {y}");
+            let all = read + 25 * room as u64;
+            let cut = |work: u64, room: usize| {
+                let mut allowance = ImageAllowance::default().with_cutting(work, room);
+                let whole = [0, 0, 100, 100];
+                let (image, mut parts) = with_parts(&png, &[part, whole, part], &mut allowance);
+                // The whole image takes nothing.
+                assert_eq!(parts.remove(1), Ok(image));
+                let parts: Vec<bool> = parts.into_iter().map(|part| part.is_ok()).collect();
+                (parts, allowance.parts.work, allowance.parts.room)
+            };
+            // Just enough, and one byte of the compressed part too few: the time is spent.
+            assert_eq!(cut(all, room), (vec![true, false], 0, 0));
+            assert_eq!(cut(all - 1, usize::MAX).0, [false, false]);
+            assert!(cut(all - 1, usize::MAX).1 < 25);
+            // Not enough to begin with: nothing is spent.
+            assert_eq!(cut(read - 1, 9), (vec![false, false], read - 1, 9));
+            // Too little room: each part spends the time to fill it.
+            let (parts, left, still) = cut(10 * all, room - 1);
+            assert_eq!((parts, still), (vec![false, false], room - 1));
+            assert_eq!(left, 10 * all - 2 * (read + 25 * (room as u64 - 1)));
+            // Room for one part and not for two, and time for both.
+            assert_eq!(cut(10 * all, 2 * room - 1).0, [true, false]);
+            assert_eq!(cut(2 * all, 2 * room), (vec![true, true], 0, 0));
+        }
+        // Pixels of less than a byte: the filters of all the rows are undone. So are those of
+        // an alpha, whose pixels are looked at.
+        let (read, _) = work(&Png::new(100, 100, 0, 1), [20, 50, 80, 50]);
+        assert_eq!(read, 131_072 + 100 * 16 + 100 * 14 + 50 * 11);
+        let png = Png {
+            filter: 0,
+            ..Png::new(100, 100, 4, 8)
+        };
+        let (read, _) = work(&png, [20, 50, 80, 50]);
+        let alpha = 131_072 + 100 * 16 + 100 * 101 + 50 * 81;
+        let samples = 131_072 + 100 * 16 + 51 * 101 + 49 * 22 + 50 * 81;
+        assert_eq!(read, alpha + samples);
+    }
+
+    #[test]
+    fn cuts_no_parts_out_of_rows_of_more_than_four_mebibytes() {
+        for (width, cut) in [((1 << 22) - 1, true), (1 << 22, false)] {
+            let mut png = Png::new(1, 2, 0, 8);
+            png.width = width;
+            let rows = vec![0; 2 * (1 + width as usize)];
+            let data = png.encode_with(&compress_to_vec_zlib(&rows, 1));
+            let mut allowance = ImageAllowance::default();
+            let (image, parts) = Image::from_bytes_with_parts(data, &mut allowance, |_, _| {
+                vec![ImagePart::new(1, 0, 1, 2)]
+            })
+            .unwrap();
+            assert_eq!(image.width(), width);
+            assert_eq!(parts[0].is_ok(), cut, "{width}");
+            assert!(cut || parts[0] == Err(Uncut::Allowance));
+        }
+    }
+
+    #[test]
+    fn a_part_takes_no_more_room_than_its_compressed_rows() {
+        let mut png = Png::new(400, 400, 6, 8);
+        png.pixels
+            .iter_mut()
+            .for_each(|pixel| *pixel = vec![9, 9, 9, 100]);
+        let part = part_of(&png, [1, 1, 398, 398]).unwrap();
+        let Encoding::Decoded { samples, alpha, .. } = &part.inner.encoding else {
+            panic!("{part:?}");
+        };
+        let room = samples.data.room() + alpha.as_ref().unwrap().data.room();
+        assert!(room < 4000, "{room} bytes");
+    }
+
+    #[test]
+    fn predicts_as_paeth_for_all_bytes() {
+        for a in 0..=255 {
+            for b in 0..=255 {
+                // For one row of the table in one step, since a debug build is slow.
+                let ours: [u8; 256] = std::array::from_fn(|c| paeth(a, b, c as u8));
+                let specified = std::array::from_fn(|c| specified_paeth(a, b, c as u8));
+                assert_eq!(ours, specified, "{a} {b}");
+            }
+        }
+    }
+
+    /// The Paeth predictor as the PNG specification writes it (9.4).
+    pub(crate) fn specified_paeth(a: u8, b: u8, c: u8) -> u8 {
+        let p = i32::from(a) + i32::from(b) - i32::from(c);
+        let [pa, pb, pc] = [a, b, c].map(|x| (p - i32::from(x)).abs());
+        if pa <= pb && pa <= pc {
+            a
+        } else if pb <= pc {
+            b
+        } else {
+            c
+        }
+    }
+
+    #[test]
+    fn decodes_every_kind_of_png_as_the_specification_says() {
+        let kinds = KINDS
+            .iter()
+            .flat_map(|(kind, depths)| depths.iter().map(|&b| (*kind, b)));
+        for ((color_type, bits), (width, height)) in
+            kinds.flat_map(|kind| SIZES.map(|size| (kind, size)))
+        {
+            let plain = matches!(color_type, 0 | 2 | 3);
+            for (interlaced, transparent) in [(false, true), (true, true), (true, false)] {
+                let mut png = Png::new(width, height, color_type, bits);
+                png.interlaced = interlaced;
+                if plain && transparent {
+                    png.transparency = Some(match color_type {
+                        0 | 2 => png.pixels[0].iter().flat_map(|v| v.to_be_bytes()).collect(),
+                        _ => vec![0, 128, 0, 255, 0],
+                    });
+                }
+                let image = Image::from_bytes(png.encode()).unwrap();
+                let (samples, space, alpha) = decoded(&image);
+                let (expected, expected_alpha) = png.expected();
+                let case = format!(
+                    "type {color_type}, {bits} bits, {width} x {height}, \
+                     interlaced {interlaced}, transparent {transparent}"
+                );
+                assert_eq!(samples, expected, "{case}");
+                let gray = matches!(color_type, 0 | 4);
+                let expected_space = if gray {
+                    ColorSpace::Gray
+                } else {
+                    ColorSpace::Rgb
+                };
+                assert_eq!(space, expected_space, "{case}");
+                let shows = expected_alpha.iter().any(|&a| a != 255);
+                assert_eq!(alpha, shows.then_some(expected_alpha), "{case}");
+                // The colours of a picture whose alpha is not in its pixels go into the PDF
+                // as the file has them, with an alpha of a bit where that is enough.
+                match &image.inner.encoding {
+                    Encoding::Png { data, alpha, .. } if plain && !interlaced => {
+                        let data = image.inner.png_data(data);
+                        assert_eq!(*data, compress_to_vec_zlib(&png.rows(), 6), "{case}");
+                        let alpha_bits = if color_type == 3 { 8 } else { 1 };
+                        assert!(alpha.iter().all(|a| a.bits == alpha_bits), "{case}");
+                        assert_eq!(image.needs_pdf_15(), bits == 16, "{case}");
+                    }
+                    Encoding::Decoded { .. } if !plain || interlaced => {
+                        assert!(!image.needs_pdf_15(), "{case}");
+                    }
+                    other => panic!("{case}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_transparent_colour_becomes_a_soft_mask_of_one_bit() {
+        // Every other pixel of a row of nine is the transparent colour.
+        let mut png = Png::new(9, 2, 0, 8);
+        png.pixels = (0..18)
+            .map(|i| vec![if i % 9 % 2 == 0 { 7 } else { 9 }])
+            .collect();
+        png.transparency = Some(vec![0, 7]);
+        let image = Image::from_bytes(png.encode()).unwrap();
+        let objects = image.objects(5, Compression::None);
+        assert_eq!((objects.len(), image.object_count()), (2, 2));
+        let colours = String::from_utf8_lossy(&objects[0]);
+        assert!(colours.contains("/Predictor 15"), "{colours}");
+        assert!(
+            colours.contains("/BitsPerComponent 8 /SMask 6 0 R >>"),
+            "{colours}"
+        );
+        assert_eq!(
+            objects[1],
+            b"<< /Length 4 /Type /XObject /Subtype /Image /Width 9 /Height 2 \
+              /ColorSpace /DeviceGray /BitsPerComponent 1 >>\nstream\n\
+              \x55\x00\x55\x00\nendstream"
+        );
+        // Two ranges of palette entries that are all or nothing: a bit is enough as well.
+        let mut png = Png::new(3, 1, 3, 8);
+        png.pixels = vec![vec![0], vec![1], vec![2]];
+        png.transparency = Some(vec![0, 255, 0]);
+        let image = Image::from_bytes(png.encode()).unwrap();
+        let mask = &image.objects(1, Compression::None)[1];
+        assert!(mask.ends_with(b"/BitsPerComponent 1 >>\nstream\n\x40\nendstream"));
+        // With an entry between, it is not.
+        png.transparency = Some(vec![0, 128, 255]);
+        let image = Image::from_bytes(png.encode()).unwrap();
+        let mask = &image.objects(1, Compression::None)[1];
+        assert!(mask.ends_with(b"/BitsPerComponent 8 >>\nstream\n\x00\x80\xFF\nendstream"));
     }
 
     #[test]
@@ -2021,7 +3532,7 @@ pub(crate) mod tests {
             let (expected, expected_alpha) = png.expected();
             assert_eq!(
                 (samples, alpha),
-                (&expected[..], Some(&expected_alpha[..])),
+                (expected, Some(expected_alpha)),
                 "filter {filter}"
             );
         }
@@ -2060,7 +3571,9 @@ pub(crate) mod tests {
             Image::from_bytes(png.encode()).unwrap()
         };
         let mask = |image: &Image| match &image.inner.encoding {
-            Encoding::Png { mask, .. } => Some(*mask),
+            Encoding::Png {
+                mask, alpha: None, ..
+            } => Some(*mask),
             _ => None,
         };
         // Fully transparent entries in one range, the others opaque.
@@ -2070,7 +3583,7 @@ pub(crate) mod tests {
         // No transparent entry.
         assert_eq!(mask(&png(&[255, 255])), Some(None));
         assert_eq!(mask(&png(&[])), Some(None));
-        // Two ranges, or partial transparency: decoded, with a soft mask.
+        // Two ranges, or partial transparency: a soft mask.
         for transparency in [&[0, 255, 0][..], &[255, 128], &[0, 1]] {
             let image = png(transparency);
             assert_eq!(mask(&image), None, "{transparency:?}");
@@ -2099,7 +3612,7 @@ pub(crate) mod tests {
         png.transparency = Some(vec![0x12, 0x34, 0, 5, 0, 6]);
         let image = Image::from_bytes(png.encode()).unwrap();
         // The high bytes are equal, but only the first pixel is the key.
-        assert_eq!(decoded(&image).2, Some(&[0, 255][..]));
+        assert_eq!(decoded(&image).2, Some(vec![0, 255]));
     }
 
     #[test]
@@ -2131,7 +3644,7 @@ pub(crate) mod tests {
         png.transparency = Some(vec![0, 0]);
         let image = Image::from_bytes(png.encode()).unwrap();
         let (_, expected_alpha) = png.expected();
-        assert_eq!(decoded(&image).2, Some(&expected_alpha[..]));
+        assert_eq!(decoded(&image).2, Some(expected_alpha));
     }
 
     /// The message of the error reading `data`.
@@ -2297,22 +3810,86 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn counts_the_alpha_of_decoded_images_against_the_limit() {
-        // 8256 × 8256 palette pixels: 68 MB of data, 204 MB decoded to RGB, 272.6 MB with
-        // the alpha that partial transparency adds, over 2^28 bytes.
+    fn counts_the_pixels_taken_apart_against_the_limit() {
+        let refused = |png: &Png| {
+            let image = png.encode_with(&compress_to_vec_zlib(&[0; 10], 6));
+            match Image::from_bytes(image).unwrap_err() {
+                Error::ImageTooLarge { .. } => true,
+                // The size is fine, and the data is not of that size.
+                Error::MalformedImage { reason, .. } => {
+                    assert!(reason.contains("decompresses to"), "{reason}");
+                    false
+                }
+                other => panic!("{other}"),
+            }
+        };
+        // 8256 × 8256 palette pixels, interlaced: 68 MB of data, 204 MB decoded to RGB,
+        // 272.6 MB with the alpha that partial transparency adds, over 2^28 bytes.
         let mut png = Png::new(1, 1, 3, 8);
         png.width = 8256;
         png.height = 8256;
+        png.interlaced = true;
         png.transparency = Some(vec![128]);
-        let image = png.encode_with(&compress_to_vec_zlib(&[0; 10], 6));
-        assert!(matches!(
-            Image::from_bytes(image),
-            Err(Error::ImageTooLarge { .. })
-        ));
-        // Without transparency it is passed through, and only its data counts.
+        assert!(refused(&png));
         png.transparency = None;
-        let image = png.encode_with(&compress_to_vec_zlib(&[0; 10], 6));
-        assert!(error(image).contains("decompresses to"));
+        assert!(!refused(&png));
+        // Without interlacing the colours are passed through, but each pixel is looked up
+        // for its alpha all the same.
+        png.interlaced = false;
+        png.transparency = Some(vec![128]);
+        assert!(refused(&png));
+        png.transparency = None;
+        assert!(!refused(&png));
+        // So the largest images of 1 bit are 2^26 pixels in a palette with an alpha of its
+        // own, 2^23 bytes of data, and 2^27 in grey with a transparent one. An image whose
+        // transparency is a range of indices has no pixel looked up.
+        let mut png = Png::new(1, 1, 3, 1);
+        (png.width, png.height) = (1 << 13, 1 << 13);
+        png.transparency = Some(vec![128, 64]);
+        assert!(!refused(&png));
+        png.height += 1;
+        assert!(refused(&png));
+        png.transparency = Some(vec![0]);
+        (png.width, png.height) = (1 << 15, 1 << 15);
+        assert!(!refused(&png));
+        let mut png = Png::new(1, 1, 0, 1);
+        (png.width, png.height) = (1 << 14, 1 << 13);
+        png.transparency = Some(vec![0, 1]);
+        assert!(!refused(&png));
+        png.height += 1;
+        assert!(refused(&png));
+        png.transparency = None;
+        assert!(!refused(&png));
+    }
+
+    #[test]
+    fn a_soft_mask_shows_a_transparent_pixel_wherever_it_is() {
+        for interlaced in [false, true] {
+            for at in [0, 30, 59] {
+                let mut png = Png::new(6, 10, 6, 8);
+                png.interlaced = interlaced;
+                for (i, pixel) in png.pixels.iter_mut().enumerate() {
+                    pixel[3] = if i == at { 7 } else { 255 };
+                }
+                let image = Image::from_bytes(png.encode()).unwrap();
+                let expected = (0..60).map(|i| if i == at { 7 } else { 255 }).collect();
+                assert_eq!(decoded(&image).2, Some(expected), "{interlaced} {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn rows_that_do_not_compress_go_into_the_pdf_without_their_filters() {
+        // Predictors are parameters of Flate (ISO 32000-1, 7.4.4.4), so there are none
+        // without it.
+        let mut png = Png::new(2, 2, 6, 8);
+        png.pixels[0][3] = 9;
+        let image = Image::from_bytes(png.encode()).unwrap();
+        for object in image.objects(1, Compression::Flate) {
+            let object = String::from_utf8_lossy(&object).into_owned();
+            assert!(!object.contains("/Filter"), "{object}");
+            assert!(!object.contains("/DecodeParms"), "{object}");
+        }
     }
 
     #[test]
@@ -2327,7 +3904,11 @@ pub(crate) mod tests {
         let image = Image::from_bytes(damaged).unwrap();
         assert!(matches!(
             image.inner.encoding,
-            Encoding::Png { mask: None, .. }
+            Encoding::Png {
+                mask: None,
+                alpha: None,
+                ..
+            }
         ));
         // A critical chunk with a wrong CRC is still refused.
         let mut damaged = good;
@@ -2345,14 +3926,22 @@ pub(crate) mod tests {
         let image = Image::from_bytes(png.encode()).unwrap();
         assert!(matches!(
             image.inner.encoding,
-            Encoding::Png { mask: None, .. }
+            Encoding::Png {
+                mask: None,
+                alpha: None,
+                ..
+            }
         ));
         // A key of the wrong size for a colour image.
         let mut png = Png::new(2, 1, 2, 8);
         png.transparency = Some(vec![0, 0]);
         assert!(matches!(
             Image::from_bytes(png.encode()).unwrap().inner.encoding,
-            Encoding::Png { mask: None, .. }
+            Encoding::Png {
+                mask: None,
+                alpha: None,
+                ..
+            }
         ));
         // A palette tRNS longer than the palette is cut to its entries: index 2 does not
         // exist in a 1-bit image of two colours.
@@ -2361,14 +3950,22 @@ pub(crate) mod tests {
         png.transparency = Some(vec![255, 255, 0]);
         assert!(matches!(
             Image::from_bytes(png.encode()).unwrap().inner.encoding,
-            Encoding::Png { mask: None, .. }
+            Encoding::Png {
+                mask: None,
+                alpha: None,
+                ..
+            }
         ));
         // Nor does it when the palette has a third entry: a 1-bit index cannot reach it,
         // and a /Mask of [2 2] would be outside the samples' range.
         png.palette = Some(vec![0, 0, 0, 255, 255, 255, 9, 9, 9]);
         assert!(matches!(
             Image::from_bytes(png.encode()).unwrap().inner.encoding,
-            Encoding::Png { mask: None, .. }
+            Encoding::Png {
+                mask: None,
+                alpha: None,
+                ..
+            }
         ));
     }
 
@@ -2589,6 +4186,400 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_decoded_image_takes_little_memory_until_it_is_written() {
+        // Two pictures of one colour, one half transparent and one opaque: 4 and 3 MB of
+        // samples. The same interlaced, which is written without filters.
+        for (alpha, masks) in [(128, 1), (255, 0)] {
+            for interlaced in [false, true] {
+                let mut png = Png::new(1000, 1000, 6, 8);
+                png.pixels.fill(vec![200, 10, 10, alpha]);
+                png.interlaced = interlaced;
+                let image = Image::from_bytes(png.encode()).unwrap();
+                let (samples, _, mask) = decoded(&image);
+                assert_eq!(samples.len(), 3_000_000);
+                assert_eq!(mask.map_or(0, |mask| mask.len()), masks * 1_000_000);
+                let Encoding::Decoded { samples, alpha, .. } = &image.inner.encoding else {
+                    panic!("not decoded: {image:?}");
+                };
+                for plane in [Some(samples), alpha.as_ref()].into_iter().flatten() {
+                    assert!(plane.data.room() < 10_000, "{}", plane.data.room());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_whose_filters_make_noise_is_as_small_in_the_pdf_as_in_its_file() {
+        // The same byte everywhere, and a filter that makes noise of it (#842).
+        let (width, height) = (600, 600);
+        for (color_type, bits, channels) in [(6, 8, 4), (4, 8, 2), (6, 16, 4), (4, 16, 2)] {
+            let row = [vec![3], vec![50; width * channels * bits / 8]].concat();
+            let header = [
+                &(width as u32).to_be_bytes()[..],
+                &(height as u32).to_be_bytes(),
+                &[bits as u8, color_type, 0, 0, 0],
+            ]
+            .concat();
+            let mut file = PNG_SIGNATURE.to_vec();
+            Png::chunk(&mut file, b"IHDR", &header);
+            let data = compress_to_vec_zlib(&row.repeat(height), 6);
+            Png::chunk(&mut file, b"IDAT", &data);
+            Png::chunk(&mut file, b"IEND", b"");
+            let size = file.len();
+            let image = Image::from_bytes(file).unwrap();
+            let objects = image.objects(1, Compression::Flate);
+            assert_eq!(objects.len(), 2);
+            for object in &objects {
+                assert!(object.len() < size + 400, "{} of {size}", object.len());
+            }
+            let object = String::from_utf8_lossy(&objects[0]);
+            let parameters = format!(
+                "/DecodeParms << /Predictor 15 /Colors {} /Columns {width} >>",
+                channels - 1
+            );
+            assert!(object.contains(&parameters), "{object}");
+            // Without compression there is no predictor either, and the noise is written.
+            let objects = image.objects(1, Compression::None);
+            let (samples, _, alpha) = decoded(&image);
+            for (object, samples) in objects.iter().zip([samples, alpha.unwrap()]) {
+                let dictionary = String::from_utf8_lossy(object);
+                let dictionary = dictionary.split_once("stream").unwrap().0;
+                assert!(!dictionary.contains("Predictor"), "{dictionary}");
+                assert!(!dictionary.contains("Filter"), "{dictionary}");
+                assert!(object.ends_with(&[&samples[..], b"\nendstream"].concat()));
+                assert!(compress_to_vec_zlib(&samples, 6).len() > samples.len() / 4);
+            }
+        }
+    }
+
+    /// A square, interlaced RGBA file of `size` pixels a side whose rows all have the same
+    /// byte everywhere and the filter that makes noise of it, and the length of its data.
+    fn noise_once_decoded(size: u32) -> (Vec<u8>, usize) {
+        let mut png = Png::new(1, 1, 6, 8);
+        (png.width, png.height, png.interlaced) = (size, size, true);
+        let header = Header {
+            width: size,
+            height: size,
+            bits: 8,
+            color_type: 6,
+            interlaced: true,
+        };
+        let mut rows = Vec::new();
+        for pass in header.passes() {
+            for _ in 0..pass.height {
+                rows.push(3);
+                rows.resize(rows.len() + 4 * pass.width as usize, 50);
+            }
+        }
+        let data = compress_to_vec_zlib(&rows, 6);
+        (png.encode_with(&data), data.len())
+    }
+
+    #[test]
+    fn the_decoded_images_of_a_document_share_an_allowance() {
+        let (file, length) = noise_once_decoded(256);
+        assert!(file.len() < 4000, "{}", file.len());
+        let read = |allowance: &mut ImageAllowance| {
+            Image::from_bytes_within(file.clone(), allowance).map(|image| {
+                let Encoding::Decoded { samples, alpha, .. } = &image.inner.encoding else {
+                    panic!("not decoded: {image:?}");
+                };
+                samples.data.room() + alpha.as_ref().unwrap().data.room()
+            })
+        };
+        let mut allowance = ImageAllowance::default();
+        let room = read(&mut allowance).unwrap();
+        assert!(room > 100_000, "{room}");
+        // What it takes over four times its data is gone from the allowance.
+        let taken = ImageAllowance::DEFAULT - allowance.left;
+        assert_eq!(taken, room - 4 * length);
+        // Again and again, to the byte.
+        allowance.left = 2 * taken;
+        assert_eq!(read(&mut allowance).unwrap(), room);
+        assert_eq!(allowance.left, taken);
+        assert_eq!(read(&mut allowance).unwrap(), room);
+        assert_eq!(allowance.left, 0);
+        // A byte less is not enough, and the image that needs it uses up what is left.
+        allowance.left = taken - 1;
+        let err = read(&mut allowance).unwrap_err();
+        assert!(
+            matches!(err, Error::DecodedImagesTooLarge { path: None }),
+            "{err}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "image data is too large: the document's images hold far more than the size of \
+             their files lets expect"
+        );
+        assert_eq!(allowance.left, 0);
+        // Files whose pixels compress as they did are read all the same.
+        for (color_type, interlaced) in [(6, true), (6, false), (2, true), (0, false)] {
+            let mut png = Png::new(60, 60, color_type, 8);
+            let pixel = png.pixels[7].clone();
+            png.pixels.fill(pixel);
+            png.interlaced = interlaced;
+            Image::from_bytes_within(png.encode(), &mut allowance).unwrap();
+            assert_eq!(allowance.left, 0);
+        }
+    }
+
+    /// An RGBA file of `rows` rows of 24377 pixels, and the length of its data. Each row is
+    /// the same 32503 bytes of noise three times, and so are all rows: the file is small. The
+    /// colours without the alpha repeat every 97508 bytes only, out of Flate's reach.
+    fn colours_out_of_reach(rows: u32) -> (Vec<u8>, usize) {
+        let mut png = Png::new(1, 1, 6, 8);
+        (png.width, png.height) = (24377, rows);
+        let mut state = 5_u32;
+        let noise: Vec<u8> = (0..32503)
+            .map(|_| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (state >> 16) as u8
+            })
+            .collect();
+        let row = [&[0][..], &noise.repeat(3)[..97508]].concat();
+        let data = compress_to_vec_zlib(&row.repeat(rows as usize), 6);
+        (png.encode_with(&data), data.len())
+    }
+
+    #[test]
+    fn colours_that_repeat_out_of_reach_count_against_the_allowance() {
+        let (file, length) = colours_out_of_reach(12);
+        assert!(length < 45_000, "{length}");
+        let mut allowance = ImageAllowance::default();
+        let image = Image::from_bytes_within(file.clone(), &mut allowance).unwrap();
+        let Encoding::Decoded { samples, alpha, .. } = &image.inner.encoding else {
+            panic!("not decoded: {image:?}");
+        };
+        let room = samples.data.room() + alpha.as_ref().unwrap().data.room();
+        assert!(room > 800_000, "{room}");
+        let taken = ImageAllowance::DEFAULT - allowance.left;
+        assert_eq!(taken, room - 4 * length);
+        allowance.left = taken - 1;
+        assert!(matches!(
+            Image::from_bytes_within(file, &mut allowance),
+            Err(Error::DecodedImagesTooLarge { path: None })
+        ));
+    }
+
+    #[test]
+    fn an_image_has_room_for_some_noise_unless_an_allowance_says_otherwise() {
+        // 14 MB and 36 MB of colours, in files of less than a tenth.
+        assert!(Image::from_bytes(colours_out_of_reach(200).0).is_ok());
+        assert!(matches!(
+            Image::from_bytes(colours_out_of_reach(500).0),
+            Err(Error::DecodedImagesTooLarge { path: None })
+        ));
+    }
+
+    #[test]
+    fn a_document_has_the_pixels_of_dozens_of_large_drawings_and_no_more_than_2_to_the_30() {
+        // 28 pages of 5100 by 6600 pixels in black and white, scanned at 600 dpi: 300 KB each.
+        let mut allowance = ImageAllowance::default();
+        for _ in 0..28 {
+            allowance.work(5100 * 6600, 300_000).unwrap();
+        }
+        // 60 plots of 8 by 6 inches at 600 dpi, of 120 KB each.
+        let mut allowance = ImageAllowance::default();
+        for _ in 0..60 {
+            allowance.work(4800 * 3600, 120_000).unwrap();
+        }
+        // Pictures of one colour, whose files are as good as empty.
+        let mut allowance = ImageAllowance::default();
+        for _ in 0..16 {
+            allowance.work(8192 * 8192, 0).unwrap();
+        }
+        let refused = allowance.work(1, 0).unwrap_err();
+        assert!(matches!(refused, Problem::AllowanceUsedUp), "{refused:?}");
+        allowance.work(64, 1).unwrap();
+    }
+
+    #[test]
+    fn a_pixel_counts_by_how_long_it_takes() {
+        // Interlaced pictures but grey ones take about twice as long, and so do 16 bits.
+        for (color_type, bits, interlaced, times) in [
+            (0, 1, false, 1),
+            (0, 1, true, 1),
+            (0, 8, true, 1),
+            (0, 16, false, 2),
+            (0, 16, true, 2),
+            (2, 8, false, 1),
+            (2, 8, true, 2),
+            (2, 16, false, 2),
+            (2, 16, true, 4),
+            (3, 1, false, 1),
+            (3, 8, true, 2),
+            (4, 8, true, 2),
+            (4, 16, true, 4),
+            (6, 8, false, 1),
+            (6, 8, true, 2),
+            (6, 16, false, 2),
+            (6, 16, true, 4),
+        ] {
+            let header = Header {
+                width: 5,
+                height: 3,
+                bits,
+                color_type,
+                interlaced,
+            };
+            assert_eq!(header.work(), 15 * times, "{header:?}");
+        }
+        // It is this that the allowance counts, but for 64 for each byte of the file's data:
+        // 40 000 pixels of 16 bits, interlaced.
+        let mut png = Png::new(200, 200, 6, 16);
+        png.pixels.fill(vec![7; 4]);
+        (png.interlaced, png.filter) = (true, 0);
+        let file = png.encode();
+        let mut allowance = ImageAllowance::default();
+        Image::from_bytes_within(file.clone(), &mut allowance).unwrap();
+        let free = 160_000 - (ImageAllowance::PIXELS - allowance.pixels);
+        assert!(free % 64 == 0 && free / 64 < file.len() as u64, "{free}");
+    }
+
+    #[test]
+    fn the_pixels_taken_apart_count_against_the_allowance() {
+        // 90000 pixels of one colour, in files of a few hundred bytes.
+        let image = |color_type: u8, interlaced: bool, transparency: Option<Vec<u8>>| {
+            let mut png = Png::new(300, 300, color_type, 8);
+            let pixel = png.pixels[7].clone();
+            png.pixels.fill(pixel);
+            (png.interlaced, png.transparency, png.filter) = (interlaced, transparency, 0);
+            png.encode()
+        };
+        let mut allowance = ImageAllowance::default();
+        // An alpha channel, interlacing, whose pixels count twice, and an alpha for each index
+        // or a transparent colour.
+        for (file, pixels) in [
+            (image(6, false, None), 90_000),
+            (image(2, true, None), 180_000),
+            (image(3, false, Some(vec![128])), 90_000),
+            (image(0, false, Some(vec![1, 1])), 90_000),
+        ] {
+            allowance.pixels = ImageAllowance::PIXELS;
+            Image::from_bytes_within(file.clone(), &mut allowance).unwrap();
+            let taken = ImageAllowance::PIXELS - allowance.pixels;
+            // All but 64 for each byte of the file's data.
+            let free = pixels - taken;
+            assert!(free % 64 == 0 && free / 64 < file.len() as u64, "{free}");
+            assert!(taken > 10_000, "{taken}");
+            allowance.pixels = 2 * taken - 1;
+            Image::from_bytes_within(file.clone(), &mut allowance).unwrap();
+            assert_eq!(allowance.pixels, taken - 1);
+            assert!(matches!(
+                Image::from_bytes_within(file, &mut allowance),
+                Err(Error::DecodedImagesTooLarge { path: None })
+            ));
+            // It was refused unread, so what is left is there for others.
+            assert_eq!(allowance.pixels, taken - 1);
+        }
+        // Pixels that are passed through take nothing.
+        allowance.pixels = 0;
+        Image::from_bytes_within(image(2, false, None), &mut allowance).unwrap();
+        Image::from_bytes_within(image(3, false, Some(vec![0])), &mut allowance).unwrap();
+        // The file is named where there is one.
+        let err = Problem::AllowanceUsedUp.error(Some("a.png".into()));
+        assert_eq!(
+            err.to_string(),
+            "image a.png is too large: the document's images hold far more than the size of \
+             their files lets expect"
+        );
+    }
+
+    /// The zlib stream `stream` with `fours` times four empty blocks before those it has: ten
+    /// bits each, 0, 1 and 0 for one of fixed codes that is not the last, and the code of its
+    /// end, seven zeros (RFC 1951, 3.2.3 and 3.2.6).
+    fn padded(stream: &[u8], fours: usize) -> Vec<u8> {
+        let (header, blocks) = stream.split_at(2);
+        let empty = [0b10, 0b10_00, 0b10_0000, 0b1000_0000, 0].repeat(fours);
+        [header, &empty, blocks].concat()
+    }
+
+    #[test]
+    fn a_png_file_of_far_more_blocks_than_its_length_lets_expect_is_refused() {
+        // #931: a picture of 10 by 10 pixels whose data takes a second for each half megabyte.
+        let png = Png::new(10, 10, 2, 8);
+        let stream = compress_to_vec_zlib(&png.rows(), 6);
+        let file = |fours: usize| png.encode_with(&padded(&stream, fours));
+        assert!(Image::from_bytes(file(10_000)).is_ok());
+        assert!(matches!(
+            Image::from_bytes(file(100_000)),
+            Err(Error::DecodedImagesTooLarge { path: None })
+        ));
+        // Counted exactly: what is over one for 64 bytes is taken off what is left.
+        let over = 4 * 1000 - padded(&stream, 1000).len() / 64;
+        for (blocks, left) in [(over + 7, Some(7)), (over, Some(0)), (over - 1, None)] {
+            let mut allowance = ImageAllowance {
+                blocks,
+                ..ImageAllowance::default()
+            };
+            let image = Image::from_bytes_within(file(1000), &mut allowance);
+            assert_eq!(
+                (image.is_ok(), allowance.blocks),
+                (left.is_some(), left.unwrap_or(0))
+            );
+            // A file as programs write them needs nothing of it.
+            assert!(Image::from_bytes_within(file(0), &mut allowance).is_ok());
+            assert_eq!(allowance.blocks, left.unwrap_or(0));
+        }
+        // A damaged file has taken the time too.
+        let mut damaged = padded(&stream, 1000);
+        damaged.truncate(5000);
+        let mut allowance = ImageAllowance::default();
+        let error = Image::from_bytes_within(png.encode_with(&damaged), &mut allowance);
+        assert!(matches!(error, Err(Error::MalformedImage { .. })));
+        assert!(allowance.blocks < ImageAllowance::BLOCKS - 3000);
+    }
+
+    #[test]
+    fn a_png_file_may_end_a_block_after_each_row() {
+        // As encoders write that send each row as soon as they have it: 30,000 rows, each in a
+        // block of its own with an empty one after it (RFC 1951, 3.2.4).
+        let png = Png::new(3, 30_000, 0, 8);
+        let mut stream = vec![0x78, 0x01];
+        for row in png.rows().chunks(4) {
+            stream.extend([0, 4, 0, 0xFB, 0xFF]);
+            stream.extend(row);
+            stream.extend([0, 0, 0, 0xFF, 0xFF]);
+        }
+        stream.extend([1, 0, 0, 0xFF, 0xFF]);
+        let zlib = compress_to_vec_zlib(&png.rows(), 1);
+        stream.extend(&zlib[zlib.len() - 4..]);
+        let [one, other] = [&stream, &zlib].map(|z| Image::from_bytes(png.encode_with(z)));
+        let pixels = |image: Result<Image>| {
+            let image = image.unwrap();
+            let Encoding::Png { data, .. } = &image.inner.encoding else {
+                panic!("{image:?}");
+            };
+            decompress_to_vec_zlib(&image.inner.png_data(data)).unwrap()
+        };
+        assert!(pixels(one) == pixels(other));
+    }
+
+    #[test]
+    fn the_alpha_of_a_palette_counts_against_the_allowance() {
+        // Indices that a filter makes noise of, each with an alpha of its own.
+        let mut png = Png::new(1, 1, 3, 8);
+        (png.width, png.height) = (300, 300);
+        png.palette = Some(vec![9; 768]);
+        png.transparency = Some((0..=255).rev().collect());
+        let row = [vec![3], vec![50; 300]].concat();
+        let file = png.encode_with(&compress_to_vec_zlib(&row.repeat(300), 6));
+        let mut allowance = ImageAllowance::default();
+        let image = Image::from_bytes_within(file.clone(), &mut allowance).unwrap();
+        assert!(matches!(
+            &image.inner.encoding,
+            Encoding::Png { alpha: Some(alpha), .. } if alpha.data.room() > 40_000
+        ));
+        let taken = ImageAllowance::DEFAULT - allowance.left;
+        assert!(taken > 30_000, "{taken}");
+        allowance.left = taken - 1;
+        assert!(matches!(
+            Image::from_bytes_within(file, &mut allowance),
+            Err(Error::DecodedImagesTooLarge { path: None })
+        ));
+    }
+
+    #[test]
     fn decoded_images_and_their_soft_masks_follow_the_compression() {
         // A decoded image that compresses: one colour, half transparent.
         let mut png = Png::new(16, 16, 6, 8);
@@ -2607,13 +4598,168 @@ pub(crate) mod tests {
                 crate::Pt(10.0),
             )
             .unwrap();
-        let flate = "/Filter /FlateDecode /Type /XObject /Subtype /Image";
+        let flate = "/Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors ";
         let pdf = String::from_utf8_lossy(&doc.to_bytes().unwrap()).into_owned();
         assert_eq!(pdf.matches(flate).count(), 2, "{pdf}");
         doc.set_compression(Compression::None);
         let pdf = String::from_utf8_lossy(&doc.to_bytes().unwrap()).into_owned();
         assert_eq!(pdf.matches(flate).count(), 0);
         assert_eq!(pdf.matches("/Subtype /Image").count(), 2);
+    }
+
+    /// The PDF of a page with `image`, uncompressed but for the image's data.
+    fn pdf_with(images: &[&Image]) -> Vec<u8> {
+        let mut doc = crate::Document::new();
+        let page = doc.add_page(crate::PageSize::A4).unwrap();
+        let at = crate::Pt(10.0);
+        for image in images {
+            page.draw_image(image, at, at, at, at).unwrap();
+        }
+        doc.to_bytes().unwrap()
+    }
+
+    fn from_pixels(pixels: Pixels) -> Result<Image> {
+        Image::from_pixels(pixels, &mut ImageAllowance::default())
+    }
+
+    #[test]
+    fn an_image_made_of_pixels_goes_into_the_pdf_as_a_png_file_of_them_does() {
+        // An interlaced PNG file is decoded, and tests/pdf-output/test_images.py checks what
+        // poppler draws of one.
+        for color_type in [0, 2, 4, 6] {
+            let mut png = Png::new(7, 5, color_type, 8);
+            png.interlaced = true;
+            let (channels, alpha) = match color_type {
+                0 => (1, false),
+                2 => (3, false),
+                4 => (1, true),
+                _ => (3, true),
+            };
+            let samples = |range: Range<usize>| -> Vec<u8> {
+                let pixels = png.pixels.iter();
+                let samples = pixels.flat_map(|pixel| pixel[range.clone()].iter());
+                samples.map(|&sample| sample as u8).collect()
+            };
+            let colors = samples(0..channels);
+            let mut pixels = if channels == 1 {
+                Pixels::gray(7, 5, colors)
+            } else {
+                Pixels::rgb(7, 5, colors)
+            };
+            if alpha {
+                pixels = pixels.with_alpha(samples(channels..channels + 1));
+            }
+            let image = from_pixels(pixels).unwrap();
+            assert_eq!((image.width(), image.height()), (7, 5));
+            let file = Image::from_bytes(png.encode()).unwrap();
+            assert_eq!(decoded(&image), decoded(&file), "{color_type}");
+            assert_eq!(decoded(&image).2.is_some(), alpha);
+            assert!(pdf_with(&[&image]) == pdf_with(&[&file]), "{color_type}");
+        }
+        // An alpha that leaves every pixel opaque needs no soft mask.
+        let opaque = Pixels::gray(2, 1, vec![1, 2]).with_alpha(vec![255, 255]);
+        assert_eq!(decoded(&from_pixels(opaque).unwrap()).2, None);
+    }
+
+    #[test]
+    fn images_made_of_pixels_are_equal_when_those_are() {
+        let image = |pixels: Pixels| from_pixels(pixels).unwrap();
+        let gray = image(Pixels::gray(3, 2, vec![1, 2, 3, 4, 5, 6]));
+        assert_eq!(gray, image(Pixels::gray(3, 2, vec![1, 2, 3, 4, 5, 6])));
+        for other in [
+            Pixels::gray(2, 3, vec![1, 2, 3, 4, 5, 6]),
+            Pixels::gray(3, 2, vec![1, 2, 3, 4, 5, 7]),
+            Pixels::rgb(2, 1, vec![1, 2, 3, 4, 5, 6]),
+            Pixels::gray(3, 2, vec![1, 2, 3, 4, 5, 6]).with_alpha(vec![0; 6]),
+        ] {
+            let different = image(other.clone());
+            assert_ne!(gray, different, "{other:?}");
+            assert_ne!(digest(&gray), digest(&different), "{other:?}");
+        }
+        let file = Image::from_bytes(Png::new(3, 2, 0, 8).encode()).unwrap();
+        assert_ne!(gray, file);
+        // A document embeds an image once, made again or not.
+        let again = image(Pixels::gray(3, 2, vec![1, 2, 3, 4, 5, 6]));
+        assert_eq!(digest(&gray), digest(&again));
+        let other = image(Pixels::gray(3, 2, vec![0; 6]));
+        let pdf = pdf_with(&[&gray, &again, &other, &gray]);
+        let pdf = String::from_utf8_lossy(&pdf);
+        assert_eq!(pdf.matches("/Subtype /Image").count(), 2);
+    }
+
+    #[test]
+    fn refuses_pixels_that_make_no_image() {
+        let error = |pixels: Pixels| from_pixels(pixels).unwrap_err().to_string();
+        for (pixels, reason) in [
+            (Pixels::gray(0, 5, vec![]), "it is 0 × 5 pixels large"),
+            (Pixels::rgb(5, 0, vec![]), "it is 5 × 0 pixels large"),
+            (
+                Pixels::rgb(2, 1, vec![0; 5]),
+                "it has 5 samples instead of 6 for 2 × 1 pixels",
+            ),
+            (
+                Pixels::gray(2, 1, vec![0; 3]),
+                "it has 3 samples instead of 2 for 2 × 1 pixels",
+            ),
+            (
+                Pixels::rgb(2, 1, vec![0; 6]).with_alpha(vec![0]),
+                "it has 1 alphas instead of 2 for 2 × 1 pixels",
+            ),
+        ] {
+            assert_eq!(error(pixels), format!("image data is damaged: {reason}"));
+        }
+        // The limit counts the alphas too, and is checked before the samples are looked at.
+        let most = |pixels: Pixels| matches!(from_pixels(pixels), Err(Error::ImageTooLarge { .. }));
+        assert!(!most(Pixels::gray(1 << 14, 1 << 14, vec![])));
+        assert!(most(Pixels::gray(1 << 14, (1 << 14) + 1, vec![])));
+        assert!(!most(
+            Pixels::gray(1 << 14, 1 << 13, vec![]).with_alpha(vec![])
+        ));
+        assert!(most(Pixels::rgb(1 << 14, 1 << 13, vec![])));
+        assert!(!most(
+            Pixels::rgb(1 << 13, 1 << 13, vec![]).with_alpha(vec![])
+        ));
+        assert!(most(
+            Pixels::rgb(1 << 13, (1 << 13) + 1, vec![]).with_alpha(vec![])
+        ));
+        assert!(most(Pixels::rgb(u32::MAX, u32::MAX, vec![])));
+        // 2^64 bytes, which a 64-bit number would wrap to none.
+        assert!(most(
+            Pixels::rgb(1 << 31, 1 << 31, vec![]).with_alpha(vec![])
+        ));
+    }
+
+    #[test]
+    fn pixels_count_against_the_allowance_by_the_data_they_were_read_from() {
+        // Noise does not compress: 3,000 samples and 1,000 alphas take 4,000 bytes.
+        let mut seed = 1_u32;
+        let mut noise = |count: usize| -> Vec<u8> {
+            let mut next = || {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                (seed >> 16) as u8
+            };
+            (0..count).map(|_| next()).collect()
+        };
+        let pixels = Pixels::rgb(100, 10, noise(3000)).with_alpha(noise(1000));
+        let within = |pixels: &Pixels, bytes: usize| {
+            let result = Image::from_pixels(pixels.clone(), &mut ImageAllowance::new(bytes));
+            match result {
+                Ok(_) => true,
+                Err(Error::DecodedImagesTooLarge { .. }) => false,
+                Err(error) => panic!("{error}"),
+            }
+        };
+        // Read from as many bytes, they take nothing of it; from 500, what is over 2,000.
+        assert!(within(&pixels, 0));
+        let packed = pixels.with_source_len(500);
+        assert!(within(&packed, 2100));
+        assert!(!within(&packed, 1900));
+        // So do the pixels a run length stands for: 2^20 of one colour from 64 bytes.
+        let mut allowance = ImageAllowance::default();
+        let plain = Pixels::gray(1 << 10, 1 << 10, vec![7; 1 << 20]).with_source_len(64);
+        Image::from_pixels(plain, &mut allowance).unwrap();
+        let left = ImageAllowance::PIXELS - ((1 << 20) - 64 * ImageAllowance::PIXELS_PER_BYTE);
+        assert_eq!(allowance.pixels, left);
     }
 
     #[test]

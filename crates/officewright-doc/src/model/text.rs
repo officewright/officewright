@@ -35,7 +35,7 @@ pub(super) fn run(content: &[RunItem], out: &mut String) {
     for item in content {
         match item {
             RunItem::Text(text) => out.push_str(text),
-            RunItem::Tab => out.push('\t'),
+            RunItem::Tab | RunItem::PositionTab(_) => out.push('\t'),
             RunItem::Break(_) | RunItem::CarriageReturn => out.push('\n'),
             RunItem::NoBreakHyphen => out.push('\u{2011}'),
             _ => {}

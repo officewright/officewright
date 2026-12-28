@@ -33,8 +33,9 @@ use crate::model::vml;
 use crate::model::xml::{Span, Sym};
 use crate::model::{
     Break, BreakClear, BreakKind, Conformance, ControlLevel, Document, FieldCharKind,
-    HyperlinkData, ImageData, Kind, Node, NoteType, RevisionData, RevisionKind, RunItem,
-    SectionData, SectionProperties, StoryData, StoryKind, TextBoxData,
+    HyperlinkData, ImageData, Kind, Node, NoteType, PositionTab, PositionTabAlignment,
+    PositionTabBase, RevisionData, RevisionKind, RunItem, SectionData, SectionProperties,
+    StoryData, StoryKind, TabLeader, TextBoxData,
 };
 use crate::units::twips_measure;
 use crate::{Error, Limits, Result};
@@ -595,6 +596,10 @@ impl Reading<'_, '_, '_> {
             "instrText" => return self.push_frame(text(TextKind::FieldCode)),
             "delInstrText" => return self.push_frame(text(TextKind::DeletedFieldCode)),
             "tab" => RunItem::Tab,
+            "ptab" => match self.position_tab(&tag) {
+                Some(tab) => RunItem::PositionTab(tab),
+                None => return self.keep(reader, mce, tag),
+            },
             "cr" => RunItem::CarriageReturn,
             "noBreakHyphen" => RunItem::NoBreakHyphen,
             "softHyphen" => RunItem::SoftHyphen,
@@ -1088,7 +1093,7 @@ impl Reading<'_, '_, '_> {
     /// A `w:sectPr` in the properties of a paragraph ends a section after the paragraph
     /// (see [`break_section`](Self::break_section)). Word never writes one in a table cell,
     /// where its section break command splits the table instead; one found there ends no
-    /// section until a rule document shows what Word makes of it.
+    /// section. Word shows no page to match: it does not open such a document (#33).
     fn section_break(&mut self, paragraph: u32, p_pr: Span, offset: usize) {
         // Only the body has sections.
         // A text box has no sections either.
@@ -1608,6 +1613,28 @@ impl Reading<'_, '_, '_> {
 
     fn w_attribute<'t>(&self, tag: &'t StartTag<'_>, local: &str) -> Option<&'t str> {
         self.w.iter().find_map(|&w| tag.attribute(Some(w), local))
+    }
+
+    /// The absolute position tab `tag` writes (ECMA-376 Part 1, §17.3.3.23), or `None`,
+    /// reported, when one of its three attributes, all required, is missing or not valid.
+    fn position_tab(&mut self, tag: &StartTag<'_>) -> Option<PositionTab> {
+        let alignment = self.w_attribute(tag, "alignment").unwrap_or_default();
+        let Some(alignment) = PositionTabAlignment::from_xml(alignment) else {
+            self.invalid(tag, "alignment", alignment);
+            return None;
+        };
+        let base = self.w_attribute(tag, "relativeTo").unwrap_or_default();
+        let Some(base) = PositionTabBase::from_xml(base) else {
+            self.invalid(tag, "relativeTo", base);
+            return None;
+        };
+        let leader = self.w_attribute(tag, "leader").unwrap_or_default();
+        // ST_PTabLeader has every leader of a tab stop but the heavy line.
+        let Some(leader) = TabLeader::from_xml(leader).filter(|&l| l != TabLeader::Heavy) else {
+            self.invalid(tag, "leader", leader);
+            return None;
+        };
+        Some(PositionTab::new(alignment, base, leader))
     }
 
     fn invalid(&mut self, tag: &StartTag<'_>, attribute: &str, value: &str) {

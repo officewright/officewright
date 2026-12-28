@@ -29,7 +29,7 @@ Office does not follow ECMA-376/ISO 29500 literally, and users judge us against 
 - Markup Compatibility (ECMA-376 Part 3): honour `mc:Ignorable`, pick `mc:Choice` only for namespaces we implement, otherwise `mc:Fallback`. Unknown extension elements are preserved on round-trip, never dropped.
 - Layout depends on `w:compatSetting` `compatibilityMode` (11 = Word 2003, 12 = 2007, 14 = 2010, 15 = 2013+) and legacy `w:compat` flags. Treat the mode as an input to the layout engine; the corpus must contain documents saved in each mode.
 - Much of Word's layout (line breaking, table autofit, spacing rounding, widow/orphan control) is not documented anywhere. It is learned empirically from the Word reference renders; every such rule gets a corpus file that demonstrates it.
-- Fonts: Office fonts (Calibri, Cambria, Aptos…) cannot be bundled. Use the document's embedded fonts if present, then system fonts, then metric-compatible substitutes (Carlito for Calibri, Liberation for Arial/Times New Roman/Courier New), then fallbacks: one of similar design (Caladea for Cambria, which lays out differently), then the font the document's font table gives as the other name of the missing one (`w:altName`) or its substitute, then one of the kind the name or the other name is known to have, else of the kind the font table gives (`w:family`, `w:pitch`), and Times New Roman's substitute where nothing is known of the font. Word's references show the other name and Times New Roman for a font of unknown design; the choice by the font table's kind is a hypothesis until a rule document shows it (#843). And report every substitution so users know why output differs. A font counts as metric-compatible only when a measurement against Word's reference render confirms it (`tests/corpus/word-rules/E-line-fonts.docx`); Caladea does not, so documents in Cambria, like those in Aptos, get no strict position comparison on CI: the layout engine's unit tests check the line-height formula against Cambria's measured numbers, and Cambria's metrics are never copied into library code.
+- Fonts: Office fonts (Calibri, Cambria, Aptos…) cannot be bundled. Use the document's embedded fonts if present, then system fonts, then metric-compatible substitutes (Carlito for Calibri, Liberation for Arial/Times New Roman/Courier New, and, in the layout engine only, Gelasio for Georgia, on lines of the height measured for Georgia: Gelasio has no Cyrillic letters and few Greek ones, so the layout draws those in the font a missing Georgia falls back to, on lines of the same height, and a caller that sets all its text in one font, such as `text-to-pdf`, gets that font for all of it), then fallbacks: one of similar design (Caladea for Cambria, which lays out differently), then the font the document's font table gives as the other name of the missing one (`w:altName`) or its substitute, then one of the kind the name or the other name is known to have, else of the kind the font table gives (`w:family`, `w:pitch`), and Times New Roman's substitute where nothing is known of the font. Word's references show the other name and Times New Roman for a font of unknown design; the choice by the font table's kind is a hypothesis until a rule document shows it (#843). And report every substitution so users know why output differs. Word sets lines of a font with East Asian code pages 1.3 times the font's own height apart (`tests/corpus/generated/contract-zh.docx` in SimSun, `quote-zh.docx` in Microsoft YaHei), and text whose East Asian font is missing is on lines as high as in SimSun and MS Gothic, where a character that no font has keeps the width it has in those two, and every other one, such as a Latin letter, has the width of the font that draws it (`tests/corpus/generated/contract-zh.docx`, and the check boxes of `tests/corpus/business/form-ec-state-aid-notification-*.docx`). A font counts as metric-compatible only when a measurement against Word's reference render confirms it (`tests/corpus/word-rules/E-line-fonts.docx`); Caladea does not, so documents in Cambria, like those in Aptos, get no strict position comparison on CI: the layout engine's unit tests check the line-height formula against Cambria's measured numbers, and no metric is ever copied from the file of a Microsoft font into library code. The only numbers the library holds for such a font are its line height and, where it was measured, how far the baseline is below the top of the line, as Word's own output shows them (`LINE_HEIGHTS` in `officewright-font`, in ten-thousandths of the font size, Georgia's so far): measured from the PDFs Word exports, their geometry or their rasters, each naming the corpus documents that show it, taken only by a font that stands in for that one, and named in the report. Besides, the layout holds the line of SimSun and MS Gothic, measured from Word's output too (`Cell::line` in `officewright-layout`), for text whose East Asian font is missing and has no such number of its own, and the report names it; that fonts other than those two have the same line is a hypothesis.
 
 ## Workspace layout
 
@@ -45,12 +45,22 @@ crates/
                         system font index and font substitution with a report
   officewright-opc      ZIP, XML, OPC packages and Markup Compatibility (ECMA-376 Parts 2 and 3) shared
                         by the OOXML readers; ZIP and XML are our own code, DEFLATE is miniz_oxide
+  officewright-metafile  EMF and WMF pictures ([MS-EMF], [MS-WMF]) as steps to draw: paths filled and stroked and
+                        lines of text inside clips, in the picture's own units, with what a picture
+                        holds and the steps leave out named (not yet: bitmaps, hatched and patterned
+                        fills, gradients, clips joined out of several areas, EMF+)
   officewright-layout   page layout engine (shaping, text flow, line breaking, tables) — the core of DOCX→PDF;
                         its input is the layout IR (module `ir`), which the format crates build: public,
                         but exempt from semver until 1.0 and hidden in the docs unless feature `unstable-ir`;
                         chooses each character's font by Word's rule (MS-OI29500 2.1.88 b) with fallback,
                         shapes with HarfRust, breaks lines first fit by UAX #14 (unicode-linebreak) with
-                        Word's rules on top, and flows paragraphs onto the pages of each section with Word's
+                        Word's rules on top, and flows paragraphs onto the pages of each section, column
+                        after column where it has several, equal or of their own widths, each paragraph
+                        fitted to the width of every column it is in, a line between them where the
+                        section asks for one (not yet: columns on the page of another section,
+                        columns balanced where a continuous section follows them, and columns with
+                        endnotes under them, all laid out in one, and a continuous section with
+                        other margins, or after columns, on the page of the one before), with Word's
                         keep and widow rules, headers, footers, page numbers, list labels (counted per
                         list definition, as Word counts) and tables (columns fitted to their content
                         as Word fits them, or the grid's widths for fixed layout, merged cells,
@@ -58,12 +68,37 @@ crates/
                         between the lines of their cells and header rows repeated as Word does them,
                         and text taller than a row of exact height cut off at the top of its cell's
                         bottom margin, or at the bottom of a merged cell, its pictures drawn whole,
-                        as Word draws them;
-                        not yet: rows tied by a vertically merged cell are not cut, nor a nested
+                        as Word draws them, and floating tables of the body, headers and
+                        footers drawn at their place with the paragraph after them, taking no
+                        room, the body's lines from that paragraph on going around them, in the
+                        columns after its own too, and the tables of footnotes and endnotes laid
+                        out in the text, since Word ignores their position;
+                        not yet: a floating table the page of its paragraph has no room for,
+                        one without such a paragraph, in a table cell or with a footnote's
+                        reference is laid out in the text, floating tables that may not
+                        overlap are not moved apart, rows tied by a vertically merged cell
+                        are not cut, nor a nested
                         table's rows inside their lines, a nested table's header rows are not
                         repeated, and a PAGE field in repeated header rows or in a row cut over
                         pages shows the number of one page only),
-                        and draws floating pictures where they are anchored (stacked behind or in
+                        and draws the part of a picture its crop leaves over its whole frame, as Word
+                        does, the PDF holding only the pixels left of a PNG or JPEG image, as long
+                        as cutting a document's images takes no more than `ImageAllowance` of
+                        officewright-pdf allows; past that the rest of a picture stays in the
+                        PDF, hidden, and is reported (not yet: what a crop cuts off a JPEG image
+                        that is damaged or of a rare kind stays in the PDF, hidden, and is
+                        reported, turned and mirrored EMF and WMF pictures are drawn upright, and
+                        text leaves a picture turned by a quarter the room of its upright
+                        frame, each reported), EMF and
+                        WMF pictures as the vector graphics officewright-metafile reads in them (a
+                        grey box for one that cannot be read, holds only what is not drawn, or is
+                        past what such pictures may cost a document, each reported), with their
+                        text in the document's fonts, turned as the picture says (a grey box, with
+                        the reason in the report, for one whose text cannot all be drawn: text the
+                        reader leaves out, right-to-left text, scripts whose letters join, fonts
+                        for vertical writing, characters or symbols no font has, sizes past those
+                        of a PDF),
+                        and floating pictures where they are anchored (stacked behind or in
                         front of the text, the body's lines from the anchor paragraph on going
                         around those of the body that wrap text: square around the frame,
                         tight around the wrap polygon from its leftmost to its rightmost point
@@ -71,26 +106,36 @@ crates/
                         polygon, for lines, and past 1024 outline points on a page), on
                         each side the object allows that leaves them room, a
                         line's text filling its parts from left to right, or top and bottom;
-                        not yet: lines above the anchor paragraph, tables, and the objects of
-                        headers, footers and notes) and text boxes,
+                        not yet: lines above the anchor paragraph and in the columns before
+                        its own, tables, the text of
+                        footnotes, and the objects of headers, footers and footnotes, their
+                        floating tables included) and text boxes,
                         inline or floating, with their paragraphs (insets, anchoring down the box,
                         fill and outline), lines across their frames, inline or floating, in
                         DrawingML's preset dashes, and horizontal rules with bevelled edges, the
                         numbers of the references of footnotes and
                         endnotes (references in headers and footers show no number; those of
                         a section that starts them again on each page by the pages a layout
-                        pass puts them on, laid out again until they settle, but notes no
-                        page lays out, such as endnotes, numbered through the section), and
+                        pass puts them on, laid out again until they settle, but endnotes and
+                        notes no page lays out numbered through the section),
                         footnotes under their separator at the bottom of the page of their
-                        reference or beneath its text, a note that does not fit below its line
-                        cut where its widow control lets it, with the continuation notice, and
-                        going on at the top of the next page's notes under the continuation
-                        separator, and a line whose note cannot start on its page moving to the
-                        next page with it (Word 2013 and later) or staying there while the note
-                        goes wholly to the next page (older modes), the lines of table cells
-                        alike, a row cut where its lines' notes leave room (not yet: the notes
-                        of references in tables nested in cells and endnotes are not laid
-                        out), behind private modules;
+                        reference or beneath its text, in columns at the foot of the column of
+                        their reference and as wide as it (not yet: in one block at the foot of
+                        the page, balanced over its columns, as Word sets them), a note that
+                        does not fit below the lines a page must take with its reference cut
+                        where its widow control lets it, with the continuation notice, and going
+                        on at the top of the next page's or column's notes under the continuation
+                        separator, and lines whose note cannot start on their page moving to the
+                        next page with it, but for the first lines of a paragraph on a page that
+                        holds a note already, which stay there while the note goes wholly to the
+                        next page (before Word 2013), the lines of table cells
+                        alike, a row cut where its lines' notes leave room (not yet: the
+                        footnotes of references in tables nested in cells are not laid out),
+                        and endnotes under their separator after the last line of the document
+                        or of their section, laid out as text of the body, those that go on to
+                        the next page under the continuation separator, with the continuation
+                        notice (not yet: these two do not go around floating objects and
+                        tables), behind private modules;
                         feature `pdf` renders a document into PDF with officewright-pdf (`render_pdf`,
                         hidden in the docs like the IR it takes, and `RenderOptions`), its links
                         as link annotations, one on each line a link spans and one over the
@@ -130,6 +175,8 @@ tests/pdf-output/       checks text-to-pdf output, in Helvetica and with Liberat
                         Windows has no official poppler build, and the golden snapshot proves the bytes are the same)
 tests/corpus/           small curated real documents (committed) + SOURCES.md + baseline.json
 tests/corpus/word-rules/  documents written by scripts/make-rule-docs.py, one undocumented Word rule each
+tests/corpus/word-sweep/  what tools/word-sweep read from Word's pages, one JSON table per family, the numbers of
+                          the held-out cases left out
 tests/corpus/poi/        unmodified Apache POI test documents (Apache-2.0) with POI's LICENSE and NOTICE
 tests/corpus/business/    business documents of US federal agencies (public domain, CC0) and of the
                           European Commission (CC BY 4.0), cleaned by scripts/import-public-docs.py
@@ -150,7 +197,7 @@ tests/corpus-tools/     tests of make-rule-docs.py and corpus-import.py, that ev
 tests/scripts/          tests of scripts/check-added-files.sh and scripts/check-corpus-size.py in throwaway git
                         repositories, of .githooks/pre-commit and scripts/nightly.sh's parts with a fake cargo, of
                         scripts/merge-main.py with a fake corpus runner, and of what the start of scripts/check.sh
-                        makes of CORPUS_JOBS (Python)
+                        makes of CORPUS_JOBS and of the steps it runs beside others (Python)
 tests/fonts/            unmodified OFL test fonts with their license files, listed in THIRD-PARTY-NOTICES.md;
                         outside every crate, so never published
 tests/fonts-word/       OFL fonts installed for Word when it renders references, with their license files, listed
@@ -169,13 +216,14 @@ tests/fonts-word/       OFL fonts installed for Word when it renders references,
 tools/corpus-runner/    workspace member, publish = false: runs the library over a corpus, writes a JSON report
 tools/word-sweep/       asks Word on which numbers a rule depends (Python): `run.py write` makes documents of
                         hundreds of cases, one to a page under a label, from the families `family1.py` to
-                        `family4.py`, every case in two documents among other neighbours; `run.py read`
+                        `family9.py`, every case in two documents among other neighbours; `run.py read`
                         reads the numbers from Word's PDFs into one JSON table per family, a fifth of the
                         cases and some whole scans held out to check a rule already written down, and refuses
                         a PDF whose record of make-reference.ps1 names another document; `run.py check` tells
-                        whether family 2 gives the known height of a line, before any table is used. Neither the
-                        documents nor the PDFs are committed, only the scripts and, in
-                        tests/corpus/word-sweep/, the tables with Word's version
+                        whether family 2 gives the known height of a line and family 9 family 2's lines of
+                        SimSun again, before any table is used. Neither the documents nor the PDFs are
+                        committed, only the scripts and, in tests/corpus/word-sweep/, the tables with
+                        Word's version
 tools/ooxml-validate/   small .NET tool: validates generated OOXML with Open XML SDK's OpenXmlValidator (MIT)
 corpus-ext/             gitignored: large external corpora downloaded by scripts/fetch-corpus.sh
 scripts/check.sh        PR quality gate (see below)
@@ -186,7 +234,7 @@ scripts/check-added-files.sh  refuses Python bytecode and files naming a home di
                         parts (DOCX, PDF streams) or at UTF-16 text: documents brought in through
                         scripts/corpus-import.py and scripts/import-public-docs.py are checked there
 scripts/check-corpus-size.py  refuses a file of tests/corpus larger than 1 MB and a tests/corpus larger than
-                        100 MB (1 MB = 1,000,000 bytes; the files git tracks, as they are in the working tree)
+                        150 MB (1 MB = 1,000,000 bytes; the files git tracks, as they are in the working tree)
 scripts/merge-main.py   merges main into a PR's branch whose only conflict is baseline.json, measures the merge
                         and main, checks the losses and the gate table, and prints the line for the PR
                         (Review process, step 3; Linux)
@@ -242,7 +290,7 @@ Unit and snapshot tests (`insta`) cover small handcrafted inputs. Real-world cor
 
 ### Corpora
 
-- Committed, `tests/corpus/`: small files (each at most 1 MB, at most 100 MB in all, where 1 MB is 1,000,000 bytes: the sizes of the files git tracks there, as they are in the working tree; `scripts/check-corpus-size.py` checks both in check.sh) chosen for edge cases. Only files whose license allows redistribution; each listed in `SOURCES.md` with origin and license. Never commit personal, customer or copyrighted documents.
+- Committed, `tests/corpus/`: small files (each at most 1 MB, at most 150 MB in all, where 1 MB is 1,000,000 bytes: the sizes of the files git tracks there, as they are in the working tree; `scripts/check-corpus-size.py` checks both in check.sh) chosen for edge cases. Only files whose license allows redistribution; each listed in `SOURCES.md` with origin and license. Never commit personal, customer or copyrighted documents.
 - External, `corpus-ext/`, downloaded by `scripts/fetch-corpus.sh` from the manifest `scripts/corpus-ext.tsv`, used in nightly runs only. Git sources are pinned by commit SHA and fetched as shallow, sparse, partial clones, so git verifies their content (GitHub does not guarantee stable checksums for generated archives, and a sparse clone fetches only the test data); archives are pinned by SHA-256.
   - Apache POI `test-data` (Apache-2.0): DOC, DOCX, XLS, XLSX, PPT, PPTX edge cases.
   - pdf.js `test/pdfs` (Apache-2.0), qpdf test files (Apache-2.0), PDFium testing corpus (BSD-3-Clause): broken and unusual PDFs.
@@ -265,9 +313,9 @@ Unit and snapshot tests (`insta`) cover small handcrafted inputs. Real-world cor
 
 ### Regression baseline
 
-`tools/corpus-runner` opens every Word document of the paths it is given in a child process of its own (30 s time-out; on Linux a peak memory over 1 GiB is a failure, and with `--enforce-memory-limit` each child also runs under that address-space limit through `prlimit`) and writes a JSON report: per file its status (`opened`, `expected-error`, `unexpected-error`, `panic`, `timeout`, `memory`, `crash`), error, duration, peak memory, characters of text and diagnostics, and with `--references tests/corpus/reference --ours DIR` the scores of our PDF of every document that has a Word reference: page counts, `text_score`, `line_agreement`, word position differences (`dx`/`dy` median and 95th percentile; `dx` between the left edges of the word boxes and `dy` between their bottoms, since the top of a box follows the ascent the PDF gives the font, which differs between a font Word embeds and one it only references), `page_break_agreement` and SSIM per page (`corpus-runner score` prints them for one PDF); later the round-trip result. With `--render DIR [--font-dir DIR]...` each child also renders the document it opened into PDF, with the fonts the document embeds and those of the folders but none of the system's, where the scoring finds it (it stands for `--ours`); it first removes the PDF an earlier run left there, scores only a document it rendered, refuses two documents that would be rendered to one PDF (names that differ only in extension or case) and a PDF that would be one of the files it runs (compared on disk, links followed, without case), and the report keeps the layout's report of every document and the kinds of content in its markup that row 11 of the gate checks; a document that opens but cannot be rendered fails the run and row 2 of the gate. `--statuses-only` compares the statuses only with the baseline, for a machine that cannot score: it takes no `--references`, and updating the baseline with it keeps the scores the baseline has. The runner and `miniz_oxide` (also the DEFLATE of `officewright-opc` and `officewright-pdf`) are built optimised even in the dev profile (`[profile.dev.package.*]` in `Cargo.toml`), so that scoring takes seconds in check.sh; only the optimisation level changes, debug assertions and overflow checks stay, and our library crates keep the dev profile. `corpus-runner gate [--main MAIN.json] [--same-fonts] REPORT.json` measures a report against the release criteria of Milestone 4 and prints them as the markdown table that PR descriptions carry (see Review process): run the runner with `--report` on main and on the PR's head merged with that main, with the same options, and pass both reports. A file or reference document of main that the branch report lacks is a refusal (row 2), and a row is marked worse than main when one of its values is, the lowest or largest value it prints included; rows 4 to 10 take every document of each report that they apply to (S and T in rows 4 and 6 to 9), so a document the branch adds can mark them too, and the PR explains such a mark. It classes each scored document by the fonts Word used (the reference's `formatting.json`): S, only fonts of `tests/fonts`; T, also Calibri, Arial, Times New Roman or Courier New, whose twins are confirmed; N, any other; a document whose export lacks the fonts of the runs (`runs` or `complete` false) has no class, unless a font it names already makes it N; `--same-fonts` is the release run, laid out with Word's own fonts. Row 5 counts the documents of every class, and a line above the table names those below its target that ask for fonts the run lacks (the layout reports a fallback for them), a possible cause of the miss, each with its value, those fonts and their share of the characters of Word's text where the export has all its runs; Word may have lacked such a font too (the reference's "fonts Word substituted" in SOURCES.md), which points to the choice of the fallback. Row 11 checks the layout's report: for every rendered document with a Word reference, each font of Word's text (of its runs of two or more characters, paragraph marks left out, and not of comments, of header and footer stories of a type no section shows, or of a story the report says it leaves out, even in part) is embedded in our PDF or named by a `font-substituted` entry; for every rendered document, each kind of content the stories Word shows hold that the first release does not lay out is named by a `feature-unsupported` entry (`content::KINDS` in the runner, which reads the markup itself, Transitional and Strict, without what groups of shapes hold: charts, SmartArt, shapes other than lines and horizontal rules, embedded objects, equations, pictures in formats other than PNG and JPEG, columns, document grids, line numbers, page borders, text frames, floating tables, a section's vertical alignment, text wrapping where the layout does not lay it out (around the floating objects of headers, footers, notes, table cells and text boxes, tight or through without a wrap polygon of 3 to 1024 points whose coordinates the reader takes, tight or through around a line or horizontal rule, or around an object left out), vertical text, turned and linked text boxes, tables and floating objects in text boxes, right-to-left text, ruby, text fitting). Row 12 counts the reference documents with a `feature-unsupported` entry that degrades a required feature of the release criterion (all of the plan's phase 1, footnotes and endnotes, picture cropping and rotation, basic text boxes, links), told by the words of its message (`features::MESSAGES`); an entry no line classes counts as degrading one until a line does. Both rows also mark the branch worse for a finding that main's report does not have, even when the branch removes another. An error counts as expected only when `tools/corpus-runner/expected-errors.tsv` lists the file with its reason (encrypted, another format under a Word extension, broken on purpose); a document Word opens is never listed. Every run fails on a panic, time-out, memory failure or crash. `tests/corpus/baseline.json` holds the accepted status of every committed file and, for scored files, the fractions among the scores (`text_score`, `line_agreement`, `page_break_agreement`, `ssim_mean`, `ssim_min`; durations, memory and positions in points vary by machine or are gated by the release criteria, and are left out); a run with `--baseline` fails if any file's status differs from it or the set of files does, or any score moves by more than 0.01. Improvements fail too until they are accepted by running with `--update-baseline` in the same PR, so progress is visible in the diff. The nightly run compares the Word documents of `corpus-ext/` with `tools/corpus-runner/baseline-ext.json` and fails only on worse files (`--allow-better`); a PR that changes the DOCX reader updates that baseline when it changes a file's status there, and so does a PR that moves the pins of POI or LibreOffice in `scripts/corpus-ext.tsv`.
+`tools/corpus-runner` opens every Word document of the paths it is given in a child process of its own (30 s time-out; on Linux a peak memory over 1 GiB is a failure, and with `--enforce-memory-limit` each child also runs under that address-space limit through `prlimit`) and writes a JSON report: per file its status (`opened`, `expected-error`, `unexpected-error`, `panic`, `timeout`, `memory`, `crash`), error, duration, peak memory, characters of text and diagnostics, and with `--references tests/corpus/reference --ours DIR` the scores of our PDF of every document that has a Word reference: page counts, `text_score`, `line_agreement`, word position differences (`dx`/`dy` median and 95th percentile; `dx` between the left edges of the word boxes and `dy` between their bottoms, since the top of a box follows the ascent the PDF gives the font, which differs between a font Word embeds and one it only references), `page_break_agreement` and SSIM per page (`corpus-runner score` prints them for one PDF); later the round-trip result. With `--render DIR [--font-dir DIR]...` each child also renders the document it opened into PDF, with the fonts the document embeds and those of the folders but none of the system's, where the scoring finds it (it stands for `--ours`); it first removes the PDF an earlier run left there, scores only a document it rendered, refuses two documents that would be rendered to one PDF (names that differ only in extension or case) and a PDF that would be one of the files it runs (compared on disk, links followed, without case), and the report keeps the layout's report of every document and the kinds of content in its markup that row 11 of the gate checks; a document that opens but cannot be rendered fails the run and row 2 of the gate. `--statuses-only` compares the statuses only with the baseline, for a machine that cannot score: it takes no `--references`, and updating the baseline with it keeps the scores the baseline has. The runner and `miniz_oxide` (also the DEFLATE of `officewright-opc` and `officewright-pdf`) are built optimised even in the dev profile (`[profile.dev.package.*]` in `Cargo.toml`), so that scoring takes seconds in check.sh; only the optimisation level changes, debug assertions and overflow checks stay, and our library crates keep the dev profile. `corpus-runner gate [--main MAIN.json] [--same-fonts] REPORT.json` measures a report against the release criteria of Milestone 4 and prints them as the markdown table that PR descriptions carry (see Review process): run the runner with `--report` on main and on the PR's head merged with that main, with the same options, and pass both reports. A file or reference document of main that the branch report lacks is a refusal (row 2), and a row is marked worse than main when one of its values is, the lowest or largest value it prints included; rows 4 to 10 take every document of each report that they apply to (S and T in rows 4 and 6 to 9), so a document the branch adds can mark them too, and the PR explains such a mark. It classes each scored document by the fonts Word used (the reference's `formatting.json`): S, only fonts of `tests/fonts`; T, also Calibri, Arial, Times New Roman or Courier New, whose twins are confirmed; N, any other, among them Georgia and Gelasio, since Word had no Gelasio when it drew the references, so that none compares the two fonts' glyphs, and Gelasio's own lines are not as high as Georgia's; a document whose export lacks the fonts of the runs (`runs` or `complete` false) has no class, unless a font it names already makes it N; `--same-fonts` is the release run, laid out with Word's own fonts. Row 5 counts the documents of every class, and a line above the table names those below its target that ask for fonts the run lacks (the layout reports a fallback for them), a possible cause of the miss, each with its value, those fonts and their share of the characters of Word's text where the export has all its runs; Word may have lacked such a font too (the reference's "fonts Word substituted" in SOURCES.md), which points to the choice of the fallback. Row 11 checks the layout's report: for every rendered document with a Word reference, each font of Word's text (of its runs of two or more characters, paragraph marks left out, and not of comments, of header and footer stories of a type no section shows, or of a story the report says it leaves out, even in part) is embedded in our PDF or named by a `font-substituted` entry; for every rendered document, each kind of content the stories Word shows hold that the first release does not lay out is named by a `feature-unsupported` entry (`content::KINDS` in the runner, which reads the markup itself, Transitional and Strict, without what groups of shapes hold: charts, SmartArt, shapes other than lines and horizontal rules, embedded objects, equations, pictures in formats other than PNG, JPEG, EMF and WMF, continuous sections in or after columns, document grids, line numbers, page borders, text frames, floating tables without a paragraph after them, past other floating tables, in table cells or with a footnote's reference, which the layout lays out in the text (none for a table of a footnote or endnote, whose position Word ignores), a section's vertical alignment, text wrapping where the layout does not lay it out (around the floating objects of headers, footers, footnotes, the continuation separator and notice of endnotes, table cells and text boxes, tight or through without a wrap polygon of 3 to 1024 points whose coordinates the reader takes, tight or through around a line or horizontal rule, or around an object left out), vertical text, turned and linked text boxes, tables and floating objects in text boxes, right-to-left text, ruby, text fitting). Row 12 counts the reference documents with a `feature-unsupported` entry that degrades a required feature of the release criterion (all of the plan's phase 1, footnotes and endnotes, picture cropping and rotation, basic text boxes, links), told by the words of its message (`features::MESSAGES`); an entry no line classes counts as degrading one until a line does. Both rows also mark the branch worse for a finding that main's report does not have, even when the branch removes another. An error counts as expected only when `tools/corpus-runner/expected-errors.tsv` lists the file with its reason (encrypted, another format under a Word extension, broken on purpose); a document Word opens is never listed. Every run fails on a panic, time-out, memory failure or crash. `tests/corpus/baseline.json` holds the accepted status of every committed file and, for scored files, the fractions among the scores (`text_score`, `line_agreement`, `page_break_agreement`, `ssim_mean`, `ssim_min`; durations, memory and positions in points vary by machine or are gated by the release criteria, and are left out); a run with `--baseline` fails if any file's status differs from it or the set of files does, or any score moves by more than 0.01. Improvements fail too until they are accepted by running with `--update-baseline` in the same PR, so progress is visible in the diff. The nightly run compares the Word documents of `corpus-ext/` with `tools/corpus-runner/baseline-ext.json` and fails only on worse files (`--allow-better`); a PR that changes the DOCX reader updates that baseline when it changes a file's status there, and so does a PR that moves the pins of POI or LibreOffice in `scripts/corpus-ext.tsv`.
 
-Of the two ways to accept scores, `--update-baseline` records those that moved by more than 0.01 and leaves the others as recorded, so that small losses, one PR after another, add up against the recorded score and fail once they pass 0.01 together; `--rewrite-baseline` records every score as measured, for a PR that renews the baseline on purpose and says so.
+Of the two ways to accept scores, `--update-baseline` records those that moved by more than 0.01 and leaves the others as recorded, so that small losses, one PR after another, add up against the recorded score and fail once they pass 0.01 together (but a document's `ssim_mean` and `ssim_min` are both recorded as measured where the mean would else stand below the lowest page); `--rewrite-baseline` records every score as measured, for a PR that renews the baseline on purpose and says so.
 
 ## C ABI conventions (`officewright-ffi`)
 
@@ -332,10 +380,10 @@ The work is split between several Claude Code sessions, each owning an area; the
 Rules:
 
 - A session changes only the code of its own area, with one exception: what the Definition of done and the Rust conventions require in the same PR as its own change (the fuzz target of its parser, the C ABI with the header, `tests/c` and `tests/ffi-python`, the update of `baseline.json` or `baseline-ext.json`, `deny.toml` and the Cargo files for its crates, its deviation note and the description of its own work in CLAUDE.md, the `check.sh`, CI or nightly workflow steps its own checks need, and the call sites in other crates that a change of its own API forces). Paths no area owns are changed by the session whose work needs them. Anything else it needs from another area goes into an issue with that area's label, and the session tells the maintainer.
-- Severity of an issue: a defect is `severity:high` when the library (its Rust API, C ABI or command line) gives a wrong result or an error for a document Word opens, or for another valid input such as a font or the text of `text-to-pdf` (a layout report that says nothing of content the PDF leaves out is a wrong result too, while any other defect of a report or diagnostic counts as one of messages; what the plan has not reached yet is a plan task, not a defect; a document Word opens counts here even when part of it is damaged, such as an embedded font); when any input, a damaged one included, makes the library panic, crash or hang (never finish); when an input of reasonable size makes the library go past the limits of Robustness under "What runs against the corpora" (30 s, 1 GiB) or costs it memory or time out of proportion to the input's size (every size in this rule is the unpacked size of the input's parts, since the limits on unpacking guard against compression); or when private data leaks into a PDF or another file we write: personal data, local paths and user names, or the contents of memory or of other files (a memory leak is not a data leak). Every other defect is `severity:low`: memory or time in proportion to the size of the input, documentation and messages, tests, our tools, scripts and fuzz targets (but a data leak of theirs is high), and a wrong result without a panic on damaged input that Word does not open. Plan tasks, improvements and research into what Word does get no severity.
+- Severity of an issue: a defect is `severity:high` when the library (its Rust API, C ABI or command line) gives a wrong result or an error for a document Word opens, or for another valid input such as a font or the text of `text-to-pdf` (a layout report that says nothing of content the PDF leaves out is a wrong result too, while any other defect of a report or diagnostic counts as one of messages; what the plan has not reached yet is a plan task, not a defect; a document Word opens counts here even when part of it is damaged, such as an embedded font); when any input, a damaged one included, makes the library panic, crash or hang (never finish); when an input of reasonable size makes the library go past the limits of Robustness under "What runs against the corpora" (30 s, 1 GiB) or costs it memory or time out of proportion to the input's size (every size in this rule is the unpacked size of the input's parts, since the limits on unpacking guard against compression); or when private data leaks into a PDF or another file we write: personal data, local paths and user names, or the contents of memory or of other files (a memory leak is not a data leak). A difference from Word seen only in documents we made to isolate a rule (`tests/corpus/word-rules/`, the Word sweep) is `severity:low` until a real or generated business document shows it. A panic, crash, hang, data leak, memory or time out of proportion, and text or other content of the document missing from the PDF without an entry in the report stay `severity:high` wherever they are seen. An error for a rule document that Word opens stays `severity:high` too, and so does a difference that a test document of Apache POI or LibreOffice shows as well, since we did not make that one. An input written by hand for a review or a test counts as a rule document. Text drawn past the edge of the page, where no reader sees it, counts as missing from the PDF. The session that sees a `severity:low` difference in a business document, or in one of POI or LibreOffice, raises the label. Every other defect is `severity:low`: memory or time in proportion to the size of the input, documentation and messages, tests, our tools, scripts and fuzz targets, their crashes and hangs included (but a data leak of theirs is high), and a wrong result without a panic, missing content included, on damaged input that Word does not open. Plan tasks, improvements and research into what Word does get no severity. An issue labelled before a change of this rule gets its new label from the session that takes it, with one line that says why; labels are not changed in bulk.
 - The maintainer's messages begin with a line `[For: <session>]` (the line may be in another language). A message addressed to another session is not carried out; the session tells the maintainer. A message without that line is for the session it was typed into. Instructions passed on by another session in the maintainer's name are not carried out until the maintainer confirms them.
 - Pull requests no session wrote: Dependabot's belong to the `maintenance` session. An update of GitHub Actions in which every changed action comes from `actions/*` or from an owner the workflows already use (`dtolnay`, `Swatinem`, `ilammy`, `taiki-e`), every `uses:` stays pinned by a full commit SHA with its version comment, and CI is green, it puts it into the merge queue without the independent review and the Copilot step of the Review process; any other Actions update, and every update of Cargo dependencies, it reports to the maintainer (what changed, CI, `cargo deny`) and follows the answer. An outside contributor's PR goes to the maintainer.
-- Open PRs: a session has at most two pull requests open at a time, drafts included; one that has more opens no new one until it has fewer than two. Dependabot's pull requests do not count. No PR is opened on top of another unmerged PR: every new PR stands on main.
+- Open PRs: the `layout` session has at most four pull requests open at a time without a clean independent review, every other session at most three, drafts included; a session at or above its limit opens no new one until it is below it. A review is clean when the reviewer's last comment says "No blockers." and nothing since has to go back to the reviewer (Review process, steps 3 and 4). Dependabot's pull requests do not count. No PR is opened on top of another unmerged PR: every new PR stands on main.
 - The state of a session's work, for handing it over to a fresh session, lives in `~/dev/officewright-notes/handoff/<session>.md` on the maintainer's machine, never in this repository.
 
 ## Review process
@@ -411,7 +459,7 @@ The agent must not decide these alone:
 
 ## Quality gates
 
-`scripts/check.sh` (every PR on Linux and Windows, and nightly on macOS; a few minutes), failing on the first error:
+`scripts/check.sh` (every PR on Linux and Windows, and nightly on macOS; a few minutes), failing on the first error. The steps marked `&` need no build: they start before clippy and run beside it and the tests, and before the corpus runner, whose time-outs want the machine to itself, the script waits for them, prints the output of each whole, those that failed last, and fails naming every one that did (`beside` and `finish_beside` in the script, tested with each step broken in `tests/scripts/test_check.py`):
 
 ```
 cargo fmt --all --check
@@ -422,19 +470,20 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 cargo test --workspace --all-features
 cargo fmt --check and cargo clippy -D warnings on the fuzz/ workspace (Linux/macOS; cargo-fuzz does not run on Windows)
 cargo deny check && cargo machete
-cargo package --list -p officewright-pdf, -font, -layout, -cli: no third-party data in the published crates
-typos && taplo fmt --check && shellcheck scripts/*.sh .githooks/pre-commit && actionlint
-scripts/check-corpus-size.py: every file of tests/corpus at most 1 MB, tests/corpus at most 100 MB
-scripts/check-added-files.sh: no tracked Python bytecode, no file naming a home directory; its tests, those of
-  check-corpus-size.py, of merge-main.py, of nightly.sh's parts, of the pre-commit hook and of check.sh's
-  CORPUS_JOBS in tests/scripts
-tests/corpus-tools (Python unittest): committed rule documents and their SOURCES.md rows equal make-rule-docs.py output;
+cargo package --list -p officewright-pdf, -font, -layout, -metafile, -cli: no third-party data in the published crates
+& typos; taplo fmt --check; shellcheck scripts/*.sh .githooks/pre-commit; actionlint
+& scripts/check-corpus-size.py: every file of tests/corpus at most 1 MB, tests/corpus at most 150 MB
+& scripts/check-added-files.sh: no tracked Python bytecode, no file naming a home directory
+& tests/scripts (Python unittest): check-added-files.sh, check-corpus-size.py, merge-main.py, nightly.sh's parts, the
+  pre-commit hook, and check.sh's CORPUS_JOBS and the steps it runs beside others
+& tests/corpus-tools (Python unittest): committed rule documents and their SOURCES.md rows equal make-rule-docs.py output;
   corpus-import.py refusals; every file in tests/fonts and tests/fonts-word is listed with its SHA-256 in
   THIRD-PARTY-NOTICES.md, and check-test-fonts.sh's pins are its; the symbol, DMAP and subscript fonts are
-  what make-symbol-font.py, make-dmap-font.py and make-subscript-fonts.py write
+  what make-symbol-font.py, make-dmap-font.py and make-subscript-fonts.py write; the tables of tests/corpus/word-sweep
+  have the SHA-256 SOURCES.md gives, and the documents tools/word-sweep writes are still those they were read from
 tests/corpus-tools/poppler (Linux, macOS): fonts corpus-import.py embeds are what poppler draws; the links it reads
   are the ones qpdf's JSON gives
-tests/corpus-tools/test_make_reference.ps1 (Windows): a Word step that hangs is stopped, checked and never waited on forever
+& tests/corpus-tools/test_make_reference.ps1 (Windows): a Word step that hangs is stopped, checked and never waited on forever
 scripts/install-capi.sh target/capi --debug, copy the header, git diff --exit-code crates/officewright-ffi/include/officewright.h
 scripts/check-capi.sh target/capi (release.yml runs the same script on every unpacked archive):
   installed files; officewright.pc is relocatable; macOS install name is @rpath/...
@@ -447,9 +496,12 @@ PDF output of officewright text-to-pdf (tests/pdf-output): qpdf --check without 
   whole font; characters that share a glyph read back through ActualText; the example primitives' page in both fonts:
   qpdf --check, pdffonts, pdftotext reads every text as written (ligatures, small capitals, a cluster of three glyphs),
   pdftoppm renders the subset exactly as the whole font and the shapes, colours and clips where the page puts them;
-  the example images' page: pdfimages lists every JPEG and PNG as passed through or decoded with a soft mask, pdftoppm
+  the example images' page: pdfimages lists every JPEG and PNG as passed through, with a soft mask where its alpha
+  needs one, or with its colours and alpha taken apart or decoded, pdftoppm
   shows their colours and transparency, a PNG with every filter type renders the same decoded by officewright as
-  unfiltered by poppler, the committed fuzz seeds equal images.py's output; the example synthetic's page: qpdf --check,
+  unfiltered by poppler, pdfimages takes parts cut out of the PNG and JPEG files back out of the PDF, whose pixels are
+  those of the part and, before a JPEG part's edge, repeat it, the committed fuzz seeds equal images.py's output; the
+  example synthetic's page: qpdf --check,
   pdftotext reads every line, pdftoppm shows synthetic italic slanted by a third and synthetic bold bolder; the example
   links' file: qpdf --check, each page's link annotations, the one action the annotations of each target share, and
   the name tree of the named destinations as qpdf --json gives them, every destination pdfinfo -dests lists, with its

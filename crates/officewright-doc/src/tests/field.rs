@@ -12,7 +12,7 @@ fn switch(text: &str) -> FieldToken {
 
 #[test]
 fn divides_an_instruction_into_its_name_arguments_and_switches() {
-    let cases: [(&str, &str, Vec<FieldToken>); 19] = [
+    let cases: [(&str, &str, Vec<FieldToken>); 23] = [
         ("PAGE", "PAGE", vec![]),
         (
             "  PAGE   \\*  roman \\* MERGEFORMAT ",
@@ -104,6 +104,39 @@ fn divides_an_instruction_into_its_name_arguments_and_switches() {
             vec![argument("PAGE"), argument("next")],
         ),
         (r"\l x", "", vec![switch("l"), argument("x")]),
+        // A general formatting switch needs no white space before it, but after the name of
+        // the field (#850); in quotes, and after an escaped backslash, it is text.
+        (
+            r"MERGEFIELD Name\*Upper\*MERGEFORMAT",
+            "MERGEFIELD",
+            vec![
+                argument("Name"),
+                switch("*"),
+                argument("Upper"),
+                switch("*"),
+                argument("MERGEFORMAT"),
+            ],
+        ),
+        (
+            r"PAGE \#0\*Upper",
+            "PAGE",
+            vec![switch("#"), argument("0"), switch("*"), argument("Upper")],
+        ),
+        (
+            r"PAGE\*Upper x\*",
+            r"PAGE\*Upper",
+            vec![argument("x"), switch("*")],
+        ),
+        (
+            r#"X "a\*b" a\\*b a\#b a\"#,
+            "X",
+            vec![
+                argument(r"a\*b"),
+                argument(r"a\*b"),
+                argument(r"a\#b"),
+                argument(r"a\"),
+            ],
+        ),
         // White space of any kind divides.
         ("REF\u{a0}a\tb", "REF", vec![argument("a"), argument("b")]),
         ("", "", vec![]),

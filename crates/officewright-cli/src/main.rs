@@ -36,8 +36,9 @@ fn cli() -> Command {
                      family is not there, its metric-compatible substitute (Carlito for \
                      Calibri, Liberation Sans for Arial, ...) is used, else a font of similar \
                      design (Caladea for Cambria, which lays out differently) or a common \
-                     font of the same kind. Substitutions and what the font's license \
-                     restricts are printed as warnings.",
+                     font of the same kind, as for Georgia, since Gelasio, which has its \
+                     widths, lacks Cyrillic letters. Substitutions and what the font's \
+                     license restricts are printed as warnings.",
                 )
                 .arg(
                     Arg::new("input")
@@ -105,7 +106,9 @@ fn cli() -> Command {
                      the fonts the document embeds come first, then the fonts of each \
                      --font-dir and --font, then the system's. A font that is not there is \
                      replaced by its metric-compatible substitute (Carlito for Calibri, \
-                     Liberation Sans for Arial, ...), else by one of similar design.\n\n\
+                     Liberation Sans for Arial, Gelasio for Georgia, ...), else by one of \
+                     similar design; characters the substitute lacks are drawn in another \
+                     font.\n\n\
                      What the PDF shows otherwise than Word would (substituted fonts, \
                      features not laid out yet, values brought within limits) is printed as \
                      notes, and written as JSON with --report.",

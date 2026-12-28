@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
+import itertools
 import re
 import struct
 import sys
@@ -33,7 +34,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from xml.dom import minidom
+from xml.parsers import expat
 from xml.sax.saxutils import escape
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -246,6 +247,7 @@ def section(
     size: tuple[int, int] = (PAGE_W, PAGE_H),
     sides: tuple[int, int] = (MARGIN, MARGIN),
     header_distance: int = 708,
+    footer_distance: int = 708,
     grid: str = '<w:docGrid w:linePitch="360"/>',
     notes: str = "",
     gutter: int = 0,
@@ -256,7 +258,8 @@ def section(
     and footer references as (headerReference or footerReference, w:type, part name), a
     first page number and the top and bottom margins (negative for a fixed body edge); the
     format of its page numbers (w:pgNumType w:fmt) and a title page (w:titlePg); another
-    page size, left and right margins and distance of the header from the edge, in twips;
+    page size, left and right margins and distances of the header and the footer from the
+    edge, in twips;
     another document grid (w:docGrid); the section's w:footnotePr and w:endnotePr
     (section_notes()); a gutter, in twips; other columns (w:cols, columns()) and the page's
     orientation (w:orient)."""
@@ -277,7 +280,7 @@ def section(
         f'<w:pgSz w:w="{size[0]}" w:h="{size[1]}"'
         + (f' w:orient="{orient}"' if orient else "") + "/>"
         f'<w:pgMar w:top="{top}" w:right="{right}" w:bottom="{bottom}" w:left="{left}"'
-        f' w:header="{header_distance}" w:footer="708" w:gutter="{gutter}"/>'
+        f' w:header="{header_distance}" w:footer="{footer_distance}" w:gutter="{gutter}"/>'
         f'{numbers}{cols}{title}{grid}'
         "</w:sectPr>"
     )
@@ -464,6 +467,11 @@ class Doc:
     # even_and_odd_headers, pages of even numbers take the sections' even headers.
     headers: tuple[tuple[str, str], ...] = ()
     even_and_odd_headers: bool = False
+    # What the font table says of fonts, as (name, the children of its w:font), or (name, None)
+    # for a font the table leaves out; the other fonts the document names get an empty entry.
+    font_entries: tuple[tuple[str, str | None], ...] = ()
+    # How Word may squeeze full-width punctuation (w:characterSpacingControl).
+    character_spacing: str = "doNotCompress"
     # The last section's w:sectPr, when it is not sect_pr()'s.
     last_section: str = ""
     # Pictures under word/media/, as (file name, PNG, EMF or WMF bytes); the body, a header,
@@ -492,12 +500,16 @@ class Doc:
     # w:themeFontLang (w:val, w:eastAsia, w:bidi), which select them.
     theme_scripts: tuple[tuple[str, str], ...] = ()
     theme_font_lang: tuple[str, str, str] = ("en-US", "en-US", "ar-SA")
+    # The East Asian language of the document defaults' runs (w:lang w:eastAsia).
+    default_east_asian_lang: str = "en-US"
     # The w:compatSetting elements as written, in place of those of mode and compat_values,
     # for a document about how Word reads their values (#243).
     compat_settings_written: str = ""
     # The font of every slot of the theme part (major and minor, Latin and complex script),
     # when not those of THEME_FONTS.
     theme_font: str = ""
+    # The Latin fonts of the theme's major and minor collection, when not THEME_FONTS'.
+    theme_latin_fonts: tuple[str, str] | None = None
     # The fonts the document embeds (EmbeddedFont, ECMA-376 Part 1, §17.8), each in a font
     # part of its own that the font table names; with any, settings.xml turns on
     # w:embedTrueTypeFonts.
@@ -6665,67 +6677,79 @@ def dark_rectangles(rows: list[list[bool]]) -> list[tuple[int, int, int, int]]:
     return rects
 
 
-def emf_picture(rows: list[list[bool]], module_px: int) -> bytes:
-    """An EMF picture ([MS-EMF]) of rows, black rectangles on no background, each module
-    module_px device pixels square, the device 1200 pixels an inch."""
-    width, height = len(rows[0]) * module_px, len(rows) * module_px
-    records = []
+def emf_record(kind: int, payload: bytes) -> bytes:
+    return struct.pack("<II", kind, 8 + len(payload)) + payload
 
-    def record(kind: int, payload: bytes) -> None:
-        records.append(struct.pack("<II", kind, 8 + len(payload)) + payload)
 
-    # EMR_CREATEBRUSHINDIRECT (39) of index 1, solid black; select it and the null pen
-    # (stock object 8 | 0x80000000), so that a rectangle fills its box alone.
-    record(39, struct.pack("<IIII", 1, 0, 0x000000, 0))
-    record(37, struct.pack("<I", 1))
-    record(37, struct.pack("<I", 0x80000008))
-    for left, top, right, bottom in dark_rectangles(rows):
-        # EMR_RECTANGLE (43): without a pen it fills up to, not including, right and
-        # bottom, so they are one past the last pixel.
-        record(43, struct.pack("<iiii", left * module_px, top * module_px,
-                               right * module_px + 1, bottom * module_px + 1))
-    record(14, struct.pack("<III", 0, 16, 20))  # EMR_EOF
+def emf_file(records: list[bytes], width: int, height: int, handles: int, per_inch: int = 1200,
+             device: tuple[int, int, int, int] = (9600, 7200, 203, 152)) -> bytes:
+    """An EMF picture ([MS-EMF]) of width x height device pixels, per_inch of them to the inch,
+    that these records draw; EMR_EOF and the header are added. handles is the header's count of
+    objects, index 0 among them, device the size of the device in pixels and in millimetres (as
+    it stands, 9600 x 7200 pixels on 203 x 152 mm: about 1200 an inch)."""
+    records = [*records, emf_record(14, struct.pack("<III", 0, 16, 20))]  # EMR_EOF
     body = b"".join(records)
-    # 9600 x 7200 pixels on 203 x 152 mm: about 1200 pixels an inch.
-    frame = (0, 0, round(width * 2540 / 1200), round(height * 2540 / 1200))
+    frame = (0, 0, round(width * 2540 / per_inch), round(height * 2540 / per_inch))
     header_size = 88
     total = header_size + len(body)
     header = struct.pack(
         "<II4i4iIIIIHHIII2i2i", 1, header_size, 0, 0, width - 1, height - 1, *frame,
-        0x464D4520, 0x10000, total, len(records) + 1, 2, 0, 0, 0, 0, 9600, 7200, 203, 152,
+        0x464D4520, 0x10000, total, len(records) + 1, handles, 0, 0, 0, 0, *device,
     )
     return header + body
 
 
-def wmf_picture(rows: list[list[bool]], module_twips: int) -> bytes:
-    """A placeable WMF picture ([MS-WMF]) of rows, black rectangles, each module
-    module_twips twips square (1440 to the inch)."""
-    width, height = len(rows[0]) * module_twips, len(rows) * module_twips
-    records = []
-
-    def record(function: int, *words: int) -> None:
-        records.append(struct.pack(f"<IH{len(words)}h", 3 + len(words), function, *words))
-
-    record(0x020B, 0, 0)  # META_SETWINDOWORG y, x
-    record(0x020C, height, width)  # META_SETWINDOWEXT y, x
-    record(0x02FC, 0, 0, 0, 0)  # META_CREATEBRUSHINDIRECT solid, black (two words), hatch
-    record(0x012D, 0)  # META_SELECTOBJECT the brush
-    record(0x02FA, 5, 0, 0, 0, 0)  # META_CREATEPENINDIRECT PS_NULL, width (x, y), black
-    record(0x012D, 1)  # META_SELECTOBJECT the pen
+def emf_picture(rows: list[list[bool]], module_px: int) -> bytes:
+    """An EMF picture of rows, black rectangles on no background, each module module_px device
+    pixels square, the device 1200 pixels an inch."""
+    # EMR_CREATEBRUSHINDIRECT (39) of index 1, solid black; select it and the null pen
+    # (stock object 8 | 0x80000000), so that a rectangle fills its box alone.
+    records = [emf_record(39, struct.pack("<IIII", 1, 0, 0x000000, 0)),
+               emf_record(37, struct.pack("<I", 1)),
+               emf_record(37, struct.pack("<I", 0x80000008))]
     for left, top, right, bottom in dark_rectangles(rows):
-        # META_RECTANGLE bottom, right, top, left; one past, as a null pen leaves out.
-        record(0x041B, bottom * module_twips + 1, right * module_twips + 1,
-               top * module_twips, left * module_twips)
-    record(0x0000)  # META_EOF
+        # EMR_RECTANGLE (43): without a pen it fills up to, not including, right and
+        # bottom, so they are one past the last pixel.
+        records.append(emf_record(43, struct.pack("<iiii", left * module_px, top * module_px,
+                                                  right * module_px + 1,
+                                                  bottom * module_px + 1)))
+    return emf_file(records, len(rows[0]) * module_px, len(rows) * module_px, handles=2)
+
+
+def wmf_record(function: int, *words: int) -> bytes:
+    return struct.pack(f"<IH{len(words)}H", 3 + len(words), function, *(w & 0xFFFF for w in words))
+
+
+def wmf_file(records: list[bytes], width: int, height: int, objects: int) -> bytes:
+    """A placeable WMF picture ([MS-WMF]) of width x height twips (1440 to the inch) that these
+    records draw, with so many objects at once; the window, META_EOF and the headers are
+    added."""
+    records = [wmf_record(0x020B, 0, 0),  # META_SETWINDOWORG y, x
+               wmf_record(0x020C, height, width),  # META_SETWINDOWEXT y, x
+               *records, wmf_record(0x0000)]  # META_EOF
     body = b"".join(records)
     words = (18 + len(body)) // 2
     largest = max(len(r) for r in records) // 2
-    header = struct.pack("<HHHIHIH", 1, 9, 0x0300, words, 2, largest, 0)
+    header = struct.pack("<HHHIHIH", 1, 9, 0x0300, words, objects, largest, 0)
     placeable = struct.pack("<IHhhhhHI", 0x9AC6CDD7, 0, 0, 0, width, height, 1440, 0)
     checksum = 0
     for (word,) in struct.iter_unpack("<H", placeable[:20]):
         checksum ^= word
     return placeable + struct.pack("<H", checksum) + header + body
+
+
+def wmf_picture(rows: list[list[bool]], module_twips: int) -> bytes:
+    """A placeable WMF picture of rows, black rectangles, each module module_twips twips
+    square."""
+    records = [wmf_record(0x02FC, 0, 0, 0, 0),  # META_CREATEBRUSHINDIRECT solid, black, hatch
+               wmf_record(0x012D, 0),  # META_SELECTOBJECT the brush
+               wmf_record(0x02FA, 5, 0, 0, 0, 0),  # META_CREATEPENINDIRECT PS_NULL, width, black
+               wmf_record(0x012D, 1)]  # META_SELECTOBJECT the pen
+    for left, top, right, bottom in dark_rectangles(rows):
+        # META_RECTANGLE bottom, right, top, left; one past, as a null pen leaves out.
+        records.append(wmf_record(0x041B, bottom * module_twips + 1, right * module_twips + 1,
+                                  top * module_twips, left * module_twips))
+    return wmf_file(records, len(rows[0]) * module_twips, len(rows) * module_twips, objects=2)
 
 
 BARCODE_TEXT = "OW-2026-0001"
@@ -9802,7 +9826,8 @@ def char_scale_zero() -> Doc:
 
 
 # Paragraph values outside the schema or the range of its prose (#41), one document per row
-# of the issue's table, so that a document Word refuses costs no other row.
+# of the issue's table, so that a document Word refuses costs no other row. Word does not open
+# a document with w:outlineLvl of -3, -2 and 25.
 VALUE_TEXT = ("text long enough to run onto a third line, so that the spacing between the "
               "lines of the paragraph shows in its lines and its shading; " * 2)
 
@@ -9844,24 +9869,6 @@ def value_ilvl_high() -> Doc:
         "and 8",
         body,
         numbering=numbering,
-    )
-
-
-def value_outline_level() -> Doc:
-    # Nothing in the render shows an outline level (the export writes no bookmarks): the
-    # re-saved copy shows the level Word keeps of each. Open XML SDK reports 25, above the
-    # maximum of 9 it checks, but not the negative ones.
-    cases = [0, -3, -2, 25, 9]
-    body = "".join(
-        f'<w:p><w:pPr><w:outlineLvl w:val="{value}"/></w:pPr>'
-        f"{run(f'Case {n:02d}: w:outlineLvl {value}')}</w:p>"
-        for n, value in enumerate(cases, 1)
-    )
-    return Doc(
-        "E-value-outline-level",
-        "Which outline level Word keeps of a w:outlineLvl of -3, -2 and 25, outside 0 to 9, "
-        "beside 0 and 9: its re-saved copy shows it, since the render does not",
-        body,
     )
 
 
@@ -10086,97 +10093,9 @@ def color_hash() -> Doc:
     )
 
 
-def sectpr_in_cell() -> Doc:
-    # #33: Word never writes a w:sectPr in a cell; the cell's section is Letter in landscape,
-    # so that a page of that size shows that Word took it.
-    landscape = section(size=(LETTER[1], LETTER[0]))
-    rows = [
-        [cell(para(run("Row 1, cell 1: its paragraph holds a w:sectPr of a page 792 x 612 pt"),
-                   sect=landscape)),
-         cell(para(run("Row 1, cell 2")))],
-        [cell(para(run("Row 2, cell 1"))), cell(para(run("Row 2, cell 2")))],
-    ]
-    body = (para(run("Case 01: the paragraph before the table, whose first cell ends a section "
-                     "of Letter in landscape (792 x 612 pt); the last section is A4 portrait"))
-            + rule_table(rows, [TEXT_W // 2] * 2, tbl_w=(TEXT_W, "dxa"), fixed=True)
-            + para(run("Case 02: the paragraph after the table, in the last section")))
-    return Doc(
-        "E-sectpr-in-cell",
-        "What Word does with a section break (w:sectPr) in a table cell's paragraph that "
-        "ends a section of Letter in landscape before the last section, A4 portrait: the "
-        "page sizes show whether Word takes it",
-        body,
-    )
-
-
-# Whitespace around atomic values (#243; [MS-OI29500] 2.1.1 a: Office accepts only atomic
-# content with its white space already normalised), written from ECMA-376's markup.
-WHITESPACE_PICTURE = ("image1.png", grey_png(72, 72))
-
-
-def placed_picture(n: int, across: tuple[str, float | str], down: tuple[str, float | str],
-                   *replacements: tuple[str, str]) -> str:
-    """A 72 pt picture in front of the text, placed across and down, its markup with each
-    (old, new) of replacements made once."""
-    drawing = anchored_drawing(n, 72, 72, drawing_picture("image1.png", 72, 72),
-                               across=across, down=down)
-    for old, new in replacements:
-        if drawing.count(old) != 1:
-            raise ValueError(f"{old!r} is not in the drawing once")
-        drawing = drawing.replace(old, new)
-    return picture_run(drawing)
-
-
-def offset(points: float) -> str:
-    return f"<wp:posOffset>{emu(points)}</wp:posOffset>"
-
-
-def whitespace_pos_offset() -> Doc:
-    lf = (offset(144), f"<wp:posOffset>\n{emu(144)}</wp:posOffset>"), (
-        offset(216), f"<wp:posOffset>\n{emu(216)}</wp:posOffset>")
-    body = para(run("Case 01: a 72 pt picture 144 pt from the page's left edge and 216 pt from "
-                    "its top, a line feed before each number of wp:posOffset")
-                + placed_picture(1, ("page", 144), ("page", 216), *lf))
-    body += para(run("Case 02: the same picture with no whitespace in wp:posOffset (to "
-                     "compare)") + placed_picture(2, ("page", 144), ("page", 216)),
-                 page_break_before=True)
-    return Doc(
-        "E-whitespace-pos-offset",
-        "Whether Word opens a document whose picture offsets (wp:posOffset) have a line feed "
-        "before the number, and where it puts the picture, beside the same offsets without",
-        body,
-        media=(WHITESPACE_PICTURE,),
-    )
-
-
-def whitespace_align() -> Doc:
-    # Open XML SDK reports both values with line feeds as outside ST_AlignH and ST_AlignV;
-    # wp:posOffset's xsd:int collapses whitespace, so it reports nothing there.
-    body = para(run("Case 01: a 72 pt picture centred across the margins, wp:align with a "
-                    "line feed before and after center; 216 pt from the page's top")
-                + placed_picture(1, ("margin", "center"), ("page", 216),
-                                 ("<wp:align>center</wp:align>",
-                                  "<wp:align>\ncenter\n</wp:align>")))
-    body += para(run("Case 02: a 72 pt picture at the bottom of the margins, wp:align with a "
-                     "line feed before and after bottom; 144 pt from the page's left edge")
-                 + placed_picture(2, ("page", 144), ("margin", "bottom"),
-                                  ("<wp:align>bottom</wp:align>",
-                                   "<wp:align>\nbottom\n</wp:align>")),
-                 page_break_before=True)
-    body += para(run("Case 03: a 72 pt picture centred across the margins and at their bottom, "
-                     "no whitespace in wp:align (to compare)")
-                 + placed_picture(3, ("margin", "center"), ("margin", "bottom")),
-                 page_break_before=True)
-    return Doc(
-        "E-whitespace-align",
-        "Whether Word opens a document whose picture alignments (wp:align) have a line feed "
-        "before and after the value, and where it puts the pictures, beside the same "
-        "alignments without",
-        body,
-        media=(WHITESPACE_PICTURE,),
-    )
-
-
+# Whitespace around values (#243). Word opens no document with a line feed before the number of
+# wp:posOffset, nor one with a line feed before and after the values of wp:align ([MS-OI29500]
+# 2.1.1 a: Office accepts only atomic content with its white space already normalised).
 def whitespace_compat() -> Doc:
     # #243's comment of 2026-10-19: w:compatSetting's w:val is ST_String, which keeps the
     # whitespace, so [MS-OI29500] 2.1.1 a does not say Word refuses it; Open XML SDK reports
@@ -12523,6 +12442,114 @@ def tab_decimal_cell() -> Doc:
     )
 
 
+# Where a tab character goes in a cell with a single decimal stop (#923). Word's references
+# disagree: at the next default stop in E-tab-decimal-cell (stop at 100 pt, the cell's text
+# 189.2 pt wide), at the decimal stop itself in generated/invoice-en-decimal (stop at 65 pt,
+# text 104.2 pt wide). They differ in the distance to the next default stop, in the width of
+# the cell, in font and column, and in how the stop falls on the printer's dots (600 to the
+# inch): 65 pt rounds up, 100 pt down. Each group varies one of these. A case is a row of a
+# table: the cell asked, and its label beside it.
+WIDE_CELL, NARROW_CELL = 4000, 2300
+CELL_SIDES = 216
+PLACE_NUMBER, PLACE_SHORT = "5,582.50", "412.80"
+# How far before the default stop at 108 pt the decimal stop stands, in points.
+PLACE_DISTANCES = (1, 2, 4, 6, 7, 7.2, 7.5, 8, 10, 12, 18, 24, 35)
+# The widths of the cell's text about those at which a number that starts at the stop or at the
+# default stop at 72 or 108 pt still fits, none within 0.4 pt of such a width.
+PLACE_WIDTHS = (95, 100.5, 104.2, 107.5, 108.5, 120, 142, 145, 189.2)
+
+
+def tab_decimal_place(mode: int = 15) -> Doc:
+    n = 0
+
+    def pair(label: str, size: int, content: str, first: bool = True) -> tuple[int, bool, list]:
+        nonlocal n
+        n += 1
+        asked = cell(content, width(size, "dxa"))
+        said = cell(para(run(f"Case {n:02d}: {label}")), width(TEXT_W - size, "dxa"))
+        return size, first, [asked, said] if first else [said, asked]
+
+    def tabbed(value: str, stop: int, half_points: int | None = None, **props) -> str:
+        font = (f'<w:rFonts {LIBERATION_FONTS}/><w:sz w:val="{half_points}"/>'
+                f'<w:szCs w:val="{half_points}"/>') if half_points else ""
+        return para(solidus_run(value, font), tabs=[("decimal", stop)], mark=font or None, **props)
+
+    def tables(rows: list[tuple[int, bool, list]]) -> str:
+        body = ""
+        for (size, first), group in itertools.groupby(rows, key=lambda row: row[:2]):
+            grid = [size, TEXT_W - size]
+            body += rule_table([row for _, _, row in group], grid if first else grid[::-1],
+                               tbl_w=(TEXT_W, "dxa"), fixed=True) + para()
+        return body
+
+    rows = [pair(f"stop {distance:g} pt before 108", WIDE_CELL,
+                 tabbed(TAB + "1,234.50", twips(108 - distance)))
+            for distance in PLACE_DISTANCES]
+    for room in PLACE_WIDTHS:
+        for stop in (65, 64):
+            for value in (PLACE_NUMBER, PLACE_SHORT):
+                rows.append(pair(f"room {room:g} pt, stop at {stop} pt, [tab]{value}",
+                                 twips(room) + CELL_SIDES, tabbed(TAB + value, twips(stop), 18)))
+    for first in (True, False):
+        # Numbers of about one width (35 and 33.6 pt), which fit from 65 pt but not from 72.
+        for half_points, value in ((18, PLACE_NUMBER), (22, PLACE_SHORT)):
+            rows.append(pair(f"{'first' if first else 'second'} column, {half_points / 2:g} pt, "
+                             f"stop at 65 pt, [tab]{value}", NARROW_CELL,
+                             tabbed(TAB + value, 1300, half_points), first))
+    for before, value in (("Total", PLACE_NUMBER), ("1.50", "22.75")):
+        rows.append(pair(f"{before}[tab]{value}, stop at 65 pt", NARROW_CELL,
+                         tabbed(before + TAB + value, 1300, 18)))
+    # One twip is 0.42 dots, so that rounding changes the place every two or three twips.
+    for size, middle, value, half_points in ((NARROW_CELL, 1300, PLACE_NUMBER, 18),
+                                             (WIDE_CELL, 2000, "1,234.50", None)):
+        for stop in range(middle - 6, middle + 7):
+            rows.append(pair(f"stop at {stop} twips", size,
+                             tabbed(TAB + value, stop, half_points)))
+
+    # Without a tab character, the stop at 100 pt.
+    amount, stops = "1,234.50", [("decimal", 2000)]
+
+    def aligned(label: str, content: str = "", **props) -> tuple[int, bool, list]:
+        return pair(f"no tab, {label}", WIDE_CELL,
+                    para(content or run(amount), **{"tabs": stops, **props}))
+
+    rows += [aligned(f"aligned {jc}", jc=jc) for jc in ("center", "right", "both")]
+    rows += [
+        aligned("two lines by a line break", run(amount) + line_break_run() + run("7.5")),
+        aligned("lines by wrapping", run(f"Amounts of 12.50 and of {amount} that are to be paid "
+                                         "within thirty days of the notice")),
+        aligned("a list label", list_item=(1, 0)),
+        aligned("left indent 36 pt, hanging 18 pt", ind={"left": 720, "hanging": 360}),
+        aligned("a left stop at 40 pt before it", tabs=[("left", 800), *stops]),
+        aligned("a dot leader", tabs=[("decimal", 2000, "dot")]),
+        aligned("a stop at 220 pt, past the cell's edge", tabs=[("decimal", 4400)]),
+    ]
+    body = tables(rows)
+    n += 1
+    fitted = para(run(amount), tabs=stops)
+    body += (labelled_case(n, "no tab, a table fitted to its content")
+             + rule_table([[cell(fitted), cell(para(run("beside")))]], [TEXT_W // 2] * 2)
+             + para())
+    n += 1
+    body += labelled_case(n, "no tab, in a text box") + para(
+        inline_box(n, 216, 36, fitted))
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-tab-decimal-place{suffix}",
+        "Where a tab character goes in a table cell whose paragraph has a single decimal tab "
+        "stop: the stop at several distances before the next default stop, cells of several "
+        "widths, the first and the second column, two sizes, text before the tab, and stops "
+        "one twip apart; and which paragraphs without a tab character Word aligns at the "
+        "stop: other alignments, several lines, a list label, a hanging indent, a second "
+        "stop, a leader, a stop past the cell's edge, a fitted table and a text box; in "
+        f"compatibility mode {mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+        numbering=(abstract_num(0, "5C3A0923", [level(0, "decimal", "%1.", left=360, hanging=360)])
+                   + num(1, 0)),
+    )
+
+
 # A break at the start of a paragraph (#791). In Word's references of
 # tests/corpus/business/form-gsa-pacs-series-form and report-hhs-usability-test-plan, a list
 # label and a first-line indent go to the line after a leading page break. Lines are of
@@ -12656,6 +12683,53 @@ def cell_widow(mode: int) -> Doc:
     )
 
 
+# Paragraphs of a cell kept with the next one at a page's end (#919). In E-cell-widow case 07
+# Word moves a row of two paragraphs of 2 lines whole when 3 lines fit: it does not show
+# whether it keeps the row together or only the lines about the paragraphs' border. In the last
+# two cases the row fits and the row below it does not: does it wait for that one?
+CELL_KEEP_CASES = [
+    # (the line counts of each cell's paragraphs, those with w:keepNext as (cell, paragraph),
+    # both from 1, the lines that fit)
+    ([(4, 4)], [(1, 1)], 5), ([(4, 4)], [(1, 1)], 3), ([(4, 4)], [], 5),
+    ([(2, 2, 2)], [(1, 1), (1, 2)], 5), ([(3, 2, 2)], [(1, 2)], 4), ([(3, 2, 2)], [(1, 2)], 6),
+    ([(4, 4), (8,)], [(1, 1)], 5), ([(8,), (4, 4)], [(2, 1)], 5),
+    ([(2, 2)], [(1, 2)], 3), ([(6, 58)], [(1, 1)], 7), ([(6, 58)], [(1, 1)], 5),
+    ([(60, 4)], [(1, 1)], 20), ([(2, 2)], [(1, 1)], 4), ([(2, 2)], [(1, 2)], 4),
+]
+
+
+def cell_keep_next(mode: int) -> Doc:
+    body = ""
+    for n, (counts, kept, room) in enumerate(CELL_KEEP_CASES, 1):
+        said = " beside ".join(" + ".join(str(k) for k in cell_) for cell_ in counts)
+        which = ", ".join(f"paragraph {k} of cell {c}" for c, k in kept) or "none"
+        cells = []
+        for c, lines_ in enumerate(counts, 1):
+            paragraphs = "".join(
+                page_para(lines([f"C{n:02d} cell {c} par {k} line {i}"
+                                 for i in range(1, count + 1)]), keep_next=(c, k) in kept)
+                for k, count in enumerate(lines_, 1))
+            cells.append(cell(paragraphs, width(TEXT_W // len(counts), "dxa")))
+        body += filler(LINES_PER_PAGE - room, f"Case {n:02d}: {said} lines, w:keepNext on "
+                       f"{which}; {room} lines fit", page_break_before=True)
+        below = [cell(page_para(run(f"C{n:02d} the row below")),
+                      width(TEXT_W // len(counts), "dxa")) for _ in counts]
+        body += rule_table([cells, below], [TEXT_W // len(counts)] * len(counts),
+                           tbl_w=(TEXT_W, "dxa"), fixed=True)
+        body += page_para(run(f"After case {n:02d}."))
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-cell-keep-next{suffix}",
+        "Where Word cuts a table row at the end of a page when a paragraph of a cell is kept "
+        "with the next one (w:keepNext): two and three paragraphs, some of them kept, in one "
+        "cell and beside another, the last one of a cell, rows taller than a page, and rows "
+        "that fit where the row below them does not; lines of exact 12 pt; in compatibility "
+        f"mode {mode}",
+        body,
+        mode=mode,
+    )
+
+
 # Multiple line spacing on a line with an inline picture (#795). In Word's reference of
 # tests/corpus/business/form-gsa-dira-dias-template, 1.15 lines do not grow a picture's part
 # of its line by 1.15. Calibri 11 pt, pictures lower and taller than its line.
@@ -12664,7 +12738,7 @@ MULTIPLE_PICTURES = (("image1.png", 12, 6), ("image2.png", 40, 60))
 MULTIPLE_MEDIA = (("image1.png", grey_png(24, 12, 96)), ("image2.png", grey_png(80, 120, 160)))
 
 
-def line_multiple_picture(mode: int) -> Doc:
+def line_multiple_picture(mode: int, no_leading: bool = False) -> Doc:
     body, n = "", 0
     for in_cell in (False, True):
         for value in MULTIPLE_LINES:
@@ -12692,14 +12766,16 @@ def line_multiple_picture(mode: int) -> Doc:
                 else:
                     body += line
                 body += para(run(f"After case {n:02d}."))
-    suffix = "" if mode == 15 else f"-{mode}"
+    suffix = ("-noleading" if no_leading else "") + ("" if mode == 15 else f"-{mode}")
     return Doc(
         f"E-line-multiple-picture{suffix}",
         "How tall Word makes a line with an inline picture 6 or 60 pt tall, alone and beside "
         "text of Calibri 11 pt, in paragraphs of 0.8, 1, 1.15, 2 and 3 lines, in the body and "
-        f"in a table cell; label lines in single spacing; in compatibility mode {mode}",
+        f"in a table cell; label lines in single spacing; in compatibility mode {mode}"
+        + (" with the w:compat option noLeading" if no_leading else ""),
         body + para(run("End of the document.")),
         mode=mode,
+        compat_flags=("noLeading",) if no_leading else (),
         media=MULTIPLE_MEDIA,
     )
 
@@ -12938,6 +13014,379 @@ def header_cut_room_2() -> Doc:
         body,
         headers=parts,
         last_section=last,
+    )
+
+
+# The room below which Word cuts a header, with and without a footer (#548). Word's references
+# of E-header-cut-room and -2 cut with every room up to 30 pt, and their sections have an empty
+# footer; E-header-cut-threshold, whose sections have none, shows no cut with 19.9 pt on A5. So
+# each of these two documents asks one of the two. The header lies 35.4 pt from the edge where
+# its lines alone give the room; the rooms from 8 to 30 pt are set by its distance. Without a
+# footer Word leaves 204 pt and more uncut (E-header-cut); with one the headers go down to the
+# lowest of which a cut takes a line, 30 lines on A4 and 20 on A5: of a header it cuts, Word
+# keeps the lines within 0.4 of the page's height, 28 and 19.
+HEADER_FOOTER_LINES = {"A4": range(30, 60, 2), "A5": range(20, 40, 2)}
+HEADER_BARE_LINES = {"A4": range(44, 60, 2), "A5": range(24, 40, 2)}
+HEADER_BARE_ROOMS = (8, 10, 12, 14, 16, 18, 19, 21, 24, 30)
+# What of the footer sets the limit, on A4: (the header's lines, the footer's lines or 0 for an
+# empty one, w:footer in twips). The headers of 52 and 38 lines, which leave 110.5 and 278.5 pt,
+# also stand over an empty footer at 35.4 pt, and every footer here that lies within the bottom
+# margin leaves the same room; under a taller footer a shorter header leaves 111.1 or 279.1 pt.
+HEADER_FOOTERS = [
+    (header, *footer) for header in (52, 38)
+    for footer in ((1, 708), (2, 708), (3, 708), (0, 0), (0, 360), (0, 1080))
+] + [(45, 10, 708), (35, 20, 708), (31, 10, 708)]
+
+
+def header_cut_footer(footer: bool) -> Doc:
+    cases = []
+
+    def case(page: str, size: tuple[int, int], lines_: int, distance: int, said: str,
+             footer_lines: int = 0, footer_distance: int = 708) -> None:
+        # The body ends at the bottom margin, or above a footer taller than it.
+        bottom = max(MARGIN, footer_distance + 240 * footer_lines)
+        room = (size[1] - bottom - distance) / 20 - 12 * lines_
+        # The label is the section's one line of body, and the A5 page is narrow.
+        cases.append((f"{page}, header {lines_} at {distance / 20:g}, {said}, {room:.1f} left",
+                      exact_lines_para("header", lines_),
+                      exact_lines_para("footer", footer_lines) if footer_lines else "",
+                      {"size": size, "header_distance": distance,
+                       "footer_distance": footer_distance}))
+
+    for page, size, count in HEADER_ROOM_2_GROUPS:
+        for lines_ in (HEADER_FOOTER_LINES if footer else HEADER_BARE_LINES).get(page, ()):
+            case(page, size, lines_, 708, "empty footer" if footer else "no footer")
+        if not footer:
+            for room in HEADER_BARE_ROOMS:
+                case(page, size, count, size[1] - MARGIN - 240 * count - twips(room), "no footer")
+    for lines_, footer_lines, distance in HEADER_FOOTERS if footer else ():
+        case("A4", (PAGE_W, PAGE_H), lines_, 708,
+             (f"footer {footer_lines}" if footer_lines else "empty footer")
+             + f" at {distance / 20:g}", footer_lines, distance)
+    body, parts, last = cut_sections(cases, empty_footers=footer)
+    return Doc(
+        f"E-header-cut-{'empty' if footer else 'without'}-footer",
+        "With how much room left to the body Word stops cutting a header, "
+        + ("each section with an empty footer 35.4 pt from the edge: 38.5 to 374.5 pt on A4 and "
+           "31.9 to 247.9 pt on A5, set by the header's lines; and on A4 with footers of 1, 2, "
+           "3, 10 and 20 lines and empty ones 0, 18 and 54 pt from the edge, at about 111 and "
+           "279 pt" if footer else
+           "no section with a footer: 38.5 to 206.5 pt on A4 and 31.9 to 199.9 pt on A5, set "
+           "by the header's lines, and 8 to 30 pt on A4, A3 and A5, set by its distance from "
+           "the top edge")
+        + "; headers of exact 12 pt lines",
+        body,
+        headers=parts,
+        last_section=last,
+    )
+
+
+# The space between Chinese and Latin text and the marks that hang past a line's end (#794).
+# In Word's references of generated/notice-zh and generated/contract-zh Word does both; in the
+# documents of the Word sweep (tools/word-sweep, family 6) it does neither. Those two have
+# zh-CN as the East Asian language of the document defaults and of w:themeFontLang and an East
+# Asian font in the defaults, their digits stand in the run of the Chinese text, and they
+# compress punctuation (w:characterSpacingControl compressPunctuation).
+#
+# E-east-asian-spacing-*: which of these turns the two on, a document for each choice of the
+# first three, and in it the languages of the runs and of the paragraph mark. The marks and the
+# space themselves are asked by the two documents after these, whose defaults are all Chinese.
+# All of them compress punctuation; the setting is asked by a twin with doNotCompress of the
+# document all of whose defaults are Chinese and of the one about the marks (-nocompress).
+HAN_TEXT = "本合同条款由双方共同确认后生效并各执壹份为凭证此后"
+HAN_LANGS = (None, "zh-CN", "en-US")
+
+
+def han_run(value: str, size: float, lang: str | None = None, hint: bool = False) -> str:
+    """A run of Chinese text in SimSun, one em a character, its Latin text in Times New Roman."""
+    fonts = 'w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="SimSun"'
+    if hint:
+        fonts += ' w:hint="eastAsia"'
+    hp = half_points(size)
+    props = f'<w:rFonts {fonts}/><w:sz w:val="{hp}"/><w:szCs w:val="{hp}"/>'
+    return solidus_run(value, props + (f'<w:lang w:eastAsia="{lang}"/>' if lang else ""))
+
+
+def small_label(n: int, label: str) -> str:
+    return para(run(f"Case {n:02d}: {label}", size=8), keep_next=True, space=spacing(before=3))
+
+
+def han_line(count: float, size: float) -> dict[str, int]:
+    """The right indent that leaves a line count characters of the size wide."""
+    return {"right": TEXT_W - round(count * size * 20)}
+
+
+def han_document(name: str, purpose: str, body: str, **options) -> Doc:
+    """A document whose defaults are those of the Chinese business documents."""
+    settings = {
+        "character_spacing": "compressPunctuation",
+        "default_east_asian_lang": "zh-CN",
+        "theme_font_lang": ("en-US", "zh-CN", "ar-SA"),
+        "run_default_fonts": ('w:ascii="Times New Roman" w:hAnsi="Times New Roman" '
+                              'w:eastAsia="SimSun" w:cs="Times New Roman"'),
+    }
+    return Doc(name, purpose, body + para(run("End of the document.")), **{**settings, **options})
+
+
+def compression(compress: bool) -> tuple[str, str]:
+    """The end of the name and the w:characterSpacingControl of a document that compresses
+    punctuation or does not."""
+    return ("", "compressPunctuation") if compress else ("-nocompress", "doNotCompress")
+
+
+def east_asian_spacing(defaults: str, theme: str, font: str, compress: bool = True) -> Doc:
+    body, n = "", 0
+    for mark in HAN_LANGS:
+        for lang in HAN_LANGS:
+            for together in (True, False):
+                n += 1
+                said = "one run" if together else "digits in runs of their own"
+                body += small_label(n, f"w:lang of the mark {mark or 'none'}, of the runs "
+                                       f"{lang or 'none'}, {said}")
+                pieces = ["日期", "2026", "年", "3", "月", "12", "日止"]
+                content = "".join(han_run(piece, 12, lang)
+                                  for piece in (["".join(pieces)] if together else pieces))
+                props = {"mark": f'<w:lang w:eastAsia="{mark}"/>' if mark else None}
+                body += para(content, **props)
+                # Half of the comma, the 21st character, has room.
+                body += para(han_run(HAN_TEXT[:20] + "，" + HAN_TEXT[:6], 12, lang),
+                             jc="both", ind=han_line(20.5, 12), **props)
+    short = "-".join(("zh" if defaults == "zh-CN" else "en", "zh" if theme == "zh-CN" else "en",
+                      font.lower()))
+    suffix, control = compression(compress)
+    return han_document(
+        f"E-east-asian-spacing-{short}{suffix}",
+        "Whether Word sets a space between Chinese characters and digits and lets a comma hang "
+        f"past the line's end where the document defaults have the East Asian language "
+        f"{defaults} and the font {font}, w:themeFontLang has {theme} and "
+        f"w:characterSpacingControl is {control}: the paragraph mark "
+        "and the runs with no language, zh-CN and en-US, the digits in the run of the "
+        "Chinese text and in runs of their own",
+        body,
+        character_spacing=control,
+        default_east_asian_lang=defaults,
+        theme_font_lang=("en-US", theme, "ar-SA"),
+        run_default_fonts=('w:ascii="Times New Roman" w:hAnsi="Times New Roman" '
+                           f'w:eastAsia="{font}" w:cs="Times New Roman"'),
+    )
+
+
+# What stands between two Chinese characters: digits, letters of three scripts, and marks.
+SPACE_SIGNS = ("7", "x", "Ω", "Я", "é", "%", "(", ")", "-", ".", ",", "/", "$", "+", "“", "，",
+               "2026", "A4", "3%", "(7)", "-7", "7.")
+SPACE_OTHERS = (("Hiragana", "あい"), ("Katakana", "アイ"), ("Hangul", "한글"), ("Bopomofo", "ㄅㄆ"),
+                ("full-width digits", "１２"), ("a circled digit", "①②"))
+
+
+def east_asian_latin_space() -> Doc:
+    cases = [(f"[{sign}] between Chinese characters, {size} pt",
+              para(han_run(f"中文{sign}中文{sign}中文", size)))
+             for size in (12, 16) for sign in SPACE_SIGNS]
+    off = '<w:{0} w:val="0"/>'
+    for name in ("autoSpaceDE", "autoSpaceDN"):
+        cases += [(f"[{sign}], w:{name} 0", para(han_run(f"中文{sign}中文{sign}中文", 12),
+                                                 space=off.format(name)))
+                  for sign in ("7", "x")]
+    for sign in ("7", "x"):
+        cases += [
+            (f"[{sign}] with a space typed on both sides",
+             para(han_run(f"中文 {sign} 中文 {sign} 中文", 12))),
+            (f"[{sign}] of 24 pt between characters of 12 pt",
+             para(han_run("中文", 12) + han_run(sign, 24) + han_run("中文", 12))),
+            (f"[{sign}] of 12 pt between characters of 24 pt",
+             para(han_run("中文", 24) + han_run(sign, 12) + han_run("中文", 24))),
+            (f"[{sign}] first in its paragraph and last", para(han_run(f"{sign}中文{sign}", 12))),
+            (f"[{sign}] after a tab and before one",
+             para(han_run(f"中文{TAB}{sign}中文{sign}{TAB}中文", 12))),
+        ]
+        for count, where in ((10.3, "after ten characters, at the line's end"),
+                             (10.1, "after ten characters, at the next line's start")):
+            digits = sign * (1 if count == 10.3 else 4)
+            cases.append((f"[{digits}] {where}",
+                          para(han_run(HAN_TEXT[:10] + digits + HAN_TEXT[:9], 12),
+                               ind=han_line(count + 0.5 * (count == 10.3), 12))))
+        cases.append((f"[{sign}] after every two characters of a justified line",
+                      para(han_run("".join(HAN_TEXT[2 * k:2 * k + 2] + sign for k in range(12)),
+                                   12), jc="both", ind=han_line(20.4, 12))))
+    for script, sample in SPACE_OTHERS:
+        cases.append((f"{script} beside 7 and x", para(han_run(f"{sample}7{sample}x{sample}", 12))))
+    body = "".join(small_label(n, label) + content for n, (label, content) in enumerate(cases, 1))
+    return han_document(
+        "E-east-asian-latin-space",
+        "The space Word sets between Chinese characters and other text, on each side: digits, "
+        "Latin, Greek and Cyrillic letters and marks at 12 and 16 pt, w:autoSpaceDE and "
+        "w:autoSpaceDN off, a space typed, two sizes, a paragraph's ends, a tab, a line's end, "
+        "a justified line, and kana, Hangul and full-width digits in place of the Chinese; "
+        "w:characterSpacingControl is compressPunctuation",
+        body,
+    )
+
+
+# A mark can stay on a line that is too short for it because it hangs past the end or, where
+# Word compresses punctuation, because it is set half as wide. The page tells the two apart:
+# - where the line has no room for the mark, or less than half its width, only one that hangs
+#   stays;
+# - in a justified line with room for half of it or more, the left edge of a mark that hangs
+#   whole is at the line's end, with the 20 characters before it spread that far; that of a
+#   narrower mark is half an em before the end; and where the characters are not spread at all
+#   it is 20 em from the line's start. With room for half, the last two are one place, and the
+#   rooms of 0.6 em and more tell them apart;
+# - the first of two marks in a row is full or half as wide by the left edge of the second;
+# - the twin that does not compress punctuation has the marks that hang alone.
+HANGING_MARKS = "，。、；：！？）」』】》”’％%,.)]"
+# The widths of the marks of Times New Roman in 1/2048 em; the others are one em wide.
+HANGING_NARROW = {"%": 1706, ",": 512, ".": 512, ")": 682, "]": 682}
+
+
+def east_asian_hanging(compress: bool = True) -> Doc:
+    def line(tail: str, count: float, size: float = 12, jc: str = "left", **props) -> str:
+        return para(han_run(HAN_TEXT[:20] + tail + HAN_TEXT[:6], size, hint=True), jc=jc,
+                    ind=han_line(count, size), **props)
+
+    cases = [(f"[{mark}] after 20 characters, room for {said} of it, {jc}",
+              line(mark, 20 + share * HANGING_NARROW.get(mark, 2048) / 2048, jc=jc))
+             for jc in ("left", "both") for said, share in (("half", 0.5), ("none", 0))
+             for mark in HANGING_MARKS]
+    cases += [(f"[，] after 20 characters, room for {room:g} em of it, {size} pt, {jc}",
+               line("，", 20 + room, size, jc))
+              for jc in ("left", "both") for size in (12, 16)
+              for room in (-0.5, -0.1, 0.1, 0.25, 0.4, 0.6, 0.75, 0.9, 1)]
+    for jc in ("left", "both"):
+        cases += [
+            (f"[，] with w:overflowPunct 0, {jc}",
+             line("，", 20.5, jc=jc, space='<w:overflowPunct w:val="0"/>')),
+            (f"[，] with w:kinsoku 0, {jc}",
+             line("，", 20.5, jc=jc, space='<w:kinsoku w:val="0"/>')),
+            (f"[）。] with room for half of the first, {jc}", line("）。", 20.5, jc=jc)),
+            (f"[）。] with room for one and a half, {jc}", line("）。", 21.5, jc=jc)),
+            (f"[。”] with room for half of the first, {jc}", line("。”", 20.5, jc=jc)),
+            (f"[，] last in its paragraph, {jc}",
+             para(han_run(HAN_TEXT[:20] + "，", 12), jc=jc, ind=han_line(20.5, 12))),
+        ]
+    body = "".join(small_label(n, label) + content for n, (label, content) in enumerate(cases, 1))
+    suffix, control = compression(compress)
+    return han_document(
+        f"E-east-asian-hanging{suffix}",
+        "Which marks Word lets hang past the end of a line of Chinese text and by how much: 20 "
+        "marks with room for half of each and for none, left-aligned and justified; a comma with "
+        "rooms from half an em too little to a whole one, at 12 and 16 pt; w:overflowPunct and "
+        "w:kinsoku off; two marks in a row; and a mark that ends its paragraph; "
+        f"w:characterSpacingControl is {control}",
+        body,
+        character_spacing=control,
+    )
+
+
+# Chinese counting (#794): the sources disagree about 0 and about 10 to 19 inside larger numbers
+# (ECMA-376 Part 1, §17.18.59 against [MS-DOCX] 2.4), and Word's references show 1 to 8 only.
+CHINESE_FORMATS = ("chineseCounting", "chineseCountingThousand", "chineseLegalSimplified")
+# The first number and the count of each run of list labels.
+CHINESE_COUNTS = ((0, 1), (9, 4), (19, 3), (30, 1), (99, 3), (105, 1), (110, 2), (119, 2),
+                  (1000, 2), (1010, 1), (1100, 2), (1110, 1), (9999, 2), (10005, 1), (10010, 1),
+                  (10100, 1), (11005, 1), (11111, 1), (20000, 1), (99999, 2), (100005, 1),
+                  (120000, 1), (999999, 2))
+CHINESE_LARGE_COUNTS = ((217483647, 2), (2147483647, 1))
+CHINESE_PAGES = (0, 10, 11, 20, 105, 110, 1010, 10000)
+# Page numbers alone: a footnote's w:numStart is at most 65535 for Word, a page's w:start any
+# number of 32 bits ([MS-OI29500], Part 1 §17.11.20 and §17.6.12).
+CHINESE_LARGE_PAGES = (100000, 1000000)
+
+
+def chinese_lists(formats: tuple[str, ...], counts: tuple[tuple[int, int], ...]) -> tuple[str, str]:
+    """The body and the numbering of lists in these formats, one for each run of numbers."""
+    body, definitions, numbers, n = "", "", "", 0
+    for k, fmt in enumerate(formats):
+        definitions += abstract_num(k, f"{0x14B00000 + k:08X}", [
+            level(0, fmt, "[%1]", left=0, hanging=0, suffix="space")])
+        body += para(run(f"Lists in {fmt}"), keep_next=True, space=spacing(before=6))
+        for start, count in counts:
+            n += 1
+            numbers += num(n, k, start_override=start)
+            body += "".join(para(run(f"{fmt} {start + i}", size=9), list_item=(n, 0))
+                            for i in range(count))
+    return body, definitions + numbers
+
+
+def number_formats_chinese() -> Doc:
+    body, numbering = chinese_lists(CHINESE_FORMATS, CHINESE_COUNTS)
+    pages, notes = [], []
+    for fmt in CHINESE_FORMATS:
+        for value in CHINESE_PAGES:
+            notes.append(note(run(" A footnote.")))
+            contents = [run(f"Page number and footnote {value} in {fmt}: [") + page_field()
+                        + run("], reference") + note_reference(len(notes))]
+            pages.append(([contents], section(
+                page_start=value, page_format=fmt,
+                notes=section_notes(note_props(fmt=fmt, start=value, restart="eachSect")))))
+        for value in CHINESE_LARGE_PAGES:
+            pages.append(([[run(f"Page number {value} in {fmt}: [") + page_field() + run("]")]],
+                          section(page_start=value, page_format=fmt)))
+    return han_document(
+        "E-number-formats-chinese",
+        "Numbers in chineseCounting, chineseCountingThousand and chineseLegalSimplified: list "
+        "labels from 0 to 1000000, page numbers and footnote references of 0, 10, 11, 20, 105, "
+        "110, 1010 and 10000, and page numbers of 100000 and 1000000",
+        body + note_pages([([[run("End of the lists")]], section())] + pages),
+        numbering=numbering,
+        footnotes=tuple(notes),
+        last_section=pages[-1][1],
+    )
+
+
+def number_formats_chinese_large() -> Doc:
+    body, numbering = chinese_lists(CHINESE_FORMATS, CHINESE_LARGE_COUNTS)
+    return han_document(
+        "E-number-formats-chinese-large",
+        "List labels of 217483647, 217483648 and 2147483647 in chineseCounting, "
+        "chineseCountingThousand and chineseLegalSimplified",
+        body,
+        numbering=numbering,
+    )
+
+
+# How far a justified line narrows its spaces to hold the first part of a word with a soft
+# hyphen (#914). The Word sweep shows it held less far than one with a hyphen, and two
+# readings fit: the line ends at a soft hyphen only when its spaces would else widen by more
+# than half, or only when the room left would else be at least the hyphenation zone of 18 pt.
+# With 5 words before the part a line without it is wide open, with 25 words it is not; the
+# room it leaves is 14.7 pt for "fil-" and 24.4 pt for "min-". The widths are those of
+# Liberation Sans at 11 pt, in units of 1/2048 em: "on " 2847, "fil-" 2161, "min-" 3982.
+SOFT_PARTS = {"fil-tration": 2161, "min-ing": 3982}
+SOFT_PAST = (-0.4, 0.2, 0.6, 1, 1.4, 1.8, 2.2, 2.6, 3, 3.6)
+# Word holds a part with a hyphen, by #914's rule for a word, with 5 spaces up to a quarter of
+# them, 3.82 pt past the end (#958), and with 25 up to 5.02 pt for "fil-" and up to 8.37 pt for
+# "min-"; and from 6.44 pt on the room that a line without "min-" leaves is less than the
+# hyphenation zone, or from 3.39 pt on if the space before the word does not count.
+SOFT_FAR = {5: {"fil-tration": (4, 4.4), "min-ing": (4, 4.4)},
+            25: {"fil-tration": (4.4, 4.8, 5.2, 5.6), "min-ing": (5, 6.2, 6.7, 8.2, 8.6)}}
+
+
+def justify_soft_hyphen() -> Doc:
+    props = font_props(JUSTIFY_FONT, 11)
+    body, n = "", 0
+    for soft in (True, False):
+        for count in (5, 25):
+            for word, part in SOFT_PARTS.items():
+                for past in (*(SOFT_PAST if soft else SOFT_PAST[1::4]), *SOFT_FAR[count][word]):
+                    n += 1
+                    line = round((count * 2847 + part) * 11 * 20 / 2048 - past * 20)
+                    said = "a soft hyphen" if soft else "a hyphen"
+                    body += para(run(f"Case {n:02d}: {count} spaces, {said} in {word}, its first "
+                                     f"part ends {past:g} pt past the line's end", size=8),
+                                 keep_next=True, space=spacing(before=3))
+                    body += para(styled_run("on " * count, props)
+                                 + (soft_hyphenated(word, props) if soft
+                                    else styled_run(word, props))
+                                 + styled_run(" on" * 8, props),
+                                 jc="both", ind={"right": TEXT_W - line})
+    return Doc(
+        "E-justify-soft-hyphen",
+        "Justified lines of Liberation Sans 11 pt that end at a word with a soft hyphen whose "
+        "first part ends 0.4 pt before to 4.4 pt past the line's end, with 25 spaces up to 8.6 "
+        "pt: with 5 and 25 spaces and a part that leaves more and less room than the "
+        "hyphenation zone, and a few with a hyphen in its place: how far Word narrows the "
+        "spaces to keep the part",
+        body + para(run("End of the document.")),
     )
 
 
@@ -13488,9 +13937,12 @@ def table_vmerge_rows() -> Doc:
 
 # Pictures turned and mirrored in DrawingML (#785, for #788): rot, flipH and flipV of the
 # picture's a:xfrm, rot in units of 1/60000 degree. A frame placed 40 pt below its paragraph
-# takes 40 to 112 pt down; turned, under any reading, it reaches no higher than 4 pt and no
-# lower than 184 pt, so it stays below the case's label, and whether it takes the lines of
-# 12.65 pt above its frame shows which of those readings Word follows.
+# takes 40 to 112 pt down; turned about its centre, or with its box in the frame's place, it
+# reaches no higher than 4 pt and no lower than 184 pt, so it stays below the case's label, and
+# whether it takes the lines of 12.65 pt above its frame shows which of those readings Word
+# follows. Only if the effect extent of cases 15 and 16 is added to the turned box, as
+# LibreOffice does, does that box start 32 pt above its paragraph, 36 pt above the picture in
+# it, and move the label, which tells that reading.
 TURNED_DOWN = 40
 TURNED_ACROSS = 72
 # The effect extent Word writes for a turn by 90 degrees of a picture of 144 x 72 pt.
@@ -13602,6 +14054,722 @@ def picture_turned(mode: int = 15) -> Doc:
         run_default_fonts=LIBERATION_FONTS,
         media=(PATTERN_PICTURE,),
         last_section=section(size=LETTER),
+    )
+
+
+# The angle from which a picture's frame is turned with it (#788): E-picture-turned shows the
+# frame of 144 x 72 pt as it was at 30 degrees and turned at 90. In line, a line is 36 pt high
+# or more with the frame as it was, 72 or more with it turned.
+TURNED_ANGLES = (1, 30, 40, 44, 44.9, 45, 45.1, 46, 50, 60, 89, 91, 134, 135, 136, 150, 224, 225,
+                 226, 314, 315, 316, -45, -46)
+
+
+def picture_turned_angles() -> Doc:
+    body = ""
+    for n, angle in enumerate(TURNED_ANGLES, 1):
+        turn = f' rot="{round(angle * 60000)}"'
+        picture = picture_run(inline_drawing(
+            n, 72, 36, drawing_picture("image1.png", 72, 36, turn=turn)))
+        body += para(run(f"Case {n:02d}: in line, 72 x 36 pt, turned by {angle:g} degrees"),
+                     keep_next=True, page_break_before=n > 1 and n % 6 == 1)
+        body += para(run("Before ") + picture + run(" after"))
+    return Doc(
+        "E-picture-turned-angles",
+        "The room a picture in line takes when it is turned by 1 to 316 degrees and by "
+        "negative angles: from which angle on Word turns its frame",
+        body + para(run("End of the document.")),
+        media=(PATTERN_PICTURE,),
+    )
+
+
+# What a crop hides of an EMF or a WMF picture (#978): whether the PDF Word makes still holds the
+# points of a line or a filled shape past the crop's edge. The PDF's paths tell the shapes of
+# the drawing by their colours; both pictures hold the same one, 3600 x 1800 units, 20 to the
+# point, and every frame keeps that scale, so that a point (x, y) stands x / 20 pt right of and
+# y / 20 pt below the top left corner of the whole picture, which a crop puts to the left of its
+# frame or above it. The edges are x = 1800 for one crop, x = 1080 and y = 450 for the other.
+# On the grey page of a reference the polygon that others lie on is lighter than each of them.
+CROP_SIZE = (3600, 1800)
+CROP_LINE = 40  # The width of the lines; no point is nearer to an edge than 60.
+CROP_SHAPES = (
+    # (what both crops make of it, line or polygon, its colour, its points), in the order drawn
+    ("crossing", "polygon", "80B0F0",
+     ((400, 1020), (1480, 380), (2300, 860), (2060, 1640), (860, 1700))),
+    ("crossing", "line", "E02020",
+     ((180, 1500), (700, 240), (1240, 1160), (1640, 300), (2150, 980), (2750, 560),
+      (3440, 1420))),
+    ("hidden", "line", "20A040", ((1940, 120), (2560, 340))),
+    ("hidden", "polygon", "E0A000", ((2760, 380), (3060, 90), (3380, 300))),
+    ("visible", "line", "8020C0", ((1180, 1420), (1700, 1560))),
+    ("visible", "polygon", "00A0C0", ((1500, 760), (1720, 1000), (1460, 1240))),
+)
+# What is cropped off the sides, in percent.
+CROPS = (("not cropped", {}), ("the right half cropped off", {"r": 50}),
+         ("the left 30 % and the upper 25 % cropped off", {"l": 30, "t": 25}))
+
+
+def color_ref(color: str) -> int:
+    """A colour RRGGBB as a COLORREF (0x00BBGGRR), as both formats write it."""
+    return int.from_bytes(bytes.fromhex(color), "little")
+
+
+def crop_emf() -> bytes:
+    """The drawing of CROP_SHAPES as an EMF picture, on a device of exactly 1440 pixels an inch,
+    with the records GDI writes for short coordinates."""
+    records = []
+    for n, (_, kind, color, points) in enumerate(CROP_SHAPES, 1):
+        if kind == "line":
+            # EMR_CREATEPEN (38): index, PS_SOLID, width (x, y), colour.
+            records.append(emf_record(38, struct.pack("<IIiiI", n, 0, CROP_LINE, 0,
+                                                      color_ref(color))))
+            draw = 87  # EMR_POLYLINE16
+        else:
+            # EMR_CREATEBRUSHINDIRECT, and the null pen, a stock object, for no outline.
+            records += [emf_record(39, struct.pack("<IIII", n, 0, color_ref(color), 0)),
+                        emf_record(37, struct.pack("<I", 0x80000008))]
+            draw = 86  # EMR_POLYGON16
+        xs, ys = zip(*points)
+        records += [emf_record(37, struct.pack("<I", n)), emf_record(draw, struct.pack(
+            f"<4iI{2 * len(points)}h", min(xs), min(ys), max(xs), max(ys), len(points),
+            *itertools.chain(*points)))]
+    return emf_file(records, *CROP_SIZE, handles=len(CROP_SHAPES) + 1, per_inch=1440,
+                    device=(14400, 14400, 254, 254))
+
+
+def crop_wmf() -> bytes:
+    """The drawing of CROP_SHAPES as a placeable WMF picture."""
+    records = [wmf_record(0x02FA, 5, 0, 0, 0, 0)]  # META_CREATEPENINDIRECT PS_NULL, object 0
+    for n, (_, kind, color, points) in enumerate(CROP_SHAPES, 1):
+        words = color_ref(color) & 0xFFFF, color_ref(color) >> 16
+        if kind == "line":
+            records.append(wmf_record(0x02FA, 0, CROP_LINE, 0, *words))  # PS_SOLID
+        else:
+            records += [wmf_record(0x02FC, 0, *words, 0),  # META_CREATEBRUSHINDIRECT
+                        wmf_record(0x012D, 0)]  # META_SELECTOBJECT the null pen
+        records += [wmf_record(0x012D, n),
+                    # META_POLYLINE or META_POLYGON: how many points, then each as x, y.
+                    wmf_record(0x0325 if kind == "line" else 0x0324, len(points),
+                               *itertools.chain(*points))]
+    return wmf_file(records, *CROP_SIZE, objects=len(CROP_SHAPES) + 1)
+
+
+def picture_crop_metafile() -> Doc:
+    media = (("image1.emf", crop_emf()), ("image2.wmf", crop_wmf()))
+    body, n = "", 0
+    for name, _ in media:
+        for said, crop in CROPS:
+            n += 1
+            width = CROP_SIZE[0] / 20 * (100 - crop.get("l", 0) - crop.get("r", 0)) / 100
+            height = CROP_SIZE[1] / 20 * (100 - crop.get("t", 0)) / 100
+            sides = "".join(f' {side}="{percent * 1000}"' for side, percent in crop.items())
+            body += labelled_case(n, f"{name[-3:].upper()}, {said}", space=spacing(before=6))
+            body += para(picture_run(inline_drawing(n, width, height, drawing_picture(
+                name, width, height, crop=f"<a:srcRect{sides}/>" if crop else ""))))
+    shapes = {}
+    for which, kind, color, points in CROP_SHAPES:
+        shapes.setdefault(which, []).append(
+            f"{kind} {color} " + " ".join(f"{x},{y}" for x, y in points))
+    return Doc(
+        "E-picture-crop-metafile",
+        "Whether the PDF Word makes still holds the points of lines and filled polygons that a "
+        "crop of an EMF or WMF picture in line hides: one drawing of 3600 x 1800 units, 20 to "
+        "the point, in each format, not cropped, with the right half and with the left 30 % and "
+        "the upper 25 % cropped off, always in the same scale. Its shapes, by colour, with "
+        f"their points, lines {CROP_LINE} units wide, polygons without an outline: "
+        + "; ".join(f"{said} {' and '.join(shapes[which])}" for which, said in (
+            ("crossing", "crossing every edge,"), ("hidden", "hidden by both crops,"),
+            ("visible", "visible in both,"))),
+        body + para(run("End of the document.")),
+        run_default_fonts=LIBERATION_FONTS,
+        media=media,
+    )
+
+
+# The font Word takes for one that is missing (#843). Word's references show two cases: the
+# other name the font table gives (w:altName; Calibri for Public Sans in
+# tests/corpus/business/form-gsa-dira-dias-template), and Times New Roman for a font of unknown
+# design (w:family auto; Helvetica Neue in contract-hhs-teaming-agreement). Every font here but
+# the names of real ones is invented, one for each case, and no two cases give the same other
+# name. The PDF comes from the copy Word saves first, and Word may write another name of its own
+# into an entry: in the re-saved copies of those two documents it did so for two of the three
+# missing fonts whose entries have no w:sig (one of the two shared its other name with the
+# third), and for none with one. So the entries here have a w:sig unless the label says
+# otherwise, and the re-saved copy's font table is read beside the PDF's fonts.
+MISSING_SAMPLE = "ABCXYZ 0123456789 mill"
+CYRILLIC_SAMPLE = "АБВГДЖЩ 0123456789 жщю"
+CHINESE_SAMPLE = "中文字体测试 ABC 0123456789"
+PANOSE = {
+    "Arial": "020B0604020202020204", "Times New Roman": "02020603050405020304",
+    "Courier New": "02070309020205020404", "Calibri": "020F0502020204030204",
+    "Georgia": "02040502050405020303", "Comic Sans MS": "030F0702030302020204",
+    "no font (all 0)": "00000000000000000000",
+}
+
+
+# The Unicode ranges and code pages (w:sig) of a font of each character set: Latin; Cyrillic
+# besides; Chinese besides; the code page of symbols.
+SIGNATURES = {
+    "00": ("00000003", "00000000", "00000001"), "CC": ("00000203", "00000000", "00000005"),
+    "86": ("00000003", "08000000", "00040001"), "02": ("00000000", "00000000", "80000000"),
+}
+
+
+def font_entry(family: str | None = None, pitch: str | None = "variable", *,
+               alt: str | None = None, panose: str | None = None,
+               charset: str | None = "00", sig: bool = True) -> str:
+    """The children of a w:font in the order of CT_Font."""
+    values = (("altName", alt), ("panose1", panose and PANOSE[panose]), ("charset", charset),
+              ("family", family), ("pitch", pitch))
+    usb0, usb1, csb0 = SIGNATURES[charset or "00"]
+    return "".join(f'<w:{name} w:val="{attr(value)}"/>' for name, value in values
+                   if value is not None) + (
+        f'<w:sig w:usb0="{usb0}" w:usb1="{usb1}" w:usb2="00000000" w:usb3="00000000" '
+        f'w:csb0="{csb0}" w:csb1="00000000"/>' if sig else "")
+
+
+def said_of(family: str | None, pitch: str | None) -> str:
+    return f"w:family {family or 'not written'}, w:pitch {pitch or 'not written'}"
+
+
+def missing_font_cases() -> list[tuple[str, str | None, str | None, str]]:
+    """(what the label says, the font's name or None for an invented one, the children of its
+    entry or None for no entry, the text)."""
+    cases: list[tuple[str, str | None, str | None, str]] = []
+
+    def add(said: str, entry: str | None, name: str | None = None,
+            sample: str = MISSING_SAMPLE) -> None:
+        cases.append((said, name, entry, sample))
+
+    # The design the table gives.
+    for family in ("swiss", "roman", "modern", "script", "decorative", "auto"):
+        for pitch in ("variable", "fixed", "default"):
+            add(said_of(family, pitch), font_entry(family, pitch))
+    add(said_of(None, "variable"), font_entry(None))
+    add(said_of("swiss", None), font_entry("swiss", None))
+    add(said_of("swiss", "variable") + ", no w:charset", font_entry("swiss", charset=None))
+    for family in ("swiss", "roman", "modern", "script", "decorative", "auto"):
+        add(said_of(family, "variable") + ", no w:sig", font_entry(family, sig=False))
+    add(said_of("auto", "default") + ", no w:sig", font_entry("auto", "default", sig=False))
+    add("an empty entry", "")
+    add("no entry in the font table", None)
+    # Another name beside the design.
+    for family, alt, sig in (
+            ("roman", "Arial", True), ("swiss", "Times New Roman", True),
+            ("swiss", "Courier New", True), ("swiss", "Other Face {}", True),
+            ("roman", "Other Face {}", True), ("auto", "Other Face {}", True),
+            ("auto", "Calibri", True), ("auto", "Other Face {},Arial", True),
+            ("auto", "Other Face {}, Arial", True), ("auto", "Arial,Courier New", True),
+            ("swiss", "Other Face {};Courier New", True), ("auto", "Georgia", False),
+            ("roman", "Verdana", False), ("swiss", "Other Face {}", False)):
+        alt = alt.format(f"{len(cases) + 1:02d}")
+        add(f'{said_of(family, "variable")}, w:altName "{alt}"' + ("" if sig else ", no w:sig"),
+            font_entry(family, alt=alt, sig=sig))
+    # The shape PANOSE describes, of a font Windows has.
+    for family, of in (
+            ("swiss", "Arial"), ("swiss", "Times New Roman"), ("swiss", "Calibri"),
+            ("roman", "Arial"), ("roman", "Georgia"), ("auto", "Arial"),
+            ("auto", "Times New Roman"), ("auto", "Courier New"), ("script", "Comic Sans MS"),
+            ("auto", "no font (all 0)"), (None, "Arial")):
+        add(f'{said_of(family, "variable")}, w:panose1 of {of}', font_entry(family, panose=of))
+    # The character set, and text the font may not have.
+    for family, charset in (("swiss", "CC"), ("roman", "CC"), ("swiss", "00"), ("roman", "00"),
+                            ("auto", "00")):
+        add(f'{said_of(family, "variable")}, w:charset {charset}, Cyrillic text',
+            font_entry(family, charset=charset), sample=CYRILLIC_SAMPLE)
+    add("no entry in the font table, Cyrillic text", None, sample=CYRILLIC_SAMPLE)
+    add(said_of("swiss", "variable") + ", w:charset 02 (symbol)", font_entry("swiss", charset="02"))
+    # Names of real fonts, as other systems and PDF converters write them.
+    for name in ("Helvetica", "Helvetica Neue", "Times", "Courier", "Open Sans", "Roboto",
+                 "Arial Italic", "ArialMT", "Arial-BoldMT", "TimesNewRomanPSMT", "Calibri-Bold",
+                 "Myriad Pro"):
+        add(f'"{name}", no entry in the font table', None, name)
+    for name, family in (("Arial Bold", "roman"), ("Helvetica LT", "swiss"),
+                         ("Times LT", "roman"), ("Times New Roman Bold", "swiss")):
+        add(f'"{name}", {said_of(family, "variable")}', font_entry(family), name)
+    # East Asian text.
+    for family, pitch, charset in (("auto", "variable", "86"), ("modern", "fixed", "86"),
+                                   ("swiss", "variable", "86"), ("roman", "variable", "86"),
+                                   ("swiss", "variable", "00")):
+        add(f"{said_of(family, pitch)}, w:charset {charset}, Chinese text",
+            font_entry(family, pitch, charset=charset), sample=CHINESE_SAMPLE)
+    add(said_of("auto", "variable") + ', w:charset 86, w:altName "宋体", Chinese text',
+        font_entry("auto", alt="宋体", charset="86"), sample=CHINESE_SAMPLE)
+    add("no entry in the font table, Chinese text", None, sample=CHINESE_SAMPLE)
+    return cases
+
+
+# What decides between Calibri and Times New Roman for a missing font (#906). In
+# E-missing-fonts Word draws a font with w:family auto and w:pitch default in Calibri; in
+# business/contract-hhs-teaming-agreement it draws Helvetica Neue, with the same entry, in
+# Times New Roman. That document differs in the font's name, the theme (Calibri and Cambria,
+# none in E-missing-fonts), the default font (Arial, not Calibri) and the mode (14, not 15).
+MISSING_THEMES = {
+    # The end of the document's name: the theme's major and minor font, the default font.
+    "bare": (None, "Calibri"),
+    "bare-georgia": (None, "Georgia"),
+    "theme": (("Calibri", "Cambria"), "Calibri"),
+    "theme-arial": (("Calibri", "Cambria"), "Arial"),
+    "theme-georgia": (("Georgia", "Verdana"), "Calibri"),
+}
+# A symbol font Windows does not have, by three names: does Word draw it as one by its name
+# alone? Two of the documents ask, since a document has one entry for a font: what the label
+# says, and the entry.
+DINGBATS = ("ZapfDingbats", "Zapf Dingbats", "ITC Zapf Dingbats")
+DINGBATS_ENTRIES = {
+    "bare": ("no entry in the font table", None),
+    "bare-georgia": ("w:charset 00, the entry of case 04", font_entry("auto", "default")),
+}
+
+
+def missing_fonts_by_theme(which: str, mode: int) -> Doc:
+    theme, default = MISSING_THEMES[which]
+    plain = font_entry("auto", "default", sig=False)
+    cases = [
+        (f"{said_of('auto', 'default')}, no w:sig", "Absent Face A", plain),
+        ("the same entry", "Helvetica Neue", plain),
+        ("the same entry", "Noto Sans Symbols", plain),
+        ("the same entry with w:sig", "Absent Face B", font_entry("auto", "default")),
+        (said_of("swiss", "variable"), "Absent Face C", font_entry("swiss")),
+        (said_of("roman", "variable"), "Absent Face D", font_entry("roman")),
+        ("no entry in the font table", "Absent Face E", None),
+        ("no entry in the font table", "Noto Sans Display", None),
+        (f"w:altName \"Calibri\", {said_of('auto', 'default')}", "Absent Face F",
+         font_entry("auto", "default", alt="Calibri")),
+    ]
+    dingbats = ""
+    if which in DINGBATS_ENTRIES:
+        said, entry = DINGBATS_ENTRIES[which]
+        cases += [(said, name, entry) for name in DINGBATS]
+        dingbats = (", and ZapfDingbats, Zapf Dingbats and ITC Zapf Dingbats "
+                    + ("with one of the Latin character set" if entry else "without one"))
+    body = "".join(labelled_case(n, f'"{name}", {said}') + para(run(MISSING_SAMPLE, name))
+                   for n, (said, name, _) in enumerate(cases, 1))
+    said_theme = f"a theme of {theme[0]} and {theme[1]}" if theme else "no theme part"
+    return Doc(
+        f"E-missing-fonts-{which}{'' if mode == 15 else f'-{mode}'}",
+        f"The font Word takes for a missing one in a document with {said_theme} and {default} "
+        "as the default font: Helvetica Neue, Noto Sans Symbols and invented names with the "
+        f"same font table entry, and names without an entry{dingbats}; in compatibility mode "
+        f"{mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+        theme=theme is not None,
+        theme_latin_fonts=theme,
+        run_default_fonts=" ".join(f'w:{slot}="{default}"'
+                                   for slot in ("ascii", "hAnsi", "eastAsia", "cs")),
+        font_entries=tuple((name, entry) for _, name, entry in cases),
+    )
+
+
+def missing_fonts() -> Doc:
+    body, entries = "", []
+    for n, (said, name, entry, sample) in enumerate(missing_font_cases(), 1):
+        name = name or f"Absent Face {n:02d}"
+        entries.append((name, entry))
+        body += labelled_case(n, said) + para(run(sample, name))
+    return Doc(
+        "E-missing-fonts",
+        "The font Word takes for one that is missing, by what the font table says of it: "
+        "w:family and w:pitch, w:altName, w:panose1, w:charset, or no entry at all; with Latin, "
+        "Cyrillic and Chinese text, in fonts of invented names and in names of real fonts that "
+        "other systems and PDF converters write; labels in Calibri",
+        body,
+        font_entries=tuple(entries),
+    )
+
+
+# Lines of a list label and an inline picture, and lines of several low pictures (#845).
+LABEL_SIZES = (11, 12, 20)
+LOW_PICTURES = (5, 9, 10, 12, 14, 20)
+LOW_MEDIA = (("image1.png", grey_png(96, 16)),)
+
+
+def low_picture(n: int, height: float, across: float = 72, size: float | None = None) -> str:
+    """An inline picture in a run of its own, of this size when one is given."""
+    return picture_run(inline_drawing(n, across, height,
+                                      drawing_picture("image1.png", across, height)),
+                       props_of(None, size))
+
+
+def label_picture_line(mode: int) -> Doc:
+    numbering = "".join(
+        abstract_num(k, f"5C3A02{k:02X}", [label_level(props_of(None, size))])
+        for k, size in enumerate(LABEL_SIZES))
+    numbering += "".join(num(k + 1, k) for k in range(len(LABEL_SIZES)))
+    body, n, pictures = "", 0, 0
+    for in_cell in (False, True):
+        for k, size in enumerate(LABEL_SIZES):
+            for height in LOW_PICTURES:
+                n += 1
+                pictures += 1
+                where = "in a cell" if in_cell else "in the body"
+                item = para(low_picture(pictures, height), list_item=(k + 1, 0), keep_next=True)
+                body += labelled_case(n, f"{where}, a label of {size} pt, a picture {height} pt "
+                                         "tall and no text")
+                if in_cell:
+                    item = rule_table([[cell(item, width(TEXT_W // 2, "dxa"))]], [TEXT_W // 2],
+                                      tbl_w=(TEXT_W // 2, "dxa"), fixed=True)
+                body += item + para(run(f"After case {n:02d}."))
+    # Two pictures of 200 pt fill a line of 451 pt.
+    for height in (5, 10, 14):
+        for said, gap in (("that wrap, two to a line", ""),
+                          ("each but the last before a line break", line_break_run())):
+            n += 1
+            content = gap.join(low_picture(pictures + k, height, 200) for k in range(1, 5))
+            pictures += 4
+            body += labelled_case(n, f"four pictures {height} pt tall {said}")
+            body += para(content, keep_next=True) + para(run(f"After case {n:02d}."))
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-label-picture-line{suffix}",
+        "How tall Word makes a line that holds a list label of 11, 12 or 20 pt and an inline "
+        "picture 5 to 20 pt tall and no text, in the body and in a table cell, and lines of "
+        "several low pictures that wrap or end with a line break; Liberation Sans 11 pt; in "
+        f"compatibility mode {mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+        numbering=numbering,
+        run_default_fonts=LIBERATION_FONTS,
+        media=LOW_MEDIA,
+    )
+
+
+# Multiple line spacing where several sizes make the line (#859): two pictures in runs of other
+# sizes, a picture whose run and paragraph mark have other sizes or beside text of another one,
+# a picture taller than its font's ascent and lower than its empty line, and text lowered
+# further than its font's ascent. One picture of the text's size is in E-line-multiple-picture.
+MIXED_LINES = (240, 276, 480)
+MIXED_PICTURES = (
+    # (the first picture's height and its run's size, the second's)
+    ((12, 36), (40, 11)), ((40, 36), (12, 11)), ((40, 11), (12, 36)), ((12, 11), (16, 36)),
+)
+# (what the label says, the picture's height, its run's size, the paragraph mark's, the text
+# beside it)
+SINGLE_PICTURES = (
+    ("picture 12 pt tall (run 11 pt), mark 36 pt", 12, 11, 36, ""),
+    ("picture 12 pt tall (run 36 pt), mark 11 pt", 12, 36, 11, ""),
+    ("picture 11 pt tall (run 11 pt), mark 11 pt", 11, 11, 11, ""),
+    ("picture 40 pt tall (run 36 pt), text 11 pt", 40, 36, 11, "Hxgp"),
+)
+LOWERED = 14
+
+
+def line_multiple_mixed(mode: int) -> Doc:
+    body, n, pictures = "", 0, 0
+
+    def add(said: str, content: str, value: int, mark: str | None = None) -> None:
+        nonlocal body, n
+        n += 1
+        body += labelled_case(n, f"w:line {value} auto ({value / 240:g} lines), {said}")
+        body += para(content, space=spacing(line=("auto", value)), keep_next=True, mark=mark)
+        body += para(run(f"After case {n:02d}."))
+
+    for value in MIXED_LINES:
+        for first, second in MIXED_PICTURES:
+            content = low_picture(pictures + 1, first[0], size=first[1])
+            content += low_picture(pictures + 2, second[0], size=second[1])
+            pictures += 2
+            add(f"pictures {first[0]} pt tall (run {first[1]} pt), {second[0]} pt tall "
+                f"(run {second[1]} pt)", content, value)
+        for said, height, size, mark, beside in SINGLE_PICTURES:
+            pictures += 1
+            content = low_picture(pictures, height, size=size)
+            if beside:
+                content += styled_run(beside, props_of(None, 11))
+            add(said, content, value, props_of(None, mark))
+        for font in ("Liberation Sans", "Times New Roman"):
+            family = props_of(font)
+            low = f'{family}<w:position w:val="{-half_points(LOWERED)}"/>'
+            for said, props, mark in (
+                    ("not lowered (to compare)", family, family),
+                    (f"lowered {LOWERED} pt", low, family),
+                    (f"lowered {LOWERED} pt with its mark", low, low)):
+                add(f"{font} 11 pt, {said}", styled_run("Hxgp", props), value, mark)
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-line-multiple-mixed{suffix}",
+        "How tall Word makes lines of 1, 1.15 and 2 lines that hold two inline pictures of other "
+        "heights in runs of 11 and 36 pt, one picture with its run, the paragraph mark or the "
+        "text beside it of another size, or text lowered by w:position further than its font's "
+        f"ascent; Liberation Sans 11 pt; in compatibility mode {mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+        run_default_fonts=LIBERATION_FONTS,
+        media=LOW_MEDIA,
+    )
+
+
+# Double, thick and heavy underlines at more sizes and in more fonts (#798). E-underline and
+# E-underline-24 show them at 11 and 24 pt in Calibri alone.
+UNDERLINE_SIZES = (6, 8, 9, 10, 12, 14, 16, 18, 20, 28, 36, 48, 72)
+UNDERLINE_KINDS = ("double", "thick", "wavyDouble")
+HEAVY_KINDS = ("dottedHeavy", "dashedHeavy", "dashLongHeavy", "dashDotHeavy",
+               "dashDotDotHeavy", "wavyHeavy")
+# The space after each sample, in points, which keeps its strokes off the next label.
+UNDERLINE_ROOM = 18
+
+
+def underline_sizes() -> Doc:
+    body, n = "", 0
+
+    def add(said: str, kinds: tuple[str, ...], font: str, size: float) -> None:
+        nonlocal body, n
+        n += 1
+        plain = props_of(font, size)
+        samples = styled_run(" ", plain).join(
+            styled_run("Hxg", plain + underline_props(kind)) for kind in kinds)
+        body += labelled_case(n, f"{said} at {size} pt in {font}")
+        body += para(samples, space=spacing(after=UNDERLINE_ROOM))
+
+    three = ", ".join(UNDERLINE_KINDS)
+    for size in UNDERLINE_SIZES:
+        add(three, UNDERLINE_KINDS, "Calibri", size)
+    for font in ("Liberation Sans", "Noto Sans"):
+        for size in (11, 24, 48):
+            add(three, UNDERLINE_KINDS, font, size)
+    for size in (8, 16, 36):
+        for kinds in (HEAVY_KINDS[:3], HEAVY_KINDS[3:]):
+            add(", ".join(kinds), kinds, "Calibri", size)
+    for kind in ("double", "thick"):
+        n += 1
+        body += labelled_case(n, f"{kind} across runs of 11, 24 and 11 pt in Calibri")
+        body += para("".join(styled_run(value, props_of("Calibri", size) + underline_props(kind))
+                             for value, size in (("Hxg", 11), ("Hxg", 24), ("Hxg", 11))),
+                     space=spacing(after=UNDERLINE_ROOM))
+    return Doc(
+        "E-underline-sizes",
+        "Where Word draws double, thick and double wave underlines and how thick, at 6 to 72 pt "
+        "in Calibri and at 11, 24 and 48 pt in Liberation Sans and Noto Sans; the heavy kinds at "
+        "8, 16 and 36 pt; double and thick underline across runs of 11 and 24 pt",
+        body,
+    )
+
+
+# Two readings the references of batch 14 leave open (#740): whether a line ends inside a run of
+# a symbol font longer than a line, and in which font Word draws Greek and Cyrillic of a run
+# with w:hint eastAsia.
+def symbol_run_long() -> Doc:
+    words = "ABC xyz 0123 !?& "
+    cases = [
+        ("a run of the symbol font with spaces, longer than two lines", "", words * 11, True),
+        ("the same after a word in Calibri", "Before ", words * 11, True),
+        ("a run that fits on a line of its own, after a word in Calibri", "Here is some text before ",
+         words * 4, True),
+        ("a run of the symbol font without spaces, longer than two lines", "",
+         words.replace(" ", "") * 12, True),
+        ("the text of case 01 in Noto Sans (to compare)", "", words * 11, False),
+    ]
+    body = "".join(
+        labelled_case(n, said) + para((run(before) if before else "")
+                                      + run(value.rstrip(), SYMBOL_FONT if symbol else "Noto Sans"))
+        for n, (said, before, value, symbol) in enumerate(cases, 1))
+    return Doc(
+        "E-symbol-run-long",
+        "Where Word ends the lines of a run in a symbol font (Officewright Test Symbol) that is "
+        "longer than a line, with and without spaces, alone and after a word in Calibri, and of "
+        "the same text in Noto Sans",
+        body,
+    )
+
+
+HINT_TEXT = "Ελληνικά Кириллица"
+
+
+def hint_east_asian_font() -> Doc:
+    body = ""
+    n = 0
+    for east in ("SimSun", "Malgun Gothic", "Times New Roman"):
+        for hint in ("eastAsia", None):
+            n += 1
+            slots = {"ascii": "Calibri", "hAnsi": "Calibri", "eastAsia": east, "cs": "Calibri"}
+            if hint:
+                slots["hint"] = hint
+            said = f'w:hint="{hint}"' if hint else "no w:hint"
+            body += labelled_case(n, f'w:eastAsia="{east}", {said}')
+            body += para(slot_run(HINT_TEXT, slots))
+    return Doc(
+        "E-hint-east-asian-font",
+        "The font and the width in which Word draws Greek and Cyrillic text of a run with and "
+        "without w:hint eastAsia whose East Asian font is SimSun, Malgun Gothic or Times New "
+        "Roman and whose other fonts are Calibri",
+        body,
+    )
+
+
+# Footnotes beside the text that goes on (#901). As in the other footnote documents, the page
+# holds 697.9 pt; the lines of the text are exactly 12 pt tall and those of the notes exactly
+# 13 pt, so that only the separators, a line of the 11 pt default text (about 13.4 pt), depend
+# on a font.
+NOTE_LINE_13, NOTE_SEPARATOR = 13, 13.4
+# The table of E-footnote-rest-header-rows: a first row of three lines of 18 pt and a second of
+# one line, each with a border of 0.5 pt above it.
+HEADER_LINE, HEADER_LINES = 18, 3
+FIRST_ROWS = HEADER_LINE * HEADER_LINES + 12 + 2 * 0.5
+# (lines of the note, whether the first row is a header row). The first page holds 8 lines of
+# the note and 6 pt more, the second 52 and nothing else, and the third the rest: 49, 48 and
+# 46 lines leave 47.5, 60.5 and 86.5 pt beside them, where the header row takes 54.5 pt.
+REST_HEADER_CASES = [(109, True), (108, True), (106, True), (109, False)]
+REST_FIRST_PAGE = 8
+
+
+def footnote_rest_header_rows(mode: int = 15) -> Doc:
+    room = NOTE_SEPARATOR + REST_FIRST_PAGE * NOTE_LINE_13 + 6
+    body, footnotes = "", []
+    for n, (count, header) in enumerate(REST_HEADER_CASES, 1):
+        name = "repeated header row" if header else "first row, not repeated"
+        first = para(lines([f"Case {n:02d} {name}, line {k}"
+                            for k in range(1, HEADER_LINES + 1)]),
+                     space=spacing(line=("exact", HEADER_LINE)), widow_control=False)
+        second = page_para(run(f"Case {n:02d} row 2 holds a reference") + note_reference(n),
+                           widow_control=False)
+        third = page_para(lines([f"Case {n:02d} row 3, line {k}" for k in range(1, 7)]),
+                          widow_control=False)
+        rows = [([cell(first)], "<w:tblHeader/>") if header else [cell(first)],
+                [cell(second)], [cell(third)]]
+        body += (page_para(run(f"Case {n:02d}: a {count}-line note from row 2; "
+                               + ("row 1 repeats as a header row" if header
+                                  else "row 1 is no header row")),
+                           page_break_before=n > 1)
+                 + spacer(round(BODY_HEIGHT - 12 - FIRST_ROWS - room, 2))
+                 + rule_table(rows, [TEXT_W], tbl_w=(TEXT_W, "dxa"), fixed=True)
+                 + page_para(run(f"Case {n:02d}: the line after the table")))
+        footnotes.append(note(note_lines(f"Footnote {n}", count), widow_control=False,
+                              space=spacing(line=("exact", NOTE_LINE_13))))
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-footnote-rest-header-rows{suffix}",
+        "A table whose second row references a footnote that goes on over the next two pages, "
+        "the first of them full of it: whether the rows after it go on beside the rest of the "
+        "note, and below a repeated header row, where the rest leaves less than the header "
+        "row, the header row alone, and the header row and two lines; and without a header "
+        f"row; in compatibility mode {mode}",
+        body + page_para(run("End of the document.")),
+        footnotes=tuple(footnotes),
+        mode=mode,
+    )
+
+
+# The cases of E-footnote-whole-then-line: (lines of the note, the room in points that the
+# reference line, the separator and the whole note leave, widow control of the paragraph).
+WHOLE_NOTE_CASES = [(4, 6, True), (4, 6, False), (4, 18, True), (1, 6, True)]
+
+
+def footnote_whole_then_line(mode: int = 15) -> Doc:
+    body, footnotes = "", []
+    for n, (count, left, widow) in enumerate(WHOLE_NOTE_CASES, 1):
+        br = line_break_run()
+        three = page_para(
+            run(f"Case {n:02d} paragraph, line 1") + br
+            + run(f"Case {n:02d} paragraph, line 2 holds a reference") + note_reference(n) + br
+            + run(f"Case {n:02d} paragraph, line 3"),
+            widow_control=None if widow else False)
+        body += (page_para(run(f"Case {n:02d}: a {count}-line note that leaves {left} pt below "
+                               f"line 2 of 3, widow control {'on' if widow else 'off'}"),
+                           page_break_before=n > 1)
+                 + spacer(round(BODY_HEIGHT - 3 * 12 - NOTE_SEPARATOR
+                                - count * NOTE_LINE_13 - left, 2))
+                 + three
+                 + tall_line(f"Case {n:02d}: after the paragraph, a line 48 pt tall"))
+        footnotes.append(note(note_lines(f"Footnote {n}", count),
+                              space=spacing(line=("exact", NOTE_LINE_13))))
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-footnote-whole-then-line{suffix}",
+        "A footnote from the second of three lines that fits whole below it with 6 pt left, "
+        "less than the third line: whether Word cuts the note to keep the third line, moves "
+        "the paragraph or lets the third line go on alone, with and without widow control; "
+        "with room for the third line, and with a note of one line, which cannot be cut; in "
+        f"compatibility mode {mode}",
+        body + page_para(run("End of the document.")),
+        footnotes=tuple(footnotes),
+        mode=mode,
+    )
+
+
+# The height of a line that holds an East Asian font (#897). Every line but the case's own is
+# Times New Roman 12 pt in single spacing, the label above the case and the line after it, so
+# that the room above and below the baseline can be read apart. A line break has the font and
+# the size of its line, which it would else make taller.
+BALLOT_BOX, SQUARE = "\u2610", "\u25a1"
+LINE_LATIN, LINE_CJK = "Hxgy 0123", "\u4e00\u5341\u56fd\u65e5"
+EAST_ASIAN_LINE_FONTS = ("MS Gothic", "SimSun", "Yu Gothic")
+# The document grid of the second section: one line of Times New Roman 12 pt (13.8 pt) fits
+# into its 15 pt, one 1.3 times its size (15.6 pt) does not.
+EAST_ASIAN_GRID = '<w:docGrid w:type="lines" w:linePitch="300"/>'
+# The least heights of lines (w:lineRule atLeast) of a font that is 1 em high and whose lines
+# Word makes 1.3 em high: one between the two, which tells which of them it is compared with,
+# and one above both.
+EAST_ASIAN_LEAST = {12: (14, 20), 24: (28, 40)}
+
+
+def east_asian_line_cases(grid: bool) -> list[tuple]:
+    """(label, font, sample or "" for an empty paragraph, the first lines of three that hold the
+    sample, size in points), and for a least height of the lines that one after these; in the
+    grid only the cases of MS Gothic."""
+    cases: list[tuple] = []
+    where = " on the grid" if grid else ""
+    for size in (12, 24):
+        cases.append((f"{size} pt{where}, Times New Roman alone", None, "", 0, size))
+        samples = [("MS Gothic", BALLOT_BOX, "a ballot box")]
+        if not grid:
+            samples += [(font, SQUARE, "a square") for font in EAST_ASIAN_LINE_FONTS]
+        for font, sample, what in samples:
+            for held, lines_ in ((1, "line 1"), (3, "lines 1 to 3")):
+                cases.append((f"{size} pt{where}, {what} in {font} in {lines_}",
+                              font, sample, held, size))
+        for font in EAST_ASIAN_LINE_FONTS[:1] if grid else EAST_ASIAN_LINE_FONTS:
+            for sample, what in ((LINE_LATIN, "Latin"), (LINE_CJK, "Han")):
+                cases.append((f"{size} pt{where}, only {what} text in {font}",
+                              font, sample, 0, size))
+    for size, least in () if grid else EAST_ASIAN_LEAST.items():
+        for font in EAST_ASIAN_LINE_FONTS[:2]:
+            cases.append((f"{size} pt, an empty paragraph in {font}", font, "", 0, size))
+            cases += [(f"{size} pt, only Han text in {font}, lines of at least {points} pt",
+                       font, LINE_CJK, 0, size, points) for points in least]
+    return cases
+
+
+def line_east_asian_fonts(mode: int = 15) -> Doc:
+    times = dict.fromkeys(("ascii", "hAnsi", "eastAsia", "cs"), "Times New Roman")
+
+    def case(n: int, font: str | None, sample: str, held: int, size: float,
+             least: float | None = None) -> str:
+        slots = dict.fromkeys(("ascii", "hAnsi", "eastAsia", "cs"), font or "")
+        slots["hint"] = "eastAsia"
+        alone = font is not None and held == 0
+        content = []
+        for k in range(1, 4):
+            here = slot_run(sample, slots, size=size) if alone or k <= held else ""
+            content.append(here if alone else here + slot_run(f" line {k}", times, size=size))
+        # The paragraph mark is in the last line, so it has the font of the line's text.
+        mark = rpr(font if alone else "Times New Roman", size)
+        content = f"<w:r>{mark}<w:br/></w:r>".join(content) if sample or font is None else ""
+        return (para(content, keep_next=True, keep_lines=True,
+                     space=spacing(line=("atLeast", least)) if least else "",
+                     mark=mark.removeprefix("<w:rPr>").removesuffix("</w:rPr>"))
+                + para(run(f"After case {n:02d}.")))
+
+    plain, on_grid = east_asian_line_cases(False), east_asian_line_cases(True)
+    body = ""
+    for n, (label, *values) in enumerate(plain + on_grid, 1):
+        body += labelled_case(n, label) + case(n, *values)
+        if n == len(plain):
+            body += para(run("The next section has a document grid of lines of 15 pt."),
+                         sect=section())
+    suffix = "" if mode == 15 else f"-{mode}"
+    return Doc(
+        f"E-line-east-asian-fonts{suffix}",
+        "The height of lines of single spacing that hold MS Gothic, SimSun or Yu Gothic, a "
+        "ballot box or a square beside Times New Roman in the first line of three or in all, "
+        "and lines of nothing else, an empty paragraph, and lines of at least 14 and 20 or 28 "
+        "and 40 pt, at 12 and 24 pt, and those of MS Gothic on a document "
+        "grid of lines of 15 pt: how much taller than the font the line is, and how much of "
+        f"it is above the baseline; in compatibility mode {mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+        run_default_fonts=" ".join(f'w:{slot}="{font}"' for slot, font in times.items()),
+        run_default_size=12,
+        last_section=section(grid=EAST_ASIAN_GRID),
     )
 
 
@@ -13872,7 +15040,6 @@ def documents() -> list[Doc]:
         char_scale_zero(),
         value_line_negative(),
         value_ilvl_high(),
-        value_outline_level(),
         value_hanging_negative(),
         value_spacing_minus_one(),
         value_theme_tint_short(),
@@ -13881,9 +15048,6 @@ def documents() -> list[Doc]:
         style_id_missing(),
         style_type_unknown(),
         color_hash(),
-        sectpr_in_cell(),
-        whitespace_pos_offset(),
-        whitespace_align(),
         whitespace_compat(),
         tab_leader_no_underscore(),
         *(theme_font_lang(*language) for language in THEME_LANGUAGES),
@@ -13905,12 +15069,14 @@ def documents() -> list[Doc]:
         object_line_height(14, False),
         object_line_height(14, True),
         break_clear(),
+        *(break_clear_objects(mode) for mode in (15, 14)),
         table_vmerge_exact_margins(),
         columns_notes(),
         columns_keep(15),
         columns_keep(14),
         columns_objects(),
         tables_joined_formats(),
+        tables_joined_bands(),
         table_float_text(15),
         table_float_text(14),
         table_float_pages(15),
@@ -13945,13 +15111,27 @@ def documents() -> list[Doc]:
         autospacing_first(15),
         autospacing_first(14),
         tab_decimal_cell(),
+        *(tab_decimal_place(mode) for mode in (15, 14, 12, 11)),
         *(list_break_first(mode) for mode in (15, 14, 12)),
         *(cell_widow(mode) for mode in (15, 14, 12, 11)),
+        *(cell_keep_next(mode) for mode in (15, 14)),
+        rule_attributes(),
         line_multiple_picture(15),
         line_multiple_picture(14),
         line_gap_object(),
         rule_cell_width(),
         header_cut_room_2(),
+        header_cut_footer(True),
+        header_cut_footer(False),
+        *(east_asian_spacing(defaults, theme, font) for defaults in ("zh-CN", "en-US")
+          for theme in ("zh-CN", "en-US") for font in ("SimSun", "Calibri")),
+        east_asian_spacing("zh-CN", "zh-CN", "SimSun", compress=False),
+        east_asian_latin_space(),
+        justify_soft_hyphen(),
+        east_asian_hanging(),
+        east_asian_hanging(compress=False),
+        number_formats_chinese(),
+        number_formats_chinese_large(),
         hangul_break(),
         lowered_foot_measure(),
         anchor_character_letter(),
@@ -13961,6 +15141,25 @@ def documents() -> list[Doc]:
         anchor_inside_strip(True),
         picture_turned(15),
         picture_turned(14),
+        picture_turned_angles(),
+        missing_fonts(),
+        *(missing_fonts_by_theme(which, mode) for which in MISSING_THEMES for mode in (15, 14)),
+        label_picture_line(15),
+        label_picture_line(14),
+        line_multiple_picture(12),
+        line_multiple_picture(11),
+        line_multiple_picture(14, no_leading=True),
+        line_multiple_mixed(15),
+        line_multiple_mixed(14),
+        underline_sizes(),
+        symbol_run_long(),
+        hint_east_asian_font(),
+        footnote_rest_header_rows(15),
+        footnote_rest_header_rows(14),
+        footnote_whole_then_line(15),
+        footnote_whole_then_line(14),
+        *(line_east_asian_fonts(mode) for mode in (15, 14, 12, 11)),
+        picture_crop_metafile(),
     ]
 
 
@@ -14197,6 +15396,115 @@ def break_clear() -> Doc:
     )
 
 
+# Horizontal rules that are not standard ones or ask no share of the width (#803): in Word's
+# reference of E-rule-cell-width every rule has o:hrstd "t" and none o:hrpct 0, and Word ignores
+# the width in the style. That width, 60 pt, is no share of the text's or the cell's.
+RULE_ATTRIBUTES = [
+    # (o:hrstd, o:hrpct, the width in the style, o:hralign), None for an attribute left out
+    (std, share, points, "center") for std in ("t", None, "f") for share in (None, 0, 500)
+    for points in (0, 60)
+] + [(std, share, 60, align) for std in ("t", None) for share in (0, 500)
+     for align in ("left", "right", None)]
+
+
+def rule_attributes() -> Doc:
+    def rule(n: int, place: str, std: str | None, share: int | None, points: int,
+             align: str | None) -> str:
+        attrs = "".join(f' o:{name}="{value}"' for name, value in (
+            ("hrpct", share), ("hralign", align), ("hrstd", std)) if value is not None)
+        style = f"width:{points}pt;height:1.5pt" if points else "width:0;height:1.5pt"
+        return para(f'<w:r><w:pict><v:rect id="_x0000_i{1000 + 2 * n + (place == "cell")}" '
+                    f'style="{style}"{attrs} o:hr="t" fillcolor="#a0a0a0" stroked="f"/>'
+                    "</w:pict></w:r>")
+
+    body = ""
+    for n, (std, share, points, align) in enumerate(RULE_ATTRIBUTES, 1):
+        said = ", ".join(f"{name} {'not written' if value is None else value}" for name, value in (
+            ("o:hrstd", std), ("o:hrpct", share), ("width", f"{points} pt"), ("o:hralign", align)))
+        body += labelled_case(n, said)
+        body += rule(n, "body", std, share, points, align)
+        body += rule_table([[cell(rule(n, "cell", std, share, points, align),
+                                  width(4000, "dxa"))]], [4000], tbl_w=(4000, "dxa"), fixed=True)
+        body += para(space=spacing(line=("exact", 6)))
+    return Doc(
+        "E-rule-attributes",
+        "The width and place of a horizontal rule (VML o:hr) that is a standard one (o:hrstd), "
+        "not one or does not say, with o:hrpct not written, 0 and 500, without a width and with "
+        "one of 60 pt, and aligned left, centre and right, in the body and in a cell of 200 pt",
+        body + para(run("End of the document.")),
+    )
+
+
+# What E-break-clear leaves out (#624): the distance below an object, tight and
+# through wrapping, objects of the paragraph before, a table cell, and older modes. The first
+# picture is 90 pt high; with its distance of 14 pt below it, or with the lower half of its
+# polygon cut away, line 2 starts elsewhere if the break looks at more than the frame. Two cases
+# fit on a page wherever the breaks put their lines.
+UPPER_HALF = ((0, 0), (0, 10800), (21600, 10800), (21600, 0), (0, 0))
+
+
+def break_clear_objects(mode: int = 15) -> Doc:
+    def picture(n: int, side: str, height: float, wrap: str,
+                dist: tuple[float, float, float, float] = (0, 0, 9, 9)) -> str:
+        across = ("column", 0.0) if side == "left" else ("column", "right")
+        return picture_run(anchored_drawing(
+            n, 100, height, drawing_picture("image1.png", 100, height), across=across,
+            down=("paragraph", 0), wrap=wrap, dist=dist))
+
+    # No distance above: it would move the label of the case.
+    square, far = wrap_square(), (0, 14, 9, 9)
+    # (what the label says, the picture's wrapping and distances, the break's kind)
+    objects = [
+        ("square, distB 14 pt", square, far),
+        ("tight, its polygon the whole picture", wrap_tight(WHOLE, False), (0, 0, 9, 9)),
+        ("tight, its polygon the upper half", wrap_tight(UPPER_HALF, True), (0, 0, 9, 9)),
+        ("through, its polygon the upper half",
+         wrap_tight(UPPER_HALF, True, element="wrapThrough"), (0, 0, 9, 9)),
+        ("top and bottom, distB 14 pt", TOP_AND_BOTTOM, far),
+    ]
+    # No line stands beside a picture wrapped top and bottom, so its break has nothing to clear.
+    control = " (a control: line 1 is below it)"
+    body = ""
+    n = 0
+
+    def label(what: str) -> str:
+        nonlocal n
+        n += 1
+        return para(run(f"Case {n:02d}: {what}"), page_break_before=n > 1 and n % 2 == 1)
+
+    def broken(*kinds: str) -> str:
+        return (run(f"C{n:02d} line 1") + "".join(map(clear_break, kinds))
+                + lines([f"C{n:02d} line {k}" for k in range(2, 9)]))
+
+    for what, wrap, dist in objects:
+        body += label(f"left picture, {what}; clear all"
+                      + control * (wrap == TOP_AND_BOTTOM))
+        body += para(picture(n, "left", 90, wrap, dist) + broken("all"))
+    body += label("left picture of the paragraph before, square; clear left")
+    body += para(picture(n, "left", 90, square) + run(f"C{n:02d} the anchor paragraph"))
+    body += para(broken("left"))
+    body += label("no object on the line's height; clear all")
+    body += para(broken("all"))
+    body += label("two breaks in a row beside a left picture; clear left, then all")
+    body += para(picture(n, "left", 90, square) + broken("left", "all"))
+    body += label("in a table cell, a square picture in the cell; clear all")
+    body += rule_table([[cell(para(picture(n, "left", 90, square) + broken("all"))),
+                         cell(para(run("beside")))]], [6000, 3000], tbl_w=(9000, "dxa"),
+                       fixed=True) + para()
+    suffix = "" if mode == 15 else f"-{mode}"
+    return exact_20_doc(
+        f"E-break-clear-objects{suffix}",
+        "Line breaks that clear (w:br w:clear) beside a picture with a distance below it, "
+        "with tight and through wrapping by the whole frame and by its upper half, with top and "
+        "bottom wrapping as a control, beside a picture of the paragraph before, with none, "
+        "twice in a row and in a table cell: where the next line starts; in compatibility mode "
+        f"{mode}",
+        body + para(run("End of the document.")),
+        media=(WRAP_PICTURE,),
+        mode=mode,
+    )
+
+
 def vmerge_margin_table(case: int, count: int, height: float, size: float | None,
                         table_bottom: int = 0, restart: int = 0, continued: int = 0,
                         others: int = 0) -> str:
@@ -14316,6 +15624,52 @@ def tables_joined_formats() -> Doc:
         "column and row band fills, the second in another style or none, with another "
         "w:tblLook, header rows or four columns, or under a first table of five rows: "
         "which fill Word gives each cell of the joined table",
+        body + para(run("End of the document.")),
+        styles=styles,
+    )
+
+
+# Column bands and more than two joined tables (#758), which E-tables-joined-formats leaves
+# out. The column bands' fills are their own, 8 levels or more from every other's; where a row
+# format and a column band meet, the row's is what a single table shows (case 05).
+JOINED_COLUMN_FILLS = (("band1Vert", "000000", "C7C7C7"), ("band2Vert", "000000", "F4F4F4"))
+
+
+def tables_joined_bands() -> Doc:
+    cases = [
+        ("three tables of 4 rows in style Joined",
+         "".join(joined_table(1, part) for part in (1, 2, 3))),
+        ("three tables, the second of one row",
+         joined_table(2, 1) + joined_table(2, 2, rows=1) + joined_table(2, 3)),
+        ("three tables, the second in style Columns",
+         joined_table(3, 1) + joined_table(3, 2, "Columns") + joined_table(3, 3)),
+        ("three tables, the last row of the joined table in one of a single row",
+         joined_table(4, 1) + joined_table(4, 2) + joined_table(4, 3, rows=1)),
+        ("one table of 5 columns in style Columns (to compare)",
+         joined_table(5, 1, "Columns", cols=5, rows=3)),
+        ("two tables in style Columns, of 5 and of 4 columns",
+         joined_table(6, 1, "Columns", cols=5, rows=3)
+         + joined_table(6, 2, "Columns", cols=4, rows=3)),
+        ("two tables in style Pairs, row bands of two rows, of 4 and 6 rows",
+         joined_table(7, 1, "Pairs") + joined_table(7, 2, "Pairs", rows=6)),
+        ("two tables in style Pairs, of 5 and 6 rows",
+         joined_table(8, 1, "Pairs", rows=5) + joined_table(8, 2, "Pairs", rows=6)),
+        ("two tables in style Pairs, the first one's w:tblLook with every condition off",
+         joined_table(9, 1, "Pairs", on=0, rows=5) + joined_table(9, 2, "Pairs", rows=6)),
+    ]
+    body = "".join(
+        para(run(f"Case {n:02d}: {label}"), page_break_before=n in (3, 5, 8)) + content + para()
+        for n, (label, content) in enumerate(cases, 1))
+    row_formats = [(kind, "000000", fill) for kind, fill in zip(JOINED_KINDS, JOINED_FILLS)]
+    styles = (table_style("Joined", row_formats, row_band=1)
+              + table_style("Columns", row_formats[:4] + list(JOINED_COLUMN_FILLS), col_band=1)
+              + table_style("Pairs", row_formats, row_band=2))
+    return exact_20_doc(
+        "E-tables-joined-bands",
+        "Three tables with nothing between them in a table style with fills for the first and "
+        "last row and column and row bands, one of them of a single row or in another style; "
+        "two of different columns in a style with column bands; and two in a style whose row "
+        "bands hold two rows: which fill Word gives each cell of the joined table",
         body + para(run("End of the document.")),
         styles=styles,
     )
@@ -14498,7 +15852,7 @@ def styles_xml(doc: Doc) -> str:
             f"<w:rFonts {doc.run_default_fonts}/>{doc.run_defaults_extra}"
             f'<w:sz w:val="{half_points(doc.run_default_size)}"/>'
             f'<w:szCs w:val="{half_points(doc.run_default_size)}"/>'
-            '<w:lang w:val="en-US" w:eastAsia="en-US" w:bidi="ar-SA"/>'
+            f'<w:lang w:val="en-US" w:eastAsia="{doc.default_east_asian_lang}" w:bidi="ar-SA"/>'
             "</w:rPr></w:rPrDefault>"
         )
     normal_default = ' w:default="1"' if doc.normal_default else ""
@@ -14550,12 +15904,15 @@ A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 
 
 def theme_xml(overrides: tuple[tuple[str, str], ...] = (),
-              scripts: tuple[tuple[str, str], ...] = (), font: str = "") -> str:
+              scripts: tuple[tuple[str, str], ...] = (), font: str = "",
+              latin_fonts: tuple[str, str] | None = None) -> str:
     """A theme of this repository: the colours and fonts of THEME_COLORS and THEME_FONTS,
     but for the RGB colours of overrides, the fonts of scripts (Doc.theme_scripts) after
     them in each collection, as CT_FontCollection orders them, and, when font is given,
-    that font in every Latin and complex script slot, and the smallest format scheme the
-    schema allows (three styles in each list)."""
+    that font in every Latin and complex script slot, or latin_fonts in the Latin slots of the
+    major and the minor collection, and the smallest format scheme the schema allows (three
+    styles in each list)."""
+    latin_of = dict(zip(("major", "minor"), latin_fonts or ())) or THEME_FONTS
     scheme = dict(THEME_COLORS)
     scheme.update((name, f'<a:srgbClr val="{rgb}"/>') for name, rgb in overrides)
     colors = "".join(f"<a:{name}>{color}</a:{name}>" for name, color in scheme.items())
@@ -14563,7 +15920,7 @@ def theme_xml(overrides: tuple[tuple[str, str], ...] = (),
                            for script, typeface in scripts)
 
     def collection(kind: str) -> str:
-        latin = attr(font or THEME_FONTS[kind])
+        latin = attr(font or latin_of[kind])
         return (
             f'<a:{kind}Font><a:latin typeface="{latin}"/><a:ea typeface="{THEME_FONTS["ea"]}"/>'
             f'<a:cs typeface="{attr(font or THEME_FONTS["cs"])}"/>{supplemental}</a:{kind}Font>'
@@ -14658,7 +16015,7 @@ def settings_xml(doc: Doc) -> str:
         + ("<w:mirrorMargins/>" if doc.mirror_margins else "")
         + '<w:defaultTabStop w:val="720"/>'
         + ("<w:evenAndOddHeaders/>" if doc.even_and_odd_headers else "")
-        + '<w:characterSpacingControl w:val="doNotCompress"/>'
+        + f'<w:characterSpacingControl w:val="{doc.character_spacing}"/>'
         f"{note_settings(doc)}"
         f"<w:compat>{flags}{settings}</w:compat>"
         # The languages and number format are set, so that a re-saved copy that names the
@@ -14671,17 +16028,24 @@ def settings_xml(doc: Doc) -> str:
     )
 
 
-def font_table_xml(fonts: list[str], embedded: tuple[EmbeddedFont, ...] = ()) -> str:
+def font_table_xml(fonts: list[str], embedded: tuple[EmbeddedFont, ...] = (),
+                   described: tuple[tuple[str, str | None], ...] = ()) -> str:
     """The font table: one w:font per font. The symbol font has the symbol character set
     (w:charset 02), as Word writes it for Symbol and Wingdings; the nth embedded font names
     its part through the relationship rIdn of word/_rels/fontTable.xml.rels, which parts()
-    writes, and gives its w:fontKey, the faces of a font in the order of CT_Font."""
+    writes, and gives its w:fontKey, the faces of a font in the order of CT_Font. described is
+    Doc.font_entries."""
+    entries_of = dict(described)
+    if len(entries_of) != len(described) or not entries_of.keys() <= set(fonts):
+        raise ValueError("a font described twice, or one the document does not name")
+    fonts = [f for f in fonts if entries_of.get(f, "") is not None]
     for font in embedded:
         if font.name not in fonts:
             raise ValueError(f"the embedded font {font.name} is not one the document names")
 
     def entry(f: str) -> str:
-        children = '<w:charset w:val="02"/>' if f == SYMBOL_FONT else ""
+        children = entries_of.get(f) or (
+            '<w:charset w:val="02"/>' if f == SYMBOL_FONT else "")
         faces = sorted(enumerate(embedded, 1), key=lambda e: list(FONT_FACES).index(e[1].face))
         for n, font in faces:
             if font.name == f:
@@ -14825,12 +16189,14 @@ def parts(doc: Doc) -> list[tuple[str, bytes]]:
         ("word/document.xml", xml_part(document)),
         ("word/styles.xml", xml_part(styles_xml(doc))),
         ("word/settings.xml", xml_part(settings_xml(doc))),
-        ("word/fontTable.xml", xml_part(font_table_xml(fonts, doc.embedded_fonts))),
+        ("word/fontTable.xml", xml_part(font_table_xml(fonts, doc.embedded_fonts,
+                                                       doc.font_entries))),
     ]
     if numbering:
         result.append(("word/numbering.xml", xml_part(numbering)))
     if doc.theme:
-        theme = theme_xml(doc.theme_overrides, doc.theme_scripts, doc.theme_font)
+        theme = theme_xml(doc.theme_overrides, doc.theme_scripts, doc.theme_font,
+                          doc.theme_latin_fonts)
         result.append(("word/theme/theme1.xml", xml_part(theme)))
     for name, root in doc.headers:
         result.append((f"word/{name}", xml_part(root)))
@@ -14852,7 +16218,8 @@ def parts(doc: Doc) -> list[tuple[str, bytes]]:
                for n, font in enumerate(doc.embedded_fonts, 1)]
     for name, data in xml_parts:
         try:
-            minidom.parseString(data)
+            # The separator has the parser resolve namespaces, and so refuse unknown prefixes.
+            expat.ParserCreate(namespace_separator=" ").Parse(data, True)
         except Exception as error:  # any parse failure is a bug in this script
             raise ValueError(f"{doc.name}: {name} is not well-formed XML: {error}") from error
     return result

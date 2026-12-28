@@ -246,9 +246,18 @@ dependencies = [
  "insta",
  "officewright-core",
  "officewright-font",
+ "officewright-metafile",
  "officewright-pdf",
  "unicode-linebreak",
  "unicode-script",
+]
+
+[[package]]
+name = "officewright-metafile"
+version = "0.1.0"
+dependencies = [
+ "officewright-core",
+ "officewright-opc",
 ]
 
 [[package]]

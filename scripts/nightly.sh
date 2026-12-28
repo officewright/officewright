@@ -88,8 +88,9 @@ seeds() {
 	docx_open) echo tests/corpus/word-rules tests/corpus/resaved tests/corpus/poi crates/officewright-doc/tests/data fuzz/seeds/docx_open ;;
 	field_instruction) echo fuzz/seeds/field_instruction ;;
 	font_* | pdf_embed | shape_font) echo tests/fonts crates/officewright-font/tests/data ;;
-	jpeg_header) echo fuzz/seeds/jpeg ;;
+	jpeg_header | jpeg_part) echo fuzz/seeds/jpeg ;;
 	layout_shape) echo tests/pdf-output fuzz/seeds/layout_shape ;;
+	metafile) echo fuzz/seeds/metafile ;;
 	package) echo fuzz/seeds/package ;;
 	png_decode) echo fuzz/seeds/png tests/corpus/reference ;;
 	xml) echo fuzz/seeds/xml ;;

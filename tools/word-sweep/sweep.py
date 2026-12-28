@@ -53,6 +53,11 @@ LABEL_LINE = 12
 LABEL = re.compile(r"^S(\d)-(\d{4})$")
 # Half a dot of the 1/600 inch grid Word puts baselines on; PDF numbers wobble by 0.03 pt.
 COPIES_AGREE = 0.06
+# Word writes a line into the PDF in pieces, and the rounding of each piece adds up along the
+# line: the copies of a case give the same baselines and starts of lines, but the words and the
+# end of a long line lie up to 0.8 pt apart. Less than the narrowest letter, so that a word more
+# or less on a line still shows.
+ALONG_LINE = 1.0
 
 
 @dataclass(frozen=True)
@@ -114,12 +119,22 @@ def _digest(key: str) -> int:
     return int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], "big")
 
 
+def _drawn_by(family: int, group: Group, key: str) -> str:
+    """The key by which cases are drawn to be held out. The same case in two groups, which differ
+    in the mode, say, mostly gives the same numbers, so a group's name in the key would let one
+    group show what the other holds out (#940). Without it the case is held out in both or in
+    neither, if both groups name the same steps: scans are drawn by what the steps leave. Families
+    1 to 8 have the name in the key, because Word's pages and the tables were made with that
+    draw."""
+    return f"{family}:{group.name}:{key}" if family < 9 else f"{family}:{key}"
+
+
 def _scan_held_out(family: int, group: Group, item: Case) -> bool:
     if not group.steps:
         return False
     same = {name: value for name, value in item.params if name not in group.steps}
     key = json.dumps(same, sort_keys=True, ensure_ascii=False)
-    return _digest(f"scan {family}:{group.name}:{key}") % 6 == 0
+    return _digest(f"scan {_drawn_by(family, group, key)}") % 6 == 0
 
 
 def place(family: int, groups: list[Group]) -> dict[str, list[Placed]]:
@@ -138,7 +153,8 @@ def place(family: int, groups: list[Group]) -> dict[str, list[Placed]]:
             if key in seen:
                 raise ValueError(f"{label} is {seen[key]} once more: {key}")
             seen[key] = label
-            found.append(Placed(label, item, group.name, _digest(key),
+            drawn_by = _drawn_by(family, group, item.key())
+            found.append(Placed(label, item, group.name, _digest(drawn_by),
                                 _scan_held_out(family, group, item)))
     if number > 9999:
         raise ValueError(f"family {family} has {number} cases, more than a label can name")

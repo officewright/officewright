@@ -50,8 +50,11 @@ pub use list::{
 pub use note::{Note, NoteKind, NotePosition, NoteProps, NoteRestart, NoteSeparators};
 pub use paragraph::{
     Alignment, Block, Border, BorderStyle, Indent, LineSpacing, Paragraph, ParagraphBorders,
-    ParagraphProps, Shading, ShadingPattern, Spacing, StyleKey, TabKind, TabLeader, TabStop,
+    ParagraphProps, PositionTab, PositionTabAlignment, PositionTabBase, Shading, ShadingPattern,
+    Spacing, StyleKey, TabKind, TabLeader, TabStop,
 };
+pub(crate) use rules::WORD_MAX_LENGTH;
+pub(crate) use section::MAX_COLUMNS;
 pub use section::{
     Column, Columns, HeaderFooterSet, Margins, NumberFormat, Orientation, PageNumbering, PageSetup,
     PageVerticalAlign, Section, SectionStart,
@@ -64,7 +67,8 @@ pub use style::{
 };
 pub use table::{
     BorderSide, Cell, CellBorders, CellMargins, CellVerticalAlign, PreferredWidth, Row, RowHeight,
-    Table, TableAlignment, TableBorders, TableLayout, TableProps, TextDirection, VerticalMerge,
+    Table, TableAlignment, TableBorders, TableLayout, TablePosition, TableProps, TextDirection,
+    VerticalMerge,
 };
 pub use walk::MAX_TABLE_DEPTH;
 
@@ -236,6 +240,17 @@ impl Document {
         self.entry(id.document, id.index, &self.notes, |counts| counts.notes)
     }
 
+    /// Its footnotes and endnotes.
+    pub(crate) fn notes(&self) -> &[Note] {
+        &self.notes
+    }
+
+    /// Whether it has any footnote or endnote.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn has_notes(&self) -> bool {
+        !self.notes.is_empty()
+    }
+
     /// Sets the lines that separate the notes of a kind from the text.
     pub fn set_note_separators(&mut self, kind: NoteKind, separators: NoteSeparators) {
         match kind {
@@ -287,6 +302,12 @@ impl Document {
     /// assert_eq!(err.to_string(), "run_styles[0].size: NaN is not a finite length");
     /// ```
     pub fn validate(&self) -> Result<()> {
+        self.validated().map(|_| ())
+    }
+
+    /// Checks the document as [`validate`](Self::validate) does, and gives the crop of every
+    /// picture that has one, with its image.
+    pub(crate) fn validated(&self) -> Result<Vec<(ImageId, Crop)>> {
         let mut checker = Checker::new(self);
         checker.visit("settings", &self.settings)?;
         checker.visit("fonts", &self.fonts)?;
@@ -302,7 +323,8 @@ impl Document {
         if self.sections.is_empty() {
             return Err(checker.error("has no section"));
         }
-        checker.visit("sections", &self.sections)
+        checker.visit("sections", &self.sections)?;
+        Ok(checker.into_crops())
     }
 
     /// Brings the values that a document may hold, but Word does not accept, within

@@ -4,6 +4,7 @@
 use officewright_core::Pt;
 
 use super::drawing::Drawing;
+use super::properties::{PositionTabAlignment, PositionTabBase, TabLeader};
 use super::vml::{EmbeddedObject, VmlDrawing};
 use super::xml::Element;
 use super::xml::Span;
@@ -622,26 +623,29 @@ impl<'a> Run<'a> {
             .map(move |item| RunContent::new(document, item))
     }
 
-    /// What the run contains, as [`content`](Self::content) gives it, each item with whether
-    /// it is the reference of a note whose own mark follows it (`w:customMarkFollows`).
+    /// What the run contains, as [`content`](Self::content) gives it, each item with what
+    /// the file says of it besides.
     // reason: only the translation into the layout IR asks for it.
     #[cfg_attr(not(feature = "pdf"), allow(dead_code))]
-    pub(crate) fn content_with_custom_marks(
+    pub(crate) fn content_with_details(
         self,
-    ) -> impl Iterator<Item = (RunContent<'a>, bool)> + 'a {
+    ) -> impl Iterator<Item = (RunContent<'a>, Detail<'a>)> + 'a {
         let document = self.document;
         self.items().iter().map(move |item| {
-            let custom_mark = matches!(
-                item,
+            let detail = match item {
                 RunItem::FootnoteReference {
-                    custom_mark: true,
-                    ..
-                } | RunItem::EndnoteReference {
-                    custom_mark: true,
-                    ..
+                    custom_mark: true, ..
                 }
-            );
-            (RunContent::new(document, item), custom_mark)
+                | RunItem::EndnoteReference {
+                    custom_mark: true, ..
+                } => Detail::CustomMark,
+                RunItem::FieldChar {
+                    kind: FieldCharKind::Begin,
+                    element,
+                } => Detail::FormField(FormField::new(document, *element)),
+                _ => Detail::None,
+            };
+            (RunContent::new(document, item), detail)
         })
     }
 
@@ -695,6 +699,8 @@ pub enum RunContent<'a> {
     DeletedFieldCode(&'a str),
     /// A tab character.
     Tab,
+    /// A tab to a place the paragraph's tab stops do not change (`w:ptab`).
+    PositionTab(PositionTab),
     /// A line, page or column break.
     Break(Break),
     /// A carriage return, a line break that never clears floating objects.
@@ -739,8 +745,8 @@ pub enum RunContent<'a> {
     Object(EmbeddedObject<'a>),
     /// Where Word's last layout broke the page; a hint, not a break.
     LastRenderedPageBreak,
-    /// An element kept without being understood, such as an absolute position tab
-    /// (`w:ptab`).
+    /// An element kept without being understood, such as a date placeholder
+    /// (`w:dayShort`).
     Other(Opaque<'a>),
 }
 
@@ -752,6 +758,7 @@ impl<'a> RunContent<'a> {
             RunItem::FieldCode(text) => Self::FieldCode(text),
             RunItem::DeletedFieldCode(text) => Self::DeletedFieldCode(text),
             RunItem::Tab => Self::Tab,
+            RunItem::PositionTab(tab) => Self::PositionTab(*tab),
             RunItem::Break(b) => Self::Break(*b),
             RunItem::CarriageReturn => Self::CarriageReturn,
             RunItem::Symbol { font, char } => Self::Symbol {
@@ -809,6 +816,45 @@ impl Break {
     }
 }
 
+/// An absolute position tab (`w:ptab`): the text after it goes to the start, the middle or
+/// the end of the room between the page margins or the paragraph's indents, whatever the
+/// paragraph's tab stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PositionTab {
+    alignment: PositionTabAlignment,
+    base: PositionTabBase,
+    leader: TabLeader,
+}
+
+impl PositionTab {
+    pub(crate) fn new(
+        alignment: PositionTabAlignment,
+        base: PositionTabBase,
+        leader: TabLeader,
+    ) -> Self {
+        Self {
+            alignment,
+            base,
+            leader,
+        }
+    }
+
+    /// Where the text after the tab goes.
+    pub fn alignment(self) -> PositionTabAlignment {
+        self.alignment
+    }
+
+    /// What the place counts from.
+    pub fn base(self) -> PositionTabBase {
+        self.base
+    }
+
+    /// What fills the space before the place.
+    pub fn leader(self) -> TabLeader {
+        self.leader
+    }
+}
+
 /// What a [`Break`] ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -834,6 +880,112 @@ pub enum BreakClear {
     /// All objects.
     All,
 }
+
+/// What the file says of an item of a run besides what [`RunContent`] tells.
+#[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+// reason: only the translation into the layout IR asks for it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Detail<'a> {
+    None,
+    /// A reference of a note whose own mark follows it (`w:customMarkFollows`).
+    CustomMark,
+    /// The mark a complex field begins with, which holds the field's form field data, if it
+    /// has any.
+    FormField(FormField<'a>),
+}
+
+/// The mark a complex field begins with, read for its form field data (`w:ffData`, ECMA-376
+/// Part 1, §17.16.17).
+#[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+// reason: only the translation into the layout IR reads it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FormField<'a> {
+    document: &'a Document,
+    element: Span,
+}
+
+#[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+// reason: only the translation into the layout IR reads it.
+impl<'a> FormField<'a> {
+    pub(super) fn new(document: &'a Document, element: Span) -> Self {
+        Self { document, element }
+    }
+
+    /// The mark's element, which no other mark has.
+    pub(crate) fn element(self) -> Span {
+        self.element
+    }
+
+    /// Whether the mark holds form field data.
+    pub(super) fn has_data(self) -> bool {
+        let names = &self.document.names;
+        self.document
+            .element(self.element)
+            .children_through_alternates(names.mc)
+            .any(|data| data.is(&names.w, "ffData"))
+    }
+
+    /// The form fields that the data are for, of those that Word draws from them: one, as
+    /// Word writes them.
+    pub(crate) fn kinds(self) -> Vec<FormKind> {
+        let names = &self.document.names;
+        let children = |element: Element<'a>| element.children_through_alternates(names.mc);
+        children(self.document.element(self.element))
+            .filter(|data| data.is(&names.w, "ffData"))
+            .flat_map(children)
+            .filter_map(|child| match child.local_in(&names.w)? {
+                "checkBox" => Some(FormKind::CheckBox),
+                "ddList" => Some(FormKind::DropDown(self.chosen_entry(child).map(Into::into))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The entry a drop-down list shows (`w:ddList`): the one chosen (`w:result`), else its
+    /// default (`w:default`), else the first, each counted from 0
+    /// (`word-rules/E-form-fields.docx`, cases 28 to 35). None is an empty entry, which a
+    /// default past the entries gives in Word (MS-OI29500 2.1.516 a). A result that names no
+    /// entry and a value that is no index are taken as missing, a hypothesis until a Word
+    /// render. Word reads the first 25 entries (MS-OI29500, on Part 1, §17.16.9).
+    fn chosen_entry(self, list: Element<'a>) -> Option<&'a str> {
+        let names = &self.document.names;
+        let (mut result, mut default) = (None, None);
+        let mut entries = Vec::new();
+        for child in list.children_through_alternates(names.mc) {
+            let value = child.attribute(&names.w, "val");
+            let index = || usize::try_from(integer(value?)?).ok();
+            match child.local_in(&names.w) {
+                Some("result") => result = result.or_else(index),
+                Some("default") => default = default.or_else(index),
+                Some("listEntry") if entries.len() < MAX_LIST_ENTRIES => {
+                    entries.push(value.unwrap_or_default());
+                }
+                _ => {}
+            }
+        }
+        let entry = |index: usize| entries.get(index).copied();
+        result
+            .and_then(entry)
+            .or_else(|| entry(default.unwrap_or(0)))
+    }
+}
+
+/// A form field that Word draws from its data, whatever result the document stores.
+#[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+// reason: only the translation into the layout IR reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FormKind {
+    CheckBox,
+    /// A drop-down list, with the text of its chosen entry; none for the empty entry that a
+    /// list without entries, or with a default past them, shows. That a chosen entry whose
+    /// text is empty shows nothing at all is a hypothesis until a Word render.
+    DropDown(Option<Box<str>>),
+}
+
+/// The most entries of a drop-down list of a form that Word reads.
+#[cfg_attr(not(feature = "pdf"), allow(dead_code))]
+// reason: only the translation into the layout IR reads the entries.
+const MAX_LIST_ENTRIES: usize = 25;
 
 /// Which mark of a complex field a [`RunContent::FieldChar`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

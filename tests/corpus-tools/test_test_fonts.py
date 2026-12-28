@@ -27,6 +27,7 @@ PIN = (
 SECTIONS = {
     "liberation": "### Liberation Sans, Serif and Mono",
     "carlito": "### Carlito",
+    "gelasio": "### Gelasio",
     "noto": "### Noto Sans",
     "librebarcode": "### Libre Barcode 128",
 }
@@ -36,6 +37,8 @@ EXPECTED = [
     "liberation_sha256",
     "carlito_url",
     "carlito_commit",
+    "gelasio_url",
+    "gelasio_commit",
     "noto_url",
     "noto_commit",
     "librebarcode_url",

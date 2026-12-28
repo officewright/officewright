@@ -12,18 +12,23 @@ use std::sync::Arc;
 use officewright_core::{Color, Pt};
 use officewright_font::{FaceId, FontFace, GlyphId};
 
+use crate::edges::{off_page, past_lines};
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
     AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Block, Border, BorderStyle,
-    ColorValue, CompatFlag, Crop, Document, HorizontalPlacement, HorizontalReference, Inline,
-    LineDash, LinkTarget, ObjectContent, Paragraph, RunStyle, Shading, ShadingPattern, Shape,
-    ShapeGeometry, Size, TabKind, TabLeader, TextBox, TextBoxAnchor, UnderlineKind,
+    ColorValue, CompatFlag, Crop, Document, HorizontalAnchor, HorizontalPlacement,
+    HorizontalReference, Inline, Insets, LineDash, LineSpacing, LinkTarget, ObjectContent,
+    Paragraph, ParagraphProps, RunStyle, Shading, ShadingPattern, Shape, ShapeGeometry, Size,
+    TabKind, TabLeader, TablePosition, TextBox, TextBoxAnchor, UnderlineKind, VerticalAnchor,
     VerticalPlacement, VerticalPosition, VerticalReference, Wrap,
 };
-use crate::itemize::{Item, Itemized, TextRun, drawn_size};
+use crate::itemize::{Item, Itemized, TextRun, drawn_size, script_offset};
 use crate::lines::{EPSILON, Piece, PieceKind, PlacedGlyph, inline_at, no_font};
 use crate::metrics::{TypoRule, line_metrics};
-use crate::paragraph::{ParagraphLayout, border_lines, border_measure, border_room};
+use crate::paragraph::{
+    ParagraphLayout, border_lines, border_measure, border_room, own_space_after, own_space_before,
+    same_border_box,
+};
 use crate::report::{Location, ReportKind};
 use crate::shape::ShapingFace;
 use crate::tables::border_line;
@@ -36,6 +41,27 @@ const DOT: f64 = 72.0 / 600.0;
 /// The width of the line a bar tab draws, as Word's reference of `E-bar-tab.docx` shows
 /// it (#309).
 const BAR_TAB_WIDTH: Pt = Pt(0.14);
+
+/// What is reported of a floating object or table of a header, footer or note that Word
+/// lays text around.
+pub(crate) const NOT_AROUND_FRAME_FLOATS: &str = "text does not wrap around the floating \
+    objects of headers, footers and notes yet: it runs over or under them";
+
+/// What is reported of a picture turned by a quarter, in a line of text or with text around
+/// it, which Word gives the room of its turned frame.
+const ROOM_OF_UPRIGHT_FRAME: &str = "text leaves pictures turned by about 90 or 270 degrees the \
+    room of their upright frame, not of the turned one: they may cover text";
+
+/// Whether `content` is a picture that Word gives the room of its turned frame, another one
+/// than that of its frame of `size`: the frame of a picture turned by 90, 270 and -90 degrees,
+/// but not by 30 (`E-picture-turned` cases 01 to 12). That the frame turns from 45 degrees on
+/// is a hypothesis, which no Word render shows yet.
+fn takes_turned_room(content: &ObjectContent, size: Size) -> bool {
+    let ObjectContent::Picture(picture) = content else {
+        return false;
+    };
+    size.width() != size.height() && (45.0..135.0).contains(&picture.rotation().rem_euclid(180.0))
+}
 
 /// The most glyphs a tab leader is drawn with. A longer one, which only a tiny font in a
 /// wide tab makes, is drawn as a dotted, dashed or solid line instead, and reported.
@@ -95,6 +121,8 @@ pub(crate) struct Point {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum DisplayItem {
     Glyphs(GlyphItem),
+    /// The leader of a tab, whose glyphs its place on the page decides.
+    Leader(LeaderItem),
     /// A rectangle filled with a colour, from its top left corner.
     Rect {
         at: Point,
@@ -147,6 +175,108 @@ pub(crate) struct GlyphItem {
     pub(crate) clusters: Vec<Cluster>,
 }
 
+/// The leader of a tab: glyphs of one character on a grid that starts at the left edge of
+/// the page, one in every cell of it wholly inside the tab. What is laid out first and
+/// moved to its place later, such as the content of a table cell, moves the tab over the
+/// grid, so the glyphs are made only when they are drawn ([`LeaderItem::glyphs`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LeaderItem {
+    /// How the glyphs look, and where the tab starts, on its baseline; no clusters.
+    pub(crate) run: GlyphItem,
+    /// The width of the tab.
+    pub(crate) width: Pt,
+    /// The character each glyph stands for: in a symbol font, the code of the leader's.
+    pub(crate) character: char,
+    pub(crate) glyph: GlyphId,
+    /// The glyph of the space drawn beside the leader, where its font has one the PDF can
+    /// embed.
+    pub(crate) space: Option<GlyphId>,
+    /// The width of a cell of the grid, above 0 for a leader that is drawn.
+    pub(crate) pitch: f64,
+}
+
+impl LeaderItem {
+    /// The most glyphs the leader has wherever it stands: `usize::MAX` for a pitch of 0.
+    pub(crate) fn most(&self) -> usize {
+        ((self.width.0 + 2.0 * EPSILON) / self.pitch).floor() as usize
+    }
+
+    /// What the leader draws where it stands now: its glyphs, and before and after them a
+    /// space of its font. Word draws a space where the tab starts, when the leader does not
+    /// start there, and another where the leader ends, when the text after it does not: they
+    /// keep the leader and the text on either side apart as words, however small the gap
+    /// (0.15 pt in generated/cv-en-leaders). Where a gap is less than half a step of 1/600 in
+    /// there is none, and the two read as one word (E-tab-leader's case 07; #524). Beside a
+    /// leader that stands for the codes of a symbol font the spaces stand for that font's
+    /// code too, U+F020 (E-tab-leader-no-underscore, cases 01 and 02). Nothing where no cell
+    /// of the grid is wholly inside the tab.
+    pub(crate) fn runs(&self) -> Vec<GlyphItem> {
+        let Some(leader) = self.glyphs() else {
+            return Vec::new();
+        };
+        let (x, start) = (self.run.origin.x.0, leader.origin.x.0);
+        let end = start + leader.clusters.len() as f64 * self.pitch;
+        let apart = |gap: f64| (gap / WORD_GRID).round() >= 1.0;
+        let text = match self.character {
+            '\u{F000}'..='\u{F0FF}' => "\u{F020}",
+            _ => " ",
+        };
+        let space = |at: f64| {
+            self.space.map(|glyph| GlyphItem {
+                origin: Point {
+                    x: Pt(at),
+                    y: self.run.origin.y,
+                },
+                clusters: vec![Cluster {
+                    text: text.to_owned(),
+                    glyphs: vec![DrawnGlyph {
+                        glyph,
+                        x: Pt(0.0),
+                        y: Pt(0.0),
+                    }],
+                }],
+                ..self.run.clone()
+            })
+        };
+        let before = apart(start - x).then(|| space(x)).flatten();
+        let after = apart(x + self.width.0 - end).then(|| space(end)).flatten();
+        before.into_iter().chain([leader]).chain(after).collect()
+    }
+
+    /// The glyphs of the leader where it stands now, or `None` where no cell of the grid is
+    /// wholly inside the tab.
+    pub(crate) fn glyphs(&self) -> Option<GlyphItem> {
+        let x = self.run.origin.x.0;
+        // The cells from `first` to before `end`.
+        let first = ((x - EPSILON) / self.pitch).ceil();
+        let end = ((x + self.width.0 + EPSILON) / self.pitch).floor();
+        let count = (end - first) as usize;
+        if count == 0 {
+            return None;
+        }
+        // Each glyph stands for the leader's character, as in Word's PDF text, which reads
+        // the dots of a dot leader (E-tab-leader's reference); the tab itself has no text.
+        let clusters = (0..count)
+            .map(|index| Cluster {
+                text: self.character.to_string(),
+                glyphs: vec![DrawnGlyph {
+                    glyph: self.glyph,
+                    x: Pt(index as f64 * self.pitch),
+                    y: Pt(0.0),
+                }],
+            })
+            .collect();
+        Some(GlyphItem {
+            origin: Point {
+                x: Pt(first * self.pitch),
+                y: self.run.origin.y,
+            },
+            clusters,
+            ..self.run.clone()
+        })
+    }
+}
+
 /// Glyphs that stand for some text together.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Cluster {
@@ -174,6 +304,9 @@ pub(crate) struct LineItem {
     pub(crate) width: Pt,
     pub(crate) style: LineStyle,
     pub(crate) color: Color,
+    /// Whether it is an underline or a strikethrough: a line of the text, not of a border,
+    /// a bar or a shape.
+    pub(crate) of_text: bool,
 }
 
 /// How a line is drawn.
@@ -239,15 +372,19 @@ pub(crate) struct PageBox {
     /// The left, top, right and bottom edges of the area inside the margins its section
     /// sets.
     pub(crate) margins: [f64; 4],
+    /// The left and right edges of the column the paragraph is in.
+    pub(crate) column: [f64; 2],
     pub(crate) odd: bool,
 }
 
 /// A floating object drawn on a page: in front of the text or behind it, its place in the
-/// stack of floating objects, and what it draws.
+/// stack of floating objects, the top and bottom of its frame, and what it draws.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Float {
     pub(crate) behind: bool,
     pub(crate) z_order: u32,
+    pub(crate) top: Pt,
+    pub(crate) bottom: Pt,
     pub(crate) items: Vec<DisplayItem>,
 }
 
@@ -269,27 +406,39 @@ pub(crate) fn stack(items: Vec<DisplayItem>, mut floats: Vec<Float>) -> Vec<Disp
 }
 
 /// Where `object` goes on `page`: the top left corner of its frame. `anchor` is where the
-/// object is anchored: its x in its line, the top and bottom of its line, and the top of
-/// its paragraph on this page.
+/// object is anchored: its x in its line, the top and bottom of its line (the paragraph's
+/// first on this page from above the space before laid out above it), and the top of its
+/// paragraph on this page.
 ///
 /// Across, the references follow ECMA-376 Part 1, ST_RelFromH and ST_AlignH: the inside
-/// margin is the left one on odd pages and the right one on even pages; a column is the
-/// area inside the margins, as every section is laid out in one column. Word's renders
-/// confirm the page down and the column across, with a negative offset
+/// margin is the left one on odd pages and the right one on even pages; a column is the one
+/// the anchor's line is in, also in a section of more than one (`E-columns-objects` case
+/// 05). Word's renders confirm the page down and the column across, with a negative offset
 /// (`letter-cfpb-validation-notice`), and that the offset positions the frame, not the box
-/// its effects reach (the header logo of `report-hhs-usability-test-plan`). A paragraph's
-/// top is where the space after of the paragraph above it ends, so above the part of its
-/// space before that goes past that space after (#541): Word's renders of
+/// its effects reach (the header logo of `report-hhs-usability-test-plan`,
+/// `E-anchor-effects` cases 01 and 02), while an alignment positions that box: a picture
+/// whose shadow reaches 12 pt past its left side and 6 pt above it, aligned left and top
+/// against the margins, has its frame 12 pt right of the left margin and 6 pt below the
+/// top one (`E-anchor-effects` case 03); that the box is centred and aligned right and
+/// bottom too, against every reference, is a hypothesis, as no reference shows it. A
+/// paragraph's top is where the space after of the paragraph above it ends, so above the
+/// part of its space before that goes past that space after (#541): Word's renders of
 /// `E-textbox-from-paragraph` (DrawingML, 4 pt before) and `E-textbox-vml` (VML, 6 pt
 /// before), under paragraphs with no space after, put the frames that much higher than
 /// the first line's top, and those of paragraphs with no space before at it; those of
 /// `letter-cfpb-validation-notice` and its `-es` twin, 4 pt before under 2 pt after, which
-/// make 4 pt between the lines, 2 pt higher.
+/// make 4 pt between the lines, 2 pt higher. A line is aligned to from its top to its
+/// bottom, and a character is a point, which a picture aligned left starts at, one centred
+/// is centred on and one aligned right ends at (`E-anchor-paragraph-line` cases 06 to 08,
+/// `E-anchor-column-character` cases 03 to 05). A picture aligned against its paragraph
+/// has its top at the paragraph's top, centred or aligned bottom as well as aligned top
+/// (`E-anchor-paragraph-line` cases 03 to 05, anchored in the first of five lines, which
+/// are taller than the picture; `E-anchor-paragraph-align`, anchored in the third and the
+/// fifth of five lines, and in a paragraph of one line, shorter than the picture).
 ///
 /// Hypotheses until Word renders the rule documents of #314: down, the inside margin is
 /// the top one on odd pages and the bottom one on even pages, as across (ST_RelFromV and
-/// ST_AlignV do not say); a line is aligned to from its top to its bottom, a paragraph
-/// and a character are points; a paragraph's top is its first line's where the space
+/// ST_AlignV do not say); a paragraph's top is its first line's where the space
 /// after of the paragraph above is as large as its own space before, where the top of a
 /// page drops its space before, and where contextual spacing leaves it out; below a table
 /// or at the top of a page that keeps it, above all its space before; in the later part
@@ -299,11 +448,25 @@ pub(crate) fn stack(items: Vec<DisplayItem>, mut floats: Vec<Float>) -> Vec<Disp
 pub(crate) fn float_position(
     object: &AnchoredObject,
     page: &PageBox,
+    anchor: (f64, (f64, f64), f64),
+) -> (f64, f64) {
+    position(
+        (object.horizontal(), object.vertical()),
+        (object.size(), object.effect_extent()),
+        page,
+        anchor,
+    )
+}
+
+/// Where a floating object or table of this size goes, as [`float_position`] says.
+fn position(
+    (horizontal, vertical): (HorizontalAnchor, VerticalAnchor),
+    (size, effects): (Size, Insets),
+    page: &PageBox,
     (x, (line_top, line_bottom), paragraph_top): (f64, (f64, f64), f64),
 ) -> (f64, f64) {
     let [left, top, right, bottom] = page.margins;
-    let (width, height) = (object.size().width().0, object.size().height().0);
-    let horizontal = object.horizontal();
+    let (width, height) = (size.width().0, size.height().0);
     let (start, end) = match horizontal.relative_to() {
         HorizontalReference::Character => (x, x),
         HorizontalReference::Page => (0.0, page.width),
@@ -313,28 +476,24 @@ pub(crate) fn float_position(
         HorizontalReference::InsideMargin => (right, page.width),
         HorizontalReference::OutsideMargin if page.odd => (right, page.width),
         HorizontalReference::OutsideMargin => (0.0, left),
-        HorizontalReference::Margin | HorizontalReference::Column => (left, right),
+        HorizontalReference::Margin => (left, right),
+        HorizontalReference::Column => (page.column[0], page.column[1]),
     };
     let across = match horizontal.placement() {
         HorizontalPlacement::Offset(offset) => start + offset.0,
         HorizontalPlacement::Align(align) => {
-            let align = match align {
-                AnchorHorizontalAlign::Inside if page.odd => AnchorHorizontalAlign::Left,
-                AnchorHorizontalAlign::Inside => AnchorHorizontalAlign::Right,
-                AnchorHorizontalAlign::Outside if page.odd => AnchorHorizontalAlign::Right,
-                AnchorHorizontalAlign::Outside => AnchorHorizontalAlign::Left,
-                other => other,
-            };
-            match align {
-                AnchorHorizontalAlign::Center => (start + end - width) / 2.0,
-                AnchorHorizontalAlign::Right => end - width,
+            let (before, after) = (effects.left().0, effects.right().0);
+            match on_page(align, page) {
+                AnchorHorizontalAlign::Center => {
+                    (start + end - before - width - after) / 2.0 + before
+                }
+                AnchorHorizontalAlign::Right => end - after - width,
                 AnchorHorizontalAlign::Left
                 | AnchorHorizontalAlign::Inside
-                | AnchorHorizontalAlign::Outside => start,
+                | AnchorHorizontalAlign::Outside => start + before,
             }
         }
     };
-    let vertical = object.vertical();
     let (start, end) = match vertical.relative_to() {
         VerticalReference::Page => (0.0, page.height),
         VerticalReference::TopMargin => (0.0, top),
@@ -351,22 +510,200 @@ pub(crate) fn float_position(
         VerticalPlacement::Offset(offset) => start + offset.0,
         VerticalPlacement::Align(align) => {
             let align = match align {
+                // Word aligns nothing against a paragraph: it takes every alignment there
+                // for the top.
+                _ if vertical.relative_to() == VerticalReference::Paragraph => {
+                    AnchorVerticalAlign::Top
+                }
                 AnchorVerticalAlign::Inside if page.odd => AnchorVerticalAlign::Top,
                 AnchorVerticalAlign::Inside => AnchorVerticalAlign::Bottom,
                 AnchorVerticalAlign::Outside if page.odd => AnchorVerticalAlign::Bottom,
                 AnchorVerticalAlign::Outside => AnchorVerticalAlign::Top,
                 other => other,
             };
+            let (above, below) = (effects.top().0, effects.bottom().0);
             match align {
-                AnchorVerticalAlign::Center => (start + end - height) / 2.0,
-                AnchorVerticalAlign::Bottom => end - height,
+                AnchorVerticalAlign::Center => (start + end - above - height - below) / 2.0 + above,
+                AnchorVerticalAlign::Bottom => end - below - height,
                 AnchorVerticalAlign::Top
                 | AnchorVerticalAlign::Inside
-                | AnchorVerticalAlign::Outside => start,
+                | AnchorVerticalAlign::Outside => start + above,
             }
         }
     };
     (across, down)
+}
+
+/// The side `align` names on `page`: the inner one is the left on odd pages.
+fn on_page(align: AnchorHorizontalAlign, page: &PageBox) -> AnchorHorizontalAlign {
+    match align {
+        AnchorHorizontalAlign::Inside if page.odd => AnchorHorizontalAlign::Left,
+        AnchorHorizontalAlign::Inside => AnchorHorizontalAlign::Right,
+        AnchorHorizontalAlign::Outside if page.odd => AnchorHorizontalAlign::Right,
+        AnchorHorizontalAlign::Outside => AnchorHorizontalAlign::Left,
+        other => other,
+    }
+}
+
+/// Where a floating table goes on `page`: how far right and down from where it is drawn
+/// from, its grid and borders reaching from `left` to `right` of there and `height` below
+/// it. `paragraph_top` is the top of the paragraph after it, its anchor.
+///
+/// A table measured from an edge has its text or its edge there, as a table in the text
+/// has it at its column's edge, whatever its alignment and indent there say (the latter a
+/// hypothesis: no reference has either): Word's renders of `form-gsa-reseller-form` (Word
+/// 2007's mode) start its floating table 5.4 pt, a cell margin, left of the margin, those
+/// of `form-gsa-pacs-series-form` and of `E-table-float-align` case 01 (Word 2013's mode)
+/// have the edge, or the outer edge of the border, on it. One that is centred has its
+/// middle between the edges of the page, the margins or the column
+/// (`E-table-float-center-margins`), and one at the right ends at the right edge: a
+/// hypothesis. Down, the outer edge of its top border, or of its bottom border where it is
+/// at the bottom, is at the position (`E-table-float-align`).
+///
+/// A table that would end below the page is moved up to end at the page's bottom, though
+/// not above its top: the footer tables of the documents `contract-hhs-sow-usability-testing`,
+/// `report-hhs-usability-test-plan` and `-report`, 45.95 pt tall and written 747.15 pt from
+/// the top of a page of 792 pt, stand 1.1 pt higher.
+pub(crate) fn table_position(
+    table: &TablePosition,
+    page: &PageBox,
+    (left, right, height): (f64, f64, f64),
+    paragraph_top: f64,
+) -> (f64, f64) {
+    let size = Size::new(Pt((right - left).max(0.0)), Pt(height));
+    let (x, y) = position(
+        (table.horizontal(), table.vertical()),
+        (size, Insets::default()),
+        page,
+        (
+            page.margins[0],
+            (paragraph_top, paragraph_top),
+            paragraph_top,
+        ),
+    );
+    let from_edge = match table.horizontal().placement() {
+        HorizontalPlacement::Offset(_) => true,
+        HorizontalPlacement::Align(align) => on_page(align, page) == AnchorHorizontalAlign::Left,
+    };
+    let x = if from_edge { x } else { x - left };
+    // A table that fits the page is kept on it, as Word keeps floating objects there (a
+    // hypothesis until a Word render of a table past an edge of its page); a taller one
+    // ends at the page's bottom at most.
+    let x = if right - left <= page.width {
+        x.min(page.width - right).max(-left)
+    } else {
+        x
+    };
+    let y = if height <= page.height {
+        y.min(page.height - height).max(0.0)
+    } else {
+        y.min(0.0)
+    };
+    (x, y)
+}
+
+/// Where the object anchored by piece `index` of `pieces`, the pieces of its line, is
+/// anchored across, which an object positioned from its character is placed from, from the
+/// start edge of the column: at the left edge of the one character right before the
+/// anchor, whatever that character is, as Word's references show it. A letter
+/// (`E-anchor-character-letter` cases 01 to 04, offset 0 and aligned left, centred and
+/// right), a space (case 05, and `E-anchor-column-character` cases 01 to 05) or the second
+/// of two spaces (case 06). An anchor with no character before it in its paragraph is at its
+/// own place (case 07); that one with none before it on a later line is so too, and that a
+/// list label and its tab or space, which are no text of the paragraph, are no characters
+/// before it, are hypotheses until a Word render.
+///
+/// An anchor with a line break right after it is at its own place, at the end of the text
+/// before it: Word's reference of `E-vml-anchor-relative` (case 02) counts from the end
+/// of the letter before. That reference holds a VML picture and the others DrawingML ones,
+/// so it is a hypothesis that what follows the anchor decides it, not the kind of picture;
+/// so is that the end of the paragraph or of a wrapped line does not count as a break
+/// does. Hypotheses too, as no reference shows them: a tab, an inline object or a
+/// ligature before the anchor is one character; other anchors between are passed over.
+///
+/// `before_break` is the first piece of the line from which only pieces of no width come
+/// before a line break ([`first_before_break`]). `previous` is the piece of the anchor
+/// before this one on the line and where it is anchored, which this one shares when only
+/// pieces of no width come between them: so the pieces of a line are looked at once
+/// whatever number of anchors it holds.
+fn anchor_x(
+    itemized: &Itemized,
+    pieces: &[Piece],
+    index: usize,
+    before_break: Option<usize>,
+    previous: Option<(usize, f64)>,
+) -> f64 {
+    let Some(anchor) = pieces.get(index) else {
+        return 0.0;
+    };
+    if before_break.is_some_and(|first| index >= first) {
+        return anchor.x.0;
+    }
+    let label = itemized.label.map_or(0, |label| label.with_suffix);
+    let before = pieces.get(..index).unwrap_or(&[]);
+    for (at, piece) in before.iter().enumerate().rev() {
+        if let Some((_, anchored)) = previous.filter(|&(previous, _)| previous == at) {
+            return anchored;
+        }
+        match &piece.kind {
+            PieceKind::Text { item, .. } | PieceKind::Tab { item, .. } if *item < label => break,
+            PieceKind::Object { height: None, .. } if piece.width.0 == 0.0 => {}
+            PieceKind::Text { .. } => {
+                // The glyphs of the last cluster are the character before the anchor.
+                let glyphs = piece.glyphs(itemized);
+                if let Some(last) = glyphs.last() {
+                    return glyphs
+                        .iter()
+                        .find(|glyph| glyph.cluster == last.cluster)
+                        .map_or(last.x.0, |glyph| glyph.x.0);
+                }
+            }
+            _ => return piece.x.0,
+        }
+    }
+    anchor.x.0
+}
+
+/// The first of the pieces of no width that come right before the line break of a line,
+/// or the break itself where none does; `None` for a line with no break.
+fn first_before_break(pieces: &[Piece]) -> Option<usize> {
+    let at = pieces
+        .iter()
+        .rposition(|piece| matches!(piece.kind, PieceKind::Break { .. }))?;
+    let before = pieces.get(..at).unwrap_or(&[]);
+    let anchors = before
+        .iter()
+        .rev()
+        .take_while(|piece| {
+            matches!(piece.kind, PieceKind::Object { height: None, .. }) && piece.width.0 == 0.0
+        })
+        .count();
+    Some(at - anchors)
+}
+
+/// The fill of the space between a shaded paragraph and the shaded one above it
+/// ([`Painting::paint_shading`]).
+pub(crate) struct Gap {
+    item: DisplayItem,
+    /// The colour of the upper paragraph's fill.
+    under: Color,
+}
+
+impl Gap {
+    /// Puts the fill into `items`, which hold what the upper paragraph draws, behind all
+    /// of it: before its own fill, the last of its width and colour, which it draws first.
+    /// At the end where `items` hold none.
+    pub(crate) fn lay(self, items: &mut Vec<DisplayItem>) {
+        let DisplayItem::Rect { at, width, .. } = &self.item else {
+            return;
+        };
+        let (x, width) = (at.x, *width);
+        let upper = items.iter().rposition(|item| {
+            matches!(item, DisplayItem::Rect { at, width: other, color, .. }
+                if at.x == x && *other == width && *color == self.under)
+        });
+        items.insert(upper.unwrap_or(items.len()), self.item);
+    }
 }
 
 /// How a tab's leader is drawn: the family it asks for, its style, the size it is
@@ -509,12 +846,17 @@ impl Painting<'_, '_, '_> {
             itemized,
             &self.layout.lines,
             lines.clone(),
-            origin,
+            (origin, space_before),
             &mut front,
         );
         let lines = self.layout.lines.get(lines).unwrap_or(&[]);
         self.bars(lines, origin, &mut front);
         let mut tables = SourceTables::default();
+        // Also one of 0 or less, laid out as single lines, whose box is the whole line too.
+        let exact = matches!(
+            self.paragraph.props().spacing().line(),
+            LineSpacing::Exact(_)
+        );
         // Word underlines the spaces at the end of a line only with this legacy option.
         let trailing = self
             .document
@@ -523,7 +865,18 @@ impl Painting<'_, '_, '_> {
         for line in lines {
             top += line.above.0;
             let baseline = top + line.baseline.0;
-            let bounds = (top, top + line.height.0);
+            // The box of a highlight or run shading on the line ([`background_of`]).
+            let bounds = if exact {
+                (top, top + line.height.0)
+            } else {
+                (
+                    (baseline - line.natural_top.0).max(top),
+                    (baseline + line.descent.0).min(top + line.height.0),
+                )
+            };
+            // The last anchor of the line and where it is anchored across ([`anchor_x`]).
+            let mut anchored = None;
+            let before_break = first_before_break(&line.pieces);
             let joined = self.joined_underlines(&line.pieces);
             for (index, piece) in line.pieces.iter().enumerate() {
                 let x = origin.x.0 + piece.x.0;
@@ -541,15 +894,8 @@ impl Painting<'_, '_, '_> {
                         // Spaces that hang past the end of the line have no box: like
                         // their underline, it would reach into the margin.
                         let width = if piece.hanging { Pt(0.0) } else { piece.width };
-                        let face = run.face.and_then(|id| self.fonts.face(id));
-                        let reach = self.reach(face.as_deref(), run.formatted_size, &style);
-                        let background = self.background_of(
-                            &style,
-                            &mut behind,
-                            (x, width),
-                            (baseline, reach),
-                            bounds,
-                        );
+                        let background =
+                            self.background_of(&style, &mut behind, (x, width), bounds);
                         let color = text_color(style.color(), background);
                         let placed = (piece, x, baseline);
                         if let Some(glyphs) =
@@ -585,13 +931,30 @@ impl Painting<'_, '_, '_> {
                         item,
                         height: Some(height),
                     } => self.object(*item, x, baseline - height.0, raise, &mut front),
-                    PieceKind::Object { item, height: None } => {
-                        if matches!(itemized.items.get(*item), Some(Item::Separator(..))) {
+                    PieceKind::Object { item, height: None } => match itemized.items.get(*item) {
+                        Some(Item::Separator(..)) => {
                             self.separator(*item, (x, piece.width), baseline, &mut front);
-                        } else {
-                            self.float(*item, (x, (top, top + line.height.0), paragraph_top));
                         }
-                    }
+                        Some(Item::Anchored(_)) => {
+                            // The first line's box reaches up through the space before laid
+                            // out above it: Word measures a picture positioned from the line
+                            // of a paragraph's first line from the paragraph's top, level
+                            // with one positioned from the paragraph (`E-anchor-paragraph-line`
+                            // case 09, 24 pt before; `E-anchor-paragraph-header-note` cases
+                            // 01 and 02, 12 pt before in a header and in a footnote), and one
+                            // from a later line from that line's top (cases 02 and 10 of the
+                            // first). Hypotheses, as no reference shows them: a picture
+                            // centred on the first line or aligned to its bottom is aligned
+                            // within that box, and the box of a first line moved below a
+                            // floating object reaches up from the line's top.
+                            let line_box = (top - raise, top + line.height.0);
+                            let across =
+                                anchor_x(itemized, &line.pieces, index, before_break, anchored);
+                            anchored = Some((index, across));
+                            self.float(*item, (origin.x.0 + across, line_box, paragraph_top));
+                        }
+                        _ => {}
+                    },
                     PieceKind::Break { .. } => {}
                 }
             }
@@ -609,22 +972,35 @@ impl Painting<'_, '_, '_> {
     /// reference of `E-para-shading.docx` shows it. Where the paragraph has borders, the fill
     /// reaches them: up and down through the space of the `top` and `bottom` borders it
     /// draws, and out through the space of its side borders, as Word's references of
-    /// `E-para-shading-borders` and `-sides` show (#597). Open until a Word render: whether
-    /// two shaded paragraphs with space between them are joined across it.
+    /// `E-para-shading-borders` and `-sides` show (#597).
+    ///
+    /// `joined` is the paragraph above, where the lines start this one below it in the same
+    /// story, and the space laid out between the two: Word fills that space where both are
+    /// shaded and share one box ([`same_border_box`]), and leaves it white where their
+    /// indents differ (`E-paragraph-units` cases 04 to 08). It takes the colour of the
+    /// paragraph whose space it is, the upper one's where both ask for the same
+    /// (`E-autospacing`, `E-autospacing-nohtml`; #823). Hypotheses until a Word render: the
+    /// lower one's where its space before is the larger of two that are not 0; that borders
+    /// that differ leave the space white; and the same in table cells, notes, text boxes,
+    /// headers and footers; and that
+    /// a difference in the first-line indent alone leaves it white too, as the references
+    /// show differing start indents only.
+    ///
+    /// The fill of that space lies behind what the paragraph above draws there, such as
+    /// its bar tabs and the descenders that reach below a line of exact height, so it is
+    /// returned, for the caller to put behind what it has of that paragraph ([`Gap::lay`]).
+    #[must_use]
     pub(crate) fn paint_shading(
         &mut self,
         lines: Range<usize>,
         origin: Point,
         (top, bottom): (Option<Border>, Option<Border>),
+        joined: Option<(&ParagraphProps, f64)>,
         out: &mut Vec<DisplayItem>,
-    ) {
+    ) -> Option<Gap> {
         let props = self.paragraph.props();
-        let Some(shading) = props.shading() else {
-            return;
-        };
-        let Some(color) = self.shading_color(&shading) else {
-            return;
-        };
+        let shading = props.shading()?;
+        let color = self.shading_color(&shading)?;
         let space =
             |border: Option<Border>| border.map_or(0.0, |border| border_measure(border.space().0));
         let borders = props.borders();
@@ -656,18 +1032,39 @@ impl Painting<'_, '_, '_> {
             .map(crate::lines::Line::advance)
             .sum();
         let (above, below) = (space(top), space(bottom));
-        let height = above + lines_height + below;
-        if end > start && lines_height > 0.0 {
-            out.push(DisplayItem::Rect {
-                at: Point {
-                    x: Pt(origin.x.0 + start),
-                    y: Pt(origin.y.0 - above),
-                },
-                width: Pt(end - start),
-                height: Pt(height),
-                color,
-            });
+        if end <= start || lines_height <= 0.0 {
+            return None;
         }
+        let joined = joined.filter(|(upper, gap)| *gap > 0.0 && same_border_box(upper, props));
+        // What the upper paragraph's shading leaves out is reported with that paragraph.
+        let joined = joined.and_then(|(upper, gap)| {
+            let under = upper.shading().as_ref().and_then(tint)?;
+            let after = own_space_after(self.document, upper, Some(props));
+            let before = own_space_before(self.document, props, Some(upper));
+            Some(Gap {
+                item: DisplayItem::Rect {
+                    at: Point {
+                        x: Pt(origin.x.0 + start),
+                        y: Pt(origin.y.0 - above - gap),
+                    },
+                    width: Pt(end - start),
+                    height: Pt(gap),
+                    color: if before.0 > after.0 { color } else { under },
+                },
+                under,
+            })
+        });
+        let height = above + lines_height + below;
+        out.push(DisplayItem::Rect {
+            at: Point {
+                x: Pt(origin.x.0 + start),
+                y: Pt(origin.y.0 - above),
+            },
+            width: Pt(end - start),
+            height: Pt(height),
+            color,
+        });
+        joined
     }
 
     /// The paragraph's borders around `lines` of it, the first with its top at `origin.y`,
@@ -793,30 +1190,36 @@ impl Painting<'_, '_, '_> {
         );
     }
 
-    /// The background of a piece of text or a tab in `style`, `span` its start and width,
-    /// on the line's baseline `at.0`, reaching `at.1` above and below it (`reach`), on a
-    /// line from `bounds.0` to `bounds.1`: the run's highlight or shading, whose rectangle
-    /// goes to `behind`, else the paragraph's shading, else what is behind the paragraph.
+    /// The background of a piece of text or a tab in `style`, `span` its start and width: the
+    /// run's highlight or shading, whose rectangle goes to `behind`, else the paragraph's
+    /// shading, else what is behind the paragraph.
+    ///
+    /// The rectangle runs from `bounds.0` to `bounds.1` down the page: over the line as far
+    /// as what it holds reaches, whatever the size and the position of the run, without the
+    /// room line spacing adds. On a line of exact height it is the whole line, whether that
+    /// is higher or lower than the text (`E-highlight-tall` case 04, exactly 24 pt under
+    /// 11 pt text; `E-highlight`, a line lower than its text); that run shading does as the
+    /// highlight does there is a hypothesis until a Word render. Word's reference of
+    /// `E-highlight-spacing` shows it for lines 1.15, 1.5 and 2 lines and at least 24 pt
+    /// high (cases 01 to 08), for a 6 pt run among 11 pt ones and an 11 pt run beside one of
+    /// 20 pt (09 to 12), beside a 20 pt paragraph mark, which counts in no line of text (13
+    /// and 14), for lowered text and text beside a raised run (21 to 24), and
+    /// `E-highlight` for an exact height (#309, #346, #818). That an inline picture taller
+    /// than the text makes the box as tall as itself is a hypothesis until a Word render.
     fn background_of(
         &mut self,
         style: &RunStyle,
         behind: &mut Vec<DisplayItem>,
-        span: (f64, Pt),
-        at: (f64, (f64, f64)),
+        (x, width): (f64, Pt),
         bounds: (f64, f64),
     ) -> Option<Color> {
         let shading = style
             .shading()
             .and_then(|shading| self.shading_color(&shading));
-        // A highlight hides the run's shading, which is then not painted at all; either
-        // is one rectangle over the room the run takes in its line (`reach`), cut to the
-        // line (#309).
+        // A highlight hides the run's shading, which is then not painted at all.
         let own = style.highlight().or(shading);
         if let Some(color) = own {
-            let (x, width) = span;
-            let (baseline, (above, below)) = at;
-            let top = (baseline - above).max(bounds.0);
-            let bottom = (baseline + below).min(bounds.1);
+            let (top, bottom) = bounds;
             if width.0 > 0.0 && bottom > top {
                 behind.push(DisplayItem::Rect {
                     at: Point {
@@ -902,6 +1305,7 @@ impl Painting<'_, '_, '_> {
                         width: BAR_TAB_WIDTH,
                         style: LineStyle::Solid,
                         color,
+                        of_text: false,
                     }));
                 }
             }
@@ -911,41 +1315,6 @@ impl Painting<'_, '_, '_> {
     /// The colour a shading fills with: see [`fill_color`].
     fn shading_color(&mut self, shading: &Shading) -> Option<Color> {
         fill_color(shading, self.fonts, self.location)
-    }
-
-    /// How far the box of a highlight or run shading in `style` reaches above and below
-    /// the line's baseline: as far as the run's text does when the line's height is set
-    /// (`lines::Breaker::set_height`), in `face` at `formatted`, the size its formatting
-    /// gives: its ascent above and its descent below, further up by a raise of its
-    /// position (`w:position`), from the baseline as well, so that a raised run's box
-    /// keeps the room below it. A superscript or subscript keeps its full size and the
-    /// baseline, as its line does. In a line of one size that is the whole line, as
-    /// Word's reference of `E-highlight.docx` shows for superscript, subscript and raised
-    /// text, and the box stays the run's own where the layout makes a line taller than
-    /// Word does: the title of `contract-usds-statement-of-objectives`, whose 20 pt
-    /// paragraph mark the layout counts (#359), is shaded 13.7 pt high, as by Word.
-    /// Hypotheses until a Word reference (#346): the leading above the ascent, as a line
-    /// puts it; text lowered by its position, whose box takes the room below; runs of
-    /// another size than the rest of their line; at-least and multiple line spacing.
-    fn reach(&self, face: Option<&ShapingFace>, formatted: Pt, style: &RunStyle) -> (f64, f64) {
-        let metrics = face.map_or_else(
-            || no_font(formatted),
-            |face| line_metrics(face.face(), formatted, TypoRule::default()),
-        );
-        let leading = if self
-            .document
-            .settings()
-            .has_compat_flag(&CompatFlag::NoLeading)
-        {
-            0.0
-        } else {
-            metrics.leading.0
-        };
-        let position = style.position().0;
-        (
-            leading + metrics.ascent.0 + position.max(0.0),
-            metrics.descent.0 + (-position).max(0.0),
-        )
     }
 
     /// The glyph run of a piece of text.
@@ -962,7 +1331,8 @@ impl Painting<'_, '_, '_> {
         if placed.is_empty() {
             return None;
         }
-        let rise = rise(run, style, self.fonts.face(face).as_deref());
+        let loaded = self.fonts.face(face)?;
+        let rise = rise(run, style, Some(&loaded));
         let origin = Point {
             x: Pt(x),
             y: Pt(baseline - rise),
@@ -981,7 +1351,7 @@ impl Painting<'_, '_, '_> {
             face,
             size: run.size,
             color,
-            h_scale: f64::from(style.scale()) / 100.0,
+            h_scale: run.h_scale(Some(style), &loaded),
             synthetic_bold: run.synthetic_bold,
             synthetic_italic: run.synthetic_italic,
             typographic_ascent: run.typographic_ascent,
@@ -1217,7 +1587,9 @@ impl Painting<'_, '_, '_> {
         bounds: (f64, f64),
         (behind, front): (&mut Vec<DisplayItem>, &mut Vec<DisplayItem>),
     ) {
-        let Some(Item::Tab(style_id)) = self.layout.itemized.items.get(item) else {
+        let Some(Item::Tab(style_id) | Item::PositionTab(_, style_id)) =
+            self.layout.itemized.items.get(item)
+        else {
             return;
         };
         let style = self
@@ -1240,20 +1612,31 @@ impl Painting<'_, '_, '_> {
                 style.italic(),
             )
         };
-        let size = drawn_size(&style, formatted, false);
         let choice = self.fonts.choose(&family, bold, italic);
         let face = choice.face.and_then(|id| self.fonts.face(id));
+        let shaping = face.as_deref().map(ShapingFace::face);
+        // A leader another font draws, since the tab's own lacks its character, keeps the size
+        // the tab's font recommends: a hypothesis, no reference of Word shows one.
+        let size = drawn_size(&style, formatted, false, shaping);
         let raised = baseline - rise_at(&style, formatted, face.as_deref());
         let underline_at =
             self.underline_place(joins, &style, (formatted, size), (baseline, raised));
-        let reach = self.reach(face.as_deref(), formatted, &style);
-        let background = self.background_of(&style, behind, span, (baseline, reach), bounds);
+        let background = self.background_of(&style, behind, span, bounds);
         let color = text_color(style.color(), background);
         let (x, width) = span;
         if width.0 <= 0.0 {
             return;
         }
         if let Some(face) = &face {
+            // Word strikes a list label out, but not the tab after it
+            // (`E-list-label-mark-style.docx`, case 05), which the label's highlight covers
+            // (`E-list-label-mark-highlight.docx`, case 02).
+            let label = self.layout.itemized.label;
+            let style = if label.is_some_and(|label| item < label.with_suffix) {
+                style.clone().with_strike(false).with_double_strike(false)
+            } else {
+                style.clone()
+            };
             // A words-only underline leaves tabs out, as it does spaces.
             let words_only = style
                 .underline()
@@ -1305,7 +1688,6 @@ impl Painting<'_, '_, '_> {
             .run_style(*style_id)
             .cloned()
             .unwrap_or_default();
-        let size = drawn_size(&style, style.size(), false);
         let choice = self
             .fonts
             .choose(style.fonts().ascii(), style.bold(), style.italic());
@@ -1313,6 +1695,7 @@ impl Painting<'_, '_, '_> {
             return;
         };
         let face = face.face();
+        let size = drawn_size(&style, style.size(), false, Some(face));
         let scale = size.0 / f64::from(face.units_per_em().max(1));
         let (position, thickness) = decoration(face, Decoration::Strikeout, scale);
         push_lines(
@@ -1333,7 +1716,9 @@ impl Painting<'_, '_, '_> {
     /// The glyphs stand on a grid that starts at the left edge of the page, its pitch the
     /// glyph's advance at the tab's size and character scale rounded to 1/600 in, one in
     /// every cell wholly between the start of the tab and the text after it: so the
-    /// leader ends up to a pitch before the stop. A leader that would take more than
+    /// leader ends up to a pitch before the stop. In a table cell the grid starts there
+    /// too (Word's references of `generated/contract-ru`, `contract-uk` and
+    /// `contract-de`, #789). A leader that could take more than
     /// [`MAX_LEADER_GLYPHS`] glyphs, or whose pitch rounds to nothing, is a dotted,
     /// dashed or solid line instead, and reported; what Word draws there is a
     /// hypothesis.
@@ -1355,6 +1740,15 @@ impl Painting<'_, '_, '_> {
             TabLeader::MiddleDot => ('\u{00B7}', LineStyle::Dotted),
             TabLeader::Underscore | TabLeader::Heavy => ('_', LineStyle::Solid),
         };
+        // Each glyph stands for the leader's character ([`LeaderItem::glyphs`]). In a symbol
+        // font that has the character's code U+F000 above it, or that is not installed, the
+        // glyphs stand for that code, as text in such a font does: Word's PDF reads the
+        // leaders of a tab in Officewright Test Symbol as U+F05F, U+F02E, U+F02D and U+F0B7
+        // (E-tab-leader-no-underscore, cases 01 to 05), whatever font draws them.
+        let code = char::from_u32(0xF000 | u32::from(character)).filter(|&code| {
+            let drawn = |id| self.fonts.has_glyph(id, code);
+            choice.symbol && (!choice.installed || choice.face.is_some_and(drawn))
+        });
         let choice = match choice.face {
             Some(id) if self.fonts.has_glyph(id, character) => choice,
             _ => match self
@@ -1391,18 +1785,32 @@ impl Painting<'_, '_, '_> {
             return;
         }
         let pitch = on_grid(advance);
-        // The cells from `first` to before `end`, each wholly within the tab.
-        let (first, fit) = if pitch > 0.0 {
-            let first = ((x - EPSILON) / pitch).ceil();
-            let end = ((x + width + EPSILON) / pitch).floor();
-            (first, end - first)
-        } else {
-            (0.0, f64::INFINITY)
+        let leader = LeaderItem {
+            run: GlyphItem {
+                face: face_id,
+                size: look.size,
+                color: look.color,
+                h_scale: look.scale,
+                synthetic_bold: choice.synthetic_bold,
+                synthetic_italic: choice.synthetic_italic,
+                typographic_ascent: choice.typographic_ascent,
+                origin: Point {
+                    x: Pt(x),
+                    y: Pt(baseline),
+                },
+                clusters: Vec::new(),
+            },
+            width: Pt(width),
+            character: code.unwrap_or(character),
+            glyph,
+            space: None,
+            pitch,
         };
-        if fit < 1.0 {
+        let most = leader.most();
+        if most == 0 {
             return;
         }
-        if fit > MAX_LEADER_GLYPHS as f64 || fit > self.leaders.left as f64 {
+        if most > MAX_LEADER_GLYPHS || most > self.leaders.left {
             self.fonts.report_once(
                 ReportKind::FeatureUnsupported,
                 self.location,
@@ -1424,35 +1832,15 @@ impl Painting<'_, '_, '_> {
             );
             return;
         }
-        let count = fit as usize;
-        self.leaders.left -= count;
-        // Each glyph stands for the leader's character, as in Word's PDF text, which reads
-        // the dots of a dot leader (E-tab-leader's reference); the tab itself has no text.
-        let text = character.to_string();
-        let clusters = (0..count)
-            .map(|index| Cluster {
-                text: text.clone(),
-                glyphs: vec![DrawnGlyph {
-                    glyph,
-                    x: Pt(index as f64 * pitch),
-                    y: Pt(0.0),
-                }],
-            })
-            .collect();
-        out.push(DisplayItem::Glyphs(GlyphItem {
-            face: face_id,
-            size: look.size,
-            color: look.color,
-            h_scale: look.scale,
-            synthetic_bold: choice.synthetic_bold,
-            synthetic_italic: choice.synthetic_italic,
-            typographic_ascent: choice.typographic_ascent,
-            origin: Point {
-                x: Pt(first * pitch),
-                y: Pt(baseline),
-            },
-            clusters,
-        }));
+        // Word draws a space of the leader's font on each side of it where it does not reach
+        // what is beside it (`LeaderItem::runs`). A font that has no space, or none the PDF
+        // can embed, draws none, a hypothesis; it reports nothing, since nothing else is
+        // drawn for the space.
+        let space = face
+            .glyph_id(' ')
+            .filter(|_| self.fonts.has_glyph_to_add(face_id, ' '));
+        self.leaders.left -= most;
+        out.push(DisplayItem::Leader(LeaderItem { space, ..leader }));
     }
 
     /// Adds the floating object of item `item`, if it is one, to the page's floats,
@@ -1469,6 +1857,23 @@ impl Painting<'_, '_, '_> {
             return;
         };
         let (x, y) = float_position(object, &page, anchor);
+        // The text of a text box is measured line by line (`text_box`). A picture that
+        // reaches past an edge shows as much of itself as the document wants, as one along
+        // the edges of a cover does.
+        if !matches!(object.content(), ObjectContent::TextBox(_))
+            && off_page(object, (x, y), (page.width, page.height))
+        {
+            self.fonts.report_once(
+                ReportKind::Overflow,
+                self.location,
+                "a floating picture or shape is placed wholly outside its page, where no page \
+                 shows it"
+                    .to_owned(),
+            );
+        }
+        if object.wrap() != Wrap::None && takes_turned_room(object.content(), object.size()) {
+            self.report_room_of_upright_frame();
+        }
         let points = self.exclusions.as_ref().map_or(0, |(_, points)| *points);
         match (
             &mut self.exclusions,
@@ -1497,9 +1902,7 @@ impl Painting<'_, '_, '_> {
             (None, Some(_)) => self.fonts.report_once(
                 ReportKind::FeatureUnsupported,
                 self.location,
-                "text does not wrap around the floating objects of headers, footers and notes \
-                 yet: it runs over or under them"
-                    .to_owned(),
+                NOT_AROUND_FRAME_FLOATS.to_owned(),
             ),
         }
         let mut items = Vec::new();
@@ -1518,6 +1921,8 @@ impl Painting<'_, '_, '_> {
         self.floats.push(Float {
             behind: object.behind_text(),
             z_order: object.z_order(),
+            top: at.y,
+            bottom: Pt(at.y.0 + object.size().height().0),
             items,
         });
     }
@@ -1533,6 +1938,9 @@ impl Painting<'_, '_, '_> {
         let Some(Inline::Object(object)) = inline_at(self.paragraph.inlines(), path) else {
             return;
         };
+        if takes_turned_room(object.content(), object.size()) {
+            self.report_room_of_upright_frame();
+        }
         let extent = object.effect_extent();
         let raise = if object.raised_by_space_before() {
             raise
@@ -1544,6 +1952,14 @@ impl Painting<'_, '_, '_> {
             y: Pt(top + extent.top().0 - raise),
         };
         self.content(item, object.content(), (at, object.size()), out);
+    }
+
+    fn report_room_of_upright_frame(&mut self) {
+        self.fonts.report_once(
+            ReportKind::FeatureUnsupported,
+            self.location,
+            ROOM_OF_UPRIGHT_FRAME.to_owned(),
+        );
     }
 
     /// Adds to `out` what `content`, shown by the object of item `item`, draws in its
@@ -1649,7 +2065,16 @@ impl Painting<'_, '_, '_> {
                     }
                     None => 0.0,
                 };
-                painting.paint_shading(lines.clone(), origin, (top_border, bottom_border), out);
+                let gap = painting.paint_shading(
+                    lines.clone(),
+                    origin,
+                    (top_border, bottom_border),
+                    above.map(|above| (above, joined)),
+                    out,
+                );
+                if let Some(gap) = gap {
+                    gap.lay(out);
+                }
                 painting.paint_borders(
                     lines.clone(),
                     origin,
@@ -1657,6 +2082,11 @@ impl Painting<'_, '_, '_> {
                     out,
                 );
                 painting.paint(lines, origin, out);
+                if let Some(page) = self.page {
+                    let lines = (self.document, inner, 0..inner.lines.len());
+                    past_lines(lines, origin, (page.width, page.height), self.fonts)
+                        .report(self.fonts, self.location);
+                }
             }
         }
         if let Some(outline) = text_box.outline() {
@@ -1737,6 +2167,7 @@ fn paint_shape(shape: &Shape, (at, size): (Point, Size), out: &mut Vec<DisplayIt
             width: line.width(),
             style: LineStyle::Shape(line.dash()),
             color: line.color(),
+            of_text: false,
         }));
     };
     match shape.geometry() {
@@ -1761,46 +2192,48 @@ fn rise(run: &TextRun, style: &RunStyle, face: Option<&ShapingFace>) -> f64 {
 }
 
 /// How far the baseline of text in `style` and `face` is raised, at `size`, the size its
-/// formatting gives: by its position, and a superscript up until its top meets the top
-/// of the text beside it, a subscript down until its bottom meets that text's bottom, so
-/// that neither makes its line taller.
+/// formatting gives: by its position, and a superscript up and a subscript down by the
+/// offset the face recommends in its `OS/2` table (`ySuperscriptYOffset`,
+/// `ySubscriptYOffset`, [`script_offset`]), but a superscript no further than its top
+/// meets the top of the text beside it, a subscript no further than its bottom meets that
+/// text's bottom, so that neither makes its line taller (#309, #586, #715).
 ///
-/// Word measures the face for this as GDI gives it at the 600 dpi of its printer, each
-/// length in whole dots, then to the nearest half point ([`Reach`]). A superscript rises
-/// by the top of the face at `size`, its ascent with its leading, less its ascent at the
-/// size the superscript is drawn at, 65 % of `size` to the nearest half point; a
-/// subscript drops by the descent at `size` less the descent at that size. A superscript
-/// in Calibri at 11 pt rises 10.5 − 6.5 = 4 pt and a subscript drops 3 − 2 = 1 pt; the
-/// leading of Liberation Sans, 67 units of 2048, lifts most of its superscripts half a
-/// point higher than its ascent alone would (4 pt at 11 pt, not 3.5).
+/// Word measures the face for the second as GDI gives it at the 600 dpi of its printer,
+/// each length in whole dots, then to the nearest half point ([`Reach`]). A superscript
+/// rises by the top of the face at `size`, its ascent with its leading, less its ascent at
+/// the size the superscript is drawn at ([`drawn_size`]); a subscript drops by the descent
+/// at `size` less the descent at that size. A superscript in Calibri at 11 pt rises
+/// 10.5 − 6.5 = 4 pt and a subscript drops 3 − 2 = 1 pt; the leading of Liberation Sans,
+/// 67 units of 2048, lifts most of its superscripts half a point higher than its ascent
+/// alone would (4 pt at 11 pt, not 3.5). The offset is taken at `size` to the nearest half
+/// point: Noto Sans, whose subscript offset is 75 units of 1000, drops subscripts 3.5 pt at
+/// 48 pt and 5.5 at 72.
 ///
 /// This gives every shift of Word's references: superscripts and subscripts in Calibri
 /// at every half point from 8 to 14 pt and at 16, 20, 24, 36 and 48 pt, and in Liberation
 /// Sans from 8 to 14 pt (`tests/corpus/word-rules/E-superscript.docx`,
 /// `E-superscript-sizes.docx`, `E-superscript-steps.docx`), and subscripts at 12 pt,
-/// every point from 20 to 48 pt and 72 pt in Calibri and Liberation Sans
-/// (`E-subscript-drop.docx`). In Noto Sans, Libre Barcode 128 and the two fonts derived
-/// from Noto Sans, Word applies the rule at the size it draws them, their own OS/2 script
-/// size (0.60), which the layout does not read yet (#722): their drops can be off either
-/// way until then. Word writes its PDFs on its grid of dots, so a
-/// shift of 4.5 pt shows there as 4.56.
-///
-/// Word drops a subscript no further than the face's OS/2 `ySubscriptYOffset` at `size`,
-/// to the nearest half point (#586), which the layout does not read: in Noto Sans and
-/// Libre Barcode 128, whose offset is the smaller at every size the references have,
-/// Word's subscripts drop less than the layout's. No reference shows whether
-/// `ySuperscriptYOffset` holds a superscript down likewise: in Calibri and Liberation
-/// Sans it is larger than every rise.
-fn rise_at(style: &RunStyle, size: Pt, face: Option<&ShapingFace>) -> f64 {
+/// every point from 20 to 48 pt and 72 pt in Calibri, Liberation Sans, Noto Sans and Libre
+/// Barcode 128 (`E-subscript-drop.docx`) and in the two fonts derived from Noto Sans
+/// (`E-subscript-drop-derived.docx`): one with a descent 0.3 em deeper, which drops
+/// subscripts as Noto Sans does, and one with a subscript offset of 0.3 em, which the
+/// descent holds. Word writes its PDFs on its grid of dots, so a shift of 4.5 pt shows
+/// there as 4.56. That a superscript's offset holds it down likewise is a hypothesis: in
+/// Calibri and Liberation Sans it is larger than every rise.
+pub(crate) fn rise_at(style: &RunStyle, size: Pt, face: Option<&ShapingFace>) -> f64 {
     let vertical = style.vertical();
     let shift = match vertical {
         VerticalPosition::Superscript | VerticalPosition::Subscript => {
-            let drawn = Pt(half_point(drawn_size(style, size, false).0));
+            let shaping = face.map(ShapingFace::face);
+            let drawn = Pt(half_point(drawn_size(style, size, false, shaping).0));
             let (beside, script) = (Reach::of(face, size), Reach::of(face, drawn));
+            let offset = shaping
+                .and_then(|face| script_offset(vertical, face, size.0))
+                .map_or(f64::INFINITY, half_point);
             if vertical == VerticalPosition::Superscript {
-                beside.top - script.ascent
+                offset.min(beside.top - script.ascent)
             } else {
-                script.descent - beside.descent
+                -offset.min(beside.descent - script.descent)
             }
         }
         _ => 0.0,
@@ -1845,13 +2278,11 @@ fn half_point(points: f64) -> f64 {
     (points * 2.0).round() / 2.0
 }
 
-/// The glyphs `placed` of `piece` in clusters, each with the text it stands for: the
-/// source characters of its drawn characters, each source character with the cluster
-/// that draws the first character drawn for it (`ß` in capitals, `SS`, goes with the
-/// first `S`). A cluster's text runs to the next cluster's start in the text, whichever
-/// order the glyphs are in (right-to-left text has them backwards). Soft hyphens and
-/// zero-width spaces stand for no text, and a cluster of nothing else is left out. `tables`
-/// are the run's when its characters correspond one to one.
+/// The glyphs `placed` of `piece` in clusters, each with the text it stands for: the source
+/// characters of its drawn characters. A cluster's text runs to the next cluster's start in
+/// the text, whichever order the glyphs are in (right-to-left text has them backwards). Soft
+/// hyphens and zero-width spaces stand for no text, and a cluster of nothing else is left
+/// out. `tables` are the run's when its characters correspond one to one.
 fn clusters(
     itemized: &Itemized,
     run: &TextRun,
@@ -1909,27 +2340,15 @@ fn clusters(
 }
 
 /// The source text of the drawn bytes `drawn` of `run`, whose drawn characters do not
-/// correspond one to one to its source characters: the source of every drawn character
-/// in `drawn` that is the first drawn for its source character.
+/// correspond one to one to its source characters.
 fn expanded_source(itemized: &Itemized, run: &TextRun, drawn: Range<usize>) -> String {
     let first = run.sources.partition_point(|(at, _)| *at < drawn.start);
-    let mut previous = first
-        .checked_sub(1)
-        .and_then(|index| run.sources.get(index))
-        .map(|(_, source)| source);
-    let mut text = String::new();
-    for (_, source) in run
-        .sources
+    run.sources
         .iter()
         .skip(first)
         .take_while(|(at, _)| *at < drawn.end)
-    {
-        if previous != Some(source) {
-            text.push_str(itemized.source.get(source.clone()).unwrap_or(""));
-        }
-        previous = Some(source);
-    }
-    text
+        .filter_map(|(_, source)| itemized.source.get(source.clone()))
+        .collect()
 }
 
 /// The spans of `placed` that are words, leaving out spaces, where the glyphs are. The
@@ -1971,7 +2390,7 @@ fn word_spans(itemized: &Itemized, placed: &[PlacedGlyph]) -> Vec<(f64, f64)> {
 
 /// Which decoration of a face.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Decoration {
+pub(crate) enum Decoration {
     Underline,
     Strikeout,
 }
@@ -2000,7 +2419,7 @@ fn underline_on_grid(face: &FontFace, scale: f64) -> (f64, f64) {
 /// points at `scale` points per unit: from the face, else from the usual proportions
 /// (an underline a tenth of an em below the baseline, a strikeout three tenths above,
 /// a twentieth of an em thick).
-fn decoration(face: &FontFace, which: Decoration, scale: f64) -> (f64, f64) {
+pub(crate) fn decoration(face: &FontFace, which: Decoration, scale: f64) -> (f64, f64) {
     let units_per_em = f64::from(face.units_per_em().max(1));
     let metrics = match which {
         Decoration::Underline => face.underline_metrics(),
@@ -2100,6 +2519,7 @@ fn push_lines(
             width: Pt(thickness * factor),
             style,
             color,
+            of_text: true,
         }));
     }
 }
@@ -2112,6 +2532,18 @@ pub(crate) fn fill_color(
     fonts: &mut Fonts<'_>,
     location: &Location,
 ) -> Option<Color> {
+    if let Share::Approximate(_) = pattern_share(shading.pattern()) {
+        fonts.report_once(
+            ReportKind::FeatureUnsupported,
+            location,
+            "a shading pattern of stripes or crosses is drawn as an even tint".to_owned(),
+        );
+    }
+    tint(shading)
+}
+
+/// The colour [`fill_color`] gives, with nothing reported.
+fn tint(shading: &Shading) -> Option<Color> {
     let color = match shading.color() {
         ColorValue::Rgb(color) => color,
         ColorValue::Auto => Color::BLACK,
@@ -2120,17 +2552,7 @@ pub(crate) fn fill_color(
         ColorValue::Rgb(fill) => Some(fill),
         ColorValue::Auto => None,
     };
-    let share = match pattern_share(shading.pattern()) {
-        Share::Exact(share) => share,
-        Share::Approximate(share) => {
-            fonts.report_once(
-                ReportKind::FeatureUnsupported,
-                location,
-                "a shading pattern of stripes or crosses is drawn as an even tint".to_owned(),
-            );
-            share
-        }
-    };
+    let (Share::Exact(share) | Share::Approximate(share)) = pattern_share(shading.pattern());
     if share <= 0.0 {
         return fill;
     }
@@ -2237,13 +2659,17 @@ fn border_rect(border: &Border, at: (f64, f64), size: (f64, f64)) -> Option<Disp
 mod tests {
     use super::*;
     use crate::ir::{
-        ImageData, ImageFormat, InlineObject, ParagraphProps, RunFonts, Size, TabKind, TabStop,
-        Underline,
+        ImageData, ImageFormat, InlineObject, LevelAlignment, ParagraphProps, PositionTab,
+        PositionTabAlignment, RunFonts, Size, Suffix, TabKind, TabStop, Underline,
     };
-    use crate::paragraph::lay_out;
+    use crate::lists::Label;
+    use crate::paragraph::lay_out_with;
     use crate::report::LayoutReport;
     use crate::shape::Shaper;
-    use crate::testing::{book, minimal, patched, renamed, with_hyphen, with_period};
+    use crate::testing::{
+        book, minimal, patched, renamed, with_damaged_glyph, with_family, with_hyphen,
+        with_middle_dot, with_period,
+    };
 
     #[test]
     fn words_are_found_by_cluster_however_many_glyphs_a_cluster_has() {
@@ -2315,6 +2741,7 @@ mod tests {
             width: 600.0,
             height: 800.0,
             margins: [72.0, 72.0, 528.0, 728.0],
+            column: [72.0, 528.0],
             odd,
         };
         let at = |across: (HorizontalReference, HorizontalPlacement),
@@ -2423,6 +2850,28 @@ mod tests {
                 (Y::Line, valign(V::Center)),
                 (250.0, 285.0),
             ),
+            // Against its paragraph (top 280), centred and aligned bottom as aligned top:
+            // at the paragraph's top (`E-anchor-paragraph-line` cases 03 to 05).
+            (
+                (X::Page, offset(0.0)),
+                (Y::Paragraph, valign(V::Top)),
+                (0.0, 280.0),
+            ),
+            (
+                (X::Page, offset(0.0)),
+                (Y::Paragraph, valign(V::Center)),
+                (0.0, 280.0),
+            ),
+            (
+                (X::Page, offset(0.0)),
+                (Y::Paragraph, valign(V::Bottom)),
+                (0.0, 280.0),
+            ),
+            (
+                (X::Page, offset(0.0)),
+                (Y::Paragraph, valign(V::Outside)),
+                (0.0, 280.0),
+            ),
         ];
         for (across, vertical, expected) in cases {
             assert_eq!(
@@ -2458,6 +2907,112 @@ mod tests {
     }
 
     #[test]
+    fn an_alignment_places_the_box_an_object_s_effects_reach_and_an_offset_its_frame() {
+        use crate::ir::{HorizontalAnchor, ImageId, Insets, Picture, VerticalAnchor};
+
+        // Word's reference of `E-anchor-effects`: a picture whose shadow reaches 12 pt past
+        // its left and right sides, 6 pt above it and 18 pt below it is placed by an offset
+        // from its frame (cases 01 and 02) and, aligned left and top, with that box against
+        // the margins (case 03). The page and the anchor are those of
+        // `floating_objects_go_where_their_references_and_placements_say`; the object is
+        // 100 x 50.
+        let mut document = Document::default();
+        let image: ImageId = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+        let page = PageBox {
+            width: 600.0,
+            height: 800.0,
+            margins: [72.0, 72.0, 528.0, 728.0],
+            column: [72.0, 528.0],
+            odd: true,
+        };
+        let at = |across: (HorizontalReference, HorizontalPlacement),
+                  down: (VerticalReference, VerticalPlacement),
+                  [left, top, right, bottom]: [f64; 4]| {
+            let object = AnchoredObject::new(
+                ObjectContent::Picture(Picture::new(image)),
+                Size::new(Pt(100.0), Pt(50.0)),
+                HorizontalAnchor::default()
+                    .with_relative_to(across.0)
+                    .with_placement(across.1),
+                VerticalAnchor::default()
+                    .with_relative_to(down.0)
+                    .with_placement(down.1),
+            )
+            .with_effect_extent(
+                Insets::default()
+                    .with_left(Pt(left))
+                    .with_top(Pt(top))
+                    .with_right(Pt(right))
+                    .with_bottom(Pt(bottom)),
+            );
+            float_position(&object, &page, (150.0, (300.0, 320.0), 280.0))
+        };
+        let offset = |d: f64| HorizontalPlacement::Offset(Pt(d));
+        let down = |d: f64| VerticalPlacement::Offset(Pt(d));
+        let align = HorizontalPlacement::Align;
+        let valign = VerticalPlacement::Align;
+        use AnchorHorizontalAlign as H;
+        use AnchorVerticalAlign as V;
+        use HorizontalReference as X;
+        use VerticalReference as Y;
+        let shadow = [12.0, 6.0, 12.0, 18.0];
+        // Hypotheses below: a box reaching 4 pt past the left side and 20 pt past the
+        // right one, 124 x 74 with the shadow's top and bottom.
+        let uneven = [4.0, 6.0, 20.0, 18.0];
+        let cases = [
+            // Offsets place the frame.
+            (
+                (X::Margin, offset(144.0)),
+                (Y::Margin, down(144.0)),
+                shadow,
+                (216.0, 216.0),
+            ),
+            // Aligned left and top: the effects' box at the margins (case 03).
+            (
+                (X::Margin, align(H::Left)),
+                (Y::Margin, valign(V::Top)),
+                shadow,
+                (84.0, 78.0),
+            ),
+            // The box aligned right and bottom (the frame at 528 - 20 - 100 and
+            // 728 - 18 - 50), and centred on the page (at 238 + 4 and 363 + 6).
+            (
+                (X::Margin, align(H::Right)),
+                (Y::Margin, valign(V::Bottom)),
+                uneven,
+                (408.0, 660.0),
+            ),
+            (
+                (X::Page, align(H::Center)),
+                (Y::Page, valign(V::Center)),
+                uneven,
+                (242.0, 369.0),
+            ),
+            // Against a character (150) and a paragraph (280), aligned right and taken for
+            // the top; centred on the character and aligned to the bottom of the line (320).
+            (
+                (X::Character, align(H::Right)),
+                (Y::Paragraph, valign(V::Center)),
+                uneven,
+                (30.0, 286.0),
+            ),
+            (
+                (X::Character, align(H::Center)),
+                (Y::Line, valign(V::Bottom)),
+                uneven,
+                (92.0, 252.0),
+            ),
+        ];
+        for (across, vertical, effects, expected) in cases {
+            assert_eq!(
+                at(across, vertical, effects),
+                expected,
+                "{across:?} {vertical:?} {effects:?}"
+            );
+        }
+    }
+
+    #[test]
     fn floats_stack_behind_and_in_front_of_the_rest_by_their_place() {
         let rect = |x: f64| DisplayItem::Rect {
             at: Point {
@@ -2471,6 +3026,8 @@ mod tests {
         let float = |behind, z_order, x| Float {
             behind,
             z_order,
+            top: Pt(0.0),
+            bottom: Pt(1.0),
             items: vec![rect(x)],
         };
         let floats = vec![
@@ -2513,9 +3070,53 @@ mod tests {
         painted_in(crate::ir::DocumentSettings::default(), fonts, styles, make)
     }
 
+    /// [`painted_with`] laid out `width` wide, its leaders on the budget `leaders`.
+    fn painted_on(
+        width: Pt,
+        leaders: &mut LeaderBudget,
+        fonts: Vec<Vec<u8>>,
+        styles: &[RunStyle],
+        make: impl Fn(&[crate::ir::RunStyleId], &mut Document) -> (ParagraphProps, Vec<Inline>),
+    ) -> (Vec<DisplayItem>, LayoutReport) {
+        let settings = crate::ir::DocumentSettings::default();
+        painted_as(settings, (width, None), leaders, fonts, styles, make)
+    }
+
     /// [`painted_with`] in a document with `settings`.
     fn painted_in(
         settings: crate::ir::DocumentSettings,
+        fonts: Vec<Vec<u8>>,
+        styles: &[RunStyle],
+        make: impl Fn(&[crate::ir::RunStyleId], &mut Document) -> (ParagraphProps, Vec<Inline>),
+    ) -> (Vec<DisplayItem>, LayoutReport) {
+        painted_item(settings, fonts, styles, None, make)
+    }
+
+    /// [`painted_in`] with the text `label` as the paragraph's list label, in the first style
+    /// and with a tab after it.
+    fn painted_item(
+        settings: crate::ir::DocumentSettings,
+        fonts: Vec<Vec<u8>>,
+        styles: &[RunStyle],
+        label: Option<&str>,
+        make: impl Fn(&[crate::ir::RunStyleId], &mut Document) -> (ParagraphProps, Vec<Inline>),
+    ) -> (Vec<DisplayItem>, LayoutReport) {
+        let mut leaders = LeaderBudget::default();
+        painted_as(
+            settings,
+            (Pt(100.0), label),
+            &mut leaders,
+            fonts,
+            styles,
+            make,
+        )
+    }
+
+    /// [`painted_item`] and [`painted_on`] in one.
+    fn painted_as(
+        settings: crate::ir::DocumentSettings,
+        (width, label): (Pt, Option<&str>),
+        leaders: &mut LeaderBudget,
         fonts: Vec<Vec<u8>>,
         styles: &[RunStyle],
         make: impl Fn(&[crate::ir::RunStyleId], &mut Document) -> (ParagraphProps, Vec<Inline>),
@@ -2539,15 +3140,20 @@ mod tests {
         let mut fonts = Fonts::new(&book);
         let mut shaper = Shaper::new();
         let location = Location::default();
-        let layout = lay_out(
+        let label = label.map(|text| Label {
+            text: text.into(),
+            style: mark,
+            suffix: Suffix::Tab,
+            alignment: LevelAlignment::Start,
+        });
+        let layout = lay_out_with(
             &document,
-            &paragraph,
-            Pt(100.0),
-            &mut fonts,
-            &mut shaper,
+            (&paragraph, label.as_ref()),
+            width,
+            (&mut fonts, &mut shaper),
             &location,
+            None,
         );
-        let mut leaders = LeaderBudget::default();
         let mut painting = Painting {
             document: &document,
             paragraph: &paragraph,
@@ -2555,7 +3161,7 @@ mod tests {
             fonts: &mut fonts,
             location: &location,
             background: None,
-            leaders: &mut leaders,
+            leaders,
             page: None,
             floats: Vec::new(),
             exclusions: None,
@@ -2570,13 +3176,14 @@ mod tests {
         (items, fonts.into_report())
     }
 
-    /// The glyph runs of `items`.
-    fn glyph_runs(items: &[DisplayItem]) -> Vec<&GlyphItem> {
+    /// The glyph runs of `items`, those of leaders where they stand among them.
+    fn glyph_runs(items: &[DisplayItem]) -> Vec<GlyphItem> {
         items
             .iter()
-            .filter_map(|item| match item {
-                DisplayItem::Glyphs(glyphs) => Some(glyphs),
-                _ => None,
+            .flat_map(|item| match item {
+                DisplayItem::Glyphs(glyphs) => vec![glyphs.clone()],
+                DisplayItem::Leader(leader) => leader.runs(),
+                _ => Vec::new(),
             })
             .collect()
     }
@@ -2612,6 +3219,15 @@ mod tests {
         (props, vec![Inline::text("A", style), Inline::tab(tab)])
     }
 
+    /// The dots of the leader drawn in `items`, without the spaces around it.
+    fn dots_of(items: &[DisplayItem]) -> GlyphItem {
+        glyph_runs(items)
+            .into_iter()
+            .find(|run| run.clusters.iter().all(|c| c.text == "."))
+            .unwrap_or_else(|| panic!("no leader: {items:?}"))
+            .clone()
+    }
+
     #[test]
     fn a_leader_stands_for_its_characters_in_the_pdf_s_text() {
         // Word's PDF text of a leader is the characters it is drawn with: E-tab-leader's
@@ -2619,10 +3235,24 @@ mod tests {
         // test font has neither character; copies of it with each stand in.
         let dots = renamed(with_period(minimal()), "Officewright Dots");
         let hyphens = renamed(with_hyphen(minimal()), "Officewright Dash");
-        for (leader, character) in [(TabLeader::Dot, "."), (TabLeader::Hyphen, "-")] {
+        for (leader, character, absolute) in [
+            (TabLeader::Dot, ".", false),
+            (TabLeader::Hyphen, "-", false),
+            // So it is with an absolute position tab.
+            (TabLeader::Dot, ".", true),
+        ] {
             let fonts = vec![minimal(), dots.clone(), hyphens.clone()];
             let (items, _) = painted_with(fonts, &[RunStyle::default()], |ids, _| {
-                leader_paragraph(ids, leader, 0)
+                let (props, mut inlines) = leader_paragraph(ids, leader, 0);
+                if absolute {
+                    let tab = PositionTab::default()
+                        .with_alignment(PositionTabAlignment::End)
+                        .with_leader(leader);
+                    let style = ids.first().copied().expect("a style");
+                    inlines.pop();
+                    inlines.push(Inline::position_tab(tab, style));
+                }
+                (props, inlines)
             });
             let runs = glyph_runs(&items);
             let leader_run = runs
@@ -2642,6 +3272,96 @@ mod tests {
     }
 
     #[test]
+    fn the_missing_glyph_shape_of_east_asian_text_fills_its_cell() {
+        // The shape is half an em wide: stretched to twice its width, the shapes stand edge to
+        // edge, so that the text of the PDF has no gaps, which would read as spaces.
+        let marked = RunStyle::default()
+            .with_size(Pt(10.0))
+            .with_highlight(Some(Color::rgb(255, 255, 0)));
+        let narrow = marked.clone().with_scale(50);
+        let (items, _) = painted(&[marked, narrow], |ids, _| {
+            let inlines = vec![Inline::text("中中", ids[0]), Inline::text("中中", ids[1])];
+            (ParagraphProps::default(), inlines)
+        });
+        let runs = glyph_runs(&items);
+        assert_eq!(runs.len(), 2, "{items:?}");
+        for (run, scale) in runs.iter().zip([2.0, 1.0]) {
+            assert_eq!(run.h_scale, scale);
+            let xs: Vec<f64> = run
+                .clusters
+                .iter()
+                .flat_map(|cluster| &cluster.glyphs)
+                .map(|glyph| glyph.x.0)
+                .collect();
+            assert_eq!(xs, [0.0, 5.0 * scale]);
+        }
+        // The highlight covers the cells' line.
+        let boxes = rects(&items);
+        assert!(!boxes.is_empty(), "{items:?}");
+        for (_, _, height, _) in boxes {
+            assert!((height.0 - 12.96875).abs() < 1e-9, "{height:?}");
+        }
+    }
+
+    #[test]
+    fn a_raised_missing_glyph_shape_fills_the_cell_of_its_own_size() {
+        // The size, 60 %, the rise and the drop are those the font that draws the shape
+        // recommends, as for its letters; the shape is as wide as its cell at that size.
+        let size = RunStyle::default().with_size(Pt(10.0));
+        let raised = size.clone().with_vertical(VerticalPosition::Superscript);
+        let lowered = size.clone().with_vertical(VerticalPosition::Subscript);
+        let (items, _) = painted(&[size, raised, lowered], |ids, _| {
+            let inlines = ids.iter().map(|&id| Inline::text("中中", id)).collect();
+            (ParagraphProps::default(), inlines)
+        });
+        let runs = glyph_runs(&items);
+        assert_eq!(runs.len(), 3, "{items:?}");
+        let baseline = runs[0].origin.y.0;
+        for (run, (size, rise)) in runs.iter().zip([(10.0, 0.0), (6.0, 3.5), (6.0, -1.0)]) {
+            assert_eq!((run.size, run.h_scale), (Pt(size), 2.0));
+            let shift = baseline - run.origin.y.0;
+            assert!((shift - rise).abs() < 1e-9, "{shift}: {run:?}");
+            let xs: Vec<f64> = run
+                .clusters
+                .iter()
+                .flat_map(|cluster| &cluster.glyphs)
+                .map(|glyph| glyph.x.0)
+                .collect();
+            assert_eq!(xs, [0.0, size]);
+        }
+    }
+
+    #[test]
+    fn a_stretched_missing_glyph_shape_keeps_letter_spacing_and_bold() {
+        // At 10 pt a cell is 10 pt wide, 5 pt at half the width: the letter spacing comes
+        // after it, whatever the scale, and bold changes neither.
+        let spaced = RunStyle::default()
+            .with_size(Pt(10.0))
+            .with_letter_spacing(Pt(3.0));
+        for (style, scale, second) in [
+            (spaced.clone(), 2.0, 13.0),
+            (spaced.clone().with_scale(50), 1.0, 8.0),
+            (spaced.clone().with_bold(true), 2.0, 13.0),
+        ] {
+            let (items, _) = painted(std::slice::from_ref(&style), |ids, _| {
+                let inlines = vec![Inline::text("中中", ids[0])];
+                (ParagraphProps::default(), inlines)
+            });
+            let runs = glyph_runs(&items);
+            assert_eq!(runs.len(), 1, "{items:?}");
+            assert_eq!(runs[0].h_scale, scale);
+            assert_eq!(runs[0].synthetic_bold, style.bold());
+            let xs: Vec<f64> = runs[0]
+                .clusters
+                .iter()
+                .flat_map(|cluster| &cluster.glyphs)
+                .map(|glyph| glyph.x.0)
+                .collect();
+            assert_eq!(xs, [0.0, second]);
+        }
+    }
+
+    #[test]
     fn a_leader_falls_back_to_a_font_with_its_character_and_takes_the_tab_s_scale() {
         // The test font has no period; its copy "Officewright Dots" has one instead of
         // `A`, with `A`'s glyph 2.
@@ -2653,11 +3373,7 @@ mod tests {
                 painted_with(vec![minimal(), dots.clone()], &[plain, narrow], |ids, _| {
                     leader_paragraph(ids, TabLeader::Dot, tab_style)
                 });
-            let leader = glyph_runs(&items).get(1).map(|run| (*run).clone());
-            (
-                leader.unwrap_or_else(|| panic!("no leader: {items:?}")),
-                report,
-            )
+            (dots_of(&items), report)
         };
         let (full, report) = leader_of(0);
         let (half, _) = leader_of(1);
@@ -2706,6 +3422,106 @@ mod tests {
     }
 
     #[test]
+    fn a_leader_has_a_glyph_for_each_cell_of_the_grid_inside_its_tab() {
+        let dots = renamed(with_period(minimal()), "Officewright Dots");
+        let (items, _) = painted_with(vec![minimal(), dots], &[RunStyle::default()], |ids, _| {
+            leader_paragraph(ids, TabLeader::Dot, 0)
+        });
+        let leader = items.iter().find_map(|item| match item {
+            DisplayItem::Leader(leader) => Some(leader.clone()),
+            _ => None,
+        });
+        let leader = leader.expect("a leader");
+        assert_eq!(leader.pitch, 6.0);
+        // The most glyphs a tab of `width` can have, and where they start and how many they
+        // are where it stands at `x`.
+        let at = |x: f64, width: f64| {
+            let mut leader = leader.clone();
+            (leader.run.origin.x, leader.width) = (Pt(x), Pt(width));
+            let glyphs = leader.glyphs();
+            let glyphs = glyphs.map(|run| (run.origin.x.0, run.clusters.len()));
+            (leader.most(), glyphs)
+        };
+        assert_eq!(at(24.0, 12.0), (2, Some((24.0, 2))));
+        assert_eq!(at(24.1, 12.0), (2, Some((30.0, 1))));
+        assert_eq!(at(25.0, 10.0), (1, None));
+        // The spaces beside it are those of where it stands: none before a leader that
+        // starts where the tab does, one after a leader that ends short of the tab's end.
+        let spaces = |x: f64| {
+            let mut leader = leader.clone();
+            (leader.run.origin.x, leader.width) = (Pt(x), Pt(14.0));
+            let runs = leader.runs();
+            runs.iter()
+                .filter(|run| run.clusters.iter().all(|c| c.text == " "))
+                .map(|run| run.origin.x.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(spaces(24.0), [36.0]);
+        assert_eq!(spaces(22.0), [22.0]);
+        assert_eq!(spaces(23.0), [23.0, 36.0]);
+        // A tab that misses a cell by less than the rounding of its place holds it.
+        let past = 24.0 + 0.5 * EPSILON;
+        assert_eq!(at(past, 12.0 - 0.9 * EPSILON), (2, Some((24.0, 2))));
+    }
+
+    #[test]
+    fn a_leader_of_too_many_glyphs_is_a_line_and_reported() {
+        let dots = renamed(with_period(minimal()), "Officewright Dots");
+        // The leaders of tabs to `stops` in `style`, by the glyphs of each or none for a
+        // line, what is left of a budget of `left`, and whether the report names a line.
+        let leaders = |stops: &[f64], style: RunStyle, left: usize| {
+            let mut budget = LeaderBudget { left };
+            let fonts = vec![minimal(), dots.clone()];
+            let (items, report) = painted_on(Pt(1000.0), &mut budget, fonts, &[style], |ids, _| {
+                let style = ids.first().copied().expect("a style");
+                let tabs = stops.iter().map(|&stop| {
+                    TabStop::default()
+                        .with_position(Pt(stop))
+                        .with_kind(TabKind::Start)
+                        .with_leader(TabLeader::Dot)
+                });
+                let props = ParagraphProps::default().with_tabs(tabs);
+                (props, stops.iter().map(|_| Inline::tab(style)).collect())
+            });
+            let drawn: Vec<Option<usize>> = items
+                .iter()
+                .filter_map(|item| match item {
+                    DisplayItem::Leader(leader) => Some(leader.glyphs().map(|r| r.clusters.len())),
+                    DisplayItem::Line(_) => Some(None),
+                    _ => None,
+                })
+                .collect();
+            let reported = report.entries().iter().any(|entry| {
+                entry.kind() == ReportKind::FeatureUnsupported
+                    && entry.message().contains("is drawn as a line")
+            });
+            (drawn, budget.left, reported)
+        };
+        // A period is 6 pt wide, so a tab of 60 pt has ten at most, and nine from 50 pt on.
+        let plain = RunStyle::default();
+        let two = [60.0, 120.0];
+        assert_eq!(
+            leaders(&two, plain.clone(), 20),
+            (vec![Some(9), Some(9)], 0, false)
+        );
+        assert_eq!(leaders(&two, plain, 19), (vec![Some(9), None], 9, true));
+        // At a character scale of 2 % it is 0.12 pt wide, the finest pitch there is: a tab
+        // of 480 pt has 4,000 at most, one of 492 pt more than a leader is drawn with.
+        let fine = RunStyle::default().with_scale(2);
+        let all = MAX_RUN_LEADER_GLYPHS;
+        assert_eq!(
+            leaders(&[480.0], fine.clone(), all),
+            (vec![Some(3999)], all - 4000, false)
+        );
+        assert_eq!(leaders(&[492.0], fine, all), (vec![None], all, true));
+        // The superscript's 1 % is less than half of that pitch, which rounds to nothing.
+        let finest = RunStyle::default()
+            .with_scale(1)
+            .with_vertical(VerticalPosition::Superscript);
+        assert_eq!(leaders(&[60.0], finest, all), (vec![None], all, true));
+    }
+
+    #[test]
     fn a_superscript_tab_draws_its_leader_at_the_superscript_s_size_and_height() {
         let dots = renamed(with_period(minimal()), "Officewright Dots");
         let plain = RunStyle::default();
@@ -2714,13 +3530,11 @@ mod tests {
             leader_paragraph(ids, TabLeader::Dot, 1)
         });
         let runs = glyph_runs(&items);
-        let (Some(text), Some(leader)) = (runs.first(), runs.get(1)) else {
-            panic!("{items:?}");
-        };
-        // At 65 % of 10 pt, and 3 pt above the baseline, the rise of the test font's
-        // superscripts at 10 pt.
-        assert_eq!(leader.size, Pt(6.5));
-        assert!((text.origin.y.0 - leader.origin.y.0 - 3.0).abs() < 1e-9);
+        let (text, leader) = (runs.first().expect("the text"), dots_of(&items));
+        // At 60 % of 10 pt, the size the test font recommends, and 3.5 pt above the
+        // baseline, the rise of its superscripts at 10 pt.
+        assert_eq!(leader.size, Pt(6.0));
+        assert!((text.origin.y.0 - leader.origin.y.0 - 3.5).abs() < 1e-9);
     }
 
     #[test]
@@ -2742,7 +3556,8 @@ mod tests {
             shaded(ids, 0)
         });
         let runs = glyph_runs(&items);
-        assert!(runs.len() == 2, "{items:?}");
+        // The letter, and the leader with the space before it.
+        assert!(runs.len() == 3, "{items:?}");
         assert!(runs.iter().all(|run| run.color == Color::WHITE), "{runs:?}");
         // Highlighted: a yellow box from the end of `A` to the stop, and black dots on it.
         let (items, _) = painted_with(fonts(), &[plain, highlighted], |ids, _| shaded(ids, 1));
@@ -2754,15 +3569,162 @@ mod tests {
             panic!("{items:?}");
         };
         assert!((at.x.0 + width.0 - 90.0).abs() < 1e-9, "{at:?} {width:?}");
-        let leader = glyph_runs(&items).get(1).copied().expect("a leader");
-        assert_eq!(leader.color, Color::BLACK);
+        assert_eq!(dots_of(&items).color, Color::BLACK);
     }
 
     #[test]
-    fn a_highlight_covers_the_room_its_run_takes_in_its_line() {
-        // E-highlight: a superscript keeps its full size and the baseline, so its box is
-        // the plain run's; text raised by its position takes the room above it as well,
-        // and keeps the room below.
+    fn a_leader_has_a_space_on_each_side_where_it_does_not_reach_the_text() {
+        // Word draws a space where the tab starts and one where the leader ends, unless the
+        // leader starts or ends there (#524): in E-tab-leader's case 07 the hyphens end at
+        // the text and read as one word with it, and in generated/cv-en-leaders a gap of
+        // 0.15 pt parts them. The dots here are 6 pt wide, in cells from the page's edge,
+        // and the column starts at 50, so the tab starts at 56 after an `A`, and at 60 with
+        // an indent of 4 pt.
+        let dots = renamed(with_period(minimal()), "Officewright Dots");
+        let drawn = |indent: f64, stop: f64| {
+            let (items, _) = painted_with(
+                vec![minimal(), dots.clone()],
+                &[RunStyle::default()],
+                |ids, _| {
+                    let style = ids.first().copied().expect("a style");
+                    let props = ParagraphProps::default()
+                        .with_indent(crate::ir::Indent::default().with_start(Pt(indent)))
+                        .with_tabs([TabStop::default()
+                            .with_position(Pt(stop))
+                            .with_kind(TabKind::Start)
+                            .with_leader(TabLeader::Dot)]);
+                    (props, vec![Inline::text("A", style), Inline::tab(style)])
+                },
+            );
+            glyph_runs(&items)
+                .into_iter()
+                .skip(1)
+                .map(|run| {
+                    let text: String = run.clusters.iter().map(|c| c.text.as_str()).collect();
+                    (text, (run.origin.x.0 * 100.0).round() / 100.0)
+                })
+                .collect::<Vec<_>>()
+        };
+        let run = |text: &str, x: f64| (text.to_owned(), x);
+        // From 56 to 90: the leader starts at 60 and ends at the stop.
+        assert_eq!(drawn(0.0, 40.0), [run(" ", 56.0), run(".....", 60.0)]);
+        // From 60: it starts where the tab does.
+        assert_eq!(drawn(4.0, 40.0), [run(".....", 60.0)]);
+        // To 90.05, nearer to 90 than to the next 1/600 in, and to 90.15.
+        assert_eq!(drawn(4.0, 40.05), [run(".....", 60.0)]);
+        assert_eq!(drawn(4.0, 40.15), [run(".....", 60.0), run(" ", 90.0)]);
+        assert_eq!(
+            drawn(0.0, 43.0),
+            [run(" ", 56.0), run(".....", 60.0), run(" ", 90.0)]
+        );
+        // A font whose space cannot be subset draws its leader without them: with glyph 2
+        // damaged, the glyph before it, the space, cannot be either (#217). Nothing is
+        // drawn for the space, so nothing is reported, neither here nor where the tab is
+        // too short for a glyph of the leader: to 58, 2 pt after the `A`.
+        let damaged = renamed(
+            with_damaged_glyph(with_middle_dot(minimal()), 2),
+            "Officewright Dots",
+        );
+        for (stop, expected) in [(43.0, 2), (8.0, 1)] {
+            let (items, report) = painted_with(
+                vec![minimal(), damaged.clone()],
+                &[RunStyle::default()],
+                |ids, _| {
+                    let style = ids.first().copied().expect("a style");
+                    let props = ParagraphProps::default().with_tabs([TabStop::default()
+                        .with_position(Pt(stop))
+                        .with_kind(TabKind::Start)
+                        .with_leader(TabLeader::MiddleDot)]);
+                    (props, vec![Inline::text("A", style), Inline::tab(style)])
+                },
+            );
+            let runs = glyph_runs(&items);
+            assert_eq!(runs.len(), expected, "{stop}: {runs:?}");
+            assert!(
+                runs.iter()
+                    .skip(1)
+                    .flat_map(|run| &run.clusters)
+                    .all(|c| c.text == "\u{B7}"),
+                "{stop}: {runs:?}"
+            );
+            assert!(
+                report
+                    .iter()
+                    .all(|entry| entry.kind() != ReportKind::FontEmbedding),
+                "{stop}: {report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_superscript_rises_no_further_than_its_font_recommends() {
+        // The test font with superscripts of 0.6 of the size, raised by 0.35 and by 0.1 of
+        // it, and subscripts of 0.6 of the size, lowered by 0.05. At 10 pt the text beside
+        // them leaves room for 3.5 pt up and 1 pt down: the first takes it all, the others
+        // keep to the font's 1 and 0.5 pt (a hypothesis for superscripts).
+        use crate::testing::patched;
+        let shift = |raised: i16, vertical: VerticalPosition| {
+            let font = patched(minimal(), b"OS/2", 24, &raised.to_be_bytes());
+            let font = patched(font, b"OS/2", 16, &50i16.to_be_bytes());
+            let plain = RunStyle::default();
+            let moved = plain.clone().with_vertical(vertical);
+            let (items, _) = painted_with(vec![font], &[plain, moved], |ids, _| {
+                let style = |index: usize| ids.get(index).copied().expect("a style");
+                (
+                    ParagraphProps::default(),
+                    vec![Inline::text("A", style(0)), Inline::text("A", style(1))],
+                )
+            });
+            let runs = glyph_runs(&items);
+            let (Some(plain), Some(moved)) = (runs.first(), runs.get(1)) else {
+                panic!("{items:?}");
+            };
+            assert_eq!(moved.size, Pt(6.0));
+            plain.origin.y.0 - moved.origin.y.0
+        };
+        for (raised, vertical, expected) in [
+            (350, VerticalPosition::Superscript, 3.5),
+            (100, VerticalPosition::Superscript, 1.0),
+            (100, VerticalPosition::Subscript, -0.5),
+        ] {
+            let found = shift(raised, vertical);
+            assert!(
+                (found - expected).abs() < 1e-9,
+                "{raised} {vertical:?}: {found}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_superscript_separator_is_as_thick_as_its_font_s_superscript_size_makes_it() {
+        // As thick as the stroke through text at the size it is drawn at, 0.6 of the run's
+        // in the test font.
+        let width = |vertical: VerticalPosition| {
+            let style = RunStyle::default().with_vertical(vertical);
+            let (items, _) = painted(&[style], |ids, _| {
+                let style = ids.first().copied().expect("a style");
+                (ParagraphProps::default(), vec![Inline::separator(style)])
+            });
+            match items.as_slice() {
+                [DisplayItem::Line(line)] => line.width.0,
+                _ => panic!("{items:?}"),
+            }
+        };
+        let (plain, raised) = (
+            width(VerticalPosition::Baseline),
+            width(VerticalPosition::Superscript),
+        );
+        assert!(
+            plain > 0.0 && (raised - 0.6 * plain).abs() < 1e-9,
+            "{plain}, {raised}"
+        );
+    }
+
+    #[test]
+    fn a_highlight_covers_the_line_beside_a_raised_run() {
+        // E-highlight-spacing, cases 23 and 24 (#818): the box of a run beside one raised by
+        // its position is as high as the line the raised one makes taller, and so is the
+        // raised one's.
         let marked = RunStyle::default().with_highlight(Some(Color::rgb(255, 255, 0)));
         let raised = marked
             .clone()
@@ -2782,28 +3744,25 @@ mod tests {
         let boxes = rects(&items);
         assert_eq!((runs.len(), boxes.len()), (2, 2), "{items:?}");
         // The test font reaches 9 pt above the baseline and 2.5 below at 10 pt. The
-        // raised run puts the line's top 2 pt higher, at 20, and the baseline at 31: its
-        // box is the whole line, from 20 to 33.5, and the plain run's starts 2 pt lower.
-        let ((plain_at, _, plain_height, _), (raised_at, _, raised_height, _)) =
-            (boxes[0], boxes[1]);
-        assert!((raised_at.y.0 - 20.0).abs() < 1e-9, "{boxes:?}");
-        assert!((raised_height.0 - 13.5).abs() < 1e-9, "{boxes:?}");
-        assert!((plain_at.y.0 - 22.0).abs() < 1e-9, "{boxes:?}");
-        assert!((plain_height.0 - 11.5).abs() < 1e-9, "{boxes:?}");
+        // raised run puts the line's top 2 pt higher, at 20, and the baseline at 31: both
+        // boxes are the whole line, from 20 to 33.5.
+        for (at, _, height, _) in &boxes {
+            assert!((at.y.0 - 20.0).abs() < 1e-9, "{boxes:?}");
+            assert!((height.0 - 13.5).abs() < 1e-9, "{boxes:?}");
+        }
         let (Some(low), Some(high)) = (runs.first(), runs.get(1)) else {
             panic!("runs");
         };
         assert!((low.origin.y.0 - 31.0).abs() < 1e-9, "{runs:?}");
-        // Raised 2 pt by its position and 3 pt as a superscript.
-        assert!((low.origin.y.0 - high.origin.y.0 - 5.0).abs() < 1e-9);
+        // Raised 2 pt by its position and 3.5 pt as a superscript.
+        assert!((low.origin.y.0 - high.origin.y.0 - 5.5).abs() < 1e-9);
     }
 
     #[test]
-    fn a_superscript_s_box_stays_on_the_baseline_in_a_taller_line() {
-        // A superscript keeps its full size and the baseline in its line, and so does its
-        // box: beside a 14 pt run the line's top is 12.6 pt above the baseline (at 32.6),
-        // and the 10 pt superscript's box reaches 9 above it and 2.5 below, not raised
-        // with its text.
+    fn a_superscript_s_box_covers_its_line_beside_larger_text() {
+        // A superscript's box is as high as its line, not raised with its text (#818):
+        // beside a 14 pt run, which reaches 12.6 pt above the baseline and 3.5 below, from
+        // 20 to 36.1.
         let superscript = RunStyle::default()
             .with_highlight(Some(Color::rgb(255, 255, 0)))
             .with_vertical(VerticalPosition::Superscript);
@@ -2822,16 +3781,14 @@ mod tests {
         let boxes = rects(&items);
         assert_eq!(boxes.len(), 1, "{items:?}");
         let (at, _, height, _) = boxes[0];
-        assert!((at.y.0 - 23.6).abs() < 1e-9, "{boxes:?}");
-        assert!((height.0 - 11.5).abs() < 1e-9, "{boxes:?}");
+        assert!((at.y.0 - 20.0).abs() < 1e-9, "{boxes:?}");
+        assert!((height.0 - 16.1).abs() < 1e-9, "{boxes:?}");
     }
 
     #[test]
-    fn a_highlight_is_as_high_as_its_run_in_a_taller_line() {
-        // A 6 pt highlighted run in a line a 10 pt run makes taller: the box is the run's
-        // own. Word shades the 12 pt title of contract-usds-statement-of-objectives
-        // 13.7 pt high, its own height; a hypothesis for runs of different sizes until
-        // #346.
+    fn a_highlight_is_as_high_as_its_line_whatever_its_run_s_size() {
+        // E-highlight-spacing, cases 09 to 12 (#818): the box of a 6 pt run among 11 pt ones
+        // and of an 11 pt run beside one of 20 pt is as high as the line.
         let (items, _) = painted(&[RunStyle::default()], |ids, document| {
             let small = document.add_run_style(
                 RunStyle::default()
@@ -2844,25 +3801,27 @@ mod tests {
         });
         let boxes = rects(&items);
         assert_eq!(boxes.len(), 1, "{items:?}");
-        // The 10 pt run sets the line, from 20 to 31.5, with its baseline at 29; the 6 pt
-        // run reaches 5.4 pt above it and 1.5 below.
+        // The 10 pt run sets the line, from 20 to 31.5.
         let (at, _, height, _) = boxes[0];
-        assert!((at.y.0 - 23.6).abs() < 1e-9, "{boxes:?}");
-        assert!((height.0 - 6.9).abs() < 1e-9, "{boxes:?}");
+        assert!((at.y.0 - 20.0).abs() < 1e-9, "{boxes:?}");
+        assert!((height.0 - 11.5).abs() < 1e-9, "{boxes:?}");
     }
 
     #[test]
     fn a_highlight_takes_the_leading_its_font_puts_above_its_text() {
+        use crate::ir::LineSpacing;
         // The test font with a `hhea` line gap of 300 has a line taller than its Windows
-        // one: external leading of 0.15 em, which a line puts above its text, and so does
-        // a run's box. A 6 pt highlighted run in the line of a 10 pt run: with
-        // leading the line's baseline is at 20 + 1.5 + 9 = 30.5 and the box reaches
-        // 0.9 + 5.4 above it and 1.5 below; without (`w:noLeading`) the baseline is at
-        // 29 and the box reaches 5.4 above it.
+        // one: external leading of 0.15 em, which a line puts above its text and which the
+        // box takes in. A 6 pt highlighted run in the line of a 10 pt run: the box is
+        // 1.5 + 9 + 2.5 pt high with the leading, and 11.5 without (`w:noLeading`). Lines
+        // twice as high put the rest below the text and lines of at least 24 pt above it,
+        // outside the box (`E-highlight-spacing`, cases 05 to 08).
         let tall = patched(minimal(), b"hhea", 8, &300i16.to_be_bytes());
-        for (flags, top, height) in [
-            (vec![], 24.2, 7.8),
-            (vec![CompatFlag::NoLeading], 23.6, 6.9),
+        let (double, least) = (LineSpacing::Multiple(2.0), LineSpacing::AtLeast(Pt(24.0)));
+        for (flags, line, top, height) in [
+            (vec![], double, 20.0, 13.0),
+            (vec![], least, 31.0, 13.0),
+            (vec![CompatFlag::NoLeading], double, 20.0, 11.5),
         ] {
             let settings = crate::ir::DocumentSettings::default().with_compat_flags(flags);
             let (items, _) = painted_in(
@@ -2877,7 +3836,8 @@ mod tests {
                             .with_highlight(Some(Color::rgb(255, 255, 0))),
                     );
                     let inlines = vec![Inline::text("A", ids[0]), Inline::text("A", small)];
-                    (ParagraphProps::default(), inlines)
+                    let spacing = crate::ir::Spacing::default().with_line(line);
+                    (ParagraphProps::default().with_spacing(spacing), inlines)
                 },
             );
             let boxes = rects(&items);
@@ -2889,20 +3849,26 @@ mod tests {
     }
 
     #[test]
-    fn highlight_and_run_shading_are_cut_to_an_exact_line() {
+    fn highlight_and_run_shading_fill_an_exact_line() {
         // E-highlight case 05: under exact 9 pt line spacing the highlight is cut to the
-        // 9 pt line; run shading without a highlight is cut the same way.
+        // 9 pt line. E-highlight-tall case 04: under exact 24 pt it fills the whole line,
+        // higher than its text. Run shading without a highlight does the same.
         let marked = RunStyle::default().with_highlight(Some(Color::rgb(255, 255, 0)));
         let shaded = RunStyle::default().with_shading(Some(
             Shading::default().with_fill(ColorValue::Rgb(Color::rgb(0, 0, 255))),
         ));
-        for style in [marked, shaded] {
+        for (style, exact) in [
+            (marked.clone(), 9.0),
+            (shaded.clone(), 9.0),
+            (marked, 30.0),
+            (shaded, 30.0),
+        ] {
             let (items, _) = painted(&[style], |ids, _| {
                 let id = ids.first().copied().expect("a style");
                 (
                     ParagraphProps::default().with_spacing(
                         crate::ir::Spacing::default()
-                            .with_line(crate::ir::LineSpacing::Exact(Pt(9.0))),
+                            .with_line(crate::ir::LineSpacing::Exact(Pt(exact))),
                     ),
                     vec![Inline::text("A", id)],
                 )
@@ -2911,7 +3877,29 @@ mod tests {
             assert_eq!(boxes.len(), 1, "{items:?}");
             let (at, _, height, _) = boxes[0];
             assert!((at.y.0 - 20.0).abs() < 1e-9, "{boxes:?}");
-            assert!((height.0 - 9.0).abs() < 1e-9, "{boxes:?}");
+            assert!((height.0 - exact).abs() < 1e-9, "{boxes:?}");
+        }
+    }
+
+    #[test]
+    fn a_highlight_in_a_stand_in_is_as_high_as_the_lines_of_the_font_it_stands_in_for() {
+        // Text and a tab at 10 pt in the font that stands in for Georgia, whose lines Word
+        // sets 1.1361 em apart: both boxes are 11.361 pt high, not the 11.5 of the face.
+        let serif = with_family(minimal(), "Liberation Serif");
+        let (items, _) = painted_with(vec![serif], &[RunStyle::default()], |_, document| {
+            let georgia = RunStyle::default()
+                .with_fonts(RunFonts::new("Georgia"))
+                .with_size(Pt(10.0))
+                .with_highlight(Some(Color::rgb(255, 255, 0)));
+            let id = document.add_run_style(georgia);
+            let inlines = vec![Inline::text("A", id), Inline::tab(id)];
+            (ParagraphProps::default(), inlines)
+        });
+        let boxes = rects(&items);
+        assert_eq!(boxes.len(), 2, "{items:?}");
+        for (at, _, height, _) in &boxes {
+            assert!((at.y.0 - 20.0).abs() < 1e-9, "{boxes:?}");
+            assert!((height.0 - 11.361).abs() < 1e-9, "{boxes:?}");
         }
     }
 
@@ -2956,8 +3944,8 @@ mod tests {
             panic!("{items:?}");
         };
         // A subscript drops by the test font's descent at 10 pt less its descent at the
-        // 6.5 pt it is drawn at, as Word measures them: 21 dots, 2.5 pt, and 14 dots,
-        // 1.5 pt.
+        // 6 pt it is drawn at, as Word measures them: 21 dots, 2.5 pt, and 13 dots, 1.5 pt.
+        // The offset the font recommends, 0.75 pt, is 1 pt too, to the nearest half point.
         assert!((lowered.origin.y.0 - plain.origin.y.0 - 1.0).abs() < 1e-9);
         assert_eq!((plain.h_scale, narrow.h_scale), (1.0, 0.5));
         // The picture's frame, 8 by 5, inside the room its effects take: 3 to its left,
@@ -3022,6 +4010,35 @@ mod tests {
     }
 
     #[test]
+    fn a_label_s_strike_ends_with_it_and_a_tab_in_the_text_is_struck() {
+        // `E-list-label-mark-style.docx`, case 05: Word strikes the label "A", 6 pt wide,
+        // and not the tab after it, up to the text at 40 pt. A struck tab of the text is
+        // struck to its end, the stop at 80 pt.
+        for style in [
+            RunStyle::default().with_strike(true),
+            RunStyle::default().with_double_strike(true),
+        ] {
+            let lines = if style.double_strike() { 2 } else { 1 };
+            let styles = [style, RunStyle::default()];
+            let settings = crate::ir::DocumentSettings::default();
+            let (items, _) =
+                painted_item(settings, vec![minimal()], &styles, Some("A"), |ids, _| {
+                    let stops = [40.0, 80.0].map(|at| TabStop::default().with_position(Pt(at)));
+                    (
+                        ParagraphProps::default().with_tabs(stops),
+                        vec![Inline::text("A", ids[1]), Inline::tab(ids[0])],
+                    )
+                });
+            let struck: Vec<_> = line_items(&items)
+                .iter()
+                .map(|line| (line.from.x.0, line.to.x.0))
+                .collect();
+            let expected = [(50.0, 56.0), (96.0, 130.0)];
+            assert_eq!(struck, expected.map(|part| vec![part; lines]).concat());
+        }
+    }
+
+    #[test]
     fn a_subscript_s_box_is_its_line_like_the_text_beside_it() {
         // E-highlight case 03: a subscript keeps its full size and the baseline in its line,
         // and so does its box, from the line's top at 20 to its bottom at 31.5 (ascent 9 and
@@ -3063,10 +4080,9 @@ mod tests {
 
     #[test]
     fn a_highlighted_tab_s_box_is_placed_like_its_text_s() {
-        // A highlighted tab in a superscript keeps the baseline, as text does: from the
-        // line's top at 20 to 31.5. One raised 2 pt by its position, in a line that text
-        // raised 4 pt makes taller (top at 20, baseline at 33), reaches 9 + 2 above the
-        // baseline and 2.5 below: from 22 to 35.5.
+        // A highlighted tab's box is as high as its line (#818): in a superscript from the
+        // line's top at 20 to 31.5; one raised 2 pt by its position, in a line that text
+        // raised 4 pt makes taller, from 20 to 35.5.
         let superscript = RunStyle::default()
             .with_vertical(VerticalPosition::Superscript)
             .with_highlight(Some(Color::rgb(255, 255, 0)));
@@ -3093,14 +4109,13 @@ mod tests {
         let superscript_tab = boxes_of(1, 0);
         assert!(close(&superscript_tab, (20.0, 11.5)), "{superscript_tab:?}");
         let positioned_tab = boxes_of(2, 3);
-        assert!(close(&positioned_tab, (22.0, 13.5)), "{positioned_tab:?}");
+        assert!(close(&positioned_tab, (20.0, 15.5)), "{positioned_tab:?}");
     }
 
     #[test]
-    fn a_smaller_highlighted_tab_without_a_font_reaches_as_far_as_its_own_text() {
+    fn a_smaller_highlighted_tab_without_a_font_reaches_as_far_as_its_line() {
         // With no font, a 6 pt tab after a 10 pt one: the line takes the 10 pt tab's 8 pt
-        // above its baseline (at 28) and 2 below, and the small tab's box its own 0.8 and
-        // 0.2 of 6 pt, from 23.2 to 29.2.
+        // above its baseline and 2 below, and so does the small tab's box, from 20 to 30.
         let (items, _) = painted_with(Vec::new(), &[RunStyle::default()], |ids, document| {
             let small = document.add_run_style(
                 RunStyle::default()
@@ -3116,8 +4131,8 @@ mod tests {
         let [(at, _, height, _)] = boxes.as_slice() else {
             panic!("{items:?}");
         };
-        assert!((at.y.0 - 23.2).abs() < 1e-9, "{boxes:?}");
-        assert!((height.0 - 6.0).abs() < 1e-9, "{boxes:?}");
+        assert!((at.y.0 - 20.0).abs() < 1e-9, "{boxes:?}");
+        assert!((height.0 - 10.0).abs() < 1e-9, "{boxes:?}");
     }
 
     #[test]
@@ -3186,10 +4201,11 @@ mod tests {
     }
 
     #[test]
-    fn small_capitals_stand_for_the_capitals_they_draw() {
-        // Word's PDF text of small capitals is the capitals it draws: "HAMBURG" for
-        // "hamburg" in E-smallcaps-15's reference. Other text stands for what the document
-        // has: capitals typed, `w:caps` (with or without `w:smallCaps`), and symbols.
+    fn capitals_and_small_capitals_stand_for_the_capitals_they_draw() {
+        // Word's PDF text of capitals and small capitals is the capitals it draws:
+        // "HAMBURG" for "hamburg" in small capitals in E-smallcaps-15's reference, "ΆΛΛΕΣ"
+        // for "Άλλες" in `w:caps` in E-greek-caps's (#768). Other text stands for what the
+        // document has: text in neither, and symbols.
         let text_of = |style: RunStyle, inlines: &dyn Fn(crate::ir::RunStyleId) -> Vec<Inline>| {
             let (items, _) = painted(&[style], |ids, _| {
                 (ParagraphProps::default(), inlines(ids[0]))
@@ -3204,13 +4220,11 @@ mod tests {
         let small = RunStyle::default().with_small_caps(true);
         assert_eq!(text_of(small.clone(), &text), "AASS\u{C9}A");
         assert_eq!(text_of(RunStyle::default(), &text), "aA\u{DF}\u{E9}a");
-        let both = RunStyle::default().with_caps(true).with_small_caps(true);
-        assert_eq!(text_of(both, &text), "aA\u{DF}\u{E9}a");
-        assert_eq!(
-            text_of(RunStyle::default().with_caps(true), &text),
-            "aA\u{DF}\u{E9}a"
-        );
-        // A symbol is not a letter small capitals change: it keeps its character.
+        let caps = RunStyle::default().with_caps(true);
+        let both = caps.clone().with_small_caps(true);
+        assert_eq!(text_of(both, &text), "AASS\u{C9}A");
+        assert_eq!(text_of(caps.clone(), &text), "AASS\u{C9}A");
+        // A symbol is not a letter capitals change: it keeps its character.
         let symbol = |id| {
             vec![
                 Inline::symbol("Officewright Test", 0x0062, id),
@@ -3218,20 +4232,24 @@ mod tests {
             ]
         };
         assert_eq!(text_of(small.clone(), &symbol), "bA");
-        // Greek in capitals draws ό and ο with a combining tonos as Ο, and its text keeps
-        // each character, also after the letter that stands for two (#517).
+        assert_eq!(text_of(caps.clone(), &symbol), "bA");
+        // Greek in capitals, in Greek, draws ό and ο with a combining tonos as Ο, and its
+        // text is what is drawn, the combining tonos left out too (#517, #732).
         let greek = |id| {
             vec![Inline::text(
                 "\u{3CC}\u{3BF}\u{301}\u{3B1}\u{3B2} \u{3B3}",
                 id,
             )]
         };
+        let in_greek = |style: RunStyle| {
+            style.with_language(crate::ir::Language::default().with_latin(Some("el-GR".into())))
+        };
         assert_eq!(
-            text_of(RunStyle::default().with_caps(true), &greek),
-            "\u{3CC}\u{3BF}\u{301}\u{3B1}\u{3B2} \u{3B3}"
+            text_of(in_greek(caps), &greek),
+            "\u{39F}\u{39F}\u{391}\u{392} \u{393}"
         );
         assert_eq!(
-            text_of(small, &greek),
+            text_of(in_greek(small), &greek),
             "\u{39F}\u{39F}\u{391}\u{392} \u{393}"
         );
     }
@@ -3262,6 +4280,130 @@ mod tests {
             if glyphs.contains(&GlyphId::new(2)) {
                 assert_eq!(text, "A", "{clusters:?}");
             }
+        }
+    }
+
+    /// The texts of the clusters of `items`' glyph runs, with their glyphs.
+    fn cluster_texts(items: &[DisplayItem]) -> Vec<(Vec<GlyphId>, String)> {
+        glyph_runs(items)
+            .iter()
+            .flat_map(|run| &run.clusters)
+            .map(|cluster| {
+                let glyphs = cluster.glyphs.iter().map(|glyph| glyph.glyph).collect();
+                (glyphs, cluster.text.clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn text_in_a_symbol_font_stands_for_its_codes_in_the_pdf_s_text() {
+        // #774: Word's PDF reads "A A" in a symbol font as the codes it draws it with,
+        // U+F041 U+F020 U+F041 (`E-symbol-font`, case 01), and so does ours, with the same
+        // glyphs: 2 for `A` and 1 for the space.
+        let sym = renamed(
+            crate::testing::with_symbol_cmap(minimal()),
+            "Officewright Symb",
+        );
+        let (items, _) = painted_with(vec![minimal(), sym], &[RunStyle::default()], |_, doc| {
+            let symbol = doc.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Symb"))
+                    .with_size(Pt(10.0)),
+            );
+            (ParagraphProps::default(), vec![Inline::text("A A", symbol)])
+        });
+        let clusters = cluster_texts(&items);
+        let expected = [
+            (vec![GlyphId::new(2)], "\u{F041}"),
+            (vec![GlyphId::new(1)], "\u{F020}"),
+            (vec![GlyphId::new(2)], "\u{F041}"),
+        ]
+        .map(|(glyphs, text)| (glyphs, text.to_owned()));
+        assert_eq!(clusters, expected);
+    }
+
+    #[test]
+    fn a_leader_of_a_tab_in_a_symbol_font_stands_for_the_code_of_its_character() {
+        // #774: Word's PDF reads the leaders of a tab in Officewright Test Symbol as the
+        // codes of their characters, U+F02D for a hyphen leader (E-tab-leader-no-underscore,
+        // case 04). Symb is a symbol font with a glyph at U+F02D, and none for `-`: the
+        // leader is drawn from Dash, which has `-`, and stands for U+F02D. In the test font
+        // and in Rais, no symbol fonts, the latter with a glyph at U+F02D, the same leader
+        // stands for `-`; a dot leader in Symb, which has no glyph at U+F02E, for `.`; a
+        // hyphen leader in Wingdings and in Wingdings 2, which are not installed, for U+F02D,
+        // as text in them does, and a dot leader for U+F02E, which the font that stands in
+        // for them, a copy of Symb named Arial, has no glyph for; and one in Verdana, which is
+        // not installed either and no symbol font, for `-`, though that copy stands in for
+        // it too. The space Word draws beside a leader stands for U+F020 where the leader
+        // stands for a code (cases 01 and 02), and for a space where it does not.
+        let sym = renamed(
+            crate::testing::with_symbol_hyphen(minimal()),
+            "Officewright Symb",
+        );
+        let raised = renamed(
+            crate::testing::with_raised_hyphen(minimal()),
+            "Officewright Rais",
+        );
+        let hyphens = renamed(with_hyphen(minimal()), "Officewright Dash");
+        let dots = renamed(with_period(minimal()), "Officewright Dots");
+        let arial =
+            crate::testing::with_family(crate::testing::with_symbol_hyphen(minimal()), "Arial");
+        for (family, leader, text) in [
+            ("Officewright Symb", TabLeader::Hyphen, "\u{F02D}"),
+            ("Officewright Test", TabLeader::Hyphen, "-"),
+            ("Officewright Rais", TabLeader::Hyphen, "-"),
+            ("Officewright Symb", TabLeader::Dot, "."),
+            ("Wingdings", TabLeader::Hyphen, "\u{F02D}"),
+            ("Wingdings 2", TabLeader::Hyphen, "\u{F02D}"),
+            ("Wingdings", TabLeader::Dot, "\u{F02E}"),
+            ("Verdana", TabLeader::Hyphen, "-"),
+        ] {
+            let fonts = vec![
+                minimal(),
+                sym.clone(),
+                raised.clone(),
+                hyphens.clone(),
+                dots.clone(),
+                arial.clone(),
+            ];
+            let (items, _) = painted_with(fonts, &[RunStyle::default()], |ids, doc| {
+                let tab = doc.add_run_style(
+                    RunStyle::default()
+                        .with_fonts(RunFonts::new(family))
+                        .with_size(Pt(10.0)),
+                );
+                let (props, mut inlines) = leader_paragraph(ids, leader, 0);
+                inlines.pop();
+                inlines.push(Inline::tab(tab));
+                (props, inlines)
+            });
+            let runs = glyph_runs(&items);
+            // After the letter come the leader and the spaces beside it.
+            let (spaces, leaders): (Vec<_>, Vec<_>) =
+                runs.iter().skip(1).partition(|run| run.clusters.len() == 1);
+            let [leader] = leaders[..] else {
+                panic!("not one leader in {family}: {runs:?}");
+            };
+            let space = if text.starts_with('\u{F02D}') || text.starts_with('\u{F02E}') {
+                "\u{F020}"
+            } else {
+                " "
+            };
+            assert!(!spaces.is_empty(), "no space beside the leader: {runs:?}");
+            assert!(
+                spaces
+                    .iter()
+                    .all(|run| run.clusters.iter().all(|cluster| cluster.text == space)),
+                "{family}: {spaces:?}"
+            );
+            assert!(leader.clusters.len() > 2, "{leader:?}");
+            assert!(
+                leader
+                    .clusters
+                    .iter()
+                    .all(|cluster| cluster.text == text && cluster.glyphs.len() == 1),
+                "{family}: {leader:?}"
+            );
         }
     }
 
@@ -3519,13 +4661,14 @@ mod tests {
                 _ => None,
             })
             .collect();
-        // The superscript is 3 pt higher, at 6.5 pt: the test font's ascent at 10 pt less
-        // its ascent at 6.5 pt, as Word measures them (75 dots, 9 pt, and 49 dots, 6 pt).
+        // The superscript is 3.5 pt higher, at 6 pt: the test font's ascent at 10 pt less
+        // its ascent at 6 pt, as Word measures them (75 dots, 9 pt, and 45 dots, 5.5 pt),
+        // and as high as the offset the font recommends, 350 units of 1000.
         let (Some(first), Some(raised)) = (glyph_runs.first(), glyph_runs.get(1)) else {
             panic!("{items:?}");
         };
-        assert!((first.origin.y.0 - raised.origin.y.0 - 3.0).abs() < 1e-9);
-        assert_eq!(raised.size, Pt(6.5));
+        assert!((first.origin.y.0 - raised.origin.y.0 - 3.5).abs() < 1e-9);
+        assert_eq!(raised.size, Pt(6.0));
         // The test font has no period: no leader is drawn.
         assert_eq!(glyph_runs.len(), 2);
         // The picture: its bottom on the baseline, at the tab's stop.

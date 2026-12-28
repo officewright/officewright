@@ -7,8 +7,9 @@
 //! not wrapped or wrapped in any way on any side, with distances and with effects that may
 //! be negative; a box holds a paragraph of the piece's text, with insets and an anchor down
 //! the box the piece gives), symbols, the starts and ends of links (to a URI or a bookmark) and
-//! bookmarks, named by the piece's text, shapes (a line across the frame either way, or a
-//! filled rectangle with a bevel and an outline, in any dashes), tabs,
+//! bookmarks, named by the piece's text, floating tables (up to four, before the paragraph
+//! in the body and the header, placed as the pictures are), shapes (a line across the frame
+//! either way, or a filled rectangle with a bevel and an outline, in any dashes), tabs,
 //! soft hyphens, and page and column breaks in those styles. The paragraph must keep what
 //! the layout relies on (`check_paragraph`), and break into lines that hold its text in
 //! order, in a column, with
@@ -17,9 +18,11 @@
 //! Up to four copies of it, kept with
 //! the next, kept together, with or without widow control and a page break before as the
 //! first bytes say, are then laid out on pages of a height they give, the last of them in a
-//! second section of a start the first bytes give when they say so, with every line on
-//! exactly one page inside its body (`check_pages`); those of the first section as the rows
-//! of a table, the first a header row, and with the paragraph as their header and the page
+//! second section of a start the first bytes give when they say so, each section in up to 45
+//! columns, equal or of their own widths, and the second between other margins when they say
+//! so too, with every line on exactly one page, inside its column down the page and laid out
+//! for its width (`check_pages`); those of
+//! the first section as the rows of a table, the first a header row, and with the paragraph as their header and the page
 //! fields as their footer, in a number format, with a title page and even pages of their
 //! own, when the first bytes say so.
 #![no_main]
@@ -33,14 +36,15 @@ use officewright_core::{Color, Pt};
 use officewright_font::{FontBook, FontOrigin};
 use officewright_layout::fuzzing::{check_lines, check_pages, check_paragraph};
 use officewright_layout::ir::{
-    Alignment, AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Bevel, Border,
-    BorderSide, Cell, CompatMode, Document, DocumentSettings, Field, FieldCase, FieldKind,
-    FontHint, HeaderFooterSet, HorizontalAnchor, HorizontalPlacement, HorizontalReference,
-    ImageData, ImageFormat, ImageId, Indent, Inline, Insets, Level, LevelAlignment, LevelTextPart,
-    LineDash, LineSpacing, LinkTarget, ListDefinition, ListInstance, ListItem, Margins,
-    NumberFormat, ObjectContent, PageSetup, Paragraph, ParagraphProps, Picture, Row, RunFonts,
-    RunStyle, RunStyleId, Section, SectionStart, Shape, ShapeGeometry, ShapeLine, Size, Spacing,
-    Suffix, TabKind, TabStop, Table, TableBorders, TableProps, TextBox, TextBoxAnchor,
+    Alignment, AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Bevel, Block, Border,
+    BorderSide, Cell, Column, Columns, CompatMode, Document, DocumentSettings, Field, FieldCase,
+    FieldKind, FontHint, HeaderFooterSet, HorizontalAnchor, HorizontalPlacement,
+    HorizontalReference, ImageData, ImageFormat, ImageId, Indent, Inline, Insets, Level,
+    LevelAlignment, LevelTextPart, LineDash, LineSpacing, LinkTarget, ListDefinition, ListInstance,
+    ListItem, Margins, NumberFormat, ObjectContent, PageSetup, Paragraph, ParagraphProps, Picture,
+    PositionTab, PositionTabAlignment, PositionTabBase, Row, RowHeight, RunFonts, RunStyle,
+    RunStyleId, Section, SectionStart, Shape, ShapeGeometry, ShapeLine, Size, Spacing, Suffix,
+    TabKind, TabStop, Table, TableBorders, TablePosition, TableProps, TextBox, TextBoxAnchor,
     VerticalAnchor, VerticalPlacement, VerticalReference, Wrap, WrapSide,
 };
 
@@ -55,12 +59,9 @@ const FAMILIES: [&str; 8] = [
     "",
 ];
 
-/// A floating picture of `image`, or a text box of a paragraph in `style`, whose place,
-/// size, layer and wrapping `bytes` give, and for a box its insets, its anchor and its text.
-/// An object text wraps around takes 9 bytes more, after its first 12: the wrapping and its
-/// side, the distances, and the effects, from -64 to 63.5 pt, at the left, top, right and
-/// bottom; a box's text follows them.
-fn floating(image: ImageId, bytes: &[u8], style: RunStyleId) -> Inline {
+/// Where on a page the first 7 of `bytes` put a floating object or table: the references it
+/// is positioned from, and an offset or, as bits 0 and 1 of byte 6 say, an alignment.
+fn place(bytes: &[u8]) -> (HorizontalAnchor, VerticalAnchor) {
     let byte = |index: usize| bytes.get(index).copied().unwrap_or(0);
     let offset = |index: usize| f64::from(i16::from_le_bytes([byte(index), byte(index + 1)])) / 4.0;
     let across = [
@@ -109,6 +110,59 @@ fn floating(image: ImageId, bytes: &[u8], style: RunStyleId) -> Inline {
     } else {
         VerticalPlacement::Offset(Pt(offset(4)))
     };
+    (
+        HorizontalAnchor::default()
+            .with_relative_to(across)
+            .with_placement(horizontal),
+        VerticalAnchor::default()
+            .with_relative_to(down)
+            .with_placement(vertical),
+    )
+}
+
+/// A floating table of a paragraph in `style` in each cell, whose place `bytes` give, and
+/// its width, the least height of its rows, their number and that of its columns, whether
+/// the first is a header row, and the distances from the text; the paragraph's text follows
+/// them.
+fn floating_table(bytes: &[u8], style: RunStyleId) -> Table {
+    let byte = |index: usize| bytes.get(index).copied().unwrap_or(0);
+    let (horizontal, vertical) = place(bytes);
+    let distance = |index: usize| Pt(f64::from(byte(index)) / 4.0);
+    let position = TablePosition::default()
+        .with_horizontal(horizontal)
+        .with_vertical(vertical)
+        .with_distances(
+            Insets::default()
+                .with_left(distance(10))
+                .with_top(distance(11))
+                .with_right(distance(10))
+                .with_bottom(distance(11)),
+        );
+    let text = String::from_utf8_lossy(bytes.get(12..).unwrap_or_default());
+    let cell = Cell::default().with_blocks([Paragraph::new(style)
+        .with_inlines([Inline::text(text, style)])
+        .into()]);
+    let columns = 1 + usize::from(byte(9) >> 5 & 1);
+    let rows = (0..1 + byte(9) % 32).map(|row| {
+        Row::default()
+            .with_header(row == 0 && byte(9) & 64 != 0)
+            .with_height(RowHeight::AtLeast(Pt(f64::from(byte(8)))))
+            .with_cells(vec![cell.clone(); columns])
+    });
+    Table::default()
+        .with_grid(vec![Pt(f64::from(byte(7)) * 2.0); columns])
+        .with_props(TableProps::default().with_position(Some(position)))
+        .with_rows(rows.collect::<Vec<_>>())
+}
+
+/// A floating picture of `image`, or a text box of a paragraph in `style`, whose place,
+/// size, layer and wrapping `bytes` give, and for a box its insets, its anchor and its text.
+/// An object text wraps around takes 9 bytes more, after its first 12: the wrapping and its
+/// side, the distances, and the effects, from -64 to 63.5 pt, at the left, top, right and
+/// bottom; a box's text follows them.
+fn floating(image: ImageId, bytes: &[u8], style: RunStyleId) -> Inline {
+    let byte = |index: usize| bytes.get(index).copied().unwrap_or(0);
+    let (horizontal, vertical) = place(bytes);
     let wraps = byte(6) & 4 != 0;
     let wrap = if wraps {
         [Wrap::Square, Wrap::Tight, Wrap::Through, Wrap::TopAndBottom][usize::from(byte(12)) % 4]
@@ -192,12 +246,8 @@ fn floating(image: ImageId, bytes: &[u8], style: RunStyleId) -> Inline {
         AnchoredObject::new(
             content,
             Size::new(Pt(f64::from(byte(7))), Pt(f64::from(byte(8)))),
-            HorizontalAnchor::default()
-                .with_relative_to(across)
-                .with_placement(horizontal),
-            VerticalAnchor::default()
-                .with_relative_to(down)
-                .with_placement(vertical),
+            horizontal,
+            vertical,
         )
         .with_behind_text(byte(6) & 8 != 0)
         .with_z_order(u32::from(byte(9)))
@@ -285,12 +335,18 @@ fuzz_target!(|data: &[u8]| {
     let rest = data.get(16..).unwrap_or_default();
     let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
     let mut inlines = Vec::new();
+    let mut tables: Vec<Block> = Vec::new();
     for piece in rest.split(|&byte| byte == 0xFF) {
         let Some((&head, body)) = piece.split_first() else {
             continue;
         };
         let style = styles.get(usize::from(head & 3)).copied().unwrap_or(first);
         let text = String::from_utf8_lossy(body);
+        // Up to four floating tables, which stand before the paragraph.
+        if head & 0xCC == 0x44 && tables.len() < 4 {
+            tables.push(floating_table(body, style).into());
+            continue;
+        }
         inlines.push(match head >> 2 & 3 {
             1 if head & 0x80 != 0 => floating(image, body, style),
             0 | 1 => Inline::text(text, style),
@@ -306,6 +362,20 @@ fuzz_target!(|data: &[u8]| {
                 style,
             ),
             _ => match head >> 6 {
+                0 if body.first().is_some_and(|byte| byte & 1 != 0) => {
+                    let choice = body.first().copied().unwrap_or(0) >> 1;
+                    let tab = PositionTab::default()
+                        .with_alignment(match choice % 3 {
+                            0 => PositionTabAlignment::Start,
+                            1 => PositionTabAlignment::Center,
+                            _ => PositionTabAlignment::End,
+                        })
+                        .with_base(match choice & 64 {
+                            0 => PositionTabBase::Margins,
+                            _ => PositionTabBase::Indents,
+                        });
+                    Inline::position_tab(tab, style)
+                }
                 0 => Inline::tab(style),
                 1 => Inline::soft_hyphen(style),
                 2 => Inline::page_break(style),
@@ -424,9 +494,56 @@ fuzz_target!(|data: &[u8]| {
             .with_left(Pt(10.0))
             .with_right(Pt(10.0)),
     );
+    // The text of the first section is in as many columns as bits 2 to 4 of byte 7 say, up to
+    // the most Word allows, of their own widths, which may reach past the page, when bit 4 of
+    // byte 11 says so, and with a line between them when bit 5 does. The second is in one
+    // column or in the same ones as bit 6 says, between the same margins or others as bit 7
+    // does.
+    let columns = {
+        let count = [1, 1, 2, 3, 5, 12, 45, 2][usize::from(byte(7) >> 2 & 7)];
+        let spacing = |index: usize| Pt(f64::from(byte(8 + index % 3)) / 8.0);
+        let columns = Columns::default()
+            .with_count(count)
+            .with_spacing(spacing(0))
+            .with_separator(byte(11) & 32 != 0);
+        if byte(11) & 16 != 0 {
+            let own = (0..usize::from(count)).map(|index| {
+                Column::default()
+                    .with_width(Pt(f64::from(byte(9 + index % 5)) / 2.0))
+                    .with_spacing(spacing(index))
+            });
+            columns.with_widths(own)
+        } else {
+            columns
+        }
+    };
+    let second_columns = if byte(11) & 64 != 0 {
+        columns.clone()
+    } else {
+        Columns::default()
+    };
+    let second_setup = if byte(11) & 128 != 0 {
+        setup.with_margins(
+            setup
+                .margins()
+                .with_top(Pt(15.0))
+                .with_bottom(Pt(5.0))
+                .with_left(Pt(4.0))
+                .with_right(Pt(12.0)),
+        )
+    } else {
+        setup
+    };
     let copies = 1 + usize::from(flags >> 4 & 3);
+    // Each copy with the floating tables before it, or, as the rows of a table, those in its
+    // cell.
+    let in_rows = byte(12) & 64 != 0;
     let mut blocks = (0..copies)
-        .map(|_| paragraph.clone().into())
+        .map(|_| {
+            let mut copy = tables.clone();
+            copy.push(paragraph.clone().into());
+            copy
+        })
         .collect::<Vec<_>>();
     // The last copies (two of three or four, so that a chain can reach past the start)
     // in a section of their own, which starts on a new page, on the same one, on an odd
@@ -439,7 +556,7 @@ fuzz_target!(|data: &[u8]| {
     // The copies of the first section, if any, as the rows of a table with 1 pt borders
     // when bit 6 of byte 12 says so, the first a header row when bit 7 says so: rows are
     // cut over pages, and header rows repeated.
-    let blocks = if byte(12) & 64 != 0 && !blocks.is_empty() {
+    let blocks = if in_rows && !blocks.is_empty() {
         let line = BorderSide::Line(Border::default().with_width(Pt(1.0)));
         let borders = TableBorders::default()
             .with_top(line)
@@ -450,10 +567,10 @@ fuzz_target!(|data: &[u8]| {
         let rows: Vec<Row> = blocks
             .into_iter()
             .enumerate()
-            .map(|(index, block)| {
+            .map(|(index, copy)| {
                 Row::default()
                     .with_header(index == 0 && byte(12) & 128 != 0)
-                    .with_cells(vec![Cell::default().with_blocks([block])])
+                    .with_cells(vec![Cell::default().with_blocks(copy)])
             })
             .collect();
         let table = Table::default()
@@ -462,9 +579,11 @@ fuzz_target!(|data: &[u8]| {
             .with_rows(rows);
         vec![table.into()]
     } else {
-        blocks
+        blocks.concat()
     };
-    let mut section = Section::new(setup).with_blocks(blocks);
+    let mut section = Section::new(setup)
+        .with_columns(columns)
+        .with_blocks(blocks);
     if flags & 64 != 0 {
         // A footer of the page fields, in a number format byte 12 gives and a case byte 13
         // gives; a title page and
@@ -499,7 +618,9 @@ fuzz_target!(|data: &[u8]| {
             field(FieldKind::NumPages),
             field(FieldKind::SectionPages),
         ]);
-        let mut header = HeaderFooterSet::default().with_primary([paragraph.clone().into()]);
+        let mut above = tables.clone();
+        above.push(paragraph.clone().into());
+        let mut header = HeaderFooterSet::default().with_primary(above);
         let mut footer = HeaderFooterSet::default().with_primary([numbers.clone().into()]);
         if byte(12) & 16 != 0 {
             header = header.with_first([numbers.clone().into()]);
@@ -522,7 +643,12 @@ fuzz_target!(|data: &[u8]| {
             SectionStart::NextColumn,
         ];
         let start = starts[usize::from(byte(3)) % starts.len()];
-        document.add_section(Section::new(setup).with_start(start).with_blocks(second));
+        document.add_section(
+            Section::new(second_setup)
+                .with_columns(second_columns)
+                .with_start(start)
+                .with_blocks(second.concat()),
+        );
     }
     if let Err(problem) = check_pages(book(), &document, 512) {
         panic!("{problem}");

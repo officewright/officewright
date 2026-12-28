@@ -44,7 +44,17 @@ impl BreakMap {
     /// a line may also end between any two characters of a word, in the scripts that
     /// separate words by spaces only (MS-OI29500 2.1.67 b).
     pub(crate) fn new(text: &str, word_wrap: bool) -> Self {
-        let mut breaks: Vec<(usize, Opportunity)> = linebreaks(text)
+        // Word keeps the words of Korean text whole, as it does Latin ones, where UAX #14
+        // lets a line end between two syllables: `E-solidus-break.docx` and `-14`, case 20,
+        // take «한국/조선» to the next line whole. So Hangul counts as Latin letters here.
+        // Hypotheses until a Word render: that a line then ends beside a Chinese character
+        // and not between a syllable and a letter, a digit or a comma, as beside Latin
+        // letters; and that UAX #14's breaks stand with word wrap off.
+        let latin: Option<String> = (word_wrap && text.chars().any(hangul)).then(|| {
+            let letter = |ch| if hangul(ch) { LATIN_LETTER } else { ch };
+            text.chars().map(letter).collect()
+        });
+        let mut breaks: Vec<(usize, Opportunity)> = linebreaks(latin.as_deref().unwrap_or(text))
             .map(|(at, opportunity)| {
                 let opportunity = match opportunity {
                     BreakOpportunity::Mandatory => Opportunity::Mandatory,
@@ -53,22 +63,21 @@ impl BreakMap {
                 (at, opportunity)
             })
             .collect();
-        // Word ends no line right after a solidus before a character of a script that
-        // separates words by spaces, where UAX #14 lets a line end before a letter: no line
-        // of the Word references of tests/corpus ends there, though 507 of their words hold
-        // one (contract-ec-data-processing-clauses-el takes «της/των» to the next line
-        // whole, form-ec-state-aid-notification-de its URLs). Before Chinese, Japanese and
-        // the other scripts `spaced` leaves out, UAX #14's breaks stay, as no reference shows
-        // them. That no line ends after a solidus before an inline object or a dash either,
-        // nor with word wrap off, nor before the characters `spaced` counts by their script
-        // though they stand among CJK text (brackets such as «「», fullwidth letters, Hangul),
-        // is a hypothesis until a Word render (#616).
+        // Word ends no line right after a solidus before a letter, a digit or a dash, where
+        // UAX #14 lets a line end before a letter: `E-solidus-break.docx` and `-14`, cases 01
+        // to 09, 14 and 20, and the Word references of tests/corpus, where no line ends there
+        // though 507 of their words hold one (contract-ec-data-processing-clauses-el takes
+        // «της/των» to the next line whole, form-ec-state-aid-notification-de its URLs). It
+        // ends one before an inline object (case 13), before Chinese text, its brackets and
+        // fullwidth letters (cases 15 to 19), and with word wrap off (case 21). That Japanese
+        // and the other scripts `spaced` leaves out are as Chinese is a hypothesis.
         breaks.retain(|&(at, opportunity)| {
             let after_solidus = text.get(..at).is_some_and(|before| before.ends_with('/'));
             let next = text.get(at..).and_then(|after| after.chars().next());
             opportunity == Opportunity::Mandatory
+                || !word_wrap
                 || !after_solidus
-                || next.is_some_and(|ch| !spaced(ch))
+                || next.is_some_and(|ch| ch == PLACEHOLDER_OBJECT || !spaced(ch) || fullwidth(ch))
         });
         if !word_wrap {
             let mut extra = Vec::new();
@@ -120,6 +129,28 @@ impl BreakMap {
     pub(crate) fn all(&self) -> &[(usize, Opportunity)] {
         &self.breaks
     }
+}
+
+/// Stands for a letter of Hangul in the text UAX #14 is asked about: a Latin letter (class
+/// AL) of as many bytes in UTF-8, so that each break keeps its place.
+const LATIN_LETTER: char = '\u{A730}';
+
+/// Whether `ch` is a syllable or letter of Hangul. Each takes three bytes in UTF-8.
+fn hangul(ch: char) -> bool {
+    use unicode_script::{Script, UnicodeScript};
+    ch.is_alphabetic() && ch.script() == Script::Hangul
+}
+
+/// Whether `ch` is punctuation of Chinese and Japanese text or a fullwidth form, which
+/// [`spaced`] counts by its script among those of other text.
+fn fullwidth(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3000}'..='\u{303F}'
+            | '\u{FE30}'..='\u{FE4F}'
+            | '\u{FF01}'..='\u{FF60}'
+            | '\u{FFE0}'..='\u{FFE6}'
+    )
 }
 
 /// Whether `ch` is a letter or digit of a script that separates words by spaces.
@@ -198,9 +229,53 @@ mod tests {
         let text = "της/των and/or http://a.b/c 2016/679/EU x";
         let spaces: Vec<usize> = text.match_indices(' ').map(|(at, _)| at + 1).collect();
         assert_eq!(allowed(&BreakMap::new(text, true)), spaces);
-        // A line still ends after the space after one, and between Chinese characters.
+        // Not before a dash, after which one ends (case 14).
+        assert_eq!(allowed(&BreakMap::new("and/—or", true)), [7]);
+        // A line still ends after the space after one, and with word wrap off, where it may
+        // end between the letters too (`E-solidus-break.docx`, case 21).
         assert_eq!(allowed(&BreakMap::new("a/ b", true)), [3]);
-        assert_eq!(allowed(&BreakMap::new("東/京", true)), [4]);
+        assert_eq!(allowed(&BreakMap::new("ab/cd", false)), [1, 3, 4]);
+        // And before an object and Chinese text, whatever it starts with (cases 13 and 15 to
+        // 19), but not before a closing bracket.
+        let object = PLACEHOLDER_OBJECT.to_string();
+        for after in [
+            object.as_str(),
+            "京",
+            "「京」",
+            "（京）",
+            "︵京︶",
+            "Ａ",
+            "１",
+            "￥",
+        ] {
+            let text = format!("東/{after}");
+            assert_eq!(
+                allowed(&BreakMap::new(&text, true)).first(),
+                Some(&4),
+                "{text}"
+            );
+        }
+        assert!(allowed(&BreakMap::new("（a/）", true)).is_empty());
+    }
+
+    #[test]
+    fn a_line_ends_in_no_word_of_hangul() {
+        // `E-solidus-break.docx`, case 20: Word takes the whole of «한국/조선» to the next
+        // line. A line ends after the space, and beside a Chinese character.
+        assert_eq!(allowed(&BreakMap::new("20 한국/조선", true)), [3]);
+        assert_eq!(allowed(&BreakMap::new("한국어 문서", true)), [10]);
+        assert_eq!(allowed(&BreakMap::new("한국人", true)), [6]);
+        // Conjoining, compatibility and halfwidth letters, and a syllable beside a letter, a
+        // digit and a comma.
+        for word in ["\u{1112}\u{1161}\u{1100}", "ㄱㄴ", "ﾡﾢ", "한a1국,조"] {
+            assert!(allowed(&BreakMap::new(word, true)).is_empty(), "{word}");
+        }
+        // A sign of the Hangul script that is no letter is not taken for one: a line ends
+        // between two circled letters, as UAX #14 has it (a hypothesis).
+        assert_eq!(allowed(&BreakMap::new("㉠㉡", true)), [3]);
+        // With word wrap off, between any two syllables, after the solidus and after a comma.
+        assert_eq!(allowed(&BreakMap::new("한국/조선", false)), [3, 7, 10]);
+        assert_eq!(allowed(&BreakMap::new("국,조", false)), [4]);
     }
 
     #[test]

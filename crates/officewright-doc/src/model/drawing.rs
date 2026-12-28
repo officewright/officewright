@@ -388,6 +388,12 @@ pub struct Crop {
 }
 
 impl Crop {
+    /// This crop; none when it leaves the whole image as it is, as the empty `a:srcRect`
+    /// does that Word writes into pictures nothing is cut off.
+    pub(super) fn unless_whole(self) -> Option<Self> {
+        (self != Self::default()).then_some(self)
+    }
+
     /// At the left.
     pub fn left(&self) -> f64 {
         self.left
@@ -778,9 +784,8 @@ pub(super) fn attribute<'a, T>(
 /// The text of `element` as `read` takes it; text it does not take is reported and read
 /// as not written. Whitespace around the value is not taken, as for attributes: Office
 /// takes atomic content only with its whitespace already normalized ([MS-OI29500]
-/// 2.1.1 a), and Word does not open `word-rules/E-whitespace-align` or
-/// `E-whitespace-pos-offset`, whose `wp:align` and `wp:posOffset` have whitespace around
-/// their values (#243).
+/// 2.1.1 a), and Word does not open a document whose `wp:posOffset`, or whose `wp:align`
+/// of both axes, has a line feed beside its value (#243).
 fn text<T>(
     element: Element<'_>,
     names: &Names,
@@ -1058,12 +1063,13 @@ fn crop(picture: Element<'_>, names: &Names, report: Report<'_>) -> Option<Crop>
     let rect = child(picture, names, &names.pic, "blipFill")
         .and_then(|fill| child(fill, names, &names.a, "srcRect"))?;
     let mut side = |name| value(rect, names, name, percentage, report).unwrap_or(0.0);
-    Some(Crop {
+    Crop {
         left: side("l"),
         top: side("t"),
         right: side("r"),
         bottom: side("b"),
-    })
+    }
+    .unless_whole()
 }
 
 /// Whether an effect of a picture's `a:blip` changes its image ([`changes_image`]). Every

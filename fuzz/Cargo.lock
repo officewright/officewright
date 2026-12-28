@@ -177,6 +177,7 @@ dependencies = [
  "officewright-doc",
  "officewright-font",
  "officewright-layout",
+ "officewright-metafile",
  "officewright-opc",
  "officewright-pdf",
  "roxmltree",
@@ -189,9 +190,17 @@ dependencies = [
  "harfrust",
  "officewright-core",
  "officewright-font",
+ "officewright-metafile",
  "officewright-pdf",
  "unicode-linebreak",
  "unicode-script",
+]
+
+[[package]]
+name = "officewright-metafile"
+version = "0.1.0"
+dependencies = [
+ "officewright-core",
 ]
 
 [[package]]

@@ -14,8 +14,8 @@ those of `head`, its text up to the tested word's end. Kind bigspace has spaces 
 `head` does not show: the fourth and the ninth with limit quarter, the one before the tested word
 with limit share.
 
-A sixth of the scans of the groups share and quart is held out whole; each kind of group count has
-one scan for each limit, and the other groups take coarse steps.
+A sixth of the scans of the groups share, quart and size is held out whole; each kind of group
+count has one scan for each limit, and the groups coarse and m14 take coarse steps.
 
 Group share: the share, over 8 numbers of spaces; the tested words are chosen for each number so
 that the share binds before the quarter wherever it can (with 2 and 3 spaces it cannot, so
@@ -32,6 +32,7 @@ the advances of the nominal size.
 
 import unicodedata
 
+import sweep
 from sweep import ROOT, Group, Page, case, rules
 
 NUMBER = 1
@@ -324,7 +325,7 @@ def groups() -> list[Group]:
     sizes += [c for size in (8, 14) for n in (5, 14) for c in quarter_scan(n, size)]
     scans = {"steps": ("over", "right")}
     return [Group("share", tuple(share), **scans), Group("quart", tuple(quart), **scans),
-            Group("size", tuple(sizes)), Group("count", tuple(count_cases())),
+            Group("size", tuple(sizes), **scans), Group("count", tuple(count_cases())),
             Group("coarse", tuple(coarse_cases())),
             Group("m14", tuple(old_cases()), {"mode": 14})]
 
@@ -385,3 +386,14 @@ def measure(params: dict, pages: list[Page]) -> dict:
         "last": words[-1][1],
         "second": [lines[1].words()[0][1], round(lines[1].x, 2)],
     }
+
+
+def agree(a: dict, b: dict) -> bool:
+    """Whether two copies measured the same: the places along the line, after its start, drift
+    in the PDF."""
+    def parted(measured: dict) -> tuple[dict, list]:
+        rest = dict(measured, x=measured["x"][:1])
+        return rest, [measured["x"][1:], rest.pop("end")]
+
+    (rest_a, drift_a), (rest_b, drift_b) = parted(a), parted(b)
+    return sweep.agree(rest_a, rest_b) and sweep.agree(drift_a, drift_b, sweep.ALONG_LINE)
