@@ -1041,8 +1041,8 @@
     "tests/corpus/business/contract-hhs-teaming-agreement.docx": {
       "line_agreement": 0.9864,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9627,
-      "ssim_min": 0.8872,
+      "ssim_mean": 0.9742,
+      "ssim_min": 0.9648,
       "text_score": 0.9997
     },
     "tests/corpus/business/contract-usds-statement-of-objectives.docx": {
@@ -2370,16 +2370,16 @@
     "tests/corpus/word-rules/E-label-picture-line-14.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.7809,
-      "ssim_min": 0.6989,
+      "ssim_mean": 0.9818,
+      "ssim_min": 0.9663,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-label-picture-line.docx": {
       "line_agreement": 1.0,
-      "page_break_agreement": 0.0,
-      "ssim_mean": 0.7882,
-      "ssim_min": 0.7241,
-      "text_score": 0.9241
+      "page_break_agreement": 0.5,
+      "ssim_mean": 0.8966,
+      "ssim_min": 0.7509,
+      "text_score": 0.9509
     },
     "tests/corpus/word-rules/E-line-at-least.docx": {
       "line_agreement": 1.0,
@@ -2410,8 +2410,8 @@
     "tests/corpus/word-rules/E-line-gap-object.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9599,
-      "ssim_min": 0.912,
+      "ssim_mean": 0.9889,
+      "ssim_min": 0.9825,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-line-multiple-foot-11.docx": {
@@ -2458,16 +2458,16 @@
     },
     "tests/corpus/word-rules/E-line-multiple-mixed-14.docx": {
       "line_agreement": 1.0,
-      "page_break_agreement": 0.0,
-      "ssim_mean": 0.7998,
-      "ssim_min": 0.7369,
-      "text_score": 0.73
+      "page_break_agreement": 1.0,
+      "ssim_mean": 0.9891,
+      "ssim_min": 0.9803,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-line-multiple-mixed.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9068,
-      "ssim_min": 0.8588,
+      "ssim_mean": 0.9942,
+      "ssim_min": 0.9908,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-line-multiple-picture-11.docx": {
