@@ -3636,6 +3636,77 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_row_under_repeated_header_rows_takes_one_room_in_all_that_measures_it() {
+        // A header row with a double border of 3 pt below it, 9 pt high, repeated above a row
+        // of ten 20 pt lines whose own borders are 1 pt: the line has the room of 9 pt before
+        // Word 2013 and of 1 pt from then on (`Prepared::room_above`), whether the row goes
+        // whole or cut, in its trial as in its piece, and in the least a page must hold.
+        for (mode, above) in [(CompatMode::Word2010, 9.0), (CompatMode::Word2013, 1.0)] {
+            let (document, style) = document(mode);
+            let below = CellBorders::default().with_bottom(side(BorderStyle::Double, 3.0));
+            let one = || row(vec![cell(vec![lines(style, 1, "A")])]);
+            let header = cell(vec![lines(style, 1, "H")]).with_borders(below);
+            let table = Table::default()
+                .with_grid([Pt(100.0)])
+                .with_props(fixed_props().with_borders(borders(1.0)))
+                .with_rows([
+                    row(vec![header]).with_header(true),
+                    one(),
+                    row(vec![cell(vec![lines(style, 10, "A")])]),
+                    one(),
+                ]);
+            let book = book(vec![minimal()]);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            let mut leaders = LeaderBudget::default();
+            let mut measured = Measured::new();
+            let mut context = Context {
+                document: &document,
+                fonts: &mut fonts,
+                shaper: &mut shaper,
+                leaders: &mut leaders,
+                values: None,
+                measured: &mut measured,
+            };
+            let prepared =
+                Prepared::new(&table, &[], Pt(200.0), &Location::default(), &mut context);
+            // The lines the row's first piece takes in `room`, and its height.
+            let mut put = |room: Option<f64>| {
+                let mut laid = prepared.lay_out(2, &mut context);
+                let mut budget = usize::MAX;
+                laid.above = Some(0);
+                let flags = (false, true);
+                let trial = prepared.trial(&laid, room, flags).map(|trial| trial.height);
+                let (whole, least) = (prepared.whole_height(&laid), prepared.least(&laid));
+                let piece = prepared.piece(&mut laid, (room, &mut budget), flags, &mut context);
+                assert_eq!(trial, piece.as_ref().map(|piece| piece.drawn.height.0));
+                let texts = piece.as_ref().map(|piece| glyphs(&piece.drawn));
+                let first = texts.as_ref().and_then(|texts| texts.first());
+                assert!(
+                    first.is_none_or(|(_, y, _)| *y == above + 16.0),
+                    "{first:?}"
+                );
+                let taken = piece
+                    .zip(texts)
+                    .map(|(piece, texts)| (texts.len(), piece.drawn.height.0));
+                (taken, whole, least)
+            };
+            // Whole, where the border below it, 1 pt, fits too; the next row draws that.
+            let (taken, whole, least) = put(None);
+            assert_eq!((taken, whole), (Some((10, above + 200.0)), above + 201.0));
+            assert_eq!(put(Some(whole)).0, taken);
+            // Cut: eight lines where whole it lacks half a point, as widow control keeps the
+            // last two together, and three or two at 60 pt between the borders.
+            assert_eq!(put(Some(whole - 0.5)).0, Some((8, above + 161.0)));
+            assert_eq!(put(Some(above + 61.0)).0, Some((3, above + 61.0)));
+            assert_eq!(put(Some(above + 60.5)).0, Some((2, above + 41.0)));
+            assert_eq!(put(Some(above + 40.5)).0, None);
+            // The least, on a page that holds nothing else: a line.
+            assert_eq!(least, above + 21.0);
+        }
+    }
+
     /// The origins of the glyph runs of `drawn`, with their text, in drawing order.
     fn glyphs(drawn: &Drawn) -> Vec<(f64, f64, String)> {
         drawn
