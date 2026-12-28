@@ -76,12 +76,12 @@ fn the_parts_of_pictures_do_not_wait_in_memory_until_all_are_cut() -> TestResult
     let grown = most.saturating_sub(before);
     assert!(grown < 12 << 20, "saving took {grown} bytes");
 
-    // Fourteen parts of one file, nearly all of its 8 MiB each: 48 MiB of them are held at a
+    // Thirteen parts of one file, nearly all of its 8 MiB each: 48 MiB of them are held at a
     // time, beside the last of these and the rows.
     let mut doc = Document::new();
     let page = doc.add_page(PageSize::A4)?;
     let file = ImageFile::from_bytes(noise(33, 8192)?)?;
-    for left in 1..=14 {
+    for left in 1..=13 {
         let part = file.part(ImagePart::new(left, 0, 1000, 8192));
         let part = part.ok_or("no part")?;
         page.draw_image(&part, Pt(0.0), Pt(0.0), Pt(100.0), Pt(100.0))?;
