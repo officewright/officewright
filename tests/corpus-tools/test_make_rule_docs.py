@@ -19526,16 +19526,19 @@ class LineSpaceFonts(unittest.TestCase):
     ALONE = {"a paragraph of three spaces alone": "[   ]", "the mark of an empty paragraph": ""}
     MARKS = {"the paragraph mark after line 3", "the mark of an empty paragraph"}
 
-    def written(self, p, font, size):
+    def written(self, p, font, size, in_note=False):
         """A paragraph's text with what is in the font at the size between brackets; the rest
-        is Times New Roman 12 pt, the default or named."""
+        is Times New Roman 12 pt, the default or, in a note, whose style is smaller, named."""
         out = ""
         for r in p.findall(f"{W}r"):
             if r.find(f"{W}footnoteRef") is not None:
                 continue
             piece = "".join({f"{W}t": e.text or "", f"{W}tab": "\t", f"{W}br": "\n"}[e.tag]
                             for e in r if e.tag != f"{W}rPr")
-            if r.find(f"{W}rPr") is None or b19g_run_font(self, r) == (self.TIMES, 12):
+            if r.find(f"{W}rPr") is None:
+                self.assertFalse(in_note, piece)
+                out += piece
+            elif b19g_run_font(self, r) == (self.TIMES, 12):
                 out += piece
             else:
                 self.assertEqual(b19g_run_font(self, r), (font, size))
@@ -19563,6 +19566,9 @@ class LineSpaceFonts(unittest.TestCase):
                 self.assertEqual(self.written(p, None, None),
                                  "Hxgy line 1\nHxgy line 2\nHxgy line 3")
                 continue
+            if n > 46:
+                self.check_known_note(p, notes, said)
+                continue
             font, what, where = self.LABEL.fullmatch(said).groups()
             font, size = (self.TIMES, 24) if font.endswith("24 pt") else (font, 12)
             if where == " of a footnote":
@@ -19585,9 +19591,10 @@ class LineSpaceFonts(unittest.TestCase):
                 if where == " of a footnote":
                     # The space after the note's mark.
                     expected = " " + expected
-            self.assertEqual(self.written(p, font, size), expected, said)
+            self.assertEqual(self.written(p, font, size, where == " of a footnote"), expected,
+                             said)
             found.append((font, size, what, where))
-        self.assertEqual(notes, {})
+        self.assertEqual((notes, n), ({}, 48))
         letter, space, *_ = self.LINES
         sizes = [(self.TIMES, 24, what, None) for what in list(self.LINES)[:5]]
         for font in ("Lucida Sans Unicode", "Noto Sans"):
@@ -19597,6 +19604,29 @@ class LineSpaceFonts(unittest.TestCase):
                 + [(font, 12, what, where) for what in (letter, space)
                    for where in (", lines of 1.5", " of a footnote")], key=str))
         self.assertEqual([case for case in found if case[0] == self.TIMES], sizes)
+
+    def check_known_note(self, p, notes, said):
+        """A note with the markup of the one whose lines Word's reference shows: its text of
+        10 pt by its style alone, justified, in lines that wrap, the piece of 9.5 pt with its
+        font in w:ascii and w:hAnsi alone, in the middle of line 2 of at least three."""
+        what = re.fullmatch(r"Lucida Sans Unicode 9\.5 pt, (one space|the letter x) inside a "
+                            r"justified footnote of 10 pt", said)[1]
+        (ref,) = p.iter(f"{W}footnoteReference")
+        (note,) = notes.pop(ref.get(f"{W}id"))
+        self.assertEqual(note.find(f"{W}pPr/{W}jc").get(f"{W}val"), "both")
+        style = next(s for s in doc_part(doc_named(self.NAME), "word/styles.xml")
+                     if s.get(f"{W}styleId") == "FootnoteText")
+        self.assertEqual(style.find(f"{W}rPr/{W}sz").get(f"{W}val"), "20")
+        _, before, own, after = note.findall(f"{W}r")
+        self.assertEqual([r.find(f"{W}rPr") for r in (before, after)], [None, None])
+        self.assertEqual([(e.tag[len(W):], {k[len(W):]: v for k, v in e.items()})
+                          for e in own.find(f"{W}rPr")],
+                         [("rFonts", dict.fromkeys(("ascii", "hAnsi"), "Lucida Sans Unicode")),
+                          ("sz", {"val": "19"})])
+        self.assertEqual(b14_text(own), {"one space": " ", "the letter x": "x"}[what])
+        ahead, whole = (carlito_width(t, 10, LIBERATION_SERIF) / TEXT_PT
+                        for t in (b14_text(before), b14_text(note)))
+        self.assertTrue(1.3 < ahead < 1.7 and whole > 3.1, (ahead, whole))
 
     def test_the_space_ends_the_line_that_wraps(self):
         word = "x" * 70

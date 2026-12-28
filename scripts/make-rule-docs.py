@@ -14810,6 +14810,10 @@ SPACES_IN_LINE: dict[str, tuple] = {
 ONE_LETTER, ONE_SPACE = list(SPACES_IN_LINE)[:2]
 # A word that does not fit beside "Hxgy line 2", so that the line ends at the space before it.
 WRAPPED_WORD = "x" * 70
+# The words of a note of 10 pt over three lines and part of a fourth, and after which of them
+# the space of 9.5 pt stands, in the middle of line 2: as in footnote 2 of tests/corpus/business/
+# form-ec-state-aid-notification-bg.docx, where Word's reference shows lines of 11.5 pt.
+NOTE_WORDS, WORDS_BEFORE_SPACE = [f"word{k:02d}" for k in range(1, 46)], 20
 
 
 def space_font_lines(held: tuple | None, font: str = "", size: float = 12, *,
@@ -14865,6 +14869,16 @@ def space_font_cases() -> tuple[list[tuple[str, str]], list[str]]:
     cases += [(f"Times New Roman 24 pt, {what}",
                para(space_font_lines(SPACES_IN_LINE[what], "Times New Roman", 24), **kept))
               for what in list(SPACES_IN_LINE)[:5]]
+    lucida = attr(SPACE_FONTS[0])
+    before, after = NOTE_WORDS[:WORDS_BEFORE_SPACE], NOTE_WORDS[WORDS_BEFORE_SPACE:]
+    for what, piece in (("one space", " "), ("the letter x", "x")):
+        notes.append(note(
+            run(" " + " ".join(before))
+            + f'<w:r><w:rPr><w:rFonts w:ascii="{lucida}" w:hAnsi="{lucida}"/><w:sz w:val="19"/>'
+            f"</w:rPr>{text(piece)}</w:r>" + run(" ".join(after)), jc="both"))
+        cases.append((f"{SPACE_FONTS[0]} 9.5 pt, {what} inside a justified footnote of 10 pt",
+                      para(run("The text that holds the reference")
+                           + note_reference(len(notes)), **kept)))
     return cases, notes
 
 
@@ -14879,8 +14893,9 @@ def line_space_fonts(mode: int = 15) -> Doc:
         "space at its start, at its end and where it wraps, a line and a paragraph of spaces "
         "alone, spaces before the paragraph mark, the line break, the paragraph mark and an "
         "empty paragraph's, in Lucida Sans Unicode and Noto Sans, each beside a letter in the "
-        "font, in lines of 1.5 and in a footnote too; and white space of 24 pt in the text's "
-        f"own font; in compatibility mode {mode}",
+        "font, in lines of 1.5 and in a footnote too; white space of 24 pt in the text's own "
+        "font; and a space of 9.5 pt in a justified footnote of 10 pt; in compatibility mode "
+        f"{mode}",
         "".join(labelled_case(n, label) + content + para(run(f"After case {n:02d}."))
                 for n, (label, content) in enumerate(cases, 1))
         + para(run("End of the document.")),
