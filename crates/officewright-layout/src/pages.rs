@@ -368,6 +368,9 @@ struct Laid<S> {
     headers_laid: usize,
     #[cfg_attr(not(test), allow(dead_code))] // reason: read by the tests of that bound only
     headers_copied: usize,
+    /// The most layouts of one footnote held at a time.
+    #[cfg(test)]
+    note_layouts_held: usize,
 }
 
 /// Lays out the body of every section of `document` on pages, at most `max_pages` of
@@ -530,6 +533,8 @@ fn paginate_wrapping<S: PageSink>(
             frames_cut: 0,
             frames_walked: 0,
             headers_laid: 0,
+            #[cfg(test)]
+            note_layouts_held: 0,
             headers_copied: 0,
             cursor: 0.0,
             above: None,
@@ -600,6 +605,8 @@ fn paginate_wrapping<S: PageSink>(
                 frames_cut: pager.frames_cut,
                 frames_walked: pager.frames_walked,
                 headers_laid: pager.headers_laid,
+                #[cfg(test)]
+                note_layouts_held: pager.note_layouts_held,
                 headers_copied: pager.headers_copied,
             });
         }
@@ -1113,6 +1120,9 @@ struct Pager<'d, 'f, 'b, S> {
     /// How many times header rows to repeat were laid out, and copied onto a page.
     headers_laid: usize,
     headers_copied: usize,
+    /// The most layouts of one footnote held at a time.
+    #[cfg(test)]
+    note_layouts_held: usize,
     /// The top of what comes next on the current page: under the last line placed,
     /// without the space below it.
     cursor: f64,

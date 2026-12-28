@@ -1418,10 +1418,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         laid.cost = layout_cost(self.document, blocks);
         laid.number = laid.last_number().map(|last| (page, last));
         let laid = Rc::new(laid);
-        self.note_layouts
-            .entry(note)
-            .or_default()
-            .push(Rc::clone(&laid));
+        let held = self.note_layouts.entry(note).or_default();
+        held.push(Rc::clone(&laid));
+        #[cfg(test)]
+        {
+            self.note_layouts_held = self.note_layouts_held.max(held.len());
+        }
         Ok(laid)
     }
 

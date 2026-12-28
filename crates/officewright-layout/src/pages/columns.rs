@@ -41,10 +41,11 @@ pub(super) const MAX_COLUMN_LAID: usize = 1 << 16;
 
 /// How often the text of the footnotes may be laid out again in all, besides
 /// [`MAX_COLUMN_LAID`], where notes go on to areas of another width: one of any length is
-/// laid out for the columns of three widths. Each layout of a note stays in memory while the
+/// laid out for the columns of two widths. Each layout of a note stays in memory while the
 /// note goes on, and while the page of a column it is drawn in is laid out, so this bounds
-/// the memory a long note over columns of many widths takes as well as the time.
-pub(super) const NOTE_LAID_SHARE: usize = 2;
+/// the memory a long note over columns of many widths takes as well as the time: two layouts
+/// of it, each about 250 bytes a character in columns a few letters wide.
+pub(super) const NOTE_LAID_SHARE: usize = 1;
 
 /// How wide the line between columns is: a hypothesis until a Word render (#785).
 const SEPARATOR_WIDTH: Pt = Pt(0.5);

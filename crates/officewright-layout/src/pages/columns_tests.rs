@@ -1535,7 +1535,8 @@ fn a_footnote_over_many_columns_takes_time_in_proportion() {
 #[test]
 fn a_long_footnote_is_laid_out_again_for_columns_of_another_width_up_to_a_bound() {
     // A note of `count` words over `columns`, laid out again for columns of another width by
-    // twice its own text and `budget`: its pages, and whether that was too little.
+    // its own text and `budget`: its pages, whether that was too little, and the most layouts
+    // of it held at a time.
     let book = book(vec![minimal()]);
     let lay = |count: usize, columns: &Columns, page: PageSetup, budget: usize| {
         let document = document(|style, document| {
@@ -1569,12 +1570,15 @@ fn a_long_footnote_is_laid_out_again_for_columns_of_another_width_up_to_a_bound(
         let bounded = messages(&fonts.into_report())
             .iter()
             .any(|m| m.starts_with("footnotes that go on to columns or pages of another width"));
-        (laid.sink, bounded)
+        (laid.sink, bounded, laid.note_layouts_held)
     };
-    // Over columns of up to three widths, once for each, however many columns it is in.
-    let (pages, bounded) = lay(5_000, &wide(&[50.0, 60.0, 110.0]), setup(), 0);
+    // Over columns of two widths, once for each, however many columns it is in; over those of
+    // three, for two of them.
+    let (pages, bounded, held) = lay(5_000, &wide(&[80.0, 160.0]), setup(), 0);
     assert!(pages.len() > 50, "{} pages", pages.len());
-    assert!(!bounded);
+    assert_eq!((bounded, held), (false, 2));
+    let (_, bounded, held) = lay(5_000, &wide(&[50.0, 60.0, 110.0]), setup(), 0);
+    assert_eq!((bounded, held), (true, 2));
     // Over 45 columns, each of a width of its own, 23 lines high: a note of a page and more
     // is laid out for each of them only where nothing bounds it. In the last, 69 wide, are two
     // words a line then, else one, as in the columns before.
@@ -1582,14 +1586,18 @@ fn a_long_footnote_is_laid_out_again_for_columns_of_another_width_up_to_a_bound(
     let page = setup().with_size(PageSize::new(Pt(1580.0), Pt(500.0)));
     let columns = wide(&widths);
     let last = |budget: usize| {
-        let (pages, bounded) = lay(3_000, &columns, page, budget);
+        let (pages, bounded, held) = lay(3_000, &columns, page, budget);
         let left = pages[0].areas[44].body.left.0;
         assert!(reach(&pages[0]) > left);
-        (reach(&pages[0]) > left + 25.0, bounded)
+        (reach(&pages[0]) > left + 25.0, bounded, held)
     };
-    assert_eq!(last(usize::MAX), (true, false));
-    assert_eq!(last(super::MAX_COLUMN_LAID), (false, true));
-    // A short one is for each of them.
+    assert_eq!(last(usize::MAX), (true, false, 45));
+    // Its own 15,000 characters once more, and the 65,536 beside them, are five.
+    assert_eq!(last(super::MAX_COLUMN_LAID), (false, true, 6));
+    // A long one has two, and little more for those 65,536 characters.
+    let (_, bounded, held) = lay(40_000, &columns, page, super::MAX_COLUMN_LAID);
+    assert_eq!((bounded, held), (true, 2));
+    // A short one is laid out for each of the columns it goes on to.
     assert!(!lay(300, &columns, page, super::MAX_COLUMN_LAID).1);
 }
 
