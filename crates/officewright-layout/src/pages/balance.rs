@@ -22,8 +22,8 @@
 //!
 //! Hypotheses until a Word render: a floating object counts for the lines it moves alone, a
 //! floating table in the text as its rows, and columns that a page break ends, or that a
-//! section on a page of another size follows, are not balanced. A height at which a footnote goes on from its column, or a floating
-//! table is cut, does not hold the text.
+//! section on a page of another size follows, are not balanced. A height at which a footnote
+//! goes on from its column, or a floating table is cut, does not hold the text.
 //!
 //! The height is found by laying the columns out again ([`Pager::balance`]) with their text
 //! kept to one ([`Pager::column_limit`]), half the way between the greatest that was too low
