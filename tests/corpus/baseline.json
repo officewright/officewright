@@ -2814,17 +2814,17 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-picture-turned-14.docx": {
-      "line_agreement": 0.6121,
+      "line_agreement": 0.9515,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.894,
-      "ssim_min": 0.7132,
+      "ssim_mean": 0.9682,
+      "ssim_min": 0.7769,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-picture-turned.docx": {
-      "line_agreement": 0.622,
+      "line_agreement": 0.9634,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.8892,
-      "ssim_min": 0.6638,
+      "ssim_mean": 0.9589,
+      "ssim_min": 0.6937,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-ptab.docx": {
