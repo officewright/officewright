@@ -2050,11 +2050,14 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 }
             }
         }
-        let top = if no_leading {
-            extent.ascent
+        let (top, text_top) = if no_leading {
+            (extent.ascent, extent.letters)
         } else {
-            extent.top()
+            (extent.top(), extent.top.max(extent.leading))
         };
+        // The text's part of the line, or the empty line of a line of objects alone, which
+        // multiple line spacing grows.
+        let text_part = least.max(text_top + extent.descent);
         extent.descent = extent.descent.max(least - top);
         let natural = top + extent.descent;
         let (height, baseline, below_text) = match self.line_spacing() {
@@ -2063,13 +2066,27 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             // lines spaced 3 on page 1 of E-line-multiple, whose text fits, its shading
             // reaching 3.8 pt below the bottom margin. That document is in compatibility
             // mode 15; that older modes do the same is a hypothesis until a Word render.
+            //
+            // The factor grows the text's part of the line only, not a picture's: the line
+            // of a picture 71.05 pt tall alone in form-gsa-dira-dias-template, in a run of
+            // Calibri 10 pt and spaced 1.15, is 1.9 pt taller than single in Word, 0.15 of
+            // that font's empty line of 12.2 pt being 1.83 (#795). Hypotheses until a Word
+            // render (#859): that the text beside a picture gives its line the same room, that
+            // a picture between the font's ascent and the empty line gives that of the empty
+            // line, and that the empty line is that of the picture's run where the paragraph
+            // mark has another font (there both have the same).
             LineSpacing::Multiple(factor) if factor >= 1.0 => {
-                let height = natural * factor;
-                (height, top, height - natural)
+                let room = text_part * (factor - 1.0);
+                (natural + room, top, room)
             }
             // Lines closer than single are scaled whole: the text keeps its place in
-            // the line (E-line-multiple, 0.5 and 0.83 lines).
-            LineSpacing::Multiple(factor) => (natural * factor, top * factor, 0.0),
+            // the line (E-line-multiple, 0.5 and 0.83 lines). A line that an inline object
+            // makes taller than its text loses what the text's part loses (a hypothesis, #859).
+            LineSpacing::Multiple(factor) => {
+                let lost = 1.0 - factor;
+                let height = natural - text_part * lost;
+                (height, height - extent.descent * factor, 0.0)
+            }
             LineSpacing::Exact(height) => (height.0, height.0 * EXACT_BASELINE, 0.0),
             // The room the minimum adds goes above the text (E-line-at-least).
             LineSpacing::AtLeast(minimum) => {
@@ -2235,6 +2252,8 @@ enum DecimalChar {
 #[derive(Clone, Copy, Debug)]
 struct Extent {
     ascent: f64,
+    /// The highest ascent of the text, without the inline objects.
+    letters: f64,
     descent: f64,
     /// The highest of each run's ascent with its own leading on top: the leading of a
     /// run in a font of short ascent adds nothing to a line that a taller font sets
@@ -2255,6 +2274,7 @@ impl Default for Extent {
     fn default() -> Self {
         Self {
             ascent: 0.0,
+            letters: 0.0,
             descent: 0.0,
             top: 0.0,
             leading: 0.0,
@@ -2268,6 +2288,7 @@ impl Extent {
     /// Adds text with `metrics`, raised by `shift`.
     fn add(&mut self, metrics: LineMetrics, shift: Pt) {
         self.ascent = self.ascent.max(metrics.ascent.0 + shift.0);
+        self.letters = self.letters.max(metrics.ascent.0 + shift.0);
         self.descent = self.descent.max(metrics.descent.0 - shift.0);
         self.top = self.top.max(metrics.ascent.0 + shift.0 + metrics.leading.0);
         self.leading = self.leading.max(metrics.leading.0);
@@ -4417,6 +4438,112 @@ mod tests {
         // No height at all: single lines, reported.
         assert_eq!(measure(LineSpacing::Exact(Pt(0.0))), (11.5, 9.0, 0.0, 1));
         assert_eq!(measure(LineSpacing::Multiple(-1.0)), (11.5, 9.0, 0.0, 1));
+    }
+
+    #[test]
+    fn multiple_line_spacing_grows_the_text_of_a_line_and_not_its_picture() {
+        use crate::ir::{
+            CompatFlag, DocumentSettings, ImageData, ImageFormat, InlineObject, ObjectContent,
+            Picture, Size,
+        };
+        use crate::testing::patched;
+        // Word's render of form-gsa-dira-dias-template (#795): the line of a picture 71 pt
+        // tall, spaced 1.15, is 0.15 of an empty line taller than the picture. The test font
+        // at 10 pt with a line gap of 300: ascent 9 pt, descent 2.5 pt, leading 1.5 pt.
+        let book = book(vec![patched(minimal(), b"hhea", 8, &300i16.to_be_bytes())]);
+        let measure = |flags: Vec<CompatFlag>, picture: f64, text: bool, factor: f64| {
+            let mut document = Document::new(DocumentSettings::default().with_compat_flags(flags));
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+            let object = InlineObject::new(
+                ObjectContent::Picture(Picture::new(image)),
+                Size::new(Pt(40.0), Pt(picture)),
+            );
+            let mut inlines = vec![Inline::Object(object.with_style(Some(style)))];
+            inlines.extend(text.then(|| Inline::text("A", style)));
+            let spacing = Spacing::default().with_line(LineSpacing::Multiple(factor));
+            let paragraph = Paragraph::new(style)
+                .with_props(ParagraphProps::default().with_spacing(spacing))
+                .with_inlines(inlines);
+            let mut fonts = Fonts::new(&book);
+            let layout = lay_out(
+                &document,
+                &paragraph,
+                Pt(200.0),
+                &mut fonts,
+                &mut Shaper::new(),
+                &Location::default(),
+            );
+            let line = layout.lines.first().cloned().expect("a line");
+            let round = |pt: Pt| (pt.0 * 1e6).round() / 1e6;
+            (
+                round(line.height),
+                round(line.baseline),
+                round(line.below_text),
+            )
+        };
+        let no_leading = || vec![CompatFlag::NoLeading];
+        // A picture alone: the room is that of the empty line, 13 pt, or 11.5 pt without
+        // leading, whether the picture is taller or lower than it.
+        assert_eq!(measure(vec![], 30.0, false, 1.5), (36.5, 30.0, 6.5));
+        assert_eq!(measure(no_leading(), 30.0, false, 1.5), (35.75, 30.0, 5.75));
+        assert_eq!(measure(vec![], 12.0, false, 2.0), (26.0, 12.0, 13.0));
+        assert_eq!(measure(vec![], 5.0, false, 2.0), (26.0, 10.5, 13.0));
+        // Beside text, that of the text (a hypothesis).
+        assert_eq!(measure(vec![], 30.0, true, 1.5), (40.5, 31.5, 6.5));
+        assert_eq!(measure(no_leading(), 30.0, true, 1.5), (38.25, 30.0, 5.75));
+        // Closer than single, the line loses what its text loses (a hypothesis).
+        assert_eq!(measure(vec![], 30.0, false, 0.5), (23.5, 23.5, 0.0));
+        assert_eq!(measure(no_leading(), 30.0, true, 0.5), (26.75, 25.5, 0.0));
+        assert_eq!(measure(vec![], 5.0, false, 0.5), (6.5, 5.25, 0.0));
+    }
+
+    #[test]
+    fn multiple_line_spacing_grows_raised_and_lowered_text_with_its_leading() {
+        use crate::ir::{CompatFlag, DocumentSettings};
+        use crate::testing::patched;
+        // As above: ascent 9 pt, descent 2.5 pt, leading 1.5 pt.
+        let book = book(vec![patched(minimal(), b"hhea", 8, &300i16.to_be_bytes())]);
+        let measure = |flags: Vec<CompatFlag>, position: f64, factor: f64| {
+            let mut document = Document::new(DocumentSettings::default().with_compat_flags(flags));
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0))
+                    .with_position(Pt(position)),
+            );
+            let spacing = Spacing::default().with_line(LineSpacing::Multiple(factor));
+            let paragraph = Paragraph::new(style)
+                .with_props(ParagraphProps::default().with_spacing(spacing))
+                .with_inlines(vec![Inline::text("A", style)]);
+            let mut fonts = Fonts::new(&book);
+            let layout = lay_out(
+                &document,
+                &paragraph,
+                Pt(200.0),
+                &mut fonts,
+                &mut Shaper::new(),
+                &Location::default(),
+            );
+            let line = layout.lines.first().expect("a line");
+            (line.height.0, line.baseline.0, line.below_text.0)
+        };
+        let no_leading = || vec![CompatFlag::NoLeading];
+        // The whole line grows, for it is all text: its height is the factor times that of
+        // the same line spaced single, below which the room goes.
+        assert_eq!(measure(vec![], 0.0, 2.0), (26.0, 10.5, 13.0));
+        assert_eq!(measure(vec![], 3.0, 2.0), (27.0, 13.5, 13.5));
+        assert_eq!(measure(no_leading(), 3.0, 2.0), (24.0, 12.0, 12.0));
+        // Lowered by more than its ascent, the text reaches from its leading, 1.5 pt above
+        // the baseline, to 22.5 pt below it.
+        assert_eq!(measure(vec![], -20.0, 1.0), (24.0, 1.5, 0.0));
+        assert_eq!(measure(vec![], -20.0, 2.0), (48.0, 1.5, 24.0));
+        assert_eq!(measure(no_leading(), -20.0, 2.0), (45.0, 0.0, 22.5));
+        assert_eq!(measure(vec![], -20.0, 0.5), (12.0, 0.75, 0.0));
     }
 
     #[test]
