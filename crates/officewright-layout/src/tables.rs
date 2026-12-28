@@ -2433,7 +2433,7 @@ impl Trial<'_, '_> {
 /// piece's top, and the least room of a piece that ends right under it, its cell's
 /// margin and the border below included (`None` in a band no page cuts,
 /// `Prepared::cuts`: of several rows, a row of exact height, or a row Word could not
-/// hold).
+/// hold), and whether a page may end right under it in its paragraph.
 #[derive(Clone, Copy)]
 pub(crate) struct TrialLine<'l, 'd> {
     pub(crate) paragraph: &'d Paragraph,
@@ -2444,6 +2444,7 @@ pub(crate) struct TrialLine<'l, 'd> {
     pub(crate) top: f64,
     pub(crate) bottom: f64,
     pub(crate) room: Option<f64>,
+    pub(crate) ends: bool,
 }
 
 /// Where the content of a cell of a piece sits ([`Stacked::lines`]): the cell, counted
@@ -2653,6 +2654,7 @@ impl<'d> Stacked<'d> {
                         room: frame
                             .close
                             .map(|close| frame.top + self.extent(from, index + 1) + close),
+                        ends: self.units.get(index + 1).is_none_or(|next| next.breaks),
                     })
                 }
                 Part::Table { .. } => None,
@@ -2916,12 +2918,18 @@ fn stack<'d>(
                 // ignores it in a cell (MS-OI29500 2.1.66 a) and cuts a paragraph of two
                 // lines after its first (its render of
                 // `business/contract-hhs-teaming-agreement`, mode 14; that modes 11 and 12
-                // do too is a hypothesis). Keeping a paragraph's lines together
+                // do too is a hypothesis), but not one that references a footnote: a
+                // paragraph of three lines whose note finds no room under its third, or under
+                // its second, goes to the next page whole (the Word sweep's family 5, mode 14,
+                // cases S5-1067 and S5-1069, rows of that paragraph alone; #727). That such a
+                // paragraph follows it too where its note fits, and that what is above it in
+                // its row stays, are hypotheses. Keeping a paragraph's lines together
                 // (`w:keepLines`) keeps them on one page as in the body in every mode: a
                 // hypothesis until a Word render, since MS-OI29500 2.1.46 a says that Word
                 // ignores it in a cell too.
                 let widow = props.widow_control()
-                    && document.settings().compat_mode() >= CompatMode::Word2013;
+                    && (document.settings().compat_mode() >= CompatMode::Word2013
+                        || crate::pages::references_footnote(document, paragraph.inlines(), true));
                 let together = props.keep_lines();
                 let count = layout.lines.len();
                 // The room of its borders goes with its first and last lines, so that a page

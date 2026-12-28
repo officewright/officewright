@@ -94,12 +94,13 @@ crates/
                         pass puts them on, laid out again until they settle, but notes no
                         page lays out, such as endnotes, numbered through the section), and
                         footnotes under their separator at the bottom of the page of their
-                        reference or beneath its text, a note that does not fit below its line
-                        cut where its widow control lets it, with the continuation notice, and
-                        going on at the top of the next page's notes under the continuation
-                        separator, and a line whose note cannot start on its page moving to the
-                        next page with it (Word 2013 and later) or staying there while the note
-                        goes wholly to the next page (older modes), the lines of table cells
+                        reference or beneath its text, a note that does not fit below the lines a
+                        page must take with its reference cut where its widow control lets it, with
+                        the continuation notice, and going on at the top of the next page's notes
+                        under the continuation separator, and lines whose note cannot start on their
+                        page moving to the next page with it, but for the first lines of a paragraph
+                        on a page that holds a note already, which stay there while the note goes
+                        wholly to the next page (before Word 2013), the lines of table cells
                         alike, a row cut where its lines' notes leave room (not yet: the notes
                         of references in tables nested in cells and endnotes are not laid
                         out), behind private modules;
