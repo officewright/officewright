@@ -16,7 +16,7 @@ use unicode_script::UnicodeScript;
 use crate::ir::{Document, FontDescription, FontDesign};
 use crate::report::{LayoutReport, Location, ReportKind};
 use crate::shape::ShapingFace;
-use crate::symbol::SymbolFont;
+use crate::symbol::{SymbolFont, is_symbol_family};
 
 /// The face a family and style resolve to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +30,9 @@ pub(crate) struct Choice {
     /// The face is the family itself (or the font Windows takes for its name), not a
     /// substitute or a fallback.
     pub(crate) installed: bool,
+    /// The family is a symbol font, whose characters are codes: the installed font is one,
+    /// or the one that is not installed is known to be one ([`Fonts::is_symbol`]).
+    pub(crate) symbol: bool,
     /// The face stands in for a font whose PDF Word writes with its typographic ascent
     /// (Carlito for Calibri), so its text is drawn with a PDF font that gives the face's
     /// own typographic ascent
@@ -231,18 +234,41 @@ impl<'a> Fonts<'a> {
             };
             *styles |= style_bit(bold, italic);
         }
-        Choice {
+        // The family itself, or the font Windows takes for its name; a synthesized style
+        // does not make it another font.
+        let installed = matches!(
+            resolution.kind(),
+            ResolutionKind::Exact | ResolutionKind::Alias
+        );
+        // The font of the document's other name for the family, or a substitute for that.
+        let by_other_name = resolution.alternative().is_some();
+        let choice = Choice {
             face: resolution.face(),
             synthetic_bold: resolution.synthetic_bold(),
             synthetic_italic: resolution.synthetic_italic(),
-            // The family itself, or the font Windows takes for its name; a synthesized
-            // style does not make it another font.
-            installed: matches!(
-                resolution.kind(),
-                ResolutionKind::Exact | ResolutionKind::Alias
-            ),
+            installed,
+            symbol: false,
             typographic_ascent: resolution.typographic_ascent(),
-        }
+        };
+        let symbol = match choice.face {
+            Some(face) if installed || (by_other_name && !is_symbol_family(family)) => self
+                .face(face)
+                .is_some_and(|shaping| shaping.face().is_symbol()),
+            _ => self.is_symbol(family),
+        };
+        Choice { symbol, ..choice }
+    }
+
+    /// Whether a family that is not installed is known to be a symbol font, by its name or by
+    /// the other name the document's font table gives it. The character set the table gives
+    /// ([`FontDesign::Symbol`]) does not tell: tables give the one of symbols to common text
+    /// fonts too, as LibreOffice does for a font whose first text is a `w:sym`. Word draws a font
+    /// it does not know in Wingdings when the table gives it that character set and the symbol
+    /// bit of `w:sig` (`E-missing-fonts`, case 62), which this does not follow yet (#906).
+    fn is_symbol(&self, family: &str) -> bool {
+        let described = self.described.get(&family.trim().to_lowercase());
+        let other_name = described.and_then(FontDescription::alternative_name);
+        is_symbol_family(family) || other_name.is_some_and(is_symbol_family)
     }
 
     /// A loaded face, ready to shape with.
@@ -414,6 +440,7 @@ impl<'a> Fonts<'a> {
             synthetic_bold: bold && weight < 600,
             synthetic_italic: italic && !is_italic,
             installed: false,
+            symbol: false,
             typographic_ascent: false,
         })
     }

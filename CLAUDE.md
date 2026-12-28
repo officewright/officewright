@@ -144,6 +144,8 @@ tests/pdf-output/       checks text-to-pdf output, in Helvetica and with Liberat
                         Windows has no official poppler build, and the golden snapshot proves the bytes are the same)
 tests/corpus/           small curated real documents (committed) + SOURCES.md + baseline.json
 tests/corpus/word-rules/  documents written by scripts/make-rule-docs.py, one undocumented Word rule each
+tests/corpus/word-sweep/  what tools/word-sweep read from Word's pages, one JSON table per family, the numbers of
+                          the held-out cases left out
 tests/corpus/poi/        unmodified Apache POI test documents (Apache-2.0) with POI's LICENSE and NOTICE
 tests/corpus/business/    business documents of US federal agencies (public domain, CC0) and of the
                           European Commission (CC BY 4.0), cleaned by scripts/import-public-docs.py
@@ -445,7 +447,8 @@ cargo package --list -p officewright-pdf, -font, -layout, -metafile, -cli: no th
 & tests/corpus-tools (Python unittest): committed rule documents and their SOURCES.md rows equal make-rule-docs.py output;
   corpus-import.py refusals; every file in tests/fonts and tests/fonts-word is listed with its SHA-256 in
   THIRD-PARTY-NOTICES.md, and check-test-fonts.sh's pins are its; the symbol, DMAP and subscript fonts are
-  what make-symbol-font.py, make-dmap-font.py and make-subscript-fonts.py write
+  what make-symbol-font.py, make-dmap-font.py and make-subscript-fonts.py write; the tables of tests/corpus/word-sweep
+  have the SHA-256 SOURCES.md gives, and the documents tools/word-sweep writes are still those they were read from
 tests/corpus-tools/poppler (Linux, macOS): fonts corpus-import.py embeds are what poppler draws; the links it reads
   are the ones qpdf's JSON gives
 & tests/corpus-tools/test_make_reference.ps1 (Windows): a Word step that hangs is stopped, checked and never waited on forever

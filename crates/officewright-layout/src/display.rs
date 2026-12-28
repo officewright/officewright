@@ -162,7 +162,7 @@ pub(crate) struct LeaderItem {
     pub(crate) run: GlyphItem,
     /// The width of the tab.
     pub(crate) width: Pt,
-    /// The character each glyph stands for.
+    /// The character each glyph stands for: in a symbol font, the code of the leader's.
     pub(crate) character: char,
     pub(crate) glyph: GlyphId,
     /// The glyph of the space drawn beside the leader, where its font has one the PDF can
@@ -183,8 +183,10 @@ impl LeaderItem {
     /// start there, and another where the leader ends, when the text after it does not: they
     /// keep the leader and the text on either side apart as words, however small the gap
     /// (0.15 pt in generated/cv-en-leaders). Where a gap is less than half a step of 1/600 in
-    /// there is none, and the two read as one word (E-tab-leader's case 07; #524). Nothing
-    /// where no cell of the grid is wholly inside the tab.
+    /// there is none, and the two read as one word (E-tab-leader's case 07; #524). Beside a
+    /// leader that stands for the codes of a symbol font the spaces stand for that font's
+    /// code too, U+F020 (E-tab-leader-no-underscore, cases 01 and 02). Nothing where no cell
+    /// of the grid is wholly inside the tab.
     pub(crate) fn runs(&self) -> Vec<GlyphItem> {
         let Some(leader) = self.glyphs() else {
             return Vec::new();
@@ -192,6 +194,10 @@ impl LeaderItem {
         let (x, start) = (self.run.origin.x.0, leader.origin.x.0);
         let end = start + leader.clusters.len() as f64 * self.pitch;
         let apart = |gap: f64| (gap / WORD_GRID).round() >= 1.0;
+        let text = match self.character {
+            '\u{F000}'..='\u{F0FF}' => "\u{F020}",
+            _ => " ",
+        };
         let space = |at: f64| {
             self.space.map(|glyph| GlyphItem {
                 origin: Point {
@@ -199,7 +205,7 @@ impl LeaderItem {
                     y: self.run.origin.y,
                 },
                 clusters: vec![Cluster {
-                    text: " ".to_owned(),
+                    text: text.to_owned(),
                     glyphs: vec![DrawnGlyph {
                         glyph,
                         x: Pt(0.0),
@@ -1630,6 +1636,15 @@ impl Painting<'_, '_, '_> {
             TabLeader::MiddleDot => ('\u{00B7}', LineStyle::Dotted),
             TabLeader::Underscore | TabLeader::Heavy => ('_', LineStyle::Solid),
         };
+        // Each glyph stands for the leader's character ([`LeaderItem::glyphs`]). In a symbol
+        // font that has the character's code U+F000 above it, or that is not installed, the
+        // glyphs stand for that code, as text in such a font does: Word's PDF reads the
+        // leaders of a tab in Officewright Test Symbol as U+F05F, U+F02E, U+F02D and U+F0B7
+        // (E-tab-leader-no-underscore, cases 01 to 05), whatever font draws them.
+        let code = char::from_u32(0xF000 | u32::from(character)).filter(|&code| {
+            let drawn = |id| self.fonts.has_glyph(id, code);
+            choice.symbol && (!choice.installed || choice.face.is_some_and(drawn))
+        });
         let choice = match choice.face {
             Some(id) if self.fonts.has_glyph(id, character) => choice,
             _ => match self
@@ -1682,7 +1697,7 @@ impl Painting<'_, '_, '_> {
                 clusters: Vec::new(),
             },
             width: Pt(width),
-            character,
+            character: code.unwrap_or(character),
             glyph,
             space: None,
             pitch,
@@ -2125,13 +2140,11 @@ fn half_point(points: f64) -> f64 {
     (points * 2.0).round() / 2.0
 }
 
-/// The glyphs `placed` of `piece` in clusters, each with the text it stands for: the
-/// source characters of its drawn characters, each source character with the cluster
-/// that draws the first character drawn for it (`ß` in capitals, `SS`, goes with the
-/// first `S`). A cluster's text runs to the next cluster's start in the text, whichever
-/// order the glyphs are in (right-to-left text has them backwards). Soft hyphens and
-/// zero-width spaces stand for no text, and a cluster of nothing else is left out. `tables`
-/// are the run's when its characters correspond one to one.
+/// The glyphs `placed` of `piece` in clusters, each with the text it stands for: the source
+/// characters of its drawn characters. A cluster's text runs to the next cluster's start in
+/// the text, whichever order the glyphs are in (right-to-left text has them backwards). Soft
+/// hyphens and zero-width spaces stand for no text, and a cluster of nothing else is left
+/// out. `tables` are the run's when its characters correspond one to one.
 fn clusters(
     itemized: &Itemized,
     run: &TextRun,
@@ -2189,27 +2202,15 @@ fn clusters(
 }
 
 /// The source text of the drawn bytes `drawn` of `run`, whose drawn characters do not
-/// correspond one to one to its source characters: the source of every drawn character
-/// in `drawn` that is the first drawn for its source character.
+/// correspond one to one to its source characters.
 fn expanded_source(itemized: &Itemized, run: &TextRun, drawn: Range<usize>) -> String {
     let first = run.sources.partition_point(|(at, _)| *at < drawn.start);
-    let mut previous = first
-        .checked_sub(1)
-        .and_then(|index| run.sources.get(index))
-        .map(|(_, source)| source);
-    let mut text = String::new();
-    for (_, source) in run
-        .sources
+    run.sources
         .iter()
         .skip(first)
         .take_while(|(at, _)| *at < drawn.end)
-    {
-        if previous != Some(source) {
-            text.push_str(itemized.source.get(source.clone()).unwrap_or(""));
-        }
-        previous = Some(source);
-    }
-    text
+        .filter_map(|(_, source)| itemized.source.get(source.clone()))
+        .collect()
 }
 
 /// The spans of `placed` that are words, leaving out spaces, where the glyphs are. The
@@ -3933,10 +3934,11 @@ mod tests {
     }
 
     #[test]
-    fn small_capitals_stand_for_the_capitals_they_draw() {
-        // Word's PDF text of small capitals is the capitals it draws: "HAMBURG" for
-        // "hamburg" in E-smallcaps-15's reference. Other text stands for what the document
-        // has: capitals typed, `w:caps` (with or without `w:smallCaps`), and symbols.
+    fn capitals_and_small_capitals_stand_for_the_capitals_they_draw() {
+        // Word's PDF text of capitals and small capitals is the capitals it draws:
+        // "HAMBURG" for "hamburg" in small capitals in E-smallcaps-15's reference, "ΆΛΛΕΣ"
+        // for "Άλλες" in `w:caps` in E-greek-caps's (#768). Other text stands for what the
+        // document has: text in neither, and symbols.
         let text_of = |style: RunStyle, inlines: &dyn Fn(crate::ir::RunStyleId) -> Vec<Inline>| {
             let (items, _) = painted(&[style], |ids, _| {
                 (ParagraphProps::default(), inlines(ids[0]))
@@ -3951,13 +3953,11 @@ mod tests {
         let small = RunStyle::default().with_small_caps(true);
         assert_eq!(text_of(small.clone(), &text), "AASS\u{C9}A");
         assert_eq!(text_of(RunStyle::default(), &text), "aA\u{DF}\u{E9}a");
-        let both = RunStyle::default().with_caps(true).with_small_caps(true);
-        assert_eq!(text_of(both, &text), "aA\u{DF}\u{E9}a");
-        assert_eq!(
-            text_of(RunStyle::default().with_caps(true), &text),
-            "aA\u{DF}\u{E9}a"
-        );
-        // A symbol is not a letter small capitals change: it keeps its character.
+        let caps = RunStyle::default().with_caps(true);
+        let both = caps.clone().with_small_caps(true);
+        assert_eq!(text_of(both, &text), "AASS\u{C9}A");
+        assert_eq!(text_of(caps.clone(), &text), "AASS\u{C9}A");
+        // A symbol is not a letter capitals change: it keeps its character.
         let symbol = |id| {
             vec![
                 Inline::symbol("Officewright Test", 0x0062, id),
@@ -3965,20 +3965,24 @@ mod tests {
             ]
         };
         assert_eq!(text_of(small.clone(), &symbol), "bA");
-        // Greek in capitals draws ό and ο with a combining tonos as Ο, and its text keeps
-        // each character, also after the letter that stands for two (#517).
+        assert_eq!(text_of(caps.clone(), &symbol), "bA");
+        // Greek in capitals, in Greek, draws ό and ο with a combining tonos as Ο, and its
+        // text is what is drawn, the combining tonos left out too (#517, #732).
         let greek = |id| {
             vec![Inline::text(
                 "\u{3CC}\u{3BF}\u{301}\u{3B1}\u{3B2} \u{3B3}",
                 id,
             )]
         };
+        let in_greek = |style: RunStyle| {
+            style.with_language(crate::ir::Language::default().with_latin(Some("el-GR".into())))
+        };
         assert_eq!(
-            text_of(RunStyle::default().with_caps(true), &greek),
-            "\u{3CC}\u{3BF}\u{301}\u{3B1}\u{3B2} \u{3B3}"
+            text_of(in_greek(caps), &greek),
+            "\u{39F}\u{39F}\u{391}\u{392} \u{393}"
         );
         assert_eq!(
-            text_of(small, &greek),
+            text_of(in_greek(small), &greek),
             "\u{39F}\u{39F}\u{391}\u{392} \u{393}"
         );
     }
@@ -4009,6 +4013,130 @@ mod tests {
             if glyphs.contains(&GlyphId::new(2)) {
                 assert_eq!(text, "A", "{clusters:?}");
             }
+        }
+    }
+
+    /// The texts of the clusters of `items`' glyph runs, with their glyphs.
+    fn cluster_texts(items: &[DisplayItem]) -> Vec<(Vec<GlyphId>, String)> {
+        glyph_runs(items)
+            .iter()
+            .flat_map(|run| &run.clusters)
+            .map(|cluster| {
+                let glyphs = cluster.glyphs.iter().map(|glyph| glyph.glyph).collect();
+                (glyphs, cluster.text.clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn text_in_a_symbol_font_stands_for_its_codes_in_the_pdf_s_text() {
+        // #774: Word's PDF reads "A A" in a symbol font as the codes it draws it with,
+        // U+F041 U+F020 U+F041 (`E-symbol-font`, case 01), and so does ours, with the same
+        // glyphs: 2 for `A` and 1 for the space.
+        let sym = renamed(
+            crate::testing::with_symbol_cmap(minimal()),
+            "Officewright Symb",
+        );
+        let (items, _) = painted_with(vec![minimal(), sym], &[RunStyle::default()], |_, doc| {
+            let symbol = doc.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Symb"))
+                    .with_size(Pt(10.0)),
+            );
+            (ParagraphProps::default(), vec![Inline::text("A A", symbol)])
+        });
+        let clusters = cluster_texts(&items);
+        let expected = [
+            (vec![GlyphId::new(2)], "\u{F041}"),
+            (vec![GlyphId::new(1)], "\u{F020}"),
+            (vec![GlyphId::new(2)], "\u{F041}"),
+        ]
+        .map(|(glyphs, text)| (glyphs, text.to_owned()));
+        assert_eq!(clusters, expected);
+    }
+
+    #[test]
+    fn a_leader_of_a_tab_in_a_symbol_font_stands_for_the_code_of_its_character() {
+        // #774: Word's PDF reads the leaders of a tab in Officewright Test Symbol as the
+        // codes of their characters, U+F02D for a hyphen leader (E-tab-leader-no-underscore,
+        // case 04). Symb is a symbol font with a glyph at U+F02D, and none for `-`: the
+        // leader is drawn from Dash, which has `-`, and stands for U+F02D. In the test font
+        // and in Rais, no symbol fonts, the latter with a glyph at U+F02D, the same leader
+        // stands for `-`; a dot leader in Symb, which has no glyph at U+F02E, for `.`; a
+        // hyphen leader in Wingdings and in Wingdings 2, which are not installed, for U+F02D,
+        // as text in them does, and a dot leader for U+F02E, which the font that stands in
+        // for them, a copy of Symb named Arial, has no glyph for; and one in Verdana, which is
+        // not installed either and no symbol font, for `-`, though that copy stands in for
+        // it too. The space Word draws beside a leader stands for U+F020 where the leader
+        // stands for a code (cases 01 and 02), and for a space where it does not.
+        let sym = renamed(
+            crate::testing::with_symbol_hyphen(minimal()),
+            "Officewright Symb",
+        );
+        let raised = renamed(
+            crate::testing::with_raised_hyphen(minimal()),
+            "Officewright Rais",
+        );
+        let hyphens = renamed(with_hyphen(minimal()), "Officewright Dash");
+        let dots = renamed(with_period(minimal()), "Officewright Dots");
+        let arial =
+            crate::testing::with_family(crate::testing::with_symbol_hyphen(minimal()), "Arial");
+        for (family, leader, text) in [
+            ("Officewright Symb", TabLeader::Hyphen, "\u{F02D}"),
+            ("Officewright Test", TabLeader::Hyphen, "-"),
+            ("Officewright Rais", TabLeader::Hyphen, "-"),
+            ("Officewright Symb", TabLeader::Dot, "."),
+            ("Wingdings", TabLeader::Hyphen, "\u{F02D}"),
+            ("Wingdings 2", TabLeader::Hyphen, "\u{F02D}"),
+            ("Wingdings", TabLeader::Dot, "\u{F02E}"),
+            ("Verdana", TabLeader::Hyphen, "-"),
+        ] {
+            let fonts = vec![
+                minimal(),
+                sym.clone(),
+                raised.clone(),
+                hyphens.clone(),
+                dots.clone(),
+                arial.clone(),
+            ];
+            let (items, _) = painted_with(fonts, &[RunStyle::default()], |ids, doc| {
+                let tab = doc.add_run_style(
+                    RunStyle::default()
+                        .with_fonts(RunFonts::new(family))
+                        .with_size(Pt(10.0)),
+                );
+                let (props, mut inlines) = leader_paragraph(ids, leader, 0);
+                inlines.pop();
+                inlines.push(Inline::tab(tab));
+                (props, inlines)
+            });
+            let runs = glyph_runs(&items);
+            // After the letter come the leader and the spaces beside it.
+            let (spaces, leaders): (Vec<_>, Vec<_>) =
+                runs.iter().skip(1).partition(|run| run.clusters.len() == 1);
+            let [leader] = leaders[..] else {
+                panic!("not one leader in {family}: {runs:?}");
+            };
+            let space = if text.starts_with('\u{F02D}') || text.starts_with('\u{F02E}') {
+                "\u{F020}"
+            } else {
+                " "
+            };
+            assert!(!spaces.is_empty(), "no space beside the leader: {runs:?}");
+            assert!(
+                spaces
+                    .iter()
+                    .all(|run| run.clusters.iter().all(|cluster| cluster.text == space)),
+                "{family}: {spaces:?}"
+            );
+            assert!(leader.clusters.len() > 2, "{leader:?}");
+            assert!(
+                leader
+                    .clusters
+                    .iter()
+                    .all(|cluster| cluster.text == text && cluster.glyphs.len() == 1),
+                "{family}: {leader:?}"
+            );
         }
     }
 
