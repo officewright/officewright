@@ -417,8 +417,9 @@ impl<'a> Fonts<'a> {
     /// The choice for `family` that `resolution` makes.
     fn chosen(&mut self, family: &str, resolution: &Resolution) -> Choice {
         let line_height = resolution.line_height().and_then(|height| {
-            let face = self.face(resolution.face()?)?;
-            StandInLine::new(face.face(), height, resolution.line_baseline())
+            let face = resolution.face().and_then(|face| self.face(face));
+            let face = face.as_ref().map(|shaping| shaping.face());
+            StandInLine::new(face, height, resolution.line_baseline())
         });
         // The font of the document's other name for the family, or a substitute for that.
         let by_other_name = resolution.alternative().is_some();
@@ -1089,6 +1090,20 @@ mod tests {
             ("Arial", "Liberation Sans"),
         ] {
             assert_eq!(chosen(&mut fonts, family), expected, "{family}");
+        }
+    }
+
+    #[test]
+    fn text_keeps_its_measured_lines_where_the_file_of_the_stand_in_cannot_be_read() {
+        let book = families(&["Liberation Sans", "Liberation Serif"]);
+        let mut fonts = Fonts::new(&book);
+        for (id, _) in book.faces() {
+            fonts.faces.insert(id, None);
+        }
+        for family in ["Malgun Gothic", "Georgia"] {
+            let choice = fonts.choose(family, false, false);
+            assert!(choice.line_height.is_some(), "{family}: {choice:?}");
+            assert!(!choice.on_common_line(), "{family}: {choice:?}");
         }
     }
 
