@@ -1036,12 +1036,16 @@ impl FramePart {
         }
     }
 
-    /// What keeping its layout takes ([`kept`]). A table keeps what it draws, of which its
-    /// characters are the most.
+    /// What keeping its layout takes ([`kept`]). A table keeps what it draws, and the line
+    /// that closes each of its bands ([`kept_drawn`]).
     fn kept(&self) -> usize {
         match self {
             Self::Paragraph(layout, _) => kept(layout),
-            Self::Table(drawn, _) | Self::Floating(drawn, _) => drawn.held,
+            Self::Table(drawn, ends) => ends
+                .iter()
+                .map(|end| kept_drawn(&end.closing).saturating_add(BAND_KEPT))
+                .fold(kept_drawn(drawn), usize::saturating_add),
+            Self::Floating(drawn, _) => kept_drawn(drawn),
         }
     }
 }
@@ -1065,6 +1069,10 @@ pub(crate) fn held(layout: &ParagraphLayout) -> usize {
 const PARAGRAPH_KEPT: usize = 10;
 const LINE_KEPT: usize = 8;
 const PIECE_KEPT: usize = 4;
+/// What each thing a table draws takes, a run of glyphs without its characters, a border,
+/// an underline or a shading, and the end of each of its bands, counted the same way.
+const ITEM_KEPT: usize = 3;
+const BAND_KEPT: usize = 2;
 
 /// What keeping `layout` takes, in characters: those it holds ([`held`]), and what its
 /// paragraphs, lines and pieces take without them. So an empty paragraph counts in the
@@ -1088,6 +1096,14 @@ fn kept(layout: &ParagraphLayout) -> usize {
             .saturating_add(PARAGRAPH_KEPT),
         usize::saturating_add,
     )
+}
+
+/// What keeping `drawn` takes, as [`kept`] counts it: the characters it holds and the
+/// things it draws, which may be many more, such as the borders of empty cells (#964).
+fn kept_drawn(drawn: &Drawn) -> usize {
+    drawn
+        .held
+        .saturating_add(drawn.items.len().saturating_mul(ITEM_KEPT))
 }
 
 /// The pieces painting walks in `layout`, one for each line that has none, with those of
@@ -21474,6 +21490,36 @@ mod tests {
     }
 
     #[test]
+    fn what_a_table_keeps_counts_in_a_continuation_notice_laid_out_for_each_width() {
+        // Issue #964: a table keeps what it draws. 8,000 runs of one character in a cell hold
+        // 8,000 characters at each of 40 widths, far within 2^20, and take the memory of
+        // 32,000; 1,000 of them take 4,000.
+        let runs = |count| {
+            left_out_at_forty_widths(|document, _| {
+                vec![cell_table(vec![paragraph_of_runs(document, count)])]
+            })
+        };
+        assert!(runs(8_000));
+        assert!(!runs(1_000));
+        // Rows of an empty cell with a border take its lines, and those that close each row
+        // where a header is cut below it, though they hold no text: 1,500 of them are past
+        // the limit, and without borders they are not.
+        let rows = |border| {
+            left_out_at_forty_widths(|_, style| {
+                let cell = Cell::default().with_blocks(empties(style, (1, 1.0)));
+                let row = Row::default().with_cells([cell]);
+                vec![table_with(vec![row; 1_500], border).into()]
+            })
+        };
+        assert!(rows(0.5));
+        assert!(!rows(0.0));
+        // Labels that draw nothing hold their characters in a cell too: 31,000 of them.
+        assert!(left_out_at_forty_widths(|document, _| {
+            vec![cell_table(labelled(document, &unseen(), (1_000, 1.0)))]
+        }));
+    }
+
+    #[test]
     fn list_labels_past_the_limit_at_once_take_no_other_separator_with_them() {
         use crate::ir::{NoteKind, NotePosition, NoteSeparators};
 
@@ -21652,6 +21698,18 @@ mod tests {
         let budgets = (ON_TWENTY_PAGES, usize::MAX);
         let in_a_cell = headed_by(|document, _| vec![cell_table(items(document))], budgets);
         assert_eq!(in_a_cell, (21, true));
+        // Those of every row count, not of the last alone.
+        let above_an_empty_row = headed_by(
+            |document, style| {
+                let row = |blocks: Vec<Block>| {
+                    Row::default().with_cells([Cell::default().with_blocks(blocks)])
+                };
+                let rows = vec![row(items(document)), row(empties(style, (1, 0.1)))];
+                vec![table_with(rows, 0.0).into()]
+            },
+            budgets,
+        );
+        assert_eq!(above_an_empty_row, (21, true));
         let floating = headed_by(
             |document, style| {
                 let row = Row::default().with_cells([Cell::default().with_blocks(items(document))]);
