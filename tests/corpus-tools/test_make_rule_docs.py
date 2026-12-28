@@ -603,6 +603,11 @@ class Packages(unittest.TestCase):
             # CT_Tbl 17.4.38 and CT_Row 17.4.79.
             "tbl": ["bookmarkStart", "bookmarkEnd", "tblPr", "tblGrid", "tr"],
             "tr": ["tblPrEx", "trPr", "tc"],
+            # CT_TblPrEx 17.4.61: a row's exceptions from the properties of its table.
+            "tblPrEx": [
+                "tblW", "jc", "tblCellSpacing", "tblInd", "tblBorders", "shd", "tblLayout",
+                "tblCellMar", "tblLook", "tblPrExChange",
+            ],
             # CT_SectPr 17.6.17; the header and footer references come first, in any order.
             "sectPr": [
                 "headerReference", "footnotePr", "endnotePr", "type", "pgSz", "pgMar",
@@ -7336,7 +7341,7 @@ class PartRelationships(unittest.TestCase):
                     continue
                 story = parts[name].decode()
                 named = set(re.findall(r'<a:blip r:embed="([^"]+)"', story))
-                named |= set(re.findall(r'<v:imagedata r:id="([^"]+)"', story))
+                named |= set(re.findall(r'<v:(?:imagedata|fill) r:id="([^"]+)"', story))
                 rels_name = f"word/_rels/{name.removeprefix('word/')}.rels"
                 if rels_name not in parts:
                     # Only the body always has relationships; a story without pictures has none.
@@ -17850,6 +17855,402 @@ class PictureCropMetafile(unittest.TestCase):
         self.assertGreater(above, 0)
         self.assertLess(sum(high + 12.65 + 3 for *_, (_, high) in self.cases()) + 12.65 + above,
                         697.9)
+
+
+class TableHelpers(unittest.TestCase):
+    """The helpers that write the tables of the cell spacing, row exception and merge documents."""
+
+    def test_table_properties_follow_the_schema_whatever_their_order(self):
+        written = rules.table_props(rules.FIXED, rules.SIX_LINES, rules.cell_space(),
+                                    rules.aligned("center"), rules.measure("tblW", 6000))
+        self.assertEqual(re.findall(r"<w:(tblW|jc|tblCellSpacing|tblBorders|tblLayout)\b", written),
+                         ["tblW", "jc", "tblCellSpacing", "tblBorders", "tblLayout"])
+        for wrong in ((rules.FIXED, rules.FIXED), ("<w:trHeight/>",)):
+            with self.assertRaisesRegex(ValueError, "not table properties, or one of them twice"):
+                rules.table_props(*wrong)
+
+    def test_a_cell_is_as_wide_as_the_columns_it_spans(self):
+        two = ("<w:p/>", '<w:gridSpan w:val="2"/>')
+        table = ElementTree.fromstring(rules.propertied_table(
+            rules.FIXED, [rules.Row((two, "<w:p/>"), "<w:cantSplit/>", rules.cell_space())],
+            [1000, 2000, 4000]).replace("<w:tbl>", f'<w:tbl xmlns:w="{W[1:-1]}">', 1))
+        (row,) = table.findall(f"{W}tr")
+        self.assertEqual([child.tag.removeprefix(W) for child in row],
+                         ["tblPrEx", "trPr", "tc", "tc"])
+        self.assertEqual([w.get(f"{W}w") for w in row.iter(f"{W}tcW")], ["3000", "4000"])
+        with self.assertRaisesRegex(ValueError, "a row of 2 columns over a grid of 3"):
+            rules.propertied_table("", [rules.Row(("<w:p/>", "<w:p/>"))])
+
+    def test_a_vml_fill_names_its_picture(self):
+        self.assertEqual(rules.picture_ids('<v:fill r:id="rIdimage2" type="frame"/>'
+                                           '<v:fill color="#ffffff"/>'), ["rIdimage2"])
+
+
+class TablePropertyDocuments(ColumnsAndFloats, unittest.TestCase):
+    """Tables with space between their cells, rows with properties of their own and merges
+    across: each label read against its table."""
+
+    PLAIN = {"tblW": "6000 dxa", "tblBorders": "6", "tblLayout": "fixed"}
+
+    def value(self, element):
+        """What a table or row property says, short."""
+        name = element.tag.removeprefix(W)
+        get = {k.removeprefix(W): v for k, v in element.attrib.items()}
+        if name in ("tblW", "tblInd", "tblCellSpacing", "top", "left", "bottom", "right") and (
+                "w" in get):
+            return f'{get["w"]} {get["type"]}'
+        if name == "tblBorders":
+            lines_ = {(s.get(f"{W}val"), s.get(f"{W}sz"), s.get(f"{W}color")) for s in element}
+            kind = "" if lines_ == {("single", "4", "000000")} else " " + "; ".join(
+                " ".join(filter(None, line)) for line in sorted(lines_, key=str))
+            sides = [s.tag.removeprefix(W) for s in element]
+            return (str(len(sides)) if len(sides) == 6 else "+".join(sides)) + kind
+        if name == "tblCellMar":
+            return ", ".join(f"{s.tag.removeprefix(W)} {self.value(s)}" for s in element)
+        if name == "trHeight":
+            return f'{get["val"]} {get["hRule"]}'
+        if name == "tblLook":
+            return "first column" if get["firstColumn"] == "1" else "none"
+        return get.get("fill") or get.get("type") or get.get("val")
+
+    def props(self, element):
+        return {} if element is None else {
+            child.tag.removeprefix(W): self.value(child) for child in element}
+
+    def facts(self, table):
+        """The table's properties that differ from PLAIN, then those of the rows that have
+        some, as (row, its w:tblPrEx, its w:trPr)."""
+        own = self.props(table.find(f"{W}tblPr"))
+        rows = [(k, self.props(r.find(f"{W}tblPrEx")), self.props(r.find(f"{W}trPr")))
+                for k, r in enumerate(table.findall(f"{W}tr"), 1)]
+        return ({k: v for k, v in own.items() if self.PLAIN.get(k) != v},
+                [row for row in rows if row[1] or row[2]])
+
+    def check_tables(self, name, expected, per_page, mode=15, height=60, gaps=40):
+        """The labels, the tables and the pages of a document of labelled_tables(); a page
+        holds its cases when the rows take height and the space between them gaps, in points."""
+        self.check_defaults(name, mode)
+        paged = [n for n in range(per_page + 1, len(expected) + 1) if n % per_page == 1]
+        cases = self.check_labels_and_pages(name, [label for label, *_ in expected], paged)
+        for n, ((_, _, blocks), (label, table_props, rows)) in enumerate(zip(cases, expected), 1):
+            table, below, space = blocks[-3:]
+            self.assertEqual(self.facts(table), (table_props, rows), f"{name}: {label}")
+            self.assertEqual(b14_text(below), f"C{n:02d} the line below the table")
+            self.assertEqual((b14_text(space), b19_spacing(space, "line")), ("", "240"))
+        self.assertLess(per_page * (20 + height + gaps + 2 + 20 + 12), 697.9, name)
+        return cases
+
+    def test_cell_spacing(self):
+        space = {"tblCellSpacing": "100 dxa"}
+        wide = {"tblW": "5000 pct"}
+        said = "w:tblCellSpacing 100 twips"
+        expected = [
+            ("no w:tblCellSpacing (to compare)", {}, []),
+            ("w:tblCellSpacing 20 twips", {"tblCellSpacing": "20 dxa"}, []),
+            (said, space, []),
+            (f"{said}, w:jc center", {**space, "jc": "center"}, []),
+            (f"{said}, w:jc right", {**space, "jc": "right"}, []),
+            (f"{said}, w:tblInd 720 twips", {**space, "tblInd": "720 dxa"}, []),
+            (f"{said}, w:tblW 5000 pct, the cells as before", {**space, **wide}, []),
+            (f"{said}, w:tblW 5000 pct, autofit, w:tcW 1667 pct", {**space, **wide}, []),
+            ("no w:tblCellSpacing, else as case 08 (to compare)", wide, []),
+        ]
+        for name, mode in (("E-cell-spacing", 15), ("E-cell-spacing-14", 14)):
+            cases = self.check_tables(name, expected, 4, mode)
+            for n, (_, _, (table, *_)) in enumerate(cases, 1):
+                fixed = n < 8
+                self.assertEqual(table.find(f"{W}tblPr/{W}tblLayout") is not None, fixed)
+                self.assertEqual({(w.get(f"{W}w"), w.get(f"{W}type"))
+                                  for w in table.iter(f"{W}tcW")},
+                                 {("2000", "dxa") if fixed else ("1667", "pct")})
+        self.check_twins("E-cell-spacing")
+
+    def test_borders_fills_and_merges(self):
+        name = "E-cell-spacing-borders"
+        self.check_defaults(name)
+        cases = self.cases(name)
+        self.assertEqual(len(cases), 10)
+        seen = []
+        for _, _, (table, *_) in cases:
+            props = self.props(table.find(f"{W}tblPr"))
+            self.assertEqual(props.pop("tblCellSpacing"), "100 dxa")
+            cells = [self.props(tc.find(f"{W}tcPr")) for tc in table.iter(f"{W}tc")]
+            seen.append((props.get("tblBorders"), props.get("shd"),
+                         {c.get("shd") for c in cells}, sum("tcBorders" in c for c in cells),
+                         [c for c in cells if "gridSpan" in c or "vMerge" in c]))
+        blue, red = "single 4 0000FF", "single 4 FF0000"
+        both, none = f"6 {blue}; {red}", {None}
+        self.assertEqual([case[:4] for case in seen], [
+            (both, None, none, 0), (f"top+left+bottom+right {blue}", None, none, 0),
+            (f"insideH+insideV {red}", None, none, 0), (None, None, none, 9),
+            (both, None, none, 1), (both, "FFE699", {"9DC3E6"}, 0), (both, "FFE699", none, 0),
+            (both, None, {"9DC3E6"}, 0), (both, None, none, 0), (both, None, none, 0)])
+        self.assertEqual([len(case[4]) for case in seen], [0] * 8 + [2, 4])
+        self.assertEqual([c["vMerge"] for c in seen[-1][4]], ["restart", None, "restart", None])
+
+    def test_rows_and_values(self):
+        space, own = {"tblCellSpacing": "100 dxa"}, {"tblCellSpacing": "100 dxa"}
+        exact, least = {"trHeight": "600 exact"}, {"trHeight": "800 atLeast"}
+
+        def every(props):
+            return [(k, {}, props) for k in (1, 2, 3)]
+
+        self.check_tables("E-cell-spacing-rows", [
+            ("rows of exactly 30 pt, w:tblCellSpacing 100", space, every(exact)),
+            ("rows of exactly 30 pt, no spacing (to compare)", {}, every(exact)),
+            ("rows of at least 40 pt, w:tblCellSpacing 100", space, every(least)),
+            ("rows of at least 40 pt, no spacing (to compare)", {}, every(least)),
+            ("the table 0, row 2 w:tblCellSpacing 100 in its w:trPr",
+             {"tblCellSpacing": "0 dxa"}, [(2, {}, own)]),
+            ("the table 100, row 2 w:tblCellSpacing 0 in its w:trPr", space,
+             [(2, {}, {"tblCellSpacing": "0 dxa"})]),
+            ("no spacing in the table, every row 100 in its w:trPr", {}, every(own)),
+            ("the table and every row 100, as Word writes it", space, every(own)),
+        ], 3, height=120)
+        styled = {"tblStyle": "Spaced"}
+        fitted = {"tblW": "0 auto"}
+        self.check_tables("E-cell-spacing-values", [
+            ("the table style gives w:tblCellSpacing 100, the table none", styled, []),
+            ("the table style gives 100, the table 20", {**styled, "tblCellSpacing": "20 dxa"},
+             []),
+            *((f"w:tblCellSpacing 100 of type {kind}", {"tblCellSpacing": f"100 {kind}"}, [])
+              for kind in ("nil", "auto", "pct")),
+            ("autofit, short texts, w:tblCellSpacing 100", {**fitted, **space}, []),
+            ("autofit, short texts, no spacing (to compare)", fitted, []),
+            ("autofit, a long text, w:tblCellSpacing 100", {**fitted, **space}, []),
+            ("autofit, a long text, no spacing (to compare)", fitted, []),
+        ], 3)
+        (style,) = [s for s in self.xml("E-cell-spacing-values", "word/styles.xml").iter(
+            f"{W}style") if s.get(f"{W}styleId") == "Spaced"]
+        self.assertEqual(self.props(style.find(f"{W}tblPr")), space)
+
+    def test_the_tables_that_go_on_break_in_every_reading(self):
+        name = "E-cell-spacing-pages"
+        self.check_defaults(name)
+        cases = self.cases(name)
+        self.assertEqual([p.find(f"{W}pPr/{W}pageBreakBefore") is not None for _, p, _ in cases],
+                         [False, True, True, True])
+        for n, (label, _, blocks) in enumerate(cases, 1):
+            *filler, table, below = blocks
+            self.assertEqual(self.numbers(filler, rf"C{n:02d} line (\d\d)"), list(range(1, 25)))
+            spaced = "no spacing" not in label
+            self.assertEqual(self.facts(table)[0],
+                             {"tblCellSpacing": "100 dxa"} if spaced else {})
+            room = 697.9 - 25 * 20
+            rows = [max(len([t for p in tc.iter(f"{W}p") for t in self.texts(p)])
+                        for tc in r.findall(f"{W}tc")) for r in table.findall(f"{W}tr")]
+            header = table.find(f"{W}tr/{W}trPr/{W}tblHeader") is not None
+            self.assertEqual((rows, header), ([1] * 13, True) if n < 3 else ([1, 12, 1], False))
+            # A row takes 20 pt a line and between nothing and 11 pt more.
+            for more in (0, 11):
+                self.assertGreater(sum(20 * lines_ + more for lines_ in rows), room + 40)
+                self.assertLess(2 * (20 + more) + 40, room)
+
+    def test_row_exceptions(self):
+        red = "6 single 12 FF0000"
+        plain = [("w:tblBorders, all six 1.5 pt red", {"tblBorders": red}),
+                 ("w:tblBorders, all six nil", {"tblBorders": "6 nil"}),
+                 ("w:tblBorders with insideV alone, 1.5 pt red",
+                  {"tblBorders": "insideV single 12 FF0000"}),
+                 ("w:tblCellMar, left and right 360 twips",
+                  {"tblCellMar": "left 360 dxa, right 360 dxa"}),
+                 ("w:tblCellMar, top 200 and bottom 100 twips",
+                  {"tblCellMar": "top 200 dxa, bottom 100 dxa"}),
+                 ("w:jc center", {"jc": "center"}), ("w:jc right", {"jc": "right"}),
+                 ("w:tblInd 720 twips", {"tblInd": "720 dxa"}),
+                 ("w:tblW 4000 twips, the cells 2000 each", {"tblW": "4000 dxa"}),
+                 ("w:shd 9DC3E6, the table without a fill", {"shd": "9DC3E6"})]
+        cases = self.check_tables("E-row-exceptions", [
+            ("row 2 without exceptions (to compare)", {}, []),
+            *((label, {}, [(2, props, {})]) for label, props in plain),
+            ("w:shd 9DC3E6, the table filled FFE699", {"shd": "FFE699"},
+             [(2, {"shd": "9DC3E6"}, {})]),
+            ("w:tblLayout autofit, a word wider than its cell", {},
+             [(2, {"tblLayout": "autofit"}, {})]),
+            ("w:tblCellSpacing 100 twips", {}, [(2, {"tblCellSpacing": "100 dxa"}, {})]),
+            ("w:tblLook without the first column that the table's asks for",
+             {"tblStyle": "FirstColumn", "tblLook": "first column"},
+             [(2, {"tblLook": "none"}, {})]),
+        ], 5, gaps=20)
+        word = next(b14_text(tc) for tc in cases[12][2][0].iter(f"{W}tc")
+                    if "burge" in b14_text(tc))
+        self.assertGreater(carlito_width(word, 11, LIBERATION_SANS), 100)
+
+    def test_row_alignment(self):
+        centre, right, left = {"jc": "center"}, {"jc": "right"}, {"jc": "left"}
+        self.check_tables("E-row-alignment", [
+            ("row 2 w:jc center in its w:trPr", {}, [(2, {}, centre)]),
+            ("row 2 w:jc right in its w:trPr", {}, [(2, {}, right)]),
+            ("row 2 w:jc center in w:trPr, right in w:tblPrEx", {}, [(2, right, centre)]),
+            ("row 2 w:jc right in w:trPr, center in w:tblPrEx", {}, [(2, centre, right)]),
+            ("the table w:jc center, row 2 left in its w:trPr", centre, [(2, {}, left)]),
+            ("the table w:jc center, row 2 left in its w:tblPrEx", centre, [(2, left, {})]),
+            ("every row w:jc center in its w:trPr, the table none", {},
+             [(k, {}, centre) for k in (1, 2, 3)]),
+            ("w:tblInd 720 twips, row 2 w:jc center in its w:trPr", {"tblInd": "720 dxa"},
+             [(2, {}, centre)]),
+        ], 5, gaps=20)
+
+    def test_first_row_of_a_style(self):
+        name = "E-table-style-row-props"
+        styles = {s.get(f"{W}styleId"): s for s in self.xml(name, "word/styles.xml").iter(
+            f"{W}style")}
+        cases = self.cases(name)
+        said = {"RowPlain": {}, "RowMargins": {"tblCellMar": "top 200 dxa, left 360 dxa"},
+                "RowBorders": {"tblBorders": "6 single 12 FF0000"},
+                "RowIndent": {"tblInd": "720 dxa"}, "RowAligned": {"jc": "center"},
+                "RowSpaced": {"tblCellSpacing": "100 dxa"}}
+        found = [self.facts(blocks[0])[0] for _, _, blocks in cases]
+        self.assertEqual([props["tblStyle"] for props in found],
+                         [*said, "RowMargins", "RowBorders"])
+        # The look asks for the first row in every table; two have a property of their own.
+        self.assertEqual({t.find(f"{W}tblPr/{W}tblLook").get(f"{W}firstRow")
+                          for _, _, (t, *_) in cases}, {"1"})
+        self.assertEqual([props.get("tblCellMar") for props in found],
+                         [None] * 6 + ["left 0 dxa", None])
+        self.assertEqual([t.find(f"{W}tblPr/{W}tblBorders") is not None
+                          for _, _, (t, *_) in cases], [False] * 7 + [True])
+        for style_id, props in said.items():
+            (condition,) = styles[style_id].findall(f"{W}tblStylePr")
+            self.assertEqual(condition.get(f"{W}type"), "firstRow")
+            self.assertEqual(self.props(condition.find(f"{W}tblPr")), props)
+            self.assertEqual(self.props(condition.find(f"{W}tcPr")), {"shd": "9DC3E6"})
+
+    def merges(self, table):
+        """The first row's cells: how each takes part in a merge, and its text."""
+        first = table.find(f"{W}tr")
+        kinds = {None: "on", "restart": "start"}
+        return [("" if (m := tc.find(f"{W}tcPr/{W}hMerge")) is None else kinds[m.get(f"{W}val")],
+                 b14_text(tc)) for tc in first.findall(f"{W}tc")]
+
+    def test_merged_cells_hold_what_the_labels_say(self):
+        cases = self.cases("E-hmerge-content")
+        tables = [next(b for b in blocks if b.tag == f"{W}tbl") for _, _, blocks in cases]
+        first = "C{:02d} the first cell"
+        self.assertEqual([self.merges(t) for t in tables], [
+            [("start", first.format(1)), ("on", "C01 cell 2"), ("", "C01 r1c3")],
+            [("start", ""), ("on", "C02 cell 2"), ("", "C02 r1c3")],
+            [("start", ""), ("on", "C03 cell 2"), ("on", "")],
+            [("start", ""), ("on", ""), ("on", "C04 cell 3")],
+            [("start", first.format(5)), ("on", "C05 item in cell 2"), ("", "C05 r1c3")],
+            [("start", first.format(6)), ("on", ""), ("", "C06 r1c3")],
+            [("start", first.format(7)), ("on", "C07 aC07 bC07 below it"), ("", "C07 r1c3")]])
+        listed = [b14_text(p) for _, _, blocks in cases for b in blocks for p in b.iter(f"{W}p")
+                  if p.find(f"{W}pPr/{W}numPr") is not None]
+        self.assertEqual(listed, ["C05 item before the table", "C05 item in cell 2",
+                                  "C05 item after the table"])
+        self.assertEqual([len(list(t.iter(f"{WP}inline"))) for t in tables], [0] * 5 + [1, 0])
+        cases = self.cases("E-hmerge-no-start")
+        self.assertEqual([[kind for kind, _ in self.merges(blocks[0])] for _, _, blocks in cases],
+                         [["on", "", ""], ["", "on", ""], ["start", "", "on"]])
+
+
+class TextTallerThanItsBox(unittest.TestCase):
+    """Text boxes that their text overflows or is fitted to (#819)."""
+
+    def drawings(self, name, tag):
+        """The text boxes of a document's case paragraphs, each after its label."""
+        _, children = b19_paragraphs(doc_named(name))
+        for n, (label, p) in enumerate(zip(children[:-2:2], children[1:-2:2]), 1):
+            number, said = b19_label(self, label)
+            self.assertEqual(number, n)
+            yield said, next(p.iter(tag))
+
+    def lines(self, element):
+        return [t for p in element.iter(f"{W}p") for t in [b14_text(p)] if t]
+
+    def test_overflow(self):
+        found = []
+        for said, inline in self.drawings("E-textbox-overflow", f"{WP}inline"):
+            size, body = inline.find(f"{WP}extent"), next(inline.iter(f"{WPS}bodyPr"))
+            self.assertEqual([int(size.get(k)) / EMU_PT for k in ("cx", "cy")], [216, 48])
+            (fit,) = list(body)
+            found.append((body.get("vertOverflow"), fit.tag.removeprefix(DML), dict(fit.attrib)))
+            value = body.get("vertOverflow")
+            if said.startswith("six lines"):
+                self.assertEqual(self.lines(inline), [f"Box line {k}" for k in range(1, 7)])
+                self.assertEqual("a:normAutofit" in said, fit.tag == f"{DML}normAutofit")
+                self.assertTrue(f"vertOverflow {value}" in said if value
+                                else "no vertOverflow" in said or fit.attrib, said)
+        values = [None, "overflow", "clip", "ellipsis"]
+        self.assertEqual(found, [(v, fit, {}) for fit in ("noAutofit", "normAutofit")
+                                 for v in values]
+                         + [(None, "normAutofit", {"fontScale": "62500",
+                                                   "lnSpcReduction": "20000"})]
+                         + [(None, "noAutofit", {})] * 3)
+
+    def test_heights_put_the_edge_through_a_line_above_and_below_one(self):
+        line, seen = carlito_line_height(11), set()
+        for said, inline in self.drawings("E-textbox-overflow-heights", f"{WP}inline"):
+            height, bottom = map(float, re.fullmatch(
+                r"six lines in a box (\d+) pt tall, a bottom inset of ([\d.]+) pt", said).groups())
+            body = next(inline.iter(f"{WPS}bodyPr"))
+            self.assertEqual([int(body.get(f"{side}Ins")) / EMU_PT for side in "tb"],
+                             [3.6, bottom])
+            self.assertEqual(int(inline.find(f"{WP}extent").get("cy")) / EMU_PT, height)
+            self.assertEqual(len(self.lines(inline)), 6)
+            # The lines that fit whole above the box's edge and above its inset.
+            seen.add((height, bottom, *(int((edge - 3.6) / line)
+                                        for edge in (height, height - bottom))))
+        self.assertEqual(seen, {
+            (40, 3.6, 2, 2), (44, 3.6, 3, 2), (48, 3.6, 3, 3), (52, 3.6, 3, 3),
+            (40, 0, 2, 2), (44, 0, 3, 3), (48, 0, 3, 3), (52, 0, 3, 3),
+            (40, 18, 2, 1), (44, 18, 3, 1), (48, 18, 3, 1), (52, 18, 3, 2)})
+
+    def test_vml_boxes_are_not_fitted_and_overflow(self):
+        found = []
+        for said, box in self.drawings("E-textbox-overflow-vml", f"{VML}textbox"):
+            self.assertIsNone(box.get("style"))
+            self.assertEqual(len(self.lines(box)), 6)
+            self.assertEqual(box.get("inset"), "0,0,0,0" if "inset of 0" in said else None)
+            found.append(said.split(",")[0])
+        self.assertEqual(found, ["inline"] * 5 + ["floating"] * 2)
+        doc = doc_named("E-vml-picture-text")
+        kinds = []
+        for said, pict in self.drawings(doc.name, f"{W}pict"):
+            (shape,) = [e for e in pict if e.tag in (f"{VML}shape", f"{VML}rect")]
+            filled = shape.find(f"{VML}fill")
+            picture = shape.find(f"{VML}imagedata") if filled is None else filled
+            self.assertEqual(picture.get(f"{REL_ID}id"), "rIdimage1")
+            self.assertEqual(filled is not None and filled.get("type"),
+                             "v:rect" in said and "frame")
+            box = shape.find(f"{VML}textbox")
+            kinds.append((shape.tag.removeprefix(VML), box.get("inset"), len(self.lines(box))))
+        self.assertEqual(kinds, [(kind, inset, count) for kind in ("shape", "rect")
+                                 for inset, count in ((None, 2), ("0,0,0,0", 2), (None, 8))])
+
+    def test_fitted_boxes_float_where_the_labels_say(self):
+        doc = doc_named("E-textbox-autofit-floating")
+        body, _ = b19_paragraphs(doc)
+        labels = [p for p in body.iter(f"{W}p") if b14_text(p).split("C0")[0]
+                  and re.search(r"Case \d\d: ", b14_text(p))]
+        parts = dict(rules.parts(doc))
+        anchors = [a for p in labels for a in p.iter(f"{WP}anchor")]
+        anchors += [a for k in range(1, 5) for a in ElementTree.fromstring(
+            parts[f"word/header{k}.xml"]).iter(f"{WP}anchor")]
+        self.assertEqual((len(labels), len(anchors)), (16, 16))
+        for n, (p, anchor) in enumerate(zip(labels, anchors), 1):
+            said = re.search(r"Case (\d\d): (.*)", b14_text(p))
+            self.assertEqual(int(said[1]), n)
+            tall, count, *where = re.fullmatch(
+                r"(?:in the header, )?(\d+) pt tall, (\d) lines?, "
+                r"(?:(36 pt down|align bottom|align center), )?(square|top and bottom)",
+                said[2]).groups()
+            facts = b14_anchor(anchor)
+            self.assertEqual((facts["across"], facts["size"]),
+                             (("margin", 0.0), (144, float(tall))))
+            down = {"36 pt down": ("margin", 36.0), "align bottom": ("margin", "bottom"),
+                    "align center": ("margin", "center"), None: ("paragraph", 0.0)}
+            self.assertEqual(facts["down"], down[where[0]])
+            self.assertEqual(facts["wrap"], {"square": "wrapSquare",
+                                             "top and bottom": "wrapTopAndBottom"}[where[1]])
+            (box,) = anchor.iter(f"{WPS}wsp")
+            self.assertEqual(self.lines(box), [f"C{n:02d} box line {k}"
+                                               for k in range(1, int(count) + 1)])
+            self.assertIsNotNone(box.find(f"{WPS}bodyPr/{DML}spAutoFit"))
+            # Written less or more than the text and the insets of 3.6 pt take.
+            self.assertGreater(abs(float(tall) - 20 * int(count) - 7.2), 60)
+            self.assertLess(carlito_width(said[0], 11, LIBERATION_SANS), 311)
 
 
 if __name__ == "__main__":
