@@ -120,11 +120,11 @@ The main things not laid out yet:
 - right-to-left text (Arabic, Hebrew) in its reading order, vertical text, and phonetic
   guides (ruby), which are left out with the text they stand over;
 - automatic hyphenation;
-- cropped pictures that are damaged, JPEG ones of a rare kind, PNG and JPEG ones whose crop
-  leaves nothing, and cropped pictures that would take too much time or memory to cut, such as
-  one with a thousand different crops, which are drawn as grey boxes unless the document shows
-  the whole picture too: the PDF never holds pixels that only a crop cuts off, though a cropped
-  picture with a palette keeps all its colours;
+- PNG and JPEG pictures whose crop leaves nothing, which are drawn as grey boxes, and cropped
+  pictures that are damaged, JPEG ones of a rare kind and those that would take too much time or
+  memory to cut, such as one with a thousand different crops, which are grey boxes too unless the
+  document shows the whole picture as well: the PDF never holds pixels that only a crop cuts off,
+  though a cropped picture with a palette keeps all its colours;
 - rotated or mirrored EMF and WMF pictures, which are drawn upright, pictures in
   formats other than PNG, JPEG, EMF and WMF, which are drawn as grey boxes, and the outlines
   and colour adjustments of pictures;
@@ -199,8 +199,9 @@ int main(void) {
 ```
 
 `ow_doc_document_open_bytes` and `ow_doc_document_save_pdf_bytes` do the same in
-memory. From Rust, `officewright_doc::Document::open` and `save_pdf_path` do it, with the
-crate's feature `pdf`.
+memory; save a document with hundreds of megabytes of pictures to a path, which takes far less
+memory and may cut more of its cropped pictures. From Rust,
+`officewright_doc::Document::open` and `save_pdf_path` do it, with the crate's feature `pdf`.
 
 ## Command line
 

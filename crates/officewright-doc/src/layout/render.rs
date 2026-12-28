@@ -99,6 +99,11 @@ impl Document {
     /// Renders the document into PDF in memory, as [`save_pdf`](Self::save_pdf) does;
     /// returns the PDF's bytes and its report.
     ///
+    /// A document with hundreds of megabytes of pictures is better saved with
+    /// [`save_pdf_path`](Self::save_pdf_path): in memory its PDF is beside the pictures, which
+    /// can take more than 1 GiB, and cropped pictures that there is no memory left to cut are
+    /// drawn as grey boxes, which the report names.
+    ///
     /// # Errors
     ///
     /// Those of [`save_pdf`](Self::save_pdf).

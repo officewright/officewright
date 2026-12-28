@@ -280,6 +280,8 @@ enum Encoding {
         objects: usize,
         /// The part has 16 bits a sample.
         deep: bool,
+        /// The pixels of the whole image of the file.
+        pixels: u64,
     },
 }
 
@@ -490,10 +492,15 @@ impl fmt::Debug for Encoding {
                 .field("space", space)
                 .field("alpha", &alpha.is_some())
                 .finish(),
-            Self::ToCut { objects, deep } => f
+            Self::ToCut {
+                objects,
+                deep,
+                pixels,
+            } => f
                 .debug_struct("ToCut")
                 .field("objects", objects)
                 .field("deep", deep)
+                .field("pixels", pixels)
                 .finish(),
         }
     }
@@ -634,7 +641,7 @@ impl ImageAllowance {
     /// the units of [`with_cutting`](Self::with_cutting).
     #[must_use]
     pub fn with_cutting_by_byte(mut self, work: u64, room: usize) -> Self {
-        self.parts.by_byte = (work, room);
+        self.parts.by_byte = (work, room.saturating_mul(CutAllowance::OF_A_BYTE));
         self
     }
 
@@ -660,7 +667,7 @@ impl ImageAllowance {
         self.parts.beside(files, whole, in_parts);
     }
 
-    /// The room that each byte of a file adds from now on.
+    /// The room that each byte of a file adds from now on, in parts of a byte.
     pub(crate) fn set_room_by_byte(&mut self, room: usize) {
         self.parts.by_byte.1 = room;
     }
@@ -853,6 +860,15 @@ impl Image {
     /// for an image that is ready to be written.
     pub(crate) fn file_to_cut(&self) -> Option<*const u8> {
         matches!(self.inner.encoding, Encoding::ToCut { .. }).then(|| self.inner.source.as_ptr())
+    }
+
+    /// The pixels of the whole image that this part is still to be cut out of; `None` for an
+    /// image that is ready to be written.
+    pub(crate) fn pixels_to_cut(&self) -> Option<u64> {
+        match self.inner.encoding {
+            Encoding::ToCut { pixels, .. } => Some(pixels),
+            _ => None,
+        }
     }
 
     /// The object that draws the part this is into the unit square, clipped out of the image of
@@ -1287,7 +1303,11 @@ impl ImageFile {
                 part: Some(part),
                 width: part.width(),
                 height: part.height(),
-                encoding: Encoding::ToCut { objects, deep },
+                encoding: Encoding::ToCut {
+                    objects,
+                    deep,
+                    pixels: u64::from(self.width) * u64::from(self.height),
+                },
             }),
         })
     }
@@ -2386,12 +2406,6 @@ fn read_png<'t>(
         bits_per_pixel: usize::from(channels) * usize::from(bits),
         filtered,
     };
-    let reading = Reading {
-        file: data.len(),
-        rows: size,
-        height,
-        pixels: if taken_apart { header.work() } else { 0 },
-    };
     // The colours of the parts are cut out of rows with the bits of the file, or of 8.
     let samples = if pass_through {
         samples_of(space.components(), header.bits, true)
@@ -2410,6 +2424,16 @@ fn read_png<'t>(
     });
     let planes = [Some(samples), alpha];
     let pixels = u64::from(width) * u64::from(height);
+    // The colours that are passed through are cut out of the rows of the file.
+    let apart = [(!pass_through).then_some(samples), alpha];
+    let apart = apart.into_iter().flatten().map(|rows| rows.all(height));
+    let reading = Reading {
+        file: data.len(),
+        rows: size,
+        memory: apart.fold(size, usize::saturating_add),
+        height,
+        pixels: if taken_apart { header.work() } else { 0 },
+    };
     cuts.read_png(reading, planes, pixels, &mut allowance.parts);
     let read = |format, whole, cuts| ReadImage {
         width,
@@ -2421,8 +2445,8 @@ fn read_png<'t>(
     if !cuts.whole() && !cuts.wanted() {
         return Ok(read(Format::Decoded { space }, None, cuts));
     }
-    let room = allowance.parts.room;
-    if !header.interlaced && !cuts.whole() && cuts.go_by_rows(planes, reading, room) {
+    let (room, memory) = (allowance.parts.room, cuts.memory(&allowance.parts));
+    if !header.interlaced && !cuts.whole() && cuts.go_by_rows(planes, reading, room, memory) {
         let by_rows = cuts.by_rows(planes, reading, &mut allowance.parts);
         let keyed = keyed.map(|transparency| Keyed {
             palette: palette.as_deref(),
@@ -2442,6 +2466,10 @@ fn read_png<'t>(
             Format::Decoded { space }
         };
         return Ok(read(format, None, cuts));
+    }
+    if reading.memory > memory {
+        cuts.refuse();
+        return Ok(read(Format::Decoded { space }, None, cuts));
     }
     let (rows, blocks) = inflate((data, &compressed), size, allowance);
     cuts.read_blocks(blocks, &mut allowance.parts);
@@ -4144,15 +4172,90 @@ pub(crate) mod tests {
             }
             let mut doc = document_with(&images.iter().collect::<Vec<_>>());
             let mut allowance = ImageAllowance::default().with_cutting(1 << 40, 1 << 40);
-            allowance.parts.together = together;
+            allowance.parts.together = [together; 2];
             doc.set_image_allowance(allowance);
-            doc.write_naming_uncut(Vec::new()).unwrap().is_empty()
+            // The PDF is not in memory where it is written to.
+            assert!(doc.write_naming_uncut(Vec::new()).unwrap().is_empty());
+            doc.into_bytes_naming_uncut().unwrap().1.is_empty()
         };
         let [in_part, whole] = [files[0].len(), files[1].len()];
         // The file that is cut counts once, and the one that is whole twice.
         assert!(cut(false, 3 * in_part) && !cut(false, 2 * in_part));
         assert!(cut(true, 3 * in_part + 2 * whole));
         assert!(!cut(true, in_part + 2 * whole));
+    }
+
+    #[test]
+    fn the_files_that_parts_are_cut_out_of_are_written_before_the_others_the_largest_first() {
+        let part = |size: u32, [x, y, w, h]: [u32; 4]| {
+            let file = ImageFile::from_bytes(Png::new(size, size, 2, 8).encode()).unwrap();
+            file.part(ImagePart::new(x, y, w, h)).unwrap()
+        };
+        // A large part of a small image, two of images of one size, and a small one of a large.
+        let images = [
+            Image::from_bytes(Png::new(101, 101, 2, 8).encode()).unwrap(),
+            part(40, [0, 0, 39, 40]),
+            part(30, [0, 0, 29, 30]),
+            part(40, [1, 0, 38, 40]),
+            part(90, [0, 0, 7, 9]),
+        ];
+        let doc = document_with(&images.iter().collect::<Vec<_>>());
+        let place = |pdf: &[u8], width: u32| {
+            let width = format!("/Width {width} ").into_bytes();
+            pdf.windows(width.len()).position(|at| at == width).unwrap()
+        };
+        for pdf in [
+            doc.to_bytes().unwrap(),
+            doc.into_bytes_naming_uncut().unwrap().0,
+        ] {
+            let places = [7, 39, 38, 29, 101].map(|width| place(&pdf, width));
+            assert!(places.is_sorted(), "{places:?}");
+        }
+    }
+
+    #[test]
+    fn rows_that_memory_beside_the_pdf_is_short_for_are_read_one_by_one_or_not_at_all() {
+        // One colour takes far less in the file than its rows do.
+        let flat = |color_type: u8, interlaced: bool| {
+            let mut png = Png::new(200, 100, color_type, 8);
+            png.pixels.iter_mut().flatten().for_each(|value| *value = 9);
+            png.interlaced = interlaced;
+            png.encode()
+        };
+        let write = |file: &[u8], together: usize| {
+            let part = ImageFile::from_bytes(file).unwrap();
+            let part = part.part(ImagePart::new(1, 1, 150, 90)).unwrap();
+            let mut doc = document_with(&[&part]);
+            let mut allowance = ImageAllowance::default();
+            allowance.parts.together = [together; 2];
+            doc.set_image_allowance(allowance);
+            assert_eq!(doc.write_naming_uncut(Vec::new()).unwrap(), []);
+            doc.into_bytes_naming_uncut().unwrap()
+        };
+        // An alpha is taken apart from the colours: all of them are in memory twice.
+        for (color_type, bytes) in [(4, 2 * 200 * 100), (6, 4 * 200 * 100)] {
+            let file = flat(color_type, false);
+            let (pdf, uncut) = write(&file, usize::MAX);
+            assert_eq!(uncut, []);
+            // There is room for the part, and not for the rows.
+            let short = file.len() + bytes;
+            assert!(write(&file, short) == (pdf, vec![]), "{color_type}");
+
+            let file = flat(color_type, true);
+            let (pdf, uncut) = write(&file, usize::MAX);
+            assert_eq!(uncut, []);
+            // The PDF before the image, which is the first that is written, and a filter type
+            // for each row of each pass.
+            let before = pdf.windows(9).position(|at| at == b"/Subtype ");
+            let start = before.and_then(|at| pdf[..at].windows(6).rposition(|at| at == b"0 obj\n"));
+            let start = start.unwrap() - 2;
+            let passes = [13, 13, 12, 25, 25, 50, 50].iter().sum::<usize>();
+            let enough = file.len() + start + 2 * bytes + passes;
+            assert!(write(&file, enough) == (pdf, vec![]), "{color_type}");
+            let (_, uncut) = write(&file, enough - 1);
+            let why = uncut.iter().map(|uncut| uncut.why).collect::<Vec<_>>();
+            assert_eq!(why, [Uncut::Allowance], "{color_type}");
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use std::borrow::Borrow;
+use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -700,11 +701,18 @@ impl Document {
             }
         }
         let mut allowance = self.image_allowance.clone();
-        allowance.beside(whole.saturating_add(in_parts), whole, in_parts);
+        if (out.memory)(&mut out.inner).is_some() {
+            allowance.beside(whole.saturating_add(in_parts), whole, in_parts);
+        }
         let by_byte = allowance.room_by_byte();
         let mut uncut = Vec::new();
+        // The files that parts are cut out of come first, those of the largest images before the
+        // others: what reading one takes of memory is beside as little of the PDF as can be.
+        let mut order: Vec<usize> = (0..images.len()).collect();
+        let pixels = |index: usize| images.get(index)?.borrow().pixels_to_cut();
+        order.sort_by_key(|&index| Reverse(pixels(index)));
         let mut images: Vec<Option<I>> = images.into_iter().map(Some).collect();
-        for index in 0..images.len() {
+        for index in order {
             // One already written with another part of its file is gone.
             let Some(image) = images.get_mut(index).and_then(Option::take) else {
                 continue;
@@ -765,7 +773,8 @@ impl Document {
                                 vec![clipped]
                             } else {
                                 let why = *why;
-                                uncut.extend(part.part().map(|part| UncutPart { part, why }));
+                                let named = part.part().map(|part| UncutPart { part, why });
+                                uncut.extend(named.map(|part| (index, part)));
                                 part.objects(first, self.compression)
                             }
                         }
@@ -801,7 +810,9 @@ impl Document {
                 }
             }
         }
-        Ok(uncut)
+        // They are named in the order of the images, not in that of cutting.
+        uncut.sort_by_key(|&(index, _)| index);
+        Ok(uncut.into_iter().map(|(_, part)| part).collect())
     }
 
     /// Returns the document as a PDF file in memory.

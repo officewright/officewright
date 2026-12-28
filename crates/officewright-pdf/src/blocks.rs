@@ -72,7 +72,6 @@ impl SideBySide {
     }
 
     /// The bytes of memory that the PDF and the blocks take.
-    #[cfg(test)]
     pub(crate) fn taken(&self) -> usize {
         self.pdf.len()
     }

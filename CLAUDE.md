@@ -90,12 +90,15 @@ crates/
                         does, the PDF never holding the pixels a crop cuts off a PNG or JPEG image
                         (the palette of a cropped palette image stays whole): the parts are cut
                         out of their files while the PDF is written, one file at a time
-                        (`ImageFile` of officewright-pdf), and a cropped image that is damaged, one
-                        of which its crop leaves nothing, a JPEG image of a rare kind and a picture
-                        past what cutting a document's images may take, which grows with their
-                        files (`ImageAllowance`), are grey boxes, which the report that saving
-                        returns names, unless the document shows the whole picture too, from
-                        which the part is then drawn (not yet: turned and mirrored EMF and WMF pictures are drawn
+                        (`ImageFile` of officewright-pdf), and an image of which its crop leaves
+                        nothing is a grey box, which the report that saving returns names, and so
+                        is, unless the document shows the whole picture too, from which the part is
+                        then drawn, a cropped image that is damaged, a JPEG image of a rare kind
+                        and a picture past what cutting a document's images may take, which grows
+                        with their files (`ImageAllowance`) and, for a PDF in memory, ends where
+                        the document would take more than 1 GiB, 1.3 GiB with more than 300 MB of
+                        pictures, or, with more than 640 MiB of them, twice their size and the
+                        reading of one (not yet: turned and mirrored EMF and WMF pictures are drawn
                         upright, and text leaves a picture turned by a quarter the room of its
                         upright frame, each reported), EMF and
                         WMF pictures as the vector graphics officewright-metafile reads in them,

@@ -122,12 +122,16 @@ fn cut_keeping(
     };
     // The parts of a smaller file take less too, and are all written whole.
     let large = data.len() > side_by_side;
+    let whole_memory = allowance.memory;
     // What the parts that are cut take.
     let mut taken = 0_usize;
     // Each reading is the last for the first part that waits for it.
     while taken < held && parts.iter().any(|part| part.cut.is_none()) {
         let mut reader = Reader::new(data, &mut parts, most, &mut work);
         reader.last_first = large;
+        // The PDF has the parts that the readings before this one cut.
+        let pdf = blocks.as_deref().map_or(0, SideBySide::taken);
+        reader.memory = whole_memory.saturating_sub(pdf);
         let mut frame = reader.read();
         let colours = reader.colours;
         let why = work.why();
@@ -479,6 +483,8 @@ struct Reader<'a, 'w> {
     parts: &'a mut [Part],
     /// The most blocks that are kept.
     most: usize,
+    /// The most bytes of memory that they and what is known of each block take.
+    memory: usize,
     /// Whether the last row of what is kept comes first ([`Kept`]).
     last_first: bool,
     quantization: [Option<[u16; 64]>; 4],
@@ -499,6 +505,7 @@ impl<'a, 'w> Reader<'a, 'w> {
             at: 0,
             parts,
             most,
+            memory: usize::MAX,
             last_first: false,
             quantization: [None; 4],
             dc: [const { None }; 4],
@@ -537,7 +544,8 @@ impl<'a, 'w> Reader<'a, 'w> {
                     let mut frame = Frame::new(segment, marker == 0xC2)?;
                     (frame.reading, frame.passes) = self.reading(&frame);
                     for part in self.parts.iter_mut().filter(|part| part.cut.is_none()) {
-                        if frame.keep(part, self.most, self.work).is_none() {
+                        let most = (self.most, self.memory);
+                        if frame.keep(part, most, self.work).is_none() {
                             part.cut = Some(Err(self.work.why()));
                         }
                     }
@@ -1147,11 +1155,16 @@ impl Frame {
         }
     }
 
-    /// Has the MCUs of `part` kept too, unless more than `most` blocks are kept then: it has to
-    /// wait for the next reading. Takes the work of keeping them, that of reading the file
+    /// Has the MCUs of `part` kept too, unless more blocks are kept then than the first of `most`,
+    /// or they take more bytes than the second: it has to wait for the next reading. Takes the work of keeping them, that of reading the file
     /// included if no other part has it read. `None` when it is not cut in any reading, as when
     /// the work left after that is not enough for [`cutting`](Self::cutting) it.
-    fn keep(&mut self, part: &mut Part, most: usize, work: &mut Work<'_>) -> Option<()> {
+    fn keep(
+        &mut self,
+        part: &mut Part,
+        (most, memory): (usize, usize),
+        work: &mut Work<'_>,
+    ) -> Option<()> {
         let area = part.area;
         if area.x >= area.right || area.right > self.width {
             return None;
@@ -1164,7 +1177,11 @@ impl Frame {
         let (first, end) = (rows.0 as usize, rows.1 as usize);
         let to_its_end = end * self.kept.mcus as usize * self.in_mcu();
         let (all, _) = mcus.count();
-        work.refused = to_its_end > MAX_BLOCKS || all * self.in_mcu() > most;
+        let fit = |frame: &Self, mcus: usize, rows: usize| {
+            let kept = mcus * frame.in_mcu();
+            kept <= most && frame.taking(kept, rows) <= memory
+        };
+        work.refused = to_its_end > MAX_BLOCKS || !fit(self, all, end);
         if work.refused {
             return None;
         }
@@ -1174,7 +1191,7 @@ impl Frame {
             count(row.with(columns)) - count(row.columns)
         });
         let more = more.sum::<usize>();
-        if (self.kept.count + more) * self.in_mcu() > most {
+        if !fit(self, self.kept.count + more, end.max(self.kept.rows.len())) {
             return Some(());
         }
         let rows = end.saturating_sub(self.kept.rows.len());
@@ -1203,6 +1220,17 @@ impl Frame {
         }
         part.kept = true;
         Some(())
+    }
+
+    /// The bytes that `kept` blocks take, with what is known of each block of `rows` rows of MCUs
+    /// of a progressive file ([`allocate`](Self::allocate)).
+    fn taking(&self, kept: usize, rows: usize) -> usize {
+        let known = if self.progressive {
+            rows * self.kept.mcus as usize * self.in_mcu() * size_of::<u64>()
+        } else {
+            0
+        };
+        kept * size_of::<Block>() + known
     }
 
     /// The work of cutting the part in `mcus`, which are kept, but for writing its file.
@@ -2003,7 +2031,8 @@ pub(crate) mod tests {
         room: usize::MAX,
         by_byte: (0, 0),
         held: usize::MAX,
-        together: usize::MAX,
+        together: [usize::MAX; 2],
+        memory: usize::MAX,
     };
 
     /// `parts` of `file`, column, row, width and height of each, cut within `allowance` with at
@@ -2097,6 +2126,48 @@ pub(crate) mod tests {
             // It leaves its room to others.
             let short = |above| write(&file, MAX_KEPT_BLOCKS, above, room - 1);
             assert!(short(Some(0)) == short(None), "{sizes:?}");
+        }
+    }
+
+    #[test]
+    fn blocks_are_kept_as_far_as_there_is_memory_beside_the_pdf() {
+        // Two halves of 8192 blocks each, whose files take more than a block of a PDF.
+        let picture = Picture::new(512, 2048, &[(1, 1)], 3);
+        let halves = [[0, 0, 512, 1024], [0, 1024, 512, 1024]];
+        let halves = halves.map(|[x, y, w, h]| ImagePart::new(x, y, w, h));
+        let cut = |file: &[u8], memory: usize, pdf: Option<usize>| {
+            let mut allowance = CutAllowance { memory, ..ANY };
+            let mut blocks = SideBySide::new(vec![0; pdf.unwrap_or(0)]);
+            let to = pdf.map(|_| (&mut blocks, 0));
+            let before = READ.with(std::cell::Cell::get);
+            let most = MAX_KEPT_BLOCKS;
+            let cuts = cut_keeping(most, file, &halves, usize::MAX, to, &mut allowance);
+            let cuts = cuts.into_iter().map(|cut| cut.unwrap().err());
+            let read = READ.with(std::cell::Cell::get) - before;
+            (cuts.collect::<Vec<_>>(), read, blocks.taken())
+        };
+        let refused = Some(Uncut::Allowance);
+        for coding in CODINGS {
+            let file = picture.file(coding);
+            // A progressive file takes 8 bytes more for each block down to the end of a part.
+            let known = if coding.progressive { 8 } else { 0 };
+            let (first, second) = (8192 * (128 + known), 8192 * (128 + 2 * known));
+            let both = 2 * first;
+            for pdf in [None, Some(0), Some(1000)] {
+                let before = pdf.unwrap_or(0);
+                let (cuts, read, _) = cut(&file, before + both, pdf);
+                assert_eq!((cuts, read), (vec![None; 2], 1), "{coding:?} {pdf:?}");
+                let (cuts, _, _) = cut(&file, before + first - 1, pdf);
+                assert_eq!(cuts, [refused; 2], "{coding:?} {pdf:?}");
+            }
+            // In two readings, the second beside what the first wrote.
+            let (cuts, read, _) = cut(&file, both - 1, None);
+            assert_eq!((cuts, read), (vec![None; 2], 2), "{coding:?}");
+            let (cuts, _, written) = cut(&file, first, Some(0));
+            assert!(written >= crate::blocks::BLOCK, "{coding:?} {written}");
+            assert_eq!(cuts, [None, refused], "{coding:?}");
+            let (cuts, read, _) = cut(&file, second + written, Some(0));
+            assert_eq!((cuts, read), (vec![None; 2], 2), "{coding:?}");
         }
     }
 
@@ -3022,7 +3093,9 @@ pub(crate) mod tests {
             };
             let mut part = Part::new(ImagePart::new(0, y, 1, 1));
             let mut frame = Frame::new(&header, false).unwrap();
-            let kept = frame.keep(&mut part, MAX_KEPT_BLOCKS, &mut work).is_some();
+            let kept = frame
+                .keep(&mut part, (MAX_KEPT_BLOCKS, usize::MAX), &mut work)
+                .is_some();
             assert_eq!((part.kept, work.refused), (kept, !kept));
             kept
         };
