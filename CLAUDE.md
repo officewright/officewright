@@ -68,9 +68,9 @@ crates/
                         borders by Word's conflict rules, spacing between cells, each then in a
                         frame of its own inside the table's outline, shading, nesting, rows cut
                         across pages between the lines of their cells and header rows repeated as
-                        Word does them, and text taller than a row of exact height cut off at the top of its cell's
-                        bottom margin, or at the bottom of a merged cell, its pictures drawn whole,
-                        as Word draws them, and floating tables of the body, headers and
+                        Word does them, and text taller than a row of exact height cut off at the top
+                        of its cell's bottom margin, or at the bottom of a merged cell, its pictures
+                        drawn whole, as Word draws them, and floating tables of the body, headers and
                         footers drawn at their place with the paragraph after them, taking no
                         room, the body's lines from that paragraph on going around them, in the
                         columns after its own too, the only floating table of its paragraph cut
