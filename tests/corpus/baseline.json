@@ -2682,18 +2682,18 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-number-formats-limits.docx": {
-      "line_agreement": 0.9434,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9944,
-      "ssim_min": 0.9767,
-      "text_score": 0.9123
+      "ssim_mean": 0.9985,
+      "ssim_min": 0.997,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-number-formats-roman.docx": {
-      "line_agreement": 0.8056,
+      "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9956,
-      "ssim_min": 0.9863,
-      "text_score": 0.8093
+      "ssim_mean": 0.999,
+      "ssim_min": 0.9986,
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-number-formats.docx": {
       "line_agreement": 1.0,
