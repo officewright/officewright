@@ -3274,7 +3274,7 @@ pub(crate) mod tests {
             ),
             (
                 "rotated text box",
-                "turned or mirrored pictures are drawn upright and not mirrored",
+                "turned or mirrored EMF and WMF pictures are drawn upright and not mirrored",
             ),
             (
                 "picture format",

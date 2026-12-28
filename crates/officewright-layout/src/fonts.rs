@@ -65,6 +65,17 @@ impl Choice {
     }
 }
 
+/// The font of text in an EMF or WMF picture ([`Fonts::for_picture`]).
+#[derive(Debug)]
+pub(crate) struct PictureFont {
+    request: FontRequest,
+    pub(crate) choice: Choice,
+    /// The font for the characters that one lacks, as [`Fonts::rest`] gives it.
+    rest: Option<Choice>,
+    /// Whether another font than the one asked for is chosen, or a made up style.
+    substituted: bool,
+}
+
 /// The fonts of a layout run.
 pub(crate) struct Fonts<'a> {
     resolver: FontResolver<'a>,
@@ -76,6 +87,9 @@ pub(crate) struct Fonts<'a> {
     /// The fonts for what a chosen face lacks ([`rest`](Self::rest)), by family, bold and
     /// italic.
     rests: HashMap<(String, bool, bool), Option<Choice>>,
+    /// The fonts of the text in pictures, by family, bold and italic, and what the picture
+    /// says of their design ([`for_picture`](Self::for_picture)).
+    pictured: HashMap<(String, bool, bool, FontDesign), Arc<PictureFont>>,
     /// Every face loaded so far; `None` for one whose file could not be read.
     faces: HashMap<FaceId, Option<Arc<ShapingFace>>>,
     /// The faces that have a character, best first, by character, style and the first
@@ -153,6 +167,18 @@ fn requested(families: &HashMap<String, u8>, resolution: &Resolution) -> bool {
         .is_some_and(|styles| styles & bit != 0)
 }
 
+/// `request` for a font whose design is known, where neither of its names tells it.
+fn by_design(request: FontRequest, design: FontDesign) -> FontRequest {
+    match design {
+        FontDesign::Unknown => request,
+        FontDesign::Serif => request.generic_if_unknown(GenericFamily::Serif),
+        FontDesign::SansSerif | FontDesign::Symbol => {
+            request.generic_if_unknown(GenericFamily::SansSerif)
+        }
+        FontDesign::Monospace => request.generic_if_unknown(GenericFamily::Monospace),
+    }
+}
+
 /// Whether `resolution` is the family itself, or the font Windows takes for its name; a
 /// synthesized style does not make it another font.
 fn installed(resolution: &Resolution) -> bool {
@@ -197,6 +223,7 @@ impl<'a> Fonts<'a> {
             described: HashMap::new(),
             choices: HashMap::new(),
             rests: HashMap::new(),
+            pictured: HashMap::new(),
             faces: HashMap::new(),
             covering: HashMap::new(),
             found: HashMap::new(),
@@ -293,14 +320,7 @@ impl<'a> Fonts<'a> {
         let Some(font) = self.described.get(&family.trim().to_lowercase()) else {
             return request;
         };
-        let request = match font.design() {
-            FontDesign::Unknown => request,
-            FontDesign::Serif => request.generic_if_unknown(GenericFamily::Serif),
-            FontDesign::SansSerif | FontDesign::Symbol => {
-                request.generic_if_unknown(GenericFamily::SansSerif)
-            }
-            FontDesign::Monospace => request.generic_if_unknown(GenericFamily::Monospace),
-        };
+        let request = by_design(request, font.design());
         match font.alternative_name() {
             Some(name) => request.alternative(name),
             None => request,
@@ -313,6 +333,66 @@ impl<'a> Fonts<'a> {
         if resolution.is_substitution() {
             note(&mut self.substituted, family, bold, italic);
         }
+        self.chosen(family, &resolution)
+    }
+
+    /// The font for text in `family` of a picture that says of its design `design`, which
+    /// counts where the document's font table does not list the family. It is not the choice
+    /// for the document's own text ([`choose`](Self::choose)), which knows no such design, and
+    /// it is not in the report until [`report_picture_font`](Self::report_picture_font).
+    pub(crate) fn for_picture(
+        &mut self,
+        family: &str,
+        bold: bool,
+        italic: bool,
+        design: FontDesign,
+    ) -> Arc<PictureFont> {
+        let key = (family.to_owned(), bold, italic, design);
+        if let Some(font) = self.pictured.get(&key) {
+            return Arc::clone(font);
+        }
+        let mut request = self.request(family, bold, italic);
+        let listed = self.described.contains_key(&family.trim().to_lowercase());
+        if !listed && SymbolFont::of(family).is_none() {
+            request = by_design(request, design);
+        }
+        let book = self.resolver.book();
+        let resolution = book.resolve(&request);
+        let rest = book.resolve(&request.clone().character_fallback(false));
+        let choice = self.chosen(family, &resolution);
+        let font = Arc::new(PictureFont {
+            choice,
+            rest: (rest.face() != choice.face).then(|| Choice::of(&rest)),
+            substituted: resolution.is_substitution(),
+            request,
+        });
+        self.pictured.insert(key, Arc::clone(&font));
+        font
+    }
+
+    /// Reports that `font` stands in for the one its picture asks for, where it does.
+    pub(crate) fn report_picture_font(&mut self, font: &PictureFont) {
+        if font.substituted {
+            let request = &font.request;
+            self.resolver.resolve(request);
+            let (bold, italic) = (request.is_bold(), request.is_italic());
+            note(&mut self.substituted, request.family(), bold, italic);
+        }
+    }
+
+    /// The face that draws `ch` of text in `font` of a picture, as for the document's own text
+    /// ([`drawing`](Self::drawing)), and any other that has it where that is none.
+    pub(crate) fn drawing_picture(&mut self, ch: char, font: &PictureFont) -> Option<Choice> {
+        let request = &font.request;
+        let rest = |_: &mut Self| font.rest;
+        self.drawing_by(ch, font.choice, rest).or_else(|| {
+            let (bold, italic) = (request.is_bold(), request.is_italic());
+            self.covering(ch, request.family(), bold, italic)
+        })
+    }
+
+    /// The choice for `family` that `resolution` makes.
+    fn chosen(&mut self, family: &str, resolution: &Resolution) -> Choice {
         let line_height = resolution.line_height().and_then(|height| {
             let face = self.face(resolution.face()?)?;
             StandInLine::new(face.face(), height, resolution.line_baseline())
@@ -320,9 +400,9 @@ impl<'a> Fonts<'a> {
         // The font of the document's other name for the family, or a substitute for that.
         let by_other_name = resolution.alternative().is_some();
         let choice = Choice {
-            cell: missing_east_asian(&self.described, &resolution).then_some(Cell::Drawn),
+            cell: missing_east_asian(&self.described, resolution).then_some(Cell::Drawn),
             line_height,
-            ..Choice::of(&resolution)
+            ..Choice::of(resolution)
         };
         let symbol = match choice.face {
             Some(face) if choice.installed || (by_other_name && !is_symbol_family(family)) => self
@@ -384,12 +464,22 @@ impl<'a> Fonts<'a> {
         bold: bool,
         italic: bool,
     ) -> Option<Choice> {
+        self.drawing_by(ch, chosen, |fonts| fonts.rest(family, bold, italic))
+    }
+
+    /// [`drawing`](Self::drawing), with the font that `rest` gives for what `chosen` lacks.
+    fn drawing_by(
+        &mut self,
+        ch: char,
+        chosen: Choice,
+        rest: impl FnOnce(&mut Self) -> Option<Choice>,
+    ) -> Option<Choice> {
         let mut has = |choice: &Choice, ch| choice.face.is_some_and(|id| self.has_glyph(id, ch));
         let has_it = has(&chosen, ch);
         if has_it && (ch.script() != Script::Greek || has(&chosen, 'α')) {
             return Some(chosen);
         }
-        self.rest(family, bold, italic)
+        rest(self)
             .filter(|rest| rest.face.is_some_and(|id| self.has_glyph(id, ch)))
             .or(has_it.then_some(chosen))
     }
@@ -592,6 +682,16 @@ impl<'a> Fonts<'a> {
                 ),
             );
         }
+    }
+
+    /// Reports that the symbols of `family`, a symbol font that is not installed, are drawn in
+    /// other fonts by what they stand for ([`SymbolFont::unicode`]).
+    pub(crate) fn report_symbols(&mut self, family: &str, location: &Location) {
+        let message = format!(
+            "\"{family}\" is not installed: its symbols are drawn as the Unicode characters they \
+             stand for"
+        );
+        self.report_once(ReportKind::FontSubstituted, location, message);
     }
 
     /// Reports that the letters of the script of `ch` in text in `family`, only some of which

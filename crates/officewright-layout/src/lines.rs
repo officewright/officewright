@@ -3455,7 +3455,7 @@ fn shows(itemized: &Itemized, unit: &Unit) -> bool {
 /// glyph for it on purpose: the `Default_Ignorable_Code_Point` property of Unicode's
 /// DerivedCoreProperties.txt (Unicode 18.0). Soft hyphens, joiners, bidirectional controls,
 /// variation selectors and tags are among them.
-fn default_ignorable(ch: char) -> bool {
+pub(crate) fn default_ignorable(ch: char) -> bool {
     matches!(
         ch,
         '\u{00AD}'
