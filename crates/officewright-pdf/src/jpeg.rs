@@ -62,8 +62,9 @@ pub(crate) struct Cut {
 ///
 /// - [`Uncut::Jpeg`] when it is empty or reaches past the image, or the file is damaged where
 ///   the part needs it, or is of a kind that is not read here (arithmetic coding, lossless,
-///   hierarchical, other than 8 bits a sample, components that together have more than 10
-///   blocks in an MCU, or several with the same identifier);
+///   hierarchical, other than 8 bits a sample, or with components that have more than 10
+///   blocks in an MCU together, as those of several scans can, and once what divides the
+///   blocks of all of them is taken out);
 /// - [`Uncut::Allowance`] when it is larger than the limits above, or `allowance` is not enough.
 ///   T.81 allows hundreds of scans, and one of a few hundred bytes can go over all blocks, so
 ///   that a small file could take long.
@@ -201,6 +202,9 @@ struct Frame {
     /// The most blocks of a component in an MCU, across and down.
     h: u32,
     v: u32,
+    /// What the blocks in an MCU of all components can be divided by, across and down: the
+    /// files of the parts have MCUs so many times smaller.
+    common: (u32, u32),
     kept: Kept,
     /// The rows of MCUs, from the first on, that no scan so far was damaged in.
     whole: u32,
@@ -571,14 +575,14 @@ impl<'a, 'w> Reader<'a, 'w> {
             return None;
         }
         let mut parts = Vec::new();
-        for selector in selectors.chunks_exact(2) {
+        for (named, selector) in selectors.chunks_exact(2).enumerate() {
             let &[id, tables] = selector else {
                 return None;
             };
-            let place = frame
-                .components
-                .iter()
-                .position(|component| component.id == id)?;
+            // Some files give several components one identifier: libjpeg tells them by their
+            // order.
+            let mut components = frame.components.iter().enumerate().skip(named);
+            let (place, _) = components.find(|(_, component)| component.id == id)?;
             if parts.iter().any(|part: &ScanPart| part.component == place) {
                 return None;
             }
@@ -941,6 +945,11 @@ impl Mcus {
     }
 }
 
+/// The largest number that divides `a` and `b`, which is `b` when `a` is 0.
+fn common_factor(a: u32, b: u32) -> u32 {
+    if a == 0 { b } else { common_factor(b % a, a) }
+}
+
 impl Frame {
     /// Reads the frame header `segment`.
     fn new(segment: &[u8], progressive: bool) -> Option<Self> {
@@ -955,10 +964,7 @@ impl Frame {
                 return None;
             };
             let (h, v) = (u32::from(size >> 4), u32::from(size & 15));
-            if !(1..=4).contains(&h)
-                || !(1..=4).contains(&v)
-                || sizes.iter().any(|&(other, ..)| other == id)
-            {
+            if !(1..=4).contains(&h) || !(1..=4).contains(&v) {
                 return None;
             }
             // The blocks of an only component go one after another whatever it says of the
@@ -968,9 +974,13 @@ impl Frame {
         }
         let h = sizes.iter().map(|&(_, h, ..)| h).max()?;
         let v = sizes.iter().map(|&(_, _, v, _)| v).max()?;
-        // More blocks do not go into one MCU (T.81, B.2.3); such a file has a scan for each
-        // component, which is not written here.
-        if sizes.iter().map(|&(_, h, v, _)| h * v).sum::<u32>() > 10 {
+        let common = sizes.iter().fold((0, 0), |(across, down), &(_, h, v, _)| {
+            (common_factor(across, h), common_factor(down, v))
+        });
+        // More blocks do not go into one MCU (T.81, B.2.3); such a file has several scans, and
+        // here one is written.
+        let blocks = sizes.iter().map(|&(_, h, v, _)| h * v).sum::<u32>();
+        if blocks / (common.0 * common.1) > 10 {
             return None;
         }
         let components = sizes.iter().map(|&(id, h_of, v_of, table)| Component {
@@ -991,6 +1001,7 @@ impl Frame {
             height,
             h,
             v,
+            common,
             kept: Kept {
                 mcus: width.div_ceil(8 * h),
                 rows: Vec::new(),
@@ -1177,15 +1188,23 @@ impl Frame {
         }
         let mut tables: Vec<[u16; 64]> = Vec::new();
         let mut header = Vec::new();
-        for component in &self.components {
+        // The components' identifiers, or their numbers where some have the same one.
+        let mut ids: Vec<u8> = self.components.iter().map(|c| c.id).collect();
+        if (1..)
+            .zip(&ids)
+            .any(|(next, id)| ids.iter().skip(next).any(|other| other == id))
+        {
+            ids = (1..).take(ids.len()).collect();
+        }
+        for (component, &id) in self.components.iter().zip(&ids) {
             let table = component.quantization?;
             let place = tables.iter().position(|other| *other == table);
             let place = place.unwrap_or_else(|| {
                 tables.push(table);
                 tables.len() - 1
             });
-            let size = component.h << 4 | component.v;
-            header.extend([component.id, size as u8, place as u8]);
+            let size = (component.h / self.common.0) << 4 | (component.v / self.common.1);
+            header.extend([id, size as u8, place as u8]);
         }
         let mut extended = false;
         for (number, table) in tables.iter().enumerate() {
@@ -1213,7 +1232,7 @@ impl Frame {
         // The first component, brightness as a rule, has Huffman tables of its own, which
         // are made for the symbols that are written.
         let mut used = [const { [0_u64; 256] }; 4];
-        self.code(mcus, |table, symbol, _, _| {
+        self.code(mcus, (width, height), |table, symbol, _, _| {
             *used.get_mut(table)?.get_mut(usize::from(symbol))? += 1;
             Some(())
         })?;
@@ -1225,9 +1244,9 @@ impl Frame {
             segment(&mut data, 0xC4, &[&[kind], &counts, &symbols])?;
             codes.push(huffman_codes(&counts, &symbols));
         }
-        let selectors = self.components.iter().enumerate();
+        let selectors = ids.iter().enumerate();
         let selectors: Vec<_> = selectors
-            .flat_map(|(place, component)| [component.id, if place == 0 { 0 } else { 0x11 }])
+            .flat_map(|(place, &id)| [id, if place == 0 { 0 } else { 0x11 }])
             .collect();
         segment(&mut data, 0xDA, &[&[count], &selectors, &[0, 63, 0]])?;
         // How long the file will be, but for the zeros after its bytes of all ones. The last
@@ -1250,7 +1269,7 @@ impl Frame {
             bits: 0,
             count: 0,
         };
-        self.code(mcus, |table, symbol, value, size| {
+        self.code(mcus, (width, height), |table, symbol, value, size| {
             let &(code, length) = codes.get(table)?.get(usize::from(symbol))?;
             bits.push(code.into(), length);
             bits.push(value, size);
@@ -1270,26 +1289,29 @@ impl Frame {
         })
     }
 
-    /// Calls `put` for each symbol of `mcus`, which are kept, in the order of the file, with the
-    /// number of its Huffman table (DC 0, AC 0, DC 1, AC 1), and the bits after it with
+    /// Calls `put` for each symbol of an image of `size` pixels that begins with the first of
+    /// `mcus`, which are kept, in the order of the file, with the number of its Huffman table (DC 0, AC 0, DC 1, AC 1), and the bits after it with
     /// their count. `None` when a coefficient is larger than a file of 8 bits a sample can
     /// hold.
     fn code(
         &self,
         mcus: Mcus,
+        (width, height): (u32, u32),
         mut put: impl FnMut(usize, u8, u32, u32) -> Option<()>,
     ) -> Option<()> {
         let mut before = vec![0; self.components.len()];
-        for row in mcus.rows.0..mcus.rows.1 {
-            for column in mcus.columns.0..mcus.columns.1 {
-                let mcu = self.kept.place(column, row)?;
+        let (across, down) = self.common;
+        for row in 0..height.div_ceil(8 * self.v / down) {
+            for column in 0..width.div_ceil(8 * self.h / across) {
                 let components = self.components.iter().zip(&mut before).enumerate();
                 for (place, (component, before)) in components {
                     let tables = if place == 0 { 0 } else { 2 };
-                    let first = mcu * component.in_mcu();
-                    let blocks = component.kept.get(first..first + component.in_mcu())?;
-                    for block in blocks {
-                        code_block(block, before, tables, &mut put)?;
+                    let (h, v) = (component.h / across, component.v / down);
+                    let x = mcus.columns.0 * component.h + column * h;
+                    let y = mcus.rows.0 * component.v + row * v;
+                    for (y, x) in (y..y + v).flat_map(|y| (x..x + h).map(move |x| (y, x))) {
+                        let block = component.place(x, y, &self.kept).kept?;
+                        code_block(component.kept.get(block)?, before, tables, &mut put)?;
                     }
                 }
             }
@@ -1673,7 +1695,8 @@ pub(crate) mod tests {
     #[derive(Clone, Copy, Debug)]
     struct Coding {
         progressive: bool,
-        /// All components in one scan, as far as T.81 allows it.
+        /// All components in one scan, as far as T.81 allows it: at most ten blocks in an MCU,
+        /// and one component for other coefficients than the first of a progressive file.
         together: bool,
         restarts: u16,
     }
@@ -1707,6 +1730,9 @@ pub(crate) mod tests {
             vec![(4, 1), (1, 1), (1, 1)],
             vec![(2, 2), (2, 1), (1, 2)],
             vec![(3, 2), (2, 1), (1, 1)],
+            vec![(2, 1); 3],
+            vec![(2, 2); 3],
+            vec![(4, 2), (2, 2), (4, 4)],
             vec![(1, 1); 4],
             vec![(2, 2), (1, 1), (1, 1), (2, 2)],
         ]
@@ -1838,7 +1864,8 @@ pub(crate) mod tests {
             segment(&mut out, 0xDD, &[&coding.restarts.to_be_bytes()]).unwrap();
             let all: Vec<usize> = (0..self.sizes.len()).collect();
             let alone: Vec<Vec<usize>> = all.iter().map(|&c| vec![c]).collect();
-            let of_dc = if coding.together {
+            let blocks: u32 = self.sizes.iter().map(|(h, v)| h * v).sum();
+            let of_dc = if coding.together && blocks <= 10 {
                 vec![all]
             } else {
                 alone.clone()
@@ -2111,9 +2138,6 @@ pub(crate) mod tests {
         for (seed, sizes) in (1..).zip(samplings()) {
             let picture = Picture::new(75, 41, &sizes, seed);
             for coding in CODINGS {
-                // T.81 allows at most ten blocks in an MCU.
-                let blocks: u32 = sizes.iter().map(|(h, v)| h * v).sum();
-                assert!(blocks <= 10);
                 let frame = read(&picture.file(coding), 75, 41)
                     .unwrap_or_else(|| panic!("{sizes:?} {coding:?}"));
                 for (c, component) in frame.components.iter().enumerate() {
@@ -2332,10 +2356,52 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_file_with_more_than_ten_blocks_in_an_mcu_gives_no_part() {
+    fn a_part_has_at_most_ten_blocks_in_an_mcu_or_is_not_cut() {
         let file = |sizes: &[(u32, u32)]| Picture::new(40, 20, sizes, 2).file(CODINGS[2]);
         assert!(cut(&file(&[(4, 2), (1, 1), (1, 1)]), 0, 0, 9, 9).is_some());
         assert!(cut(&file(&[(4, 2), (2, 1), (1, 1)]), 0, 0, 9, 9).is_none());
+        // Sixteen, or four once each has half as many across and down.
+        let cut = cut(&file(&[(4, 2), (2, 2), (2, 2)]), 0, 0, 9, 9).unwrap();
+        let frame = read(&cut.data, 9, 9).unwrap();
+        let sizes = frame.components.iter().map(|c| (c.h, c.v));
+        assert_eq!(sizes.collect::<Vec<_>>(), [(2, 1), (1, 1), (1, 1)]);
+    }
+
+    #[test]
+    fn components_with_one_identifier_are_told_by_their_order() {
+        let picture = Picture::new(40, 20, &[(2, 1), (1, 1), (1, 1)], 2);
+        for coding in [CODINGS[0], CODINGS[1]] {
+            let file = picture.file(coding);
+            // The identifiers in the headers of the frame and of its scan.
+            let header = |marker: u8| {
+                let at = file.windows(2).position(|pair| pair == [0xFF, marker]);
+                at.unwrap()
+            };
+            let (frame, scan) = (header(0xC1) + 10, header(0xDA) + 5);
+            for ids in [[0, 0, 0], [1, 1, 2], [7, 9, 9]] {
+                let mut other = file.clone();
+                for (k, id) in ids.into_iter().enumerate() {
+                    assert_eq!(
+                        [other[frame + 3 * k], other[scan + 2 * k]],
+                        [k as u8 + 1; 2]
+                    );
+                    (other[frame + 3 * k], other[scan + 2 * k]) = (id, id);
+                }
+                // The part's have those of the picture before: 1, 2 and 3.
+                let [one, two] = [&file, &other].map(|file| cut(file, 9, 3, 20, 12).unwrap());
+                assert!(one.data == two.data, "{ids:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_quantization_table_with_a_step_of_0_gives_no_part() {
+        let mut picture = Picture::new(16, 16, &[(1, 1)], 1);
+        // A block that no edge cuts, whose coefficients are not worked out again.
+        let part = |picture: &Picture| cut(&picture.file(CODINGS[0]), 8, 8, 8, 8).is_some();
+        assert!(part(&picture));
+        picture.quantization[63] = 0;
+        assert!(!part(&picture));
     }
 
     #[test]
@@ -2374,6 +2440,12 @@ pub(crate) mod tests {
             let mut other = file.clone();
             other.insert(marker, byte);
             assert_eq!(part(&other), read, "{byte:X}");
+        }
+        // One byte of data before it that nothing has read, and no bit of the byte before.
+        for (data, read) in [(&b"\xAA\xFF\xD0"[..], true), (b"\xAA\0\xFF\xD0", false)] {
+            let mut bits = Bits::new(data, 0);
+            bits.take(8).unwrap();
+            assert_eq!(bits.restart(0).is_some(), read);
         }
     }
 
