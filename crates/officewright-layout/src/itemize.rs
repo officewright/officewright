@@ -17,7 +17,7 @@ use crate::east_asian::{self, Cell};
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
     BreakKind, CompatMode, Document, Field, FieldKind, Inline, LevelAlignment, LinkTarget, NoteId,
-    NoteKind, NumberFormat, RunFonts, RunStyle, RunStyleId, Suffix, VerticalPosition,
+    NumberFormat, RunFonts, RunStyle, RunStyleId, Suffix, VerticalPosition,
 };
 use crate::lines::no_font;
 use crate::lists::Label;
@@ -113,9 +113,9 @@ pub(crate) enum Item {
     Anchored(InlinePath),
     /// A note reference, by its path.
     NoteReference(InlinePath, RunStyleId),
-    /// The line that separates notes from the text above them: the continuation
-    /// separator's (`true`) above notes continued from the page before, else the
-    /// separator's.
+    /// The line that separates notes from the text above them: as wide as the column
+    /// (`true`), as some continuation separators above notes continued from the page before
+    /// are, or as long as Word draws a separator.
     Separator(bool, RunStyleId),
 }
 
@@ -248,6 +248,8 @@ pub(crate) struct FieldValues {
     pub(crate) notes: Arc<NoteNumbers>,
     /// The note whose content is laid out, whose number its own number shows.
     pub(crate) note: Option<NoteId>,
+    /// Whether what is laid out is a separator or the continuation notice of endnotes.
+    pub(crate) of_endnotes: bool,
 }
 
 // The values are compared by the fields that vary from page to page: the notes' numbers
@@ -258,6 +260,7 @@ impl PartialEq for FieldValues {
             == (other.page, &other.format, other.pages, other.section_pages)
             && Arc::ptr_eq(&self.notes, &other.notes)
             && self.note == other.note
+            && self.of_endnotes == other.of_endnotes
     }
 }
 
@@ -570,13 +573,6 @@ impl Builder<'_, '_, '_> {
                 custom_mark,
                 style,
             } => {
-                let endnote = self
-                    .document
-                    .note(*note)
-                    .is_some_and(|note| note.kind() == NoteKind::Endnote);
-                if endnote {
-                    self.unsupported("endnotes are not laid out yet: their texts are left out");
-                }
                 // The note's number, unless the text after it is the mark. A note that only
                 // headers and footers reference has none: its references show no number,
                 // and no page shows the note, as Word's render of
@@ -603,8 +599,17 @@ impl Builder<'_, '_, '_> {
                 }
             }
             Inline::Separator { style, .. } => self.item(Item::Separator(false, *style)),
+            // Word 2013 and later draw the continuation separator of footnotes as long as the
+            // separator (mode 15: Word's renders of `E-footnote-long.docx`,
+            // `E-footnote-long-notice.docx` and `E-footnote-no-room.docx`), but that of
+            // endnotes as wide as the column (`E-endnote-pages.docx`). Word 2010 (mode 14)
+            // draws both so wide (`business/form-ec-state-aid-notification-de` on its page 16,
+            // `-el` on its pages 15, 16 and 20; `E-endnote-pages-14.docx`), and so do the older
+            // modes here.
             Inline::ContinuationSeparator { style, .. } => {
-                self.item(Item::Separator(true, *style));
+                let wide = self.document.settings().compat_mode() < CompatMode::Word2013
+                    || self.fields.is_some_and(|values| values.of_endnotes);
+                self.item(Item::Separator(wide, *style));
             }
             Inline::LinkStart { target, .. } => {
                 self.end_link();

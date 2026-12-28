@@ -891,17 +891,24 @@ mod tests {
 
     #[test]
     fn a_large_mark_makes_a_line_of_text_no_taller_in_a_table_cell_either() {
+        for mode in [CompatMode::Word2007, CompatMode::Word2013] {
+            check_a_large_mark(mode);
+        }
+    }
+
+    fn check_a_large_mark(mode: CompatMode) {
         use crate::fonts::Fonts;
         use crate::ir::{
-            AnchoredObject, BreakClear, Field, FieldKind, HorizontalAnchor, ImageData, ImageFormat,
-            Inline, InlineObject, ObjectContent, Picture, RunFonts, RunStyle, Size, VerticalAnchor,
+            AnchoredObject, BreakClear, DocumentSettings, Field, FieldKind, HorizontalAnchor,
+            ImageData, ImageFormat, Inline, InlineObject, ObjectContent, Picture, RunFonts,
+            RunStyle, Size, VerticalAnchor,
         };
         use crate::testing::{book, minimal};
         // The test font: a line of 1.15 em. 10 pt text with a 20 pt mark and a 20 pt
         // break: in a cell as out of one, each line of text is as tall as its text, as in
         // Word's references of E-cell-mark-height and -14.
         let book = book(vec![minimal()]);
-        let mut document = Document::default();
+        let mut document = Document::new(DocumentSettings::default().with_compat_mode(mode));
         let style = |size: f64| {
             RunStyle::default()
                 .with_fonts(RunFonts::new("Officewright Test"))
@@ -916,10 +923,13 @@ mod tests {
             Inline::line_break(BreakClear::None, big),
             Inline::text("A", small),
         ]);
-        // A line of an inline picture is as tall as the picture, and no lower than an empty
-        // line in the 10 pt font of its run, 11.5 pt, in a cell as out of one: Word's renders
-        // of E-object-line-height, and of E-cell-mark-height-picture, whose 20 pt marks add
-        // nothing to pictures of 20 pt in runs of 11 pt (#729). The font's ascent is 9 pt.
+        // A line of an inline picture is as tall as the picture, and in mode 15 no lower than
+        // an empty line in the 10 pt font of its run, 11.5 pt, in a cell as out of one: Word's
+        // renders of E-object-line-height, and of E-cell-mark-height-picture, whose 20 pt
+        // marks add nothing to pictures of 20 pt in runs of 11 pt (#729). The font's ascent is
+        // 9 pt. In older modes it is no lower than the empty line of the mark, 23 pt, or on a
+        // line a break ends of the break (E-line-multiple-mixed-14, cases 5 and 6; for cells,
+        // and for mode 12, a hypothesis).
         let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
         let object = |height: f64| {
             InlineObject::new(
@@ -947,12 +957,13 @@ mod tests {
                 .with_result([inline(height)]);
             Paragraph::new(big).with_inlines([Inline::Field(field)])
         };
-        // Beside text a picture's run adds nothing, however low the picture (a hypothesis).
+        // Beside text a low picture's run gives the line its empty line in mode 15 (family
+        // 3 of the Word sweep), and nothing in older modes (a hypothesis).
         let low_beside = |height: f64| {
             let low = Inline::Object(object(height).with_style(Some(big)));
             Paragraph::new(big).with_inlines([Inline::text("A", small), low])
         };
-        // A 20 pt break ending the picture's line adds nothing to it either (a hypothesis).
+        // A 20 pt break ending the picture's line adds nothing to it in mode 15 (a hypothesis).
         let broken = |height: f64| {
             Paragraph::new(big).with_inlines([
                 inline(height),
@@ -1012,32 +1023,37 @@ mod tests {
             heights(&text, true)
         );
         for cell in [false, true] {
-            for (paragraph, expected) in [
-                (picture(5.0), vec![11.5]),
-                (picture(9.0), vec![11.5]),
-                (picture(9.5), vec![11.5]),
-                (picture(11.25), vec![11.5]),
-                (picture(12.0), vec![12.0]),
-                (picture(20.0), vec![20.0]),
-                (picture(30.0), vec![30.0]),
-                (unnamed(5.0), vec![23.0]),
-                (unnamed(20.0), vec![23.0]),
-                (unnamed(24.0), vec![24.0]),
-                (two(12.0, 5.0), vec![23.0]),
-                (two(20.0, 19.0), vec![23.0]),
-                (two(24.0, 5.0), vec![24.0]),
-                (turned(5.0, 12.0), vec![23.0]),
-                (turned(19.0, 20.0), vec![23.0]),
-                (in_field(5.0), vec![11.5]),
-                (in_field(20.0), vec![20.0]),
-                (low_beside(5.0), vec![11.5]),
-                (broken(5.0), vec![11.5, 11.5]),
-                (broken(20.0), vec![20.0, 11.5]),
+            for (paragraph, in_15, older) in [
+                (picture(5.0), vec![11.5], vec![23.0]),
+                (picture(9.0), vec![11.5], vec![23.0]),
+                (picture(9.5), vec![11.5], vec![23.0]),
+                (picture(11.25), vec![11.5], vec![23.0]),
+                (picture(12.0), vec![12.0], vec![23.0]),
+                (picture(20.0), vec![20.0], vec![23.0]),
+                (picture(30.0), vec![30.0], vec![30.0]),
+                (unnamed(5.0), vec![23.0], vec![23.0]),
+                (unnamed(20.0), vec![23.0], vec![23.0]),
+                (unnamed(24.0), vec![24.0], vec![24.0]),
+                (two(12.0, 5.0), vec![23.0], vec![23.0]),
+                (two(20.0, 19.0), vec![23.0], vec![23.0]),
+                (two(24.0, 5.0), vec![24.0], vec![24.0]),
+                (turned(5.0, 12.0), vec![23.0], vec![23.0]),
+                (turned(19.0, 20.0), vec![23.0], vec![23.0]),
+                (in_field(5.0), vec![11.5], vec![23.0]),
+                (in_field(20.0), vec![20.0], vec![23.0]),
+                (low_beside(5.0), vec![23.0], vec![11.5]),
+                (broken(5.0), vec![11.5, 11.5], vec![23.0, 11.5]),
+                (broken(20.0), vec![20.0, 11.5], vec![23.0, 11.5]),
             ] {
+                let expected = if mode == CompatMode::Word2013 {
+                    in_15
+                } else {
+                    older
+                };
                 let found = heights(&paragraph, cell);
                 assert!(
                     close(&found, &expected),
-                    "cell {cell}: {found:?}, not {expected:?}, of {:?}",
+                    "{mode:?}, cell {cell}: {found:?}, not {expected:?}, of {:?}",
                     paragraph.inlines()
                 );
             }
@@ -1124,40 +1140,52 @@ mod tests {
     }
 
     #[test]
-    fn a_list_label_leaves_a_low_picture_the_descent_of_its_run() {
+    fn a_list_label_stands_at_the_bottom_of_the_line_of_a_low_picture() {
         use crate::fonts::Fonts;
         use crate::ir::{
-            ImageData, ImageFormat, Inline, InlineObject, Level, LevelTextPart, ListDefinition,
-            ListInstance, ListItem, ObjectContent, Picture, RunFonts, RunStyle, Size, Suffix,
+            CompatMode, DocumentSettings, ImageData, ImageFormat, Inline, InlineObject, Level,
+            LevelTextPart, LineSpacing, ListDefinition, ListInstance, ListItem, ObjectContent,
+            ParagraphProps, Picture, RunFonts, RunStyle, Size, Spacing, Suffix,
         };
         use crate::testing::{book, minimal};
-        // A picture 5 pt high in a run of 10 pt stands in an empty line of that run, ascent
-        // 9 pt and descent 2.5 pt, whatever the label before it: one of 10 pt changes nothing,
-        // one of 20 pt raises the line to its ascent, 18 pt (a hypothesis, as for text beside
-        // a taller label). The 20 pt mark adds nothing.
+        // A picture 5 pt high in a run of 10 pt stands at the bottom of an empty line of that
+        // run, ascent 9 pt and descent 2.5 pt, and so does the label before it: one of 10 pt
+        // changes nothing, one of 20 pt makes the line its ascent, 18 pt, with no descent
+        // below (E-label-picture-line, cases 1 and 13, #802). The 20 pt mark adds nothing.
+        //
+        // In mode 14 the 20 pt label makes the line as tall as a line of its text, 23 pt, and
+        // so does a mark of 20 pt, whose empty line it is (E-label-picture-line-14, case 13;
+        // E-line-multiple-mixed-14, case 5).
+        //
+        // In a line of at least 6 pt no empty line counts, and the label as it does in a single
+        // one (a hypothesis).
         let book = book(vec![minimal()]);
-        let mut document = Document::default();
         let style = |size: f64| {
             RunStyle::default()
                 .with_fonts(RunFonts::new("Officewright Test"))
                 .with_size(Pt(size))
         };
-        let (small, big) = (
-            document.add_run_style(style(10.0)),
-            document.add_run_style(style(20.0)),
-        );
-        let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
-        let level = Level::default()
-            .with_text([LevelTextPart::Literal("A".into())])
-            .with_suffix(Suffix::Tab);
-        let list = document.add_list(ListDefinition::default().with_levels([level]));
-        let instance = document.add_list_instance(ListInstance::new(list));
-        for (label, expected) in [(small, (11.5, 9.0)), (big, (20.5, 18.0))] {
+        let lines = |mode: CompatMode, mark_is_big: bool, label_is_big: bool, line| {
+            let mut document = Document::new(DocumentSettings::default().with_compat_mode(mode));
+            let (small, big) = (
+                document.add_run_style(style(10.0)),
+                document.add_run_style(style(20.0)),
+            );
+            let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+            let level = Level::default()
+                .with_text([LevelTextPart::Literal("A".into())])
+                .with_suffix(Suffix::Tab);
+            let list = document.add_list(ListDefinition::default().with_levels([level]));
+            let instance = document.add_list_instance(ListInstance::new(list));
+            let label = if label_is_big { big } else { small };
+            let mark = if mark_is_big { big } else { small };
             let picture = InlineObject::new(
                 ObjectContent::Picture(Picture::new(image)),
                 Size::new(Pt(30.0), Pt(5.0)),
             );
-            let paragraph = Paragraph::new(big)
+            let spacing = Spacing::default().with_line(line);
+            let paragraph = Paragraph::new(mark)
+                .with_props(ParagraphProps::default().with_spacing(spacing))
                 .with_list(Some(ListItem::new(instance, 0, label)))
                 .with_inlines([Inline::Object(picture.with_style(Some(small)))]);
             let mut fonts = Fonts::new(&book);
@@ -1173,13 +1201,116 @@ mod tests {
                 &location,
                 None,
             );
-            let lines: Vec<_> = layout
+            layout
                 .lines
                 .iter()
                 .map(|line| (line.height.0, line.baseline.0))
-                .collect();
-            assert_eq!(lines, [expected]);
+                .collect::<Vec<_>>()
+        };
+        let (single, at_least) = (LineSpacing::Multiple(1.0), LineSpacing::AtLeast(Pt(6.0)));
+        for (mode, mark_is_big, label_is_big, line, height) in [
+            (CompatMode::Word2013, true, false, single, 11.5),
+            (CompatMode::Word2013, true, true, single, 18.0),
+            (CompatMode::Word2010, false, false, single, 11.5),
+            (CompatMode::Word2010, false, true, single, 23.0),
+            (CompatMode::Word2010, true, false, single, 23.0),
+            (CompatMode::Word2013, true, false, at_least, 9.0),
+            (CompatMode::Word2013, true, true, at_least, 18.0),
+            (CompatMode::Word2010, true, false, at_least, 11.5),
+            (CompatMode::Word2010, false, true, at_least, 23.0),
+        ] {
+            assert_eq!(
+                lines(mode, mark_is_big, label_is_big, line),
+                [(height, height)],
+                "{mode:?}, 20 pt mark {mark_is_big}, label {label_is_big}, {line:?}"
+            );
         }
+    }
+
+    #[test]
+    fn a_list_label_beside_text_adds_no_room_to_multiple_line_spacing() {
+        use crate::fonts::Fonts;
+        use crate::ir::{
+            DocumentSettings, ImageData, ImageFormat, Inline, InlineObject, Level, LevelTextPart,
+            LineSpacing, ListDefinition, ListInstance, ListItem, ObjectContent, ParagraphProps,
+            Picture, RunFonts, RunStyle, Size, Spacing, Suffix,
+        };
+        use crate::testing::{book, minimal};
+        // A 20 pt label, ascent 18 pt, before 10 pt text, whose line is 11.5 pt and whose
+        // descent is 2.5 pt: a single line of 20.5 pt, to which 2 lines add the text's 11.5 pt
+        // (form-gsa-pacs-series-form, page 8, in mode 15; contract-hhs-teaming-agreement,
+        // page 4, in mode 14).
+        let book = book(vec![minimal()]);
+        let style = |size: f64| {
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(size))
+        };
+        let measure =
+            |mode: CompatMode, (text, picture): (bool, bool), suffix: Suffix, factor: f64| {
+                let mut document =
+                    Document::new(DocumentSettings::default().with_compat_mode(mode));
+                let (small, big) = (
+                    document.add_run_style(style(10.0)),
+                    document.add_run_style(style(20.0)),
+                );
+                let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+                let level = Level::default()
+                    .with_text([LevelTextPart::Literal("A".into())])
+                    .with_suffix(suffix);
+                let list = document.add_list(ListDefinition::default().with_levels([level]));
+                let instance = document.add_list_instance(ListInstance::new(list));
+                let object = InlineObject::new(
+                    ObjectContent::Picture(Picture::new(image)),
+                    Size::new(Pt(30.0), Pt(5.0)),
+                );
+                let mut content = Vec::new();
+                content.extend(picture.then(|| Inline::Object(object.with_style(Some(small)))));
+                content.extend(text.then(|| Inline::text("A", small)));
+                let spacing = Spacing::default().with_line(LineSpacing::Multiple(factor));
+                let paragraph = Paragraph::new(small)
+                    .with_props(ParagraphProps::default().with_spacing(spacing))
+                    .with_list(Some(ListItem::new(instance, 0, big)))
+                    .with_inlines(content);
+                let location = Location::default();
+                let label = paragraph.list().and_then(|item| {
+                    crate::lists::Counters::default().label(&document, &item, &location)
+                });
+                let layout = lay_out_with(
+                    &document,
+                    (&paragraph, label.as_ref()),
+                    Pt(200.0),
+                    (&mut Fonts::new(&book), &mut Shaper::new()),
+                    &location,
+                    None,
+                );
+                let line = layout.lines.first().expect("a line");
+                (line.height.0, line.baseline.0, line.below_text.0)
+            };
+        // A picture of 5 pt between them changes nothing (a hypothesis).
+        for mode in [CompatMode::Word2010, CompatMode::Word2013] {
+            for suffix in [Suffix::Tab, Suffix::Nothing] {
+                for picture in [false, true] {
+                    let content = (true, picture);
+                    assert_eq!(measure(mode, content, suffix, 1.0), (20.5, 18.0, 0.0));
+                    assert_eq!(
+                        measure(mode, content, suffix, 2.0),
+                        (32.0, 18.0, 11.5),
+                        "{mode:?}, {suffix:?}, a picture {picture}"
+                    );
+                }
+            }
+        }
+        // On a line of a picture alone the label counts, in mode 15 with its ascent and
+        // before with its whole line (hypotheses).
+        assert_eq!(
+            measure(CompatMode::Word2013, (false, true), Suffix::Tab, 2.0),
+            (36.0, 18.0, 18.0)
+        );
+        assert_eq!(
+            measure(CompatMode::Word2010, (false, true), Suffix::Tab, 2.0),
+            (46.0, 23.0, 23.0)
+        );
     }
 
     #[test]
