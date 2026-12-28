@@ -42,7 +42,8 @@ crates/
                         does not read: a face hides it from Skrifa and HarfRust), subsetting for
                         embedding with a check of single glyphs against it (`FontFace::check_subset_glyph`,
                         so that the layout can draw text a damaged face cannot embed with another font),
-                        system font index and font substitution with a report
+                        the box of each glyph's ink where it is drawn (`FontFace::glyph_bounding_box`; not
+                        yet: that of CFF outlines, #997), system font index and font substitution with a report
   officewright-opc      ZIP, XML, OPC packages and Markup Compatibility (ECMA-376 Parts 2 and 3) shared
                         by the OOXML readers; ZIP and XML are our own code, DEFLATE is miniz_oxide
   officewright-metafile  EMF and WMF pictures ([MS-EMF], [MS-WMF]) as steps to draw: paths filled and stroked and
@@ -90,9 +91,17 @@ crates/
                         reported, turned and mirrored EMF and WMF pictures are drawn upright, and
                         text leaves a picture turned by a quarter the room of its upright
                         frame, each reported), EMF and
-                        WMF pictures as the vector graphics officewright-metafile reads in them (a
-                        grey box for one that cannot be read, holds only what is not drawn, or is
-                        past what such pictures may cost a document, each reported), with their
+                        WMF pictures as the vector graphics officewright-metafile reads in them,
+                        their lines and shapes cut at the edge of what shows, and of their text
+                        only the letters whose ink shows in part, so that of what the crop, the
+                        frame or the page hides the PDF holds no more than the ends of lines, half
+                        their width past the edge or 1.4 times that where they are square, the
+                        pointed corners whose tips show, the rest of such letters, and text in a
+                        font with CFF outlines past a side that no crop cuts (#997) (a
+                        grey box for one that cannot be read, holds only what is not drawn, is
+                        past what such pictures may cost a document, or has the edge of a crop
+                        run along a row of text in a font with CFF outlines, whose letters' ink
+                        officewright-font does not find yet (#997), each reported), with their
                         text in the document's fonts, turned as the picture says (a grey box, with
                         the reason in the report, for one whose text cannot all be drawn: text the
                         reader leaves out, right-to-left text, scripts whose letters join, fonts

@@ -281,6 +281,12 @@ pub(crate) fn with_dotted_circle(font: Vec<u8>) -> Vec<u8> {
     remapped(font, 3, 0xC1, 0x25CC)
 }
 
+/// `font` with the left side bearing `bearing` for its glyph `glyph`, one with an advance width
+/// of its own.
+pub(crate) fn with_side_bearing(font: Vec<u8>, glyph: usize, bearing: i16) -> Vec<u8> {
+    patched(font, b"hmtx", 4 * glyph + 2, &bearing.to_be_bytes())
+}
+
 /// `font`, a TrueType font with long `loca` offsets such as the test font, with glyph
 /// `glyph` damaged: its `loca` entry starts it past the end of `glyf`, so that it, and the
 /// glyph before it, which ends there, cannot be subset (#217).

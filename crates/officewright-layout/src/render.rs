@@ -2626,29 +2626,33 @@ mod tests {
         // The format is only a name: the reader tells which of the two it is.
         let named_wmf = add(ImageFormat::Wmf, crate::testing::emf(100, 100, black));
         let damaged = add(ImageFormat::Wmf, b"no picture".to_vec());
-        let black_box = |x: f64, width: f64| {
-            let (left, right) = (Pt(x), Pt(x + width));
-            let mut path = pdf::GraphicsPath::new(left, Pt(180.0));
-            path.line_to(right, Pt(180.0))
-                .line_to(right, Pt(140.0))
-                .line_to(left, Pt(140.0))
-                .close();
+        // The box from 10 to 30 pt, from its first corner on.
+        let black_box = |corners: [(f64, f64); 4]| {
+            let [first, rest @ ..] = corners.map(|(x, y)| (Pt(x), Pt(y)));
+            let mut path = pdf::GraphicsPath::new(first.0, first.1);
+            for (x, y) in rest {
+                path.line_to(x, y);
+            }
+            path.close();
             [(path.with_fill_rule(pdf::FillRule::EvenOdd), Color::BLACK)]
         };
+        let corners = [(10.0, 180.0), (30.0, 180.0), (30.0, 140.0), (10.0, 140.0)];
+        let from_edge = [(30.0, 180.0), (30.0, 140.0), (10.0, 140.0), (10.0, 180.0)];
         let inside = [clip(10.0, 140.0, 40.0, 40.0), "other".into(), "end".into()];
-        // Without a quarter of the picture on its left: the box takes a third of the frame.
+        // Without a quarter of the picture on each side: the box takes half of the frame, and
+        // its left half is cut off.
         let quarter = Crop::default().with_left(0.25).with_right(0.25);
         let nothing = Crop::default().with_left(0.5).with_right(0.5);
         let whole = "pictures cropped to nothing are drawn whole";
         for image in [picture_of_box, named_wmf] {
-            for (crop, x, width, said) in [
-                (Crop::default(), 10.0, 20.0, None),
-                (quarter, -10.0, 40.0, None),
-                (nothing, 10.0, 20.0, Some(whole)),
+            for (crop, corners, said) in [
+                (Crop::default(), corners, None),
+                (quarter, from_edge, None),
+                (nothing, corners, Some(whole)),
             ] {
                 let (drawn, all) = cropped(&document, image, crop);
                 assert_eq!(clipped(&drawn), inside, "{crop:?}");
-                assert_eq!(fills(&drawn), black_box(x, width), "{crop:?}");
+                assert_eq!(fills(&drawn), black_box(corners), "{crop:?}");
                 assert_eq!(all, Vec::from_iter(said), "{crop:?}");
             }
         }
