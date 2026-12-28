@@ -16535,6 +16535,17 @@ mod tests {
                 .any(|m| m.starts_with("no font has 1 character of the Common script")),
             "{reported:?}"
         );
+        // What holds for every pass is reported too, though the first pass's report goes
+        // with its pages: a format the layout does not write.
+        let (_, reported) = lay(NumberFormat::Other("hebrew1".into()), 1);
+        assert_eq!(
+            reported
+                .iter()
+                .filter(|m| m.starts_with("note numbers in a format"))
+                .count(),
+            1,
+            "{reported:?}"
+        );
     }
 
     #[test]
