@@ -12,7 +12,7 @@
 //! but for its case 01, #936), and for the header rows of a table, repeated in it
 //! (`E-columns-objects.docx` case 01). A table wider than its column reaches out of it
 //! (cases 02 and 03), and a picture that reaches into the next column keeps the text of
-//! that out too (case 04).
+//! that out too (case 04), as floating tables do ([`float_tables`](super::float_tables)).
 //!
 //! Not laid out yet: the columns of a section that shares its page with another, that Word
 //! balances, or that has endnotes under its text, are laid out in one ([`laid_columns`]).
@@ -226,6 +226,20 @@ impl<S: PageSink> Pager<'_, '_, '_, S> {
     /// How many columns the text of section `section` is laid out in ([`laid_columns`]).
     pub(super) fn columns_of(&self, section: usize) -> usize {
         self.laid_columns.get(section).map_or(1, |laid| laid.count)
+    }
+
+    /// Whether what a floating object keeps text out of reaches into the current area. Where
+    /// the area holds no text yet, that is an object of a column before: text it leaves too
+    /// little room goes on to the next column or page, a hypothesis until a Word render.
+    pub(super) fn objects_reach_in(&self) -> bool {
+        let edges = self.column_edges();
+        self.pages.last().is_some_and(|page| {
+            let top = page.areas.last().map_or(0.0, |area| area.body.top.0);
+            page.exclusions.iter().any(|exclusion| {
+                exclusion.bottom > top + EPSILON
+                    && edges.is_none_or(|edges| reaches_into(exclusion, edges))
+            })
+        })
     }
 
     /// The left and right edges of the current area, where it is one of several columns.

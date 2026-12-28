@@ -13,6 +13,17 @@
 //! the margins that is taller than the page. With either go all the tables measured from
 //! the paragraph, which it moves down, so that they keep their order. Hypotheses, as no
 //! reference shows such a table: Word cuts it too, but may have text beside its last rows.
+//!
+//! In a section of several columns a table is on the page of its paragraph's first line, and
+//! measured from the column of that line where its position says so. The text of that column
+//! and of those after it goes around the part of it that reaches into them; that of the
+//! columns before stays as it was placed, which is reported. The letters
+//! `business/letter-cfpb-validation-notice` and `-es` show a table of the first column with
+//! the text of that one below it. Hypotheses until a Word render: that text of the next
+//! column goes around a table as around a picture (`E-columns-objects.docx` case 04), that
+//! what it leaves no room there goes on past that column ([`Pager::objects_reach_in`]), a
+//! table of the text among it, and that a floating table laid out in the text stands at the
+//! edge of its column.
 
 use officewright_core::Pt;
 
@@ -320,6 +331,13 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             prepared.move_by(x - left);
         }
         Ok(())
+    }
+
+    /// Whether the current page holds floating tables.
+    pub(super) fn has_floating_tables(&self) -> bool {
+        self.pages
+            .last()
+            .is_some_and(|page| !page.tables.is_empty())
     }
 
     /// The bottom of what a floating table of the current page keeps text out of, where a

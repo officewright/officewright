@@ -23,18 +23,19 @@ use crate::report::{LayoutReport, ReportKind};
 use crate::shape::Shaper;
 use crate::testing::{book, minimal};
 
-const IN_THE_TEXT: &str = "floating tables are laid out in the text where they are anchored";
+pub(super) const IN_THE_TEXT: &str =
+    "floating tables are laid out in the text where they are anchored";
 const NOT_AROUND: &str = "text does not wrap around the floating objects of headers, footers and \
                           notes yet: it runs over or under them";
-const NOT_APART: &str = "floating tables that may not overlap others are not moved apart yet \
+pub(super) const NOT_APART: &str = "floating tables that may not overlap others are not moved apart yet \
                          (w:tblOverlap): they run over each other where their places meet";
-const NOTE_OVER: &str = "the text of footnotes does not wrap around the floating objects and \
+pub(super) const NOTE_OVER: &str = "the text of footnotes does not wrap around the floating objects and \
                          tables of the body yet: it runs over or under them";
 
-const PAST_THE_PAGE: &str = "a floating table, or what it holds, reaches past an edge of its \
+pub(super) const PAST_THE_PAGE: &str = "a floating table, or what it holds, reaches past an edge of its \
                              page, and does not show there";
 
-fn setup() -> PageSetup {
+pub(super) fn setup() -> PageSetup {
     PageSetup::new(PageSize::new(Pt(300.0), Pt(200.0))).with_margins(
         Margins::default()
             .with_top(Pt(20.0))
@@ -47,7 +48,7 @@ fn setup() -> PageSetup {
 }
 
 /// Exact lines of 20 pt with this space before and after the paragraph.
-fn spaced(before: f64, after: f64) -> ParagraphProps {
+pub(super) fn spaced(before: f64, after: f64) -> ParagraphProps {
     ParagraphProps::default().with_spacing(
         Spacing::default()
             .with_line(LineSpacing::Exact(Pt(20.0)))
@@ -57,7 +58,7 @@ fn spaced(before: f64, after: f64) -> ParagraphProps {
 }
 
 /// A paragraph of this text with these properties.
-fn text(style: RunStyleId, text: &str, props: ParagraphProps) -> Block {
+pub(super) fn text(style: RunStyleId, text: &str, props: ParagraphProps) -> Block {
     Paragraph::new(style)
         .with_props(props)
         .with_inlines([Inline::text(text, style)])
@@ -65,12 +66,12 @@ fn text(style: RunStyleId, text: &str, props: ParagraphProps) -> Block {
 }
 
 /// A line of this text.
-fn line(style: RunStyleId, content: &str) -> Block {
+pub(super) fn line(style: RunStyleId, content: &str) -> Block {
     text(style, content, spaced(0.0, 0.0))
 }
 
 /// Where a table is: from this reference across and down.
-fn from(
+pub(super) fn from(
     across: (HorizontalReference, HorizontalPlacement),
     down: (VerticalReference, VerticalPlacement),
 ) -> TablePosition {
@@ -88,7 +89,7 @@ fn from(
 }
 
 /// A table this far from the page's left and top edges.
-fn on_page(x: f64, y: f64) -> TablePosition {
+pub(super) fn on_page(x: f64, y: f64) -> TablePosition {
     from(
         (
             HorizontalReference::Page,
@@ -99,7 +100,7 @@ fn on_page(x: f64, y: f64) -> TablePosition {
 }
 
 /// A table this far from the left margin and from the top of the paragraph after it.
-fn from_text(x: f64, y: f64) -> TablePosition {
+pub(super) fn from_text(x: f64, y: f64) -> TablePosition {
     from(
         (
             HorizontalReference::Column,
@@ -113,7 +114,7 @@ fn from_text(x: f64, y: f64) -> TablePosition {
 }
 
 /// A row of exact `height` of one cell that holds `T`.
-fn row(style: RunStyleId, height: f64) -> Row {
+pub(super) fn row(style: RunStyleId, height: f64) -> Row {
     Row::default()
         .with_height(RowHeight::Exact(Pt(height)))
         .with_cells([Cell::default().with_blocks([line(style, "T")])])
@@ -126,7 +127,7 @@ fn shade() -> Color {
 
 /// A shaded table of fixed layout, one column `width` wide of `rows`, its cells' side
 /// margins 5 pt, at `position`.
-fn table_of(rows: Vec<Row>, width: f64, position: Option<TablePosition>) -> Table {
+pub(super) fn table_of(rows: Vec<Row>, width: f64, position: Option<TablePosition>) -> Table {
     Table::default()
         .with_props(
             TableProps::default()
@@ -140,12 +141,15 @@ fn table_of(rows: Vec<Row>, width: f64, position: Option<TablePosition>) -> Tabl
 }
 
 /// A table of one row at `position`, `size` wide and tall.
-fn floating(style: RunStyleId, size: (f64, f64), position: TablePosition) -> Block {
+pub(super) fn floating(style: RunStyleId, size: (f64, f64), position: TablePosition) -> Block {
     table_of(vec![row(style, size.1)], size.0, Some(position)).into()
 }
 
 /// A document of this mode of the test font at 10 pt with the sections `make` gives.
-fn document(mode: CompatMode, make: impl FnOnce(RunStyleId) -> Vec<Section>) -> Document {
+pub(super) fn document(
+    mode: CompatMode,
+    make: impl FnOnce(RunStyleId) -> Vec<Section>,
+) -> Document {
     let mut document = Document::new(DocumentSettings::default().with_compat_mode(mode));
     let style = document.add_run_style(
         RunStyle::default()
@@ -167,7 +171,7 @@ fn lay(document: &Document) -> (Paginated, LayoutReport) {
 }
 
 /// What `report` says is laid out otherwise than Word does, with where it is.
-fn messages(report: &LayoutReport) -> Vec<(String, String)> {
+pub(super) fn messages(report: &LayoutReport) -> Vec<(String, String)> {
     report
         .entries()
         .iter()
@@ -178,7 +182,7 @@ fn messages(report: &LayoutReport) -> Vec<(String, String)> {
 
 /// The boxes of the tables of `page`, by their shading, in the order they are drawn: left,
 /// top, right and bottom.
-fn tables(page: &Page) -> Vec<[f64; 4]> {
+pub(super) fn tables(page: &Page) -> Vec<[f64; 4]> {
     page.items
         .iter()
         .filter_map(|item| match item {
@@ -194,7 +198,7 @@ fn tables(page: &Page) -> Vec<[f64; 4]> {
 }
 
 /// Where the text `wanted` starts on `page`, each time it is drawn: its x and baseline.
-fn starts(page: &Page, wanted: &str) -> Vec<(f64, f64)> {
+pub(super) fn starts(page: &Page, wanted: &str) -> Vec<(f64, f64)> {
     page.items
         .iter()
         .filter_map(|item| match item {
@@ -661,7 +665,7 @@ fn a_note_s_table_is_laid_out_in_the_note_whatever_its_position() {
 
 /// A paragraph of exact lines of 20 pt of `count` words `AAAA`, 26.5 pt each with the space
 /// after it: 9 fit the column's 260 pt, 3 fit 90 or 100.
-fn words(style: RunStyleId, count: usize) -> Block {
+pub(super) fn words(style: RunStyleId, count: usize) -> Block {
     line(style, &vec!["AAAA"; count].join(" "))
 }
 
@@ -677,7 +681,7 @@ fn body(make: impl FnOnce(RunStyleId) -> Vec<Block>) -> (Vec<Page>, Vec<(String,
 
 /// The parts of the lines of `page`, those of the tables left out: where each starts
 /// across, its baseline and its words.
-fn body_parts(page: &Page) -> Vec<(f64, f64, usize)> {
+pub(super) fn body_parts(page: &Page) -> Vec<(f64, f64, usize)> {
     let parts: Vec<_> = parts(page)
         .into_iter()
         .filter(|part| part.2 != "T")
@@ -691,13 +695,13 @@ fn body_parts(page: &Page) -> Vec<(f64, f64, usize)> {
 }
 
 /// A table of `count` rows of 30 pt, `width` wide, at `position`.
-fn tall(style: RunStyleId, count: usize, width: f64, position: TablePosition) -> Block {
+pub(super) fn tall(style: RunStyleId, count: usize, width: f64, position: TablePosition) -> Block {
     let rows = (0..count).map(|_| row(style, 30.0)).collect();
     table_of(rows, width, Some(position)).into()
 }
 
 /// The report of a table laid out in the text, at this block of the body.
-fn in_the_text(block: usize) -> (String, String) {
+pub(super) fn in_the_text(block: usize) -> (String, String) {
     (
         format!("sections[0].blocks[{block}]"),
         IN_THE_TEXT.to_owned(),

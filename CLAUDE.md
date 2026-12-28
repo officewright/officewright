@@ -72,7 +72,7 @@ crates/
                         as Word draws them, and floating tables of the body, endnotes, headers
                         and footers drawn at their place with the paragraph after them, taking no
                         room, the lines of the body and of endnotes from that paragraph on going
-                        around them;
+                        around them, in the columns after its own too;
                         not yet: a floating table the page of its paragraph has no room for,
                         one without such a paragraph, in a table cell or with a footnote's
                         reference is laid out in the text, floating tables that may not
@@ -96,7 +96,8 @@ crates/
                         polygon, for lines, and past 1024 outline points on a page), on
                         each side the object allows that leaves them room, a
                         line's text filling its parts from left to right, or top and bottom;
-                        not yet: lines above the anchor paragraph, tables, the text of
+                        not yet: lines above the anchor paragraph and in the columns before
+                        its own, tables, the text of
                         footnotes, and the objects of headers, footers and footnotes, their
                         floating tables included) and text boxes,
                         inline or floating, with their paragraphs (insets, anchoring down the box,

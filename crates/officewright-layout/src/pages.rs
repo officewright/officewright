@@ -40,6 +40,8 @@ mod endnotes;
 #[cfg(test)]
 mod endnotes_tests;
 #[cfg(test)]
+mod float_column_tests;
+#[cfg(test)]
 mod float_table_tests;
 mod float_tables;
 mod footnotes;
@@ -2857,8 +2859,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 repeats.laid = None;
             }
             // Whether the page holds nothing else, and no notes going on from the page
-            // before, which leave the next page more room.
-            let empty = (repeated || self.area_is_empty()) && !self.holds_continued_notes();
+            // before or floating objects of a column before, which leave the next more room.
+            let at_top = self.area_is_empty();
+            let empty =
+                (repeated || at_top) && !self.holds_continued_notes() && !self.objects_reach_in();
             // The space below the paragraph above (design 8.6: a table has no
             // spacing of its own).
             let above = self
@@ -2906,8 +2910,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 prepared.put_under(current, above.and_then(|above| prepared.last_row(above)));
                 // A table whose start would run into a floating table starts below it, as
                 // those of `contract-usds-agile-task-order` after its floating tables would
-                // (a hypothesis, as no Word render shows one). What the piece would take
-                // tells, so that the band, which may be long, is laid out once.
+                // (a hypothesis, as no Word render shows one), and so does the part of one
+                // that goes on to a column a floating table of a column before reaches into.
+                // What the piece would take tells, so that the band, which may be long, is
+                // laid out once.
                 let mut piece_room;
                 let fits = |room: f64| block.is_none_or(|block| block <= room + EPSILON);
                 loop {
@@ -2921,7 +2927,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             flowed.section,
                         )?;
                     }
-                    let below = (pieces == 0)
+                    let below = ((pieces == 0 || at_top) && self.has_floating_tables())
                         .then(|| prepared.trial(current, Some(piece_room), flags))
                         .flatten()
                         .and_then(|trial| {
@@ -3235,7 +3241,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         } else {
             prepared.least(next)
         };
-        if above + least > room {
+        // They go below the floating tables of a column before that they or the least of the
+        // row would run into, as the start of a table does (a hypothesis).
+        let mut top = self.cursor;
+        while let Some(below) =
+            self.floating_table_met((top, top + above + least), prepared.edges())
+        {
+            top = below;
+        }
+        if above + least > room - (top - self.cursor) {
             // The line below the header rows was found through their cells all the same.
             self.table_budget = self
                 .table_budget
@@ -3249,9 +3263,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             );
             return Ok(false);
         }
+        // A row that stays on one page and is taller than it goes on past a column that an
+        // object of a column before leaves less room, and its header rows with it.
+        if prepared.cant_split(band) && !whole && self.objects_reach_in() {
+            return Ok(false);
+        }
         let Some(bands) = self.copy_header(repeats) else {
             return Ok(false);
         };
+        self.cursor = top;
         if repeats.page_field {
             self.fonts.report_once(
                 ReportKind::FeatureUnsupported,
@@ -4343,9 +4363,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
 
     /// Whether nothing moves text that does not fit in the current area further: it holds
     /// no text, nor notes going on from the area before, which leave the next more room (a
-    /// hypothesis, see `footnotes`).
+    /// hypothesis, see `footnotes`), and no floating object of a column before reaches into
+    /// it (`Pager::objects_reach_in`).
     fn area_is_bare(&self) -> bool {
-        self.area_is_empty() && !self.holds_continued_notes()
+        self.area_is_empty() && !self.holds_continued_notes() && !self.objects_reach_in()
     }
 
     /// The current area.
