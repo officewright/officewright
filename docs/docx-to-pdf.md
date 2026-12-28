@@ -5,10 +5,6 @@ does not do yet, and how to call it. Pages can differ from Word's most of all wh
 document uses something from [the list below](#not-laid-out-yet), but elsewhere too: lines
 and page breaks do not yet always fall where Word puts them.
 
-A pull request that adds something here, or takes a limit away, changes its line in this
-document, and the table in [README.md](../README.md) where the line moves from one column
-to another.
-
 ## What it lays out
 
 **Fonts.** The fonts the document embeds come first, then those you give, then the
@@ -51,10 +47,9 @@ and table cells stay, so a deleted paragraph leaves an empty line; the report na
 
 ## Not laid out yet
 
-The report names everything in these tables but two: table borders of several lines
-([#862](https://github.com/officewright/officewright/issues/862)) and the rows of a table in a
-table cell that move whole to the next page. It also names smaller differences that are not
-listed here, such as pictures in raised or lowered text, which are drawn on the baseline.
+The report names what a document uses of these tables, except where a line says otherwise. It
+also names smaller differences that are not listed here, such as pictures in raised or lowered
+text, which are drawn on the baseline.
 
 ### Files
 
@@ -62,6 +57,7 @@ listed here, such as pictures in raised or lowered text, which are drawn on the 
 |---|---|
 | DOC and RTF files | they are refused |
 | Files that need a password to open | they are refused |
+| Content that the document keeps as another file inside it (`w:altChunk`) | it is left out |
 
 ### Text
 
@@ -69,9 +65,12 @@ listed here, such as pictures in raised or lowered text, which are drawn on the 
 |---|---|
 | Right-to-left text (Arabic, Hebrew) | its letters in the wrong order |
 | Vertical text | text across the page |
+| Tracked changes (not in the report) | the text as if all changes were accepted |
 | Phonetic guides (ruby) | nothing: the text they stand over is left out too |
 | Automatic hyphenation | lines without hyphens |
 | The document grid, which sets the line height of many Chinese and Japanese documents | lines of the height of their fonts |
+| The space Word sets between Chinese or Japanese characters and Latin letters or digits, and punctuation that hangs past the edge (not in the report) | no space, and no punctuation past the edge |
+| Text fitted to a width, and two lines in one (not in the report) | plain text |
 | Borders around characters, and effects such as emboss, outline, shadow, glow, reflection and emphasis marks | plain text |
 
 ### Paragraphs and lists
@@ -80,8 +79,9 @@ listed here, such as pictures in raised or lowered text, which are drawn on the 
 |---|---|
 | Borders of several lines other than double ones | one line |
 | Borders in notes, and beside a paragraph (`w:bar`) | no border |
+| Indents that change sides on even pages (not in the report) | the indents of odd pages |
 | Frames and drop caps | the text in its place among the paragraphs |
-| List numbers in formats such as Hebrew letters or Chinese counting | decimal numbers |
+| List numbers in formats such as Hebrew letters or Japanese counting, and 0 and 10 to 19 in `chineseCountingThousand` | decimal numbers |
 | Picture bullets | the text of the list level |
 
 ### Pages, columns and notes
@@ -103,13 +103,13 @@ listed here, such as pictures in raised or lowered text, which are drawn on the 
 | What | What the PDF shows |
 |---|---|
 | Spacing between cells | cells side by side |
-| Borders of several lines other than double ones | one line |
+| Borders of several lines other than double ones, and inset, outset and 3-D ones (not in the report) | one line |
 | Diagonal borders in cells | none |
 | Right-to-left tables | columns from left to right |
 | Vertical text in cells | text across the cell |
 | The content of a cell merged into the one above | nothing |
 | Rows that a vertically merged cell ties together, across pages | the rows whole on the next page |
-| Rows of a table in a table cell, across pages | the rows whole on the next page, without repeated header rows |
+| Rows of a table in a table cell, across pages (not in the report) | the rows whole on the next page, without repeated header rows |
 | Floating tables that stand in a table cell, have no paragraph right after them or hold the reference of a footnote | the table in the text |
 | Floating tables that the rest of their page has no room for, where several stand before one paragraph or one is aligned at the foot of the page or of the margins | the tables in the text |
 | Floating tables of headers and footers that may not overlap | tables that may overlap |
@@ -121,10 +121,12 @@ listed here, such as pictures in raised or lowered text, which are drawn on the 
 | Floating pictures and text boxes in table cells | nothing |
 | Shapes other than lines and text boxes, charts, SmartArt and equations | nothing |
 | Groups of shapes and drawing canvases, with the pictures and text boxes in them | nothing |
-| WordArt, such as a "DRAFT" across the page | nothing |
+| Watermarks such as "DRAFT" and other WordArt in VML | nothing |
+| WordArt in DrawingML, as Word 2010 and later write it | its text, plain, in a box |
 | Text around floating objects: lines above the paragraph that anchors the object, tables, footnotes, and the objects of headers, footers and notes | text over or under the object |
 | Tables and floating objects in text boxes | nothing |
 | A chain of linked text boxes | all the text in the first |
+| Text boxes that grow with their text (not in the report) | boxes of the height stored in the document: the last lines may run over the text below |
 | Turned text boxes, and vertical text in them | upright boxes, text across |
 | Text boxes shaped other than as a rectangle | rectangles |
 | Columns in a text box | one column |
@@ -136,6 +138,8 @@ listed here, such as pictures in raised or lowered text, which are drawn on the 
 | Bitmaps, patterns and gradients inside EMF and WMF pictures | the lines, filled shapes and text of the picture; a grey box where it holds nothing else |
 | EMF and WMF pictures with text that cannot all be drawn, such as right-to-left text, or with text in a font with CFF outlines at the edge of a crop | a grey box |
 | Pictures in formats other than PNG, JPEG, EMF and WMF | a grey box |
+| Pictures cut to a shape, such as a round portrait | the whole picture, as a rectangle |
+| Pictures that are linked and not in the document | a grey box |
 | Outlines and colour adjustments of pictures | the plain picture |
 | What a crop cuts off a JPEG picture that is damaged or of a rare kind, or off pictures that would take too much time or memory to cut | hidden, but it can still be taken out of the PDF |
 
@@ -144,7 +148,6 @@ listed here, such as pictures in raised or lowered text, which are drawn on the 
 | What | What the PDF shows |
 |---|---|
 | Fields other than page numbers and page counts | the result stored in the document |
-| Drop-down lists of legacy forms | their chosen entry |
 | Check boxes of legacy forms | nothing |
 | Page numbers in table header rows repeated on later pages, or in a table row cut across pages | the number of one page |
 
@@ -183,6 +186,7 @@ limits, and the `LayoutReport` that comes back holds the notes.
 [cargo-c](https://github.com/lu-zero/cargo-c)) and installs it in the layout of a release
 archive. The example uses the fonts of a folder `fonts`, which must exist: a folder that
 cannot be read makes the conversion fail.
+[The C library](../README.md#the-c-library) in the README says how to compile and run it.
 
 ```c
 #include <stdio.h>

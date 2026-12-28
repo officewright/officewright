@@ -2,7 +2,7 @@
 
 Officewright converts Word documents (DOCX) to PDF without Microsoft Office or
 LibreOffice. It lays a document out by Word's own rules, with the aim that lines, tables
-and pages come out where Word puts them, and it reports what it draws otherwise.
+and pages come out where Word puts them, and it reports most of what it draws otherwise.
 
 It is for programs that have to turn documents into PDF where Word cannot run: on a Linux
 server, in a container, inside a product. It is a library written in Rust, with a C
@@ -14,16 +14,18 @@ PPTX and PDF files is the goal; [the roadmap](#roadmap) says what comes when.
 *Page 2 of a contract template of the United States Government (public domain), exported to
 PDF by Word and converted by Officewright.*
 
-> **Status: preview.** DOCX to PDF is in the main branch and in no release yet: build it
-> from source. The release 0.1.0 writes PDF files from plain text only. Until 1.0 the
-> library's interface may change from one version to the next.
+> **Status: preview**, for trying it out. It is not ready for production use, and pages can
+> differ from Word's. DOCX to PDF is in the main branch and in no release yet: build it from
+> source. The release 0.1.0 writes PDF files from plain text only. Until 1.0 the library's
+> interface may change from one version to the next.
 >
 > **Free in production** for individuals with non-commercial purposes, non-profits,
 > educational institutions and organizations with less than USD 1M in annual revenue, as long
-> as they do not offer Officewright to others as a document library, SDK, API, command-line
-> tool or hosted service, and their product credits it. Everyone else needs a commercial
-> license for production; developing, testing and evaluating with it is free for all. The
-> terms are under [License](#license).
+> as they do not offer Officewright or its functionality to others as a document library,
+> SDK, API, command-line tool or hosted service, and their product credits it. Everyone else
+> needs a [commercial license](COMMERCIAL.md) for production, which is not on sale yet.
+> Developing, testing and evaluating with it is free for all. The terms are under
+> [License](#license).
 
 Officewright is a source-available alternative to Spire.Office and Aspose. It is not
 affiliated with, endorsed by or connected to the makers of either product; the
@@ -79,35 +81,43 @@ report, and the options for fonts.
 | | Does | Partly | Not yet |
 |---|---|---|---|
 | **Files** | DOCX, DOCM, DOTX, DOTM | tracked changes, shown as accepted | DOC, RTF, files with a password; XLSX, PPTX |
-| **Text** | embedded, given and installed fonts, substitutes for missing ones, kerning and ligatures, Word's line breaks, underline, highlight, links | Chinese and Japanese text, without the document grid | right-to-left and vertical text, hyphenation, phonetic guides, effects such as shadow and outline |
+| **Text** | embedded, given and installed fonts, substitutes for missing ones, kerning and ligatures, Word's line breaks, underline, highlight, links | Chinese and Japanese text, without the document grid | right-to-left and vertical text, hyphenation, phonetic guides, effects such as shadow and outline, check boxes of legacy forms |
 | **Paragraphs** | spacing, indents, tabs, lists, borders, shading, keeping lines and paragraphs together | borders of three lines or of two unequal ones | drop caps and frames |
 | **Pages** | sections, headers, footers, page numbers, columns, footnotes, endnotes | columns that share a page with another section, footnotes in columns | mirrored margins, page borders, line numbers, text centred on the page's height |
-| **Tables** | column widths fitted as Word does, merged cells, borders, shading, tables in tables, rows cut across pages, repeated header rows | floating tables, rows that a merged cell ties together | spacing between cells, right-to-left tables, vertical text in cells |
-| **Pictures and shapes** | PNG, JPEG, EMF and WMF, cropped, in the line or floating with text around them; text boxes; lines | turned pictures, EMF and WMF with bitmaps or gradients inside | other shapes, groups of shapes, charts, SmartArt, WordArt, equations |
+| **Tables** | column widths fitted as Word does, merged cells, borders, shading, tables in tables, rows cut across pages, repeated header rows | floating tables, rows that a merged cell ties together, tables in tables across pages, borders of three lines or of two unequal ones | spacing between cells, right-to-left tables, vertical text in cells |
+| **Pictures and shapes** | PNG, JPEG, EMF and WMF, cropped, in the line or floating with text around them; text boxes; lines | turned pictures, EMF and WMF with bitmaps or gradients inside | floating pictures and text boxes in table cells, other shapes, groups of shapes, charts, SmartArt, WordArt, equations |
 
-The report that each conversion gives names every font that was substituted and, but for two
-things, what the document uses of the last two columns.
-[The full list](docs/docx-to-pdf.md#not-laid-out-yet) says for each what is drawn instead.
+The report that each conversion gives names every font that was substituted and most of what
+is drawn otherwise than in Word. [The full list](docs/docx-to-pdf.md#not-laid-out-yet) says
+what is drawn instead, and what the report does not name.
 
-Every change to the library is compared with Word's own pages of more than 400 documents. 26
-of them are business documents of public authorities. 19 of these have as many pages as in
-Word, the same text in the same order, and at least 95 % of the lines as Word breaks them.
+Every change to the library is compared with Word's own pages of more than 400 documents,
+most of them written to show one rule of Word each. 26 are business documents of public
+authorities; 19 of these have as many pages as in Word, the same text in the same order, and
+at least 95 % of the lines as Word breaks them.
 
 It also writes PDF files from plain text; see [docs/text-to-pdf.md](docs/text-to-pdf.md).
 
 ## The C library
 
-Each release publishes `officewright-<version>-<target>.tar.gz` (`.zip` on Windows) for
-Linux (x86_64 and aarch64 glibc, x86_64 musl), Windows (x86_64, aarch64) and macOS
-(x86_64, aarch64), with `include/officewright.h`, the shared and static library and
+Each [release](https://github.com/officewright/officewright/releases) publishes
+`officewright-<version>-<target>.tar.gz` (`.zip` on Windows) for Linux (x86_64 and aarch64
+glibc, x86_64 musl), Windows (x86_64, aarch64) and macOS (x86_64, aarch64), with
+`include/officewright.h`, the shared and static library and
 `lib/pkgconfig/officewright.pc`, which works wherever the archive is unpacked. The Linux
 libraries need glibc 2.28 or newer; the musl libraries need musl and libgcc at run time
 (`apk add libgcc` on Alpine), also when linked statically.
+
+The library of 0.1.0 writes PDF files from plain text only. For DOCX build it from source:
+`scripts/install-capi.sh /path/to/officewright` installs the same files.
 
 ```sh
 export PKG_CONFIG_PATH=/path/to/officewright/lib/pkgconfig
 cc letter.c $(pkg-config --cflags --libs officewright) -o letter
 ```
+
+To run the program, put `/path/to/officewright/lib` on the library path (`LD_LIBRARY_PATH` on
+Linux) or link the static library.
 
 Every function that writes a file also has an in-memory variant
 (`ow_pdf_document_save_bytes`), and any language with a C FFI can load the shared
@@ -118,6 +128,8 @@ library; `tests/ffi-python` does it with Python's `ctypes`.
 1. DOCX to PDF, compared with Word: in progress, in the main branch.
 2. XLSX and PPTX, read and written; PDF, read, with its text.
 3. Packages for .NET, Python, Node, Java, Go and WebAssembly.
+
+The older formats DOC, XLS and PPT, and RTF, have no place in this order yet.
 
 [CHANGELOG.md](CHANGELOG.md) lists what each release has.
 
