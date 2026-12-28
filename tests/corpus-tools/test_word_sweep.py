@@ -52,6 +52,28 @@ class Placing(unittest.TestCase):
             self.assertEqual(4 < full < 18, whole, full)
             self.assertTrue(whole or full == 0)
 
+    def test_the_families_that_scan_name_their_steps(self):
+        """In a group with small steps some scans are held out whole, never the most of them;
+        the groups without steps are those of coarse values or of one scan."""
+        named = {}
+        for number in run.FAMILIES:
+            groups = run.family(number).groups()
+            for group in groups:
+                if group.steps:
+                    named.setdefault(number, set()).add(group.name)
+                    scans = {}
+                    for item in sweep.place_cache(number, groups)[group.name]:
+                        same = tuple(v for v in item.case.params if v[0] not in group.steps)
+                        scans.setdefault(same, set()).add(item.scan_held_out)
+                    self.assertTrue(all(len(v) == 1 for v in scans.values()), group.name)
+                    held = sum(True in v for v in scans.values())
+                    self.assertLessEqual(held, len(scans) / 2, group.name)
+                    if len(scans) > 6:
+                        self.assertGreater(held, 0, group.name)
+        self.assertEqual(named, {1: {"share", "quart", "size"}, 5: {"main14", "main15"},
+                                 6: {"hang", "squeeze"},
+                                 8: {"b12", "b14", "b15", "low15", "c14", "c15"}})
+
     def test_the_placement_is_of_the_groups_asked_for(self):
         for n in range(100):
             self.assertEqual(list(sweep.place_cache(9, [sweep.Group(f"g{n}", plain(1))])),
@@ -312,9 +334,8 @@ class Reading(unittest.TestCase):
             (self.pdfs / f"{name}.pdf").write_bytes(b"")
             self.record(name, json.dumps({"sha256": entry["sha256"]}))
 
-    def record(self, name, content):
-        # Windows PowerShell writes UTF-8 with a byte order mark.
-        (self.pdfs / f"{name}.json").write_text(content, "utf-8-sig")
+    def record(self, name, content, encoding="utf-8"):
+        (self.pdfs / f"{name}.json").write_text(content, encoding)
 
     def pages(self, pdf):
         if pdf.stem in self.damaged:
@@ -345,6 +366,7 @@ class Reading(unittest.TestCase):
                  "the PDF was made from another document than the manifest's"),
                 ("{", "the record beside the PDF cannot be read"),
                 ("[]", "the record beside the PDF cannot be read"),
+                ('{"name": "S9-one-b01"}', "the record beside the PDF cannot be read"),
                 (None, "the PDF has no record beside it")):
             if content is None:
                 (self.pdfs / "S9-one-b01.json").unlink()
@@ -354,6 +376,39 @@ class Reading(unittest.TestCase):
             self.assertEqual((code, self.errors(table)), (1, {f"S9-one-b01: {why}"}))
             self.assertFalse(any("measured" in row for row in table["cases"].values()))
         self.assertEqual(self.read(records=False)[0], 0)
+
+    def test_a_record_may_begin_with_a_byte_order_mark(self):
+        # make-reference.ps1 writes none; other programs of Windows do.
+        sha256 = self.manifest["documents"]["S9-one-b01"]["sha256"]
+        self.record("S9-one-b01", json.dumps({"sha256": sha256}), "utf-8-sig")
+        self.assertEqual(self.read()[0], 0)
+
+    def test_copies_that_differ_fail_the_command(self):
+        with mock.patch.object(self.Family, "measure",
+                               lambda params, pages, seen=[]: seen.append(1) or len(seen)):
+            code, table = self.read()
+        self.assertEqual(code, 1)
+        self.assertEqual({len(row["copies_differ"]) for row in table["cases"].values()}, {2})
+
+    def test_the_command_hands_on_what_it_is_given(self):
+        """main: the folders, the families (all unless named), those whose held-out numbers are
+        shown (none unless named) and whether the PDFs have records (yes unless told)."""
+        calls = []
+        for name in ("read", "write", "check"):
+            patch = mock.patch.object(run, name, lambda *a, name=name: calls.append((name, a)) or 7)
+            patch.start()
+            self.addCleanup(patch.stop)
+        every = list(run.FAMILIES)
+        for arguments, expected in (
+                (["read", "p", "t"], ("read", (Path("p"), Path("t"), every, set(), True))),
+                (["read", "p", "t", "--no-records", "--family", "3", "--family", "2",
+                  "--held-out", "2"], ("read", (Path("p"), Path("t"), [2, 3], {2}, False))),
+                (["write", "o"], ("write", (Path("o"), every))),
+                (["write", "o", "--family", "8"], ("write", (Path("o"), [8]))),
+                (["check", "t"], ("check", (Path("t"),)))):
+            with mock.patch.object(sys, "argv", ["run.py", *arguments]):
+                self.assertEqual(run.main(), 7)
+            self.assertEqual(calls.pop(), expected)
 
     def test_a_damaged_pdf_costs_its_own_cases_only(self):
         self.Family.made = [sweep.Group("one", plain(3)), sweep.Group("two", plain(2))]
@@ -407,6 +462,13 @@ class KnownHeight(unittest.TestCase):
         self.assertEqual(family2.check({"S2-1": self.row(single)}), (1, []))
         # The first and the last baseline may each be half a dot off, over eleven pitches.
         self.assertEqual(family2.check({"S2-1": self.row(single + 0.12 / 11)}), (1, []))
+        # The formula's height is known to a hundred and eighth of a dot in an em: at 72 pt that
+        # is a dot more over eleven pitches than the baselines' own.
+        height = family2.known_heights()["Calibri"]
+        slack = 0.12 / 11 + 0.12 / 9 / 12 * 72
+        for off, wrong in ((0.98, 0), (1.05, 1)):
+            row = self.row(height * 72 + slack * off, size=72)
+            self.assertEqual(len(family2.check({"S2-1": row})[1]), wrong, off)
         # Every line a dot too tall, or a quarter of one; a multiple that leaves the line gap, a
         # fifth, alone.
         for row in (self.row(single + 0.12), self.row(single + 0.03),
@@ -455,8 +517,8 @@ class Markup(unittest.TestCase):
     """What the documents hold is what the parameters of the tables say."""
 
     def cases(self, number: int, every: int):
-        """(group, parameters, the case's block elements, its section) of every so many cases,
-        read back from the documents of copy A."""
+        """(group, parameters, the case's block elements, its section, the document's footnotes
+        by their ids) of every so many cases, read back from the documents of copy A."""
         found = []
         for _, copy, items, options in sweep.documents(number, run.family(number).groups()):
             if copy != "a":
@@ -465,6 +527,10 @@ class Markup(unittest.TestCase):
             package = zipfile.ZipFile(io.BytesIO(
                 sweep.rules.package(sweep.document("S", "test", chunk, options))))
             body = list(ET.fromstring(package.read("word/document.xml")).find(f"{W}body"))
+            notes = {}
+            if "word/footnotes.xml" in package.namelist():
+                notes = {note.get(f"{W}id"): note
+                         for note in ET.fromstring(package.read("word/footnotes.xml"))}
             by_label, open_cases, blocks = {i.label: i for i in chunk}, [], None
             for element in body:
                 words = "".join(t.text or "" for t in element.iter(f"{W}t"))
@@ -476,7 +542,8 @@ class Markup(unittest.TestCase):
                 section = element if element.tag == f"{W}sectPr" else element.find(
                     f"{W}pPr/{W}sectPr")
                 if section is not None:
-                    found += [(i.group, dict(i.case.params), b, section) for i, b in open_cases]
+                    found += [(i.group, dict(i.case.params), b, section, notes)
+                              for i, b in open_cases]
                     open_cases = []
             self.assertEqual((by_label, open_cases), ({}, []))
         self.assertGreater(len(found), 100)
@@ -485,7 +552,7 @@ class Markup(unittest.TestCase):
     def test_family_1(self):
         family = run.family(1)
         scans = collections.defaultdict(list)
-        for group, p, [paragraph], _ in self.cases(1, 7):
+        for group, p, [paragraph], *_ in self.cases(1, 7):
             words = "".join(t.text for t in paragraph.iter(f"{W}t"))
             self.assertEqual(value(paragraph, "pPr/jc"), "both")
             self.assertEqual(value(paragraph, "pPr/ind", "right"), str(p["right"]), p)
@@ -513,7 +580,7 @@ class Markup(unittest.TestCase):
             self.assertTrue(min(overs) < limit < max(overs), (n, limit, overs))
 
     def test_family_2(self):
-        for group, p, blocks, section in self.cases(2, 5):
+        for group, p, blocks, section, _ in self.cases(2, 5):
             self.assertEqual(value(section, "pgMar", "top"), str(p.get("top", 1440)))
             count = 0
             for paragraph in blocks:
@@ -535,7 +602,7 @@ class Markup(unittest.TestCase):
 
     def test_family_3(self):
         kinds = set()
-        for group, p, blocks, _ in self.cases(3, 3):
+        for group, p, blocks, *_ in self.cases(3, 3):
             self.assertEqual(["".join(t.text or "" for t in blocks[k].iter(f"{W}t"))
                               for k in (0, -1)], ["Bef", "Aft"])
             tested = blocks[1]
@@ -570,7 +637,7 @@ class Markup(unittest.TestCase):
     def test_family_4(self):
         styles = {"caps": (True, None), "super": (False, "superscript"),
                   "sub": (False, "subscript"), "capsuper": (True, "superscript")}
-        for group, p, [paragraph], _ in self.cases(4, 5):
+        for group, p, [paragraph], *_ in self.cases(4, 5):
             self.assertEqual(group, f"m{p['mode']}")
             first, piece, last = paragraph.findall(f"{W}r")
             for r in (first, piece, last):
@@ -579,6 +646,382 @@ class Markup(unittest.TestCase):
                 self.assertEqual((r.find(f"{W}rPr/{W}smallCaps") is not None,
                                   value(r, "rPr/vertAlign")),
                                  styles[p["kind"]] if r is piece else (False, None))
+
+
+    @staticmethod
+    def words(element) -> str:
+        return "".join(t.text or "" for t in element.iter(f"{W}t"))
+
+    @staticmethod
+    def on(element, path: str) -> bool:
+        """Whether a toggle of w:pPr is on."""
+        found = element.find("/".join(W + part for part in path.split("/")))
+        return found is not None and found.get(f"{W}val") not in ("0", "false")
+
+    def points(self, paragraph, name: str) -> float:
+        return int(paragraph.find(f"{W}pPr/{W}spacing").get(W + name, 0)) / 20
+
+    def test_family_5_the_room_below_the_line(self):
+        for group, p, blocks, _, notes in self.cases(5, 7):
+            if "room" not in p:
+                continue
+            used, after = 0.0, blocks[0]
+            for block in blocks:
+                tested = block
+                if "Body" in self.words(block):
+                    break
+                self.assertEqual(value(block, "pPr/spacing", "lineRule"), "exact")
+                used += self.points(block, "line")
+            self.assertEqual(tested.tag == f"{W}tbl", p["table"])
+            if p["table"]:
+                [tested] = tested.findall(f"{W}tr/{W}tc/{W}p")
+            self.assertEqual([self.on(tested, f"pPr/{name}")
+                              for name in ("widowControl", "keepLines", "keepNext")],
+                             [p["widow"], p["keep_lines"], p["keep_next"]], p)
+            # The line that holds the reference, and the notes.
+            line, ids = 1, []
+            for element in tested.iter():
+                line += element.tag == f"{W}br"
+                if element.tag == f"{W}footnoteReference":
+                    ids.append((line, element.get(f"{W}id")))
+            self.assertEqual([at for at, _ in ids], [p["ref_line"]], p)
+            self.assertEqual(self.words(tested).count("Body"), p["para_lines"])
+            [note] = notes[ids[0][1]].findall(f"{W}p")
+            self.assertEqual(self.words(note).count("Note"), p["note_lines"])
+            self.assertEqual([self.points(note, "before"), self.points(note, "after"),
+                              self.on(note, "pPr/widowControl")],
+                             [p["note_before"], p["note_after"], p["note_widow"]])
+            self.assertEqual(value(note, "pPr/rPr/sz"), "16" if p["note_size"] == 8 else None)
+            earlier = [r.get(f"{W}id") for b in blocks[:-1] if b is not tested
+                       for r in b.iter(f"{W}footnoteReference")]
+            earlier = [i for i in earlier if i != ids[0][1]]
+            self.assertEqual([self.words(notes[i]).count("Prior") for i in earlier],
+                             [p["prior_lines"]] * p["prior"], p)
+            # A4 less its margins; the label's line; Calibri's separator of 11 pt and notes of
+            # 10 pt, 1.2207 of their size high.
+            room = 841.9 - 144 - 12 - used - 12 * p["ref_line"]
+            if earlier:
+                room -= (11 + 10 * p["prior"] * p["prior_lines"]) * 1.2207
+            self.assertAlmostEqual(room, p["room"], delta=0.06, msg=p)
+
+    def test_family_5_the_business_documents(self):
+        family = run.family(5)
+        seen = set()
+        for group, p, blocks, section, notes in self.cases(5, 3):
+            if "change" not in p:
+                continue
+            base = family.DE if p["document"] == "de" else family.EL
+            have = {**base, **family.CHANGES[p["change"]]}
+            seen.add(p["change"])
+            counted = re.fullmatch(r"(note|para)_(\d)_lines?(?:_ref_(\d))?", p["change"])
+            if counted:
+                kind, count, line = counted.groups()
+                self.assertEqual(have[f"{kind}_lines"], int(count), p)
+                self.assertEqual(have["ref_line"], int(line) if line else
+                                 base["ref_line"] if kind == "note" else 1, p)
+            tested = next(b for b in blocks if "Body" in self.words(b))
+            place = blocks.index(tested)
+            self.assertEqual((self.points(tested, "before"), self.points(tested, "after"),
+                              value(tested, "pPr/jc"), self.on(tested, "pPr/widowControl")),
+                             (have["para_before"], have["para_after"], have["para_jc"],
+                              have["widow"]), p)
+            self.assertEqual(value(tested, "pPr/ind", "left"),
+                             str(have["para_indent"]) if have["para_indent"] else None)
+            self.assertEqual("\u2610" in self.words(tested), have["box"])
+            [mine] = tested.iter(f"{W}footnoteReference")
+            before = [e.tag for e in tested.iter()]
+            before = before[:before.index(f"{W}footnoteReference")]
+            self.assertEqual(before.count(f"{W}br") + 1, have["ref_line"], p)
+            [note] = notes[mine.get(f"{W}id")].findall(f"{W}p")
+            self.assertEqual((self.words(note).count("Note"), self.points(note, "before"),
+                              value(note, "pPr/jc"), self.on(note, "pPr/widowControl"),
+                              value(note, "pPr/ind", "hanging")),
+                             (have["note_lines"], have["note_before"], have["note_jc"],
+                              have["note_widow"], "720" if have["note_hang"] else None), p)
+            # What is free between the line with the reference and the separator: lines of Times
+            # New Roman, 1.1499 of the size high, the box's font 15.6 pt, and between two
+            # paragraphs the larger of the two spaces.
+            used, space = 12.0, 0.0
+            for block in blocks[:place]:
+                used += max(space, self.points(block, "before"))
+                exact = value(block, "pPr/spacing", "lineRule") == "exact"
+                used += self.points(block, "line") if exact else 12 * 1.1499
+                space = self.points(block, "after")
+            used += max(space, have["para_before"])
+            used += (15.6 if have["box"] else 12 * 1.1499) \
+                + (have["ref_line"] - 1) * 12 * 1.1499
+            for reference in (r for b in blocks[:place] for r in b.iter(f"{W}footnoteReference")):
+                [prior] = notes[reference.get(f"{W}id")].findall(f"{W}p")
+                used += (self.points(prior, "before")
+                         + 10 * 1.1499 * self.words(prior).count("Prior"))
+            top = int(section.find(f"{W}pgMar").get(f"{W}top")) / 20
+            low = int(section.find(f"{W}pgMar").get(f"{W}bottom")) / 20
+            page = int(section.find(f"{W}pgSz").get(f"{W}h")) / 20
+            if p["variant"] == "footer":
+                # The footer: 709 twips from the edge, 18 pt before a line of 12 pt.
+                self.assertIsNotNone(section.find(f"{W}footerReference"))
+                low = 709 / 20 + 18 + 12 * 1.1499
+            self.assertAlmostEqual(page - low - top - used - 12 * 1.1499, p["free"], delta=0.2,
+                                   msg=p)
+        self.assertGreater(len(seen), 25)
+
+    def test_family_6(self):
+        for group, p, [paragraph], *_ in self.cases(6, 5):
+            text = self.words(paragraph)
+            right = int(value(paragraph, "pPr/ind", "right"))
+            flags = [self.on(paragraph, f"pPr/{name}")
+                     for name in ("overflowPunct", "autoSpaceDE", "autoSpaceDN")]
+            sizes = {bool(run.family(6).han(self.words(r)[0])): int(value(r, "rPr/sz")) / 2
+                     for r in paragraph.findall(f"{W}r")}
+            if group == "size":
+                self.assertEqual(flags, [True, p["de"], p["dn"]], p)
+                self.assertEqual(sizes, {True: p["han"], False: p["other"]}, p)
+                self.assertRegex(text, f"^(?:[\u4e00-\u9fff]{p['sign']}){{2,3}}[\u4e00-\u9fff]$")
+                self.assertEqual({value(r, "rPr/rFonts", "ascii") for r in paragraph.iter(f"{W}r")},
+                                 {p["latin"]})
+                # A Latin character is about half an em wide, a gap a quarter of one at most:
+                # the line fits on the page.
+                pairs = text.count(p["sign"])
+                self.assertLess((pairs + 1) * p["han"] + pairs * p["other"] * 0.51
+                                + pairs * max(p["han"], p["other"]) / 2, 451.3, p)
+            elif group in ("hang", "squeeze"):
+                self.assertEqual((flags, value(paragraph, "pPr/jc")),
+                                 ([p["hang"], True, True], p["jc"]))
+                self.assertEqual(set(sizes.values()), {12})
+                marks = [k for k, c in enumerate(text[:21]) if not run.family(6).han(c)]
+                self.assertEqual((marks, text[20]), ([p["inner"], 20] if "inner" in p else [20],
+                                                     p["mark"]))
+                # The comma inside is the mark's own character.
+                self.assertEqual({text[k] for k in marks}, {p["mark"]})
+                # 21 characters of 12 pt, on a line of 9026 twips less the indent.
+                self.assertEqual(21 * 240 - (9026 - right), p["over"], p)
+            else:
+                self.assertEqual((right, value(paragraph, "pPr/jc")), (p["right"], "both"))
+
+    def test_family_6_what_is_compressed(self):
+        """The groups with a mark at the line's end, by the document's setting."""
+        found = {}
+        for name, copy, items, options in sweep.documents(6, run.family(6).groups()):
+            if copy != "alone":
+                package = zipfile.ZipFile(io.BytesIO(
+                    sweep.rules.package(sweep.document("S", "test", items[:1], options))))
+                settings = ET.fromstring(package.read("word/settings.xml"))
+                found.setdefault(items[0].group, set()).add(
+                    value(settings, "characterSpacingControl"))
+        self.assertEqual(found, {"size": {"doNotCompress"}, "hang": {"doNotCompress"},
+                                 "just": {"doNotCompress"}, "squeeze": {"compressPunctuation"}})
+        inner = [p for _, p, *_ in self.cases(6, 1) if "inner" in p]
+        self.assertEqual({(p["hang"], p["jc"]) for p in inner},
+                         {(hang, jc) for hang in (True, False) for jc in ("left", "both")})
+        overs = {p["over"] for p in inner}
+        # A half and a whole mark, and one and a half and two with the comma inside.
+        for limit in (120, 240, 360, 480):
+            self.assertTrue(any(limit - 13 < v < limit for v in overs), limit)
+            self.assertTrue(any(limit < v < limit + 13 for v in overs), limit)
+
+    def test_the_mode_a_groups_name_ends_with(self):
+        for number in (5, 6, 7, 8):
+            read = {}
+            for _, _, items, options in sweep.documents(number, run.family(number).groups()):
+                group = items[0].group
+                if group in read:
+                    continue
+                package = zipfile.ZipFile(io.BytesIO(
+                    sweep.rules.package(sweep.document("S", "test", items[:1], options))))
+                settings = ET.fromstring(package.read("word/settings.xml"))
+                read[group] = [e.get(f"{W}val") for e in settings.iter(f"{W}compatSetting")
+                               if e.get(f"{W}name") == "compatibilityMode"]
+            for group, modes in read.items():
+                named = re.search(r"1[1245]$", group)
+                # A document without the setting is in mode 12.
+                self.assertIn(modes, [[named[0]]] + [[]] * (named[0] == "12") if named
+                              else [["14"], ["15"]], group)
+
+    def test_family_7(self):
+        for group, p, blocks, *_ in self.cases(7, 5):
+            def of(name):
+                return next(e for b in blocks for e in b.iter(f"{W}p") if name in self.words(e))
+            b = of("Bline")
+            self.assertEqual(self.points(b, "before"), p["before"])
+            breaks = [e.get(f"{W}type") for e in b.iter(f"{W}br")]
+            if p["part"] == "lead":
+                self.assertEqual(breaks, {"page": ["page"], "two": ["page", "page"],
+                                          "column": ["column"], "line": [None],
+                                          "spaces": ["page"]}[p["breaks"]] + [None], p)
+                self.assertEqual(self.words(b).startswith("   "), p["breaks"] == "spaces")
+                self.assertEqual({
+                    "list": value(b, "pPr/numPr/numId"), "plain": b.find(f"{W}pPr/{W}ind") is None,
+                    "hanging": value(b, "pPr/ind", "hanging"),
+                    "first": value(b, "pPr/ind", "firstLine")}[p["kind"]],
+                    {"list": "1", "plain": True, "hanging": "504", "first": "360"}[p["kind"]], p)
+                self.assertEqual(self.points(of("Aline"), "after"), p["after"])
+                above = sum(self.points(x, "line") for x in blocks[:blocks.index(b)])
+                self.assertAlmostEqual(above, {"middle": 24, "bottom": 697.9 - 12 - 4}[p["place"]],
+                                       delta=0.06)
+                continue
+            extra = p["extra"]
+            place = next(k for k, x in enumerate(blocks) if b in x.iter(f"{W}p"))
+            a = [e for x in blocks[:place] for e in x.iter(f"{W}p")][-1]
+            self.assertEqual(self.words(a), "" if extra == "empty" else "Aline talo")
+            self.assertEqual(self.points(a, "after"), p["after"])
+            self.assertEqual([self.on(x, "pPr/contextualSpacing") for x in (a, b)],
+                             [extra in ("ctx_a", "ctx_both"), extra in ("ctx_b", "ctx_both")])
+            self.assertEqual([value(a, "pPr/spacing", "afterAutospacing"),
+                              value(b, "pPr/spacing", "beforeAutospacing")],
+                             ["1" if extra in ("auto_a", "auto_both") else None,
+                              "1" if extra in ("auto_b", "auto_both") else None])
+            self.assertEqual(blocks[place - 1].tag == f"{W}tbl", extra == "table")
+            ends = extra == "br_end"
+            self.assertEqual((self.on(b, "pPr/pageBreakBefore"), breaks,
+                              [e.get(f"{W}type") for e in a.iter(f"{W}br")],
+                              a.find(f"{W}pPr/{W}sectPr") is not None),
+                             (p["start"] == "pbb", ["page"] if p["start"] == "br" and not ends
+                              else [], ["page"] if ends else [], p["start"] == "section"), p)
+            if p["start"] == "flow":
+                # The space after a paragraph in a cell belongs to the table's row.
+                row = p["after"] if extra == "table" else 0
+                self.assertAlmostEqual(12 + self.points(blocks[0], "line") + 12 + row, 697.9 - 4,
+                                       delta=0.06, msg=p)
+
+    def test_family_7_asks_modes_11_and_12_with_unequal_spaces(self):
+        """A in a table and a break that ends A: "none" and "the larger less the smaller" both
+        give nothing where the spaces are equal."""
+        pairs = collections.defaultdict(set)
+        for group, items in sweep.place_cache(7, run.family(7).groups()).items():
+            for p in (dict(i.case.params) for i in items):
+                if group[-2:] in ("11", "12") and p.get("extra") in ("table", "br_end"):
+                    pairs[group[-2:], p["start"], p["extra"]].add((p["after"], p["before"]))
+        self.assertEqual(len(pairs), 8)
+        for key, found in pairs.items():
+            self.assertLessEqual({(0, 24), (10, 24), (24, 10)}, found, key)
+
+    def test_family_8_tables(self):
+        for group, p, blocks, *_ in self.cases(8, 3):
+            tables = [b for b in blocks if b.tag == f"{W}tbl"]
+            if p["series"] == "b" and p["obj"] != "table":
+                self.assertEqual(tables, [])
+                continue
+            self.assertEqual(len(tables), 2 if p.get("kind") == "two" else 1, p)
+            place = tables[0].find(f"{W}tblPr/{W}tblpPr")
+            wide = int(value(tables[0], "tblGrid/gridCol", "w"))
+            heights = [int(value(r, "trPr/trHeight")) for r in tables[0].findall(f"{W}tr")]
+            border = value(tables[0], "tblPr/tblBorders/top", "sz")
+            if p["series"] == "a":
+                x = place.get(f"{W}tblpXSpec") or int(place.get(f"{W}tblpX"))
+                self.assertEqual(
+                    (place.get(f"{W}vertAnchor"), place.get(f"{W}horzAnchor"), x,
+                     int(place.get(f"{W}tblpY")), border), (p["v"], p["h"], p["x"], p["y"],
+                                                            str(p["border"])), p)
+                self.assertEqual([int(place.get(f"{W}{n}FromText", 0))
+                                  for n in ("left", "right", "top", "bottom")],
+                                 [p["dist"], p["dist"], p["top"], p["bottom"]])
+                self.assertEqual(value(tables[0], "tblPr/tblCellMar/left", "w"), str(p["cm"]))
+                indent = value(tables[0], "tblPr/tblInd", "w")
+                self.assertEqual(indent, None if p["tbl_ind"] is None else str(p["tbl_ind"]))
+                self.assertEqual(value(tables[0], "tblPr/tblW", "type"), p["width"])
+                after = blocks[blocks.index(tables[0]) + 1]
+                self.assertEqual((self.points(after, "before") * 20, self.points(after, "line")
+                                  * 20), (p["before"], p["line"]))
+            elif p["series"] == "b":
+                # The free width: the text's 9026 twips less the table and its distance.
+                self.assertEqual(9026 - wide - p["dist"] * (2 if p["side"] == "both" else 1)
+                                 - p["other"], p["free"], p)
+            elif p["series"] == "c":
+                self.assertEqual((heights, int(place.get(f"{W}tblpY")), border),
+                                 ([400] * (p["rows"] - 1) + [p["last"]], p["y"],
+                                  str(p["border"])))
+            elif p["kind"] == "two":
+                second = tables[1].find(f"{W}tblPr/{W}tblpPr")
+                self.assertEqual([int(second.get(W + n)) - int(place.get(W + n))
+                                  for n in ("tblpX", "tblpY")], [p["dx"], p["dy"]])
+                self.assertEqual([value(t, "tblPr/tblOverlap") or "" for t in tables],
+                                 [p["over_a"], p["over_b"]])
+            else:
+                # The foot of the rows against that of the body, 13958 twips below its top.
+                above = 240 + sum(
+                    self.points(b, "line") * 20 * (len(list(b.iter(f"{W}t"))) or 1)
+                    for b in blocks[:blocks.index(tables[0])])
+                y = int(place.get(f"{W}tblpY"))
+                top = {"text": above, "margin": y, "page": y - 1440}[p["v"]]
+                self.assertEqual(top + sum(heights) - 13958, p["past"], p)
+
+    def test_family_8_distances_above_and_below(self):
+        found = set()
+        for group, p, blocks, *_ in self.cases(8, 1):
+            if p["series"] == "a" and p["top"] != p["bottom"]:
+                place = next(b for b in blocks if b.tag == f"{W}tbl").find(
+                    f"{W}tblPr/{W}tblpPr")
+                self.assertEqual([int(place.get(f"{W}{n}FromText", 0)) for n in ("top", "bottom")],
+                                 [p["top"], p["bottom"]], p)
+                found.add((p["top"], p["bottom"]))
+        self.assertGreater(len(found), 1)
+
+    def test_family_8_tells_the_plausible_limits_apart(self):
+        items = [dict(i.case.params) for group in
+                 sweep.place_cache(8, run.family(8).groups()).values() for i in group]
+        def near(values, limit, reach):
+            return any(limit - reach <= v < limit for v in values) \
+                and any(limit < v <= limit + reach for v in values)
+        # Two tables that may not overlap, the first 3000 wide and 1200 tall: its box, with
+        # one distance from text (180) and with both.
+        for mode, reach in ((15, 5), (14, 10)):
+            pairs = [p for p in items if p.get("kind") == "two" and p["mode"] == mode
+                     and p["v"] == "page" and p["wide"] == 3000
+                     and (p["over_a"], p["over_b"]) == ("never", "never")]
+            for limit in (3000, 3180, 3360):
+                self.assertTrue(near([p["dx"] for p in pairs if not p["dy"]], limit, reach), limit)
+            self.assertTrue(near([p["dy"] for p in pairs if not p["dx"]], 1200,
+                                 reach * 2), mode)
+        # The least room from 5 to 23 pt, in steps of 1 pt, 2 pt beside tables.
+        for obj, side, dist, step in (
+                ("picture", "right", 0, 20), ("picture", "right", 180, 20),
+                ("textbox", "right", 0, 20), ("picture", "left", 0, 20),
+                ("picture", "both", 0, 20), ("table", "right", 180, 40),
+                ("table", "left", 0, 40), ("table", "both", 0, 40)):
+            rooms = sorted({p["free"] for p in items if p["series"] == "b" and p["size"] == 11
+                            and (p["obj"], p["side"], p["dist"], p["mode"], p["ind"])
+                            == (obj, side, dist, 15, 0) and 90 <= p["free"] <= 460
+                            and p["word_tw"] < 100})
+            self.assertLessEqual(rooms[0], 110, (obj, side, dist))
+            self.assertLessEqual(max(b - a for a, b in zip(rooms, rooms[1:])), step,
+                                 (obj, side, dist))
+        # A word that fits the room only with the distance, and one that does not even so.
+        for obj in ("picture", "table"):
+            over = [p["word_tw"] - p["free"] for p in items if p["series"] == "b"
+                    and p["obj"] == obj and p["dist"] == 180 and p["word_tw"] > 300]
+            self.assertTrue(near(over, 0, 25) and near(over, 180, 15), obj)
+
+    def test_family_8_the_room_beside_a_drawing(self):
+        family = run.family(8)
+        seen = collections.Counter()
+        for group, p, blocks, *_ in self.cases(8, 3):
+            if p["series"] != "b" or p["obj"] == "table":
+                continue
+            seen[p["obj"], p["side"]] += 1
+            [paragraph] = blocks
+            [anchor] = paragraph.iter(f"{WP}anchor")
+            width = int(anchor.find(f"{WP}extent").get("cx")) / 635
+            left = int(anchor.find(f"{WP}positionH/{WP}posOffset").text) / 635
+            dists = int(anchor.get("distL")) / 635, int(anchor.get("distR")) / 635
+            right = 9026 - left - width
+            free = {"right": right - dists[1], "left": left - dists[0],
+                    "both": right - dists[1]}[p["side"]]
+            self.assertEqual(free, p["free"], p)
+            if p["side"] == "both":
+                self.assertEqual(left - dists[0], p["other"])
+            ind = paragraph.find(f"{W}pPr/{W}ind")
+            # The indent is on the side the text has room on.
+            side = "right" if p["side"] == "right" else "left"
+            self.assertEqual({} if ind is None else dict(ind.attrib),
+                             {f"{W}{side}": str(p["ind"])} if p["ind"] else {}, p)
+            texts = [t.text for t in paragraph.findall(f"{W}r/{W}t")]
+            self.assertEqual("".join(texts).split()[0], p["word"])
+            self.assertAlmostEqual(
+                sum({"m": 1706, "n": 1139, "i": 455, "o": 1139}[c] for c in p["word"])
+                * p["size"] / 2048 * 20, p["word_tw"], delta=0.01)
+        self.assertGreaterEqual(set(seen), {("picture", "right"), ("picture", "left"),
+                                            ("picture", "both"), ("textbox", "right")})
+        self.assertEqual(family.TEXT_TW, 9026)
 
 
 class Measuring(unittest.TestCase):
@@ -628,6 +1071,119 @@ class Measuring(unittest.TestCase):
                          (["H", "2222", "H"], [12, 7.92, 12], [0, -4, 0]))
         self.assertEqual(found["baseline"], [100, 96, 100])
         self.assertEqual(found["glyph_below"], [0, -4, -4, -4, -4, 0])
+
+
+    @staticmethod
+    def bar(x0, y0, x1, y1, color="0"):
+        """A filled rectangle, y from the top."""
+        points = ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
+        return (f'<fill_path winding="nonzero" color="{color}" transform="1 0 0 1 0 0">'
+                + "".join(f'<{"lineto" if n else "moveto"} x="{x}" y="{y}"/>'
+                          for n, (x, y) in enumerate(points)) + "<closepath/></fill_path>")
+
+    def test_family_5(self):
+        one = (self.at(72, 700, "Body 1 talo") + self.at(72, 712, "Body 2 talo ")
+               + self.bar(72, 730, 216, 730.7) + self.at(72, 745, " Note 1 nira", 10))
+        two = (self.at(72, 84, "After 1 ") + self.bar(72, 740, 523, 740.7)
+               + self.at(72, 755, "Note 2 nira", 10))
+        found = self.measure(5, {"ref_line": 2}, one, two)
+        self.assertEqual((found["ref_page"], found["ref_y"], found["note_pages"],
+                          found["note_y"], found["pages"]), (0, 712, [0, 1], [745, 755], 2))
+        self.assertEqual(found["separators"], [[0, 730, 72, 144], [1, 740, 72, 451]])
+        self.assertIn(["After1", 1, 84], found["lines"])
+        # A heading in small capitals, which the PDF holds as capitals of two sizes.
+        heading = self.at(72, 100, "9.") + self.at(114, 100, "H") + self.at(120, 100, "EAD ULM", 9.6)
+        found = self.measure(5, {"ref_line": 2}, one, heading)
+        self.assertIn(["Head", 1, 100], found["lines"])
+        with self.assertRaisesRegex(ValueError, "no line of the note"):
+            self.measure(5, {"ref_line": 2}, one.split("<fill_path")[0])
+
+    def test_family_6(self):
+        line = "".join(self.at(x, 100, c) for x, c in
+                       ((72, "\u4e2d"), (81, "1"), (89, "\u6587"), (95, "\uff0c")))
+        found = self.measure(6, {"mark": "\uff0c"}, line + self.at(72, 116, "\u6d4b\u8bd5 "))
+        # Half an em of 12 pt is each glyph's advance here.
+        self.assertEqual((found["han_latin"], found["latin_han"], found["gap"]),
+                         ([3], [2], [3, 2, 0]))
+        self.assertEqual((found["held"], found["chars"], found["end"], found["second"]),
+                         (False, 4, 101, "\u6d4b\u8bd5"))
+
+    def test_family_6_the_mark_that_is_held(self):
+        """Twenty characters, a comma among them, then the mark: the last comma counts."""
+        head = "\u4e2d" * 10 + "\uff0c" + "\u6587" * 9
+        for first, second, held in ((head, "\uff0c\u6d4b", False), (head + "\uff0c", "\u6d4b", True),
+                                    (head + "\uff0c\u6d4b", "\u8bd5", True),
+                                    (head[:19], "\u6587\uff0c", False)):
+            found = self.measure(6, {"mark": "\uff0c"},
+                                 self.at(72, 100, first) + self.at(72, 116, second + " "))
+            self.assertEqual((found["held"], found["chars"]), (held, len(first)), first)
+
+    def test_family_7(self):
+        found = self.measure(7, {}, self.at(72, 90, "Aline talo "),
+                             self.at(90, 106, "Q.") + self.at(108, 106, "Bline veni")
+                             + self.at(72, 118, "Next sola"))
+        self.assertEqual((found["pages"], found["b_page"], found["b_y"], found["b_x"]),
+                         (2, 1, 106, 108))
+        self.assertEqual((found["a"], found["label"], found["next"]),
+                         ([0, 90, 72], [1, 106, 90], [1, 118, 72]))
+        with self.assertRaisesRegex(ValueError, "no line of B"):
+            self.measure(7, {}, self.at(72, 90, "Aline talo"))
+
+    def test_family_8(self):
+        table = (self.bar(72, 80, 73, 120) + self.bar(171, 80, 172, 120)
+                 + self.bar(72, 80, 172, 80.5) + self.bar(72, 119.5, 172, 120)
+                 + self.at(78, 92, "r01", 9))
+        page = (table + self.at(180, 90, "no no", 11) + self.at(72, 134, "no no no ", 11)
+                + self.at(200, 134, "no", 11))
+        params = {"series": "b", "obj": "table"}
+        found = self.measure(8, params, page)
+        self.assertEqual(found["objects"], [{"black": [72, 80, 172, 120],
+                                             "black_border": [1, 0.5]}])
+        self.assertEqual(found["cells"], [[["r01", 78, 92]]])
+        self.assertEqual(found["lines"], [[[90, 180, 207.5], [134, 72, 116, 200, 211]]])
+        self.assertEqual((found["beside_left"], found["beside_right"], found["first_right"]),
+                         (False, True, [90, 180, 207.5]))
+        # The parity is that of the table's page.
+        params = {"series": "a", "parity": "even"}
+        self.assertEqual([self.measure(8, params, *pages)["parity"] for pages in
+                          ((page,), (self.at(72, 90, "no", 11), page))], [1, 0])
+        with self.assertRaisesRegex(ValueError, "no picture on"):
+            self.measure(8, {"series": "b", "obj": "picture"}, page)
+
+    def test_family_8_the_gap_that_parts_a_line(self):
+        # 1.2 em, but 8 pt at least: a line with a narrower gap is one part.
+        table = self.bar(72, 80, 172, 120)
+        for size, limit in ((6, 8), (11, 13.2), (22, 26.4)):
+            for gap, parted in ((limit - 0.1, False), (limit + 0.1, True)):
+                with self.subTest(size=size, gap=gap):
+                    end = 72 + size
+                    found = self.measure(8, {"series": "a", "size": size}, table
+                                         + self.at(72, 160, "no", size)
+                                         + self.at(end + gap, 160, "no", size))
+                    middle = [end, round(end + gap, 2)] if parted else []
+                    self.assertEqual(found["lines"],
+                                     [[[160, 72, *middle, round(end + gap + size, 2)]]])
+
+    def test_family_8_lines_and_colours(self):
+        params = {"series": "b", "obj": "table"}
+        table = self.bar(172, 80, 272, 120)
+        # Lines above and below the object are not beside it, on whichever side they are.
+        around = self.at(300, 79, "no", 11) + self.at(72, 121, "no", 11)
+        found = self.measure(8, params, table + around)
+        self.assertEqual((found["beside_left"], found["beside_right"]), (False, False))
+        found = self.measure(8, params, table + around + self.at(72, 100, "no", 11))
+        self.assertEqual((found["beside_left"], found["beside_right"], found["first_left"]),
+                         (True, False, [100, 72, 83]))
+        # Glyphs up to half a point apart in height are one line.
+        for apart, count in ((0.4, 1), (0.6, 2)):
+            found = self.measure(8, params, table + self.at(72, 100, "no", 11)
+                                 + self.at(300, 100 + apart, "no", 11))
+            self.assertEqual(len(found["lines"][0]), count, apart)
+        # The second table's borders are red.
+        found = self.measure(8, {"series": "d"}, table + self.bar(300, 90, 400, 130, "1 0 0")
+                             + self.at(72, 140, "no", 11))
+        self.assertEqual({k: v for k, v in found["objects"][0].items() if "_" not in k},
+                         {"black": [172, 80, 272, 120], "red": [300, 90, 400, 130]})
 
 
 class Families(unittest.TestCase):

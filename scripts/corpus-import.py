@@ -240,13 +240,21 @@ POPPLER_MAJOR = 26
 
 
 def tool_version(tool: str) -> str:
-    """The version a poppler tool prints, or "unknown"."""
+    """The version a poppler tool prints, or "unknown"; refused when the tool does not run."""
     try:
         done = subprocess.run([tool, "-v"], capture_output=True, check=False)
     except FileNotFoundError as error:
         raise Refused(f"{tool} is not installed (apt install poppler-utils)") from error
-    match = re.search(r"version ([0-9.]+)", done.stderr.decode(errors="replace"))
-    return match.group(1) if match else "unknown"
+    except OSError as error:
+        raise Refused(f"{tool} cannot be started: {error.strerror}") from error
+    printed = done.stderr.decode(errors="replace")
+    match = re.search(r"version ([0-9.]+)", printed)
+    if match:
+        return match.group(1)
+    # A tool that lacks a shared library, for example, ends before it prints its version.
+    if done.returncode != 0:
+        raise Refused(f"{tool} -v failed with exit status {done.returncode}: {printed.strip()}")
+    return "unknown"
 
 
 def poppler_version() -> str:
