@@ -84,12 +84,45 @@ pub(crate) fn book(fonts: Vec<Vec<u8>>) -> FontBook {
 /// `font` with a new `name` table that names the family `family`, appended at the end of
 /// the file; the old table stays, unused.
 pub(crate) fn with_family(font: Vec<u8>, family: &str) -> Vec<u8> {
-    let names = [
-        (1u16, family.to_owned()),
-        (2, "Regular".to_owned()),
-        (4, family.to_owned()),
-        (6, family.replace(' ', "")),
-    ];
+    with_names(font, family, &[])
+}
+
+/// `font` of the family `family`, as [`with_family`] names it, with the typographic family
+/// name `typographic` (name ID 16) besides, which Word does not find a font by.
+pub(crate) fn with_typographic_family(font: Vec<u8>, family: &str, typographic: &str) -> Vec<u8> {
+    with_names(font, family, &[(16, typographic)])
+}
+
+/// `font` as a variable font of the family `family`, as [`with_family`] names it, whose
+/// weights have the names Regular, its default instance, and `instance`.
+pub(crate) fn with_instance(font: Vec<u8>, family: &str, instance: &str) -> Vec<u8> {
+    let font = with_names(font, family, &[(256, "Regular"), (257, instance)]);
+    let mut table = Vec::new();
+    // The version, where the axes start, the size of an axis and that of an instance.
+    for value in [1u16, 0, 16, 2, 1, 20, 2, 8] {
+        table.extend_from_slice(&value.to_be_bytes());
+    }
+    let fixed = |weight: u32| (weight << 16).to_be_bytes();
+    // The one axis: its least, default and greatest value, its flags and its name.
+    table.extend_from_slice(b"wght");
+    for weight in [400, 400, 700] {
+        table.extend_from_slice(&fixed(weight));
+    }
+    table.extend_from_slice(&[0, 0, 1, 0]);
+    for (name, weight) in [(256u16, 400), (257, 500)] {
+        table.extend_from_slice(&name.to_be_bytes());
+        table.extend_from_slice(&[0, 0]);
+        table.extend_from_slice(&fixed(weight));
+    }
+    with_table(font, b"fvar", &table)
+}
+
+/// `font` with a new `name` table that names the family `family` and holds the names `more`
+/// of further IDs besides.
+fn with_names(font: Vec<u8>, family: &str, more: &[(u16, &str)]) -> Vec<u8> {
+    let postscript = family.replace(' ', "");
+    let mut names = vec![(1, family), (2, "Regular"), (4, family), (6, &postscript)];
+    names.extend_from_slice(more);
     let mut strings = Vec::new();
     let mut records = Vec::new();
     for (id, text) in &names {

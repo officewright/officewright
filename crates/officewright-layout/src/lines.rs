@@ -3832,6 +3832,15 @@ mod tests {
             ),
             // Chinese text in Georgia, which no font has: Word has it in an East Asian font.
             (vec![serif()], None, RunFonts::new("Georgia"), "中", cell),
+            // Liberation Serif as LibreOffice 3 describes it (`tdf103931.docx`), where its twin
+            // is there: the font that draws the text is the one Word has it in.
+            (
+                vec![with_family(minimal(), "Times New Roman")],
+                Some(east_asian("Liberation Serif", Some("Times New Roman"))),
+                RunFonts::new("Liberation Serif"),
+                "A",
+                11.5,
+            ),
         ];
         for (case, (faces, description, fonts, typed, height)) in cases.into_iter().enumerate() {
             let book = book(faces);
@@ -3853,6 +3862,43 @@ mod tests {
             let line = layout.lines.first().expect("a line");
             assert!((line.height.0 - height).abs() < 1e-9, "{case}: {line:?}");
             assert_eq!(line.glyph_descent, line.descent, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_font_that_is_there_has_its_own_line_whatever_name_it_is_found_by() {
+        // Review of #955: the font table calls Zen Kaku and Zen Kaku Medium East Asian. A font
+        // that has the one as its typographic family name, or is a variable font with the
+        // other as a named instance, is there: 10 pt text has its raised line, 14.96 pt for
+        // the 11.5 pt of the test font with a Japanese code page, as when the document names
+        // it as Word does, not the 12.96875 pt of a font that is missing.
+        use crate::ir::FontDescription;
+        use crate::testing::{with_code_pages, with_instance, with_typographic_family};
+        let japanese = || with_code_pages(minimal(), 1 << 17);
+        let typographic = with_typographic_family(japanese(), "Zen Kaku W4", "Zen Kaku");
+        let variable = with_instance(japanese(), "Zen Kaku", "Medium");
+        for (font, name) in [
+            (typographic.clone(), "Zen Kaku W4"),
+            (typographic, "Zen Kaku"),
+            (variable.clone(), "Zen Kaku"),
+            (variable, "Zen Kaku Medium"),
+        ] {
+            let book = book(vec![font]);
+            let mut document = Document::default();
+            document.add_font(FontDescription::new(name).with_east_asian(true));
+            let style = RunStyle::default().with_fonts(RunFonts::new(name));
+            let style = document.add_run_style(style.with_size(Pt(10.0)));
+            let paragraph = Paragraph::new(style).with_inlines([Inline::text("A", style)]);
+            let layout = lay_out(
+                &document,
+                &paragraph,
+                Pt(200.0),
+                &mut Fonts::for_document(&book, &document),
+                &mut Shaper::new(),
+                &Location::default(),
+            );
+            let line = layout.lines.first().expect("a line");
+            assert!((line.height.0 - 14.96).abs() < 1e-9, "{name}: {line:?}");
         }
     }
 

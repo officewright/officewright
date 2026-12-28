@@ -164,16 +164,25 @@ fn installed(resolution: &Resolution) -> bool {
 
 /// Whether `resolution` is for an East Asian font, as the font table `described` says, that is
 /// not there: its text has the common line of such fonts ([`Cell::line`]), which the report
-/// then names. Neither is one found by its full or PostScript name, by which Word does not
-/// find fonts. Not where the font of the document's other name for it is there, which has its
-/// own line, nor for a font whose lines were measured, whatever the table says of it: other
-/// programs give wrong character sets for common fonts too.
+/// then names.
+///
+/// A font is there when the book has one of its name, a variable font with a named instance
+/// of that name, or its metric-compatible twin, and so is one whose other name in the font
+/// table leads to a font: the text has the lines of that font. That it has them also where
+/// the name is the typographic, full or PostScript name of a font, by which Word does not
+/// find it, is a hypothesis. Nor does a font whose lines were measured have the common one.
+/// What the table says of the font does not count in all these cases: other programs give
+/// wrong character sets for common fonts too, such as the Japanese one for Liberation Serif.
 fn missing_east_asian(
     described: &HashMap<String, FontDescription>,
     resolution: &Resolution,
 ) -> bool {
     let family = resolution.request().family().trim().to_lowercase();
-    !installed(resolution)
+    let lacking = matches!(
+        resolution.kind(),
+        ResolutionKind::Fallback | ResolutionKind::Missing
+    );
+    lacking
         && resolution.alternative().is_none()
         && resolution.line_height().is_none()
         && described
@@ -955,6 +964,7 @@ mod tests {
             east_asian("SimHei"),
             east_asian("SimSun"),
             east_asian("Georgia"),
+            east_asian("Times New Roman"),
             east_asian("Absent Ming").with_alternative_name(Some("Installed Song".into())),
             east_asian("Installed Song"),
             east_asian("InstalledSong"),
@@ -965,11 +975,17 @@ mod tests {
         let mut fonts = Fonts::for_document(&book, &document);
         fonts.choose("SimHei", false, false);
         fonts.choose("SimSun", true, false);
-        // Found by its PostScript name, by which Word does not find it.
-        fonts.choose("InstalledSong", false, false);
-        // A font with lines of its own, one that is there, one that is there by the document's
-        // other name for it, and one that is not East Asian.
-        for family in ["Georgia", "Installed Song", "Absent Ming", "Absent Sans"] {
+        // A font with lines of its own, one whose twin is there, one that is there, by its
+        // PostScript name too, one that is there by the document's other name for it, and one
+        // that is not East Asian.
+        for family in [
+            "Georgia",
+            "Times New Roman",
+            "Installed Song",
+            "InstalledSong",
+            "Absent Ming",
+            "Absent Sans",
+        ] {
             fonts.choose(family, false, false);
         }
         // In the report for its missing bold face.
@@ -982,12 +998,12 @@ mod tests {
                 "\"SimSun\" bold → \"Liberation Serif\" (fallback; not installed) with synthetic \
                  bold, on lines as high as those of \"SimSun\" and \"MS Gothic\", with the same \
                  baseline",
-                "\"InstalledSong\" → \"Installed Song\" (no family of that name; matched by \
-                 PostScript name), on lines as high as those of \"SimSun\" and \"MS Gothic\", \
-                 with the same baseline",
                 "\"Georgia\" → \"Liberation Serif\" (fallback; metric-compatible substitute \
                  \"Gelasio\" is not installed), on lines as high as those of \"Georgia\", with the \
                  same baseline",
+                "\"Times New Roman\" → \"Liberation Serif\" (metric-compatible substitute)",
+                "\"InstalledSong\" → \"Installed Song\" (no family of that name; matched by \
+                 PostScript name)",
                 "\"Absent Ming\" → \"Installed Song\" (fallback; the document gives \
                  \"Installed Song\" as the font's other name)",
                 "\"Absent Sans\" → \"Liberation Serif\" (fallback; not installed)",
