@@ -5,7 +5,7 @@
 //! HarfRust (pinned at 0.16.0) reads `GSUB`, `GPOS` and `GDEF` lazily, and checks nothing
 //! before: HarfBuzz checks a table within a budget and drops it when the check takes more,
 //! HarfRust only drops a lookup whose reading uses up an allowance of its own, of 4 to 128
-//! million steps a table. The first time HarfRust applies a lookup, it reads every
+//! million steps for the three tables of a face together. The first time HarfRust applies a lookup, it reads every
 //! subtable of it (`LookupInfo::new`, `SubtableInfo::new`) and walks what each subtable's
 //! offsets lead to: the coverage, every pair-value record of every pair set, every rule of
 //! every rule set and, for each rule of a class-based context, every glyph of its class
@@ -15,7 +15,8 @@
 //! kilobytes can ask for billions of steps. And every subtable a glyph may match costs
 //! time again for each glyph of each run.
 //!
-//! This module counts those walks as HarfRust 0.14.0 makes them, with three limits per
+//! This module counts those walks as HarfRust 0.14.0 makes them; what 0.16.0 walks beyond
+//! them, such as the glyphs each rule lists, its allowance bounds. There are three limits per
 //! table: references, one per lookup-list entry and per subtable of it, at most
 //! [`MAX_REFERENCES`] or one per [`BYTES_PER_REFERENCE`] bytes; work, one per element
 //! walked, at most [`MAX_WORK`] or [`WORK_PER_BYTE`] per byte; and the references whose
@@ -26,8 +27,11 @@
 //! again.
 //!
 //! It does not count the forms of these tables with glyph ids and offsets of 24 bits, for
-//! fonts of more than 65,536 glyphs, which HarfRust reads since 0.16.0: a face that has one
-//! is refused as one past the limits. None of 992 font files measured has any.
+//! fonts of more than 65,536 glyphs, which HarfRust reads since 0.16.0. Where a walk comes to
+//! such a subtable, coverage or class definition, or the header of `GSUB` or `GPOS` names a
+//! list with an offset of 32 bits, the face is refused as one past the limits. None of 992
+//! font files measured has any. The mark glyph sets that a `GDEF` table names with an offset
+//! of 32 bits are left to HarfRust's allowance.
 //!
 //! The limits were calibrated on 755 layout tables of 435 font files (`tests/fonts`, a
 //! Linux and a Windows installation, CJK and variable collections included): the most
@@ -573,7 +577,7 @@ impl<'a> Counter<'a> {
                     .offsets(at, 2, 6)
                     .into_iter()
                     .take(2)
-                    .map(|coverage| self.coverage(coverage))
+                    .map(|coverage| self.listed_coverage(at, coverage))
                     .sum(),
                 (true, 6, 3) | (false, 8, 3) => self.chained_coverages(at),
                 _ => 0,
@@ -622,13 +626,17 @@ impl<'a> Counter<'a> {
         let backtrack = usize::from(u16_at(self.table, at.saturating_add(2)).unwrap_or(0));
         let input_count = 4 + 2 * backtrack;
         let input = self.offsets(at, input_count, input_count + 2);
-        let mut work: u64 = input.iter().take(2).map(|&c| self.coverage(c)).sum();
+        let mut work: u64 = input
+            .iter()
+            .take(2)
+            .map(|&coverage| self.listed_coverage(at, coverage))
+            .sum();
         if input.len() <= 1 {
             let ahead_count = input_count + 2 + 2 * input.len();
             work += self
                 .offsets(at, ahead_count, ahead_count + 2)
                 .first()
-                .map_or(0, |&c| self.coverage(c));
+                .map_or(0, |&coverage| self.listed_coverage(at, coverage));
         }
         work
     }
@@ -637,6 +645,16 @@ impl<'a> Counter<'a> {
     fn coverage_at(&self, at: usize, field: usize) -> u64 {
         self.offset(at, field)
             .map_or(0, |coverage| self.coverage(coverage))
+    }
+
+    /// The work of `coverage`, one of those a context by coverages at `at` lists. HarfRust
+    /// reads a null offset among them as a coverage of no glyph.
+    fn listed_coverage(&self, at: usize, coverage: usize) -> u64 {
+        if coverage == at {
+            0
+        } else {
+            self.coverage(coverage)
+        }
     }
 
     /// The work of a coverage's digest: one step per glyph, or per range.
@@ -1077,18 +1095,20 @@ mod tests {
             (7, 4, 6, 3),
             (8, 4, 5, 3),
         ];
-        let empty = |format: u16| be(&[format, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // Its first offset leads to a coverage of no glyph after it, where it has one.
+        let empty =
+            |format: u16, coverage: u16| be(&[format, coverage, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
         for (tag, kinds, extension) in [(b"GSUB", &gsub[..], 7), (b"GPOS", &gpos[..], 9)] {
             for &(kind, first, last, before) in kinds {
                 for format in first..=last {
-                    let wide = shared(kind, 1, 1, &empty(format));
+                    let wide = shared(kind, 1, 1, &empty(format, 20));
                     assert!(!within(tag, &wide), "{kind} {format}");
                     let mut extended = be(&[1, kind, 0, 8]);
-                    extended.extend(empty(format));
+                    extended.extend(empty(format, 20));
                     let extended = shared(extension, 1, 1, &extended);
                     assert!(!within(tag, &extended), "{kind} {format}");
                 }
-                let narrow = shared(kind, 1, 1, &empty(before));
+                let narrow = shared(kind, 1, 1, &empty(before, 0));
                 assert!(within(tag, &narrow), "{kind} {before}");
             }
         }
@@ -1106,6 +1126,30 @@ mod tests {
             assert_eq!(!within(b"GSUB", &shared(5, 1, 1, &be(&classes))), refused);
             let sets = [&[1, 2, 0, 0, 0, 0, 14, 1, 1, 0, 8][..], &empty].concat();
             assert_eq!(!within(b"GDEF", &be(&sets)), refused);
+        }
+    }
+
+    #[test]
+    fn a_null_coverage_of_a_context_counts_nothing() {
+        // Issue #405: read as an offset, it leads to the subtable, whose format 3 is that of
+        // a coverage of 24 bits. `null` is the place of the null one of the two coverages.
+        for (tag, plain, chained) in [(b"GSUB", 5, 6), (b"GPOS", 7, 8)] {
+            for null in [Some(0), Some(1), None] {
+                let at = |place: usize, offset: u16| if null == Some(place) { 0 } else { offset };
+                let contexts = [
+                    (plain, vec![3, 2, 0, at(0, 10), at(1, 10)]),
+                    (chained, vec![3, 0, 2, at(0, 14), at(1, 14), 0, 0]),
+                    // One glyph, and the first of those after it.
+                    (chained, vec![3, 0, 1, at(0, 14), 1, at(1, 14), 0]),
+                ];
+                for (kind, context) in contexts {
+                    for (format, held) in [(1, true), (3, false)] {
+                        let subtable = [&context[..], &[format, 0]].concat();
+                        let table = shared(kind, 1, 1, &be(&subtable));
+                        assert_eq!(within(tag, &table), held, "{kind} {null:?} {format}");
+                    }
+                }
+            }
         }
     }
 
