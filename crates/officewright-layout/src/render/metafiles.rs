@@ -15,8 +15,8 @@ use crate::report::{Location, ReportKind};
 /// The most that the EMF and WMF pictures of a document [`cost`] together, each counted every
 /// time it is drawn. A picture of a few kilobytes in a header could otherwise make a PDF of any
 /// size, and one shown many times on a page take any amount of memory, since all a page draws
-/// is held at once. This much takes up to about 500 MB and 3 seconds.
-const MAX_COST: usize = 1 << 22;
+/// is held at once. This much takes up to about 100 MB and 3 seconds.
+const MAX_COST: usize = 1 << 20;
 
 /// What a path costs besides its segments: its settings and its place among what a page draws
 /// take about as much memory and time as this many of them.
@@ -118,8 +118,8 @@ impl Metafiles {
 fn too_many() -> String {
     format!(
         "EMF and WMF pictures past the first {MAX_COST} units of drawing in a document (one \
-         for each line, curve and dash, and {PATH_COST} more for each path) are drawn as grey \
-         boxes"
+         for each line and dash, three for each curve, and {PATH_COST} more for each path) are \
+         drawn as grey boxes"
     )
 }
 
@@ -131,14 +131,20 @@ fn unsupported(notes: &mut Notes, message: String) {
     );
 }
 
-/// What drawing `step` costs, in segments of paths.
+/// What drawing `step` costs, in points of paths: most of the time goes into writing them and
+/// compressing what is written. A curve has three.
 fn cost(step: &Step) -> usize {
-    match step {
-        Step::Fill { path, .. } => PATH_COST + path.segments().len(),
-        Step::Stroke { path, pen, .. } => PATH_COST + path.segments().len() + pen.dashes.len(),
-        Step::PushClip { path, .. } => PATH_COST + path.segments().len(),
-        _ => 0,
-    }
+    let points = |segment: &Segment| match segment {
+        Segment::Curve(..) => 3,
+        _ => 1,
+    };
+    let (path, dashes) = match step {
+        Step::Fill { path, .. } => (path, 0),
+        Step::Stroke { path, pen, .. } => (path, pen.dashes.len()),
+        Step::PushClip { path, .. } => (&**path, 0),
+        _ => return 0,
+    };
+    PATH_COST + dashes + path.segments().iter().map(points).sum::<usize>()
 }
 
 impl Picture {
@@ -953,14 +959,17 @@ mod tests {
     const COST: usize = 10 + 2 * PATH_COST;
 
     #[test]
-    fn paths_cost_their_segments_their_dashes_and_their_settings() {
+    fn paths_cost_their_points_their_dashes_and_their_settings() {
         let frame = bounds(0.0, 0.0, 10.0, 10.0);
         let pen = pen(0x1_0007, 5, &[10, 5, 20, 5]);
         let dashed = [(PEN, &pen[..]), (SELECT, &[1]), LINE];
         let clipped = [&[(CLIP, &[10, 10, 90, 90][..])], &BOXES[..]].concat();
+        // A line of one curve from the corner, with 16-bit points.
+        let curve: [(u32, &[i32]); 1] = [(85, &[0, 0, 99, 99, 4, 0, 50, 50 << 16, 50 << 16 | 50])];
         for (records, cost) in [
             (&BOXES[..], COST),
             (&dashed, 2 + 4 + PATH_COST),
+            (&curve, 1 + 3 + PATH_COST),
             (&clipped, 5 + PATH_COST + COST),
         ] {
             let mut metafiles = Metafiles::default();

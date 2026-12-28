@@ -424,8 +424,9 @@ mod tests {
                 Class::NotRequired,
             ),
             (
-                "EMF and WMF pictures past the first 4194304 units of drawing in a document (one \
-                 for each line, curve and dash, and 8 more for each path) are drawn as grey boxes",
+                "EMF and WMF pictures past the first 1048576 units of drawing in a document (one \
+                 for each line and dash, three for each curve, and 8 more for each path) are drawn \
+                 as grey boxes",
                 Class::NotRequired,
             ),
             (
