@@ -2252,6 +2252,30 @@ mod tests {
         }
     }
 
+    /// The layout leaves out a link to a bookmark the document lacks, and says so: row 12
+    /// classes its entry as degrading no required feature. A link to a bookmark it has, by the
+    /// same name, has no entry.
+    #[test]
+    fn the_entry_about_a_link_to_a_missing_bookmark_is_classed() {
+        let document = |bookmark: &str| {
+            unsupported(&format!(
+                r#"<w:p><w:hyperlink w:anchor="Terms"><w:r><w:t>See</w:t></w:r></w:hyperlink></w:p>
+                   <w:p><w:bookmarkStart w:id="0" w:name="{bookmark}"/><w:r><w:t>Terms</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>"#
+            ))
+        };
+        let entries: Vec<String> = document("Other").into_iter().collect();
+        let [entry] = &entries[..] else {
+            panic!("{entries:?}");
+        };
+        assert!(entry.contains("\"Terms\""), "{entry}");
+        assert_eq!(
+            features::classify("feature-unsupported", entry),
+            features::Class::NotRequired,
+            "{entry}"
+        );
+        assert_eq!(document("Terms"), BTreeSet::new());
+    }
+
     /// A finding counts as new only where main checked the same thing: fonts where main
     /// checked fonts, content where it checked content.
     #[test]

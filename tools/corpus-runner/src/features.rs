@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 160] = [
+pub const MESSAGES: [(&str, Option<&str>); 161] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -246,6 +246,10 @@ pub const MESSAGES: [(&str, Option<&str>); 160] = [
     ("chapter numbers before page numbers", None),
     ("a page number (w:pgnum) inside a field", None),
     ("is laid out as justified", None),
+    // Not required: links are, but a link to a bookmark the document lacks leads nowhere in
+    // Word either. The entry is the same for a bookmark in content the layout leaves out,
+    // which has an entry of its own.
+    ("a link to the bookmark", None),
     // Not required: limits, and markup that is damaged or that Word does not make.
     ("bar tabs of a paragraph are drawn", None),
     ("a tab leader that would take more than", None),
@@ -660,6 +664,10 @@ mod tests {
             (
                 "a VML drawing's shapes other than its first line or horizontal rule are left \
                  out (w:pict)",
+                Class::NotRequired,
+            ),
+            (
+                "a link to the bookmark \"bookmark=id.3dy6vkm\", which no page shows, is left out",
                 Class::NotRequired,
             ),
             // Markup the translation does not know: possibly text that is lost.
