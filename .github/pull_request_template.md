@@ -45,7 +45,7 @@ PDF output. Otherwise delete this section. -->
 
 Definition of done (CONTRIBUTING.md):
 
-- [ ] `scripts/check.sh` passes locally.
+- [ ] `scripts/check.sh` passes in CI on the last commit.
 - [ ] New behaviour has tests. A bug fix has a regression test that failed before the fix.
 - [ ] Every new public item has a doc comment. Non-trivial public APIs have a runnable doc
       example.
