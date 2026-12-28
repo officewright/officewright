@@ -2540,9 +2540,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 // The first line's box reaches up through the space laid out above it, as
                 // where the page draws the object (`Painting::paint_with_space_before`).
                 let anchor = (body.left.0, (top - space, top + height), top - space);
-                let at = display::float_position(object, &page_box, anchor);
+                let mode = self.document.settings().compat_mode();
+                let at = display::float_position(mode, object, &page_box, anchor);
                 if exclusions.len() < MAX_EXCLUSIONS {
-                    if let Some(exclusion) = Exclusion::within(object, at, points) {
+                    if let Some(exclusion) = Exclusion::within(mode, object, at, points) {
                         points = points.saturating_sub(exclusion.outline_points());
                         exclusions.push(exclusion);
                     }

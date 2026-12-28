@@ -10,7 +10,7 @@
 
 use std::ops::Range;
 
-use crate::display::{DisplayItem, GlyphItem, LeaderItem, Point, rise_at};
+use crate::display::{DisplayItem, GlyphItem, LeaderItem, Point, rise_at, room_past_frame};
 use crate::fonts::Fonts;
 use crate::ir::{AnchoredObject, Document, Inline, ObjectContent, Paragraph, ShapeGeometry};
 use crate::itemize::Item;
@@ -116,7 +116,7 @@ pub(crate) fn past_lines(
                     height: Some(height),
                 } => {
                     let at = (origin.x.0 + piece.x.0, baseline - height.0);
-                    if let Some(bounds) = object_bounds(paragraph, layout, item, at) {
+                    if let Some(bounds) = object_bounds((document, paragraph), layout, item, at) {
                         past.add(bounds, page);
                     }
                     continue;
@@ -141,11 +141,12 @@ pub(crate) fn past_lines(
     past
 }
 
-/// Where the inline object of item `item` of `paragraph`, laid out as `layout`, is drawn, the
-/// top left corner of its place in the line at `at`: its frame, inside the room its effects
-/// take, a turned picture as it is turned, with what the line along it draws outside it.
+/// Where the inline object of item `item` of `paragraph` of `document`, laid out as `layout`,
+/// is drawn, the top left corner of its place in the line at `at`: its frame, inside the room it
+/// takes ([`room_past_frame`]), a turned picture as it is turned, with what the line along it
+/// draws outside it.
 fn object_bounds(
-    paragraph: &Paragraph,
+    (document, paragraph): (&Document, &Paragraph),
     layout: &ParagraphLayout,
     item: usize,
     at: (f64, f64),
@@ -156,7 +157,9 @@ fn object_bounds(
     let Some(Inline::Object(object)) = inline_at(paragraph.inlines(), path) else {
         return None;
     };
-    let extent = object.effect_extent();
+    let mode = document.settings().compat_mode();
+    let shown = (object.content(), object.size());
+    let extent = room_past_frame(mode, shown, object.effect_extent());
     let size = (object.size().width().0, object.size().height().0);
     let at = (at.0 + extent.left().0, at.1 + extent.top().0);
     let [left, top, right, bottom] = turned(at, size, rotation(object.content()));
@@ -191,8 +194,8 @@ fn line_reach(content: &ObjectContent, (width, height): (f64, f64)) -> (f64, f64
     }
 }
 
-/// How many degrees what `content` shows is turned.
-fn rotation(content: &ObjectContent) -> f64 {
+/// How many degrees what `content` shows is turned clockwise about the middle of its frame.
+pub(crate) fn rotation(content: &ObjectContent) -> f64 {
     match content {
         ObjectContent::Picture(picture) => picture.rotation(),
         _ => 0.0,

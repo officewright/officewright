@@ -308,15 +308,8 @@ fn turned_pictures_are_drawn_turned_and_damaged_ones_as_grey_boxes_and_reported(
         .iter()
         .map(|entry| entry.message())
         .collect();
-    assert_eq!(messages.len(), 2, "{messages:?}");
     assert!(
-        messages
-            .iter()
-            .any(|message| message.contains("the room of their upright frame")),
-        "{messages:?}"
-    );
-    assert!(
-        messages.iter().any(|message| message.contains("grey box")),
+        matches!(messages.as_slice(), [message] if message.contains("grey box")),
         "{messages:?}"
     );
     let pdf = text(rendered.pdf())?;

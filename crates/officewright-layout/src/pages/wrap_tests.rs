@@ -11,11 +11,11 @@ use super::{Page, Paginated, paginate};
 use crate::display::DisplayItem;
 use crate::fonts::Fonts;
 use crate::ir::{
-    AnchorHorizontalAlign, AnchoredObject, Block, Cell, Document, HeaderFooterSet,
-    HorizontalAnchor, HorizontalPlacement, HorizontalReference, ImageData, ImageFormat, Inline,
-    InlineObject, Insets, LineSpacing, ListItem, Margins, ObjectContent, PageSetup, Paragraph,
-    ParagraphProps, Picture, Row, RunFonts, RunStyle, RunStyleId, Section, Size, Spacing,
-    TabLeader, TabStop, Table, VerticalAnchor, VerticalPlacement, VerticalPosition,
+    AnchorHorizontalAlign, AnchoredObject, Block, Cell, CompatMode, Document, DocumentSettings,
+    HeaderFooterSet, HorizontalAnchor, HorizontalPlacement, HorizontalReference, ImageData,
+    ImageFormat, Inline, InlineObject, Insets, LineSpacing, ListItem, Margins, ObjectContent,
+    PageSetup, Paragraph, ParagraphProps, Picture, Row, RunFonts, RunStyle, RunStyleId, Section,
+    Size, Spacing, TabLeader, TabStop, Table, VerticalAnchor, VerticalPlacement, VerticalPosition,
     VerticalReference, Wrap, WrapSide,
 };
 use crate::report::LayoutReport;
@@ -120,7 +120,15 @@ fn from_paragraph(y: f64) -> (VerticalReference, f64) {
 /// A document of the test font at 10 pt whose one section of `setup()` holds the blocks
 /// `make` gives.
 fn document(make: impl FnOnce(RunStyleId, &mut Document) -> Vec<Block>) -> Document {
-    let mut document = Document::default();
+    document_in(CompatMode::Word2007, make)
+}
+
+/// [`document`] in the compatibility mode `mode`.
+fn document_in(
+    mode: CompatMode,
+    make: impl FnOnce(RunStyleId, &mut Document) -> Vec<Block>,
+) -> Document {
+    let mut document = Document::new(DocumentSettings::default().with_compat_mode(mode));
     let style = document.add_run_style(
         RunStyle::default()
             .with_fonts(RunFonts::new("Officewright Test"))
@@ -3795,50 +3803,239 @@ fn the_outline_points_of_a_page_are_spent_across_its_paragraphs() {
     }
 }
 
+/// The first picture that `page` draws: where its frame is, and its size, before it is turned.
+fn drawn_picture(page: &Page) -> ((f64, f64), (f64, f64)) {
+    page.items
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::Image(image) => Some((
+                (image.at.x.0, image.at.y.0),
+                (image.width.0, image.height.0),
+            )),
+            _ => None,
+        })
+        .expect("a picture")
+}
+
+/// Effects at the left, top, right and bottom.
+fn effects([left, top, right, bottom]: [f64; 4]) -> Insets {
+    Insets::default()
+        .with_left(Pt(left))
+        .with_top(Pt(top))
+        .with_right(Pt(right))
+        .with_bottom(Pt(bottom))
+}
+
 #[test]
-fn a_picture_turned_by_a_quarter_that_keeps_its_upright_room_is_reported() {
-    let said = "text leaves pictures turned by about 90 or 270 degrees the room of their upright \
-                frame, not of the turned one: they may cover text";
-    // The report of a picture of `size` turned by `rotation` degrees: floating, wrapped as
-    // `wrap` says, or in line.
-    let report = |size: (f64, f64), rotation: f64, wrap: Option<Wrap>| {
-        let document = document(|style, document| {
+fn text_goes_around_the_turned_frame_of_a_picture_turned_by_a_quarter() {
+    // `E-picture-turned` cases 01, 11, 15 and 16. A picture of 60 by 30, 40 right of the
+    // margin and 35 below its paragraph: its frame from 60 to 120 across and 55 to 85 down,
+    // turned by a quarter from 75 to 105 and from 40 to 100.
+    let laid = |mode: CompatMode, rotation: f64, wrap: Wrap, around: [f64; 4]| {
+        let document = document_in(mode, |style, document| {
             let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
-            let content = ObjectContent::Picture(Picture::new(image).with_rotation(rotation));
-            let size = Size::new(Pt(size.0), Pt(size.1));
-            let object = match wrap {
-                Some(wrap) => Inline::anchored(
-                    AnchoredObject::new(
-                        content,
-                        size,
-                        HorizontalAnchor::default(),
-                        VerticalAnchor::default(),
-                    )
-                    .with_wrap(wrap),
-                ),
-                None => Inline::Object(InlineObject::new(content, size)),
-            };
-            // Below two lines, where the turned picture is all on the page.
+            let object = AnchoredObject::new(
+                ObjectContent::Picture(Picture::new(image).with_rotation(rotation)),
+                Size::new(Pt(60.0), Pt(30.0)),
+                HorizontalAnchor::default()
+                    .with_relative_to(HorizontalReference::Margin)
+                    .with_placement(at(40.0)),
+                VerticalAnchor::default().with_placement(VerticalPlacement::Offset(Pt(35.0))),
+            )
+            .with_wrap(wrap)
+            .with_effect_extent(effects(around))
+            .with_distances(Insets::default().with_left(Pt(4.0)).with_right(Pt(7.0)));
+            let count = if wrap == Wrap::Square { 40 } else { 27 };
+            vec![paragraph(style, vec![Inline::anchored(object)], count)]
+        });
+        let (laid, report) = lay(&document);
+        assert_eq!(messages(&report), [""; 0], "{mode:?} {rotation} {wrap:?}");
+        // The picture is drawn where the document puts it whatever its room.
+        assert_eq!(drawn_picture(&laid.pages[0]), ((60.0, 55.0), (60.0, 30.0)));
+        laid
+    };
+    let none = [0.0; 4];
+    let (new, older, old) = (
+        CompatMode::Word2013,
+        CompatMode::Word2010,
+        CompatMode::Word2007,
+    );
+    for (mode, rotation, around, expected) in [
+        // Below the turned frame, at 100, and 20 further down with effects of 10 above and 20
+        // below, which take the first line's place too.
+        (new, 90.0, none, [36.0, 116.0, 136.0]),
+        (older, 270.0, none, [36.0, 116.0, 136.0]),
+        (new, 90.0, [0.0, 10.0, 0.0, 20.0], [136.0, 156.0, 176.0]),
+        // Below the upright frame, at 85, and with effects of 20 below it.
+        (new, 30.0, none, [36.0, 101.0, 121.0]),
+        (old, 90.0, none, [36.0, 101.0, 121.0]),
+        (old, 90.0, [0.0, 10.0, 0.0, 20.0], [36.0, 121.0, 141.0]),
+    ] {
+        let laid = laid(mode, rotation, Wrap::TopAndBottom, around);
+        let baselines: Vec<f64> = lines(&laid.pages[0]).iter().map(|line| line.1).collect();
+        assert_eq!(baselines, expected, "{mode:?} {rotation} {around:?}");
+    }
+    for (mode, rotation, around, words, right) in [
+        // The lines from 40 to 100 beside the turned frame, 7 pt past its side at 105, and 51 pt
+        // wide before it; past effects of 4 pt at the right, and 48 wide with 3 at the left.
+        (new, 90.0, none, 2, 112.0),
+        (new, 90.0, [3.0, 0.0, 4.0, 0.0], 1, 116.0),
+        // 7 pt past the upright frame, at 120, and 36 wide before it.
+        (new, 30.0, none, 1, 127.0),
+        (old, 90.0, none, 1, 127.0),
+    ] {
+        let laid = laid(mode, rotation, Wrap::Square, around);
+        let beside: Vec<(f64, f64, usize)> = parts(&laid.pages[0])
+            .iter()
+            .filter(|part| part.1 > 40.0 && part.1 < 100.0)
+            .map(|(x, baseline, text)| (*x, *baseline, text.split_whitespace().count()))
+            .collect();
+        let fit = if right == 127.0 { 5 } else { 6 };
+        let expected: Vec<(f64, f64, usize)> = [56.0, 76.0, 96.0]
+            .into_iter()
+            .flat_map(|baseline| [(20.0, baseline, words), (right, baseline, fit)])
+            .collect();
+        assert_eq!(beside, expected, "{mode:?} {rotation} {around:?}");
+    }
+}
+
+#[test]
+fn a_picture_turned_by_a_quarter_takes_its_turned_frame_s_room_in_its_line() {
+    // `E-picture-turned` cases 08, 09 and 10. A picture of 60 by 30 after a word of 24 pt and a
+    // space of 2.5: turned by a quarter it is 30 wide and 60 high, on the baseline, with its
+    // effects around it.
+    let around = [3.0, 10.0, 4.0, 20.0];
+    let (new, older, old) = (
+        CompatMode::Word2013,
+        CompatMode::Word2010,
+        CompatMode::Word2007,
+    );
+    for (mode, rotation, around, after, baseline, picture_at) in [
+        // The turned frame from 46.5 to 76.5 across and 20 to 80 down, its middle at 61.5, 50.
+        (new, 90.0, [0.0; 4], 76.5, 80.0, (31.5, 35.0)),
+        (older, -90.0, [0.0; 4], 76.5, 80.0, (31.5, 35.0)),
+        // From 49.5 to 79.5 and 30 to 90, in a place from 46.5 to 83.5 and 20 to 110.
+        (new, 90.0, around, 83.5, 110.0, (34.5, 45.0)),
+        (new, 30.0, [0.0; 4], 106.5, 50.0, (46.5, 20.0)),
+        (new, 30.0, around, 113.5, 80.0, (49.5, 30.0)),
+        (old, 90.0, [0.0; 4], 106.5, 50.0, (46.5, 20.0)),
+        (old, 90.0, around, 113.5, 80.0, (49.5, 30.0)),
+    ] {
+        let document = document_in(mode, |style, document| {
+            let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+            let object = InlineObject::new(
+                ObjectContent::Picture(Picture::new(image).with_rotation(rotation)),
+                Size::new(Pt(60.0), Pt(30.0)),
+            )
+            .with_effect_extent(effects(around));
+            let line = Paragraph::new(style).with_inlines([
+                Inline::text("AAAA ", style),
+                Inline::Object(object),
+                words(1, style),
+            ]);
+            vec![line.into()]
+        });
+        let (laid, report) = lay(&document);
+        let page = &laid.pages[0];
+        let text: Vec<(f64, f64)> = page
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Glyphs(run) => Some((run.origin.x.0, run.origin.y.0)),
+                _ => None,
+            })
+            .collect();
+        let expected = [(20.0, baseline), (after, baseline)];
+        assert_eq!(text, expected, "{mode:?} {rotation} {around:?}");
+        assert_eq!(
+            drawn_picture(page),
+            (picture_at, (60.0, 30.0)),
+            "{mode:?} {rotation} {around:?}"
+        );
+        assert_eq!(messages(&report), [""; 0], "{mode:?} {rotation} {around:?}");
+    }
+}
+
+#[test]
+fn an_aligned_picture_turned_by_a_quarter_stands_by_its_turned_frame() {
+    // A picture of 60 by 30 at the right margin, at 280, and 35 below its paragraph: turned by a
+    // quarter its frame is from 250 to 280 across and 40 to 100 down, 10 pt of which the text
+    // keeps, so that lines of 220 beside it take 8 words, those of its own paragraph and of the
+    // next one.
+    for (mode, drawn_at, counts) in [
+        (CompatMode::Word2013, (235.0, 55.0), Some([9, 8, 8, 8, 9])),
+        (CompatMode::Word2010, (235.0, 55.0), Some([9, 8, 8, 8, 9])),
+        (CompatMode::Word2007, (220.0, 55.0), None),
+    ] {
+        let document = document_in(mode, |style, document| {
+            let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+            let object = AnchoredObject::new(
+                ObjectContent::Picture(Picture::new(image).with_rotation(90.0)),
+                Size::new(Pt(60.0), Pt(30.0)),
+                HorizontalAnchor::default()
+                    .with_relative_to(HorizontalReference::Margin)
+                    .with_placement(HorizontalPlacement::Align(AnchorHorizontalAlign::Right)),
+                VerticalAnchor::default().with_placement(VerticalPlacement::Offset(Pt(35.0))),
+            )
+            .with_wrap(Wrap::Square)
+            .with_distances(Insets::default().with_left(Pt(10.0)));
             vec![
-                paragraph(style, Vec::new(), 2),
-                paragraph(style, vec![object], 3),
+                paragraph(style, vec![Inline::anchored(object)], 17),
+                paragraph(style, Vec::new(), 25),
             ]
         });
-        let (_, report) = lay(&document);
-        messages(&report)
-    };
-    let wide = (60.0, 30.0);
-    let placed = [None, Some(Wrap::Square), Some(Wrap::TopAndBottom)];
-    for wrap in placed {
-        for rotation in [45.0, 90.0, 134.9, 225.0, 270.0, 450.0, -90.0, -135.0] {
-            assert_eq!(report(wide, rotation, wrap), [said], "{rotation} {wrap:?}");
+        let (laid, _) = lay(&document);
+        let page = &laid.pages[0];
+        assert_eq!(drawn_picture(page), (drawn_at, (60.0, 30.0)), "{mode:?}");
+        if let Some(counts) = counts {
+            let words: Vec<usize> = parts(page)
+                .iter()
+                .map(|part| part.2.split_whitespace().count())
+                .collect();
+            assert_eq!(words, counts, "{mode:?}");
         }
-        // Word gives these the room of the upright frame too, or the two are the same.
-        for rotation in [0.0, 30.0, 44.9, 135.0, 180.0, 315.0, 360.0, -44.9] {
-            assert_eq!(report(wide, rotation, wrap), [""; 0], "{rotation} {wrap:?}");
-        }
-        assert_eq!(report((30.0, 30.0), 90.0, wrap), [""; 0], "{wrap:?}");
     }
-    // No text goes around it.
-    assert_eq!(report(wide, 90.0, Some(Wrap::None)), [""; 0]);
+}
+
+#[test]
+fn the_link_of_a_floating_picture_turned_by_a_quarter_is_over_its_turned_frame() {
+    use crate::ir::LinkTarget;
+
+    // The frame of 60 by 30 from 60 across and 55 down.
+    for (mode, rotation, expected) in [
+        (CompatMode::Word2013, 90.0, (75.0, 40.0, 30.0, 60.0)),
+        (CompatMode::Word2013, 30.0, (60.0, 55.0, 60.0, 30.0)),
+        (CompatMode::Word2007, 90.0, (60.0, 55.0, 60.0, 30.0)),
+    ] {
+        let document = document_in(mode, |style, document| {
+            let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+            let object = AnchoredObject::new(
+                ObjectContent::Picture(Picture::new(image).with_rotation(rotation)),
+                Size::new(Pt(60.0), Pt(30.0)),
+                HorizontalAnchor::default()
+                    .with_relative_to(HorizontalReference::Margin)
+                    .with_placement(at(40.0)),
+                VerticalAnchor::default().with_placement(VerticalPlacement::Offset(Pt(35.0))),
+            )
+            .with_effect_extent(effects([1.0, 2.0, 3.0, 4.0]));
+            let linked = vec![
+                Inline::link_start(LinkTarget::Uri("https://example.com/".into())),
+                Inline::anchored(object),
+                Inline::link_end(),
+            ];
+            vec![paragraph(style, linked, 3)]
+        });
+        let (laid, _) = lay(&document);
+        let links: Vec<(f64, f64, f64, f64)> = laid.pages[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Link {
+                    at, width, height, ..
+                } => Some((at.x.0, at.y.0, width.0, height.0)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(links, [expected], "{mode:?} {rotation}");
+    }
 }
