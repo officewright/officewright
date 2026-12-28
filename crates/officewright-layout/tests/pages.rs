@@ -124,6 +124,84 @@ fn random_table(block: &Block, next: &mut impl FnMut(u64) -> u64) -> Block {
         .into()
 }
 
+/// A floating table of one to twelve rows of `block`, or `block` itself where that is a
+/// table, as `random_document` makes them, `next` drawing at random: of no width up to
+/// wider than its page, positioned from any edge by a distance either way or by an
+/// alignment, with distances from the text or none.
+fn floating_table(block: Block, next: &mut impl FnMut(u64) -> u64) -> Block {
+    use officewright_layout::ir::{
+        AnchorHorizontalAlign, AnchorVerticalAlign, HorizontalAnchor, HorizontalPlacement,
+        HorizontalReference, Insets, TablePosition, VerticalAnchor, VerticalPlacement,
+        VerticalReference,
+    };
+
+    let mut offset = |range: u64| Pt(next(range) as f64 - range as f64 / 4.0);
+    let (x, y) = (offset(400), offset(400));
+    let across = match next(8) {
+        0 => HorizontalPlacement::Align(AnchorHorizontalAlign::Center),
+        1 => HorizontalPlacement::Align(AnchorHorizontalAlign::Right),
+        2 => HorizontalPlacement::Align(AnchorHorizontalAlign::Outside),
+        _ => HorizontalPlacement::Offset(x),
+    };
+    let down = match next(8) {
+        0 => VerticalPlacement::Align(AnchorVerticalAlign::Center),
+        1 => VerticalPlacement::Align(AnchorVerticalAlign::Bottom),
+        _ => VerticalPlacement::Offset(y),
+    };
+    let references = (
+        match next(3) {
+            0 => HorizontalReference::Column,
+            1 => HorizontalReference::Margin,
+            _ => HorizontalReference::Page,
+        },
+        match next(4) {
+            0 => VerticalReference::Margin,
+            1 => VerticalReference::Page,
+            _ => VerticalReference::Paragraph,
+        },
+    );
+    let mut distance = || Pt(next(3) as f64 * 9.0);
+    let position = TablePosition::default()
+        .with_horizontal(
+            HorizontalAnchor::default()
+                .with_relative_to(references.0)
+                .with_placement(across),
+        )
+        .with_vertical(
+            VerticalAnchor::default()
+                .with_relative_to(references.1)
+                .with_placement(down),
+        )
+        .with_distances(
+            Insets::default()
+                .with_left(distance())
+                .with_top(distance())
+                .with_right(distance())
+                .with_bottom(distance()),
+        );
+    let table = match block {
+        Block::Table(table) => table,
+        block => {
+            let width = match next(5) {
+                0 => 0.0,
+                1 => 20.0,
+                2 => 60.0,
+                3 => 200.0,
+                _ => 900.0,
+            };
+            let rows = (0..1 + next(12))
+                .map(|_| Row::default().with_cells([Cell::default().with_blocks([block.clone()])]))
+                .collect::<Vec<_>>();
+            Table::default()
+                .with_grid([Pt(width)])
+                .with_props(TableProps::default().with_layout(TableLayout::Fixed))
+                .with_rows(rows)
+        }
+    };
+    let props = table.props().clone().with_position(Some(position));
+    table.with_props(props).into()
+}
+
 /// `E-space-before-top.docx` (scripts/make-rule-docs.py) in the IR, in its compatibility
 /// mode 15, and the first words of its paragraphs in reading order; `None` for the
 /// paragraphs that hold only a page break, which never start a page.
@@ -592,8 +670,9 @@ fn a_line_whose_spacing_reaches_over_the_footnotes_stays_or_moves_as_word_does()
 /// A document built from `seed`: up to three sections of random starts, page heights and
 /// numbering, each of up to five random paragraphs (`random_paragraph`) kept with the
 /// next, kept together, with or without widow control, with page breaks before, a `PAGE`
-/// field, some of them in tables (`in_table`, `random_table`); headers and footers of random paragraphs and page
-/// fields, a title page and even-page headers some of the time. The `PAGE` fields send
+/// field, some of them in tables (`in_table`, `random_table`), with floating tables between
+/// them (`floating_table`); headers and footers of random paragraphs and page
+/// fields, some with a floating table, a title page and even-page headers some of the time. The `PAGE` fields send
 /// paragraphs that land on another page through their layout again, which `check_pages`
 /// checks as any other layout; what number they draw, the unit tests of `pages.rs` check.
 fn random_document(seed: u64) -> Document {
@@ -648,6 +727,17 @@ fn random_document(seed: u64) -> Document {
                 1 => random_table(&block, &mut next),
                 _ => block,
             });
+            // Floating tables before some, or at the end of the section, some of them of the
+            // paragraph's text, the others small.
+            for _ in 0..next(8).saturating_sub(5) {
+                let table = match next(3) {
+                    0 => blocks.last().cloned(),
+                    _ => None,
+                };
+                let style = document.add_run_style(RunStyle::default().with_size(Pt(8.0)));
+                let small = self::paragraph(style, exact(0.0), vec![Inline::text("A", style)]);
+                blocks.push(floating_table(table.unwrap_or(small), &mut next));
+            }
         }
         let height = 10.0 + next(300) as f64;
         let setup = PageSetup::new(PageSize::new(Pt(width + 20.0), Pt(height + 20.0)))
@@ -664,7 +754,11 @@ fn random_document(seed: u64) -> Document {
                 0 => Vec::new(),
                 1 => {
                     let (paragraph, _) = random_paragraph(seed * 131 + salt, document);
-                    vec![paragraph.into()]
+                    let block: Block = paragraph.into();
+                    match next(2) {
+                        0 => vec![block],
+                        _ => vec![floating_table(block.clone(), &mut next), block],
+                    }
                 }
                 _ => {
                     let style = document.add_run_style(

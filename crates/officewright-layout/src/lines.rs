@@ -648,16 +648,10 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     kind: UnitKind::Zero { item: index },
                     width: Pt(0.0),
                 }),
-                // One not as wide as the column is [`SEPARATOR_LENGTH`] long, or as wide as a
-                // narrower column (a hypothesis until a Word render).
                 Item::Separator(wide, _) => units.push(Unit {
                     range: start..start + PLACEHOLDER_MARK.len_utf8(),
                     kind: UnitKind::Zero { item: index },
-                    width: if *wide {
-                        self.width
-                    } else {
-                        Pt(SEPARATOR_LENGTH.min(self.width.0))
-                    },
+                    width: self.separator_length(*wide),
                 }),
                 Item::Anchored(_) => units.push(Unit {
                     range: start..start,
@@ -1016,6 +1010,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         splices: &mut Vec<Splice>,
         make: &mut impl FnMut(&mut Self, usize, bool) -> (usize, Line, bool),
     ) -> (usize, Line, bool) {
+        self.fit_separator(rooms, start, first);
         let mut parts = rooms.iter().peekable();
         self.room = parts.next().copied();
         self.part_follows = parts.peek().is_some();
@@ -1058,6 +1053,46 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         self.room = None;
         self.part_follows = false;
         (end, line, last)
+    }
+
+    /// Makes the separator that the line from unit `start` begins with, if it does, no longer
+    /// than the widest of `rooms`, the parts of the column floating objects leave the line, as
+    /// it is no longer than a narrow column: a hypothesis until a Word render.
+    fn fit_separator(&mut self, rooms: &[(Pt, Pt)], start: usize, first: bool) {
+        let separator = self.units.get(start).and_then(|unit| match unit.kind {
+            UnitKind::Zero { item } => match self.itemized.items.get(item) {
+                Some(Item::Separator(wide, _)) => Some(*wide),
+                _ => None,
+            },
+            _ => None,
+        });
+        let Some(wide) = separator else {
+            return;
+        };
+        let mut length = self.separator_length(wide).0;
+        let mut widest: f64 = 0.0;
+        for &room in rooms {
+            self.room = Some(room);
+            let (from, to) = self.edges(first);
+            widest = widest.max(to.0 - from.0);
+        }
+        if widest > 0.0 {
+            length = length.min(widest);
+        }
+        if let Some(unit) = self.units.get_mut(start) {
+            unit.width = Pt(length);
+        }
+    }
+
+    /// How long a separator is, one as wide as the column (`wide`) or not:
+    /// [`SEPARATOR_LENGTH`], or as wide as a narrower column (a hypothesis until a Word
+    /// render).
+    fn separator_length(&self, wide: bool) -> Pt {
+        if wide {
+            self.width
+        } else {
+            Pt(SEPARATOR_LENGTH.min(self.width.0))
+        }
     }
 
     /// The line from unit `start` that first fit chose, placed: after shaping again the
