@@ -33,6 +33,7 @@ mod breaks;
 mod device;
 mod display;
 mod east_asian;
+mod edges;
 mod error;
 mod fonts;
 #[cfg(feature = "fuzzing")]

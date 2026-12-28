@@ -103,10 +103,11 @@ use officewright_core::Pt;
 use super::columns::{MAX_COLUMN_LAID, NOTE_LAID_SHARE, reaches_into};
 use super::{
     Area, Body, Content, EPSILON, Flowed, FramePart, Page, PageSink, Pager, Walk, drawn, ends_page,
-    last_page_field, layout_cost, page_box, report_glyphs_past_edge, report_list_formats,
-    space_laid_above, stack_space, trailing_space,
+    last_page_field, layout_cost, page_box, report_list_formats, space_laid_above, stack_space,
+    trailing_space,
 };
 use crate::display::{DisplayItem, Float, PageBox, Painting, Point};
+use crate::edges::past_lines;
 use crate::error::Result;
 use crate::fonts::Fonts;
 use crate::ir::{
@@ -2012,19 +2013,14 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     }
                     painting.paint_with_space_before(lines.clone(), at, space, items);
                     floats.extend(painting.floats);
-                    let drawn = layout.lines.get(lines).unwrap_or(&[]);
-                    report_glyphs_past_edge(
-                        self.fonts,
-                        &part.location,
-                        drawn,
-                        (at.y.0, page.height),
-                    );
+                    let drawn = (self.document, &**layout, lines);
+                    past_lines(drawn, at, (page.width, page.height), self.fonts)
+                        .report(self.fonts, &part.location);
                 }
                 (FramePart::Table(drawn, _) | FramePart::Floating(drawn, _), _) => {
                     let mut table = drawn.items.clone();
-                    tables::shift(&mut table, at.x.0, at.y.0);
-                    let ends = (at.y.0, at.y.0 + drawn.height.0);
-                    self.report_column_past_page_edge(&part.location, (ends, &table), &page);
+                    let to = (at, (at.y.0, at.y.0 + drawn.height.0));
+                    self.put_table(&mut table, to, &page, (&part.location, false));
                     items.extend(table);
                 }
                 (FramePart::Paragraph(..), Content::Table(..)) => {}

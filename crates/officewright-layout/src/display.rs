@@ -12,6 +12,7 @@ use std::sync::Arc;
 use officewright_core::{Color, Pt};
 use officewright_font::{FaceId, FontFace, GlyphId};
 
+use crate::edges::{off_page, past_lines};
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
     AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Block, Border, BorderStyle,
@@ -1856,6 +1857,20 @@ impl Painting<'_, '_, '_> {
             return;
         };
         let (x, y) = float_position(object, &page, anchor);
+        // The text of a text box is measured line by line (`text_box`). A picture that
+        // reaches past an edge shows as much of itself as the document wants, as one along
+        // the edges of a cover does.
+        if !matches!(object.content(), ObjectContent::TextBox(_))
+            && off_page(object, (x, y), (page.width, page.height))
+        {
+            self.fonts.report_once(
+                ReportKind::Overflow,
+                self.location,
+                "a floating picture or shape is placed wholly outside its page, where no page \
+                 shows it"
+                    .to_owned(),
+            );
+        }
         if object.wrap() != Wrap::None && takes_turned_room(object.content(), object.size()) {
             self.report_room_of_upright_frame();
         }
@@ -2067,6 +2082,11 @@ impl Painting<'_, '_, '_> {
                     out,
                 );
                 painting.paint(lines, origin, out);
+                if let Some(page) = self.page {
+                    let lines = (self.document, inner, 0..inner.lines.len());
+                    past_lines(lines, origin, (page.width, page.height), self.fonts)
+                        .report(self.fonts, self.location);
+                }
             }
         }
         if let Some(outline) = text_box.outline() {
