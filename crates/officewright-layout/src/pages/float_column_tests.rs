@@ -483,7 +483,15 @@ fn random(numbers: &mut Numbers) -> (Document, Shown) {
                     };
                     let lines = 1 + numbers.below(3);
                     shown[at] += lines;
-                    let content = (0..lines).map(|_| line(style, text));
+                    let mut content: Vec<Block> = (0..lines).map(|_| line(style, text)).collect();
+                    if numbers.below(4) == 0 {
+                        // A table of a note is in its text, whatever its position.
+                        shown[at] += 1;
+                        let row = Row::default()
+                            .with_cells([Cell::default().with_blocks([line(style, text)])]);
+                        let table = table_of(vec![row], 40.0, Some(from_text(100.0, 0.0)));
+                        content.insert(0, table.into());
+                    }
                     let note = document.add_note(Note::new(kind, content));
                     inlines.push(Inline::note_reference(note, true, style));
                 }
