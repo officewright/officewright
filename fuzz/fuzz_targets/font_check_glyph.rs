@@ -1,7 +1,8 @@
 //! Checks glyphs of every face of the input for subsetting, one at a time, and compares
 //! with subsetting them: a glyph checked first on a face passes exactly when a subset of
 //! it alone succeeds, and the glyphs a face's checks pass subset together, unless they
-//! take more together than one subset may.
+//! take more together than one subset may. Asked twice, the box of a glyph's ink is the same,
+//! and finding it changes no check.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -26,6 +27,8 @@ fuzz_target!(|data: &[u8]| {
             let Ok(fresh) = FontFace::from_bytes(data, index) else {
                 continue;
             };
+            let found = fresh.glyph_bounding_box(glyph);
+            assert_eq!(fresh.clone().glyph_bounding_box(glyph), found);
             let checked = fresh.check_subset_glyph(glyph);
             let subset = fresh.subset([glyph]);
             assert_eq!(
