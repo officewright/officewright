@@ -10,6 +10,7 @@ use officewright_font::SubsetBudget;
 
 use officewright_core::Color;
 
+use crate::blocks::{Object, SideBySide};
 use crate::embed::{Codes, EXTRA_OBJECTS, Prepared, show};
 use crate::font::{SYNTHETIC_BOLD_STROKE, SYNTHETIC_ITALIC_SKEW, Synthetic, check_font_size};
 use crate::glyphs::MAX_STRING_BYTES;
@@ -367,7 +368,7 @@ impl Document {
     /// As [`write_to`](Self::write_to).
     pub fn write_naming_uncut(&self, out: impl Write) -> Result<Vec<UncutPart>> {
         let (images, page_images) = self.images();
-        self.write(images, &page_images, out, MAX_XREF_OFFSET)
+        self.write(images, &page_images, (out, |_| None), MAX_XREF_OFFSET)
     }
 
     /// The images of the pages, each once, in the order the pages first use it, and for each
@@ -383,12 +384,14 @@ impl Document {
     }
 
     /// [`write_to`](Self::write_to) with the document's [`images`](Self::images), each
-    /// dropped once it is written, and objects that start at byte `most` at the latest.
-    fn write<I: Borrow<Image>>(
+    /// dropped once it is written, and objects that start at byte `most` at the latest. If `out`
+    /// comes with the PDF in memory that it writes to, the parts of image files are written there
+    /// as they are cut.
+    fn write<I: Borrow<Image>, W: Write>(
         &self,
         images: Vec<I>,
         page_images: &[Vec<usize>],
-        out: impl Write,
+        out: (W, InMemory<W>),
         most: u64,
     ) -> Result<Vec<UncutPart>> {
         if self.pages.is_empty() {
@@ -661,8 +664,8 @@ impl Document {
 
     /// Writes the objects of `images`, whose first numbers are `first_objects`, and drops each
     /// image once it is written. The parts that are to be cut out of one file are cut when the
-    /// first of them is due, in as many readings of it as keep what waits to be written small.
-    /// Returns the parts that were not cut.
+    /// first of them is due, in as many readings of it as keep what waits to be written small, or
+    /// if `out` is in memory, to its end. Returns the parts that were not cut.
     fn write_images<I: Borrow<Image>>(
         &self,
         images: Vec<I>,
@@ -685,7 +688,11 @@ impl Document {
             };
             let parts = image.borrow().file_to_cut();
             let Some(parts) = parts.and_then(|file| parts_of.remove(&file)) else {
-                self.write_image(image.borrow(), first_objects.get(index), out)?;
+                let first = first_objects.get(index).copied().unwrap_or_default();
+                let objects = image.borrow().objects(first, self.compression);
+                for (id, object) in (first..).zip(&objects) {
+                    out.put_stream(id, object)?;
+                }
                 continue;
             };
             let mut due = vec![image];
@@ -708,27 +715,54 @@ impl Document {
                 let of_file: Vec<&Image> = now.iter().map(|&(_, part)| part).collect();
                 #[cfg(test)]
                 LOOKED_AT.with(|parts| parts.set(parts.get() + of_file.len()));
-                let cut = Image::cut(&of_file, again, &mut allowance);
+                // What is not compressed is not written as it is kept.
+                let pdf = match self.compression {
+                    Compression::Flate => (out.memory)(&mut out.inner).map(std::mem::take),
+                    Compression::None => None,
+                };
+                let mut blocks = pdf.map(SideBySide::new);
+                let cut = Image::cut(&of_file, again, blocks.as_mut(), &mut allowance);
                 again = true;
                 let mut later = Vec::new();
+                let mut objects = blocks.is_some().then(Vec::new);
                 for ((index, part), cut) in now.into_iter().zip(cut) {
-                    let first = first_objects.get(index);
-                    let written = match cut {
+                    let first = first_objects.get(index).copied().unwrap_or_default();
+                    let cut = match &cut {
                         None => {
                             later.push((index, part));
                             continue;
                         }
-                        Some(Ok(cut)) => self.write_image(&cut, first, out)?,
+                        Some(Ok(cut)) => cut,
                         Some(Err(why)) => {
+                            let why = *why;
                             uncut.extend(part.part().map(|part| UncutPart { part, why }));
-                            self.write_image(part, first, out)?
+                            part
                         }
                     };
+                    let written = cut.objects(first, self.compression);
                     // The numbers the part did not need.
-                    for rest in written..part.object_count() {
-                        if let Some(first) = first {
-                            out.put_object(first + rest, b"null")?;
+                    let rest = first + written.len()..first + part.object_count();
+                    match &mut objects {
+                        Some(objects) => {
+                            let streams = (first..).zip(&written);
+                            objects.extend(streams.map(|(id, object)| object.numbered(id)));
+                            objects.extend(rest.map(Object::null));
                         }
+                        None => {
+                            for (id, object) in (first..).zip(&written) {
+                                out.put_stream(id, object)?;
+                            }
+                            for id in rest {
+                                out.put_object(id, b"null")?;
+                            }
+                        }
+                    }
+                }
+                if let (Some(blocks), Some(objects)) = (blocks, objects) {
+                    let pdf = blocks.finish(&objects, |id, offset| out.starts(id, offset));
+                    out.written = pdf.len() as u64;
+                    if let Some(place) = (out.memory)(&mut out.inner) {
+                        *place = pdf;
                     }
                 }
                 most = (2 * (of_file.len() - later.len())).max(FEWEST_LOOKED_AT);
@@ -738,21 +772,6 @@ impl Document {
             }
         }
         Ok(uncut)
-    }
-
-    /// Writes the objects of `image`, the first numbered `first`, and returns how many they are.
-    fn write_image(
-        &self,
-        image: &Image,
-        first: Option<&usize>,
-        out: &mut CountingWriter<impl Write>,
-    ) -> Result<usize> {
-        let first = first.copied().unwrap_or_default();
-        let objects = image.objects(first, self.compression);
-        for (id, object) in (first..).zip(&objects) {
-            out.put_stream(id, object)?;
-        }
-        Ok(objects.len())
     }
 
     /// Returns the document as a PDF file in memory.
@@ -769,7 +788,9 @@ impl Document {
     #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
     /// The document as a PDF file in memory, as [`to_bytes`](Self::to_bytes) returns it, and the
     /// parts of image files that [`write_naming_uncut`](Self::write_naming_uncut) names. Each
-    /// image is dropped once it is written, so that the images are not held twice.
+    /// image is dropped once it is written, so that the images are not held twice, and the parts
+    /// are written to the end of the file as they are cut. Where cutting all parts would take
+    /// more than the document's allowance, others of them can be the ones that are not cut.
     ///
     /// # Errors
     ///
@@ -788,12 +809,12 @@ impl Document {
     /// ```
     pub fn into_bytes_naming_uncut(self) -> Result<(Vec<u8>, Vec<UncutPart>)> {
         let mut bytes = Vec::new();
-        let uncut = self.write_dropping(&mut bytes)?;
+        let uncut = self.write_dropping((&mut bytes, |bytes| Some(bytes)))?;
         Ok((bytes, uncut))
     }
 
     /// [`write_to`](Self::write_to), with each image dropped once it is written.
-    fn write_dropping(mut self, out: impl Write) -> Result<Vec<UncutPart>> {
+    fn write_dropping<W: Write>(mut self, out: (W, InMemory<W>)) -> Result<Vec<UncutPart>> {
         let (images, page_images) = self.images();
         let images = images.into_iter().cloned().collect();
         for page in &mut self.pages {
@@ -1514,9 +1535,13 @@ impl Write for NewFile<'_> {
     }
 }
 
+/// The PDF that a writer has written so far, if it is all in memory and nothing else.
+type InMemory<W> = fn(&mut W) -> Option<&mut Vec<u8>>;
+
 /// Counts the bytes written, and keeps where each object starts for the cross-reference table.
 struct CountingWriter<W> {
     inner: W,
+    memory: InMemory<W>,
     written: u64,
     /// The offset of each object, the first that of object 1.
     offsets: Vec<u64>,
@@ -1524,9 +1549,10 @@ struct CountingWriter<W> {
 
 impl<W: Write> CountingWriter<W> {
     /// A writer of a file with objects numbered below `end`.
-    fn new(inner: W, end: usize) -> Self {
+    fn new((inner, memory): (W, InMemory<W>), end: usize) -> Self {
         Self {
             inner,
+            memory,
             written: 0,
             offsets: vec![0; end.saturating_sub(1)],
         }
@@ -1538,12 +1564,19 @@ impl<W: Write> CountingWriter<W> {
         Ok(())
     }
 
+    /// Keeps that indirect object `id` starts at `offset`.
+    fn starts(&mut self, id: usize, at: u64) {
+        if let Some(offset) = self.offsets.get_mut(id.saturating_sub(1)) {
+            *offset = at;
+        }
+    }
+
     /// Writes indirect object `id` with `body`, a dictionary, a stream or `null`.
     fn put_object(&mut self, id: usize, body: &[u8]) -> io::Result<()> {
         self.put_pieces(id, [body])
     }
 
-    /// Writes indirect object `id`, a stream.
+    /// Writes indirect object `id`, a stream none of whose data is in the PDF already.
     fn put_stream(&mut self, id: usize, stream: &StreamObject<'_>) -> io::Result<()> {
         self.put_pieces(id, stream.pieces())
     }
@@ -1553,9 +1586,7 @@ impl<W: Write> CountingWriter<W> {
         id: usize,
         pieces: impl IntoIterator<Item = &'a [u8]>,
     ) -> io::Result<()> {
-        if let Some(offset) = self.offsets.get_mut(id.saturating_sub(1)) {
-            *offset = self.written;
-        }
+        self.starts(id, self.written);
         self.put(format!("{id} 0 obj\n").as_bytes())?;
         for piece in pieces {
             self.put(piece)?;
@@ -2466,7 +2497,8 @@ mod tests {
         let bytes = doc.to_bytes().unwrap();
         assert_eq!(doc.clone().into_bytes_naming_uncut().unwrap().0, bytes);
         let mut left = Vec::new();
-        doc.write_dropping(Watch(&images, &mut left)).unwrap();
+        let watch = Watch(&images, &mut left);
+        doc.write_dropping((watch, |_| None)).unwrap();
         assert_eq!(left, [3, 2, 1]);
     }
 
@@ -2498,7 +2530,7 @@ mod tests {
                 file: None,
             };
             let (images, page_images) = doc.images();
-            doc.write(images, &page_images, file, most)
+            doc.write(images, &page_images, (file, |_| None), most)
         };
         assert!(matches!(write(19_999), Err(Error::TooLarge)));
         assert_eq!(fs::read(&path).unwrap(), b"kept");

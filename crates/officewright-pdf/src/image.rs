@@ -17,6 +17,7 @@ use miniz_oxide::inflate::core::inflate_flags::{
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
 use miniz_oxide::inflate::{DecompressError, TINFLStatus};
 
+use crate::blocks::SideBySide;
 use crate::document::number;
 use crate::parts::{
     ByRows, Cut, CutAllowance, CutPlane, Cuts, ImagePart, PixelRows, Reading, Turn, Uncut,
@@ -149,18 +150,21 @@ impl Inner {
 
     /// The image object of the zlib stream of a PNG file, or of what was cut out of its rows.
     fn png_object<'a>(&'a self, data: &'a PngData, entries: &str) -> StreamObject<'a> {
-        let data = match data {
-            PngData::Cut(kept) => vec![Cow::Borrowed(kept.kept())],
-            data => data.pieces(&self.source).map(Cow::Borrowed).collect(),
+        let (placed, data) = match data {
+            PngData::Cut(kept) => {
+                let (placed, data) = kept.kept();
+                (placed, vec![Cow::Borrowed(data)])
+            }
+            data => (None, data.pieces(&self.source).map(Cow::Borrowed).collect()),
         };
-        StreamObject::of_pieces("", entries, data)
+        StreamObject::of_pieces("", entries, placed, data)
     }
 
     /// The compressed data of a PNG file, joined.
     #[cfg(test)]
     fn png_data(&self, data: &PngData) -> Vec<u8> {
         let pieces = match data {
-            PngData::Cut(kept) => vec![kept.kept()],
+            PngData::Cut(kept) => vec![kept.kept().1],
             data => data.pieces(&self.source).collect(),
         };
         pieces.concat()
@@ -339,13 +343,13 @@ impl Format {
 }
 
 /// What was read of an image file.
-struct ReadImage {
+struct ReadImage<'t> {
     width: u32,
     height: u32,
     format: Format,
     /// The whole image, if it is one of the parts asked for.
     whole: Option<Encoding>,
-    cuts: Cuts,
+    cuts: Cuts<'t>,
 }
 
 /// Samples of an image: its colours or its alpha.
@@ -637,6 +641,11 @@ impl ImageAllowance {
     /// The rows of a PNG image that take more than `bytes`, as its parts do, are not in memory
     /// together either, unless the image has more than 49,152 rows; its parts are then cut side
     /// by side, and take up to twice `bytes`.
+    ///
+    /// [`Document::into_bytes_naming_uncut`](crate::Document::into_bytes_naming_uncut) writes
+    /// compressed parts to the PDF as they are cut, where they do not count. Up to 64 parts of an
+    /// image without an alpha whose rows take more than 8 MiB, or than `bytes`, are cut side by
+    /// side there.
     #[must_use]
     pub fn with_held(mut self, bytes: usize) -> Self {
         self.parts.held = bytes.max(1);
@@ -790,10 +799,13 @@ impl Image {
     /// Cuts `parts` of one file, which are still to be cut ([`file_to_cut`](Self::file_to_cut)),
     /// out of it in one reading, each an image or why it is not cut; `None` for one that is to
     /// wait for another reading, so that no more than some are in memory at a time. The first
-    /// does not wait. `again` tells that the file was read for others before.
+    /// does not wait. `again` tells that the file was read for others before. The blocks of the
+    /// parts go to `blocks`, the end of a PDF in memory, if there are any: such a part is only
+    /// to be written to that PDF.
     pub(crate) fn cut(
         parts: &[&Self],
         again: bool,
+        blocks: Option<&mut SideBySide>,
         allowance: &mut ImageAllowance,
     ) -> Vec<Option<std::result::Result<Self, Uncut>>> {
         let Some(Self { inner }) = parts.first() else {
@@ -805,6 +817,7 @@ impl Image {
             checked: true,
             again,
             held: allowance.parts.held,
+            blocks,
         };
         let cut = Self::read(source, inner.digest, None, turn, allowance, |_, _| wanted);
         cut.unwrap_or_else(|error| {
@@ -972,7 +985,7 @@ impl Image {
         };
         let bytes = match &self.inner.encoding {
             Encoding::Jpeg { end, .. } => end.unwrap_or(self.inner.source.len()),
-            Encoding::JpegPart { cut, .. } => cut.data.len(),
+            Encoding::JpegPart { cut, .. } => cut.len(),
             Encoding::Png { data, .. } => data.len(),
             Encoding::Decoded { samples, .. } => plane(samples),
             Encoding::ToCut { .. } => 0,
@@ -1037,7 +1050,7 @@ impl Image {
                     None => vec![&*inner.source],
                 };
                 let data = data.into_iter().map(Cow::Borrowed).collect();
-                vec![StreamObject::of_pieces("", &entries, data)]
+                vec![StreamObject::of_pieces("", &entries, None, data)]
             }
             Encoding::JpegPart {
                 components,
@@ -1047,7 +1060,7 @@ impl Image {
                 let size = size_entries(cut.width, cut.height);
                 let entries = jpeg_entries(&size, *components, *adobe);
                 let data = vec![Cow::Borrowed(&cut.data[..])];
-                let image = StreamObject::of_pieces("", &entries, data);
+                let image = StreamObject::of_pieces("", &entries, cut.placed, data);
                 if (cut.left, cut.top) == (0, 0) {
                     return vec![image];
                 }
@@ -2295,12 +2308,12 @@ fn png_file(data: &[u8], checked: bool) -> std::result::Result<PngFile, Problem>
 
 /// Reads a PNG file ([`png_file`]), checking that its data decompresses to the size the header
 /// gives. The parts `parts` names for its width and height are cut out of its rows.
-fn read_png(
+fn read_png<'t>(
     data: &[u8],
-    turn: Turn,
+    turn: Turn<'t>,
     allowance: &mut ImageAllowance,
     parts: impl FnOnce(u32, u32) -> Vec<ImagePart>,
-) -> std::result::Result<ReadImage, Problem> {
+) -> std::result::Result<ReadImage<'t>, Problem> {
     let file = png_file(data, turn.checked)?;
     let taken_apart = file.taken_apart();
     let PngFile {
@@ -2365,7 +2378,8 @@ fn read_png(
     if !cuts.whole() && !cuts.wanted() {
         return Ok(read(Format::Decoded { space }, None, cuts));
     }
-    if !header.interlaced && !cuts.whole() && cuts.go_by_rows(planes, reading) {
+    let room = allowance.parts.room;
+    if !header.interlaced && !cuts.whole() && cuts.go_by_rows(planes, reading, room) {
         let by_rows = cuts.by_rows(planes, reading, &mut allowance.parts);
         let keyed = keyed.map(|transparency| Keyed {
             palette: palette.as_deref(),
@@ -2573,12 +2587,12 @@ fn cut_by_rows(
 }
 
 /// The parts of the JPEG file `data` that `parts` names.
-fn read_jpeg_parts(
+fn read_jpeg_parts<'t>(
     data: &[u8],
-    turn: Turn,
+    turn: Turn<'t>,
     allowance: &mut ImageAllowance,
     parts: impl FnOnce(u32, u32) -> Vec<ImagePart>,
-) -> std::result::Result<ReadImage, Problem> {
+) -> std::result::Result<ReadImage<'t>, Problem> {
     let (width, height, encoding) = read_jpeg(data)?;
     let mut cuts = Cuts::new(parts(width, height), width, height, turn);
     let (format, file) = match encoding {
@@ -3861,6 +3875,121 @@ pub(crate) mod tests {
         }
     }
 
+    /// Checks that a document of `parts` of `file` is the same PDF in memory as it is written
+    /// elsewhere, with the same parts that are not cut, and returns how many those are.
+    fn check_in_memory(file: &[u8], parts: &[[u32; 4]], held: usize, what: &str) -> usize {
+        let images = parts_to_cut(file, parts);
+        let mut doc = document_with(&images.iter().collect::<Vec<_>>());
+        doc.set_image_allowance(ImageAllowance::default().with_held(held));
+        let mut written = Vec::new();
+        let uncut = doc.write_naming_uncut(&mut written).unwrap();
+        let (pdf, uncut_in_memory) = doc.into_bytes_naming_uncut().unwrap();
+        assert_eq!(uncut_in_memory, uncut, "{what} {held}");
+        assert!(pdf == written, "{what} {held}: {} parts", parts.len());
+        uncut.len()
+    }
+
+    #[test]
+    fn a_document_in_memory_is_the_one_written_elsewhere() {
+        // Parts of less than a block of the PDF in memory, and of several: rows of noise.
+        let kinds = [(0, 8), (2, 8), (3, 8), (4, 8), (6, 8), (2, 16), (0, 1)];
+        for (width, height) in [(40, 30), (300, 250)] {
+            let part = |n: u32| [n % 7, n % 5, width - n % 11 - 7, height - n % 3 - 5];
+            let few: Vec<[u32; 4]> = (1..=3).map(part).collect();
+            // More than are cut side by side.
+            let many: Vec<[u32; 4]> = (1..=70).map(part).collect();
+            let of_kind = |(color_type, bits): (u8, u8)| {
+                [(false, false), (true, false), (false, true)].map(|(keyed, interlaced)| {
+                    let mut png = Png {
+                        interlaced,
+                        ..Png::new(width, height, color_type, bits)
+                    };
+                    if keyed && color_type == 3 {
+                        png.transparency = Some(vec![0, 255, 128]);
+                    } else if keyed && matches!(color_type, 0 | 2) {
+                        let key = png.pixels[1].iter().flat_map(|v| v.to_be_bytes());
+                        png.transparency = Some(key.collect());
+                    }
+                    let what = format!("{color_type} {bits} {keyed} {interlaced}");
+                    (what, png.encode())
+                })
+            };
+            let jpeg = |sizes: &[(u32, u32)]| {
+                let file = crate::jpeg::tests::file((width, height), sizes, width, 0);
+                (format!("{sizes:?}"), file)
+            };
+            let samplings = [&[(1, 1)][..], &[(1, 1); 3], &COLOUR, &[(1, 1); 4]];
+            let jpegs = samplings.into_iter().map(jpeg);
+            for (what, file) in kinds.into_iter().flat_map(of_kind).chain(jpegs) {
+                for held in [1, 100_000, ALL_HELD] {
+                    assert_eq!(check_in_memory(&file, &few[..1], held, &what), 0);
+                    assert_eq!(check_in_memory(&file, &few, held, &what), 0);
+                }
+                if width == 40 {
+                    for held in [1000, ALL_HELD] {
+                        assert_eq!(check_in_memory(&file, &many, held, &what), 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parts_written_to_a_pdf_in_memory_do_not_wait_for_another_reading() {
+        // Five parts of several blocks each, of which one or two are held elsewhere.
+        let jpeg = crate::jpeg::tests::file((900, 800), &[(1, 1); 3], 900, 0);
+        for (what, file, [width, height]) in [
+            ("alpha", Png::new(300, 250, 6, 8).encode(), [290, 250]),
+            ("jpeg", jpeg, [890, 800]),
+        ] {
+            let parts: Vec<[u32; 4]> = (1..=5).map(|x| [x, 0, width, height]).collect();
+            let images = parts_to_cut(&file, &parts);
+            let mut doc = document_with(&images.iter().collect::<Vec<_>>());
+            doc.set_image_allowance(ImageAllowance::default().with_held(500_000));
+            let before = readings();
+            let written = doc.to_bytes().unwrap();
+            let elsewhere = readings() - before;
+            assert!(elsewhere > 1, "{what}");
+            let (pdf, _) = doc.into_bytes_naming_uncut().unwrap();
+            assert_eq!(readings() - before - elsewhere, 1, "{what}");
+            assert!(pdf == written, "{what}: {}", pdf.len());
+        }
+    }
+
+    #[test]
+    fn parts_that_are_not_cut_stand_between_the_others_in_a_document_in_memory() {
+        // The parts of a damaged file below the damage, between those above it.
+        let mut jpeg = crate::jpeg::tests::file((400, 400), &COLOUR, 400, 0);
+        jpeg.truncate(jpeg.len() * 2 / 3);
+        let above = |x: u32| [x, 2, 390, 200];
+        let below = |x: u32| [x, 100, 300, 300];
+        let parts = [below(1), above(2), below(3), above(4), above(5), below(6)];
+        assert_eq!(check_in_memory(&jpeg, &parts, ALL_HELD, "damaged"), 3);
+        // Those there is no room for.
+        let png = Png::new(300, 300, 2, 8).encode();
+        let parts = [[0, 0, 200, 300], [1, 0, 299, 300], [0, 3, 200, 200]];
+        let images = parts_to_cut(&png, &parts);
+        let mut doc = document_with(&images.iter().collect::<Vec<_>>());
+        let room = 200 * 3 * 550;
+        doc.set_image_allowance(ImageAllowance::default().with_cutting(u64::MAX, room));
+        let mut written = Vec::new();
+        let uncut = doc.write_naming_uncut(&mut written).unwrap();
+        let uncut_parts: Vec<u32> = uncut.iter().map(|part| part.part.x()).collect();
+        assert_eq!(uncut_parts, [1]);
+        assert!(doc.into_bytes_naming_uncut().unwrap() == (written, uncut));
+    }
+
+    #[test]
+    fn data_that_is_not_compressed_is_in_memory_as_it_is_written_elsewhere() {
+        let png = Png::new(300, 200, 6, 8).encode();
+        let images = parts_to_cut(&png, &[[1, 0, 299, 200], [0, 1, 300, 199]]);
+        let mut doc = document_with(&images.iter().collect::<Vec<_>>());
+        doc.set_compression(Compression::None);
+        let written = doc.to_bytes().unwrap();
+        let (pdf, uncut) = doc.into_bytes_naming_uncut().unwrap();
+        assert!(pdf == written && uncut.is_empty());
+    }
+
     #[test]
     fn data_in_chunks_is_decompressed_as_if_it_were_in_one() {
         // Blocks that are stored, and of fixed and other codes.
@@ -4713,7 +4842,7 @@ pub(crate) mod tests {
                 let parts = parts_to_cut(&png.encode_with(&stream), &[[1, 0, 39, 30]]);
                 let mut allowance = ImageAllowance::default().with_cutting(1 << 40, 1 << 40);
                 allowance = allowance.with_held(held);
-                let cut = Image::cut(&[&parts[0]], false, &mut allowance);
+                let cut = Image::cut(&[&parts[0]], false, None, &mut allowance);
                 assert_eq!(cut, [Some(Err(Uncut::Png))]);
                 assert_eq!(allowance.parts.room, 1 << 40);
                 (1 << 40) - allowance.parts.work

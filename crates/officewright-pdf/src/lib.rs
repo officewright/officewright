@@ -36,6 +36,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+mod blocks;
 mod document;
 mod embed;
 mod encoding;

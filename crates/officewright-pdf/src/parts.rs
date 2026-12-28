@@ -9,6 +9,7 @@
 
 use std::fmt;
 
+use crate::blocks::SideBySide;
 use crate::image::{average, paeth, unfilter};
 use crate::jpeg;
 use crate::stream::{Kept, Zlib};
@@ -131,8 +132,8 @@ pub(crate) struct CutAllowance {
     pub(crate) room: usize,
     /// The work and the room that each byte of a file adds.
     pub(crate) by_byte: (u64, usize),
-    /// The bytes of the parts of a file that are in memory while a document is written, but for
-    /// those of the last part.
+    /// The bytes of the parts of a file that are in memory beside the PDF while a document is
+    /// written, but for those of the last part.
     pub(crate) held: usize,
 }
 
@@ -192,22 +193,28 @@ impl CutAllowance {
     }
 
     /// The compressed rows of `part` of an image whose rows are `data`, as `rows` says, and,
-    /// if `check_set` asks for that, whether every bit of its pixels is set.
+    /// if `check_set` asks for that, whether every bit of its pixels is set. Their blocks go to
+    /// `blocks`, if there are any.
     fn cut(
         &mut self,
         rows: PixelRows,
         data: &[u8],
         part: ImagePart,
         check_set: bool,
+        mut blocks: Option<&mut SideBySide>,
     ) -> Result<(Kept, bool), Uncut> {
         let work = rows.cost(part, check_set).ok_or(Uncut::Allowance)?;
         self.work = self.work.checked_sub(work).ok_or(Uncut::Allowance)?;
         let affordable = usize::try_from(self.work / Self::WRITTEN).unwrap_or(usize::MAX);
         let room = self.room.min(affordable);
-        let mut out = Zlib::new(CUT_LEVEL, room);
+        let mut out = Zlib::new(CUT_LEVEL, room).placed_in(blocks.as_deref_mut());
+        let placed = out.placed();
         let cut = rows
-            .cut(data, part, check_set, &mut out)
-            .and_then(|all_set| Some((out.finish()?, all_set)));
+            .cut(data, part, check_set, &mut out, blocks.as_deref_mut())
+            .and_then(|all_set| Some((out.finish(blocks.as_deref_mut())?, all_set)));
+        if let (None, Some(blocks), Some(placed)) = (&cut, blocks, placed) {
+            blocks.discard(placed);
+        }
         // A part that takes more than the room has taken the time of filling it.
         let written = cut.as_ref().map_or(room, |(kept, _)| kept.room());
         let written = u64::try_from(written).unwrap_or(u64::MAX);
@@ -259,31 +266,33 @@ impl Reading {
 }
 
 /// How a file is read for its parts.
-#[derive(Clone, Copy)]
-pub(crate) struct Turn {
+pub(crate) struct Turn<'a> {
     /// Whether the header of the file was read before, and its chunks checked.
     pub(crate) checked: bool,
     /// Whether parts were cut out of the file before, so that what it adds to the allowance is
     /// added already.
     pub(crate) again: bool,
-    /// Once the parts that are cut take as many bytes, those after them wait for another
-    /// reading.
+    /// Once the parts that are cut take as many bytes of memory beside the PDF, those after them
+    /// wait for another reading.
     pub(crate) held: usize,
+    /// The end of the PDF in memory that the parts are written to as they are cut, if it is one.
+    pub(crate) blocks: Option<&'a mut SideBySide>,
 }
 
-impl Turn {
+impl Turn<'static> {
     /// The first reading of a file, which cuts all parts.
     pub(crate) const ALL: Self = Self {
         checked: false,
         again: false,
         held: usize::MAX,
+        blocks: None,
     };
 }
 
 /// The parts to cut out of an image, each with what is cut of it so far.
-pub(crate) struct Cuts {
+pub(crate) struct Cuts<'t> {
     parts: Vec<(ImagePart, Cut)>,
-    turn: Turn,
+    turn: Turn<'t>,
 }
 
 /// What is cut of a part.
@@ -311,7 +320,7 @@ pub(crate) struct CutPlane {
 }
 
 impl Cut {
-    /// The bytes of memory that what is cut of a part of a PNG file takes.
+    /// The bytes that what is cut of a part of a PNG file takes.
     fn room(&self) -> usize {
         let Self::Planes { samples, alpha } = self else {
             return 0;
@@ -321,14 +330,14 @@ impl Cut {
     }
 }
 
-impl Cuts {
+impl<'t> Cuts<'t> {
     /// How many times the pixels of an image with an alpha the parts have that one reading
     /// cuts. The colours and the alphas are cut one after the other, so that the work of the
     /// first is spent for nothing when there is none left for the second.
     const TIMES_WITH_ALPHA: u64 = 4;
 
     /// `parts` of an image `width` by `height`, nothing of them cut yet.
-    pub(crate) fn new(parts: Vec<ImagePart>, width: u32, height: u32, turn: Turn) -> Self {
+    pub(crate) fn new(parts: Vec<ImagePart>, width: u32, height: u32, turn: Turn<'t>) -> Self {
         let parts = parts.into_iter().map(|part| {
             let cut = if !part.is_inside(width, height) {
                 Cut::Uncut(Uncut::Outside)
@@ -440,30 +449,52 @@ impl Cuts {
         of_plane.fold(0, u64::saturating_add)
     }
 
-    /// Whether the parts are to be cut row by row: when the rows of the image take more memory
-    /// than the parts that are held, and so do its parts, those before this reading included, and
-    /// there are no more than [`ByRows::MOST_ROWS`] of them.
-    pub(crate) fn go_by_rows(&self, planes: [Option<PixelRows>; 2], reading: Reading) -> bool {
+    /// Whether the parts are to be cut row by row, when the image has no more than
+    /// [`ByRows::MOST_ROWS`]:
+    ///
+    /// - when the rows of the image take more memory than the parts that are held, and so do its
+    ///   parts, those before this reading included;
+    /// - when the parts are written to the end of the PDF, all of them are cut in one reading and
+    ///   fit into the `room` that is left, and the rows take more than
+    ///   [`ByRows::ROWS_BESIDE_A_PDF`] or what is held beside it. Not those of an image with an
+    ///   alpha, which takes no cutting where it turns out to be opaque.
+    pub(crate) fn go_by_rows(
+        &self,
+        planes: [Option<PixelRows>; 2],
+        reading: Reading,
+        room: usize,
+    ) -> bool {
         let wanted = self
             .parts
             .iter()
             .filter(|(_, cut)| matches!(cut, Cut::Planes { .. } | Cut::Waits));
-        let about = wanted.map(|(part, _)| Self::about(*part, planes, reading));
-        let held = u64::try_from(self.turn.held).unwrap_or(u64::MAX);
-        reading.rows > self.turn.held
-            && reading.height <= ByRows::MOST_ROWS
-            && (self.turn.again || about.fold(0, u64::saturating_add) > held)
+        let (mut count, mut about) = (0, 0_u64);
+        for (part, _) in wanted {
+            count += 1;
+            about = about.saturating_add(Self::about(*part, planes, reading));
+        }
+        let as_bytes = |length: usize| u64::try_from(length).unwrap_or(u64::MAX);
+        let beside_a_pdf = self.turn.blocks.is_some()
+            && planes[1].is_none()
+            && reading.rows > ByRows::ROWS_BESIDE_A_PDF.min(self.turn.held)
+            && count <= ByRows::MOST
+            && about <= as_bytes(room);
+        let beside_parts =
+            reading.rows > self.turn.held && (self.turn.again || about > as_bytes(self.turn.held));
+        reading.height <= ByRows::MOST_ROWS && (beside_a_pdf || beside_parts)
     }
 
     /// The parts to cut row by row in this reading, whose work is taken off `allowance` but for
-    /// that of writing them: so many of the first as take about as much as is held. The others
-    /// wait. `planes` are the rows of the colours and of the alpha, if there is one.
+    /// that of writing them: so many of the first as take about as much as is held, or if they
+    /// are written to the end of the PDF, as fit about into the room. The others wait. `planes`
+    /// are the rows of the colours and of the alpha, if there is one.
     pub(crate) fn by_rows<'a>(
         &'a mut self,
         planes: [Option<PixelRows>; 2],
         reading: Reading,
         allowance: &'a mut CutAllowance,
-    ) -> ByRows<'a> {
+    ) -> ByRows<'a, 't> {
+        let of_all = u64::try_from(allowance.room).unwrap_or(u64::MAX);
         let held = u64::try_from(self.turn.held).unwrap_or(u64::MAX);
         let mut before = 0_u64;
         let mut parts = Vec::new();
@@ -471,7 +502,12 @@ impl Cuts {
             if !matches!(cut, Cut::Planes { .. }) {
                 continue;
             }
-            if before >= held || parts.len() >= ByRows::MOST {
+            let about = Self::about(*part, planes, reading);
+            let enough = match self.turn.blocks {
+                Some(_) => before > 0 && before.saturating_add(about) > of_all,
+                None => before >= held,
+            };
+            if enough || parts.len() >= ByRows::MOST {
                 *cut = Cut::Waits;
                 continue;
             }
@@ -485,7 +521,15 @@ impl Cuts {
             let affordable = left.map_or(0, |left| left / CutAllowance::WRITTEN);
             let affordable = usize::try_from(affordable).unwrap_or(usize::MAX);
             let room = allowance.room.min(affordable);
-            let cutter = |rows, check_set| PlaneCutter::new(rows, *part, check_set, room);
+            let mut cutter = |rows, check_set| {
+                PlaneCutter::new(
+                    rows,
+                    *part,
+                    check_set,
+                    room,
+                    self.turn.blocks.as_deref_mut(),
+                )
+            };
             let row_part = left.and(samples).and_then(|samples| {
                 Some(RowPart {
                     place,
@@ -501,7 +545,7 @@ impl Cuts {
                 continue;
             };
             allowance.work = left;
-            before = before.saturating_add(Self::about(*part, planes, reading));
+            before = before.saturating_add(about);
             parts.push(row_part);
         }
         ByRows {
@@ -531,7 +575,8 @@ impl Cuts {
             .filter(|(_, cut)| matches!(cut, Cut::Planes { .. }))
             .map(|(part, cut)| (*part, cut))
             .unzip();
-        let files = jpeg::cut(data, &parts, held, allowance);
+        let blocks = self.turn.blocks.as_deref_mut();
+        let files = jpeg::cut(data, &parts, held, blocks, allowance);
         for (cut, file) in cuts.into_iter().zip(files) {
             *cut = file.map_or(Cut::Waits, |file| file.map_or_else(Cut::Uncut, Cut::Jpeg));
         }
@@ -554,13 +599,14 @@ impl Cuts {
     }
 
     fn cut(&mut self, rows: PixelRows, data: &[u8], allowance: &mut CutAllowance, is_alpha: bool) {
-        // What the parts before take.
+        // What the parts before take beside the PDF.
         let mut held = 0;
         for (part, cut) in &mut self.parts {
             let Cut::Planes { samples, alpha } = cut else {
                 continue;
             };
             let room = |plane: &Option<CutPlane>| plane.as_ref().map_or(0, |cut| cut.data.room());
+            let own = |plane: &Option<CutPlane>| plane.as_ref().map_or(0, |cut| cut.data.held());
             if held >= self.turn.held {
                 // What is cut of it is cut again.
                 let cut_so_far = room(samples) + room(alpha);
@@ -569,7 +615,8 @@ impl Cuts {
                 continue;
             }
             let filtered = rows.filtered;
-            match allowance.cut(rows, data, *part, is_alpha) {
+            let blocks = self.turn.blocks.as_deref_mut();
+            match allowance.cut(rows, data, *part, is_alpha, blocks) {
                 Ok((data, opaque)) if is_alpha => {
                     *alpha = (!opaque).then_some(CutPlane { data, filtered });
                 }
@@ -579,7 +626,7 @@ impl Cuts {
                     continue;
                 }
             }
-            held += room(samples) + room(alpha);
+            held += own(samples) + own(alpha);
         }
     }
 
@@ -658,14 +705,22 @@ impl PixelRows {
         )
     }
 
-    /// Writes the rows of `part` of the image whose rows are `data` to `out`, and says whether
-    /// every bit of the part's pixels is set, if `check_set` asks for that. `None` once `out`
-    /// is full, and if `data` is not the rows of such an image, which reading the file has
-    /// checked.
-    fn cut(self, data: &[u8], part: ImagePart, check_set: bool, out: &mut Zlib) -> Option<bool> {
+    /// Writes the rows of `part` of the image whose rows are `data` to `out`, whose blocks go to
+    /// `blocks`, and says whether every bit of the part's pixels is set, if `check_set` asks for
+    /// that. `None` once `out` is full, and if `data` is not the rows of such an image, which
+    /// reading the file has checked.
+    fn cut(
+        self,
+        data: &[u8],
+        part: ImagePart,
+        check_set: bool,
+        out: &mut Zlib,
+        mut blocks: Option<&mut SideBySide>,
+    ) -> Option<bool> {
         let mut cutter = RowCutter::new(self, part, check_set)?;
         for bytes in data.chunks_exact(self.row(self.width)?).take(cutter.end) {
             cutter.row(bytes, out)?;
+            out.move_to(blocks.as_deref_mut());
         }
         Some(cutter.all_set)
     }
@@ -825,17 +880,30 @@ struct PlaneCutter {
 }
 
 impl PlaneCutter {
-    fn new(rows: PixelRows, part: ImagePart, check_set: bool, room: usize) -> Option<Self> {
+    fn new(
+        rows: PixelRows,
+        part: ImagePart,
+        check_set: bool,
+        room: usize,
+        blocks: Option<&mut SideBySide>,
+    ) -> Option<Self> {
         Some(Self {
             rows: RowCutter::new(rows, part, check_set)?,
-            out: Zlib::new(CUT_LEVEL, room),
+            out: Zlib::new(CUT_LEVEL, room).placed_in(blocks),
         })
     }
 
+    /// Writes what the part has of the next row, `None` once it takes more than its room.
+    fn row(&mut self, bytes: &[u8], blocks: Option<&mut SideBySide>) -> Option<()> {
+        self.rows.row(bytes, &mut self.out)?;
+        self.out.move_to(blocks);
+        Some(())
+    }
+
     /// The plane, and whether every bit of its pixels is set, if that was asked for.
-    fn finish(self) -> Option<(CutPlane, bool)> {
+    fn finish(self, blocks: Option<&mut SideBySide>) -> Option<(CutPlane, bool)> {
         let filtered = self.rows.filtered;
-        let data = self.out.finish()?;
+        let data = self.out.finish(blocks)?;
         Some((CutPlane { data, filtered }, self.rows.all_set))
     }
 }
@@ -855,19 +923,24 @@ impl RowPart {
         self.samples.out.written() + alpha
     }
 
-    fn row(&mut self, samples: &[u8], alpha: Option<&[u8]>) -> Option<()> {
-        self.samples.rows.row(samples, &mut self.samples.out)?;
+    fn row(
+        &mut self,
+        samples: &[u8],
+        alpha: Option<&[u8]>,
+        mut blocks: Option<&mut SideBySide>,
+    ) -> Option<()> {
+        self.samples.row(samples, blocks.as_deref_mut())?;
         match (&mut self.alpha, alpha) {
-            (Some(plane), Some(alpha)) => plane.rows.row(alpha, &mut plane.out),
+            (Some(plane), Some(alpha)) => plane.row(alpha, blocks),
             _ => Some(()),
         }
     }
 
-    fn finish(self) -> Option<Cut> {
-        let (samples, _) = self.samples.finish()?;
+    fn finish(self, mut blocks: Option<&mut SideBySide>) -> Option<Cut> {
+        let (samples, _) = self.samples.finish(blocks.as_deref_mut())?;
         let alpha = match self.alpha {
             Some(alpha) => {
-                let (alpha, opaque) = alpha.finish()?;
+                let (alpha, opaque) = alpha.finish(blocks)?;
                 (!opaque).then_some(alpha)
             }
             None => None,
@@ -881,13 +954,13 @@ impl RowPart {
 
 /// The parts that a reading cuts row by row, side by side, so that the rows of the image are
 /// not in memory together ([`Cuts::by_rows`]).
-pub(crate) struct ByRows<'a> {
-    cuts: &'a mut Cuts,
+pub(crate) struct ByRows<'a, 't> {
+    cuts: &'a mut Cuts<'t>,
     allowance: &'a mut CutAllowance,
     parts: Vec<RowPart>,
 }
 
-impl ByRows<'_> {
+impl ByRows<'_, '_> {
     /// The most parts side by side: each has a compressor or two.
     const MOST: usize = 64;
 
@@ -898,12 +971,17 @@ impl ByRows<'_> {
     /// memory.
     const MOST_ROWS: u32 = 48 << 10;
 
+    /// The bytes of the rows of an image without an alpha that may be in memory beside a PDF
+    /// that its parts are written to.
+    const ROWS_BESIDE_A_PDF: usize = 8 << 20;
+
     /// Cuts the next row of the image, given its colours and its alpha, after `blocks` of the
     /// file's compressed data.
     pub(crate) fn row(&mut self, samples: &[u8], alpha: Option<&[u8]>, blocks: usize) {
         let mut at = 0;
         while let Some(part) = self.parts.get_mut(at) {
-            if part.row(samples, alpha).is_some() {
+            let blocks = self.cuts.turn.blocks.as_deref_mut();
+            if part.row(samples, alpha, blocks).is_some() {
                 at += 1;
             } else {
                 // It takes more than is left for all of them.
@@ -918,7 +996,8 @@ impl ByRows<'_> {
             let too_much =
                 written > self.allowance.room || Self::work(written, blocks) > self.allowance.work;
             let first = others.is_empty();
-            if !too_much && (first || written / 2 <= self.cuts.turn.held) {
+            let held = self.cuts.turn.blocks.is_some() || written / 2 <= self.cuts.turn.held;
+            if !too_much && (first || held) {
                 break;
             }
             let cut = if first {
@@ -945,6 +1024,13 @@ impl ByRows<'_> {
     fn leave(&mut self, part: &RowPart, cut: Cut) {
         let work = Self::work(part.written(), 0);
         self.allowance.work = self.allowance.work.saturating_sub(work);
+        if let Some(blocks) = self.cuts.turn.blocks.as_deref_mut() {
+            let planes = [Some(&part.samples), part.alpha.as_ref()];
+            let placed = planes.into_iter().flatten();
+            for placed in placed.filter_map(|plane| plane.out.placed()) {
+                blocks.discard(placed);
+            }
+        }
         self.set(part.place, cut);
     }
 
@@ -966,7 +1052,9 @@ impl ByRows<'_> {
         self.allowance.work = self.allowance.work.saturating_sub(Self::work(0, blocks));
         for part in std::mem::take(&mut self.parts) {
             let place = part.place;
-            let cut = part.finish().unwrap_or(Cut::Uncut(Uncut::Allowance));
+            let blocks = self.cuts.turn.blocks.as_deref_mut();
+            let cut = part.finish(blocks);
+            let cut = cut.unwrap_or(Cut::Uncut(Uncut::Allowance));
             let room = cut.room();
             let work = self.allowance.work.checked_sub(Self::work(room, 0));
             let left = self.allowance.room.checked_sub(room).zip(work);
@@ -1068,18 +1156,29 @@ mod tests {
         allowance: &mut CutAllowance,
         blocks: usize,
     ) -> ([usize; 2], [usize; 3]) {
+        let turn = Turn { held, ..Turn::ALL };
+        cut_noise_in_turn(count, turn, 1000, allowance, blocks)
+    }
+
+    /// [`cut_noise_by_rows`] as `turn` says, of a file of `size` bytes.
+    fn cut_noise_in_turn(
+        count: u32,
+        turn: Turn<'_>,
+        size: usize,
+        allowance: &mut CutAllowance,
+        blocks: usize,
+    ) -> ([usize; 2], [usize; 3]) {
         let rows = PixelRows {
             width: 1024,
             bits_per_pixel: 8,
             filtered: true,
         };
         let reading = Reading {
-            file: 1000,
+            file: size,
             rows: 2048 * 1025,
             height: 2048,
             pixels: 0,
         };
-        let turn = Turn { held, ..Turn::ALL };
         let parts = (0..count).map(|x| ImagePart::new(x, 0, 128, 2048));
         let mut cuts = Cuts::new(parts.collect(), 1024, 2048, turn);
         let mut by_rows = cuts.by_rows([Some(rows), None], reading, allowance);
@@ -1139,7 +1238,7 @@ mod tests {
             };
             let part = ImagePart::new(0, 0, width, height / 2);
             let cuts = Cuts::new(vec![part; 100], width, height, turn);
-            cuts.go_by_rows([Some(rows), Some(rows)], reading)
+            cuts.go_by_rows([Some(rows), Some(rows)], reading, usize::MAX)
         };
         assert!(by_rows(10_000, 12_000));
         assert!(by_rows(550, 48 << 10));
@@ -1147,6 +1246,43 @@ mod tests {
         assert!(!by_rows(511, 50_000));
         assert!(!by_rows(100, 1_000_000));
         assert!(!by_rows(1, 80_000_000));
+    }
+
+    #[test]
+    fn parts_written_to_a_pdf_are_cut_row_by_row_where_the_rows_take_much_beside_it() {
+        let by_rows = |rows: usize, count: usize, alpha: bool, held: usize, room: usize| {
+            let samples = PixelRows {
+                width: 1024,
+                bits_per_pixel: 8,
+                filtered: true,
+            };
+            let reading = Reading {
+                file: rows,
+                rows,
+                height: (rows / 1025) as u32,
+                pixels: 0,
+            };
+            let mut blocks = SideBySide::new(Vec::new());
+            let turn = Turn {
+                held,
+                blocks: Some(&mut blocks),
+                ..Turn::ALL
+            };
+            let part = ImagePart::new(0, 0, 1024, reading.height / 2);
+            let cuts = Cuts::new(vec![part; count], 1024, reading.height, turn);
+            cuts.go_by_rows([Some(samples), alpha.then_some(samples)], reading, room)
+        };
+        const MANY: usize = 9 << 20;
+        let held = CutAllowance::HELD;
+        assert!(by_rows(MANY, 1, false, held, usize::MAX));
+        assert!(by_rows(MANY, ByRows::MOST, false, held, usize::MAX));
+        // Few rows, unless less is held.
+        assert!(!by_rows(7 << 20, 1, false, held, usize::MAX));
+        assert!(by_rows(7 << 20, 1, false, 6 << 20, usize::MAX));
+        // An alpha, too many parts to cut at once, and too little room for them.
+        assert!(!by_rows(MANY, 1, true, held, usize::MAX));
+        assert!(!by_rows(MANY, ByRows::MOST + 1, false, held, usize::MAX));
+        assert!(!by_rows(MANY, 2, false, held, MANY / 2));
     }
 
     #[test]
@@ -1191,6 +1327,19 @@ mod tests {
             let ([_, at_last], [cut, _, _]) = cut_noise_by_rows(6, 6 * PART, &mut allowance, 0);
             assert!(at_last <= 2 && cut == at_last, "{at_last} {cut}");
         }
+        // What is written to a PDF is not held: only parts that there is no room for wait.
+        let mut pdf = SideBySide::new(Vec::new());
+        let mut to_pdf = |size: usize, room: usize| {
+            let mut allowance = CutAllowance { room, ..endless() };
+            let turn = Turn {
+                held: PART,
+                blocks: Some(&mut pdf),
+                ..Turn::ALL
+            };
+            cut_noise_in_turn(6, turn, size, &mut allowance, 0)
+        };
+        assert_eq!(to_pdf(1000, usize::MAX), ([6, 6], [6, 0, 0]));
+        assert_eq!(to_pdf(2048 * 1025, 5 * PART / 2), ([2, 2], [2, 0, 4]));
         // The blocks of the file are paid for as well.
         let [none, thousand] = [0, 1000].map(|blocks| {
             let mut allowance = endless();
@@ -1198,6 +1347,57 @@ mod tests {
             allowance.work
         });
         assert_eq!(none - thousand, 1000 * Reading::BLOCK);
+    }
+
+    #[test]
+    fn parts_that_are_given_up_leave_their_blocks_in_a_pdf_to_others() {
+        const PART: usize = 128 * 2048;
+        // Six parts that look small, and room for some of them.
+        let mut pdf = SideBySide::new(Vec::new());
+        let turn = Turn {
+            blocks: Some(&mut pdf),
+            ..Turn::ALL
+        };
+        let mut allowance = CutAllowance {
+            work: u64::MAX,
+            room: 7 * PART / 2,
+            ..CutAllowance::default()
+        };
+        let cut = cut_noise_in_turn(6, turn, 1000, &mut allowance, 0);
+        assert_eq!(cut, ([6, 3], [3, 0, 3]));
+        // Each part is compressed in pieces of a block or so.
+        assert!(pdf.taken() <= 4 * PART, "{}", pdf.taken());
+
+        // The same out of rows in memory, where each that there is no room for is tried.
+        let mut state = 7_u32;
+        let data: Vec<u8> = (0..1024 * 2048)
+            .map(|_| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (state >> 16) as u8
+            })
+            .collect();
+        let rows = PixelRows {
+            width: 1024,
+            bits_per_pixel: 8,
+            filtered: false,
+        };
+        let mut pdf = SideBySide::new(Vec::new());
+        let turn = Turn {
+            blocks: Some(&mut pdf),
+            ..Turn::ALL
+        };
+        let parts = (0..6).map(|x| ImagePart::new(x, 0, 128, 2048));
+        let mut cuts = Cuts::new(parts.collect(), 1024, 2048, turn);
+        let mut allowance = CutAllowance {
+            work: u64::MAX,
+            room: 5 * PART / 2,
+            ..CutAllowance::default()
+        };
+        cuts.cut_samples(rows, &data, &mut allowance);
+        let uncut = cuts.finish();
+        let uncut = uncut.iter().filter(|(_, cut)| matches!(cut, Cut::Uncut(_)));
+        assert_eq!(uncut.count(), 4);
+        assert!(pdf.taken() <= 5 * PART / 2, "{}", pdf.taken());
     }
 
     #[test]
