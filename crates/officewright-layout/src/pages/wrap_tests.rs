@@ -5,7 +5,7 @@
 //! 2.5 pt: a word `AAAA` is 24 pt, `k` words are `26.5 k - 2.5`, so 9 fit the column's
 //! 260, 5 fit 150 and 3 fit 100. A line's baseline is 16 pt below its top.
 
-use officewright_core::{PageSize, Pt};
+use officewright_core::{Color, PageSize, Pt};
 
 use super::{Page, Paginated, paginate};
 use crate::display::DisplayItem;
@@ -1909,20 +1909,26 @@ fn what_else_a_raised_line_draws_is_measured_and_what_draws_nothing_is_not() {
 }
 
 #[test]
-fn a_line_of_an_inline_picture_alone_is_measured_by_the_picture_not_the_mark() {
-    // An inline picture 5 pt square alone in its paragraph, in a line as tall as the mark's
+fn a_line_of_an_inline_object_alone_is_measured_by_the_object_not_the_mark() {
+    use crate::ir::{InlineObject, Shape, ShapeGeometry};
+    // An inline object 5 pt wide alone in its paragraph, in a line as tall as the mark's
     // (11.5 pt, its baseline 9 pt below its top), below a picture as wide as the column
     // that wraps top and bottom. The mark draws nothing, so the line's lowest point is the
-    // bottom of the inline picture, on the baseline (#676): below a picture of 170 pt it is
-    // at 199, on the page, though the mark's descent would end at 201.5; of 172 pt it would
-    // be at 201, and the line runs over the picture.
-    let below = |height| {
+    // bottom of the inline object (#676). A rule 1.5 pt high stands on the baseline: below a
+    // picture of 170 pt it ends at 199, on the page, though the mark's descent would end at
+    // 201.5; of 172 pt it would end at 201, and the line runs over the picture. A picture
+    // 5 pt high stands at the bottom of the line (#802): below one of 168 pt it ends at
+    // 199.5; of 170 pt it would end at 201.5.
+    let below = |rule: bool, height| {
         let document = document(|style, document| {
             let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
-            let small = crate::ir::InlineObject::new(
-                ObjectContent::Picture(Picture::new(image)),
-                Size::new(Pt(5.0), Pt(5.0)),
-            );
+            let small = if rule {
+                let shape = Shape::new(ShapeGeometry::Rectangle).with_fill(Some(Color::BLACK));
+                InlineObject::new(ObjectContent::Shape(shape), Size::new(Pt(5.0), Pt(1.5)))
+            } else {
+                let picture = ObjectContent::Picture(Picture::new(image));
+                InlineObject::new(picture, Size::new(Pt(5.0), Pt(5.0)))
+            };
             let wrapping = Wrapping {
                 wrap: Wrap::TopAndBottom,
                 side: WrapSide::BothSides,
@@ -1956,6 +1962,7 @@ fn a_line_of_an_inline_picture_alone_is_measured_by_the_picture_not_the_mark() {
                 DisplayItem::Image(image) if image.width == Pt(5.0) => {
                     Some(image.at.y.0 + image.height.0)
                 }
+                DisplayItem::Rect { at, height, .. } => Some(at.y.0 + height.0),
                 _ => None,
             })
             .collect();
@@ -1964,8 +1971,10 @@ fn a_line_of_an_inline_picture_alone_is_measured_by_the_picture_not_the_mark() {
             .any(|m| m.contains("going below it would take the line past the bottom"));
         (bottoms, over)
     };
-    assert_eq!(below(170.0), (vec![199.0], false));
-    assert_eq!(below(172.0), (vec![29.0], true));
+    assert_eq!(below(true, 170.0), (vec![199.0], false));
+    assert_eq!(below(true, 172.0), (vec![29.0], true));
+    assert_eq!(below(false, 168.0), (vec![199.5], false));
+    assert_eq!(below(false, 170.0), (vec![31.5], true));
 }
 
 #[test]
