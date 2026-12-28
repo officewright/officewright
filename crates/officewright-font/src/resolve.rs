@@ -1087,6 +1087,122 @@ const KNOWN_FAMILIES: [(GenericFamily, &[&str]); 3] = [
     ),
 ];
 
+/// The families for East Asian text on Microsoft's lists of the fonts of Windows 10 and 11 and
+/// of the cloud fonts of Office that are of no known kind above, by normalized name, in
+/// English and most also in the language they are for: Word has them, so text in one is not on
+/// the lines of the other name a document gives it ([`FontBook::resolve`]). `KNOWN_FAMILIES`
+/// has the others.
+///
+/// Those whose lines [`LINE_HEIGHTS`] has are here by the names that are not known above, for
+/// their weights, such as "微软雅黑 Light".
+const EAST_ASIAN_FAMILIES: [&str; 101] = [
+    // Simplified Chinese.
+    "simsun",
+    "宋体",
+    "simsun-extb",
+    "simsun-extg",
+    "nsimsun",
+    "新宋体",
+    "simhei",
+    "黑体",
+    "fangsong",
+    "仿宋",
+    "kaiti",
+    "楷体",
+    "微软雅黑",
+    "stcaiyun",
+    "华文彩云",
+    "stfangsong",
+    "华文仿宋",
+    "sthupo",
+    "华文琥珀",
+    "stkaiti",
+    "华文楷体",
+    "stxihei",
+    "华文细黑",
+    "stxingkai",
+    "华文行楷",
+    "stxinwei",
+    "华文新魏",
+    "stzhongsong",
+    "华文中宋",
+    // Traditional Chinese.
+    "pmingliu",
+    "新細明體",
+    "pmingliu-extb",
+    "新細明體-extb",
+    "mingliu",
+    "細明體",
+    "mingliu-extb",
+    "細明體-extb",
+    "mingliu_hkscs",
+    "細明體_hkscs",
+    "mingliu_hkscs-extb",
+    "細明體_hkscs-extb",
+    "mingliu_mscs",
+    "mingliu_mscs-extb",
+    "dfkai-sb",
+    "標楷體",
+    "微軟正黑體",
+    // Japanese.
+    "ms gothic",
+    "ｍｓ ゴシック",
+    "ms pgothic",
+    "ｍｓ ｐゴシック",
+    "ms ui gothic",
+    "ms mincho",
+    "ｍｓ 明朝",
+    "ms pmincho",
+    "ｍｓ ｐ明朝",
+    "meiryo",
+    "メイリオ",
+    "meiryo ui",
+    "yu gothic",
+    "游ゴシック",
+    "yu gothic ui",
+    "yu mincho",
+    "游明朝",
+    "biz udgothic",
+    "biz udpgothic",
+    "biz udmincho",
+    "biz udpmincho",
+    "ud digi kyokasho n-b",
+    "ud digi kyokasho n-r",
+    "ud digi kyokasho nk-b",
+    "ud digi kyokasho nk-r",
+    "ud digi kyokasho np-b",
+    "ud digi kyokasho np-r",
+    "hggothice",
+    "hgpgothice",
+    "hgsgothice",
+    "hgmarugothicmpro",
+    "hgminchoe",
+    "hgpminchoe",
+    "hgsminchoe",
+    "hgsoeikakugothicub",
+    "hgpsoeikakugothicub",
+    "hgssoeikakugothicub",
+    // Korean.
+    "batang",
+    "바탕",
+    "batangche",
+    "바탕체",
+    "gungsuh",
+    "궁서",
+    "gungsuhche",
+    "궁서체",
+    "dotum",
+    "돋움",
+    "dotumche",
+    "돋움체",
+    "gulim",
+    "굴림",
+    "gulimche",
+    "굴림체",
+    "맑은 고딕",
+    "microsoft gothicneo",
+];
+
 /// The words that name a weight, a width or an optical size at the end of the name of a
 /// family of its own, such as "Source Sans Pro SemiBold" and "Segoe UI Variable Small":
 /// the family is of the kind of the one named without them. Some are shortened as the
@@ -1133,15 +1249,28 @@ const STYLE_WORDS: [&str; 35] = [
 /// that of a list it is in, or that the family it is a weight, a width or an optical size of
 /// is in.
 fn known_generic(family: &str) -> Option<GenericFamily> {
+    of_base_family(family, listed_generic)
+}
+
+/// Whether the family with the normalized name `family` is one of [`EAST_ASIAN_FAMILIES`], or
+/// a weight, a width or an optical size of one.
+fn is_known_east_asian(family: &str) -> bool {
+    let listed = |name: &str| EAST_ASIAN_FAMILIES.contains(&name).then_some(());
+    of_base_family(family, listed).is_some()
+}
+
+/// What `find` gives for the family with the normalized name `family`, or for the family it
+/// is a weight, a width or an optical size of.
+fn of_base_family<T>(family: &str, find: impl Fn(&str) -> Option<T>) -> Option<T> {
     let mut family = family;
     // Word lets one type 31 characters of a font's name (MS-OI29500 §17.8.3.10(a)), though it
     // keeps longer names it reads, so the last word of a name that long may be cut: "Segoe UI
     // Variable Display Semib".
     let mut cut = family.encode_utf16().count() == LONGEST_NAME;
     loop {
-        let generic = listed_generic(family);
-        if generic.is_some() {
-            return generic;
+        let found = find(family);
+        if found.is_some() {
+            return found;
         }
         let (rest, word) = family.rsplit_once(' ')?;
         let is_word = |style: &&str| *style == word || (cut && style.starts_with(word));
@@ -1255,9 +1384,9 @@ impl FontBook {
         }
         let line_height = measured_line_height(&key, request);
         // Word has the common fonts, so the text looks there as the first of the two names
-        // that is one of them does.
+        // that is one of them does, and is on its lines.
         let family = Known::of(&key, false, request.character_fallback);
-        let unknown = family.generic.is_none();
+        let unknown = family.generic.is_none() && !is_known_east_asian(&key);
         let alternative = request.alternative.as_deref().map(name_key);
         let alternative = alternative.filter(|name| !name.is_empty() && *name != key);
         if let Some(found) = alternative
@@ -1787,6 +1916,56 @@ mod tests {
                 east_asian,
                 "{line_height:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_font_word_has_is_not_on_the_lines_of_its_other_name() {
+        let sans = || system(TestFont::new("Liberation Sans"));
+        let serif = || system(TestFont::new("Liberation Serif"));
+        // Without a substitute for Georgia and with one.
+        let gelasio = system(TestFont::new("Gelasio"));
+        let fonts = [book(&[sans(), serif()]), book(&[sans(), serif(), gelasio])];
+        for (index, family) in EAST_ASIAN_FAMILIES.iter().enumerate() {
+            assert_eq!(*family, name_key(family));
+            assert!(!EAST_ASIAN_FAMILIES[..index].contains(family), "{family}");
+            assert_eq!(known_generic(family), None, "{family}");
+        }
+        // The two whose lines are the common ones, some that nobody measured, and a weight.
+        let named = [
+            "SimSun",
+            "宋体",
+            "MS Gothic",
+            "ＭＳ ゴシック",
+            "PMingLiU",
+            "MS Mincho",
+            "Batang",
+            "Yu Mincho Demibold",
+        ];
+        for family in named.iter().chain(&EAST_ASIAN_FAMILIES) {
+            for other in ["Microsoft YaHei", "Microsoft JhengHei", "Georgia"] {
+                let request = by_character(family).alternative(other);
+                for fonts in &fonts {
+                    let resolution = fonts.resolve(&request);
+                    let own = measured_line_height(&name_key(family), &request);
+                    let line_height = own.map(|line| line.height);
+                    assert_eq!(resolution.line_height(), line_height, "{resolution}");
+                }
+            }
+        }
+        // The lines of its own come first, also for a font of no known kind such as Wingdings,
+        // and a font Word lacks is on those of its other name.
+        for (family, other, height) in [
+            ("Yu Gothic Light", "Malgun Gothic", 16729),
+            ("맑은 고딕", "Microsoft YaHei", 17296),
+            ("Wingdings", "Georgia", 11100),
+            ("Absent Song", "Microsoft YaHei", 17150),
+        ] {
+            let request = by_character(family).alternative(other);
+            for fonts in &fonts {
+                let resolution = fonts.resolve(&request);
+                assert_eq!(resolution.line_height(), Some(height), "{resolution}");
+            }
         }
     }
 
