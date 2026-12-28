@@ -109,7 +109,8 @@ The main things not laid out yet:
   gradient and pattern fills (drawn in their first colour) and picture fills;
 - columns that endnotes follow, which are laid out in one column, and columns above a section
   that starts below them on the page, where a table or footnote goes on to them from the page
-  before: each is filled before the next, where Word balances them;
+  before, or no height holds their text, such as paragraphs kept together that are higher than
+  a column: each is filled before the next, where Word balances them;
 - mirrored margins (even pages take the margins of odd pages) and a gutter at the top (laid
   out on the left), text centred or set at the bottom of its pages (laid out from the top),
   page borders, paragraph borders in notes, beside a paragraph (`w:bar`) and of several lines

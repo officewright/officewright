@@ -25,6 +25,11 @@
 //! section on a page of another size follows, are not balanced. A height at which a footnote
 //! goes on from its column, or a floating table is cut, does not hold the text.
 //!
+//! An open question about Word (#1090): whether the first of columns of their own widths may
+//! stay empty. It does here where its first paragraph goes whole to a wider one, which holds
+//! it at a height that the first does not: the paragraphs of the reference with such columns
+//! (`E-columns-shape.docx` case 03) take a line each and do not show it.
+//!
 //! The height is found by laying the columns out again ([`Pager::balance`]) with their text
 //! kept to one ([`Pager::column_limit`]), half the way between the greatest that was too low
 //! and the least that was not, at most [`MAX_TRIES`] times for a page: each takes time in
