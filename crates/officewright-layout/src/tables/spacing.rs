@@ -371,7 +371,10 @@ impl<'d> Prepared<'d, '_> {
     }
 
     /// The table's shading in the gaps of the rows `shown`: above each row but where a merged
-    /// cell goes on through the gap, beside its boxes, and below the last.
+    /// cell goes on through the gap, beside its boxes, and below the last, whose gap a page keeps
+    /// whatever comes next. So the rows of the next band shade the gap above them only where
+    /// they reach past the last row of this one: shading drawn after the frames it touches would
+    /// hide thin ones, as viewers colour every pixel an area touches.
     pub(super) fn paint_gaps(
         &self,
         (rows, tops, bottom, _, above): Shown<'_>,
@@ -406,10 +409,12 @@ impl<'d> Prepared<'d, '_> {
             let mut upper = (left, right);
             if let Some(beside) = self.shown_above(rows.start, row, above) {
                 let (start, end) = edges(&self.extent(beside));
-                if start < right && end > left {
-                    upper = (left.min(start), right.max(end));
+                if offset == 0 {
+                    fill(color, (left, right.min(start)), (from, gap), items);
+                    upper.0 = left.max(end);
                 } else {
-                    fill(color, (start, end), (gap - self.gap(), gap), items);
+                    // A merged cell ties the two rows, so they have its columns in common.
+                    upper = (left.min(start), right.max(end));
                 }
             }
             // From box to box, in the gap above the row and beside its boxes.
@@ -426,14 +431,16 @@ impl<'d> Prepared<'d, '_> {
             fill(color, (at.0, upper.1), (from, gap), items);
             fill(color, (at.1, right), (gap, top(offset + 1)), items);
         }
-        // Nothing where the band has no room below its last row.
         if let Some(last) = rows.end.checked_sub(1) {
             let columns = self.extent(last);
-            let ends = rows.end == self.rows.len();
-            let near = if ends { near(outline.bottom) } else { 0.0 };
-            let below = (top(rows.len()), bottom - near);
+            let from = top(rows.len());
+            let to = if rows.end == self.rows.len() {
+                bottom - near(outline.bottom)
+            } else {
+                from + self.gap()
+            };
             if !columns.is_empty() {
-                fill(color, edges(&columns), below, items);
+                fill(color, edges(&columns), (from, to), items);
             }
         }
     }

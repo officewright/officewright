@@ -861,9 +861,9 @@ fn the_outer_borders_are_inside_the_grid() {
     assert_eq!(grid, [0.0, 60.0, 120.5]);
 }
 
-/// The pictures of the pages of a document of one section, whose body is 60 pt wide and `height`
-/// high and holds `table` alone, from the top left corner of the body.
-fn pages(document: &mut Document, table: Table, height: f64) -> Vec<Vec<(usize, String)>> {
+/// What the pages of a document of one section show, whose body is 60 pt wide and `height` high
+/// and holds `table` alone, from the top left corner of the body.
+fn pages(document: &mut Document, table: Table, height: f64) -> Vec<Drawn> {
     let size = PageSize::new(Pt(60.0), Pt(height));
     let setup = PageSetup::new(size).with_margins(
         Margins::default()
@@ -878,12 +878,10 @@ fn pages(document: &mut Document, table: Table, height: f64) -> Vec<Vec<(usize, 
     let laid = paginate(document, &mut fonts, &mut Shaper::new(), 100).expect("pages");
     laid.pages
         .iter()
-        .map(|page| {
-            picture(&[Drawn {
-                height: Pt(height),
-                items: page.items.clone(),
-                held: 0,
-            }])
+        .map(|page| Drawn {
+            height: Pt(height),
+            items: page.items.clone(),
+            held: 0,
         })
         .collect()
 }
@@ -919,12 +917,80 @@ fn a_page_ends_below_the_gap_and_the_next_starts_with_one() {
         first.push(gap);
         last.extend([gap, edge]);
         // 1 + 2 + 22 + 2 + 22 + 2 pt, and 1 more for the border below the last row.
-        assert_eq!(
-            pages(&mut document, table, 52.5),
-            [drawing(&first), drawing(&last)],
-            "{mode:?}"
-        );
+        let pages = pages(&mut document, table, 52.5);
+        let pictures: Vec<_> = pages.chunks(1).map(picture).collect();
+        assert_eq!(pictures, [drawing(&first), drawing(&last)], "{mode:?}");
     }
+}
+
+#[test]
+fn no_shading_is_drawn_after_a_border_it_touches() {
+    // A viewer colours every pixel a filled area touches, so shading drawn after a border that
+    // ends where it starts can hide a thin one. A header row and rows that start and end
+    // elsewhere, one of them cut, on pages of three or four lines.
+    let (mut document, style) = document(CompatMode::Word2013);
+    let cells = |count: usize| row((0..count).map(|_| bare(style, "A")).collect());
+    let tall = cell(vec![lines(style, 6, "A")]);
+    let table = table(
+        &[20.0; 3],
+        spaced(1.0).with_borders(borders(0.5)).with_shading(grey(9)),
+        vec![
+            cells(2).with_grid_before(1).with_header(true),
+            cells(3),
+            cells(1).with_grid_before(1),
+            row(vec![tall, bare(style, "B")]),
+            cells(3),
+            cells(1),
+            cells(1).with_grid_before(2),
+        ],
+    );
+    let pages = pages(&mut document, table, 90.0);
+    assert!(pages.len() > 2, "{}", pages.len());
+    // Whether the ranges share more than a point, and whether they share one at all.
+    let along = |a: (f64, f64), b: (f64, f64)| a.0.max(b.0) + 1e-6 < a.1.min(b.1);
+    let touch = |a: (f64, f64), b: (f64, f64)| a.0.max(b.0) <= a.1.min(b.1) + 1e-6;
+    let (mut borders, mut fills) = (Vec::new(), 0);
+    for (number, page) in pages.iter().enumerate() {
+        borders.clear();
+        for item in &page.items {
+            match item {
+                DisplayItem::Line(line) => {
+                    let half = line.width.0 / 2.0;
+                    let (from, to) = (line.from, line.to);
+                    borders.push(if from.y == to.y {
+                        (true, (from.x.0, to.x.0), (from.y.0 - half, from.y.0 + half))
+                    } else {
+                        (
+                            false,
+                            (from.y.0, to.y.0),
+                            (from.x.0 - half, from.x.0 + half),
+                        )
+                    });
+                }
+                DisplayItem::Rect {
+                    at, width, height, ..
+                } => {
+                    fills += 1;
+                    let across = (at.x.0, at.x.0 + width.0);
+                    let down = (at.y.0, at.y.0 + height.0);
+                    for &(level, length, thickness) in &borders {
+                        let (beside, over) = if level {
+                            (across, down)
+                        } else {
+                            (down, across)
+                        };
+                        assert!(
+                            !(along(length, beside) && touch(thickness, over)),
+                            "page {number}: {across:?} {down:?} over {level} {length:?} {thickness:?}"
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(!borders.is_empty());
+    }
+    assert!(fills > 0);
 }
 
 #[test]

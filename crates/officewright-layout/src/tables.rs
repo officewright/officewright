@@ -1202,10 +1202,15 @@ impl<'d, 'l> Prepared<'d, 'l> {
         let height = self.thickness(rows.end);
         let mut items = Vec::new();
         if self.spaced() {
-            let above = Above::default();
-            let below = || (rows.end..rows.end, &[0.0][..], height, true, &above);
-            self.paint_gaps(below(), &mut items, fonts);
-            self.paint_frames(below(), &mut items);
+            // The band has shaded the gap below itself.
+            let below = (
+                rows.end..rows.end,
+                &[0.0][..],
+                height,
+                true,
+                &Above::default(),
+            );
+            self.paint_frames(below, &mut items);
             return Drawn {
                 height: Pt(height),
                 items,
