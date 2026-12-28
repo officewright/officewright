@@ -569,11 +569,11 @@ mod tests {
 
     #[test]
     fn a_picture_fills_its_frame_each_way_and_is_cut_to_it() {
-        // 100 units across become 50 pt and 100 units down 40: a black box from 20, 10 to
+        // 100 units across become 50 pt and 200 units down 40: a black box from 20, 10 to
         // 60, 60 without an outline.
         let file = emf(
             100,
-            100,
+            200,
             &[
                 (SELECT, &stock(4)),
                 (SELECT, &stock(8)),
@@ -585,7 +585,7 @@ mod tests {
             lines.expect("a drawing"),
             [
                 "clip Nonzero 10 20 50 40 re",
-                "fill EvenOdd 20 56 m 40 56 l 40 36 l 20 36 l h",
+                "fill EvenOdd 20 58 m 40 58 l 40 48 l 20 48 l h",
                 "end",
             ]
         );
@@ -698,6 +698,60 @@ mod tests {
             let named = notes.iter().any(|note| note.starts_with("pointed corners"));
             assert_eq!((named, notes.len()), (reported, usize::from(reported)));
         }
+    }
+
+    #[test]
+    fn fills_and_clips_keep_their_fill_rules() {
+        for (mode, rule) in [(1, "EvenOdd"), (2, "Nonzero")] {
+            let (lines, notes) = inside(&[
+                (SELECT, &stock(8)),
+                (19, &[mode]),
+                // A path is begun, ended and made the clip.
+                (59, &[]),
+                (RECTANGLE, &[0, 0, 50, 50]),
+                (60, &[]),
+                (67, &[1]),
+                (RECTANGLE, &[0, 0, 100, 100]),
+            ]);
+            assert_eq!(notes, [""; 0]);
+            let square = "10 60 m 35 60 l 35 40 l 10 40 l h";
+            let whole = "10 60 m 60 60 l 60 20 l 10 20 l h";
+            assert_eq!(
+                lines,
+                [
+                    format!("clip {rule} {square}"),
+                    format!("fill {rule} {whole}"),
+                    "end".to_owned()
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_clip_beside_what_shows_leaves_nothing_of_what_it_clips() {
+        // The left half of the picture shows, and the clip is in its right half.
+        let (whole, frame) = (
+            bounds(10.0, 20.0, 100.0, 40.0),
+            bounds(10.0, 20.0, 50.0, 40.0),
+        );
+        let records: [(u32, &[i32]); 3] = [
+            (SELECT, &stock(8)),
+            (CLIP, &[60, 0, 90, 100]),
+            (RECTANGLE, &[0, 0, 100, 100]),
+        ];
+        let file = emf(100, 100, &records);
+        let [id] = ids();
+        let (lines, _) = drawn(&mut Metafiles::default(), id, &file, whole, frame);
+        assert_eq!(
+            lines.expect("a drawing"),
+            [
+                "clip Nonzero 10 20 50 40 re",
+                "clip Nonzero 70 60 m 100 60 l 100 20 l 70 20 l h",
+                "fill EvenOdd 10 60 m 110 60 l 110 20 l 10 20 l h",
+                "end",
+                "end",
+            ]
+        );
     }
 
     #[test]
