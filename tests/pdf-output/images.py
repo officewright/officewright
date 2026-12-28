@@ -1,5 +1,5 @@
 """Small PNG and JPEG files made from scratch, for tests/pdf-output/test_images.py and as
-seeds of the fuzz targets png_decode and jpeg_header.
+seeds of the fuzz targets png_decode, jpeg_header and jpeg_part.
 
     python3 tests/pdf-output/images.py fuzz/seeds
 
@@ -7,6 +7,7 @@ writes the seeds to fuzz/seeds/png and fuzz/seeds/jpeg; test_images.py checks th
 committed seeds are what this script writes.
 """
 
+import base64
 import struct
 import sys
 import zlib
@@ -153,6 +154,43 @@ def ycbcr(r, g, b):
     return tuple(max(0, min(255, round(v))) for v in (y, cb, cr))
 
 
+# Waves of colour on 61 × 45 pixels, no block like another, coded by libjpeg-turbo 3.2.1 from
+# pixels made for this: `cjpeg -quality 60 -optimize -sample 2x2`, and the
+# same coefficients in ten scans by `jpegtran -progressive -restart 1`.
+PHOTO = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdB"
+    "RkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09P"
+    "T09PT09PT09PT09PT0//wAARCAAtAD0DASIAAhEBAxEB/8QAGwAAAgMBAQEAAAAAAAAAAAAABAUDBgcCAQD/xAAvEAABAwMC"
+    "AwYFBQAAAAAAAAABAAIDBAURITESE0EyM5GSosEVIkKhsVFxgtHh/8QAGQEAAwEBAQAAAAAAAAAAAAAAAwQFAQIA/8QAHxEA"
+    "AgMAAwADAQAAAAAAAAAAAQIAAwQFESESEyJB/9oADAMBAAIRAxEAPwBtRWWkfQwvdBES6NpJLR+iHqbHTZ0hj8oX1FeAyhha"
+    "TtG0fZcvvTC7dOA/WIPlxfVSqiD/AAKHpCzyhBVdkYAcRM8qdw3ONw3C9lrIn9QpGjSzN0J3Voupw9kSnusp49Ix4KZlmIb3"
+    "Y8FaYOS93RMmU8JZsFtSMx9g+D2v0zsJn8ltc092PKhaundE2PDQ3Odh+y0OWihcdgkt+oo2CnwBrxeysflK4KveLtTAiJuT"
+    "K2ljIz2B+Euk54f1V4bSxPoINu7b+EE61xvfsFJs1/LyH5bk1axUIlahlmaOq6dWTA7lWltlaW7Iaeya6NXs1Qsbsyht2Urj"
+    "CmK6O4SAjJKbNu7ms1KjjspGwUdVbXsacAqwFRITjhnGQtJDe/m1chLtdRM2DXbi9kulo5Q/YoOthlYI856+yS03qT0JNwZa"
+    "Xd3Eew3nFNE3OzAPsiqW6tc4ZKqLpg1obwnQY3UkFUWHRp8UrTmB9MzVkqu1g/yaLBco+DUhdGvicdwqKLo9rdGepRG7yh3Z"
+    "9SqVVoghuYxVsiqhmjw1MJG4UVTJC4dFRI75M0dj1LyS/Tn6PUkdLsT5OXyfXi+Kn2W3kQyO6JdfKONopyANeL2Sanv0wdrH"
+    "n+X+Iirur6xseWcPBn6s5zj+kiK3LdmKcTmsrQkmf//Z"
+)
+PHOTO_PROGRESSIVE = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdB"
+    "RkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09P"
+    "T09PT09PT09PT09PT0//wgARCAAtAD0DASIAAhEBAxEB/8QAGgAAAgMBAQAAAAAAAAAAAAAAAwQCBQYAAf/EABgBAAMBAQAA"
+    "AAAAAAAAAAAAAAIDBAEA/90ABAAE/9oADAMBAAIQAxAAAAFsfeOEYHuj2nnas6OfFoUrB//QUWvArGs9tRdQq3GNhSEsFE3/"
+    "0QlqJLzRe0Uaj0caHkZbLpEQn//EABsQAAIDAQEBAAAAAAAAAAAAAAABAgMTEhEi/90ABAAI/9oACAEBAAEFAoUx4lREwRKk"
+    "xMR1ko+H/9CF3xsKxDmheHKHBF8Ef//R8fL9E2dshYzU2LbfT//S5XGSMR0ipJVjgyaZ/9NXfMbRWI7QpIk0eJl8Ef/U9FI1"
+    "NWK9jvZG9krez//EABwRAAIDAAMBAAAAAAAAAAAAAAEDAAIEERITIf/dAAQABP/aAAgBAwEBPwHX3rQCVZeiJhcfpMq/u0z/"
+    "0NekGwEc6gTxM/n5cxCqEkz/0Wqrds2JqQAIVdU8CZF2qJ//xAAbEQADAQEBAQEAAAAAAAAAAAAAAQIDERIhMv/aAAgBAgEB"
+    "PwH8mmjbJTZ8Un//0K16Zz6ZxI0tH//RjMmUjRs8vp//xAAaEAADAQEBAQAAAAAAAAAAAAAAATEgAnEh/90ABAAI/9oACAEB"
+    "AAY/Al8UIiEIQgj/0F5vk//RW0f/0l5tH//TW+T/1NQR/8QAIhAAAgECBgMBAAAAAAAAAAAAAAERIWEQMUFRkaFxgeHR/9oA"
+    "CAEBAAE/IW3usmh8EWfAvZwOsKgNXwOSiD//0IF2DWR4YJ2KEZFOR//Ri8RVFR4ITpGfMi+5/9JO8YbGJYLeC9IkCQ//06RY"
+    "U2RibCsk4Q5H/9RxUQR6Eksuytl2I6dmz7Jf6HJREXP/3QAEAAT/2gAMAwEAAgADAAAAEAF8TP/QZ19v/9ELqq//xAAYEQEB"
+    "AQEBAAAAAAAAAAAAAAABABEhQf/aAAgBAwEBPxAmLYJYxQgS/9BQkQUQ4T7/0Rr5KTd07KVb/8QAGREBAQEBAQEAAAAAAAAA"
+    "AAAAAQARIRAx/9oACAECAQE/EBxYgnO+L//Q+KPRibnC/9EXrFznkLpv/8QAIxABAQACAQQBBQEAAAAAAAAAAQARMSFBUZHR"
+    "oWFxscHh8P/dAAQACP/aAAgBAQABPxBstQqO1m8eBdrwo44smo8TmjxIaTEgyzo+1//QJh0HxN2hNl1su1TNSc0QuAc+l//R"
+    "ygzr+LD1wnWA7YCZW5Sz1oPJ16X/0tH/AMLQyRpc/EQ0SbAxdWLyz1/V/9PDnaJ8QjLblJdslGyI6XaIBAc+l//UAMnBjcz4"
+    "XmOEpOAFJoHLL/PpZ43e7Ocer//Z"
+)
+
 RED, GREEN, BLUE, WHITE, BLACK = (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255), (0, 0, 0)
 
 
@@ -224,6 +262,8 @@ def samples():
         # and the alpha go into the PDF apart, still filtered; and interlaced, so decoded.
         ("alpha-filtered.png", png(64, 63, 6, 8, ramps, filters=(0, 1, 2, 3, 4)), masked),
         ("alpha-decoded.png", png(64, 63, 6, 8, ramps, interlaced=True, filters=(0, 1, 2, 3, 4)), masked),
+        ("photo.jpg", PHOTO, [("image", 61, 45, "rgb", 3, 8, "jpeg")]),
+        ("photo-progressive.jpg", PHOTO_PROGRESSIVE, [("image", 61, 45, "rgb", 3, 8, "jpeg")]),
     ]
 
 
