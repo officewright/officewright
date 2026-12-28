@@ -41,6 +41,8 @@ pub(super) struct TablePlace {
     /// What it keeps text out of.
     pub(super) exclusion: Exclusion,
     pub(super) frame: TableFrame,
+    /// Whether it is moved up from its position to end on the page.
+    raised: bool,
 }
 
 /// Where the edges of a floating table are on its page, and whether other floating tables
@@ -215,8 +217,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .map(|table| {
                 let (left, right) = table.edges;
                 let height = table.drawn.height.0;
-                let at =
-                    display::table_position(&table.position, &page, (left, right, height), top);
+                let place = |height: f64| {
+                    display::table_position(&table.position, &page, (left, right, height), top)
+                };
+                let at = place(height);
                 TablePlace {
                     at,
                     exclusion: Exclusion::around_table(
@@ -225,6 +229,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         table.position.distances(),
                     ),
                     frame: TableFrame::new(&table.position, at, (left, right), height),
+                    raised: at.1 < place(0.0).1 - super::EPSILON,
                 }
             })
             .collect()
@@ -264,7 +269,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let does_not_fit = |table: &FloatingTable, place: &TablePlace| {
             let height = table.drawn.height.0;
             if from_paragraph(table) {
-                place.at.1 + height > bottom + super::EPSILON
+                // One moved up to end on the page reaches below the text where that ends at
+                // the page's edge, as with a bottom margin of nothing.
+                place.raised || place.at.1 + height > bottom + super::EPSILON
             } else {
                 height > page_height + super::EPSILON
             }

@@ -1953,18 +1953,6 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 self.lay_out_floating(flow, index, &mut tables)?;
                 let tables = tables.as_deref().unwrap_or_default();
                 places = self.table_places(tables, top - space);
-                // As `fitting` has it: the room below the text of a line of multiple spacing
-                // may pass the bottom.
-                let line = layout
-                    .lines
-                    .first()
-                    .map_or(0.0, |line| line.height.0 - line.below_text.0);
-                if cut.is_none()
-                    && (bare || top + line <= bottom + EPSILON)
-                    && self.leave_in_text(flow, index, (tables, &places), bottom)
-                {
-                    return Ok(None);
-                }
             }
             // The lines go around the objects of the lines that stay on the page, those the
             // page draws (`Painting::float`), and those of line `first` whatever happens to
@@ -2084,6 +2072,18 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 wrapping_objects(layout, paragraph, first..first + taken)
                     .any(|(_, item)| item >= limit)
             });
+            // Its floating tables go with its first line: where that stays on the page, as
+            // laid out around them, and one of them does not fit there, they are left in the
+            // text. Where it goes on to the next page, they go with it.
+            let stays = fit == rest || (breaks && fit > 0) || taken > 0;
+            let floating = tables.as_deref().unwrap_or_default();
+            if first == 0
+                && cut.is_none()
+                && stays
+                && self.leave_in_text(flow, index, (floating, &places), bottom)
+            {
+                return Ok(None);
+            }
             if past_page.is_some() {
                 self.fonts.report_once(
                     ReportKind::FeatureUnsupported,

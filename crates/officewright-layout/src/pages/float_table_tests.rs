@@ -2022,3 +2022,92 @@ fn a_floating_table_of_the_body_taller_than_its_page_is_cut_between_its_rows() {
     let rows: usize = pages.iter().map(|page| tables(page).len()).sum();
     assert_eq!(rows, 10);
 }
+
+#[test]
+fn a_floating_table_is_left_in_the_text_by_its_first_line_as_it_stands_beside_it() {
+    // Seven lines end at 160. The first line of the paragraph after them holds a word of
+    // 40 pt, too tall for the room below them; beside the table that word goes to the next
+    // line, so the first one stays, and the table, which would end at 280, is laid out in
+    // the text with all its rows.
+    let mut document = document(CompatMode::Word2013, |_| Vec::new());
+    let style = document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Officewright Test"))
+            .with_size(Pt(10.0)),
+    );
+    let large = document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Officewright Test"))
+            .with_size(Pt(40.0)),
+    );
+    let mut blocks: Vec<Block> = (0..7).map(|_| words(style, 1)).collect();
+    blocks.push(tall(style, 4, 100.0, from_text(0.0, 0.0)));
+    let after = Paragraph::new(style)
+        .with_props(ParagraphProps::default().with_widow_control(false))
+        .with_inlines([
+            Inline::text("AAAA ".repeat(6), style),
+            Inline::text("AAAA ", large),
+            Inline::text("AAAA ".repeat(20), style),
+        ]);
+    blocks.push(after.into());
+    document.add_section(Section::new(setup()).with_blocks(blocks));
+    let (laid, report) = lay(&document);
+    let boxes: Vec<[f64; 4]> = laid.pages.iter().flat_map(tables).collect();
+    assert_eq!(boxes.len(), 4, "{boxes:?}");
+    assert!(boxes.iter().all(|at| at[3] <= 180.0), "{boxes:?}");
+    assert_eq!(messages(&report), [in_the_text(7)]);
+}
+
+#[test]
+fn a_floating_table_moved_up_to_end_on_the_page_is_laid_out_in_the_text() {
+    // With no bottom margin the text goes down to the page's edge. Seven lines end at 160,
+    // and a table of 120 pt measured from the line after them would end at 280: moved up to
+    // end on the page it would run over the lines above.
+    for mode in [CompatMode::Word2010, CompatMode::Word2013] {
+        let document = document(mode, |style| {
+            let mut blocks: Vec<Block> = (0..7).map(|_| words(style, 1)).collect();
+            blocks.push(tall(style, 4, 100.0, from_text(100.0, 0.0)));
+            blocks.push(words(style, 1));
+            let margins = setup().margins().with_bottom(Pt(0.0));
+            vec![Section::new(setup().with_margins(margins)).with_blocks(blocks)]
+        });
+        let (laid, report) = lay(&document);
+        let first = tables(&laid.pages[0]);
+        assert!(first.iter().all(|at| at[1] >= 160.0), "{first:?}");
+        assert_eq!(messages(&report), [in_the_text(7)]);
+    }
+}
+
+#[test]
+fn a_floating_table_goes_with_a_line_that_the_notes_of_its_page_move_on() {
+    // Under a footnote, the room below the text of a line of triple spacing may not pass
+    // the bottom of the text from Word 2013 on: the line goes to the next page, and its
+    // table, for which there is room, floats there.
+    use crate::ir::{Note, NoteKind};
+    let mut document = document(CompatMode::Word2013, |_| Vec::new());
+    let style = document.add_run_style(
+        RunStyle::default()
+            .with_fonts(RunFonts::new("Officewright Test"))
+            .with_size(Pt(10.0)),
+    );
+    let note = document.add_note(Note::new(NoteKind::Footnote, [line(style, "N")]));
+    let first = Paragraph::new(style)
+        .with_props(spaced(0.0, 0.0))
+        .with_inlines([
+            Inline::text("B", style),
+            Inline::note_reference(note, false, style),
+        ]);
+    let mut blocks: Vec<Block> = vec![first.into()];
+    blocks.extend((0..5).map(|_| words(style, 1)));
+    let rows = (0..2).map(|_| row(style, 20.0)).collect();
+    blocks.push(table_of(rows, 60.0, Some(from_text(100.0, 0.0))).into());
+    let triple = ParagraphProps::default()
+        .with_widow_control(false)
+        .with_spacing(Spacing::default().with_line(LineSpacing::Multiple(3.0)));
+    blocks.push(text(style, "AAAA", triple));
+    document.add_section(Section::new(setup()).with_blocks(blocks));
+    let (laid, report) = lay(&document);
+    let drawn: Vec<usize> = laid.pages.iter().map(|page| tables(page).len()).collect();
+    assert_eq!(drawn, [0, 2]);
+    assert_eq!(messages(&report), []);
+}
