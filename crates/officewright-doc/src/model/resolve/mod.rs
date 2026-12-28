@@ -237,9 +237,14 @@ impl<'a> Formats<'a> {
     /// (#299) show this, as [MS-DOC] ("Determining List Formatting of a Paragraph", part
     /// 3) lays it out: the level's values set over the mark's, an override's level in
     /// place of the definition's, and the level's linked paragraph style, which [MS-DOC]
-    /// applies too, not reaching the label. Word gives the label the size of the mark's
-    /// character style but not its underline (E-list-label-format.docx, case 05, #330),
-    /// and so does this.
+    /// applies too, not reaching the label. Word takes the mark's formatting into the label
+    /// but for its underline, whether the mark, its character style or the paragraph style
+    /// gives it (E-list-label-format.docx, case 05, #330; E-list-label-mark-style.docx,
+    /// cases 07 to 09), and for a highlight the mark itself does not have
+    /// (E-list-label-mark-highlight.docx, #816); and so does this. No render shows an
+    /// underline of a table style or the document defaults, nor a highlight of these or of
+    /// the paragraph style: they are left out alike. The underline and the highlight of the
+    /// level stay.
     ///
     /// What a level gives to labels is read once per level, however many paragraphs
     /// use it.

@@ -460,6 +460,18 @@ impl ListLevel {
         self.text.as_deref()
     }
 
+    /// Whether the template stands for the number of a level deeper than `number`, which
+    /// Word does not read; a bullet's text stands for no numbers.
+    pub(crate) fn shows_deeper_than(&self, number: usize) -> bool {
+        let text = self.text().unwrap_or_default();
+        let mut rest = text.split('%').skip(1);
+        self.number_format() != Some(NumberFormat::Bullet)
+            && rest.any(|part| {
+                let level = part.chars().next().and_then(|digit| digit.to_digit(10));
+                level.is_some_and(|level| level as usize > number + 1)
+            })
+    }
+
     /// The picture used as the bullet (`w:lvlPicBulletId`), an id of the numbering
     /// part's picture bullets.
     pub fn picture_bullet(&self) -> Option<i64> {
