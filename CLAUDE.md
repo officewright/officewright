@@ -82,7 +82,9 @@ crates/
                         PDF, hidden, and is reported (not yet: what a crop cuts off a JPEG image
                         that is damaged or of a rare kind stays in the PDF, hidden, and is
                         reported, and turned and mirrored pictures are drawn upright), EMF and
-                        WMF pictures as the vector graphics officewright-metafile reads in them (a
+                        WMF pictures as the vector graphics officewright-metafile reads in them,
+                        their lines and shapes cut at the edge of what shows, so that the PDF
+                        holds nothing that the crop, the frame or the page hides (a
                         grey box for one that cannot be read, holds only what is not drawn, or is
                         past what such pictures may cost a document, each reported), with their
                         text in the document's fonts, turned as the picture says (a grey box, with

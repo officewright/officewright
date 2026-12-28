@@ -1,6 +1,7 @@
 //! EMF and WMF pictures, drawn as vector graphics inside their frames, as Word draws them
 //! (`word-rules/E-barcode-pictures.docx`: each picture is one drawing in Word's PDF, scaled
 //! to the frame each way and cut to it), with their text in the fonts of the document (`text`).
+//! Of their lines and shapes the PDF holds what shows (`cut`).
 
 use std::collections::HashMap;
 
@@ -12,12 +13,16 @@ use super::{Bounds, Drawn, ENLARGED, MAX_LINE_WIDTH, Notes, PDF_LIMIT, Painter, 
 use crate::ir::ImageId;
 use crate::report::{Location, ReportKind};
 
+mod cut;
 mod text;
+
+use cut::{Cutter, TooMany};
 
 /// The most that the EMF and WMF pictures of a document [`cost`] together, each counted every
 /// time it is drawn. A picture of a few kilobytes in a header could otherwise make a PDF of any
 /// size, and one shown many times on a page take any amount of memory, since all a page draws
-/// is held at once. This much takes up to about 100 MB and 3 seconds.
+/// is held at once. This much takes up to about 100 MB and 3 seconds. What cutting a picture
+/// adds to it counts too ([`Cutter`]).
 const MAX_COST: usize = 1 << 20;
 
 /// What a path costs besides its segments, and a text besides its characters: its settings and
@@ -128,8 +133,16 @@ impl Metafiles {
             }
         };
         let notes = &mut painter.notes;
+        let mut cutter = Cutter::new(&place, visible, left);
+        let Ok(drawn) = steps(metafile, &place, texts, visible, &mut cutter, notes) else {
+            // The time that the room stands for is gone.
+            self.left = 0;
+            unsupported(notes, too_many());
+            return None;
+        };
+        self.left = cutter.left;
         messages().for_each(|message| unsupported(notes, message));
-        Some(steps(metafile, &place, texts, visible, notes))
+        Some(drawn)
     }
 }
 
@@ -266,15 +279,16 @@ fn left_out_of_it(omission: Omission) -> String {
     what.to_owned()
 }
 
-/// The steps of `picture` drawn at `place` inside `visible`, with what each of its texts draws
-/// in `texts`.
+/// The steps of `picture` drawn at `place` inside `visible`, cut to it by `cutter`, with what each
+/// of its texts draws in `texts`. The report says nothing of a picture that costs too much.
 fn steps(
     picture: &Metafile,
     place: &Place,
     texts: Vec<Vec<Drawn>>,
     visible: Bounds,
+    cutter: &mut Cutter<'_>,
     notes: &mut Notes,
-) -> Vec<Drawn> {
+) -> Result<Vec<Drawn>, TooMany> {
     let mut texts = texts.into_iter();
     let (x, y, width, height) = visible;
     let mut drawn = vec![Drawn::PushClip(pdf::GraphicsPath::rect(
@@ -283,44 +297,45 @@ fn steps(
     // The picture's clips in effect: whether the PDF has each.
     let mut clips: Vec<bool> = Vec::new();
     let mut set = 0;
-    let (mut distorted, mut too_deep) = (false, false);
+    // How many of the clips in effect are the first that leaves nothing or inside of it.
+    let mut hiding = 0_usize;
+    let mut too_deep = false;
     let (mut thinned, mut other_corners) = (false, false);
     for step in picture.steps() {
         match step {
+            Step::PushClip { .. } if hiding > 0 => hiding += 1,
+            Step::PopClip if hiding > 0 => hiding -= 1,
+            Step::Text(_) => {
+                let text = texts.next().filter(|_| hiding == 0);
+                drawn.extend(text.into_iter().flatten());
+            }
+            _ if hiding > 0 => {}
             Step::Fill {
                 path, rule, color, ..
             } => {
-                if let Some(path) = place.path(path, visible, 0.0, &mut distorted) {
-                    drawn.push(Drawn::Fill(path.with_fill_rule(fill_rule(*rule)), *color));
-                }
+                let path = cutter.fill(path, fill_rule(*rule))?;
+                drawn.extend(path.map(|path| Drawn::Fill(path, *color)));
             }
             Step::Stroke { path, pen, .. } => {
                 let width = place.width(pen);
+                thinned |= width > MAX_LINE_WIDTH && place.reaches(path, width / 2.0, visible);
+                let lines = cutter.stroke(path, place.stroke(pen))?;
                 let pointed = pen.join == metafile::LineJoin::Miter;
-                // How many halves of its width the line reaches from its path: more at the
-                // corner of a square end, and at a corner that comes to a point.
-                let halves = if pointed {
-                    pen.miter_limit.max(1.5)
-                } else {
-                    1.5
-                };
-                let reach = width / 2.0 * halves;
-                if let Some(path) = place.path(path, visible, reach, &mut distorted) {
-                    thinned |= width > MAX_LINE_WIDTH;
-                    other_corners |= pointed && pen.miter_limit != MITER_LIMIT;
-                    drawn.push(Drawn::Stroke(path, place.stroke(pen)));
-                }
+                other_corners |= pointed && pen.miter_limit != MITER_LIMIT && !lines.is_empty();
+                let lines = lines.into_iter();
+                drawn.extend(lines.map(|(path, stroke)| Drawn::Stroke(path, stroke)));
             }
             Step::PushClip { path, rule, .. } => {
+                let Some(path) = cutter.fill(path, fill_rule(*rule))? else {
+                    hiding = 1;
+                    continue;
+                };
                 let room = set < MAX_CLIPS;
                 too_deep |= !room;
-                let everywhere = f64::INFINITY;
-                let path = place.path(path, visible, everywhere, &mut distorted);
-                let path = path.filter(|_| room);
-                clips.push(path.is_some());
-                if let Some(path) = path {
+                clips.push(room);
+                if room {
                     set += 1;
-                    drawn.push(Drawn::PushClip(path.with_fill_rule(fill_rule(*rule))));
+                    drawn.push(Drawn::PushClip(path));
                 }
             }
             Step::PopClip => {
@@ -329,21 +344,11 @@ fn steps(
                     drawn.push(Drawn::PopClip);
                 }
             }
-            Step::Text(_) => drawn.extend(texts.next().into_iter().flatten()),
             _ => {}
         }
     }
     drawn.extend((0..set).map(|_| Drawn::PopClip));
     drawn.push(Drawn::PopClip);
-    if distorted {
-        unsupported(
-            notes,
-            format!(
-                "lines of EMF and WMF pictures that reach farther than {PDF_LIMIT} pt from the \
-                 page's corner, more than a PDF holds, are bent to end there"
-            ),
-        );
-    }
     if too_deep {
         unsupported(
             notes,
@@ -365,7 +370,7 @@ fn steps(
             ),
         );
     }
-    drawn
+    Ok(drawn)
 }
 
 /// Where a picture's units are on the page.
@@ -397,68 +402,18 @@ impl Place {
         )
     }
 
-    /// `path` on the page, within what a PDF holds: a point past it is moved to its edge, which
-    /// bends a line that is neither level nor upright, as `distorted` then says. `None` for a
-    /// path that does not come within `reach` of the box `visible`.
-    fn path(
-        &self,
-        path: &metafile::Path,
-        visible: Bounds,
-        reach: f64,
-        distorted: &mut bool,
-    ) -> Option<pdf::GraphicsPath> {
+    /// Whether the box around `path` comes within `reach` of the box `visible`.
+    fn reaches(&self, path: &metafile::Path, reach: f64, visible: Bounds) -> bool {
         let mut reached = Reached::default();
-        let mut made: Option<pdf::GraphicsPath> = None;
-        // The figure's first point and the last one, where the picture has them.
-        let (mut first, mut last) = ((0.0, 0.0), (0.0, 0.0));
-        let mut bent = false;
-        let mut hold = |point: (f64, f64)| {
-            reached.add(point);
-            let held = |value: f64| Pt(value.clamp(-PDF_LIMIT, PDF_LIMIT));
-            (held(point.0), held(point.1))
-        };
-        let within = |(x, y): (f64, f64)| x.abs() <= PDF_LIMIT && y.abs() <= PDF_LIMIT;
-        let straight =
-            |a: (f64, f64), b: (f64, f64)| within(a) && within(b) || a.0 == b.0 || a.1 == b.1;
+        let mut add = |point: &metafile::Point| reached.add(self.of(*point));
         for segment in path.segments() {
-            match (segment, &mut made) {
-                (Segment::Move(to), made) => {
-                    first = self.of(*to);
-                    last = first;
-                    let (x, y) = hold(first);
-                    match made {
-                        Some(path) => {
-                            path.move_to(x, y);
-                        }
-                        None => *made = Some(pdf::GraphicsPath::new(x, y)),
-                    }
-                }
-                (Segment::Line(to), Some(path)) => {
-                    let to = self.of(*to);
-                    bent |= !straight(last, to);
-                    last = to;
-                    let (x, y) = hold(to);
-                    path.line_to(x, y);
-                }
-                (Segment::Curve(a, b, to), Some(path)) => {
-                    let (a, b, to) = (self.of(*a), self.of(*b), self.of(*to));
-                    bent |= ![last, a, b, to].into_iter().all(within);
-                    last = to;
-                    let ((x1, y1), (x2, y2), (x, y)) = (hold(a), hold(b), hold(to));
-                    path.curve_to(x1, y1, x2, y2, x, y);
-                }
-                (Segment::Close, Some(path)) => {
-                    bent |= !straight(last, first);
-                    last = first;
-                    path.close();
-                }
-                // Every figure starts with a point to start at.
+            match segment {
+                Segment::Move(to) | Segment::Line(to) => add(to),
+                Segment::Curve(a, b, to) => [a, b, to].into_iter().for_each(&mut add),
                 _ => {}
             }
         }
-        let shows = reached.comes_within(reach, visible);
-        *distorted |= bent && shows;
-        made.filter(|_| shows)
+        reached.comes_within(reach, visible)
     }
 
     /// How long a unit of a line's width and dashes is on the page. A picture stretched more
@@ -574,7 +529,7 @@ mod tests {
 
     /// What the picture `file` draws in `whole` inside `visible`, a line for each item, in the
     /// test font alone; `None` for a grey box. With what the report says of the picture.
-    fn drawn(
+    pub(super) fn drawn(
         metafiles: &mut Metafiles,
         id: ImageId,
         file: &[u8],
@@ -633,10 +588,11 @@ mod tests {
                     let dashes: Vec<f64> = dashes.map(|length| round(length.0)).collect();
                     let (cap, join) = (stroke.cap(), stroke.join());
                     let width = round(stroke.width().0);
-                    format!(
-                        "stroke {width} {dashes:?} {cap:?} {join:?} {}",
-                        outline(&path)
-                    )
+                    let mut line = format!("stroke {width} {dashes:?} ");
+                    if stroke.dash_phase() != Pt(0.0) {
+                        line += &format!("from {} ", round(stroke.dash_phase().0));
+                    }
+                    line + &format!("{cap:?} {join:?} {}", outline(&path))
                 }
                 Drawn::PushClip(path) => {
                     page.push_clip(&path).expect("a clip");
@@ -866,27 +822,41 @@ mod tests {
     }
 
     #[test]
-    fn a_clip_beside_what_shows_leaves_nothing_of_what_it_clips() {
-        // The left half of the picture shows, and the clip is in its right half.
+    fn a_clip_beside_what_shows_hides_all_that_is_drawn_in_it() {
+        // The left half of the picture shows, and the first clip is in its right half, with
+        // another one inside; what is drawn after it shows.
         let (whole, frame) = (
             bounds(10.0, 20.0, 100.0, 40.0),
             bounds(10.0, 20.0, 50.0, 40.0),
         );
-        let records: [(u32, &[i32]); 3] = [
+        let (upright, leaning) = (1.0_f32.to_bits() as i32, 0.1_f32.to_bits() as i32);
+        let leaning = [upright, leaning, 0, upright, 0, 0];
+        let text = [
+            0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 76, 0, 0, 0, 0, 0, 0, 'A' as i32,
+        ];
+        let records: [(u32, &[i32]); 12] = [
             (SELECT, &stock(8)),
+            (18, &[1]),
+            SAVE,
             (CLIP, &[60, 0, 90, 100]),
             (RECTANGLE, &[0, 0, 100, 100]),
+            SAVE,
+            (35, &leaning),
+            (CLIP, &[0, 0, 50, 50]),
+            (RECTANGLE, &[0, 0, 100, 100]),
+            (TEXT, &text),
+            (34, &[-2]),
+            (RECTANGLE, &[0, 0, 20, 100]),
         ];
         let file = emf(100, 100, &records);
         let [id] = ids();
-        let (lines, _) = drawn(&mut Metafiles::default(), id, &file, whole, frame);
+        let (lines, notes) = drawn(&mut Metafiles::default(), id, &file, whole, frame);
+        assert_eq!(notes, [""; 0]);
         assert_eq!(
             lines.expect("a drawing"),
             [
                 "clip Nonzero 10 20 50 40 re",
-                "clip Nonzero 70 60 m 100 60 l 100 20 l 70 20 l h",
-                "fill EvenOdd 10 60 m 110 60 l 110 20 l 10 20 l h",
-                "end",
+                "fill EvenOdd 10 60 m 30 60 l 30 20 l 10 20 l h",
                 "end",
             ]
         );
@@ -974,63 +944,10 @@ mod tests {
             [
                 "clip Nonzero 10 20 50 40 re",
                 "fill EvenOdd 10 60 m 30 60 l 30 20 l 10 20 l h",
-                "fill EvenOdd 50 60 m 70 60 l 70 20 l 50 20 l h",
+                "fill EvenOdd 60 60 m 60 20 l 50 20 l 50 60 l h",
                 "end",
             ]
         );
-    }
-
-    #[test]
-    fn a_line_reaches_as_far_as_its_width_and_its_corners() {
-        // Lines whose paths are left of what shows by less and by more than their reach: half
-        // the width and a little, but ten times half the width for corners that come to a point.
-        let (whole, right) = (
-            bounds(0.0, 0.0, 100.0, 100.0),
-            bounds(50.0, 0.0, 50.0, 100.0),
-        );
-        for (style, x, shown) in [
-            (0x1_0000, 43, true),
-            (0x1_0000, 42, false),
-            (0x1_2000, 1, true),
-        ] {
-            let pen = pen(style, 10, &[]);
-            let line = [0, 0, 99, 99, 2, x, 100 << 16 | x];
-            let file = emf(100, 100, &[(PEN, &pen), (SELECT, &[1]), (87, &line)]);
-            let [id] = ids();
-            let (lines, _) = drawn(&mut Metafiles::default(), id, &file, whole, right);
-            let lines = lines.expect("a drawing");
-            assert_eq!(lines.len() == 3, shown, "{style:x} at {x}: {lines:?}");
-        }
-    }
-
-    #[test]
-    fn points_past_what_a_pdf_holds_are_moved_to_its_edge() {
-        let far = 10_000_000;
-        // Upright and level edges stay so: the box is drawn as it is, without a word.
-        let (lines, notes) = inside(&[(SELECT, &stock(8)), (RECTANGLE, &[-far, 50, far, far])]);
-        assert_eq!(
-            lines,
-            ["fill EvenOdd -32767 40 m 32767 40 l 32767 -32767 l -32767 -32767 l h"]
-        );
-        assert_eq!(notes, [""; 0]);
-        // A slope does not: the report says so, where it shows.
-        let slope = [0, 0, 99, 99, 2, 0, 0, far, far];
-        let (lines, notes) = inside(&[(4, &slope)]);
-        assert_eq!(lines.len(), 1);
-        assert!(
-            notes.concat().contains("farther than 32767 pt"),
-            "{notes:?}"
-        );
-        let hidden = [0, 0, 99, 99, 2, 200, 0, far, far];
-        assert_eq!(inside(&[(4, &hidden)]), (Vec::new(), Vec::new()));
-        // Nor does a curve, nor the line that closes a figure.
-        let curve = [0, 0, 99, 99, 4, 0, 0, 10, far, 20, far, 50, 50];
-        let closed = [0, 0, 99, 99, 3, 50, 50, 50, far, far, far];
-        for record in [(2, &curve[..]), (3, &closed[..])] {
-            let (lines, notes) = inside(&[record]);
-            assert!(!lines.is_empty());
-            assert_eq!(notes.len(), 1, "{notes:?}");
-        }
     }
 
     #[test]
