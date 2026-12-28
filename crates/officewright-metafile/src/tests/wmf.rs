@@ -76,6 +76,10 @@ fn the_window_is_drawn_into_the_frame() {
     let file = wmf([-100, -50, 100, 50], 144, &[line()]);
     let picture = Metafile::from_bytes(&file, &Limits::default()).expect("a picture");
     assert_eq!(steps(&picture), ["stroke #000000 1: M100,50 L200,100"]);
+    // Nor does it matter which of its corners stands first.
+    let file = wmf([100, 50, -100, -50], 144, &[line()]);
+    let turned = Metafile::from_bytes(&file, &Limits::default()).expect("a picture");
+    assert_eq!(steps(&turned), steps(&picture));
     // One twice as large is drawn at half its size.
     let window = [(0x020B, i16s(&[0, 0])), (0x020C, i16s(&[200, 400]))];
     assert_eq!(
@@ -130,6 +134,7 @@ fn a_picture_without_a_place_takes_its_first_window() {
     let picture = read(&[(0x020C, i16s(&[-50, -100])), (0x0213, i16s(&[-50, -100]))]);
     let picture = picture.expect("a picture");
     assert_eq!((picture.width(), picture.height()), (100.0, 50.0));
+    assert_eq!(steps(&picture), ["stroke #000000 1: M0,0 L100,50"]);
     // What follows the end is not read.
     let line = (0x0213, i16s(&[7, 9]));
     let late = (0x020C, i16s(&[1, 1]));
@@ -190,6 +195,27 @@ fn a_window_that_comes_late_is_the_pictures_all_the_same() {
         );
     }
 
+    // A window with an extent below nothing turns the axis around its origin, whether that is
+    // set or not, for what is drawn before it too.
+    let across = |line: &str| ((1000.0, 500.0), vec![format!("stroke #000000 1: {line}")]);
+    let (whole_line, zero) = (across("M0,0 L1000,500"), (0x020B, i16s(&[0, 0])));
+    let (down, back) = (line(-500, 1000), line(500, -1000));
+    for records in [
+        &[window(-500, 1000), down.clone()][..],
+        &[zero, window(-500, 1000), down.clone()],
+        &[down, window(-500, 1000)],
+        &[window(500, -1000), back.clone()],
+        &[back, window(500, -1000)],
+        &[
+            (0x020F, i16s(&[100, 200])),
+            window(-500, 1000),
+            (0x0214, i16s(&[100, 200])),
+            line(-400, 1200),
+        ],
+    ] {
+        assert_eq!(read(&with(&[mode(8)], records)), whole_line);
+    }
+
     // The modes that have a scale of their own take no extent: the picture is as large as what
     // it draws, before and after the drawing, or has the extent of another mode.
     let drawn = |scale: &str| vec![format!("stroke #000000 1: {scale}")];
@@ -236,10 +262,18 @@ fn a_window_that_comes_late_is_the_pictures_all_the_same() {
         &[origin.clone(), restore(-1)],
         &[mode(1), save.clone(), mode(8), restore(1)],
         &[mode(1), save.clone(), save.clone(), restore(-3)],
+        // The states saved after the one it goes back to are gone.
+        &[mode(1), save.clone(), restore(-2), restore(-1)],
     ] {
         let records = [std::slice::from_ref(&save), between, &own].concat();
         assert_eq!(read(&records), nothing_changed);
     }
+    // A damaged origin, which is named, leaves the one before it, for what is drawn first too.
+    let damaged = [origin.clone(), (0x020B, i16s(&[7])), window(50, 100)];
+    let damaged = bare_wmf(&with(&[line(60, 120)], &damaged));
+    let picture = Metafile::from_bytes(&damaged, &Limits::default()).expect("a picture");
+    assert_eq!(steps(&picture), ["stroke #000000 1: M-20,-10 L100,50"]);
+    assert_eq!(left_out(&picture), ["damaged records"]);
     // One that is not there changes nothing: the mode still takes no extent.
     for index in [0, -2] {
         let records = [&[save.clone(), mode(1), restore(index)][..], &own].concat();

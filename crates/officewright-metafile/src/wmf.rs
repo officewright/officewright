@@ -31,8 +31,9 @@ pub(crate) fn is_wmf(data: &[u8]) -> bool {
 
 /// Where the picture is, when the file says so.
 struct Placed {
-    /// Its frame in logical units.
-    frame: Rect,
+    /// The origin and the extent of the window that is the picture, in logical units: an extent
+    /// below nothing turns the axis around the origin.
+    window: (Point, Point),
     /// The logical units in an inch.
     inch: f64,
 }
@@ -44,8 +45,12 @@ fn header(data: &[u8]) -> Option<(Option<Placed>, usize)> {
     if fields.u32()? == PLACEABLE {
         fields.take(2)?;
         let [left, top, right, bottom] = numbers(&mut fields)?;
+        let frame = Rect::new(left, top, right, bottom).sorted();
         placed = Some(Placed {
-            frame: Rect::new(left, top, right, bottom).sorted(),
+            window: (
+                Point::new(frame.left, frame.top),
+                Point::new(frame.width(), frame.height()),
+            ),
             inch: fields.u16()?.into(),
         });
         fields.take(6)?; // reserved, and a checksum, which Word does not need
@@ -77,12 +82,10 @@ pub(crate) fn read(data: &[u8], limits: &Limits) -> Result<Metafile> {
         None => window(Records { data, at: start })?,
     };
     // Without a size the picture is as large as what it draws, in units of its own.
-    let (frame, inch) = placed
-        .as_ref()
-        .map_or((Rect::new(0.0, 0.0, 1.0, 1.0), UNITS_IN_INCH), |placed| {
-            (placed.frame, placed.inch)
-        });
-    let (width, height) = (frame.width(), frame.height());
+    let (width, height, inch) = placed.as_ref().map_or((1.0, 1.0, UNITS_IN_INCH), |placed| {
+        let (_, extent) = placed.window;
+        (extent.x.abs(), extent.y.abs(), placed.inch)
+    });
     if width <= 0.0 || height <= 0.0 || inch <= 0.0 {
         return Err(malformed("a WMF picture without a size"));
     }
@@ -100,16 +103,15 @@ pub(crate) fn read(data: &[u8], limits: &Limits) -> Result<Metafile> {
         objects: Objects::default(),
         per_millimetre: inch / 25.4,
     };
-    // The picture's frame is a window of its own units; the records may set another, which
-    // is then drawn into the same frame. A picture without a size has no window, and none that
+    // The picture is a window of its own units; the records may set another, which is then
+    // drawn into the same frame. A picture without a size has no window, and none that
     // `window` does not find: a unit stays one, whatever scales the window.
-    let extent = match &placed {
-        Some(_) => Point::new(width, height),
-        None => Point::default(),
-    };
     let state = &mut player.dc.state;
     state.mode = FIRST_MODE;
-    state.window = (Point::new(frame.left, frame.top), extent);
+    state.window = placed
+        .as_ref()
+        .map(|placed| placed.window)
+        .unwrap_or_default();
     state.viewport = (Point::default(), Point::new(width, height));
     let mut records = Records { data, at: start };
     while let Some(record) = records.next()? {
@@ -142,8 +144,9 @@ const UNITS_IN_INCH: f64 = 144.0;
 /// Past what numbers of 16 bits reach, in units of a picture that does not say its size.
 const FARTHEST: f64 = 65536.0;
 
-/// The frame of a picture without a header that places it: the first window its records set,
-/// even after they draw something. `None` when they set none.
+/// Where a picture without a header that places it is: the first window its records set, even
+/// after they draw something. `None` when they set none. An OffsetWindowOrg before it changes
+/// nothing here: the player moves the origin by it.
 fn window(mut records: Records<'_>) -> Result<Option<Placed>> {
     // The window's origin and the mapping mode, which a saved state brings back.
     let mut state = (Point::default(), FIRST_MODE);
@@ -170,9 +173,8 @@ fn window(mut records: Records<'_>) -> Result<Option<Placed>> {
             SET_WINDOW_EXTENT => {
                 let extent = reversed(&mut fields).filter(|&extent| sets_window(*mode, extent));
                 if let Some(extent) = extent {
-                    let (left, top) = (origin.x, origin.y);
                     return Ok(Some(Placed {
-                        frame: Rect::new(left, top, left + extent.x, top + extent.y).sorted(),
+                        window: (*origin, extent),
                         inch: UNITS_IN_INCH,
                     }));
                 }
