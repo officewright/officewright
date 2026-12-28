@@ -50,11 +50,14 @@ pub const KINDS: [(&str, &[&str]); 21] = [
     ("equation", &["an equation is left out"]),
     // Formats other than PNG and JPEG are drawn as same-size placeholders (phase 1).
     ("picture format", &["format are drawn as grey boxes"]),
-    // Text in columns is laid out; a continuous section with columns, or after them, starts
-    // a new page.
+    // Text in columns is laid out, but in one where a continuous section break joins it to
+    // another section; after columns that are laid out such a section starts a new page.
     (
         CONTINUOUS_IN_COLUMNS,
-        &["or several columns, or after columns, starts on a new page"],
+        &[
+            "text in columns that a continuous section break joins",
+            "or after columns, starts on a new page",
+        ],
     ),
     (
         "document grid",

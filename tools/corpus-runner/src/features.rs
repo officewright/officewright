@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 148] = [
+pub const MESSAGES: [(&str, Option<&str>); 150] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -108,6 +108,10 @@ pub const MESSAGES: [(&str, Option<&str>); 148] = [
     ),
     ("the number of pages changed in each of", Some("fields")),
     ("a continuation notice that does not fit", Some("notes")),
+    (
+        "the footnotes of a page in columns are not set in",
+        Some("notes"),
+    ),
     // Basic text boxes (decision 15): their paragraphs, inside the box.
     ("a vml picture's text", Some("text boxes")),
     (
@@ -130,6 +134,10 @@ pub const MESSAGES: [(&str, Option<&str>); 148] = [
     ("go around a floating object it positions from a line", None),
     ("a line does not go around a floating object it holds", None),
     ("text in columns is laid out in one column", None),
+    (
+        "text in columns that a continuous section break joins",
+        None,
+    ),
     ("mirrored margins are not laid out", None),
     ("a gutter at the top of the page", None),
     ("a continuous section with another page size", None),
@@ -319,8 +327,18 @@ mod tests {
                 Class::Required("notes"),
             ),
             (
-                "a continuous section with another page size, other margins or several columns, \
-                 or after columns, starts on a new page",
+                "the footnotes of a page in columns are not set in one block across its foot: \
+                 each stands in the column of its reference",
+                Class::Required("notes"),
+            ),
+            (
+                "text in columns that a continuous section break joins to another section is \
+                 laid out in one column",
+                Class::NotRequired,
+            ),
+            (
+                "a continuous section with another page size or other margins, or after columns, \
+                 starts on a new page",
                 Class::NotRequired,
             ),
             (

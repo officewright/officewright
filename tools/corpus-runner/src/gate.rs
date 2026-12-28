@@ -2116,6 +2116,10 @@ mod tests {
                 ending(two, "") + &ending(&format!("{continuous}{two}"), ""),
                 true,
             ),
+            (
+                ending(two, r#"<w:br w:type="column"/><w:t>B</w:t>"#) + &ending(continuous, ""),
+                true,
+            ),
             (ending(two, "") + &ending("", ""), false),
             (ending(two, page) + &ending(continuous, ""), false),
             (ending(one, "") + &ending(continuous, ""), false),
