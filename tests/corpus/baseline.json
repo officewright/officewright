@@ -998,16 +998,16 @@
       "text_score": 0.9981
     },
     "tests/corpus/business/letter-cfpb-validation-notice-es.docx": {
-      "line_agreement": 0.4,
-      "ssim_mean": 0.1166,
+      "line_agreement": 0.7375,
+      "ssim_mean": 0.1775,
       "ssim_min": 0.0,
-      "text_score": 0.0075
+      "text_score": 0.0193
     },
     "tests/corpus/business/letter-cfpb-validation-notice.docx": {
-      "line_agreement": 0.4103,
-      "ssim_mean": 0.1196,
+      "line_agreement": 0.7179,
+      "ssim_mean": 0.1819,
       "ssim_min": 0.0,
-      "text_score": 0.0084
+      "text_score": 0.0207
     },
     "tests/corpus/business/letter-dol-cobra-election-notice.docx": {
       "line_agreement": 0.9318,
