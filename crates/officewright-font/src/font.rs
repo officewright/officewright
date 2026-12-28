@@ -418,10 +418,16 @@ impl FontFace {
         self.0.face.bounding_box
     }
 
-    /// The box that encloses the outline of `glyph`, as its entry in the `glyf` table gives
-    /// it: all zeros for a glyph that draws nothing, such as a space. `None` if the face has no
-    /// such glyph, if its entry cannot be read, and for a face without a `glyf` table: the
-    /// `CFF ` table says no boxes.
+    /// The box that encloses the outline of `glyph` where it is drawn, measured from the
+    /// glyph's origin: all zeros for a glyph that draws nothing, such as a space.
+    ///
+    /// It is the box of the glyph's entry in the `glyf` table, moved so that its left edge is
+    /// at the left side bearing that the `hmtx` table gives, since that is where the outline is
+    /// drawn. In most fonts the two are the same. A composite glyph that takes the metrics of
+    /// one of its components is moved as that component is.
+    ///
+    /// `None` if the face has no such glyph, if its entries cannot be read, and for a face
+    /// without a `glyf` table: the `CFF ` table says no boxes.
     ///
     /// ```
     /// use officewright_font::FontFace;
