@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 150] = [
+pub const MESSAGES: [(&str, Option<&str>); 151] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -128,6 +128,10 @@ pub const MESSAGES: [(&str, Option<&str>); 150] = [
     ("tables do not wrap around floating objects", None),
     (
         "the text of footnotes does not wrap around the floating objects",
+        None,
+    ),
+    (
+        "the continuation separator and notice of endnotes do not go around",
         None,
     ),
     ("floating tables that may not overlap others", None),
@@ -319,7 +323,8 @@ mod tests {
                 Class::Required("pictures"),
             ),
             (
-                "the parts cut off cropped JPEG pictures are hidden, but stay in the PDF",
+                "the parts cut off cropped JPEG pictures that are damaged or of a rare kind are \
+                 hidden, but stay in the PDF",
                 Class::Required("pictures"),
             ),
             (
@@ -394,6 +399,11 @@ mod tests {
             (
                 "the text of footnotes does not wrap around the floating objects and tables of \
                  the body yet: it runs over or under them",
+                Class::NotRequired,
+            ),
+            (
+                "the continuation separator and notice of endnotes do not go around floating \
+                 objects and tables yet: they run over or under them",
                 Class::NotRequired,
             ),
             (
