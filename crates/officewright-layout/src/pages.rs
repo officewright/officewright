@@ -12933,12 +12933,13 @@ mod tests {
     fn a_paragraph_s_border_whose_lines_are_not_known_is_one_line_and_reported_once() {
         use crate::ir::{BorderStyle, ParagraphBorders};
         let message = "paragraph borders are not drawn yet in styles other than single, thick, \
-                       double, triple and those of thin and thick lines with small gaps: such a \
-                       border is drawn as a plain line of its kind";
+                       double, triple, dotted, dashed half a point wide and those of thin and \
+                       thick lines with small gaps: such a border is drawn as a plain line of \
+                       its kind";
         // The room each takes, in its widths of 0.48 pt.
         for (kind, widths) in [
-            (BorderStyle::Dotted, 1.0),
-            (BorderStyle::DashSmallGap, 1.0),
+            (BorderStyle::DotDash, 1.0),
+            (BorderStyle::DotDotDash, 1.0),
             (BorderStyle::ThinThickMediumGap, 3.0),
             (BorderStyle::ThickThinMediumGap, 3.0),
             (BorderStyle::ThinThickThinMediumGap, 5.0),
@@ -13027,10 +13028,78 @@ mod tests {
     }
 
     #[test]
+    fn dotted_and_dashed_borders_of_a_paragraph_have_word_s_dots_and_dashes() {
+        use crate::display::{BorderDashes, LineStyle};
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // The bottom borders of `E-cut-lines-text`, 0.5 pt wide: Word's PDF has dashes of 1.44
+        // and gaps of 0.48 pt, dots and gaps of 0.48, and, with small gaps, dashes of 2 and gaps
+        // of 0.4 pt, the first dash 1.2 pt long. Dots are as wide as the border at 1 pt too,
+        // and at other widths dashes are in shares of the width and reported.
+        let word = |dash, gap, phase| {
+            LineStyle::Border(BorderDashes {
+                dash: Pt(dash),
+                gap: Pt(gap),
+                phase: Pt(phase),
+            })
+        };
+        for (kind, width, laid_width, style, reported) in [
+            (BorderStyle::Dashed, 0.5, 0.48, word(1.44, 0.48, 0.0), 0),
+            (BorderStyle::Dotted, 0.5, 0.48, word(0.48, 0.48, 0.0), 0),
+            (BorderStyle::DashSmallGap, 0.5, 0.48, word(2.0, 0.4, 0.8), 0),
+            (BorderStyle::Dotted, 1.0, 0.96, word(0.96, 0.96, 0.0), 0),
+            (BorderStyle::Dashed, 1.0, 0.96, LineStyle::Dashed, 1),
+            (BorderStyle::Dashed, 0.375, 0.36, LineStyle::Dashed, 1),
+            (BorderStyle::DashSmallGap, 1.0, 0.96, LineStyle::Dashed, 1),
+        ] {
+            let border = red_border(kind).with_width(Pt(width));
+            let borders = ParagraphBorders::default()
+                .with_bottom(Some(border))
+                .with_start(Some(border));
+            let document = document(|style| {
+                one_section(vec![lines(
+                    style,
+                    1,
+                    spacing(0.0, 0.0).with_borders(borders),
+                )])
+            });
+            let (laid, report) = laid(&document, 10);
+            let entries = report.entries().iter();
+            let entries = entries.filter(|entry| entry.message().contains("borders"));
+            assert_eq!(entries.count(), reported, "{kind:?} {width}");
+            let laid = laid.expect("pages");
+            let page = laid.pages.first().expect("a page");
+            let drawn: Vec<_> = page
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    DisplayItem::Line(line) => Some(line),
+                    _ => None,
+                })
+                .collect();
+            let [across, down] = drawn[..] else {
+                panic!("{drawn:?}");
+            };
+            for line in [across, down] {
+                assert_eq!(line.style, style, "{kind:?} {width}");
+                assert!(all_close(&[line.width.0], &[laid_width]), "{line:?}");
+            }
+            // From the left end across and from the top down the page.
+            let ends = [across.from.x.0, across.to.x.0, down.from.y.0, down.to.y.0];
+            let outer = 1.5 + laid_width + 0.96;
+            let bottom = 40.0 + 0.96 + laid_width;
+            assert!(
+                all_close(&ends, &[20.0 - outer, 281.5, 20.0, bottom]),
+                "{ends:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_border_of_another_style_is_drawn_as_a_line_and_reported() {
         use crate::ir::{BorderStyle, ParagraphBorders};
-        // Review of #673: a dashed top border is stroked, 0.48 pt wide, and reported.
-        let borders = ParagraphBorders::default().with_top(Some(red_border(BorderStyle::Dashed)));
+        // Review of #673: a top border of dots and dashes is stroked, 0.48 pt wide, and
+        // reported.
+        let borders = ParagraphBorders::default().with_top(Some(red_border(BorderStyle::DotDash)));
         let document = document(|style| {
             one_section(vec![lines(
                 style,

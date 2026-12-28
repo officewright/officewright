@@ -1168,6 +1168,7 @@ fn display_text(items: &[crate::display::DisplayItem], fonts: &mut Fonts<'_>) ->
                         UnderlineDashes::DotDash => "underline-dot-dash",
                         UnderlineDashes::DotDotDash => "underline-dot-dot-dash",
                     },
+                    LineStyle::Border(_) => "border-dashes",
                     LineStyle::Wavy(_) => "underline-wave",
                 };
                 writeln!(

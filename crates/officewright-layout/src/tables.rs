@@ -18,7 +18,7 @@ use officewright_core::{Color, Pt};
 use crate::autofit::{self, Column, Target};
 use crate::borders::{self, Strokes};
 use crate::display::{
-    self, DisplayItem, LeaderBudget, LeaderItem, LineItem, LineStyle, Painting, Point,
+    self, BorderDashes, DisplayItem, LeaderBudget, LeaderItem, LineItem, LineStyle, Painting, Point,
 };
 use crate::fonts::Fonts;
 use crate::ir::{
@@ -29,7 +29,7 @@ use crate::ir::{
 use crate::itemize::{FieldValues, Item};
 use crate::lists::Label;
 use crate::pages;
-use crate::paragraph::{self, BoxBorders, ParagraphLayout};
+use crate::paragraph::{self, BoxBorders, ParagraphLayout, border_measure};
 use crate::report::{Location, ReportKind, Step};
 use crate::shape::Shaper;
 
@@ -2281,7 +2281,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                     step((border, next), (down(near), down(far)), side)
                 {
                     let x = self.line_x(end);
-                    border_line(&border, (x, middle + from), (x, middle + to), items);
+                    table_line(&border, (x, middle + from), (x, middle + to), items);
                 }
             }
             let frame = frame(Some(border), side);
@@ -2294,7 +2294,14 @@ impl<'d, 'l> Prepared<'d, 'l> {
                     // strokes no length.
                     if frame.is_none() || to > from {
                         let border = border.with_width(Pt(width));
-                        border_line(&border, (from, middle), (to, middle), items);
+                        let mut from = from;
+                        for at in self.restarts(&border, start..end, (above, below)) {
+                            if at > from && at < to {
+                                table_line(&border, (from, middle), (at, middle), items);
+                                from = at;
+                            }
+                        }
+                        table_line(&border, (from, middle), (to, middle), items);
                     }
                 }
             }
@@ -2306,7 +2313,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             // Nor do they leave a stroke any there.
             let mut stroke = |from: f64, to: f64| {
                 if to > from {
-                    border_line(&border, (from, y), (to, y), items);
+                    table_line(&border, (from, y), (to, y), items);
                 }
             };
             let mut from = self.stroke_end(start, -1.0, ahead.0, (near, far));
@@ -2427,7 +2434,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                     self.report_simplified(border, fonts);
                     let x = self.line_x(*at) + aside;
                     let border = border.with_width(Pt(width));
-                    border_line(&border, (x, from), (x, to), items);
+                    table_line(&border, (x, from), (x, to), items);
                 }
                 // The step to the border below, on each side of it.
                 let Some(next) = ahead(next).filter(|_| below.is_some()) else {
@@ -2440,7 +2447,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                     let borders = (lower.border(near), lower.border(far));
                     if let Some((from, over, border)) = step((border, next), borders, step_side) {
                         let x = self.line_x(*at);
-                        border_line(&border, (x + from, to), (x + over, to), items);
+                        table_line(&border, (x + from, to), (x + over, to), items);
                     }
                 }
             }
@@ -2465,6 +2472,28 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// The x of grid line `at`.
     fn line_x(&self, at: usize) -> f64 {
         self.lines.get(at).copied().unwrap_or(0.0)
+    }
+
+    /// Where the dots of `border`, one across on the grid lines `lines` between rows `above` and
+    /// `below`, start again: at the right edge of each border down but the one it ends at, as
+    /// Word draws the border of each cell on its own (`E-table-style-header-rows-format`
+    /// case 01). That they go on between cells with no border down is a hypothesis.
+    fn restarts(
+        &self,
+        border: &Border,
+        lines: Range<usize>,
+        (above, below): (Option<usize>, Option<usize>),
+    ) -> impl Iterator<Item = f64> {
+        let lines = if border.style() == BorderStyle::Dotted {
+            lines
+        } else {
+            0..0
+        };
+        lines.filter_map(move |at| {
+            let down = |row: Option<usize>| row.and_then(|row| self.vertical_border(row, at));
+            let half = half_of((down(above), down(below)));
+            (half > 0.0).then(|| self.line_x(at) + half)
+        })
     }
 
     /// The borders of several lines beside row `row` on the grid lines `lines`, each with its
@@ -4055,6 +4084,27 @@ pub(crate) fn border_line(
     to: (f64, f64),
     items: &mut Vec<DisplayItem>,
 ) {
+    dashed_line(border, None, from, to, items);
+}
+
+/// [`border_line`] for a border of a table, whose dots are those of a paragraph's
+/// ([`borders::dashes`]). No render shows the dashes of a table's border: they are in shares of
+/// its width.
+fn table_line(border: &Border, from: (f64, f64), to: (f64, f64), items: &mut Vec<DisplayItem>) {
+    let dots = (border.style() == BorderStyle::Dotted)
+        .then(|| borders::dashes(border.style(), border_measure(border.width().0)))
+        .flatten();
+    dashed_line(border, dots, from, to, items);
+}
+
+/// [`border_line`] with `dashes`, else, where there are none, with those of the border's kind.
+pub(crate) fn dashed_line(
+    border: &Border,
+    dashes: Option<BorderDashes>,
+    from: (f64, f64),
+    to: (f64, f64),
+    items: &mut Vec<DisplayItem>,
+) {
     let style = match border.style() {
         BorderStyle::Dotted => LineStyle::Dotted,
         BorderStyle::Dashed | BorderStyle::DashSmallGap => LineStyle::Dashed,
@@ -4070,6 +4120,7 @@ pub(crate) fn border_line(
     if from == to {
         return;
     }
+    let style = dashes.map_or(style, LineStyle::Border);
     items.push(DisplayItem::Line(LineItem {
         from: Point {
             x: Pt(from.0),
@@ -5704,6 +5755,89 @@ mod tests {
         ] {
             let entries = border_entries(boxed(side(kind, 1.5)), TableBorders::default());
             assert_eq!(entries, Vec::<String>::new(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_table_s_dotted_border_starts_again_in_each_cell() {
+        // `E-table-style-header-rows-format` case 01, a dotted border of 1 pt across three cells
+        // with borders of 0.5 pt beside them: Word's raster has dots and gaps of 0.96 pt, and a
+        // dot at the right edge of each border down. Columns of 50, 50 and 100 pt.
+        let (document, style) = document(CompatMode::Word2013);
+        let none = CellBorders::default();
+        let dotted = side(BorderStyle::Dotted, 1.0);
+        let single = side(BorderStyle::Single, 0.5);
+        let dashes = LineStyle::Border(BorderDashes {
+            dash: Pt(0.96),
+            gap: Pt(0.96),
+            phase: Pt(0.0),
+        });
+        let across = |upper: [CellBorders; 3], lower: [CellBorders; 3]| {
+            let cells = |borders: [CellBorders; 3]| {
+                let one = |borders| cell(vec![lines(style, 1, "A")]).with_borders(borders);
+                row(borders.map(one).to_vec())
+            };
+            let table = Table::default()
+                .with_grid([Pt(50.0), Pt(50.0), Pt(100.0)])
+                .with_props(fixed_props())
+                .with_rows([cells(upper), cells(lower)]);
+            let (at, bands) = laid(&document, &table, (400.0, &[]));
+            let items = bands.iter().flat_map(|band| &band.items);
+            let lines = items.filter_map(|item| match item {
+                DisplayItem::Line(line) if line.from.y == line.to.y => {
+                    assert_eq!((line.style, line.width), (dashes, Pt(1.0)));
+                    Some((line.from.x.0 - at[0], line.to.x.0 - at[0]))
+                }
+                _ => None,
+            });
+            let mut lines: Vec<_> = lines.collect();
+            lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+            lines
+        };
+        let framed = none.with_start(single).with_end(single);
+        let under = framed.with_bottom(dotted);
+        assert_eq!(
+            across([under; 3], [framed; 3]),
+            [(0.0, 0.25), (0.25, 50.25), (50.25, 100.25), (100.25, 200.0)]
+        );
+        // The borders down of one of the two rows are enough.
+        let under = none.with_bottom(dotted);
+        let lower = [none, none.with_end(single), none];
+        assert_eq!(across([under; 3], lower), [(0.0, 100.25), (100.25, 200.0)]);
+        // With none the dots go on.
+        assert_eq!(across([under; 3], [none; 3]), [(0.0, 200.0)]);
+    }
+
+    #[test]
+    fn a_table_s_dashed_borders_are_in_shares_of_their_width() {
+        // No Word render shows them; dots down the page are as those across.
+        let (document, style) = document(CompatMode::Word2013);
+        let dots = LineStyle::Border(BorderDashes {
+            dash: Pt(0.48),
+            gap: Pt(0.48),
+            phase: Pt(0.0),
+        });
+        for (kind, wanted) in [
+            (BorderStyle::Dashed, LineStyle::Dashed),
+            (BorderStyle::DashSmallGap, LineStyle::Dashed),
+            (BorderStyle::DotDash, LineStyle::DotDash),
+            (BorderStyle::Dotted, dots),
+        ] {
+            let table = Table::default()
+                .with_grid([Pt(100.0)])
+                .with_props(fixed_props())
+                .with_rows([row(vec![
+                    cell(vec![lines(style, 1, "A")]).with_borders(boxed(side(kind, 0.5))),
+                ])]);
+            let (_, bands) = laid(&document, &table, (400.0, &[]));
+            let items = bands.iter().flat_map(|band| &band.items);
+            let styles = items.filter_map(|item| match item {
+                DisplayItem::Line(line) => Some(line.style),
+                _ => None,
+            });
+            let styles: Vec<_> = styles.collect();
+            assert!(styles.len() >= 4, "{kind:?}: {styles:?}");
+            assert!(styles.iter().all(|style| *style == wanted), "{styles:?}");
         }
     }
 

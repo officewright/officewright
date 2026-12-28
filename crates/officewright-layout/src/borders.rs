@@ -1,6 +1,9 @@
 //! The lines a border is drawn as: how many, how wide and how far apart, for the borders of
 //! tables and of paragraphs alike.
 
+use officewright_core::Pt;
+
+use crate::display::BorderDashes;
 use crate::ir::{Border, BorderStyle};
 
 /// How wide the thin lines and the gaps of a border with small gaps are, in points, whatever
@@ -70,6 +73,32 @@ pub(crate) fn strokes(border: &Border, measure: impl Fn(f64) -> f64) -> Strokes 
         middle: middle.map(&mut next),
         last: last.map(&mut next),
     }
+}
+
+/// The dots or dashes Word draws a border of `style` with, one line `width` wide as Word lays it
+/// out, where a Word render shows them. They start at the left end of a border across, and,
+/// a hypothesis, at the top of one down the page.
+///
+/// - Dots and the gaps between them are as wide as the border: 0.48 pt at 0.5 pt
+///   (`E-cut-lines-text`, a paragraph's border) and 0.96 pt at 1 pt
+///   (`E-table-style-header-rows-format` case 01, a table's). That they are at other widths is
+///   a hypothesis.
+/// - Dashes are 1.44 pt long and 0.48 apart, and those of `dashSmallGap` 2 pt and 0.4 apart, the
+///   first one 0.8 pt shorter, at 0.5 pt (`E-cut-lines-text`). No render shows them at other
+///   widths: such a border is drawn as a dashed line in shares of its width (#1009).
+pub(crate) fn dashes(style: BorderStyle, width: f64) -> Option<BorderDashes> {
+    let half_a_point = (width - 0.48).abs() < 1e-6;
+    let (dash, gap, phase) = match style {
+        BorderStyle::Dotted => (width, width, 0.0),
+        BorderStyle::Dashed if half_a_point => (1.44, 0.48, 0.0),
+        BorderStyle::DashSmallGap if half_a_point => (2.0, 0.4, 0.8),
+        _ => return None,
+    };
+    Some(BorderDashes {
+        dash: Pt(dash),
+        gap: Pt(gap),
+        phase: Pt(phase),
+    })
 }
 
 /// Whether Word draws a border of `style` as several lines, a wave, stroked dashes or a relief

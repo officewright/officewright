@@ -15,8 +15,8 @@ use officewright_pdf as pdf;
 use self::images::{Cropped, Images};
 use self::turn::Turn;
 use crate::display::{
-    DisplayItem, DrawnGlyph, GlyphItem, ImageItem, LineItem, LineStyle, Point, UnderlineDashes,
-    drawn_upright,
+    BorderDashes, DisplayItem, DrawnGlyph, GlyphItem, ImageItem, LineItem, LineStyle, Point,
+    UnderlineDashes, drawn_upright,
 };
 use crate::error::{Error, Result};
 use crate::fonts::Fonts;
@@ -1260,7 +1260,8 @@ fn holds(start: (f64, f64), offset: (f64, f64)) -> bool {
 /// line is one stroke whatever its length. The dashes of an underline
 /// ([`LineStyle::Dashes`]) are as long as Word draws them ([`dash_lengths`]) and start
 /// at the line's start, as Word starts them at each run's left edge, and its wave
-/// ([`LineStyle::Wavy`]) is [`underline_wave`]. A shape's line has its preset's dashes
+/// ([`LineStyle::Wavy`]) is [`underline_wave`]. Those of a border ([`LineStyle::Border`]) are
+/// as long as they say. A shape's line has its preset's dashes
 /// in widths of the line ([`LineStyle::Shape`]). Those of other lines, dashes in
 /// proportion to the line's width and a wave of half-waves twice its width long that
 /// swing as far as it is wide, are hypotheses until a Word render.
@@ -1279,7 +1280,11 @@ fn line_path(
         LineStyle::DotDash => &[4.0, 2.0, 1.0, 2.0],
         LineStyle::DotDotDash => &[4.0, 2.0, 1.0, 2.0, 1.0, 2.0],
         LineStyle::Shape(dash) => dash.pattern(),
-        LineStyle::Solid | LineStyle::Wave | LineStyle::Dashes(_) | LineStyle::Wavy(_) => &[],
+        LineStyle::Solid
+        | LineStyle::Wave
+        | LineStyle::Dashes(_)
+        | LineStyle::Border(_)
+        | LineStyle::Wavy(_) => &[],
     };
     let stroke = if let LineStyle::Dashes(pattern) = line.style {
         // The pattern goes on where the cut left it, a few points at most into it.
@@ -1288,6 +1293,14 @@ fn line_path(
         let phase = if cut > 0.0 { cut % period } else { 0.0 };
         let lengths: Vec<Pt> = lengths.iter().copied().map(Pt).collect();
         stroke.with_dash(&lengths, Pt(phase))
+    } else if let LineStyle::Border(BorderDashes { dash, gap, phase }) = line.style {
+        // Likewise, from where the line starts in it.
+        let period = dash.0 + gap.0;
+        if period > 0.0 {
+            stroke.with_dash(&[dash, gap], Pt((phase.0 + cut.max(0.0)) % period))
+        } else {
+            stroke
+        }
     } else if shares.is_empty() || width <= 0.0 {
         stroke
     } else {
@@ -4280,6 +4293,21 @@ mod tests {
             dashes(LineStyle::DotDotDash),
             [2.0, 1.0, 0.5, 1.0, 0.5, 1.0]
         );
+        // A border's are as long as it says, and start where it says, or where what the page's
+        // edge cuts off leaves them.
+        let border = |phase| {
+            LineStyle::Border(BorderDashes {
+                dash: Pt(2.0),
+                gap: Pt(0.4),
+                phase: Pt(phase),
+            })
+        };
+        assert_eq!(dashes(border(0.8)), [2.0, 0.4]);
+        for (phase, cut, wanted) in [(0.0, 0.0, 0.0), (0.8, 0.0, 0.8), (0.8, 5.3, 1.3)] {
+            let across = line(border(phase), (10.0, 20.0), (60.0, 20.0));
+            let (_, stroke) = line_path(&across, cut, flip);
+            assert!((stroke.dash_phase().0 - wanted).abs() < 1e-9, "{stroke:?}");
+        }
         // A shape's line takes the preset's lengths in widths of the line (0.5 pt here).
         assert_eq!(dashes(LineStyle::Shape(LineDash::Dash)), [2.0, 1.5]);
         assert_eq!(

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use officewright_core::{Color, Pt};
 use officewright_font::{FaceId, FontFace, GlyphId};
 
-use crate::borders::{Stroke, Strokes};
+use crate::borders::{self, Stroke, Strokes};
 use crate::edges::{off_page, past_lines, rotation};
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
@@ -33,7 +33,7 @@ use crate::paragraph::{
 };
 use crate::report::{Location, ReportKind};
 use crate::shape::ShapingFace;
-use crate::tables::border_line;
+use crate::tables::{border_line, dashed_line};
 use crate::wrap::Exclusion;
 
 /// A dot of the 600 dpi printer Word lays out for, in points: Word measures a face in
@@ -443,9 +443,20 @@ pub(crate) enum LineStyle {
     /// The dots and dashes of an underline, as long as Word draws them whatever the size,
     /// from the line's start.
     Dashes(UnderlineDashes),
+    /// The dots or dashes of a border, as long as Word draws them.
+    Border(BorderDashes),
     /// The wave of a wavy underline, of the period Word draws it with whatever the size
     /// and in step with the page's left edge, swinging this far above and below the line.
     Wavy(Pt),
+}
+
+/// The dots or dashes of a border: dashes of `dash` and gaps of `gap` in turn, the line starting
+/// `phase` into the first dash.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BorderDashes {
+    pub(crate) dash: Pt,
+    pub(crate) gap: Pt,
+    pub(crate) phase: Pt,
 }
 
 /// The patterns of the dotted and dashed underlines.
@@ -1245,7 +1256,8 @@ impl Painting<'_, '_, '_> {
     /// Word draws there is not known (#1009). Word draws single, thick and double borders as
     /// filled rectangles of their width as it lays them out ([`border_measure`];
     /// `E-cut-lines-text`), and so are the other borders whose lines are known drawn
-    /// ([`border_strokes`]); the other styles are drawn as a line of their kind and reported
+    /// ([`border_strokes`]); dotted ones and dashed ones of 0.5 pt are drawn with Word's dots
+    /// and dashes ([`borders::dashes`]), the other styles as a line of their kind and reported
     /// (#1029).
     pub(crate) fn paint_borders(
         &mut self,
@@ -1321,8 +1333,7 @@ impl Painting<'_, '_, '_> {
                 out.extend(border_rect(border, (from, y + stroke.at), size));
             } else {
                 let middle = y + stroke.at + stroke.width / 2.0;
-                let laid = border.with_width(Pt(stroke.width));
-                border_line(&laid, (from, middle), (to, middle), out);
+                plain_line(border, stroke.width, (from, middle), (to, middle), out);
             }
         }
     }
@@ -1344,26 +1355,29 @@ impl Painting<'_, '_, '_> {
                 out.extend(border_rect(border, (x + stroke.at, from), size));
             } else {
                 let middle = x + stroke.at + stroke.width / 2.0;
-                let laid = border.with_width(Pt(stroke.width));
-                border_line(&laid, (middle, from), (middle, to), out);
+                plain_line(border, stroke.width, (middle, from), (middle, to), out);
             }
         }
     }
 
     /// Whether [`border_strokes`] gives the lines of `border` as Word draws them: those of a
     /// single and a thick border and of the borders of several lines it has. Any other style is
-    /// drawn as a plain line of its kind, which this reports, once.
+    /// drawn as a plain line of its kind, which this reports, once, but for one of dots or
+    /// dashes as Word draws them ([`borders::dashes`]).
     fn known_strokes(&mut self, border: &Border) -> bool {
         let plain = matches!(border.style(), BorderStyle::Single | BorderStyle::Thick);
         if plain || border_strokes(border).several() {
             return true;
         }
+        if borders::dashes(border.style(), border_measure(border.width().0)).is_some() {
+            return false;
+        }
         self.fonts.report_once(
             ReportKind::FeatureUnsupported,
             self.location,
             "paragraph borders are not drawn yet in styles other than single, thick, double, \
-             triple and those of thin and thick lines with small gaps: such a border is drawn \
-             as a plain line of its kind"
+             triple, dotted, dashed half a point wide and those of thin and thick lines with \
+             small gaps: such a border is drawn as a plain line of its kind"
                 .to_owned(),
         );
         false
@@ -2977,6 +2991,19 @@ fn nest(border: Option<Border>, side: Side) -> Nest {
         middle: middle.unwrap_or(0.0),
         inner,
     }
+}
+
+/// Adds `border` from `from` to `to`, centred on them, as one line `width` wide with the dots or
+/// dashes Word draws it with ([`borders::dashes`]), else with those of its kind.
+fn plain_line(
+    border: &Border,
+    width: f64,
+    from: (f64, f64),
+    to: (f64, f64),
+    out: &mut Vec<DisplayItem>,
+) {
+    let dashes = borders::dashes(border.style(), width);
+    dashed_line(&border.with_width(Pt(width)), dashes, from, to, out);
 }
 
 /// A filled rectangle of `border`'s colour at `at`, `size` wide and high; none of no size.

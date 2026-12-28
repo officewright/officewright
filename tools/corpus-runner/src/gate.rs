@@ -2347,13 +2347,14 @@ mod tests {
                 vec![features::Class::NotRequired],
             ),
             (
-                border("bottom", "dotted"),
+                border("bottom", "dotDash"),
                 text.to_owned(),
                 vec![features::Class::NotRequired],
             ),
             (border("top", "double"), text.to_owned(), vec![]),
             (border("top", "thick"), text.to_owned(), vec![]),
             (border("top", "thinThickSmallGap"), text.to_owned(), vec![]),
+            (border("bottom", "dotted"), text.to_owned(), vec![]),
             (
                 border("bar", "single"),
                 text.to_owned(),
