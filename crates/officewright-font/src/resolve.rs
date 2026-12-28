@@ -2336,7 +2336,8 @@ mod tests {
             ("Courier New Bold", Some(GenericFamily::Monospace)),
             // The first 31 characters of Segoe UI Variable Display Semibold, as Word takes
             // them, and of a name of two style words; not of a word that is none, nor the
-            // beginning of a style word in a shorter name.
+            // beginning of a style word before the last word, nor in a longer or a shorter
+            // name.
             (
                 "Segoe UI Variable Display Semib",
                 Some(GenericFamily::SansSerif),
@@ -2346,7 +2347,8 @@ mod tests {
                 Some(GenericFamily::Serif),
             ),
             ("Segoe UI Variable Display Signs", None),
-            ("Segoe UI Variable Displ Semibold", None),
+            ("Segoe UI Variable Disp Semibold", None),
+            ("Segoe UI Variable Display Semibo", None),
             ("Segoe UI Semib", None),
         ] {
             assert_eq!(generic(name), kind, "{name}");
