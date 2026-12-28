@@ -106,8 +106,8 @@ impl Default for CutAllowance {
 }
 
 impl CutAllowance {
-    /// The work of a document: at most ten seconds on a desktop computer of 2024, whatever the
-    /// images. A report of 120 screenshots of 2560 by 1440 pixels and 0.7 MB each, cropped by a
+    /// The work of a document: about ten seconds on a desktop computer of 2024 for the images
+    /// that take the longest. A report of 120 screenshots of 2560 by 1440 pixels and 0.7 MB each, cropped by a
     /// tenth, takes less, and five seconds.
     const WORK: u64 = 4 << 30;
 
