@@ -164,6 +164,14 @@ pub(crate) enum MapMode {
     Anisotropic,
 }
 
+impl MapMode {
+    /// Whether a record may change the extents of the window and the viewport: a mode of fixed
+    /// units ignores the change (SetWindowExtEx).
+    pub(crate) fn takes_extents(self) -> bool {
+        matches!(self, Self::Isotropic | Self::Anisotropic)
+    }
+}
+
 /// The mapping mode of a record, on a device of `per_millimetre` units across and down.
 pub(crate) fn map_mode(mode: u32, per_millimetre: (f64, f64)) -> Option<MapMode> {
     let fixed = |millimetres| {
@@ -181,6 +189,16 @@ pub(crate) fn map_mode(mode: u32, per_millimetre: (f64, f64)) -> Option<MapMode>
         8 => MapMode::Anisotropic,
         _ => return None,
     })
+}
+
+/// Takes the state to go back to off those in `saved`, with all that were saved after it: the
+/// `index`th, or for a negative one that many back.
+pub(crate) fn restored<T>(saved: &mut Vec<T>, index: i32) -> Option<T> {
+    let target = match usize::try_from(index) {
+        Ok(index) => index.checked_sub(1),
+        Err(_) => saved.len().checked_sub(index.unsigned_abs() as usize),
+    }?;
+    saved.drain(target.min(saved.len())..).next()
 }
 
 /// Whether a raster operation draws the same whatever the bitmap ([MS-WMF] 2.1.1.31):
@@ -365,15 +383,9 @@ impl<'l> Dc<'l> {
         Ok(())
     }
 
-    /// Goes back to a saved state: the `index`th, or for a negative one that many back.
+    /// Goes back to a saved state, as [`restored`] finds it.
     pub(crate) fn restore(&mut self, index: i32) {
-        let saved = self.saved.len();
-        let target = match usize::try_from(index) {
-            Ok(index) => index.checked_sub(1),
-            Err(_) => saved.checked_sub(index.unsigned_abs() as usize),
-        };
-        if let Some(state) = target.and_then(|target| self.saved.drain(target.min(saved)..).next())
-        {
+        if let Some(state) = restored(&mut self.saved, index) {
             self.state = state;
         }
     }
@@ -384,12 +396,6 @@ impl<'l> Dc<'l> {
             Object::Brush(brush) => self.state.brush = *brush,
             Object::Region | Object::Other => {}
         }
-    }
-
-    /// Makes the viewport as large as the window: a unit stays one, whichever way it runs.
-    pub(crate) fn keep_units(&mut self) {
-        let extent = self.state.window.1;
-        self.state.viewport.1 = Point::new(extent.x.abs(), extent.y.abs());
     }
 
     /// From logical units to those of the picture.

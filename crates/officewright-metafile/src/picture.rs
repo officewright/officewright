@@ -100,8 +100,7 @@ impl Metafile {
                 drawn = Some(drawn.map_or(area, |drawn| drawn.union(area)));
             }
         }
-        let frame =
-            drawn.filter(|frame| frame.width().is_finite() && frame.height().is_finite())?;
+        let frame = drawn?;
         let moved = |path: &Path| path.map(|at| Point::new(at.x - frame.left, at.y - frame.top));
         for step in &mut self.steps {
             match step {

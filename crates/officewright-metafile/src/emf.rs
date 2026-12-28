@@ -185,8 +185,8 @@ impl Player<'_> {
         };
     }
 
-    /// The extent of the window or of the viewport, for a record that changes it. A mode of
-    /// fixed units ignores the change (SetWindowExtEx).
+    /// The extent of the window or of the viewport, for a record that changes it; `None` when
+    /// the mapping mode ignores the change.
     fn extent(&mut self, viewport: bool) -> Option<&mut Point> {
         let state = &mut self.dc.state;
         let (_, extent) = if viewport {
@@ -194,7 +194,7 @@ impl Player<'_> {
         } else {
             &mut state.window
         };
-        matches!(state.mode, MapMode::Isotropic | MapMode::Anisotropic).then_some(extent)
+        state.mode.takes_extents().then_some(extent)
     }
 
     /// Plays a record. `None` when it is damaged, and then it draws nothing.

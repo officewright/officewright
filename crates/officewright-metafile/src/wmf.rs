@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use crate::bytes::Fields;
 use crate::dc::{
     Arcs, Brush, Dc, MapMode, Object, PenObject, TRANSPARENT, color, draws_without_source,
-    map_mode, point, points,
+    map_mode, point, points, restored,
 };
 use crate::geometry::Rect;
 use crate::picture::{FillRule, Omission};
@@ -14,10 +14,15 @@ use crate::{Error, Limits, Metafile, Point, Result, emf};
 /// The first bytes of the header that places a picture (META_PLACEABLE).
 const PLACEABLE: u32 = 0x9AC6_CDD7;
 const EOF: u16 = 0;
+const SAVE: u16 = 0x001E;
+const RESTORE: u16 = 0x0127;
 const SET_MAP_MODE: u16 = 0x0103;
 const SET_WINDOW_ORIGIN: u16 = 0x020B;
 const SET_WINDOW_EXTENT: u16 = 0x020C;
 const RECORD_HEADER: usize = 6;
+
+/// The mapping mode before the records set one: the picture's window is drawn into its frame.
+const FIRST_MODE: MapMode = MapMode::Anisotropic;
 
 /// Whether `data` starts with the header of a Windows metafile ([MS-WMF] 2.3.2).
 pub(crate) fn is_wmf(data: &[u8]) -> bool {
@@ -94,13 +99,17 @@ pub(crate) fn read(data: &[u8], limits: &Limits) -> Result<Metafile> {
         dc: Dc::new(limits, shown, pixel, true),
         objects: Objects::default(),
         per_millimetre: inch / 25.4,
-        own_units: placed.is_none(),
     };
     // The picture's frame is a window of its own units; the records may set another, which
-    // is then drawn into the same frame.
+    // is then drawn into the same frame. A picture without a size has no window, and none that
+    // `window` does not find: a unit stays one, whatever scales the window.
+    let extent = match &placed {
+        Some(_) => Point::new(width, height),
+        None => Point::default(),
+    };
     let state = &mut player.dc.state;
-    state.mode = MapMode::Anisotropic;
-    state.window = (Point::new(frame.left, frame.top), Point::new(width, height));
+    state.mode = FIRST_MODE;
+    state.window = (Point::new(frame.left, frame.top), extent);
     state.viewport = (Point::default(), Point::new(width, height));
     let mut records = Records { data, at: start };
     while let Some(record) = records.next()? {
@@ -134,28 +143,50 @@ const UNITS_IN_INCH: f64 = 144.0;
 const FARTHEST: f64 = 65536.0;
 
 /// The frame of a picture without a header that places it: the first window its records set,
-/// even after they draw something. The mapping modes with a scale of their own take no extent
-/// (SetWindowExtEx), so one that is set in them is not the picture's size.
+/// even after they draw something. `None` when they set none.
 fn window(mut records: Records<'_>) -> Result<Option<Placed>> {
-    let mut origin = Point::default();
-    let mut takes_extents = true;
+    // The window's origin and the mapping mode, which a saved state brings back.
+    let mut state = (Point::default(), FIRST_MODE);
+    let mut saved = Vec::new();
     while let Some(record) = records.next()? {
         let mut fields = Fields::new(record.data);
+        let (origin, mode) = &mut state;
         match record.kind {
             EOF => break,
-            SET_MAP_MODE => takes_extents = !matches!(fields.u16(), Some(1..=6)),
-            SET_WINDOW_ORIGIN => origin = reversed(&mut fields).unwrap_or(origin),
-            SET_WINDOW_EXTENT if takes_extents => {
-                return Ok(reversed(&mut fields).map(|extent| Placed {
-                    frame: Rect::new(origin.x, origin.y, origin.x + extent.x, origin.y + extent.y)
-                        .sorted(),
-                    inch: UNITS_IN_INCH,
-                }));
+            SAVE => saved.push(state),
+            RESTORE => {
+                let index = fields.i16().map(i32::from);
+                state = index
+                    .and_then(|index| restored(&mut saved, index))
+                    .unwrap_or(state);
+            }
+            SET_MAP_MODE => {
+                let set = fields
+                    .u16()
+                    .and_then(|set| map_mode(set.into(), (1.0, 1.0)));
+                *mode = set.unwrap_or(*mode);
+            }
+            SET_WINDOW_ORIGIN => *origin = reversed(&mut fields).unwrap_or(*origin),
+            SET_WINDOW_EXTENT => {
+                let extent = reversed(&mut fields).filter(|&extent| sets_window(*mode, extent));
+                if let Some(extent) = extent {
+                    let (left, top) = (origin.x, origin.y);
+                    return Ok(Some(Placed {
+                        frame: Rect::new(left, top, left + extent.x, top + extent.y).sorted(),
+                        inch: UNITS_IN_INCH,
+                    }));
+                }
             }
             _ => {}
         }
     }
     Ok(None)
+}
+
+/// Whether `extent` becomes that of the window in `mode`. An empty one does not, a hypothesis:
+/// nothing can be drawn in it.
+fn sets_window(mode: MapMode, extent: Point) -> bool {
+    mode.takes_extents() && extent.x != 0.0 && extent.y != 0.0
 }
 
 /// The enhanced metafile the picture was made from, which comments hold in parts
@@ -276,9 +307,6 @@ struct Player<'l> {
     dc: Dc<'l>,
     objects: Objects,
     per_millimetre: f64,
-    /// Whether a unit of the picture stays as large as it is whatever window is set, as in a
-    /// picture that does not say its size.
-    own_units: bool,
 }
 
 impl Player<'_> {
@@ -303,9 +331,9 @@ impl Player<'_> {
             }
             SET_WINDOW_ORIGIN => dc.state.window.0 = field!(reversed(&mut fields)),
             SET_WINDOW_EXTENT => {
-                dc.state.window.1 = field!(reversed(&mut fields));
-                if self.own_units {
-                    dc.keep_units();
+                let extent = field!(reversed(&mut fields));
+                if sets_window(dc.state.mode, extent) {
+                    dc.state.window.1 = extent;
                 }
             }
             // The viewport is in the units of a device that is not the picture's frame, so
@@ -321,8 +349,10 @@ impl Player<'_> {
                 if x_by == 0.0 || y_by == 0.0 {
                     return Ok(None);
                 }
-                let extent = &mut dc.state.window.1;
-                *extent = Point::new(extent.x * x / x_by, extent.y * y / y_by);
+                if dc.state.mode.takes_extents() {
+                    let extent = &mut dc.state.window.1;
+                    *extent = Point::new(extent.x * x / x_by, extent.y * y / y_by);
+                }
             }
             // What drawing looks like.
             0x0102 => dc.state.opaque = u32::from(field!(fields.u16())) != TRANSPARENT,
@@ -336,8 +366,8 @@ impl Player<'_> {
             }
             0x0201 => dc.state.background = field!(color(&mut fields)),
             0x0214 => dc.move_to(field!(reversed(&mut fields))),
-            0x001E => dc.save()?,
-            0x0127 => dc.restore(field!(fields.i16()).into()),
+            SAVE => dc.save()?,
+            RESTORE => dc.restore(field!(fields.i16()).into()),
             // Objects.
             0x012D => dc.select(field!(self.objects.get(field!(fields.u16())))),
             0x01F0 => {

@@ -205,27 +205,51 @@ fn a_window_that_comes_late_is_the_pictures_all_the_same() {
         assert_eq!(size, (100.0, 50.0), "{scaled}");
     }
 
-    // An extent that is not the picture's leaves its units as large as they are.
-    for records in [
-        &[mode(1), window(900, 900), mode(8), line(50, 100)][..],
-        &[
-            (0x001E, Vec::new()),
-            mode(1),
-            (0x0127, i16s(&[-1])),
-            window(900, 900),
-            line(50, 100),
-        ],
+    // They ignore it, so it is not there either when the mode changes; nor is an empty one.
+    for ignored in [
+        &[mode(1), window(900, 900), mode(8)][..],
+        &[mode(1), window(-900, 900), mode(7)],
+        &[mode(8), window(0, 900)],
+        &[mode(8), window(900, 0)],
     ] {
-        assert_eq!(read(records), whole);
+        assert_eq!(read(&with(ignored, &[line(50, 100)])), whole);
+        // The one after it is the picture's.
+        let own = [window(100, 200), line(50, 100)];
+        let scaled = ((200.0, 100.0), drawn("M0,0 L100,50"));
+        assert_eq!(read(&with(ignored, &own)), scaled);
     }
-    // It only turns them around.
-    for (down, across, line_drawn) in [
-        (-900, 900, "M0.5,50.5 L100.5,0.5"),
-        (900, -900, "M100.5,0.5 L0.5,50.5"),
+
+    // Nor do they take a change of its scale.
+    let scale = (0x0410, i16s(&[1, 2, 1, 2]));
+    for (scaled, line_drawn) in [(1, "M0,0 L100,50"), (8, "M0,0 L50,25")] {
+        let records = [window(50, 100), mode(scaled), scale.clone(), mode(8)];
+        let expected = ((100.0, 50.0), drawn(line_drawn));
+        assert_eq!(read(&with(&records, &[line(50, 100)])), expected);
+    }
+
+    // A state that is restored brings back the mode and the origin the window is set with.
+    let (save, restore) = ((0x001E, Vec::new()), |index: i16| (0x0127, i16s(&[index])));
+    let own = [window(900, 900), line(50, 100)];
+    let nothing_changed = ((900.0, 900.0), drawn("M0,0 L100,50"));
+    for between in [
+        &[mode(1), restore(-1)][..],
+        &[origin.clone(), restore(-1)],
+        &[mode(1), save.clone(), mode(8), restore(1)],
+        &[mode(1), save.clone(), save.clone(), restore(-3)],
     ] {
-        let turned = read(&[mode(1), window(down, across), mode(8), line(50, 100)]);
-        assert_eq!(turned, ((101.0, 51.0), drawn(line_drawn)));
+        let records = [std::slice::from_ref(&save), between, &own].concat();
+        assert_eq!(read(&records), nothing_changed);
     }
+    // One that is not there changes nothing: the mode still takes no extent.
+    for index in [0, -2] {
+        let records = [&[save.clone(), mode(1), restore(index)][..], &own].concat();
+        assert_eq!(read(&records), whole, "{index}");
+    }
+    // Nor does a mode that does not exist, which is named.
+    let unknown = bare_wmf(&[mode(1), mode(9), window(1, 1), line(50, 100)]);
+    let picture = Metafile::from_bytes(&unknown, &Limits::default()).expect("a picture");
+    assert_eq!((picture.width(), picture.height()), whole.0);
+    assert_eq!(left_out(&picture).len(), 1);
 }
 
 #[test]
@@ -272,18 +296,13 @@ fn a_picture_without_a_size_is_as_large_as_all_it_draws() {
             ("5".into(), "3".into())
         );
     }
-    // Drawing that reaches so far that no number says how large it is.
-    for by in 0..15 {
-        let scale = |by: i16| (0x0410, i16s(&[by, 1, by, 1]));
-        let mut records = Vec::new();
-        records.extend(vec![scale(i16::MAX); 67]);
-        records.push(scale(1000));
-        let end = 1_i16 << by;
-        records.extend(line([-end, -end], [end, end]));
-        match read(&records) {
-            Ok(picture) => assert!(by < 9 && picture.width().is_finite(), "{by}"),
-            Err(error) => assert!(by >= 9, "{by}: {error}"),
-        }
+    // A unit stays one, whatever scales the window the picture does not have.
+    for by in [[1000, 1, 1000, 1], [1, 1000, 1, 1000], [0, 1, 0, 1]] {
+        let scale = [(0x0410, i16s(&by))];
+        assert_eq!(
+            size(&[&scale[..], &near].concat()),
+            ("5".into(), "3".into())
+        );
     }
 }
 
