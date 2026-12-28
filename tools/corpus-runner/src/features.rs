@@ -28,7 +28,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 160] = [
+pub const MESSAGES: [(&str, Option<&str>); 161] = [
     // Paragraphs: borders and shading (phase 1).
     ("paragraph borders are not drawn", Some("paragraph borders")),
     ("a shading pattern of stripes or crosses", Some("shading")),
@@ -92,6 +92,7 @@ pub const MESSAGES: [(&str, Option<&str>); 160] = [
         "spacing between table cells is laid out as none",
         Some("tables"),
     ),
+    ("table borders are not drawn yet", Some("tables")),
     // Fields: PAGE, NUMPAGES and SECTIONPAGES (phase 1), and the formats of numbers;
     // list and note numbers in words first, before the line that matches them all.
     (
@@ -319,6 +320,18 @@ mod tests {
             (
                 "paragraph borders are not drawn yet",
                 Class::Required("paragraph borders"),
+            ),
+            (
+                "paragraph borders are not drawn yet in styles other than single, thick, double, \
+                 triple and those of thin and thick lines with small gaps: such a border is \
+                 drawn as a plain line of its kind",
+                Class::Required("paragraph borders"),
+            ),
+            (
+                "table borders are not drawn yet as Word draws them in styles with medium or \
+                 large gaps, of waves, of stroked dashes or with a relief: such a border is \
+                 drawn as one line of its width",
+                Class::Required("tables"),
             ),
             (
                 "endnotes are not laid out yet: their texts are left out",

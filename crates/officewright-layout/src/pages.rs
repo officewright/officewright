@@ -12336,6 +12336,197 @@ mod tests {
     }
 
     #[test]
+    fn borders_of_three_lines_and_of_a_thin_and_a_wide_one_are_drawn_on_every_side() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // #1029: a paragraph of one line of 20 pt with one border on all four sides, 1 pt from
+        // the text: the lines of a table's border of the style (`E-table-border-strokes`) on
+        // Word's grid of 1/600 in, in the same order from the top and from the left on every
+        // side. A hypothesis until a Word render of such paragraphs.
+        type Lines = &'static [(f64, f64)];
+        let cases: [(BorderStyle, f64, Lines); 8] = [
+            (
+                BorderStyle::Triple,
+                0.5,
+                &[(0.0, 0.48), (0.96, 0.48), (1.92, 0.48)],
+            ),
+            (
+                BorderStyle::Triple,
+                1.5,
+                &[(0.0, 1.44), (2.88, 1.44), (5.76, 1.44)],
+            ),
+            (
+                BorderStyle::ThinThickSmallGap,
+                0.5,
+                &[(0.0, 0.48), (1.2, 0.72)],
+            ),
+            (
+                BorderStyle::ThinThickSmallGap,
+                1.5,
+                &[(0.0, 1.44), (2.16, 0.72)],
+            ),
+            (
+                BorderStyle::ThickThinSmallGap,
+                0.5,
+                &[(0.0, 0.72), (1.44, 0.48)],
+            ),
+            (
+                BorderStyle::ThickThinSmallGap,
+                1.5,
+                &[(0.0, 0.72), (1.44, 1.44)],
+            ),
+            (
+                BorderStyle::ThinThickThinSmallGap,
+                0.5,
+                &[(0.0, 0.72), (1.44, 0.48), (2.64, 0.72)],
+            ),
+            (
+                BorderStyle::ThinThickThinSmallGap,
+                1.5,
+                &[(0.0, 0.72), (1.44, 1.44), (3.6, 0.72)],
+            ),
+        ];
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        for (kind, width, expected) in cases {
+            let border = red_border(kind).with_width(Pt(width));
+            let borders = ParagraphBorders::default()
+                .with_top(Some(border))
+                .with_bottom(Some(border))
+                .with_start(Some(border))
+                .with_end(Some(border));
+            let document = document(|style| {
+                one_section(vec![lines(
+                    style,
+                    1,
+                    spacing(0.0, 0.0).with_borders(borders),
+                )])
+            });
+            let (laid, report) = laid(&document, 10);
+            let entries = report.entries();
+            assert!(
+                !entries
+                    .iter()
+                    .any(|entry| entry.message().contains("borders")),
+                "{kind:?}: {entries:?}"
+            );
+            let laid = laid.expect("pages");
+            let page = laid.pages.first().expect("a page");
+            let (last, wide) = expected[expected.len() - 1];
+            let room = last + wide;
+            // The text below the border and its space, 0.96 pt on the grid.
+            let top = page.fragments.first().expect("a fragment").top.0;
+            assert!(
+                all_close(&[top], &[20.0 + room + 0.96]),
+                "{kind:?} {width}: {top}"
+            );
+            // The column goes from 20 to 280 pt, the box 1.5 pt further out on both sides.
+            let (left, right) = (20.0 - 1.5 - 0.96 - room, 280.0 + 1.5 + 0.96);
+            let bottom = top + 20.0 + 0.96;
+            let rects = rects_of(page, red);
+            let sorted = |level: bool| {
+                let of_side = rects.iter().filter(|rect| (rect.2 > rect.3) == level);
+                let mut lines: Vec<(f64, f64)> = of_side
+                    .map(|rect| {
+                        if level {
+                            (rect.1, rect.3)
+                        } else {
+                            (rect.0, rect.2)
+                        }
+                    })
+                    .collect();
+                lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+                lines
+                    .iter()
+                    .flat_map(|line| [line.0, line.1])
+                    .collect::<Vec<_>>()
+            };
+            let want = |borders: [f64; 2]| {
+                let lines = borders.iter().flat_map(|border| {
+                    expected
+                        .iter()
+                        .flat_map(move |(at, width)| [border + at, *width])
+                });
+                lines.collect::<Vec<_>>()
+            };
+            let (across, down) = (sorted(true), sorted(false));
+            assert!(
+                all_close(&across, &want([20.0, bottom])),
+                "{kind:?} {width}: {across:?}"
+            );
+            assert!(
+                all_close(&down, &want([left, right])),
+                "{kind:?} {width}: {down:?}"
+            );
+            // Those above and below reach the outer edges of those at the sides, which run from
+            // the first to the last of them.
+            for (x, y, wide, high) in rects {
+                let (from, to) = if wide > high {
+                    ((x, left), (x + wide, right + room))
+                } else {
+                    ((y, 20.0), (y + high, bottom + room))
+                };
+                assert!(
+                    all_close(&[from.0, to.0], &[from.1, to.1]),
+                    "{kind:?} {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_paragraph_s_border_whose_lines_are_not_known_is_one_line_and_reported_once() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        let message = "paragraph borders are not drawn yet in styles other than single, thick, \
+                       double, triple and those of thin and thick lines with small gaps: such a \
+                       border is drawn as a plain line of its kind";
+        // The room each takes, in its widths of 0.48 pt.
+        for (kind, widths) in [
+            (BorderStyle::Dotted, 1.0),
+            (BorderStyle::DashSmallGap, 1.0),
+            (BorderStyle::ThinThickMediumGap, 3.0),
+            (BorderStyle::ThickThinMediumGap, 3.0),
+            (BorderStyle::ThinThickThinMediumGap, 5.0),
+            (BorderStyle::ThinThickLargeGap, 3.0),
+            (BorderStyle::ThickThinLargeGap, 3.0),
+            (BorderStyle::ThinThickThinLargeGap, 5.0),
+            (BorderStyle::Wave, 1.0),
+            (BorderStyle::DoubleWave, 3.0),
+            (BorderStyle::DashDotStroked, 1.0),
+            (BorderStyle::ThreeDEmboss, 1.0),
+            (BorderStyle::ThreeDEngrave, 1.0),
+            (BorderStyle::Outset, 1.0),
+            (BorderStyle::Inset, 1.0),
+        ] {
+            let border = red_border(kind);
+            let borders = ParagraphBorders::default()
+                .with_top(Some(border))
+                .with_start(Some(border));
+            let document = document(|style| {
+                one_section(vec![lines(
+                    style,
+                    1,
+                    spacing(0.0, 0.0).with_borders(borders),
+                )])
+            });
+            let (laid, report) = laid(&document, 10);
+            let entries = report.entries().iter().map(|entry| entry.message());
+            let entries: Vec<_> = entries.filter(|entry| entry.contains("borders")).collect();
+            assert_eq!(entries, [message], "{kind:?}");
+            let laid = laid.expect("pages");
+            let page = laid.pages.first().expect("a page");
+            let lines = page.items.iter().filter_map(|item| match item {
+                DisplayItem::Line(line) => Some(line.width.0),
+                _ => None,
+            });
+            assert_eq!(lines.collect::<Vec<_>>(), [0.48; 2], "{kind:?}");
+            let top = page.fragments.first().expect("a fragment").top.0;
+            assert!(
+                all_close(&[top], &[20.0 + widths * 0.48 + 0.96]),
+                "{kind:?}: {top}"
+            );
+        }
+    }
+
+    #[test]
     fn a_box_cut_over_pages_has_its_top_border_on_the_first_and_its_bottom_on_the_last() {
         use crate::ir::{BorderStyle, ParagraphBorders};
         // Review of #673: a paragraph of 12 lines of 20 pt with a top and a bottom border, on

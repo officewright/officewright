@@ -28,6 +28,7 @@
 #![forbid(unsafe_code)]
 
 mod autofit;
+mod borders;
 mod breaks;
 #[cfg(feature = "pdf")]
 mod device;

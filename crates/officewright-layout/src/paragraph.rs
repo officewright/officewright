@@ -6,6 +6,7 @@
 
 use officewright_core::Pt;
 
+use crate::borders::{Strokes, strokes};
 use crate::fonts::Fonts;
 use crate::ir::{
     Block, Border, BorderStyle, CompatFlag, CompatMode, Document, Inline, ObjectContent, Paragraph,
@@ -586,34 +587,36 @@ pub(crate) fn box_borders(
     (top, bottom, shares_above)
 }
 
-/// The room `border` takes across its line: the lines it draws and its space
-/// ([`border_lines`] widths).
+/// The room `border` takes across its line: its lines and the gaps between them
+/// ([`border_lines`]), and its space.
 pub(crate) fn border_room(border: Border) -> f64 {
-    border_measure(border.width().0) * border_lines(border.style())
-        + border_measure(border.space().0)
+    border_lines(&border) + border_measure(border.space().0)
 }
 
-/// How many widths a border of `style` takes across: its lines and the gaps between them. A
-/// double border is two lines and the gap between them, each as wide as the border's width
-/// (Word draws a double 0.5 pt border as 0.48, 0.51 and 0.48 pt); dashed, dotted and the
-/// other styles of one line take one width (`E-cut-lines-text`, cases 04 to 06). That the
-/// other styles of two lines take three widths and those of three lines five is a
-/// hypothesis until a Word render.
-pub(crate) fn border_lines(style: BorderStyle) -> f64 {
-    match style {
-        BorderStyle::Double
-        | BorderStyle::ThinThickSmallGap
-        | BorderStyle::ThickThinSmallGap
-        | BorderStyle::ThinThickMediumGap
+/// The lines a paragraph's `border` is drawn as, as Word lays them out ([`border_measure`]).
+/// Those of a double border are as wide as the border, and so is the gap between them (Word
+/// draws a double 0.5 pt border as 0.48, 0.51 and 0.48 pt); dashed, dotted and the other
+/// styles of one line take one width (`E-cut-lines-text`, cases 04 to 06). That the borders of
+/// three lines and those of a thin and a wide line are drawn on a paragraph as in a table
+/// ([`strokes`]) is a hypothesis until a Word render (#1029).
+pub(crate) fn border_strokes(border: &Border) -> Strokes {
+    strokes(border, border_measure)
+}
+
+/// How far a paragraph's `border` reaches across: its lines and the gaps between them. That a
+/// border whose lines are not known takes three of its widths where it has two lines and five
+/// where it has three is a hypothesis until a Word render.
+fn border_lines(border: &Border) -> f64 {
+    match border.style() {
+        BorderStyle::ThinThickMediumGap
         | BorderStyle::ThickThinMediumGap
         | BorderStyle::ThinThickLargeGap
         | BorderStyle::ThickThinLargeGap
-        | BorderStyle::DoubleWave => 3.0,
-        BorderStyle::Triple
-        | BorderStyle::ThinThickThinSmallGap
-        | BorderStyle::ThinThickThinMediumGap
-        | BorderStyle::ThinThickThinLargeGap => 5.0,
-        _ => 1.0,
+        | BorderStyle::DoubleWave => border_measure(border.width().0) * 3.0,
+        BorderStyle::ThinThickThinMediumGap | BorderStyle::ThinThickThinLargeGap => {
+            border_measure(border.width().0) * 5.0
+        }
+        _ => border_strokes(border).room(),
     }
 }
 

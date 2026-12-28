@@ -12,6 +12,7 @@ use std::sync::Arc;
 use officewright_core::{Color, Pt};
 use officewright_font::{FaceId, FontFace, GlyphId};
 
+use crate::borders::Strokes;
 use crate::edges::{off_page, past_lines};
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
@@ -26,8 +27,8 @@ use crate::itemize::{Item, Itemized, TextRun, drawn_size, script_offset};
 use crate::lines::{EPSILON, Piece, PieceKind, PlacedGlyph, inline_at, no_font};
 use crate::metrics::{TypoRule, line_metrics};
 use crate::paragraph::{
-    ParagraphLayout, border_lines, border_measure, border_room, own_space_after, own_space_before,
-    same_border_box,
+    ParagraphLayout, border_measure, border_room, border_strokes, own_space_after,
+    own_space_before, same_border_box,
 };
 use crate::report::{Location, ReportKind};
 use crate::shape::ShapingFace;
@@ -1087,8 +1088,9 @@ impl Painting<'_, '_, '_> {
     /// the outer edges of the side borders, which close the corners, as Word's references of
     /// `E-para-shading-borders` and `-sides` show. Word draws single, thick and double
     /// borders as filled rectangles of their width as it lays them out ([`border_measure`];
-    /// `E-cut-lines-text`); the other styles are drawn as a line of their kind and reported
-    /// (#597).
+    /// `E-cut-lines-text`), and so are the other borders whose lines are known drawn
+    /// ([`border_strokes`]); the other styles are drawn as a line of their kind and reported
+    /// (#1029).
     pub(crate) fn paint_borders(
         &mut self,
         lines: Range<usize>,
@@ -1117,14 +1119,8 @@ impl Painting<'_, '_, '_> {
         let above = top.map_or(0.0, border_room);
         let below = bottom.map_or(0.0, border_room);
         let (box_top, box_bottom) = (origin.y.0 - above, origin.y.0 + height + below);
-        // How far each side border reaches out from the box: its space and the widths of
-        // its lines, three for a double border, as its room counts them.
-        let reach = |border: Option<Border>| {
-            border.map_or(0.0, |border| {
-                border_measure(border.space().0)
-                    + border_measure(border.width().0) * border_lines(border.style())
-            })
-        };
+        // Each side border reaches out from the box by its room.
+        let reach = |border: Option<Border>| border.map_or(0.0, border_room);
         let span = (start - reach(borders.start()), end + reach(borders.end()));
         if let Some(border) = top {
             self.band(&border, span, box_top, out);
@@ -1145,59 +1141,52 @@ impl Painting<'_, '_, '_> {
 
     /// One border across `span` with its top at `y`.
     fn band(&mut self, border: &Border, span: (f64, f64), y: f64, out: &mut Vec<DisplayItem>) {
-        let width = border_measure(border.width().0);
-        let strokes: &[f64] = match border.style() {
-            BorderStyle::Single | BorderStyle::Thick => &[0.0],
-            BorderStyle::Double => &[0.0, 2.0],
-            _ => {
-                self.report_border_style();
-                let middle = y + width / 2.0;
-                let laid = border.with_width(Pt(width));
-                border_line(&laid, (span.0, middle), (span.1, middle), out);
-                return;
-            }
+        let Some(strokes) = self.known_strokes(border) else {
+            let width = border_measure(border.width().0);
+            let middle = y + width / 2.0;
+            let laid = border.with_width(Pt(width));
+            border_line(&laid, (span.0, middle), (span.1, middle), out);
+            return;
         };
-        for &at in strokes {
-            if let Some(item) =
-                border_rect(border, (span.0, y + at * width), (span.1 - span.0, width))
-            {
-                out.push(item);
-            }
-        }
+        out.extend(strokes.iter().filter_map(|stroke| {
+            let size = (span.1 - span.0, stroke.width);
+            border_rect(border, (span.0, y + stroke.at), size)
+        }));
     }
 
     /// One side border with its outer edge at `x`, from `span.0` down to `span.1`.
     fn side(&mut self, border: &Border, x: f64, span: (f64, f64), out: &mut Vec<DisplayItem>) {
-        let width = border_measure(border.width().0);
-        let strokes: &[f64] = match border.style() {
-            BorderStyle::Single | BorderStyle::Thick => &[0.0],
-            BorderStyle::Double => &[0.0, 2.0],
-            _ => {
-                self.report_border_style();
-                let middle = x + width / 2.0;
-                let laid = border.with_width(Pt(width));
-                border_line(&laid, (middle, span.0), (middle, span.1), out);
-                return;
-            }
+        let Some(strokes) = self.known_strokes(border) else {
+            let width = border_measure(border.width().0);
+            let middle = x + width / 2.0;
+            let laid = border.with_width(Pt(width));
+            border_line(&laid, (middle, span.0), (middle, span.1), out);
+            return;
         };
-        for &at in strokes {
-            if let Some(item) =
-                border_rect(border, (x + at * width, span.0), (width, span.1 - span.0))
-            {
-                out.push(item);
-            }
-        }
+        out.extend(strokes.iter().filter_map(|stroke| {
+            let size = (stroke.width, span.1 - span.0);
+            border_rect(border, (x + stroke.at, span.0), size)
+        }));
     }
 
-    /// Reports, once, a paragraph border of a style drawn as a plain line of its kind.
-    fn report_border_style(&mut self) {
+    /// The lines `border` is drawn as, where they are known: those of a single and a thick
+    /// border and of the borders of several lines [`border_strokes`] has. Any other style is
+    /// drawn as a plain line of its kind, which this reports, once.
+    fn known_strokes(&mut self, border: &Border) -> Option<Strokes> {
+        let strokes = border_strokes(border);
+        let plain = matches!(border.style(), BorderStyle::Single | BorderStyle::Thick);
+        if plain || strokes.several() {
+            return Some(strokes);
+        }
         self.fonts.report_once(
             ReportKind::FeatureUnsupported,
             self.location,
-            "paragraph borders are not drawn yet in styles other than single, thick and double: \
-             such a border is drawn as a plain line of its kind"
+            "paragraph borders are not drawn yet in styles other than single, thick, double, \
+             triple and those of thin and thick lines with small gaps: such a border is drawn \
+             as a plain line of its kind"
                 .to_owned(),
         );
+        None
     }
 
     /// The background of a piece of text or a tab in `style`, `span` its start and width: the
