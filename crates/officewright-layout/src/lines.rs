@@ -818,7 +818,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// to the end indent. For a column wider than any line, so that only its breaks end
     /// lines. The places of absolute position tabs move with the column's edges, so a
     /// paragraph with such tabs takes the width they fit in (`Breaker::fitted_width`).
-    pub(crate) fn max_width(&mut self) -> Pt {
+    pub(crate) fn max_width(mut self) -> Pt {
         let mut items = self.itemized.items.iter();
         if items.any(|item| matches!(item, Item::PositionTab(..))) {
             return self.fitted_width();
@@ -846,9 +846,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// middle or the end may take a later stop in a wider column, so that a column a little
     /// wider than this one may wrap its line again. That Word fits a column so is a
     /// hypothesis until a Word render (#785).
-    fn fitted_width(&mut self) -> Pt {
+    fn fitted_width(mut self) -> Pt {
         self.measures = true;
-        let width = self.width;
+        let widest = self.width.0;
         let ends = self.line_ends();
         let fits = |breaker: &mut Self, at: f64| {
             breaker.width = Pt(at);
@@ -856,20 +856,18 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         };
         // Doubled until the lines fit, then halved between a width too small and one that fits.
         let (mut small, mut wide) = (0.0, FITTED_FROM);
-        while wide < width.0 && !fits(self, wide) {
+        while wide < widest && !fits(&mut self, wide) {
             small = wide;
             wide *= 2.0;
         }
         while wide - small > FITTED_WITHIN {
             let middle = (small + wide) / 2.0;
-            if fits(self, middle) {
+            if fits(&mut self, middle) {
                 wide = middle;
             } else {
                 small = middle;
             }
         }
-        self.width = width;
-        self.measures = false;
         Pt(wide)
     }
 
@@ -884,13 +882,13 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         ends
     }
 
-    /// Whether the lines end at `ends` by first fit in the column, none of them wider than
+    /// Whether the lines end at `ends` by first fit in the column. A character or an object
+    /// alone on its line stays there however narrow the column: [`Breaker::min_width`] counts
     /// it.
     fn ends_lines_at(&mut self, ends: &[usize]) -> bool {
         let mut start = 0;
         for (index, &end) in ends.iter().enumerate() {
-            let fit = self.fit(start, index == 0);
-            if fit.overflow || fit.end.max(start + 1) != end {
+            if self.fit(start, index == 0).end.max(start + 1) != end {
                 return false;
             }
             start = end;

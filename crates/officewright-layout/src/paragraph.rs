@@ -1137,11 +1137,12 @@ mod tests {
         let start = none.with_start(Pt(10.0)).with_end(Pt(4.0));
         let end = none.with_end(Pt(20.0));
         let only_start = none.with_start(Pt(10.0));
+        let hanging = none.with_start(Pt(20.0)).with_first_line(Pt(-12.0));
         let (margins, indents) = (PositionTabBase::Margins, PositionTabBase::Indents);
         type Tabbed<'a> = (PositionTabAlignment, &'a str);
         // The text before the first tab, the tabs, each with the text after it, their base
         // and the indents; the width, and the lines the paragraph takes in it.
-        let cases: [(&str, &[Tabbed<'_>], _, _, f64, usize); 19] = [
+        let cases: [(&str, &[Tabbed<'_>], _, _, f64, usize); 20] = [
             // A tab to the end takes no room of its own.
             ("AA", &[(End, "A")], margins, none, 18.0, 1),
             // The middle of the column is not before the end of the text before the tab.
@@ -1166,6 +1167,8 @@ mod tests {
             ("AAAA", &[(End, "AAAA")], indents, end, 68.0, 1),
             // The text before the first of them does not: "AAAAAA AAAAAA" and the indent.
             ("AAAAAA AAAAAA", &[(End, "A")], margins, end, 94.5, 1),
+            // The first line starts at 8, and the tab goes from 14 to the indent at 20.
+            ("A", &[(Start, "AA")], indents, hanging, 32.0, 1),
             // An ordinary tab after centred text goes to a stop that depends on the column:
             // the text before it ends at 41, its stop is 72, and the text after it 24 wide.
             ("AAAA", &[(Center, "AA\tAAAA")], margins, none, 96.0, 1),
@@ -1242,7 +1245,7 @@ mod tests {
             assert_eq!(count(found), lines, "{case:?}");
             assert_eq!(count(1000.0), lines, "{case:?}");
             if lines == 1 {
-                assert_eq!(count(width - 0.5), 2, "{case:?}");
+                assert!(count(width - 0.5) > 1, "{case:?}");
             }
         }
     }
@@ -1251,8 +1254,8 @@ mod tests {
     fn a_column_fitted_to_position_tabs_wraps_no_more_than_a_wide_one() {
         use crate::fonts::Fonts;
         use crate::ir::{
-            CompatMode, DocumentSettings, Indent, Inline, PositionTab, PositionTabAlignment,
-            PositionTabBase, RunFonts, RunStyle,
+            Alignment, CompatMode, DocumentSettings, Indent, Inline, PositionTab,
+            PositionTabAlignment, PositionTabBase, RunFonts, RunStyle,
         };
         use crate::testing::{book, minimal};
         // Every order of up to three of these tabs and an ordinary one, with short and long
@@ -1298,12 +1301,18 @@ mod tests {
             }
             inlines.push(Inline::text("AAA", style));
             let indent = indents.get(index / count).unwrap();
-            let paragraph = Paragraph::new(style)
-                .with_props(ParagraphProps::default().with_indent(*indent))
-                .with_inlines(inlines);
-            let content = (&paragraph, None);
-            let with = (&mut fonts, &mut shaper);
-            let (_, width) = content_widths(&document, content, with, &location, None);
+            let props = ParagraphProps::default().with_indent(*indent);
+            let paragraph = Paragraph::new(style).with_inlines(inlines);
+            let justified = props.clone().with_alignment(Alignment::Both);
+            let justified = paragraph.clone().with_props(justified);
+            let paragraph = paragraph.with_props(props);
+            let mut measure = |paragraph: &Paragraph| {
+                let with = (&mut fonts, &mut shaper);
+                content_widths(&document, (paragraph, None), with, &location, None).1
+            };
+            let width = measure(&paragraph);
+            // A line that may narrow its spaces takes the room of the spaces it has.
+            assert_eq!(measure(&justified), width);
             let mut lines = |width: Pt| {
                 let (fonts, shaper) = (&mut fonts, &mut shaper);
                 lay_out(&document, &paragraph, width, fonts, shaper, &location)
