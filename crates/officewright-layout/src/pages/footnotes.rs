@@ -126,6 +126,10 @@ pub(super) struct At {
 /// height from the top of the first to the bottom of the last; and which special note it is.
 pub(super) struct NoteLayout<'d> {
     pub(super) parts: Vec<(Flowed<'d>, FramePart, f64)>,
+    /// How far down each of `parts` its lines start, and its height after the last: a table
+    /// has its height alone. Every page a note goes on over asks for places in it, so they
+    /// are not added up from its first line each time (#910).
+    lines_down: Vec<Vec<f64>>,
     pub(super) height: f64,
     width: f64,
     special: Option<(NoteKind, Special)>,
@@ -151,14 +155,10 @@ impl<'d> NoteLayout<'d> {
     /// The top of `at` from the top of the content.
     fn top(&self, at: At) -> f64 {
         match self.parts.get(at.part) {
-            Some((_, FramePart::Paragraph(layout, _), top)) => {
-                let above: f64 = layout
-                    .lines
-                    .iter()
-                    .take(at.line)
-                    .map(crate::lines::Line::advance)
-                    .sum();
-                top + above
+            Some((_, FramePart::Paragraph(..), top)) => {
+                let down = self.lines_down.get(at.part);
+                let line = down.and_then(|down| down.get(at.line).or(down.last()));
+                top + line.copied().unwrap_or(0.0)
             }
             Some((_, FramePart::Table(..), top)) => *top,
             None => self.height,
@@ -171,9 +171,9 @@ impl<'d> NoteLayout<'d> {
             .part
             .checked_sub(1)
             .filter(|_| at.line == 0)
-            .and_then(|before| self.parts.get(before))
+            .and_then(|before| self.parts.get(before).zip(self.lines_down.get(before)))
         {
-            Some((_, laid, top)) => top + laid.height(),
+            Some(((_, _, top), down)) => top + down.last().copied().unwrap_or(0.0),
             None => self.top(at),
         }
     }
@@ -1434,6 +1434,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             report_separators_left_out(self.fonts, kind);
             return Ok(Rc::new(NoteLayout {
                 parts: Vec::new(),
+                lines_down: Vec::new(),
                 height: 0.0,
                 width,
                 special: None,
@@ -1504,6 +1505,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             ..self.field_values(section)
         };
         let mut parts: Vec<(Flowed<'d>, FramePart, f64)> = Vec::new();
+        let mut lines_down = Vec::new();
         let mut height = 0.0;
         for part in flowed {
             if let Some((above, ..)) = parts.last() {
@@ -1512,10 +1514,22 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let laid = self.frame_part(&part, &values, width);
             let top = height;
             height += laid.height();
+            lines_down.push(match &laid {
+                FramePart::Paragraph(layout, _) => {
+                    let mut down = 0.0;
+                    let ends = layout.lines.iter().map(|line| {
+                        down += line.advance();
+                        down
+                    });
+                    std::iter::once(0.0).chain(ends).collect()
+                }
+                FramePart::Table(..) => vec![laid.height()],
+            });
             parts.push((part, laid, top));
         }
         Ok(NoteLayout {
             parts,
+            lines_down,
             height,
             width: width.0,
             special: None,

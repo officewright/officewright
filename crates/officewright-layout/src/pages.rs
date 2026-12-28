@@ -15284,6 +15284,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_long_paragraph_of_a_footnote_costs_each_page_its_own_lines() {
+        use crate::ir::{Note, NoteKind, NotePosition};
+        // A paragraph of twice the lines goes on over twice the pages, and asks for the
+        // heights of about twice the lines: each page for those it draws, not for all above
+        // them, nor for all of the paragraph where the note ends with it.
+        let asked = |count: usize, after: usize| {
+            let document = with_notes(
+                setup(),
+                NotePosition::PageBottom,
+                Inline::separator,
+                |document, style, _| {
+                    let content = [count, 1]
+                        .into_iter()
+                        .take(1 + after)
+                        .map(|count| lines(style, count, spacing(0.0, 0.0)));
+                    let note = document.add_note(Note::new(NoteKind::Footnote, content));
+                    vec![referencing(style, (0, 0), &[note], spacing(0.0, 0.0))]
+                },
+            );
+            crate::lines::ADVANCED.with(|asked| asked.set(0));
+            let (laid, _) = laid(&document, 1000);
+            let pages = laid.expect("pages").pages.len();
+            (pages, crate::lines::ADVANCED.with(std::cell::Cell::get))
+        };
+        for after in [0, 1] {
+            let ((few, short), (many, long)) = (asked(700, after), asked(1400, after));
+            assert!(few >= 100 && many + 1 >= 2 * few, "{few} {many}");
+            assert!(long <= short * 5 / 2, "{after}: {short} {long}");
+        }
+    }
+
     /// Where a page's separators are drawn, and its texts with their baselines.
     type Separated = (Vec<f64>, Vec<(String, f64)>);
 
