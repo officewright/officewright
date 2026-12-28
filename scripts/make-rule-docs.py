@@ -12440,8 +12440,9 @@ CELL_SIDES = 216
 PLACE_NUMBER, PLACE_SHORT = "5,582.50", "412.80"
 # How far before the default stop at 108 pt the decimal stop stands, in points.
 PLACE_DISTANCES = (1, 2, 4, 6, 7, 7.2, 7.5, 8, 10, 12, 18, 24, 35)
-# The widths of the cell's text about those at which a number from 65 or 72 pt still fits.
-PLACE_WIDTHS = (95, 100, 104.2, 107.5, 108.5, 120, 143, 145, 189.2)
+# The widths of the cell's text about those at which a number that starts at the stop or at the
+# default stop at 72 or 108 pt still fits, none within 0.4 pt of such a width.
+PLACE_WIDTHS = (95, 100.5, 104.2, 107.5, 108.5, 120, 142, 145, 189.2)
 
 
 def tab_decimal_place(mode: int = 15) -> Doc:
@@ -12473,13 +12474,14 @@ def tab_decimal_place(mode: int = 15) -> Doc:
     for room in PLACE_WIDTHS:
         for stop in (65, 64):
             for value in (PLACE_NUMBER, PLACE_SHORT):
-                rows.append(pair(f"text width {room:g} pt, stop at {stop} pt, [tab]{value}",
+                rows.append(pair(f"room {room:g} pt, stop at {stop} pt, [tab]{value}",
                                  twips(room) + CELL_SIDES, tabbed(TAB + value, twips(stop), 18)))
     for first in (True, False):
-        for half_points in (18, 22):
+        # Numbers of about one width (35 and 33.6 pt), which fit from 65 pt but not from 72.
+        for half_points, value in ((18, PLACE_NUMBER), (22, PLACE_SHORT)):
             rows.append(pair(f"{'first' if first else 'second'} column, {half_points / 2:g} pt, "
-                             "stop at 65 pt", NARROW_CELL,
-                             tabbed(TAB + PLACE_NUMBER, 1300, half_points), first))
+                             f"stop at 65 pt, [tab]{value}", NARROW_CELL,
+                             tabbed(TAB + value, 1300, half_points), first))
     for before, value in (("Total", PLACE_NUMBER), ("1.50", "22.75")):
         rows.append(pair(f"{before}[tab]{value}, stop at 65 pt", NARROW_CELL,
                          tabbed(before + TAB + value, 1300, 18)))
@@ -12494,7 +12496,7 @@ def tab_decimal_place(mode: int = 15) -> Doc:
     amount, stops = "1,234.50", [("decimal", 2000)]
 
     def aligned(label: str, content: str = "", **props) -> tuple[int, bool, list]:
-        return pair(f"no tab character, {label}", WIDE_CELL,
+        return pair(f"no tab, {label}", WIDE_CELL,
                     para(content or run(amount), **{"tabs": stops, **props}))
 
     rows += [aligned(f"aligned {jc}", jc=jc) for jc in ("center", "right", "both")]
@@ -12506,16 +12508,16 @@ def tab_decimal_place(mode: int = 15) -> Doc:
         aligned("left indent 36 pt, hanging 18 pt", ind={"left": 720, "hanging": 360}),
         aligned("a left stop at 40 pt before it", tabs=[("left", 800), *stops]),
         aligned("a dot leader", tabs=[("decimal", 2000, "dot")]),
-        aligned("the stop at 220 pt, past the cell's edge", tabs=[("decimal", 4400)]),
+        aligned("a stop at 220 pt, past the cell's edge", tabs=[("decimal", 4400)]),
     ]
     body = tables(rows)
     n += 1
     fitted = para(run(amount), tabs=stops)
-    body += (labelled_case(n, "no tab character, a table fitted to its content")
+    body += (labelled_case(n, "no tab, a table fitted to its content")
              + rule_table([[cell(fitted), cell(para(run("beside")))]], [TEXT_W // 2] * 2)
              + para())
     n += 1
-    body += labelled_case(n, "no tab character, in a text box") + para(
+    body += labelled_case(n, "no tab, in a text box") + para(
         inline_box(n, 216, 36, fitted))
     suffix = "" if mode == 15 else f"-{mode}"
     return Doc(
@@ -13150,7 +13152,7 @@ def east_asian_latin_space() -> Doc:
             cases.append((f"[{digits}] {where}",
                           para(han_run(HAN_TEXT[:10] + digits + HAN_TEXT[:9], 12),
                                ind=han_line(count + 0.5 * (count == 10.3), 12))))
-        cases.append((f"[{sign}] five times in a justified line",
+        cases.append((f"[{sign}] after every two characters of a justified line",
                       para(han_run("".join(HAN_TEXT[2 * k:2 * k + 2] + sign for k in range(12)),
                                    12), jc="both", ind=han_line(20.4, 12))))
     for script, sample in SPACE_OTHERS:
@@ -13167,6 +13169,8 @@ def east_asian_latin_space() -> Doc:
 
 
 HANGING_MARKS = "，。、；：！？）」』】》”’％%,.)]"
+# The widths of the marks of Times New Roman in 1/2048 em; the others are one em wide.
+HANGING_NARROW = {"%": 1706, ",": 512, ".": 512, ")": 682, "]": 682}
 
 
 def east_asian_hanging() -> Doc:
@@ -13174,9 +13178,10 @@ def east_asian_hanging() -> Doc:
         return para(han_run(HAN_TEXT[:20] + tail + HAN_TEXT[:6], size, hint=True), jc=jc,
                     ind=han_line(count, size), **props)
 
-    cases = [(f"[{mark}] after 20 characters, room for {room:g} em of it, {jc}",
-              line(mark, 20 + room, jc=jc))
-             for jc in ("left", "both") for room in (0.5, 0) for mark in HANGING_MARKS]
+    cases = [(f"[{mark}] after 20 characters, room for {said} of it, {jc}",
+              line(mark, 20 + share * HANGING_NARROW.get(mark, 2048) / 2048, jc=jc))
+             for jc in ("left", "both") for said, share in (("half", 0.5), ("none", 0))
+             for mark in HANGING_MARKS]
     cases += [(f"[，] after 20 characters, room for {room:g} em of it, {size} pt, {jc}",
                line("，", 20 + room, size, jc))
               for jc in ("left", "both") for size in (12, 16)
@@ -13197,7 +13202,7 @@ def east_asian_hanging() -> Doc:
     return han_document(
         "E-east-asian-hanging",
         "Which marks Word lets hang past the end of a line of Chinese text and by how much: 20 "
-        "marks with room for half an em and for none, left-aligned and justified; a comma with "
+        "marks with room for half of each and for none, left-aligned and justified; a comma with "
         "rooms from half an em too little to a whole one, at 12 and 16 pt; w:overflowPunct and "
         "w:kinsoku off; two marks in a row; and a mark that ends its paragraph",
         body,
@@ -13238,7 +13243,7 @@ def number_formats_chinese() -> Doc:
         for value in CHINESE_PAGES:
             notes.append(note(run(" A footnote.")))
             contents = [run(f"Page number and footnote {value} in {fmt}: [") + page_field()
-                        + run("], the note's reference") + note_reference(len(notes))]
+                        + run("], reference") + note_reference(len(notes))]
             pages.append(([contents], section(
                 page_start=value, page_format=fmt,
                 notes=section_notes(note_props(fmt=fmt, start=value, restart="eachSect")))))
@@ -14463,7 +14468,8 @@ def footnote_whole_then_line(mode: int = 15) -> Doc:
         body += (page_para(run(f"Case {n:02d}: a {count}-line note that leaves {left} pt below "
                                f"line 2 of 3, widow control {'on' if widow else 'off'}"),
                            page_break_before=n > 1)
-                 + spacer(round(BODY_HEIGHT - 3 * 12 - NOTE_SEPARATOR - count * NOTE_LINE_13 - left, 2))
+                 + spacer(round(BODY_HEIGHT - 3 * 12 - NOTE_SEPARATOR
+                                - count * NOTE_LINE_13 - left, 2))
                  + three
                  + tall_line(f"Case {n:02d}: after the paragraph, a line 48 pt tall"))
         footnotes.append(note(note_lines(f"Footnote {n}", count),
@@ -14484,7 +14490,8 @@ def footnote_whole_then_line(mode: int = 15) -> Doc:
 
 # The height of a line that holds an East Asian font (#897). Every line but the case's own is
 # Times New Roman 12 pt in single spacing, the label above the case and the line after it, so
-# that the room above and below the baseline can be read apart.
+# that the room above and below the baseline can be read apart. A line break has the font and
+# the size of its line, which it would else make taller.
 BALLOT_BOX, SQUARE = "\u2610", "\u25a1"
 LINE_LATIN, LINE_CJK = "Hxgy 0123", "\u4e00\u5341\u56fd\u65e5"
 EAST_ASIAN_LINE_FONTS = ("MS Gothic", "SimSun", "Yu Gothic")
@@ -14527,7 +14534,7 @@ def line_east_asian_fonts(mode: int = 15) -> Doc:
             content.append(here if alone else here + slot_run(f" line {k}", times, size=size))
         # The paragraph mark is in the last line, so it has the font of the line's text.
         mark = rpr(font if alone else "Times New Roman", size)
-        return (para(line_break_run().join(content), keep_next=True, keep_lines=True,
+        return (para(f"<w:r>{mark}<w:br/></w:r>".join(content), keep_next=True, keep_lines=True,
                      mark=mark.removeprefix("<w:rPr>").removesuffix("</w:rPr>"))
                 + para(run(f"After case {n:02d}.")))
 
@@ -15177,12 +15184,12 @@ def break_clear() -> Doc:
 
 # Horizontal rules that are not standard ones or ask no share of the width (#803): in Word's
 # reference of E-rule-cell-width every rule has o:hrstd "t" and none o:hrpct 0, and Word ignores
-# the width in the style.
+# the width in the style. That width, 60 pt, is no share of the text's or the cell's.
 RULE_ATTRIBUTES = [
     # (o:hrstd, o:hrpct, the width in the style, o:hralign), None for an attribute left out
     (std, share, points, "center") for std in ("t", None, "f") for share in (None, 0, 500)
-    for points in (0, 100)
-] + [(std, share, 100, align) for std in ("t", None) for share in (0, 500)
+    for points in (0, 60)
+] + [(std, share, 60, align) for std in ("t", None) for share in (0, 500)
      for align in ("left", "right", None)]
 
 
@@ -15209,7 +15216,7 @@ def rule_attributes() -> Doc:
         "E-rule-attributes",
         "The width and place of a horizontal rule (VML o:hr) that is a standard one (o:hrstd), "
         "not one or does not say, with o:hrpct not written, 0 and 500, without a width and with "
-        "one of 100 pt, and aligned left, centre and right, in the body and in a cell of 200 pt",
+        "one of 60 pt, and aligned left, centre and right, in the body and in a cell of 200 pt",
         body + para(run("End of the document.")),
     )
 
@@ -15217,7 +15224,8 @@ def rule_attributes() -> Doc:
 # What E-break-clear leaves out (#624): the distance below an object, tight and
 # through wrapping, objects of the paragraph before, a table cell, and older modes. The first
 # picture is 90 pt high; with its distance of 14 pt below it, or with the lower half of its
-# polygon cut away, line 3 starts elsewhere if the break looks at more than the frame.
+# polygon cut away, line 2 starts elsewhere if the break looks at more than the frame. Two cases
+# fit on a page wherever the breaks put their lines.
 UPPER_HALF = ((0, 0), (0, 10800), (21600, 10800), (21600, 0), (0, 0))
 
 
@@ -15246,10 +15254,10 @@ def break_clear_objects(mode: int = 15) -> Doc:
     def label(what: str) -> str:
         nonlocal n
         n += 1
-        return para(run(f"Case {n:02d}: {what}"), page_break_before=n > 1 and n % 3 == 1)
+        return para(run(f"Case {n:02d}: {what}"), page_break_before=n > 1 and n % 2 == 1)
 
-    def broken(kind: str) -> str:
-        return (run(f"C{n:02d} line 1") + clear_break(kind)
+    def broken(*kinds: str) -> str:
+        return (run(f"C{n:02d} line 1") + "".join(map(clear_break, kinds))
                 + lines([f"C{n:02d} line {k}" for k in range(2, 9)]))
 
     for what, wrap, dist in objects:
@@ -15261,8 +15269,7 @@ def break_clear_objects(mode: int = 15) -> Doc:
     body += label("no object on the line's height; clear all")
     body += para(broken("all"))
     body += label("two breaks in a row beside a left picture; clear left, then all")
-    body += para(picture(n, "left", 90, square) + run(f"C{n:02d} line 1") + clear_break("left")
-                 + broken("all"))
+    body += para(picture(n, "left", 90, square) + broken("left", "all"))
     body += label("in a table cell, a square picture in the cell; clear all")
     body += rule_table([[cell(para(picture(n, "left", 90, square) + broken("all"))),
                          cell(para(run("beside")))]], [6000, 3000], tbl_w=(9000, "dxa"),
@@ -15405,9 +15412,9 @@ def tables_joined_formats() -> Doc:
 
 
 # Column bands and more than two joined tables (#758), which E-tables-joined-formats leaves
-# out. The column bands' fills are their own; where a row format and a column band meet, the
-# row's is what a single table shows (case 05).
-JOINED_COLUMN_FILLS = (("band1Vert", "000000", "C4C4C4"), ("band2Vert", "000000", "EEEEEE"))
+# out. The column bands' fills are their own, 8 levels or more from every other's; where a row
+# format and a column band meet, the row's is what a single table shows (case 05).
+JOINED_COLUMN_FILLS = (("band1Vert", "000000", "C7C7C7"), ("band2Vert", "000000", "F4F4F4"))
 
 
 def tables_joined_bands() -> Doc:
