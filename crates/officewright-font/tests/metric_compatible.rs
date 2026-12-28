@@ -11,6 +11,9 @@
 //! and Noto Sans, which are in tests/fonts, and how far their boxes are from what their
 //! own advance widths give is how precisely the render measures a font.
 //!
+//! The lines the resolver gives a font that stands in for one with other metrics are compared
+//! with Word's in the same way, by the table of the Word sweep that shows them.
+//!
 //! The fonts keep their own licenses (THIRD-PARTY-NOTICES.md), so this test is not in
 //! the published crate.
 
@@ -19,7 +22,9 @@ use std::error::Error;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use officewright_font::{FontBook, FontFace, FontRequest, FontResolver, ResolutionKind};
+use officewright_font::{
+    FontBook, FontFace, FontOrigin, FontRequest, FontResolver, ResolutionKind,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -365,6 +370,100 @@ fn substitutes_space_lines_as_word_spaced_the_original() -> TestResult {
         }
     }
     assert!(failures.is_empty(), "{failures}");
+    Ok(())
+}
+
+/// The size of a case of the Word sweep in pt, how far its last line is below its first, in pt
+/// and in lines, and how far its first is below the top of the text.
+struct Case {
+    size: f64,
+    span: f64,
+    lines: f64,
+    first: f64,
+}
+
+/// The cases of single line spacing that `tests/corpus/word-sweep/S2.json` shows, by the font
+/// asked for: those of its groups `named` and `size`, in the font that Word's PDF has.
+fn sweep() -> TestResult<BTreeMap<String, Vec<Case>>> {
+    // The top margin and the line of the label above the text.
+    const TOP: f64 = 72.0 + 12.0;
+    let path = repository().join("tests/corpus/word-sweep/S2.json");
+    let table = Json::parse(&std::fs::read_to_string(path)?)?;
+    let Json::Object(rows) = table.get("cases")? else {
+        return Err("the cases are not an object".into());
+    };
+    let mut cases = BTreeMap::<String, Vec<Case>>::new();
+    for (label, row) in rows {
+        let group = row.get("group")?.string()?;
+        // A case held out has a text in place of its numbers, and one whose copies differ
+        // has none.
+        let Ok(measured @ Json::Object(_)) = row.get("measured") else {
+            continue;
+        };
+        if group != "named" && group != "size" {
+            continue;
+        }
+        let params = row.get("params")?;
+        let family = params.get("font")?.string()?;
+        // Word's PDF names some fonts by their PostScript names: "BookAntiqua", "SegoeUI-Light".
+        let letters = |name: &str| name.replace([' ', '-'], "");
+        let drawn = letters(measured.get("font")?.string()?);
+        assert!(drawn.starts_with(&letters(family)), "{label}: {drawn}");
+        let page = measured.get("y")?.array()?.first().ok_or("no page")?;
+        let baselines = page.array()?;
+        let (Some(first), Some(last)) = (baselines.first(), baselines.last()) else {
+            return Err(format!("{label}: no line").into());
+        };
+        cases.entry(family.to_owned()).or_default().push(Case {
+            size: params.get("size")?.number()?,
+            span: last.number()? - first.number()?,
+            lines: f64::from(u32::try_from(baselines.len() - 1)?),
+            first: first.number()? - TOP,
+        });
+    }
+    Ok(cases)
+}
+
+/// The lines the resolver gives for fonts of the sweep have the least-squares height of the
+/// font's cases, to the fourth digit, and their baseline where Word has it.
+#[test]
+fn lines_of_missing_fonts_are_as_word_shows_them() -> TestResult {
+    let mut book = FontBook::new();
+    let font = std::fs::read(repository().join("crates/officewright-font/tests/data/minimal.ttf"))?;
+    // Fallbacks that share metrics with none of the fonts.
+    for name in ["DejaVu Sans", "DejaVu Serif", "DejaVu Sans Mono"] {
+        book.add_bytes_as(font.clone(), FontOrigin::User, name)?;
+    }
+    let mut checked = 0;
+    for (family, cases) in sweep()? {
+        let resolution = book.resolve(&FontRequest::new(&*family).character_fallback(true));
+        let lines = resolution.line_height().zip(resolution.line_baseline());
+        let Some((height, baseline)) = lines else {
+            continue;
+        };
+        let (height, baseline) = (f64::from(height), f64::from(baseline));
+        let (mut products, mut squares) = (0.0, 0.0);
+        for case in &cases {
+            let ems = case.lines * case.size;
+            let off = height / 10_000.0 * ems - case.span;
+            // Each of the two lines is within half a dot of its place, and the height within
+            // half a digit.
+            let limit = GRID + ems * 0.000_05;
+            assert!(off.abs() <= limit, "{family} {} pt: {off:.3} pt", case.size);
+            let off = baseline / 10_000.0 * case.size - case.first;
+            assert!(off.abs() <= 0.13, "{family} {} pt: {off:.3} pt", case.size);
+            products += ems * case.span;
+            squares += ems * ems;
+        }
+        let least_squares = products / squares * 10_000.0;
+        assert!(
+            (height - least_squares).abs() <= 0.5,
+            "{family}: {height}, {least_squares:.2} by {} cases",
+            cases.len()
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 27, "fonts with lines of their own");
     Ok(())
 }
 
