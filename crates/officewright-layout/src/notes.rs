@@ -417,22 +417,17 @@ mod tests {
         assert_eq!(
             numbers(NumberFormat::OrdinalText, 27, "fr-FR"),
             (
-                Some("twenty-seventh".to_owned()),
+                Some("Twenty-seventh".to_owned()),
                 Departures {
                     language: true,
                     ..none
                 }
             )
         );
+        // Letters start again after 780.
         assert_eq!(
             numbers(NumberFormat::UpperLetter, 781, "en-US"),
-            (
-                Some("781".to_owned()),
-                Departures {
-                    unrepresentable: true,
-                    ..none
-                }
-            )
+            (Some("A".to_owned()), none)
         );
     }
 

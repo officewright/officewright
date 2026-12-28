@@ -315,8 +315,21 @@ fn label_text(
                 } else {
                     format
                 };
-                let (number, departs) = number_text(value, format, language);
+                let (mut number, departs) = number_text(value, format, language);
                 departures.add(departs);
+                // For 0 in letters or Roman numerals a label has a space where the number
+                // would be (E-number-formats-labels, cases 01 and 03: the dot stands a
+                // space's width in).
+                let written_zero = matches!(
+                    format,
+                    NumberFormat::LowerLetter
+                        | NumberFormat::UpperLetter
+                        | NumberFormat::LowerRoman
+                        | NumberFormat::UpperRoman
+                );
+                if value == 0 && written_zero {
+                    number.push(' ');
+                }
                 *cut |= push_within(&mut text, &mut count, number.chars());
             }
         }
@@ -494,6 +507,34 @@ mod tests {
     }
 
     #[test]
+    fn a_label_writes_a_space_for_0_in_letters_and_roman_numerals() {
+        // E-number-formats-labels, cases 01 and 03: ". Case 01 item 1" with the dot a
+        // space's width in.
+        for format in [
+            NumberFormat::LowerLetter,
+            NumberFormat::UpperLetter,
+            NumberFormat::LowerRoman,
+            NumberFormat::UpperRoman,
+        ] {
+            let template = vec![LevelTextPart::Placeholder(0), literal(".")];
+            let mut document = Document::default();
+            let list = document
+                .add_list(ListDefinition::default().with_levels([level(&template, format)]));
+            let one = document.add_list_instance(ListInstance::new(list));
+            assert_eq!(labels(&mut document, &[(one, 0)]), [" ."]);
+        }
+        // A level without numbers or with a bullet writes nothing for its value, 0 too.
+        for format in [NumberFormat::None, NumberFormat::Bullet] {
+            let template = vec![LevelTextPart::Placeholder(0), literal(".")];
+            let mut document = Document::default();
+            let list = document
+                .add_list(ListDefinition::default().with_levels([level(&template, format)]));
+            let one = document.add_list_instance(ListInstance::new(list));
+            assert_eq!(labels(&mut document, &[(one, 0)]), ["."]);
+        }
+    }
+
+    #[test]
     fn instances_of_one_definition_continue_one_sequence() {
         let mut document = Document::default();
         let list = document.add_list(outline());
@@ -600,7 +641,8 @@ mod tests {
         let mut document = Document::default();
         let levels = [
             level(&[LevelTextPart::Placeholder(0)], NumberFormat::CardinalText).with_start(27),
-            level(&[LevelTextPart::Placeholder(1)], NumberFormat::LowerLetter).with_start(781),
+            level(&[LevelTextPart::Placeholder(1)], NumberFormat::CardinalText)
+                .with_start(1_000_000),
         ];
         let list = document.add_list(ListDefinition::default().with_levels(levels));
         let one = document.add_list_instance(ListInstance::new(list));
@@ -624,9 +666,9 @@ mod tests {
         };
         // The label's language gives the words; one without words gives English.
         assert_eq!(label(0, german, 1).as_deref(), Some("Siebenundzwanzig"));
-        assert_eq!(label(0, french, 2).as_deref(), Some("twenty-eight"));
-        // Letters stop at 780: 781 is written in decimal.
-        assert_eq!(label(1, german, 3).as_deref(), Some("781"));
+        assert_eq!(label(0, french, 2).as_deref(), Some("Twenty-eight"));
+        // Words stop at 999 999: a number past them is written in decimal.
+        assert_eq!(label(1, german, 3).as_deref(), Some("1000000"));
         assert_eq!(counters.other_language, Some(at(2)));
         assert_eq!(counters.unrepresentable, Some(at(3)));
         assert_eq!(counters.unsupported_format, None);
