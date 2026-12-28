@@ -1,5 +1,5 @@
 //! Text wrapped around floating objects on pages (`Pager::wrap`, `crate::wrap`), and lines
-//! whose glyphs reach past the bottom edge of their page (`report_glyphs_past_edge`): pages of
+//! whose glyphs reach past the bottom edge of their page (`crate::edges`): pages of
 //! 300 by 200 pt with margins of 20, so a body from 20 to 280 across and from 20 to 180
 //! down, and exact lines of 20 pt of the test font at 10 pt, whose `A` is 6 pt and space
 //! 2.5 pt: a word `AAAA` is 24 pt, `k` words are `26.5 k - 2.5`, so 9 fit the column's
@@ -2351,8 +2351,15 @@ fn before_word_2013_a_tab_takes_no_stop_past_the_end_of_a_line_over_an_object_it
         )]
     });
     let (laid, report) = lay(&gone_below);
-    // Its height settles below the objects: nothing is reported of it.
-    assert_eq!(messages(&report), Vec::<String>::new());
+    // Its height settles below the objects: all that is reported is that the word at 295
+    // ends past the page's right edge, at 300.
+    assert_eq!(
+        messages(&report),
+        [
+            "a line's text or picture is drawn past the right edge of its page, where no page \
+             shows it"
+        ]
+    );
     assert_eq!(
         parts(&laid.pages[0]),
         [

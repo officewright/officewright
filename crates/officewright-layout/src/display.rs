@@ -12,6 +12,7 @@ use std::sync::Arc;
 use officewright_core::{Color, Pt};
 use officewright_font::{FaceId, FontFace, GlyphId};
 
+use crate::edges::past_lines;
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
     AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Block, Border, BorderStyle,
@@ -497,6 +498,27 @@ pub(crate) fn float_position(
         }
     };
     (across, down)
+}
+
+/// Whether `object`, its frame's top left corner at `at`, is wholly outside `page`; a turned
+/// picture, whose corners may reach past its frame, only where they cannot reach the page.
+fn off_page(object: &AnchoredObject, at: (f64, f64), page: &PageBox) -> bool {
+    let (width, height) = (object.size().width().0, object.size().height().0);
+    let turned = match object.content() {
+        ObjectContent::Picture(picture) => picture.rotation() != 0.0,
+        _ => false,
+    };
+    let reach = if turned {
+        width.hypot(height) / 2.0
+    } else {
+        0.0
+    };
+    let outside = |start: f64, length: f64, page: f64| {
+        let middle = start + length / 2.0;
+        let reach = reach.max(length / 2.0);
+        middle + reach <= 0.0 || middle - reach >= page
+    };
+    outside(at.0, width, page.width) || outside(at.1, height, page.height)
 }
 
 /// Where the object anchored by piece `index` of `pieces`, the pieces of its line, is
@@ -1750,6 +1772,19 @@ impl Painting<'_, '_, '_> {
             return;
         };
         let (x, y) = float_position(object, &page, anchor);
+        // The text of a text box is measured line by line (`text_box`). A picture that
+        // reaches past an edge shows as much of itself as the document wants, as one along
+        // the edges of a cover does.
+        if !matches!(object.content(), ObjectContent::TextBox(_)) && off_page(object, (x, y), &page)
+        {
+            self.fonts.report_once(
+                ReportKind::Overflow,
+                self.location,
+                "a floating picture or shape is placed wholly outside its page, where no page \
+                 shows it"
+                    .to_owned(),
+            );
+        }
         let points = self.exclusions.as_ref().map_or(0, |(_, points)| *points);
         match (
             &mut self.exclusions,
@@ -1947,6 +1982,11 @@ impl Painting<'_, '_, '_> {
                     out,
                 );
                 painting.paint(lines, origin, out);
+                if let Some(page) = self.page {
+                    let lines = (self.document, inner, 0..inner.lines.len());
+                    past_lines(lines, origin, (page.width, page.height), self.fonts)
+                        .report(self.fonts, self.location);
+                }
             }
         }
         if let Some(outline) = text_box.outline() {

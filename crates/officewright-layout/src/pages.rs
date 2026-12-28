@@ -14,6 +14,7 @@ use std::sync::Arc;
 use officewright_core::Pt;
 
 use crate::display::{self, DisplayItem, Float, LeaderBudget, PageBox, Painting, Point};
+use crate::edges::{PastEdges, past_lines, put_on_page};
 use crate::error::{Error, Result};
 use crate::fonts::Fonts;
 use crate::ir::{
@@ -31,6 +32,8 @@ use crate::shape::Shaper;
 use crate::tables::{self, BandEnd, Context, Drawn, Prepared};
 use crate::wrap::{Around, Exclusion, MAX_EXCLUSIONS, MAX_PAGE_OUTLINE_POINTS};
 
+#[cfg(test)]
+mod edges_tests;
 mod footnotes;
 #[cfg(test)]
 mod wrap_tests;
@@ -2267,8 +2270,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             page_box(&setup, page.number)
         });
         if let Some(page) = page {
-            let placed = layout.lines.get(lines.clone()).unwrap_or(&[]);
-            report_glyphs_past_edge(self.fonts, &flowed.location, placed, (top, page.height));
+            let placed = (self.document, layout, lines.clone());
+            past_lines(placed, origin, (page.width, page.height), self.fonts)
+                .report(self.fonts, &flowed.location);
         }
         // Bar tabs run through the paragraph's own space before and after, as far as the page
         // lays them out: above, within the gap its lines are placed under, which is none for
@@ -2633,7 +2637,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 0.0
             };
             let end = top + piece.drawn.height.0 + below;
-            self.put_band(index, pieces, piece.drawn, top, false);
+            let at = (index, pieces, &flowed.location);
+            self.put_band(at, piece.drawn, top, false);
             self.put_footnotes(notes, flowed.section, end)?;
             pieces += 1;
             repeated = false;
@@ -2801,7 +2806,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             );
         }
         for drawn in bands {
-            self.put_band(index, *pieces, drawn, self.cursor, true);
+            let at = (index, *pieces, prepared.location());
+            self.put_band(at, drawn, self.cursor, true);
             *pieces += 1;
         }
         Ok(true)
@@ -2842,13 +2848,25 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     }
 
     /// Puts piece `piece` of table `index`, `drawn`, on the current page with its top at
-    /// `top`; `repeated` when it is header rows repeated.
-    fn put_band(&mut self, index: usize, piece: usize, drawn: Drawn, top: f64, repeated: bool) {
+    /// `top`; `repeated` when it is header rows repeated. What it draws past the page's edges
+    /// is reported at `location`, the table's.
+    fn put_band(
+        &mut self,
+        (index, piece, location): (usize, usize, &Location),
+        drawn: Drawn,
+        top: f64,
+        repeated: bool,
+    ) {
         let Some(page) = self.pages.last_mut() else {
             return;
         };
         let mut items = drawn.items;
-        tables::shift(&mut items, page.body.left.0, top);
+        let at = Point {
+            x: page.body.left,
+            y: Pt(top),
+        };
+        put_on_page(&mut items, at, (page.width.0, page.height.0), self.fonts)
+            .report(self.fonts, location);
         page.items.extend(items);
         page.fragments.push(Fragment {
             paragraph: index,
@@ -3544,6 +3562,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     y: Pt(origin.y.0 + top),
                 };
                 let mut anchored = Vec::new();
+                let mut past = PastEdges::default();
                 match (laid.as_ref(), part.paragraph()) {
                     (FramePart::Paragraph(layout, _), Some(paragraph)) => {
                         self.frames_walked = self.frames_walked.saturating_add(walked);
@@ -3599,13 +3618,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         );
                         painting.paint_with_space_before(lines.clone(), at, space, items);
                         anchored = painting.floats;
-                        let drawn = layout.lines.get(lines).unwrap_or(&[]);
-                        report_glyphs_past_edge(
-                            self.fonts,
-                            &part.location,
-                            drawn,
-                            (at.y.0, page.height),
-                        );
+                        let drawn = (self.document, &**layout, lines);
+                        past = past_lines(drawn, at, (page.width, page.height), self.fonts);
                     }
                     (FramePart::Table(drawn, ends), _) => {
                         // The bands of a table the cut crosses, closed by the line below the
@@ -3624,7 +3638,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             }
                             None => drawn.items.clone(),
                         };
-                        tables::shift(&mut table, at.x.0, at.y.0);
+                        past = put_on_page(&mut table, at, (page.width, page.height), self.fonts);
                         items.extend(table);
                     }
                     (FramePart::Paragraph(..), None) => {}
@@ -3639,6 +3653,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 if cost <= self.frame_budget {
                     self.frame_budget -= cost;
                     floats.extend(anchored);
+                    past.report(self.fonts, &part.location);
                     continue;
                 }
                 items.truncate(start);
@@ -4043,53 +4058,6 @@ fn fitting(lines: &[crate::lines::Line], first: usize, top: f64, bottom: f64) ->
         }
     }
     (count, false)
-}
-
-/// Reports, once, a line of `lines`, the first with its top at `top`, whose glyphs reach
-/// below `edge`, the bottom edge of its page, where no page shows them: the layout keeps
-/// such a line where it is until a Word render shows what Word does with it (#677). The
-/// lowest glyph of a line is its room above, its baseline and the depth of its glyphs
-/// (`Line::glyph_descent`) below its top, so a line counts even where its box ends within
-/// the body, as one of exact spacing whose text is lowered does. Lines that draw nothing,
-/// such as that of an empty paragraph, whose depth is its mark's, or of one that only
-/// anchors a floating object, which is drawn at a place of its own, are not measured.
-///
-/// The body's lines are measured (`Pager::put`), and those of the paragraphs of headers,
-/// footers and notes (`Pager::paint_frame`, `Pager::paint_note`); not yet those of table
-/// cells and text boxes, which are drawn from the top of their row or box, where the page
-/// is not known.
-fn report_glyphs_past_edge(
-    fonts: &mut Fonts<'_>,
-    location: &Location,
-    lines: &[crate::lines::Line],
-    (top, edge): (f64, f64),
-) {
-    let mut line_top = top;
-    let past = lines.iter().any(|line| {
-        let glyphs_bottom = line_top + line.above.0 + line.baseline.0 + line.glyph_descent.0;
-        line_top += line.advance();
-        let draws = line.pieces.iter().any(|piece| {
-            matches!(
-                piece.kind,
-                PieceKind::Text { .. }
-                    | PieceKind::Hyphen { .. }
-                    | PieceKind::Object {
-                        height: Some(_),
-                        ..
-                    }
-            )
-        });
-        draws && glyphs_bottom > edge + EPSILON
-    });
-    if past {
-        fonts.report_once(
-            ReportKind::Overflow,
-            location,
-            "a line's text or picture is drawn past the bottom edge of its page, where no page \
-             shows it"
-                .to_owned(),
-        );
-    }
 }
 
 #[cfg(test)]

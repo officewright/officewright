@@ -69,9 +69,10 @@ use officewright_core::Pt;
 
 use super::{
     Content, EPSILON, Flowed, FramePart, Page, PageSink, Pager, Walk, drawn, layout_cost, page_box,
-    report_glyphs_past_edge, report_list_formats, space_laid_above, stack_space, trailing_space,
+    report_list_formats, space_laid_above, stack_space, trailing_space,
 };
 use crate::display::{DisplayItem, Float, PageBox, Painting, Point};
+use crate::edges::{past_lines, put_on_page};
 use crate::error::Result;
 use crate::ir::{
     Block, CompatMode, Document, Inline, NoteId, NoteKind, NotePosition, PageSetup, Paragraph,
@@ -1661,17 +1662,14 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     }
                     painting.paint_with_space_before(lines.clone(), at, space, items);
                     floats.extend(painting.floats);
-                    let drawn = layout.lines.get(lines).unwrap_or(&[]);
-                    report_glyphs_past_edge(
-                        self.fonts,
-                        &part.location,
-                        drawn,
-                        (at.y.0, page.height),
-                    );
+                    let drawn = (self.document, &**layout, lines);
+                    past_lines(drawn, at, (page.width, page.height), self.fonts)
+                        .report(self.fonts, &part.location);
                 }
                 (FramePart::Table(drawn, _), _) => {
                     let mut table = drawn.items.clone();
-                    tables::shift(&mut table, at.x.0, at.y.0);
+                    put_on_page(&mut table, at, (page.width, page.height), self.fonts)
+                        .report(self.fonts, &part.location);
                     items.extend(table);
                 }
                 (FramePart::Paragraph(..), Content::Table(..)) => {}
