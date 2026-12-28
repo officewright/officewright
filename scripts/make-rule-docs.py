@@ -14785,6 +14785,127 @@ def line_east_asian_fonts(mode: int = 15) -> Doc:
     )
 
 
+# The height of a line that holds white space in a font with higher lines than its text (#1050).
+# The text is Times New Roman 12 pt, whose lines are 13.8 pt high; a line of Noto Sans is 16.3
+# pt high and one of Lucida Sans Unicode 18.4 pt (1.5369 em, measured in Word). Every case is a
+# paragraph of three lines between its label and the line after it, or one of a single line: how
+# far apart the text around the white space is tells its height.
+SPACE_FONTS = ("Lucida Sans Unicode", "Noto Sans")
+NO_BREAK_SPACE, EN_SPACE = "\u00a0", "\u2002"
+# What stands in the font, by the words of the label: the line it is in, and that line's pieces,
+# in turn in the text's font and in the other. None is a tab character.
+SPACES_IN_LINE: dict[str, tuple] = {
+    "the letter x in line 2": (2, "Hxgy line 2 ", "x", " goes on"),
+    "one space inside line 2": (2, "Hxgy line 2", " ", "goes on"),
+    "three spaces inside line 2": (2, "Hxgy line 2", "   ", "goes on"),
+    "one no-break space inside line 2": (2, "Hxgy line 2", NO_BREAK_SPACE, "goes on"),
+    "one tab inside line 2": (2, "Hxgy line 2", None, "goes on"),
+    "one en space inside line 2": (2, "Hxgy line 2", EN_SPACE, "goes on"),
+    "a space on either side of a word in line 2": (2, "Hxgy line 2", " ", "goes", " ", "on"),
+    "one space at the start of line 2": (2, "", " ", "Hxgy line 2"),
+    "one space at the end of line 2, before a line break": (2, "Hxgy line 2", " "),
+    "line 2 of three spaces alone": (2, "", "   "),
+    "three spaces at the end of line 3, before the paragraph mark": (3, "Hxgy line 3", "   "),
+}
+ONE_LETTER, ONE_SPACE = list(SPACES_IN_LINE)[:2]
+# A word that does not fit beside "Hxgy line 2", so that the line ends at the space before it.
+WRAPPED_WORD = "x" * 70
+# The words of a note of 10 pt over three lines and part of a fourth, and after which of them
+# the space of 9.5 pt stands, in the middle of line 2: as in footnote 2 of tests/corpus/business/
+# form-ec-state-aid-notification-bg.docx, where Word's reference shows lines of 11.5 pt.
+NOTE_WORDS, WORDS_BEFORE_SPACE = [f"word{k:02d}" for k in range(1, 46)], 20
+
+
+def space_font_lines(held: tuple | None, font: str = "", size: float = 12, *,
+                     break_font: str | None = None, in_note: bool = False) -> str:
+    """The runs of three lines, held in one of them (SPACES_IN_LINE); break_font is that of the
+    line break after line 2. In a note, whose style has another size, each run names the text's
+    font and size, and a space follows the note's mark."""
+    times = ("Times New Roman", 12) if in_note else (None, None)
+    out = []
+    for k in (1, 2, 3):
+        first = " " if in_note and k == 1 else ""
+        pieces = held[1:] if held and held[0] == k else (f"{first}Hxgy line {k}",)
+        for at, piece in enumerate(pieces):
+            other = (font, size) if at % 2 else times
+            if piece != "":
+                out.append(tab(*other) if piece is None else run(piece, *other))
+        if k < 3:
+            other = (break_font, 12) if break_font and k == 2 else times
+            out.append(f"<w:r>{rpr(*other)}<w:br/></w:r>")
+    return "".join(out)
+
+
+def space_font_cases() -> tuple[list[tuple[str, str]], list[str]]:
+    """(label, the case's paragraph) of E-line-space-fonts, and the document's footnotes."""
+    kept = {"keep_next": True, "keep_lines": True}
+    cases, notes = [("Times New Roman alone", para(space_font_lines(None), **kept))], []
+    for font in SPACE_FONTS:
+        mark = rpr(font, 12).removeprefix("<w:rPr>").removesuffix("</w:rPr>")
+        cases += [(f"{font}, {what}", para(space_font_lines(held, font), **kept))
+                  for what, held in SPACES_IN_LINE.items()]
+        cases += [
+            (f"{font}, one space where line 2 wraps",
+             para(run("Hxgy line 1") + line_break_run() + run("Hxgy line 2") + run(" ", font, 12)
+                  + run(WRAPPED_WORD), **kept)),
+            (f"{font}, the line break after line 2",
+             para(space_font_lines(None, break_font=font), **kept)),
+            (f"{font}, the paragraph mark after line 3",
+             para(space_font_lines(None), mark=mark, **kept)),
+            (f"{font}, a paragraph of three spaces alone", para(run("   ", font, 12), **kept)),
+            (f"{font}, the mark of an empty paragraph", para(mark=mark, **kept)),
+        ]
+        cases += [(f"{font}, {what}, lines of 1.5",
+                   para(space_font_lines(SPACES_IN_LINE[what], font),
+                        space=spacing(line=("auto", 360)), **kept))
+                  for what in (ONE_LETTER, ONE_SPACE)]
+        for what in (ONE_LETTER, ONE_SPACE):
+            notes.append(note(space_font_lines(SPACES_IN_LINE[what], font, in_note=True)))
+            cases.append((f"{font}, {what} of a footnote",
+                          para(run("The text that holds the reference")
+                               + note_reference(len(notes)), **kept)))
+    # The same font in another size: whether the size of white space counts where its font does
+    # not.
+    cases += [(f"Times New Roman 24 pt, {what}",
+               para(space_font_lines(SPACES_IN_LINE[what], "Times New Roman", 24), **kept))
+              for what in list(SPACES_IN_LINE)[:5]]
+    lucida = attr(SPACE_FONTS[0])
+    before, after = NOTE_WORDS[:WORDS_BEFORE_SPACE], NOTE_WORDS[WORDS_BEFORE_SPACE:]
+    for what, piece in (("one space", " "), ("the letter x", "x")):
+        notes.append(note(
+            run(" " + " ".join(before))
+            + f'<w:r><w:rPr><w:rFonts w:ascii="{lucida}" w:hAnsi="{lucida}"/><w:sz w:val="19"/>'
+            f"</w:rPr>{text(piece)}</w:r>" + run(" ".join(after)), jc="both"))
+        cases.append((f"{SPACE_FONTS[0]} 9.5 pt, {what} inside a justified footnote of 10 pt",
+                      para(run("The text that holds the reference")
+                           + note_reference(len(notes)), **kept)))
+    return cases, notes
+
+
+def line_space_fonts(mode: int = 15) -> Doc:
+    suffix = "" if mode == 15 else f"-{mode}"
+    times = dict.fromkeys(("ascii", "hAnsi", "eastAsia", "cs"), "Times New Roman")
+    cases, notes = space_font_cases()
+    return Doc(
+        f"E-line-space-fonts{suffix}",
+        "Whether white space in a font with higher lines raises its line of Times New Roman 12 "
+        "pt: one and three spaces, a no-break space, an en space and a tab inside a line, a "
+        "space at its start, at its end and where it wraps, a line and a paragraph of spaces "
+        "alone, spaces before the paragraph mark, the line break, the paragraph mark and an "
+        "empty paragraph's, in Lucida Sans Unicode and Noto Sans, each beside a letter in the "
+        "font, in lines of 1.5 and in a footnote too; white space of 24 pt in the text's own "
+        "font; and a space of 9.5 pt in a justified footnote of 10 pt; in compatibility mode "
+        f"{mode}",
+        "".join(labelled_case(n, label) + content + para(run(f"After case {n:02d}."))
+                for n, (label, content) in enumerate(cases, 1))
+        + para(run("End of the document.")),
+        mode=mode,
+        footnotes=tuple(notes),
+        run_default_fonts=" ".join(f'w:{slot}="{font}"' for slot, font in times.items()),
+        run_default_size=12,
+    )
+
+
 def documents() -> list[Doc]:
     return [
         line_fonts(),
@@ -15211,6 +15332,9 @@ def documents() -> list[Doc]:
         picture_turned(12),
         picture_turned_aligned(),
         picture_turned_tight(),
+        line_space_fonts(),
+        line_space_fonts(14),
+        line_space_fonts(12),
     ]
 
 

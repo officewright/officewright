@@ -10,7 +10,9 @@
 
 use std::ops::Range;
 
-use crate::display::{DisplayItem, GlyphItem, LeaderItem, Point, rise_at};
+use crate::display::{
+    DisplayItem, GlyphItem, LeaderItem, Point, drawn_rotation, rise_at, room_past_frame,
+};
 use crate::fonts::Fonts;
 use crate::ir::{AnchoredObject, Document, Inline, ObjectContent, Paragraph, ShapeGeometry};
 use crate::itemize::Item;
@@ -116,7 +118,7 @@ pub(crate) fn past_lines(
                     height: Some(height),
                 } => {
                     let at = (origin.x.0 + piece.x.0, baseline - height.0);
-                    if let Some(bounds) = object_bounds(paragraph, layout, item, at) {
+                    if let Some(bounds) = object_bounds((document, paragraph), layout, item, at) {
                         past.add(bounds, page);
                     }
                     continue;
@@ -141,11 +143,12 @@ pub(crate) fn past_lines(
     past
 }
 
-/// Where the inline object of item `item` of `paragraph`, laid out as `layout`, is drawn, the
-/// top left corner of its place in the line at `at`: its frame, inside the room its effects
-/// take, a turned picture as it is turned, with what the line along it draws outside it.
+/// Where the inline object of item `item` of `paragraph` of `document`, laid out as `layout`,
+/// is drawn, the top left corner of its place in the line at `at`: its frame, inside the room it
+/// takes ([`room_past_frame`]), a turned picture as it is turned, with what the line along it
+/// draws outside it.
 fn object_bounds(
-    paragraph: &Paragraph,
+    (document, paragraph): (&Document, &Paragraph),
     layout: &ParagraphLayout,
     item: usize,
     at: (f64, f64),
@@ -156,10 +159,11 @@ fn object_bounds(
     let Some(Inline::Object(object)) = inline_at(paragraph.inlines(), path) else {
         return None;
     };
-    let extent = object.effect_extent();
+    let shown = (object.content(), object.size());
+    let extent = room_past_frame(document, shown, object.effect_extent());
     let size = (object.size().width().0, object.size().height().0);
     let at = (at.0 + extent.left().0, at.1 + extent.top().0);
-    let [left, top, right, bottom] = turned(at, size, rotation(object.content()));
+    let [left, top, right, bottom] = turned(at, size, rotation(document, object.content()));
     let (across, down) = line_reach(object.content(), size);
     Some([left - across, top - down, right + across, bottom + down])
 }
@@ -191,10 +195,13 @@ fn line_reach(content: &ObjectContent, (width, height): (f64, f64)) -> (f64, f64
     }
 }
 
-/// How many degrees what `content` shows is turned.
-fn rotation(content: &ObjectContent) -> f64 {
+/// How many degrees what `content`, of an object of `document`, shows is drawn turned clockwise
+/// about the middle of its frame ([`drawn_rotation`]).
+pub(crate) fn rotation(document: &Document, content: &ObjectContent) -> f64 {
     match content {
-        ObjectContent::Picture(picture) => picture.rotation(),
+        ObjectContent::Picture(picture) => {
+            drawn_rotation(document, picture.image(), picture.rotation())
+        }
         _ => 0.0,
     }
 }
@@ -216,11 +223,12 @@ fn letters_top(
     Some(ascent.0 * LETTERS + rise_at(style, run.formatted_size, Some(&face)))
 }
 
-/// Moves `items`, what a table draws, by `by` onto a page of size `page`, and returns the
-/// edges of it that their text, the lines under and through it, its tab leaders and pictures
-/// are drawn past: as far as the clips of rows of exact height leave them, since what those
-/// cut off is not drawn at all.
+/// Moves `items`, what a table of `document` draws, by `by` onto a page of size `page`, and
+/// returns the edges of it that their text, the lines under and through it, its tab leaders and
+/// pictures are drawn past: as far as the clips of rows of exact height leave them, since what
+/// those cut off is not drawn at all.
 pub(crate) fn put_on_page(
+    document: &Document,
     items: &mut [DisplayItem],
     by: Point,
     page: (f64, f64),
@@ -256,7 +264,7 @@ pub(crate) fn put_on_page(
             DisplayItem::Image(image) => Some(turned(
                 (image.at.x.0, image.at.y.0),
                 (image.width.0, image.height.0),
-                image.rotation,
+                drawn_rotation(document, image.image, image.rotation),
             )),
             _ => None,
         };
@@ -280,11 +288,16 @@ fn turned(at: (f64, f64), (width, height): (f64, f64), rotation: f64) -> Bounds 
     [x - across, y - down, x + across, y + down]
 }
 
-/// Whether `object`, its frame's top left corner at `at`, is wholly outside a page of size
-/// `page`, a turned picture as it is turned.
-pub(crate) fn off_page(object: &AnchoredObject, at: (f64, f64), page: (f64, f64)) -> bool {
+/// Whether `object` of `document`, its frame's top left corner at `at`, is wholly outside a page
+/// of size `page`, a turned picture as it is drawn turned.
+pub(crate) fn off_page(
+    document: &Document,
+    object: &AnchoredObject,
+    at: (f64, f64),
+    page: (f64, f64),
+) -> bool {
     let size = (object.size().width().0, object.size().height().0);
-    let [left, top, right, bottom] = turned(at, size, rotation(object.content()));
+    let [left, top, right, bottom] = turned(at, size, rotation(document, object.content()));
     right <= EPSILON || bottom <= EPSILON || left >= page.0 - EPSILON || top >= page.1 - EPSILON
 }
 
