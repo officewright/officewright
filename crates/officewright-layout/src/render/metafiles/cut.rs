@@ -77,7 +77,7 @@ struct Run {
     kind: Kind,
     /// Whether the picture has a point where it starts, and so a corner.
     corner: bool,
-    /// How long it is; 0 where nobody asks, for a line without dashes.
+    /// How long it is; 0 for a curve of a line without dashes, where nobody asks.
     length: f64,
 }
 
@@ -1517,6 +1517,27 @@ mod tests {
                     assert!(*y >= 30.0 - room && *y <= 70.0 + room, "{line}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_pointed_corner_farther_out_than_a_pdf_holds_is_left_out() {
+        // A line of the greatest width on a page of the greatest size: the tip of its corner
+        // shows, though the corner itself is 34200 pt from the page's left edge.
+        let mut records = pen(SOLID | POINTED | FLAT_ENDS, 20_000, &[]);
+        for (corner, drawn) in [(19_900, 0), (15_000, 1)] {
+            records.truncate(2);
+            let far = corner + 80_000;
+            let path = format!("{far} -8158 m {corner} 50 l {far} 8258 l");
+            records.extend(path_of(&path, How::Line));
+            let part = (14_300.0, 14_300.0, 100.0, 100.0);
+            let whole = bounds(part.0, part.1, part.2, part.3);
+            let (lines, notes) = shown(&records, whole, part);
+            assert_eq!(
+                (lines.len(), notes.len()),
+                (drawn, 1),
+                "{lines:?} {notes:?}"
+            );
         }
     }
 

@@ -133,8 +133,8 @@ impl Metafiles {
             }
         };
         let notes = &mut painter.notes;
-        let mut cutter = Cutter::new(&place, visible, left);
-        let Ok(drawn) = steps(metafile, &place, texts, visible, &mut cutter, notes) else {
+        let (mut cutter, mut said) = (Cutter::new(&place, visible, left), Notes::default());
+        let Ok(drawn) = steps(metafile, &place, texts, visible, &mut cutter, &mut said) else {
             // The time that the room stands for is gone.
             self.left = 0;
             unsupported(notes, too_many());
@@ -142,6 +142,9 @@ impl Metafiles {
         };
         self.left = cutter.left;
         messages().for_each(|message| unsupported(notes, message));
+        for (kind, location, message) in said.entries {
+            notes.add(kind, &location, message);
+        }
         Some(drawn)
     }
 }
@@ -280,7 +283,7 @@ fn left_out_of_it(omission: Omission) -> String {
 }
 
 /// The steps of `picture` drawn at `place` inside `visible`, cut to it by `cutter`, with what each
-/// of its texts draws in `texts`. The report says nothing of a picture that costs too much.
+/// of its texts draws in `texts`.
 fn steps(
     picture: &Metafile,
     place: &Place,
@@ -318,9 +321,12 @@ fn steps(
             }
             Step::Stroke { path, pen, .. } => {
                 let width = place.width(pen);
-                thinned |= width > MAX_LINE_WIDTH && place.reaches(path, width / 2.0, visible);
-                let lines = cutter.stroke(path, place.stroke(pen))?;
                 let pointed = pen.join == metafile::LineJoin::Miter;
+                // As far as the line could show at its full width.
+                let halves = if pointed { MITER_LIMIT } else { 1.0 };
+                thinned |=
+                    width > MAX_LINE_WIDTH && place.reaches(path, width / 2.0 * halves, visible);
+                let lines = cutter.stroke(path, place.stroke(pen))?;
                 other_corners |= pointed && pen.miter_limit != MITER_LIMIT && !lines.is_empty();
                 let lines = lines.into_iter();
                 drawn.extend(lines.map(|(path, stroke)| Drawn::Stroke(path, stroke)));
