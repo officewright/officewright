@@ -10,11 +10,12 @@ use super::paginate;
 use crate::ReportKind;
 use crate::fonts::Fonts;
 use crate::ir::{
-    AnchoredObject, Block, Cell, CellVerticalAlign, Document, HeaderFooterSet, HorizontalAnchor,
-    HorizontalPlacement, HorizontalReference, ImageData, ImageFormat, Indent, Inline, InlineObject,
-    Insets, LineSpacing, Margins, Note, NoteKind, ObjectContent, PageSetup, Paragraph,
-    ParagraphProps, Picture, Row, RowHeight, RunFonts, RunStyle, RunStyleId, Section, Size,
-    Spacing, Table, TableLayout, TableProps, TextBox, Underline, VerticalAnchor, VerticalPlacement,
+    AnchoredObject, Block, Border, Cell, CellVerticalAlign, Document, Field, FieldKind,
+    HeaderFooterSet, HorizontalAnchor, HorizontalPlacement, HorizontalReference, ImageData,
+    ImageFormat, Indent, Inline, InlineObject, Insets, LineSpacing, Margins, Note, NoteKind,
+    ObjectContent, PageSetup, Paragraph, ParagraphProps, Picture, Row, RowHeight, RunFonts,
+    RunStyle, RunStyleId, Section, Shape, ShapeGeometry, ShapeLine, Size, Spacing, Table,
+    TableLayout, TableProps, TextBox, Underline, VerticalAnchor, VerticalPlacement,
     VerticalReference,
 };
 use crate::shape::Shaper;
@@ -348,25 +349,230 @@ fn a_picture_in_a_line_is_measured_as_it_is_turned() {
     }
 }
 
+/// An inline object of `content` and `size` in the first line of the page, `start` right of
+/// the left margin at 20, with room for its effects at its left, top, right and bottom.
+fn in_line(
+    (style, content): (RunStyleId, ObjectContent),
+    size: (f64, f64),
+    start: f64,
+    [left, top, right, bottom]: [f64; 4],
+) -> Block {
+    let extent = Insets::default()
+        .with_left(Pt(left))
+        .with_top(Pt(top))
+        .with_right(Pt(right))
+        .with_bottom(Pt(bottom));
+    let object =
+        InlineObject::new(content, Size::new(Pt(size.0), Pt(size.1))).with_effect_extent(extent);
+    let props = ParagraphProps::default().with_indent(Indent::default().with_start(Pt(start)));
+    holding(style, props, Inline::Object(object))
+}
+
 #[test]
 fn the_room_of_a_picture_s_effects_is_not_the_picture() {
-    // A picture 240 pt wide in a line from 40, inside the room of a shadow that nothing draws:
-    // from 50 to 290 in a place that ends at 330, or from 70 to 310 in one that ends at 340.
-    for (left, right, edge) in [(10.0, 40.0, None), (30.0, 30.0, Some("right"))] {
-        let document = document(20.0, |style, document| {
-            let extent = Insets::default()
-                .with_top(Pt(0.0))
-                .with_bottom(Pt(0.0))
-                .with_left(Pt(left))
-                .with_right(Pt(right));
-            let object = InlineObject::new(picture(document, 0.0), Size::new(Pt(240.0), Pt(20.0)))
-                .with_effect_extent(extent);
-            let props =
-                ParagraphProps::default().with_indent(Indent::default().with_start(Pt(20.0)));
-            vec![holding(style, props, Inline::Object(object))]
+    // A picture inside the room of a shadow that nothing draws. 240 pt wide, in a line from
+    // 40: from 50 to 290 in a place that ends at 330, or from 70 to 310 in one to 340. On a
+    // line that ends 10 below the page's foot, 170 high in a place 190 high: the last
+    // point is what is drawn at 190, and 20 further down with the room above it. One whose
+    // room takes all its width away hangs at the end of its line, from 270 to 310.
+    for (size, start, room, edge) in [
+        ((240.0, 20.0), 20.0, [10.0, 0.0, 40.0, 0.0], None),
+        ((240.0, 20.0), 20.0, [30.0, 0.0, 30.0, 0.0], Some("right")),
+        ((20.0, 170.0), 0.0, [0.0, 0.0, 0.0, 20.0], None),
+        ((20.0, 170.0), 0.0, [0.0, 20.0, 0.0, 0.0], Some("bottom")),
+        ((40.0, 20.0), 250.0, [0.0, 0.0, -40.0, 0.0], Some("right")),
+        ((40.0, 20.0), 230.0, [0.0, 0.0, -40.0, 0.0], None),
+    ] {
+        let document = document(-20.0, |style, document| {
+            vec![in_line((style, picture(document, 0.0)), size, start, room)]
         });
         let expected = edge.map(at_first).unwrap_or_default();
-        assert_eq!(past(&document), expected, "{left} {right}");
+        assert_eq!(past(&document), expected, "{size:?} {room:?}");
+    }
+}
+
+#[test]
+fn a_picture_is_found_in_a_field_and_in_a_text_box() {
+    // From the review of #1002. A picture of 20 by 140 turned by 40 degrees, its middle 52.7 pt
+    // from its right end: it reaches 42.7 pt past its frame, which ends at `start` and 40.
+    for (start, edge) in [(217.0, None), (218.0, Some("right"))] {
+        let expected = edge.map(at_first).unwrap_or_default();
+        let field = document(20.0, |style, document| {
+            let object = InlineObject::new(picture(document, 40.0), Size::new(Pt(20.0), Pt(140.0)));
+            let field = Field::new(FieldKind::Other("INCLUDEPICTURE".to_owned()), style)
+                .with_result([Inline::text("", style), Inline::Object(object)]);
+            let props =
+                ParagraphProps::default().with_indent(Indent::default().with_start(Pt(start)));
+            vec![holding(style, props, field.into())]
+        });
+        assert_eq!(past(&field), expected, "field, {start}");
+        // In a box from the left margin: the box itself, a line of text long, stays inside.
+        let boxed = document(20.0, |style, document| {
+            let inner = in_line(
+                (style, picture(document, 40.0)),
+                (20.0, 140.0),
+                start,
+                [0.0; 4],
+            );
+            let content = ObjectContent::text_box(
+                TextBox::new()
+                    .with_blocks([inner])
+                    .with_insets(Insets::default().with_left(Pt(0.0)).with_right(Pt(0.0))),
+            );
+            vec![in_line((style, content), (270.0, 150.0), 0.0, [0.0; 4])]
+        });
+        assert_eq!(past(&boxed), expected, "box, {start}");
+    }
+}
+
+#[test]
+fn the_depth_of_a_line_s_text_counts_with_text_only() {
+    // From the review of #1002. The ninth exact line of 20 pt of a page without a bottom
+    // margin has its baseline at 196, and, lowered by 3 pt, its glyphs reach to 201.5. A
+    // picture on that baseline ends there.
+    for (picture_alone, edge) in [(false, Some("bottom")), (true, None)] {
+        let document = document(0.0, |_, document| {
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0))
+                    .with_position(Pt(-3.0)),
+            );
+            let mut blocks: Vec<Block> = (0..8).map(|_| text(style, "A")).collect();
+            let object = InlineObject::new(picture(document, 0.0), Size::new(Pt(10.0), Pt(10.0)));
+            let inline = if picture_alone {
+                Inline::Object(object.with_style(Some(style)))
+            } else {
+                Inline::text("A", style)
+            };
+            blocks.push(holding(style, exact(), inline));
+            blocks
+        });
+        let expected: Vec<_> = edge
+            .map(|edge| (edge, "sections[0].blocks[8]".to_owned()))
+            .into_iter()
+            .collect();
+        assert_eq!(past(&document), expected, "{picture_alone}");
+    }
+}
+
+#[test]
+fn the_outline_of_a_box_or_shape_in_a_line_is_measured_with_it() {
+    // From the review of #1002: a line 20 pt wide along a frame reaches 10 pt past it, and
+    // its place holds it. In a place from the left margin at 20 and `start`.
+    let line = ShapeLine::default().with_width(Pt(20.0));
+    let shape = |geometry| ObjectContent::Shape(Shape::new(geometry).with_line(Some(line)));
+    let outline = Border::default().with_width(Pt(20.0));
+    let outlined = || ObjectContent::text_box(TextBox::new().with_outline(Some(outline)));
+    let around = [10.0; 4];
+    for (name, content, size, start, room, edge) in [
+        ("box", outlined(), (200.0, 30.0), 60.0, around, None),
+        (
+            "box",
+            outlined(),
+            (200.0, 30.0),
+            61.0,
+            around,
+            Some("right"),
+        ),
+        (
+            "box",
+            outlined(),
+            (200.0, 30.0),
+            -21.0,
+            around,
+            Some("left"),
+        ),
+        // Without room above and below it, the outline is 10 pt above the line's top.
+        ("box", outlined(), (200.0, 30.0), 0.0, [0.0; 4], None),
+        (
+            "bare box",
+            ObjectContent::text_box(TextBox::new()),
+            (200.0, 30.0),
+            61.0,
+            around,
+            None,
+        ),
+        (
+            "shape",
+            shape(ShapeGeometry::Rectangle),
+            (200.0, 30.0),
+            60.0,
+            around,
+            None,
+        ),
+        (
+            "shape",
+            shape(ShapeGeometry::Rectangle),
+            (200.0, 30.0),
+            61.0,
+            around,
+            Some("right"),
+        ),
+        // A line straight down is 20 pt wide, one across no longer than its frame.
+        (
+            "down",
+            shape(ShapeGeometry::LineDown),
+            (0.0, 50.0),
+            260.0,
+            around,
+            None,
+        ),
+        (
+            "down",
+            shape(ShapeGeometry::LineDown),
+            (0.0, 50.0),
+            261.0,
+            around,
+            Some("right"),
+        ),
+        (
+            "across",
+            shape(ShapeGeometry::LineUp),
+            (240.0, 0.0),
+            30.0,
+            around,
+            None,
+        ),
+        (
+            "across",
+            shape(ShapeGeometry::LineUp),
+            (240.0, 0.0),
+            31.0,
+            around,
+            Some("right"),
+        ),
+        // From corner to corner of 30 by 40, 50 long: 8 pt past the frame across.
+        (
+            "slanted",
+            shape(ShapeGeometry::LineUp),
+            (30.0, 40.0),
+            232.0,
+            around,
+            None,
+        ),
+        (
+            "slanted",
+            shape(ShapeGeometry::LineUp),
+            (30.0, 40.0),
+            233.0,
+            around,
+            Some("right"),
+        ),
+        (
+            "a point",
+            shape(ShapeGeometry::LineUp),
+            (0.0, 0.0),
+            265.0,
+            around,
+            None,
+        ),
+    ] {
+        let document = document(20.0, |style, _| {
+            vec![in_line((style, content), size, start, room)]
+        });
+        let expected = edge.map(at_first).unwrap_or_default();
+        assert_eq!(past(&document), expected, "{name} {start}");
     }
 }
 
