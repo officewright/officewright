@@ -8,11 +8,12 @@ use miniz_oxide::deflate::core::{
 use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 
 use crate::blocks::{Object, Placed, SideBySide};
+use crate::parts::CUT_LEVEL;
 
 /// How a [`Document`](crate::Document) stores the data of its streams: the content of
 /// its pages, the programs and ToUnicode maps of its embedded fonts, and the samples and
-/// soft masks of images decoded from PNG files or made of pixels. JPEG files, and the data
-/// of PNG files that go into the PDF as they are, keep their own compression either way.
+/// soft masks of images decoded from PNG files or made of pixels. JPEG files, and the rows
+/// of PNG files that go into the PDF as they are, are compressed either way.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Compression {
@@ -270,7 +271,16 @@ impl Kept {
         })
     }
 
-    /// Whether the data is kept compressed, as it is whenever that makes it shorter.
+    /// Keeps `data`, filtered rows of a picture, compressed as parts cut out of such rows are,
+    /// whether or not that makes it shorter; `None` if that takes more than `room` bytes, which
+    /// shows once that many are compressed.
+    pub(crate) fn compressed_within(data: &[u8], room: usize) -> Option<Self> {
+        let mut stream = Zlib::new(CUT_LEVEL, room);
+        stream.write(data)?;
+        stream.finish(None)
+    }
+
+    /// Whether the data is kept compressed.
     pub(crate) fn is_compressed(&self) -> bool {
         self.decompressed.is_some()
     }
@@ -339,7 +349,6 @@ mod tests {
     use miniz_oxide::inflate::decompress_to_vec_zlib;
 
     use super::*;
-    use crate::parts::CUT_LEVEL;
 
     /// The bytes of `object` one after another.
     fn bytes(object: &StreamObject<'_>) -> Vec<u8> {

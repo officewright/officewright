@@ -1,7 +1,7 @@
-//! Raster images: JPEG files passed through with the DCTDecode filter (some damaged ones
-//! cut after their only scan), and PNG files passed through with the PNG predictors of the
-//! FlateDecode filter where PDF can show their colours as they are, taken apart or decoded
-//! otherwise (ISO 32000-1, 8.9 and 7.4.4.4).
+//! Raster images: JPEG files passed through with the DCTDecode filter, and PNG files passed
+//! through with the PNG predictors of the FlateDecode filter where PDF can show their colours as
+//! they are, taken apart or decoded otherwise (ISO 32000-1, 8.9 and 7.4.4.4). Of either only
+//! what draws the picture goes into the PDF, and nothing else that its file holds.
 
 use std::borrow::Cow;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -42,14 +42,17 @@ const UNCUT_GREY: u8 = 0xC0;
 /// A raster image to draw on pages with [`Page::draw_image`](crate::Page::draw_image): a
 /// JPEG or PNG file, or pixels ([`from_pixels`](Self::from_pixels)).
 ///
-/// A JPEG file goes into the PDF as it is, except a sequential one whose only scan is
-/// followed by what libjpeg fails on: that goes in up to the end of the scan, with an end of
-/// image, which draws the same picture. So does a PNG file whenever PDF can show it
-/// unchanged: greyscale, colour or palette images without interlacing, with no
-/// transparency or with fully transparent palette entries that form one range. Any other
+/// The coded picture of a JPEG file goes into the PDF as it is, and so does that of a PNG file
+/// whenever PDF can show it unchanged: greyscale, colour or palette images without interlacing,
+/// with no transparency or with fully transparent palette entries that form one range. Any other
 /// transparency becomes a soft mask. Files with an alpha channel, whose samples are parted
 /// into colours and mask, and interlaced ones, which are decoded, are reduced from 16 bits a
 /// sample to 8.
+///
+/// What a file holds beside its picture stays out of the PDF: EXIF data with the place, the
+/// author and the camera, other metadata, thumbnails, comments, further images and any bytes
+/// after the picture, and the rows of a PNG file below the height it gives.
+///
 /// Colour profiles and gamma are ignored, as Word's PDF export ignores them; colours are
 /// written as sRGB device colours.
 ///
@@ -148,79 +151,181 @@ impl Inner {
         }
     }
 
-    /// The image object of the zlib stream of a PNG file, or of what was cut out of its rows.
+    /// The image object of the zlib stream of a PNG file, or of rows compressed for the PDF.
     fn png_object<'a>(&'a self, data: &'a PngData, entries: &str) -> StreamObject<'a> {
         let (placed, data) = match data {
-            PngData::Cut(kept) => {
+            PngData::Compressed(kept) => {
                 let (placed, data) = kept.kept();
                 (placed, vec![Cow::Borrowed(data)])
             }
-            data => (None, data.pieces(&self.source).map(Cow::Borrowed).collect()),
+            PngData::File(data) => (None, self.in_pieces(data)),
         };
         StreamObject::of_pieces("", entries, placed, data)
+    }
+
+    /// The pieces of `data`, taken out of the file, for a stream object.
+    fn in_pieces<'a>(&'a self, data: &'a FileData) -> Vec<Cow<'a, [u8]>> {
+        data.pieces(&self.source).map(Cow::Borrowed).collect()
     }
 
     /// The compressed data of a PNG file, joined.
     #[cfg(test)]
     fn png_data(&self, data: &PngData) -> Vec<u8> {
         let pieces = match data {
-            PngData::Cut(kept) => vec![kept.kept().1],
-            data => data.pieces(&self.source).collect(),
+            PngData::Compressed(kept) => vec![kept.kept().1],
+            PngData::File(data) => data.pieces(&self.source).collect(),
         };
         pieces.concat()
     }
 }
 
-/// The zlib stream of a PNG file's `IDAT` chunks: where the data of each non-empty chunk
-/// is in the file, which is kept anyway, or a copy, once the places of the chunks read so
-/// far would take more than a quarter of their data. That is decided as reading goes, so
-/// a file whose first chunks are small is copied even if its later ones are large. Or that of a
-/// part, which is cut out of the rows.
-enum PngData {
-    InFile(Vec<Range<usize>>),
+/// What goes into a PDF of an image file as the file has it: where its pieces are in the file,
+/// which is kept anyway, or a copy, once there are more than [`PIECES`](Self::PIECES) and one for
+/// each [`BYTES_PER_PIECE`](Self::BYTES_PER_PIECE) of the data read so far.
+enum FileData {
+    InFile { pieces: Vec<Piece>, length: usize },
     Copied(Vec<u8>),
-    Cut(Kept),
+}
+
+/// A piece of what goes into a PDF of an image file.
+enum Piece {
+    /// The bytes at this place in the file.
+    InFile(Range<usize>),
+    /// Bytes that stand for others of the file, or for some that it lacks.
+    Instead(&'static [u8]),
+}
+
+impl FileData {
+    /// The pieces that any file may have, more than a JPEG file with segments to leave out
+    /// between all that a program writes: those are small, and come before the coded data.
+    const PIECES: usize = 64;
+
+    /// The bytes of data for each piece more that are worth pointing at: a piece takes 24 bytes.
+    const BYTES_PER_PIECE: usize = 64;
+
+    fn new() -> Self {
+        Self::InFile {
+            pieces: Vec::new(),
+            length: 0,
+        }
+    }
+
+    /// The bytes of the data.
+    fn len(&self) -> usize {
+        match self {
+            Self::InFile { length, .. } => *length,
+            Self::Copied(data) => data.len(),
+        }
+    }
+
+    /// The bytes of memory that the data takes beside the file.
+    fn held(&self) -> usize {
+        match self {
+            Self::InFile { pieces, .. } => pieces.len() * size_of::<Piece>(),
+            Self::Copied(data) => data.len(),
+        }
+    }
+
+    /// The data in pieces, those of `file`.
+    fn pieces<'a>(&'a self, file: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        let (copy, pieces) = match self {
+            Self::InFile { pieces, .. } => (None, pieces.as_slice()),
+            Self::Copied(data) => (Some(data.as_slice()), &[][..]),
+        };
+        let pieces = pieces.iter().filter_map(|piece| match piece {
+            Piece::InFile(place) => file.get(place.clone()),
+            Piece::Instead(bytes) => Some(bytes),
+        });
+        copy.into_iter().chain(pieces)
+    }
+
+    /// Adds what is at `place` in `file`: to the piece before it, if it follows that there.
+    fn add(&mut self, file: &[u8], place: Range<usize>) {
+        if let Self::InFile { pieces, length } = self {
+            if let Some(Piece::InFile(last)) = pieces.last_mut() {
+                if last.end == place.start {
+                    *length += place.len();
+                    last.end = place.end;
+                    return;
+                }
+            }
+        }
+        self.add_piece(file, Piece::InFile(place));
+    }
+
+    /// Adds `piece` as one of its own, and copies the data once there are too many.
+    fn add_piece(&mut self, file: &[u8], piece: Piece) {
+        let bytes = match &piece {
+            Piece::InFile(place) => file.get(place.clone()).unwrap_or_default(),
+            Piece::Instead(bytes) => bytes,
+        };
+        if bytes.is_empty() {
+            return;
+        }
+        match self {
+            Self::Copied(data) => data.extend_from_slice(bytes),
+            Self::InFile { pieces, length } => {
+                *length += bytes.len();
+                pieces.push(piece);
+                if pieces.len() > Self::PIECES + *length / Self::BYTES_PER_PIECE {
+                    *self = Self::Copied(self.pieces(file).collect::<Vec<_>>().concat());
+                }
+            }
+        }
+    }
+
+    /// Leaves out what is after the first `length` bytes.
+    fn truncate(&mut self, length: usize) {
+        match self {
+            Self::Copied(data) => data.truncate(length),
+            Self::InFile {
+                pieces,
+                length: whole,
+            } => {
+                let mut left = length;
+                pieces.retain_mut(|piece| {
+                    let kept = match piece {
+                        Piece::InFile(place) => {
+                            place.end = place.end.min(place.start.saturating_add(left));
+                            place.len()
+                        }
+                        Piece::Instead(bytes) => {
+                            *bytes = bytes.get(..left).unwrap_or(bytes);
+                            bytes.len()
+                        }
+                    };
+                    left -= kept;
+                    kept > 0
+                });
+                *whole = length - left;
+            }
+        }
+    }
+
+    /// Gives back the room that more pieces would have had.
+    fn shrink_to_fit(&mut self) {
+        match self {
+            Self::InFile { pieces, .. } => pieces.shrink_to_fit(),
+            Self::Copied(data) => data.shrink_to_fit(),
+        }
+    }
+}
+
+/// The zlib stream of the rows of a PNG image.
+enum PngData {
+    /// That of the file, in its `IDAT` chunks.
+    File(FileData),
+    /// Rows compressed for the PDF: those of a part, or of a whole image whose stream in the file
+    /// does not end with them.
+    Compressed(Kept),
 }
 
 impl PngData {
     /// The bytes of the zlib stream.
     fn len(&self) -> usize {
         match self {
-            Self::InFile(chunks) => chunks.iter().map(ExactSizeIterator::len).sum(),
-            Self::Copied(data) => data.len(),
-            Self::Cut(kept) => kept.kept_len(),
-        }
-    }
-
-    /// The zlib stream in pieces, those of the PNG file `file`; none for a part.
-    fn pieces<'a>(&'a self, file: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
-        let (copy, chunks) = match self {
-            Self::InFile(chunks) => (None, chunks.as_slice()),
-            Self::Copied(data) => (Some(data.as_slice()), &[][..]),
-            Self::Cut(_) => (None, &[][..]),
-        };
-        let chunks = chunks.iter().filter_map(|chunk| file.get(chunk.clone()));
-        copy.into_iter().chain(chunks)
-    }
-
-    /// Adds the data of a chunk, which is `place` in `file`.
-    fn add(&mut self, file: &[u8], place: Range<usize>) {
-        let body = file.get(place.clone()).unwrap_or_default();
-        if let Self::Copied(data) = self {
-            data.extend_from_slice(body);
-            return;
-        }
-        if let (Self::InFile(chunks), false) = (&mut *self, body.is_empty()) {
-            chunks.push(place);
-        }
-    }
-
-    /// Copies the data once its places take more than a quarter of it.
-    fn copy_if_small(&mut self, file: &[u8], length: usize) {
-        if let Self::InFile(chunks) = self {
-            if 4 * size_of::<Range<usize>>() * chunks.len() > length {
-                *self = Self::Copied(self.pieces(file).collect::<Vec<_>>().concat());
-            }
+            Self::File(data) => data.len(),
+            Self::Compressed(kept) => kept.kept_len(),
         }
     }
 }
@@ -238,14 +343,12 @@ impl fmt::Debug for Inner {
 
 /// How an image goes into a PDF.
 enum Encoding {
-    /// The JPEG file as it is, or up to `end` and then an end of image.
+    /// What a decoder needs of a JPEG file, as the file has it ([`read_jpeg`]).
     Jpeg {
         components: u8,
         /// The file has Adobe's `APP14` marker, so its CMYK samples are inverted.
         adobe: bool,
-        /// Where the coded data of the only scan of a sequential file ends, if what
-        /// follows it is left out ([`read_jpeg`]).
-        end: Option<usize>,
+        data: FileData,
     },
     /// A part cut out of a JPEG file, as a file of its own.
     JpegPart {
@@ -253,7 +356,7 @@ enum Encoding {
         adobe: bool,
         cut: jpeg::Cut,
     },
-    /// The zlib stream of a PNG file's `IDAT` chunks, whose rows the PNG predictors undo.
+    /// The filtered rows of a PNG file, compressed, whose filters the PNG predictors undo.
     Png {
         data: PngData,
         space: ColorSpace,
@@ -326,7 +429,7 @@ impl Format {
                 },
                 Cut::Planes { samples, alpha },
             ) => Encoding::Png {
-                data: PngData::Cut(samples?.data),
+                data: PngData::Compressed(samples?.data),
                 space: space.clone(),
                 bits: *bits,
                 mask: *mask,
@@ -447,12 +550,12 @@ impl fmt::Debug for Encoding {
             Self::Jpeg {
                 components,
                 adobe,
-                end,
+                data,
             } => f
                 .debug_struct("Jpeg")
                 .field("components", components)
                 .field("adobe", adobe)
-                .field("end", end)
+                .field("data", &data.len())
                 .finish(),
             Self::JpegPart {
                 components,
@@ -540,8 +643,9 @@ impl ColorSpace {
 /// [`Image::from_pixels`].
 ///
 /// The pixels of a PNG file that is interlaced, has an alpha channel or gives a transparency
-/// that PDF has no entry for are taken apart, and compressed again. For the files programs
-/// write that takes about as much as the file. A file made for it can hold a thousand times
+/// that PDF has no entry for are taken apart, and compressed again, and so are the rows of one
+/// whose data goes on after the last. For the files programs write that takes about as much as
+/// the file. A file made for it can hold a thousand times
 /// as much: its filters turn a few bytes into noise, or its rows repeat at a distance that
 /// is out of reach once the pixels are apart. Some such files together would take gigabytes
 /// and minutes. An image that needs more room than is left is refused, and uses the rest up,
@@ -689,8 +793,24 @@ impl ImageAllowance {
         compressed: usize,
         taken: usize,
     ) -> std::result::Result<Kept, Problem> {
+        self.keep_within(compressed, taken, |room| Kept::within(samples, room))
+    }
+
+    /// The `rows` of an image whose file has `compressed` bytes of data, compressed, whether or
+    /// not that makes them shorter.
+    fn compress(&mut self, rows: &[u8], compressed: usize) -> std::result::Result<Kept, Problem> {
+        self.keep_within(compressed, 0, |room| Kept::compressed_within(rows, room))
+    }
+
+    /// What `keep` makes of the room there is for an image, as [`keep`](Self::keep) says.
+    fn keep_within(
+        &mut self,
+        compressed: usize,
+        taken: usize,
+        keep: impl FnOnce(usize) -> Option<Kept>,
+    ) -> std::result::Result<Kept, Problem> {
         let expected = compressed.saturating_mul(Self::TIMES).saturating_sub(taken);
-        let Some(kept) = Kept::within(samples, expected.saturating_add(self.left)) else {
+        let Some(kept) = keep(expected.saturating_add(self.left)) else {
             self.left = 0;
             return Err(Problem::AllowanceUsedUp);
         };
@@ -874,6 +994,24 @@ impl Image {
         self.inner.source.len()
     }
 
+    /// The bytes that the whole image of a file takes in memory with its file, and those that a
+    /// PDF holds of it. What is decoded counts as much as the file.
+    pub(crate) fn whole_len(&self) -> (usize, usize) {
+        let file = self.file_len();
+        match &self.inner.encoding {
+            Encoding::Jpeg { data, .. }
+            | Encoding::Png {
+                data: PngData::File(data),
+                ..
+            } => (file.saturating_add(data.held()), data.len()),
+            Encoding::Png {
+                data: PngData::Compressed(rows),
+                ..
+            } => (file.saturating_add(rows.held()), rows.kept_len()),
+            _ => (file, file),
+        }
+    }
+
     /// Makes an image of decoded pixels, for a document whose decoded images share
     /// `allowance`. They are kept compressed until the document is written.
     ///
@@ -1020,7 +1158,7 @@ impl Image {
             Compression::None => plane.data.len(),
         };
         let bytes = match &self.inner.encoding {
-            Encoding::Jpeg { end, .. } => end.unwrap_or(self.inner.source.len()),
+            Encoding::Jpeg { data, .. } => data.len(),
             Encoding::JpegPart { cut, .. } => cut.len(),
             Encoding::Png { data, .. } => data.len(),
             Encoding::Decoded { samples, .. } => plane(samples),
@@ -1080,14 +1218,10 @@ impl Image {
             Encoding::Jpeg {
                 components,
                 adobe,
-                end,
+                data,
             } => {
                 let entries = jpeg_entries(&size, *components, *adobe);
-                let data: Vec<&[u8]> = match end.and_then(|end| inner.source.get(..end)) {
-                    Some(scan) => vec![scan, b"\xFF\xD9"],
-                    None => vec![&*inner.source],
-                };
-                let data = data.into_iter().map(Cow::Borrowed).collect();
+                let data = inner.in_pieces(data);
                 vec![StreamObject::of_pieces("", &entries, None, data)]
             }
             Encoding::JpegPart {
@@ -1221,7 +1355,7 @@ impl ImageFile {
                 (file.header.width, file.header.height, parts)
             })
         } else if source.starts_with(JPEG_SIGNATURE) {
-            read_jpeg(&source).map(|(width, height, _)| (width, height, PartsOf::Jpeg))
+            read_jpeg(&source).map(|file| (file.width, file.height, PartsOf::Jpeg))
         } else {
             Err(Problem::other_format())
         };
@@ -1360,52 +1494,68 @@ fn u32_at(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
 }
 
+/// What [`read_jpeg`] reads of a JPEG file.
+struct JpegFile {
+    width: u32,
+    height: u32,
+    components: u8,
+    adobe: bool,
+    /// What a decoder needs of the file.
+    data: FileData,
+    /// Where the image ends in the file: at the marker after its only scan, at the end of image, or
+    /// with the file.
+    end: usize,
+}
+
+/// The end of image of a JPEG file.
+const END_OF_IMAGE: &[u8] = b"\xFF\xD9";
+
 /// Reads the size and components of a JPEG file from its frame header (ITU T.81, B.2),
 /// and whether it has Adobe's `APP14` segment. The frame header and every scan header
 /// before the end of image are checked by the rules of T.81 that libjpeg enforces when it
 /// reads them, so that a file whose headers a viewer cannot read is refused, as is a
 /// restart interval segment of any length but 4 ([`restart_interval`]); after the first
 /// scan, so are a second frame header or start of image, the marker of a frame that cannot
-/// go into a PDF, a second scan where libjpeg expects none, and such a restart interval,
-/// all of which libjpeg refuses too ([`check_later_scans`]).
+/// go into a PDF, and such a restart interval, all of which libjpeg refuses too
+/// ([`keep_later_scans`]).
 ///
-/// Not refused but cut: a sequential file whose first scan codes every component has no
-/// other scan, and libjpeg draws it from that scan whatever follows, as poppler shows; it
-/// fails on what follows only when it reads on to the end of image, as `qpdf --check`
-/// does. Where what follows is refused by those rules, the file goes in up to the end of
-/// its scan's coded data, followed by an end of image, which draws the same picture and
-/// passes `qpdf --check`.
+/// What a decoder needs is kept for the PDF, as it is in the file: the start of image, the
+/// tables, the frame header, the restart intervals, each scan with its coded data
+/// ([`keep_scan`]) and the end of image, and what a file says of its colours in application
+/// data ([`FileData::keep_segment`]). All else may tell what the picture does not show, such as
+/// the place where it was taken, its author or a thumbnail of what it was before it was
+/// cropped, and is left out: other application data (EXIF, XMP, thumbnails, Photoshop's
+/// data), comments, bytes and fill between the segments, and what follows the end of image. So
+/// is an ICC profile: a PDF gives a JPEG image its colour space in the image dictionary
+/// (ISO 32000-1, 8.9.5, Table 89), and its DCTDecode filter skips all application data but
+/// Adobe's segment (7.4.8, Table 13, by Adobe Technical Note #5116, sections 3 and 18), as
+/// poppler and MuPDF do.
+///
+/// A sequential file whose first scan codes every component has no other scan, and libjpeg
+/// draws it from that scan whatever follows, as poppler shows: nothing after it is read. A
+/// file that ends early ends the reading too, and refuses nothing after its first scan.
 ///
 /// Not checked: libjpeg's own limits, which T.81 does not set (widths and heights over
 /// 65500, sampling factors that do not divide the largest of the frame, more than 10
 /// components, of which no PDF takes more than 4); whether the tables the headers name
-/// are defined; the coded data; what comes after the end of image, which libjpeg does not
-/// read; and what comes after the first scan once the file ends early, where the check
-/// stops. A marker libjpeg does not know is refused wherever it is
+/// are defined; and the coded data. A marker libjpeg does not know is refused wherever it is
 /// ([`refuse_unknown_marker`]), but where libjpeg skips it: in the coded data of a scan
 /// while a restart marker is still to come ([`at_restart`]).
-fn read_jpeg(data: &[u8]) -> std::result::Result<(u32, u32, Encoding), Problem> {
-    let mut at = 2;
+fn read_jpeg(data: &[u8]) -> std::result::Result<JpegFile, Problem> {
+    let mut kept = FileData::new();
+    kept.add(data, 0..JPEG_SIGNATURE.len());
+    let mut at = JPEG_SIGNATURE.len();
     let mut frame = None;
     let mut adobe = false;
     // The restart interval in effect for the next scan, in MCUs (B.2.4.4); 0 for none.
     let mut interval = 0;
-    let (frame, coded, more_scans, restarts) = loop {
-        // A marker is 0xFF and a code; more 0xFF bytes may pad it (B.1.1.2). Other bytes
-        // before a marker are skipped, as libjpeg skips them.
-        while data.get(at).is_some_and(|&byte| byte != 0xFF) {
-            at += 1;
-        }
-        while data.get(at) == Some(&0xFF) {
-            at += 1;
-        }
-        let Some(&code) = data.get(at) else {
+    let (frame, more_scans, restarts) = loop {
+        let Some(marker) = next_marker(data, at) else {
             return Err(malformed("the JPEG file ends before its first scan"));
         };
-        at += 1;
+        let code = marker.code;
+        at = marker.after;
         match code {
-            // 0xFF 0x00 is not a marker (B.1.1.2) but a stray 0xFF byte: skipped too.
-            0x00 => continue,
             // Markers without a segment: TEM and the restart markers.
             0x01 | 0xD0..=0xD7 => continue,
             0xD8 | 0xD9 => return Err(malformed("the JPEG file has no scan")),
@@ -1423,9 +1573,11 @@ fn read_jpeg(data: &[u8]) -> std::result::Result<(u32, u32, Encoding), Problem> 
                 "the JPEG file ends in the length of its FF{code:02X} segment at byte {at}"
             ))
         })?);
+        let end = at + length.max(2);
         let segment = data
-            .get(at + 2..at + length.max(2))
+            .get(at + 2..end)
             .ok_or_else(|| malformed(format!("the JPEG segment at byte {at} is truncated")))?;
+        kept.keep_segment(data, code, at - 2..end);
         // The scan header is the last before the coded data: every header has been read.
         if let Some(frame) = scan_frame {
             check_scan(segment, length, &frame)?;
@@ -1434,7 +1586,8 @@ fn read_jpeg(data: &[u8]) -> std::result::Result<(u32, u32, Encoding), Problem> 
             let count = usize::from(segment.first().copied().unwrap_or(0));
             let more_scans = frame.progressive || count < frame.components.len();
             let restarts = scan_restarts(&frame, segment, interval);
-            break (frame, at + length, more_scans, restarts);
+            at = end;
+            break (frame, more_scans, restarts);
         }
         match code {
             // Baseline, extended sequential and progressive Huffman coding, one frame
@@ -1450,7 +1603,7 @@ fn read_jpeg(data: &[u8]) -> std::result::Result<(u32, u32, Encoding), Problem> 
             0xDD => interval = restart_interval(segment, length, at - 2)?,
             _ => refuse_other_frame(code)?,
         }
-        at += length;
+        at = end;
     };
     let components = frame.components.len();
     if frame.precision != 8 {
@@ -1472,59 +1625,101 @@ fn read_jpeg(data: &[u8]) -> std::result::Result<(u32, u32, Encoding), Problem> 
             "a JPEG file with {components} components cannot go into a PDF"
         )));
     };
-    // libjpeg draws the only scan of a sequential file whatever follows it, as poppler
-    // shows, and fails on what follows only when it reads on to the end of image, as
-    // `qpdf --check` does: such a file goes in up to the end of that scan.
-    let later = Later {
-        frame: &frame,
-        more_scans,
-        interval,
-        restarts,
-    };
-    let end = match check_later_scans(data, coded, later) {
-        Ok(()) => None,
-        Err(_) if !more_scans => Some(coded_data_end(data, coded, restarts)),
-        Err(problem) => return Err(problem),
-    };
-    Ok((
-        u32::from(frame.width),
-        u32::from(frame.height),
-        Encoding::Jpeg {
-            components,
-            adobe,
-            end,
-        },
-    ))
+    let mut end = keep_scan(data, at, restarts, &mut kept);
+    if let (Some(after), true) = (end, more_scans) {
+        end = keep_later_scans(data, after, &frame, interval, &mut kept)?;
+    }
+    if end.is_some() {
+        kept.add_piece(data, Piece::Instead(END_OF_IMAGE));
+    }
+    kept.shrink_to_fit();
+    Ok(JpegFile {
+        width: u32::from(frame.width),
+        height: u32::from(frame.height),
+        components,
+        adobe,
+        data: kept,
+        end: end.unwrap_or(data.len()),
+    })
 }
 
-/// Where the coded data of a scan that starts at `coded`, and has `restarts` restart
-/// markers ([`scan_restarts`]), ends: at the first 0xFF, or run of them, before a marker
-/// that ends the scan for libjpeg ([`at_restart`]), else at the end of `data`. Stuffed
-/// zeros, restart markers, and the markers libjpeg skips at a restart marker it expects are
-/// part of the coded data.
-fn coded_data_end(data: &[u8], coded: usize, restarts: u64) -> usize {
+impl FileData {
+    /// Keeps the segment of the JPEG file `file` that has the marker `code` and is at `place`,
+    /// marker and length included, if a decoder needs it ([`is_read`]), or what the file says of
+    /// its colours in application data ([`jpeg::colours`]), without a thumbnail. Every decoder of a
+    /// PDF skips the others.
+    fn keep_segment(&mut self, file: &[u8], code: u8, place: Range<usize>) {
+        if is_read(
+            code,
+            file.get(place.start + 2..place.end).unwrap_or_default(),
+        ) {
+            self.add(file, place);
+            return;
+        }
+        let body = place.start + 4;
+        let segment = file.get(body..place.end).unwrap_or_default();
+        let Some(colours) = jpeg::colours(code, segment) else {
+            return;
+        };
+        let (head, tail) = jpeg::around_colours(code);
+        if segment.get(colours.len()..) == Some(tail) {
+            self.add(file, place);
+            return;
+        }
+        self.add_piece(file, Piece::Instead(head));
+        self.add(file, body..body + colours.len());
+        self.add_piece(file, Piece::Instead(tail));
+    }
+}
+
+/// Whether a decoder reads the segment of a JPEG file with the marker `code`, `segment` with its
+/// length: a table, a frame or scan header, or a restart interval. It skips a height that is given
+/// once more (DNL). A segment for arithmetic coding (DAC), which such files do not have, does not
+/// change the picture, but libjpeg fails on a wrong one, as `djpeg` shows. A right one has pairs of
+/// bytes, a place below 32 and a value; at the first 16 places the value has two bounds of four
+/// bits, the lower in its low bits, that must not be above the upper (B.2.4.3).
+fn is_read(code: u8, segment: &[u8]) -> bool {
+    match code {
+        0xC0..=0xC2 | 0xC4 | 0xDA | 0xDB | 0xDD => true,
+        0xCC => {
+            let whole = u16_at(segment, 0).map(usize::from) == Some(segment.len());
+            let mut values = segment.get(2..).unwrap_or_default().chunks(2);
+            !whole
+                || !values.all(|value| match *value {
+                    [0..16, bounds] => bounds & 0x0F <= bounds >> 4,
+                    [16..32, _] => true,
+                    _ => false,
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Keeps the coded data of a scan that starts at `coded` and has `restarts` restart markers
+/// ([`scan_restarts`]) as it is in the file, and returns where it ends; `None` if the file ends in
+/// it. Stuffed zeros, the markers that libjpeg skips where it expects a restart marker
+/// ([`at_restart`]), and all restart markers are part of the coded data, those too that the scan
+/// does not expect, where libjpeg stops.
+fn keep_scan(data: &[u8], coded: usize, restarts: u64, kept: &mut FileData) -> Option<usize> {
     let mut restarts = Restarts::new(restarts);
     let mut at = coded;
-    loop {
-        while data.get(at).is_some_and(|&byte| byte != 0xFF) {
-            at += 1;
+    let end = loop {
+        let Some(marker) = next_marker(data, at) else {
+            break None;
+        };
+        match at_restart(data, marker, &mut restarts) {
+            Resume::Data(after)
+            | Resume::Marker(Marker {
+                code: 0xD0..=0xD7,
+                after,
+                ..
+            }) => at = after,
+            Resume::Marker(marker) => break Some(marker.start),
+            Resume::End => break None,
         }
-        let start = at;
-        while data.get(at) == Some(&0xFF) {
-            at += 1;
-        }
-        match data.get(at) {
-            Some(0x00) => at += 1,
-            Some(&code) if restarts.left > 0 => {
-                match at_restart(data, start, code, at, &mut restarts) {
-                    Resume::Data(next) => at = next,
-                    Resume::Marker(start) => return start,
-                }
-            }
-            Some(0xD0..=0xD7) => at += 1,
-            _ => return start.min(data.len()),
-        }
-    }
+    };
+    kept.add(data, coded..end.unwrap_or(data.len()));
+    end
 }
 
 /// How many restart markers libjpeg expects in the coded data of the scan whose header is
@@ -1588,32 +1783,41 @@ impl Restarts {
 enum Resume {
     /// In the coded data, at this byte.
     Data(usize),
-    /// The scan has ended: the walk takes the marker whose run of 0xFF starts at this byte,
-    /// as it takes any marker between segments.
-    Marker(usize),
+    /// No restart marker is to come, or this one ends the scan: the walk takes this marker as it
+    /// takes any marker between segments.
+    Marker(Marker),
+    /// The file has no other marker.
+    End,
+}
+
+/// A marker of a JPEG file: 0xFF and its code (T.81, B.1.1.2).
+#[derive(Clone, Copy)]
+struct Marker {
+    code: u8,
+    /// Where its run of 0xFF starts: more of them may pad it.
+    start: usize,
+    /// The byte after its code.
+    after: usize,
 }
 
 /// The next marker of `data` from byte `at`, as libjpeg looks for it: past any bytes
-/// before it, stuffed zeros among them, and the 0xFF bytes that pad it. Returns where its
-/// run of 0xFF starts and its code's byte, or `None` at the end of `data`.
-fn next_marker(data: &[u8], mut at: usize) -> Option<(usize, usize)> {
+/// before it, stuffed zeros among them, and the 0xFF bytes that pad it. `None` at the end of
+/// `data`.
+fn next_marker(data: &[u8], mut at: usize) -> Option<Marker> {
     loop {
-        while data.get(at).is_some_and(|&byte| byte != 0xFF) {
-            at += 1;
-        }
-        let start = at;
-        while data.get(at) == Some(&0xFF) {
-            at += 1;
-        }
-        match data.get(at)? {
-            0x00 => at += 1,
-            _ => return Some((start, at)),
+        let start = at + data.get(at..)?.iter().position(|&byte| byte == 0xFF)?;
+        let fill = data.get(start..)?.iter().position(|&byte| byte != 0xFF)?;
+        let after = start + fill + 1;
+        match data.get(after - 1)? {
+            // 0xFF 0x00 is not a marker but a stray 0xFF byte, or one of coded data.
+            0x00 => at = after,
+            &code => return Some(Marker { code, start, after }),
         }
     }
 }
 
 /// What libjpeg does with a marker it meets in a scan's coded data while `restarts` are
-/// still to come: the marker whose run of 0xFF starts at `start`, with `code` at byte `at`.
+/// still to come.
 /// libjpeg takes any marker in coded data at the next restart point, where it expects
 /// restart marker `restarts.next`, as `qpdf --check` shows on generated files:
 ///
@@ -1628,22 +1832,16 @@ fn next_marker(data: &[u8], mut at: usize) -> Option<(usize, usize)> {
 ///
 /// So a marker of 0x02 to 0xBF is skipped in the coded data while a restart marker is
 /// still to come, and refused after the scan's last one.
-fn at_restart(
-    data: &[u8],
-    mut start: usize,
-    mut code: u8,
-    mut at: usize,
-    restarts: &mut Restarts,
-) -> Resume {
+fn at_restart(data: &[u8], mut marker: Marker, restarts: &mut Restarts) -> Resume {
     loop {
         if restarts.left == 0 {
-            return Resume::Marker(start);
+            return Resume::Marker(marker);
         }
-        match code {
-            0xD0..=0xD7 => match (code - 0xD0 + 8 - restarts.next) % 8 {
+        match marker.code {
+            code @ 0xD0..=0xD7 => match (code - 0xD0 + 8 - restarts.next) % 8 {
                 0 | 3..=5 => {
                     restarts.take();
-                    return Resume::Data(at + 1);
+                    return Resume::Data(marker.after);
                 }
                 1 | 2 => {
                     restarts.take();
@@ -1652,19 +1850,13 @@ fn at_restart(
                 _ => {}
             },
             0x01..=0xBF => {}
-            _ => {
-                restarts.left = 0;
-                return Resume::Marker(start);
-            }
+            _ => return Resume::Marker(marker),
         }
         // Skipped: libjpeg looks on for the next marker.
-        let Some((next_start, next_at)) = next_marker(data, at + 1) else {
-            return Resume::Data(data.len());
+        let Some(next) = next_marker(data, marker.after) else {
+            return Resume::End;
         };
-        let Some(&next_code) = data.get(next_at) else {
-            return Resume::Data(data.len());
-        };
-        (start, code, at) = (next_start, next_code, next_at);
+        marker = next;
     }
 }
 
@@ -1707,127 +1899,80 @@ fn refuse_other_frame(code: u8) -> std::result::Result<(), Problem> {
     }
 }
 
-/// Checks the scan headers after the first, whose coded data starts at `coded`, against
-/// their `frame`, as libjpeg does when it reaches them, and refuses what libjpeg refuses
-/// there too: a second frame header or start of image, the marker of a frame that cannot
-/// go into a PDF ([`refuse_other_frame`]), a restart interval segment of any length but 4
-/// ([`restart_interval`]), and any scan at all unless `more_scans`. libjpeg
-/// expects more scans after the first only in a progressive frame, or in a sequential one
+/// Keeps the scans after the first, whose coded data ends at byte `at`, and the segments among
+/// them ([`FileData::keep_segment`]), up to the end of image, after which libjpeg reads
+/// nothing. Returns where that is; `None` if the file ends without one. `interval` is the
+/// restart interval in effect.
+///
+/// The scan headers are checked against their `frame`, as libjpeg does when it reaches them, and
+/// refused is what libjpeg refuses there too: a second frame header or start of image, the
+/// marker of a frame that cannot go into a PDF ([`refuse_other_frame`]), a restart interval
+/// segment of any length but 4 ([`restart_interval`]), and a marker that libjpeg does not know
+/// ([`refuse_unknown_marker`]). Nothing is refused where the file ends early.
+///
+/// libjpeg expects more scans after the first only in a progressive frame, or in a sequential one
 /// whose first scan codes only some of its components; otherwise it stops at the next
 /// scan header with "Didn't expect more than one scan". That rule matched libjpeg-turbo,
 /// through `qpdf --check`, on all of 642 generated sequential files (`SOF0` and `SOF1`, 1,
-/// 3 and 4 components, every first and second scan, and a third). Without `more_scans`,
-/// [`read_jpeg`] cuts the file after its scan where this fails, rather than refusing it.
-///
-/// The coded data of a scan runs to the next marker, a 0xFF that is not a stuffed zero
-/// (0xFF 0x00), fill (more 0xFF) or a restart marker (B.1.1.2, B.1.1.5). The check ends at
-/// the end of image, after which libjpeg reads nothing; it also ends, refusing nothing,
-/// where the file ends early. A marker libjpeg does not know is refused
-/// ([`refuse_unknown_marker`]), but where libjpeg skips it: in the coded data of a scan
-/// while a restart marker is still to come ([`at_restart`]).
-fn check_later_scans(
+/// 3 and 4 components, every first and second scan, and a third).
+fn keep_later_scans(
     data: &[u8],
-    coded: usize,
-    later: Later<'_>,
-) -> std::result::Result<(), Problem> {
-    let Later {
-        frame,
-        more_scans,
-        mut interval,
-        restarts,
-    } = later;
-    let mut restarts = Restarts::new(restarts);
-    let mut at = coded;
-    loop {
-        // Coded data, or bytes between segments, up to the next marker.
-        let code = loop {
-            while data.get(at).is_some_and(|&byte| byte != 0xFF) {
-                at += 1;
-            }
-            let start = at;
-            while data.get(at) == Some(&0xFF) {
-                at += 1;
-            }
-            let Some(&code) = data.get(at) else {
-                return Ok(());
-            };
-            match code {
-                0x00 => at += 1,
-                _ if restarts.left > 0 => match at_restart(data, start, code, at, &mut restarts) {
-                    Resume::Data(next) => at = next,
-                    // Met again with no restart marker to come.
-                    Resume::Marker(start) => at = start,
-                },
-                // A restart marker the scan does not expect has no segment either.
-                0xD0..=0xD7 => at += 1,
-                _ => {
-                    at += 1;
-                    break code;
-                }
-            }
-        };
+    mut at: usize,
+    frame: &Frame,
+    mut interval: u16,
+    kept: &mut FileData,
+) -> std::result::Result<Option<usize>, Problem> {
+    while let Some(Marker { code, start, after }) = next_marker(data, at) {
+        at = after;
         match code {
-            0xD9 => return Ok(()),
+            // Markers without a segment: TEM and the restart markers, which a scan does not
+            // expect any more.
+            0x01 | 0xD0..=0xD7 => continue,
+            0xD9 => return Ok(Some(start)),
             0xD8 => {
                 return Err(malformed(format!(
                     "the JPEG file has a second start of image, at byte {}",
                     at - 2
                 )));
             }
-            // TEM has no segment.
-            0x01 => continue,
             0xC0..=0xC2 => {
                 return Err(malformed(format!(
                     "the JPEG file has a second frame header, at byte {}",
                     at - 2
                 )));
             }
-            // Segments, skipped by their length as before the first scan: 0xC3 to 0xCF
-            // but JPG (the other frame markers, DHT and DAC), SOS, DQT, DNL, DRI, DHP, EXP,
-            // APP0 to APP15 and COM.
-            0xC3..=0xC7 | 0xC9..=0xCF | 0xDA..=0xDF | 0xE0..=0xEF | 0xFE => {}
-            // Any other marker is one libjpeg does not know.
-            _ => return refuse_unknown_marker(code, at - 2),
+            _ => refuse_unknown_marker(code, at - 2)?,
         }
         refuse_other_frame(code)?;
-        let Some(length) = u16_at(data, at).map(usize::from) else {
-            return Ok(());
+        let length = u16_at(data, at).map(usize::from);
+        let segment = length.and_then(|length| data.get(at + 2..at + length.max(2)));
+        let (Some(length), Some(segment)) = (length, segment) else {
+            // The file ends in it. libjpeg may fail on what there is of a table, and MuPDF then
+            // draws less of the picture.
+            let rest = data.get(at..).unwrap_or_default();
+            if is_read(code, rest) {
+                kept.add(data, at - 2..data.len());
+            }
+            return Ok(None);
         };
-        let Some(segment) = data.get(at + 2..at + length.max(2)) else {
-            return Ok(());
-        };
+        let end = at + length.max(2);
         if code == 0xDD {
             interval = restart_interval(segment, length, at - 2)?;
         }
-        // Only a scan header is followed by coded data, with restart markers in it.
-        restarts = Restarts::new(0);
         if code == 0xDA {
-            restarts = Restarts::new(scan_restarts(frame, segment, interval));
-            // libjpeg reads the scan header before it finds the scan unexpected.
             check_scan(segment, length, frame)?;
-            // `read_jpeg` cuts the file before such a scan rather than refusing it, so this
-            // error, like any other here without `more_scans`, never reaches a caller.
-            if !more_scans {
-                return Err(malformed(format!(
-                    "the JPEG file has a second scan at byte {}, after a first scan that codes \
-                     every component of its sequential frame",
-                    at - 2
-                )));
+        }
+        kept.keep_segment(data, code, at - 2..end);
+        at = end;
+        if code == 0xDA {
+            let restarts = scan_restarts(frame, segment, interval);
+            match keep_scan(data, at, restarts, kept) {
+                Some(end) => at = end,
+                None => return Ok(None),
             }
         }
-        at += length.max(2);
     }
-}
-
-/// What [`check_later_scans`] reads after the first scan by: the `frame`, whether it takes
-/// `more_scans`, the restart `interval` in effect, and how many `restarts` the first scan's
-/// coded data holds ([`scan_restarts`]).
-#[derive(Clone, Copy)]
-struct Later<'a> {
-    frame: &'a Frame,
-    more_scans: bool,
-    interval: u16,
-    restarts: u64,
+    Ok(None)
 }
 
 /// A JPEG frame header (ITU T.81, B.2.2).
@@ -2186,7 +2331,7 @@ struct PngFile {
     pass_through: bool,
     /// The colour key that expresses a palette's transparency, if one does.
     key: Option<Option<(u8, u8)>>,
-    compressed: PngData,
+    compressed: FileData,
 }
 
 impl PngFile {
@@ -2209,8 +2354,7 @@ fn png_file(data: &[u8], checked: bool) -> std::result::Result<PngFile, Problem>
     let mut header = None;
     let mut palette = None;
     let mut transparency = None;
-    let mut compressed = PngData::InFile(Vec::new());
-    let mut compressed_length = 0;
+    let mut compressed = FileData::new();
     loop {
         let length = u32_at(data, at).ok_or_else(|| malformed("the PNG file has no IEND chunk"))?;
         // A chunk's length is at most 2^31 - 1 (5.3).
@@ -2248,11 +2392,7 @@ fn png_file(data: &[u8], checked: bool) -> std::result::Result<PngFile, Problem>
             b"IHDR" => header = Some(png_header(body)?),
             b"PLTE" => palette = Some(body.to_vec()),
             b"tRNS" => transparency = Some(body.to_vec()),
-            b"IDAT" => {
-                compressed.add(data, end - body.len()..end);
-                compressed_length += body.len();
-                compressed.copy_if_small(data, compressed_length);
-            }
+            b"IDAT" => compressed.add(data, end - body.len()..end),
             b"IEND" => break,
             // A critical chunk this reader does not know (bit 5 of the first byte clear).
             [first, ..] if first.is_ascii_uppercase() => {
@@ -2369,6 +2509,8 @@ fn read_png<'t>(
         key,
         compressed,
     } = file;
+    // The bytes that the image takes in the file.
+    let length = compressed.len();
     let keyed = transparency.as_deref().filter(|_| key.is_none());
     // An alpha of one bit is enough unless a palette has entries between.
     let alpha_bits = match keyed {
@@ -2379,7 +2521,7 @@ fn read_png<'t>(
     let mut cuts = Cuts::new(parts(width, height), width, height, turn);
     // What the parts take is taken off their own allowance.
     if taken_apart && cuts.whole() {
-        allowance.work(header.work(), compressed.len())?;
+        allowance.work(header.work(), length)?;
     }
     let samples_of = |channels: u8, bits: u8, filtered: bool| PixelRows {
         width,
@@ -2445,10 +2587,27 @@ fn read_png<'t>(
     }
     let (rows, blocks) = inflate((data, &compressed), size, allowance);
     cuts.read_blocks(blocks, &mut allowance.parts);
-    let rows = rows?;
+    let (rows, end) = rows?;
     check_filters(header, &rows)?;
     if pass_through {
         cuts.cut_samples(samples, &rows, &mut allowance.parts);
+        let data = match end {
+            _ if !cuts.whole() => None,
+            // What follows the stream is not of the image.
+            Some(end) => {
+                let mut data = compressed;
+                data.truncate(end);
+                data.shrink_to_fit();
+                Some(PngData::File(data))
+            }
+            // Nor is what follows the rows in the stream, which would go into the PDF with them.
+            None => {
+                if !taken_apart {
+                    allowance.work(header.work(), length)?;
+                }
+                Some(PngData::Compressed(allowance.compress(&rows, length)?))
+            }
+        };
         let alpha = keyed
             .and_then(|keyed| keyed_alpha(header, rows, palette.as_deref(), keyed, alpha_bits));
         if let Some(alpha) = &alpha {
@@ -2456,22 +2615,20 @@ fn read_png<'t>(
             cuts.cut_alpha(rows, alpha, &mut allowance.parts);
         }
         let (bits, mask) = (header.bits, key.flatten());
-        let whole = if cuts.whole() {
+        let whole = if let Some(data) = data {
+            let taken = match &data {
+                PngData::File(_) => 0,
+                PngData::Compressed(rows) => rows.room(),
+            };
             let alpha = match alpha {
                 Some(alpha) => Some(Plane {
                     bits: alpha_bits,
-                    ..Plane::new(allowance.keep(alpha, compressed.len(), 0)?, 1)
+                    ..Plane::new(allowance.keep(alpha, length, taken)?, 1)
                 }),
                 None => None,
             };
             Some(Encoding::Png {
-                data: match compressed {
-                    PngData::InFile(mut places) => {
-                        places.shrink_to_fit();
-                        PngData::InFile(places)
-                    }
-                    copied => copied,
-                },
+                data,
                 space: space.clone(),
                 bits,
                 mask,
@@ -2489,7 +2646,7 @@ fn read_png<'t>(
         return Ok(read(format, whole, cuts));
     }
     if !header.interlaced {
-        let whole = split(header, rows, &space, compressed.len(), allowance, &mut cuts)?;
+        let whole = split(header, rows, &space, length, allowance, &mut cuts)?;
         return Ok(read(Format::Decoded { space }, whole, cuts));
     }
     let (colors, alpha) = decode(header, &rows, palette.as_deref(), transparency.as_deref());
@@ -2505,9 +2662,9 @@ fn read_png<'t>(
         cuts.cut_alpha(samples_of(1, 8, false), alpha, &mut allowance.parts);
     }
     let whole = if cuts.whole() {
-        let samples = allowance.keep(colors, compressed.len(), 0)?;
+        let samples = allowance.keep(colors, length, 0)?;
         let alpha = match alpha {
-            Some(alpha) => Some(allowance.keep(alpha, compressed.len(), samples.room())?),
+            Some(alpha) => Some(allowance.keep(alpha, length, samples.room())?),
             None => None,
         };
         Some(Encoding::Decoded {
@@ -2535,7 +2692,7 @@ struct Keyed<'a> {
 /// does.
 fn cut_by_rows(
     header: Header,
-    compressed: (&[u8], &PngData),
+    compressed: (&[u8], &FileData),
     size: usize,
     keyed: Option<Keyed>,
     blocks: &mut usize,
@@ -2636,26 +2793,27 @@ fn read_jpeg_parts<'t>(
     allowance: &mut ImageAllowance,
     parts: impl FnOnce(u32, u32) -> Vec<ImagePart>,
 ) -> std::result::Result<ReadImage<'t>, Problem> {
-    let (width, height, encoding) = read_jpeg(data)?;
+    let JpegFile {
+        width,
+        height,
+        components,
+        adobe,
+        data: kept,
+        end,
+    } = read_jpeg(data)?;
     let mut cuts = Cuts::new(parts(width, height), width, height, turn);
-    let (format, file) = match encoding {
-        Encoding::Jpeg {
-            components,
-            adobe,
-            end,
-        } => {
-            // What follows the only scan of a file is no part of its picture.
-            let file = end.and_then(|end| data.get(..end)).unwrap_or(data);
-            (Format::Jpeg { components, adobe }, file)
-        }
-        _ => return Err(malformed("the JPEG file has no frame")),
-    };
+    // What follows the image in the file is no part of its picture.
+    let file = data.get(..end).unwrap_or(data);
     cuts.cut_jpeg(file, &mut allowance.parts);
     Ok(ReadImage {
         width,
         height,
-        format,
-        whole: cuts.whole().then_some(encoding),
+        format: Format::Jpeg { components, adobe },
+        whole: cuts.whole().then_some(Encoding::Jpeg {
+            components,
+            adobe,
+            data: kept,
+        }),
         cuts,
     })
 }
@@ -2877,31 +3035,39 @@ const RING: usize = 1 << 16;
 
 /// Decompresses the zlib stream `compressed` of a file and checks that it holds at least `size`
 /// bytes; data after them is ignored, as decoders ignore it. Its blocks are counted, and those
-/// that are more than its length lets expect are taken off `allowance`. Returns the data and
-/// how many blocks were read, those of damaged data included.
+/// that are more than its length lets expect are taken off `allowance`. Returns the data, with
+/// where the stream ends ([`decompress_each`]), and how many blocks were read, those of damaged
+/// data included.
 fn inflate(
-    compressed: (&[u8], &PngData),
+    compressed: (&[u8], &FileData),
     size: usize,
     allowance: &mut ImageAllowance,
-) -> (std::result::Result<Vec<u8>, Problem>, usize) {
-    let mut data = vec![0; size];
+) -> (std::result::Result<Inflated, Problem>, usize) {
+    // A byte more shows whether the stream goes on after them.
+    let mut data = vec![0; size.saturating_add(1)];
     let left = &mut allowance.blocks;
     let (blocks, result) = decompress_each(compressed, size, left, &mut data, false, |_, _| ());
-    (result.map(|()| data), blocks)
+    data.truncate(size);
+    (result.map(|end| (data, end)), blocks)
 }
 
+/// The rows of a PNG image, and where the stream ends that holds them and nothing else.
+type Inflated = (Vec<u8>, Option<usize>);
+
 /// Decompresses `compressed` as [`inflate`] does, with `left` of the blocks that the allowance
-/// has, into `out`: all of it, or if `out` is a `ring`, over what is there each time it is full.
-/// Calls `each` with each piece of the first `size` bytes, and the blocks before its end.
-/// Returns how many blocks were read, whether or not they are damaged.
+/// has, into `out`: all of it and a byte more, or if `out` is a `ring`, over what is there each
+/// time it is full. Calls `each` with each piece of the first `size` bytes, and the blocks before
+/// its end. Returns how many blocks were read, whether or not they are damaged, and where the
+/// stream ends in `compressed`; `None` if it goes on after the first `size` bytes, of which no
+/// more than fits is decompressed.
 fn decompress_each(
-    (file, compressed): (&[u8], &PngData),
+    (file, compressed): (&[u8], &FileData),
     size: usize,
     left: &mut usize,
     out: &mut [u8],
     ring: bool,
     mut each: impl FnMut(&[u8], usize),
-) -> (usize, std::result::Result<(), Problem>) {
+) -> (usize, std::result::Result<Option<usize>, Problem>) {
     #[cfg(test)]
     INFLATED.with(|times| times.set(times.get() + 1));
     let mut flags = TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY;
@@ -2926,7 +3092,7 @@ fn decompress_each(
         at += to;
         match status {
             // The stream holds more than `size` bytes, whatever comes after them.
-            _ if written > size => break Ok(()),
+            _ if written > size => break Ok(None),
             TINFLStatus::BlockBoundary => {
                 if blocks == most {
                     break Err(Problem::AllowanceUsedUp);
@@ -2940,9 +3106,10 @@ fn decompress_each(
             {
                 rest = pieces.next().unwrap_or_default();
             }
-            // The output is full: the stream holds more than `size` bytes, or as many.
-            TINFLStatus::HasMoreOutput => break Ok(()),
-            TINFLStatus::Done if written == size => break Ok(()),
+            TINFLStatus::Done if written == size => {
+                let after = pieces.map(<[u8]>::len).sum::<usize>() + rest.len();
+                break Ok(Some(compressed.len().saturating_sub(after)));
+            }
             TINFLStatus::Done => {
                 break Err(malformed(format!(
                     "the PNG image data decompresses to {written} bytes, not {size}"
@@ -4104,17 +4271,7 @@ pub(crate) mod tests {
     #[test]
     fn the_room_for_parts_depends_on_the_files_that_are_in_the_document_whole() {
         // Noise, of which a part takes nearly as much as the file.
-        let noise = |seed: u32| {
-            let mut png = Png::new(100, 100, 2, 8);
-            for (i, pixels) in (0_u32..).zip(&mut png.pixels) {
-                let noise = |at: u32| (at ^ seed).wrapping_mul(2_654_435_761).to_be_bytes()[0];
-                *pixels = (0..3)
-                    .map(|channel| noise(3 * i + channel).into())
-                    .collect();
-            }
-            png.encode()
-        };
-        let files = [1, 2].map(|seed| Arc::<[u8]>::from(noise(seed)));
+        let files = [1, 2].map(|seed| Arc::<[u8]>::from(noisy_png(seed).encode()));
         let part = |file: &Arc<[u8]>| {
             let file = ImageFile::from_bytes(Arc::clone(file)).unwrap();
             file.part(ImagePart::new(1, 0, 99, 100)).unwrap()
@@ -4155,6 +4312,91 @@ pub(crate) mod tests {
         assert!(!cut(true, in_part + 2 * whole));
     }
 
+    /// A PNG image of noise with 100 by 100 pixels.
+    fn noisy_png(seed: u32) -> Png {
+        let mut png = Png::new(100, 100, 2, 8);
+        for (i, pixels) in (0_u32..).zip(&mut png.pixels) {
+            let noise = |at: u32| (at ^ seed).wrapping_mul(2_654_435_761).to_be_bytes()[0];
+            let channels = (0..3).map(|channel| noise(3 * i + channel).into());
+            *pixels = channels.collect();
+        }
+        png
+    }
+
+    #[test]
+    fn a_part_is_drawn_from_the_whole_image_without_what_its_file_hides() {
+        // The document of the whole image of `file` and a part of it that is not cut.
+        let drawn = |file: &[u8], part_first: bool| {
+            let file: Arc<[u8]> = file.into();
+            let whole = Image::from_bytes(Arc::clone(&file)).unwrap();
+            let of = ImageFile::from_bytes(Arc::clone(&file)).unwrap();
+            let part = of.part(ImagePart::new(2, 3, 11, 7)).unwrap();
+            let mut images = [&whole, &part];
+            if part_first {
+                images.reverse();
+            }
+            let mut doc = document_with(&images);
+            doc.set_image_allowance(ImageAllowance::default().with_cutting(0, 0));
+            let (pdf, uncut) = doc.into_bytes_naming_uncut().unwrap();
+            assert!(uncut.is_empty());
+            assert_eq!(forms_of(&pdf).len(), 1);
+            assert!(!holds(&pdf, HIDDEN));
+            pdf
+        };
+        for part_first in [false, true] {
+            for file in plain_jpeg_files() {
+                let exif = jpeg_segment(0xE1, &[b"Exif\0\0MM\0\x2A", HIDDEN]);
+                let hiding = [&file[..2], &exif, &file[2..], HIDDEN].concat();
+                assert!(drawn(&hiding, part_first) == drawn(&file, part_first));
+            }
+            for png in plain_png_images() {
+                let stream = compress_to_vec_zlib(&png.rows(), 6);
+                let hiding = png.encode_with(&[&stream, HIDDEN].concat());
+                let plain = drawn(&png.encode_with(&stream), part_first);
+                assert!(drawn(&hiding, part_first) == plain);
+                // Rows below the image: the form draws the object with the rows of the image.
+                let more = compress_to_vec_zlib(&[&png.rows(), &HIDDEN.repeat(9)[..]].concat(), 6);
+                let pdf = drawn(&png.encode_with(&more), part_first);
+                let form = forms_of(&pdf).remove(0);
+                let (_, id) = form.split_once("/Im0 ").unwrap();
+                let id: usize = id.split(' ').next().unwrap().parse().unwrap();
+                let object = &objects_of(&pdf)[id - 1];
+                let start = object.windows(8).position(|w| w == b"\nstream\n").unwrap() + 8;
+                let rows = decompress_to_vec_zlib(&object[start..]).unwrap();
+                assert!(rows == png.rows());
+            }
+        }
+    }
+
+    #[test]
+    fn the_room_for_parts_counts_what_whole_images_take_of_files_that_hide_more() {
+        let cut: Arc<[u8]> = noisy_png(1).encode().into();
+        let whole = noisy_png(2);
+        let stream = compress_to_vec_zlib(&whole.rows(), 6);
+        // Whether a part of one file is cut beside the whole image of another.
+        let is_cut = |file: &[u8], together: usize| {
+            let of = ImageFile::from_bytes(Arc::clone(&cut)).unwrap();
+            let part = of.part(ImagePart::new(1, 0, 99, 100)).unwrap();
+            let whole = Image::from_bytes(file).unwrap();
+            let mut doc = document_with(&[&part, &whole]);
+            let mut allowance = ImageAllowance::default().with_cutting(1 << 40, 1 << 40);
+            allowance.parts.together = together;
+            doc.set_image_allowance(allowance);
+            doc.write_naming_uncut(Vec::new()).unwrap().is_empty()
+        };
+        // The bytes after the stream are in memory only.
+        let after = whole.encode_with(&[&stream[..], &vec![7; 2 * cut.len()]].concat());
+        let plain = whole.encode_with(&stream).len();
+        assert!(is_cut(&after, 3 * cut.len() + after.len() + plain));
+        assert!(!is_cut(&after, cut.len() + after.len() + plain));
+        // Rows that are compressed again are in memory beside the file, and in the PDF.
+        let below = [&whole.rows()[..], &[0; 301]].concat();
+        let below = whole.encode_with(&compress_to_vec_zlib(&below, 6));
+        let (_, rows) = Image::from_bytes(&below[..]).unwrap().whole_len();
+        assert!(is_cut(&below, 3 * cut.len() + below.len() + 2 * rows));
+        assert!(!is_cut(&below, 2 * cut.len() + below.len() + 2 * rows));
+    }
+
     #[test]
     fn data_that_is_not_compressed_is_in_memory_as_it_is_written_elsewhere() {
         let png = Png::new(300, 200, 6, 8).encode();
@@ -4179,11 +4421,15 @@ pub(crate) mod tests {
             .collect();
         let read = |data: &[u8], chunk: usize, ring: usize| {
             let places = (0..data.len()).step_by(chunk);
-            let places = places.map(|at| at..data.len().min(at + chunk)).collect();
+            let places = places.map(|at| Piece::InFile(at..data.len().min(at + chunk)));
+            let pieces = FileData::InFile {
+                pieces: places.collect(),
+                length: data.len(),
+            };
             let mut read = Vec::new();
-            let mut out = vec![0; if ring > 0 { ring } else { rows.len() }];
+            let mut out = vec![0; if ring > 0 { ring } else { rows.len() + 1 }];
             let (blocks, result) = decompress_each(
-                (data, &PngData::InFile(places)),
+                (data, &pieces),
                 rows.len(),
                 &mut { ImageAllowance::BLOCKS },
                 &mut out,
@@ -4869,11 +5115,7 @@ pub(crate) mod tests {
         let expected = jpeg_part(&file, part).object_bytes(1, Compression::Flate);
         // A second frame header, which libjpeg refuses when it comes to it.
         let more = [&file[..file.len() - 2], b"\xFF\xC0\0\x02\xFF\xD9"].concat();
-        let image = Image::from_bytes(&more[..]).unwrap();
-        assert!(matches!(
-            image.inner.encoding,
-            Encoding::Jpeg { end: Some(_), .. }
-        ));
+        assert!(jpeg_in_pdf(&more) == jpeg_in_pdf(&file));
         let cut = jpeg_part(&more, part).object_bytes(1, Compression::Flate);
         assert!(cut == expected);
     }
@@ -4914,7 +5156,7 @@ pub(crate) mod tests {
         let written = usize::MAX - allowance.parts.room;
         let size = png.rows().len();
         let data = compress_to_vec_zlib(&png.rows(), 6);
-        let compressed = (&[][..], &PngData::Copied(data));
+        let compressed = (&[][..], &FileData::Copied(data));
         let (rows, blocks) = inflate(compressed, size, &mut ImageAllowance::default());
         assert!(rows.is_ok());
         let blocks = blocks as u64 * 43_000;
@@ -5112,8 +5354,9 @@ pub(crate) mod tests {
             .with_cutting(1 << 40, 1 << 40)
             .with_cutting_by_byte(1 << 40, 1 << 40);
         assert_eq!(cut(jpeg.clone(), 1, &mut allowance), 1);
-        assert!(allowance.parts.work > (jpeg.len() as u64) << 40);
-        assert!(allowance.parts.room > jpeg.len() << 40);
+        let end = end_of_jpeg(&jpeg);
+        assert!(allowance.parts.work > (end as u64) << 40);
+        assert!(allowance.parts.room > end << 40);
         for file in [jpeg, noise.encode()] {
             let mut allowance = ImageAllowance::default()
                 .with_cutting(5, 6)
@@ -5776,9 +6019,9 @@ pub(crate) mod tests {
         assert!(error(image).contains("decompresses to"));
     }
 
-    /// A JPEG file up to its first scan: an optional APP14 segment, a frame header with
-    /// marker `sof`, and padding before a marker. The scan codes the first component, all
-    /// its coefficients or, in a progressive frame (`SOF2`), the DC coefficient.
+    /// A JPEG file of one scan: a JFIF header, an optional APP14 segment and a frame header with
+    /// marker `sof`. The scan codes the first component, all its coefficients or, in a
+    /// progressive frame (`SOF2`), the DC coefficient.
     fn jpeg(
         sof: u8,
         precision: u8,
@@ -5788,9 +6031,7 @@ pub(crate) mod tests {
         adobe: bool,
     ) -> Vec<u8> {
         let mut data = vec![0xFF, 0xD8];
-        // A JFIF segment, a restart marker and fill bytes, all skipped.
         data.extend_from_slice(b"\xFF\xE0\x00\x10JFIF\x00\x01\x02\x00\x00\x01\x00\x01\x00\x00");
-        data.extend_from_slice(b"\xFF\xFF\xD0");
         if adobe {
             data.extend_from_slice(b"\xFF\xEE\x00\x0EAdobe\x00\x64\x00\x00\x00\x00\x02");
         }
@@ -5813,6 +6054,24 @@ pub(crate) mod tests {
         });
         data.extend_from_slice(b"\x12\x34\xFF\x00\xFF\xD9");
         data
+    }
+
+    /// The JPEG file that goes into a PDF of the JPEG file `data`.
+    fn jpeg_in_pdf(data: &[u8]) -> Vec<u8> {
+        let image = Image::from_bytes(data).unwrap_or_else(|err| panic!("{err}"));
+        let object = image.object_bytes(1, Compression::Flate).concat();
+        let start = object.windows(7).position(|w| w == b"stream\n").unwrap() + 7;
+        object[start..object.len() - b"\nendstream".len()].to_vec()
+    }
+
+    /// Where the image of the JPEG file `data` ends in it.
+    fn end_of_jpeg(data: &[u8]) -> usize {
+        read_jpeg(data).unwrap_or_else(|_| panic!("refused")).end
+    }
+
+    /// Whether the JPEG file `data` is read up to its end of image, which is its last marker.
+    fn read_to_the_end(data: &[u8]) -> bool {
+        data.ends_with(END_OF_IMAGE) && end_of_jpeg(data) == data.len() - END_OF_IMAGE.len()
     }
 
     /// `data` with the byte at `at` replaced by `byte`.
@@ -5913,7 +6172,7 @@ pub(crate) mod tests {
                     assert_eq!((image.width(), image.height()), (640, 480));
                     assert!(matches!(
                         image.inner.encoding,
-                        Encoding::Jpeg { components: c, adobe: a, end: None }
+                        Encoding::Jpeg { components: c, adobe: a, .. }
                             if c == components && a == adobe
                     ));
                     assert!(!image.needs_pdf_15());
@@ -5937,7 +6196,7 @@ pub(crate) mod tests {
             Encoding::Jpeg {
                 components: 4,
                 adobe: false,
-                end: None
+                ..
             }
         ));
         let object =
@@ -7084,15 +7343,10 @@ pub(crate) mod tests {
         );
 
         // A sequential frame whose first scan codes every component, grey or interleaved,
-        // has no other scan: what libjpeg fails on after it is left out, and the file goes in
-        // up to the end of the scan's coded data, with an end of image. A progressive frame
-        // may have more scans.
-        let written = |data: Vec<u8>| {
-            let image = Image::from_bytes(data).unwrap();
-            let object = image.object_bytes(1, Compression::None).concat();
-            let start = object.windows(7).position(|w| w == b"stream\n").unwrap() + 7;
-            object[start..object.len() - b"\nendstream".len()].to_vec()
-        };
+        // has no other scan: what follows is left out, whether or not libjpeg fails on it, and
+        // the file goes in up to the end of the scan's coded data, with an end of image. A
+        // progressive frame may have more scans.
+        let written = |data: Vec<u8>| jpeg_in_pdf(&data);
         let first = b"\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00";
         let at = sequential
             .windows(first.len())
@@ -7137,11 +7391,11 @@ pub(crate) mod tests {
                 written(with_more(&single, &[&fill[..], &scan(&[1])].concat())),
                 [&single[..end], fill, b"\xFF\xD9"].concat()
             );
-            // What the check does not refuse stays as it is: a COM segment, and a segment cut
-            // off by the end of the file (libjpeg fails on the last).
-            for after in [&b"\xFF\xFE\x00\x03x"[..], b"\xFF\xDA\x00"] {
-                let data = with_more(&single, after);
-                assert_eq!(written(data.clone()), data, "{after:02X?}");
+            // A segment cut off by the end of the file, and one that libjpeg skips.
+            for after in [&b"\xFF\xDA\x00"[..], b"\xFF\xFE\x00\x03x"] {
+                let cut = [&single[..end], after].concat();
+                assert_eq!(written(cut), single, "{after:02X?}");
+                assert_eq!(written(with_more(&single, after)), single, "{after:02X?}");
             }
         }
         // The coded data starts after the first scan header, which may hold marker bytes:
@@ -7164,7 +7418,7 @@ pub(crate) mod tests {
             .contains("the JPEG file has a second start of image")
         );
         let progressive_grey = jpeg(0xC2, 8, 4, 4, 1, false);
-        let data = with_more(&progressive_grey, &scan_with(&[1, 1, 0x11, 1, 63, 0]));
+        let data = with_more(&progressive_grey, &ac(1, 1, 63, 0, 0)[..14]);
         assert_eq!(written(data.clone()), data);
         assert!(
             error(with_more(
@@ -7212,11 +7466,7 @@ pub(crate) mod tests {
             assert!(err.starts_with(&message), "{code:02X}: {err}");
             // After the only scan of a sequential frame, which goes in without it.
             let after = with_more(&baseline, &segment);
-            let image = Image::from_bytes(after).unwrap();
-            assert!(
-                matches!(image.inner.encoding, Encoding::Jpeg { end: Some(_), .. }),
-                "{code:02X}"
-            );
+            assert_eq!(jpeg_in_pdf(&after), baseline, "{code:02X}");
             count += 1;
         }
         assert_eq!(count, 0xBE + 1 + 14);
@@ -7359,10 +7609,7 @@ pub(crate) mod tests {
             data.extend_from_slice(b"\xFF\xD9");
             data
         };
-        let whole = |data: Vec<u8>| {
-            let image = Image::from_bytes(data).unwrap_or_else(|err| panic!("{err}"));
-            matches!(image.inner.encoding, Encoding::Jpeg { end: None, .. })
-        };
+        let whole = |data: Vec<u8>| read_to_the_end(&data);
         let refused_at_reserved = |data: Vec<u8>| {
             let at = at_reserved(&data);
             let err = error(data);
@@ -7419,7 +7666,7 @@ pub(crate) mod tests {
             .unwrap()
             + 1;
         let ended = [&head[..], &scans[0][..at], reserved].concat();
-        assert!(whole(ended));
+        assert_eq!(end_of_jpeg(&ended), ended.len());
     }
 
     #[test]
@@ -7443,12 +7690,12 @@ pub(crate) mod tests {
                 )
             );
         };
-        let sequential = restarted(3, &[&[1, 2, 3]], 0, b"");
+        let sequential = restarted(3, &[&[1, 2, 3]], 1, b"");
         let first_scan = sequential
             .windows(2)
             .position(|w| w == b"\xFF\xDA")
             .unwrap();
-        let three = restarted(3, &[&[1], &[2], &[3]], 0, b"");
+        let three = restarted(3, &[&[1], &[2], &[3]], 1, b"");
         let second_scan = three
             .windows(2)
             .skip(first_scan + 2)
@@ -7456,10 +7703,6 @@ pub(crate) mod tests {
             .unwrap()
             + first_scan
             + 2;
-        let end = |data: Vec<u8>| match Image::from_bytes(data).unwrap().inner.encoding {
-            Encoding::Jpeg { end, .. } => end,
-            _ => unreachable!(),
-        };
         for length in [0, 1, 2, 3, 5, 6, 7, 18] {
             // Before the first scan.
             let before = [
@@ -7474,7 +7717,7 @@ pub(crate) mod tests {
             refused_at(between, second_scan, length);
             // After the only scan of a sequential frame, which goes in without it.
             let after = with_more(&sequential, &dri(length));
-            assert_eq!(end(after), Some(sequential.len() - 2), "{length}");
+            assert_eq!(jpeg_in_pdf(&after), sequential, "{length}");
         }
         // A length of 4 is read, in each place.
         let four = [
@@ -7483,10 +7726,10 @@ pub(crate) mod tests {
             &sequential[first_scan..],
         ]
         .concat();
-        assert_eq!(end(four), None);
+        assert_eq!(jpeg_in_pdf(&four), four);
         let between = [&three[..second_scan], &dri(4), &three[second_scan..]].concat();
-        assert_eq!(end(between), None);
-        assert_eq!(end(with_more(&sequential, &dri(4))), None);
+        assert_eq!(jpeg_in_pdf(&between), between);
+        assert_eq!(jpeg_in_pdf(&with_more(&sequential, &dri(4))), sequential);
     }
 
     #[test]
@@ -7548,10 +7791,7 @@ pub(crate) mod tests {
         // files (#411). Without the interval it fails on the marker.
         let reserved = b"\xFF\x02\x00\x04ab";
         let three = restarted(3, &[&[1], &[2], &[3]], 1, b"");
-        let whole = |data: Vec<u8>| {
-            let image = Image::from_bytes(data.clone()).unwrap_or_else(|err| panic!("{err}"));
-            matches!(image.inner.encoding, Encoding::Jpeg { end: None, .. })
-        };
+        let whole = |data: Vec<u8>| read_to_the_end(&data);
         assert!(whole(three.clone()));
         for code in 0x02..=0xBF {
             let marker = [0xFF, code, 0x00, 0x04, b'a', b'b'];
@@ -7731,21 +7971,18 @@ pub(crate) mod tests {
         let at = offset(&late);
         assert!(error(late).contains(&format!("marker FF02 at byte {at}")));
 
-        // A file whose only scan codes every component goes in whole when the marker is
-        // skipped, and is cut before it otherwise. Cut for what follows its scan, it keeps
-        // the marker libjpeg skips in its coded data.
+        // A file whose only scan codes every component is read to its end when the marker is
+        // skipped, and up to it otherwise.
         let grey = restarted(1, &[&[1]], 1, b"");
         let marked = before_restart(&grey, 0, reserved);
         assert!(whole(marked.clone()));
-        let end = |data: Vec<u8>| match Image::from_bytes(data).unwrap().inner.encoding {
-            Encoding::Jpeg { end, .. } => end,
-            _ => unreachable!(),
-        };
-        let unmarked = before_restart(&restarted(1, &[&[1]], 0, b""), 0, reserved);
-        assert_eq!(end(unmarked.clone()), Some(offset(&unmarked)));
+        let mut unmarked = restarted(1, &[&[1]], 0, b"");
+        let coded = unmarked.windows(2).position(|w| w == b"\xFF\xD0").unwrap();
+        unmarked.splice(coded..coded, reserved.iter().copied());
+        assert_eq!(end_of_jpeg(&unmarked), offset(&unmarked));
         let followed = with_more(&marked, b"\xFF\xD8");
-        assert_eq!(end(followed), Some(marked.len() - 2));
-        // The cut counts the restart markers as the check does: it ends at a second marker
+        assert_eq!(end_of_jpeg(&followed), marked.len() - 2);
+        // The image ends where the scan does, by its restart markers: at a second marker
         // after the last restart marker, at a marker libjpeg fails on after a skipped
         // one, and at a marker after the scan's last interval.
         let grey_last = grey.windows(3).position(|w| w == b"\x3F\xFF\xD2").unwrap() + 1;
@@ -7759,12 +7996,12 @@ pub(crate) mod tests {
         ]
         .concat();
         let at = twice.windows(2).position(|w| w == b"\xFF\x03").unwrap();
-        assert_eq!(end(twice), Some(at));
+        assert_eq!(end_of_jpeg(&twice), at);
         let jpg = before_restart(&grey, 0, b"\xFF\x02\x00\x04ab\xFF\xC8\x00\x04ab");
         let at = jpg.windows(2).position(|w| w == b"\xFF\xC8").unwrap();
-        assert_eq!(end(jpg), Some(at));
+        assert_eq!(end_of_jpeg(&jpg), at);
         let extra = with_more(&grey, b"\xFF\x02\x00\x04ab\xFF\xD3");
-        assert_eq!(end(extra.clone()), Some(offset(&extra)));
+        assert_eq!(end_of_jpeg(&extra), offset(&extra));
         // An interval of more than 255 MCUs: a grey 160 × 160 frame has 400, so an interval
         // of 257 has one restart marker, after which a marker is not skipped.
         let mut big = restarted(1, &[&[1]], 257, b"");
@@ -7772,7 +8009,7 @@ pub(crate) mod tests {
         big[sof + 5..sof + 9].copy_from_slice(b"\x00\xA0\x00\xA0");
         let rst1 = big.windows(3).position(|w| w == b"\x3F\xFF\xD1").unwrap() + 1;
         let big = [&big[..rst1], reserved, &big[rst1..]].concat();
-        assert_eq!(end(big.clone()), Some(offset(&big)));
+        assert_eq!(end_of_jpeg(&big), offset(&big));
     }
 
     #[test]
@@ -7838,7 +8075,7 @@ pub(crate) mod tests {
                 matches!(
                     &image.inner.encoding,
                     Encoding::Png {
-                        data: PngData::InFile(_),
+                        data: PngData::File(FileData::InFile { .. }),
                         ..
                     }
                 ),
@@ -7878,19 +8115,17 @@ pub(crate) mod tests {
 
     #[test]
     fn keeps_a_copy_of_png_data_in_chunks_too_small_to_point_at() {
-        // Chunks of 1 byte would take 16 bytes each to point at: the data is copied once.
+        // Chunks of 1 byte would take 24 bytes each to point at: the data is copied once.
         // Chunks of 100 bytes are pointed at in the file.
         let png = Png::new(40, 30, 2, 8);
         let data = compress_to_vec_zlib(&png.rows(), 6);
-        // At the limit, chunks of 64 bytes, whose places take a quarter of their data, are
-        // pointed at, and chunks of 63 bytes are copied (with what is left over added to
-        // the last chunk, so that every chunk but the last has that size).
-        for (size, copied) in [(1, true), (100, false), (64, false), (63, true)] {
+        for (size, copied) in [(1, true), (100, false)] {
             let image = Image::from_bytes(png_in_chunks(&png, &data, size)).unwrap();
             let Encoding::Png { data: kept, .. } = &image.inner.encoding else {
                 panic!("not passed through");
             };
-            assert_eq!(matches!(kept, PngData::Copied(_)), copied, "{size}");
+            let is_copied = matches!(kept, PngData::File(FileData::Copied(_)));
+            assert_eq!(is_copied, copied, "{size}");
             assert_eq!(image.inner.png_data(kept), data, "{size}");
             let object = image.object_bytes(1, Compression::Flate).concat();
             assert!(
@@ -7898,6 +8133,30 @@ pub(crate) mod tests {
                 "{size}"
             );
         }
+    }
+
+    #[test]
+    fn data_is_copied_once_its_pieces_are_many_and_small() {
+        // Places of 32 bytes: 64 of them, and one for each two that hold 64 bytes.
+        let file = vec![7; 200 * 33];
+        let mut data = FileData::new();
+        for piece in 1..=200 {
+            let start = piece * 33 - 33;
+            data.add(&file, start..start + 32);
+            assert_eq!(data.len(), piece * 32);
+            assert_eq!(matches!(data, FileData::Copied(_)), piece > 128, "{piece}");
+            assert_eq!(
+                data.pieces(&file).map(<[u8]>::len).sum::<usize>(),
+                data.len()
+            );
+        }
+        // What follows a piece in the file is one with it, and nothing takes no piece.
+        let mut data = FileData::new();
+        for start in [0, 32, 64, 96] {
+            data.add(&file, start..start + 32);
+            data.add(&file, 5..5);
+        }
+        assert!(matches!(&data, FileData::InFile { pieces, length: 128 } if pieces.len() == 1));
     }
 
     #[test]
@@ -8009,5 +8268,443 @@ pub(crate) mod tests {
             Err(Error::Read { .. })
         ));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What no reader of a document sees of its pictures: the files below hold it in every
+    /// place that a file has for it.
+    const HIDDEN: &[u8] = b"taken by Ada Example near 12.34 N 56.78 E";
+
+    /// The PDF with the image of the file `data` on its page, and the stream of the image in it.
+    fn pdf_of(data: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let image = Image::from_bytes(data).unwrap_or_else(|err| panic!("{err}"));
+        let mut doc = crate::Document::new();
+        let (at, side) = (crate::Pt(0.0), crate::Pt(90.0));
+        doc.add_page(crate::PageSize::A4)
+            .unwrap()
+            .draw_image(&image, at, at, side, side)
+            .unwrap();
+        let object = image.object_bytes(1, Compression::Flate).swap_remove(0);
+        let start = object.windows(7).position(|w| w == b"stream\n").unwrap() + 7;
+        let stream = object[start..object.len() - b"\nendstream".len()].to_vec();
+        (doc.to_bytes().unwrap(), stream)
+    }
+
+    /// A segment of a JPEG file with the marker `code`.
+    fn jpeg_segment(code: u8, parts: &[&[u8]]) -> Vec<u8> {
+        let body = parts.concat();
+        let length = u16::try_from(body.len() + 2).unwrap().to_be_bytes();
+        [&[0xFF, code][..], &length, &body].concat()
+    }
+
+    /// Where the segments of the JPEG file `file` start, and its end of image.
+    fn jpeg_segments(file: &[u8]) -> Vec<usize> {
+        let mut at = 2;
+        let mut found = Vec::new();
+        while at < file.len() {
+            found.push(at);
+            let code = file[at + 1];
+            if code == 0xD9 {
+                break;
+            }
+            at += 2 + usize::from(u16::from_be_bytes([file[at + 2], file[at + 3]]));
+            while code == 0xDA
+                && at < file.len()
+                && (file[at] != 0xFF || matches!(file[at + 1], 0x00 | 0xD0..=0xD7))
+            {
+                at += 1;
+            }
+        }
+        found
+    }
+
+    /// JPEG files that hold nothing but what a decoder needs, coded in every way: with one, three
+    /// and four components, and with a JFIF header, Adobe's segment, both or none.
+    fn plain_jpeg_files() -> Vec<Vec<u8>> {
+        let jfif = jpeg_segment(0xE0, &[b"JFIF\0\x01\x02\x01\0\x48\0\x48\0\0"]);
+        let adobe = |transform: u8| jpeg_segment(0xEE, &[b"Adobe\0\x64\0\0\0\0", &[transform]]);
+        let heads = [
+            (1, vec![jfif.clone()]),
+            (3, vec![]),
+            (3, vec![jfif.clone(), adobe(1)]),
+            (4, vec![adobe(2)]),
+        ];
+        let mut files = Vec::new();
+        for (components, head) in heads {
+            for file in crate::jpeg::tests::files((20, 17), components) {
+                files.push([&file[..2], &head.concat(), &file[2..]].concat());
+            }
+        }
+        files
+    }
+
+    #[test]
+    fn a_jpeg_file_that_holds_nothing_hidden_goes_in_byte_for_byte() {
+        for file in plain_jpeg_files() {
+            assert!(pdf_of(&file).1 == file);
+            // One that ends early gets no end of image that it does not have.
+            for end in [file.len() - 2, file.len() - 5] {
+                assert!(pdf_of(&file[..end]).1 == file[..end]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_data_of_a_jpeg_file_is_not_copied() {
+        for (components, pieces) in [(1, 4), (3, 4)] {
+            for file in crate::jpeg::tests::files((200, 170), components) {
+                // A segment that is left out before each other one, and a thumbnail.
+                let head = jpeg_segment(0xE0, &[b"JFIF\0\x01\x02\x01\0\x48\0\x48\0\0", HIDDEN]);
+                let end = file.len() - 2;
+                let with = [
+                    &file[..2],
+                    &head,
+                    &file[2..end],
+                    &jpeg_segment(0xFE, &[HIDDEN]),
+                ];
+                let with = [&with.concat(), &file[end..]].concat();
+                let read = |file: &[u8]| match read_jpeg(file).map(|read| read.data) {
+                    Ok(FileData::InFile { pieces, length }) => (pieces.len(), length),
+                    _ => panic!("copied"),
+                };
+                assert_eq!(read(&file), (2, file.len()));
+                assert_eq!(read(&with), (pieces + 2, file.len() + 18));
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_segments_of_a_jpeg_file_hide_stays_out_of_the_pdf() {
+        let coding: Vec<u8> = HIDDEN.iter().flat_map(|&byte| [16, byte]).collect();
+        let hidden = [
+            ("EXIF", jpeg_segment(0xE1, &[b"Exif\0\0MM\0\x2A", HIDDEN])),
+            (
+                "XMP",
+                jpeg_segment(0xE1, &[b"http://ns.adobe.com/xap/1.0/\0", HIDDEN]),
+            ),
+            ("JFXX", jpeg_segment(0xE0, &[b"JFXX\0\x10", HIDDEN])),
+            (
+                "an ICC profile",
+                jpeg_segment(0xE2, &[b"ICC_PROFILE\0\x01\x01", HIDDEN]),
+            ),
+            ("a list of images", jpeg_segment(0xE2, &[b"MPF\0", HIDDEN])),
+            (
+                "Photoshop's data",
+                jpeg_segment(0xED, &[b"Photoshop 3.0\08BIM", HIDDEN]),
+            ),
+            ("another APP0", jpeg_segment(0xE0, &[b"JFIF", HIDDEN])),
+            ("another APP14", jpeg_segment(0xEE, &[b"Adob", HIDDEN])),
+            ("a comment", jpeg_segment(0xFE, &[HIDDEN])),
+            ("a height", jpeg_segment(0xDC, &[&[0, 17], HIDDEN])),
+            ("arithmetic coding", jpeg_segment(0xCC, &[&coding])),
+            ("fill", vec![0xFF; 5]),
+            ("a marker alone", [b"\xFF\x01", HIDDEN].concat()),
+            ("a restart marker", [b"\xFF\xD3", HIDDEN].concat()),
+        ];
+        for file in plain_jpeg_files() {
+            let all = jpeg_segments(&file);
+            for (what, hidden) in &hidden {
+                // Right after coded data a restart marker belongs to it.
+                let after_scan = |at: usize| {
+                    all.iter()
+                        .rfind(|&&other| other < at)
+                        .is_some_and(|&other| file[other + 1] == 0xDA)
+                };
+                let places: Vec<usize> = all
+                    .iter()
+                    .copied()
+                    .filter(|&at| *what != "a restart marker" || !after_scan(at))
+                    .collect();
+                let mut with = file.clone();
+                for &at in places.iter().rev() {
+                    with.splice(at..at, hidden.iter().copied());
+                }
+                assert!(matches!(*what, "fill" | "arithmetic coding") || holds(&with, HIDDEN));
+                let (pdf, stream) = pdf_of(&with);
+                assert!(stream == file, "{what}");
+                assert!(!holds(&pdf, HIDDEN), "{what}");
+                // Without an end of image too.
+                let end = file.len() - 2;
+                let mut with = file[..end].to_vec();
+                for &at in places.iter().rev().filter(|&&at| at < end) {
+                    with.splice(at..at, hidden.iter().copied());
+                }
+                assert!(pdf_of(&with).1 == file[..end], "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_jpeg_file_that_ends_between_its_scans_gets_no_end_of_image() {
+        // Viewers draw what the scans before have, but not all of them the same if the file has
+        // an end of image there.
+        let hidden = jpeg_segment(0xFE, &[HIDDEN]);
+        for file in plain_jpeg_files() {
+            let scans = jpeg_segments(&file)
+                .into_iter()
+                .filter(|&at| file[at + 1] == 0xDA);
+            for scan in scans.skip(1) {
+                let table = jpeg_segment(0xDD, &[&[0, 1]]);
+                for (after, kept) in [
+                    (&hidden[..], &b""[..]),
+                    (&hidden[..9], b""),
+                    (&hidden[..3], b""),
+                    (&table, &table),
+                ] {
+                    let ended = [&file[..scan], after].concat();
+                    assert!(pdf_of(&ended).1 == [&file[..scan], kept].concat());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_follows_a_jpeg_image_in_its_file_stays_out_of_the_pdf() {
+        for file in plain_jpeg_files() {
+            // A second image, as cameras and depth pictures put one there, and other data.
+            for after in [&[&file[..], HIDDEN].concat()[..], HIDDEN, b"\0\0\xFF\xD9"] {
+                let (pdf, stream) = pdf_of(&[&file[..], after].concat());
+                assert!(stream == file);
+                assert!(!holds(&pdf, HIDDEN));
+            }
+        }
+    }
+
+    #[test]
+    fn jfif_and_adobe_segments_go_into_the_pdf_without_thumbnails_and_other_bytes() {
+        let file = &crate::jpeg::tests::files((20, 17), 3)[0];
+        let with = |segments: &[Vec<u8>]| [&file[..2], &segments.concat(), &file[2..]].concat();
+        let jfif = b"JFIF\0\x01\x02\x01\0\x48\0\x48";
+        let adobe = b"Adobe\0\x64\0\0\0\0\x01";
+        let expected = with(&[
+            jpeg_segment(0xE0, &[jfif, &[0, 0]]),
+            jpeg_segment(0xEE, &[adobe]),
+        ]);
+        // A thumbnail of 14 × 1 pixels, one whose bytes are missing, bytes after no thumbnail;
+        // and bytes after Adobe's segment.
+        for (thumbnail, more) in [
+            ([&[14, 1], HIDDEN].concat(), HIDDEN),
+            (vec![14, 1], b""),
+            ([&[0, 0], HIDDEN].concat(), b"x"),
+        ] {
+            let (pdf, stream) = pdf_of(&with(&[
+                jpeg_segment(0xE0, &[jfif, &thumbnail]),
+                jpeg_segment(0xEE, &[adobe, more]),
+            ]));
+            assert!(stream == expected);
+            assert!(!holds(&pdf, HIDDEN));
+        }
+        // Too short for libjpeg to take colours from: like any other application data.
+        let short = with(&[
+            jpeg_segment(0xE0, &[jfif, &[0]]),
+            jpeg_segment(0xEE, &[&adobe[..11]]),
+        ]);
+        assert!(pdf_of(&short).1 == *file);
+    }
+
+    #[test]
+    fn the_coded_data_of_a_jpeg_file_goes_into_the_pdf_as_it_is() {
+        let single = restarted(3, &[&[1, 2, 3]], 1, b"");
+        let three = restarted(3, &[&[1], &[2], &[3]], 1, b"");
+        let comment = jpeg_segment(0xFE, &[HIDDEN]);
+        for (file, scans) in [(single, 1), (three, 3)] {
+            for scan in 0..scans {
+                // Markers that libjpeg skips where it expects a restart marker.
+                for skipped in [&b"\xFF\x02ab"[..], b"\xFF\xBF\0\x04ab", b"\xFF\x01\xFF\0"] {
+                    let with = before_restart(&file, scan, skipped);
+                    assert!(pdf_of(&with).1 == with, "{skipped:02X?}");
+                    // It has no end of image if the file ends there.
+                    let at = with.windows(skipped.len()).position(|w| w == skipped);
+                    let ended = &with[..at.unwrap() + skipped.len()];
+                    assert!(pdf_of(ended).1 == ended, "{skipped:02X?}");
+                }
+            }
+            // More restart markers than the scans expect, up to the next marker.
+            let ends: Vec<usize> = (2..file.len())
+                .filter(|&at| file[at] == 0xFF && matches!(file[at + 1], 0xD9 | 0xDA))
+                .filter(|&at| file[at - 1] == 0x3F)
+                .collect();
+            assert_eq!(ends.len(), scans);
+            let more = b"\xFF\xD3\x3F\xFF\xFF\xD4\x3F";
+            let (mut with, mut hiding) = (file.clone(), file.clone());
+            for &at in ends.iter().rev() {
+                with.splice(at..at, more.iter().copied());
+                hiding.splice(at..at, [more, &comment[..]].concat());
+            }
+            let (pdf, stream) = pdf_of(&hiding);
+            assert!(stream == with);
+            assert!(!holds(&pdf, HIDDEN));
+        }
+        // Where the last two restart markers are to come, D1 and D2, libjpeg stops at D3.
+        let file = restarted(3, &[&[1, 2, 3]], 1, b"");
+        let at = file.windows(2).position(|w| w == b"\xFF\xD1").unwrap();
+        let early = [&file[..at], b"\xFF\xD3", &file[at + 2..]].concat();
+        assert!(pdf_of(&early).1 == early);
+    }
+
+    #[test]
+    fn a_jpeg_file_keeps_the_segments_that_libjpeg_fails_on() {
+        // Without them viewers would draw another picture, or one where they draw none.
+        let values = |values: &[u8]| jpeg_segment(0xCC, &[values]);
+        let read = [
+            values(b""),
+            values(&[0, 0x10, 15, 0xFF, 16, 0x05, 31, 0xFE]),
+            values(&[3, 0x22]),
+        ];
+        let broken = [
+            values(&[32, 0x10]),
+            values(&[0, 0x01]),
+            values(&[15, 0xEF]),
+            values(&[0, 0x10, 0]),
+            b"\xFF\xCC\0\0".to_vec(),
+            b"\xFF\xCC\0\x01".to_vec(),
+        ];
+        for file in plain_jpeg_files() {
+            for &at in &jpeg_segments(&file) {
+                let with = |segment: &[u8]| [&file[..at], segment, &file[at..]].concat();
+                // After the only scan of a sequential file nothing is read.
+                let scans = jpeg_segments(&file);
+                let scans = scans.iter().filter(|&&at| file[at + 1] == 0xDA);
+                let last = file[at + 1] == 0xD9 && scans.count() == 1;
+                for segment in &read {
+                    assert!(pdf_of(&with(segment)).1 == file, "{segment:02X?}");
+                }
+                for segment in &broken {
+                    let stream = pdf_of(&with(segment)).1;
+                    let kept = if last { file.clone() } else { with(segment) };
+                    assert!(stream == kept, "{segment:02X?}");
+                }
+            }
+        }
+        // The file ends in a table after a scan of several, or in what is no table.
+        let progressive = &crate::jpeg::tests::files((20, 17), 3)
+            .into_iter()
+            .find(|file| file.windows(2).any(|w| w == b"\xFF\xC2"))
+            .unwrap();
+        let end = progressive.len() - 2;
+        for table in [0xC4, 0xCC, 0xDA, 0xDB, 0xDD] {
+            for rest in [&b""[..], b"\0", b"\0\x09", b"\0\x09\0\x01\x02"] {
+                let ended = [&progressive[..end], &[0xFF, table], rest].concat();
+                assert!(pdf_of(&ended).1 == ended, "{table:02X} {rest:02X?}");
+            }
+        }
+        for other in [0xE1, 0xEE, 0xDC, 0xFE] {
+            let ended = [&progressive[..end], &[0xFF, other, 0, 99], HIDDEN].concat();
+            assert!(pdf_of(&ended).1 == progressive[..end], "{other:02X}");
+        }
+    }
+
+    /// PNG images that go into a PDF with the filtered rows of the file: grey, colour and
+    /// palette, up to 16 bits, some with an alpha that is made from their colours.
+    fn plain_png_images() -> Vec<Png> {
+        let mut images = Vec::new();
+        for (color_type, bits, transparency) in [
+            (0, 1, None),
+            (0, 8, Some(vec![0, 7])),
+            (0, 16, None),
+            (2, 8, None),
+            (2, 16, Some(vec![0; 6])),
+            (3, 4, None),
+            (3, 8, Some(vec![255, 128, 0])),
+        ] {
+            images.push(Png {
+                transparency,
+                ..Png::new(19, 11, color_type, bits)
+            });
+        }
+        images
+    }
+
+    #[test]
+    fn what_is_below_a_png_image_in_its_file_stays_out_of_the_pdf() {
+        for png in plain_png_images() {
+            let rows = png.rows();
+            let stream = compress_to_vec_zlib(&rows, 6);
+            // Rows of the picture that the header cuts off, one byte of them, or none.
+            let below = [&HIDDEN.repeat(9)[..], &HIDDEN[..1], b""];
+            for (below, after) in below.into_iter().flat_map(|b| [(b, HIDDEN), (b, b"")]) {
+                let whole = compress_to_vec_zlib(&[&rows, below].concat(), 6);
+                let data = [&whole, after].concat();
+                for length in [data.len(), data.len() / 2 + 1, whole.len(), 7, 1] {
+                    let what = (png.color_type, png.bits, below.len(), after.len(), length);
+                    let (pdf, written) = pdf_of(&png.encode_split(&data, length));
+                    assert!(
+                        decompress_to_vec_zlib(&written).unwrap() == rows,
+                        "{what:?}"
+                    );
+                    assert!(!holds(&pdf, HIDDEN), "{what:?}");
+                    // Not compressed again unless something is in the way.
+                    assert!(!below.is_empty() || written == stream, "{what:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_png_image_is_refused_whose_data_ends_in_its_checksum() {
+        let png = Png::new(19, 11, 2, 8);
+        let stream = compress_to_vec_zlib(&png.rows(), 6);
+        let end = stream.len();
+        let mut wrong = [&stream, HIDDEN].concat();
+        wrong[end - 1] ^= 1;
+        for data in [&stream[..end - 1], &stream[..end - 4], &wrong] {
+            let err = error(png.encode_with(data));
+            assert!(
+                err.starts_with("image data is damaged: the PNG image data is damaged"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rows_of_a_png_image_that_are_compressed_again_take_the_allowance_of_the_document() {
+        let png = Png::new(300, 200, 2, 8);
+        let flat = Png {
+            pixels: vec![vec![7, 7, 7]; 300 * 200],
+            filter: 0,
+            ..png.clone()
+        };
+        let file = |png: &Png, below: &[u8], after: &[u8]| {
+            let stream = compress_to_vec_zlib(&[&png.rows(), below].concat(), 6);
+            png.encode_with(&[&stream, after].concat())
+        };
+        let read = |file: Vec<u8>, allowance: &mut ImageAllowance| {
+            Image::from_bytes_within(file, allowance).map(|_| ())
+        };
+        // A file gives room and work for its own length, and what follows its stream takes none.
+        let nothing = ImageAllowance {
+            left: 0,
+            pixels: 0,
+            ..ImageAllowance::default()
+        };
+        read(file(&png, HIDDEN, b""), &mut nothing.clone()).unwrap();
+        read(file(&flat, b"", HIDDEN), &mut nothing.clone()).unwrap();
+        // One that is short for its pixels has the work of compressing them only from the
+        // document.
+        let err = read(file(&flat, HIDDEN, b""), &mut nothing.clone()).unwrap_err();
+        assert!(matches!(err, Error::DecodedImagesTooLarge { .. }), "{err}");
+        let mut allowance = ImageAllowance::default();
+        read(file(&flat, HIDDEN, b""), &mut allowance).unwrap();
+        assert!(allowance.pixels < ImageAllowance::PIXELS);
+        assert_eq!(allowance.left, ImageAllowance::DEFAULT);
+        // Its alpha has the room that the rows leave of what its data gives.
+        let two = Png {
+            pixels: vec![vec![0]; 2000 * 1000],
+            palette: Some(vec![9; 6]),
+            transparency: Some(vec![128, 255]),
+            filter: 0,
+            ..Png::new(2000, 1000, 3, 1)
+        };
+        let stream = compress_to_vec_zlib(&[&two.rows(), HIDDEN].concat(), 6);
+        let image = Image::from_bytes_within(two.encode_with(&stream), &mut allowance).unwrap();
+        let Encoding::Png {
+            data: PngData::Compressed(rows),
+            alpha: Some(alpha),
+            ..
+        } = &image.inner.encoding
+        else {
+            panic!("{image:?}");
+        };
+        let over = rows.room() + alpha.data.room() - ImageAllowance::TIMES * stream.len();
+        assert_eq!(allowance.left, ImageAllowance::DEFAULT - over);
     }
 }

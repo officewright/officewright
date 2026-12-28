@@ -196,9 +196,9 @@ impl CutAllowance {
         }
     }
 
-    /// Leaves of the room only what is left up to [`together`](Self::together) beside images
-    /// whose files take `files` bytes, those of them that the PDF holds whole `whole`, and those
-    /// that only parts are cut out of `cut`.
+    /// Leaves of the room only what is left up to [`together`](Self::together) beside images that
+    /// take `files` bytes of memory with their files, of which the PDF holds `whole` bytes of whole
+    /// images, and that only parts are cut out of files of `cut` bytes.
     pub(crate) fn beside(&mut self, files: usize, whole: usize, cut: usize) {
         let parts = cut.saturating_mul(self.by_byte.1);
         let taken = files.saturating_add(whole).saturating_add(parts);

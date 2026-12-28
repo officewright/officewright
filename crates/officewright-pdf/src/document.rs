@@ -275,8 +275,8 @@ impl Document {
 
     /// Sets how the file stores page content, embedded fonts, and the samples and soft
     /// masks of images decoded from PNG files or made of pixels: [`Compression::Flate`]
-    /// unless set otherwise. JPEG files, and PNG files that go into the PDF as they are,
-    /// keep their own compression either way.
+    /// unless set otherwise. JPEG files, and the rows of PNG files that go into the PDF as
+    /// they are, are compressed either way.
     ///
     /// ```
     /// use officewright_pdf::{Compression, Font, PageSize, Pt, StandardFont, text_to_pdf};
@@ -678,8 +678,9 @@ impl Document {
         let mut parts_of: HashMap<*const u8, Vec<usize>> = HashMap::new();
         // The object of the whole image of a file, and its size.
         let mut whole_of: HashMap<*const u8, (usize, (u32, u32))> = HashMap::new();
-        // The bytes of the files that are in the document whole, and in parts alone.
-        let (mut whole, mut in_parts) = (0_usize, 0_usize);
+        // The bytes of the images that are in the document whole, in memory with their files and
+        // in the PDF, and those of the files that are in it in parts alone.
+        let (mut held, mut whole, mut in_parts) = (0_usize, 0_usize, 0_usize);
         for (index, image) in images.iter().enumerate() {
             let image = image.borrow();
             if let Some(file) = image.file_to_cut() {
@@ -688,7 +689,9 @@ impl Document {
                 let first = first_objects.get(index).copied().unwrap_or_default();
                 let size = (image.width(), image.height());
                 if whole_of.insert(file, (first, size)).is_none() {
-                    whole = whole.saturating_add(image.file_len());
+                    let (in_memory, in_pdf) = image.whole_len();
+                    held = held.saturating_add(in_memory);
+                    whole = whole.saturating_add(in_pdf);
                 }
             }
         }
@@ -700,7 +703,7 @@ impl Document {
             }
         }
         let mut allowance = self.image_allowance.clone();
-        allowance.beside(whole.saturating_add(in_parts), whole, in_parts);
+        allowance.beside(held.saturating_add(in_parts), whole, in_parts);
         let by_byte = allowance.room_by_byte();
         let mut uncut = Vec::new();
         let mut images: Vec<Option<I>> = images.into_iter().map(Some).collect();
