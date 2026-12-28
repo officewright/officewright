@@ -69,7 +69,7 @@ use officewright_core::Pt;
 
 use super::{
     Content, EPSILON, Flowed, FramePart, Page, PageSink, Pager, Walk, page_box,
-    report_list_formats, space_laid_above, stack_space, trailing_space,
+    report_glyphs_past_edge, report_list_formats, space_laid_above, stack_space, trailing_space,
 };
 use crate::display::{DisplayItem, Float, PageBox, Painting, Point};
 use crate::error::Result;
@@ -1567,8 +1567,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     if let Some(gap) = gap {
                         gap.lay(items);
                     }
-                    painting.paint_with_space_before(lines, at, space, items);
+                    painting.paint_with_space_before(lines.clone(), at, space, items);
                     floats.extend(painting.floats);
+                    let drawn = layout.lines.get(lines).unwrap_or(&[]);
+                    report_glyphs_past_edge(
+                        self.fonts,
+                        &part.location,
+                        drawn,
+                        (at.y.0, page.height),
+                    );
                 }
                 (FramePart::Table(drawn, _), _) => {
                     let mut table = drawn.items.clone();

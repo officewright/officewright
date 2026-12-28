@@ -13,17 +13,18 @@ use officewright_core::Pt;
 use crate::breaks::{
     BreakMap, Opportunity, PLACEHOLDER_BREAK, PLACEHOLDER_MARK, PLACEHOLDER_OBJECT, PLACEHOLDER_TAB,
 };
+use crate::display::rise_at;
 use crate::fonts::Fonts;
 use crate::ir::{
     Alignment, BreakKind, CompatFlag, CompatMode, Document, Inline, LevelAlignment, LineSpacing,
-    Paragraph, RunStyleId, TabKind, TabLeader,
+    Paragraph, RunStyle, RunStyleId, TabKind, TabLeader,
 };
-use crate::itemize::{InlinePath, Item, Itemized, TextRun, report_shaped, request};
+use crate::itemize::{InlinePath, Item, Itemized, TextRun, drawn_size, report_shaped, request};
 use crate::metrics::{LineMetrics, TypoRule, line_metrics};
 use crate::report::{Location, ReportKind};
 use crate::shape::{ShapedRun, Shaper, ShapingFace};
 use crate::tabs::{Stop, TabStops};
-use crate::wrap::{self, Around};
+use crate::wrap::{self, Around, Kept};
 
 /// Where the baseline of a line of exact height is, as a share of the height from its
 /// top: Word's renders of `E-line-exact.docx` (Calibri 11 in lines of 8, 12, 20 and 30
@@ -112,7 +113,8 @@ enum PastEnd {
     /// an end stop past it is taken at the end; in table cells and text boxes too, a
     /// hypothesis until a Word render.
     Wrap,
-    /// Before mode 15: a start stop of the paragraph's own past the end is taken.
+    /// Before mode 15: a start stop of the paragraph's own past the end is taken, but not
+    /// one over a floating object the line meets ([`Breaker::objects_past_end`]).
     Take,
     /// Before mode 15, in a table cell or a text box, or in a part of a line that ends at
     /// a floating object, and a list label's tab in every mode: the tab reaches the end.
@@ -150,6 +152,12 @@ pub(crate) struct Line {
     /// its fonts add.
     pub(crate) ascent: Pt,
     pub(crate) descent: Pt,
+    /// How far the line's lowest glyph reaches below its baseline, negative when all of
+    /// them are above it: each run's descent at the size it is drawn at, less its rise
+    /// (its position, a superscript's rise), which the height of the line does not take;
+    /// the list label's too, which adds none to that height. What draws no glyphs, such as
+    /// a tab without a leader, counts only on a line of nothing else: its descent then.
+    pub(crate) glyph_descent: Pt,
     /// How far what the line holds reaches above its baseline with the leading its fonts
     /// add: the top of the line but for the room its line spacing adds.
     pub(crate) natural_top: Pt,
@@ -171,6 +179,9 @@ pub(crate) struct Line {
     /// The parts of the column that floating objects beside the line leave it, from left
     /// to right, which narrow its edges; empty where none is beside it.
     pub(crate) parts: Vec<Part>,
+    /// The floating objects the line meets past its end, from the start edge of the column
+    /// across, where a tab takes no stop ([`Breaker::objects_past_end`]).
+    pub(crate) objects: Vec<(Pt, Pt)>,
 }
 
 impl Line {
@@ -184,6 +195,15 @@ impl Line {
         self.parts.iter().map(|part| part.room).collect()
     }
 
+    /// What a layout that keeps the line as it is needs of it (`Around::kept`).
+    pub(crate) fn kept(&self) -> Kept {
+        Kept {
+            above: self.above,
+            rooms: self.rooms(),
+            objects: self.objects.clone(),
+        }
+    }
+
     /// The pieces of each of the line's parts, from left to right: all of them, for a line
     /// that is not in parts.
     pub(crate) fn part_pieces(&self) -> impl Iterator<Item = &[Piece]> {
@@ -195,15 +215,16 @@ impl Line {
     }
 
     /// Whether the line wraps: it ends where what follows does not fit, or its text goes
-    /// on from one of its parts to the next.
+    /// on from one of its parts to a later one, the parts it leaves empty where what would
+    /// start them does not fit there included: its last part that holds pieces is not its
+    /// first.
     pub(crate) fn wraps(&self) -> bool {
         self.end == LineEnd::Wrap
             || self
                 .parts
                 .iter()
-                .filter(|part| !part.pieces.is_empty())
-                .count()
-                > 1
+                .rposition(|part| !part.pieces.is_empty())
+                .is_some_and(|last| last > 0)
     }
 }
 
@@ -477,6 +498,9 @@ pub(crate) struct Breaker<'p, 'f, 'b> {
     /// Whether a later part of the same line follows the part being fitted, which then
     /// stays empty where what starts it does not fit (`Breaker::fit`).
     part_follows: bool,
+    /// The floating objects the line being fitted meets past its end, from the start edge
+    /// of the column across ([`Breaker::objects_past_end`]).
+    objects: Vec<(Pt, Pt)>,
     /// Whether the paragraph is in a text box.
     in_box: bool,
 }
@@ -525,6 +549,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             around,
             room: None,
             part_follows: false,
+            objects: Vec::new(),
             in_box,
         };
         breaker.scales = breaker.measure_items();
@@ -853,7 +878,35 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 break;
             }
         }
+        self.report_drawn(&lines);
         lines
+    }
+
+    /// Reports what could not be shaped as its face asks in the text that `lines` draw
+    /// shaped apart from its run: the hyphen of a soft hyphen a line ends at, and a piece
+    /// shaped again at the cut a line ends at (`Breaker::settle`). Such text has fewer
+    /// characters than its run, so the bound on the glyphs of a character can refuse it
+    /// although the run was kept. Only the text a line draws is reported: `fit` measures
+    /// the hyphen at every soft hyphen it passes, and a piece shaped again may be undone
+    /// (#408). The pieces of the runs themselves were reported where they were shaped,
+    /// which this repeats to no effect.
+    fn report_drawn(&mut self, lines: &[Line]) {
+        for piece in lines.iter().flat_map(|line| &line.pieces) {
+            let (PieceKind::Text { item, run, .. } | PieceKind::Hyphen { item, run, .. }) =
+                &piece.kind
+            else {
+                continue;
+            };
+            if run.nominal().is_none() && run.replaced_glyphs() == 0 {
+                continue;
+            }
+            let Some(Item::Text(text_run)) = self.itemized.items.get(*item) else {
+                continue;
+            };
+            if let Some(face) = text_run.face.and_then(|id| self.fonts.face(id)) {
+                report_shaped(self.fonts, &face, run, self.location);
+            }
+        }
     }
 
     /// The line from unit `start`, the paragraph's `first` or not, fitted, aligned and of
@@ -890,9 +943,12 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         // The cuts that shaped the units at the end of a part again: those of the line
         // before stay, those of a round given up are undone, the last first.
         let mut splices = Vec::new();
-        if let Some((above, rooms)) = around.kept.get(index) {
+        if let Some(kept) = around.kept.get(index) {
+            self.objects.clone_from(&kept.objects);
+            let rooms = &kept.rooms;
             let (end, mut line, last) = self.row(rooms, (start, first), &mut splices, &mut make);
-            line.above = *above;
+            line.above = kept.above;
+            line.objects.clone_from(&kept.objects);
             return (end, line, last);
         }
         let (column, top) = (around.origin.0, y.unwrap_or(around.origin.1));
@@ -911,10 +967,21 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 .iter()
                 .map(|&(from, to)| (Pt(from - column), Pt(to - column)))
                 .collect();
+            self.objects =
+                self.objects_past_end(around.exclusions, column, top + room.above, height);
             let (end, mut line, last) = self.row(&rooms, (start, first), &mut splices, &mut make);
             line.above = Pt(room.above);
+            line.objects.clone_from(&self.objects);
             tallest = tallest.max(line.height.0);
-            let settled = wrap::room(around.exclusions, top, line.height.0, edges) == room;
+            // The objects past the line's end are those of its own height too (#741):
+            // one it meets only at the height it takes leaves its room as it is.
+            let settled = wrap::room(around.exclusions, top, line.height.0, edges) == room
+                && self.objects_past_end(
+                    around.exclusions,
+                    column,
+                    top + room.above,
+                    line.height.0,
+                ) == self.objects;
             round += 1;
             if settled || round > WRAP_ROUNDS {
                 if !settled {
@@ -1256,7 +1323,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                     } else {
                         PastEnd::Reach
                     };
-                    cursor.tab(&self.tabs, right, rule);
+                    cursor.tab(&self.tabs, right, rule, &self.objects);
                     if from.0 <= right.0 + EPSILON && cursor.x.0 > right.0 + EPSILON {
                         beyond.get_or_insert(index);
                     }
@@ -1413,7 +1480,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// that ends at a floating object, short of the end the column and the paragraph's end
     /// indent give the line ([`Breaker::ends_at_object`]), takes no stop past it,
     /// and the tab reaches its end, so that the text after it goes on in the next part
-    /// instead of over the object (#663): a hypothesis until Word renders it (#662).
+    /// instead of over the object (#663): a hypothesis until Word renders it (#662). So does
+    /// a tab to a stop over a floating object the line meets past its end, where it has no
+    /// part that ends at the object ([`Breaker::objects_past_end`], #741).
     fn past_end(&self) -> PastEnd {
         if self.document.settings().compat_mode() >= CompatMode::Word2013 {
             PastEnd::Wrap
@@ -1424,11 +1493,48 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         }
     }
 
+    /// The end the column and the paragraph's end indent give its lines, from the start
+    /// edge of the column.
+    fn indent_end(&self) -> f64 {
+        self.width.0 - self.paragraph.props().indent().end().0
+    }
+
     /// Whether the line's current part ends at a floating object, short of the end the
     /// column and the paragraph's end indent give the line.
     fn ends_at_object(&self) -> bool {
-        let end = self.width.0 - self.paragraph.props().indent().end().0;
+        let end = self.indent_end();
         self.room.is_some_and(|(_, to)| to.0 < end - EPSILON)
+    }
+
+    /// The floating objects of `exclusions` that a line `height` high from `y` down the
+    /// page meets past the end the column and the paragraph's end indent give it, each from
+    /// its left edge to its right, distances included, from the start edge of the column,
+    /// at `column` across the page. Before Word 2013, where the line has no part that ends
+    /// at an object ([`Breaker::ends_at_object`]), a tab takes no start stop past its end
+    /// that lies over one of them, but reaches the line's end, so that the text after it
+    /// goes on the next line instead of over the object (#741), as in a part that ends at
+    /// an object ([`PastEnd::Reach`]): a hypothesis until Word renders a stop over an
+    /// object (#662). None where a tab takes no stop past the end: from Word 2013 on, in
+    /// table cells and in text boxes.
+    fn objects_past_end(
+        &self,
+        exclusions: &[wrap::Exclusion],
+        column: f64,
+        y: f64,
+        height: f64,
+    ) -> Vec<(Pt, Pt)> {
+        if self.document.settings().compat_mode() >= CompatMode::Word2013
+            || self.cell
+            || self.in_box
+        {
+            return Vec::new();
+        }
+        let end = column + self.indent_end();
+        exclusions
+            .iter()
+            .filter(|exclusion| exclusion.meets(y, y + height) && exclusion.right > end + EPSILON)
+            .map(|exclusion| (Pt(exclusion.left - column), Pt(exclusion.right - column)))
+            .collect()
     }
 
     /// Whether a tab at `x` goes to a start stop past `end`, the end of the line.
@@ -1507,10 +1613,10 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         Some((item, self.shape_alone(run, hyphen)?))
     }
 
-    /// `text` shaped on its own in the face and style of `run`, with what could not be
-    /// shaped as the face asks reported: text shaped apart from its run has fewer
-    /// characters, so the bound on the glyphs of a character can refuse it although the
-    /// run was kept.
+    /// `text` shaped on its own in the face and style of `run`. What could not be shaped
+    /// as the face asks is reported where a line draws it ([`report_drawn`]).
+    ///
+    /// [`report_drawn`]: Self::report_drawn
     fn shape_alone(&mut self, run: &TextRun, text: &str) -> Option<Arc<ShapedRun>> {
         let face = self.fonts.face(run.face?)?;
         let style = self
@@ -1518,9 +1624,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             .run_style(run.style)
             .cloned()
             .unwrap_or_default();
-        let shaped = self.shaper.shape(&face, text, &request(run, &style));
-        report_shaped(self.fonts, &face, &shaped, self.location);
-        Some(shaped)
+        Some(self.shaper.shape(&face, text, &request(run, &style)))
     }
 
     /// The width of all of `run`, shaped text of item `item` that is one cluster (the
@@ -1705,7 +1809,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 } else {
                     PastEnd::Reach
                 };
-                let (x, width, leader) = cursor.tab(&self.tabs, right, rule);
+                let (x, width, leader) = cursor.tab(&self.tabs, right, rule, &self.objects);
                 pieces.push(Piece {
                     x,
                     width,
@@ -1778,6 +1882,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             width: Pt(content_end.0 - left.0),
             ascent: Pt(0.0),
             descent: Pt(0.0),
+            glyph_descent: Pt(0.0),
             natural_top: Pt(0.0),
             height: Pt(0.0),
             baseline: Pt(0.0),
@@ -1786,6 +1891,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             overflow: fit.overflow,
             above: Pt(0.0),
             parts: Vec::new(),
+            objects: Vec::new(),
         }
     }
 
@@ -1977,29 +2083,35 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 PieceKind::Text { item, .. } if *item < label_end => {
                     label = true;
                     let metrics = self.text_metrics(*item);
-                    extent.add(no_descent(metrics), self.position(*item));
+                    let glyphs = self.glyph_descent(*item);
+                    extent.add(no_descent(metrics), self.position(*item), glyphs);
                 }
                 PieceKind::Text { item, .. } => {
                     text = true;
                     let metrics = self.text_metrics(*item);
-                    extent.add(metrics, self.position(*item));
+                    let glyphs = self.glyph_descent(*item);
+                    extent.add(metrics, self.position(*item), glyphs);
                 }
-                // A tab in a symbol font gives its line no height of its own: Word keeps a line
-                // of Calibri text with a tab in Officewright Test Symbol as tall as one
-                // without it (`E-tab-leader-no-underscore.docx`, cases 01 to 05, #687).
-                // Whether a tab in another font or size than its text is left out too is open
-                // until a Word render (#740), and so is the height of a line that holds such a
-                // tab alone: the empty line's, as nothing else gives it one.
-                PieceKind::Tab { item, .. } => {
+                // A tab gives its line no height of its own, whatever its font and size, with a
+                // leader or without one, and a line of tabs alone is as tall as an empty line
+                // (`E-tab-line-height.docx`, cases 01 to 15, in mode 15; #687, #801; the same
+                // in the other modes is a hypothesis until a Word render). The dots of a
+                // leader still count for how far down the line draws. A tab of the list label
+                // keeps the label's height, which has the same font: a hypothesis until a
+                // Word render.
+                PieceKind::Tab { item, leader } => {
                     let style = item_style(self.itemized, *item)
                         .filter(|&style| !self.style_is_symbol(style));
                     if let Some(style) = style {
-                        let metrics = self.style_metrics(style);
                         if *item < label_end {
                             label = true;
-                            extent.add(no_descent(metrics), Pt(0.0));
-                        } else {
-                            extent.add(metrics, Pt(0.0));
+                            let metrics = no_descent(self.style_metrics(style));
+                            extent.add_undrawn(metrics);
+                        }
+                        // The glyphs of a leader are raised with the tab's text.
+                        if *leader != TabLeader::None {
+                            let glyphs = self.leader_descent(style);
+                            extent.glyphs = extent.glyphs.max(glyphs);
                         }
                     }
                 }
@@ -2015,8 +2127,10 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                         objects.push(self.style_metrics(style));
                         extent.raise(height.0);
                     } else if let Some(style) = item_style(self.itemized, *item) {
+                        // The mark of a note's reference, whose number is text of its own,
+                        // or a note separator's rule, which is above the baseline.
                         let metrics = self.style_metrics(style);
-                        extent.add(metrics, Pt(0.0));
+                        extent.add_undrawn(metrics);
                     }
                 }
             }
@@ -2036,11 +2150,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         if !text && objects.is_empty() {
             let broken = !breaks.is_empty();
             for metrics in breaks {
-                extent.add(metrics, Pt(0.0));
+                extent.add_undrawn(metrics);
             }
             if last || extent.empty || (label && !broken) {
                 let metrics = self.style_metrics(self.paragraph.mark());
-                extent.add(metrics, Pt(0.0));
+                extent.add_undrawn(metrics);
             }
         }
         // A line of inline objects alone is as tall as the tallest of them, and no lower than
@@ -2064,7 +2178,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 let leading = if no_leading { 0.0 } else { metrics.leading.0 };
                 least = least.max(metrics.ascent.0 + metrics.descent.0 + leading);
                 if extent.objects <= metrics.ascent.0 {
-                    extent.add(metrics, Pt(0.0));
+                    extent.add_undrawn(metrics);
                 }
             }
         }
@@ -2114,6 +2228,11 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         };
         line.ascent = Pt(extent.ascent);
         line.descent = Pt(extent.descent);
+        line.glyph_descent = Pt(if extent.glyphs.is_finite() {
+            extent.glyphs
+        } else {
+            extent.descent
+        });
         line.natural_top = Pt(top);
         line.height = Pt(height);
         line.baseline = Pt(baseline);
@@ -2163,6 +2282,32 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             Some(face) => line_metrics(face.face(), size, TypoRule::default()),
             None => no_font(size),
         }
+    }
+
+    /// How far the glyphs of text item `item` reach below the line's baseline: the descent
+    /// of its face at the size it is drawn at, less the rise it is drawn with
+    /// (`display::rise_at`). A subscript's comes to that of its full size, but for the half
+    /// points its drop is rounded to.
+    fn glyph_descent(&mut self, item: usize) -> f64 {
+        let Some(Item::Text(run)) = self.itemized.items.get(item) else {
+            return 0.0;
+        };
+        let style = self
+            .document
+            .run_style(run.style)
+            .cloned()
+            .unwrap_or_default();
+        let face = run.face.and_then(|id| self.fonts.face(id));
+        drawn_descent(&style, face.as_deref(), (run.size, run.formatted_size))
+    }
+
+    /// How far the glyphs of the leader of a tab in run style `id` reach below the line's
+    /// baseline, as [`glyph_descent`](Self::glyph_descent) gives it for text of that style.
+    fn leader_descent(&mut self, id: RunStyleId) -> f64 {
+        let style = self.document.run_style(id).cloned().unwrap_or_default();
+        let (face, formatted) = self.style_face(id);
+        let drawn = drawn_size(&style, formatted, false);
+        drawn_descent(&style, face.as_deref(), (drawn, formatted))
     }
 
     /// How far text item `item` is raised (positive) or lowered by its position
@@ -2242,6 +2387,21 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     }
 }
 
+/// How far glyphs of `style` and `face` reach below the baseline of their line: the descent
+/// of the face at `drawn`, the size they are drawn at, less their rise, which goes by
+/// `formatted`, the size their formatting gives.
+fn drawn_descent(
+    style: &RunStyle,
+    face: Option<&ShapingFace>,
+    (drawn, formatted): (Pt, Pt),
+) -> f64 {
+    let metrics = face.map_or_else(
+        || no_font(drawn),
+        |face| line_metrics(face.face(), drawn, TypoRule::default()),
+    );
+    metrics.descent.0 - rise_at(style, formatted, face)
+}
+
 /// Line spacing in words, for the report.
 fn describe(spacing: LineSpacing) -> String {
     match spacing {
@@ -2287,6 +2447,9 @@ struct Extent {
     /// leading: a hypothesis until a Word render.
     objects: f64,
     empty: bool,
+    /// How far the lowest glyph or inline object reaches below the baseline
+    /// ([`Line::glyph_descent`]), minus infinity before any.
+    glyphs: f64,
 }
 
 impl Default for Extent {
@@ -2299,18 +2462,28 @@ impl Default for Extent {
             leading: 0.0,
             objects: 0.0,
             empty: true,
+            glyphs: f64::NEG_INFINITY,
         }
     }
 }
 
 impl Extent {
-    /// Adds text with `metrics`, raised by `shift`.
-    fn add(&mut self, metrics: LineMetrics, shift: Pt) {
+    /// Adds what gives the line room of `metrics` and draws no glyphs: a tab without a
+    /// leader, a break, the paragraph mark, the mark of a note's reference. How far down
+    /// the line draws stays as it is.
+    fn add_undrawn(&mut self, metrics: LineMetrics) {
+        self.add(metrics, Pt(0.0), f64::NEG_INFINITY);
+    }
+
+    /// Adds text with `metrics`, raised by `shift`, whose glyphs reach `glyphs` below the
+    /// baseline.
+    fn add(&mut self, metrics: LineMetrics, shift: Pt, glyphs: f64) {
         self.ascent = self.ascent.max(metrics.ascent.0 + shift.0);
         self.letters = self.letters.max(metrics.ascent.0 + shift.0);
         self.descent = self.descent.max(metrics.descent.0 - shift.0);
         self.top = self.top.max(metrics.ascent.0 + shift.0 + metrics.leading.0);
         self.leading = self.leading.max(metrics.leading.0);
+        self.glyphs = self.glyphs.max(glyphs);
         self.empty = false;
     }
 
@@ -2318,6 +2491,7 @@ impl Extent {
     fn raise(&mut self, height: f64) {
         self.ascent = self.ascent.max(height);
         self.objects = self.objects.max(height);
+        self.glyphs = self.glyphs.max(0.0);
         self.empty = false;
     }
 
@@ -2503,11 +2677,18 @@ impl Cursor {
     ///   modes 12 and 14 do; and that in table cells and text boxes, which the renders do
     ///   not show and where the text would run past the cell or the box, none is taken;
     ///   and that none is taken past the end of a part of a line that ends at a floating
-    ///   object, where the text would be drawn over the object (#663).
+    ///   object, nor one over `objects`, the floating objects the line meets past its end,
+    ///   where the text would be drawn over the object (#663, #741).
     ///
     /// A stop at the end itself is within the line: Word's render of `cv-en-compact.docx`
     /// ends the text of an end tab at the right margin.
-    fn tab(&mut self, tabs: &TabStops, end: Pt, past_end: PastEnd) -> (Pt, Pt, TabLeader) {
+    fn tab(
+        &mut self,
+        tabs: &TabStops,
+        end: Pt,
+        past_end: PastEnd,
+        objects: &[(Pt, Pt)],
+    ) -> (Pt, Pt, TabLeader) {
         if let Some(pending) = self.pending.take() {
             self.x = Pt(pending.start.0 + pending.width() + pending.text);
         }
@@ -2528,7 +2709,13 @@ impl Cursor {
                     position: end,
                     ..stop
                 })
-            } else if past_end == PastEnd::Take && stop.kind == TabKind::Start && !stop.automatic {
+            } else if past_end == PastEnd::Take
+                && stop.kind == TabKind::Start
+                && !stop.automatic
+                && !objects.iter().any(|&(from, to)| {
+                    stop.position.0 > from.0 - EPSILON && stop.position.0 < to.0 - EPSILON
+                })
+            {
                 Some(stop)
             } else {
                 None
@@ -2963,6 +3150,99 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_hyphen_measured_but_not_drawn_is_not_reported() {
+        use crate::testing::{with_hyphen, with_multiplied_a, with_soft_hyphen};
+        // Issue #408: the hyphen of `a_hyphen_shaped_nominally_on_its_own_is_reported`,
+        // which its face's layout tables cannot shape, is measured at the soft hyphen
+        // between `ÁÁ` and `ÁÁ`, here on one line of 100 pt and in the widths of a table
+        // cell's content, but drawn nowhere: nothing is reported.
+        let font = with_multiplied_a(with_soft_hyphen(with_hyphen(minimal())), 33);
+        let make = |style| {
+            vec![
+                Inline::text("ÁÁ", style),
+                Inline::soft_hyphen(style),
+                Inline::text("ÁÁ", style),
+            ]
+        };
+        let (layout, messages) = lay_in(font.clone(), make, ParagraphProps::default(), 100.0);
+        assert_eq!(widths(&layout), [24.0]);
+        assert!(messages.is_empty(), "{messages:?}");
+        let book = book(vec![font]);
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0)),
+        );
+        let paragraph = Paragraph::new(style).with_inlines(make(style));
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let (min, max) = crate::paragraph::content_widths(
+            &document,
+            (&paragraph, None),
+            (&mut fonts, &mut shaper),
+            &Location::default(),
+            None,
+        );
+        // The narrowest is `ÁÁ` and its hyphen, which was measured.
+        assert_eq!((min, max), (Pt(18.0), Pt(24.0)));
+        assert!(fonts.into_report().is_empty());
+    }
+
+    #[test]
+    fn a_piece_shaped_again_and_undone_is_not_reported() {
+        use crate::testing::{with_multiplied_a, with_table};
+        // Issue #408: the `A` of `a_piece_shaped_nominally_again_at_a_break_is_reported`
+        // shaped again at a cut after the space, which its face's layout tables cannot
+        // shape on its own, and the cut undone, as `Breaker::refit` undoes one a line gives
+        // up: the line drawn holds the run as first shaped, and nothing is reported. As
+        // first shaped, the `A` is 33 glyphs of 6 pt kerned 1 pt closer to the space: the
+        // run is 259.5 pt wide, and fits in 300.
+        let kern: Vec<u8> = [0u16, 1, 0, 20, 1, 1, 6, 0, 0, 1, 2, 0xFF9C]
+            .iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect();
+        let font = with_table(with_multiplied_a(minimal(), 33), b"kern", &kern);
+        let book = book(vec![font]);
+        let mut document = Document::default();
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Test"))
+                .with_size(Pt(10.0))
+                .with_kern_min(Some(Pt(1.0))),
+        );
+        let paragraph = Paragraph::new(style).with_inlines([Inline::text("ÁÁÁÁÁÁÁÁÁÁ A", style)]);
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let location = Location::default();
+        let itemized =
+            crate::itemize::itemize(&document, paragraph.inlines(), &mut fonts, &location);
+        let shaped =
+            crate::itemize::shape_runs(&document, &itemized, &mut fonts, &mut shaper, &location);
+        let input = Input {
+            document: &document,
+            paragraph: &paragraph,
+            width: Pt(300.0),
+            location: &location,
+            cell: false,
+            around: None,
+            in_box: false,
+        };
+        let mut breaker = Breaker::new(input, &itemized, &shaped, &mut fonts, &mut shaper);
+        // Ten units of `Á`, the space and the `A`: the cut before the `A` shapes it again.
+        assert_eq!(breaker.units.len(), 12);
+        assert_eq!(breaker.settle(0, 11, LineEnd::Wrap), 11);
+        let splice = breaker.splice.take().expect("the cut shaped again");
+        breaker.undo(splice, 11);
+        let lines = breaker.lines();
+        assert_eq!(
+            lines.iter().map(|line| line.width.0).collect::<Vec<_>>(),
+            [259.5]
+        );
+        assert!(fonts.into_report().is_empty());
+    }
+
     fn text(text: &'static str) -> impl Fn(RunStyleId) -> Vec<Inline> {
         move |style| vec![Inline::text(text, style)]
     }
@@ -3329,13 +3609,13 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_in_a_symbol_font_gives_its_line_no_height() {
+    fn a_tab_gives_its_line_no_height_in_any_font() {
         use crate::metrics::{TypoRule, line_metrics};
         use crate::testing::{face, renamed, with_symbol_cmap};
         // #687: Word keeps a line of Calibri text with a tab in Officewright Test Symbol as
         // tall as one without it (`E-tab-leader-no-underscore.docx`, cases 01 to 05). A tab
         // at 20 pt in Symb, a symbol font, before "A" at 10 pt in the test font: the line is
-        // as tall as the text. A tab at 20 pt in the test font still makes it taller.
+        // as tall as the text. A tab at 20 pt in the test font alike (#801).
         let symbol = renamed(with_symbol_cmap(minimal()), "Officewright Symb");
         let book = book(vec![minimal(), symbol]);
         let height = |tab_family: &str| -> f64 {
@@ -3368,9 +3648,69 @@ mod tests {
         let text = line_metrics(&face(minimal()), Pt(10.0), TypoRule::default());
         let alone = text.ascent.0 + text.leading.0 + text.descent.0;
         assert!((height("Officewright Symb") - alone).abs() < 1e-9);
-        assert!(height("Officewright Test") > alone + 1.0);
+        assert!((height("Officewright Test") - alone).abs() < 1e-9);
         // Review of #760: Wingdings, a symbol font that is not installed here, alike.
         assert!((height("Wingdings") - alone).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_line_of_tabs_alone_is_as_tall_as_an_empty_one() {
+        use crate::ir::VerticalPosition;
+        use crate::metrics::{TypoRule, line_metrics};
+        use crate::testing::face;
+        // Word's render of `E-tab-line-height.docx`, cases 13 to 15 (#801): a line that holds
+        // only a tab is as tall as an empty line of the paragraph's mark. Here the mark has
+        // 10 pt and the tab 20; with a dot leader the line draws as far down as its dots.
+        let book = book(vec![minimal()]);
+        let line = |leader: TabLeader, vertical: VerticalPosition, typed: bool| {
+            let mut document = Document::default();
+            let mut style = |size, vertical| {
+                document.add_run_style(
+                    RunStyle::default()
+                        .with_fonts(RunFonts::new("Officewright Test"))
+                        .with_size(Pt(size))
+                        .with_vertical(vertical),
+                )
+            };
+            let mark = style(10.0, VerticalPosition::Baseline);
+            let tab = style(20.0, vertical);
+            let stop = crate::ir::TabStop::default().with_position(Pt(100.0));
+            let props = ParagraphProps::default().with_tabs([stop.with_leader(leader)]);
+            let paragraph = Paragraph::new(mark)
+                .with_props(props)
+                .with_inlines([if typed {
+                    Inline::text("A", tab)
+                } else {
+                    Inline::tab(tab)
+                }]);
+            let mut fonts = Fonts::new(&book);
+            let mut shaper = Shaper::new();
+            let location = Location::default();
+            let layout = lay_out(
+                &document,
+                &paragraph,
+                Pt(200.0),
+                &mut fonts,
+                &mut shaper,
+                &location,
+            );
+            let line = layout.lines.first().expect("a line");
+            (line.height.0, line.glyph_descent.0)
+        };
+        let of = |size| line_metrics(&face(minimal()), Pt(size), TypoRule::default());
+        let (mark, tab) = (of(10.0), of(20.0));
+        let empty = mark.ascent.0 + mark.leading.0 + mark.descent.0;
+        let (height, glyphs) = line(TabLeader::None, VerticalPosition::Baseline, false);
+        assert!((height - empty).abs() < 1e-9, "{height}");
+        assert!((glyphs - mark.descent.0).abs() < 1e-9, "{glyphs}");
+        let (height, glyphs) = line(TabLeader::Dot, VerticalPosition::Baseline, false);
+        assert!((height - empty).abs() < 1e-9, "{height}");
+        assert!((glyphs - tab.descent.0).abs() < 1e-9, "{glyphs}");
+        // The dots of a subscript's leader are drawn as small as its text is, and reach as
+        // far down.
+        let (_, dots) = line(TabLeader::Dot, VerticalPosition::Subscript, false);
+        let (_, typed) = line(TabLeader::None, VerticalPosition::Subscript, true);
+        assert!((dots - typed).abs() < 1e-9, "{dots} {typed}");
     }
 
     #[test]
@@ -3716,7 +4056,7 @@ mod tests {
     fn lay_around(
         make: impl Fn(RunStyleId, RunStyleId) -> Vec<Inline>,
         exclusions: &[crate::wrap::Exclusion],
-        kept: Vec<(Pt, Vec<(Pt, Pt)>)>,
+        kept: Vec<Kept>,
     ) -> (ParagraphLayout, Vec<String>) {
         lay_around_with(ParagraphProps::default(), make, exclusions, kept)
     }
@@ -3726,7 +4066,7 @@ mod tests {
         props: ParagraphProps,
         make: impl Fn(RunStyleId, RunStyleId) -> Vec<Inline>,
         exclusions: &[crate::wrap::Exclusion],
-        kept: Vec<(Pt, Vec<(Pt, Pt)>)>,
+        kept: Vec<Kept>,
     ) -> (ParagraphLayout, Vec<String>) {
         let make = |small, big, _: &mut Document| make(small, big);
         lay_around_full((minimal(), props, make), exclusions, kept)
@@ -3741,7 +4081,7 @@ mod tests {
             impl FnOnce(RunStyleId, RunStyleId, &mut Document) -> Vec<Inline>,
         ),
         exclusions: &[crate::wrap::Exclusion],
-        kept: Vec<(Pt, Vec<(Pt, Pt)>)>,
+        kept: Vec<Kept>,
     ) -> (ParagraphLayout, Vec<String>) {
         let book = book(vec![font]);
         let mut document = Document::default();
@@ -3870,18 +4210,53 @@ mod tests {
         let make = |small, _| vec![Inline::text(words(30), small)];
         let (before, _) = lay_around(make, &object_from_30(), Vec::new());
         assert_eq!(widths(&before), [236.0, 236.0, 130.0, 130.0, 50.5]);
-        let kept: Vec<_> = before
-            .lines
-            .iter()
-            .take(3)
-            .map(|line| (line.above, line.rooms()))
-            .collect();
+        let kept: Vec<_> = before.lines.iter().take(3).map(Line::kept).collect();
         let (again, _) = lay_around(make, &[], kept);
         assert_eq!(again.lines.get(..3), before.lines.get(..3));
         let rooms: Vec<_> = again.lines.iter().map(Line::rooms).collect();
         let beside = vec![(Pt(110.0), Pt(260.0))];
         assert_eq!(rooms, [vec![], vec![], beside, vec![]]);
         assert_eq!(widths(&again), [236.0, 236.0, 130.0, 183.0]);
+    }
+
+    #[test]
+    fn a_line_laid_out_before_keeps_the_objects_it_met_past_its_end() {
+        use crate::ir::{TabKind, TabStop};
+
+        // In mode 12, an object from 265 to 275 across, past the column's end at 260, and a
+        // start stop at 270, over it (#741): the tab reaches the line's end, and the 2 words
+        // after it go on the next line. Laid out again with its first line kept and nothing
+        // to go around, the paragraph keeps that line as it was, the stop not taken, where
+        // it would take the stop and keep the word after it.
+        let props = ParagraphProps::default().with_tabs([TabStop::default()
+            .with_position(Pt(270.0))
+            .with_kind(TabKind::Start)]);
+        let make = |small, _| {
+            vec![
+                Inline::text(words(2), small),
+                Inline::tab(small),
+                Inline::text(words(2), small),
+            ]
+        };
+        let object = [crate::wrap::Exclusion {
+            top: 0.0,
+            bottom: 100.0,
+            left: 265.0,
+            right: 275.0,
+            side: Some(crate::ir::WrapSide::BothSides),
+            outline: None,
+        }];
+        let (before, _) = lay_around_with(props.clone(), make, &object, Vec::new());
+        assert_eq!(widths(&before), [260.0, 50.5]);
+        let first = before.lines.first().map(|line| line.objects.clone());
+        assert_eq!(first, Some(vec![(Pt(265.0), Pt(275.0))]));
+        let kept: Vec<_> = before.lines.iter().take(1).map(Line::kept).collect();
+        let (again, _) = lay_around_with(props.clone(), make, &[], kept);
+        assert_eq!(again.lines.get(..1), before.lines.get(..1));
+        assert_eq!(widths(&again), [260.0, 50.5]);
+        // Laid out with nothing to go around and no line kept, the tab takes the stop.
+        let (alone, _) = lay_around_with(props, make, &[], Vec::new());
+        assert_eq!(widths(&alone), [294.0, 24.0]);
     }
 
     /// An object from 100 to 160 across, from 0 to 100 down, wrapped square on both
@@ -4009,7 +4384,8 @@ mod tests {
     fn a_word_wider_than_a_part_goes_whole_to_a_later_part_and_is_cut_only_in_the_last() {
         // A part of 25 pt left of the object does not hold a word of six letters, 36 pt: it
         // stays empty, and the word starts the part right of the object whole, with the
-        // two words after it, where the line starts.
+        // two words after it, where the line starts. The line wraps from the empty part to
+        // the next, where Word would hyphenate (#671).
         let object = [crate::wrap::Exclusion {
             left: 25.0,
             ..object_in_the_middle()[0].clone()
@@ -4027,7 +4403,8 @@ mod tests {
                 .is_some_and(|part| part.pieces.is_empty())
         );
         assert_eq!((line.start, line.width), (Pt(160.0), Pt(89.0)));
-        assert!(!line.wraps());
+        assert_eq!(line.end, LineEnd::Paragraph);
+        assert!(line.wraps());
         assert!(messages.is_empty(), "{messages:?}");
         // A word of twenty letters, 120 pt, is wider than both parts: the left part stays
         // empty, and the right one, the line's last, takes what fits of it, 16 letters up
@@ -4239,13 +4616,8 @@ mod tests {
         // lays out the 4 words left on one line of the whole column.
         let make = |small, _| vec![Inline::text(words(10), small)];
         let (before, _) = lay_around(make, &object_in_the_middle(), Vec::new());
-        let kept: Vec<_> = before
-            .lines
-            .iter()
-            .take(1)
-            .map(|line| (line.above, line.rooms()))
-            .collect();
-        assert_eq!(kept.first().map(|kept| kept.1.len()), Some(2));
+        let kept: Vec<_> = before.lines.iter().take(1).map(Line::kept).collect();
+        assert_eq!(kept.first().map(|kept| kept.rooms.len()), Some(2));
         let (again, _) = lay_around(make, &[], kept);
         assert_eq!(again.lines.get(..1), before.lines.get(..1));
         let rooms: Vec<usize> = again.lines.iter().map(|line| line.parts.len()).collect();
@@ -4414,12 +4786,7 @@ mod tests {
         let above: Vec<f64> = layout.lines.iter().map(|line| line.above.0).collect();
         assert_eq!(above, [0.0, 0.0, 77.0, 0.0]);
         assert_eq!(layout.height(), Pt(4.0 * 11.5 + 77.0));
-        let kept = layout
-            .lines
-            .iter()
-            .take(3)
-            .map(|line| (line.above, line.rooms()))
-            .collect();
+        let kept = layout.lines.iter().take(3).map(Line::kept).collect();
         let (again, _) = lay_around(make, &[], kept);
         assert_eq!(again.lines.get(2).map(|line| line.above), Some(Pt(77.0)));
         assert_eq!(again.height(), layout.height());
