@@ -1059,17 +1059,17 @@ mod tests {
     }
 
     #[test]
-    fn a_list_label_leaves_a_low_picture_the_descent_of_its_run() {
+    fn a_list_label_stands_at_the_bottom_of_the_line_of_a_low_picture() {
         use crate::fonts::Fonts;
         use crate::ir::{
             ImageData, ImageFormat, Inline, InlineObject, Level, LevelTextPart, ListDefinition,
             ListInstance, ListItem, ObjectContent, Picture, RunFonts, RunStyle, Size, Suffix,
         };
         use crate::testing::{book, minimal};
-        // A picture 5 pt high in a run of 10 pt stands in an empty line of that run, ascent
-        // 9 pt and descent 2.5 pt, whatever the label before it: one of 10 pt changes nothing,
-        // one of 20 pt raises the line to its ascent, 18 pt (a hypothesis, as for text beside
-        // a taller label). The 20 pt mark adds nothing.
+        // A picture 5 pt high in a run of 10 pt stands at the bottom of an empty line of that
+        // run, ascent 9 pt and descent 2.5 pt, and so does the label before it: one of 10 pt
+        // changes nothing, one of 20 pt makes the line its ascent, 18 pt, with no descent
+        // below (E-label-picture-line, cases 1 and 13, #802). The 20 pt mark adds nothing.
         let book = book(vec![minimal()]);
         let mut document = Document::default();
         let style = |size: f64| {
@@ -1087,7 +1087,7 @@ mod tests {
             .with_suffix(Suffix::Tab);
         let list = document.add_list(ListDefinition::default().with_levels([level]));
         let instance = document.add_list_instance(ListInstance::new(list));
-        for (label, expected) in [(small, (11.5, 9.0)), (big, (20.5, 18.0))] {
+        for (label, expected) in [(small, (11.5, 11.5)), (big, (18.0, 18.0))] {
             let picture = InlineObject::new(
                 ObjectContent::Picture(Picture::new(image)),
                 Size::new(Pt(30.0), Pt(5.0)),
