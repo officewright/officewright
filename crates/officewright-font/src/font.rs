@@ -421,13 +421,20 @@ impl FontFace {
     /// The box that encloses the outline of `glyph` where it is drawn, measured from the
     /// glyph's origin: all zeros for a glyph that draws nothing, such as a space.
     ///
-    /// It is the box of the glyph's entry in the `glyf` table, moved so that its left edge is
-    /// at the left side bearing that the `hmtx` table gives, since that is where the outline is
-    /// drawn. In most fonts the two are the same. A composite glyph that takes the metrics of
-    /// one of its components is moved as that component is.
+    /// For TrueType outlines it is the box of the glyph's entry in the `glyf` table, moved so
+    /// that its left edge is at the left side bearing that the `hmtx` table gives, since that is
+    /// where the outline is drawn. In most fonts the two are the same. A composite glyph that
+    /// takes the metrics of one of its components is moved as that component is.
     ///
-    /// `None` if the face has no such glyph, if its entries cannot be read, and for a face
-    /// without a `glyf` table: the `CFF ` table says no boxes.
+    /// For CFF outlines it is the box of what the outline fills, up to where its curves turn,
+    /// rounded outwards to whole units and measured in the units of [`Self::units_per_em`] where
+    /// the font's matrices say other ones. A contour without any area fills nothing and is left
+    /// out. A face finds each box once, and its clones share it.
+    ///
+    /// `None` if the face has no such glyph or its outline cannot be read: also where a subset
+    /// could not hold it ([`Self::check_subset_glyph`]), where the font's matrices move it or
+    /// leave it no area, where it is past the numbers of a box, and where finding the boxes of
+    /// the face's CFF outlines has read as much of them as its checks may.
     ///
     /// ```
     /// use officewright_font::FontFace;
