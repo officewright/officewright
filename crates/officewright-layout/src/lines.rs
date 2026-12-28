@@ -2287,7 +2287,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// How far the glyphs of text item `item` reach below the line's baseline: the descent
     /// of its face at the size it is drawn at, less the rise it is drawn with
     /// (`display::rise_at`). A subscript's comes to that of its full size, but for the half
-    /// points its drop is rounded to.
+    /// points its drop is rounded to, or to less where its font's own offset ends the drop
+    /// before: 12 pt in Noto Sans at 48 pt, whose descent at that size is 14.06 pt.
     fn glyph_descent(&mut self, item: usize) -> f64 {
         let Some(Item::Text(run)) = self.itemized.items.get(item) else {
             return 0.0;

@@ -770,7 +770,10 @@ impl Builder<'_, '_, '_> {
         }
     }
 
-    /// The size text of `style` is drawn at in the face of `choice` ([`drawn_size`]).
+    /// The size text of `style` is drawn at in the face of `choice` ([`drawn_size`]). That a
+    /// character another face draws, since the style's own lacks it, takes the size that face
+    /// recommends, so that one superscript can have two sizes, is a hypothesis: no reference of
+    /// Word shows one.
     fn size_in(&mut self, choice: Choice, style: &RunStyle, formatted: Pt, small: bool) -> Pt {
         // Only a superscript or a subscript takes its size from the face.
         let face = choice
@@ -2057,6 +2060,11 @@ mod tests {
         // round to 5.5 (a hypothesis until a Word render).
         let superscript = style.with_vertical(crate::ir::VerticalPosition::Superscript);
         assert_eq!(drawn_size(&superscript, Pt(11.0), true, None), Pt(6.0));
+        // So it is with the size a face recommends, 0.6 in the test font: 9, then 5.4 rounded
+        // to 5.5, where 0.6 of the full size would round to 6.5.
+        let face = crate::testing::face(minimal());
+        let drawn = drawn_size(&superscript, Pt(11.0), true, Some(&face));
+        assert_eq!(drawn, Pt(5.5));
     }
 
     #[test]
@@ -2432,6 +2440,29 @@ mod tests {
         // One of the families that stand in for a font that is not installed.
         let missing = vec![with_family(with_period(minimal()), "Liberation Sans")];
         assert_eq!(size(missing, 0xF02E), [(".".to_owned(), 12.0)]);
+        // That family lacks the period here, and a third font draws it, at its own size.
+        let elsewhere = vec![
+            with_family(minimal(), "Liberation Sans"),
+            with_family(with_period(half.clone()), "Officewright Zzzz"),
+        ];
+        assert_eq!(size(elsewhere, 0xF02E), [(".".to_owned(), 10.0)]);
+    }
+
+    #[test]
+    fn a_superscript_character_is_drawn_at_the_size_of_the_fallback_face_that_draws_it() {
+        use crate::testing::{patched, with_period};
+        // The test font recommends superscripts of 0.6 of the text's size and has no period;
+        // the font that has it recommends half.
+        let half = patched(minimal(), b"OS/2", 20, &500i16.to_be_bytes());
+        let mut setup = Setup::new(vec![
+            minimal(),
+            renamed(with_period(half), "Officewright Zzzz"),
+        ]);
+        let style = plain(TEST).with_size(Pt(20.0));
+        let style = setup.style(style.with_vertical(VerticalPosition::Superscript));
+        let (itemized, _, families) = setup.run(&[Inline::text("A.", style)]);
+        assert_eq!(families, [TEST, "Officewright Zzzz"]);
+        assert_eq!(runs(&itemized), [("A", "A", 12.0), (".", ".", 10.0)]);
     }
 
     #[test]

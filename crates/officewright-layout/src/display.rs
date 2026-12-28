@@ -1502,6 +1502,8 @@ impl Painting<'_, '_, '_> {
         let choice = self.fonts.choose(&family, bold, italic);
         let face = choice.face.and_then(|id| self.fonts.face(id));
         let shaping = face.as_deref().map(ShapingFace::face);
+        // A leader another font draws, since the tab's own lacks its character, keeps the size
+        // the tab's font recommends: a hypothesis, no reference of Word shows one.
         let size = drawn_size(&style, formatted, false, shaping);
         let raised = baseline - rise_at(&style, formatted, face.as_deref());
         let underline_at =
