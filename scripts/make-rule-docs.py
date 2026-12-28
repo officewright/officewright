@@ -17237,6 +17237,8 @@ def para_border_bar_mirror() -> Doc:
 # of exactly 14 pt without space or widow control. The text that a page may cut is of numbered
 # words, a letter and three digits, so that a page shows with which word it starts; each case has
 # a letter of its own and a section of its own on a new page. A page of 20 lines holds 280 pt.
+# Tied rows: #1031; the rest of a note on a page of another width: #1033; nested tables: #512;
+# objects in cells: #1032, a floating table in one: #933.
 EXACT_14 = spacing(before=0, after=0, line=("exact", 14))
 TWENTY_LINES = {"size": (PAGE_W, 20 * 280 + 2 * MARGIN)}
 
