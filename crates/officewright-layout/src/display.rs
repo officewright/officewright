@@ -261,8 +261,8 @@ pub(crate) fn stack(items: Vec<DisplayItem>, mut floats: Vec<Float>) -> Vec<Disp
 /// `E-anchor-column-character` cases 03 to 05). A picture aligned against its paragraph
 /// has its top at the paragraph's top, centred or aligned bottom as well as aligned top
 /// (`E-anchor-paragraph-line` cases 03 to 05, anchored in the first of five lines, which
-/// are taller than the picture); that it does so too in a paragraph shorter than the
-/// picture, or anchored in a later line, is a hypothesis, as no reference shows it.
+/// are taller than the picture; `E-anchor-paragraph-align`, anchored in the third and the
+/// fifth of five lines, and in a paragraph of one line, shorter than the picture).
 ///
 /// Hypotheses until Word renders the rule documents of #314: down, the inside margin is
 /// the top one on odd pages and the bottom one on even pages, as across (ST_RelFromV and
@@ -723,7 +723,9 @@ impl Painting<'_, '_, '_> {
     /// (`E-autospacing`, `E-autospacing-nohtml`; #823). Hypotheses until a Word render: the
     /// lower one's where its space before is the larger of two that are not 0; that borders
     /// that differ leave the space white; and the same in table cells, notes, text boxes,
-    /// headers and footers.
+    /// headers and footers; and that
+    /// a difference in the first-line indent alone leaves it white too, as the references
+    /// show differing start indents only.
     ///
     /// The fill of that space lies behind what the paragraph above draws there, such as
     /// its bar tabs and the descenders that reach below a line of exact height, so it is

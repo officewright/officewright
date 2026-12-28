@@ -27,7 +27,9 @@ pub(crate) const MIN_LINK: f64 = 0.01;
 /// spaces that hang at the end; down, the line's box, from its top to its bottom
 /// (`E-link-boxes`), on the first of `lines` from as far above it as `space_before` of the
 /// paragraph's space before is laid out there (`E-textbox-vml-inline-contexts` cases 04 and
-/// 05, #821), but where the line goes below a floating object, which no render shows; nor
+/// 05, #821): only the part of the space before that goes past the space after of the
+/// paragraph above, so none where that is as large, and with it the room of a top border,
+/// hypotheses both, as no render shows them. Not so where the line goes below a floating object, which no render shows; nor
 /// does one show table cells and text boxes, whose painters give no `space_before`. A
 /// bookmark marks the line's start edge and its top on the line that holds what follows
 /// it, or on the paragraph's last line when nothing does, a hypothesis for a line below its
