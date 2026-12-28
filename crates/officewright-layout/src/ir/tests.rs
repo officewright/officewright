@@ -1054,6 +1054,62 @@ fn font_sizes_and_border_distances_are_clamped_to_words_limits() {
 }
 
 #[test]
+fn the_size_of_a_check_box_is_a_length_within_the_limits_of_font_sizes() {
+    let holding = |size: Option<Pt>, in_field: bool| {
+        document_with(|style| {
+            let mut inline = Inline::check_box(true, size, style);
+            if in_field {
+                let field = Field::new(FieldKind::Page, style);
+                inline = field.with_result([inline]).into();
+            }
+            vec![Paragraph::new(style).with_inlines([inline]).into()]
+        })
+    };
+    for (in_field, place) in [
+        (false, "sections[0].blocks[0].inlines[0].size"),
+        (true, "sections[0].blocks[0].inlines[0].result[0].size"),
+    ] {
+        for (size, problem) in [
+            (f64::NAN, "NaN is not a finite length"),
+            (-1.0, "-1 pt is negative"),
+        ] {
+            let document = holding(Some(Pt(size)), in_field);
+            assert_eq!(invalid(&document), format!("{place}: {problem}"));
+        }
+        for size in [None, Some(Pt(1.0)), Some(Pt(1638.5))] {
+            let mut document = holding(size, in_field);
+            assert!(document.validate().is_ok(), "{size:?}");
+            assert_clamp_leaves_alone(&mut document, "a check box");
+        }
+        for (size, kept) in [(0.0, "1"), (0.5, "1"), (2000.0, "1638.5")] {
+            let mut document = holding(Some(Pt(size)), in_field);
+            assert!(document.validate().is_ok(), "{size}");
+            assert_eq!(
+                entries(&document.clamp()),
+                [format!(
+                    "{place}: font size {size} pt is outside Word's range of 1 to 1638.5 pt and \
+                     becomes {kept} pt"
+                )]
+            );
+            assert!(document.clamp().is_empty());
+        }
+    }
+    // Its formatting is one of the document's.
+    let mut other = Document::default();
+    other.add_run_style(RunStyle::default());
+    let style = other.add_run_style(RunStyle::default());
+    let document = document_with(|mark| {
+        let inlines = [Inline::check_box(false, None, style)];
+        vec![Paragraph::new(mark).with_inlines(inlines).into()]
+    });
+    assert!(
+        invalid(&document).starts_with("sections[0].blocks[0].inlines[0].style: "),
+        "{}",
+        invalid(&document)
+    );
+}
+
+#[test]
 fn defaults_are_what_a_document_means_when_it_says_nothing() {
     // ECMA-376 Part 1, §17.3.1.44: widow control is on unless something turns it off.
     assert!(ParagraphProps::default().widow_control());

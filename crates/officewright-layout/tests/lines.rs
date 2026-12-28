@@ -1259,6 +1259,66 @@ fn a_tab_after_text_that_ends_at_a_stop_goes_to_the_next_stop() -> TestResult {
 }
 
 #[test]
+fn check_boxes_take_the_room_and_the_line_height_word_gives_them() -> TestResult {
+    // E-form-fields.docx: each case is a label line in Calibri 11 pt and a line of "Before",
+    // the box and "after", in the size of the case.
+    let book = book()?;
+    let word = word_lines("E-form-fields")?;
+    let single = LineSpacing::Multiple(1.0);
+    let exact = LineSpacing::Exact(Pt(12.0));
+    // The case, the size of its text and of its box, and its line spacing.
+    let cases = [
+        (2, 11.0, None, single),
+        (3, 11.0, None, single),
+        (12, 8.0, None, single),
+        (15, 20.0, None, single),
+        (17, 11.0, Some(10.0), single),
+        (19, 11.0, Some(20.0), single),
+        (25, 11.0, None, exact),
+        (26, 11.0, Some(20.0), exact),
+        (27, 20.0, None, exact),
+    ];
+    for (case, size, own, spacing) in cases {
+        let at = word
+            .iter()
+            .position(|line| line.text.starts_with(&format!("Case {case:02}:")))
+            .ok_or("no such case")?;
+        let line = word.get(at + 1).ok_or("no line of the case")?;
+        let starts: Vec<f64> = line.words.iter().map(|word| word.1).collect();
+        let (document, style) = calibri(size);
+        let inlines = vec![
+            Inline::text("Before ", style),
+            Inline::check_box(case == 3, own.map(Pt), style),
+            Inline::text(" after", style),
+        ];
+        let props = ParagraphProps::default().with_spacing(Spacing::default().with_line(spacing));
+        let ours = lay_out(&book, &document, &paragraph(style, props, inlines));
+        let [our_line] = ours.lines() else {
+            return Err(format!("case {case}: {} lines", ours.lines().len()).into());
+        };
+        let words: Vec<f64> = our_line.words().iter().map(|word| word.start()).collect();
+        assert_eq!((words.len(), starts.len()), (2, 2), "case {case}");
+        for (ours, word) in words.iter().zip(&starts) {
+            assert!(
+                (ours - (word - MARGIN)).abs() <= WORD_GRID,
+                "case {case}: {words:?}, Word's {starts:?} from {MARGIN}"
+            );
+        }
+        // From the label's line, which is exactly 12 pt high, to the next label's.
+        let next = word.get(at + 2).filter(|next| next.page == line.page);
+        let label = word.get(at).ok_or("no label")?;
+        let next = next.ok_or("no case after it on the page")?;
+        let height = next.top - label.top - 12.0;
+        assert!(
+            (our_line.height() - height).abs() <= 2.0 * GRID,
+            "case {case}: {} high, Word's {height}",
+            our_line.height()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_line_of_text_keeps_its_height_and_an_empty_line_has_the_mark_s() -> TestResult {
     use officewright_layout::ir::BreakClear;
 

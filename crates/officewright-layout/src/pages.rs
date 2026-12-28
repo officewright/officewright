@@ -4928,6 +4928,7 @@ fn item_of(piece: &crate::lines::Piece) -> usize {
         | PieceKind::Hyphen { item, .. }
         | PieceKind::Tab { item, .. }
         | PieceKind::Break { item }
+        | PieceKind::CheckBox { item }
         | PieceKind::Object { item, .. } => *item,
     }
 }

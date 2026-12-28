@@ -29,6 +29,7 @@
 
 mod autofit;
 mod breaks;
+mod check_box;
 #[cfg(feature = "pdf")]
 mod device;
 mod display;

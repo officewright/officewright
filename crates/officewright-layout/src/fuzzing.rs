@@ -817,7 +817,9 @@ pub fn lay_out(
                         tabs.push((piece.x.0, piece.x.0 + piece.width.0));
                         new_word = true;
                     }
-                    PieceKind::Break { .. } | PieceKind::Object { .. } => new_word = true,
+                    PieceKind::Break { .. }
+                    | PieceKind::CheckBox { .. }
+                    | PieceKind::Object { .. } => new_word = true,
                 }
             }
             Line {
@@ -894,6 +896,7 @@ fn piece_item(piece: &crate::lines::Piece) -> usize {
         | PieceKind::Hyphen { item, .. }
         | PieceKind::Tab { item, .. }
         | PieceKind::Break { item }
+        | PieceKind::CheckBox { item }
         | PieceKind::Object { item, .. } => *item,
     }
 }
