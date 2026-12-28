@@ -513,8 +513,8 @@ impl Player<'_> {
                 }
                 let bytes = field!(fields.take(count));
                 fields.take(count % 2);
-                // Distances that are not there, or not whole, are left to the font. With
-                // ETO_PDY each has one down after it, as in an EMF ([MS-EMF] 2.2.5).
+                // Distances that are not there, or not whole, are left to the font. Each may
+                // have one down after it, as in an EMF ([MS-EMF] 2.2.5).
                 let step = if options & DOWN_TOO == 0 { 1 } else { 2 };
                 let advances: Vec<f64> = std::iter::from_fn(|| fields.i16().map(f64::from))
                     .step_by(step)
