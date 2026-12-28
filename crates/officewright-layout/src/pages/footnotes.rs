@@ -64,7 +64,8 @@
 //!
 //! In a section of several columns, all this holds for each column as for a page: the notes
 //! of the lines in a column are at its foot, as wide as it, under a separator of its own,
-//! and what does not fit goes on at the foot of the next column. Hypotheses until a Word
+//! and what does not fit goes on at the foot of the next column, or of the first of the next
+//! page where a page break or a section start ends the page before. Hypotheses until a Word
 //! render (#785).
 
 use std::collections::{HashMap, HashSet};

@@ -1619,7 +1619,8 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
             let at_top = match start {
                 SectionStart::Continuous => true,
                 SectionStart::NextColumn => starts_area,
-                _ => position == 0 && fragment.area == 0,
+                // The columns before may hold the rest of a footnote alone.
+                _ => position == 0 && (fragment.area == 0 || document.has_notes()),
             };
             if starts_section && !at_top {
                 return Err(format!(

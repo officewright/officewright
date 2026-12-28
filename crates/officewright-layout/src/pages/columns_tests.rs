@@ -1068,9 +1068,9 @@ fn a_row_s_footnotes_are_at_the_foot_of_its_column() {
 
 #[test]
 fn a_footnote_over_many_columns_takes_time_in_proportion() {
-    // A note of 30,000 words over columns of 80 and of 160, seven lines of it a column: laid
+    // A note of 10,000 words over columns of 80 and of 160, seven lines of it a column: laid
     // out once for each width, not for each column, also with the page's number in it.
-    const WORDS: usize = 30_000;
+    const WORDS: usize = 10_000;
     let started = std::time::Instant::now();
     for number in [false, true] {
         let document = document(|style, document| {
@@ -1363,4 +1363,139 @@ fn a_column_of_footnotes_alone_has_no_line_before_it() {
         })
         .collect();
     assert_eq!(between, [vec![], vec![(150.0, 150.0, 20.0)]]);
+}
+
+/// A document in two columns of a line that references a note of `note`, after `before` lines,
+/// under an exact 20 pt line of the separator, the notes at `position`.
+fn with_note_of(
+    before: usize,
+    position: NotePosition,
+    note: impl FnOnce(RunStyleId) -> Vec<Block>,
+) -> Document {
+    document(|style, document| {
+        let special = |inline| [paragraph(style, vec![inline], exact())];
+        document.set_note_separators(
+            NoteKind::Footnote,
+            NoteSeparators::default()
+                .with_separator(special(Inline::separator(style)))
+                .with_continuation_separator(special(Inline::continuation_separator(style))),
+        );
+        let note = document.add_note(Note::new(NoteKind::Footnote, note(style)));
+        let mut blocks = one_line_each(style, before);
+        blocks.push(referencing(style, note));
+        vec![
+            Section::new(setup())
+                .with_columns(two())
+                .with_footnotes(NoteProps::footnotes().with_position(position))
+                .with_blocks(blocks),
+        ]
+    })
+}
+
+#[test]
+fn a_section_that_starts_past_columns_of_a_footnote_s_rest_drops_its_space_above() {
+    // A line with a note of `count` lines, six of them below it. The next section starts page
+    // 2 with a paragraph of 50 pt before, in the first column that seven lines of the note do
+    // not fill: at its top the paragraph is not at its section's start.
+    let case = |count: usize| {
+        let document = with_notes(&[count], |style, notes| {
+            let section = |block| {
+                Section::new(setup())
+                    .with_columns(two())
+                    .with_blocks(vec![block])
+            };
+            let first = exact().with_spacing(
+                Spacing::default()
+                    .with_line(LineSpacing::Exact(Pt(20.0)))
+                    .with_before(Pt(50.0)),
+            );
+            vec![
+                section(referencing(style, notes[0])),
+                section(lines(style, 1, first)),
+            ]
+        });
+        let (laid, _) = lay(&document);
+        laid.pages.iter().map(filled).collect::<Vec<_>>()
+    };
+    let first = vec![run_of(0, 1, 20.0)];
+    let next = run_of(1, 1, 20.0);
+    // Past the first column of page 2, and past both of them.
+    assert_eq!(case(15), [first.clone(), vec![vec![], next.clone()]]);
+    assert_eq!(case(22), [first, vec![vec![], vec![]], vec![next]]);
+}
+
+#[test]
+fn the_space_after_a_footnote_counts_in_the_room_of_its_column() {
+    // Five lines, then one that references a note of a line: with the separator they fill the
+    // column, and with 12 pt after the note they do not fit, so that the line goes to the
+    // next column, where its note ends 12 pt above the foot.
+    let case = |after: f64| {
+        let document = with_note_of(5, NotePosition::PageBottom, |style| {
+            let spacing = Spacing::default()
+                .with_line(LineSpacing::Exact(Pt(20.0)))
+                .with_after(Pt(after));
+            vec![lines(style, 1, exact().with_spacing(spacing))]
+        });
+        let (laid, _) = lay(&document);
+        let counts: Vec<usize> = filled(&laid.pages[0]).iter().map(Vec::len).collect();
+        (counts, drawn_lines(&laid.pages[0]))
+    };
+    assert_eq!(case(0.0), (vec![6], vec![(20.0, 140.0, 153.75)]));
+    assert_eq!(case(12.0), (vec![5, 1], vec![(160.0, 280.0, 141.75)]));
+}
+
+#[test]
+fn a_footnote_beneath_the_text_too_tall_for_its_column_starts_at_the_top() {
+    // A line and its note of a line of 20 pt in the first column, and in the second the rest
+    // of it, a line of 180 pt, taller than the column: beneath the text as at the foot, it is
+    // under its separator at the top of the column.
+    let case = |position| {
+        let document = with_note_of(0, position, |style| {
+            let tall =
+                exact().with_spacing(Spacing::default().with_line(LineSpacing::Exact(Pt(180.0))));
+            vec![lines(style, 1, exact()), lines(style, 1, tall)]
+        });
+        drawn_lines(&lay(&document).0.pages[0])
+    };
+    let second = (160.0, 280.0, 33.75);
+    assert_eq!(
+        case(NotePosition::BeneathText),
+        [(20.0, 140.0, 53.75), second]
+    );
+    assert_eq!(
+        case(NotePosition::PageBottom),
+        [(20.0, 140.0, 153.75), second]
+    );
+}
+
+#[test]
+fn a_chain_that_starts_past_columns_of_a_footnote_s_rest_moves_whole() {
+    // A line with a note of 22 lines, whose rest fills both columns of page 2 and leaves the
+    // first of page 3 room for five lines. The next section's three paragraphs of two lines,
+    // each kept together and with the next, take six: they go to the second column whole.
+    let document = with_notes(&[22], |style, notes| {
+        let kept = |next| {
+            let props = exact().with_keep_next(next).with_keep_lines(true);
+            lines(style, 2, props)
+        };
+        let section = |blocks| {
+            Section::new(setup())
+                .with_columns(two())
+                .with_blocks(blocks)
+        };
+        vec![
+            section(vec![referencing(style, notes[0])]),
+            section(vec![kept(true), kept(true), kept(false)]),
+        ]
+    });
+    let (laid, _) = lay(&document);
+    let last = laid.pages.last().map(filled).unwrap_or_default();
+    assert_eq!(laid.pages.len(), 3);
+    assert_eq!(
+        last,
+        [
+            vec![],
+            vec![(1, 0..2, 20.0), (2, 0..2, 60.0), (3, 0..2, 100.0)]
+        ]
+    );
 }

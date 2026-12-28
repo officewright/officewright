@@ -238,6 +238,12 @@ impl Document {
         self.entry(id.document, id.index, &self.notes, |counts| counts.notes)
     }
 
+    /// Whether it has any footnote or endnote.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn has_notes(&self) -> bool {
+        !self.notes.is_empty()
+    }
+
     /// Sets the lines that separate the notes of a kind from the text.
     pub fn set_note_separators(&mut self, kind: NoteKind, separators: NoteSeparators) {
         match kind {

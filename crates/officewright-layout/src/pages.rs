@@ -1751,8 +1751,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 self.next_area(index)?;
                 Ok(true)
             }
-            // Else it is a next-page start, in a section of one column too. Hypothesis until
-            // a Word render (`E-section-next-column.docx`).
+            // Else it is a next-page start: Word's render of `E-section-next-column.docx`
+            // shows it for sections of one column, and for others it is a hypothesis (#785).
             _ => {
                 self.new_page(index)?;
                 Ok(true)
