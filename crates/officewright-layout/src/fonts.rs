@@ -623,6 +623,19 @@ mod tests {
     }
 
     #[test]
+    fn a_family_asked_for_in_two_spellings_and_styles_has_both_substitutions_reported() {
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        fonts.choose("Gone Font", true, false);
+        fonts.choose("GONE FONT", false, false);
+        let substituted = messages(fonts)
+            .iter()
+            .filter(|message| message.to_lowercase().contains("gone font"))
+            .count();
+        assert_eq!(substituted, 2);
+    }
+
+    #[test]
     fn a_face_is_asked_once_for_a_character_it_has() {
         // Issue #799: a document asks for the same characters again and again. The test
         // font has a space and "A", not "B", nor the characters whose codes share the low

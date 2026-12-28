@@ -2350,7 +2350,9 @@ fn before_word_2013_a_tab_takes_no_stop_past_the_end_of_a_line_over_an_object_it
             "AAAA AAAA",
         )]
     });
-    let (laid, _) = lay(&gone_below);
+    let (laid, report) = lay(&gone_below);
+    // Its height settles below the objects: nothing is reported of it.
+    assert_eq!(messages(&report), Vec::<String>::new());
     assert_eq!(
         parts(&laid.pages[0]),
         [
