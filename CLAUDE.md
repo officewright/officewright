@@ -42,8 +42,9 @@ crates/
                         does not read: a face hides it from Skrifa and HarfRust), subsetting for
                         embedding with a check of single glyphs against it (`FontFace::check_subset_glyph`,
                         so that the layout can draw text a damaged face cannot embed with another font),
-                        the box of each glyph's ink where it is drawn (`FontFace::glyph_bounding_box`; not
-                        yet: that of CFF outlines, #997), system font index and font substitution with a report
+                        the box of each glyph's ink where it is drawn (`FontFace::glyph_bounding_box`: for
+                        CFF outlines found by our own walk of the charstring, for one the subsetter takes),
+                        system font index and font substitution with a report
   officewright-opc      ZIP, XML, OPC packages and Markup Compatibility (ECMA-376 Parts 2 and 3) shared
                         by the OOXML readers; ZIP and XML are our own code, DEFLATE is miniz_oxide
   officewright-metafile  EMF and WMF pictures ([MS-EMF], [MS-WMF]) as steps to draw: paths filled and stroked and
@@ -104,12 +105,13 @@ crates/
                         only the letters whose ink shows in part, so that of what the crop, the
                         frame or the page hides the PDF holds no more than the ends of lines, half
                         their width past the edge or 1.4 times that where they are square, the
-                        pointed corners whose tips show, the rest of such letters, and text in a
-                        font with CFF outlines past a side that no crop cuts (#997) (a
+                        pointed corners whose tips show, the rest of such letters, and, past a side
+                        that no crop cuts or beside the left or right edge of a crop, letters whose
+                        line comes into what shows and whose ink officewright-font cannot find,
+                        which the report does not name yet, #1082 (a
                         grey box for one that cannot be read, holds only what is not drawn, is
                         past what such pictures may cost a document, or has the edge of a crop
-                        run along a row of text in a font with CFF outlines, whose letters' ink
-                        officewright-font does not find yet (#997), each reported), with their
+                        run along a row of text with such letters, each reported), with their
                         text in the document's fonts, turned as the picture says (a grey box, with
                         the reason in the report, for one whose text cannot all be drawn: text the
                         reader leaves out, right-to-left text, scripts whose letters join, fonts
@@ -538,7 +540,7 @@ corpus-runner over tests/corpus (committed corpus), CORPUS_JOBS documents at a t
   references (Linux), statuses only (macOS, Windows)
 ```
 
-`scripts/nightly.sh` (scheduled CI; under an hour in parallel jobs, about six hours as one run): Miri on `officewright-ffi`, `fetch-corpus.sh --check all` (every pinned commit is still fetchable and every archive still has its pinned size; downloads nothing), the files of `tests/fonts` and `tests/fonts-word` compared byte for byte with the upstream sources THIRD-PARTY-NOTICES.md names (Libre Barcode 128 among them), the symbol, DMAP and subscript fonts with what `make-symbol-font.py`, `make-dmap-font.py` and `make-subscript-fonts.py` write from upstream's Noto Sans (`scripts/check-test-fonts.sh`), fuzzing (30 min per target, each seeded with files of the format it reads, listed in `seeds()` in nightly.sh; 30 s per input, an allocation of 1 GiB or more fails the input, and the fuzzer may grow to 2.5 GiB, since it also holds its corpus and AddressSanitizer's quarantine and overhead; each target's crashing inputs uploaded as a CI artifact of its job; from Milestone 3), corpus-runner over the Word documents of `corpus-ext/` (Apache POI and LibreOffice, fetched by the run; each child under the 1 GiB limit; compared with `tools/corpus-runner/baseline-ext.json`), report uploaded as a CI artifact. `nightly.yml` runs `nightly.sh checks` (all but the fuzzing) in one job and `nightly.sh fuzz <target>` in a job of its own for each target that `nightly.sh fuzz-targets` lists, so no job nears GitHub's limit of 6 hours; with no arguments the script runs all of it, the targets one after another. The full `fetch-corpus.sh all` from scratch, which downloads every source and verifies every SHA-256, runs weekly.
+`scripts/nightly.sh` (scheduled CI; under an hour in parallel jobs, about nine hours as one run): Miri on `officewright-ffi`, `fetch-corpus.sh --check all` (every pinned commit is still fetchable and every archive still has its pinned size; downloads nothing), the files of `tests/fonts` and `tests/fonts-word` compared byte for byte with the upstream sources THIRD-PARTY-NOTICES.md names (Libre Barcode 128 among them), the symbol, DMAP and subscript fonts with what `make-symbol-font.py`, `make-dmap-font.py` and `make-subscript-fonts.py` write from upstream's Noto Sans (`scripts/check-test-fonts.sh`), fuzzing (30 min per target, each seeded with files of the format it reads, listed in `seeds()` in nightly.sh; 30 s per input, an allocation of 1 GiB or more fails the input, and the fuzzer may grow to 2.5 GiB, since it also holds its corpus and AddressSanitizer's quarantine and overhead; each target's crashing inputs uploaded as a CI artifact of its job; from Milestone 3), corpus-runner over the Word documents of `corpus-ext/` (Apache POI and LibreOffice, fetched by the run; each child under the 1 GiB limit; compared with `tools/corpus-runner/baseline-ext.json`), report uploaded as a CI artifact. `nightly.yml` runs `nightly.sh checks` (all but the fuzzing) in one job and `nightly.sh fuzz <target>` in a job of its own for each target that `nightly.sh fuzz-targets` lists, so no job nears GitHub's limit of 6 hours; with no arguments the script runs all of it, the targets one after another. The full `fetch-corpus.sh all` from scratch, which downloads every source and verifies every SHA-256, runs weekly.
 
 `.githooks/pre-commit` runs `scripts/check-added-files.sh --staged`, fmt, and clippy on the crates with staged files, or on the whole workspace when `Cargo.toml`, `Cargo.lock`, `clippy.toml`, the toolchain file or `.cargo/` is staged; it does not look at the crates that depend on a changed one, and runs no tests (Definition of done, item 1). Enable once per clone: `git config core.hooksPath .githooks`. CI (`.github/workflows/ci.yml`, on pull requests, pushes to main and the merge queue's `merge_group` runs, the only ones that save no Rust cache) runs `check.sh` on Linux and Windows (Git Bash with the MSVC environment from `ilammy/msvc-dev-cmd`) plus an MSRV job on Rust 1.85 (`cargo test`, with poppler and qpdf for the corpus runner's tests); `nightly.yml` runs `nightly.sh` on Linux, its checks and each fuzz target in parallel jobs, and `check.sh` on macOS in a job of its own, set up as `ci.yml`'s check job (dispatched with the input `macos-only`, the workflow runs that job alone), since the checks of pull requests and the merge queue leave macOS out while GitHub's hosted macOS runners are often not assigned (#771, #778); `weekly.yml` runs the full corpus fetch on Linux. Actions are pinned by commit SHA and tools by version, except qpdf and poppler for the PDF output check and the MSRV job's corpus runner tests: they come from the runner's package manager (apt on Ubuntu 26.04, Homebrew on macOS), which keeps no installable old versions across runner image updates, so each CI step that installs them prints the versions it got.
 
