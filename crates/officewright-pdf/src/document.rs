@@ -18,7 +18,9 @@ use crate::link::{
 };
 use crate::path::check_range;
 use crate::stream::stream_object;
-use crate::{Compression, Error, Font, GlyphRun, GraphicsPath, Image, LinkTarget, Result, Stroke};
+use crate::{
+    Compression, Error, FillRule, Font, GlyphRun, GraphicsPath, Image, LinkTarget, Result, Stroke,
+};
 
 /// Pages smaller or larger than this are outside ISO 32000-1, Annex C.
 const PAGE_SIDE: std::ops::RangeInclusive<f64> = 3.0..=14400.0;
@@ -833,7 +835,7 @@ impl Page {
     }
 
     #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
-    /// Fills the inside of `path` with `color`, by the nonzero winding number rule.
+    /// Fills the inside of `path` with `color`, as its [`FillRule`] tells it.
     ///
     /// # Errors
     ///
@@ -843,7 +845,10 @@ impl Page {
         path.check()?;
         let mut operators = format!("q\n{} rg\n", crate::path::color(color));
         path.write(&mut operators);
-        operators.push_str("f\nQ\n");
+        operators.push_str(match path.fill_rule() {
+            FillRule::Nonzero => "f\nQ\n",
+            FillRule::EvenOdd => "f*\nQ\n",
+        });
         self.push_operators(operators.as_bytes());
         Ok(())
     }
@@ -881,10 +886,10 @@ impl Page {
     }
 
     #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
-    /// Clips everything drawn on the page from now on to the inside of `path`, by the
-    /// nonzero winding number rule, until [`pop_clip`](Self::pop_clip) removes it. Clipping
-    /// paths nest: what is drawn shows only inside all of those in effect. The end of the
-    /// page removes those still in effect.
+    /// Clips everything drawn on the page from now on to the inside of `path`, as its
+    /// [`FillRule`] tells it, until [`pop_clip`](Self::pop_clip) removes it. Clipping paths
+    /// nest: what is drawn shows only inside all of those in effect. The end of the page
+    /// removes those still in effect.
     ///
     /// ```
     /// use officewright_pdf::{Color, Document, GraphicsPath, PageSize, Pt};
@@ -910,7 +915,10 @@ impl Page {
         }
         let mut operators = String::from("q\n");
         path.write(&mut operators);
-        operators.push_str("W n\n");
+        operators.push_str(match path.fill_rule() {
+            FillRule::Nonzero => "W n\n",
+            FillRule::EvenOdd => "W* n\n",
+        });
         self.push_operators(operators.as_bytes());
         self.clips += 1;
         Ok(())
@@ -1638,6 +1646,24 @@ mod tests {
             "q\n1 0 0 rg\n10 20 m\n30 20 l\nh\nf\nQ\n\
              q\n0.5 w\n[2] 1 d\n0 0 1 RG\n1 2 3 4 re\nS\nQ\n\
              BT\n/F1 12 Tf\n72 700 Td\n(x) Tj\nET\n"
+        );
+    }
+
+    #[test]
+    fn fills_and_clips_by_the_rule_of_the_path_and_strokes_without_it() {
+        let mut doc = Document::new();
+        let page = doc.add_page(PageSize::A4).unwrap();
+        let path = GraphicsPath::rect(Pt(1.0), Pt(2.0), Pt(3.0), Pt(4.0))
+            .with_fill_rule(FillRule::EvenOdd);
+        page.push_clip(&path).unwrap();
+        page.fill_path(&path, Color::BLACK).unwrap();
+        page.stroke_path(&path, &Stroke::new(Pt(1.0), Color::BLACK))
+            .unwrap();
+        page.pop_clip().unwrap();
+        assert_eq!(
+            content(&mut doc),
+            "q\n1 2 3 4 re\nW* n\nq\n0 0 0 rg\n1 2 3 4 re\nf*\nQ\n\
+             q\n1 w\n0 0 0 RG\n1 2 3 4 re\nS\nQ\nQ\n"
         );
     }
 

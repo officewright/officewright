@@ -1243,6 +1243,11 @@ mod tests {
             ]
         };
         assert_eq!(measure(after_break(), hanging).0, 54.0);
+        // One that starts with a page break puts it on the first line of its text, whose
+        // indent counts (#791).
+        let after_page = || vec![Inline::page_break(style), Inline::text("AAAA", style)];
+        assert_eq!(measure(after_page(), hanging), (24.0, 24.0));
+        assert_eq!(measure(after_page(), indented), (44.0, 44.0));
         // The widest line counts its own indent: the first line indented 20 pt, the second
         // not.
         let two = vec![

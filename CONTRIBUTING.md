@@ -32,8 +32,11 @@ This policy is not negotiable. A contribution that breaks it will be reverted.
 
 ## Development setup
 
-`scripts/check.sh` is the quality gate CI runs on every pull request. Run it before
-you push. If a tool is missing, it lists every missing tool with an install command.
+`scripts/check.sh` is the quality gate CI runs on every pull request. Before you push,
+run the tests of the crates you changed (`cargo test -p <crate> --all-features`), and
+`cargo check --workspace --all-targets --all-features` when you changed a public API; CI
+runs the rest. To run all of it yourself, start the script: if a tool is missing, it lists
+every missing tool with an install command.
 
 - Rust stable with `rustfmt` and `clippy` (MSRV is 1.85).
 - `cargo-deny`, `cargo-machete`, `cargo-c`, `typos-cli`, `taplo-cli`: prebuilt
@@ -51,7 +54,7 @@ On a machine busy with other work, `CORPUS_JOBS=2 scripts/check.sh` has the corp
 runner lay out two documents at a time instead of one per core, so that none of them runs
 past the runner's time-out of 30 s per document.
 
-Enable the pre-commit hook (format, clippy, tests) once per clone:
+Enable the pre-commit hook (format, and clippy on the crates you changed) once per clone:
 
 ```sh
 git config core.hooksPath .githooks
@@ -61,7 +64,7 @@ git config core.hooksPath .githooks
 
 Every change must meet all of these:
 
-1. `scripts/check.sh` passes locally.
+1. `scripts/check.sh` passes in CI.
 2. New behaviour has tests. A bug fix has a regression test that failed before the fix.
 3. Every new public item has a doc comment. Non-trivial public APIs have a runnable
    doc example.
