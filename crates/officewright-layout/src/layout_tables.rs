@@ -35,6 +35,10 @@
 
 use std::collections::HashMap;
 
+mod multiplied;
+
+pub(crate) use multiplied::work_per_glyph;
+
 /// The most subtable references a layout table may hold, whatever its size.
 pub(crate) const MAX_REFERENCES: u64 = 32_768;
 
@@ -115,8 +119,8 @@ pub(crate) fn within_budget(data: &[u8], index: u32) -> bool {
 /// applies in their place when a face has them: the most of them HarfRust may apply to
 /// each glyph of a run, which the shaper counts its work by (#405). It reads the lookup
 /// counts of `GSUB` and `GPOS` alone and walks the AAT tables' subtables by their lengths
-/// ([`aat_subtables`]), so it takes time in proportion to those tables at most. A table the
-/// file does not hold, or whose lookup list lies outside it, counts none, as HarfRust
+/// ([`each_aat_subtable`]), so it takes time in proportion to those tables at most. A table
+/// the file does not hold, or whose lookup list lies outside it, counts none, as HarfRust
 /// applies none of it.
 pub(crate) fn lookups(data: &[u8], index: u32) -> u64 {
     let Some(directory) = table_directory(data, index) else {
@@ -145,7 +149,9 @@ pub(crate) fn lookups(data: &[u8], index: u32) -> u64 {
                     .and_then(|length| usize::try_from(length).ok())
                     .and_then(|length| table.checked_add(length))
                     .map_or(data.len(), |end| end.min(data.len()));
-                Some(aat_subtables(data, (table, end), tag))
+                let mut count = 0;
+                each_aat_subtable(data, (table, end), tag, |_| count += 1);
+                Some(count)
             }
             _ => None,
         };
@@ -154,16 +160,20 @@ pub(crate) fn lookups(data: &[u8], index: u32) -> u64 {
     count
 }
 
-/// The subtables HarfRust applies of the AAT table `tag` at `table` in `data`, which ends
-/// at `end`: those of every chain of a `morx` or `mort` table, those of a `kerx` table, and
-/// those of a `kern` table up to its count. HarfRust reads them through read-fonts, which
-/// walks the chains and their subtables by the length each gives, to the end of the table
-/// or chain, whatever count a header declares, so they are counted the same way ([`walk`]);
-/// a header's count does not bound them, nor does HarfRust's limit of 1,024 subtables,
-/// which reads the counts. Each subtable takes a byte at least, so the walk takes time in
-/// proportion to the table's length.
-fn aat_subtables(data: &[u8], (table, end): (usize, usize), tag: &[u8]) -> u64 {
-    let mut count = 0u64;
+/// Calls `each` with where each subtable starts that HarfRust applies of the AAT table `tag`
+/// at `table` in `data`, which ends at `end`: those of every chain of a `morx` or `mort`
+/// table, those of a `kerx` table, and those of a `kern` table up to its count. HarfRust
+/// reads them through read-fonts, which walks the chains and their subtables by the length
+/// each gives, to the end of the table or chain, whatever count a header declares, so they
+/// are walked the same way here ([`walk`]); a header's count does not bound them, nor does
+/// HarfRust's limit of 1,024 subtables, which reads the counts. Each subtable takes a byte
+/// at least, so the walk takes time in proportion to the table's length.
+fn each_aat_subtable(
+    data: &[u8],
+    (table, end): (usize, usize),
+    tag: &[u8],
+    mut each: impl FnMut(usize),
+) {
     match tag {
         b"morx" | b"mort" => {
             // `morx`: chains of 16-byte headers with a 32-bit feature count at 8 and
@@ -204,14 +214,14 @@ fn aat_subtables(data: &[u8], (table, end): (usize, usize), tag: &[u8]) -> u64 {
                             u16_at(data, at).map(usize::from)
                         }
                     };
-                    walk((first, chain_end), subtable_length, |_, _| count += 1);
+                    walk((first, chain_end), subtable_length, |at, _| each(at));
                 },
             );
         }
         b"kerx" => {
             let length =
                 |at: usize| u32_at(data, at).and_then(|length| usize::try_from(length).ok());
-            walk((table.saturating_add(8), end), length, |_, _| count += 1);
+            walk((table.saturating_add(8), end), length, |at, _| each(at));
         }
         // `kern`: version 0 (OpenType), a 16-bit count and subtables whose 16-bit length is
         // at 2, the last one running to the end of the table; any other version (Apple's),
@@ -248,12 +258,11 @@ fn aat_subtables(data: &[u8], (table, end): (usize, usize), tag: &[u8]) -> u64 {
                 else {
                     break;
                 };
-                count += 1;
+                each(at);
                 at = next;
             }
         }
     }
-    count
 }
 
 /// Walks the items that lie one after another in the bytes `from..to`, each `length(at)`
