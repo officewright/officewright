@@ -3714,13 +3714,14 @@ fn translates_where_a_table_floats() {
         ),
         ([9.0, 2.0, 1.0, 3.0], false)
     );
-    assert_eq!(position(r#"w:tblpY="1""#, ""), ([0.0; 4], true));
+    // Word keeps text 10 twips beside a table that gives no distance there.
+    assert_eq!(position(r#"w:tblpY="1""#, ""), ([0.5, 0.0, 0.5, 0.0], true));
     assert_eq!(
         position(
             r#"w:leftFromText="-20" w:tblpY="1""#,
             r#"<w:tblOverlap w:val="overlap"/>"#
         ),
-        ([0.0; 4], true)
+        ([0.5, 0.0, 0.5, 0.0], true)
     );
 }
 
