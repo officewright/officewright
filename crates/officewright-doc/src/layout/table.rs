@@ -603,7 +603,7 @@ const DELETED_ROW: &str = "a table row deleted or moved away as a tracked change
 /// The entry of the table properties a table joined to the one before it does not keep
 /// (#701): its rows take the joined table's, where Word keeps the table's own as their
 /// row exceptions (`w:tblPrEx`).
-const JOINED_PROPERTIES: &str = "the row's table property exceptions are not applied: the rows of a table that follows another with nothing between them take that table's width, layout, indent, alignment, cell spacing and right-to-left order, and its shading where they have none";
+const JOINED_PROPERTIES: &str = "the row's table property exceptions are not applied: the rows of a table that follows another with nothing between them take that table's width, layout, indent, alignment, cell spacing and right-to-left order, its shading where they have none, and, where its cells stand apart, its shading and outer borders whatever theirs are";
 
 /// Two edges of joined grids nearer than this, in points, are one edge.
 const SAME_EDGE: f64 = 1e-6;
@@ -718,17 +718,20 @@ impl Join<'_> {
             (written, _) => written,
         };
         let sides = cell.borders();
-        let bottom = if self.bottom {
+        // Cells that stand apart have frames of the borders between cells at the table's edges
+        // too, and the table's shading in the gaps beside them alone, as the layout draws both.
+        let apart = self.joined.cell_spacing().0 > 0.0;
+        let bottom = if self.bottom && !apart {
             borders.bottom()
         } else {
             borders.inside_horizontal()
         };
-        let start = if first {
+        let start = if first && !apart {
             borders.start()
         } else {
             borders.inside_vertical()
         };
-        let end = if last {
+        let end = if last && !apart {
             borders.end()
         } else {
             borders.inside_vertical()
@@ -742,7 +745,7 @@ impl Join<'_> {
             None if own.cell_margins() != self.joined.cell_margins() => Some(own.cell_margins()),
             margins => margins,
         };
-        let shading = cell.shading().or(own.shading());
+        let shading = cell.shading().or(own.shading().filter(|_| !apart));
         cell.with_borders(sides)
             .with_margins(margins)
             .with_shading(shading)
@@ -825,7 +828,8 @@ fn last_row_with_cells(table: Table<'_>) -> usize {
 
 /// Whether the rows of a table of properties `own` lose nothing by taking those of the
 /// table they are joined into, `joined`, besides the borders, cell margins and shading
-/// their cells keep.
+/// their cells keep: where cells stand apart, the shading and the outer borders beside them
+/// are those of `joined`.
 fn takes_the_props_of(own: &ir::TableProps, joined: &ir::TableProps) -> bool {
     own.width() == joined.width()
         && own.layout() == joined.layout()
@@ -833,7 +837,15 @@ fn takes_the_props_of(own: &ir::TableProps, joined: &ir::TableProps) -> bool {
         && own.alignment() == joined.alignment()
         && own.cell_spacing() == joined.cell_spacing()
         && own.bidi_visual() == joined.bidi_visual()
-        && (own.shading().is_some() || joined.shading().is_none())
+        && if joined.cell_spacing().0 > 0.0 {
+            let outline = |props: &ir::TableProps| {
+                let borders = props.borders();
+                (borders.start(), borders.bottom(), borders.end())
+            };
+            own.shading() == joined.shading() && outline(own) == outline(joined)
+        } else {
+            own.shading().is_some() || joined.shading().is_none()
+        }
 }
 
 /// A table of these parts; built here, so that its temporaries take no room in the

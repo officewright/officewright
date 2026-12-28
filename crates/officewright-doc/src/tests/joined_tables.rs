@@ -266,6 +266,61 @@ fn gives_the_rows_of_a_joined_table_its_cell_margins_and_shading() {
 }
 
 #[test]
+fn gives_the_frames_of_a_joined_table_whose_cells_stand_apart_its_inside_borders() {
+    // Where cells stand apart, each has a frame of the table's borders between cells, at the
+    // table's edges too, and the table's shading fills the gaps alone: so the later table's
+    // cells take neither its outer borders nor its shading, as those of the first do not. The
+    // outline and the shading of the gaps are the joined table's.
+    let spacing = r#"<w:tblCellSpacing w:w="100" w:type="dxa"/>"#;
+    let yellow = r#"<w:shd w:val="clear" w:fill="FFFF99"/>"#;
+    let red = r#"<w:tc><w:tcPr><w:tcBorders><w:left w:val="single" w:sz="24"/></w:tcBorders><w:shd w:val="clear" w:fill="FF0000"/></w:tcPr><w:p>"#;
+    let outer = [8, 16, 24, 32, 4, 12];
+    let entries = |first: &str, second: &str| {
+        let first = table(first, &[3000, 3000], 1, "a");
+        let second = table(second, &[3000, 3000], 2, "b").replacen("<w:tc><w:p>", red, 1);
+        translate(&open(&format!("{first}{second}<w:p/>")))
+    };
+    let props = |sizes: [u32; 6], shading: &str| format!("{spacing}{}{shading}", borders(sizes));
+    let same = props(outer, yellow);
+    let translation = entries(&same, &same);
+    let rows = joined(&translation).rows();
+    for (row, cells) in [(1, ["3", "1.5"]), (2, ["1.5", "1.5"])] {
+        for (cell, start) in rows[row].cells().iter().zip(cells) {
+            assert_eq!(sides(cell), ["0.5", start, "0.5", "1.5"], "row {row}");
+        }
+    }
+    let filled: Vec<bool> = rows
+        .iter()
+        .flat_map(ir::Row::cells)
+        .map(|cell| cell.shading().is_some())
+        .collect();
+    assert_eq!(filled, [false, false, true, false, false, false]);
+    assert!(translation.left_out().is_empty());
+    // The spacing of the first table decides, since the later one's rows take it.
+    let plain = format!("{}{yellow}", borders(outer));
+    for (first, second, frames) in [(&same, &plain, true), (&plain, &same, false)] {
+        let translation = entries(first, second);
+        let last = &joined(&translation).rows()[2].cells()[1];
+        let expected = if frames { ["0.5", "1.5"] } else { ["3", "4"] };
+        assert_eq!(sides(last)[2..], expected, "{frames}");
+        assert_eq!(last.shading().is_none(), frames);
+    }
+    // What of the later table the outline and the gaps do not show is listed; its borders
+    // between cells, which its frames show, and its top border, which no table between two
+    // rows has, are not.
+    let lists = |second: &str| !entries(&same, second).left_out().is_empty();
+    assert!(lists(&props(outer, "")));
+    assert!(lists(&props(
+        outer,
+        r#"<w:shd w:val="clear" w:fill="99FF99"/>"#
+    )));
+    assert!(lists(&props([8, 8, 24, 32, 4, 12], yellow)));
+    assert!(lists(&props([8, 16, 8, 32, 4, 12], yellow)));
+    assert!(lists(&props([8, 16, 24, 8, 4, 12], yellow)));
+    assert!(!lists(&props([16, 16, 24, 32, 8, 8], yellow)));
+}
+
+#[test]
 fn lists_the_table_properties_a_joined_table_loses() {
     // A later table's indent, width, alignment, layout, cell spacing or right-to-left
     // order, or no shading under a first table that has one, which its rows cannot keep,
