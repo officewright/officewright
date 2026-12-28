@@ -715,6 +715,21 @@ class Control(unittest.TestCase):
             "S9-91: Georgia asked for, Calibri in the PDF",
             "the fonts of family 9: 1 of 92 cases shown agree"])
 
+    def test_the_command_prints_what_each_check_found(self):
+        """Family 2's height and the control print their findings above their counts too."""
+        with tempfile.TemporaryDirectory() as folder, mock.patch("builtins.print") as said:
+            for name, cases in (("S2", {**self.known(), "S2-1": KnownHeight.row(14)}),
+                                ("S9", {"S9-1": self.row(off=1)})):
+                Path(folder, f"{name}.json").write_text(json.dumps({"cases": cases}))
+            self.assertEqual(run.check(Path(folder)), 1)
+        lines = "\n".join(call.args[0] for call in said.call_args_list).splitlines()
+        self.assertEqual(lines, [
+            "S2-1: a pitch of 14.000 pt, 13.432 by the formula",
+            "the known height of a line: 0 of 1 cases shown agree",
+            "the fonts of family 9: 1 of 1 cases shown agree",
+            "S9-1: SimSun at 12 pt has other lines than in family 2",
+            "the control of family 9: 0 of 1 cases shown agree"])
+
     def test_the_command_says_how_many_cases_it_leaves_out(self):
         """Twenty lines of findings are printed; the cases of the others are counted."""
         twice = [self.row(found=f"Font{n}") for n in range(1, 23) for _ in range(2)]

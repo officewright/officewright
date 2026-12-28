@@ -199,9 +199,9 @@ def read(pdfs: Path, tables: Path, numbers: list[int], shown: set[int],
 
 def findings(wrong: list[str]) -> list[str]:
     """The lines to print of what a check found wrong, each a case's label and its fault: one line
-    for all the cases with the same fault, so that every font Word replaced is named, however
-    many cases another one has. Past FINDINGS lines, the last says how many cases the others
-    would hold."""
+    for all the cases with the same fault, under the label of the first, so that in a check of
+    fonts one that many cases miss does not crowd out the others. Past FINDINGS lines, the last
+    says how many cases the others would hold."""
     faults: dict[str, list[str]] = defaultdict(list)
     for finding in wrong:
         label, _, fault = finding.partition(": ")
