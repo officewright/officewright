@@ -19,7 +19,8 @@
 //! first bytes say, are then laid out on pages of a height they give, the last of them in a
 //! second section of a start the first bytes give when they say so, each section in up to 45
 //! columns, equal or of their own widths, and the second between other margins when they say
-//! so too, with every line on exactly one page inside its column (`check_pages`); those of
+//! so too, with every line on exactly one page, inside its column down the page and laid out
+//! for its width (`check_pages`); those of
 //! the first section as the rows of a table, the first a header row, and with the paragraph as their header and the page
 //! fields as their footer, in a number format, with a title page and even pages of their
 //! own, when the first bytes say so.

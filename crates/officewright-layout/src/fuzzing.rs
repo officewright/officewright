@@ -1452,6 +1452,9 @@ pub fn paginate(
 /// - each paragraph is on a page with its section's setup, in the column of its section that
 ///   its area is, and the first paragraph of a section that starts on a new page or in a
 ///   new column starts its page, a page of that section, or its area;
+/// - the lines of a paragraph are laid out for the width of the area they are in, which
+///   [`check_lines`] holds lines to, and a table is fitted to that of the area it starts in,
+///   but where the report says that a paragraph keeps its lines;
 /// - page numbers grow by one within a section, and what pages draw is at finite places;
 /// - each clip a page starts ends on that page, and nothing ends a clip it did not start.
 pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Result<(), String> {
@@ -1522,6 +1525,10 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
     if laid.pages.is_empty() {
         return Err("no page".to_owned());
     }
+    let keeps_lines = fonts.into_report().iter().any(|entry| {
+        let message = entry.message();
+        message.starts_with("paragraphs that go on to columns of another width")
+    });
     if laid.lines.len() != flow.len() {
         return Err(format!(
             "{} paragraphs laid out of {}",
@@ -1604,6 +1611,15 @@ pub fn check_pages(book: &FontBook, document: &Document, max_pages: usize) -> Re
                      column {} of its section",
                     fragment.paragraph, flowed.section, area.body, area.column
                 ));
+            }
+            if let Some(fitted) = fragment.fitted.filter(|_| !keeps_lines) {
+                if fitted != area.body.width {
+                    return Err(format!(
+                        "page {number}: lines {:?} of paragraph {} are laid out for a width of \
+                         {}, in a column {} wide",
+                        fragment.lines, fragment.paragraph, fitted.0, area.body.width.0
+                    ));
+                }
             }
             let starts_section = fragment.lines.start == 0
                 && flowed.section > 0

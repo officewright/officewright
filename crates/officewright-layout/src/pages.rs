@@ -142,6 +142,9 @@ pub(crate) struct Fragment {
     pub(crate) below_text: Pt,
     /// Whether it is a table's header rows repeated at the top of a page.
     pub(crate) repeated: bool,
+    /// The width of the column its lines are laid out for, or that its table is fitted to;
+    /// `None` for the pieces of a table after its first, which keep that width.
+    pub(crate) fitted: Option<Pt>,
 }
 
 /// What an item of the flow is.
@@ -2509,6 +2512,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .and_then(|last| layout.lines.get(last))
                     .map_or(Pt(0.0), |line| line.below_text),
                 repeated: false,
+                fitted: Some(layout.width),
             });
         }
         // Its bottom border, or the border between it and the next paragraph of its box,
@@ -2717,7 +2721,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 0.0
             };
             let end = top + piece.drawn.height.0 + below;
-            self.put_band(index, pieces, piece.drawn, top, false);
+            let fitted = (pieces == 0).then_some(width);
+            self.put_band((index, pieces), piece.drawn, top, false, fitted);
             self.put_footnotes(notes, flowed.section, end)?;
             pieces += 1;
             repeated = false;
@@ -2912,7 +2917,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             );
         }
         for drawn in bands {
-            self.put_band(index, *pieces, drawn, self.cursor, true);
+            self.put_band((index, *pieces), drawn, self.cursor, true, None);
             *pieces += 1;
         }
         Ok(true)
@@ -2957,8 +2962,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     }
 
     /// Puts piece `piece` of table `index`, `drawn`, on the current page with its top at
-    /// `top`; `repeated` when it is header rows repeated.
-    fn put_band(&mut self, index: usize, piece: usize, drawn: Drawn, top: f64, repeated: bool) {
+    /// `top`; `repeated` when it is header rows repeated, and `fitted` as the fragment
+    /// says it.
+    fn put_band(
+        &mut self,
+        (index, piece): (usize, usize),
+        drawn: Drawn,
+        top: f64,
+        repeated: bool,
+        fitted: Option<Pt>,
+    ) {
         let (Ok(body), Some(page)) = (self.body(), self.pages.last_mut()) else {
             return;
         };
@@ -2973,6 +2986,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             height: drawn.height,
             below_text: Pt(0.0),
             repeated,
+            fitted,
         });
         self.cursor = top + drawn.height.0;
         self.above = Some(index);
