@@ -613,30 +613,8 @@ fn the_gate_refuses_a_branch_report_made_without_the_references() -> io::Result<
 #[cfg(unix)]
 #[test]
 fn the_report_says_whether_word_s_fonts_are_all_known() -> io::Result<()> {
-    use officewright_pdf::{Document, Font, PageSize, Pt, StandardFont};
     let corpus = Corpus::new("word-fonts")?;
-    let reference = corpus.dir.join("references/docs/good");
-    std::fs::create_dir_all(&reference)?;
-    std::fs::write(
-        reference.join("geometry.json"),
-        r#"{"format": 1, "document": "docs/good.docx", "page_count": 0, "pages": []}"#,
-    )?;
-    std::fs::create_dir_all(corpus.dir.join("ours/docs"))?;
-    let mut doc = Document::new();
-    doc.add_page(PageSize::A4)
-        .unwrap()
-        .add_text(
-            Pt(72.0),
-            Pt(770.0),
-            &Font::standard(StandardFont::Helvetica),
-            Pt(12.0),
-            "Ours",
-        )
-        .unwrap();
-    std::fs::write(
-        corpus.dir.join("ours/docs/good.pdf"),
-        doc.to_bytes().unwrap(),
-    )?;
+    let reference = with_a_reference(&corpus)?;
     let run = |runs: bool| -> io::Result<(serde_json::Value, String)> {
         std::fs::write(
             reference.join("formatting.json"),
@@ -677,6 +655,85 @@ fn the_report_says_whether_word_s_fonts_are_all_known() -> io::Result<()> {
     let (scores, census) = run(true)?;
     assert_eq!(scores["word_fonts_complete"], true, "{scores}");
     assert!(census.contains("S 1, T 0, N 0, no class 0;"), "{census}");
+    Ok(())
+}
+
+/// Gives `docs/good.docx` a reference without pages, whose folder it returns, and a PDF of
+/// ours with one page, so that the runner scores it.
+#[cfg(unix)]
+fn with_a_reference(corpus: &Corpus) -> io::Result<PathBuf> {
+    use officewright_pdf::{Document, Font, PageSize, Pt, StandardFont};
+    let reference = corpus.dir.join("references/docs/good");
+    std::fs::create_dir_all(&reference)?;
+    std::fs::write(
+        reference.join("geometry.json"),
+        r#"{"format": 1, "document": "docs/good.docx", "page_count": 0, "pages": []}"#,
+    )?;
+    std::fs::create_dir_all(corpus.dir.join("ours/docs"))?;
+    let mut doc = Document::new();
+    doc.add_page(PageSize::A4)
+        .map_err(io::Error::other)?
+        .add_text(
+            Pt(72.0),
+            Pt(770.0),
+            &Font::standard(StandardFont::Helvetica),
+            Pt(12.0),
+            "Ours",
+        )
+        .map_err(io::Error::other)?;
+    std::fs::write(
+        corpus.dir.join("ours/docs/good.pdf"),
+        doc.to_bytes().map_err(io::Error::other)?,
+    )?;
+    Ok(reference)
+}
+
+/// `--update-baseline` leaves a recorded score that moved by no more than 0.01, so that the
+/// next small loss is measured from it; `--rewrite-baseline` records it as measured. Needs
+/// poppler, as the test above.
+#[cfg(unix)]
+#[test]
+fn an_updated_baseline_keeps_the_scores_that_hardly_moved() -> io::Result<()> {
+    let corpus = Corpus::new("update-scores")?;
+    with_a_reference(&corpus)?;
+    let run = |options: &[&str]| {
+        let base = ["--references", "references", "--ours", "ours"];
+        let baseline = ["--baseline", "baseline.json"];
+        corpus.run(
+            &[&base[..], &baseline, options, &["docs/good.docx"]].concat(),
+            None,
+        )
+    };
+    let recorded = || -> io::Result<f64> {
+        let baseline: serde_json::Value =
+            serde_json::from_str(&corpus.read("baseline.json")?).unwrap();
+        let score = &baseline["scores"]["docs/good.docx"]["text_score"];
+        Ok(score.as_f64().expect("a score"))
+    };
+    let record = |score: f64| {
+        let mut baseline: serde_json::Value =
+            serde_json::from_str(&corpus.read("baseline.json")?).unwrap();
+        baseline["scores"]["docs/good.docx"]["text_score"] = score.into();
+        corpus.write("baseline.json", &baseline.to_string())
+    };
+    // Without a baseline to keep anything of, every score is recorded.
+    let (code, output) = run(&["--update-baseline"])?;
+    assert_eq!(code, 0, "{output}");
+    let measured = recorded()?;
+
+    record(measured + 0.006)?;
+    let (code, output) = run(&["--update-baseline"])?;
+    assert_eq!((code, recorded()?), (0, measured + 0.006), "{output}");
+    let (code, output) = run(&["--rewrite-baseline"])?;
+    assert_eq!((code, recorded()?), (0, measured), "{output}");
+
+    // Farther from the measured score the run fails, until the new one is recorded.
+    record(measured + 0.012)?;
+    let (code, output) = run(&[])?;
+    assert_eq!(code, 1, "{output}");
+    assert!(output.contains("text_score"), "{output}");
+    let (code, output) = run(&["--update-baseline"])?;
+    assert_eq!((code, recorded()?), (0, measured), "{output}");
     Ok(())
 }
 
