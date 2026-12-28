@@ -131,6 +131,9 @@ pub(crate) struct CutAllowance {
     pub(crate) room: usize,
     /// The work and the room that each byte of a file adds.
     pub(crate) by_byte: (u64, usize),
+    /// The bytes of the parts of a file that are in memory while a document is written, but for
+    /// those of the last part.
+    pub(crate) held: usize,
 }
 
 impl Default for CutAllowance {
@@ -139,6 +142,7 @@ impl Default for CutAllowance {
             work: Self::WORK,
             room: Self::ROOM,
             by_byte: (Self::WORK_BY_BYTE, Self::ROOM_BY_BYTE),
+            held: Self::HELD,
         }
     }
 }
@@ -161,6 +165,10 @@ impl CutAllowance {
     /// rule, and those of screenshots half as much again.
     const ROOM_BY_BYTE: usize = 2;
 
+    /// The parts held at a time, 48 MiB, which few pictures fill: each further reading takes
+    /// time again.
+    const HELD: usize = 48 << 20;
+
     /// The work of a byte of a compressed part.
     const WRITTEN: u64 = 200;
 
@@ -170,6 +178,7 @@ impl CutAllowance {
             work,
             room,
             by_byte: (0, 0),
+            held: Self::HELD,
         }
     }
 
@@ -246,8 +255,33 @@ impl Reading {
     }
 }
 
+/// How a file is read for its parts.
+#[derive(Clone, Copy)]
+pub(crate) struct Turn {
+    /// Whether the header of the file was read before, and its chunks checked.
+    pub(crate) checked: bool,
+    /// Whether parts were cut out of the file before, so that what it adds to the allowance is
+    /// added already.
+    pub(crate) again: bool,
+    /// Once the parts that are cut take as many bytes, those after them wait for another
+    /// reading.
+    pub(crate) held: usize,
+}
+
+impl Turn {
+    /// The first reading of a file, which cuts all parts.
+    pub(crate) const ALL: Self = Self {
+        checked: false,
+        again: false,
+        held: usize::MAX,
+    };
+}
+
 /// The parts to cut out of an image, each with what is cut of it so far.
-pub(crate) struct Cuts(Vec<(ImagePart, Cut)>);
+pub(crate) struct Cuts {
+    parts: Vec<(ImagePart, Cut)>,
+    turn: Turn,
+}
 
 /// What is cut of a part.
 pub(crate) enum Cut {
@@ -262,6 +296,8 @@ pub(crate) enum Cut {
     /// The part of a JPEG file.
     Jpeg(jpeg::Cut),
     Uncut(Uncut),
+    /// It waits for another reading of the file.
+    Waits,
 }
 
 /// The colours or the alpha of a part.
@@ -272,61 +308,77 @@ pub(crate) struct CutPlane {
 }
 
 impl Cuts {
+    /// How many times the pixels of an image with an alpha the parts have that one reading
+    /// cuts. The colours and the alphas are cut one after the other, so that the work of the
+    /// first is spent for nothing when there is none left for the second.
+    const TIMES_WITH_ALPHA: u64 = 4;
+
     /// `parts` of an image `width` by `height`, nothing of them cut yet.
-    pub(crate) fn new(parts: Vec<ImagePart>, width: u32, height: u32) -> Self {
-        Self(
-            parts
-                .into_iter()
-                .map(|part| {
-                    let cut = if !part.is_inside(width, height) {
-                        Cut::Uncut(Uncut::Outside)
-                    } else if (part.width, part.height) == (width, height) {
-                        Cut::Whole
-                    } else {
-                        Cut::Planes {
-                            samples: None,
-                            alpha: None,
-                        }
-                    };
-                    (part, cut)
-                })
-                .collect(),
-        )
+    pub(crate) fn new(parts: Vec<ImagePart>, width: u32, height: u32, turn: Turn) -> Self {
+        let parts = parts.into_iter().map(|part| {
+            let cut = if !part.is_inside(width, height) {
+                Cut::Uncut(Uncut::Outside)
+            } else if (part.width, part.height) == (width, height) {
+                Cut::Whole
+            } else {
+                Cut::Planes {
+                    samples: None,
+                    alpha: None,
+                }
+            };
+            (part, cut)
+        });
+        Self {
+            parts: parts.collect(),
+            turn,
+        }
     }
 
     /// Whether one of the parts is the whole image.
     pub(crate) fn whole(&self) -> bool {
-        self.0.iter().any(|(_, cut)| matches!(cut, Cut::Whole))
+        self.parts.iter().any(|(_, cut)| matches!(cut, Cut::Whole))
     }
 
     /// Whether a part is still to be cut.
     pub(crate) fn wanted(&self) -> bool {
-        self.0
+        self.parts
             .iter()
             .any(|(_, cut)| matches!(cut, Cut::Planes { .. }))
     }
 
     /// Takes the work of `reading` the PNG file off `allowance`, with what the file adds to it,
     /// if a part is to be cut out of its `rows`. When no part can be cut after it, none is, and
-    /// nothing is taken.
+    /// nothing is taken. `pixels` are those of the image if it may have an alpha.
     pub(crate) fn read_png(
         &mut self,
         reading: Reading,
         rows: PixelRows,
+        pixels: Option<u64>,
         allowance: &mut CutAllowance,
     ) {
         if !self.wanted() {
             return;
         }
-        allowance.add_file(reading.file);
-        let cuts = self.0.iter_mut();
+        if !self.turn.again {
+            allowance.add_file(reading.file);
+        }
+        let most = pixels.filter(|_| self.turn.held < usize::MAX);
+        let most = most.map_or(u64::MAX, |all| all.saturating_mul(Self::TIMES_WITH_ALPHA));
+        let mut before = 0_u64;
+        let cuts = self.parts.iter_mut();
         let cuts = cuts.filter(|(_, cut)| matches!(cut, Cut::Planes { .. }));
         let mut any = false;
         for (part, cut) in cuts {
+            if before >= most {
+                *cut = Cut::Waits;
+                continue;
+            }
             let cost = rows.cost(*part, false);
             let needed = cost.map(|cost| cost.saturating_add(reading.cost()));
             if needed.is_some_and(|needed| needed <= allowance.work) {
                 any = true;
+                let pixels = u64::from(part.width) * u64::from(part.height);
+                before = before.saturating_add(pixels);
             } else {
                 *cut = Cut::Uncut(Uncut::Allowance);
             }
@@ -347,16 +399,18 @@ impl Cuts {
 
     /// Cuts the parts out of `data`, the JPEG file of the image.
     pub(crate) fn cut_jpeg(&mut self, data: &[u8], allowance: &mut CutAllowance) {
-        if self.wanted() {
+        if self.wanted() && !self.turn.again {
             allowance.add_file(data.len());
         }
-        let cuts = self.0.iter_mut();
+        let held = self.turn.held;
+        let cuts = self.parts.iter_mut();
         let (parts, cuts): (Vec<_>, Vec<_>) = cuts
             .filter(|(_, cut)| matches!(cut, Cut::Planes { .. }))
             .map(|(part, cut)| (*part, cut))
             .unzip();
-        for (cut, file) in cuts.into_iter().zip(jpeg::cut(data, &parts, allowance)) {
-            *cut = file.map_or_else(Cut::Uncut, Cut::Jpeg);
+        let files = jpeg::cut(data, &parts, held, allowance);
+        for (cut, file) in cuts.into_iter().zip(files) {
+            *cut = file.map_or(Cut::Waits, |file| file.map_or_else(Cut::Uncut, Cut::Jpeg));
         }
     }
 
@@ -377,24 +431,38 @@ impl Cuts {
     }
 
     fn cut(&mut self, rows: PixelRows, data: &[u8], allowance: &mut CutAllowance, is_alpha: bool) {
-        for (part, cut) in &mut self.0 {
+        // What the parts before take.
+        let mut held = 0;
+        for (part, cut) in &mut self.parts {
             let Cut::Planes { samples, alpha } = cut else {
                 continue;
             };
+            let room = |plane: &Option<CutPlane>| plane.as_ref().map_or(0, |cut| cut.data.room());
+            if held >= self.turn.held {
+                // What is cut of it is cut again.
+                let cut_so_far = room(samples) + room(alpha);
+                allowance.room = allowance.room.saturating_add(cut_so_far);
+                *cut = Cut::Waits;
+                continue;
+            }
             let filtered = rows.filtered;
             match allowance.cut(rows, data, *part, is_alpha) {
                 Ok((data, opaque)) if is_alpha => {
                     *alpha = (!opaque).then_some(CutPlane { data, filtered });
                 }
                 Ok((data, _)) => *samples = Some(CutPlane { data, filtered }),
-                Err(why) => *cut = Cut::Uncut(why),
+                Err(why) => {
+                    *cut = Cut::Uncut(why);
+                    continue;
+                }
             }
+            held += room(samples) + room(alpha);
         }
     }
 
     /// The parts with what was cut of them.
     pub(crate) fn finish(self) -> Vec<(ImagePart, Cut)> {
-        self.0
+        self.parts
     }
 }
 

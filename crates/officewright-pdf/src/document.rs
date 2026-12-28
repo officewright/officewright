@@ -647,9 +647,9 @@ impl Document {
     }
 
     /// Writes the objects of `images`, whose first numbers are `first_objects`, and drops each
-    /// image once it is written. The parts that are to be cut out of one file are cut in one
-    /// reading of it when the first of them is due, and written together. Returns the parts that
-    /// were not cut.
+    /// image once it is written. The parts that are to be cut out of one file are cut when the
+    /// first of them is due, in as many readings of it as keep what waits to be written small.
+    /// Returns the parts that were not cut.
     fn write_images<I: Borrow<Image>>(
         &self,
         images: Vec<I>,
@@ -680,23 +680,39 @@ impl Document {
                 (parts.iter().skip(1))
                     .filter_map(|&part| images.get_mut(part).and_then(Option::take)),
             );
-            let of_file: Vec<&Image> = due.iter().map(Borrow::borrow).collect();
-            let cut = Image::cut(&of_file, &mut allowance);
-            for ((part, cut), index) in of_file.into_iter().zip(cut).zip(parts) {
-                let first = first_objects.get(index);
-                let written = match cut {
-                    Ok(cut) => self.write_image(&cut, first, out)?,
-                    Err(why) => {
-                        uncut.extend(part.part().map(|part| UncutPart { part, why }));
-                        self.write_image(part, first, out)?
-                    }
-                };
-                // The numbers the part did not need.
-                for rest in written..part.object_count() {
-                    if let Some(first) = first {
-                        out.put_object(first + rest, b"null")?;
+            let mut waiting: Vec<(usize, &Image)> = parts
+                .into_iter()
+                .zip(due.iter().map(Borrow::borrow))
+                .collect();
+            let mut again = false;
+            // Each reading of the file cuts some of the parts, the first that waits at least,
+            // and they are gone before the next.
+            while !waiting.is_empty() {
+                let of_file: Vec<&Image> = waiting.iter().map(|&(_, part)| part).collect();
+                let cut = Image::cut(&of_file, again, &mut allowance);
+                again = true;
+                let mut later = Vec::new();
+                for ((index, part), cut) in waiting.into_iter().zip(cut) {
+                    let first = first_objects.get(index);
+                    let written = match cut {
+                        None => {
+                            later.push((index, part));
+                            continue;
+                        }
+                        Some(Ok(cut)) => self.write_image(&cut, first, out)?,
+                        Some(Err(why)) => {
+                            uncut.extend(part.part().map(|part| UncutPart { part, why }));
+                            self.write_image(part, first, out)?
+                        }
+                    };
+                    // The numbers the part did not need.
+                    for rest in written..part.object_count() {
+                        if let Some(first) = first {
+                            out.put_object(first + rest, b"null")?;
+                        }
                     }
                 }
+                waiting = later;
             }
         }
         Ok(uncut)

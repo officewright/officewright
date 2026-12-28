@@ -33,11 +33,11 @@ fn chunk(name: &[u8; 4], data: &[u8]) -> TestResult<Vec<u8>> {
     Ok(chunk)
 }
 
-/// A grey PNG file of 1024 by 1024 pixels of noise, which does not compress.
-fn noise(seed: u32) -> TestResult<Vec<u8>> {
+/// A grey PNG file of 1024 by `height` pixels of noise, which does not compress.
+fn noise(seed: u32, height: u32) -> TestResult<Vec<u8>> {
     let mut state = seed;
     let mut rows = Vec::new();
-    for _ in 0..1024 {
+    for _ in 0..height {
         rows.push(0);
         rows.extend((0..1024).map(|_| {
             state ^= state << 13;
@@ -46,12 +46,9 @@ fn noise(seed: u32) -> TestResult<Vec<u8>> {
             state.to_le_bytes()[1]
         }));
     }
-    let header = [
-        &1024_u32.to_be_bytes()[..],
-        &1024_u32.to_be_bytes(),
-        &[8, 0, 0, 0, 0],
-    ]
-    .concat();
+    let mut header = 1024_u32.to_be_bytes().to_vec();
+    header.extend(height.to_be_bytes());
+    header.extend([8, 0, 0, 0, 0]);
     Ok([
         b"\x89PNG\r\n\x1A\n".to_vec(),
         chunk(b"IHDR", &header)?,
@@ -66,7 +63,8 @@ fn the_parts_of_pictures_do_not_wait_in_memory_until_all_are_cut() -> TestResult
     let mut doc = Document::new();
     let page = doc.add_page(PageSize::A4)?;
     for seed in 1..=32 {
-        let part = ImageFile::from_bytes(noise(seed)?)?.part(ImagePart::new(24, 0, 1000, 1024));
+        let part =
+            ImageFile::from_bytes(noise(seed, 1024)?)?.part(ImagePart::new(24, 0, 1000, 1024));
         let part = part.ok_or("no part")?;
         page.draw_image(&part, Pt(0.0), Pt(0.0), Pt(100.0), Pt(100.0))?;
     }
@@ -77,5 +75,22 @@ fn the_parts_of_pictures_do_not_wait_in_memory_until_all_are_cut() -> TestResult
     // The parts take 31 MiB, and one of them with the rows it is cut out of three.
     let grown = most.saturating_sub(before);
     assert!(grown < 12 << 20, "saving took {grown} bytes");
+
+    // Fourteen parts of one file, nearly all of its 8 MiB each: 48 MiB of them are held at a
+    // time, beside the last of these, its copy as it is written, and the rows.
+    let mut doc = Document::new();
+    let page = doc.add_page(PageSize::A4)?;
+    let file = ImageFile::from_bytes(noise(33, 8192)?)?;
+    for left in 1..=14 {
+        let part = file.part(ImagePart::new(left, 0, 1000, 8192));
+        let part = part.ok_or("no part")?;
+        page.draw_image(&part, Pt(0.0), Pt(0.0), Pt(100.0), Pt(100.0))?;
+    }
+    let [before, _] = memory()?;
+    let uncut = doc.save_naming_uncut("/dev/null")?;
+    let [_, most] = memory()?;
+    assert_eq!(uncut, []);
+    let grown = most.saturating_sub(before);
+    assert!(grown < 90 << 20, "saving took {grown} bytes");
     Ok(())
 }

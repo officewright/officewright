@@ -58,9 +58,11 @@ pub(crate) struct Cut {
 
 /// Cuts `parts` out of the JPEG file `data`, and takes the work and the room that needs off
 /// `allowance`. The file is read once for all of them, or again for those that are more than is
-/// kept at a time beside the others.
+/// kept at a time beside the others. Once those that are cut take `held` bytes, the others are
+/// `None`.
 ///
-/// A part is cut or not whatever the others are, as long as the allowance lasts:
+/// A part is cut or not whatever the others are, as long as the allowance lasts, which is
+/// spent on them in their order:
 ///
 /// - [`Uncut::Jpeg`] when it is empty or reaches past the image, or the file is damaged where
 ///   the part needs it, or is of a kind that is not read here (arithmetic coding, lossless,
@@ -75,9 +77,10 @@ pub(crate) struct Cut {
 pub(crate) fn cut(
     data: &[u8],
     parts: &[ImagePart],
+    held: usize,
     allowance: &mut CutAllowance,
-) -> Vec<Result<Cut, Uncut>> {
-    cut_keeping(MAX_KEPT_BLOCKS, data, parts, allowance)
+) -> Vec<Option<Result<Cut, Uncut>>> {
+    cut_keeping(MAX_KEPT_BLOCKS, data, parts, held, allowance)
 }
 
 /// [`cut`] with at most `most` blocks kept at a time.
@@ -85,23 +88,28 @@ fn cut_keeping(
     most: usize,
     data: &[u8],
     parts: &[ImagePart],
+    held: usize,
     allowance: &mut CutAllowance,
-) -> Vec<Result<Cut, Uncut>> {
+) -> Vec<Option<Result<Cut, Uncut>>> {
     let mut parts: Vec<Part> = parts.iter().map(|&part| Part::new(part)).collect();
     let mut work = Work {
         left: &mut allowance.work,
         refused: false,
     };
+    // What the parts that are cut take.
+    let mut taken = 0_usize;
     // Each reading is the last for the first part that waits for it.
-    while parts.iter().any(|part| part.cut.is_none()) {
+    while taken < held && parts.iter().any(|part| part.cut.is_none()) {
         let mut reader = Reader::new(data, &mut parts, most, &mut work);
         let mut frame = reader.read();
         let colours = reader.colours;
         let why = work.why();
         for part in parts.iter_mut().filter(|part| part.cut.is_none()) {
             part.cut = match &mut frame {
-                Some(frame) if part.kept => {
+                Some(frame) if part.kept && taken < held => {
                     let cut = frame.cut(part.area, colours, &mut work, &mut allowance.room);
+                    let size = cut.as_ref().map_or(0, |cut| cut.data.len());
+                    taken = taken.saturating_add(size);
                     Some(cut.ok_or_else(|| work.why()))
                 }
                 Some(_) => None,
@@ -109,8 +117,7 @@ fn cut_keeping(
             };
         }
     }
-    let cuts = parts.into_iter().map(|part| part.cut);
-    cuts.map(|cut| cut.unwrap_or(Err(Uncut::Jpeg))).collect()
+    parts.into_iter().map(|part| part.cut).collect()
 }
 
 /// A part to cut, and what became of it.
@@ -410,7 +417,7 @@ struct Scan {
 #[cfg(test)]
 thread_local! {
     /// How many times a [`Reader`] has read a file on this thread.
-    static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct Reader<'a, 'w> {
@@ -1083,9 +1090,9 @@ impl Frame {
     }
 
     /// Has the MCUs of `part` kept too, unless more than `most` blocks are kept then: it has to
-    /// wait for the next reading. Takes the work of all that is done for it before it is
-    /// written, that of reading the file included if no other part has it read. `None` when it
-    /// is not cut in any reading.
+    /// wait for the next reading. Takes the work of keeping them, that of reading the file
+    /// included if no other part has it read. `None` when it is not cut in any reading, as when
+    /// the work left after that is not enough for [`cutting`](Self::cutting) it.
     fn keep(&mut self, part: &mut Part, most: usize, work: &mut Work<'_>) -> Option<()> {
         let area = part.area;
         if area.x >= area.right || area.right > self.width {
@@ -1098,7 +1105,7 @@ impl Frame {
         let Mcus { columns, rows } = mcus;
         let (first, end) = (rows.0 as usize, rows.1 as usize);
         let to_its_end = end * self.kept.mcus as usize * self.in_mcu();
-        let (all, at_edges) = mcus.count();
+        let (all, _) = mcus.count();
         work.refused = to_its_end > MAX_BLOCKS || all * self.in_mcu() > most;
         if work.refused {
             return None;
@@ -1118,15 +1125,17 @@ impl Frame {
         } else {
             0
         };
-        let needed = [
+        let keeping = [
             reading,
             work_of(rows * self.kept.mcus as usize, self.passes),
             work_of(more * self.in_mcu(), KEPT_BLOCK),
-            PART,
-            work_of(all * self.in_mcu(), PART_BLOCK),
-            work_of(at_edges * self.in_mcu(), EDGE_BLOCK),
         ];
-        work.take_all(needed.into_iter().fold(0, u64::saturating_add))?;
+        let keeping = keeping.into_iter().fold(0, u64::saturating_add);
+        work.refused = *work.left < keeping.saturating_add(self.cutting(mcus));
+        if work.refused {
+            return None;
+        }
+        work.take_all(keeping)?;
         self.kept.count += more;
         if self.kept.rows.len() < end {
             self.kept.rows.resize(end, KeptRow::default());
@@ -1136,6 +1145,13 @@ impl Frame {
         }
         part.kept = true;
         Some(())
+    }
+
+    /// The work of cutting the part in `mcus`, which are kept, but for writing its file.
+    fn cutting(&self, mcus: Mcus) -> u64 {
+        let (all, at_edges) = mcus.count();
+        PART.saturating_add(work_of(all * self.in_mcu(), PART_BLOCK))
+            .saturating_add(work_of(at_edges * self.in_mcu(), EDGE_BLOCK))
     }
 
     /// Makes room for the blocks that are kept.
@@ -1155,8 +1171,8 @@ impl Frame {
         }
     }
 
-    /// Cuts `part`, whose MCUs are kept, and takes the work of writing its file and its room
-    /// off `work` and `room`. The kept blocks are the same afterwards.
+    /// Cuts `part`, whose MCUs are kept, and takes the work of that and the room of its file off
+    /// `work` and `room`. The kept blocks are the same afterwards.
     fn cut(
         &mut self,
         part: Area,
@@ -1168,6 +1184,7 @@ impl Frame {
         if mcus.rows.1 > self.whole {
             return None;
         }
+        work.take_all(self.cutting(mcus))?;
         let mut hidden = Vec::new();
         let cut = self
             .hide(part, &mut hidden)
@@ -1746,6 +1763,7 @@ pub(crate) mod tests {
         work: u64::MAX,
         room: usize::MAX,
         by_byte: (0, 0),
+        held: usize::MAX,
     };
 
     /// `parts` of `file`, column, row, width and height of each, cut within `allowance` with at
@@ -1758,13 +1776,24 @@ pub(crate) mod tests {
     ) -> Vec<Result<Cut, Uncut>> {
         let parts = parts.iter();
         let parts = parts.map(|&[x, y, w, h]| ImagePart::new(x, y, w, h));
-        cut_keeping(most, file, &parts.collect::<Vec<_>>(), allowance)
+        let cuts = cut_keeping(
+            most,
+            file,
+            &parts.collect::<Vec<_>>(),
+            usize::MAX,
+            allowance,
+        );
+        cuts.into_iter()
+            .map(|cut| cut.expect("no part waits"))
+            .collect()
     }
 
     /// The part of `file`, whatever it takes.
     fn cut(file: &[u8], x: u32, y: u32, width: u32, height: u32) -> Option<Cut> {
         let parts = [ImagePart::new(x, y, width, height)];
-        super::cut(file, &parts, &mut { ANY }).remove(0).ok()
+        super::cut(file, &parts, usize::MAX, &mut { ANY })
+            .remove(0)?
+            .ok()
     }
 
     /// The next pseudo-random number below `end`.

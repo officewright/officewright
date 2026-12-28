@@ -18,7 +18,7 @@ use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
 use miniz_oxide::inflate::{DecompressError, TINFLStatus};
 
 use crate::document::number;
-use crate::parts::{Cut, CutAllowance, CutPlane, Cuts, ImagePart, PixelRows, Reading, Uncut};
+use crate::parts::{Cut, CutAllowance, CutPlane, Cuts, ImagePart, PixelRows, Reading, Turn, Uncut};
 use crate::pixels::Pixels;
 use crate::planes::{Rows, unfiltered_rows};
 use crate::stream::{Kept, stream_object};
@@ -730,32 +730,44 @@ impl Image {
     ) -> Result<Vec<std::result::Result<Self, Uncut>>> {
         let data = data.into();
         let digest = digest(&data);
-        Self::read(data, digest, None, false, allowance, parts)
+        let parts = Self::read(data, digest, None, Turn::ALL, allowance, parts)?;
+        // None waits for another reading.
+        let parts = parts.into_iter();
+        Ok(parts
+            .map(|part| part.unwrap_or(Err(Uncut::Allowance)))
+            .collect())
     }
 
     /// Cuts `parts` of one file, which are still to be cut ([`file_to_cut`](Self::file_to_cut)),
-    /// out of it in one reading, each an image or why it is not cut.
+    /// out of it in one reading, each an image or why it is not cut; `None` for one that is to
+    /// wait for another reading, so that no more than some are in memory at a time. The first
+    /// does not wait. `again` tells that the file was read for others before.
     pub(crate) fn cut(
         parts: &[&Self],
+        again: bool,
         allowance: &mut ImageAllowance,
-    ) -> Vec<std::result::Result<Self, Uncut>> {
+    ) -> Vec<Option<std::result::Result<Self, Uncut>>> {
         let Some(Self { inner }) = parts.first() else {
             return Vec::new();
         };
         let wanted = parts.iter().filter_map(|part| part.inner.part).collect();
         let source = Arc::clone(&inner.source);
-        Self::read(source, inner.digest, None, true, allowance, |_, _| wanted).unwrap_or_else(
-            |error| {
-                let why = match error {
-                    Error::ImageTooLarge { .. } | Error::DecodedImagesTooLarge { .. } => {
-                        Uncut::Allowance
-                    }
-                    _ if inner.source.starts_with(PNG_SIGNATURE) => Uncut::Png,
-                    _ => Uncut::Jpeg,
-                };
-                vec![Err(why); parts.len()]
-            },
-        )
+        let turn = Turn {
+            checked: true,
+            again,
+            held: allowance.parts.held,
+        };
+        let cut = Self::read(source, inner.digest, None, turn, allowance, |_, _| wanted);
+        cut.unwrap_or_else(|error| {
+            let why = match error {
+                Error::ImageTooLarge { .. } | Error::DecodedImagesTooLarge { .. } => {
+                    Uncut::Allowance
+                }
+                _ if inner.source.starts_with(PNG_SIGNATURE) => Uncut::Png,
+                _ => Uncut::Jpeg,
+            };
+            vec![Some(Err(why)); parts.len()]
+        })
     }
 
     /// Where the data of the file is in memory that this part is still to be cut out of; `None`
@@ -816,29 +828,30 @@ impl Image {
     ) -> Result<Self> {
         let whole = |width, height| vec![ImagePart::new(0, 0, width, height)];
         let digest = digest(&source);
-        let mut parts = Self::read(source, digest, path, false, allowance, whole)?;
-        let whole = parts.pop().and_then(std::result::Result::ok);
+        let mut parts = Self::read(source, digest, path, Turn::ALL, allowance, whole)?;
+        let whole = parts.pop().flatten().and_then(std::result::Result::ok);
         whole.ok_or_else(|| Error::UnsupportedImage {
             path: path.map(Path::to_owned),
             reason: "it has no pixels".to_owned(),
         })
     }
 
-    /// The parts that `parts` names of the image of the file `source`, whose hash is `digest`;
-    /// `checked` if [`ImageFile::from_bytes`] has read its header.
+    /// The parts that `parts` names of the image of the file `source`, whose hash is `digest`,
+    /// in one reading; `None` for one that waits for another.
     fn read(
         source: Arc<[u8]>,
         digest: u64,
         path: Option<&Path>,
-        checked: bool,
+        turn: Turn,
         allowance: &mut ImageAllowance,
         parts: impl FnOnce(u32, u32) -> Vec<ImagePart>,
-    ) -> Result<Vec<std::result::Result<Self, Uncut>>> {
+    ) -> Result<Vec<Option<std::result::Result<Self, Uncut>>>> {
         let path = || path.map(Path::to_owned);
         let read = if source.starts_with(PNG_SIGNATURE) {
-            read_png(&source, checked, allowance, parts).map_err(|problem| problem.error(path()))?
+            read_png(&source, turn, allowance, parts).map_err(|problem| problem.error(path()))?
         } else if source.starts_with(JPEG_SIGNATURE) {
-            read_jpeg_parts(&source, allowance, parts).map_err(|problem| problem.error(path()))?
+            read_jpeg_parts(&source, turn, allowance, parts)
+                .map_err(|problem| problem.error(path()))?
         } else {
             return Err(Problem::other_format().error(path()));
         };
@@ -861,11 +874,12 @@ impl Image {
         let cuts = read.cuts.finish().into_iter();
         Ok(cuts
             .map(|(part, cut)| match cut {
-                Cut::Whole => whole.clone().ok_or(Uncut::Outside),
-                Cut::Uncut(why) => Err(why),
+                Cut::Waits => None,
+                Cut::Whole => Some(whole.clone().ok_or(Uncut::Outside)),
+                Cut::Uncut(why) => Some(Err(why)),
                 cut => {
-                    let encoding = read.format.of_part(cut).ok_or(Uncut::Outside)?;
-                    Ok(image(Some(part), encoding))
+                    let encoding = read.format.of_part(cut).ok_or(Uncut::Outside);
+                    Some(encoding.map(|encoding| image(Some(part), encoding)))
                 }
             })
             .collect())
@@ -2235,11 +2249,11 @@ fn png_file(data: &[u8], checked: bool) -> std::result::Result<PngFile, Problem>
 /// gives. The parts `parts` names for its width and height are cut out of its rows.
 fn read_png(
     data: &[u8],
-    checked: bool,
+    turn: Turn,
     allowance: &mut ImageAllowance,
     parts: impl FnOnce(u32, u32) -> Vec<ImagePart>,
 ) -> std::result::Result<ReadImage, Problem> {
-    let file = png_file(data, checked)?;
+    let file = png_file(data, turn.checked)?;
     let taken_apart = file.taken_apart();
     let PngFile {
         header,
@@ -2259,7 +2273,7 @@ fn read_png(
         _ => 1,
     };
     let (width, height) = (header.width, header.height);
-    let mut cuts = Cuts::new(parts(width, height), width, height);
+    let mut cuts = Cuts::new(parts(width, height), width, height, turn);
     // What the parts take is taken off their own allowance.
     if taken_apart && cuts.whole() {
         allowance.work(header.work(), compressed.len())?;
@@ -2285,7 +2299,9 @@ fn read_png(
         };
         samples_of(channels, 8, !header.interlaced)
     };
-    cuts.read_png(reading, samples, &mut allowance.parts);
+    let with_alpha = header.has_alpha() || keyed.is_some();
+    let pixels = with_alpha.then(|| u64::from(width) * u64::from(height));
+    cuts.read_png(reading, samples, pixels, &mut allowance.parts);
     let read = |format, whole, cuts| ReadImage {
         width,
         height,
@@ -2377,11 +2393,12 @@ fn read_png(
 /// The parts of the JPEG file `data` that `parts` names.
 fn read_jpeg_parts(
     data: &[u8],
+    turn: Turn,
     allowance: &mut ImageAllowance,
     parts: impl FnOnce(u32, u32) -> Vec<ImagePart>,
 ) -> std::result::Result<ReadImage, Problem> {
     let (width, height, encoding) = read_jpeg(data)?;
-    let mut cuts = Cuts::new(parts(width, height), width, height);
+    let mut cuts = Cuts::new(parts(width, height), width, height, turn);
     let (format, file) = match encoding {
         Encoding::Jpeg {
             components,
@@ -3531,6 +3548,127 @@ pub(crate) mod tests {
         doc.set_image_allowance(ImageAllowance::default().with_cutting(needed / 2, 1 << 20));
         let uncut = doc.write_naming_uncut(io::sink()).unwrap();
         assert!((1..4).contains(&uncut.len()), "{uncut:?}");
+    }
+
+    /// Files of 40 by 30 pixels of every way that parts are cut: from the rows as they are,
+    /// those with an alpha from the palette, rows taken apart with an alpha, interlaced ones,
+    /// and blocks.
+    fn files_of_every_way() -> Vec<(&'static str, Vec<u8>)> {
+        let half_opaque = |interlaced: bool| {
+            let mut png = Png {
+                interlaced,
+                ..Png::new(40, 30, 6, 8)
+            };
+            for (i, pixel) in png.pixels.iter_mut().enumerate() {
+                pixel[3] = if i % 3 == 0 { 255 } else { 9 };
+            }
+            png.encode()
+        };
+        let mut palette = Png::new(40, 30, 3, 8);
+        palette.transparency = Some(vec![0, 128, 255, 7]);
+        vec![
+            ("colours", Png::new(40, 30, 2, 8).encode()),
+            ("palette", palette.encode()),
+            ("alpha", half_opaque(false)),
+            ("interlaced", half_opaque(true)),
+            ("jpeg", crate::jpeg::tests::file((40, 30), &COLOUR, 40, 0)),
+        ]
+    }
+
+    /// How often files were read for their rows or their blocks.
+    fn readings() -> usize {
+        let inflated = usize::try_from(INFLATED.with(std::cell::Cell::get)).unwrap();
+        inflated + crate::jpeg::READ.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn parts_cut_in_several_readings_are_those_of_one() {
+        let parts: Vec<[u32; 4]> = (1..=6).map(|x| [x, x / 2, 40 - x, 20]).collect();
+        for (what, file) in files_of_every_way() {
+            let images = parts_to_cut(&file, &parts);
+            let write = |held: usize| {
+                let mut doc = document_with(&images.iter().collect::<Vec<_>>());
+                let mut allowance = ImageAllowance::default();
+                allowance.parts.held = held;
+                doc.set_image_allowance(allowance);
+                let before = readings();
+                let mut pdf = Vec::new();
+                assert_eq!(doc.write_naming_uncut(&mut pdf).unwrap(), [], "{what}");
+                (drawn_of(&pdf), readings() - before)
+            };
+            let (at_once, times) = write(usize::MAX - 1);
+            assert_eq!(times, 1, "{what}");
+            // Each part alone, since one takes all that is held.
+            assert_eq!(write(1), (at_once.clone(), 6), "{what}");
+            let (some, times) = write(3000);
+            assert!((2..6).contains(&times), "{what}: {times}");
+            assert_eq!(some, at_once, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_first_parts_of_a_file_are_cut_when_the_allowance_ends() {
+        // Parts of one size, far more than there is work for.
+        let parts: Vec<[u32; 4]> = (0..110).map(|n| [1 + n % 10, n / 10, 30, 20]).collect();
+        for (what, file) in files_of_every_way() {
+            let images = parts_to_cut(&file, &parts);
+            let mut doc = document_with(&images.iter().collect::<Vec<_>>());
+            let cut = |doc: &crate::Document| {
+                let uncut = doc.write_naming_uncut(io::sink()).unwrap();
+                assert!(uncut.iter().all(|part| part.why == Uncut::Allowance));
+                let first = parts.len() - uncut.len();
+                // It is those at the end that are not cut.
+                let after: Vec<ImagePart> = uncut.iter().map(|part| part.part).collect();
+                let last = parts[first..].iter();
+                let last = last.map(|&[x, y, w, h]| ImagePart::new(x, y, w, h));
+                assert_eq!(after, last.collect::<Vec<_>>(), "{what}");
+                first
+            };
+            // The work of 30 parts, read once and each alone.
+            let mut all = ImageAllowance::default().with_cutting(u64::MAX, usize::MAX);
+            jpeg_parts(&file, &parts[..30], &mut all);
+            let work = u64::MAX - all.parts.work;
+            doc.set_image_allowance(ImageAllowance::default().with_cutting(work, usize::MAX));
+            let first = cut(&doc);
+            assert!((20..=30).contains(&first), "{what}: {first}");
+            // Reading the file again for every part takes work too.
+            let mut allowance = ImageAllowance::default().with_cutting(work, usize::MAX);
+            allowance.parts.held = 1;
+            doc.set_image_allowance(allowance);
+            let alone = cut(&doc);
+            assert!((1..first).contains(&alone), "{what}: {alone} of {first}");
+            // And the file adds to the allowance once, not for each reading.
+            let by_byte = work / u64::try_from(file.len()).unwrap() + 1;
+            let mut allowance = ImageAllowance::default().with_cutting(0, usize::MAX);
+            allowance = allowance.with_cutting_by_byte(by_byte, 0);
+            allowance.parts.held = 1;
+            doc.set_image_allowance(allowance);
+            let from_file = cut(&doc);
+            assert!(
+                (alone..=alone + 1).contains(&from_file),
+                "{what}: {from_file}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_part_that_waits_takes_no_room() {
+        // Exactly the room of all parts, though the alphas of some are cut twice.
+        let parts: Vec<[u32; 4]> = (1..=4).map(|x| [x, 0, 40 - x, 30]).collect();
+        for (what, file) in files_of_every_way() {
+            let mut all = ImageAllowance::default().with_cutting(u64::MAX, usize::MAX);
+            jpeg_parts(&file, &parts, &mut all);
+            let room = usize::MAX - all.parts.room;
+            let images = parts_to_cut(&file, &parts);
+            let mut doc = document_with(&images.iter().collect::<Vec<_>>());
+            for held in [1, 300, 1000, 2000, 3000] {
+                let mut allowance = ImageAllowance::default().with_cutting(u64::MAX, room);
+                allowance.parts.held = held;
+                doc.set_image_allowance(allowance);
+                let uncut = doc.write_naming_uncut(io::sink()).unwrap();
+                assert_eq!(uncut, [], "{what} {held}");
+            }
+        }
     }
 
     #[test]
