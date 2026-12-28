@@ -79,6 +79,8 @@ or older, the note goes there whole), and underlines, strikethrough, highlight a
 Much of what it shows otherwise than Word would, such as a substituted font or something
 not laid out yet, it reports: the command line prints it as notes, and the C library and
 Rust return it as a report.
+The EXIF data of pictures (such as place, author and camera), their thumbnails and their
+comments do not go into the PDF, and the pictures look the same without them.
 
 The main things not laid out yet:
 
