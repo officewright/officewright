@@ -534,6 +534,9 @@ pub(super) fn number_format(format: NumberFormat) -> ir::NumberFormat {
         NumberFormat::DollarText => ir::NumberFormat::DollarText,
         NumberFormat::Hex => ir::NumberFormat::Hex,
         NumberFormat::Chicago => ir::NumberFormat::Chicago,
+        NumberFormat::ChineseCounting => ir::NumberFormat::ChineseCounting,
+        NumberFormat::ChineseCountingThousand => ir::NumberFormat::ChineseCountingThousand,
+        NumberFormat::ChineseLegalSimplified => ir::NumberFormat::ChineseLegalSimplified,
         NumberFormat::Bullet => ir::NumberFormat::Bullet,
         NumberFormat::None => ir::NumberFormat::None,
         other => ir::NumberFormat::Other(other.to_xml().to_owned()),
@@ -600,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn passes_the_formats_of_numbers_in_dashes_words_and_hex_and_others_by_name() {
+    fn passes_the_formats_of_numbers_the_ir_has_and_others_by_name() {
         let formats = [
             (NumberFormat::NumberInDash, ir::NumberFormat::NumberInDash),
             (NumberFormat::CardinalText, ir::NumberFormat::CardinalText),
@@ -608,8 +611,24 @@ mod tests {
             (NumberFormat::DollarText, ir::NumberFormat::DollarText),
             (NumberFormat::Hex, ir::NumberFormat::Hex),
             (
+                NumberFormat::ChineseCounting,
+                ir::NumberFormat::ChineseCounting,
+            ),
+            (
+                NumberFormat::ChineseCountingThousand,
+                ir::NumberFormat::ChineseCountingThousand,
+            ),
+            (
+                NumberFormat::ChineseLegalSimplified,
+                ir::NumberFormat::ChineseLegalSimplified,
+            ),
+            (
                 NumberFormat::Hebrew1,
                 ir::NumberFormat::Other("hebrew1".into()),
+            ),
+            (
+                NumberFormat::TaiwaneseCounting,
+                ir::NumberFormat::Other("taiwaneseCounting".into()),
             ),
         ];
         for (format, expected) in formats {
