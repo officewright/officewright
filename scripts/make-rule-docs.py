@@ -13219,6 +13219,45 @@ def number_formats_chinese_large() -> Doc:
     )
 
 
+# How far a justified line narrows its spaces to hold the first part of a word with a soft
+# hyphen (#914). The Word sweep shows it held less far than one with a hyphen, and two
+# readings fit: the line ends at a soft hyphen only when its spaces would else widen by more
+# than half, or only when the room left would else be at least the hyphenation zone of 18 pt.
+# With 5 words before the part a line without it is wide open, with 25 words it is not; the
+# room it leaves is 14.7 pt for "fil-" and 24.4 pt for "min-". The widths are those of
+# Liberation Sans at 11 pt, in units of 1/2048 em: "on " 2847, "fil-" 2161, "min-" 3982.
+SOFT_PARTS = {"fil-tration": 2161, "min-ing": 3982}
+SOFT_PAST = (-0.4, 0.2, 0.6, 1, 1.4, 1.8, 2.2, 2.6, 3, 3.6)
+
+
+def justify_soft_hyphen() -> Doc:
+    props = font_props(JUSTIFY_FONT, 11)
+    body, n = "", 0
+    for soft in (True, False):
+        for count in (5, 25):
+            for word, part in SOFT_PARTS.items():
+                for past in SOFT_PAST if soft else SOFT_PAST[1::4]:
+                    n += 1
+                    line = round((count * 2847 + part) * 11 * 20 / 2048 - past * 20)
+                    said = "a soft hyphen" if soft else "a hyphen"
+                    body += para(run(f"Case {n:02d}: {count} spaces, {said} in {word}, its first "
+                                     f"part ends {past:g} pt past the line's end", size=8),
+                                 keep_next=True, space=spacing(before=3))
+                    body += para(styled_run("on " * count, props)
+                                 + (soft_hyphenated(word, props) if soft
+                                    else styled_run(word, props))
+                                 + styled_run(" on" * 8, props),
+                                 jc="both", ind={"right": TEXT_W - line})
+    return Doc(
+        "E-justify-soft-hyphen",
+        "Justified lines of Liberation Sans 11 pt that end at a word with a soft hyphen whose "
+        "first part ends 0.4 pt before to 3.6 pt past the line's end: with 5 and 25 spaces and "
+        "a part that leaves more and less room than the hyphenation zone, and a few with a "
+        "hyphen in its place: how far Word narrows the spaces to keep the part",
+        body + para(run("End of the document.")),
+    )
+
+
 # Line breaks inside Korean words (#806). In Word's reference of E-solidus-break case 20,
 # Word moves a whole Hangul word to the next line. There a syllable of Malgun Gothic at 11 pt
 # is 11.03 pt wide ("한국/조선" 48.36 pt with a solidus of Calibri); no reference measures
@@ -14793,6 +14832,7 @@ def documents() -> list[Doc]:
         *(east_asian_spacing(defaults, theme, font) for defaults in ("zh-CN", "en-US")
           for theme in ("zh-CN", "en-US") for font in ("SimSun", "Calibri")),
         east_asian_latin_space(),
+        justify_soft_hyphen(),
         east_asian_hanging(),
         number_formats_chinese(),
         number_formats_chinese_large(),
