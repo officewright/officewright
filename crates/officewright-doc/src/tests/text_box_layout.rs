@@ -230,6 +230,172 @@ fn translates_text_boxes_with_their_frame_insets_anchoring_fill_and_outline() {
     );
 }
 
+/// How the frame of each text box in the line of the first paragraph is fitted.
+fn fits(translation: &Translation) -> Vec<ir::TextBoxFit> {
+    paragraphs(translation)[0]
+        .inlines()
+        .iter()
+        .map(|inline| text_box(inline).fit())
+        .collect()
+}
+
+/// A box in DrawingML with this content, and these attributes and children of its
+/// `wps:bodyPr`.
+fn boxed(content: &str, attributes: &str, fit: &str) -> String {
+    inline(&format!(
+        "<wps:spPr/><wps:txbx><w:txbxContent>{content}</w:txbxContent></wps:txbx><wps:bodyPr {attributes}>{fit}</wps:bodyPr>"
+    ))
+}
+
+#[test]
+fn fits_the_frame_of_a_text_box_to_its_text_where_the_document_asks_for_it() {
+    // In DrawingML as an element of `wps:bodyPr` (§21.1.2.1.4), in VML in the style of the
+    // `v:textbox`. A shrunk text (`a:normAutofit`) leaves the frame as it is.
+    let drawing = |fit: &str| boxed(&p("x"), "", fit);
+    let vml = |style: &str| {
+        pict(&format!(
+            r#"<v:rect style="width:100pt;height:50pt"><v:textbox style="{style}"><w:txbxContent>{}</w:txbxContent></v:textbox></v:rect>"#,
+            p("x")
+        ))
+    };
+    let cases = [
+        (drawing("<a:spAutoFit/>"), ir::TextBoxFit::ToText),
+        (drawing("<a:noAutofit/>"), ir::TextBoxFit::Cut),
+        (drawing("<a:normAutofit/>"), ir::TextBoxFit::Cut),
+        (drawing(""), ir::TextBoxFit::Cut),
+        (vml("mso-fit-shape-to-text:t"), ir::TextBoxFit::ToText),
+        (vml("mso-fit-shape-to-text:f"), ir::TextBoxFit::Cut),
+        (vml(""), ir::TextBoxFit::Cut),
+    ];
+    let body: String = cases.iter().map(|(run, _)| run.as_str()).collect();
+    let translation = translate(&open(&format!("<w:p>{body}</w:p>")));
+    assert!(
+        translation.left_out().is_empty(),
+        "{:?}",
+        listed(&translation)
+    );
+    let expected: Vec<ir::TextBoxFit> = cases.iter().map(|&(_, fit)| fit).collect();
+    assert_eq!(fits(&translation), expected);
+}
+
+#[test]
+fn a_box_whose_text_is_not_laid_out_as_word_does_keeps_its_height_and_all_its_text() {
+    // Each twice, since what a box has is listed once per document, and fitted to its text
+    // and not. In a shape other than a rectangle Word cuts its text off too.
+    let shaped = |fit: &str| {
+        inline(&format!(
+            r#"<wps:spPr><a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom></wps:spPr><wps:txbx><w:txbxContent>{}</w:txbxContent></wps:txbx><wps:bodyPr>{fit}</wps:bodyPr>"#,
+            p("x")
+        ))
+    };
+    let chained = |fit: &str| {
+        inline(&format!(
+            r#"<wps:spPr/><wps:txbx id="1"><w:txbxContent>{}</w:txbxContent></wps:txbx><wps:bodyPr>{fit}</wps:bodyPr>"#,
+            p("x")
+        ))
+    };
+    // VML says how the text wraps in the style of the shape, as Word writes it, or of the
+    // `v:textbox`.
+    let in_vml = |shape: &str, text_box: &str, fit: &str| {
+        let fit = if fit.is_empty() { "f" } else { "t" };
+        pict(&format!(
+            r#"<v:rect style="width:100pt;height:50pt;{shape}"><v:textbox style="{text_box}mso-fit-shape-to-text:{fit}"><w:txbxContent>{}</w:txbxContent></v:textbox></v:rect>"#,
+            p("x")
+        ))
+    };
+    let vml_shape = |fit: &str| in_vml("mso-wrap-style:none", "", fit);
+    let vml_text_box = |fit: &str| in_vml("", "mso-wrap-style:none;", fit);
+    let fit = "<a:spAutoFit/>";
+    let with = |attributes: &'static str| move |fit: &str| boxed(&p("x"), attributes, fit);
+    let (runs_on, cut) = (ir::TextBoxFit::RunsOn, ir::TextBoxFit::Cut);
+    type Box<'a> = &'a dyn Fn(&str) -> String;
+    let cases: [(&str, Box<'_>, ir::TextBoxFit); 8] = [
+        ("vertical text", &with(r#"vert="vert270""#), runs_on),
+        ("columns", &with(r#"numCol="2""#), runs_on),
+        ("WordArt", &with(r#"fromWordArt="1""#), runs_on),
+        ("a chain", &chained, runs_on),
+        ("one line", &with(r#"wrap="none""#), runs_on),
+        ("one line, by the VML shape", &vml_shape, runs_on),
+        ("one line, by the v:textbox", &vml_text_box, runs_on),
+        ("an ellipse", &shaped, cut),
+    ];
+    for (name, run, unfitted) in cases {
+        let body = [run(fit), run(""), run(fit), run("")].concat();
+        let translation = translate(&open(&format!("<w:p>{body}</w:p>")));
+        assert_eq!(
+            fits(&translation),
+            [runs_on, unfitted, runs_on, unfitted],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_text_box_that_lacks_text_or_keeps_paragraphs_apart_is_not_fitted_nor_cut_for_it() {
+    let fitted = |content: &str| boxed(content, "", "<a:spAutoFit/>");
+    let shape = pict(r#"<v:oval style="width:80pt;height:40pt"/>"#);
+    let mark = |inside: &str| {
+        format!("<w:p><w:pPr><w:rPr>{inside}</w:rPr></w:pPr><w:r><w:t>x</w:t></w:r></w:p>")
+    };
+    let deleted = mark(r#"<w:del w:id="1" w:author="a"/>"#);
+    let (to_text, runs_on) = (ir::TextBoxFit::ToText, ir::TextBoxFit::RunsOn);
+    // A shape left out, and a paragraph Word joins to the next, both again once listed. The
+    // mark of a box's last paragraph has nothing after it to be joined to.
+    let cases = [
+        (p("x"), to_text),
+        (format!("<w:p>{shape}</w:p>"), runs_on),
+        (p("y"), to_text),
+        (format!("<w:p>{shape}</w:p>"), runs_on),
+        (format!("{deleted}{}", p("z")), runs_on),
+        (format!("{deleted}{}", p("z")), runs_on),
+        (deleted.clone(), to_text),
+    ];
+    let body: String = cases.iter().map(|(content, _)| fitted(content)).collect();
+    let translation = translate(&open(&format!("<w:p>{body}</w:p>")));
+    let expected: Vec<ir::TextBoxFit> = cases.iter().map(|&(_, fit)| fit).collect();
+    assert_eq!(fits(&translation), expected, "{:?}", listed(&translation));
+    // Paragraphs that Word joins make fewer lines than ours in a box of a written height too:
+    // those whose mark is deleted, or hidden while their text shows, before another paragraph.
+    // What is left out makes no more lines than Word has.
+    let cut = ir::TextBoxFit::Cut;
+    let hidden = mark("<w:vanish/>");
+    let unseen = "<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr></w:p>";
+    let table = "<w:tbl><w:tblGrid><w:gridCol w:w=\"900\"/></w:tblGrid><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>";
+    let cases = [
+        (p("x"), to_text, cut),
+        (format!("{deleted}{}", p("z")), runs_on, runs_on),
+        (format!("{hidden}{}", p("z")), runs_on, runs_on),
+        (deleted.clone(), to_text, cut),
+        (hidden.clone(), to_text, cut),
+        (format!("{unseen}{}", p("z")), to_text, cut),
+        (format!("{deleted}{table}{}", p("z")), to_text, cut),
+        (format!("<w:p>{shape}</w:p>"), runs_on, cut),
+    ];
+    let body: String = cases
+        .iter()
+        .flat_map(|(content, ..)| [fitted(content), boxed(content, "", "")])
+        .collect();
+    let translation = translate(&open(&format!("<w:p>{body}</w:p>")));
+    let expected: Vec<ir::TextBoxFit> = cases
+        .iter()
+        .flat_map(|&(_, fitted, written)| [fitted, written])
+        .collect();
+    assert_eq!(fits(&translation), expected, "{:?}", listed(&translation));
+    // Past the most entries the list keeps, what is left out counts all the same.
+    let many = format!(
+        "<w:r>{}</w:r>",
+        "<w:sym w:font=\"Wingdings\" w:char=\"1F600\"/>".repeat(1100)
+    );
+    let body = format!(
+        "<w:p>{}{many}</w:p>",
+        fitted(&format!("<w:p>{shape}</w:p>"))
+    );
+    let full = format!("<w:p>{many}</w:p>{body}");
+    let translation = translate(&open(&full));
+    let paragraph = paragraphs(&translation)[1];
+    assert_eq!(text_box(&paragraph.inlines()[0]).fit(), runs_on);
+}
+
 #[test]
 fn translates_the_dashes_and_compound_lines_of_a_text_box_s_outline() {
     // A line with these attributes of `a:ln`, and these dashes after its fill.
@@ -308,8 +474,13 @@ fn lists_what_text_boxes_have_that_the_ir_does_not_hold_once_where_it_is_first_m
     );
     let later_in_chain = inline(r#"<wps:spPr/><wps:linkedTxbx id="1" seq="1"/><wps:bodyPr/>"#);
     let runs = [
-        // Nothing to list: a rectangle, upright, across, of one column.
-        with(r#"<a:xfrm rot="21600000"/><a:prstGeom prst="rect"/><a:effectLst/>"#),
+        // Nothing to list: a rectangle, upright, across, of one column, its text cut off at
+        // its bottom as Word cuts it in every box.
+        inline(&shape(
+            r#"<a:xfrm rot="21600000"/><a:prstGeom prst="rect"/><a:effectLst/>"#,
+            &p("x"),
+            r#"vertOverflow="clip""#,
+        )),
         first_of_chain,
         later_in_chain,
         with(r#"<a:xfrm rot="5400000"/>"#),
@@ -318,7 +489,7 @@ fn lists_what_text_boxes_have_that_the_ir_does_not_hold_once_where_it_is_first_m
         plain(r#"numCol="2""#),
         with(r#"<a:prstGeom prst="roundRect"/>"#),
         with(r#"<a:effectLst><a:outerShdw blurRad="1"/></a:effectLst>"#),
-        plain(r#"vertOverflow="clip""#),
+        plain(r#"vertOverflow="ellipsis""#),
         plain(r#"lIns="-12700""#),
     ];
     // Each feature once, however many boxes have it.
@@ -356,7 +527,7 @@ fn lists_what_text_boxes_have_that_the_ir_does_not_hold_once_where_it_is_first_m
         ),
         (
             9,
-            "text taller than a text box that cuts it off at its bottom (vertOverflow clip or ellipsis) runs on past the box, here and wherever else the document has some",
+            "text taller than a text box that ends it in an ellipsis (vertOverflow ellipsis) is cut off at its bottom without one, here and wherever else the document has some",
         ),
         (
             10,
@@ -562,7 +733,7 @@ fn lists_each_feature_of_a_text_box_the_ir_does_not_hold() {
         (
             "<wps:spPr/>",
             r#"vertOverflow="ellipsis""#,
-            "text taller than a text box that cuts it off at its bottom (vertOverflow clip or ellipsis) runs on past the box, here and wherever else the document has some",
+            "text taller than a text box that ends it in an ellipsis (vertOverflow ellipsis) is cut off at its bottom without one, here and wherever else the document has some",
         ),
     ];
     for (properties, body, message) in cases {

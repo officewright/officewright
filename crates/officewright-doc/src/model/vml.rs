@@ -813,7 +813,7 @@ fn image_data<'a>(shape: Element<'a>, names: &Names) -> Option<Element<'a>> {
 }
 
 /// The properties of a VML shape's `style` that the readers read.
-const PROPERTIES: [&str; 20] = [
+const PROPERTIES: [&str; 21] = [
     "width",
     "height",
     "visibility",
@@ -833,6 +833,7 @@ const PROPERTIES: [&str; 20] = [
     "mso-wrap-distance-top",
     "mso-wrap-distance-right",
     "mso-wrap-distance-bottom",
+    "mso-wrap-style",
     "v-text-anchor",
 ];
 
