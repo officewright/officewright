@@ -260,12 +260,12 @@ fn render(
     fonts: &FontBook,
     options: &RenderOptions,
 ) -> Result<(Rendered, usize)> {
-    document.validate()?;
+    let crops = document.validated()?;
     let mut document = document.clone();
     let mut report = document.clamp();
     let mut layout_fonts = Fonts::for_document(fonts, &document);
     let mut shaper = Shaper::new();
-    let images = RefCell::default();
+    let images = RefCell::new(Images::new(crops));
     // Each page is painted as soon as it is laid out, and dropped (#332).
     let mut painted = pages::paginate_into(
         &document,
@@ -621,7 +621,7 @@ impl Painter<'_, '_, '_> {
                     drawn.extend(self.glyphs(run, flip, page).into_iter().map(Drawn::Glyphs));
                 }
                 DisplayItem::Leader(leader) => {
-                    if let Some(run) = leader.glyphs() {
+                    for run in leader.runs() {
                         drawn.extend(self.glyphs(&run, flip, page).into_iter().map(Drawn::Glyphs));
                     }
                 }
@@ -897,7 +897,7 @@ impl Painter<'_, '_, '_> {
         // The box of the whole image: `None` when the crop leaves nothing of it.
         let whole = item.crop.map_or(Some(frame), |crop| uncropped(frame, crop));
         let document = self.document;
-        let load = || load_image(document, item.image);
+        let load = || image_data(document, item.image);
         let (image, at, uncut) = match (item.crop, whole) {
             (Some(crop), Some(whole)) => match self.images.cropped(item.image, crop, load) {
                 Ok(Cropped::Part(image, pixels)) => (Ok(image), pixels.within(whole), None),
@@ -942,8 +942,8 @@ impl Painter<'_, '_, '_> {
                 "the parts cut off cropped JPEG pictures are hidden, but stay in the PDF",
             ),
             Some(_) => self.unsupported(
-                "the parts cut off cropped pictures that would take too long to cut are hidden, \
-                 but stay in the PDF",
+                "the parts cut off cropped pictures that would take too much time or memory to \
+                 cut are hidden, but stay in the PDF",
             ),
             None => {}
         }
@@ -971,21 +971,20 @@ impl Painter<'_, '_, '_> {
 
 #[cfg(test)]
 thread_local! {
-    /// How many images [`load_image`] has read on this thread, for the tests that bound that.
+    /// How many files of images [`image_data`] has given on this thread, for the tests that bound that.
     static IMAGES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The PDF image of picture `id` of `document`, or how it is drawn when its format or its data
-/// cannot be, for the report.
-fn load_image(document: &Document, id: ImageId) -> std::result::Result<pdf::Image, String> {
+/// The file of image `id` of `document`, or how a picture of it is drawn when the document has
+/// no such image or its format cannot be drawn, for the report.
+fn image_data(document: &Document, id: ImageId) -> std::result::Result<Arc<[u8]>, String> {
     #[cfg(test)]
     IMAGES_READ.with(|read| read.set(read.get() + 1));
     let data = document
         .image(id)
         .ok_or("a picture the document does not have is drawn as a grey box")?;
     match data.format() {
-        ImageFormat::Png | ImageFormat::Jpeg => pdf::Image::from_bytes(data.bytes().clone())
-            .map_err(|error| format!("a picture is drawn as a grey box: {error}")),
+        ImageFormat::Png | ImageFormat::Jpeg => Ok(data.bytes().clone()),
         ImageFormat::Other(name) => {
             Err(format!("pictures in {name} format are drawn as grey boxes"))
         }
@@ -2015,6 +2014,15 @@ mod tests {
         Pt(100.0 - y.0)
     }
 
+    /// The crops of the pictures among `items`, as those of a document are found before it is
+    /// painted.
+    fn crops(items: &[DisplayItem]) -> impl Iterator<Item = (ImageId, Crop)> {
+        items.iter().filter_map(|item| match item {
+            DisplayItem::Image(item) => item.crop.map(|crop| (item.image, crop)),
+            _ => None,
+        })
+    }
+
     /// What `items` of `document` draw on a page 100 pt wide and 200 pt high, with the
     /// test font `font`, and what the painter reported.
     fn painted(
@@ -2028,7 +2036,7 @@ mod tests {
             document,
             fonts: &mut fonts,
             pdf_fonts: HashMap::new(),
-            images: Images::default(),
+            images: Images::new(crops(items)),
             pdf: pdf::Document::new(),
             notes: Notes::default(),
             links: Links::default(),
@@ -2599,8 +2607,9 @@ mod tests {
         ));
         let book = crate::testing::book(vec![crate::testing::minimal()]);
         let mut fonts = Fonts::new(&book);
-        let mut kept = Images::default();
-        kept.allowance = pdf::ImageAllowance::default().with_cutting(100);
+        let half = Crop::default().with_left(0.5);
+        let mut kept = Images::new([(png, half)]);
+        kept.allowance = pdf::ImageAllowance::default().with_cutting(100, usize::MAX);
         let mut painter = Painter {
             document: &document,
             fonts: &mut fonts,
@@ -2611,7 +2620,7 @@ mod tests {
             links: Links::default(),
         };
         let item = DisplayItem::Image(ImageItem {
-            crop: Some(Crop::default().with_left(0.5)),
+            crop: Some(half),
             ..picture(png, 10.0, 20.0, 40.0, 40.0)
         });
         let drawn = painter.drawn(Pt(100.0), Pt(200.0), &[item]);
@@ -2628,8 +2637,8 @@ mod tests {
         assert_eq!(
             notes,
             [
-                "the parts cut off cropped pictures that would take too long to cut are \
-                 hidden, but stay in the PDF"
+                "the parts cut off cropped pictures that would take too much time or memory to \
+                 cut are hidden, but stay in the PDF"
             ]
         );
     }
@@ -2719,6 +2728,120 @@ mod tests {
                 ["turned or mirrored pictures are drawn upright and not mirrored"]
             );
         }
+    }
+
+    /// 32 by 32 pixels, interlaced: every row has the same byte everywhere, and the filter
+    /// that makes noise of it.
+    const NOISE: &[u8] = b"\
+        \x89PNG\x0D\x0A\x1A\x0A\0\0\0\x0DIHDR\0\0\0\x20\0\0\0\x20\x08\x06\0\0\x01\x04\x7DJb\
+        \0\0\x004IDATx\xDA\xED\xCE1\x0D\0\0\x08\x03\xC1\x01G\xF8\x17\xC7\x8E\0\xE8p\x1D\x09\
+        \xF9\x5C\xF5Z\x85\x1C\x3C\xE4\x3E\x08\x08\x08\x08\x08\x08\x5C\x0E\0\0\0\0\0\0\xE0\
+        \x1D0\x5F\xF5\x20\xE2\xD1\xC4\xE4M\0\0\0\0IEND\xAEB\x60\x82";
+
+    /// No pictures yet, and an allowance of `bytes` for them.
+    fn allowing(bytes: usize) -> Images {
+        let mut images = Images::default();
+        images.allowance = pdf::ImageAllowance::new(bytes);
+        images
+    }
+
+    #[test]
+    fn the_decoded_pictures_of_a_document_share_an_allowance() {
+        // Three pictures that take about 2,000 bytes more, decoded, than their files let
+        // expect, where 3,000 are allowed, and one that takes no more than its file.
+        let mut document = Document::default();
+        let mut image = |data: &[u8]| {
+            document.add_image(crate::ir::ImageData::new(ImageFormat::Png, data.to_vec()))
+        };
+        let images = [image(NOISE), image(NOISE), image(NOISE), image(&PIXEL)];
+        let book = crate::testing::book(vec![crate::testing::minimal()]);
+        let mut fonts = Fonts::new(&book);
+        let mut painter = Painter {
+            document: &document,
+            fonts: &mut fonts,
+            pdf_fonts: HashMap::new(),
+            images: allowing(3000),
+            pdf: pdf::Document::new(),
+            notes: Notes::default(),
+            links: Links::default(),
+        };
+        let mut left = 10.0;
+        let items = images.map(|image| {
+            left += 10.0;
+            DisplayItem::Image(picture(image, left, 20.0, 10.0, 10.0))
+        });
+        let drawn = painter.drawn(Pt(100.0), Pt(200.0), &items);
+        let at: Vec<f64> = image_boxes(&drawn)
+            .iter()
+            .map(|(left, ..)| left.0)
+            .collect();
+        assert_eq!(at, [20.0, 50.0]);
+        assert_eq!(fills(&drawn).len(), 2);
+        let notes: Vec<&str> = painter.notes.entries.iter().map(|(.., m)| &**m).collect();
+        assert_eq!(
+            notes,
+            [
+                "a picture is drawn as a grey box: image data is too large: the document's \
+                 images hold far more than the size of their files lets expect"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_pictures_of_all_pages_and_layout_passes_are_read_once_and_share_an_allowance() {
+        use crate::ir::{
+            Block, Field, FieldKind, ImageData, Inline, InlineObject, ObjectContent, PageSetup,
+            Paragraph, ParagraphProps, Picture, RunFonts, RunStyle, Section, Size,
+        };
+
+        // As above, with each picture on a page of its own, and the number of pages, which
+        // takes a second pass.
+        let mut document = Document::default();
+        let style = document
+            .add_run_style(RunStyle::default().with_fonts(RunFonts::new("Officewright Test")));
+        let mut blocks: Vec<Block> = Vec::new();
+        let ids = [NOISE, NOISE, NOISE, &PIXEL].map(|data| {
+            let image = document.add_image(ImageData::new(ImageFormat::Png, data.to_vec()));
+            let object = InlineObject::new(
+                ObjectContent::Picture(Picture::new(image)),
+                Size::new(Pt(10.0), Pt(10.0)),
+            );
+            let props = ParagraphProps::default().with_page_break_before(!blocks.is_empty());
+            let inlines = [
+                Inline::Field(Field::new(FieldKind::NumPages, style)),
+                Inline::Object(object),
+            ];
+            let paragraph = Paragraph::new(style)
+                .with_props(props)
+                .with_inlines(inlines);
+            blocks.push(paragraph.into());
+            image
+        });
+        document.add_section(Section::new(PageSetup::new(PageSize::A4)).with_blocks(blocks));
+        let book = crate::testing::book(vec![crate::testing::minimal()]);
+        let images = RefCell::new(allowing(3000));
+        let read = IMAGES_READ.with(std::cell::Cell::get);
+        let mut passes = 0;
+        let painted = pages::paginate_into(
+            &document,
+            &mut Fonts::new(&book),
+            &mut Shaper::new(),
+            DEFAULT_MAX_PAGES,
+            || {
+                passes += 1;
+                PdfPages::new(&document, &images, pdf::Compression::None)
+            },
+        )
+        .expect("the pages");
+        assert_eq!((passes, painted.pdf.page_count()), (2, 4));
+        assert_eq!(IMAGES_READ.with(std::cell::Cell::get) - read, 4);
+        // The last pass, whose painting is reported, says what the first found.
+        let notes: Vec<&str> = painted.notes.entries.iter().map(|(.., m)| &**m).collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("is too large"), "{notes:?}");
+        let mut images = images.take();
+        let drawn = ids.map(|id| images.whole(id, || panic!("read again")).is_ok());
+        assert_eq!(drawn, [true, false, false, true]);
     }
 
     #[test]
@@ -2854,6 +2977,29 @@ mod tests {
                 (Pt(-39.0), Pt(130.0), dots),
             ]
         );
+    }
+
+    #[test]
+    fn a_leader_is_written_with_the_spaces_beside_it() {
+        // Dots in cells 8 pt wide from the page's edge, in a tab from 12 to 40: from 16 to
+        // 40, a space before them at 12 and none after.
+        let leader = DisplayItem::Leader(crate::display::LeaderItem {
+            run: run(12.0, 50.0, &[]),
+            width: Pt(28.0),
+            character: '.',
+            glyph: GlyphId::new(2),
+            space: Some(GlyphId::new(1)),
+            pitch: 8.0,
+        });
+        let (drawn, _) = painted(&Document::default(), crate::testing::minimal(), &[leader]);
+        let starts: Vec<Pt> = drawn
+            .iter()
+            .filter_map(|item| match item {
+                Drawn::Glyphs(run) => Some(run.x()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, [Pt(12.0), Pt(16.0)]);
     }
 
     #[test]

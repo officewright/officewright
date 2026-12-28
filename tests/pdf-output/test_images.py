@@ -3,7 +3,7 @@ code with it. The images are made by images.py and drawn by the example `images`
 
 - qpdf validates the file structure;
 - pdfimages lists each image with its size, colour space, bit depth and encoding: JPEG
-  files and plain PNG files passed through, other PNG files decoded with a soft mask;
+  files and plain PNG files passed through, other PNG files with a soft mask;
 - pdftoppm renders every image with its colours where the page puts it, and its
   transparent parts show the green square behind it;
 - pdfimages takes parts cut out of PNG files back out of the PDF: they hold the pixels of
@@ -51,9 +51,12 @@ COLOURS = {
     "gray-key.png": [((0.25, 0.5), BACKGROUND), ((0.75, 0.5), images.BLACK)],
     "gray.jpg": [((0.25, 0.5), images.BLACK), ((0.75, 0.5), images.WHITE)],
     "ycbcr.jpg": [((0.25, 0.5), images.RED), ((0.75, 0.5), images.BLUE)],
+    "palette-alpha.png": [((0.25, 0.5), images.RED), ((0.75, 0.5), BACKGROUND)],
     "filtered.png": [],
     "filtered-decoded.png": [],
     "cmyk.jpg": [((0.25, 0.5), cyan), ((0.75, 0.5), magenta)],
+    "alpha-filtered.png": [],
+    "alpha-decoded.png": [],
 }
 
 
@@ -143,8 +146,9 @@ class ImagesTest(unittest.TestCase):
                         )
 
     def test_our_unfiltering_draws_what_poppler_draws(self):
-        """The same filtered pixels, passed through for poppler to unfilter and decoded by
-        officewright, render the same."""
+        """The same filtered pixels, for poppler to unfilter and decoded by officewright,
+        render the same: a file passed through, and one whose colours and alpha are taken
+        apart as they are filtered."""
         with tempfile.TemporaryDirectory() as directory:
             pdf, _ = draw(directory)
             image, _ = render(pdf)
@@ -156,12 +160,15 @@ class ImagesTest(unittest.TestCase):
                 y = 680 - 130 * (i // 4)
                 return [pixel(image, x + dx, y + dy) for dx in range(1, 99) for dy in range(1, 99)]
 
-            passed, decoded = cell("filtered.png"), cell("filtered-decoded.png")
-            self.assertGreater(len(set(passed)), 100)
-            self.assertEqual(passed, decoded)
-            # Only the four PNG files PDF takes as they are keep their predictors (rgb,
-            # palette, gray16 and filtered); filtered-decoded was decoded.
-            self.assertEqual(pdf.read_bytes().count(b"/Predictor 15"), 4)
+            for names_of_pair in (("filtered.png", "filtered-decoded.png"), ("alpha-filtered.png", "alpha-decoded.png")):
+                with self.subTest(images=names_of_pair):
+                    filtered, decoded = map(cell, names_of_pair)
+                    self.assertGreater(len(set(filtered)), 100)
+                    self.assertEqual(filtered, decoded)
+            # The six PNG files whose colours PDF takes as they are keep their predictors (rgb,
+            # palette, gray16, gray-key, palette-alpha and filtered), and so do the colours
+            # and the alpha of alpha-filtered; the two that were decoded have none.
+            self.assertEqual(pdf.read_bytes().count(b"/Predictor 15"), 8)
 
     def test_a_part_of_a_png_file_holds_its_pixels_and_no_others(self):
         for name, data, listed in images.samples():

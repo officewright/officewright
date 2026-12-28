@@ -33,7 +33,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from xml.dom import minidom
+from xml.parsers import expat
 from xml.sax.saxutils import escape
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -13499,8 +13499,8 @@ def table_vmerge_rows() -> Doc:
 # reaches no higher than 4 pt and no lower than 184 pt, so it stays below the case's label, and
 # whether it takes the lines of 12.65 pt above its frame shows which of those readings Word
 # follows. Only if the effect extent of cases 15 and 16 is added to the turned box, as
-# LibreOffice does, does the picture start 32 pt above its paragraph and move the label, which
-# tells that reading.
+# LibreOffice does, does that box start 32 pt above its paragraph, 36 pt above the picture in
+# it, and move the label, which tells that reading.
 TURNED_DOWN = 40
 TURNED_ACROSS = 72
 # The effect extent Word writes for a turn by 90 degrees of a picture of 144 x 72 pt.
@@ -15229,7 +15229,8 @@ def parts(doc: Doc) -> list[tuple[str, bytes]]:
                for n, font in enumerate(doc.embedded_fonts, 1)]
     for name, data in xml_parts:
         try:
-            minidom.parseString(data)
+            # The separator has the parser resolve namespaces, and so refuse unknown prefixes.
+            expat.ParserCreate(namespace_separator=" ").Parse(data, True)
         except Exception as error:  # any parse failure is a bug in this script
             raise ValueError(f"{doc.name}: {name} is not well-formed XML: {error}") from error
     return result

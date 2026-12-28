@@ -321,8 +321,8 @@ mod tests {
                 Class::Required("pictures"),
             ),
             (
-                "the parts cut off cropped pictures that would take too long to cut are hidden, \
-                 but stay in the PDF",
+                "the parts cut off cropped pictures that would take too much time or memory to cut \
+                 are hidden, but stay in the PDF",
                 Class::Required("pictures"),
             ),
             (

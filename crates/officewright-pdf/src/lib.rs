@@ -45,7 +45,9 @@ mod glyphs;
 mod helvetica;
 mod image;
 mod link;
+mod parts;
 mod path;
+mod planes;
 mod script;
 mod stream;
 mod text;
@@ -58,7 +60,7 @@ pub use font::{SYNTHETIC_BOLD_STROKE, SYNTHETIC_ITALIC_SKEW};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
 pub use glyphs::{GlyphRun, PlacedGlyph};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
-pub use image::{Image, ImageAllowance, Uncut};
+pub use image::{Image, ImageAllowance};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
 pub use link::{CheckedLinkTarget, LinkTarget};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
@@ -66,6 +68,8 @@ pub use officewright_core::Color;
 pub use officewright_core::{PageSize, Pt};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
 pub use officewright_font::GlyphId;
+#[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
+pub use parts::{ImagePart, Uncut};
 #[cfg_attr(not(feature = "unstable-drawing"), doc(hidden))]
 pub use path::{FillRule, GraphicsPath, LineCap, LineJoin, Stroke};
 pub use stream::Compression;

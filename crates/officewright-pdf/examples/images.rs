@@ -13,7 +13,9 @@
 
 use std::error::Error;
 
-use officewright_pdf::{Color, Document, GraphicsPath, Image, ImageAllowance, PageSize, Pt};
+use officewright_pdf::{
+    Color, Document, GraphicsPath, Image, ImageAllowance, ImagePart, PageSize, Pt,
+};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
@@ -33,17 +35,19 @@ fn main() -> Result<(), Box<dyn Error>> {
             Some((path, part)) => (path.into(), Some(numbers(part)?)),
             None => (path, None),
         };
-        match Image::from_file(&path) {
-            Ok(image) => {
-                let image = match part {
-                    Some([x, y, width, height]) => {
-                        image.part(x, y, width, height, &mut allowance)?
-                    }
-                    None => image,
-                };
-                page.draw_image(&image, Pt(x), Pt(y), Pt(100.0), Pt(100.0))?;
+        let mut draw = |image: &Image| page.draw_image(image, Pt(x), Pt(y), Pt(100.0), Pt(100.0));
+        let Some([left, top, width, height]) = part else {
+            match Image::from_file(&path) {
+                Ok(image) => draw(&image)?,
+                Err(err) => eprintln!("error: {err}"),
             }
-            Err(err) => eprintln!("error: {err}"),
+            continue;
+        };
+        let part = ImagePart::new(left, top, width, height);
+        let (_, parts) =
+            Image::from_bytes_with_parts(std::fs::read(&path)?, &mut allowance, |_, _| vec![part])?;
+        for part in parts {
+            draw(&part?)?;
         }
     }
     doc.save(out)?;

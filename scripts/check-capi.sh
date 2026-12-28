@@ -91,7 +91,7 @@ windows)
 		awk 'NF >= 4 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9A-F]+$/ && $3 ~ /^[0-9A-F]+$/ { print $4 }')
 	;;
 esac
-printf '%s\n' "$exports" | grep -qx ow_abi_version ||
+grep -qx ow_abi_version <<<"$exports" ||
 	fail "ow_abi_version is not exported from $shared; symbol listing:
 $listing"
 unexpected=$(printf '%s\n' "$exports" | grep -v '^ow_' || true)

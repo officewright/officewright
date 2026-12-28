@@ -16,12 +16,12 @@ pub(crate) struct NoteNumbers {
     /// The notes numbered in a section that starts their numbers again on each page: by
     /// the section, the start, the format and the language of their numbers.
     paged: HashMap<NoteId, Paged>,
-    /// The notes referenced in headers and footers, where a reference shows no number
-    /// unless the body numbers its note.
-    framed: HashSet<NoteId>,
     /// How numbers are written otherwise than their formats say: in decimal, or in
     /// English for a language without words.
     pub(crate) departures: Departures,
+    /// How the number of each note whose number departs from its format departs, from
+    /// which [`by_page`](Self::by_page) gives the departures of the numbers it changes.
+    departed: HashMap<NoteId, Departures>,
 }
 
 /// How a note in a section that numbers its notes again on each page is numbered.
@@ -47,10 +47,8 @@ impl NoteNumbers {
     /// 2.1.302 b and 2.1.305 a), nor a second reference to a note, nor one in the result
     /// of a field the layout computes, which is not laid out. One in hidden text is
     /// numbered, a hypothesis until a Word render. References in headers and footers take
-    /// no number and mark their notes: a reference to a marked note that the body does
-    /// not number shows none, wherever it stands, which the itemizer reports where the
-    /// first such reference is laid out; one to a note the body numbers shows that
-    /// number.
+    /// no number: one to a note the body does not number shows none, as Word's render of
+    /// `E-footnote-header.docx` shows; one to a note the body numbers shows that number.
     pub(crate) fn new(document: &Document) -> Self {
         let mut numbers = Self::default();
         let mut next = Counters::default();
@@ -72,17 +70,8 @@ impl NoteNumbers {
                 index,
                 numbers: &mut numbers,
                 next: &mut next,
-                frames: false,
             };
             walk.blocks(section.blocks(), 0);
-            walk.frames = true;
-            let sets = [section.headers(), section.footers()];
-            for blocks in sets
-                .iter()
-                .flat_map(|set| [set.primary(), set.first(), set.even()])
-            {
-                walk.blocks(blocks, 0);
-            }
         }
         numbers
     }
@@ -106,9 +95,15 @@ impl NoteNumbers {
                 let (text, departures) =
                     number_text(*number, &paged.format, paged.language.as_deref());
                 *number = number.saturating_add(1);
-                numbers.departures.add(departures);
+                numbers.depart(*note, departures);
                 numbers.numbers.insert(*note, text);
             }
+        }
+        // The numbers depart as they are written now: those of the notes the pages placed
+        // as these pages number them, not as their section did (#607).
+        numbers.departures = Departures::default();
+        for departures in numbers.departed.values() {
+            numbers.departures.add(*departures);
         }
         (numbers.numbers != self.numbers).then_some(numbers)
     }
@@ -121,15 +116,20 @@ impl NoteNumbers {
         self.paged.keys().any(|note| !placed.contains(note))
     }
 
+    /// Notes how the number of `note` departs from its format: `departures`, which it
+    /// replaces, and adds them to those of all numbers.
+    fn depart(&mut self, note: NoteId, departures: Departures) {
+        self.departures.add(departures);
+        if departures == Departures::default() {
+            self.departed.remove(&note);
+        } else {
+            self.departed.insert(note, departures);
+        }
+    }
+
     /// The text of the number of `note`; `None` for a note no reference numbers.
     pub(crate) fn text(&self, note: NoteId) -> Option<&str> {
         self.numbers.get(&note).map(String::as_str)
-    }
-
-    /// Whether `note` is referenced in a header or footer, so that a reference to it that
-    /// shows no number is reported.
-    pub(crate) fn framed(&self, note: NoteId) -> bool {
-        self.framed.contains(&note)
     }
 }
 
@@ -185,9 +185,6 @@ struct Walk<'a, 'd> {
     index: usize,
     numbers: &'a mut NoteNumbers,
     next: &'a mut Counters,
-    /// Whether the blocks walked are a header's or footer's, whose references are marked
-    /// instead of numbered.
-    frames: bool,
 }
 
 impl Walk<'_, '_> {
@@ -209,7 +206,7 @@ impl Walk<'_, '_> {
         self.inlines(paragraph.inlines(), true);
     }
 
-    /// Numbers the references of `inlines`, or marks them in headers and footers, those of
+    /// Numbers the references of `inlines`, those of
     /// the stored result of a field the layout does not compute too, one field deep, as
     /// the itemizer lays results out. A text box's references are passed over, as Word
     /// ignores them.
@@ -220,13 +217,7 @@ impl Walk<'_, '_> {
                     note,
                     custom_mark,
                     style,
-                } if !custom_mark => {
-                    if self.frames {
-                        self.numbers.framed.insert(*note);
-                    } else {
-                        self.reference(*note, *style);
-                    }
-                }
+                } if !custom_mark => self.reference(*note, *style),
                 Inline::Field(field) if results && !crate::itemize::computed(field.kind()) => {
                     self.inlines(field.result(), false);
                 }
@@ -266,7 +257,7 @@ impl Walk<'_, '_> {
             );
         }
         let (text, departures) = number_text(number, props.format(), language);
-        self.numbers.departures.add(departures);
+        self.numbers.depart(note, departures);
         self.numbers.numbers.insert(note, text);
     }
 }
@@ -373,20 +364,6 @@ mod tests {
         assert_eq!(numbers.text(headed_in_box), None);
         assert_eq!(numbers.text(footed), None);
         assert_eq!(numbers.text(evened), None);
-        // The references of headers and footers are marked, those of their fields' results
-        // too, but not those of their text boxes, nor any of the body's.
-        let framed = [headed, headed_in_field, footed, evened];
-        assert!(framed.iter().all(|&id| numbers.framed(id)));
-        let unframed = [
-            first,
-            second,
-            end,
-            custom,
-            boxed,
-            boxed_in_field,
-            headed_in_box,
-        ];
-        assert!(!unframed.iter().any(|&id| numbers.framed(id)));
         assert!(numbers.departures == Departures::default() && !numbers.unplaced(&[]));
     }
 

@@ -1,4 +1,4 @@
-//! Reads PNG files as `Image::from_bytes` does, and writes a PDF that draws them: the
+//! Reads PNG files as `Image::from_bytes_with_parts` does, and writes a PDF that draws them: the
 //! chunk reader, the decompression and its size checks, unfiltering, Adam7 interlacing
 //! and the split into colour and alpha; and cuts a part out of them, which the last bytes of
 //! the input choose.
@@ -8,7 +8,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use officewright_pdf::{Document, Image, ImageAllowance, PageSize, Pt};
+use officewright_pdf::{Document, Image, ImageAllowance, ImagePart, PageSize, Pt};
 
 const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -55,30 +55,33 @@ fuzz_target!(|data: &[u8]| {
     if !data.starts_with(SIGNATURE) {
         return;
     }
-    let Ok(image) = Image::from_bytes(with_crcs(data)) else {
-        return;
-    };
-    // Writing compresses the decoded pixels; large images only slow the fuzzer down.
-    if u64::from(image.width()) * u64::from(image.height()) > 1 << 20 {
-        return;
-    }
     let number = |at: usize, below: u32| {
         let byte = data.get(data.len().wrapping_sub(at)).copied().unwrap_or(0);
         u32::from(byte) % below
     };
-    let (x, y) = (number(1, image.width()), number(2, image.height()));
-    let (width, height) = (image.width() - x, image.height() - y);
-    let (width, height) = (width - number(3, width), height - number(4, height));
-    let part = image
-        .part(x, y, width, height, &mut ImageAllowance::default())
-        .expect("a part of a PNG image");
-    assert_eq!((part.width(), part.height()), (width, height));
+    let mut part = (0, 0);
+    let mut allowance = ImageAllowance::default();
+    let read = Image::from_bytes_with_parts(with_crcs(data), &mut allowance, |width, height| {
+        let (x, y) = (number(1, width), number(2, height));
+        let (width, height) = (width - x, height - y);
+        part = (width - number(3, width), height - number(4, height));
+        vec![ImagePart::new(x, y, part.0, part.1)]
+    });
+    let Ok((image, mut parts)) = read else {
+        return;
+    };
+    // Writing copies what reading compressed; large images only slow the fuzzer down.
+    if u64::from(image.width()) * u64::from(image.height()) > 1 << 20 {
+        return;
+    }
+    let cut = parts.remove(0).expect("a part of a PNG image");
+    assert_eq!((cut.width(), cut.height()), part);
     let mut doc = Document::new();
     let Ok(page) = doc.add_page(PageSize::A4) else {
         return;
     };
     let mut draw = |image| page.draw_image(image, Pt(0.0), Pt(0.0), Pt(100.0), Pt(100.0));
-    if draw(&image).is_ok() && draw(&part).is_ok() {
+    if draw(&image).is_ok() && draw(&cut).is_ok() {
         let _ = doc.to_bytes();
     }
 });
