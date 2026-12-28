@@ -305,18 +305,34 @@ ir_struct! {
 
 ir_struct! {
     /// How an inline object that takes all the room between its paragraph's indents follows
-    /// a table cell whose borders leave its text less room than its margins do. The producer
-    /// gives its size and its [`effect_extent`](InlineObject::effect_extent) for the room
-    /// inside the margins; which borders a cell has beside its text, the layout alone knows.
+    /// a table cell that leaves its text less room than its margins do, for its borders or in
+    /// columns narrower than the grid says. The producer gives its size and its
+    /// [`effect_extent`](InlineObject::effect_extent) for the room inside the margins in the
+    /// grid's columns; which borders a cell has beside its text and how wide its columns are,
+    /// the layout alone knows.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct LineRoom {
         /// Where the object stands in the room, and past which end of it an object wider than
         /// the room reaches: `Left` for any value but `Center` and `Right`.
         copy alignment: AnchorHorizontalAlign = AnchorHorizontalAlign::Left => with_alignment;
-        /// Whether its width is all of the room or a share of it, so that a narrower room makes
-        /// it narrower; else it keeps the width of its size.
-        copy scales: bool = false => with_scales;
+        /// What its width follows.
+        copy width: LineRoomWidth = LineRoomWidth::Own => with_width;
     }
+}
+
+/// What the width of an object that takes all the room of its line follows ([`LineRoom`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LineRoomWidth {
+    /// Nothing: it has a width of its own.
+    #[default]
+    Own,
+    /// The room, all of it or a share, so that a narrower room makes it narrower.
+    Room,
+    /// The text of its section, all of it or a share, so that it can reach far past the room, as
+    /// a horizontal rule in a table cell does from Word 2013 on (Word's render of
+    /// `word-rules/E-rule-cell-width.docx`).
+    Section,
 }
 
 impl InlineObject {
@@ -336,31 +352,67 @@ impl InlineObject {
     /// Its size and the room its effects take, in a line with `narrower` less room than they
     /// are given for: those it has, but for an object that takes all the room of its line
     /// ([`line_room`](Self::line_room)), which takes what the line has.
-    pub(crate) fn placed(&self, narrower: Pt) -> (Size, Insets) {
+    ///
+    /// Such an object follows the borders of its cell. In columns narrower than the grid says it
+    /// stays where the grid's columns would have it as long as it ends inside the room of the
+    /// line; else it is aligned in that room, and no wider than it where its width follows the
+    /// room. A line with no room at all changes nothing. One that is wider than the line then,
+    /// or has a width of its own that is, takes more than the line has, so that the report says
+    /// it, but its column needs no more for it. Hypotheses: no page of Word shows a rule in such
+    /// a column (#1009).
+    pub(crate) fn placed(&self, narrower: Narrower) -> (Size, Insets) {
         let (size, effects) = (self.size, self.effect_extent);
-        let Some(line) = self.line_room.filter(|_| narrower.0 > 0.0) else {
+        let given = effects.left().0 + size.width().0 + effects.right().0;
+        let beside = given - narrower.borders.0;
+        let Some(line) = self.line_room else {
             return (size, effects);
         };
-        let room = effects.left().0 + size.width().0 + effects.right().0;
-        let left = (room - narrower.0).max(0.0);
-        let width = if !line.scales() {
-            size.width().0
-        } else if room > 0.0 {
-            size.width().0 / room * left
-        } else {
-            0.0
+        let Some(columns) = narrower.columns else {
+            let right = effects.right().0 - narrower.borders.0;
+            return (size, effects.with_right(Pt(right)));
         };
-        let free = left - width;
-        let start = match line.alignment() {
-            AnchorHorizontalAlign::Center => free / 2.0,
-            AnchorHorizontalAlign::Right => free,
+        let room = beside - columns.0;
+        if room <= 0.0 || room >= given {
+            return (size, effects);
+        }
+        let mut width = match line.width() {
+            LineRoomWidth::Room => size.width().0 / given * beside,
+            LineRoomWidth::Own | LineRoomWidth::Section => size.width().0,
+        };
+        let start_in = |room: f64, width: f64| match line.alignment() {
+            AnchorHorizontalAlign::Center => (room - width) / 2.0,
+            AnchorHorizontalAlign::Right => room - width,
             _ => 0.0,
+        };
+        let mut start = start_in(beside, width);
+        if start + width > room {
+            if line.width() == LineRoomWidth::Room {
+                width = width.min(room);
+            }
+            start = start_in(room, width);
+        }
+        let taken = match line.width() {
+            LineRoomWidth::Own => width.max(room),
+            LineRoomWidth::Room | LineRoomWidth::Section => room,
         };
         (
             size.with_width(Pt(width)),
-            effects.with_left(Pt(start)).with_right(Pt(free - start)),
+            effects
+                .with_left(Pt(start))
+                .with_right(Pt(taken - width - start)),
         )
     }
+}
+
+/// How much less room a table cell leaves its text than its margins do in columns as wide as
+/// the grid says, which is the room a horizontal rule is given for ([`InlineObject::placed`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Narrower {
+    /// What the borders beside the text take of it.
+    pub(crate) borders: Pt,
+    /// How much narrower its columns are than the grid says, or `None` while they are fitted to
+    /// what the text needs, and outside a table cell.
+    pub(crate) columns: Option<Pt>,
 }
 
 ir_struct! {
@@ -753,5 +805,6 @@ no_rules!(
     TextBoxAnchor,
     TextBoxFit,
     Wrap,
-    WrapSide
+    WrapSide,
+    LineRoomWidth
 );

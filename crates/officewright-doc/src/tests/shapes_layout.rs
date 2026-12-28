@@ -974,7 +974,7 @@ fn makes_a_rule_in_a_table_cell_as_wide_as_the_cell_before_word_2013() {
 fn says_how_a_rule_follows_the_room_the_borders_of_its_cell_leave() {
     // The layout knows how far the borders of a cell reach into it: a rule keeps its place in
     // the room they leave, and before Word 2013 its share of it, unless it has a width of its
-    // own.
+    // own; from Word 2013 on it follows the text of its section.
     let mode = |mode: u32| {
         format!(
             r#"<w:settings xmlns:w="{W}"><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat></w:settings>"#
@@ -982,18 +982,19 @@ fn says_how_a_rule_follows_the_room_the_borders_of_its_cell_leave() {
     };
     let own = |align: &str| format!(r#"o:hrpct="0" {align}"#);
     use ir::AnchorHorizontalAlign::{Center, Left, Right};
-    for (version, scales) in [(12, true), (14, true), (15, false)] {
-        for (attributes, alignment, scales) in [
-            (CENTRE.to_owned(), Center, scales),
-            (RIGHT.to_owned(), Right, scales),
-            (LEFT.to_owned(), Left, scales),
-            (String::new(), Left, scales),
+    use ir::LineRoomWidth::{Own, Room, Section};
+    for (version, follows) in [(12, Room), (14, Room), (15, Section)] {
+        for (attributes, alignment, follows) in [
+            (CENTRE.to_owned(), Center, follows),
+            (RIGHT.to_owned(), Right, follows),
+            (LEFT.to_owned(), Left, follows),
+            (String::new(), Left, follows),
             (
                 r#"o:hrpct="500" o:hralign="right""#.to_owned(),
                 Right,
-                scales,
+                follows,
             ),
-            (own(CENTRE), Center, false),
+            (own(CENTRE), Center, Own),
         ] {
             let paragraph = format!("<w:p>{}</w:p>", rule("width:60pt;height:1pt", &attributes));
             let document = with_parts(
@@ -1010,7 +1011,7 @@ fn says_how_a_rule_follows_the_room_the_borders_of_its_cell_leave() {
             };
             let expected = ir::LineRoom::default()
                 .with_alignment(alignment)
-                .with_scales(scales);
+                .with_width(follows);
             assert_eq!(object.line_room(), Some(expected), "{version} {attributes}");
         }
     }

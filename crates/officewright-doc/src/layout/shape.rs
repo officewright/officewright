@@ -186,8 +186,9 @@ impl<'a> Translator<'a> {
     ///   of it where it is wider: past the end aligned left, past the start aligned right,
     ///   on both sides alike centred, and past the page's edge too. In its line it takes
     ///   that room, whatever its width, so that a table keeps its columns. Beside borders
-    ///   that reach further into the cell than its margins, that is the room they leave the
-    ///   text, which the layout works out ([`ir::LineRoom`]): a hypothesis until a Word render.
+    ///   that reach further into the cell than its margins, and in columns narrower than the
+    ///   grid says, that is the room they leave the text, which the layout works out
+    ///   ([`ir::LineRoom`]): a hypothesis until a Word render.
     ///
     /// Before mode 15 it is as wide as the room of its paragraph, in the cell or the box, or
     /// its share of that. No reference shows those modes: LibreOffice's
@@ -258,9 +259,16 @@ impl<'a> Translator<'a> {
             .with_left(Pt(left))
             .with_right(Pt(free - left))
             .with_bottom(Pt(-RULE_BELOW_BASELINE.0));
+        let follows = if rule.own_width().is_some() {
+            ir::LineRoomWidth::Own
+        } else if mode >= CompatibilityMode::WORD_2013 {
+            ir::LineRoomWidth::Section
+        } else {
+            ir::LineRoomWidth::Room
+        };
         let line_room = ir::LineRoom::default()
             .with_alignment(alignment)
-            .with_scales(mode < CompatibilityMode::WORD_2013 && rule.own_width().is_none());
+            .with_width(follows);
         Some(
             ir::InlineObject::new(
                 ir::ObjectContent::Shape(shape),

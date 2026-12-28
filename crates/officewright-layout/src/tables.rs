@@ -22,8 +22,8 @@ use crate::display::{
 use crate::fonts::Fonts;
 use crate::ir::{
     Block, Border, BorderSide, BorderStyle, Cell, CellMargins, CellVerticalAlign, ColorValue,
-    CompatFlag, CompatMode, Document, MAX_TABLE_DEPTH, Paragraph, PreferredWidth, Row, RowHeight,
-    Table, TableAlignment, TableBorders, TableLayout, TextDirection, VerticalMerge,
+    CompatFlag, CompatMode, Document, MAX_TABLE_DEPTH, Narrower, Paragraph, PreferredWidth, Row,
+    RowHeight, Table, TableAlignment, TableBorders, TableLayout, TextDirection, VerticalMerge,
 };
 use crate::itemize::{FieldValues, Item};
 use crate::lists::Label;
@@ -170,6 +170,8 @@ pub(crate) struct Prepared<'d, 'l> {
     /// start margin to its end line less its end margin (Word's renders of
     /// `E-table-autofit-*`, in both modes).
     lines: Vec<f64>,
+    /// The x of each grid line from the first, every column as wide as the grid says.
+    given: Vec<f64>,
     /// Whether the table's outer borders lie inside its indent and its column, as in
     /// Word 2013's mode and for a table nested in a cell in every mode
     /// ([`Self::nested`]), or its first cell's text lines up with the paragraphs, as for
@@ -321,6 +323,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             table,
             location: location.clone(),
             lines: Vec::new(),
+            given: Vec::with_capacity(columns + 1),
             borders_inside,
             floats,
             positioned: positioned(table, 0),
@@ -342,6 +345,12 @@ impl<'d, 'l> Prepared<'d, 'l> {
             prepared.needs = prepared.needs(context);
         }
         prepared.lines = prepared.grid_lines(width.0, columns, context.fonts);
+        let mut end = 0.0;
+        prepared.given.push(end);
+        for width in table.grid() {
+            end += width.0;
+            prepared.given.push(end);
+        }
         prepared
     }
 
@@ -795,6 +804,10 @@ impl<'d, 'l> Prepared<'d, 'l> {
         context: &mut Context<'d, '_, '_>,
     ) -> LaidCell<'d> {
         let (margins, narrower) = self.content_margins(row, placed, cell);
+        let narrower = Narrower {
+            columns: Some(self.narrower_columns(placed)),
+            ..narrower
+        };
         let margins = margins.with_top(top);
         let width = self.content_width(placed, &margins);
         let mut location = self.location.clone();
@@ -1766,7 +1779,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// the widest of the borders beside rows merged into one cell; in what a column needs for
     /// its content; and for a horizontal rule, which takes the room of the text, from one
     /// border's inner edge to the other's ([`InlineObject::placed`](crate::ir::InlineObject)).
-    fn content_margins(&self, row: usize, placed: &Placed, cell: &Cell) -> (CellMargins, Pt) {
+    fn content_margins(&self, row: usize, placed: &Placed, cell: &Cell) -> (CellMargins, Narrower) {
         let margins = self.margins(cell);
         let rows = match placed.merge {
             Merge::Spans(count) => count,
@@ -1782,8 +1795,23 @@ impl<'d, 'l> Prepared<'d, 'l> {
         };
         let start = beside(margins.start(), placed.columns.start);
         let end = beside(margins.end(), placed.columns.end);
-        let narrower = (start.0 - margins.start().0) + (end.0 - margins.end().0);
-        (margins.with_start(start).with_end(end), Pt(narrower))
+        let narrower = Narrower {
+            borders: Pt((start.0 - margins.start().0) + (end.0 - margins.end().0)),
+            ..Narrower::default()
+        };
+        (margins.with_start(start).with_end(end), narrower)
+    }
+
+    /// How much narrower the columns of `placed` are laid out than the grid says, as those of a
+    /// table fitted to its content are where the room it may take does not hold what they need:
+    /// 0 where they are as wide or wider.
+    fn narrower_columns(&self, placed: &Placed) -> Pt {
+        let at = |line: usize| self.given.get(line).copied().unwrap_or(0.0);
+        let given = at(placed.columns.end) - at(placed.columns.start);
+        let (left, right) = self.cell_edges(placed);
+        let less = given - (right - left);
+        // The same widths added up from two starts can differ in their last digits.
+        Pt(if less > 1e-6 { less } else { 0.0 })
     }
 
     /// The least height of row `row`, whose height rule says at least `least`, below its
@@ -3099,7 +3127,8 @@ impl<'d> Stacked<'d> {
 }
 
 /// Lays out `blocks`, a cell's content, one under the other, `width` wide, `narrower` less
-/// than the cell's margins leave them, on `background`, as a header stacks its paragraphs: the space above the first and below the
+/// than the cell's margins leave them in the grid's columns, on `background`, as a header
+/// stacks its paragraphs: the space above the first and below the
 /// last, but no automatic one ([`paragraph::first_space_before`],
 /// [`paragraph::last_space_after`]), and between each two, all in its height; each nested
 /// table band by band.
@@ -3108,7 +3137,7 @@ impl<'d> Stacked<'d> {
 /// 2013's mode; a hypothesis for earlier modes).
 fn stack<'d>(
     blocks: &'d [Block],
-    ((width, narrower), background): ((Pt, Pt), Option<Color>),
+    ((width, narrower), background): ((Pt, Narrower), Option<Color>),
     labels: &mut Labels<'_>,
     location: &mut Location,
     context: &mut Context<'d, '_, '_>,
@@ -3286,7 +3315,7 @@ fn stack<'d>(
 /// borders of the cell leave them `narrower` less room than its margins do. Each paragraph
 /// takes its label from `labels`; `location` is the cell's, for the report.
 fn block_widths<'d>(
-    (blocks, narrower): (&'d [Block], Pt),
+    (blocks, narrower): (&'d [Block], Narrower),
     labels: &mut Labels<'_>,
     location: &mut Location,
     context: &mut Context<'d, '_, '_>,
@@ -5669,8 +5698,8 @@ mod tests {
     #[test]
     fn a_horizontal_rule_in_a_cell_is_between_its_borders() {
         use crate::ir::{
-            AnchorHorizontalAlign as At, InlineObject, Insets, LineRoom, ObjectContent, Shape,
-            ShapeGeometry, Size,
+            AnchorHorizontalAlign as At, InlineObject, Insets, LineRoom, LineRoomWidth,
+            ObjectContent, Shape, ShapeGeometry, Size,
         };
         // A rule in a cell of 120 pt, given for the room inside its margins, aligned `at` in it:
         // as wide as `share` of that room, or 200 pt wide without one, as from Word 2013 on.
@@ -5695,7 +5724,7 @@ mod tests {
                 .with_right(Pt(room - width - left));
             let line_room = LineRoom::default()
                 .with_alignment(at)
-                .with_scales(share.is_some());
+                .with_width(share.map_or(LineRoomWidth::Section, |_| LineRoomWidth::Room));
             let shape = Shape::new(ShapeGeometry::Rectangle).with_fill(Some(red));
             let rule =
                 InlineObject::new(ObjectContent::Shape(shape), Size::new(Pt(width), Pt(2.0)))
@@ -5775,10 +5804,256 @@ mod tests {
         let fixed = (old, TableLayout::Fixed);
         let other = laid_out(fixed, triple, 5.4, (At::Left, Some(1.0)), false);
         assert_eq!((other.0, other.2), ((7.5, 109.2), true));
-        // Borders that leave no room at all: a rule of no width, or one still as wide.
+        // Borders that leave no room at all, which reach 75 pt into the cell: the rule is as
+        // wide and where in its line as beside borders inside the margins, and reported.
         let wide = side(BorderStyle::Triple, 30.0);
-        let (found, _, past) = laid_out(fixed, wide, 5.4, (At::Right, None), true);
-        assert_eq!((found, past), ((75.0 - 200.0, 200.0), false));
+        for (at, share, start, width) in [
+            (At::Left, Some(1.0), 0.0, 109.2),
+            (At::Right, half, 54.6, 54.6),
+            (At::Right, None, 109.2 - 200.0, 200.0),
+        ] {
+            let (found, _, past) = laid_out(fixed, wide, 5.4, (at, share), true);
+            assert!((found.0 - 75.0 - start).abs() < 0.002, "{at:?} {found:?}");
+            assert!((found.1 - width).abs() < 0.002, "{at:?} {found:?}");
+            assert!(past, "{at:?} {share:?}");
+            // A column fitted to its content has the borders' room, and none for the rule.
+            let fitted = (old, TableLayout::Autofit);
+            let (_, columns, _) = laid_out(fitted, wide, 5.4, (at, share), true);
+            assert_eq!(columns[0], 150.0, "{at:?} {share:?}");
+        }
+    }
+
+    /// A horizontal rule of `color`, given for a line with `room`: aligned `at` in it, `width`
+    /// wide, which follows `follows`.
+    fn rule_in(
+        style: RunStyleId,
+        room: f64,
+        (at, follows, width): (
+            crate::ir::AnchorHorizontalAlign,
+            crate::ir::LineRoomWidth,
+            f64,
+        ),
+        color: Color,
+    ) -> Block {
+        use crate::ir::{
+            AnchorHorizontalAlign as At, InlineObject, Insets, LineRoom, ObjectContent, Shape,
+            ShapeGeometry, Size,
+        };
+        let left = match at {
+            At::Center => (room - width) / 2.0,
+            At::Right => room - width,
+            _ => 0.0,
+        };
+        let shape = Shape::new(ShapeGeometry::Rectangle).with_fill(Some(color));
+        let object = InlineObject::new(ObjectContent::Shape(shape), Size::new(Pt(width), Pt(2.0)))
+            .with_effect_extent(
+                Insets::default()
+                    .with_left(Pt(left))
+                    .with_right(Pt(room - width - left)),
+            )
+            .with_line_room(Some(
+                LineRoom::default().with_alignment(at).with_width(follows),
+            ));
+        Paragraph::new(style)
+            .with_inlines([Inline::Object(object)])
+            .into()
+    }
+
+    /// Where the rectangle of `color` starts in `table`, laid out 400 pt wide, from its first
+    /// grid line, and how wide it is; its columns; and whether the report says that an object is
+    /// wider than its line.
+    fn rule_of(document: &Document, table: &Table, color: Color) -> ((f64, f64), Vec<f64>, bool) {
+        let (at, bands) = laid(document, table, (400.0, &[]));
+        let mut rules = bands
+            .iter()
+            .flat_map(|band| &band.items)
+            .filter_map(|item| match item {
+                DisplayItem::Rect {
+                    at,
+                    width,
+                    color: it,
+                    ..
+                } if *it == color => Some((at.x.0, width.0)),
+                _ => None,
+            });
+        let (x, width) = rules.next().expect("a rule");
+        let columns = at.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        let past = reported(document, table, 400.0)
+            .iter()
+            .any(|message| message.contains("an inline object is wider than its line"));
+        ((x - at[0], width), columns, past)
+    }
+
+    #[test]
+    fn a_horizontal_rule_keeps_to_columns_narrower_than_the_grid_says() {
+        use crate::ir::AnchorHorizontalAlign::{Center, Left, Right};
+        use crate::ir::LineRoomWidth::{Own, Room, Section};
+        // A hypothesis: no page of Word shows a rule in such a column (#1009). A table fitted to
+        // its content, a rule in the first cell, whose columns the grid gives 200 pt, and a word
+        // of 420 pt in the second: each gets its share of the 400 pt there are, the first about
+        // 130. The rule is given for the 189.2 pt inside the margins of 5.4 pt of 200 pt, of
+        // which triple borders of 3 pt, 7.5 pt deep, take another 4.2 pt.
+        let blue = Color::rgb(0, 0, 255);
+        let margins = CellMargins::default().with_start(Pt(5.4)).with_end(Pt(5.4));
+        for (mode, border, inner, span) in [
+            (CompatMode::Word2010, BorderSide::Inherit, 5.4, 1),
+            (CompatMode::Word2013, BorderSide::Inherit, 5.4, 2),
+            (CompatMode::Word2010, side(BorderStyle::Triple, 3.0), 7.5, 2),
+            (CompatMode::Word2013, side(BorderStyle::Triple, 3.0), 7.5, 1),
+        ] {
+            let (document, style) = document(mode);
+            let columns = usize::from(span);
+            let laid_out = |rule: (_, _, f64), word: usize, preferred: f64| {
+                let word = Paragraph::new(style)
+                    .with_inlines([Inline::text("A".repeat(word), style)])
+                    .into();
+                let mut grid = vec![Pt(200.0 / f64::from(span)); columns];
+                grid.push(Pt(200.0));
+                let table = Table::default()
+                    .with_grid(grid)
+                    .with_props(
+                        TableProps::default()
+                            .with_layout(TableLayout::Autofit)
+                            .with_cell_margins(margins),
+                    )
+                    .with_rows([row(vec![
+                        cell(vec![rule_in(style, 189.2, rule, blue)])
+                            .with_grid_span(span)
+                            .with_width(PreferredWidth::Points(Pt(preferred)))
+                            .with_borders(boxed(border)),
+                        cell(vec![word]),
+                    ])]);
+                let (found, widths, past) = rule_of(&document, &table, blue);
+                (found, widths[..columns].iter().sum::<f64>(), past)
+            };
+            let given = 200.0 - 2.0 * inner;
+            let room = laid_out((Left, Room, 189.2), 70, 200.0).1 - 2.0 * inner;
+            assert!((105.0..120.0).contains(&room), "{mode:?} {inner} {room}");
+            let in_room = |width: f64| [0.0, (room - width) / 2.0, room - width];
+            for (follows, width, starts, wanted, past) in [
+                // As wide as the line, and a share of it that the line does not hold.
+                (Room, 189.2, [0.0; 3], room, false),
+                (Room, 0.7 * 189.2, [0.0; 3], room, false),
+                // Narrower: it stays where it ends inside the line, else it is aligned in it.
+                (Room, 0.3 * 189.2, in_room(0.3 * given), 0.3 * given, false),
+                (
+                    Room,
+                    0.1 * 189.2,
+                    [0.0, 0.45 * given, room - 0.1 * given],
+                    0.1 * given,
+                    false,
+                ),
+                // A width of its own does not change; more than the line has is reported.
+                (
+                    Own,
+                    20.0,
+                    [0.0, (given - 20.0) / 2.0, room - 20.0],
+                    20.0,
+                    false,
+                ),
+                (Own, 60.0, in_room(60.0), 60.0, false),
+                (Own, 150.0, in_room(150.0), 150.0, true),
+                (Own, 188.0, in_room(188.0), 188.0, true),
+                // Nor does the width of the section's text, which goes past any cell.
+                (Section, 400.0, in_room(400.0), 400.0, false),
+            ] {
+                for (at, start) in [Left, Center, Right].into_iter().zip(starts) {
+                    let case = format!("{mode:?} {inner} {at:?} {follows:?} {width}");
+                    let (found, columns, reported) = laid_out((at, follows, width), 70, 200.0);
+                    // The columns do not depend on the rule.
+                    assert!(
+                        (columns - 2.0 * inner - room).abs() < 0.002,
+                        "{case}: {columns}"
+                    );
+                    assert!((found.0 - inner - start).abs() < 0.002, "{case}: {found:?}");
+                    assert!((found.1 - wanted).abs() < 0.002, "{case}: {found:?}");
+                    assert_eq!(reported, past, "{case}");
+                    // In columns wider than the grid it is as in those of the grid.
+                    let [grid, wider] =
+                        [200.0, 300.0].map(|wide| laid_out((at, follows, width), 1, wide));
+                    assert!((grid.1 - 200.0).abs() < 0.002, "{case}: {}", grid.1);
+                    assert!((wider.1 - 300.0).abs() < 0.002, "{case}: {}", wider.1);
+                    // There 188 pt fit beside triple borders too, 185 pt apart in the grid.
+                    assert_eq!((wider.0, wider.2), (grid.0, false), "{case}");
+                    assert_eq!(grid.2, follows == Own && width > given, "{case}");
+                    let share = if follows == Room { given / 189.2 } else { 1.0 };
+                    let wide = width * share;
+                    assert!((wider.0.1 - wide).abs() < 0.002, "{case}: {:?}", wider.0);
+                }
+            }
+            // A width of its own against columns a little wider than the grid's: what counts is
+            // the line they leave, not the room the rule is given for.
+            for (column, width) in [(202.0, 186.0), (210.0, 196.0), (210.0, 194.0)] {
+                let (_, columns, past) = laid_out((Left, Own, width), 1, column);
+                assert!((columns - column).abs() < 0.002, "{column}: {columns}");
+                let narrow = inner > 5.4 && width > column - 2.0 * inner;
+                assert_eq!(past, narrow, "{mode:?} {inner} {column} {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_horizontal_rule_in_a_nested_table_is_between_the_borders_of_its_cell() {
+        use crate::ir::AnchorHorizontalAlign::{Center, Left, Right};
+        use crate::ir::LineRoomWidth::{Room, Section};
+        // Review of #1046: a cell of 200 pt whose borders reach further into it than its margins,
+        // and in it a table of one column fitted to its content, whose grid is as wide as the
+        // room inside those margins, or a table in a table so. Each nested table takes the room
+        // the borders leave, and the rule in the innermost that of its cell, without an entry.
+        let blue = Color::rgb(0, 0, 255);
+        let margins = CellMargins::default().with_start(Pt(5.4)).with_end(Pt(5.4));
+        for mode in [
+            CompatMode::Word2007,
+            CompatMode::Word2010,
+            CompatMode::Word2013,
+        ] {
+            for (outer, inner) in [
+                (side(BorderStyle::Double, 6.0), 9.0),
+                (side(BorderStyle::Triple, 3.0), 7.5),
+            ] {
+                for depth in [1, 2] {
+                    for at in [Left, Center, Right] {
+                        for follows in [Room, Section] {
+                            let (document, style) = document(mode);
+                            let grid = |depth: usize| 200.0 - 12.0 * depth as f64;
+                            let room = grid(depth) - 10.8;
+                            let width = if follows == Room { room } else { 400.0 };
+                            let mut content =
+                                vec![rule_in(style, room, (at, follows, width), blue)];
+                            for depth in (1..=depth).rev() {
+                                let line = boxed(side(BorderStyle::Single, 0.5));
+                                let props = TableProps::default()
+                                    .with_layout(TableLayout::Autofit)
+                                    .with_cell_margins(margins);
+                                let table = Table::default()
+                                    .with_grid([Pt(grid(depth))])
+                                    .with_props(props)
+                                    .with_rows([row(vec![cell(content).with_borders(line)])]);
+                                content = vec![table.into(), Paragraph::new(style).into()];
+                            }
+                            let table = Table::default()
+                                .with_grid([Pt(200.0)])
+                                .with_props(fixed_props().with_cell_margins(margins))
+                                .with_rows([row(vec![cell(content).with_borders(boxed(outer))])]);
+                            let (found, _, past) = rule_of(&document, &table, blue);
+                            let case = format!("{mode:?} {inner} {depth} {at:?} {follows:?}");
+                            // Half a border of 0.5 pt and a margin on each side of each table.
+                            let start = inner + 5.65 * depth as f64;
+                            let left = 200.0 - 2.0 * start;
+                            let (from, width) = match (follows, at) {
+                                (Room, _) => (0.0, left),
+                                (_, Center) => ((left - 400.0) / 2.0, 400.0),
+                                (_, Right) => (left - 400.0, 400.0),
+                                _ => (0.0, 400.0),
+                            };
+                            assert!((found.0 - start - from).abs() < 0.002, "{case}: {found:?}");
+                            assert!((found.1 - width).abs() < 0.002, "{case}: {found:?}");
+                            assert!(!past, "{case}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

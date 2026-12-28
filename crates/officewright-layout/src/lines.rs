@@ -17,8 +17,8 @@ use crate::display::{rise_at, room_past_frame};
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
     Alignment, BreakKind, CompatFlag, CompatMode, Document, Inline, InlineObject, LevelAlignment,
-    LineSpacing, ObjectContent, Paragraph, PositionTab, PositionTabAlignment, PositionTabBase,
-    RunStyle, RunStyleId, TabKind, TabLeader,
+    LineSpacing, Narrower, ObjectContent, Paragraph, PositionTab, PositionTabAlignment,
+    PositionTabBase, RunStyle, RunStyleId, TabKind, TabLeader,
 };
 use crate::itemize::{
     InlinePath, Item, Itemized, TextRun, drawn_size, report_shaped, request, text_metrics,
@@ -479,9 +479,9 @@ pub(crate) struct Input<'p> {
     /// The paragraph's place, for the report.
     pub(crate) location: &'p Location,
     /// Whether the paragraph is in a table cell, which decides what a tab to a stop past
-    /// the end of its line does (see `past_end`), and how much less room the borders of the
-    /// cell leave its text than the cell's margins do.
-    pub(crate) cell: Option<Pt>,
+    /// the end of its line does (see `past_end`), and how much less room the cell leaves its
+    /// text than its margins do in the grid's columns.
+    pub(crate) cell: Option<Narrower>,
     /// The floating objects its lines go around, if any.
     pub(crate) around: Option<&'p Around<'p>>,
     /// The text boxes its objects show, laid out, in the order of their items: a line is as
@@ -517,8 +517,8 @@ pub(crate) struct Breaker<'p, 'f, 'b> {
     label_shift: Pt,
     /// Whether the paragraph is in a table cell.
     cell: bool,
-    /// How much less room the borders of that cell leave its text than its margins do.
-    narrower: Pt,
+    /// How much less room that cell leaves its text than its margins do in the grid's columns.
+    narrower: Narrower,
     /// The floating objects its lines go around, if any.
     around: Option<&'p Around<'p>>,
     /// The text boxes its objects show, laid out.
@@ -581,7 +581,7 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             splice: None,
             label_shift: Pt(0.0),
             cell: cell.is_some(),
-            narrower: cell.unwrap_or(Pt(0.0)),
+            narrower: cell.unwrap_or_default(),
             around,
             boxes,
             room: None,
@@ -3741,7 +3741,7 @@ mod tests {
             (&paragraph, None),
             (&mut fonts, &mut shaper),
             &Location::default(),
-            (None, Pt(0.0)),
+            (None, Narrower::default()),
         );
         // The narrowest is `ÁÁ` and its hyphen, which was measured.
         assert_eq!((min, max), (Pt(18.0), Pt(24.0)));
@@ -5050,7 +5050,7 @@ mod tests {
                 paragraph: &paragraph,
                 width: Pt(30.0),
                 location: &location,
-                cell: cell.then_some(Pt(0.0)),
+                cell: cell.then(Narrower::default),
                 around: None,
                 boxes: &[],
                 in_box,
