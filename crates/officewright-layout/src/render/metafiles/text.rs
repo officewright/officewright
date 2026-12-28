@@ -55,6 +55,14 @@ struct Letter {
     face: usize,
 }
 
+impl Letter {
+    /// Whether it stands on the letter before it, over which it is drawn. A soft hyphen is
+    /// drawn as a hyphen, and stands on nothing.
+    fn is_mark(&self) -> bool {
+        self.width <= 0.0 || attaches(self.character) && self.character != '\u{AD}'
+    }
+}
+
 /// A text set in its font.
 struct Line {
     letters: Vec<Letter>,
@@ -299,13 +307,17 @@ impl Painter<'_, '_, '_> {
                 if known.is_none() {
                     line.faces.push(choice);
                 }
-                line.letters.push(Letter {
+                let letter = Letter {
                     character,
                     glyph,
                     x: line.length,
                     width: own,
                     face,
-                });
+                };
+                if line.letters.is_empty() && letter.is_mark() {
+                    line.least = line.least.min(letter.x - sized.size * sized.scale);
+                }
+                line.letters.push(letter);
             }
             line.most = line.most.max(line.length + own);
             line.length += text.advances.get(index).map_or_else(
@@ -423,13 +435,22 @@ impl Painter<'_, '_, '_> {
         color: officewright_core::Color,
     ) -> Result<Vec<Drawn>, Why> {
         let (bottom, top) = (start.1 - sized.descent, start.1 + sized.ascent);
-        let mut seen = false;
+        // Whether the letter that marks after it stand on shows, once there is one.
+        let mut base = None;
         let mut shown = Vec::new();
         for letter in &line.letters {
             let x = start.0 + letter.x;
-            // A mark goes with the letter it stands on.
-            if letter.width > 0.0 && !attaches(letter.character) {
-                seen = lie.comes_into((x, bottom), (x + letter.width, top), visible);
+            let seen = match base.filter(|_| letter.is_mark()) {
+                Some(seen) => seen,
+                None => {
+                    // Most marks are drawn to the left of their place.
+                    let em = sized.size * sized.scale;
+                    let back = if letter.is_mark() { em } else { 0.0 };
+                    lie.comes_into((x - back, bottom), (x + letter.width, top), visible)
+                }
+            };
+            if !letter.is_mark() {
+                base = Some(seen);
             }
             let (right, up) = lie.of((x, start.1));
             // Within what a PDF holds, with room for the rounding of a turn.
@@ -687,7 +708,7 @@ mod tests {
     use crate::ir::{Document, FontDescription};
     use crate::testing::{
         book, emf, minimal, patched, remapped, renamed, with_combining_acute, with_family,
-        with_ideograph, with_symbol_cmap,
+        with_ideograph, with_soft_hyphen, with_symbol_cmap,
     };
 
     const TEST: &str = "Officewright Test";
@@ -1073,6 +1094,35 @@ mod tests {
         assert_eq!(
             shown([88, 50]),
             ["text \"A\\u{301}\" 20 at 88 50 [0.0, 12.0]"]
+        );
+    }
+
+    #[test]
+    fn a_mark_without_a_letter_and_a_soft_hyphen_show_by_themselves() {
+        let shown = |font_file, text: &str, at| {
+            let book = book(vec![font_file]);
+            let text = write(text, at, &[12, 12]);
+            let records = [on_the_baseline(), font(PLAIN), vec![text]].concat();
+            let (lines, notes, _) = picture(Fonts::new(&book), &records, square(), square());
+            assert_eq!(notes, [""; 0]);
+            lines.expect("a drawing")
+        };
+        let mark = |at| shown(with_combining_acute(minimal()), "\u{301}A", at);
+        let both = |x| format!("text \"\\u{{301}}A\" 20 at {x} 50 [0.0, 12.0]");
+        assert_eq!(mark([10, 50]), [both(10)]);
+        // At the left edge, and past the right one, over which it may reach.
+        assert_eq!(mark([0, 50]), [both(0)]);
+        let alone = ["text \"\\u{301}\" 20 at 101 50 [0.0]"];
+        assert_eq!(mark([101, 50]), alone);
+        assert_eq!(mark([121, 50]), [""; 0]);
+        // The hyphen after a letter that is hidden, and one that is hidden after a letter.
+        let hyphen = |text, at| shown(with_soft_hyphen(minimal()), text, at);
+        let dash = |x| [format!("text \"\\u{{ad}}\" 20 at {x} 50 [0.0]")];
+        assert_eq!(hyphen("\u{AD}A", [90, 50]), dash(90));
+        assert_eq!(hyphen("A\u{AD}", [-12, 50]), dash(0));
+        assert_eq!(
+            hyphen("A\u{AD}", [90, 50]),
+            ["text \"A\" 20 at 90 50 [0.0]"]
         );
     }
 

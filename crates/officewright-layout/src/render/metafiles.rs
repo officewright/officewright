@@ -621,7 +621,8 @@ mod tests {
                         ("leaning", run.skew(), 0.0),
                         ("bolder", run.stroke().unwrap_or_default().0, 0.0),
                     ] {
-                        if value != usual {
+                        // The last digits of a turn are not the same on every platform.
+                        if round(value) != usual {
                             line += &format!(" {what} {}", round(value));
                         }
                     }
