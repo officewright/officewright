@@ -15348,6 +15348,8 @@ def documents() -> list[Doc]:
         cell_spacing_cut(),
         columns_uneven(),
         columns_uneven(14),
+        tab_past_object(12),
+        tab_past_object(14),
         tab_past_object(),
         style_list_properties(),
     ]
@@ -16578,39 +16580,41 @@ def columns_uneven(mode: int = 15) -> Doc:
         cases, mode)
 
 
-# The stop of each case of E-tab-past-object-12, the end indent and the picture's place, in points
+# The stop of each case of E-tab-past-object, the end indent and the picture's place, in points
 # from the left margin of a Letter page (its text is 468 pt wide), None without a picture.
 PAST_OBJECT = [
     ("the line ends at 348 pt, the picture from 360 pt, the stop at 380 pt, over it",
      380, 120, 360),
     ("as case 01, the stop at 355 pt, between the line's end and the picture", 355, 120, 360),
-    ("as case 01, the stop at 440 pt, past the picture", 440, 120, 360),
+    ("as case 01, the stop at 430 pt, past the picture", 430, 120, 360),
     ("the line ends at the margin, 468 pt, the picture from 474 pt, the stop at 490 pt",
      490, 0, 474),
     ("the picture from 204 pt, in the line, the stop at 234 pt, over it", 234, 0, 204),
+    ("the picture from 100 pt, in the line, the stop at 200 pt, past it", 200, 0, 100),
     ("as case 01, no picture (to compare)", 380, 120, None),
 ]
 
 
-def tab_past_object() -> Doc:
+def tab_past_object(mode: int = 15) -> Doc:
+    # An empty line keeps each label clear of the picture below it.
     body = ""
     for n, (label, stop, indent, across) in enumerate(PAST_OBJECT, 1):
         picture = part_picture(n, across) if across is not None else ""
-        body += (para(run(f"Case {n:02d}: {label}"), page_break_before=n > 1)
+        body += (para(run(f"Case {n:02d}: {label}"), page_break_before=n > 1) + para()
                  + para(picture + run(f"c{n:02d} start") + tab_run()
                         + run("AAAA " + part_text(n, 1, 5)),
                         tabs=[("left", twips(stop))],
                         **({"ind": {"right": twips(indent)}} if indent else {}))
                  + para(run(f"C{n:02d} the paragraph after it")))
     return exact_20_doc(
-        "E-tab-past-object-12",
-        "Where Word puts the text after a tab before Word 2013, when the tab's one stop lies "
-        "past the end of its line and a floating picture stands beside that end: a picture of "
-        "60 x 160 pt, wrapped square on both sides with no distances, with the stop over it, "
-        "before it and past it, in the paragraph's end indent and in the page's margin, a "
-        "picture inside the line with the stop over it, and no picture; in compatibility mode 12",
+        f"E-tab-past-object{'' if mode == 15 else f'-{mode}'}",
+        "Where Word puts the text after a tab whose one stop lies past the end of its line, when "
+        "a floating picture stands beside that end: a picture of 60 x 160 pt, wrapped square on "
+        "both sides with no distances, with the stop over it, before it and past it, in the "
+        "paragraph's end indent and in the page's margin; a picture inside the line with the "
+        f"stop over it and past it; and no picture; in compatibility mode {mode}",
         body + para(run("End of the document.")),
-        mode=12,
+        mode=mode,
         media=(WRAP_PICTURE,),
         last_section=section(size=LETTER),
     )
@@ -16657,7 +16661,7 @@ def style_list_properties() -> Doc:
         + "".join(num(k, k) for k in (1, 2, 3, 4)))
     styles = "".join((
         para_style("A", names(1) + ten),
-        based_style("Plain", "<w:outlineLvl w:val=\"9\"/>", "A"),
+        based_style("Plain", "", "A"),
         based_style("B", names(ilvl=1), "A"),
         based_style("C", twenty, "A"),
         based_style("D", names(ilvl=1) + twenty, "A"),
