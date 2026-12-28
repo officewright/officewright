@@ -3646,6 +3646,7 @@ pub(crate) fn border_line(
         width: border.width(),
         style,
         color,
+        of_text: false,
     }));
 }
 

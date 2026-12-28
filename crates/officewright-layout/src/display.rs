@@ -287,6 +287,9 @@ pub(crate) struct LineItem {
     pub(crate) width: Pt,
     pub(crate) style: LineStyle,
     pub(crate) color: Color,
+    /// Whether it is an underline or a strikethrough: a line of the text, not of a border,
+    /// a bar or a shape.
+    pub(crate) of_text: bool,
 }
 
 /// How a line is drawn.
@@ -1282,6 +1285,7 @@ impl Painting<'_, '_, '_> {
                         width: BAR_TAB_WIDTH,
                         style: LineStyle::Solid,
                         color,
+                        of_text: false,
                     }));
                 }
             }
@@ -2108,6 +2112,7 @@ fn paint_shape(shape: &Shape, (at, size): (Point, Size), out: &mut Vec<DisplayIt
             width: line.width(),
             style: LineStyle::Shape(line.dash()),
             color: line.color(),
+            of_text: false,
         }));
     };
     match shape.geometry() {
@@ -2459,6 +2464,7 @@ fn push_lines(
             width: Pt(thickness * factor),
             style,
             color,
+            of_text: true,
         }));
     }
 }

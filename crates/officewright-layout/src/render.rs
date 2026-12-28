@@ -2007,6 +2007,7 @@ mod tests {
             width: Pt(0.5),
             style,
             color: Color::BLACK,
+            of_text: false,
         }
     }
 
@@ -3372,6 +3373,7 @@ mod tests {
             width: Pt(0.5),
             style: LineStyle::Solid,
             color: Color::BLACK,
+            of_text: false,
         };
         let off = LineItem {
             from: Point {

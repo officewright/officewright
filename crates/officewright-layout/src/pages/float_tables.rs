@@ -17,6 +17,7 @@
 use super::{Body, Flowed, Page, PageSink, Pager, Repeats, page_box};
 use crate::display::{self, DisplayItem, PageBox};
 use crate::error::Result;
+use crate::fonts::Fonts;
 use crate::ir::{PageSetup, TablePosition, VerticalReference};
 use crate::report::{Location, ReportKind};
 use crate::tables::{self, Context, Drawn, Prepared};
@@ -374,7 +375,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         (ends, items): ((f64, f64), &[DisplayItem]),
         page: &PageBox,
     ) {
-        if past_page_edge(ends, items, page) {
+        if past_page_edge(self.fonts, ends, items, page) {
             self.fonts.report_once(
                 ReportKind::Overflow,
                 location,
@@ -404,11 +405,16 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
 
 /// Whether a floating table from `ends.0` down to `ends.1` reaches past the top or the bottom of `page`, as
 /// one taller than the page does ([`display::table_position`] keeps any other on it),
-/// borders and shading included, or text or a picture of its `items` is past any edge,
-/// where no reader sees it. Past a side, borders and shading alone lose nothing: those of
+/// borders and shading included, or text, a line under or through it or a picture of its
+/// `items` is past any edge, wholly or in part, where no reader sees it. Past a side, borders and shading alone lose nothing: those of
 /// a band drawn from edge to edge of the page reach past both. What a clip on the page
 /// hides is not on the page anyway.
-fn past_page_edge(ends: (f64, f64), items: &[DisplayItem], page: &PageBox) -> bool {
+fn past_page_edge(
+    fonts: &mut Fonts<'_>,
+    ends: (f64, f64),
+    items: &[DisplayItem],
+    page: &PageBox,
+) -> bool {
     let past = |sides: (f64, f64), ends: (f64, f64)| {
         sides.0 < -super::EPSILON
             || sides.1 > page.width + super::EPSILON
@@ -432,21 +438,34 @@ fn past_page_edge(ends: (f64, f64), items: &[DisplayItem], page: &PageBox) -> bo
         }
         _ if clips.contains(&true) => false,
         DisplayItem::Glyphs(run) => {
-            // Spaces show nothing: those that end a line may be past the edge of a
-            // table that is all on the page.
+            // Spaces, those of a symbol font (U+F020) too, show nothing: those that end a
+            // line may be past the edge of a table that is all on the page. A letter shows
+            // as far as it is wide.
+            let space = |ch: char| ch.is_whitespace() || ch == '\u{F020}';
+            let face = fonts.face(run.face);
+            let width = |glyph| {
+                let face = face.as_ref()?.face();
+                let units = f64::from(face.units_per_em().max(1));
+                Some(f64::from(face.advance_width(glyph)?) * run.size.0 / units * run.h_scale)
+            };
             let shown = run
                 .clusters
                 .iter()
-                .filter(|cluster| {
-                    cluster.text.is_empty() || !cluster.text.chars().all(char::is_whitespace)
-                })
+                .filter(|cluster| cluster.text.is_empty() || !cluster.text.chars().all(space))
                 .flat_map(|cluster| &cluster.glyphs)
-                .map(|glyph| run.origin.x.0 + glyph.x.0);
-            let sides = shown.fold(None, |sides, x| {
-                let (start, end): (f64, f64) = sides.unwrap_or((x, x));
-                Some((start.min(x), end.max(x)))
+                .map(|glyph| {
+                    let from = run.origin.x.0 + glyph.x.0;
+                    (from, from + width(glyph.glyph).unwrap_or(0.0))
+                });
+            let sides = shown.fold(None, |sides, (from, to)| {
+                let (start, end): (f64, f64) = sides.unwrap_or((from, to));
+                Some((start.min(from), end.max(to)))
             });
             sides.is_some_and(|sides| past(sides, (run.origin.y.0, run.origin.y.0)))
+        }
+        // The line under spaces shows, as the blank of a form does.
+        DisplayItem::Line(line) if line.of_text => {
+            past((line.from.x.0, line.to.x.0), (line.from.y.0, line.to.y.0))
         }
         DisplayItem::Image(image) => {
             let sides = (image.at.x.0, image.at.x.0 + image.width.0);

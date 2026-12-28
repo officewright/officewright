@@ -15,13 +15,13 @@ use crate::ir::{
     HeaderFooterSet, HorizontalAnchor, HorizontalPlacement, HorizontalReference, Inline, Insets,
     LineSpacing, Margins, PageSetup, Paragraph, ParagraphBorders, ParagraphProps, PreferredWidth,
     Row, RowHeight, RunFonts, RunStyle, RunStyleId, Section, Shading, Spacing, Table,
-    TableAlignment, TableBorders, TableLayout, TablePosition, TableProps, VerticalAnchor,
-    VerticalPlacement, VerticalReference,
+    TableAlignment, TableBorders, TableLayout, TablePosition, TableProps, Underline,
+    VerticalAnchor, VerticalPlacement, VerticalReference,
 };
 use crate::ir::{ImageData, ImageFormat, Indent, InlineObject, ObjectContent, Picture, Size};
 use crate::report::{LayoutReport, ReportKind};
 use crate::shape::Shaper;
-use crate::testing::{book, minimal};
+use crate::testing::{book, minimal, renamed, with_symbol_cmap};
 
 const IN_THE_TEXT: &str = "floating tables are laid out in the text where they are anchored";
 const NOT_AROUND: &str = "text does not wrap around the floating objects of headers, footers and \
@@ -2232,6 +2232,121 @@ fn spaces_past_the_edge_of_the_page_are_not_text_past_it() {
         let spaces = line(style, &format!("{}A", " ".repeat(125)));
         vec![cell_row(40.0, vec![spaces])]
     }));
+}
+
+#[test]
+fn a_letter_that_ends_past_the_edge_of_the_page_is_text_past_it() {
+    // Text from the page's left edge, aligned at the end, in a column 10 pt wider than the
+    // room for it. A letter is 6 pt wide: with room for 302 pt the last one is from 296 to
+    // 302, over the edge at 300, and with room for 300 pt it ends at the edge. The space
+    // after it changes nothing.
+    let past = |width: f64, content: &str| {
+        past_in_a_header((width, on_page(0.0, 50.0)), |_, style| {
+            let end = spaced(0.0, 0.0).with_alignment(Alignment::End);
+            vec![cell_row(40.0, vec![text(style, content, end)])]
+        })
+    };
+    for content in ["AAAA", "AAAA "] {
+        assert_eq!(
+            (past(310.0, content), past(312.0, content)),
+            (false, true),
+            "{content:?}"
+        );
+    }
+}
+
+#[test]
+fn a_line_under_spaces_past_the_edge_of_the_page_shows_and_the_spaces_do_not() {
+    // `A` and 125 no-break spaces, as in the blank of a form, from 0 to 318.5 in a column
+    // wider than the page of 300: underlined they are reported, and struck through too.
+    let past = |style: fn(RunStyle) -> RunStyle| {
+        past_in_a_header((400.0, on_page(0.0, 50.0)), |document, _| {
+            let fonts = RunFonts::new("Officewright Test");
+            let id = document.add_run_style(style(
+                RunStyle::default().with_fonts(fonts).with_size(Pt(10.0)),
+            ));
+            let blank = Paragraph::new(id)
+                .with_props(spaced(0.0, 0.0))
+                .with_inlines([Inline::text(format!("A{}", "\u{A0}".repeat(125)), id)]);
+            vec![cell_row(40.0, vec![blank.into()])]
+        })
+    };
+    assert!(!past(|style| style));
+    assert!(past(
+        |style| style.with_underline(Some(Underline::default()))
+    ));
+    assert!(past(|style| style.with_strike(true)));
+}
+
+#[test]
+fn spaces_of_a_symbol_font_past_the_edge_of_the_page_are_not_text_past_it() {
+    // They stand for U+F020, which is no white space of Unicode's.
+    let past = |content: &str| {
+        let mut document = Document::new(DocumentSettings::default());
+        let style = document.add_run_style(
+            RunStyle::default()
+                .with_fonts(RunFonts::new("Officewright Symb"))
+                .with_size(Pt(10.0)),
+        );
+        let rows = vec![cell_row(40.0, vec![line(style, content)])];
+        let table = table_of(rows, 400.0, Some(on_page(0.0, 50.0))).into();
+        for section in headed(style, vec![table, line(style, "A")]) {
+            document.add_section(section);
+        }
+        let symbols = renamed(with_symbol_cmap(minimal()), "Officewright Symb");
+        let book = book(vec![minimal(), symbols]);
+        let mut fonts = Fonts::new(&book);
+        paginate(&document, &mut fonts, &mut Shaper::new(), 100).expect("pages");
+        let report = fonts.into_report();
+        report
+            .entries()
+            .iter()
+            .any(|entry| entry.message() == PAST_THE_PAGE)
+    };
+    assert!(!past(&format!("A{}", " ".repeat(125))));
+    assert!(past(&format!("{}A", " ".repeat(125))));
+}
+
+#[test]
+fn text_past_the_bottom_of_the_page_is_reported_where_its_table_ends_on_it() {
+    // The row is from 150 to 190 on a page of 200, its text 60 pt lower than its line.
+    let past = |position: f64| {
+        past_in_a_header((100.0, on_page(30.0, 150.0)), |document, _| {
+            let id = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0))
+                    .with_position(Pt(position)),
+            );
+            vec![cell_row(40.0, vec![line(id, "A")])]
+        })
+    };
+    assert_eq!((past(0.0), past(-60.0)), (false, true));
+}
+
+#[test]
+fn a_table_without_a_position_past_the_edge_of_the_page_is_not_called_floating() {
+    let lay_with = |position: Option<TablePosition>, in_header: bool| {
+        let document = document(CompatMode::Word2013, |style| {
+            let end = spaced(0.0, 0.0).with_alignment(Alignment::End);
+            let rows = vec![cell_row(40.0, vec![text(style, "AAAA", end)])];
+            let blocks = vec![table_of(rows, 400.0, position).into(), line(style, "A")];
+            if in_header {
+                headed(style, blocks)
+            } else {
+                vec![Section::new(setup()).with_blocks(blocks)]
+            }
+        });
+        let (_, report) = lay(&document);
+        report
+            .entries()
+            .iter()
+            .any(|entry| entry.message() == PAST_THE_PAGE)
+    };
+    for in_header in [false, true] {
+        let reported = [None, Some(on_page(0.0, 50.0))].map(|at| lay_with(at, in_header));
+        assert_eq!(reported, [false, true], "in a header: {in_header}");
+    }
 }
 
 #[test]
