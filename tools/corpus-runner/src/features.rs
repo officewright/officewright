@@ -694,6 +694,10 @@ mod tests {
                 "a link to the bookmark \"_top\", which no page shows, is left out",
                 Class::Required("links"),
             ),
+            (
+                "a link to the bookmark \"_topic\", which no page shows, is left out",
+                Class::NotRequired,
+            ),
             // Markup the translation does not know: possibly text that is lost.
             ("a block-level w:altChunk is left out", Class::Unclassified),
             (
