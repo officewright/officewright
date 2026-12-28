@@ -1712,11 +1712,11 @@ fn half_point(points: f64) -> f64 {
     (points * 2.0).round() / 2.0
 }
 
-/// The glyphs `placed` of `piece` in clusters, each with the text it stands for: the
-/// source characters of its drawn characters. A cluster's text runs to the next cluster's start in the text, whichever
-/// order the glyphs are in (right-to-left text has them backwards). Soft hyphens and
-/// zero-width spaces stand for no text, and a cluster of nothing else is left out. `tables`
-/// are the run's when its characters correspond one to one.
+/// The glyphs `placed` of `piece` in clusters, each with the text it stands for: the source
+/// characters of its drawn characters. A cluster's text runs to the next cluster's start in
+/// the text, whichever order the glyphs are in (right-to-left text has them backwards). Soft
+/// hyphens and zero-width spaces stand for no text, and a cluster of nothing else is left
+/// out. `tables` are the run's when its characters correspond one to one.
 fn clusters(
     itemized: &Itemized,
     run: &TextRun,
@@ -3119,9 +3119,10 @@ mod tests {
         // and in Rais, no symbol fonts, the latter with a glyph at U+F02D, the same leader
         // stands for `-`; a dot leader in Symb, which has no glyph at U+F02E, for `.`; a
         // hyphen leader in Wingdings and in Wingdings 2, which are not installed, for U+F02D,
-        // as text in them does; and one in Verdana, which is not installed either and no
-        // symbol font, for `-`, though the font that stands in for all three, a copy of
-        // Symb named Arial, is a symbol font.
+        // as text in them does, and a dot leader for U+F02E, which the font that stands in
+        // for them, a copy of Symb named Arial, has no glyph for; and one in Verdana, which is
+        // not installed either and no symbol font, for `-`, though that copy stands in for
+        // it too.
         let sym = renamed(
             crate::testing::with_symbol_hyphen(minimal()),
             "Officewright Symb",
@@ -3141,6 +3142,7 @@ mod tests {
             ("Officewright Symb", TabLeader::Dot, "."),
             ("Wingdings", TabLeader::Hyphen, "\u{F02D}"),
             ("Wingdings 2", TabLeader::Hyphen, "\u{F02D}"),
+            ("Wingdings", TabLeader::Dot, "\u{F02E}"),
             ("Verdana", TabLeader::Hyphen, "-"),
         ] {
             let fonts = vec![

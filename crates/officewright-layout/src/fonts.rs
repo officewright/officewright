@@ -31,11 +31,7 @@ pub(crate) struct Choice {
     /// substitute or a fallback.
     pub(crate) installed: bool,
     /// The family is a symbol font, whose characters are codes: the installed font is one,
-    /// or the one that is not installed is known to be one, by its name or by the character
-    /// set the document's font table gives ([`FontDesign::Symbol`]), as it gives it for
-    /// Wingdings 2 in `letter-dol-cobra-election-notice`. Some tables give it for a common
-    /// font too, such as Times New Roman, which that does not make one: no font is that has a
-    /// free font of the same widths, installed or not.
+    /// or the one that is not installed is known to be one ([`Fonts::is_symbol`]).
     pub(crate) symbol: bool,
     /// The face stands in for a font whose PDF Word writes with its typographic ascent
     /// (Carlito for Calibri), so its text is drawn with a PDF font that gives the face's
@@ -158,8 +154,8 @@ impl<'a> Fonts<'a> {
             resolution.kind(),
             ResolutionKind::Exact | ResolutionKind::Alias
         );
-        let has_twin = resolution.kind() == ResolutionKind::MetricCompatible
-            || resolution.uninstalled_substitute().is_some();
+        // The font of the document's other name for the family, or a substitute for that.
+        let by_other_name = resolution.alternative().is_some();
         let choice = Choice {
             face: resolution.face(),
             synthetic_bold: resolution.synthetic_bold(),
@@ -168,18 +164,34 @@ impl<'a> Fonts<'a> {
             symbol: false,
             typographic_ascent: resolution.typographic_ascent(),
         };
-        let symbol = match choice.face.filter(|_| installed) {
-            Some(face) => self
+        let symbol = match choice.face {
+            Some(face) if installed || (by_other_name && !is_symbol_family(family)) => self
                 .face(face)
                 .is_some_and(|shaping| shaping.face().is_symbol()),
-            None => {
-                let described = self.described.get(&family.trim().to_lowercase());
-                is_symbol_family(family)
-                    || (!has_twin
-                        && described.is_some_and(|font| font.design() == FontDesign::Symbol))
-            }
+            _ => self.is_symbol(family),
         };
         Choice { symbol, ..choice }
+    }
+
+    /// Whether a family that is not installed is known to be a symbol font: by its name, or
+    /// else by the other name the document's font table gives it, or, where neither is a
+    /// common font's, by the character set the table gives ([`FontDesign::Symbol`]), as it
+    /// does for Wingdings 2 in `letter-dol-cobra-election-notice`. Some tables give that
+    /// character set for a common text font too, such as Times New Roman. Word has those
+    /// fonts, and goes by the font: the copies it saved again have the character set of
+    /// Symbol and Wingdings where the documents gave another.
+    fn is_symbol(&self, family: &str) -> bool {
+        let described = self.described.get(&family.trim().to_lowercase());
+        let other_name = described.and_then(FontDescription::alternative_name);
+        for name in [Some(family), other_name].into_iter().flatten() {
+            if is_symbol_family(name) {
+                return true;
+            }
+            if GenericFamily::of_family(name).is_some() {
+                return false;
+            }
+        }
+        described.is_some_and(|font| font.design() == FontDesign::Symbol)
     }
 
     /// A loaded face, ready to shape with.

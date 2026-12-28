@@ -125,8 +125,8 @@ pub(crate) struct TextRun {
     pub(crate) source: Range<usize>,
     /// Where its drawn characters do not correspond one to one to its source characters,
     /// as a symbol whose code is no character has none: the bytes of the source of every
-    /// drawn character, by the drawn character's first byte. Empty
-    /// when they correspond one to one.
+    /// drawn character, by the drawn character's first byte. Empty when they correspond one
+    /// to one.
     pub(crate) sources: Vec<(usize, Range<usize>)>,
     pub(crate) style: RunStyleId,
     /// The face; `None` when there is no font at all, and nothing can be drawn.
@@ -1170,9 +1170,9 @@ impl Builder<'_, '_, '_> {
             // A run cut for its length ends where a cluster starts, as HarfRust forms
             // clusters in the run's face: a mark, a joiner or the rest of an Indic
             // syllable stays with its base, which the next run would otherwise draw after
-            // a dotted circle. It ends after its last space that is
-            // followed by such a start, else at the last such start. In a face HarfRust
-            // cannot read, only marks and joiners stay with their base.
+            // a dotted circle. It ends after its last space that is followed by such a start,
+            // else at the last such start. In a face HarfRust cannot read, only marks and
+            // joiners stay with their base.
             if too_long {
                 let script = scripts.get(start).copied().unwrap_or(Script::Common);
                 let clusters = self.cluster_starts(&pending, start..end + 1, script);
@@ -2425,14 +2425,15 @@ mod tests {
     #[test]
     fn a_symbol_00ad_of_a_font_that_is_no_symbol_font_is_a_hyphen_no_line_ends_at() {
         use crate::breaks::{BreakMap, Opportunity};
-        use crate::testing::{with_hyphen, with_low_symbol_cmap};
+        use crate::testing::{with_hyphen, with_low_symbol_cmap, with_non_breaking_hyphen};
         // #734: Word draws symbol 00AD of Noto Sans between Calibri as a hyphen in Noto
         // Sans, ends no line at it, and its PDF's text has a hyphen-minus there
         // (`E-sym-plain-font`, cases 06 and 07). Hyph is no symbol font and has a
         // hyphen-minus: its symbol 00AD is a non-breaking hyphen, which the shaper draws with
         // that, in its own run, font and size, whose text is a hyphen-minus.
         let hyph = renamed(with_hyphen(minimal()), "Officewright Hyph");
-        let mut setup = Setup::new(vec![minimal(), hyph]);
+        let nobr = renamed(with_non_breaking_hyphen(minimal()), "Officewright Nobr");
+        let mut setup = Setup::new(vec![minimal(), hyph, nobr]);
         let style = setup.style(plain(TEST));
         let other = setup.style(plain(TEST).with_size(Pt(20.0)));
         let (itemized, report, families) = setup.run(&[
@@ -2459,6 +2460,13 @@ mod tests {
         ]);
         assert_eq!(runs(&itemized), [("\u{2011}", "-", 20.0), ("A", "A", 10.0)]);
         assert_eq!(families, ["Officewright Hyph", TEST]);
+        // For a font with neither hyphen, one with a non-breaking hyphen draws it, as text.
+        let (itemized, _, families) = setup.run(&[
+            Inline::text("A", style),
+            Inline::symbol(TEST, 0x00AD, other),
+        ]);
+        assert_eq!(runs(&itemized), [("A", "A", 10.0), ("\u{2011}", "-", 20.0)]);
+        assert_eq!(families, [TEST, "Officewright Nobr"]);
         // A soft hyphen typed as text stays one, a place to end a line.
         let (itemized, _, _) = setup.run(&[Inline::text("A\u{AD}A", style)]);
         assert_eq!(runs(&itemized), [("A\u{AD}A", "A\u{AD}A", 10.0)]);
@@ -2604,25 +2612,64 @@ mod tests {
     }
 
     #[test]
+    fn a_symbol_of_a_text_font_not_installed_is_drawn_with_a_font_that_has_it() {
+        // Garamond's stand-in is a copy of the test font named Liberation Serif, which has no
+        // hyphen-minus: Hyph draws symbol 002D of Garamond, as it draws such text.
+        let serif = crate::testing::with_family(minimal(), "Liberation Serif");
+        let hyph = renamed(crate::testing::with_hyphen(minimal()), "Officewright Hyph");
+        let mut setup = Setup::new(vec![minimal(), serif, hyph]);
+        let style = setup.style(plain(TEST));
+        for (code, family) in [(0x0041, "Liberation Serif"), (0x002D, "Officewright Hyph")] {
+            let (itemized, _, families) = setup.run(&[Inline::symbol("Garamond", code, style)]);
+            let text = char::from_u32(u32::from(code))
+                .expect("a character")
+                .to_string();
+            assert_eq!(runs(&itemized), [(&*text, &*text, 10.0)]);
+            assert_eq!(families, [family]);
+        }
+    }
+
+    #[test]
     fn a_font_that_is_not_installed_is_a_symbol_font_where_it_is_known_to_be_one() {
         use crate::ir::{FontDescription, FontDesign};
         // Text in capitals in a symbol font Word has and the book does not is not
         // capitalized, and reads as its codes: Word's PDF reads symbol 00A3 of Wingdings 2
         // as U+F0A3 (`letter-dol-cobra-election-notice`), and "abc" in capitals in a symbol
         // font as U+F061 to U+F063 (`E-symbol-font`, case 13). So is text in a font the
-        // document's font table calls a symbol font (`w:charset` 02); but not in Arial or
-        // Times New Roman, whatever the table says, with their free substitute installed or
-        // not, nor in a font nothing is known of.
+        // document's font table calls a symbol font (`w:charset` 02); but not in a common text
+        // font, whatever the table says, with its free substitute installed (Times New Roman)
+        // or not (Arial, Cambria) or without one (Verdana), nor in a font nothing is known
+        // of. The other name the table gives (`w:altName`) counts where the font's own is not
+        // known: that of a text font installed or not, of a symbol font installed or not.
         let serif = crate::testing::with_family(minimal(), "Liberation Serif");
         let sans = crate::testing::with_family(minimal(), "DejaVu Sans");
-        let mut setup = Setup::new(vec![minimal(), serif, sans]);
-        for (name, design) in [
-            ("Company Pictures", FontDesign::Symbol),
-            ("Arial", FontDesign::Symbol),
-            ("Times New Roman", FontDesign::Symbol),
-            ("Company Text", FontDesign::Serif),
+        let codes = crate::testing::with_family(
+            crate::testing::with_symbol_small_a(minimal()),
+            "Installed Pictures",
+        );
+        let mut setup = Setup::new(vec![minimal(), serif, sans, codes]);
+        for (name, other_name, design) in [
+            ("Company Pictures", None, FontDesign::Symbol),
+            ("Arial", None, FontDesign::Symbol),
+            ("Times New Roman", None, FontDesign::Symbol),
+            ("Verdana", None, FontDesign::Symbol),
+            ("Cambria", None, FontDesign::Symbol),
+            ("Company Text", None, FontDesign::Serif),
+            ("Company Sans", Some("Arial"), FontDesign::Symbol),
+            ("Company Verdana", Some("Verdana"), FontDesign::Symbol),
+            ("Company Test", Some(TEST), FontDesign::Symbol),
+            ("Company Signs", Some("Wingdings 2"), FontDesign::Unknown),
+            (
+                "Company Codes",
+                Some("Installed Pictures"),
+                FontDesign::Unknown,
+            ),
+            ("Wingdings 3", Some("Times New Roman"), FontDesign::Unknown),
+            ("Tahoma", Some("Wingdings 2"), FontDesign::Symbol),
         ] {
-            let font = FontDescription::new(name).with_design(design);
+            let font = FontDescription::new(name)
+                .with_alternative_name(other_name.map(Into::into))
+                .with_design(design);
             setup.document.add_font(font);
         }
         for (family, symbol) in [
@@ -2634,6 +2681,14 @@ mod tests {
             ("company pictures", true),
             ("Arial", false),
             ("Times New Roman", false),
+            ("Verdana", false),
+            ("Cambria", false),
+            ("Company Sans", false),
+            ("Company Verdana", false),
+            ("Company Test", false),
+            ("Company Signs", true),
+            ("Company Codes", true),
+            ("Tahoma", false),
             ("Company Text", false),
             ("Elsewhere", false),
         ] {
