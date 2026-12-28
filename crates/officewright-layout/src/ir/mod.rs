@@ -238,6 +238,11 @@ impl Document {
         self.entry(id.document, id.index, &self.notes, |counts| counts.notes)
     }
 
+    /// Its footnotes and endnotes.
+    pub(crate) fn notes(&self) -> &[Note] {
+        &self.notes
+    }
+
     /// Whether it has any footnote or endnote.
     #[cfg(feature = "fuzzing")]
     pub(crate) fn has_notes(&self) -> bool {

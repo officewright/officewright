@@ -1232,6 +1232,67 @@ fn a_footnote_over_many_columns_takes_time_in_proportion() {
 }
 
 #[test]
+fn a_long_footnote_is_laid_out_again_for_columns_of_another_width_up_to_a_bound() {
+    // A note of `count` words over `columns`, laid out again for columns of another width by
+    // twice its own text and `budget`: its pages, and whether that was too little.
+    let book = book(vec![minimal()]);
+    let lay = |count: usize, columns: &Columns, page: PageSetup, budget: usize| {
+        let document = document(|style, document| {
+            let text = paragraph(style, vec![words(count, style)], exact());
+            let note = document.add_note(Note::new(NoteKind::Footnote, [text]));
+            vec![
+                Section::new(page)
+                    .with_columns(columns.clone())
+                    .with_blocks(vec![referencing(style, note)]),
+            ]
+        });
+        let mut fonts = Fonts::new(&book);
+        let mut shaper = Shaper::new();
+        let laid = paginate_wrapping(
+            &document,
+            (&mut fonts, &mut shaper),
+            1000,
+            ((usize::MAX, usize::MAX, usize::MAX), (0, budget)),
+            Vec::new,
+        )
+        .expect("pages");
+        let letters: usize = laid
+            .sink
+            .iter()
+            .flat_map(texts)
+            .map(|(text, ..)| text.matches('A').count())
+            .sum();
+        // The line of the note's reference, and the note, of which a line may come twice where
+        // it goes on to a column of another width.
+        assert!(letters > 4 * count, "{letters} letters of {count} words");
+        let bounded = messages(&fonts.into_report())
+            .iter()
+            .any(|m| m.starts_with("footnotes that go on to columns or pages of another width"));
+        (laid.sink, bounded)
+    };
+    // Over columns of up to three widths, once for each, however many columns it is in.
+    let (pages, bounded) = lay(5_000, &wide(&[50.0, 60.0, 110.0]), setup(), 0);
+    assert!(pages.len() > 50, "{} pages", pages.len());
+    assert!(!bounded);
+    // Over 45 columns, each of a width of its own, 23 lines high: a note of a page and more
+    // is laid out for each of them only where nothing bounds it. In the last, 69 wide, are two
+    // words a line then, else one, as in the columns before.
+    let widths: Vec<f64> = (0..45).map(|n| 25.0 + f64::from(n)).collect();
+    let page = setup().with_size(PageSize::new(Pt(1580.0), Pt(500.0)));
+    let columns = wide(&widths);
+    let last = |budget: usize| {
+        let (pages, bounded) = lay(3_000, &columns, page, budget);
+        let left = pages[0].areas[44].body.left.0;
+        assert!(reach(&pages[0]) > left);
+        (reach(&pages[0]) > left + 25.0, bounded)
+    };
+    assert_eq!(last(usize::MAX), (true, false));
+    assert_eq!(last(super::MAX_COLUMN_LAID), (false, true));
+    // A short one is for each of them.
+    assert!(!lay(300, &columns, page, super::MAX_COLUMN_LAID).1);
+}
+
+#[test]
 fn columns_a_continuous_section_follows_are_reported_as_not_balanced() {
     let report =
         |columns: Columns, blocks: &dyn Fn(RunStyleId) -> Vec<Block>, start, flag: bool| {

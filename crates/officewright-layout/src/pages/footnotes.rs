@@ -73,8 +73,9 @@ use std::rc::Rc;
 
 use officewright_core::Pt;
 
+use super::columns::{MAX_COLUMN_LAID, NOTE_LAID_SHARE};
 use super::{
-    Area, Content, EPSILON, Flowed, FramePart, Page, PageSink, Pager, Walk, page_box,
+    Area, Content, EPSILON, Flowed, FramePart, Page, PageSink, Pager, Walk, layout_cost, page_box,
     report_list_formats, space_laid_above, stack_space, trailing_space,
 };
 use crate::display::{DisplayItem, Float, PageBox, Painting, Point};
@@ -118,11 +119,15 @@ pub(super) struct At {
 
 /// A footnote's content laid out, or a separator's or the continuation notice's, at
 /// `width`: its paragraphs and tables, each with its top from the top of the first, and the
-/// height from the top of the first to the bottom of the last.
+/// height from the top of the first to the bottom of the last. Of a footnote also what
+/// laying it out costs, by `layout_cost`, and where it has a `PAGE` field, the number of the
+/// page it was laid out for.
 pub(super) struct NoteLayout<'d> {
     parts: Vec<(Flowed<'d>, FramePart, f64)>,
     height: f64,
     width: f64,
+    cost: usize,
+    number: Option<u32>,
 }
 
 impl<'d> NoteLayout<'d> {
@@ -497,10 +502,9 @@ pub(super) enum Special {
     ContinuationNotice,
 }
 
-/// The footnotes laid out so far in a pass, by note, while their page may still change:
-/// each layout with the width it was laid out at, and the number of the page it was laid
-/// out for when it has a `PAGE` field.
-pub(super) type NoteLayouts<'d> = HashMap<NoteId, Vec<(u64, Option<u32>, Rc<NoteLayout<'d>>)>>;
+/// The footnotes laid out so far in a pass, by note, while their page may still change: for
+/// each width, and with a `PAGE` field for each page.
+pub(super) type NoteLayouts<'d> = HashMap<NoteId, Vec<Rc<NoteLayout<'d>>>>;
 
 /// The special notes laid out, by the bits of their width.
 pub(super) type Specials<'d> = HashMap<(u64, Special), Rc<NoteLayout<'d>>>;
@@ -1273,10 +1277,14 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let mut waiting = std::mem::take(&mut self.pending);
         let body = self.body()?;
         let number = self.field_values(section).page;
-        // What goes on to a page of another width is laid out again at its width.
+        // What goes on to an area of another width is laid out again at its width.
         for rest in &mut waiting {
-            if rest.layout.width.to_bits() != body.width.0.to_bits() {
-                let laid = self.note_layout_going_on(rest.note, section)?;
+            let laid = if rest.layout.width == body.width.0 {
+                None
+            } else {
+                self.note_layout_going_on(rest, section)?
+            };
+            if let Some(laid) = laid {
                 let (from, exact) = rest.layout.place_in(rest.from, &laid);
                 if !exact {
                     self.report_note_width(rest.note);
@@ -1284,16 +1292,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 rest.layout = laid;
                 rest.from = from;
             }
-            let of_another_page = |laid: &Vec<(u64, Option<u32>, Rc<NoteLayout<'d>>)>| {
-                laid.iter().any(|(_, page, laid)| {
-                    Rc::ptr_eq(laid, &rest.layout) && page.is_some_and(|page| page != number)
-                })
-            };
-            if self
-                .note_layouts
-                .get(&rest.note)
-                .is_some_and(of_another_page)
-            {
+            if rest.layout.number.is_some_and(|page| page != number) {
                 self.fonts.report_once(
                     ReportKind::FeatureUnsupported,
                     &note_location(rest.note),
@@ -1323,21 +1322,58 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             .unwrap_or_default();
     }
 
-    /// Footnote `note` of section `section`, which goes on to the current area, laid out at
-    /// its width: in columns, the layout of it at that width from any page, so that a long
-    /// note is laid out once for each width of its section's columns, however many of them
-    /// it goes over; a `PAGE` field in it shows the number of the page that was for.
-    fn note_layout_going_on(&mut self, note: NoteId, section: usize) -> Result<Rc<NoteLayout<'d>>> {
-        let width = self.body()?.width.0.to_bits();
-        let laid = self
-            .column_edges()
-            .and_then(|_| self.note_layouts.get(&note))
-            .and_then(|laid| laid.iter().find(|(at, ..)| *at == width))
-            .map(|(.., laid)| Rc::clone(laid));
-        match laid {
-            Some(laid) => Ok(laid),
-            None => self.note_layout(note, section),
+    /// The footnote of `rest`, a note of section `section` that goes on to the current area,
+    /// laid out at its width: in columns, the layout of it at that width from any page, so
+    /// that a long note is laid out once for each width of its section's columns, however
+    /// many of them it goes over; a `PAGE` field in it shows the number of the page that was
+    /// for. `None` where it would be laid out again past what the footnotes may be, so that a
+    /// long one over columns of many widths takes time and memory in proportion to its size:
+    /// the rest of it keeps its lines, which is reported.
+    fn note_layout_going_on(
+        &mut self,
+        rest: &Waiting<'d>,
+        section: usize,
+    ) -> Result<Option<Rc<NoteLayout<'d>>>> {
+        let page = match self.column_edges() {
+            Some(_) => None,
+            None => Some(self.field_values(section).page),
+        };
+        if let Some(laid) = self.laid_note(rest.note, page)? {
+            return Ok(Some(laid));
         }
+        if rest.layout.cost > self.note_budget {
+            self.fonts.report_once(
+                ReportKind::Overflow,
+                &note_location(rest.note),
+                format!(
+                    "footnotes that go on to columns or pages of another width are laid out \
+                     again for them up to {MAX_COLUMN_LAID} characters and pieces and \
+                     {NOTE_LAID_SHARE} times the text of the footnotes: the lines after stay \
+                     as wide as before"
+                ),
+            );
+            return Ok(None);
+        }
+        self.note_budget -= rest.layout.cost;
+        self.note_layout(rest.note, section).map(Some)
+    }
+
+    /// The layout of footnote `note` at the width of the current area, if there is one: for
+    /// the page numbered `page`, or for any, where it has a `PAGE` field.
+    fn laid_note(&self, note: NoteId, page: Option<u32>) -> Result<Option<Rc<NoteLayout<'d>>>> {
+        let width = self.body()?.width.0;
+        let layouts = self.note_layouts.get(&note);
+        Ok(layouts
+            .into_iter()
+            .flatten()
+            .find(|laid| {
+                laid.width == width
+                    && laid
+                        .number
+                        .zip(page)
+                        .is_none_or(|(laid_for, page)| laid_for == page)
+            })
+            .map(Rc::clone))
     }
 
     /// The content of footnote `note`, referenced in section `section`, laid out at the
@@ -1345,34 +1381,23 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     /// before at that width, unless it has a `PAGE` field, which is laid out again for each
     /// page.
     fn note_layout(&mut self, note: NoteId, section: usize) -> Result<Rc<NoteLayout<'d>>> {
-        let width = self.body()?.width.0.to_bits();
-        let laid_out = |page: Option<u32>, layouts: &NoteLayouts<'d>| {
-            layouts.get(&note).and_then(|laid| {
-                laid.iter()
-                    .find(|(at, on, _)| (*at, *on) == (width, page))
-                    .map(|(.., laid)| Rc::clone(laid))
-            })
-        };
-        // A note laid out for no page has no `PAGE` field.
-        if let Some(laid) = laid_out(None, &self.note_layouts) {
+        let page = self.field_values(section).page;
+        if let Some(laid) = self.laid_note(note, Some(page))? {
             return Ok(laid);
         }
         let blocks: &'d [Block] = self.document.note(note).map_or(&[], |ir| ir.blocks());
-        let page = super::field_kinds(blocks, 0)
-            .0
-            .then(|| self.field_values(section).page);
-        if let Some(laid) = laid_out(page, &self.note_layouts) {
-            return Ok(laid);
-        }
         let mut location = Location::default();
         location.push(Step::Field("notes"));
         location.push(Step::Index(note.index()));
         location.push(Step::Field("blocks"));
-        let laid = Rc::new(self.lay_out_note(blocks, location, section, Some(note))?);
+        let mut laid = self.lay_out_note(blocks, location, section, Some(note))?;
+        laid.cost = layout_cost(self.document, blocks);
+        laid.number = super::field_kinds(blocks, 0).0.then_some(page);
+        let laid = Rc::new(laid);
         self.note_layouts
             .entry(note)
             .or_default()
-            .push((width, page, Rc::clone(&laid)));
+            .push(Rc::clone(&laid));
         Ok(laid)
     }
 
@@ -1444,6 +1469,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             parts,
             height,
             width: width.0,
+            cost: 0,
+            number: None,
         })
     }
 

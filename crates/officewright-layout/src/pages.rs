@@ -18,8 +18,8 @@ use crate::error::{Error, Result};
 use crate::fonts::Fonts;
 use crate::ir::{
     Block, Border, CompatFlag, CompatMode, Document, FieldKind, HorizontalReference, Inline,
-    MAX_TABLE_DEPTH, PageSetup, PageVerticalAlign, Paragraph, ParagraphProps, Row, Section,
-    SectionStart, Table, VerticalReference, Wrap,
+    MAX_TABLE_DEPTH, NoteKind, PageSetup, PageVerticalAlign, Paragraph, ParagraphProps, Row,
+    Section, SectionStart, Table, VerticalReference, Wrap,
 };
 use crate::itemize::{self, FieldValues, Item};
 use crate::lines::{LineEnd, PieceKind, inline_at};
@@ -42,7 +42,8 @@ pub(crate) use columns::column_body;
 #[cfg(feature = "fuzzing")]
 pub(crate) use columns::narrowest_column;
 use columns::{
-    COLUMN_LAID_SHARE, MAX_COLUMN_LAID, column_count, kept_lines, reaches_into, separators,
+    COLUMN_LAID_SHARE, MAX_COLUMN_LAID, NOTE_LAID_SHARE, column_count, kept_lines, reaches_into,
+    separators,
 };
 use footnotes::{AreaNotes, NoteLayouts, Specials, Waiting};
 
@@ -461,7 +462,8 @@ fn paginate_with<S: PageSink>(
 
 /// [`paginate_with`], laying the body's paragraphs out again around floating objects at
 /// most `max_wrap_laid` in a pass, by [`paragraph_cost`], and for columns of another width
-/// at most `max_column_laid` and [`COLUMN_LAID_SHARE`] times the text of the body.
+/// at most `max_column_laid` and [`COLUMN_LAID_SHARE`] times the text of the body; its
+/// footnotes at most that and [`NOTE_LAID_SHARE`] times their own text.
 fn paginate_wrapping<S: PageSink>(
     document: &Document,
     (fonts, shaper): (&mut Fonts<'_>, &mut Shaper),
@@ -483,6 +485,15 @@ fn paginate_wrapping<S: PageSink>(
         sections: vec![1; document.sections().len()],
     };
     let mut pass = 1;
+    // Notes of the body's text and its cells go on to pages of another width too.
+    let max_note_laid = document
+        .notes()
+        .iter()
+        .filter(|note| note.kind() == NoteKind::Footnote)
+        .map(|note| layout_cost(document, note.blocks()))
+        .fold(0, usize::saturating_add)
+        .saturating_mul(NOTE_LAID_SHARE)
+        .saturating_add(max_column_laid);
     let max_column_laid = if document
         .sections()
         .iter()
@@ -526,6 +537,7 @@ fn paginate_wrapping<S: PageSink>(
             table_budget: max_table_redrawn,
             wrap_budget: max_wrap_laid,
             column_budget: max_column_laid,
+            note_budget: max_note_laid,
             frame_laid_budget: max_frame_laid,
             totals: totals.clone(),
             notes: Arc::clone(&notes),
@@ -1127,6 +1139,9 @@ struct Pager<'d, 'f, 'b, S> {
     /// What the body's paragraphs may still be laid out again for columns of another width,
     /// by [`paragraph_cost`]. Not kept at checkpoints either.
     column_budget: usize,
+    /// What the footnotes may still be laid out again for areas of another width that they
+    /// go on to, by [`layout_cost`]. Not kept at checkpoints either.
+    note_budget: usize,
     /// The page counts of the pass before, for `NUMPAGES` and `SECTIONPAGES`.
     totals: Totals,
     /// The numbers of the notes, which the references show.
