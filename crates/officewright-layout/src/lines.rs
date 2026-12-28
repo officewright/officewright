@@ -14,13 +14,16 @@ use crate::breaks::{
     BreakMap, Opportunity, PLACEHOLDER_BREAK, PLACEHOLDER_MARK, PLACEHOLDER_OBJECT, PLACEHOLDER_TAB,
 };
 use crate::display::rise_at;
+use crate::east_asian::Cell;
 use crate::fonts::Fonts;
 use crate::ir::{
     Alignment, BreakKind, CompatFlag, CompatMode, Document, Inline, LevelAlignment, LineSpacing,
     Paragraph, RunStyle, RunStyleId, TabKind, TabLeader,
 };
-use crate::itemize::{InlinePath, Item, Itemized, TextRun, drawn_size, report_shaped, request};
-use crate::metrics::{LineMetrics, TypoRule, line_metrics};
+use crate::itemize::{
+    InlinePath, Item, Itemized, TextRun, drawn_size, report_shaped, request, text_metrics,
+};
+use crate::metrics::LineMetrics;
 use crate::report::{Location, ReportKind};
 use crate::shape::{ShapedRun, Shaper, ShapingFace};
 use crate::tabs::{Stop, TabStops};
@@ -589,10 +592,10 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             };
             let face = run.face.and_then(|id| self.fonts.face(id));
             let style = self.document.run_style(run.style);
-            let h_scale = style.map_or(1.0, |style| f64::from(style.scale()) / 100.0);
             let letter_spacing = style.map_or(Pt(0.0), |style| style.letter_spacing());
             scales.push(face.map(|face| Scale {
-                per_unit: run.size.0 / f64::from(face.face().units_per_em().max(1)) * h_scale,
+                per_unit: run.size.0 / f64::from(face.face().units_per_em().max(1))
+                    * run.h_scale(style, &face),
                 letter_spacing,
             }));
         }
@@ -2270,18 +2273,13 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             .is_some_and(|text| !text.is_empty() && text.chars().all(|ch| ch == '\u{00AD}'))
     }
 
-    /// The vertical metrics of text item `item`: those of its face at the size its
-    /// formatting gives, which small capitals, superscripts and subscripts do not
-    /// change.
+    /// The vertical metrics of text item `item` ([`TextRun::line_metrics`]).
     fn text_metrics(&mut self, item: usize) -> LineMetrics {
         let Some(Item::Text(run)) = self.itemized.items.get(item) else {
             return no_font(Pt(10.0));
         };
-        let size = run.formatted_size;
-        match run.face.and_then(|id| self.fonts.face(id)) {
-            Some(face) => line_metrics(face.face(), size, TypoRule::default()),
-            None => no_font(size),
-        }
+        let face = run.face.and_then(|id| self.fonts.face(id));
+        run.line_metrics(face.as_deref())
     }
 
     /// How far the glyphs of text item `item` reach below the line's baseline: the descent
@@ -2299,21 +2297,26 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             .cloned()
             .unwrap_or_default();
         let face = run.face.and_then(|id| self.fonts.face(id));
-        drawn_descent(&style, face.as_deref(), (run.size, run.formatted_size))
+        drawn_descent(
+            &style,
+            face.as_deref(),
+            run.cell,
+            (run.size, run.formatted_size),
+        )
     }
 
     /// How far the glyphs of the leader of a tab in run style `id` reach below the line's
     /// baseline, as [`glyph_descent`](Self::glyph_descent) gives it for text of that style.
     fn leader_descent(&mut self, id: RunStyleId) -> f64 {
         let style = self.document.run_style(id).cloned().unwrap_or_default();
-        let (face, formatted) = self.style_face(id);
+        let (face, formatted, cell) = self.style_face(id);
         let drawn = drawn_size(
             &style,
             formatted,
             false,
             face.as_deref().map(ShapingFace::face),
         );
-        drawn_descent(&style, face.as_deref(), (drawn, formatted))
+        drawn_descent(&style, face.as_deref(), cell, (drawn, formatted))
     }
 
     /// How far text item `item` is raised (positive) or lowered by its position
@@ -2331,11 +2334,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
 
     /// The vertical metrics of text in run style `id`, in the face of its first font.
     fn style_metrics(&mut self, id: RunStyleId) -> LineMetrics {
-        let (face, size) = self.style_face(id);
-        match face {
-            Some(face) => line_metrics(face.face(), size, TypoRule::default()),
-            None => no_font(size),
-        }
+        let (face, size, cell) = self.style_face(id);
+        text_metrics(cell, face.as_deref(), size)
     }
 
     /// The style of the run that holds the inline object `item`, or the paragraph mark's
@@ -2369,8 +2369,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 .is_some_and(|face| face.face().is_symbol())
     }
 
-    /// The face of run style `id`, chosen as for its text, and its size.
-    fn style_face(&mut self, id: RunStyleId) -> (Option<Arc<ShapingFace>>, Pt) {
+    /// The face of run style `id`, chosen as for its text, its size, and its cell if it is an
+    /// East Asian font the layout lacks.
+    fn style_face(&mut self, id: RunStyleId) -> (Option<Arc<ShapingFace>>, Pt, Option<Cell>) {
         let style = self.document.run_style(id).cloned().unwrap_or_default();
         let complex = style.complex_script() || style.rtl();
         let (family, size, bold, italic) = if complex {
@@ -2389,23 +2390,21 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             )
         };
         let choice = self.fonts.choose(family, bold, italic);
-        (choice.face.and_then(|id| self.fonts.face(id)), size)
+        let face = choice.face.and_then(|id| self.fonts.face(id));
+        (face, size, choice.cell)
     }
 }
 
 /// How far glyphs of `style` and `face` reach below the baseline of their line: the descent
-/// of the face at `drawn`, the size they are drawn at, less their rise, which goes by
+/// of the face, or of the `cell` of an East Asian font the layout lacks, at `drawn`, the size they are drawn at, less their rise, which goes by
 /// `formatted`, the size their formatting gives.
 fn drawn_descent(
     style: &RunStyle,
     face: Option<&ShapingFace>,
+    cell: Option<Cell>,
     (drawn, formatted): (Pt, Pt),
 ) -> f64 {
-    let metrics = face.map_or_else(
-        || no_font(drawn),
-        |face| line_metrics(face.face(), drawn, TypoRule::default()),
-    );
-    metrics.descent.0 - rise_at(style, formatted, face)
+    text_metrics(cell, face, drawn).descent.0 - rise_at(style, formatted, face)
 }
 
 /// Line spacing in words, for the report.
@@ -3255,6 +3254,116 @@ mod tests {
 
     fn widths(layout: &ParagraphLayout) -> Vec<f64> {
         layout.lines.iter().map(|line| line.width.0).collect()
+    }
+
+    #[test]
+    fn east_asian_text_no_font_has_keeps_the_room_of_an_east_asian_font() {
+        // #893: 10 pt text; each 中 is a cell 1 em wide in a line of 1.297 em, though the
+        // missing-glyph shape of the test font is half an em wide and its line 11.5 pt high.
+        let (layout, _) = lay(text("中中中"), ParagraphProps::default(), 25.0);
+        assert_eq!(widths(&layout), [20.0, 10.0]);
+        for line in &layout.lines {
+            assert!((line.height.0 - 12.96875).abs() < 1e-9, "{line:?}");
+            assert!((line.baseline.0 - 10.078125).abs() < 1e-9, "{line:?}");
+        }
+        // A line that holds text of the test font too reaches as far as the cell does.
+        let (layout, _) = lay(text("A中"), ParagraphProps::default(), 50.0);
+        assert!((layout.lines[0].height.0 - 12.96875).abs() < 1e-9);
+        // A letter the font lacks has no such cell.
+        let (layout, _) = lay(text("BB"), ParagraphProps::default(), 50.0);
+        assert_eq!(widths(&layout), [10.0]);
+        assert!((layout.lines[0].height.0 - 11.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lines_of_a_missing_east_asian_font_are_as_high_as_its_own_whatever_they_hold() {
+        // The room is the font's: Word raises lines of Latin letters in MS Gothic (Word sweep,
+        // family 2). That an empty paragraph in it is as high is a hypothesis.
+        let book = book(vec![crate::testing::with_family(
+            minimal(),
+            "Liberation Serif",
+        )]);
+        for (text, east_asian, height) in [
+            ("A", true, 12.96875),
+            ("B", true, 12.96875),
+            ("", true, 12.96875),
+            ("A", false, 11.5),
+            ("", false, 11.5),
+        ] {
+            let mut document = Document::default();
+            document
+                .add_font(crate::ir::FontDescription::new("MS Gothic").with_east_asian(east_asian));
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("MS Gothic"))
+                    .with_size(Pt(10.0)),
+            );
+            let inlines = (!text.is_empty()).then(|| Inline::text(text, style));
+            let paragraph = Paragraph::new(style).with_inlines(inlines);
+            let layout = lay_out(
+                &document,
+                &paragraph,
+                Pt(200.0),
+                &mut Fonts::for_document(&book, &document),
+                &mut Shaper::new(),
+                &Location::default(),
+            );
+            let line = layout.lines.first().expect("a line");
+            assert!((line.height.0 - height).abs() < 1e-9, "{text:?}: {line:?}");
+            // The depth that tells whether the line fits on its page is the same font's.
+            assert_eq!(line.glyph_descent, line.descent, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_superscript_or_subscript_in_a_missing_east_asian_font_leaves_its_line_as_high() {
+        // The line is the missing font's at the size of the text beside it, and the glyphs
+        // reach down as that font's do at the size they are drawn at, 60 % by the font that
+        // draws them, moved by its rise of 3.5 pt and its drop of 1 pt; the dots of a leader
+        // likewise.
+        use crate::ir::VerticalPosition::{Subscript, Superscript};
+        let book = book(vec![crate::testing::with_family(
+            minimal(),
+            "Liberation Serif",
+        )]);
+        let mut document = Document::default();
+        document.add_font(crate::ir::FontDescription::new("MS Gothic").with_east_asian(true));
+        let plain = RunStyle::default()
+            .with_fonts(RunFonts::new("MS Gothic"))
+            .with_size(Pt(10.0));
+        let mark = document.add_run_style(plain.clone());
+        for (vertical, shift) in [(Superscript, 3.5), (Subscript, -1.0)] {
+            let style = document.add_run_style(plain.clone().with_vertical(vertical));
+            for inline in [
+                Inline::text("A", style),
+                Inline::text("中", style),
+                Inline::tab(style),
+            ] {
+                let name = format!("{vertical:?} {inline:?}");
+                let props = ParagraphProps::default().with_tabs([crate::ir::TabStop::default()
+                    .with_position(Pt(40.0))
+                    .with_kind(TabKind::Start)
+                    .with_leader(TabLeader::Dot)]);
+                let paragraph = Paragraph::new(mark)
+                    .with_props(props)
+                    .with_inlines([inline]);
+                let layout = lay_out(
+                    &document,
+                    &paragraph,
+                    Pt(200.0),
+                    &mut Fonts::for_document(&book, &document),
+                    &mut Shaper::new(),
+                    &Location::default(),
+                );
+                let line = layout.lines.first().expect("a line");
+                assert!((line.height.0 - 12.96875).abs() < 1e-9, "{name}: {line:?}");
+                let depth = 6.0 * 74.0 / 256.0 - shift;
+                assert!(
+                    (line.glyph_descent.0 - depth).abs() < 1e-9,
+                    "{name}: {line:?}"
+                );
+            }
+        }
     }
 
     #[test]

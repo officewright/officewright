@@ -441,6 +441,10 @@ impl Translator<'_> {
 /// design their entries give: `roman` for Symbol.
 const SYMBOL_CHARSET: u8 = 2;
 
+/// The character sets of fonts for East Asian text, numbered as in Windows' LOGFONT:
+/// Shift-JIS, Hangul, Johab, GB2312 and Big5.
+const EAST_ASIAN_CHARSETS: [u8; 5] = [0x80, 0x81, 0x82, 0x86, 0x88];
+
 /// What the font table says of a font, as far as the choice of another in its place
 /// depends on it. The design is that of `w:family`, and fixed pitch whatever the family
 /// says; `modern`, fonts with strokes of one width, are of fixed pitch unless `w:pitch`
@@ -459,6 +463,10 @@ pub(super) fn font_description(font: &FontDeclaration) -> ir::FontDescription {
     ir::FontDescription::new(cut_name(font.name()))
         .with_alternative_name(font.alternative_name().map(|name| cut_name(name).into()))
         .with_design(design)
+        .with_east_asian(
+            font.charset()
+                .is_some_and(|charset| EAST_ASIAN_CHARSETS.contains(&charset)),
+        )
 }
 
 /// A font name cut to at most [`MAX_FONT_NAME`] bytes, at the end of a character: the name

@@ -234,6 +234,13 @@ pub(crate) fn with_middle_dot(font: Vec<u8>) -> Vec<u8> {
     remapped(font, 2, 0xB4, 0xB7)
 }
 
+/// `font` (the test font) with its glyph of `Á` mapped from the ideograph 中 (U+4E2D)
+/// instead, as [`with_period`] does: a font for East Asian text.
+pub(crate) fn with_ideograph(font: Vec<u8>) -> Vec<u8> {
+    // The fourth segment is `Á` alone.
+    remapped(font, 3, 0xC1, 0x4E2D)
+}
+
 /// `font` (the test font) with its glyph of `Á` mapped from the dotted circle (U+25CC)
 /// instead, as [`with_period`] does, which HarfRust draws before a mark without a base.
 pub(crate) fn with_dotted_circle(font: Vec<u8>) -> Vec<u8> {

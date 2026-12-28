@@ -1,14 +1,22 @@
-//! Fonts for East Asian text: which they are, and the higher lines Word gives them.
+//! Fonts for East Asian text: which they are, the higher lines Word gives them, and the room
+//! their text keeps where the layout lacks the font.
 
 // reason: the layout itself uses this once pagination (plan PR 8) lays out pages; until
 // then only the tests and the `fuzzing` module do.
 #![cfg_attr(not(any(test, feature = "fuzzing")), allow(dead_code))]
 
-use officewright_font::FontFace;
+use officewright_core::Pt;
+use officewright_font::{FontFace, GlyphId};
+
+use crate::metrics::LineMetrics;
+use crate::slot::{east_asian, shared_with_east_asian};
 
 /// The code pages of Japanese, Simplified Chinese, Korean (Wansung), Traditional Chinese and
 /// Korean (Johab) in [`FontFace::code_pages`].
 const CODE_PAGES: u64 = 0b1_1111 << 17;
+
+/// The horizontal scales the PDF writer takes.
+const H_SCALE: (f64, f64) = (0.01, 10.0);
 
 /// Whether `face` is a font for East Asian text: it says it supports a Japanese, Chinese or
 /// Korean code page.
@@ -49,10 +57,78 @@ pub(crate) fn raise(height: f64) -> f64 {
     (height * 0.15).round()
 }
 
+/// How text of an East Asian font that the layout lacks is drawn.
+///
+/// Word has such a font, the one the document names or one of its own for a character that
+/// font lacks. The text keeps the room it has there, so that the lines and pages after it do
+/// not move: the line of an East Asian font ([`line`](Self::line)) in every case, and the
+/// width of its cell where only the missing-glyph shape stands for the character.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cell {
+    /// As wide as it is in the font that draws it.
+    Drawn,
+    /// As the missing-glyph shape, across a full cell, 1 em: the width of ☐ in MS Gothic
+    /// (`form-ec-state-aid-notification-de`) and of Chinese text in SimSun (`contract-zh`).
+    /// That the other characters East Asian fonts share with others are as wide is a
+    /// hypothesis.
+    Full,
+    /// As the missing-glyph shape, across half a cell: a halfwidth form.
+    Half,
+}
+
+impl Cell {
+    /// The cell of `ch`, whose font lacks it or is not there: of all text of an East Asian
+    /// font that is not installed (`missing`), and of East Asian text in any font, since only
+    /// an East Asian font has it. `drawn` says whether some font draws the character. One
+    /// that none draws takes the width of a cell if it is East Asian or one that East Asian
+    /// fonts share with others, such as ☐, and that of the shape otherwise.
+    pub(crate) fn of(ch: char, missing: bool, drawn: bool) -> Option<Self> {
+        let wide = east_asian(ch) || missing && shared_with_east_asian(ch);
+        match ch {
+            _ if !(missing || wide) => None,
+            _ if drawn || !wide => Some(Self::Drawn),
+            // Halfwidth punctuation, katakana and Hangul; halfwidth symbols.
+            '\u{FF61}'..='\u{FFDC}' | '\u{FFE8}'..='\u{FFEE}' => Some(Self::Half),
+            _ => Some(Self::Full),
+        }
+    }
+
+    /// The line of the cell for text at `size`: that of SimSun and MS Gothic, whose ascent and
+    /// descent make 1 em ([`raise`]), 258 of 256 units above the baseline and 74 below. Other
+    /// East Asian fonts have higher ones, up to 1.73 em (Malgun Gothic): how high the lines of
+    /// a font are, the layout cannot know without it.
+    pub(crate) fn line(size: Pt) -> LineMetrics {
+        LineMetrics {
+            ascent: Pt(size.0 * 258.0 / 256.0),
+            descent: Pt(size.0 * 74.0 / 256.0),
+            leading: Pt(0.0),
+        }
+    }
+}
+
+/// The horizontal scale of text with the character scale `scale` (`w:w`, 1 for none) in
+/// `cell`, drawn in `face`: the missing-glyph shape is stretched to the width of its cell, so
+/// that the PDF's text has no gap after each character, which would read as a space.
+pub(crate) fn h_scale(scale: f64, cell: Option<Cell>, face: &FontFace) -> f64 {
+    let width = match cell {
+        None | Some(Cell::Drawn) => return scale,
+        Some(Cell::Full) => 1.0,
+        Some(Cell::Half) => 0.5,
+    };
+    let em = f64::from(face.units_per_em());
+    match face.advance_width(GlyphId::NOTDEF) {
+        Some(advance) if advance > 0 => {
+            (scale * width * em / f64::from(advance)).clamp(H_SCALE.0, H_SCALE.1)
+        }
+        // A shape of no width takes no room however it is stretched.
+        _ => scale,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{face, minimal, with_code_pages};
+    use crate::testing::{face, minimal, patched, with_code_pages};
 
     #[test]
     fn a_font_is_east_asian_by_its_code_pages() {
@@ -77,5 +153,66 @@ mod tests {
         // 408.6 units: the height of Malgun Gothic and Microsoft JhengHei.
         assert_eq!(raise(2724.0), 409.0);
         assert_eq!(raise(0.0), 0.0);
+    }
+
+    #[test]
+    fn text_has_a_cell_if_it_is_east_asian_or_its_east_asian_font_is_missing() {
+        // Ideographs of the basic plane and of plane 2, kana, Hangul, fullwidth forms.
+        for ch in ['中', '𠀀', 'か', '한', '（', 'Ａ'] {
+            for missing in [false, true] {
+                assert_eq!(Cell::of(ch, missing, false), Some(Cell::Full), "{ch}");
+                assert_eq!(Cell::of(ch, missing, true), Some(Cell::Drawn), "{ch}");
+            }
+        }
+        // Halfwidth katakana, Hangul and symbols, and the fullwidth forms beside them.
+        for ch in ['\u{FF61}', 'ｱ', '\u{FFDC}', '\u{FFE8}', '\u{FFEE}'] {
+            assert_eq!(Cell::of(ch, true, false), Some(Cell::Half), "{ch}");
+        }
+        for ch in ['\u{FF60}', '\u{FFE6}'] {
+            assert_eq!(Cell::of(ch, true, false), Some(Cell::Full), "{ch}");
+        }
+        // Characters that other fonts have too.
+        for ch in ['☐', '①', '→'] {
+            assert_eq!(Cell::of(ch, true, false), Some(Cell::Full), "{ch}");
+            assert_eq!(Cell::of(ch, true, true), Some(Cell::Drawn), "{ch}");
+            assert_eq!(Cell::of(ch, false, false), None, "{ch}");
+        }
+        // Letters, Hebrew, and an emoji, which is above U+FFFF but no ideograph: in a missing
+        // East Asian font they keep its line, whatever draws them.
+        for ch in ['A', 'é', 'א', '\u{1F600}'] {
+            for drawn in [false, true] {
+                assert_eq!(Cell::of(ch, true, drawn), Some(Cell::Drawn), "{ch}");
+                assert_eq!(Cell::of(ch, false, drawn), None, "{ch}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_line_of_a_cell_is_that_of_a_font_as_high_as_its_em() {
+        let line = Cell::line(Pt(256.0));
+        let raised = raise(256.0);
+        assert_eq!(line.height(), Pt(256.0 + 2.0 * raised));
+        assert_eq!((line.ascent, line.descent), (Pt(258.0), Pt(74.0)));
+    }
+
+    #[test]
+    fn the_missing_glyph_shape_is_stretched_to_its_cell_within_what_the_pdf_takes() {
+        // The missing-glyph shape of the test font is 500 of 1000 units wide.
+        let font = face(minimal());
+        assert_eq!(font.advance_width(GlyphId::NOTDEF), Some(500));
+        assert_eq!(h_scale(1.0, Some(Cell::Full), &font), 2.0);
+        assert_eq!(h_scale(1.0, Some(Cell::Half), &font), 1.0);
+        // The character scale multiplies it.
+        assert_eq!(h_scale(0.5, Some(Cell::Full), &font), 1.0);
+        for cell in [None, Some(Cell::Drawn)] {
+            assert_eq!(h_scale(0.5, cell, &font), 0.5, "{cell:?}");
+        }
+        // `w:w` goes from 1 % to 600 %, the scale of a PDF run from 1 % to 1000 %.
+        assert_eq!(h_scale(6.0, Some(Cell::Full), &font), 10.0);
+        let with_width = |units: u16| face(patched(minimal(), b"hmtx", 0, &units.to_be_bytes()));
+        assert_eq!(h_scale(0.01, Some(Cell::Half), &with_width(1000)), 0.01);
+        assert_eq!(h_scale(1.0, Some(Cell::Full), &with_width(1)), 10.0);
+        // A shape without a width stays as it is.
+        assert_eq!(h_scale(1.0, Some(Cell::Full), &with_width(0)), 1.0);
     }
 }

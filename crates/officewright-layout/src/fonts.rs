@@ -13,6 +13,7 @@ use officewright_font::{
 };
 use unicode_script::UnicodeScript;
 
+use crate::east_asian::Cell;
 use crate::ir::{Document, FontDescription, FontDesign};
 use crate::report::{LayoutReport, Location, ReportKind};
 use crate::shape::ShapingFace;
@@ -38,6 +39,8 @@ pub(crate) struct Choice {
     /// own typographic ascent
     /// ([`Resolution::typographic_ascent`](officewright_font::Resolution::typographic_ascent)).
     pub(crate) typographic_ascent: bool,
+    /// The text is that of an East Asian font the layout lacks.
+    pub(crate) cell: Option<Cell>,
 }
 
 /// The fonts of a layout run.
@@ -242,6 +245,12 @@ impl<'a> Fonts<'a> {
         );
         // The font of the document's other name for the family, or a substitute for that.
         let by_other_name = resolution.alternative().is_some();
+        // An East Asian font that is not there keeps its line, unless the font of its other
+        // name is there with its own.
+        let east_asian = self
+            .described
+            .get(&family.trim().to_lowercase())
+            .is_some_and(FontDescription::east_asian);
         let choice = Choice {
             face: resolution.face(),
             synthetic_bold: resolution.synthetic_bold(),
@@ -249,6 +258,7 @@ impl<'a> Fonts<'a> {
             installed,
             symbol: false,
             typographic_ascent: resolution.typographic_ascent(),
+            cell: (!installed && !by_other_name && east_asian).then_some(Cell::Drawn),
         };
         let symbol = match choice.face {
             Some(face) if installed || (by_other_name && !is_symbol_family(family)) => self
@@ -442,6 +452,7 @@ impl<'a> Fonts<'a> {
             installed: false,
             symbol: false,
             typographic_ascent: false,
+            cell: None,
         })
     }
 
