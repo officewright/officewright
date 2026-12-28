@@ -2410,11 +2410,10 @@ impl<'d, 'l> Prepared<'d, 'l> {
 /// The borders along the grid line between the cells `above` and the cells `below`,
 /// each in order: one segment wherever the cells on either side change, sides of the
 /// same border joined; and the room the line takes, that of its thickest border. A
-/// border inside a merged cell is not drawn. It has room only above a row of nothing but
-/// cells that go on merges from above (Word's render of `E-table-vmerge-heights.docx`,
-/// case 10, where the two rows of three merges are each a border and a line high); that
-/// it has none beside cells that start in the row is a hypothesis, as no render has it
-/// thicker there than the borders drawn.
+/// border inside a merged cell is not drawn, but takes its room, as if the cells were not
+/// merged: Word's render of `E-table-vmerge-rows.docx` puts the rows beside a merge of cells
+/// with boxes of 4 pt, 12 pt high without them, 16 pt apart (cases 04 and 23), and only the
+/// second below the first where the first cell alone has the box (case 06).
 fn horizontal_line(
     above: &[(&Placed, &Cell)],
     below: &[(&Placed, &Cell)],
@@ -2441,9 +2440,6 @@ fn horizontal_line(
             .map(|_| *next)
     };
     let (mut next_above, mut next_below) = (0, 0);
-    let only_merged = below
-        .iter()
-        .all(|(placed, _)| placed.merge == Merge::Continues);
     let mut segments: Vec<Segment> = Vec::new();
     let mut room: f64 = 0.0;
     for pair in cuts.windows(2) {
@@ -2470,9 +2466,7 @@ fn horizontal_line(
         let Some(border) = conflict(upper_side, lower_side) else {
             continue;
         };
-        if !merged || only_merged {
-            room = room.max(across(&border));
-        }
+        room = room.max(across(&border));
         // No line inside a merged cell.
         if merged {
             continue;
@@ -5865,61 +5859,97 @@ mod tests {
     }
 
     #[test]
-    fn a_border_inside_a_merge_takes_no_room_beside_a_cell_of_the_row() {
-        // The first column is a merge over three rows whose cells each have a box of 4 pt,
-        // the second has a cell of 20 pt in each row and no borders: the rows follow each
-        // other 20 pt apart, and only the merge's top and bottom borders take room.
+    fn a_border_inside_a_merge_takes_its_room_and_is_not_drawn() {
+        // Word's render of E-table-vmerge-rows: a column merged over rows beside cells of
+        // 20 pt without borders. Where each of its cells has a box of 4 pt (case 04), the
+        // rows are 24 pt apart; where the first alone has it (case 06), the second row is
+        // that far below the first and the third 20 pt below the second.
         let (document, style) = document(CompatMode::Word2013);
         let line = BorderSide::Line(Border::default().with_width(Pt(4.0)));
-        let boxed = |merge| {
+        let merged = |merge, boxed: bool| {
+            let borders = if boxed {
+                CellBorders::default()
+                    .with_top(line)
+                    .with_start(line)
+                    .with_bottom(line)
+                    .with_end(line)
+            } else {
+                CellBorders::default()
+            };
             cell(vec![lines(style, 1, "A")])
                 .with_vertical_merge(merge)
-                .with_borders(
-                    CellBorders::default()
-                        .with_top(line)
-                        .with_start(line)
-                        .with_bottom(line)
-                        .with_end(line),
-                )
+                .with_borders(borders)
         };
         let own = |text| cell(vec![lines(style, 1, text)]);
-        let table = Table::default()
-            .with_grid([Pt(100.0), Pt(100.0)])
-            .with_rows(vec![
-                row(vec![boxed(VerticalMerge::Restart), own("B")]),
-                row(vec![boxed(VerticalMerge::Continue), own("C")]),
-                row(vec![boxed(VerticalMerge::Continue), own("D")]),
-            ]);
-        let (_, bands) = laid(&document, &table, (400.0, &[]));
-        let heights: Vec<f64> = bands.iter().map(|band| band.height.0).collect();
-        assert_eq!(heights, [68.0]);
-        let y = |text: &str| {
-            glyphs(&bands[0])
-                .into_iter()
-                .find(|(_, _, drawn)| drawn == text)
-                .map(|(_, y, _)| y)
-                .expect("the text")
+        let (starts, goes_on) = (VerticalMerge::Restart, VerticalMerge::Continue);
+        let table = |boxed: [bool; 3], beside: [Cell; 3]| {
+            let [first, second, third] = beside;
+            Table::default()
+                .with_grid([Pt(100.0), Pt(100.0)])
+                .with_rows(vec![
+                    row(vec![merged(starts, boxed[0]), first]),
+                    row(vec![merged(goes_on, boxed[1]), second]),
+                    row(vec![merged(goes_on, boxed[2]), third]),
+                ])
         };
-        assert_eq!((y("C") - y("B"), y("D") - y("C")), (20.0, 20.0));
-        // Nor beside the first cell of another merge.
-        let merged = |merge| own("C").with_vertical_merge(merge);
-        let table = Table::default()
-            .with_grid([Pt(100.0), Pt(100.0)])
-            .with_rows(vec![
-                row(vec![boxed(VerticalMerge::Restart), own("B")]),
-                row(vec![
-                    boxed(VerticalMerge::Continue),
-                    merged(VerticalMerge::Restart),
-                ]),
-                row(vec![own("D"), merged(VerticalMerge::Continue)]),
-            ]);
-        let (_, bands) = laid(&document, &table, (400.0, &[]));
-        let baselines = glyphs(&bands[0]);
-        let y = |text: &str| baselines.iter().find(|(_, _, drawn)| drawn == text);
-        let (Some(b), Some(c)) = (y("B"), y("C")) else {
-            panic!("{baselines:?}");
+        let cells = || [own("B"), own("C"), own("D")];
+        // Another merge that starts in the second row (case 23).
+        let second_merge = || {
+            [
+                own("B"),
+                own("C").with_vertical_merge(starts),
+                own("D").with_vertical_merge(goes_on),
+            ]
         };
-        assert_eq!(c.1 - b.1, 20.0);
+        for (what, table, pitches, height, drawn) in [
+            (
+                "every cell of the merge boxed",
+                table([true; 3], cells()),
+                vec![24.0, 24.0],
+                76.0,
+                vec![2.0, 74.0],
+            ),
+            (
+                "the first boxed",
+                table([true, false, false], cells()),
+                vec![24.0, 20.0],
+                68.0,
+                vec![2.0],
+            ),
+            (
+                "none boxed",
+                table([false; 3], cells()),
+                vec![20.0, 20.0],
+                60.0,
+                vec![],
+            ),
+            (
+                "beside another merge",
+                table([true; 3], second_merge()),
+                vec![24.0],
+                76.0,
+                vec![2.0, 74.0],
+            ),
+        ] {
+            let (_, bands) = laid(&document, &table, (400.0, &[]));
+            let heights: Vec<f64> = bands.iter().map(|band| band.height.0).collect();
+            assert_eq!(heights, [height], "{what}");
+            let texts = glyphs(&bands[0]);
+            let baselines: Vec<f64> = ["B", "C", "D"]
+                .iter()
+                .filter_map(|text| texts.iter().find(|(_, _, drawn)| drawn == text))
+                .map(|(_, y, _)| *y)
+                .collect();
+            let apart: Vec<f64> = baselines.windows(2).map(|pair| pair[1] - pair[0]).collect();
+            assert_eq!(apart, pitches, "{what}");
+            // The lines across are those above and below the merge.
+            let across: Vec<f64> = drawn_lines(&bands[0])
+                .iter()
+                .filter(|(_, from, _, to, _)| from == to)
+                .map(|(_, y, ..)| *y)
+                .collect();
+            assert_eq!(across, drawn, "{what}");
+        }
     }
 
     #[test]
