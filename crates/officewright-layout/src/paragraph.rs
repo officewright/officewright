@@ -383,7 +383,7 @@ pub(crate) fn content_widths(
     };
     let mut breaker = Breaker::new(input, &itemized, &shaped, fonts, shaper);
     let min = breaker.min_width();
-    let max = breaker.max_width();
+    let max = breaker.max_width(min);
     (min, Pt(max.0.max(min.0)))
 }
 
@@ -1174,8 +1174,9 @@ mod tests {
             ("AAAA", &[(Center, "AA\tAAAA")], margins, none, 96.0, 1),
             // One before the tab to the middle, to its stop at 36 in every column.
             ("A\tA", &[(Center, "A")], margins, none, 84.0, 1),
-            // One after text at the end goes to the next line in every column.
-            ("A", &[(End, "AA\tAA")], margins, none, 48.0, 2),
+            // One after text at the end reaches the end of the line in every column, and the
+            // text after it goes to the next.
+            ("A", &[(End, "AA\tAA")], margins, none, 18.0, 2),
             // Spaces before a tab hang past the end indent, up to the tab's place.
             ("AAAA    ", &[(End, "A")], margins, end, 44.0, 1),
             // Past the start, and past the end after text at the end, a tab goes to the next
@@ -1234,10 +1235,17 @@ mod tests {
                 None,
             );
             let mut count = |width: f64| {
-                let (fonts, shaper) = (&mut fonts, &mut shaper);
-                lay_out(&document, &paragraph, Pt(width), fonts, shaper, &location)
-                    .lines
-                    .len()
+                let with = (&mut fonts, &mut shaper);
+                lay_out_in_cell(
+                    &document,
+                    (&paragraph, None),
+                    Pt(width),
+                    with,
+                    &location,
+                    None,
+                )
+                .lines
+                .len()
             };
             let case = (before, tabs, base);
             let found = measured.1.0;
@@ -1251,6 +1259,62 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_after_text_at_the_end_widens_a_column_only_to_its_stop() {
+        use crate::fonts::Fonts;
+        use crate::ir::{
+            CompatMode, DocumentSettings, Indent, Inline, PositionTab, PositionTabAlignment,
+            RunFonts, RunStyle,
+        };
+        use crate::testing::{book, minimal};
+        // A row of a price list: text, a tab to the column's edge, a number and an ordinary
+        // tab. The test font at 10 pt: `A` 6 pt, a space 2.5 pt; a tab stop every 36 pt.
+        let book = book(vec![minimal()]);
+        let measure = |mode, end_indent, text: &str, number: &str| {
+            let mut document = Document::new(DocumentSettings::default().with_compat_mode(mode));
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
+            );
+            let tab = PositionTab::default().with_alignment(PositionTabAlignment::End);
+            let indent = Indent::default().with_end(Pt(end_indent));
+            let paragraph = Paragraph::new(style)
+                .with_props(ParagraphProps::default().with_indent(indent))
+                .with_inlines([
+                    Inline::text(text, style),
+                    Inline::position_tab(tab, style),
+                    Inline::text(number, style),
+                    Inline::tab(style),
+                ]);
+            let (mut fonts, mut shaper) = (Fonts::new(&book), Shaper::new());
+            let location = Location::default();
+            let with = (&mut fonts, &mut shaper);
+            let width = content_widths(&document, (&paragraph, None), with, &location, None).1;
+            let with = (&mut fonts, &mut shaper);
+            let cell = lay_out_in_cell(&document, (&paragraph, None), width, with, &location, None);
+            (width.0, cell.lines.len())
+        };
+        let (old, new) = (CompatMode::Word2007, CompatMode::Word2013);
+        let cases = [
+            // The text and the number take 78 pt. The line goes on 10.8 pt past the column's
+            // edge, and from 97.2 on the stop at 108 lies on it.
+            (new, -10.8, "AAAAAAAAA", "AAAA", 97.2, 1),
+            // With no room past the edge, the tab goes to the next line in every column.
+            (new, 0.0, "AAAAAAAAA", "AAAA", 78.0, 2),
+            // Before mode 15 it reaches the end of the line in any column.
+            (old, 0.0, "AAAAAAAAA", "AAAA", 78.0, 1),
+            // But not after a space that hangs past the end.
+            (old, 0.0, "AAAAAAAAA", "AAAA ", 80.5, 1),
+        ];
+        for (mode, end_indent, text, number, width, lines) in cases {
+            let found = measure(mode, end_indent, text, number);
+            let case = (mode, end_indent, number, found);
+            assert!((width..width + 0.02).contains(&found.0), "{case:?}");
+            assert_eq!(found.1, lines, "{case:?}");
+        }
+    }
+
+    #[test]
     fn a_column_fitted_to_position_tabs_wraps_no_more_than_a_wide_one() {
         use crate::fonts::Fonts;
         use crate::ir::{
@@ -1259,76 +1323,100 @@ mod tests {
         };
         use crate::testing::{book, minimal};
         // Every order of up to three of these tabs and an ordinary one, with short and long
-        // texts between them, in paragraphs with and without indents.
+        // texts between them, in paragraphs with and without indents, before mode 15 and in it.
         let book = book(vec![minimal()]);
-        let settings = DocumentSettings::default().with_compat_mode(CompatMode::Word2013);
-        let mut document = Document::new(settings);
-        let style = document.add_run_style(
-            RunStyle::default()
-                .with_fonts(RunFonts::new("Officewright Test"))
-                .with_size(Pt(10.0)),
-        );
-        let bases = [PositionTabBase::Margins, PositionTabBase::Indents];
-        let alignments = [
-            PositionTabAlignment::Start,
-            PositionTabAlignment::Center,
-            PositionTabAlignment::End,
-        ];
-        let mut tabs = vec![None, Some(Inline::tab(style))];
-        for (base, alignment) in bases
-            .into_iter()
-            .flat_map(|base| alignments.map(|a| (base, a)))
-        {
-            let tab = PositionTab::default()
-                .with_alignment(alignment)
-                .with_base(base);
-            tabs.push(Some(Inline::position_tab(tab, style)));
-        }
-        let texts = ["A", "AAAA AAA", "", "AA A ", "AAAAAAAA"];
-        let none = Indent::default();
-        let hanging = none.with_start(Pt(20.0)).with_first_line(Pt(-12.0));
-        let indents = [none, none.with_end(Pt(20.0)), hanging.with_end(Pt(-6.0))];
-        let (mut fonts, mut shaper) = (Fonts::new(&book), Shaper::new());
-        let location = Location::default();
-        let count = tabs.len().pow(3);
-        for index in 0..count * indents.len() {
-            let choice = |radix: usize| tabs.get(index / tabs.len().pow(radix as u32) % tabs.len());
-            let mut inlines = Vec::new();
-            for place in 0..3 {
-                let text = texts.get((index * 7 + place * 3) % texts.len()).unwrap();
-                inlines.push(Inline::text(*text, style));
-                inlines.extend(choice(place).unwrap().clone());
-            }
-            inlines.push(Inline::text("AAA", style));
-            let indent = indents.get(index / count).unwrap();
-            let props = ParagraphProps::default().with_indent(*indent);
-            let paragraph = Paragraph::new(style).with_inlines(inlines);
-            let justified = props.clone().with_alignment(Alignment::Both);
-            let justified = paragraph.clone().with_props(justified);
-            let paragraph = paragraph.with_props(props);
-            let mut measure = |paragraph: &Paragraph| {
-                let with = (&mut fonts, &mut shaper);
-                content_widths(&document, (paragraph, None), with, &location, None).1
-            };
-            let width = measure(&paragraph);
-            // A line that may narrow its spaces takes the room of the spaces it has.
-            assert_eq!(measure(&justified), width);
-            let mut lines = |width: Pt| {
-                let (fonts, shaper) = (&mut fonts, &mut shaper);
-                lay_out(&document, &paragraph, width, fonts, shaper, &location)
-                    .lines
-                    .iter()
-                    .map(|line| line.range.clone())
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(
-                lines(width),
-                lines(Pt(1.0e5)),
-                "{width:?}: {:?}",
-                paragraph.inlines()
+        for mode in [CompatMode::Word2007, CompatMode::Word2013] {
+            let settings = DocumentSettings::default().with_compat_mode(mode);
+            let mut document = Document::new(settings);
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("Officewright Test"))
+                    .with_size(Pt(10.0)),
             );
+            let bases = [PositionTabBase::Margins, PositionTabBase::Indents];
+            let alignments = [
+                PositionTabAlignment::Start,
+                PositionTabAlignment::Center,
+                PositionTabAlignment::End,
+            ];
+            let mut tabs = vec![None, Some(Inline::tab(style))];
+            for (base, alignment) in bases
+                .into_iter()
+                .flat_map(|base| alignments.map(|a| (base, a)))
+            {
+                let tab = PositionTab::default()
+                    .with_alignment(alignment)
+                    .with_base(base);
+                tabs.push(Some(Inline::position_tab(tab, style)));
+            }
+            let texts = ["A", "AAAA AAA", "", "AA A ", "AAAAAAAA"];
+            let none = Indent::default();
+            let hanging = none.with_start(Pt(20.0)).with_first_line(Pt(-12.0));
+            let indents = [none, none.with_end(Pt(20.0)), hanging.with_end(Pt(-6.0))];
+            let (mut fonts, mut shaper) = (Fonts::new(&book), Shaper::new());
+            let location = Location::default();
+            let count = tabs.len().pow(3);
+            for index in 0..count * indents.len() {
+                let choice =
+                    |radix: usize| tabs.get(index / tabs.len().pow(radix as u32) % tabs.len());
+                let mut inlines = Vec::new();
+                // The room the texts need, on both sides of the middle, the indents, and a tab
+                // interval for each of the ordinary tabs.
+                let mut room = 2.0 * 18.0 + 40.0;
+                for place in 0..3 {
+                    let text = texts.get((index * 7 + place * 3) % texts.len()).unwrap();
+                    inlines.push(Inline::text(*text, style));
+                    room += 2.0 * 6.0 * text.len() as f64 + 36.0;
+                    inlines.extend(choice(place).unwrap().clone());
+                }
+                inlines.push(Inline::text("AAA", style));
+                let indent = indents.get(index / count).unwrap();
+                let props = ParagraphProps::default().with_indent(*indent);
+                let paragraph = Paragraph::new(style).with_inlines(inlines);
+                let justified = props.clone().with_alignment(Alignment::Both);
+                let justified = paragraph.clone().with_props(justified);
+                let paragraph = paragraph.with_props(props);
+                let mut measure = |paragraph: &Paragraph| {
+                    let with = (&mut fonts, &mut shaper);
+                    content_widths(&document, (paragraph, None), with, &location, None).1
+                };
+                let width = measure(&paragraph);
+                // A line that may narrow its spaces takes the room of the spaces it has.
+                assert_eq!(measure(&justified), width);
+                assert!(width.0 <= room, "{width:?}: {:?}", paragraph.inlines());
+                let mut ends = |width: Pt| {
+                    let with = (&mut fonts, &mut shaper);
+                    let cell = lay_out_in_cell(
+                        &document,
+                        (&paragraph, None),
+                        width,
+                        with,
+                        &location,
+                        None,
+                    );
+                    cell.lines
+                        .iter()
+                        .map(|line| line.range.end)
+                        .collect::<Vec<_>>()
+                };
+                // Each line reaches as far as in a wide column, or on to the text after.
+                let (found, wide) = (ends(width), ends(Pt(1.0e5)));
+                assert!(
+                    found.len() <= wide.len() && found.iter().zip(&wide).all(|(a, b)| a >= b),
+                    "{mode:?} {width:?}: {found:?} {wide:?} {:?}",
+                    paragraph.inlines()
+                );
+                // A line that is the only one has no more room than it needs.
+                if found.len() == 1 && wide.len() == 1 {
+                    assert!(
+                        ends(Pt(width.0 - 0.1)).len() > 1,
+                        "{mode:?} {width:?}: {:?}",
+                        paragraph.inlines()
+                    );
+                }
+            }
+            assert_eq!(fonts.into_report().entries().len(), 0);
         }
-        assert_eq!(fonts.into_report().entries().len(), 0);
     }
 
     #[test]
