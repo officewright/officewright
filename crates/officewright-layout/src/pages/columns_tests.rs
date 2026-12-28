@@ -783,6 +783,43 @@ fn a_table_goes_on_in_the_next_column_below_its_header_rows() {
 }
 
 #[test]
+fn a_page_break_before_a_next_column_section_starts_a_page() {
+    // One line that ends in a page break in the first or the second of the columns, then a
+    // section of the same columns that starts in the next column.
+    let case = |before: usize, columns: Columns| {
+        areas(&document(|style, _| {
+            let mut blocks = one_line_each(style, before);
+            blocks.push(paragraph(
+                style,
+                vec![Inline::text("A", style), Inline::page_break(style)],
+                exact(),
+            ));
+            vec![
+                Section::new(setup())
+                    .with_columns(columns.clone())
+                    .with_blocks(blocks),
+                Section::new(setup())
+                    .with_columns(columns.clone())
+                    .with_start(SectionStart::NextColumn)
+                    .with_blocks(one_line_each(style, 2)),
+            ]
+        }))
+    };
+    assert_eq!(
+        case(0, two()),
+        [vec![run_of(0, 1, 20.0)], vec![run_of(1, 2, 20.0)]]
+    );
+    let three = Columns::default().with_count(3).with_spacing(Pt(20.0));
+    assert_eq!(
+        case(8, three),
+        [
+            vec![run_of(0, 8, 20.0), run_of(8, 1, 20.0)],
+            vec![run_of(9, 2, 20.0)]
+        ]
+    );
+}
+
+#[test]
 fn a_next_column_section_goes_on_in_the_next_column_of_the_same_columns() {
     let case = |first: usize, columns: Columns, page: PageSetup| {
         areas(&document(|style, _| {

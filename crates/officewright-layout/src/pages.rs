@@ -1648,9 +1648,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         Ok(line_counts)
     }
 
-    /// Starts section `index`: on a new page, or on the current one for a continuous
-    /// section of one column and the same page setup, unless a page break (`after_break`)
-    /// ended the paragraph before, or in the next column. Returns whether it started a new
+    /// Starts section `index`: on a new page, or, unless a page break (`after_break`) ended
+    /// the paragraph before, on the current one for a continuous section of one column and
+    /// the same page setup, or in the next column. Returns whether it started a new
     /// page or column. The current page keeps the section it started in: a continuous
     /// section's headers and footers apply from its next page, as Word's renders of
     /// `E-section-continuous-headers.docx` and `E-section-continuous-title.docx` show.
@@ -1743,9 +1743,10 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             // A next-column start goes on in the next column where the section has the page
             // setup and the columns of the one before, and keeps the space above its first
             // paragraph there as at the top of a page: hypotheses until a Word render
-            // (#785).
+            // (#785). After a page break it starts on the next page, as the text would.
             SectionStart::NextColumn
-                if !goes_on
+                if !after_break
+                    && !goes_on
                     && previous.is_some_and(|previous| previous.columns() == section.columns()) =>
             {
                 self.next_area(index)?;
