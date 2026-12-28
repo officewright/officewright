@@ -46,9 +46,10 @@
 //! them: a drop of more than 0.01 fails, as a rise does until it is accepted.
 //! `--update-baseline` records the scores that moved by more than that and leaves the others
 //! as they were, so that small losses, one run after another, add up against the recorded
-//! score and fail; `--rewrite-baseline` records every score as measured, for a renewal on
-//! purpose. `score` prints the same metrics for one PDF and one reference folder. Both need
-//! pdftotext and pdftoppm (poppler).
+//! score and fail, but records the mean and the lowest SSIM of a document together where the
+//! mean would else stand below the lowest page; `--rewrite-baseline` records every score as
+//! measured, for a renewal on purpose. `score` prints the same metrics for one PDF and one
+//! reference folder. Both need pdftotext and pdftoppm (poppler).
 //!
 //! With `--render DIR`, each child also renders the document it opened into PDF, with the
 //! fonts of each `--font-dir` and none of the system's, so that a run gives the same pages
