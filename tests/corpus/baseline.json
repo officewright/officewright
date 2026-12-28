@@ -3334,8 +3334,8 @@
     "tests/corpus/word-rules/E-table-border-strokes.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.778,
-      "ssim_min": 0.7628,
+      "ssim_mean": 0.9656,
+      "ssim_min": 0.9618,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-table-cell-margins-nil.docx": {

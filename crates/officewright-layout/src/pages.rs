@@ -14,13 +14,13 @@ use std::sync::Arc;
 use officewright_core::Pt;
 
 use crate::display::{
-    self, DisplayItem, Float, LeaderBudget, PageBox, Painting, Point, table_position,
+    self, DisplayItem, Float, LeaderBudget, PageBox, Painting, PlacedGap, Point, table_position,
 };
 use crate::edges::{PastEdges, past_lines};
 use crate::error::{Error, Result};
 use crate::fonts::Fonts;
 use crate::ir::{
-    Block, Border, CompatFlag, CompatMode, Document, FieldKind, HorizontalReference, Inline,
+    Block, CompatFlag, CompatMode, Document, FieldKind, HorizontalReference, Inline,
     MAX_TABLE_DEPTH, NoteKind, PageSetup, PageVerticalAlign, Paragraph, ParagraphProps, Row,
     Section, SectionStart, Table, VerticalReference, Wrap,
 };
@@ -48,6 +48,8 @@ mod float_column_tests;
 mod float_table_tests;
 mod float_tables;
 mod footnotes;
+#[cfg(test)]
+mod shading_tests;
 #[cfg(test)]
 mod wrap_tests;
 
@@ -139,6 +141,45 @@ pub(crate) struct Area {
 }
 
 impl Page {
+    /// Changes its items as its fragments say, once nothing can add to the page or take from
+    /// it: puts the fill of the space above a shaded paragraph behind what the one above it
+    /// draws, and draws the borders of a paragraph as they are where the next one of its box is
+    /// not below it in its area, unless it is.
+    ///
+    /// Until then its items only grow at their end, so that going back to a [`Checkpoint`]
+    /// takes off what was drawn since, all of it and nothing else.
+    fn settle(&mut self) {
+        // The items that go, or the place among them, and those that come there.
+        let mut changes: Vec<(Range<usize>, Vec<DisplayItem>)> = Vec::new();
+        // Whether the fragment below goes on with the box.
+        let mut below = false;
+        for fragment in self.fragments.iter_mut().rev() {
+            let joined = std::mem::replace(&mut below, fragment.joins);
+            if let Some(closed) = fragment.closed.take().filter(|_| !joined) {
+                changes.push((closed.items, closed.borders));
+            }
+            if let Some(gap) = fragment.gap.take() {
+                changes.push((gap.before..gap.before, vec![gap.item]));
+            }
+        }
+        if changes.is_empty() {
+            return;
+        }
+        changes.sort_by_key(|(places, _)| places.start);
+        let more: usize = changes.iter().map(|(_, items)| items.len()).sum();
+        let mut settled = Vec::with_capacity(self.items.len().saturating_add(more));
+        let mut items = std::mem::take(&mut self.items).into_iter();
+        let mut at = 0;
+        for (places, new) in changes {
+            settled.extend(items.by_ref().take(places.start.saturating_sub(at)));
+            settled.extend(new);
+            at = places.end;
+            items.by_ref().take(places.len()).for_each(drop);
+        }
+        settled.extend(items);
+        self.items = settled;
+    }
+
     /// The parts of paragraphs in its area `area`.
     pub(crate) fn area_fragments(&self, area: usize) -> &[Fragment] {
         let start = self
@@ -177,6 +218,22 @@ pub(crate) struct Fragment {
     /// The width of the column its lines are laid out for, or that its table is fitted to;
     /// `None` for the pieces of a table after its first, which keep that width.
     pub(crate) fitted: Option<Pt>,
+    /// Whether its paragraph goes on with the box of the one above it in its area.
+    pub(crate) joins: bool,
+    /// The borders of its paragraph as they are where the next paragraph of its box is not
+    /// below it in its area, if they differ there ([`Page::settle`]).
+    pub(crate) closed: Option<Box<ClosedBox>>,
+    /// The fill of the space between its paragraph and the one above it, where both are
+    /// shaded, until it is put behind what that one draws ([`Page::settle`]).
+    pub(crate) gap: Option<Box<PlacedGap>>,
+}
+
+/// The borders a paragraph has where the next one of its box is on another page or in another
+/// column (`BoxBorders::ends_page`), and which of the items of its page they take the place of.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ClosedBox {
+    items: Range<usize>,
+    borders: Vec<DisplayItem>,
 }
 
 /// What an item of the flow is.
@@ -1149,9 +1206,9 @@ fn stack_borders(
     above: Option<&Flowed<'_>>,
     part: &Flowed<'_>,
     below: Option<&Flowed<'_>>,
-) -> (Option<Border>, Option<Border>, bool) {
+) -> paragraph::BoxBorders {
     let Some(paragraph) = part.paragraph() else {
-        return (None, None, false);
+        return paragraph::BoxBorders::default();
     };
     paragraph::box_borders(
         above.and_then(Flowed::paragraph).map(Paragraph::props),
@@ -2770,45 +2827,38 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // as `place` and the end of this function keep room for them. Where the paragraph
         // above on the page shares its box, the side borders reach up through the space
         // between them.
-        let borders = props.borders();
-        let shares_above = neighbours
-            .0
-            .is_some_and(|above| paragraph::same_border_box(above, props));
-        let top_border = borders.top().filter(|_| lines.start == 0 && !shares_above);
-        let joined = if lines.start == 0 && shares_above {
+        let mut borders = paragraph::box_borders(neighbours.0, props, neighbours.1);
+        borders.top = borders.top.filter(|_| lines.start == 0);
+        let joined = if lines.start == 0 && borders.shares_above {
             (top - self.cursor).max(0.0)
         } else {
             0.0
         };
-        let bottom_border = if lines.end >= layout.lines.len() {
-            if neighbours
-                .1
-                .is_some_and(|below| paragraph::same_border_box(props, below))
-            {
-                borders.between()
-            } else {
-                borders.bottom()
-            }
-        } else {
-            None
-        };
+        borders.bottom = borders.bottom.filter(|_| lines.end >= layout.lines.len());
         let gap = painting.paint_shading(
             lines.clone(),
             origin,
-            (top_border, bottom_border),
+            (borders.top, borders.bottom),
             neighbours.0.map(|above| (above, joined)),
             &mut items,
         );
-        painting.paint_borders(
-            lines.clone(),
-            origin,
-            (top_border, bottom_border, joined),
-            &mut items,
-        );
+        let joins = lines.start == 0 && borders.shares_above;
+        let from = items.len();
+        painting.paint_borders(lines.clone(), origin, (&borders, joined), &mut items);
+        let drawn = from..items.len();
+        // As they are if the next paragraph of its box is not below it, which only what comes
+        // next on the page tells.
+        let closed = (borders.shares_below && borders.bottom.is_some()).then(|| {
+            let mut closed = Vec::new();
+            borders.ends_page = true;
+            painting.paint_borders(lines.clone(), origin, (&borders, joined), &mut closed);
+            closed
+        });
+        let closed = closed.filter(|closed| items.get(drawn.clone()) != Some(closed.as_slice()));
         // Floating objects positioned from the paragraph are measured from its top
         // (`float_position`), above its top border's room, as `place` lays the lines out
         // around them.
-        let border = top_border.map_or(0.0, paragraph::border_room);
+        let border = borders.rooms().0;
         let space = space_laid_above(
             self.document,
             neighbours.0,
@@ -2879,10 +2929,15 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             self.report_exclusions_left_out(&flowed.location);
         }
         if let Some(page) = self.pages.last_mut() {
+            let before = page.items.len();
             // The paragraph above is on the page already.
-            if let Some(gap) = gap {
-                gap.lay(&mut page.items);
-            }
+            let gap = gap.map(|gap| Box::new(gap.place(&page.items, page.frame_items..before)));
+            let closed = closed.map(|borders| {
+                Box::new(ClosedBox {
+                    items: before + drawn.start..before + drawn.end,
+                    borders,
+                })
+            });
             page.items.extend(items);
             page.floats.extend(floats);
             let from = page.exclusions.len();
@@ -2912,6 +2967,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 repeated: false,
                 beside: false,
                 fitted: Some(layout.width),
+                joins,
+                closed,
+                gap,
             });
         }
         // Its bottom border, or the border between it and the next paragraph of its box,
@@ -3574,6 +3632,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             repeated,
             beside: self.tables_cut.contains_key(&index),
             fitted,
+            joins: false,
+            closed: None,
+            gap: None,
         });
         self.cursor = top + drawn.height.0;
         self.above = Some(index);
@@ -3882,6 +3943,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 }
             }
             self.taken += 1;
+            page.settle();
             let text = page.fragments.iter().map(|fragment| {
                 let top = fragment.top.0;
                 (top, top + fragment.height.0)
@@ -4192,7 +4254,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 parts.push((index, laid, 0.0));
                 continue;
             }
-            let (top_border, bottom_border, _) = stack_borders(above, part, below);
+            let (room_above, room_below) = stack_borders(above, part, below).rooms();
             let gap = stack_space(document, above, part);
             let anchor = height + gap - paragraph_space(document, above, part, gap);
             for (_, _, top) in parts.iter_mut().skip(floating) {
@@ -4200,9 +4262,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             }
             floating = parts.len() + 1;
             height += gap;
-            height += top_border.map_or(0.0, paragraph::border_room);
+            height += room_above;
             let top = height;
-            height += laid.height() + bottom_border.map_or(0.0, paragraph::border_room);
+            height += laid.height() + room_below;
             above = Some(part);
             parts.push((index, laid, top));
         }
@@ -4379,6 +4441,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 };
                 let mut anchored = Vec::new();
                 let mut past = PastEdges::default();
+                // The fill of the space above it, put behind what the part above draws only
+                // once this one stays.
+                let mut fill: Option<PlacedGap> = None;
                 match (laid.as_ref(), part.paragraph()) {
                     (FramePart::Paragraph(layout, _), Some(paragraph)) => {
                         self.frames_walked = self.frames_walked.saturating_add(walked);
@@ -4392,11 +4457,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             .filter_map(|(index, _, _)| frame.candidates.parts.get(*index))
                             .map(|(part, _)| part)
                             .find(|part| !part.floats);
-                        let (top_border, bottom_border, shares_above) =
-                            stack_borders(above_part, part, below);
-                        let bottom_border = bottom_border.filter(|_| drawn_lines.is_none());
+                        let mut borders = stack_borders(above_part, part, below);
+                        borders.bottom = borders.bottom.filter(|_| drawn_lines.is_none());
+                        borders.ends_page =
+                            cut.is_some_and(|cut| at_part + 1 == cut.whole && cut.lines == 0);
                         let gap = stack_space(self.document, above_part, part);
-                        let joined = if shares_above { gap } else { 0.0 };
+                        let joined = if borders.shares_above { gap } else { 0.0 };
                         let mut painting = Painting {
                             document: self.document,
                             paragraph,
@@ -4413,26 +4479,19 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                             bar_reach: (0.0, 0.0),
                         };
                         let lines = 0..drawn_lines.unwrap_or(layout.lines.len());
-                        let border = top_border.map_or(0.0, paragraph::border_room);
+                        let border = borders.rooms().0;
                         let above = above_part.and_then(Flowed::paragraph).map(Paragraph::props);
                         let space =
                             space_laid_above(self.document, above, paragraph.props(), gap) + border;
                         let gap = painting.paint_shading(
                             lines.clone(),
                             at,
-                            (top_border, bottom_border),
+                            (borders.top, borders.bottom),
                             above.map(|above| (above, joined)),
                             items,
                         );
-                        if let Some(gap) = gap {
-                            gap.lay(items);
-                        }
-                        painting.paint_borders(
-                            lines.clone(),
-                            at,
-                            (top_border, bottom_border, joined),
-                            items,
-                        );
+                        fill = gap.map(|gap| gap.place(items, 0..start));
+                        painting.paint_borders(lines.clone(), at, (&borders, joined), items);
                         painting.paint_with_space_before(lines.clone(), at, space, items);
                         anchored = painting.floats;
                         let (of, drawn) = ((self.document, paragraph), (&**layout, lines));
@@ -4506,6 +4565,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     .iter()
                     .skip(start)
                     .chain(anchored.iter().flat_map(|float| &float.items))
+                    .chain(fill.iter().map(|fill| &fill.item))
                     .map(drawn)
                     .sum::<usize>()
                     .max(walked)
@@ -4513,6 +4573,9 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 if cost <= self.frame_budget {
                     self.frame_budget -= cost;
                     floats.extend(anchored);
+                    if let Some(fill) = fill {
+                        fill.lay(items);
+                    }
                     past.report(self.fonts, &part.location);
                     continue;
                 }
@@ -12336,6 +12399,586 @@ mod tests {
         assert!(ys.iter().all(|(_, height)| close(*height, 0.48)), "{ys:?}");
         let top = page.fragments.first().expect("a fragment").top.0;
         assert!(close(top, 22.4), "{top}");
+    }
+
+    #[test]
+    fn borders_of_three_lines_and_of_a_thin_and_a_wide_one_are_drawn_on_every_side() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        // #1029: a paragraph of one line of 20 pt with one border on all four sides, 1 pt from
+        // the text: the lines of a table's border of the style (`E-table-border-strokes`) on
+        // Word's grid of 1/600 in, in the same order from the top and from the left on every
+        // side. A hypothesis until a Word render of such paragraphs.
+        type Lines = &'static [(f64, f64)];
+        let cases: [(BorderStyle, f64, Lines); 8] = [
+            (
+                BorderStyle::Triple,
+                0.5,
+                &[(0.0, 0.48), (0.96, 0.48), (1.92, 0.48)],
+            ),
+            (
+                BorderStyle::Triple,
+                1.5,
+                &[(0.0, 1.44), (2.88, 1.44), (5.76, 1.44)],
+            ),
+            (
+                BorderStyle::ThinThickSmallGap,
+                0.5,
+                &[(0.0, 0.48), (1.2, 0.72)],
+            ),
+            (
+                BorderStyle::ThinThickSmallGap,
+                1.5,
+                &[(0.0, 1.44), (2.16, 0.72)],
+            ),
+            (
+                BorderStyle::ThickThinSmallGap,
+                0.5,
+                &[(0.0, 0.72), (1.44, 0.48)],
+            ),
+            (
+                BorderStyle::ThickThinSmallGap,
+                1.5,
+                &[(0.0, 0.72), (1.44, 1.44)],
+            ),
+            (
+                BorderStyle::ThinThickThinSmallGap,
+                0.5,
+                &[(0.0, 0.72), (1.44, 0.48), (2.64, 0.72)],
+            ),
+            (
+                BorderStyle::ThinThickThinSmallGap,
+                1.5,
+                &[(0.0, 0.72), (1.44, 1.44), (3.6, 0.72)],
+            ),
+        ];
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        for (kind, width, expected) in cases {
+            let border = red_border(kind).with_width(Pt(width));
+            let borders = ParagraphBorders::default()
+                .with_top(Some(border))
+                .with_bottom(Some(border))
+                .with_start(Some(border))
+                .with_end(Some(border));
+            let document = document(|style| {
+                one_section(vec![lines(
+                    style,
+                    1,
+                    spacing(0.0, 0.0).with_borders(borders),
+                )])
+            });
+            let (laid, report) = laid(&document, 10);
+            let entries = report.entries();
+            assert!(
+                !entries
+                    .iter()
+                    .any(|entry| entry.message().contains("borders")),
+                "{kind:?}: {entries:?}"
+            );
+            let laid = laid.expect("pages");
+            let page = laid.pages.first().expect("a page");
+            let (last, wide) = expected[expected.len() - 1];
+            let room = last + wide;
+            // The text below the border and its space, 0.96 pt on the grid.
+            let top = page.fragments.first().expect("a fragment").top.0;
+            assert!(
+                all_close(&[top], &[20.0 + room + 0.96]),
+                "{kind:?} {width}: {top}"
+            );
+            // The column goes from 20 to 280 pt, the box 1.5 pt further out on both sides.
+            let (left, right) = (20.0 - 1.5 - 0.96 - room, 280.0 + 1.5 + 0.96);
+            let bottom = top + 20.0 + 0.96;
+            let rects = rects_of(page, red);
+            let sorted = |level: bool| {
+                let of_side = rects.iter().filter(|rect| (rect.2 > rect.3) == level);
+                let mut lines: Vec<(f64, f64)> = of_side
+                    .map(|rect| {
+                        if level {
+                            (rect.1, rect.3)
+                        } else {
+                            (rect.0, rect.2)
+                        }
+                    })
+                    .collect();
+                lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+                lines
+                    .iter()
+                    .flat_map(|line| [line.0, line.1])
+                    .collect::<Vec<_>>()
+            };
+            let want = |borders: [f64; 2]| {
+                let lines = borders.iter().flat_map(|border| {
+                    expected
+                        .iter()
+                        .flat_map(move |(at, width)| [border + at, *width])
+                });
+                lines.collect::<Vec<_>>()
+            };
+            let (across, down) = (sorted(true), sorted(false));
+            assert!(
+                all_close(&across, &want([20.0, bottom])),
+                "{kind:?} {width}: {across:?}"
+            );
+            assert!(
+                all_close(&down, &want([left, right])),
+                "{kind:?} {width}: {down:?}"
+            );
+            // Each line reaches the outer edges of those of its frame, which on the right and
+            // at the bottom come in the other order, from the inside out.
+            let count = expected.len();
+            let (first, last) = (
+                |frame: usize| expected[frame].0,
+                |frame: usize| {
+                    let (at, width) = expected[count - 1 - frame];
+                    room - at - width
+                },
+            );
+            for (x, y, wide, high) in rects {
+                let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+                let level = wide > high;
+                let at = if level { y } else { x };
+                let (start, end) = if level { (20.0, bottom) } else { (left, right) };
+                let frame = (0..count).find(|&frame| {
+                    close(at, start + first(frame))
+                        || close(at, end + expected[count - 1 - frame].0)
+                });
+                let frame = frame.expect("a line of a frame");
+                let (ends, box_ends) = if level {
+                    ([x, x + wide], (left, right))
+                } else {
+                    ([y, y + high], (20.0, bottom))
+                };
+                let wanted = [box_ends.0 + first(frame), box_ends.1 + room - last(frame)];
+                assert!(
+                    all_close(&ends, &wanted),
+                    "{kind:?} {width}: {ends:?}, {wanted:?}"
+                );
+            }
+        }
+    }
+
+    /// What `page` draws in red from `corner` right and down, in squares of 0.48 pt, `size`
+    /// across and down: `#` where a border is.
+    fn red_squares(page: &Page, corner: (f64, f64), size: (usize, usize)) -> Vec<String> {
+        let rects = rects_of(page, officewright_core::Color::rgb(255, 0, 0));
+        let red = |x: f64, y: f64| {
+            let holds = |rect: &(f64, f64, f64, f64)| {
+                rect.0 < x && x < rect.0 + rect.2 && rect.1 < y && y < rect.1 + rect.3
+            };
+            rects.iter().any(holds)
+        };
+        let middle = |from: f64, at: usize| from + (at as f64 + 0.5) * 0.48;
+        let row = |y: usize| -> String {
+            let square = |x| red(middle(corner.0, x), middle(corner.1, y));
+            let squares = (0..size.0).map(|x| if square(x) { '#' } else { '.' });
+            squares.collect()
+        };
+        (0..size.1).map(row).collect()
+    }
+
+    /// The borders of a paragraph box: `side` at its top, bottom and sides, `between` between
+    /// its paragraphs, 0.5 pt wide.
+    fn box_of(
+        side: crate::ir::BorderStyle,
+        between: crate::ir::BorderStyle,
+    ) -> crate::ir::ParagraphBorders {
+        let side = Some(red_border(side));
+        crate::ir::ParagraphBorders::default()
+            .with_top(side)
+            .with_bottom(side)
+            .with_start(side)
+            .with_end(side)
+            .with_between(Some(red_border(between)))
+    }
+
+    /// The lower left and the lower right corner of the lowest box on `page` between `left` and
+    /// `right`, the outer edges of its side borders, in squares of 0.48 pt: 7 across, `rows`
+    /// from its end up, and one below that.
+    fn lower_corners(page: &Page, left: f64, right: f64, rows: usize) -> [Vec<String>; 2] {
+        let rects = rects_of(page, officewright_core::Color::rgb(255, 0, 0));
+        let own = |rect: &&(f64, f64, f64, f64)| rect.0 > left - 0.01 && rect.0 < right;
+        let bottoms = rects.iter().filter(own).map(|rect| rect.1 + rect.3);
+        let top = bottoms.fold(0.0, f64::max) - rows as f64 * 0.48;
+        let seven = 7.0 * 0.48;
+        [left, right - seven].map(|x| red_squares(page, (x, top), (7, rows + 1)))
+    }
+
+    #[test]
+    fn a_box_is_closed_where_a_page_ends_between_two_of_its_paragraphs() {
+        use crate::ir::BorderStyle::{Double, Single, Triple};
+        // What Word draws there is not known (#1009). Every line of the border between the two
+        // paragraphs reaches the outer edges of the side borders, and all theirs its end.
+        let double = [
+            [
+                "#.#....", "#.#....", "#######", "#.#....", "#######", ".......",
+            ],
+            [
+                "....#.#", "....#.#", "#######", "....#.#", "#######", ".......",
+            ],
+        ];
+        let cases = [
+            (Double, Double, 3, double.map(|corner| corner.to_vec())),
+            (
+                Triple,
+                Triple,
+                5,
+                [
+                    vec![
+                        "#.#.#..", "#.#.#..", "#######", "#.#.#..", "#######", "#.#.#..",
+                        "#######", ".......",
+                    ],
+                    vec![
+                        "..#.#.#", "..#.#.#", "#######", "..#.#.#", "#######", "..#.#.#",
+                        "#######", ".......",
+                    ],
+                ],
+            ),
+            (
+                Double,
+                Single,
+                1,
+                [
+                    vec!["#.#....", "#.#....", "#######", "......."],
+                    vec!["....#.#", "....#.#", "#######", "......."],
+                ],
+            ),
+            (
+                Single,
+                Double,
+                3,
+                [
+                    vec![
+                        "#......", "#......", "#######", "#......", "#######", ".......",
+                    ],
+                    vec![
+                        "......#", "......#", "#######", "......#", "#######", ".......",
+                    ],
+                ],
+            ),
+        ];
+        let lines_of = |style| match style {
+            Single => 1.0,
+            Double => 3.0,
+            _ => 5.0,
+        };
+        for (side, between, count, wanted) in cases {
+            let borders = box_of(side, between);
+            // Lines of 20 pt from 20 to 180: after six, the first paragraph of a box of three,
+            // the second starting on page 2; or after five the first two, the second kept with
+            // the third, so that it goes on to page 2 after it was put on page 1.
+            for (above, kept) in [(6, false), (5, true)] {
+                let document = document(|style| {
+                    let plain = (0..above).map(|_| lines(style, 1, spacing(0.0, 0.0)));
+                    let boxed = (0..3).map(|at| {
+                        let props = spacing(0.0, 0.0).with_borders(borders);
+                        lines(style, 1, props.with_keep_next(kept && at == 1))
+                    });
+                    one_section(plain.chain(boxed).collect())
+                });
+                let (laid, _) = laid(&document, 10);
+                let laid = laid.expect("pages");
+                let case = format!("{side:?} {between:?} {above}");
+                assert_eq!(laid.pages.len(), 2, "{case}");
+                let out = 1.5 + 0.96 + lines_of(side) * 0.48;
+                let (left, right) = (20.0 - out, 280.0 + out);
+                let corners = lower_corners(&laid.pages[0], left, right, count + 2);
+                assert_eq!(corners, wanted, "{case}");
+                // The text above it stays.
+                let is_text = |item: &&DisplayItem| matches!(item, DisplayItem::Glyphs(_));
+                let texts = laid.pages[0].items.iter().filter(is_text).count();
+                assert_eq!(texts, above + 1, "{case}");
+                // The box ends with that border, and starts again on page 2.
+                let red = officewright_core::Color::rgb(255, 0, 0);
+                let bottom = 20.0 * above as f64 + 20.0 + lines_of(side) * 0.48 + 0.96;
+                let bottom = bottom + 20.0 + 0.96 + lines_of(between) * 0.48;
+                let ends = rects_of(&laid.pages[0], red)
+                    .into_iter()
+                    .map(|rect| rect.1 + rect.3)
+                    .fold(0.0, f64::max);
+                assert!((ends - bottom).abs() < 1e-6, "{case}: {ends} {bottom}");
+                let top = red_squares(&laid.pages[1], (left, 20.0), (7, 1));
+                assert_eq!(top, ["#######"], "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_box_is_closed_where_a_column_a_row_or_a_header_ends_between_two_of_its_paragraphs() {
+        use crate::ir::BorderStyle::Double;
+        // As where a page ends.
+        let borders = box_of(Double, Double);
+        let closed = [
+            [
+                "#.#....", "#.#....", "#######", "#.#....", "#######", ".......",
+            ],
+            [
+                "....#.#", "....#.#", "#######", "....#.#", "#######", ".......",
+            ],
+        ];
+        let out = 1.5 + 0.96 + 3.0 * 0.48;
+        let boxed = |style, count: usize| {
+            let props = spacing(0.0, 0.0).with_borders(borders);
+            (0..count)
+                .map(|_| lines(style, 1, props.clone()))
+                .collect::<Vec<Block>>()
+        };
+        // Two columns of 120 pt, 20 pt apart, of which the first holds one line of text less
+        // than a page of 160 pt.
+        let columns = document(|style| {
+            let columns = crate::ir::Columns::default()
+                .with_count(2)
+                .with_spacing(Pt(20.0));
+            let section = Section::new(setup()).with_columns(columns);
+            vec![section.with_blocks(boxed(style, 9))]
+        });
+        let (columns, _) = laid(&columns, 10);
+        let columns = columns.expect("pages");
+        assert_eq!(columns.pages.len(), 1);
+        let page = &columns.pages[0];
+        let first = lower_corners(page, 20.0 - out, 140.0 + out, 5);
+        assert_eq!(first, closed);
+        // The box in the second column ends with its bottom border.
+        let second = lower_corners(page, 160.0 - out, 280.0 + out, 5);
+        assert_eq!(second[0][2..5], ["#.#####", "#......", "#######"]);
+        // A row cut between them, after six lines.
+        let row = document(|style| {
+            let mut blocks: Vec<Block> =
+                (0..6).map(|_| lines(style, 1, spacing(0.0, 0.0))).collect();
+            let cell = Cell::default().with_blocks(boxed(style, 3));
+            blocks.push(table_with(vec![Row::default().with_cells([cell])], 0.0).into());
+            one_section(blocks)
+        });
+        let (row, _) = laid(&row, 10);
+        let row = row.expect("pages");
+        assert_eq!(row.pages.len(), 2);
+        let red = officewright_core::Color::rgb(255, 0, 0);
+        let across = |page: &Page| {
+            let rects = rects_of(page, red);
+            let left = rects.iter().map(|rect| rect.0).fold(f64::MAX, f64::min);
+            let right = rects.iter().map(|rect| rect.0 + rect.2);
+            (left, right.fold(0.0, f64::max))
+        };
+        let (left, right) = across(&row.pages[0]);
+        assert_eq!(lower_corners(&row.pages[0], left, right, 5), closed);
+        // And inside a page not: the last two paragraphs of the cell.
+        let page = &row.pages[1];
+        let gap = red_squares(page, (left, 20.0 + 20.0 + 0.96), (7, 3));
+        assert_eq!(gap, ["#.#####", "#......", "#.#####"]);
+        // A floating table of the second paragraph's that the page has no room for, laid out
+        // in the text between the two and cut there: the first is on page 1, the second on 2.
+        let table = document(|style| {
+            use crate::ir::{TablePosition, VerticalAnchor, VerticalReference};
+            let rows = (0..4).map(|_| {
+                let text = lines(style, 1, spacing(0.0, 10.0));
+                Row::default().with_cells([Cell::default().with_blocks([text])])
+            });
+            let table = table_with(rows.collect(), 0.0);
+            let place = VerticalAnchor::default().with_relative_to(VerticalReference::Paragraph);
+            let position = TablePosition::default().with_vertical(place);
+            let props = table.props().clone().with_position(Some(position));
+            let mut blocks: Vec<Block> =
+                (0..3).map(|_| lines(style, 1, spacing(0.0, 0.0))).collect();
+            let [first, second] = [0, 1].map(|_| boxed(style, 1));
+            blocks.extend(first);
+            blocks.push(table.with_props(props).into());
+            blocks.extend(second);
+            one_section(blocks)
+        });
+        let (table, _) = laid(&table, 10);
+        let table = table.expect("pages");
+        assert_eq!(table.pages.len(), 2);
+        let (left, right) = across(&table.pages[0]);
+        assert_eq!(lower_corners(&table.pages[0], left, right, 5), closed);
+        // A header too tall for its page, cut between two of them.
+        let header = document(|style| {
+            let set = HeaderFooterSet::default().with_primary(boxed(style, 30));
+            let section = Section::new(close_frames()).with_headers(set);
+            vec![section.with_blocks(vec![lines(style, 1, spacing(0.0, 0.0))])]
+        });
+        let (header, _) = laid(&header, 10);
+        let header = header.expect("pages");
+        let page = &header.pages[0];
+        let (left, right) = across(page);
+        assert_eq!(lower_corners(page, left, right, 5), closed);
+        // And not between the two above, a line of text and the room of a border higher.
+        let ends = rects_of(page, red).into_iter().map(|rect| rect.1 + rect.3);
+        let end = ends.fold(0.0, f64::max) - 20.0 - 0.96 - 3.0 * 0.48;
+        let gap = red_squares(page, (left, end - 3.0 * 0.48), (7, 3));
+        assert_eq!(gap, ["#.#####", "#......", "#.#####"]);
+    }
+
+    #[test]
+    fn the_lines_of_a_box_around_paragraphs_are_nested_frames() {
+        use crate::ir::{Border, BorderStyle, ParagraphBorders};
+        // Two paragraphs of one line in a box, the corner at its top left, its bottom right and
+        // where the border between them meets the one at the left, in lines and gaps of 0.48 pt:
+        // as the borders of a table's cells are nested (`E-table-border-strokes`).
+        let pictures = |across: BorderStyle, down: BorderStyle, between: BorderStyle| {
+            let border = |style| Some(red_border(style));
+            let borders = ParagraphBorders::default()
+                .with_top(border(across))
+                .with_bottom(border(across))
+                .with_between(border(between))
+                .with_start(border(down))
+                .with_end(border(down));
+            let document = document(|style| {
+                let one = || lines(style, 1, spacing(0.0, 0.0).with_borders(borders));
+                one_section(vec![one(), one()])
+            });
+            let (laid, _) = laid(&document, 10);
+            let laid = laid.expect("pages");
+            let page = laid.pages.first().expect("a page");
+            let wide = |style: BorderStyle| match style {
+                BorderStyle::Single => 1.0,
+                BorderStyle::Double => 3.0,
+                _ => 5.0,
+            };
+            let border =
+                |border: Option<Border>| border.map_or(0.0, |own| wide(own.style()) * 0.48);
+            let left = 20.0 - 1.5 - 0.96 - border(borders.start());
+            let right = 280.0 + 1.5 + 0.96 + border(borders.end());
+            // Under the first line of text, and under the second.
+            let middle = 20.0 + border(borders.top()) + 0.96 + 20.0 + 0.96;
+            let bottom =
+                middle + border(borders.between()) + 20.0 + 0.96 + border(borders.bottom());
+            let seven = 7.0 * 0.48;
+            [
+                red_squares(page, (left, 20.0), (7, 7)),
+                red_squares(page, (left, middle - 0.48), (7, 7)),
+                red_squares(page, (right - seven, bottom - seven), (7, 7)),
+            ]
+        };
+        use BorderStyle::{Double, Single, Triple};
+        for (styles, wanted) in [
+            (
+                (Triple, Triple, Triple),
+                [
+                    [
+                        "#######", "#......", "#.#####", "#.#....", "#.#.###", "#.#.#..", "#.#.#..",
+                    ],
+                    [
+                        "#.#.#..", "#.#.###", "#.#....", "#.#####", "#.#....", "#.#.###", "#.#.#..",
+                    ],
+                    [
+                        "..#.#.#", "..#.#.#", "###.#.#", "....#.#", "#####.#", "......#", "#######",
+                    ],
+                ],
+            ),
+            (
+                (Double, Double, Double),
+                [
+                    [
+                        "#######", "#......", "#.#####", "#.#....", "#.#....", "#.#....", "#.#....",
+                    ],
+                    [
+                        "#.#....", "#.#####", "#......", "#.#####", "#.#....", "#.#....", "#.#....",
+                    ],
+                    [
+                        "....#.#", "....#.#", "....#.#", "....#.#", "#####.#", "......#", "#######",
+                    ],
+                ],
+            ),
+            // A line of the middle frame that meets a border without one goes on to its outer line.
+            (
+                (Triple, Double, Single),
+                [
+                    [
+                        "#######", "#......", "#######", "#......", "#.#####", "#.#....", "#.#....",
+                    ],
+                    [
+                        "#.#....", "#.#####", "#.#....", "#.#....", "#.#....", "#.#....", "#.#....",
+                    ],
+                    [
+                        "....#.#", "....#.#", "#####.#", "......#", "#######", "......#", "#######",
+                    ],
+                ],
+            ),
+            // Borders of one line close the corners of those of several, and are closed by them.
+            (
+                (Triple, Single, Triple),
+                [
+                    [
+                        "#######", "#......", "#######", "#......", "#######", "#......", "#......",
+                    ],
+                    [
+                        "#......", "#######", "#......", "#######", "#......", "#######", "#......",
+                    ],
+                    [
+                        "......#", "......#", "#######", "......#", "#######", "......#", "#######",
+                    ],
+                ],
+            ),
+            (
+                (Single, Triple, Single),
+                [
+                    [
+                        "#######", "#.#.#..", "#.#.#..", "#.#.#..", "#.#.#..", "#.#.#..", "#.#.#..",
+                    ],
+                    [
+                        "#.#.#..", "#.#.###", "#.#.#..", "#.#.#..", "#.#.#..", "#.#.#..", "#.#.#..",
+                    ],
+                    [
+                        "..#.#.#", "..#.#.#", "..#.#.#", "..#.#.#", "..#.#.#", "..#.#.#", "#######",
+                    ],
+                ],
+            ),
+        ] {
+            let drawn = pictures(styles.0, styles.1, styles.2);
+            assert_eq!(drawn, wanted, "{styles:?}: {drawn:#?}");
+        }
+    }
+
+    #[test]
+    fn a_paragraph_s_border_whose_lines_are_not_known_is_one_line_and_reported_once() {
+        use crate::ir::{BorderStyle, ParagraphBorders};
+        let message = "paragraph borders are not drawn yet in styles other than single, thick, \
+                       double, triple and those of thin and thick lines with small gaps: such a \
+                       border is drawn as a plain line of its kind";
+        // The room each takes, in its widths of 0.48 pt.
+        for (kind, widths) in [
+            (BorderStyle::Dotted, 1.0),
+            (BorderStyle::DashSmallGap, 1.0),
+            (BorderStyle::ThinThickMediumGap, 3.0),
+            (BorderStyle::ThickThinMediumGap, 3.0),
+            (BorderStyle::ThinThickThinMediumGap, 5.0),
+            (BorderStyle::ThinThickLargeGap, 3.0),
+            (BorderStyle::ThickThinLargeGap, 3.0),
+            (BorderStyle::ThinThickThinLargeGap, 5.0),
+            (BorderStyle::Wave, 1.0),
+            (BorderStyle::DoubleWave, 3.0),
+            (BorderStyle::DashDotStroked, 1.0),
+            (BorderStyle::ThreeDEmboss, 1.0),
+            (BorderStyle::ThreeDEngrave, 1.0),
+            (BorderStyle::Outset, 1.0),
+            (BorderStyle::Inset, 1.0),
+        ] {
+            let border = red_border(kind);
+            let borders = ParagraphBorders::default()
+                .with_top(Some(border))
+                .with_start(Some(border));
+            let document = document(|style| {
+                one_section(vec![lines(
+                    style,
+                    1,
+                    spacing(0.0, 0.0).with_borders(borders),
+                )])
+            });
+            let (laid, report) = laid(&document, 10);
+            let entries = report.entries().iter().map(|entry| entry.message());
+            let entries: Vec<_> = entries.filter(|entry| entry.contains("borders")).collect();
+            assert_eq!(entries, [message], "{kind:?}");
+            let laid = laid.expect("pages");
+            let page = laid.pages.first().expect("a page");
+            let lines = page.items.iter().filter_map(|item| match item {
+                DisplayItem::Line(line) => Some(line.width.0),
+                _ => None,
+            });
+            assert_eq!(lines.collect::<Vec<_>>(), [0.48; 2], "{kind:?}");
+            let top = page.fragments.first().expect("a fragment").top.0;
+            assert!(
+                all_close(&[top], &[20.0 + widths * 0.48 + 0.96]),
+                "{kind:?}: {top}"
+            );
+        }
     }
 
     #[test]

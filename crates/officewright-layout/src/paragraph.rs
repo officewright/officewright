@@ -6,10 +6,11 @@
 
 use officewright_core::Pt;
 
+use crate::borders::{Strokes, strokes};
 use crate::fonts::Fonts;
 use crate::ir::{
-    Block, Border, BorderStyle, CompatFlag, CompatMode, Document, Inline, ObjectContent, Paragraph,
-    ParagraphProps, Size, TextBox, TextBoxFit,
+    Block, Border, BorderStyle, CompatFlag, CompatMode, Document, Inline, Narrower, ObjectContent,
+    Paragraph, ParagraphProps, Size, TextBox, TextBoxFit,
 };
 use crate::itemize::{FieldValues, Item, Itemized, itemize_with, shape_runs};
 use crate::lines::{Breaker, Input, Line, inline_at};
@@ -29,6 +30,10 @@ const AUTO_SPACING: Pt = Pt(14.0);
 pub(crate) struct ParagraphLayout {
     /// The width of the column it is laid out for.
     pub(crate) width: Pt,
+    /// How much less room its table cell leaves it than the cell's margins do in the grid's
+    /// columns, which an object that takes all the room of its line follows
+    /// (`InlineObject::placed`).
+    pub(crate) narrower: Narrower,
     /// Its text and pieces, as the lines refer to them.
     pub(crate) itemized: Itemized,
     pub(crate) lines: Vec<Line>,
@@ -126,7 +131,7 @@ pub(crate) fn lay_out_with(
         width,
         tools,
         (location, fields),
-        (true, false, None),
+        (true, None, None),
     )
 }
 
@@ -145,16 +150,17 @@ pub(crate) fn lay_out_around(
         width,
         tools,
         (location, fields),
-        (true, false, Some(around)),
+        (true, None, Some(around)),
     )
 }
 
 /// [`lay_out_with`] for a paragraph in a table cell, where a tab to a stop past the end of
-/// its line does otherwise than in the body before mode 15 (`Breaker::past_end`).
+/// its line does otherwise than in the body before mode 15 (`Breaker::past_end`). The cell's
+/// content is `width` wide, `narrower` less than its margins leave it in the grid's columns.
 pub(crate) fn lay_out_in_cell(
     document: &Document,
     paragraph: (&Paragraph, Option<&Label>),
-    width: Pt,
+    (width, narrower): (Pt, Narrower),
     tools: (&mut Fonts<'_>, &mut Shaper),
     location: &Location,
     fields: Option<&FieldValues>,
@@ -165,22 +171,23 @@ pub(crate) fn lay_out_in_cell(
         width,
         tools,
         (location, fields),
-        (true, true, None),
+        (true, Some(narrower), None),
     )
 }
 
 /// [`lay_out_with`], laying out the text boxes of the paragraph's objects when `boxes`
 /// holds, as it does but in a text box: no box is laid out in a box, which
 /// `Document::validate` refuses, so that a document that was not validated cannot make the
-/// layout recurse without bound. `cell` says the paragraph is in a table cell, `around`
-/// what floating objects its lines go around.
+/// layout recurse without bound. `cell` says the paragraph is in a table cell, and how much
+/// less room that leaves it than its margins do in the grid's columns; `around`, what
+/// floating objects its lines go around.
 fn lay_out_paragraph(
     document: &Document,
     (paragraph, label): (&Paragraph, Option<&Label>),
     width: Pt,
     (fonts, shaper): (&mut Fonts<'_>, &mut Shaper),
     (location, fields): (&Location, Option<&FieldValues>),
-    (boxes, cell, around): (bool, bool, Option<&Around<'_>>),
+    (boxes, cell, around): (bool, Option<Narrower>, Option<&Around<'_>>),
 ) -> ParagraphLayout {
     let itemized = itemize_with(
         document,
@@ -231,6 +238,7 @@ fn lay_out_paragraph(
     }
     ParagraphLayout {
         width,
+        narrower: cell.unwrap_or_default(),
         itemized,
         lines,
         boxes: laid,
@@ -322,7 +330,7 @@ fn lay_out_box(
             width,
             (fonts, shaper),
             (location, fields),
-            (false, false, None),
+            (false, None, None),
         );
         if layout
             .itemized
@@ -337,14 +345,15 @@ fn lay_out_box(
             );
         }
         // Its borders' room, as in the body (#597).
-        let (top_border, bottom_border, _) = box_borders(
+        let (room_above, room_below) = box_borders(
             box_neighbour(text_box, index.checked_sub(1)),
             inner.props(),
             box_neighbour(text_box, index.checked_add(1)),
-        );
-        height += top_border.map_or(0.0, border_room);
+        )
+        .rooms();
+        height += room_above;
         let top = height;
-        height += layout.height().0 + bottom_border.map_or(0.0, border_room);
+        height += layout.height().0 + room_below;
         paragraphs.push((index, layout, top));
         above = Some(inner);
     }
@@ -380,14 +389,15 @@ const MEASURE_WIDTH: Pt = Pt(1.0e6);
 /// The narrowest width `paragraph` of `document` fits in with no word broken between its
 /// characters, and the width it takes with no line wrapped, its indents included, starting
 /// with `label` when it is a list item: what a table that fits its columns to their
-/// content measures each cell's paragraphs by (design 8.2). `location` is its place, for
-/// the report; its fields show the values `fields` gives, as when it is laid out.
+/// content measures each cell's paragraphs by (design 8.2), in a cell whose borders leave
+/// its text `narrower` less room than its margins do. `location` is its place, for the
+/// report; its fields show the values `fields` gives, as when it is laid out.
 pub(crate) fn content_widths(
     document: &Document,
     (paragraph, label): (&Paragraph, Option<&Label>),
     (fonts, shaper): (&mut Fonts<'_>, &mut Shaper),
     location: &Location,
-    fields: Option<&FieldValues>,
+    (fields, narrower): (Option<&FieldValues>, Narrower),
 ) -> (Pt, Pt) {
     let itemized = itemize_with(
         document,
@@ -403,7 +413,7 @@ pub(crate) fn content_widths(
         width: MEASURE_WIDTH,
         location,
         // Widths only: no line's height is read.
-        cell: true,
+        cell: Some(narrower),
         around: None,
         boxes: &[],
         in_box: false,
@@ -592,6 +602,29 @@ pub(crate) fn border_room_below(props: &ParagraphProps, below: Option<&Paragraph
     border.map_or(0.0, border_room)
 }
 
+/// The borders a paragraph draws above and below its lines, and whether the paragraphs above
+/// and below it share its box.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BoxBorders {
+    pub(crate) top: Option<Border>,
+    /// The bottom border of the box, or the border between this paragraph and the next one in
+    /// it where `shares_below`.
+    pub(crate) bottom: Option<Border>,
+    pub(crate) shares_above: bool,
+    pub(crate) shares_below: bool,
+    /// Whether the page, or the column, ends below this paragraph, so that the next one in its
+    /// box is on another.
+    pub(crate) ends_page: bool,
+}
+
+impl BoxBorders {
+    /// The room the top and the bottom border take.
+    pub(crate) fn rooms(&self) -> (f64, f64) {
+        let room = |border: Option<Border>| border.map_or(0.0, border_room);
+        (room(self.top), room(self.bottom))
+    }
+}
+
 /// The borders a paragraph with `props` draws in a story where the paragraph `above` it
 /// and the paragraph `below` it are its neighbours, as in the body (`Pager::place`,
 /// `Pager::put`): its top border unless the paragraph above shares its box, its bottom
@@ -601,46 +634,53 @@ pub(crate) fn box_borders(
     above: Option<&ParagraphProps>,
     props: &ParagraphProps,
     below: Option<&ParagraphProps>,
-) -> (Option<Border>, Option<Border>, bool) {
+) -> BoxBorders {
     let borders = props.borders();
     let shares_above = above.is_some_and(|above| same_border_box(above, props));
-    let top = borders.top().filter(|_| !shares_above);
-    let bottom = if below.is_some_and(|below| same_border_box(props, below)) {
-        borders.between()
-    } else {
-        borders.bottom()
-    };
-    (top, bottom, shares_above)
+    let shares_below = below.is_some_and(|below| same_border_box(props, below));
+    BoxBorders {
+        top: borders.top().filter(|_| !shares_above),
+        bottom: if shares_below {
+            borders.between()
+        } else {
+            borders.bottom()
+        },
+        shares_above,
+        shares_below,
+        ends_page: false,
+    }
 }
 
-/// The room `border` takes across its line: the lines it draws and its space
-/// ([`border_lines`] widths).
+/// The room `border` takes across its line: its lines and the gaps between them
+/// ([`border_lines`]), and its space.
 pub(crate) fn border_room(border: Border) -> f64 {
-    border_measure(border.width().0) * border_lines(border.style())
-        + border_measure(border.space().0)
+    border_lines(&border) + border_measure(border.space().0)
 }
 
-/// How many widths a border of `style` takes across: its lines and the gaps between them. A
-/// double border is two lines and the gap between them, each as wide as the border's width
-/// (Word draws a double 0.5 pt border as 0.48, 0.51 and 0.48 pt); dashed, dotted and the
-/// other styles of one line take one width (`E-cut-lines-text`, cases 04 to 06). That the
-/// other styles of two lines take three widths and those of three lines five is a
-/// hypothesis until a Word render.
-pub(crate) fn border_lines(style: BorderStyle) -> f64 {
-    match style {
-        BorderStyle::Double
-        | BorderStyle::ThinThickSmallGap
-        | BorderStyle::ThickThinSmallGap
-        | BorderStyle::ThinThickMediumGap
+/// The lines a paragraph's `border` is drawn as, as Word lays them out ([`border_measure`]).
+/// Those of a double border are as wide as the border, and so is the gap between them (Word
+/// draws a double 0.5 pt border as 0.48, 0.51 and 0.48 pt); dashed, dotted and the other
+/// styles of one line take one width (`E-cut-lines-text`, cases 04 to 06). That the borders of
+/// three lines and those of a thin and a wide line are drawn on a paragraph as in a table
+/// ([`strokes`]) is a hypothesis until a Word render (#1029).
+pub(crate) fn border_strokes(border: &Border) -> Strokes {
+    strokes(border, border_measure)
+}
+
+/// How far a paragraph's `border` reaches across: its lines and the gaps between them. That a
+/// border whose lines are not known takes three of its widths where it has two lines and five
+/// where it has three is a hypothesis until a Word render.
+fn border_lines(border: &Border) -> f64 {
+    match border.style() {
+        BorderStyle::ThinThickMediumGap
         | BorderStyle::ThickThinMediumGap
         | BorderStyle::ThinThickLargeGap
         | BorderStyle::ThickThinLargeGap
-        | BorderStyle::DoubleWave => 3.0,
-        BorderStyle::Triple
-        | BorderStyle::ThinThickThinSmallGap
-        | BorderStyle::ThinThickThinMediumGap
-        | BorderStyle::ThinThickThinLargeGap => 5.0,
-        _ => 1.0,
+        | BorderStyle::DoubleWave => border_measure(border.width().0) * 3.0,
+        BorderStyle::ThinThickThinMediumGap | BorderStyle::ThinThickThinLargeGap => {
+            border_measure(border.width().0) * 5.0
+        }
+        _ => border_strokes(border).room(),
     }
 }
 
@@ -761,7 +801,7 @@ mod tests {
                     (&long, None),
                     (&mut fonts, &mut shaper),
                     &location,
-                    None,
+                    (None, Narrower::default()),
                 );
             } else {
                 lay_out(
@@ -833,7 +873,7 @@ mod tests {
                 Pt(30.0),
                 (&mut fonts, &mut shaper),
                 (&location, None),
-                (boxes, false, None),
+                (boxes, None, None),
             );
             assert_eq!(layout.lines.len(), lines, "boxes {boxes}");
         }
@@ -1018,7 +1058,7 @@ mod tests {
                 lay_out_in_cell(
                     &document,
                     (paragraph, None),
-                    Pt(200.0),
+                    (Pt(200.0), Narrower::default()),
                     tools,
                     &location,
                     None,
@@ -1152,7 +1192,7 @@ mod tests {
             let layout = lay_out_in_cell(
                 &document,
                 (paragraph, label.as_ref()),
-                Pt(100.0),
+                (Pt(100.0), Narrower::default()),
                 (&mut fonts, &mut shaper),
                 &location,
                 None,
@@ -1223,7 +1263,7 @@ mod tests {
             let layout = lay_out_in_cell(
                 &document,
                 (&paragraph, label.as_ref()),
-                Pt(200.0),
+                (Pt(200.0), Narrower::default()),
                 (&mut fonts, &mut Shaper::new()),
                 &location,
                 None,
@@ -1367,14 +1407,14 @@ mod tests {
                 (&paragraph, None),
                 (&mut fonts, &mut shaper),
                 &location,
-                None,
+                (None, Narrower::default()),
             );
             let mut count = |width: f64| {
                 let with = (&mut fonts, &mut shaper);
                 lay_out_in_cell(
                     &document,
                     (&paragraph, None),
-                    Pt(width),
+                    (Pt(width), Narrower::default()),
                     with,
                     &location,
                     None,
@@ -1466,9 +1506,23 @@ mod tests {
             let content = (&paragraph, label.as_ref());
             let (mut fonts, mut shaper) = (Fonts::new(&book), Shaper::new());
             let with = (&mut fonts, &mut shaper);
-            let width = content_widths(&document, content, with, &location, None).1;
+            let width = content_widths(
+                &document,
+                content,
+                with,
+                &location,
+                (None, Narrower::default()),
+            )
+            .1;
             let with = (&mut fonts, &mut shaper);
-            let cell = lay_out_in_cell(&document, content, width, with, &location, None);
+            let cell = lay_out_in_cell(
+                &document,
+                content,
+                (width, Narrower::default()),
+                with,
+                &location,
+                None,
+            );
             (width.0, cell.lines.len())
         };
         let (space, tab, bare) = (
@@ -1667,7 +1721,14 @@ mod tests {
                 let paragraph = paragraph.with_props(props);
                 let mut measure = |paragraph: &Paragraph| {
                     let with = (&mut fonts, &mut shaper);
-                    content_widths(&document, (paragraph, None), with, &location, None).1
+                    content_widths(
+                        &document,
+                        (paragraph, None),
+                        with,
+                        &location,
+                        (None, Narrower::default()),
+                    )
+                    .1
                 };
                 let width = measure(&paragraph);
                 // A line that may narrow its spaces takes the room of the spaces it has.
@@ -1678,7 +1739,7 @@ mod tests {
                     let cell = lay_out_in_cell(
                         &document,
                         (&paragraph, None),
-                        width,
+                        (width, Narrower::default()),
                         with,
                         &location,
                         None,
@@ -1820,7 +1881,7 @@ mod tests {
                 (&paragraph, None),
                 (&mut fonts, &mut shaper),
                 &Location::default(),
-                None,
+                (None, Narrower::default()),
             );
             (min.0, max.0)
         };
@@ -1942,7 +2003,7 @@ mod tests {
             (&paragraph, None),
             (&mut fonts, &mut shaper),
             &Location::default(),
-            None,
+            (None, Narrower::default()),
         );
         assert_eq!((min.0, max.0), (24.0, 30.0));
     }

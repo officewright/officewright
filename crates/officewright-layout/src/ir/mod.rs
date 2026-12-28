@@ -36,11 +36,12 @@ mod tests;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use font::{FontDescription, FontDesign};
+pub(crate) use image::Narrower;
 pub use image::{
     AnchorHorizontalAlign, AnchorVerticalAlign, AnchoredObject, Crop, HorizontalAnchor,
     HorizontalPlacement, HorizontalReference, ImageData, ImageFormat, InlineObject, Insets,
-    ObjectContent, Picture, Size, TextBox, TextBoxAnchor, TextBoxFit, VerticalAnchor,
-    VerticalPlacement, VerticalReference, Wrap, WrapPoint, WrapSide,
+    LineRoom, LineRoomWidth, ObjectContent, Picture, Size, TextBox, TextBoxAnchor, TextBoxFit,
+    VerticalAnchor, VerticalPlacement, VerticalReference, Wrap, WrapPoint, WrapSide,
 };
 pub use inline::{BreakClear, BreakKind, Field, FieldCase, FieldKind, Inline, LinkTarget};
 pub use list::{

@@ -4,6 +4,7 @@ use officewright_layout::{LayoutReport, RenderOptions, ReportKind};
 
 use super::embedded_fonts::{font, package_with_body_and_fonts, relationship, truetype};
 use super::*;
+use crate::Compression;
 
 /// Only the fonts the document embeds or the test gives, none of the system's, so that
 /// what the tests see does not depend on the machine.
@@ -227,6 +228,72 @@ fn reports_an_embedded_font_it_cannot_read_once_and_renders_without_it() {
         listed[2..].iter().any(|entry| entry == NO_TEST_FONT),
         "{listed:?}"
     );
+}
+
+#[test]
+fn draws_a_horizontal_rule_in_a_cell_between_its_borders() {
+    // #1064: a rule in a cell of 120 pt with margins of 5.4 pt and triple borders of 3 pt,
+    // whose lines and gaps reach 7.5 pt into the cell. A hypothesis until a Word render.
+    let border = |side: &str| format!(r#"<w:{side} w:val="triple" w:sz="24" w:color="000000"/>"#);
+    let borders = ["top", "left", "bottom", "right", "insideV"].map(border);
+    let cell = |content: &str| {
+        format!(r#"<w:tc><w:tcPr><w:tcW w:w="2400" w:type="dxa"/></w:tcPr>{content}</w:tc>"#)
+    };
+    let rule = r##"<w:p><w:r><w:pict xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office"><v:rect style="width:0;height:1.5pt" o:hrstd="t" o:hr="t" fillcolor="#a0a0a0" stroked="f"/></w:pict></w:r></w:p>"##;
+    let body = format!(
+        r#"<w:tbl><w:tblPr><w:tblBorders>{}</w:tblBorders><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="2400"/><w:gridCol w:w="2400"/></w:tblGrid><w:tr><w:trPr><w:trHeight w:val="600"/></w:trPr>{}{}</w:tr></w:tbl><w:p/><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>"#,
+        borders.concat(),
+        cell(rule),
+        cell("<w:p/>"),
+    );
+    for mode in [12, 14, 15] {
+        let settings = format!(
+            r#"<w:settings xmlns:w="{W}"><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat></w:settings>"#
+        );
+        let document = with_parts(&body, &[("settings", "settings.xml", settings)]);
+        let options = without_system_fonts().with_compression(Compression::None);
+        let (pdf, report) = document.save_pdf_bytes(&options).unwrap();
+        let listed = entries(&report);
+        assert!(
+            !listed.iter().any(|entry| entry.contains("wider than its")),
+            "{mode}: {listed:?}"
+        );
+        let pdf = String::from_utf8_lossy(&pdf);
+        let numbers = |line: &str, operator: &str| -> Vec<f64> {
+            let numbers = line.strip_suffix(operator).unwrap_or_default();
+            let numbers = numbers.split_ascii_whitespace();
+            numbers.map_while(|number| number.parse().ok()).collect()
+        };
+        // The rule's fill (`x y w h re`): where it starts and ends across.
+        let fills = pdf
+            .lines()
+            .filter_map(|line| match numbers(line, " re")[..] {
+                [x, _, width, height] if width > 40.0 && height == 1.5 => Some((x, x + width)),
+                _ => None,
+            });
+        let fills: Vec<(f64, f64)> = fills.collect();
+        let &[(start, end)] = fills.as_slice() else {
+            panic!("{mode}: one rule: {fills:?}");
+        };
+        // The middles of the lines down the page (`x y m`, `x y l`), 3 pt wide: the first
+        // three are the first border's, the next three the second's.
+        let ends = pdf.lines().zip(pdf.lines().skip(1));
+        let down = ends.filter_map(|(from, to)| {
+            match (&numbers(from, " m")[..], &numbers(to, " l")[..]) {
+                (&[x, _], &[other, _]) if x == other => Some(x),
+                _ => None,
+            }
+        });
+        let mut down: Vec<f64> = down.collect();
+        down.sort_by(f64::total_cmp);
+        assert_eq!(down.len(), 9, "{mode}: {down:?}");
+        let (left, right) = (down[2] + 1.5, down[3] - 1.5);
+        assert!((right - left - 105.0).abs() < 0.01, "{mode}: {down:?}");
+        // As wide as the room between them, and from Word 2013 on as the section's text.
+        assert!((start - left).abs() < 0.01, "{mode}: {start} {left}");
+        let wide = if mode == 15 { 451.3 } else { 105.0 };
+        assert!((end - start - wide).abs() < 0.01, "{mode}: {start} {end}");
+    }
 }
 
 #[test]

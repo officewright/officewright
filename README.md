@@ -82,11 +82,12 @@ Rust return it as a report.
 
 The main things not laid out yet:
 
-- in tables: borders of several lines other than double ones (drawn as one line),
-  right-to-left tables, vertical text in cells, the content of a cell merged into the one
-  above, and, across pages, rows that a vertically merged cell ties together and the rows of
-  a table in a table cell, which move whole to the next page (the header rows of such a
-  table are not repeated);
+- in tables: borders of several lines with medium or large gaps, wavy ones, stroked dashes and
+  ones with a relief, and in tables with spacing between their cells all of several lines but
+  double ones (drawn as one line), right-to-left tables, vertical text in cells, the content of
+  a cell merged into the one above, and, across pages, rows that a vertically merged cell ties
+  together and the rows of a table in a table cell, which move whole to the next page (the
+  header rows of such a table are not repeated);
 - floating tables that their page has no room for, that stand in a table cell or have no
   paragraph right after them, or that hold the reference of a footnote, which are laid out in
   the text, and those that may not overlap, which are not moved apart;
@@ -112,8 +113,8 @@ The main things not laid out yet:
   (they start a new one);
 - mirrored margins (even pages take the margins of odd pages) and a gutter at the top (laid
   out on the left), text centred or set at the bottom of its pages (laid out from the top),
-  page borders, paragraph borders in notes, beside a paragraph (`w:bar`) and of several lines
-  other than double ones (drawn as one line), and line numbers;
+  page borders, paragraph borders in notes, beside a paragraph (`w:bar`) and in the styles
+  named above for tables (drawn as one line), and line numbers;
 - the document grid, which sets the line height of many Chinese and Japanese documents;
 - frames and drop caps, and character borders and effects such as emboss, outline,
   shadow, glow, reflection and emphasis marks;
@@ -134,15 +135,13 @@ The main things not laid out yet:
   their check boxes, which are left out, and page numbers in table header rows repeated on later pages or in a table
   row cut across pages, which show the number of one page.
 
-Of this list, the report names everything but table borders of several lines
-([#862](https://github.com/officewright/officewright/issues/862)) and the rows of a table
-in a table cell that move whole to the next page. It also names smaller
-differences that the list leaves out, such as pictures in raised or lowered text, which
-are drawn on the baseline. Comments are left out and tracked changes are shown as
-accepted, as in Word's PDF of a document without markup, except that deleted paragraph
-marks, table rows and table cells stay, so a deleted paragraph leaves an empty line; the
-report names those. DOC and RTF files, and files that need a password to open, cannot be
-opened yet.
+Of this list, the report names everything but the rows of a table in a table cell that move
+whole to the next page. It also names smaller differences that the list leaves out, such as
+pictures in raised or lowered text, which are drawn on the baseline. Comments are left out
+and tracked changes are shown as accepted, as in Word's PDF of a document without markup,
+except that deleted paragraph marks, table rows and table cells stay, so a deleted paragraph
+leaves an empty line; the report names those. DOC and RTF files, and files that need a
+password to open, cannot be opened yet.
 
 From the command line:
 

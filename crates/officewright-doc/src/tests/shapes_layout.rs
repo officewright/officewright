@@ -1081,6 +1081,53 @@ fn makes_a_rule_in_a_table_cell_as_wide_as_the_cell_before_word_2013() {
 }
 
 #[test]
+fn says_how_a_rule_follows_the_room_the_borders_of_its_cell_leave() {
+    // The layout knows how far the borders of a cell reach into it: a rule keeps its place in
+    // the room they leave, and before Word 2013 its share of it, unless it has a width of its
+    // own; from Word 2013 on it follows the text of its section.
+    let mode = |mode: u32| {
+        format!(
+            r#"<w:settings xmlns:w="{W}"><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="{mode}"/></w:compat></w:settings>"#
+        )
+    };
+    let own = |align: &str| format!(r#"o:hrpct="0" {align}"#);
+    use ir::AnchorHorizontalAlign::{Center, Left, Right};
+    use ir::LineRoomWidth::{Own, Room, Section};
+    for (version, follows) in [(12, Room), (14, Room), (15, Section)] {
+        for (attributes, alignment, follows) in [
+            (CENTRE.to_owned(), Center, follows),
+            (RIGHT.to_owned(), Right, follows),
+            (LEFT.to_owned(), Left, follows),
+            (String::new(), Left, follows),
+            (
+                r#"o:hrpct="500" o:hralign="right""#.to_owned(),
+                Right,
+                follows,
+            ),
+            (own(CENTRE), Center, Own),
+        ] {
+            let paragraph = format!("<w:p>{}</w:p>", rule("width:60pt;height:1pt", &attributes));
+            let document = with_parts(
+                &format!("{}<w:p/>{SECTION}", table_of(2880, &paragraph)),
+                &[("settings", "settings.xml", mode(version))],
+            );
+            let translation = translate(&document);
+            let blocks = translation.document().sections()[0].blocks();
+            let ir::Block::Paragraph(paragraph) = &first_cell(&blocks[0])[0] else {
+                panic!("a paragraph");
+            };
+            let [ir::Inline::Object(object)] = paragraph.inlines() else {
+                panic!("one object: {:?}", paragraph.inlines());
+            };
+            let expected = ir::LineRoom::default()
+                .with_alignment(alignment)
+                .with_width(follows);
+            assert_eq!(object.line_room(), Some(expected), "{version} {attributes}");
+        }
+    }
+}
+
+#[test]
 fn takes_the_width_in_a_rule_s_style_only_beside_a_share_of_0() {
     // Word's reference of word-rules/E-rule-cell-width.docx makes rules of 60, 100 and
     // 300 pt without a share as wide as the text (cases 04, 05, 73 and 74). Hypotheses until

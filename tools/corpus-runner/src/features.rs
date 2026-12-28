@@ -39,7 +39,7 @@ pub enum Class {
 /// Words of the messages of `feature-unsupported` entries, each with the required feature
 /// it degrades, or `None` for an entry that degrades none. The first line whose words the
 /// message contains classes it.
-pub const MESSAGES: [(&str, Option<&str>); 160] = [
+pub const MESSAGES: [(&str, Option<&str>); 161] = [
     // Paragraphs: borders and shading (phase 1).
     // Not required of the first release (decided 2026-12-28): phase 1 of the plan names single,
     // thick and double borders only. Outside documents have others: of 2,286,
@@ -113,6 +113,7 @@ pub const MESSAGES: [(&str, Option<&str>); 160] = [
         "header rows of a table in a table cell are not repeated",
         Some("tables"),
     ),
+    ("table borders are not drawn yet", Some("tables")),
     // Fields: PAGE, NUMPAGES and SECTIONPAGES (phase 1), and the formats of numbers.
     // Not required of the first release: numbers in words and ordinals in languages other than
     // English and German, in fields, lists and notes. Phase 1 of the plan names ordinals among
@@ -383,9 +384,16 @@ mod tests {
                 Class::Required("paragraph borders"),
             ),
             (
-                "paragraph borders are not drawn yet in styles other than single, thick and \
-                 double: such a border is drawn as a plain line of its kind",
+                "paragraph borders are not drawn yet in styles other than single, thick, double, \
+                 triple and those of thin and thick lines with small gaps: such a border is \
+                 drawn as a plain line of its kind",
                 Class::NotRequired,
+            ),
+            (
+                "table borders are not drawn yet as Word draws them in styles with medium or \
+                 large gaps, of waves, of stroked dashes or with a relief: such a border is \
+                 drawn as one line of its width",
+                Class::Required("tables"),
             ),
             (
                 "inset and outset borders of a table with spacing between its cells are drawn as \

@@ -56,10 +56,11 @@ use std::ops::Range;
 
 use officewright_core::{Color, Pt};
 
-use super::{Above, Merge, Placed, Prepared, across, border_line, double, inherit};
+use super::{Above, Merge, Placed, Prepared, border_line, inherit};
+use crate::borders;
 use crate::display::{DisplayItem, Point};
 use crate::fonts::Fonts;
-use crate::ir::{Border, BorderSide, Cell, CellBorders};
+use crate::ir::{Border, BorderSide, BorderStyle, Cell, CellBorders};
 
 /// The borders of a box: of the outline of the table, or of the frame of a cell.
 #[derive(Clone, Copy, Default)]
@@ -105,6 +106,21 @@ impl End {
     }
 }
 
+/// Whether a border of `style`, which is drawn as several lines where cells share their borders,
+/// is one line as wide as the border here: what Word draws in a table with spacing is not known
+/// (#1097). A double one is two lines here too.
+pub(super) fn one_line(style: BorderStyle) -> bool {
+    style != BorderStyle::Double
+        && borders::strokes(&Border::default().with_style(style), |width| width).several()
+}
+
+/// The width of a stroke of `border`, if it is a double one.
+fn double(border: Option<&Border>) -> Option<f64> {
+    border
+        .filter(|border| border.style() == BorderStyle::Double)
+        .map(|border| border.width().0)
+}
+
 /// How far each stroke of `border` starts from its outer edge, in widths of a stroke.
 fn strokes(border: &Border) -> &'static [f64] {
     if double(Some(border)).is_some() {
@@ -114,9 +130,13 @@ fn strokes(border: &Border) -> &'static [f64] {
     }
 }
 
-/// How far `border` reaches from its outer edge to its inner one.
+/// How far `border` reaches from its outer edge to its inner one: two lines and the gap between
+/// them for a double one, else one line ([`one_line`]). `officewright-doc` takes the same off the
+/// width of a cell's text (`spaced` in its `layout/table.rs`).
 fn reach(border: Option<Border>) -> f64 {
-    border.as_ref().map_or(0.0, across)
+    border.map_or(0.0, |border| {
+        double(Some(&border)).map_or(border.width().0, |width| width * 3.0)
+    })
 }
 
 /// How far the inner stroke of a double border starts from its outer edge: what is in it, the

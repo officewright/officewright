@@ -6,17 +6,18 @@
 use officewright_core::{Color, PageSize, Pt};
 
 use super::tests::{
-    borders, boxed, cell, document, drawn_lines, fixed_props, glyphs, laid, lines, row, side,
-    squares,
+    SIMPLIFIED, borders, boxed, cell, document, drawn_lines, fixed_props, glyphs, laid, lines, row,
+    rule_in, rule_of, side, squares,
 };
 use super::{Drawn, MAX_COLUMN, report_unsupported};
 use crate::display::DisplayItem;
 use crate::fonts::Fonts;
 use crate::ir::{
-    Block, BorderSide, BorderStyle, Cell, CellBorders, CellMargins, ColorValue, CompatMode,
-    Document, ImageData, ImageFormat, Inline, InlineObject, Insets, Margins, ObjectContent,
-    PageSetup, Paragraph, Picture, PreferredWidth, Row, RowHeight, RunStyleId, Section, Shading,
-    Size, Table, TableAlignment, TableBorders, TableProps, VerticalMerge,
+    AnchorHorizontalAlign, Block, BorderSide, BorderStyle, Cell, CellBorders, CellMargins,
+    ColorValue, CompatMode, Document, ImageData, ImageFormat, Inline, InlineObject, Insets,
+    LineRoomWidth, Margins, ObjectContent, PageSetup, Paragraph, Picture, PreferredWidth, Row,
+    RowHeight, RunStyleId, Section, Shading, Size, Table, TableAlignment, TableBorders,
+    TableLayout, TableProps, VerticalMerge,
 };
 use crate::pages::paginate;
 use crate::report::Location;
@@ -1336,4 +1337,114 @@ fn inset_and_outset_borders_are_reported_where_cells_stand_apart() {
     let without_width = none.1.with_top(side(BorderStyle::Inset, 0.0));
     assert!(reported(1.0, borders(1.0), double).is_empty());
     assert!(reported(1.0, borders(1.0), without_width).is_empty());
+}
+
+/// The entries of the report of a table with spacing of `value` points and the borders
+/// `borders`, whose only cell has borders of its own, `own`.
+fn entries(value: f64, borders: TableBorders, own: CellBorders) -> Vec<String> {
+    let (_, style) = document(CompatMode::Word2013);
+    let rows = vec![row(vec![one(style, "A").with_borders(own)])];
+    let table = table(&[40.0], spaced(value).with_borders(borders), rows);
+    let book = book(vec![minimal()]);
+    let mut fonts = Fonts::new(&book);
+    report_unsupported(&table, &Location::default(), &mut fonts);
+    let report = fonts.into_report();
+    let messages = report.entries().iter().map(|entry| entry.message());
+    messages.map(str::to_owned).collect()
+}
+
+#[test]
+fn a_border_of_several_lines_is_one_line_where_cells_stand_apart_and_reported() {
+    // What Word draws there is not known (#1097): the lines and the places of borders of one
+    // line as wide.
+    let (document, style) = document(CompatMode::Word2013);
+    let of = |kind: BorderStyle| {
+        let line = side(kind, 1.0);
+        let around = TableBorders::default()
+            .with_top(line)
+            .with_start(line)
+            .with_bottom(line)
+            .with_end(line);
+        (around, boxed(line))
+    };
+    let laid_out = |kind: BorderStyle| {
+        let (around, own) = of(kind);
+        let cells = || vec![one(style, "A").with_borders(own), one(style, "A")];
+        let rows = vec![row(cells()), row(cells())];
+        let table = table(&[40.0, 40.0], spaced(3.0).with_borders(around), rows);
+        let (_, bands) = laid(&document, &table, (400.0, &[]));
+        let drawn: Vec<_> = bands.iter().map(drawn_lines).collect();
+        (drawn, texts(&bands), heights(&bands))
+    };
+    let single = laid_out(BorderStyle::Single);
+    let several = [
+        BorderStyle::Triple,
+        BorderStyle::ThinThickSmallGap,
+        BorderStyle::ThickThinSmallGap,
+        BorderStyle::ThinThickThinSmallGap,
+    ];
+    for kind in several {
+        assert_eq!(laid_out(kind), single, "{kind:?}");
+    }
+    let entry = [
+        "table borders are not drawn yet as Word draws them in a table with spacing between its \
+         cells: borders of several lines other than double ones, of waves, of stroked dashes or \
+         with a relief are drawn as one line of their width",
+    ];
+    let none = (TableBorders::default(), CellBorders::default());
+    let relief = [BorderStyle::Inset, BorderStyle::Outset];
+    for kind in several.into_iter().chain(SIMPLIFIED) {
+        let (around, own) = of(kind);
+        if relief.contains(&kind) {
+            // These have an entry of their own.
+            assert_ne!(entries(3.0, around, own), entry, "{kind:?}");
+            assert_eq!(entries(3.0, around, own).len(), 1, "{kind:?}");
+            continue;
+        }
+        assert_eq!(entries(3.0, around, none.1), entry, "{kind:?}");
+        assert_eq!(entries(3.0, none.0, own), entry, "{kind:?}");
+        assert!(entries(0.0, around, own).is_empty(), "{kind:?}");
+    }
+    for kind in [BorderStyle::Single, BorderStyle::Thick, BorderStyle::Double] {
+        let (around, own) = of(kind);
+        assert!(entries(3.0, around, own).is_empty(), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_horizontal_rule_is_as_wide_as_the_text_of_a_cell_that_stands_apart() {
+    // A cell in a column of 200 pt: 191 pt between the gap of 6 pt at the table's edge and half
+    // of the one beside the next cell, 180.2 inside its margins, for which a rule there is given.
+    // The outline and the frames are triple, one line wide here, and the text and the rule start
+    // at the margin whatever the frame is.
+    let blue = Color::rgb(0, 0, 255);
+    let line = side(BorderStyle::Triple, 8.0);
+    for mode in [CompatMode::Word2010, CompatMode::Word2013] {
+        let (document, style) = document(mode);
+        let laid_out = |layout: TableLayout, word: usize, own: CellBorders| {
+            let rule = (
+                AnchorHorizontalAlign::Left,
+                LineRoomWidth::Room,
+                200.0 - 9.0 - 10.8,
+            );
+            let rule = cell(vec![rule_in(style, 180.2, rule, blue)])
+                .with_width(PreferredWidth::Points(Pt(191.0)))
+                .with_borders(own);
+            let rows = vec![row(vec![rule, one(style, &"A".repeat(word))])];
+            let props = spaced(3.0).with_layout(layout);
+            rule_of(&document, &table(&[200.0, 200.0], props, rows), blue)
+        };
+        for own in [CellBorders::default(), boxed(line)] {
+            let ((start, width), columns, past) = laid_out(TableLayout::Fixed, 1, own);
+            assert_eq!(round(columns[0]), 200.0);
+            assert_eq!((round(start), round(width)), (11.4, 180.2), "{mode:?}");
+            assert!(!past);
+            // Beside a long word the column is narrower than the grid says.
+            let ((start, width), columns, past) = laid_out(TableLayout::Autofit, 100, own);
+            assert!(columns[0] < 190.0, "{columns:?}");
+            assert_eq!(round(start), 11.4, "{mode:?}");
+            assert!((width - (columns[0] - 9.0 - 10.8)).abs() < 1e-6, "{mode:?}");
+            assert!(!past);
+        }
+    }
 }

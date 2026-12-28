@@ -17,8 +17,8 @@ use crate::display::{rise_at, room_past_frame};
 use crate::fonts::{Choice, Fonts};
 use crate::ir::{
     Alignment, BreakKind, CompatFlag, CompatMode, Document, Inline, InlineObject, LevelAlignment,
-    LineSpacing, ObjectContent, Paragraph, PositionTab, PositionTabAlignment, PositionTabBase,
-    RunStyle, RunStyleId, TabKind, TabLeader,
+    LineSpacing, Narrower, ObjectContent, Paragraph, PositionTab, PositionTabAlignment,
+    PositionTabBase, RunStyle, RunStyleId, TabKind, TabLeader,
 };
 use crate::itemize::{
     InlinePath, Item, Itemized, TextRun, drawn_size, report_shaped, request, text_metrics,
@@ -479,8 +479,9 @@ pub(crate) struct Input<'p> {
     /// The paragraph's place, for the report.
     pub(crate) location: &'p Location,
     /// Whether the paragraph is in a table cell, which decides what a tab to a stop past
-    /// the end of its line does (see `past_end`).
-    pub(crate) cell: bool,
+    /// the end of its line does (see `past_end`), and how much less room the cell leaves its
+    /// text than its margins do in the grid's columns.
+    pub(crate) cell: Option<Narrower>,
     /// The floating objects its lines go around, if any.
     pub(crate) around: Option<&'p Around<'p>>,
     /// The text boxes its objects show, laid out, in the order of their items: a line is as
@@ -516,6 +517,8 @@ pub(crate) struct Breaker<'p, 'f, 'b> {
     label_shift: Pt,
     /// Whether the paragraph is in a table cell.
     cell: bool,
+    /// How much less room that cell leaves its text than its margins do in the grid's columns.
+    narrower: Narrower,
     /// The floating objects its lines go around, if any.
     around: Option<&'p Around<'p>>,
     /// The text boxes its objects show, laid out.
@@ -577,7 +580,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             overflow_reported: false,
             splice: None,
             label_shift: Pt(0.0),
-            cell,
+            cell: cell.is_some(),
+            narrower: cell.unwrap_or_default(),
             around,
             boxes,
             room: None,
@@ -742,9 +746,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     fn object_size(&self, item: usize, path: &InlinePath) -> (Pt, Pt) {
         match inline_at(self.paragraph.inlines(), path) {
             Some(Inline::Object(object)) => {
-                let size = frame_size(self.boxes, item, object.size());
-                let shown = (object.content(), size);
-                let extent = room_past_frame(self.document, shown, object.effect_extent());
+                let (size, extent) = object.placed(self.narrower);
+                let size = frame_size(self.boxes, item, size);
+                let extent = room_past_frame(self.document, (object.content(), size), extent);
                 (
                     Pt((size.width().0 + extent.left().0 + extent.right().0).max(0.0)),
                     Pt((size.height().0 + extent.top().0 + extent.bottom().0).max(0.0)),
@@ -3737,7 +3741,7 @@ mod tests {
             (&paragraph, None),
             (&mut fonts, &mut shaper),
             &Location::default(),
-            None,
+            (None, Narrower::default()),
         );
         // The narrowest is `ÁÁ` and its hyphen, which was measured.
         assert_eq!((min, max), (Pt(18.0), Pt(24.0)));
@@ -3779,7 +3783,7 @@ mod tests {
             paragraph: &paragraph,
             width: Pt(300.0),
             location: &location,
-            cell: false,
+            cell: None,
             around: None,
             boxes: &[],
             in_box: false,
@@ -5046,7 +5050,7 @@ mod tests {
                 paragraph: &paragraph,
                 width: Pt(30.0),
                 location: &location,
-                cell,
+                cell: cell.then(Narrower::default),
                 around: None,
                 boxes: &[],
                 in_box,
@@ -5079,7 +5083,7 @@ mod tests {
             paragraph: &paragraph,
             width: Pt(100.0),
             location: &location,
-            cell: false,
+            cell: None,
             around: None,
             boxes: &[],
             in_box: false,
