@@ -431,6 +431,8 @@ mod tests {
             // of the other name.
             described("Tahoma", Some("Georgia"), FontDesign::Serif),
             described("Some Corbel", Some("Corbel"), FontDesign::Serif),
+            described("Georgia", None, FontDesign::SansSerif),
+            described("Constantia", None, FontDesign::Monospace),
         ] {
             document.add_font(font);
         }
@@ -444,6 +446,8 @@ mod tests {
             ("Unknown Symbols", "Liberation Sans"),
             ("Tahoma", "Liberation Sans"),
             ("Some Corbel", "Liberation Sans"),
+            ("Georgia", "Liberation Serif"),
+            ("Constantia", "Liberation Serif"),
             // Not in the table: Times New Roman, unless the font is a common one.
             ("Nameless", "Liberation Serif"),
             ("Verdana", "Liberation Sans"),

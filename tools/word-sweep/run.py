@@ -29,7 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sweep  # noqa: E402
 
-FAMILIES = (1, 2, 3, 4)
+FAMILIES = (1, 2, 3, 4, 5, 6, 7, 8)
 
 
 def family(number: int):

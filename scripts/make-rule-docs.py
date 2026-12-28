@@ -467,6 +467,8 @@ class Doc:
     # What the font table says of fonts, as (name, the children of its w:font), or (name, None)
     # for a font the table leaves out; the other fonts the document names get an empty entry.
     font_entries: tuple[tuple[str, str | None], ...] = ()
+    # How Word may squeeze full-width punctuation (w:characterSpacingControl).
+    character_spacing: str = "doNotCompress"
     # The last section's w:sectPr, when it is not sect_pr()'s.
     last_section: str = ""
     # Pictures under word/media/, as (file name, PNG, EMF or WMF bytes); the body, a header,
@@ -15022,7 +15024,7 @@ def settings_xml(doc: Doc) -> str:
         + ("<w:mirrorMargins/>" if doc.mirror_margins else "")
         + '<w:defaultTabStop w:val="720"/>'
         + ("<w:evenAndOddHeaders/>" if doc.even_and_odd_headers else "")
-        + '<w:characterSpacingControl w:val="doNotCompress"/>'
+        + f'<w:characterSpacingControl w:val="{doc.character_spacing}"/>'
         f"{note_settings(doc)}"
         f"<w:compat>{flags}{settings}</w:compat>"
         # The languages and number format are set, so that a re-saved copy that names the
