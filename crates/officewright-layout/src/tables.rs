@@ -1891,18 +1891,14 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// Whether the table is aligned at the start of its column, where its indent counts.
     fn at_start(&self) -> bool {
         !matches!(
-            self.table.props().alignment(),
+            self.alignment(),
             TableAlignment::Center | TableAlignment::End
         )
     }
 
     /// The indent of a table aligned at the start of its column; nothing for another.
     fn start_indent(&self) -> f64 {
-        if self.at_start() {
-            self.table.props().indent().0
-        } else {
-            0.0
-        }
+        if self.at_start() { self.indent() } else { 0.0 }
     }
 
     /// The end margin of the last cell of the first row.

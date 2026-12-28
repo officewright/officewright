@@ -13,9 +13,10 @@ use crate::ir::{
     AnchorHorizontalAlign, AnchorVerticalAlign, Block, Border, BorderSide, Cell, CellMargins,
     ColorValue, CompatMode, Document, DocumentSettings, Field, FieldKind, HeaderFooterSet,
     HorizontalAnchor, HorizontalPlacement, HorizontalReference, Inline, Insets, LineSpacing,
-    Margins, PageSetup, Paragraph, ParagraphBorders, ParagraphProps, Row, RowHeight, RunFonts,
-    RunStyle, RunStyleId, Section, Shading, Spacing, Table, TableAlignment, TableBorders,
-    TableLayout, TablePosition, TableProps, VerticalAnchor, VerticalPlacement, VerticalReference,
+    Margins, PageSetup, Paragraph, ParagraphBorders, ParagraphProps, PreferredWidth, Row,
+    RowHeight, RunFonts, RunStyle, RunStyleId, Section, Shading, Spacing, Table, TableAlignment,
+    TableBorders, TableLayout, TablePosition, TableProps, VerticalAnchor, VerticalPlacement,
+    VerticalReference,
 };
 use crate::ir::{ImageData, ImageFormat, Indent, InlineObject, ObjectContent, Picture, Size};
 use crate::report::{LayoutReport, ReportKind};
@@ -2178,4 +2179,37 @@ fn what_a_table_with_a_position_holds_past_the_page_is_reported_in_the_text_too(
         vec![Section::new(setup()).with_blocks([narrow, line(style, "A")])]
     });
     assert_eq!(reported(&on), 0);
+}
+
+#[test]
+fn neither_its_indent_nor_its_alignment_changes_the_width_of_a_floating_table() {
+    // As wide as the text, 260 pt, so that the room of a table in the text would be 260
+    // less its indent.
+    for mode in [CompatMode::Word2007, CompatMode::Word2013] {
+        let drawn = |change: fn(TableProps) -> TableProps| {
+            let (page, _) = header_page(mode, |style| {
+                let table = table_of(vec![row(style, 40.0)], 100.0, Some(on_page(30.0, 90.0)));
+                let props = table
+                    .props()
+                    .clone()
+                    .with_layout(TableLayout::Autofit)
+                    .with_width(PreferredWidth::Percent(100.0));
+                vec![table.with_props(change(props)).into(), line(style, "A")]
+            });
+            tables(&page)
+        };
+        let plain = drawn(|props| props);
+        assert_eq!(
+            drawn(|props| props.with_indent(Pt(20.0))),
+            plain,
+            "{mode:?}"
+        );
+        assert_eq!(
+            drawn(|props| props.with_indent(Pt(-20.0))),
+            plain,
+            "{mode:?}"
+        );
+        let centred = |props: TableProps| props.with_alignment(TableAlignment::Center);
+        assert_eq!(drawn(centred), plain, "{mode:?}");
+    }
 }
