@@ -2318,8 +2318,8 @@ mod tests {
 
     /// Row 12 classes what the layout says of borders of paragraphs in other styles than
     /// single, thick and double, and of numbers in words and ordinals in other languages than
-    /// English and German, as degrading no required feature. A bar beside the paragraph and a pattern of
-    /// stripes degrade one, and English numbers have no entry.
+    /// English and German, as degrading no required feature. A bar beside the paragraph and a
+    /// pattern of stripes degrade one, and English numbers have no entry.
     #[test]
     fn the_entries_about_border_styles_and_numbers_in_words_are_classed() {
         let classes = |properties: &str, run: &str| -> Vec<features::Class> {

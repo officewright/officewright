@@ -273,7 +273,8 @@ pub fn scan_bytes(bytes: Vec<u8>) -> Result<Scanned, String> {
 
 /// The names of the bookmarks of the package, every alternative of Markup Compatibility
 /// included; `None` when one of its parts cannot be read. The library finds a header or a note
-/// by its relationship, whatever its content type, so every part that may be XML is read.
+/// by its relationship, whatever its content type, so every part whose type ends in `xml` is
+/// read, and every part without a type.
 fn bookmarks(package: &Package, limits: &Limits) -> Option<BTreeSet<String>> {
     let mut found = BTreeSet::new();
     let parts = package.parts().filter(|part| {
@@ -1983,8 +1984,14 @@ pub(crate) mod tests {
         let main = "application/vnd.openxmlformats-officedocument.wordprocessingml";
         let w = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
         let scanned = |kind: &str, part: &str| {
+            let kind = match kind {
+                "" => String::new(),
+                kind => {
+                    format!(r#"<Override PartName="/word/other.xml" ContentType="{kind}"/>"#)
+                }
+            };
             let types = format!(
-                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="{main}.document.main+xml"/><Override PartName="/word/other.xml" ContentType="{kind}"/></Types>"#
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="{main}.document.main+xml"/>{kind}</Types>"#
             );
             let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
             let body = format!(
@@ -2009,6 +2016,7 @@ pub(crate) mod tests {
             ),
             "application/xml",
             "text/XML",
+            "",
         ] {
             assert_eq!(
                 scanned(kind, &header).bookmarks,
