@@ -1229,7 +1229,8 @@ impl Painting<'_, '_, '_> {
         if placed.is_empty() {
             return None;
         }
-        let rise = rise(run, style, self.fonts.face(face).as_deref());
+        let loaded = self.fonts.face(face)?;
+        let rise = rise(run, style, Some(&loaded));
         let origin = Point {
             x: Pt(x),
             y: Pt(baseline - rise),
@@ -1248,7 +1249,7 @@ impl Painting<'_, '_, '_> {
             face,
             size: run.size,
             color,
-            h_scale: f64::from(style.scale()) / 100.0,
+            h_scale: run.h_scale(Some(style), &loaded),
             synthetic_bold: run.synthetic_bold,
             synthetic_italic: run.synthetic_italic,
             typographic_ascent: run.typographic_ascent,
@@ -3130,6 +3131,96 @@ mod tests {
                     .flat_map(|run| &run.clusters)
                     .all(|c| c.text != "\t")
             );
+        }
+    }
+
+    #[test]
+    fn the_missing_glyph_shape_of_east_asian_text_fills_its_cell() {
+        // The shape is half an em wide: stretched to twice its width, the shapes stand edge to
+        // edge, so that the text of the PDF has no gaps, which would read as spaces.
+        let marked = RunStyle::default()
+            .with_size(Pt(10.0))
+            .with_highlight(Some(Color::rgb(255, 255, 0)));
+        let narrow = marked.clone().with_scale(50);
+        let (items, _) = painted(&[marked, narrow], |ids, _| {
+            let inlines = vec![Inline::text("中中", ids[0]), Inline::text("中中", ids[1])];
+            (ParagraphProps::default(), inlines)
+        });
+        let runs = glyph_runs(&items);
+        assert_eq!(runs.len(), 2, "{items:?}");
+        for (run, scale) in runs.iter().zip([2.0, 1.0]) {
+            assert_eq!(run.h_scale, scale);
+            let xs: Vec<f64> = run
+                .clusters
+                .iter()
+                .flat_map(|cluster| &cluster.glyphs)
+                .map(|glyph| glyph.x.0)
+                .collect();
+            assert_eq!(xs, [0.0, 5.0 * scale]);
+        }
+        // The highlight covers the cells' line.
+        let boxes = rects(&items);
+        assert!(!boxes.is_empty(), "{items:?}");
+        for (_, _, height, _) in boxes {
+            assert!((height.0 - 12.96875).abs() < 1e-9, "{height:?}");
+        }
+    }
+
+    #[test]
+    fn a_raised_missing_glyph_shape_fills_the_cell_of_its_own_size() {
+        // The size, 60 %, the rise and the drop are those the font that draws the shape
+        // recommends, as for its letters; the shape is as wide as its cell at that size.
+        let size = RunStyle::default().with_size(Pt(10.0));
+        let raised = size.clone().with_vertical(VerticalPosition::Superscript);
+        let lowered = size.clone().with_vertical(VerticalPosition::Subscript);
+        let (items, _) = painted(&[size, raised, lowered], |ids, _| {
+            let inlines = ids.iter().map(|&id| Inline::text("中中", id)).collect();
+            (ParagraphProps::default(), inlines)
+        });
+        let runs = glyph_runs(&items);
+        assert_eq!(runs.len(), 3, "{items:?}");
+        let baseline = runs[0].origin.y.0;
+        for (run, (size, rise)) in runs.iter().zip([(10.0, 0.0), (6.0, 3.5), (6.0, -1.0)]) {
+            assert_eq!((run.size, run.h_scale), (Pt(size), 2.0));
+            let shift = baseline - run.origin.y.0;
+            assert!((shift - rise).abs() < 1e-9, "{shift}: {run:?}");
+            let xs: Vec<f64> = run
+                .clusters
+                .iter()
+                .flat_map(|cluster| &cluster.glyphs)
+                .map(|glyph| glyph.x.0)
+                .collect();
+            assert_eq!(xs, [0.0, size]);
+        }
+    }
+
+    #[test]
+    fn a_stretched_missing_glyph_shape_keeps_letter_spacing_and_bold() {
+        // At 10 pt a cell is 10 pt wide, 5 pt at half the width: the letter spacing comes
+        // after it, whatever the scale, and bold changes neither.
+        let spaced = RunStyle::default()
+            .with_size(Pt(10.0))
+            .with_letter_spacing(Pt(3.0));
+        for (style, scale, second) in [
+            (spaced.clone(), 2.0, 13.0),
+            (spaced.clone().with_scale(50), 1.0, 8.0),
+            (spaced.clone().with_bold(true), 2.0, 13.0),
+        ] {
+            let (items, _) = painted(std::slice::from_ref(&style), |ids, _| {
+                let inlines = vec![Inline::text("中中", ids[0])];
+                (ParagraphProps::default(), inlines)
+            });
+            let runs = glyph_runs(&items);
+            assert_eq!(runs.len(), 1, "{items:?}");
+            assert_eq!(runs[0].h_scale, scale);
+            assert_eq!(runs[0].synthetic_bold, style.bold());
+            let xs: Vec<f64> = runs[0]
+                .clusters
+                .iter()
+                .flat_map(|cluster| &cluster.glyphs)
+                .map(|glyph| glyph.x.0)
+                .collect();
+            assert_eq!(xs, [0.0, second]);
         }
     }
 

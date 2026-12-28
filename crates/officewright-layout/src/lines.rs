@@ -14,14 +14,16 @@ use crate::breaks::{
     BreakMap, Opportunity, PLACEHOLDER_BREAK, PLACEHOLDER_MARK, PLACEHOLDER_OBJECT, PLACEHOLDER_TAB,
 };
 use crate::display::rise_at;
-use crate::fonts::Fonts;
+use crate::fonts::{Choice, Fonts};
 use crate::ir::{
     Alignment, BreakKind, CompatFlag, CompatMode, Document, Inline, InlineObject, LevelAlignment,
     LineSpacing, ObjectContent, Paragraph, PositionTab, PositionTabAlignment, PositionTabBase,
     RunStyle, RunStyleId, TabKind, TabLeader,
 };
-use crate::itemize::{InlinePath, Item, Itemized, TextRun, drawn_size, report_shaped, request};
-use crate::metrics::{LineMetrics, StandInLine, TypoRule, line_metrics};
+use crate::itemize::{
+    InlinePath, Item, Itemized, TextRun, drawn_size, report_shaped, request, text_metrics,
+};
+use crate::metrics::LineMetrics;
 use crate::report::{Location, ReportKind};
 use crate::shape::{ShapedRun, Shaper, ShapingFace};
 use crate::tabs::{Stop, TabStops};
@@ -601,10 +603,10 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             };
             let face = run.face.and_then(|id| self.fonts.face(id));
             let style = self.document.run_style(run.style);
-            let h_scale = style.map_or(1.0, |style| f64::from(style.scale()) / 100.0);
             let letter_spacing = style.map_or(Pt(0.0), |style| style.letter_spacing());
             scales.push(face.map(|face| Scale {
-                per_unit: run.size.0 / f64::from(face.face().units_per_em().max(1)) * h_scale,
+                per_unit: run.size.0 / f64::from(face.face().units_per_em().max(1))
+                    * run.h_scale(style, &face),
                 letter_spacing,
             }));
         }
@@ -2652,20 +2654,13 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
             .is_some_and(|text| !text.is_empty() && text.chars().all(|ch| ch == '\u{00AD}'))
     }
 
-    /// The vertical metrics of text item `item`: those of its face at the size its
-    /// formatting gives, which small capitals, superscripts and subscripts do not
-    /// change.
+    /// The vertical metrics of text item `item` ([`TextRun::line_metrics`]).
     fn text_metrics(&mut self, item: usize) -> LineMetrics {
         let Some(Item::Text(run)) = self.itemized.items.get(item) else {
             return no_font(Pt(10.0));
         };
-        let (size, line_height) = (run.formatted_size, run.line_height);
-        match run.face.and_then(|id| self.fonts.face(id)) {
-            Some(face) => {
-                line_metrics(face.face(), size, TypoRule::default()).standing_in(line_height, size)
-            }
-            None => no_font(size),
-        }
+        let face = run.face.and_then(|id| self.fonts.face(id));
+        run.line_metrics(face.as_deref())
     }
 
     /// How far the glyphs of text item `item` reach below the line's baseline: the descent
@@ -2685,8 +2680,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         let face = run.face.and_then(|id| self.fonts.face(id));
         drawn_descent(
             &style,
-            (face.as_deref(), run.line_height),
-            (run.size, run.formatted_size),
+            text_metrics(face.as_deref(), run.cell, run.line_height, run.size),
+            face.as_deref(),
+            run.formatted_size,
         )
     }
 
@@ -2694,14 +2690,15 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
     /// baseline, as [`glyph_descent`](Self::glyph_descent) gives it for text of that style.
     fn leader_descent(&mut self, id: RunStyleId) -> f64 {
         let style = self.document.run_style(id).cloned().unwrap_or_default();
-        let (face, formatted, line_height) = self.style_face(id);
+        let (face, formatted, choice) = self.style_face(id);
         let drawn = drawn_size(
             &style,
             formatted,
             false,
             face.as_deref().map(ShapingFace::face),
         );
-        drawn_descent(&style, (face.as_deref(), line_height), (drawn, formatted))
+        let metrics = text_metrics(face.as_deref(), choice.cell, choice.line_height, drawn);
+        drawn_descent(&style, metrics, face.as_deref(), formatted)
     }
 
     /// How far text item `item` is raised (positive) or lowered by its position
@@ -2719,13 +2716,8 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
 
     /// The vertical metrics of text in run style `id`, in the face of its first font.
     fn style_metrics(&mut self, id: RunStyleId) -> LineMetrics {
-        let (face, size, line_height) = self.style_face(id);
-        match face {
-            Some(face) => {
-                line_metrics(face.face(), size, TypoRule::default()).standing_in(line_height, size)
-            }
-            None => no_font(size),
-        }
+        let (face, size, choice) = self.style_face(id);
+        text_metrics(face.as_deref(), choice.cell, choice.line_height, size)
     }
 
     /// The style of the run that holds the inline object `item`, or the paragraph mark's
@@ -2779,12 +2771,9 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
                 .is_some_and(|face| face.face().is_symbol())
     }
 
-    /// The face of run style `id`, chosen as for its text, its size, and the line height of
-    /// the font it stands in for (`Choice::line_height`).
-    fn style_face(
-        &mut self,
-        id: RunStyleId,
-    ) -> (Option<Arc<ShapingFace>>, Pt, Option<StandInLine>) {
+    /// The face of run style `id`, chosen as for its text, its size, and what else was chosen
+    /// with the face.
+    fn style_face(&mut self, id: RunStyleId) -> (Option<Arc<ShapingFace>>, Pt, Choice) {
         let style = self.document.run_style(id).cloned().unwrap_or_default();
         let complex = style.complex_script() || style.rtl();
         let (family, size, bold, italic) = if complex {
@@ -2804,25 +2793,19 @@ impl<'p, 'f, 'b> Breaker<'p, 'f, 'b> {
         };
         let choice = self.fonts.choose(family, bold, italic);
         let face = choice.face.and_then(|id| self.fonts.face(id));
-        (face, size, choice.line_height)
+        (face, size, choice)
     }
 }
 
 /// How far glyphs of `style` and `face` reach below the baseline of their line: the descent
-/// of the face at `drawn`, the size they are drawn at, or that of the font it stands in for
-/// where `line_height` gives it, less their rise, which goes by `formatted`, the size their
-/// formatting gives.
+/// of `metrics`, those of the text at the size it is drawn at, less their rise, which goes by
+/// `formatted`, the size their formatting gives.
 fn drawn_descent(
     style: &RunStyle,
-    (face, line_height): (Option<&ShapingFace>, Option<StandInLine>),
-    (drawn, formatted): (Pt, Pt),
+    metrics: LineMetrics,
+    face: Option<&ShapingFace>,
+    formatted: Pt,
 ) -> f64 {
-    let metrics = face.map_or_else(
-        || no_font(drawn),
-        |face| {
-            line_metrics(face.face(), drawn, TypoRule::default()).standing_in(line_height, drawn)
-        },
-    );
     metrics.descent.0 - rise_at(style, formatted, face)
 }
 
@@ -3735,6 +3718,116 @@ mod tests {
     }
 
     #[test]
+    fn east_asian_text_no_font_has_keeps_the_room_of_an_east_asian_font() {
+        // #893: 10 pt text; each 中 is a cell 1 em wide in a line of 1.297 em, though the
+        // missing-glyph shape of the test font is half an em wide and its line 11.5 pt high.
+        let (layout, _) = lay(text("中中中"), ParagraphProps::default(), 25.0);
+        assert_eq!(widths(&layout), [20.0, 10.0]);
+        for line in &layout.lines {
+            assert!((line.height.0 - 12.96875).abs() < 1e-9, "{line:?}");
+            assert!((line.baseline.0 - 10.078125).abs() < 1e-9, "{line:?}");
+        }
+        // A line that holds text of the test font too reaches as far as the cell does.
+        let (layout, _) = lay(text("A中"), ParagraphProps::default(), 50.0);
+        assert!((layout.lines[0].height.0 - 12.96875).abs() < 1e-9);
+        // A letter the font lacks has no such cell.
+        let (layout, _) = lay(text("BB"), ParagraphProps::default(), 50.0);
+        assert_eq!(widths(&layout), [10.0]);
+        assert!((layout.lines[0].height.0 - 11.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lines_of_a_missing_east_asian_font_are_as_high_as_its_own_whatever_they_hold() {
+        // The room is the font's: Word raises lines of Latin letters in MS Gothic (Word sweep,
+        // family 2). That an empty paragraph in it is as high is a hypothesis.
+        let book = book(vec![crate::testing::with_family(
+            minimal(),
+            "Liberation Serif",
+        )]);
+        for (text, east_asian, height) in [
+            ("A", true, 12.96875),
+            ("B", true, 12.96875),
+            ("", true, 12.96875),
+            ("A", false, 11.5),
+            ("", false, 11.5),
+        ] {
+            let mut document = Document::default();
+            document
+                .add_font(crate::ir::FontDescription::new("MS Gothic").with_east_asian(east_asian));
+            let style = document.add_run_style(
+                RunStyle::default()
+                    .with_fonts(RunFonts::new("MS Gothic"))
+                    .with_size(Pt(10.0)),
+            );
+            let inlines = (!text.is_empty()).then(|| Inline::text(text, style));
+            let paragraph = Paragraph::new(style).with_inlines(inlines);
+            let layout = lay_out(
+                &document,
+                &paragraph,
+                Pt(200.0),
+                &mut Fonts::for_document(&book, &document),
+                &mut Shaper::new(),
+                &Location::default(),
+            );
+            let line = layout.lines.first().expect("a line");
+            assert!((line.height.0 - height).abs() < 1e-9, "{text:?}: {line:?}");
+            // The depth that tells whether the line fits on its page is the same font's.
+            assert_eq!(line.glyph_descent, line.descent, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_superscript_or_subscript_in_a_missing_east_asian_font_leaves_its_line_as_high() {
+        // The line is the missing font's at the size of the text beside it, and the glyphs
+        // reach down as that font's do at the size they are drawn at, 60 % by the font that
+        // draws them, moved by its rise of 3.5 pt and its drop of 1 pt; the dots of a leader
+        // likewise.
+        use crate::ir::VerticalPosition::{Subscript, Superscript};
+        let book = book(vec![crate::testing::with_family(
+            minimal(),
+            "Liberation Serif",
+        )]);
+        let mut document = Document::default();
+        document.add_font(crate::ir::FontDescription::new("MS Gothic").with_east_asian(true));
+        let plain = RunStyle::default()
+            .with_fonts(RunFonts::new("MS Gothic"))
+            .with_size(Pt(10.0));
+        let mark = document.add_run_style(plain.clone());
+        for (vertical, shift) in [(Superscript, 3.5), (Subscript, -1.0)] {
+            let style = document.add_run_style(plain.clone().with_vertical(vertical));
+            for inline in [
+                Inline::text("A", style),
+                Inline::text("中", style),
+                Inline::tab(style),
+            ] {
+                let name = format!("{vertical:?} {inline:?}");
+                let props = ParagraphProps::default().with_tabs([crate::ir::TabStop::default()
+                    .with_position(Pt(40.0))
+                    .with_kind(TabKind::Start)
+                    .with_leader(TabLeader::Dot)]);
+                let paragraph = Paragraph::new(mark)
+                    .with_props(props)
+                    .with_inlines([inline]);
+                let layout = lay_out(
+                    &document,
+                    &paragraph,
+                    Pt(200.0),
+                    &mut Fonts::for_document(&book, &document),
+                    &mut Shaper::new(),
+                    &Location::default(),
+                );
+                let line = layout.lines.first().expect("a line");
+                assert!((line.height.0 - 12.96875).abs() < 1e-9, "{name}: {line:?}");
+                let depth = 6.0 * 74.0 / 256.0 - shift;
+                assert!(
+                    (line.glyph_descent.0 - depth).abs() < 1e-9,
+                    "{name}: {line:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn justification_widens_the_spaces_but_not_a_no_break_space() {
         // "A A A A" joined by a no-break space after the first A: 31.5 pt of 35 pt on the
         // first line. The 3.5 pt go to its two spaces, 1.75 pt each; the no-break space
@@ -4139,6 +4232,134 @@ mod tests {
                 (line.glyph_descent.0 - (height - baseline)).abs() < 1e-9,
                 "{family}: {line:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_line_is_measured_by_the_font_word_has_its_text_in() {
+        // 10 pt text by both rules for missing fonts: the lines of Georgia, 11.361 pt, and
+        // those of an East Asian font, 12.96875 pt, where the test font's own are 11.5 pt.
+        use crate::ir::FontDescription;
+        use crate::testing::{with_code_pages, with_family, with_ideograph};
+        let serif = || with_family(minimal(), "Liberation Serif");
+        let gelasio = || with_ideograph(with_family(minimal(), "Gelasio"));
+        let east_asian = |font: &str, other: Option<&str>| {
+            FontDescription::new(font)
+                .with_east_asian(true)
+                .with_alternative_name(other.map(Into::into))
+        };
+        let (georgia, cell) = (11.361, 12.96875);
+        let cases = [
+            // The font table calls Georgia an East Asian font: its lines are measured.
+            (
+                vec![serif()],
+                Some(east_asian("Georgia", None)),
+                RunFonts::new("Georgia"),
+                "A",
+                georgia,
+            ),
+            // The font that stands in for it is one: its raised lines are not Georgia's.
+            (
+                vec![with_code_pages(serif(), 1 << 17)],
+                None,
+                RunFonts::new("Georgia"),
+                "A",
+                georgia,
+            ),
+            // A missing East Asian font whose other name is Georgia, whichever font there is
+            // for that.
+            (
+                vec![serif()],
+                Some(east_asian("Absent Song", Some("Georgia"))),
+                RunFonts::new("Absent Song"),
+                "A",
+                georgia,
+            ),
+            (
+                vec![gelasio()],
+                Some(east_asian("Absent Song", Some("Georgia"))),
+                RunFonts::new("Absent Song"),
+                "A",
+                georgia,
+            ),
+            // Text in a missing East Asian font that Georgia's stand-in draws, as another font
+            // of the run: Word has it in the East Asian font.
+            (
+                vec![serif(), gelasio()],
+                Some(east_asian("MS Gothic", None)),
+                RunFonts::new("MS Gothic").with_complex_script("Georgia"),
+                "中",
+                cell,
+            ),
+            // Chinese text in Georgia, which no font has: Word has it in an East Asian font.
+            (vec![serif()], None, RunFonts::new("Georgia"), "中", cell),
+            // Liberation Serif as LibreOffice 3 describes it (`tdf103931.docx`), where its twin
+            // is there: the font that draws the text is the one Word has it in.
+            (
+                vec![with_family(minimal(), "Times New Roman")],
+                Some(east_asian("Liberation Serif", Some("Times New Roman"))),
+                RunFonts::new("Liberation Serif"),
+                "A",
+                11.5,
+            ),
+        ];
+        for (case, (faces, description, fonts, typed, height)) in cases.into_iter().enumerate() {
+            let book = book(faces);
+            let mut document = Document::default();
+            if let Some(description) = description {
+                document.add_font(description);
+            }
+            let style =
+                document.add_run_style(RunStyle::default().with_fonts(fonts).with_size(Pt(10.0)));
+            let paragraph = Paragraph::new(style).with_inlines([Inline::text(typed, style)]);
+            let layout = lay_out(
+                &document,
+                &paragraph,
+                Pt(200.0),
+                &mut Fonts::for_document(&book, &document),
+                &mut Shaper::new(),
+                &Location::default(),
+            );
+            let line = layout.lines.first().expect("a line");
+            assert!((line.height.0 - height).abs() < 1e-9, "{case}: {line:?}");
+            assert_eq!(line.glyph_descent, line.descent, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_font_that_is_there_has_its_own_line_whatever_name_it_is_found_by() {
+        // Review of #955: the font table calls Zen Kaku and Zen Kaku Medium East Asian. A font
+        // that has the one as its typographic family name, or is a variable font with the
+        // other as a named instance, is there: 10 pt text has its raised line, 14.96 pt for
+        // the 11.5 pt of the test font with a Japanese code page, as when the document names
+        // it as Word does, not the 12.96875 pt of a font that is missing.
+        use crate::ir::FontDescription;
+        use crate::testing::{with_code_pages, with_instance, with_typographic_family};
+        let japanese = || with_code_pages(minimal(), 1 << 17);
+        let typographic = with_typographic_family(japanese(), "Zen Kaku W4", "Zen Kaku");
+        let variable = with_instance(japanese(), "Zen Kaku", "Medium");
+        for (font, name) in [
+            (typographic.clone(), "Zen Kaku W4"),
+            (typographic, "Zen Kaku"),
+            (variable.clone(), "Zen Kaku"),
+            (variable, "Zen Kaku Medium"),
+        ] {
+            let book = book(vec![font]);
+            let mut document = Document::default();
+            document.add_font(FontDescription::new(name).with_east_asian(true));
+            let style = RunStyle::default().with_fonts(RunFonts::new(name));
+            let style = document.add_run_style(style.with_size(Pt(10.0)));
+            let paragraph = Paragraph::new(style).with_inlines([Inline::text("A", style)]);
+            let layout = lay_out(
+                &document,
+                &paragraph,
+                Pt(200.0),
+                &mut Fonts::for_document(&book, &document),
+                &mut Shaper::new(),
+                &Location::default(),
+            );
+            let line = layout.lines.first().expect("a line");
+            assert!((line.height.0 - 14.96).abs() < 1e-9, "{name}: {line:?}");
         }
     }
 

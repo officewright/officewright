@@ -1067,25 +1067,25 @@
       "text_score": 0.9764
     },
     "tests/corpus/business/form-ec-state-aid-notification-bg.docx": {
-      "line_agreement": 0.9442,
-      "page_break_agreement": 0.5,
-      "ssim_mean": 0.7472,
-      "ssim_min": 0.6016,
-      "text_score": 0.9295
+      "line_agreement": 0.9898,
+      "page_break_agreement": 0.9444,
+      "ssim_mean": 0.9355,
+      "ssim_min": 0.7927,
+      "text_score": 0.9966
     },
     "tests/corpus/business/form-ec-state-aid-notification-de.docx": {
-      "line_agreement": 0.9002,
-      "page_break_agreement": 0.6316,
-      "ssim_mean": 0.7478,
-      "ssim_min": 0.5592,
-      "text_score": 0.9128
+      "line_agreement": 0.9919,
+      "page_break_agreement": 0.9474,
+      "ssim_mean": 0.9304,
+      "ssim_min": 0.6728,
+      "text_score": 0.9912
     },
     "tests/corpus/business/form-ec-state-aid-notification-el.docx": {
-      "line_agreement": 0.8511,
-      "page_break_agreement": 0.1579,
-      "ssim_mean": 0.6811,
-      "ssim_min": 0.5516,
-      "text_score": 0.774
+      "line_agreement": 0.991,
+      "page_break_agreement": 1.0,
+      "ssim_mean": 0.9389,
+      "ssim_min": 0.8724,
+      "text_score": 0.999
     },
     "tests/corpus/business/form-gsa-dira-dias-template.docx": {
       "line_agreement": 0.9366,
@@ -1214,11 +1214,11 @@
       "text_score": 0.999
     },
     "tests/corpus/generated/contract-zh.docx": {
-      "line_agreement": 0.2162,
+      "line_agreement": 0.2973,
       "page_break_agreement": 0.0,
       "ssim_mean": 0.8924,
       "ssim_min": 0.8171,
-      "text_score": 0.6173
+      "text_score": 0.9307
     },
     "tests/corpus/generated/cv-en-academic-open.docx": {
       "line_agreement": 1.0,
@@ -1417,7 +1417,7 @@
       "text_score": 1.0
     },
     "tests/corpus/generated/notice-zh.docx": {
-      "line_agreement": 0.2857,
+      "line_agreement": 0.3571,
       "ssim_mean": 0.9021,
       "ssim_min": 0.9021,
       "text_score": 0.8924
@@ -1578,14 +1578,14 @@
     "tests/corpus/word-rules/E-autospacing-first-14.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9697,
+      "ssim_mean": 0.9844,
       "ssim_min": 0.8332,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-autospacing-first.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9694,
+      "ssim_mean": 0.9841,
       "ssim_min": 0.8322,
       "text_score": 1.0
     },
@@ -1622,8 +1622,8 @@
     "tests/corpus/word-rules/E-barcode-pictures.docx": {
       "line_agreement": 1.0,
       "page_break_agreement": 1.0,
-      "ssim_mean": 0.9475,
-      "ssim_min": 0.9057,
+      "ssim_mean": 0.9858,
+      "ssim_min": 0.9823,
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-bold-italic-missing.docx": {
@@ -2106,11 +2106,11 @@
       "text_score": 1.0
     },
     "tests/corpus/word-rules/E-form-fields.docx": {
-      "line_agreement": 0.5833,
+      "line_agreement": 0.6167,
       "page_break_agreement": 1.0,
       "ssim_mean": 0.9624,
       "ssim_min": 0.894,
-      "text_score": 0.9633
+      "text_score": 1.0
     },
     "tests/corpus/word-rules/E-greek-caps.docx": {
       "line_agreement": 0.9231,
@@ -2119,11 +2119,11 @@
       "text_score": 0.9606
     },
     "tests/corpus/word-rules/E-hangul-break.docx": {
-      "line_agreement": 0.7292,
+      "line_agreement": 0.9167,
       "page_break_agreement": 0.0,
       "ssim_mean": 0.8677,
       "ssim_min": 0.7668,
-      "text_score": 0.4434
+      "text_score": 0.6067
     },
     "tests/corpus/word-rules/E-header-cut-distance.docx": {
       "line_agreement": 1.0,
@@ -2796,8 +2796,8 @@
     },
     "tests/corpus/word-rules/E-paragraph-units-normal.docx": {
       "line_agreement": 0.9,
-      "ssim_mean": 0.8379,
-      "ssim_min": 0.8379,
+      "ssim_mean": 0.949,
+      "ssim_min": 0.949,
       "text_score": 0.9979
     },
     "tests/corpus/word-rules/E-paragraph-units-sizes.docx": {
@@ -2972,17 +2972,17 @@
       "text_score": 0.995
     },
     "tests/corpus/word-rules/E-solidus-break-14.docx": {
-      "line_agreement": 0.9022,
+      "line_agreement": 1.0,
       "page_break_agreement": 0.5,
-      "ssim_mean": 0.9084,
-      "ssim_min": 0.8005,
+      "ssim_mean": 0.9502,
+      "ssim_min": 0.9258,
       "text_score": 0.7652
     },
     "tests/corpus/word-rules/E-solidus-break.docx": {
-      "line_agreement": 0.9022,
+      "line_agreement": 1.0,
       "page_break_agreement": 0.5,
-      "ssim_mean": 0.9086,
-      "ssim_min": 0.801,
+      "ssim_mean": 0.9503,
+      "ssim_min": 0.9262,
       "text_score": 0.7652
     },
     "tests/corpus/word-rules/E-space-before-top-11.docx": {

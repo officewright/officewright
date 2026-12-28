@@ -2016,7 +2016,7 @@ fn drawing_lengths_are_finite_and_sizes_not_negative() {
         let mut document = Document::default();
         let style = document.add_run_style(RunStyle::default());
         let image =
-            document.add_image(ImageData::new(ImageFormat::Other("emf".into()), Vec::new()));
+            document.add_image(ImageData::new(ImageFormat::Other("gif".into()), Vec::new()));
         let object = change(AnchoredObject::new(
             ObjectContent::Picture(Picture::new(image)),
             Size::default(),
