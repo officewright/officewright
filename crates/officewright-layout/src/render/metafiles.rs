@@ -18,8 +18,8 @@ use crate::report::{Location, ReportKind};
 /// is held at once. This much takes up to about 100 MB and 3 seconds.
 const MAX_COST: usize = 1 << 20;
 
-/// What a path costs besides its segments: its settings and its place among what a page draws
-/// take about as much memory and time as this many of them.
+/// What a path costs besides its segments, and a text besides its characters: its settings and
+/// its place among what a page draws take about as much memory and time as this many of them.
 const PATH_COST: usize = 8;
 
 /// The miter limit of every line in a PDF, which officewright-pdf leaves at the default.
@@ -118,8 +118,8 @@ impl Metafiles {
 fn too_many() -> String {
     format!(
         "EMF and WMF pictures past the first {MAX_COST} units of drawing in a document (one \
-         for each line and dash, three for each curve, and {PATH_COST} more for each path) are \
-         drawn as grey boxes"
+         for each line, dash and character, three for each curve, and {PATH_COST} more for each \
+         path and text) are drawn as grey boxes"
     )
 }
 
@@ -132,7 +132,8 @@ fn unsupported(notes: &mut Notes, message: String) {
 }
 
 /// What drawing `step` costs, in points of paths: most of the time goes into writing them and
-/// compressing what is written. A curve has three.
+/// compressing what is written. A curve has three. A text costs its characters, though only
+/// texts that show nothing are gone through: a picture may hold a million of them.
 fn cost(step: &Step) -> usize {
     let points = |segment: &Segment| match segment {
         Segment::Curve(..) => 3,
@@ -142,6 +143,7 @@ fn cost(step: &Step) -> usize {
         Step::Fill { path, .. } => (path, 0),
         Step::Stroke { path, pen, .. } => (path, pen.dashes.len()),
         Step::PushClip { path, .. } => (&**path, 0),
+        Step::Text(text) => return PATH_COST + text.text.chars().count(),
         _ => return 0,
     };
     PATH_COST + dashes + path.segments().iter().map(points).sum::<usize>()
@@ -205,7 +207,9 @@ fn shows_text(step: &Step) -> bool {
         return false;
     };
     let font = &text.font;
-    !text.text.trim().is_empty()
+    // The space of a symbol font is at U+F020.
+    let blank = |ch: char| ch.is_whitespace() || ch == '\u{F020}';
+    !text.text.chars().all(blank)
         || text.background.is_some()
         || font.underline
         || font.strikethrough
@@ -995,9 +999,15 @@ mod tests {
         ] {
             assert_eq!(in_frame(&emf(100, 100, records)), grey_box, "{records:?}");
         }
-        // Spaces that show nothing take nothing away.
-        let (lines, notes) = inside(&[CLEAR, BOX, space]);
-        assert_eq!((lines.len(), notes.len()), (2, 0), "{lines:?} {notes:?}");
+        // Spaces that show nothing take nothing away, those of a symbol font neither.
+        let symbol = font(2 << 24);
+        for records in [
+            &[CLEAR, BOX, space][..],
+            &[CLEAR, BOX, (FONT, &symbol), select, space],
+        ] {
+            let (lines, notes) = inside(records);
+            assert_eq!((lines.len(), notes.len()), (2, 0), "{lines:?} {notes:?}");
+        }
     }
 
     #[test]
@@ -1027,11 +1037,16 @@ mod tests {
     const COST: usize = 10 + 2 * PATH_COST;
 
     #[test]
-    fn paths_cost_their_points_their_dashes_and_their_settings() {
+    fn paths_and_texts_cost_what_drawing_them_takes() {
         let frame = bounds(0.0, 0.0, 10.0, 10.0);
         let pen = pen(0x1_0007, 5, &[10, 5, 20, 5]);
         let dashed = [(PEN, &pen[..]), (SELECT, &[1]), LINE];
         let clipped = [&[(CLIP, &[10, 10, 90, 90][..])], &BOXES[..]].concat();
+        // Two spaces that show nothing, on no background.
+        let spaces = [
+            0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 76, 0, 0, 0, 0, 0, 0, 0x20_0020,
+        ];
+        let spaces = [&[(18, &[1][..]), (TEXT, &spaces[..])], &BOXES[..]].concat();
         // A line of one curve from the corner, with 16-bit points.
         let curve: [(u32, &[i32]); 1] = [(85, &[0, 0, 99, 99, 4, 0, 50, 50 << 16, 50 << 16 | 50])];
         for (records, cost) in [
@@ -1039,6 +1054,7 @@ mod tests {
             (&dashed, 2 + 4 + PATH_COST),
             (&curve, 1 + 3 + PATH_COST),
             (&clipped, 5 + PATH_COST + COST),
+            (&spaces, 2 + PATH_COST + COST),
         ] {
             let mut metafiles = Metafiles::default();
             let [id] = ids();
