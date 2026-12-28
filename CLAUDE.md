@@ -42,7 +42,8 @@ crates/
                         does not read: a face hides it from Skrifa and HarfRust), subsetting for
                         embedding with a check of single glyphs against it (`FontFace::check_subset_glyph`,
                         so that the layout can draw text a damaged face cannot embed with another font),
-                        system font index and font substitution with a report
+                        the box of each glyph's ink where it is drawn (`FontFace::glyph_bounding_box`; not
+                        yet: that of CFF outlines, #997), system font index and font substitution with a report
   officewright-opc      ZIP, XML, OPC packages and Markup Compatibility (ECMA-376 Parts 2 and 3) shared
                         by the OOXML readers; ZIP and XML are our own code, DEFLATE is miniz_oxide
   officewright-metafile  EMF and WMF pictures ([MS-EMF], [MS-WMF]) as steps to draw: paths filled and stroked and
@@ -71,13 +72,17 @@ crates/
                         as Word draws them, and floating tables of the body, headers and
                         footers drawn at their place with the paragraph after them, taking no
                         room, the body's lines from that paragraph on going around them, in the
-                        columns after its own too, and the tables of footnotes and endnotes laid
-                        out in the text, since Word ignores their position;
-                        not yet: a floating table the page of its paragraph has no room for,
+                        columns after its own too, the only floating table of its paragraph cut
+                        where it passes the foot of the body, as Word cuts it, its
+                        paragraph beside the last rows, those that may not overlap
+                        moved apart as Word moves them, and the tables of footnotes
+                        and endnotes laid out in the text, since Word ignores their position;
+                        not yet: a floating table of several that the page of their paragraph
+                        has no room for, one aligned at the foot of the page or the margins,
                         one without such a paragraph, in a table cell or with a footnote's
-                        reference is laid out in the text, floating tables that may not
-                        overlap are not moved apart, rows tied by a vertically merged cell
-                        are not cut, nor a nested
+                        reference is laid out in the text, floating tables of headers and
+                        footers that may not overlap are not moved apart, rows tied by a
+                        vertically merged cell are not cut, nor a nested
                         table's rows inside their lines, a nested table's header rows are not
                         repeated, and a PAGE field in repeated header rows or in a row cut over
                         pages shows the number of one page only),
@@ -92,9 +97,17 @@ crates/
                         returns names (not yet: turned and mirrored EMF and WMF pictures are drawn
                         upright, and text leaves a picture turned by a quarter the room of its
                         upright frame, each reported), EMF and
-                        WMF pictures as the vector graphics officewright-metafile reads in them (a
-                        grey box for one that cannot be read, holds only what is not drawn, or is
-                        past what such pictures may cost a document, each reported), with their
+                        WMF pictures as the vector graphics officewright-metafile reads in them,
+                        their lines and shapes cut at the edge of what shows, and of their text
+                        only the letters whose ink shows in part, so that of what the crop, the
+                        frame or the page hides the PDF holds no more than the ends of lines, half
+                        their width past the edge or 1.4 times that where they are square, the
+                        pointed corners whose tips show, the rest of such letters, and text in a
+                        font with CFF outlines past a side that no crop cuts (#997) (a
+                        grey box for one that cannot be read, holds only what is not drawn, is
+                        past what such pictures may cost a document, or has the edge of a crop
+                        run along a row of text in a font with CFF outlines, whose letters' ink
+                        officewright-font does not find yet (#997), each reported), with their
                         text in the document's fonts, turned as the picture says (a grey box, with
                         the reason in the report, for one whose text cannot all be drawn: text the
                         reader leaves out, right-to-left text, scripts whose letters join, fonts

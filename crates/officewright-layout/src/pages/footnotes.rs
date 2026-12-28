@@ -103,10 +103,11 @@ use officewright_core::Pt;
 use super::columns::{MAX_COLUMN_LAID, NOTE_LAID_SHARE, reaches_into};
 use super::{
     Area, Body, Content, EPSILON, Flowed, FramePart, Page, PageSink, Pager, Walk, drawn, ends_page,
-    last_page_field, layout_cost, page_box, report_glyphs_past_edge, report_list_formats,
-    space_laid_above, stack_space, trailing_space,
+    last_page_field, layout_cost, page_box, report_list_formats, space_laid_above, stack_space,
+    trailing_space,
 };
 use crate::display::{DisplayItem, Float, PageBox, Painting, Point};
+use crate::edges::past_lines;
 use crate::error::Result;
 use crate::fonts::Fonts;
 use crate::ir::{
@@ -125,9 +126,10 @@ use crate::tables::{self, Prepared, Trial, TrialLine};
 const ROOM_STEPS: usize = 32;
 
 /// The most the separators and continuation notices of footnotes and endnotes lay out, by
-/// [`layout_cost`], for each width of a page, and draw, by [`drawn`], or by [`layout_cost`]
-/// where that is more, on every page, all together: one that no longer fits is left out,
-/// which is reported. Every page with notes repeats them, so without it a long one would
+/// [`layout_cost`] or by what keeping the layout takes ([`super::kept`]) where that is more,
+/// for each width of a page, and draw, by [`drawn`], [`layout_cost`] or the characters laid
+/// out, whichever is the most, on every page, all together: one that no longer fits is left
+/// out, which is reported. Every page with notes repeats them, so without it a long one would
 /// cost its length on each (#889). So would the separator of endnotes in every section that
 /// has its notes at its end, where those after the first count too.
 pub(super) const MAX_SEPARATORS: usize = 1 << 20;
@@ -163,6 +165,10 @@ pub(super) struct At {
 /// it is.
 pub(super) struct NoteLayout<'d> {
     pub(super) parts: Vec<(Flowed<'d>, FramePart, f64)>,
+    /// How far down each of `parts` its lines start, and its height after the last: a table
+    /// has its height alone. Every page a note goes on over asks for places in it, so they
+    /// are not added up from its first line each time (#910).
+    lines_down: Vec<Vec<f64>>,
     pub(super) height: f64,
     width: f64,
     cost: usize,
@@ -190,14 +196,10 @@ impl<'d> NoteLayout<'d> {
     /// The top of `at` from the top of the content.
     fn top(&self, at: At) -> f64 {
         match self.parts.get(at.part) {
-            Some((_, FramePart::Paragraph(layout, _), top)) => {
-                let above: f64 = layout
-                    .lines
-                    .iter()
-                    .take(at.line)
-                    .map(crate::lines::Line::advance)
-                    .sum();
-                top + above
+            Some((_, FramePart::Paragraph(..), top)) => {
+                let down = self.lines_down.get(at.part);
+                let line = down.and_then(|down| down.get(at.line).or(down.last()));
+                top + line.copied().unwrap_or(0.0)
             }
             Some((_, FramePart::Table(..) | FramePart::Floating(..), top)) => *top,
             None => self.height,
@@ -210,9 +212,9 @@ impl<'d> NoteLayout<'d> {
             .part
             .checked_sub(1)
             .filter(|_| at.line == 0)
-            .and_then(|before| self.parts.get(before))
+            .and_then(|before| self.parts.get(before).zip(self.lines_down.get(before)))
         {
-            Some((_, laid, top)) => top + laid.height(),
+            Some(((_, _, top), down)) => top + down.last().copied().unwrap_or(0.0),
             None => self.top(at),
         }
     }
@@ -588,13 +590,21 @@ pub(super) type NoteLayouts<'d> = HashMap<NoteId, Vec<Rc<NoteLayout<'d>>>>;
 
 /// The special notes of footnotes and endnotes: those laid out, by the bits of their width;
 /// what they may still lay out and draw, at first what the separators of endnotes in the flow
-/// left of [`MAX_SEPARATORS`]; and what each costs, laid out at a width or drawn on a page:
-/// [`layout_cost`], or the most it has drawn where that is more. None of it is kept at
-/// checkpoints: going back does not undo what was laid out and drawn.
+/// left of [`MAX_SEPARATORS`]; and what each costs. None of it is kept at checkpoints: going
+/// back does not undo what was laid out and drawn.
 pub(super) struct Specials<'d> {
     laid: HashMap<(u64, NoteKind, Special), Rc<NoteLayout<'d>>>,
     budget: usize,
-    costs: HashMap<(NoteKind, Special), usize>,
+    costs: HashMap<(NoteKind, Special), Cost>,
+}
+
+/// What a special note costs: [`layout_cost`], or more where it has shown that it does.
+#[derive(Clone, Copy, Debug, Default)]
+struct Cost {
+    /// Laid out at a width: the most a layout of it takes to keep.
+    laid: usize,
+    /// Drawn on a page: the most characters it has held, or drawn.
+    drawn: usize,
 }
 
 impl<'d> Specials<'d> {
@@ -608,7 +618,14 @@ impl<'d> Specials<'d> {
                 Special::ContinuationNotice,
             ] {
                 let blocks = special.content(document, kind).0;
-                costs.insert((kind, special), layout_cost(document, blocks));
+                let cost = layout_cost(document, blocks);
+                costs.insert(
+                    (kind, special),
+                    Cost {
+                        laid: cost,
+                        drawn: cost,
+                    },
+                );
             }
         }
         Self {
@@ -618,10 +635,9 @@ impl<'d> Specials<'d> {
         }
     }
 
-    /// What `special` costs, unless that is more than is left.
-    fn affordable(&self, special: (NoteKind, Special)) -> Option<usize> {
-        let cost = self.costs.get(&special).copied().unwrap_or(0);
-        (cost <= self.budget).then_some(cost)
+    /// What `special` costs.
+    fn cost(&self, special: (NoteKind, Special)) -> Cost {
+        self.costs.get(&special).copied().unwrap_or_default()
     }
 
     /// The layout of `special` at `width`, if it was laid out.
@@ -873,6 +889,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         // Endnotes may go lower than the body without footnotes under them (`bottom_of`).
         let lowest = self.body_bottom()? - self.notice_room();
         let bottom = self.notes_bottom()?;
+        let beside = self.cut_tables_end();
         let Some(held) = self.area_notes() else {
             return Ok((0, false));
         };
@@ -928,7 +945,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     defer: false,
                     force: false,
                 };
-                let room = bottom - y - below;
+                let room = bottom - (y + below).max(beside);
                 match self.plan(tail.clone(), waiting, room, section, rules)? {
                     Some(plan) if plan.notes.iter().all(PageNote::ends) => tail = plan.tail,
                     Some(_) => return Ok((last - first, breaks)),
@@ -1445,7 +1462,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             }));
         }
         let bottom = self.notes_bottom()? - top;
-        let Some(plan) = self.notes_plan(notes.clone(), bottom - trial.room(), section)? else {
+        let under = trial.room().max(self.cut_tables_end() - top);
+        let Some(plan) = self.notes_plan(notes.clone(), bottom - under, section)? else {
             return Ok(None);
         };
         // The first note that does not end on the page is cut, and those after it go
@@ -1521,8 +1539,8 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     }
 
     /// Puts on the current page `notes`, footnotes of section `section` that no page
-    /// holds yet, referenced by what ends at `end`: whole where they fit, else cut or
-    /// wholly on the next page.
+    /// holds yet, referenced by what ends at `end`: whole where they fit below it and the
+    /// last rows of a cut table it is beside, else cut or wholly on the next page.
     pub(super) fn put_footnotes(
         &mut self,
         notes: Vec<NoteId>,
@@ -1533,7 +1551,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             return Ok(());
         }
         let waiting = self.waiting(notes, section)?;
-        let room = self.notes_bottom()? - end;
+        let room = self.notes_bottom()? - end.max(self.cut_tables_end());
         let tail = self.area_notes().and_then(AreaNotes::tail);
         let rules = Rules {
             defer: true,
@@ -1690,22 +1708,29 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         section: usize,
     ) -> Result<Rc<NoteLayout<'d>>> {
         let width = self.body()?.width.0;
-        let Some(cost) = self.specials.affordable((kind, special)) else {
+        let key = (width.to_bits(), kind, special);
+        let known = self.specials.laid.get(&key);
+        let cost = self.specials.cost((kind, special));
+        // One laid out at this width already costs only what drawing it does.
+        let next = match known {
+            Some(_) => cost.drawn,
+            None => cost.laid.max(cost.drawn),
+        };
+        if next > self.specials.budget {
             report_separators_left_out(self.fonts, kind);
             return Ok(Rc::new(NoteLayout {
                 parts: Vec::new(),
+                lines_down: Vec::new(),
                 height: 0.0,
                 width,
                 cost: 0,
                 number: None,
                 special: None,
             }));
-        };
-        let key = (width.to_bits(), kind, special);
-        if let Some(laid) = self.specials.laid.get(&key) {
+        }
+        if let Some(laid) = known {
             return Ok(Rc::clone(laid));
         }
-        self.specials.budget -= cost;
         let (blocks, field) = special.content(self.document, kind);
         let mut location = Location::default();
         location.push(Step::Field(match kind {
@@ -1717,6 +1742,22 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             special: Some((kind, special)),
             ..self.lay_out_note(blocks, location, section, (None, kind == NoteKind::Endnote))?
         });
+        // What the layout holds, list labels included, and what keeping it takes may be more
+        // than the content costs: they are charged, for this width and from now on.
+        let parts = laid.parts.iter().map(|(_, part, _)| part);
+        let held = parts.clone().map(FramePart::held);
+        let kept = parts.map(FramePart::kept);
+        let shown = Cost {
+            laid: kept.fold(0, usize::saturating_add).max(cost.laid),
+            drawn: held.fold(0, usize::saturating_add).max(cost.drawn),
+        };
+        self.specials.costs.insert((kind, special), shown);
+        // Where what is left does not cover it, its content alone is, so that no other
+        // separator goes with it, and it is not laid out again.
+        let budget = self.specials.budget;
+        self.specials.budget = budget
+            .checked_sub(shown.laid)
+            .unwrap_or_else(|| budget.saturating_sub(cost.laid));
         self.specials.laid.insert(key, Rc::clone(&laid));
         Ok(laid)
     }
@@ -1751,6 +1792,7 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             ..self.field_values(section)
         };
         let mut parts: Vec<(Flowed<'d>, FramePart, f64)> = Vec::new();
+        let mut lines_down = Vec::new();
         let mut height = 0.0;
         for mut part in flowed {
             // Word reads no position of a table in a note (MS-OI29500 §17.4.57(b)).
@@ -1761,10 +1803,22 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             let laid = self.frame_part(&part, &values, width);
             let top = height;
             height += laid.height();
+            lines_down.push(match &laid {
+                FramePart::Paragraph(layout, _) => {
+                    let mut down = 0.0;
+                    let ends = layout.lines.iter().map(|line| {
+                        down += line.advance();
+                        down
+                    });
+                    std::iter::once(0.0).chain(ends).collect()
+                }
+                FramePart::Table(..) | FramePart::Floating(..) => vec![laid.height()],
+            });
             parts.push((part, laid, top));
         }
         Ok(NoteLayout {
             parts,
+            lines_down,
             height,
             width: width.0,
             cost: 0,
@@ -1906,10 +1960,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
     ) -> Option<(Vec<DisplayItem>, Vec<Float>)> {
         let laid_out = match note.special {
             Some((kind, special)) => {
-                let Some(cost) = self.specials.affordable((kind, special)) else {
+                let cost = self.specials.cost((kind, special));
+                if cost.drawn > self.specials.budget {
                     report_separators_left_out(self.fonts, kind);
                     return None;
-                };
+                }
                 Some(((kind, special), cost))
             }
             None => None,
@@ -1917,14 +1972,18 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
         let (mut items, mut floats) = (Vec::new(), Vec::new());
         self.paint_note(note, span, origin, page, (&mut items, &mut floats));
         if let Some((special, cost)) = laid_out {
-            let cost = items
+            let shown = items
                 .iter()
                 .chain(floats.iter().flat_map(|float| &float.items))
                 .map(drawn)
                 .fold(0, usize::saturating_add)
-                .max(cost);
+                .max(cost.drawn);
+            let cost = Cost {
+                drawn: shown,
+                ..cost
+            };
             self.specials.costs.insert(special, cost);
-            let Some(rest) = self.specials.budget.checked_sub(cost) else {
+            let Some(rest) = self.specials.budget.checked_sub(shown) else {
                 report_separators_left_out(self.fonts, special.0);
                 return None;
             };
@@ -2012,19 +2071,14 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                     }
                     painting.paint_with_space_before(lines.clone(), at, space, items);
                     floats.extend(painting.floats);
-                    let drawn = layout.lines.get(lines).unwrap_or(&[]);
-                    report_glyphs_past_edge(
-                        self.fonts,
-                        &part.location,
-                        drawn,
-                        (at.y.0, page.height),
-                    );
+                    let (of, drawn) = ((self.document, *paragraph), (&**layout, lines));
+                    past_lines(of, drawn, at, (page.width, page.height), self.fonts)
+                        .report(self.fonts, &part.location);
                 }
                 (FramePart::Table(drawn, _) | FramePart::Floating(drawn, _), _) => {
                     let mut table = drawn.items.clone();
-                    tables::shift(&mut table, at.x.0, at.y.0);
-                    let ends = (at.y.0, at.y.0 + drawn.height.0);
-                    self.report_column_past_page_edge(&part.location, (ends, &table), &page);
+                    let to = (at, (at.y.0, at.y.0 + drawn.height.0));
+                    self.put_table(&mut table, to, &page, (&part.location, false));
                     items.extend(table);
                 }
                 (FramePart::Paragraph(..), Content::Table(..)) => {}

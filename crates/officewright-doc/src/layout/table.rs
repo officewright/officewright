@@ -856,15 +856,23 @@ fn floats(position: Option<&TablePosition>) -> bool {
 /// Where a floating table is. Without anchors Word measures from the text across and from
 /// the margin down (MS-OI29500 §17.4.57(c)), and always from the left edge (§17.4.57(a));
 /// the text is the column across and the paragraph after the table down. It reads 1 twip
-/// as 0 (§17.4.57(e)). An alignment wins over a distance. Hypotheses, as no reference
+/// as 0 (§17.4.57(e)). An alignment wins over a distance. Word places a `w:tblpX` that is
+/// not 0 one twip left of it, and a `w:tblpY` from the page or the margins one twip above;
+/// a `w:tblpX` of -4 twips is `center` to it and one of -8 `right` (the Word sweep, floating
+/// tables, `S8-0420` and `S8-0421` of its family 8). Hypotheses, as no reference
 /// shows them: down from the text there is none, so that `w:tblpY` counts there, and
 /// `inline` is the top of the paragraph after the table. A negative distance from the text
 /// around the table, which Word does not allow (§17.4.57(d)), the reader does not take.
 fn position(position: &TablePosition, overlap: Option<TableOverlap>) -> ir::TablePosition {
-    let offset = |distance: Option<Pt>| {
-        distance
-            .filter(|distance| (distance.0 - 0.05).abs() > 1e-6)
-            .unwrap_or_default()
+    // In twips, as the file has them.
+    let twips = |distance: Option<Pt>| distance.map_or(0.0, |distance| (distance.0 * 20.0).round());
+    // One twip before the value, but for 0; so 1 twip is 0.
+    let before = |twips: f64| {
+        if twips == 0.0 {
+            Pt(0.0)
+        } else {
+            Pt((twips - 1.0) / 20.0)
+        }
     };
     let across = ir::HorizontalAnchor::default()
         .with_relative_to(match position.horizontal_anchor() {
@@ -880,7 +888,11 @@ fn position(position: &TablePosition, overlap: Option<TableOverlap>) -> ir::Tabl
                 HorizontalAlignment::Inside => ir::AnchorHorizontalAlign::Inside,
                 HorizontalAlignment::Outside => ir::AnchorHorizontalAlign::Outside,
             }),
-            None => ir::HorizontalPlacement::Offset(offset(position.x())),
+            None => match twips(position.x()) {
+                -4.0 => ir::HorizontalPlacement::Align(ir::AnchorHorizontalAlign::Center),
+                -8.0 => ir::HorizontalPlacement::Align(ir::AnchorHorizontalAlign::Right),
+                x => ir::HorizontalPlacement::Offset(before(x)),
+            },
         });
     let reference = match position.vertical_anchor() {
         Some(PositionAnchor::Page) => ir::VerticalReference::Page,
@@ -901,7 +913,11 @@ fn position(position: &TablePosition, overlap: Option<TableOverlap>) -> ir::Tabl
         Some(VerticalAlignment::Outside) => align(ir::AnchorVerticalAlign::Outside),
         None => (
             reference,
-            ir::VerticalPlacement::Offset(offset(position.y())),
+            ir::VerticalPlacement::Offset(match position.y() {
+                // Down from the text the value counts whole, but for 1 twip.
+                y if from_text => y.filter(|_| twips(y) != 1.0).unwrap_or_default(),
+                y => before(twips(y)),
+            }),
         ),
     };
     ir::TablePosition::default()
@@ -918,6 +934,10 @@ fn position(position: &TablePosition, overlap: Option<TableOverlap>) -> ir::Tabl
                 .with_right(position.right_from_text().unwrap_or_default())
                 .with_bottom(position.bottom_from_text().unwrap_or_default()),
         )
+        // Without a distance at a side Word still keeps text 10 twips from the table (the
+        // Word sweep, floating tables, rule b.6). Whether that is the width of the border is
+        // open: every case there has a border of 10 twips.
+        .with_text_gap(Pt(0.5))
         .with_allow_overlap(overlap != Some(TableOverlap::Never))
 }
 

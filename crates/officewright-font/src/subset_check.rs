@@ -13,7 +13,7 @@ use std::ops::Range;
 use std::sync::{Mutex, PoisonError};
 
 use crate::error::{Cause, Error, Result};
-use crate::font::{FontFace, GlyphId};
+use crate::font::{BoundingBox, FontFace, GlyphId};
 use crate::subset::{SubsetBudget, subsetter_table_range};
 
 /// The most components of composite glyphs that the checks of one face follow in all,
@@ -97,6 +97,31 @@ impl SubsetCheck {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let state = state.get_or_insert_with(|| State::new(face, MAX_COMPONENTS));
         state.check(face, glyph.to_u16())
+    }
+
+    /// The box of `glyph` of `face`, which this check belongs to; see
+    /// [`FontFace::glyph_bounding_box`]. It is that of the outlines the subsetter takes.
+    pub(crate) fn bounding_box(&self, face: &FontFace, glyph: GlyphId) -> Option<BoundingBox> {
+        if glyph.to_u16() >= face.glyph_count() {
+            return None;
+        }
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = state.get_or_insert_with(|| State::new(face, MAX_COMPONENTS));
+        let tables = state.face.as_ref().ok()?;
+        let entry = tables.glyf.as_ref()?.entry(face.data(), glyph.to_u16())?;
+        if entry.is_empty() {
+            return Some(BoundingBox::default());
+        }
+        // After the number of contours.
+        let edge = |n: usize| i16_at(entry, 2 + 2 * n);
+        let moved = tables.moved(face.data(), glyph.to_u16())?;
+        let across = |n: usize| i16::try_from(i32::from(edge(n)?) + moved).ok();
+        Some(BoundingBox::new([
+            across(0)?,
+            edge(1)?,
+            across(2)?,
+            edge(3)?,
+        ]))
     }
 }
 
@@ -642,17 +667,8 @@ impl Tables {
     /// Fails where the subsetter cannot read the `hmtx` entry or the `post` glyph name
     /// index of `glyph`, with the reason.
     fn metrics(&self, data: &[u8], glyph: u16) -> std::result::Result<(), String> {
-        if let Some(Hmtx { hmtx, metrics }) = &self.hmtx {
-            let hmtx = data.get(hmtx.clone()).unwrap_or_default();
-            let (glyph, metrics) = (usize::from(glyph), usize::from(*metrics));
-            // An advance width and a left side bearing for the first glyphs, then a left
-            // side bearing alone.
-            let (at, len) = if glyph < metrics {
-                (glyph * 4, 4)
-            } else {
-                (metrics * 4 + (glyph - metrics) * 2, 2)
-            };
-            if hmtx.len() < at + len {
+        if let Some(hmtx) = &self.hmtx {
+            if hmtx.side_bearing(data, glyph).is_none() {
                 return Err("it has no entry in the hmtx table".to_owned());
             }
         }
@@ -664,6 +680,58 @@ impl Tables {
             }
         }
         Ok(())
+    }
+
+    /// How far to the right of where its `glyf` entry has it the outline of `glyph` is drawn:
+    /// so far that its left edge is at its left side bearing, or as far as that component goes
+    /// whose metrics the glyph takes (`USE_MY_METRICS`; the last one that says so). `None`
+    /// where an entry cannot be read, and past [`MAX_METRICS_COMPONENTS`].
+    fn moved(&self, data: &[u8], mut glyph: u16) -> Option<i32> {
+        const USE_MY_METRICS: u16 = 0x0200;
+        let (glyf, hmtx) = (self.glyf.as_ref()?, self.hmtx.as_ref()?);
+        let mut left = MAX_METRICS_COMPONENTS;
+        loop {
+            let entry = glyf.entry(data, glyph)?;
+            let (contours, edge) = if entry.is_empty() {
+                (0, 0)
+            } else {
+                (i16_at(entry, 0)?, i16_at(entry, 2)?)
+            };
+            let mut metrics = None;
+            let mut next = (contours < 0).then_some(10);
+            while let Some(at) = next {
+                left = left.checked_sub(1)?;
+                let component = Component::read(entry, at)?;
+                if component.flags & USE_MY_METRICS != 0 {
+                    metrics = Some(component.glyph);
+                }
+                next = component.next;
+            }
+            match metrics {
+                Some(component) => glyph = component,
+                None => return Some(i32::from(hmtx.side_bearing(data, glyph)?) - i32::from(edge)),
+            }
+        }
+    }
+}
+
+/// The most components [`Tables::moved`] reads for a glyph. Real glyphs have a few; a damaged
+/// one could name itself, or have as many as the file is long.
+const MAX_METRICS_COMPONENTS: u32 = 1024;
+
+impl Hmtx {
+    /// The left side bearing of `glyph`, `None` where its entry is not in the table whole.
+    fn side_bearing(&self, data: &[u8], glyph: u16) -> Option<i16> {
+        let hmtx = data.get(self.hmtx.clone()).unwrap_or_default();
+        let (glyph, metrics) = (usize::from(glyph), usize::from(self.metrics));
+        // An advance width and a left side bearing for the first glyphs, then a left side
+        // bearing alone.
+        let at = if glyph < metrics {
+            glyph * 4 + 2
+        } else {
+            metrics * 4 + (glyph - metrics) * 2
+        };
+        i16_at(hmtx, at)
     }
 }
 
@@ -738,26 +806,30 @@ impl Glyf {
 
 #[cfg(test)]
 thread_local! {
-    /// How many components [`composite_components`] and [`closure_components`] have read
+    /// How many components [`Component::read`] and [`closure_components`] have read
     /// on this thread, for the tests that bound the work of the checks.
     static COMPONENTS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The components of a composite glyph description, read as the subsetter's
-/// `remap_component_glyph` (`src/glyf.rs`) reads it, `None` where it fails.
-fn composite_components(entry: &[u8]) -> Option<Vec<u16>> {
-    const ARG_1_AND_2_ARE_WORDS: u16 = 0x0001;
-    const WE_HAVE_A_SCALE: u16 = 0x0008;
-    const MORE_COMPONENTS: u16 = 0x0020;
-    const WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040;
-    const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
-    // numberOfContours and the bounding box.
-    let mut at = 10;
-    entry.get(..at)?;
-    let mut components = Vec::new();
-    loop {
+/// A component of a composite glyph description.
+struct Component {
+    flags: u16,
+    glyph: u16,
+    /// Where the next one starts in the entry, if there is one.
+    next: Option<usize>,
+}
+
+impl Component {
+    /// The component at byte `at` of `entry`, read as the subsetter's `remap_component_glyph`
+    /// (`src/glyf.rs`) reads it, `None` where it fails.
+    fn read(entry: &[u8], mut at: usize) -> Option<Self> {
+        const ARG_1_AND_2_ARE_WORDS: u16 = 0x0001;
+        const WE_HAVE_A_SCALE: u16 = 0x0008;
+        const MORE_COMPONENTS: u16 = 0x0020;
+        const WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040;
+        const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
         let flags = u16_at(entry, at)?;
-        components.push(u16_at(entry, at + 2)?);
+        let glyph = u16_at(entry, at + 2)?;
         #[cfg(test)]
         COMPONENTS_READ.with(|read| read.set(read.get() + 1));
         at += 4;
@@ -777,11 +849,26 @@ fn composite_components(entry: &[u8]) -> Option<Vec<u16>> {
         };
         // The arguments and the scale are read whole.
         entry.get(..at)?;
-        if flags & MORE_COMPONENTS == 0 {
-            // The instructions after the last component are copied as they are.
-            return Some(components);
-        }
+        Some(Self {
+            flags,
+            glyph,
+            next: (flags & MORE_COMPONENTS != 0).then_some(at),
+        })
     }
+}
+
+/// The components of a composite glyph description, `None` where one cannot be read.
+fn composite_components(entry: &[u8]) -> Option<Vec<u16>> {
+    // After numberOfContours and the bounding box. The instructions after the last component
+    // are copied as they are.
+    let mut next = Some(10);
+    let mut components = Vec::new();
+    while let Some(at) = next {
+        let component = Component::read(entry, at)?;
+        components.push(component.glyph);
+        next = component.next;
+    }
+    Some(components)
 }
 
 /// The components of a composite glyph description as the subsetter's closure reads them
@@ -886,6 +973,133 @@ mod tests {
         assert_eq!(checks, vec![Ok(()); 5]);
         let checks = subset_checks(&with_glyphs(&glyph_entries()).build());
         assert_eq!(checks, vec![Ok(()); 5]);
+    }
+
+    #[test]
+    fn gives_the_box_of_each_glyph_as_its_entry_does() {
+        let sound = [
+            Some([50, 0, 450, 700]),
+            // The space draws nothing.
+            Some([0; 4]),
+            Some([0, 0, 600, 700]),
+            Some([100, 600, 250, 750]),
+            Some([0, 0, 600, 850]),
+            // Past the last glyph.
+            None,
+        ];
+        assert_eq!(boxes(TestFont::new("Check Sans").build()), sound);
+        let side_bearings = hmtx();
+        let short = font_of(&even_entries(), true).with_table(b"hmtx", side_bearings);
+        assert_eq!(boxes(short.build()), sound);
+        // An entry that ends in the box.
+        let mut entries = glyph_entries();
+        entries[3].truncate(9);
+        let cut = boxes(with_glyphs(&entries).build());
+        assert_eq!((cut[2], cut[3]), (sound[2], None));
+    }
+
+    /// The boxes of the glyphs of the font `data`, and of the one past its last.
+    fn boxes(data: Vec<u8>) -> Vec<Option<[i16; 4]>> {
+        let face = FontFace::from_bytes(data, 0).unwrap();
+        let glyphs = 0..=face.glyph_count();
+        let boxes = glyphs.map(|glyph| face.glyph_bounding_box(GlyphId::new(glyph)));
+        boxes
+            .map(|found| found.map(|b| [b.x_min(), b.y_min(), b.x_max(), b.y_max()]))
+            .collect()
+    }
+
+    /// An `hmtx` table of these left side bearings, the last `alone` of them without widths, and
+    /// its `hhea`.
+    fn bearings(all: [i16; 5], alone: usize) -> [(&'static [u8; 4], Vec<u8>); 2] {
+        let metrics = all.len() - alone;
+        let mut table = Vec::new();
+        for (glyph, bearing) in all.iter().enumerate() {
+            if glyph < metrics {
+                table.extend_from_slice(&500u16.to_be_bytes());
+            }
+            table.extend_from_slice(&bearing.to_be_bytes());
+        }
+        let mut hhea = hhea();
+        let at = hhea.len() - 2;
+        hhea[at..].copy_from_slice(&u16::try_from(metrics).unwrap().to_be_bytes());
+        [(b"hmtx", table), (b"hhea", hhea)]
+    }
+
+    #[test]
+    fn gives_the_box_of_a_glyph_at_its_left_side_bearing() {
+        let with = |entries: &[Vec<u8>], all, alone| {
+            let [(hmtx, bearings), (hhea, metrics)] = bearings(all, alone);
+            let font = with_glyphs(entries)
+                .with_table(hmtx, bearings)
+                .with_table(hhea, metrics);
+            boxes(font.build())
+        };
+        let entries = glyph_entries();
+        for alone in [0, 1, 3] {
+            let found = with(&entries, [60, 5, -30, 100, 7], alone);
+            let moved = [
+                Some([60, 0, 460, 700]),
+                // Nothing is moved where nothing is drawn.
+                Some([0; 4]),
+                Some([-30, 0, 570, 700]),
+                Some([100, 600, 250, 750]),
+                // Not as its components, whose metrics it does not take.
+                Some([7, 0, 607, 850]),
+                None,
+            ];
+            assert_eq!(found, moved, "{alone}");
+        }
+        // `Á` with the metrics of its `A`, of its acute, of both, where the last one counts, and of
+        // a component that takes those of the space, which has no box to be moved.
+        let flagged = |first: bool, second: bool, component: u16| {
+            let mut entries = entries.clone();
+            let entry = &mut entries[4];
+            let at = entry.len() - 8;
+            entry[10] |= if first { 0x02 } else { 0 };
+            entry[at] |= if second { 0x02 } else { 0 };
+            entry[at + 2..at + 4].copy_from_slice(&component.to_be_bytes());
+            entries
+        };
+        let bearings = [60, 5, -30, 120, 7];
+        for (first, second, component, left) in [
+            (true, false, 3, Some(-30)),
+            (false, true, 3, Some(20)),
+            (true, true, 3, Some(20)),
+            (false, true, 1, Some(5)),
+            // Itself, without an end, and a glyph that the font does not have.
+            (false, true, 4, None),
+            (false, true, 9, None),
+        ] {
+            let found = with(&flagged(first, second, component), bearings, 0)[4];
+            assert_eq!(found, left.map(|x| [x, 0, x + 600, 850]), "{component}");
+        }
+        // Farther than font units reach.
+        let far = with(&entries, [0, 0, i16::MAX, 0, i16::MIN], 0);
+        assert_eq!((far[2], far[4]), (None, Some([i16::MIN, 0, -32168, 850])));
+        // A component that is cut off.
+        let mut cut = entries.to_vec();
+        cut[4].pop();
+        assert_eq!(with(&cut, bearings, 0)[4], None);
+    }
+
+    #[test]
+    fn reads_few_components_for_the_place_of_a_glyph() {
+        let most = usize::try_from(MAX_METRICS_COMPONENTS).unwrap();
+        for (components, found) in [(most, true), (most + 1, false), (100_000, false)] {
+            let mut entries = glyph_entries().to_vec();
+            entries[4] = composite_of(&vec![2; components]);
+            let face = FontFace::from_bytes(with_glyphs(&entries).build(), 0).unwrap();
+            // The first question finds the tables, which reads every composite once.
+            face.glyph_bounding_box(GlyphId::new(2));
+            let before = COMPONENTS_READ.with(std::cell::Cell::get);
+            let around = face.glyph_bounding_box(GlyphId::new(4));
+            let read = COMPONENTS_READ.with(std::cell::Cell::get) - before;
+            assert_eq!(
+                (around.is_some(), read),
+                (found, most as u64),
+                "{components}"
+            );
+        }
     }
 
     #[test]

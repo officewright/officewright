@@ -26,6 +26,7 @@ use crate::ir::{
 };
 use crate::itemize::{FieldValues, Item};
 use crate::lists::Label;
+use crate::pages;
 use crate::paragraph::{self, ParagraphLayout};
 use crate::report::{Location, ReportKind, Step};
 use crate::shape::Shaper;
@@ -94,6 +95,9 @@ pub(crate) type Measured = HashMap<usize, (f64, f64)>;
 pub(crate) struct Drawn {
     pub(crate) height: Pt,
     pub(crate) items: Vec<DisplayItem>,
+    /// The characters the cells' paragraphs hold laid out ([`pages::held`]), set where a
+    /// table is laid out whole, as headers, footers and notes lay one out.
+    pub(crate) held: usize,
 }
 
 /// Where a band of a table laid out whole ([`Prepared::whole`]) ends: after how many of
@@ -647,11 +651,15 @@ impl<'d, 'l> Prepared<'d, 'l> {
     /// at the column's start edge.
     pub(crate) fn band(&self, band: usize, context: &mut Context<'d, '_, '_>) -> Drawn {
         let mut laid = self.lay_out(band, context);
+        let held = laid.held();
         let above = band.checked_sub(1).and_then(|above| self.last_row(above));
         self.put_under(&mut laid, above);
         let mut redraw = usize::MAX;
-        self.piece(&mut laid, (None, &mut redraw), (true, false), context)
-            .map_or_else(Drawn::default, |piece| piece.drawn)
+        let mut drawn = self
+            .piece(&mut laid, (None, &mut redraw), (true, false), context)
+            .map_or_else(Drawn::default, |piece| piece.drawn);
+        drawn.held = held;
+        drawn
     }
 
     /// Lays out every band, one under the other, with where each of them ends.
@@ -663,6 +671,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             shift(&mut next.items, 0.0, drawn.height.0);
             drawn.height = Pt(drawn.height.0 + next.height.0);
             drawn.items.extend(next.items);
+            drawn.held = drawn.held.saturating_add(next.held);
             let closing = if band + 1 < self.bands.len() {
                 self.closing(band, context.fonts)
             } else {
@@ -689,6 +698,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         };
         let mut cells = Vec::new();
         let mut continued = Vec::new();
+        let mut measured_only: usize = 0;
         for row in rows.clone() {
             let mut laid = Vec::new();
             let placed_cells = self.rows.get(row).into_iter().flatten();
@@ -732,6 +742,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
                                 context,
                             );
                             line = line.max(measured.first_line());
+                            measured_only = measured_only.saturating_add(measured.held());
                         }
                         None
                     }
@@ -745,6 +756,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             rows,
             cells,
             continued,
+            measured_only,
             put: None,
             above: Above::default(),
         }
@@ -928,6 +940,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
             drawn: Drawn {
                 height: Pt(bottom),
                 items,
+                held: 0,
             },
             done,
         })
@@ -1168,6 +1181,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         Drawn {
             height: Pt(height),
             items,
+            held: 0,
         }
     }
 
@@ -1486,6 +1500,7 @@ impl<'d, 'l> Prepared<'d, 'l> {
         Drawn {
             height: Pt(bottom),
             items,
+            held: 0,
         }
     }
 
@@ -2455,6 +2470,9 @@ pub(crate) struct LaidBand<'d> {
     /// into the cells above, of their own content with their margins, which is not
     /// drawn; 0 for other rows.
     continued: Vec<f64>,
+    /// The characters those cells hold laid out ([`LaidCell::held`]), which cost as much to
+    /// lay out as those drawn.
+    measured_only: usize,
     /// The height of the pieces of its row already put on pages, below their top
     /// borders; `None` while none is.
     put: Option<f64>,
@@ -2486,9 +2504,36 @@ impl LaidBand<'_> {
     pub(crate) fn started(&self) -> bool {
         self.put.is_some()
     }
+
+    /// The characters its cells hold laid out ([`LaidCell::held`]), those of cells that are
+    /// only measured included.
+    fn held(&self) -> usize {
+        self.cells
+            .iter()
+            .flatten()
+            .flatten()
+            .map(LaidCell::held)
+            .fold(self.measured_only, usize::saturating_add)
+    }
 }
 
 impl LaidCell<'_> {
+    /// The characters its paragraphs hold laid out ([`pages::held`]), those of nested tables
+    /// included.
+    fn held(&self) -> usize {
+        self.content
+            .parts
+            .iter()
+            .map(|part| match part {
+                Part::Paragraph { layout, .. } => pages::held(layout),
+                Part::Table { bands, .. } => bands
+                    .iter()
+                    .map(|band| band.held)
+                    .fold(0, usize::saturating_add),
+            })
+            .fold(0, usize::saturating_add)
+    }
+
     /// The height the cell takes whole, with its margins.
     fn height(&self) -> f64 {
         self.margins.top().0 + self.content.height + self.margins.bottom().0
@@ -2946,6 +2991,7 @@ impl<'d> Stacked<'d> {
         Drawn {
             height: Pt(height),
             items,
+            held: 0,
         }
     }
 }
@@ -3668,26 +3714,31 @@ pub(crate) fn border_line(
 
 /// Moves `items` by `dx` across and `dy` down.
 pub(crate) fn shift(items: &mut [DisplayItem], dx: f64, dy: f64) {
+    for item in items {
+        move_item(item, dx, dy);
+    }
+}
+
+/// Moves `item` by `dx` across and `dy` down.
+pub(crate) fn move_item(item: &mut DisplayItem, dx: f64, dy: f64) {
     let moved = |point: &mut Point| {
         point.x = Pt(point.x.0 + dx);
         point.y = Pt(point.y.0 + dy);
     };
-    for item in items {
-        match item {
-            DisplayItem::Glyphs(run) | DisplayItem::Leader(LeaderItem { run, .. }) => {
-                moved(&mut run.origin);
-            }
-            DisplayItem::Rect { at, .. } => moved(at),
-            DisplayItem::Line(line) => {
-                moved(&mut line.from);
-                moved(&mut line.to);
-            }
-            DisplayItem::Image(image) => moved(&mut image.at),
-            DisplayItem::PushClip { at, .. }
-            | DisplayItem::Link { at, .. }
-            | DisplayItem::Destination { at, .. } => moved(at),
-            DisplayItem::PopClip => {}
+    match item {
+        DisplayItem::Glyphs(run) | DisplayItem::Leader(LeaderItem { run, .. }) => {
+            moved(&mut run.origin);
         }
+        DisplayItem::Rect { at, .. } => moved(at),
+        DisplayItem::Line(line) => {
+            moved(&mut line.from);
+            moved(&mut line.to);
+        }
+        DisplayItem::Image(image) => moved(&mut image.at),
+        DisplayItem::PushClip { at, .. }
+        | DisplayItem::Link { at, .. }
+        | DisplayItem::Destination { at, .. } => moved(at),
+        DisplayItem::PopClip => {}
     }
 }
 
