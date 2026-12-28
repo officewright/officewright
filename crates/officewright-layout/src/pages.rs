@@ -2474,50 +2474,12 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                         .to_owned(),
                 );
             }
-            let lines = &layout.lines;
-            let count = lines.len();
-            if fit == rest || (breaks && fit > 0) {
-                self.put(
-                    index,
-                    (flowed, paragraph, neighbours),
-                    layout,
-                    first..first + fit,
-                    top,
-                    (tables.take(), std::mem::take(&mut places)),
-                )?;
-                first_place.get_or_insert(here);
-                first += fit;
-                let ends = first
-                    .checked_sub(1)
-                    .and_then(|last| lines.get(last))
-                    .and_then(|line| Break::after(line.end));
-                let area = self.pages.last_mut().and_then(|page| page.areas.last_mut());
-                if let (Some(Break::Area), Some(area)) = (ends, area) {
-                    area.broken = true;
-                }
-                if first == count {
-                    if ends.is_some() {
-                        self.report_mark_after_break(flowed);
-                    }
-                    return Ok(Some((first_place.unwrap_or(here), ends)));
-                }
-                // A page break inside the paragraph: the rest on the next page. After a
-                // column break, or before the lines a chain takes on, in the next area.
-                match ends {
-                    Some(Break::Page) => self.new_page(flowed.section)?,
-                    Some(Break::Area) | None => self.next_area(flowed.section)?,
-                }
-                continue;
-            }
-            // The paragraph does not fit: split it, or move it (`lines_taken`).
-            let take = lines_taken(
-                (fit, breaks, rest),
-                (first, keep_lines, widow_control, bare),
-            );
-            if take == 0 {
+            // It does not fit, and none of it stays.
+            if taken == 0 {
                 self.next_area(flowed.section)?;
                 continue;
             }
+            let lines = &layout.lines;
             // Nothing moved it further, and no line fits: the first, all the same.
             if fit == 0 && fitting(lines, first, top, bottom).0 == 0 {
                 self.fonts.report_once(
@@ -2530,16 +2492,33 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
                 index,
                 (flowed, paragraph, neighbours),
                 layout,
-                first..first + take,
+                first..first + taken,
                 top,
-                (tables.take(), places),
+                (tables.take(), std::mem::take(&mut places)),
             )?;
             first_place.get_or_insert(here);
-            first += take;
-            if first == count {
-                return Ok(Some((first_place.unwrap_or(here), None)));
+            first += taken;
+            let ends = first
+                .checked_sub(1)
+                .and_then(|last| lines.get(last))
+                .and_then(|line| Break::after(line.end));
+            let area = self.pages.last_mut().and_then(|page| page.areas.last_mut());
+            if let (Some(Break::Area), Some(area)) = (ends, area) {
+                area.broken = true;
             }
-            self.next_area(flowed.section)?;
+            if first == lines.len() {
+                if ends.is_some() {
+                    self.report_mark_after_break(flowed);
+                }
+                return Ok(Some((first_place.unwrap_or(here), ends)));
+            }
+            // A page break inside the paragraph: the rest on the next page. After a column
+            // break, before the lines a chain takes on, or where no more of it fits, in the
+            // next area.
+            match ends {
+                Some(Break::Page) => self.new_page(flowed.section)?,
+                Some(Break::Area) | None => self.next_area(flowed.section)?,
+            }
         }
     }
 

@@ -16,10 +16,10 @@ use crate::fonts::Fonts;
 use crate::ir::{
     AnchoredObject, Block, Border, BorderStyle, BreakClear, Cell, Columns, CompatFlag, CompatMode,
     Document, DocumentSettings, Field, FieldKind, HorizontalAnchor, HorizontalPlacement,
-    HorizontalReference, ImageData, ImageFormat, Inline, LineSpacing, NotePosition, NoteProps,
-    NumberFormat, ObjectContent, PageNumbering, PageSetup, ParagraphBorders, ParagraphProps,
-    Picture, Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size, Spacing, Table,
-    VerticalAnchor, VerticalPlacement, VerticalReference, Wrap,
+    HorizontalReference, ImageData, ImageFormat, Inline, InlineObject, LineSpacing, NotePosition,
+    NoteProps, NumberFormat, ObjectContent, PageNumbering, PageSetup, ParagraphBorders,
+    ParagraphProps, Picture, Row, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Size,
+    Spacing, Table, VerticalAnchor, VerticalPlacement, VerticalReference, Wrap,
 };
 use crate::shape::Shaper;
 use crate::testing::{book, minimal};
@@ -1456,6 +1456,16 @@ fn trying_heights_takes_nothing_from_what_other_layouts_of_the_text_may_take() {
     assert!(tries > 4, "{tries}");
 }
 
+/// An inline picture of `size` in `document`.
+pub(super) fn inline_picture(document: &mut Document, size: (f64, f64)) -> Inline {
+    let image = document.add_image(ImageData::new(ImageFormat::Png, &b"\x89PNG"[..]));
+    let content = ObjectContent::Picture(Picture::new(image));
+    Inline::Object(InlineObject::new(
+        content,
+        Size::new(Pt(size.0), Pt(size.1)),
+    ))
+}
+
 const BENEATH: NotePosition = NotePosition::BeneathText;
 const FOOT: NotePosition = NotePosition::PageBottom;
 
@@ -1563,4 +1573,58 @@ fn footnotes_that_the_space_under_the_last_line_leaves_no_room_stay_at_the_foot_
     ];
     assert_eq!(page(FOOT), expected.concat());
     assert_eq!(page(BENEATH), expected.concat());
+}
+
+/// A page break after a picture `high` in the first of two columns, then `rest` lines, and a
+/// section in one column.
+fn break_after_a_picture(high: f64, line_end: fn(RunStyleId) -> Inline, rest: usize) -> Document {
+    document(|style, document| {
+        let picture = inline_picture(document, (50.0, high));
+        let mut inlines = vec![Inline::text("A", style), picture, line_end(style)];
+        if rest > 0 {
+            inlines.push(Inline::text("A", style));
+        }
+        let props = exact().with_spacing(Spacing::default());
+        let mut blocks = vec![paragraph(style, inlines, props)];
+        blocks.extend(one_line_each(style, rest.saturating_sub(1)));
+        vec![
+            Section::new(setup())
+                .with_columns(two())
+                .with_blocks(blocks),
+            below(one(), one_line_each(style, 1)),
+        ]
+    })
+}
+
+#[test]
+fn a_page_break_after_a_picture_higher_than_the_page_starts_one_page() {
+    // The picture and its line stand once, on the first page alone, whether the picture is as
+    // high as the body, which its line is higher than, or lower: the text after the break,
+    // in its paragraph or in the next ones, is balanced on the second page.
+    for high in [100.0, 160.0, 400.0] {
+        for rest in [0, 1, 4] {
+            let (laid, _) = lay(&break_after_a_picture(high, Inline::page_break, rest));
+            let count = |page: &Page| pictures(page).len();
+            let counts: Vec<usize> = laid.pages.iter().map(count).collect();
+            assert_eq!(counts, [1, 0], "{high} {rest}");
+            let columns: Vec<usize> = filled(&laid.pages[1]).iter().map(Vec::len).collect();
+            let expected: &[usize] = match rest {
+                0 => &[1],
+                1 => &[1, 1],
+                _ => &[2, 2, 1],
+            };
+            assert_eq!(columns, expected, "{high} {rest}");
+        }
+    }
+}
+
+#[test]
+fn a_column_break_after_a_picture_higher_than_the_page_keeps_its_columns() {
+    // Columns that a column break ends on the page are not balanced: the four lines after it
+    // are in the second.
+    for high in [100.0, 160.0] {
+        let (laid, _) = lay(&break_after_a_picture(high, Inline::column_break, 4));
+        let columns: Vec<usize> = filled(&laid.pages[0]).iter().map(Vec::len).collect();
+        assert_eq!(columns[..2], [1, 4], "{high}");
+    }
 }
