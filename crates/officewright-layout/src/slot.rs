@@ -175,6 +175,29 @@ fn within(code: u32, ranges: &[(u32, u32)]) -> bool {
         .any(|&(start, end)| (start..=end).contains(&code))
 }
 
+/// The rule of the table for the character `code`.
+fn rule(code: u32) -> Rule {
+    TABLE
+        .iter()
+        .find(|(start, end, _)| (*start..=*end).contains(&code))
+        .map_or(Rule::HighAnsi, |(_, _, rule)| *rule)
+}
+
+/// Whether `ch` is East Asian text, which only fonts for it have: a character that always
+/// takes the East Asian font, above U+FFFF only an ideograph (planes 2 and 3).
+pub(crate) fn east_asian(ch: char) -> bool {
+    match u32::from(ch) {
+        code @ 0x1_0000.. => (0x2_0000..=0x3_FFFF).contains(&code),
+        code => rule(code) == Rule::EastAsia,
+    }
+}
+
+/// Whether `ch` is a character that East Asian fonts have besides other fonts, such as ☐:
+/// one that takes the East Asian font with `w:hint="eastAsia"`, whatever the language.
+pub(crate) fn shared_with_east_asian(ch: char) -> bool {
+    rule(u32::from(ch)) == Rule::HintEastAsia
+}
+
 /// The slot of `ch` in a run of `style`.
 pub(crate) fn slot(ch: char, style: &RunStyle) -> Slot {
     let fonts = style.fonts();
@@ -199,10 +222,7 @@ pub(crate) fn slot(ch: char, style: &RunStyle) -> Slot {
         fonts.east_asia_charset(),
         EastAsiaCharset::ChineseBig5 | EastAsiaCharset::Gb2312
     );
-    let rule = TABLE
-        .iter()
-        .find(|(start, end, _)| (*start..=*end).contains(&code))
-        .map_or(Rule::HighAnsi, |(_, _, rule)| *rule);
+    let rule = rule(code);
     let east_asia_if = |condition: bool| {
         if condition {
             Slot::EastAsia

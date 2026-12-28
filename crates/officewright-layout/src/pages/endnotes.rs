@@ -416,7 +416,11 @@ impl<'d, S: PageSink> Pager<'d, '_, '_, S> {
             );
             return Ok(());
         }
-        self.put_continuation(&notice, (top, space));
+        if self.put_continuation(&notice, (top, space)) {
+            if let Some(page) = self.pages.last_mut() {
+                page.notice_bottom = Some(Pt(top + notice.height));
+            }
+        }
         Ok(())
     }
 

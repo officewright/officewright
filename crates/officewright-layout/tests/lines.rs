@@ -969,6 +969,67 @@ fn a_list_label_keeps_its_tab_past_the_end_in_every_mode() -> TestResult {
 }
 
 #[test]
+fn a_position_tab_after_a_list_label_alone_stays_on_its_line() -> TestResult {
+    use officewright_layout::ir::{
+        Level, LevelAlignment, LevelTextPart, ListDefinition, ListInstance, ListItem, PositionTab,
+        PositionTabAlignment, Suffix,
+    };
+
+    // A label "1." and its tab to 36 pt, in a column 200 pt wide.
+    let book = book()?;
+    let (mut document, style) = eleven_points_in(CompatMode::Word2013, "Liberation Sans");
+    let level = Level::default()
+        .with_text([LevelTextPart::Literal("1.".into())])
+        .with_alignment(LevelAlignment::Start)
+        .with_suffix(Suffix::Tab);
+    let list = document.add_list(ListDefinition::default().with_levels([level]));
+    let instance = document.add_list_instance(ListInstance::new(list));
+    let lines = |before: &str, alignment, after: &str| {
+        let tab = PositionTab::default().with_alignment(alignment);
+        let item = Paragraph::new(style)
+            .with_list(Some(ListItem::new(instance, 0, style)))
+            .with_inlines([
+                Inline::text(before, style),
+                Inline::position_tab(tab, style),
+                Inline::text(after, style),
+            ]);
+        let laid = fuzzing::lay_out(&book, &document, &item, 200.0);
+        let rounded = |x: f64| (x * 10.0).round() / 10.0;
+        texts_and_tabs(&laid)
+            .into_iter()
+            .map(|(text, tabs)| {
+                let tabs: Vec<_> = tabs
+                    .iter()
+                    .map(|tab| (rounded(tab.0), rounded(tab.1)))
+                    .collect();
+                (text, tabs)
+            })
+            .collect::<Vec<_>>()
+    };
+    let line = |text: &str, tabs: &[(f64, f64)]| (text.to_owned(), tabs.to_vec());
+    // To the start of the column, which the label has passed: the tab stays, so that the
+    // label is not alone on its line, and takes no room.
+    assert_eq!(
+        lines("", PositionTabAlignment::Start, "Item"),
+        [line("1.\t\tItem", &[(9.2, 36.0), (36.0, 36.0)])]
+    );
+    // After text of the item's own it goes to the next line, which starts there.
+    assert_eq!(
+        lines("Item", PositionTabAlignment::Start, "more"),
+        [
+            line("1.\tItem", &[(9.2, 36.0)]),
+            line("\tmore", &[(0.0, 0.0)])
+        ]
+    );
+    // To the end: "Item", 21.4 pt wide, ends at 200.
+    assert_eq!(
+        lines("", PositionTabAlignment::End, "Item"),
+        [line("1.\t\tItem", &[(9.2, 36.0), (36.0, 178.6)])]
+    );
+    Ok(())
+}
+
+#[test]
 fn before_word_2013_a_justified_line_keeps_its_spaces_after_a_tab_past_the_end() -> TestResult {
     use officewright_layout::ir::Alignment;
 
@@ -1286,7 +1347,8 @@ fn a_line_of_text_keeps_its_height_and_an_empty_line_has_the_mark_s() -> TestRes
 #[test]
 fn hidden_text_superscripts_and_objects() -> TestResult {
     use officewright_layout::ir::{
-        ImageData, ImageFormat, InlineObject, ObjectContent, Picture, Size, VerticalPosition,
+        ImageData, ImageFormat, InlineObject, ObjectContent, Picture, PositionTab, Size,
+        VerticalPosition,
     };
 
     let book = book()?;
@@ -1295,11 +1357,12 @@ fn hidden_text_superscripts_and_objects() -> TestResult {
     let hidden = document.add_run_style(base.clone().with_hidden(true));
     let superscript =
         document.add_run_style(base.clone().with_vertical(VerticalPosition::Superscript));
-    // Hidden text, and the tab of a hidden run, take no room.
+    // Hidden text, and the tabs of a hidden run, take no room.
     let inlines = vec![
         Inline::text("seen ", style),
         Inline::text("unseen ", hidden),
         Inline::tab(hidden),
+        Inline::position_tab(PositionTab::default(), hidden),
         Inline::text("seen", style),
     ];
     let laid = fuzzing::lay_out(
@@ -1351,13 +1414,9 @@ fn hidden_text_superscripts_and_objects() -> TestResult {
         return Err("words".into());
     };
     assert!((b.start() - a.end() - 40.0).abs() < 1e-9);
-    // The object sits on the baseline, below the external leading of the text.
-    let leading = 10.0 * 67.0 / 2048.0;
-    assert!(
-        (line.baseline() - (leading + 30.0)).abs() < 1e-9,
-        "{}",
-        line.baseline()
-    );
+    // The object sits on the baseline and alone gives the height above it: the external leading
+    // of the text stands on the text (E-line-gap-object, #820).
+    assert!((line.baseline() - 30.0).abs() < 1e-9, "{}", line.baseline());
     Ok(())
 }
 

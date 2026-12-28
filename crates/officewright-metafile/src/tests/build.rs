@@ -1,6 +1,6 @@
 //! Writes small metafiles, and what they draw as text. The tests of `tests/files.rs` use it too.
 
-use super::{FillRule, LineCap, LineJoin, Metafile, Outline, Point, Segment, Step};
+use super::{FillRule, FontSize, LineCap, LineJoin, Metafile, Outline, Point, Segment, Step, Text};
 use officewright_core::Color;
 
 /// Little-endian bytes of the numbers of a record.
@@ -138,8 +138,57 @@ fn step(step: &Step) -> String {
         Step::PushClip {
             path, rule: how, ..
         } => format!("clip{}: {}", rule(*how), outline(path)),
+        Step::Text(text) => written(text),
         _ => "unclip".into(),
     }
+}
+
+/// A line of text: what differs from an upright one in black, placed by the left end of the
+/// top of its line.
+fn written(text: &Text) -> String {
+    let mut size = String::new();
+    if let FontSize::Em(em) = text.size {
+        size = format!("em {}", number(em));
+    }
+    if let FontSize::Line(line) = text.size {
+        size = format!("line {}", number(line));
+    }
+    let at = format!("{},{}", number(text.at.x), number(text.at.y));
+    let mut look = format!("text {:?} {size} at {at}", text.text);
+    if text.color != Color::BLACK {
+        look += &format!(" {}", hex(text.color));
+    }
+    if let Some(color) = text.background {
+        look += &format!(" on {}", hex(color));
+    }
+    let place = format!("{:?} {:?}", text.align, text.origin);
+    if place != "Left Top" {
+        look += &format!(" {place}");
+    }
+    if !text.advances.is_empty() {
+        let advances: Vec<_> = text.advances.iter().map(|&by| number(by)).collect();
+        look += &format!(" [{}]", advances.join(" "));
+    }
+    for (name, value, usual) in [
+        ("average", text.average_width.unwrap_or_default(), 0.0),
+        ("stretch", text.stretch, 1.0),
+        ("spacing", text.character_spacing, 0.0),
+        ("spaces", text.word_spacing, 0.0),
+        ("angle", text.angle, 0.0),
+    ] {
+        if number(value) != number(usual) {
+            look += &format!(" {name} {}", number(value));
+        }
+    }
+    for (name, set) in [
+        ("from the right", text.right_to_left),
+        ("goes on", text.follows),
+    ] {
+        if set {
+            look += &format!(" {name}");
+        }
+    }
+    look
 }
 
 fn hex(color: Color) -> String {

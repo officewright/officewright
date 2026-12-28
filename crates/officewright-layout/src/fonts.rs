@@ -13,6 +13,7 @@ use officewright_font::{
 };
 use unicode_script::{Script, UnicodeScript};
 
+use crate::east_asian::Cell;
 use crate::ir::{Document, FontDescription, FontDesign};
 use crate::metrics::StandInLine;
 use crate::report::{LayoutReport, Location, ReportKind};
@@ -39,6 +40,8 @@ pub(crate) struct Choice {
     /// own typographic ascent
     /// ([`Resolution::typographic_ascent`](officewright_font::Resolution::typographic_ascent)).
     pub(crate) typographic_ascent: bool,
+    /// The text is that of an East Asian font the layout lacks.
+    pub(crate) cell: Option<Cell>,
     /// How high its lines are and where their baseline is, where the face stands in for a
     /// font whose line height is known
     /// ([`Resolution::line_height`](officewright_font::Resolution::line_height),
@@ -53,14 +56,10 @@ impl Choice {
             face: resolution.face(),
             synthetic_bold: resolution.synthetic_bold(),
             synthetic_italic: resolution.synthetic_italic(),
-            // The family itself, or the font Windows takes for its name; a synthesized
-            // style does not make it another font.
-            installed: matches!(
-                resolution.kind(),
-                ResolutionKind::Exact | ResolutionKind::Alias
-            ),
+            installed: installed(resolution),
             symbol: false,
             typographic_ascent: resolution.typographic_ascent(),
+            cell: None,
             line_height: None,
         }
     }
@@ -100,6 +99,9 @@ pub(crate) struct Fonts<'a> {
     /// with the styles so requested ([`style_bit`]): the report gives the substitutions of
     /// these requests, so that a layout pass given up takes its own out of the report.
     substituted: HashMap<String, u8>,
+    /// The families, with their styles alike, whose East Asian text is on the common line of
+    /// East Asian fonts ([`east_asian_line`](Self::east_asian_line)).
+    east_asian_lines: HashMap<String, u8>,
     report: LayoutReport,
 }
 
@@ -111,6 +113,7 @@ pub(crate) struct ReportMark {
     missing: BTreeMap<&'static str, (Location, BTreeSet<char>)>,
     reported: HashSet<String>,
     substituted: HashMap<String, u8>,
+    east_asian_lines: HashMap<String, u8>,
     entries: usize,
 }
 
@@ -120,8 +123,17 @@ fn style_bit(bold: bool, italic: bool) -> u8 {
     1 << (u8::from(bold) * 2 + u8::from(italic))
 }
 
-/// `substituted`, the families whose requests led to a substitution with their styles, by
-/// their names without regard to case, as the resolver compares requests.
+/// Adds the style to those of `family` among `families`.
+fn note(families: &mut HashMap<String, u8>, family: &str, bold: bool, italic: bool) {
+    let styles = match families.get_mut(family) {
+        Some(styles) => styles,
+        None => families.entry(family.to_owned()).or_default(),
+    };
+    *styles |= style_bit(bold, italic);
+}
+
+/// `substituted`, families with their styles, such as those whose requests led to a
+/// substitution, by their names without regard to case, as the resolver compares requests.
 fn by_family(substituted: &HashMap<String, u8>) -> HashMap<String, u8> {
     let mut families = HashMap::with_capacity(substituted.len());
     for (name, styles) in substituted {
@@ -141,6 +153,43 @@ fn requested(families: &HashMap<String, u8>, resolution: &Resolution) -> bool {
         .is_some_and(|styles| styles & bit != 0)
 }
 
+/// Whether `resolution` is the family itself, or the font Windows takes for its name; a
+/// synthesized style does not make it another font.
+fn installed(resolution: &Resolution) -> bool {
+    matches!(
+        resolution.kind(),
+        ResolutionKind::Exact | ResolutionKind::Alias
+    )
+}
+
+/// Whether `resolution` is for an East Asian font, as the font table `described` says, that is
+/// not there: its text has the common line of such fonts ([`Cell::line`]), which the report
+/// then names.
+///
+/// A font is there when the book has one of its name, a variable font with a named instance
+/// of that name, or its metric-compatible twin, and so is one whose other name in the font
+/// table leads to a font: the text has the lines of that font. That it has them also where
+/// the name is the typographic, full or PostScript name of a font, by which Word does not
+/// find it, is a hypothesis. Nor does a font whose lines were measured have the common one.
+/// What the table says of the font does not count in all these cases: other programs give
+/// wrong character sets for common fonts too, such as the Japanese one for Liberation Serif.
+fn missing_east_asian(
+    described: &HashMap<String, FontDescription>,
+    resolution: &Resolution,
+) -> bool {
+    let family = resolution.request().family().trim().to_lowercase();
+    let lacking = matches!(
+        resolution.kind(),
+        ResolutionKind::Fallback | ResolutionKind::Missing
+    );
+    lacking
+        && resolution.alternative().is_none()
+        && resolution.line_height().is_none()
+        && described
+            .get(&family)
+            .is_some_and(FontDescription::east_asian)
+}
+
 impl<'a> Fonts<'a> {
     pub(crate) fn new(book: &'a FontBook) -> Self {
         Self {
@@ -157,6 +206,7 @@ impl<'a> Fonts<'a> {
             fallbacks: HashSet::new(),
             reported: HashSet::new(),
             substituted: HashMap::new(),
+            east_asian_lines: HashMap::new(),
             report: LayoutReport::default(),
         }
     }
@@ -168,6 +218,7 @@ impl<'a> Fonts<'a> {
             missing: self.missing.clone(),
             reported: self.reported.clone(),
             substituted: self.substituted.clone(),
+            east_asian_lines: self.east_asian_lines.clone(),
             entries: self.report.len(),
         }
     }
@@ -181,6 +232,7 @@ impl<'a> Fonts<'a> {
         self.missing.clone_from(&mark.missing);
         self.reported.clone_from(&mark.reported);
         self.substituted.clone_from(&mark.substituted);
+        self.east_asian_lines.clone_from(&mark.east_asian_lines);
         self.report.truncate(mark.entries);
         // Chosen again, a substitute is recorded again.
         self.choices.clear();
@@ -259,11 +311,7 @@ impl<'a> Fonts<'a> {
         let request = self.request(family, bold, italic);
         let resolution = self.resolver.resolve(&request).clone();
         if resolution.is_substitution() {
-            let styles = match self.substituted.get_mut(family) {
-                Some(styles) => styles,
-                None => self.substituted.entry(family.to_owned()).or_default(),
-            };
-            *styles |= style_bit(bold, italic);
+            note(&mut self.substituted, family, bold, italic);
         }
         let line_height = resolution.line_height().and_then(|height| {
             let face = self.face(resolution.face()?)?;
@@ -272,6 +320,7 @@ impl<'a> Fonts<'a> {
         // The font of the document's other name for the family, or a substitute for that.
         let by_other_name = resolution.alternative().is_some();
         let choice = Choice {
+            cell: missing_east_asian(&self.described, &resolution).then_some(Cell::Drawn),
             line_height,
             ..Choice::of(&resolution)
         };
@@ -516,6 +565,7 @@ impl<'a> Fonts<'a> {
             installed: false,
             symbol: false,
             typographic_ascent: false,
+            cell: None,
             line_height: None,
         })
     }
@@ -560,6 +610,13 @@ impl<'a> Fonts<'a> {
              are drawn in \"{name}\""
         );
         self.report_once(ReportKind::FontSubstituted, location, message);
+    }
+
+    /// Takes note that East Asian text in `family`, which the font chosen for it lacks, is on
+    /// the common line of East Asian fonts ([`Cell::line`]): the entry of the family's
+    /// substitution says so.
+    pub(crate) fn east_asian_line(&mut self, family: &str, bold: bool, italic: bool) {
+        note(&mut self.east_asian_lines, family, bold, italic);
     }
 
     /// The family name of face `id`, for the report.
@@ -627,15 +684,21 @@ impl<'a> Fonts<'a> {
         }
         // Once, not for each substitution: a document can name thousands of fonts.
         let families = by_family(&self.substituted);
+        let east_asian_lines = by_family(&self.east_asian_lines);
         for resolution in self.resolver.substitutions() {
             if !requested(&families, resolution) {
                 continue;
             }
-            report.push(
-                ReportKind::FontSubstituted,
-                Location::default(),
-                resolution.to_string(),
-            );
+            let mut message = resolution.to_string();
+            // All the text of a font known to be East Asian, else the East Asian text alone.
+            if missing_east_asian(&self.described, resolution) {
+                message.push_str(", ");
+                message.push_str(Cell::LINE_REPORTED);
+            } else if !installed(resolution) && requested(&east_asian_lines, resolution) {
+                message.push_str(", East Asian text ");
+                message.push_str(Cell::LINE_REPORTED);
+            }
+            report.push(ReportKind::FontSubstituted, Location::default(), message);
         }
         report
     }
@@ -713,6 +776,26 @@ mod tests {
         let messages = messages(fonts);
         assert_eq!(messages.len(), 1, "{messages:?}");
         assert!(messages[0].starts_with("\"After\" → "), "{messages:?}");
+    }
+
+    #[test]
+    fn rewinding_forgets_the_lines_noted_since_the_mark() {
+        // A pass whose pages are dropped may have laid out East Asian text that no page of
+        // the next shows; the text of the font itself is on those of both.
+        let book = book(vec![minimal()]);
+        let mut fonts = Fonts::new(&book);
+        fonts.choose("Before", false, false);
+        fonts.east_asian_line("Before", false, false);
+        let mark = fonts.mark();
+        fonts.choose("After", false, false);
+        fonts.east_asian_line("After", false, false);
+        fonts.rewind(&mark);
+        fonts.choose("After", false, false);
+        let on_common_lines: Vec<bool> = messages(fonts)
+            .iter()
+            .map(|message| message.contains("East Asian text on lines"))
+            .collect();
+        assert_eq!(on_common_lines, [true, false]);
     }
 
     #[test]
@@ -882,6 +965,63 @@ mod tests {
         ] {
             assert_eq!(chosen(&mut fonts, family), expected, "{family}");
         }
+    }
+
+    #[test]
+    fn the_report_names_the_fonts_whose_line_a_missing_east_asian_font_has() {
+        let book = families(&["Liberation Sans", "Liberation Serif", "Installed Song"]);
+        let mut document = Document::default();
+        let east_asian = |name: &str| FontDescription::new(name).with_east_asian(true);
+        for font in [
+            east_asian("SimHei"),
+            east_asian("SimSun"),
+            east_asian("Georgia"),
+            east_asian("Times New Roman"),
+            east_asian("Absent Ming").with_alternative_name(Some("Installed Song".into())),
+            east_asian("Installed Song"),
+            east_asian("InstalledSong"),
+            FontDescription::new("Absent Sans"),
+        ] {
+            document.add_font(font);
+        }
+        let mut fonts = Fonts::for_document(&book, &document);
+        fonts.choose("SimHei", false, false);
+        fonts.choose("SimSun", true, false);
+        // A font with lines of its own, one whose twin is there, one that is there, by its
+        // PostScript name too, one that is there by the document's other name for it, and one
+        // that is not East Asian.
+        for family in [
+            "Georgia",
+            "Times New Roman",
+            "Installed Song",
+            "InstalledSong",
+            "Absent Ming",
+            "Absent Sans",
+        ] {
+            fonts.choose(family, false, false);
+        }
+        // In the report for its missing bold face.
+        fonts.choose("Installed Song", true, false);
+        assert_eq!(
+            messages(fonts),
+            [
+                "\"SimHei\" → \"Liberation Serif\" (fallback; not installed), on lines as high as \
+                 those of \"SimSun\" and \"MS Gothic\", with the same baseline",
+                "\"SimSun\" bold → \"Liberation Serif\" (fallback; not installed) with synthetic \
+                 bold, on lines as high as those of \"SimSun\" and \"MS Gothic\", with the same \
+                 baseline",
+                "\"Georgia\" → \"Liberation Serif\" (fallback; metric-compatible substitute \
+                 \"Gelasio\" is not installed), on lines as high as those of \"Georgia\", with the \
+                 same baseline",
+                "\"Times New Roman\" → \"Liberation Serif\" (metric-compatible substitute)",
+                "\"InstalledSong\" → \"Installed Song\" (no family of that name; matched by \
+                 PostScript name)",
+                "\"Absent Ming\" → \"Installed Song\" (fallback; the document gives \
+                 \"Installed Song\" as the font's other name)",
+                "\"Absent Sans\" → \"Liberation Serif\" (fallback; not installed)",
+                "\"Installed Song\" bold → \"Installed Song\" with synthetic bold",
+            ]
+        );
     }
 
     #[test]

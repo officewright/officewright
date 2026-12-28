@@ -1827,6 +1827,9 @@ mod tests {
     }
 
     const CALIBRI: &str = "\"Calibri\" → \"Carlito\" (metric-compatible substitute)";
+    /// An entry that names two more fonts, whose lines the text is on.
+    const SIM_HEI: &str = "\"SimHei\" → \"Liberation Serif\" (fallback; not installed), on lines as \
+                           high as those of \"SimSun\" and \"MS Gothic\", with the same baseline";
     const DRAWING: &str = "a drawing that shows no picture (a shape, chart or group) is left out";
 
     /// A rendered reference document: Word's text in `fonts`, our PDF embedding
@@ -1884,6 +1887,21 @@ mod tests {
         // Only a substitution names a font: a feature entry that quotes it does not.
         let other_kind = row(vec![letter(&[("feature-unsupported", CALIBRI)])]);
         assert_eq!(other_kind.pass, Some(false));
+        // An entry reports the font it is for, not those whose lines it says the text is on.
+        let chinese = rendered(
+            "c/zh.docx",
+            &["SimHei", "SimSun"],
+            &["LiberationSerif"],
+            &[],
+            &[("font-substituted", SIM_HEI)],
+        );
+        assert_eq!(
+            silences(&Report::new(vec![chinese])).found,
+            [Silence {
+                path: "c/zh.docx".to_owned(),
+                what: Unreported::Font("SimSun".to_owned()),
+            }]
+        );
         // A family is told from another that starts like it.
         let symbols = rendered(
             "c/s.docx",
@@ -2487,6 +2505,8 @@ mod tests {
             substituted("cannot read \"X\"; its text is drawn in other fonts"),
             None
         );
+        // The fonts whose lines the text is on are no fonts the entry reports.
+        assert_eq!(substituted(SIM_HEI), Some("SimHei"));
         assert_eq!(substituted("\"unterminated"), None);
     }
 

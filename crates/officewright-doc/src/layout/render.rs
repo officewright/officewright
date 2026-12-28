@@ -119,7 +119,7 @@ impl Document {
     /// ```
     pub fn save_pdf_bytes(&self, options: &RenderOptions) -> Result<(Vec<u8>, LayoutReport)> {
         let (pdf, report) = self.render(options)?;
-        Ok((pdf.to_bytes()?, report))
+        Ok((pdf.into_bytes()?, report))
     }
 
     /// The document rendered into PDF, and the report of the translation, the embedded

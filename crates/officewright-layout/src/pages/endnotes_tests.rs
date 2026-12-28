@@ -1530,31 +1530,40 @@ fn endnotes_beside_a_footnote_going_on_go_to_the_next_page_for_their_notice() {
 #[test]
 fn the_continuation_notice_goes_above_the_footnotes_of_the_page() {
     // A footnote of a line, without a separator, takes the last line of the page: four
-    // lines of the endnote and the notice go between it and the text.
-    let mut notes = Notes::going_on(0.0, Some(20.0));
-    let foot = notes.lines(Vec::new(), "N", 1).into();
-    let foot = notes
-        .document
-        .add_note(Note::new(NoteKind::Footnote, [foot]));
-    let end = notes.lines(Vec::new(), "E", 7).into();
-    let end = notes.document.add_note(Note::new(NoteKind::Endnote, [end]));
-    let mark = |note| Inline::note_reference(note, true, notes.text);
-    let block = notes
-        .paragraph(vec![Inline::text("A", notes.text), mark(foot), mark(end)])
-        .into();
-    notes.section(vec![block]);
-    assert_eq!(
-        notes.pages(),
-        [
+    // lines of the endnote and the notice go between it and the text, also where footnotes
+    // go beneath the text.
+    for position in [NotePosition::PageBottom, NotePosition::BeneathText] {
+        let mut notes = Notes::going_on(0.0, Some(20.0));
+        let foot = notes.lines(Vec::new(), "N", 1).into();
+        let foot = notes
+            .document
+            .add_note(Note::new(NoteKind::Footnote, [foot]));
+        let end = notes.lines(Vec::new(), "E", 7).into();
+        let end = notes.document.add_note(Note::new(NoteKind::Endnote, [end]));
+        let mark = |note| Inline::note_reference(note, true, notes.text);
+        let block = notes
+            .paragraph(vec![Inline::text("A", notes.text), mark(foot), mark(end)])
+            .into();
+        let footnotes = NoteProps::footnotes().with_position(position);
+        notes.document.add_section(
+            Section::new(setup())
+                .with_footnotes(footnotes)
+                .with_blocks([block]),
+        );
+        assert_eq!(
+            notes.pages(),
             [
-                vec![at("A", 36.0), at("---", 53.75)],
-                run_of("E", 4, 76.0),
-                vec![at("C", 156.0), at("N", 176.0)]
-            ]
-            .concat(),
-            [vec![at("---", 33.75)], run_of("E", 3, 56.0)].concat()
-        ]
-    );
+                [
+                    vec![at("A", 36.0), at("---", 53.75)],
+                    run_of("E", 4, 76.0),
+                    vec![at("C", 156.0), at("N", 176.0)]
+                ]
+                .concat(),
+                [vec![at("---", 33.75)], run_of("E", 3, 56.0)].concat()
+            ],
+            "{position:?}"
+        );
+    }
 }
 
 const LEFT_OUT: &str = "separators and continuation notices of endnotes are left out past 1048576 \

@@ -42,10 +42,10 @@ use officewright_layout::ir::{
     HorizontalReference, ImageData, ImageFormat, ImageId, Indent, Inline, Insets, Level,
     LevelAlignment, LevelTextPart, LineDash, LineSpacing, LinkTarget, ListDefinition, ListInstance,
     ListItem, Margins, NumberFormat, ObjectContent, PageSetup, Paragraph, ParagraphProps, Picture,
-    Row, RowHeight, RunFonts, RunStyle, RunStyleId, Section, SectionStart, Shape, ShapeGeometry,
-    ShapeLine, Size, Spacing, Suffix, TabKind, TabStop, Table, TableBorders, TablePosition,
-    TableProps, TextBox, TextBoxAnchor, VerticalAnchor, VerticalPlacement, VerticalReference, Wrap,
-    WrapSide,
+    PositionTab, PositionTabAlignment, PositionTabBase, Row, RowHeight, RunFonts, RunStyle,
+    RunStyleId, Section, SectionStart, Shape, ShapeGeometry, ShapeLine, Size, Spacing, Suffix,
+    TabKind, TabStop, Table, TableBorders, TablePosition, TableProps, TextBox, TextBoxAnchor,
+    VerticalAnchor, VerticalPlacement, VerticalReference, Wrap, WrapSide,
 };
 
 const FAMILIES: [&str; 8] = [
@@ -362,6 +362,20 @@ fuzz_target!(|data: &[u8]| {
                 style,
             ),
             _ => match head >> 6 {
+                0 if body.first().is_some_and(|byte| byte & 1 != 0) => {
+                    let choice = body.first().copied().unwrap_or(0) >> 1;
+                    let tab = PositionTab::default()
+                        .with_alignment(match choice % 3 {
+                            0 => PositionTabAlignment::Start,
+                            1 => PositionTabAlignment::Center,
+                            _ => PositionTabAlignment::End,
+                        })
+                        .with_base(match choice & 64 {
+                            0 => PositionTabBase::Margins,
+                            _ => PositionTabBase::Indents,
+                        });
+                    Inline::position_tab(tab, style)
+                }
                 0 => Inline::tab(style),
                 1 => Inline::soft_hyphen(style),
                 2 => Inline::page_break(style),

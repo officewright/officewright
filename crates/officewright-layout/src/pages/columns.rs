@@ -296,6 +296,7 @@ pub(super) fn separators(document: &Document, page: &Page) -> Vec<DisplayItem> {
                 width: SEPARATOR_WIDTH,
                 style: LineStyle::Solid,
                 color: Color::BLACK,
+                of_text: false,
             })
         })
         .collect()
