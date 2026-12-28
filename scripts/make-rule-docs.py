@@ -16358,8 +16358,9 @@ def cell_spacing_pages() -> Doc:
 
 
 # Space between cells, what #1081 asks: borders of 1.5 pt, blue around the table and red
-# inside it, so that a cell's own border can be lighter than they are.
-GREEN, PURPLE = "008000", "800080"
+# inside it, so that a cell's own border can be lighter than they are. The committed pages are
+# grey, so the four colours are apart in grey too: about 28, 77, 113 and 52 of 255.
+GREEN, PURPLE = "00B050", "800080"
 
 
 def two_colors(outer: str, inner: str, eighths: int = 12) -> str:

@@ -18100,7 +18100,7 @@ class TablePropertyDocuments(ColumnsAndFloats, unittest.TestCase):
 
     # The documents of #1081.
     BLUE_RED = "6 single 12 0000FF; single 12 FF0000"
-    GREEN_PURPLE = "6 single 12 008000; single 12 800080"
+    GREEN_PURPLE = "6 single 12 00B050; single 12 800080"
 
     def cell_borders(self, table):
         """The borders of each cell (row, column) that has some: side to (val, sz, color)."""
@@ -18117,6 +18117,21 @@ class TablePropertyDocuments(ColumnsAndFloats, unittest.TestCase):
         return ({colors.pop(side) for side in ("top", "left", "bottom", "right")},
                 set(colors.values()))
 
+    def check_plain(self, table, *own):
+        """The table is 300 pt wide with a fixed layout, and its cells have a width and no
+        property besides but own."""
+        props = self.props(table.find(f"{W}tblPr"))
+        self.assertEqual((props.get("tblW"), props.get("tblLayout")), ("6000 dxa", "fixed"))
+        for tc in table.iter(f"{W}tc"):
+            self.assertLessEqual(set(self.props(tc.find(f"{W}tcPr"))), {"tcW", *own})
+
+    def test_the_line_colors_differ_in_grey(self):
+        """The committed pages are grey: pdftoppm weighs red, green and blue 0.3, 0.59, 0.11."""
+        greys = sorted(sum(w * int(color[k:k + 2], 16) for w, k in ((0.3, 0), (0.59, 2), (0.11, 4)))
+                       for color in (rules.BLUE, rules.RED, rules.GREEN, rules.PURPLE, "FFE699",
+                                     "C6E0B4"))
+        self.assertGreater(min(b - a for a, b in zip(greys, greys[1:])), 15)
+
     def test_own_borders_of_spaced_cells(self):
         name = "E-cell-spacing-own-borders"
         cases = self.cases(name)
@@ -18126,7 +18141,10 @@ class TablePropertyDocuments(ColumnsAndFloats, unittest.TestCase):
         where = {"the middle cell": [(2, 2)], "the first cell": [(1, 1)],
                  "every cell": [(r, c) for r in (1, 2, 3) for c in (1, 2, 3)]}
         expected = []
-        for label, _, (table, *_) in cases:
+        for n, (label, _, (table, *_)) in enumerate(cases, 1):
+            self.assertEqual([[b14_text(tc) for tc in row.findall(f"{W}tc")]
+                              for row in table.findall(f"{W}tr")],
+                             [[f"C{n:02d} r{r}c{c}" for c in (1, 2, 3)] for r in (1, 2, 3)])
             relief = re.search(r"the table (\w+), every cell (\w+), ([\d.]+) pt", label)
             own = re.search(r"(the middle cell|the first cell|every cell) w:tcBorders "
                             r"(?:of ([\d.]+) pt, green|(nil|none))(, top and left alone)?", label)
@@ -18137,13 +18155,14 @@ class TablePropertyDocuments(ColumnsAndFloats, unittest.TestCase):
                 borders = f"top+left+bottom+right {relief[1]} {eighths} auto"
                 line, cells = (relief[2], eighths, "auto"), where["every cell"]
             elif own:
-                line = ("single", f"{float(own[2]) * 8:g}", "008000") if own[2] else (
+                line = ("single", f"{float(own[2]) * 8:g}", "00B050") if own[2] else (
                     own[3], None, None)
                 cells, sides = where[own[1]], sides[:2] if own[4] else sides
             else:
                 self.assertEqual(label, "no cell has w:tcBorders (to compare)")
             self.assertEqual(self.cell_borders(table),
                              {cell: dict.fromkeys(sides, line) for cell in cells}, label)
+            self.check_plain(table, "tcBorders")
             if not relief:
                 self.assertEqual(self.outer_and_inner(table), ({"0000FF"}, {"FF0000"}), label)
             space = {} if label.startswith("no spacing") else {"tblCellSpacing": "100 dxa"}
@@ -18177,8 +18196,9 @@ class TablePropertyDocuments(ColumnsAndFloats, unittest.TestCase):
                 if space is not None:
                     expected["tblCellSpacing"] = f"{space} dxa"
                 self.assertEqual(self.facts(table), (expected, []), label)
+                self.check_plain(table)
                 self.assertEqual(self.outer_and_inner(table), (
-                    ({"0000FF"}, {"FF0000"}) if first else ({"008000"}, {"800080"})), label)
+                    ({"0000FF"}, {"FF0000"}) if first else ({"00B050"}, {"800080"})), label)
                 self.assertEqual([b14_text(tc) for tc in table.iter(f"{W}tc")], [
                     f"C{n:02d} t{which} r{r}c{c}" for r in (1, 2) for c in (1, 2, 3)])
         # Four rows, each up to 10 pt of space and 3 pt of borders higher than its line, the
@@ -18213,6 +18233,7 @@ class TablePropertyDocuments(ColumnsAndFloats, unittest.TestCase):
             space = {} if "no spacing" in label else {"tblCellSpacing": "100 dxa"}
             self.assertEqual(self.facts(table),
                              ({"tblBorders": self.BLUE_RED, "shd": "FFE699", **space}, []), label)
+            self.check_plain(table)
             self.assertEqual(self.outer_and_inner(table), ({"0000FF"}, {"FF0000"}), label)
             self.assertEqual([[self.texts(tc.find(f"{W}p")) for tc in row.findall(f"{W}tc")]
                               for row in table.findall(f"{W}tr")],
