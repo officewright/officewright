@@ -1,6 +1,6 @@
 //! Windows metafiles of the older kind: what each record draws.
 
-use super::{bare_wmf, bytes, i16s, left_out, steps, wmf};
+use super::{bare_wmf, bytes, emf, i16s, left_out, steps, wmf};
 use crate::{Error, Limits, Metafile};
 
 type Record = (u16, Vec<u8>);
@@ -111,10 +111,73 @@ fn a_picture_without_a_place_takes_its_first_window() {
     let picture = read(&records).expect("a picture");
     assert_eq!((picture.width(), picture.height()), (100.0, 50.0));
     assert_eq!(steps(&picture), ["stroke #000000 1: M0,0 L100,50"]);
-    assert!(matches!(
-        read(&records[2..]),
-        Err(Error::Malformed { offset: 0, .. })
-    ));
+    // Without a window, or with one that is set after something is drawn: as large as what is
+    // drawn, inside the clips, a line with its width.
+    let clip = (0x0416, i16s(&[80, 150, 0, 30]));
+    let late = (0x020C, i16s(&[1, 1]));
+    for records in [&records[2..], &[&records[2..], &[late]].concat()] {
+        let picture = read(records).expect("a picture");
+        assert_eq!((picture.width(), picture.height()), (101.0, 51.0));
+        assert_eq!(steps(&picture), ["stroke #000000 1: M0.5,0.5 L100.5,50.5"]);
+    }
+    let picture = read(&[&[clip], &records[2..]].concat()).expect("a picture");
+    assert_eq!((picture.width(), picture.height()), (90.5, 51.0));
+    assert_eq!(
+        steps(&picture),
+        [
+            "clip nonzero: M0,-9.5 L120,-9.5 L120,70.5 L0,70.5 Z",
+            "stroke #000000 1: M-10,0.5 L90,50.5",
+            "unclip"
+        ]
+    );
+    for nothing in [&[][..], &[(0x0521, i16s(&[1, 65, 0, 0]))]] {
+        assert_eq!(
+            read(nothing).expect_err("no size").to_string(),
+            "metafile: a WMF picture that does not say its size at byte 0"
+        );
+    }
+}
+
+/// A comment of a WMF picture with a part of an enhanced metafile, after which `left` bytes
+/// follow.
+fn comment(part: &[u8], left: usize) -> Record {
+    let left = u32::try_from(left).expect("a small file");
+    let size = u32::try_from(part.len()).expect("a small part");
+    let numbers = bytes()
+        .i16(&[15, 0])
+        .u32(&[0x4346_4D57, 1, 0x1_0000])
+        .i16(&[0, 0, 0])
+        .u32(&[2, size, left, size + left]);
+    (0x0626, numbers.raw(part).0)
+}
+
+#[test]
+fn an_enhanced_metafile_in_a_picture_is_drawn_in_its_place() {
+    let whole = emf((0, 0), (20, 10), &[(54, bytes().i32(&[7, 8]).0)]);
+    let (first, second) = whole.split_at(60);
+    let own = [
+        (0x020C, i16s(&[50, 100])),
+        comment(first, second.len()),
+        (0x0213, i16s(&[50, 100])),
+        comment(second, 0),
+    ];
+    let draw = |records: &[Record]| {
+        let picture = Metafile::from_bytes(&bare_wmf(records), &Limits::default());
+        let picture = picture.expect("a picture");
+        (picture.width(), steps(&picture))
+    };
+    let enhanced = (20.0, vec!["stroke #000000 1: M0,0 L7,8".to_owned()]);
+    assert_eq!(draw(&own), enhanced);
+    // Not all of it, a damaged one, or another comment: the picture's own records.
+    let plain = (100.0, vec!["stroke #000000 1: M0,0 L100,50".to_owned()]);
+    assert_eq!(draw(&own[..3]), plain);
+    let damaged = [&own[..3], &[comment(&second[..60], 0)]].concat();
+    assert_eq!(draw(&damaged), plain);
+    for (at, byte) in [(0, 14), (4, 0), (8, 2), (12, 1)] {
+        let mut other = own.clone();
+        other[1].1[at] = byte;
+        assert_eq!(draw(&other), plain, "{at}");
+    }
 }
 
 #[test]
@@ -225,7 +288,7 @@ fn clips_and_saved_states() {
     assert_eq!(draw(&none), ["stroke #000000 1: M0,0 L50,0"]);
     let region = open(&[(0x06FF, vec![0; 20]), clip, (0x012C, i16s(&[0])), line()]);
     assert_eq!(steps(&region), ["stroke #000000 1: M0,0 L50,0"]);
-    assert_eq!(left_out(&region), ["clips joined out of several areas"]);
+    assert_eq!(left_out(&region), ["clips that are not followed"]);
 }
 
 #[test]
@@ -433,14 +496,6 @@ fn a_window_moves_and_scales_on_each_axis() {
             ["damaged records"]
         );
     }
-    // What is drawn before a picture without a place sets its window is in that window.
-    let early = [
-        line(),
-        (0x020B, i16s(&[10, 20])),
-        (0x020C, i16s(&[50, 100])),
-    ];
-    let picture = Metafile::from_bytes(&bare_wmf(&early), &Limits::default()).expect("a picture");
-    assert_eq!(steps(&picture), ["stroke #000000 1: M-20,-10 L80,40"]);
 }
 
 #[test]

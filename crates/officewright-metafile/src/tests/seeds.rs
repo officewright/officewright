@@ -203,7 +203,7 @@ fn the_seeds_hold_every_record() {
         // No record is damaged; what is named are the mix and the clip that is not read.
         let named: Vec<_> = read.omissions().map(|what| what.to_string()).collect();
         let mixed = "colours mixed with what lies under them";
-        let clips = "clips joined out of several areas";
+        let clips = "clips that are not followed";
         assert_eq!(
             named,
             if name == "records.emf" {

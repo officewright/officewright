@@ -9,7 +9,7 @@ use crate::dc::{
 };
 use crate::geometry::Rect;
 use crate::picture::{FillRule, Omission};
-use crate::{Error, Limits, Metafile, Point, Result};
+use crate::{Error, Limits, Metafile, Point, Result, emf};
 
 /// The first bytes of the header that places a picture (META_PLACEABLE).
 const PLACEABLE: u32 = 0x9AC6_CDD7;
@@ -57,33 +57,48 @@ fn header(data: &[u8]) -> Option<(Option<Placed>, usize)> {
 pub(crate) fn read(data: &[u8], limits: &Limits) -> Result<Metafile> {
     let malformed = |message| Error::Malformed { offset: 0, message };
     let (placed, start) = header(data).ok_or_else(|| malformed("a damaged WMF header"))?;
+    // Windows keeps the enhanced metafile a picture was made from in it, so that a reader has
+    // the picture as it was. That Word draws that one is a hypothesis; the records around it
+    // draw some such pictures wrongly, some in units other than those of their window.
+    if let Some(picture) = embedded(Records { data, at: start })?
+        .filter(|data| emf::is_emf(data))
+        .and_then(|data| emf::read(&data, limits).ok())
+    {
+        return Ok(picture);
+    }
     let placed = match placed {
-        Some(placed) => placed,
-        None => window(Records { data, at: start })?
-            .ok_or_else(|| malformed("a WMF picture that does not say its size"))?,
+        Some(placed) => Some(placed),
+        None => window(Records { data, at: start })?,
     };
-    let (width, height) = (placed.frame.width(), placed.frame.height());
-    if width <= 0.0 || height <= 0.0 || placed.inch <= 0.0 {
+    // Without a size the picture is as large as what it draws, in units of its own.
+    let (frame, inch) = placed
+        .as_ref()
+        .map_or((Rect::new(0.0, 0.0, 1.0, 1.0), UNITS_IN_INCH), |placed| {
+            (placed.frame, placed.inch)
+        });
+    let (width, height) = (frame.width(), frame.height());
+    if width <= 0.0 || height <= 0.0 || inch <= 0.0 {
         return Err(malformed("a WMF picture without a size"));
     }
+    let shown = if placed.is_some() {
+        Rect::new(0.0, 0.0, width, height)
+    } else {
+        Rect::new(0.0, 0.0, FARTHEST, FARTHEST)
+    };
     // Word draws a box one pixel of 1/144 in smaller at its right and at its bottom (its
     // reference of E-barcode-pictures, whose pictures have 1,440 units in an inch). That it
     // is that part of an inch in a picture with another number of units is a hypothesis.
-    let pixel = placed.inch / 144.0;
-    let frame = Rect::new(0.0, 0.0, width, height);
+    let pixel = inch / UNITS_IN_INCH;
     let mut player = Player {
-        dc: Dc::new(limits, frame, pixel, true),
+        dc: Dc::new(limits, shown, pixel, true),
         objects: Objects::default(),
-        per_millimetre: placed.inch / 25.4,
+        per_millimetre: inch / 25.4,
     };
     // The picture's frame is a window of its own units; the records may set another, which
     // is then drawn into the same frame.
     let state = &mut player.dc.state;
     state.mode = MapMode::Anisotropic;
-    state.window = (
-        Point::new(placed.frame.left, placed.frame.top),
-        Point::new(width, height),
-    );
+    state.window = (Point::new(frame.left, frame.top), Point::new(width, height));
     state.viewport = (Point::default(), Point::new(width, height));
     let mut records = Records { data, at: start };
     while let Some(record) = records.next()? {
@@ -96,34 +111,96 @@ pub(crate) fn read(data: &[u8], limits: &Limits) -> Result<Metafile> {
         }
     }
     let (steps, omissions) = player.dc.finish();
-    Ok(Metafile {
+    let picture = Metafile {
         width,
         height,
         steps,
         omissions,
-    })
+    };
+    if placed.is_some() {
+        return Ok(picture);
+    }
+    picture
+        .trimmed()
+        .ok_or_else(|| malformed("a WMF picture that does not say its size"))
 }
 
-/// The frame of a picture without a header that places it: the first window its records set.
-/// How large its units are is not known, so a pixel is taken as one of them.
+/// The units in an inch of a picture that does not say how many: how large they are is not
+/// known, so a pixel is taken as one of them.
+const UNITS_IN_INCH: f64 = 144.0;
+/// Past what numbers of 16 bits reach, in units of a picture that does not say its size.
+const FARTHEST: f64 = 65536.0;
+
+/// The frame of a picture without a header that places it: the first window its records set
+/// before they draw anything.
 fn window(mut records: Records<'_>) -> Result<Option<Placed>> {
     let mut origin = Point::default();
     while let Some(record) = records.next()? {
         let mut fields = Fields::new(record.data);
         match record.kind {
-            EOF => break,
             SET_WINDOW_ORIGIN => origin = reversed(&mut fields).unwrap_or(origin),
             SET_WINDOW_EXTENT => {
                 return Ok(reversed(&mut fields).map(|extent| Placed {
                     frame: Rect::new(origin.x, origin.y, origin.x + extent.x, origin.y + extent.y)
                         .sorted(),
-                    inch: 144.0,
+                    inch: UNITS_IN_INCH,
                 }));
+            }
+            // The end, and lines, shapes, regions, bitmaps and texts.
+            EOF | 0x0213 | 0x0324 | 0x0325 | 0x0538 | 0x0418 | 0x0419 | 0x041B | 0x041F
+            | 0x0521 | 0x0548 | 0x061C | 0x061D | 0x0817 | 0x081A | 0x0830 | 0x0A32 | 0x0228
+            | 0x0429 | 0x012A | 0x012B | 0x0922 | 0x0940 | 0x0B23 | 0x0B41 | 0x0D33 | 0x0F43 => {
+                break;
             }
             _ => {}
         }
     }
     Ok(None)
+}
+
+/// The enhanced metafile the picture was made from, which comments hold in parts
+/// ([MS-WMF] 2.3.6.1); `None` for a picture that holds none, or not all of it.
+fn embedded(mut records: Records<'_>) -> Result<Option<Vec<u8>>> {
+    const ESCAPE: u16 = 0x0626;
+    let mut data = Vec::new();
+    while let Some(record) = records.next()? {
+        match record.kind {
+            EOF => break,
+            ESCAPE => {}
+            _ => continue,
+        }
+        let Some((part, left)) = part(record.data) else {
+            continue;
+        };
+        data.extend_from_slice(part);
+        if left == 0 {
+            return Ok(Some(data));
+        }
+    }
+    Ok(None)
+}
+
+/// The part of an enhanced metafile the comment `data` holds, and how many bytes follow in
+/// others.
+fn part(data: &[u8]) -> Option<(&[u8], u32)> {
+    const COMMENT: u16 = 15;
+    /// "WMFC", an enhanced metafile (1) and its version.
+    const HOLDS_EMF: [u32; 3] = [0x4346_4D57, 1, 0x1_0000];
+    let mut fields = Fields::new(data);
+    if fields.u16()? != COMMENT {
+        return None;
+    }
+    fields.take(2)?; // the size of the comment
+    for expected in HOLDS_EMF {
+        if fields.u32()? != expected {
+            return None;
+        }
+    }
+    fields.take(10)?; // a checksum, flags and the number of parts
+    let size = fields.u32()?;
+    let left = fields.u32()?;
+    fields.take(4)?; // the size of all parts
+    Some((fields.take(usize::try_from(size).ok()?)?, left))
 }
 
 struct Record<'a> {
@@ -319,15 +396,15 @@ impl Player<'_> {
                 let by = field!(reversed(&mut fields));
                 dc.offset_clip(by.x, by.y)?;
             }
-            0x0415 => dc.exclude_rect(field!(rect(&mut fields)))?,
-            0x0416 => dc.clip_rect(field!(rect(&mut fields)))?,
+            0x0415 => dc.exclude_rect(field!(rect(&mut fields))),
+            0x0416 => dc.clip_rect(field!(rect(&mut fields))),
             // A region of its own, which is not read, or none at all.
             0x012C => {
                 let place = field!(fields.u16());
                 if matches!(self.objects.get(place), Some(Object::Region)) {
                     dc.omit(Omission::Clips);
                 }
-                dc.clip_region(None, 5)?;
+                dc.clip_region(None, 5);
             }
             0x012A => dc.omit(Omission::Mixing),
             // Bitmaps, of which only fills without one are drawn.

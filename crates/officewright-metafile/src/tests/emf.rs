@@ -403,7 +403,7 @@ fn clips_are_rectangles_regions_and_holes() {
     // Joined with what there is: not drawn that way, and said so.
     let joined = open(&[both[0].clone(), region(2), line()]);
     assert_eq!(steps(&joined), ["stroke #000000 1: M0,0 L50,0"]);
-    assert_eq!(left_out(&joined), ["clips joined out of several areas"]);
+    assert_eq!(left_out(&joined), ["clips that are not followed"]);
 }
 
 #[test]
@@ -576,15 +576,123 @@ fn limits_bound_paths_and_saved_states() {
     let back = (34, i32s(&[-1]));
     assert_eq!(limited(one.clone(), &[save(), back, save()]), None);
     assert_eq!(limited(one, &[save(), save()]), Some((1, 96)));
-    // Holes, which are not joined into one clip.
-    let holes = |count| vec![(29, i32s(&[10, 10, 20, 20])); count];
-    assert_eq!(limited(Limits::new(), &holes(64)), None);
-    assert_eq!(limited(Limits::new(), &holes(65)), Some((64, 88 + 64 * 24)));
     let default = Limits::default();
     assert_eq!(
         (default.max_segments(), default.max_saved_states()),
         (2_097_152, 1024)
     );
+}
+
+#[test]
+fn holes_are_cut_out_together_and_do_not_overlap() {
+    let line = || (54, i32s(&[50, 0]));
+    let hole =
+        |left: i32, top: i32, right: i32, bottom: i32| (29, i32s(&[left, top, right, bottom]));
+    let around = "clip: M-200,-100 L400,-100 L400,200 L-200,200 Z";
+    // The second only by what the first leaves of it, the third not at all; a rectangle to
+    // draw in between them stays a clip of its own.
+    let records = [
+        hole(10, 10, 30, 30),
+        (30, i32s(&[0, 0, 90, 90])),
+        hole(20, 20, 40, 25),
+        hole(12, 12, 28, 28),
+        line(),
+    ];
+    assert_eq!(
+        draw(&records)[..2],
+        [
+            format!("{around} M10,10 L30,10 L30,30 L10,30 Z M30,20 L40,20 L40,25 L30,25 Z"),
+            "clip nonzero: M0,0 L90,0 L90,90 L0,90 Z".into(),
+        ]
+    );
+    // One around another: what is above, left, right and below.
+    let records = [hole(20, 20, 30, 30), hole(10, 10, 40, 40), line()];
+    assert_eq!(
+        draw(&records)[0],
+        format!(
+            "{around} M20,20 L30,20 L30,30 L20,30 Z M10,10 L40,10 L40,20 L10,20 Z \
+             M10,20 L20,20 L20,30 L10,30 Z M30,20 L40,20 L40,30 L30,30 Z \
+             M10,30 L40,30 L40,40 L10,40 Z"
+        )
+    );
+    // What was drawn before keeps its holes, and so does a saved state.
+    let records = [
+        hole(0, 0, 1, 1),
+        line(),
+        (33, Vec::new()),
+        hole(2, 2, 3, 3),
+        (26, i32s(&[5, 7])),
+        line(),
+        (34, i32s(&[-1])),
+        line(),
+    ];
+    let first = format!("{around} M0,0 L1,0 L1,1 L0,1 Z");
+    let clips: Vec<_> = draw(&records)
+        .into_iter()
+        .filter(|step| step.starts_with("clip"))
+        .collect();
+    let both = format!("{around} M5,7 L6,7 L6,8 L5,8 Z M7,9 L8,9 L8,10 L7,10 Z");
+    assert_eq!(clips, [first.clone(), both, first]);
+    // Hundreds, as those of the lines of a text around a picture: 256 in a clip.
+    let row = |y: i32| hole(10, y, 20 + y % 7, y + 1);
+    for (rows, clips) in [(256, 1), (257, 2), (600, 3)] {
+        let mut records: Vec<_> = (0..rows).map(row).collect();
+        records.push(line());
+        let picture = open(&records);
+        assert_eq!(left_out(&picture), [""; 0]);
+        assert_eq!(picture.steps().len(), 2 * clips + 1, "{rows}");
+    }
+}
+
+#[test]
+fn more_clips_than_can_hold_are_not_followed_and_named() {
+    let figure = [
+        (59, Vec::new()),
+        (27, i32s(&[0, 0])),
+        (54, i32s(&[50, 0])),
+        (54, i32s(&[0, 50])),
+        (61, Vec::new()),
+        (60, Vec::new()),
+        (67, i32s(&[1])),
+    ];
+    for (count, left) in [(64, vec![]), (65, vec!["clips that are not followed"])] {
+        let mut records: Vec<_> = figure.iter().cloned().cycle().take(7 * count).collect();
+        records.push((54, i32s(&[9, 9])));
+        let picture = open(&records);
+        assert_eq!(picture.steps().len(), 2 * 64 + 1);
+        assert_eq!(left_out(&picture), left);
+    }
+}
+
+#[test]
+fn a_size_in_micrometres_is_read_only_where_the_header_has_one() {
+    // A device of 1,000 by 2,000 units, 100 by 200 mm large, or by the micrometres twice as
+    // large; a frame of 20 by 10 mm.
+    let file = |more: &[u32], description: u32, pixel_format: u32| {
+        let mut data = emf((0, 0), (200, 100), &[]);
+        let header: Vec<u8> = more.iter().flat_map(|n| n.to_le_bytes()).collect();
+        data.splice(88..88, header);
+        let size = u32::try_from(88 + more.len() * 4).expect("a small header");
+        data[4..8].copy_from_slice(&size.to_le_bytes());
+        data[64..68].copy_from_slice(&description.to_le_bytes());
+        if pixel_format > 0 {
+            data[92..96].copy_from_slice(&pixel_format.to_le_bytes());
+        }
+        let picture = Metafile::from_bytes(&data, &Limits::default()).expect("a picture");
+        (picture.width(), picture.height())
+    };
+    let more = [0, 0, 0, 200_000, 400_000];
+    assert_eq!(file(&more, 0, 0), (100.0, 50.0));
+    assert_eq!(
+        file(&[more.as_slice(), &[65]].concat(), 108, 0),
+        (100.0, 50.0)
+    );
+    // The description or the pixel format stands where the numbers would be.
+    assert_eq!(file(&more, 88, 0), (200.0, 100.0));
+    assert_eq!(file(&more, 100, 0), (200.0, 100.0));
+    assert_eq!(file(&more, 0, 100), (200.0, 100.0));
+    assert_eq!(file(&more[..3], 0, 0), (200.0, 100.0));
+    assert_eq!(file(&[0, 0, 0, 0, 400_000], 0, 0), (200.0, 100.0));
 }
 
 #[test]

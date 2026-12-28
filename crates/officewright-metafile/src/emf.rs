@@ -35,6 +35,21 @@ struct Header {
     per_millimetre: (f64, f64),
 }
 
+/// The size of the device in micrometres, which only a header of the second extension has
+/// ([MS-EMF] 2.2.9). A shorter one ends where the description or the pixel format begins, or
+/// with its record (2.3.4.2).
+fn micrometres(data: &[u8]) -> Option<(f64, f64)> {
+    const EXTENDED: u32 = 108;
+    let field = |at: usize| Fields::new(data.get(at - RECORD_HEADER..)?).u32();
+    for start_of in [64, 92] {
+        if (1..EXTENDED).contains(&field(start_of)?) {
+            return None;
+        }
+    }
+    let (x, y) = (field(100)?, field(104)?);
+    (x > 0 && y > 0).then(|| (f64::from(x), f64::from(y)))
+}
+
 fn header(data: &[u8]) -> Option<Header> {
     let mut fields = Fields::new(data);
     fields.take(16)?; // the bounds of what is drawn
@@ -42,14 +57,7 @@ fn header(data: &[u8]) -> Option<Header> {
     fields.take(32)?; // signature, version, sizes and description
     let device = (fields.i32()?, fields.i32()?);
     let millimetres = (fields.i32()?, fields.i32()?);
-    // The size in micrometres is there from the second extension on ([MS-EMF] 2.2.9).
-    let mut micrometres = None;
-    if fields.take(12).is_some() {
-        if let (Some(x), Some(y)) = (fields.u32(), fields.u32()) {
-            micrometres = (x > 0 && y > 0).then(|| (f64::from(x), f64::from(y)));
-        }
-    }
-    let (x, y) = micrometres.unwrap_or((
+    let (x, y) = micrometres(data).unwrap_or((
         f64::from(millimetres.0) * 1000.0,
         f64::from(millimetres.1) * 1000.0,
     ));
@@ -340,7 +348,7 @@ impl Player<'_> {
             62 => dc.draw_path(true, false)?,
             63 => dc.draw_path(true, true)?,
             64 => dc.draw_path(false, true)?,
-            67 => dc.clip_path(field!(fields.u32()))?,
+            67 => dc.clip_path(field!(fields.u32())),
             68 => dc.abort_path(),
             // Clips and regions.
             26 => {
@@ -348,15 +356,15 @@ impl Player<'_> {
                 dc.offset_clip(by.x, by.y)?;
             }
             28 => dc.set_meta_region(),
-            29 => dc.exclude_rect(field!(rect(&mut fields)))?,
-            30 => dc.clip_rect(field!(rect(&mut fields)))?,
+            29 => dc.exclude_rect(field!(rect(&mut fields))),
+            30 => dc.clip_rect(field!(rect(&mut fields))),
             75 => {
                 let size = field!(fields.u32());
                 let mode = field!(fields.u32());
                 if size == 0 {
-                    dc.clip_region(None, mode)?;
+                    dc.clip_region(None, mode);
                 } else {
-                    dc.clip_region(Some(&field!(region(&mut fields))), mode)?;
+                    dc.clip_region(Some(&field!(region(&mut fields))), mode);
                 }
             }
             71 => {

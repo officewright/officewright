@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use officewright_core::Color;
 
-use crate::{Error, Limits, Path, Result, emf, wmf};
+use crate::geometry::Rect;
+use crate::{Error, Limits, Path, Point, Result, emf, wmf};
 
 /// What an EMF or WMF picture draws.
 ///
@@ -72,6 +73,45 @@ impl Metafile {
     /// What the picture holds and the steps leave out or draw otherwise.
     pub fn omissions(&self) -> impl Iterator<Item = Omission> + '_ {
         self.omissions.iter().copied()
+    }
+
+    /// The picture cut to the box around all that it draws; `None` when it draws nothing.
+    pub(crate) fn trimmed(mut self) -> Option<Self> {
+        let mut drawn: Option<Rect> = None;
+        // The boxes of the clips in effect, each inside the one before.
+        let mut clips: Vec<Rect> = Vec::new();
+        for step in &self.steps {
+            let (path, reach) = match step {
+                Step::Fill { path, .. } => (path, 0.0),
+                Step::Stroke { path, pen } => (path, pen.width / 2.0),
+                Step::PushClip { path, .. } => (&**path, 0.0),
+                Step::PopClip => {
+                    clips.pop();
+                    continue;
+                }
+            };
+            let mut area = path.bounds().unwrap_or_default().widened(reach);
+            if let Some(&clip) = clips.last() {
+                area = area.intersection(clip);
+            }
+            if matches!(step, Step::PushClip { .. }) {
+                clips.push(area);
+            } else if area.width() > 0.0 && area.height() > 0.0 {
+                drawn = Some(drawn.map_or(area, |drawn| drawn.union(area)));
+            }
+        }
+        let frame =
+            drawn.filter(|frame| frame.width().is_finite() && frame.height().is_finite())?;
+        let moved = |path: &Path| path.map(|at| Point::new(at.x - frame.left, at.y - frame.top));
+        for step in &mut self.steps {
+            match step {
+                Step::Fill { path, .. } | Step::Stroke { path, .. } => *path = moved(path),
+                Step::PushClip { path, .. } => *path = Arc::new(moved(path)),
+                Step::PopClip => {}
+            }
+        }
+        (self.width, self.height) = (frame.width(), frame.height());
+        Some(self)
     }
 }
 
@@ -177,7 +217,8 @@ pub enum Omission {
     Patterns,
     /// Colour gradients, which are left out.
     Gradients,
-    /// Clips joined out of several areas, which cut off nothing.
+    /// Clips joined out of several areas, and those past the first 64 at one time, which cut
+    /// off nothing.
     Clips,
     /// Drawing that mixes its colour with what lies under it, which covers that instead.
     Mixing,
@@ -196,7 +237,7 @@ impl std::fmt::Display for Omission {
             Self::Bitmaps => "bitmaps",
             Self::Patterns => "hatched and patterned fills",
             Self::Gradients => "colour gradients",
-            Self::Clips => "clips joined out of several areas",
+            Self::Clips => "clips that are not followed",
             Self::Mixing => "colours mixed with what lies under them",
             Self::EmfPlus => "EMF+ drawing",
             Self::Damaged => "damaged records",

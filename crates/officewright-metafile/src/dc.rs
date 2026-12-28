@@ -177,21 +177,51 @@ pub(crate) fn draws_without_source(operation: u32) -> bool {
 
 /// An area drawing is cut to.
 #[derive(Clone, Debug)]
-struct Clip {
-    path: Arc<Path>,
-    rule: FillRule,
-    /// The area, where it is an upright rectangle.
-    rect: Option<Rect>,
+enum Clip {
+    /// An upright rectangle.
+    Rect(Rect),
+    /// All but these rectangles, which do not overlap: a picture is often cut out of the
+    /// lines of text around it with hundreds of them.
+    Without(Arc<Vec<Rect>>),
+    Path(Arc<Path>, FillRule),
 }
 
+/// The most rectangles cut out in one clip, and the most pieces one more is cut into so that
+/// it overlaps none of them; past them it starts a clip of its own.
+const MAX_HOLES: usize = 256;
+const MAX_PIECES: usize = 16;
+
 impl Clip {
-    fn rect(rect: Rect) -> Self {
-        Self {
-            path: Arc::new(rect.path()),
-            rule: FillRule::NonZero,
-            rect: Some(rect),
+    /// Whether two clips are the same one, or the same rectangle.
+    fn is(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Rect(a), Self::Rect(b)) => a == b,
+            (Self::Without(a), Self::Without(b)) => Arc::ptr_eq(a, b),
+            (Self::Path(a, _), Self::Path(b, _)) => Arc::ptr_eq(a, b),
+            _ => false,
         }
     }
+
+    /// The path around it, for a picture of `size`: what is outside of an area cut out, up to
+    /// well past the picture, is between it and a rectangle around both.
+    fn path(&self, size: (f64, f64)) -> (Arc<Path>, FillRule) {
+        match self {
+            Self::Rect(rect) => (Arc::new(rect.path()), FillRule::NonZero),
+            Self::Without(holes) => {
+                let mut path = around(size);
+                for hole in holes.iter() {
+                    path.extend(&hole.path());
+                }
+                (Arc::new(path), FillRule::EvenOdd)
+            }
+            Self::Path(path, rule) => (Arc::clone(path), *rule),
+        }
+    }
+}
+
+/// A rectangle around all that a picture of `size` shows.
+fn around((width, height): (f64, f64)) -> Path {
+    Rect::new(-width, -height, 2.0 * width, 2.0 * height).path()
 }
 
 /// What SaveDC keeps.
@@ -219,8 +249,10 @@ pub(crate) struct State {
 
 /// GDI's default way to draw: the colour covers what lies under it.
 const COPY_PEN: u32 = 13;
-/// The most clips that can hold at one time. A rectangle cut out of a rectangle is one.
+/// The most clips that are followed at one time.
 const MAX_CLIPS: usize = 64;
+/// How far clips move at once: past any picture.
+const FARTHEST: f64 = 1e12;
 
 /// Plays records: what GDI remembers, and the steps drawn so far.
 pub(crate) struct Dc<'l> {
@@ -523,17 +555,15 @@ impl<'l> Dc<'l> {
             .open
             .iter()
             .zip(&wanted)
-            .take_while(|(open, wanted)| Arc::ptr_eq(&open.path, &wanted.path))
+            .take_while(|(open, wanted)| open.is(wanted))
             .count();
         for _ in self.open.drain(same..) {
             self.steps.push(Step::PopClip);
         }
         for clip in wanted.into_iter().skip(same) {
-            self.count(clip.path.len())?;
-            self.steps.push(Step::PushClip {
-                path: Arc::clone(&clip.path),
-                rule: clip.rule,
-            });
+            let (path, rule) = clip.path(self.size);
+            self.count(path.len())?;
+            self.steps.push(Step::PushClip { path, rule });
             self.open.push(clip);
         }
         Ok(true)
@@ -545,110 +575,135 @@ impl<'l> Dc<'l> {
         self.state.meta.iter().chain(&self.state.clips)
     }
 
-    fn add_clip(&mut self, clip: Clip) -> Result<()> {
-        if !clip.path.is_finite() {
-            self.omit(Omission::Damaged);
-            return Ok(());
+    /// Cuts what is drawn to `clip` too. One more than can hold at one time is not followed.
+    fn add_clip(&mut self, clip: Clip) {
+        if self.wanted().count() < MAX_CLIPS {
+            self.state.clips.push(clip);
+        } else {
+            self.omit(Omission::Clips);
         }
-        if let (Some(rect), Some(last)) = (clip.rect, self.state.clips.last_mut()) {
-            if let Some(inner) = last.rect {
-                *last = Clip::rect(inner.intersection(rect));
-                return Ok(());
+    }
+
+    fn clip_to(&mut self, rect: Rect) {
+        if !rect.is_finite() {
+            return self.omit(Omission::Damaged);
+        }
+        for clip in &mut self.state.clips {
+            if let Clip::Rect(clip) = clip {
+                *clip = clip.intersection(rect);
+                return;
             }
         }
-        if self.wanted().count() >= MAX_CLIPS {
-            return Err(self.over("clips at one time", MAX_CLIPS));
-        }
-        self.state.clips.push(clip);
-        Ok(())
+        self.add_clip(Clip::Rect(rect));
     }
 
-    /// The area of a rectangle of logical units.
-    fn area(&self, rect: Rect) -> Clip {
-        let transform = self.transform();
-        if transform.keeps_rectangles() {
-            return Clip::rect(transform.apply_rect(rect).sorted());
+    fn clip_to_path(&mut self, path: Path, rule: FillRule) {
+        if path.is_finite() {
+            self.add_clip(Clip::Path(Arc::new(path), rule));
+        } else {
+            self.omit(Omission::Damaged);
         }
-        Clip {
-            path: Arc::new(rect.path().map(|point| transform.apply(point))),
-            rule: FillRule::NonZero,
-            rect: None,
-        }
-    }
-
-    pub(crate) fn clip_rect(&mut self, rect: Rect) -> Result<()> {
-        self.add_clip(self.area(rect))
     }
 
     /// Cuts `rect` out of the area that is drawn in.
-    pub(crate) fn exclude_rect(&mut self, rect: Rect) -> Result<()> {
-        self.exclude(&self.area(rect).path)
+    fn cut_out(&mut self, rect: Rect) {
+        if !rect.is_finite() {
+            return self.omit(Omission::Damaged);
+        }
+        for clip in &mut self.state.clips {
+            if let Clip::Without(holes) = clip {
+                if let Some(pieces) = rect.without(holes, MAX_PIECES) {
+                    if holes.len() + pieces.len() <= MAX_HOLES {
+                        Arc::make_mut(holes).extend(pieces);
+                        return;
+                    }
+                }
+            }
+        }
+        self.add_clip(Clip::Without(Arc::new(vec![rect])));
     }
 
-    /// Cuts an area whose figures do not overlap out of the area that is drawn in: what is
-    /// outside of it, up to well past the picture, is inside a figure around both.
-    fn exclude(&mut self, area: &Path) -> Result<()> {
-        let (width, height) = self.size;
-        let mut path = Rect::new(-width, -height, 2.0 * width, 2.0 * height).path();
+    /// The area of a rectangle of logical units, where it is an upright rectangle too.
+    fn upright(&self, rect: Rect) -> std::result::Result<Rect, Path> {
+        let transform = self.transform();
+        if transform.keeps_rectangles() {
+            Ok(transform.apply_rect(rect).sorted())
+        } else {
+            Err(rect.path().map(|point| transform.apply(point)))
+        }
+    }
+
+    pub(crate) fn clip_rect(&mut self, rect: Rect) {
+        match self.upright(rect) {
+            Ok(rect) => self.clip_to(rect),
+            Err(path) => self.clip_to_path(path, FillRule::NonZero),
+        }
+    }
+
+    /// Cuts a rectangle of logical units out of the area that is drawn in.
+    pub(crate) fn exclude_rect(&mut self, rect: Rect) {
+        match self.upright(rect) {
+            Ok(rect) => self.cut_out(rect),
+            Err(path) => self.exclude(&path),
+        }
+    }
+
+    /// Cuts an area whose figures do not overlap out of the area that is drawn in.
+    fn exclude(&mut self, area: &Path) {
+        let mut path = around(self.size);
         path.extend(area);
-        self.count(path.len())?;
-        self.add_clip(Clip {
-            path: Arc::new(path),
-            rule: FillRule::EvenOdd,
-            rect: None,
-        })
+        self.clip_to_path(path, FillRule::EvenOdd);
     }
 
-    /// Changes the clip by an area as `mode` says ([MS-EMF] 2.1.29, RegionMode).
-    fn combine(&mut self, clip: Clip, mode: u32) -> Result<()> {
+    /// Gets the clips ready for an area that `mode` combines with them ([MS-EMF] 2.1.29,
+    /// RegionMode): whether what is drawn is to be cut to it, or it is cut out of that;
+    /// `None` for the other modes, which are not followed.
+    fn combine(&mut self, mode: u32) -> Option<bool> {
         match mode {
-            1 => self.add_clip(clip),
-            4 => self.exclude(&clip.path),
+            1 => Some(true),
+            4 => Some(false),
             5 => {
                 self.state.clips.clear();
-                self.add_clip(clip)
+                Some(true)
             }
             _ => {
                 self.omit(Omission::Clips);
                 self.state.clips.clear();
-                Ok(())
+                None
             }
         }
     }
 
-    pub(crate) fn clip_path(&mut self, mode: u32) -> Result<()> {
+    pub(crate) fn clip_path(&mut self, mode: u32) {
         let Some((path, _)) = self.path.take() else {
-            return Ok(());
+            return;
         };
-        let clip = Clip {
-            path: Arc::new(if path.is_empty() {
-                Rect::default().path()
-            } else {
-                path
-            }),
-            rule: self.state.rule,
-            rect: None,
-        };
-        self.combine(clip, mode)
+        let rule = self.state.rule;
+        match self.combine(mode) {
+            Some(true) if path.is_empty() => self.clip_to(Rect::default()),
+            Some(true) => self.clip_to_path(path, rule),
+            Some(false) => self.exclude(&path),
+            None => {}
+        }
     }
 
     /// Changes the clip by a region of device units, or takes it away when there is none.
-    pub(crate) fn clip_region(&mut self, region: Option<&[Rect]>, mode: u32) -> Result<()> {
+    pub(crate) fn clip_region(&mut self, region: Option<&[Rect]>, mode: u32) {
         let Some(region) = region else {
             self.state.clips.clear();
-            return Ok(());
+            return;
         };
-        let clip = match *region {
-            [] => Clip::rect(Rect::default()),
-            [rect] => Clip::rect(self.placed(rect)),
-            _ => Clip {
-                path: Arc::new(self.region_path(region)),
-                rule: FillRule::NonZero,
-                rect: None,
-            },
-        };
-        self.count(clip.path.len())?;
-        self.combine(clip, mode)
+        match (self.combine(mode), region) {
+            (Some(true), []) => self.clip_to(Rect::default()),
+            (Some(true), &[rect]) => self.clip_to(self.placed(rect)),
+            (Some(true), _) => self.clip_to_path(self.region_path(region), FillRule::NonZero),
+            (Some(false), _) => {
+                for &rect in region {
+                    self.cut_out(self.placed(rect));
+                }
+            }
+            (None, _) => {}
+        }
     }
 
     /// Moves the clips by a distance in logical units.
@@ -659,23 +714,25 @@ impl<'l> Dc<'l> {
             transform.apply(Point::new(x, y)),
         );
         let (dx, dy) = (to.x - from.x, to.y - from.y);
+        // What moves is finite, so that only the distance could make it something else.
+        if !(dx.abs() < FARTHEST && dy.abs() < FARTHEST) {
+            self.omit(Omission::Damaged);
+            return Ok(());
+        }
         let mut clips = std::mem::take(&mut self.state.clips);
         for clip in &mut clips {
-            self.count(clip.path.len())?;
-            let path = clip.path.map(|at| Point::new(at.x + dx, at.y + dy));
-            if !path.is_finite() {
-                self.omit(Omission::Damaged);
-                continue;
+            match clip {
+                Clip::Rect(rect) => *rect = rect.moved(dx, dy),
+                Clip::Without(holes) => {
+                    self.count(holes.len())?;
+                    let moved = holes.iter().map(|hole| hole.moved(dx, dy)).collect();
+                    *holes = Arc::new(moved);
+                }
+                Clip::Path(path, _) => {
+                    self.count(path.len())?;
+                    *path = Arc::new(path.map(|at| Point::new(at.x + dx, at.y + dy)));
+                }
             }
-            clip.path = Arc::new(path);
-            clip.rect = clip.rect.map(|rect| {
-                Rect::new(
-                    rect.left + dx,
-                    rect.top + dy,
-                    rect.right + dx,
-                    rect.bottom + dy,
-                )
-            });
         }
         self.state.clips = clips;
         Ok(())
@@ -687,13 +744,7 @@ impl<'l> Dc<'l> {
     }
 
     fn placed(&self, rect: Rect) -> Rect {
-        Rect::new(
-            rect.left + self.offset.x,
-            rect.top + self.offset.y,
-            rect.right + self.offset.x,
-            rect.bottom + self.offset.y,
-        )
-        .sorted()
+        rect.moved(self.offset.x, self.offset.y).sorted()
     }
 
     fn region_path(&self, region: &[Rect]) -> Path {

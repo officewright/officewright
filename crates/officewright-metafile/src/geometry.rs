@@ -108,6 +108,23 @@ impl Path {
         }
     }
 
+    /// The box around its points; `None` for a path without any.
+    pub(crate) fn bounds(&self) -> Option<Rect> {
+        let mut bounds: Option<Rect> = None;
+        let mut add = |at: Point| {
+            let at = Rect::new(at.x, at.y, at.x, at.y);
+            bounds = Some(bounds.map_or(at, |bounds| bounds.union(at)));
+        };
+        for segment in &self.segments {
+            match *segment {
+                Segment::Move(to) | Segment::Line(to) => add(to),
+                Segment::Curve(a, b, to) => [a, b, to].into_iter().for_each(&mut add),
+                Segment::Close => {}
+            }
+        }
+        bounds
+    }
+
     pub(crate) fn is_finite(&self) -> bool {
         self.segments.iter().all(|segment| match *segment {
             Segment::Move(point) | Segment::Line(point) => point.is_finite(),
@@ -173,6 +190,73 @@ impl Rect {
 
     pub(crate) fn height(self) -> f64 {
         self.bottom - self.top
+    }
+
+    pub(crate) fn is_finite(self) -> bool {
+        [self.left, self.top, self.right, self.bottom]
+            .into_iter()
+            .all(f64::is_finite)
+    }
+
+    /// The rectangle with every edge `by` farther out.
+    pub(crate) fn widened(self, by: f64) -> Self {
+        Self::new(
+            self.left - by,
+            self.top - by,
+            self.right + by,
+            self.bottom + by,
+        )
+    }
+
+    /// The rectangle around both.
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self::new(
+            self.left.min(other.left),
+            self.top.min(other.top),
+            self.right.max(other.right),
+            self.bottom.max(other.bottom),
+        )
+    }
+
+    pub(crate) fn moved(self, dx: f64, dy: f64) -> Self {
+        Self::new(
+            self.left + dx,
+            self.top + dy,
+            self.right + dx,
+            self.bottom + dy,
+        )
+    }
+
+    /// What `others` leave of the rectangle, in upright pieces; `None` for more than `most` of
+    /// them.
+    pub(crate) fn without(self, others: &[Self], most: usize) -> Option<Vec<Self>> {
+        let mut left = vec![self];
+        for &other in others {
+            let mut pieces = Vec::with_capacity(left.len());
+            for piece in left {
+                let cut = piece.intersection(other);
+                if cut.width() <= 0.0 || cut.height() <= 0.0 {
+                    pieces.push(piece);
+                    continue;
+                }
+                let around = [
+                    Self::new(piece.left, piece.top, piece.right, cut.top),
+                    Self::new(piece.left, cut.top, cut.left, cut.bottom),
+                    Self::new(cut.right, cut.top, piece.right, cut.bottom),
+                    Self::new(piece.left, cut.bottom, piece.right, piece.bottom),
+                ];
+                pieces.extend(
+                    around
+                        .into_iter()
+                        .filter(|rest| rest.width() > 0.0 && rest.height() > 0.0),
+                );
+            }
+            if pieces.len() > most {
+                return None;
+            }
+            left = pieces;
+        }
+        Some(left)
     }
 
     pub(crate) fn intersection(self, other: Self) -> Self {
