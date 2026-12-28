@@ -16,15 +16,19 @@ use crate::report::Location;
 /// The levels a list has: Word takes `w:ilvl` from 0 to 8 (MS-OI29500 2.1.280 a).
 const LEVELS: usize = 9;
 
-/// The most characters a label is drawn with, and the most of its template that is read,
-/// counted as `w:lvlText` holds it (see [`read_template`]). A level's template is written
-/// once but read and drawn for every item of the level, so a long one would take time and
-/// room in proportion to the items times its length; real labels ("1.1.1.", "Article
-/// 12.") are far shorter. The rest of a longer template is as if it were not there: for
-/// the label's text, for the levels it shows and for the rule that ignores a template
-/// showing a deeper level. What Word does with a longer template is a hypothesis until a
-/// Word render (#320).
+/// The most characters of a level's template that are read, counted as `w:lvlText` holds
+/// it (see [`read_template`]). A level's template is read for every item of the level, so
+/// a long one would take time in proportion to the items times its length, and a template
+/// of pieces that write nothing has no end at [`MAX_SHOWN_CHARS`]; real labels
+/// ("1.1.1.", "Article 12.") are far shorter. The rest of a longer template is as if it
+/// were not there: for the label's text, for the levels it shows and for the rule that
+/// ignores a template showing a deeper level.
 pub(crate) const MAX_LABEL_CHARS: usize = 256;
+
+/// The most characters a label is drawn with, as Word cuts it: `E-list-long-template`
+/// shows 31 of a template of 300 characters, and MS-OI29500 2.1.283 gives 31 as the limit
+/// of the expanded text.
+pub(crate) const MAX_SHOWN_CHARS: usize = 31;
 
 /// The label of a list item, and what follows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -57,8 +61,8 @@ pub(crate) struct Counters {
     /// The first paragraph whose label has a number in English words or with an English
     /// suffix because the layout has no words for the label's language.
     pub(crate) other_language: Option<Location>,
-    /// The first paragraph whose label, or the template it is written from, is cut at
-    /// [`MAX_LABEL_CHARS`].
+    /// The first paragraph whose label is cut at [`MAX_SHOWN_CHARS`], or the template it
+    /// is written from at [`MAX_LABEL_CHARS`].
     pub(crate) long_label: Option<Location>,
 }
 
@@ -279,7 +283,7 @@ fn read_template(template: &[LevelTextPart]) -> (Vec<Piece>, bool) {
 /// (MS-OI29500 2.1.283 c). A legal level writes every number in decimal but that of a
 /// level without numbers (OI 2.1.278 a, b). Words and ordinals are in the language
 /// `language`, the label's: a hypothesis, as fields take theirs, until a Word reference
-/// shows a label in another language (#546). The text ends at [`MAX_LABEL_CHARS`], and `cut` says when it
+/// shows a label in another language (#546). The text ends at [`MAX_SHOWN_CHARS`], and `cut` says when it
 /// does; `departures` how a number is written otherwise than its format says.
 fn label_text(
     template: &[Piece],
@@ -291,6 +295,8 @@ fn label_text(
 ) -> String {
     let mut text = String::new();
     let mut count = 0;
+    // Whether the template was cut before this label was written from it.
+    let cut_before = *cut;
     for piece in template {
         match *piece {
             Piece::Char(ch) => {
@@ -299,6 +305,8 @@ fn label_text(
             Piece::Level(of) => {
                 let of = usize::from(of);
                 if of > index {
+                    // Nothing is drawn, so nothing is cut at the label's bound.
+                    *cut = cut_before;
                     return String::new();
                 }
                 let of_level = shown.levels.get(of).copied().flatten();
@@ -338,10 +346,10 @@ fn label_text(
 }
 
 /// Adds `chars` to `text`, of which `count` characters are written, up to
-/// [`MAX_LABEL_CHARS`]; whether some are left out.
+/// [`MAX_SHOWN_CHARS`]; whether some are left out.
 fn push_within(text: &mut String, count: &mut usize, chars: impl Iterator<Item = char>) -> bool {
     for ch in chars {
-        if *count == MAX_LABEL_CHARS {
+        if *count == MAX_SHOWN_CHARS {
             return true;
         }
         text.push(ch);
@@ -350,7 +358,8 @@ fn push_within(text: &mut String, count: &mut usize, chars: impl Iterator<Item =
     false
 }
 
-/// What a character of a label's template draws. Word draws U+007F as a bullet: its
+/// What a character of a label's template draws. Word draws a tab as a space
+/// (`E-list-template-controls`, case 01) and U+007F as a bullet: its
 /// render of `report-usds-tech-challenge-playbook.docx` shows "•" for bullets of U+007F
 /// in Arial, which has no glyph for that character. The other control characters, which
 /// the text of runs never holds, and the line and paragraph separators draw nothing, so
@@ -359,6 +368,7 @@ fn push_within(text: &mut String, count: &mut usize, chars: impl Iterator<Item =
 fn drawn(ch: char) -> Option<char> {
     match ch {
         '\u{7F}' => Some('\u{2022}'),
+        '\t' => Some(' '),
         '\u{2028}' | '\u{2029}' => None,
         ch if ch.is_control() => None,
         ch => Some(ch),
@@ -415,8 +425,8 @@ mod tests {
 
     #[test]
     fn control_characters_of_a_template_are_drawn_as_word_draws_them() {
-        // U+007F is Word's bullet (report-usds-tech-challenge-playbook.docx); the others
-        // draw nothing.
+        // U+007F is Word's bullet (report-usds-tech-challenge-playbook.docx), a tab a
+        // space (E-list-template-controls); the others draw nothing.
         let mut document = Document::default();
         let levels = [
             level(&[literal("\u{7F}")], NumberFormat::Bullet),
@@ -434,7 +444,7 @@ mod tests {
         let one = document.add_list_instance(ListInstance::new(list));
         assert_eq!(
             labels(&mut document, &[(one, 0), (one, 1)]),
-            ["\u{2022}", "(a)"]
+            ["\u{2022}", " (a)"]
         );
     }
 
@@ -790,12 +800,12 @@ mod tests {
                 .text
         };
         let first = label(0);
-        assert_eq!(first.chars().count(), MAX_LABEL_CHARS);
+        assert_eq!(first.chars().count(), MAX_SHOWN_CHARS);
         assert!(first.starts_with("ab ab "));
         // Placeholders of 27 letters each ("XXX…" for 700): cut after the first
         // characters.
         let second = label(1);
-        assert_eq!(second, "X".repeat(MAX_LABEL_CHARS));
+        assert_eq!(second, "X".repeat(MAX_SHOWN_CHARS));
         // Line and paragraph separators draw nothing.
         assert_eq!(label(2), "1.x");
         assert_eq!(counters.long_label, Some(location));
@@ -866,7 +876,7 @@ mod tests {
         );
         assert_eq!(
             only(0, deeper(300), NumberFormat::Decimal),
-            ("x".repeat(MAX_LABEL_CHARS), true)
+            ("x".repeat(MAX_SHOWN_CHARS), true)
         );
         // The levels a template shows past the bound are not started either: at level 2,
         // a template whose "%2" comes after 300 characters leaves level 1, skipped after
@@ -897,6 +907,21 @@ mod tests {
         assert_eq!(label(0), "1");
         assert_eq!(label(2), "");
         assert_eq!(label(1), "1");
+    }
+
+    #[test]
+    fn a_label_is_cut_at_31_characters_as_word_cuts_it() {
+        // Word's render of E-list-long-template: "1. --0010 -----0020 -----0030 -" of a
+        // template of 300 characters.
+        let rest = ". --0010 -----0020 -----0030 -----0040 -----0050 -----0060";
+        let template = vec![LevelTextPart::Placeholder(0), literal(rest)];
+        assert_eq!(
+            only(0, template, NumberFormat::Decimal),
+            ("1. --0010 -----0020 -----0030 -".to_owned(), true)
+        );
+        // A label of 31 characters is whole.
+        let whole = only(0, vec![literal(&"x".repeat(31))], NumberFormat::Decimal);
+        assert_eq!(whole, ("x".repeat(31), false));
     }
 
     #[test]

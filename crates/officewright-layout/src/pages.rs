@@ -197,8 +197,10 @@ pub(crate) fn report_list_formats(counters: &Counters, fonts: &mut Fonts<'_>) {
             ReportKind::ValueClamped,
             location,
             format!(
-                "list labels, and the templates they are written from, longer than {} \
-                 characters are cut there",
+                "list labels, and the templates they are written from, longer than the layout \
+                 writes are cut there: a label at {} characters, as Word cuts it, a template \
+                 at {}",
+                crate::lists::MAX_SHOWN_CHARS,
                 crate::lists::MAX_LABEL_CHARS
             ),
         );
