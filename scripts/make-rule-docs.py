@@ -15203,6 +15203,8 @@ def documents() -> list[Doc]:
         footnote_rest_width(14),
         table_nested_pages(),
         anchor_cells(),
+        table_float_cut(),
+        table_float_cut(14),
     ]
 
 
@@ -17606,6 +17608,82 @@ def anchor_cells() -> Doc:
                    + para(run("C18 the note below the table"), p_style="FootnoteText",
                           space=EXACT_12, widow_control=False),),
         last_section=section(refs=HEADER_REFS[:1], **TWENTY_LINES),
+    )
+
+
+# What E-table-float-pages leaves open of a floating table that passes the foot of its page
+# (#1003). A page holds 34 lines of exactly 20 pt and 17.9 pt more.
+def table_float_cut(mode: int = 15) -> Doc:
+    from_text = FROM_TEXT + ' w:vertAnchor="text" w:tblpX="1" w:tblpY="1"'
+
+    def table(rows: list[Row], position: str = from_text, wide: int = 4000,
+              overlap: str = "") -> str:
+        never = (f'<w:tblOverlap w:val="{overlap}"/>',) if overlap else ()
+        return propertied_table(
+            table_props(f"<w:tblpPr {position}/>", *never, measure("tblW", wide), SIX_LINES,
+                        FIXED), rows, [wide])
+
+    def tall(name: str, heights: list[int]) -> list[Row]:
+        """Rows that may split, of so many lines each."""
+        return [Row((para(lines([f"{name} r{r:02d} line {k:02d}" for k in range(1, count + 1)])),))
+                for r, count in enumerate(heights, 1)]
+
+    def exact(name: str, count: int, first: int = 20) -> list[Row]:
+        """count rows of one line, exactly 20 pt high, the first one first points."""
+        return [Row((para(run(f"{name} r{r:02d}")),),
+                    f'<w:trHeight w:val="{20 * (first if r == 1 else 20)}" w:hRule="exact"/>')
+                for r in range(1, count + 1)]
+
+    def after(n: int, reference: str = "") -> str:
+        return (para(run(f"C{n:02d} the paragraph after the table") + reference)
+                + plain_lines(n, 1, 5, word="after"))
+
+    def heading(n: int) -> str:
+        return para(run(f"C{n:02d} heading kept with the next"), keep_next=True)
+
+    def pair(n: int, second: int) -> str:
+        """Two tables of 100 pt, 5 pt from the margin and second twips, on one height."""
+        place = 'w:vertAnchor="page" w:horzAnchor="margin" w:tblpX="{}" w:tblpY="3000"'
+        return (table(exact(f"C{n:02d} A", 3), place.format(100), 2000, "never") + para()
+                + table(exact(f"C{n:02d} B", 3), place.format(second), 2000, "never")
+                + para(run(wrap_text(n))))
+
+    cases = [
+        ("24 lines, then rows of 1, 1, 10 and 1 lines that may split", 24,
+         table(tall("C01", [1, 1, 10, 1])) + after(1)),
+        ("24 lines, then a table of one cell of 14 lines", 24,
+         table(tall("C02", [14])) + after(2)),
+        ("24 lines, 39 rows, then a paragraph with a footnote of 3 lines", 24,
+         table(exact("C03", 39)) + after(3, note_reference(1))),
+        ("as case 03, 42 rows, which leave 37.9 pt below the last one", 24,
+         table(exact("C04", 42)) + after(4, note_reference(2))),
+        ("31 lines, a heading with keepNext, then a first row of 60 pt", 31,
+         heading(5) + table(exact("C05", 6, first=60)) + after(5)),
+        ("23 lines, a heading with keepNext, then 20 rows", 23,
+         heading(6) + table(exact("C06", 20)) + after(6)),
+        ("tables A and B whose edges touch, w:tblOverlap never, no distances", 1, pair(7, 2100)),
+        ("as case 07, B 5 pt further left", 1, pair(8, 2000)),
+        ("28 lines, 10 rows, then 12 lines with keepLines", 28,
+         table(exact("C09", 10)) + block_lines("C09 kept", 12, keep_lines=True)),
+    ]
+    body = "".join(
+        para(run(f"Case {n:02d}: {label}"), page_break_before=n > 1)
+        + plain_lines(n, 1, filler) + content
+        for n, (label, filler, content) in enumerate(cases, 1))
+    suffix = "" if mode == 15 else f"-{mode}"
+    return exact_20_doc(
+        f"E-table-float-cut{suffix}",
+        "How Word cuts a floating table at the foot of its page: a row of 10 lines that may "
+        "split and a table of one cell of 14; with a footnote of 3 lines in the paragraph after "
+        "it, which the last rows leave room for or not; under a heading kept with the next, "
+        "when the first row goes to the next page and when it does not; and before a paragraph "
+        "of 12 lines kept together; and whether two tables with w:tblOverlap never and no "
+        "distances from the text stand side by side when their edges touch; in compatibility "
+        f"mode {mode}",
+        body + para(run("End of the document.")),
+        mode=mode,
+        footnotes=tuple(note(field_lines(f"C{n:02d} note", 3, {}, lead=" "), space=EXACT_20,
+                             widow_control=False) for n in (3, 4)),
     )
 
 

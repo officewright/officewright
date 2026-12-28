@@ -4980,7 +4980,7 @@ class Packages(unittest.TestCase):
                     self.assertRegex(words[0], r"^ \S", f"{doc.name}: {i}")
                     for word in words[1:]:
                         self.assertNotRegex(word, r"^\s", f"{doc.name}: {i}")
-        self.assertEqual(documents_with_notes, 58)
+        self.assertEqual(documents_with_notes, 60)
 
     def test_settings_follow_the_schema_order(self):
         # CT_Settings 17.15.1.78 is a sequence (here the elements the script writes), and so
@@ -18859,6 +18859,87 @@ class TextCutBetweenPages(unittest.TestCase):
         for letter in "frtjCELMSmZ":
             self.a_line(f"{letter}001", 200 - 10.8)
             self.a_line(f"{letter}001", 200 - 10.8 - (80 if letter == "m" else 60) - 9)
+
+
+class TableFloatCut(ColumnsAndFloats, unittest.TestCase):
+    """#1003: E-table-float-cut and its twin of mode 14: what each floating table meets at the
+    foot of its page of 34 lines of 20 pt and 17.9 pt more."""
+
+    NAME = "E-table-float-cut"
+    PAGE = 697.9
+
+    def heights(self, table_):
+        """Each row's lines and its exact height, or None."""
+        found = []
+        for row in table_.findall(f"{W}tr"):
+            (p,) = row.iter(f"{W}p")
+            height = row.find(f"{W}trPr/{W}trHeight")
+            if height is not None:
+                self.assertEqual(height.get(f"{W}hRule"), "exact")
+            self.assertIsNone(row.find(f"{W}trPr/{W}cantSplit"))
+            found.append((len(self.texts(p)),
+                          None if height is None else int(height.get(f"{W}val")) / 20))
+        return found
+
+    def test_defaults_and_twins(self):
+        self.check_defaults(self.NAME)
+        self.check_defaults(f"{self.NAME}-14", 14)
+        self.check_twins(self.NAME)
+
+    def test_cases(self):
+        cases = self.cases(self.NAME)
+        self.assertEqual(len(cases), 9)
+        room, tables = [], []
+        for _, label, blocks in cases:
+            kinds = [b.tag == f"{W}tbl" for b in blocks]
+            above = kinds.index(True) + 1
+            room.append(round(self.PAGE - 20 * above, 1))
+            tables.append([b for b in blocks if b.tag == f"{W}tbl"])
+        rows = [[self.heights(t) for t in found] for found in tables]
+        one = (1, 20)
+        self.assertEqual(rows, [
+            [[(1, None), (1, None), (10, None), (1, None)]], [[(14, None)]], [[one] * 39],
+            [[one] * 42], [[(1, 60), *[one] * 5]], [[one] * 20], [[one] * 3] * 2,
+            [[one] * 3] * 2, [[one] * 10]])
+        # Case 01: row 3 has lines on both pages, 2 or more on each; so has the one cell of
+        # case 02.
+        self.assertTrue(20 * 4 < room[0] < 20 * 10)
+        self.assertTrue(20 * 2 < room[1] < 20 * 12)
+        # Cases 03 and 04: the note of 3 lines and its separator below the rows of page 2.
+        note = 3 * 20 + 12.65
+        for n, fits in ((2, True), (3, False)):
+            last = len(rows[n][0]) - room[n] // 20
+            self.assertEqual(self.PAGE - 20 * last > note + 5, fits)
+        # Case 05: the heading's line and the table's first row; case 06 cuts the table.
+        self.assertTrue(20 < room[4] < 60)
+        self.assertTrue(20 * 2 < room[5] < 20 * 18)
+        # Case 09: the rows go past the foot, and the 12 lines after them have no room there.
+        self.assertTrue(20 * 2 < room[8] < 20 * 8)
+        keeps = [[b14_text(b) for b in blocks if b.tag == f"{W}p"
+                  and b.find(f"{W}pPr/{W}{prop}") is not None]
+                 for prop in ("keepNext", "keepLines") for _, _, blocks in cases]
+        self.assertEqual([n % 9 + 1 for n, found in enumerate(keeps) if found], [5, 6, 9])
+        references = [n for n, (_, _, blocks) in enumerate(cases, 1)
+                      if any(b.find(f".//{W}footnoteReference") is not None for b in blocks)]
+        self.assertEqual(references, [3, 4])
+
+    def test_positions(self):
+        for n, (_, _, blocks) in enumerate(self.cases(self.NAME), 1):
+            tables = [b for b in blocks if b.tag == f"{W}tbl"]
+            place = [{k[len(W):]: v for k, v in t.find(f"{W}tblPr/{W}tblpPr").attrib.items()}
+                     for t in tables]
+            never = [t.find(f"{W}tblPr/{W}tblOverlap") is not None for t in tables]
+            if n not in (7, 8):
+                self.assertEqual((place, never), ([{
+                    "leftFromText": "180", "rightFromText": "180", "vertAnchor": "text",
+                    "tblpX": "1", "tblpY": "1"}], [False]))
+                continue
+            self.assertEqual(never, [True, True])
+            self.assertEqual([p["tblpY"] for p in place], ["3000"] * 2)
+            self.assertFalse(any("FromText" in key for p in place for key in p))
+            edges = [(int(p["tblpX"]), int(p["tblpX"]) + int(t.find(f"{W}tblGrid")[0].get(f"{W}w")))
+                     for p, t in zip(place, tables)]
+            self.assertEqual(edges[0][1] - edges[1][0], {7: 0, 8: 100}[n])
 
 
 if __name__ == "__main__":
