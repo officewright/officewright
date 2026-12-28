@@ -8,6 +8,7 @@ and check the package structure that Word needs to open a file at all.
 import dataclasses
 import hashlib
 import importlib.util
+import itertools
 import json
 import math
 import re
@@ -15602,11 +15603,11 @@ class TableVmergeRows(NoteAndMergeCases, unittest.TestCase):
 
 
 class PictureTurned(unittest.TestCase):
-    """#785, for #788: E-picture-turned and its twin of mode 14, read from their XML: every
+    """#785, for #788: E-picture-turned and its twins of modes 14 and 12, read from their XML: every
     case's label against its markup, and, under every reading of where a turned picture
     stands, what it can reach."""
 
-    NAMES = {"E-picture-turned": 15, "E-picture-turned-14": 14}
+    NAMES = {"E-picture-turned": 15, "E-picture-turned-14": 14, "E-picture-turned-12": 12}
     TB = "floating, top and bottom, "
     # number: (label, kind, a:xfrm's rot and flips, cropped, effect extent t and b, page)
     CASES = {
@@ -15674,7 +15675,13 @@ class PictureTurned(unittest.TestCase):
             with self.subTest(name=name):
                 doc = doc_named(name)
                 self.assertEqual(doc.mode, mode)
-                self.assertEqual(compat(doc), ([], mode))
+                if mode == 12:
+                    # A document that names no mode has this one, as Word 2007 writes it.
+                    settings = doc_part(doc, "word/settings.xml")
+                    self.assertEqual([e.attrib for e in settings.iter(f"{W}compatSetting")
+                                      if e.get(f"{W}name") == "compatibilityMode"], [])
+                else:
+                    self.assertEqual(compat(doc), ([], mode))
                 self.assertEqual(run_defaults(doc), ({"Liberation Sans"}, 11))
                 defaults = doc_part(doc, "word/styles.xml").find(
                     f"{W}docDefaults/{W}pPrDefault/{W}pPr/{W}spacing")
@@ -15686,9 +15693,9 @@ class PictureTurned(unittest.TestCase):
                 self.assertEqual(dict(rules.parts(doc))["word/media/image1.png"], other)
                 self.assertLessEqual(len(doc.purpose), 600)
                 self.assertTrue(doc.purpose.endswith(f"compatibility mode {mode}"))
-        first, second = (dict(rules.parts(doc_named(n)))["word/document.xml"]
+        first, *twins = (dict(rules.parts(doc_named(n)))["word/document.xml"]
                          for n in self.NAMES)
-        self.assertEqual(first, second)
+        self.assertEqual(twins, [first] * 2)
 
     def test_labels_pages_and_paragraphs(self):
         for name in self.NAMES:
@@ -19031,6 +19038,233 @@ class RuleCellModes(ColumnsAndFloats, unittest.TestCase):
         widths = {60} | {w * k for w in (TEXT_PT, 189.2) for k in (0.5, 0.75, 1)}
         ordered = sorted(widths)
         self.assertGreater(min(b - a for a, b in zip(ordered, ordered[1:])), 30)
+
+
+class TurnedFrameText(ColumnsAndFloats, unittest.TestCase):
+    """#962: a picture turned by 90 degrees aligned on the margins, and turned pictures wrapped
+    tight by an L; each label against its markup, and the page every reading of the turned frame
+    makes against the others'."""
+
+    ALIGNED, TIGHT = "E-picture-turned-aligned", "E-picture-turned-tight"
+    PITCH = PictureTurned.PITCH
+    WIDTH, HEIGHT = 468, 648
+    # The L in the space of 21600 x 21600: its left bar a quarter of the frame wide, its bottom
+    # bar a quarter of it high.
+    L = [(0, 0), (0, 21600), (21600, 21600), (21600, 16200), (5400, 16200), (5400, 0), (0, 0)]
+
+    def pictures(self, name, size):
+        """(label, facts of the anchor, its rot in degrees, text beside it, page) of each case,
+        with what all have in common checked."""
+        doc = doc_named(name)
+        self.assertEqual((compat(doc), run_defaults(doc)), (([], 15), ({"Liberation Sans"}, 11)))
+        self.assertLessEqual(len(doc.purpose), 600)
+        body = self.body(name)
+        self.assertEqual(b14_geometry(body.find(f"{W}sectPr")), (612, 792, 72, 72, 72, 72))
+        pages = {b14_text(p): page for page, p in b14_pages(body)}
+        found = []
+        for n, (label, p, (text_p,)) in enumerate(self.cases(name), 1):
+            self.assertIsNotNone(p.find(f"{W}pPr/{W}keepNext"))
+            (anchor,) = text_p.iter(f"{WP}anchor")
+            self.assertIsNotNone(text_p.find(f"{W}r").find(f"{W}drawing"), "before the text")
+            facts = b14_anchor(anchor)
+            self.assertEqual((facts["size"], facts["behind"]), (size, False))
+            self.assertEqual([anchor.get(f"dist{s}") for s in "TBLR"],
+                             ["0", "0", str(9 * EMU_PT), str(9 * EMU_PT)])
+            xfrm = anchor.find(f".//{PIC}spPr/{DML}xfrm")
+            self.assertEqual(xfrm.find(f"{DML}ext").attrib, anchor.find(f"{WP}extent").attrib)
+            self.assertLessEqual(xfrm.attrib.keys(), {"rot"})
+            said = b14_text(text_p)
+            self.assertEqual(said, rules.wrap_text(n, said.count("Text ")))
+            space = text_p.find(f"{W}pPr/{W}spacing")
+            self.assertEqual(space.get(f"{W}after"), "480")
+            facts["before"] = int(space.get(f"{W}before", "0")) / 20
+            facts["anchor"] = anchor
+            found.append((label, facts, int(xfrm.get("rot", "0")) / 60000, said,
+                          pages[said]))
+            self.assertEqual(pages[b14_text(p)], pages[said])
+        return found
+
+    def flow(self, text_, parts, y=0):
+        """The lines of a text from y on as (top, edges of the parts it fills), set greedily in
+        parts(top, bottom) of the line, without those under an inch, and where they end."""
+        words, found = text_.split(), []
+        while words:
+            edges = []
+            for left, right in parts(y, y + self.PITCH):
+                taken = []
+                while right - left >= 72 and words and carlito_width(
+                        " ".join(taken + words[:1]), font=LIBERATION) <= right - left:
+                    taken.append(words.pop(0))
+                if taken:
+                    edges += [left, right]
+            found.append((y, edges))
+            y += self.PITCH
+        return found, y
+
+    def differ(self, first, second):
+        """On how many lines the text of two readings has 10 pt or more between its edges."""
+        return sum(len(a) != len(b) or any(abs(x - y) >= 10 for x, y in zip(a, b))
+                   for (_, a), (_, b) in zip(first, second))
+
+    def test_aligned(self):
+        found = self.pictures(self.ALIGNED, (144, 48))
+        self.assertEqual([page for *_, page in found], [1, 1, 2, 3, 4])
+        places = []
+        ends = {}
+        for label, facts, turn, text_, page in found:
+            with self.subTest(label=label):
+                across, down, reach = re.fullmatch(
+                    r"aligned (left|right|center)(?: and (top|bottom)|, 62 pt below the "
+                    r"paragraph's top)(?:, effectExtent (\d+) pt on every side)?", label).groups()
+                reach = int(reach or 0)
+                self.assertEqual((facts["across"], facts["down"], facts["effects"], turn),
+                                 (("margin", across), ("margin", down) if down
+                                  else ("paragraph", 62), (reach,) * 4, 90))
+                self.assertEqual(facts["wrap"], "wrapSquare")
+                self.assertEqual(facts["anchor"].find(f"{WP}wrapSquare").get("wrapText"),
+                                 "bothSides")
+                places.append((across, down, bool(reach)))
+                # The text's top on the page: below the label, at the paragraph's top.
+                top = self.PITCH + facts["before"]
+                pages, boxes = [], []
+                for upright, effects in ((False, 0), (True, 0), (False, reach), (True, reach)):
+                    # The frame Word aligns, with the effects or without them, and the picture.
+                    w, h = (144, 48) if upright else (48, 144)
+                    w, h = w + 2 * effects, h + 2 * effects
+                    x = {"left": w / 2, "right": 468 - w / 2, "center": 234}[across]
+                    # An offset places the upright frame, whose centre stays.
+                    y = {"top": h / 2, "bottom": 648 - h / 2, None: top + 62 + 24}[down]
+                    boxes.append((x - 24, y - 72, x + 24, y + 72))
+                    for room in ((24, 72), (72, 24)):
+                        left, right = x - room[0] - reach - 9, x + room[0] + reach + 9
+                        above, below = y - room[1] - reach, y + room[1] + reach
+                        # No line's edge near the room's, so that no rounding decides.
+                        for edge in (above, below):
+                            off = (edge - top) % self.PITCH
+                            if top < edge < self.HEIGHT:
+                                self.assertGreater(min(off, self.PITCH - off), 0.8, edge)
+                        lines_, end = self.flow(
+                            text_, lambda a, b: [(0, left), (right, self.WIDTH)]
+                            if a < below and b > above else [(0, self.WIDTH)], top)
+                        beside = [a for a, _ in lines_ if a < below and a + self.PITCH > above]
+                        # Lines stand beside the picture, above it where it is at the bottom,
+                        # below it elsewhere, and the text ends on its page.
+                        self.assertGreaterEqual(len(beside), 1 if down == "bottom" else 3)
+                        self.assertGreaterEqual(
+                            above - top if down == "bottom" else end - below, 2 * self.PITCH)
+                        self.assertLess(end, self.HEIGHT)
+                        pages.append((boxes[-1], lines_))
+                        ends[page, label] = max(ends.get((page, label), 0), end + 24, y + 72)
+                        if down != "bottom":
+                            self.assertGreater(end + 24, y + 72 + 0.8, "the next case's label")
+                if not reach:
+                    self.assertEqual((boxes[2:], pages[4:]), (boxes[:2], pages[:4]))
+                    boxes, pages = boxes[:2], pages[:4]
+                # Every reading puts the picture elsewhere, or the text around it.
+                for a, b in itertools.combinations(boxes, 2):
+                    self.assertGreaterEqual(max(abs(x - y) for x, y in zip(a, b)), 12)
+                for (box, first), (other, second) in itertools.combinations(pages, 2):
+                    self.assertTrue(box != other or self.differ(first, second) >= 3)
+                # The text alone tells which frame is aligned, once its room is the turned one.
+                self.assertGreaterEqual(self.differ(pages[0][1], pages[2][1]), 3)
+        self.assertEqual(places, [("left", None, False), ("right", None, False),
+                                  ("center", "top", False), ("center", "bottom", False),
+                                  ("left", "top", True)])
+        self.assertLess(sum(end for (page, _), end in ends.items() if page == 1), self.HEIGHT)
+
+    @staticmethod
+    def side(points, top, bottom, furthest=max):
+        """The rightmost (or, with min, the leftmost) reach of a polygon between two heights,
+        None where it has none."""
+        found = [x for x, y in points if top <= y <= bottom]
+        for (x0, y0), (x1, y1) in zip(points, points[1:]):
+            for level in (top, bottom):
+                if min(y0, y1) < level < max(y0, y1):
+                    found.append(x0 + (x1 - x0) * (level - y0) / (y1 - y0))
+        return furthest(found, default=None)
+
+    def test_tight(self):
+        found = self.pictures(self.TIGHT, (144, 96))
+        self.assertEqual([page for *_, page in found], [1, 1, 2, 2])
+        # The picture shows the L of the polygon, black on white.
+        png = dict(rules.parts(doc_named(self.TIGHT)))["word/media/image1.png"]
+        wide, high = struct.unpack(">II", png[16:24])
+        data = png.index(b"IDAT")
+        rows = zlib.decompress(png[data + 4:data + 4 + struct.unpack(
+            ">I", png[data - 4:data])[0]])
+        self.assertEqual((wide, high, len(rows)), (144, 96, 145 * 96))
+        for y in range(high):
+            self.assertEqual(rows[145 * y:145 * (y + 1)],
+                             b"\0" + bytes(0 if x < 36 or y >= 72 else 255 for x in range(wide)))
+
+        turns, heights = [], {}
+        for label, facts, turn, text_, page in found:
+            with self.subTest(label=label):
+                said = re.fullmatch(
+                    r"tight, an L as polygon, (?:not turned|rot (\d+)(?: \((\d+) degrees\))?)"
+                    r"(?:, effectExtent t and b (\d+) pt)?", label)
+                self.assertEqual(turn, int(said[1] or 0) / 60000)
+                if said[2]:
+                    self.assertEqual(turn, int(said[2]))
+                reach = int(said[3] or 0)
+                self.assertEqual((facts["across"], facts["down"], facts["effects"]),
+                                 (("margin", -36), ("paragraph", 40), (0, reach, 0, reach)))
+                self.assertIn(reach, (0, (144 - 96) / 2))
+                self.assertEqual(facts["wrap"], "wrapTight")
+                wrap = facts["anchor"].find(f"{WP}wrapTight")
+                self.assertEqual(wrap.get("wrapText"), "bothSides")
+                polygon = wrap.find(f"{WP}wrapPolygon")
+                self.assertEqual(polygon.get("edited"), "1")
+                self.assertEqual([(int(e.get("x")), int(e.get("y"))) for e in polygon], self.L)
+                turns.append((turn, reach))
+
+                def outline(points, frame, degrees):
+                    """Points of the space of 21600 on a frame about the picture's centre."""
+                    c, s = (f(math.radians(degrees)) for f in (math.cos, math.sin))
+                    centred = [((x / 21600 - 0.5) * frame[0], (y / 21600 - 0.5) * frame[1])
+                               for x, y in points]
+                    return [(36 + x * c - y * s, 88 + x * s + y * c) for x, y in centred]
+
+                square = [(0, 0), (0, 21600), (21600, 21600), (21600, 0), (0, 0)]
+                upright, turned = (144, 96), (96, 144)
+                c, s = (f(math.radians(turn)) for f in (math.cos, math.sin))
+                box = (144 * c + 96 * s, 144 * s + 96 * c)
+                readings = {"it turns": outline(self.L, upright, turn),
+                            "it stays": outline(self.L, upright, 0),
+                            "ignored, upright frame": outline(square, upright, 0),
+                            "ignored, turned frame": outline(square, upright, turn),
+                            "ignored, box of the turned frame": outline(square, box, 0)}
+                if turn == 90:
+                    readings["it stays, on the turned frame"] = outline(self.L, turned, 0)
+                pages = {}
+                for name, points in readings.items():
+                    def parts(a, b):
+                        side = self.side(points, a, b)
+                        return [(0 if side is None else max(0, side + 9), self.WIDTH)]
+
+                    # The label stays above it, the next one below it.
+                    self.assertGreater(min(y for _, y in points), 0.8)
+                    lines_, end = self.flow(text_, parts)
+                    self.assertGreater(end, max(y for _, y in points) + 2 * self.PITCH)
+                    # No text at its left: less than an inch is free there on every line.
+                    self.assertLess(max(self.side(points, y, y + self.PITCH, min) or 0
+                                        for y, _ in lines_), 72 + 9)
+                    pages[name] = lines_
+                    heights.setdefault((page, label), []).append(self.PITCH + end + 24)
+                # Each reading starts three lines or more elsewhere than every other does.
+                for (a, first), (b, second) in itertools.combinations(pages.items(), 2):
+                    if turn == 0:
+                        same = ("ignored" in a) == ("ignored" in b)
+                    else:
+                        same = turn == 90 and {a, b} == {"ignored, turned frame",
+                                                         "ignored, box of the turned frame"}
+                    apart = self.differ(first, second)
+                    (self.assertEqual if same else self.assertGreaterEqual)(
+                        apart, 0 if same else 3, (a, b))
+        self.assertEqual(turns, [(0, 0), (30, 0), (90, 0), (90, 24)])
+        for page in (1, 2):
+            self.assertLess(sum(max(h) for (at, _), h in heights.items() if at == page),
+                            self.HEIGHT - self.PITCH)
 
 
 if __name__ == "__main__":

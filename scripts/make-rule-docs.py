@@ -15207,6 +15207,9 @@ def documents() -> list[Doc]:
         table_float_cut(14),
         rule_cell_modes(12),
         rule_cell_modes(14),
+        picture_turned(12),
+        picture_turned_aligned(),
+        picture_turned_tight(),
     ]
 
 
@@ -17770,6 +17773,98 @@ def rule_cell_modes(mode: int) -> Doc:
         mode=mode,
         headers=(header_part("header1.xml", labelled(len(cases) + 1, in_header)),),
         last_section=section(refs=HEADER_REFS[:1]),
+    )
+
+
+# What a turned frame changes for the text around a picture (#962; Word takes the turned frame
+# at 90 and 270 degrees and the upright one at 30, as E-picture-turned shows in modes 14 and
+# 15): E-picture-turned-12 asks it of the mode of Word 2007, the two documents below ask which
+# frame wp:align places on the margins, and whether a wrapping polygon turns with its picture.
+# A frame of 144 x 48 pt turned by 90 degrees about its centre is 48 pt wide and 144 pt high,
+# 48 pt right of the upright frame's left side and 48 pt above its top: aligned left, the
+# picture stands at the margin if its turned frame is aligned, else 48 pt to the right of it.
+TURNED_ALIGNED_SIZE = (144, 48)
+TURNED_ALIGNED_DOWN = 62
+# On every side, so that each frame, with these effects or without them, puts the picture
+# elsewhere.
+TURNED_ALIGNED_EFFECTS = (12, 12, 12, 12)
+
+
+def picture_turned_aligned() -> Doc:
+    width, height = TURNED_ALIGNED_SIZE
+    # (label, across, down, effects, space above the anchor paragraph, sentences of its text)
+    cases = [
+        ("aligned left, 62 pt below the paragraph's top", "left",
+         ("paragraph", TURNED_ALIGNED_DOWN), (0, 0, 0, 0), 0, 30),
+        ("aligned right, 62 pt below the paragraph's top", "right",
+         ("paragraph", TURNED_ALIGNED_DOWN), (0, 0, 0, 0), 0, 30),
+        ("aligned center and top", "center", ("margin", "top"), (0, 0, 0, 0), 0, 30),
+        # Its text starts 408.65 pt down the page, above every reading of the picture's top.
+        ("aligned center and bottom", "center", ("margin", "bottom"), (0, 0, 0, 0), 396, 31),
+        ("aligned left and top, effectExtent 12 pt on every side", "left", ("margin", "top"),
+         TURNED_ALIGNED_EFFECTS, 0, 30),
+    ]
+    body = ""
+    for n, (label, across, down, effects, before, sentences) in enumerate(cases, 1):
+        picture = picture_run(anchored_drawing(
+            n, width, height,
+            drawing_picture("image1.png", width, height, turn=' rot="5400000"'),
+            across=("margin", across), down=down, wrap=wrap_square(), effects=effects))
+        body += (para(run(f"Case {n:02d}: {label}"), keep_next=True, page_break_before=n > 2)
+                 + para(picture + run(wrap_text(n, sentences)),
+                        space=spacing(before=before, after=24)))
+    return Doc(
+        "E-picture-turned-aligned",
+        "Which frame Word aligns on the margins, the turned or the upright one, for a floating "
+        "picture of 144 x 48 pt turned by 90 degrees and wrapped square (wp:align left, right, "
+        "center, top and bottom), and whether its effectExtent counts there",
+        body + para(run("End of the document.")),
+        run_default_fonts=LIBERATION_FONTS,
+        media=(PATTERN_PICTURE,),
+        last_section=section(size=LETTER),
+    )
+
+
+# An L without symmetry, the picture and its wrapping polygon: a bar of 36 pt at the left of the
+# frame of 144 x 96 pt and one of 24 pt at its bottom. Upright, its right side is narrow above
+# and wide below; turned by 90 degrees it is wide above and narrow below; the frame's side is
+# straight. The frame starts 36 pt left of the margin, which leaves no text at its left.
+TURNED_L = ((0, 0), (0, 21600), (21600, 21600), (21600, 16200), (5400, 16200), (5400, 0), (0, 0))
+TURNED_L_PICTURE = ("image1.png",
+                    bitmap_png([[x < 3 or y >= 6 for x in range(12)] for y in range(8)], 12))
+TURNED_L_SIZE = (144, 96)
+TURNED_L_PLACE = (-36, 40)
+
+
+def picture_turned_tight() -> Doc:
+    width, height = TURNED_L_SIZE
+    across, down = TURNED_L_PLACE
+    cases = [
+        ("tight, an L as polygon, not turned", "", (0, 0, 0, 0)),
+        ("tight, an L as polygon, rot 1800000 (30 degrees)", ' rot="1800000"', (0, 0, 0, 0)),
+        ("tight, an L as polygon, rot 5400000 (90 degrees)", ' rot="5400000"', (0, 0, 0, 0)),
+        # As Word saves a picture turned by 90 degrees.
+        ("tight, an L as polygon, rot 5400000, effectExtent t and b 24 pt", ' rot="5400000"',
+         (0, 24, 0, 24)),
+    ]
+    body = ""
+    for n, (label, turn, effects) in enumerate(cases, 1):
+        picture = picture_run(anchored_drawing(
+            n, width, height, drawing_picture("image1.png", width, height, turn=turn),
+            across=("margin", across), down=("paragraph", down),
+            wrap=wrap_tight(TURNED_L, True), effects=effects))
+        body += (para(run(f"Case {n:02d}: {label}"), keep_next=True, page_break_before=n == 3)
+                 + para(picture + run(wrap_text(n, 34)), space=spacing(after=24)))
+    return Doc(
+        "E-picture-turned-tight",
+        "Whether the wrapping polygon (wp:wrapPolygon) of a picture wrapped tight turns with "
+        "it: an L without symmetry on a picture of 144 x 96 pt that shows the same L, not "
+        "turned, turned by 30 and by 90 degrees, and by 90 degrees with the effectExtent of "
+        "24 pt above and below that Word writes",
+        body + para(run("End of the document.")),
+        run_default_fonts=LIBERATION_FONTS,
+        media=(TURNED_L_PICTURE,),
+        last_section=section(size=LETTER),
     )
 
 
