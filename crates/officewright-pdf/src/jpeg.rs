@@ -294,12 +294,43 @@ struct Frame {
     components: Vec<Component>,
 }
 
-/// What a file says of how its components make colours: the version, units and density of a
-/// JFIF header, and the body of an Adobe marker.
+/// What a file says of how its components make colours ([`colours`]), in its JFIF header and in
+/// Adobe's segment.
 #[derive(Clone, Copy, Default)]
-struct Colours {
-    jfif: Option<[u8; 7]>,
-    adobe: Option<[u8; 12]>,
+struct Colours<'a> {
+    jfif: Option<&'a [u8]>,
+    adobe: Option<&'a [u8]>,
+}
+
+/// The marker of a JFIF header, and that of Adobe's segment.
+const JFIF: u8 = 0xE0;
+const ADOBE: u8 = 0xEE;
+
+/// What a segment of application data, `segment` after its length and of the marker `code`, says
+/// of how the components of the file make colours: a JFIF header its name, version, units and
+/// density, and Adobe's segment all of its fields. libjpeg takes the colours from the presence of
+/// the one and the transform of the other, and only if they are not shorter than those two are.
+/// `None` for all other application data, which does not change how a decoder draws the file.
+pub(crate) fn colours(code: u8, segment: &[u8]) -> Option<&[u8]> {
+    let (name, least): (&[u8], usize) = match code {
+        // The size of a thumbnail follows, which is left out with the thumbnail.
+        JFIF => (b"JFIF\0", 14),
+        ADOBE => (b"Adobe", 12),
+        _ => return None,
+    };
+    segment
+        .get(..12)
+        .filter(|_| segment.len() >= least && segment.starts_with(name))
+}
+
+/// What goes before and after the [`colours`] of a segment with the marker `code` in a file that
+/// holds nothing else of it: the marker with the length, and for a JFIF header the size of no
+/// thumbnail.
+pub(crate) fn around_colours(code: u8) -> (&'static [u8], &'static [u8]) {
+    match code {
+        JFIF => (&[0xFF, JFIF, 0, 16], &[0, 0]),
+        _ => (&[0xFF, ADOBE, 0, 14], &[]),
+    }
 }
 
 /// A Huffman table for reading (T.81, F.2.2.3).
@@ -481,10 +512,10 @@ thread_local! {
     pub(crate) static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-struct Reader<'a, 'w> {
+struct Reader<'a, 'p, 'w> {
     data: &'a [u8],
     at: usize,
-    parts: &'a mut [Part],
+    parts: &'p mut [Part],
     /// The most blocks that are kept.
     most: usize,
     /// The most bytes of memory that they and what is known of each block take.
@@ -497,13 +528,13 @@ struct Reader<'a, 'w> {
     /// The MCUs between two restart markers; 0 for none.
     restarts: u32,
     frame: Option<Frame>,
-    work: &'a mut Work<'w>,
-    colours: Colours,
+    work: &'p mut Work<'w>,
+    colours: Colours<'a>,
 }
 
-impl<'a, 'w> Reader<'a, 'w> {
+impl<'a, 'p, 'w> Reader<'a, 'p, 'w> {
     /// A reader that keeps what as many of `parts` need as fit into `most` blocks.
-    fn new(data: &'a [u8], parts: &'a mut [Part], most: usize, work: &'a mut Work<'w>) -> Self {
+    fn new(data: &'a [u8], parts: &'p mut [Part], most: usize, work: &'p mut Work<'w>) -> Self {
         Self {
             data,
             at: 0,
@@ -565,12 +596,8 @@ impl<'a, 'w> Reader<'a, 'w> {
                 0xDA => self.scan(segment)?,
                 // Other kinds of frames, and what belongs to them.
                 0xC3 | 0xC5..=0xCF | 0xDC | 0xDE | 0xDF => return None,
-                0xE0 if segment.starts_with(b"JFIF\0") => {
-                    self.colours.jfif = segment.get(5..12)?.try_into().ok();
-                }
-                0xEE if segment.starts_with(b"Adobe") => {
-                    self.colours.adobe = segment.get(..12)?.try_into().ok();
-                }
+                JFIF => self.colours.jfif = colours(marker, segment).or(self.colours.jfif),
+                ADOBE => self.colours.adobe = colours(marker, segment).or(self.colours.adobe),
                 _ => {}
             }
         }
@@ -1468,12 +1495,11 @@ impl Frame {
     ) -> Option<Begun> {
         let mcus = self.mcus(part);
         let mut data = vec![0xFF, 0xD8];
-        if let Some(jfif) = colours.jfif {
-            // Without the thumbnail, which would show the whole image.
-            segment(&mut data, 0xE0, &[b"JFIF\0", &jfif[..], &[0, 0]])?;
-        }
-        if let Some(adobe) = colours.adobe {
-            segment(&mut data, 0xEE, &[&adobe])?;
+        for (code, colours) in [(JFIF, colours.jfif), (ADOBE, colours.adobe)] {
+            if let Some(colours) = colours {
+                let (head, tail) = around_colours(code);
+                data.extend([head, colours, tail].concat());
+            }
         }
         let mut tables: Vec<[u16; 64]> = Vec::new();
         let mut header = Vec::new();
@@ -2326,6 +2352,24 @@ pub(crate) mod tests {
         picture.file(CODINGS[0])
     }
 
+    /// Files of `width` by `height` pixels in 1, 3 or 4 `components` that hold nothing but what a
+    /// decoder needs, one for each way of coding them.
+    pub(crate) fn files((width, height): (u32, u32), components: usize) -> Vec<Vec<u8>> {
+        let mut sizes = vec![(1, 1); components];
+        if components == 3 {
+            sizes[0] = (2, 2);
+        }
+        let picture = Picture::new(width, height, &sizes, 11);
+        let files = CODINGS.map(|coding| picture.file(coding));
+        let comment = 2..2 + 4 + b"a comment".len();
+        let without = |mut file: Vec<u8>| {
+            assert!(file[comment.clone()].ends_with(b"a comment"));
+            file.drain(comment.clone());
+            file
+        };
+        files.into_iter().map(without).collect()
+    }
+
     impl Picture {
         fn new(width: u32, height: u32, sizes: &[(u32, u32)], seed: u64) -> Self {
             let mut state = seed;
@@ -3144,6 +3188,13 @@ pub(crate) mod tests {
         let holds = |text: &[u8]| cut.windows(text.len()).any(|part| part == text);
         assert!(!holds(b"Exif") && !holds(b"comment") && !holds(b"\xAA\xBB\xCC"));
         assert!(with.windows(7).any(|part| part == b"comment"));
+        // Segments too short for libjpeg to take colours from are like all other data.
+        let mut short = vec![0xFF, 0xD8];
+        segment(&mut short, 0xE0, &[&jfif[..13]]).unwrap();
+        segment(&mut short, 0xEE, &[&adobe[..11]]).unwrap();
+        short.extend(&file[2..]);
+        let part = |file: &[u8]| self::cut(file, 8, 0, 8, 8).unwrap().data;
+        assert_eq!(part(&short), part(&file));
     }
 
     #[test]

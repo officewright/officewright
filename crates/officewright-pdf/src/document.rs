@@ -277,8 +277,8 @@ impl Document {
 
     /// Sets how the file stores page content, embedded fonts, and the samples and soft
     /// masks of images decoded from PNG files or made of pixels: [`Compression::Flate`]
-    /// unless set otherwise. JPEG files, and PNG files that go into the PDF as they are,
-    /// keep their own compression either way.
+    /// unless set otherwise. JPEG files, and the rows of PNG files that go into the PDF as
+    /// they are, are compressed either way.
     ///
     /// ```
     /// use officewright_pdf::{Compression, Font, PageSize, Pt, StandardFont, text_to_pdf};
@@ -689,7 +689,9 @@ impl Document {
                 let first = first_objects.get(index).copied().unwrap_or_default();
                 let size = (image.width(), image.height());
                 if whole_of.insert(file, (first, size)).is_none() {
-                    files.whole = files.whole.saturating_add(image.file_len());
+                    let (in_memory, in_pdf) = image.whole_len();
+                    files.whole = files.whole.saturating_add(in_memory);
+                    files.whole_in_pdf = files.whole_in_pdf.saturating_add(in_pdf);
                 }
             }
         }

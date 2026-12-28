@@ -166,11 +166,14 @@ pub(crate) struct OnePart {
     pub(crate) apart: Option<usize>,
 }
 
-/// The bytes of the files of the images of a document: of those that the PDF holds whole, of
-/// those that one part alone is cut out of, and several.
+/// The bytes of the files of the images of a document: of those that the PDF holds whole, with
+/// what their images keep in memory beside them, of those that one part alone is cut out of, and
+/// several; and the bytes that the PDF holds of the whole images, which has nothing of what their
+/// files hold beside them.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Files {
     pub(crate) whole: usize,
+    pub(crate) whole_in_pdf: usize,
     pub(crate) in_one_part: usize,
     pub(crate) in_parts: usize,
 }
@@ -283,6 +286,7 @@ impl CutAllowance {
     pub(crate) fn beside(&mut self, files: Files, in_memory: bool) {
         let Files {
             whole,
+            whole_in_pdf,
             in_one_part,
             mut in_parts,
         } = files;
@@ -300,7 +304,7 @@ impl CutAllowance {
             0
         };
         self.memory = pdf.saturating_add(reading);
-        let mut left = pdf.saturating_sub(whole);
+        let mut left = pdf.saturating_sub(whole_in_pdf);
         if is_large && self.one_part.room > 0 {
             self.one_part.apart = Some(self.by_byte.1);
             left = left.saturating_sub(in_one_part);
@@ -1389,6 +1393,7 @@ mod tests {
             allowance.beside(
                 Files {
                     whole: whole * MIB,
+                    whole_in_pdf: whole * MIB,
                     in_one_part: one * MIB,
                     in_parts: several * MIB,
                 },
@@ -1416,11 +1421,27 @@ mod tests {
             assert!(missing <= several * MIB / 256, "{case} {missing}");
             assert!(left * MIB <= allowance.room, "{case}");
         }
+        // The PDF holds less of whole images than their files take.
+        for (in_pdf, left) in [(36, 78), (20, 94), (0, 96)] {
+            let mut allowance = CutAllowance::default();
+            allowance.beside(
+                Files {
+                    whole: 36 * MIB,
+                    whole_in_pdf: in_pdf * MIB,
+                    in_one_part: 0,
+                    in_parts: 250 * MIB,
+                },
+                true,
+            );
+            assert_eq!(allowance.memory, 614 * MIB);
+            assert_eq!(allowance.room, left * MIB, "{in_pdf}");
+        }
         // An allowance whatever the size of the files stays as it is.
         let mut fixed = CutAllowance::fixed(1, 2 << 30);
         fixed.beside(
             Files {
                 whole: 1000 * MIB,
+                whole_in_pdf: 1000 * MIB,
                 in_one_part: 500 * MIB,
                 in_parts: 500 * MIB,
             },
